@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
@@ -144,6 +145,7 @@ type upstreamCandidate struct {
 type clientGeneration struct {
 	card          *a2a.AgentCard
 	candidates    []upstreamCandidate
+	resourceURL   string // the agent's HTTP endpoint, where a per-user sign-in discovers its authorization server
 	active        int
 	networkPolicy *outboundPolicy
 	closeHTTP     func()
@@ -391,6 +393,7 @@ type Manager struct {
 	privateAllowlistFn func() []string
 	authPolicy         schemas.AgentGatewayAuthPolicy
 	tokenExchanger     TokenExchanger
+	userOAuth          UserOAuthProvider
 	// grpcBaseDomain and grpcPort mirror ManagerConfig; see its documentation.
 	grpcBaseDomain string
 	grpcPort       int
@@ -544,6 +547,8 @@ type ManagerConfig struct {
 	PrivateAllowlistProvider func() []string
 	// TokenExchanger performs token_exchange runtime auth; without one those agents fail closed.
 	TokenExchanger TokenExchanger
+	// UserOAuth performs per_user_oauth runtime auth; without one those agents fail closed.
+	UserOAuth UserOAuthProvider
 }
 
 // externalBaseURL returns the public base URL used for gateway-facing URLs
@@ -591,6 +596,7 @@ func NewManager(ctx context.Context, store Store, logger schemas.Logger, externa
 		oauthFingerprints:  make(map[string][sha256.Size]byte),
 		authPolicy:         config.AuthPolicy,
 		tokenExchanger:     config.TokenExchanger,
+		userOAuth:          config.UserOAuth,
 		grpcBaseDomain:     strings.Trim(config.GRPCBaseDomain, "."),
 		grpcPort:           config.GRPCPort,
 		ctx:                managerCtx,
@@ -649,7 +655,7 @@ func (m *Manager) Reload(ctx context.Context) error {
 	}
 	m.mutations.Unlock()
 	for _, runtime := range old {
-		m.evictExchangedTokens(runtime.config.name)
+		m.evictCallerTokens(runtime.config.name)
 		m.closeInBackground(runtime)
 	}
 	return nil
@@ -658,6 +664,8 @@ func (m *Manager) Reload(ctx context.Context) error {
 // ReloadRegistration replaces one runtime from its durable registration.
 // Disabled registrations are unpublished.
 func (m *Manager) ReloadRegistration(ctx context.Context, name string) (schemas.AgentRegistrationView, error) {
+	// The write committed before this reload, so its tokens go even when the read fails.
+	defer m.evictCallerTokens(name)
 	m.mutations.Lock()
 	reg, err := m.store.GetAgentRegistration(ctx, name)
 	if err != nil {
@@ -671,7 +679,6 @@ func (m *Manager) ReloadRegistration(ctx context.Context, name string) (schemas.
 		m.runtimes.delete(name)
 	}
 	m.mutations.Unlock()
-	m.evictExchangedTokens(name)
 	m.closeInBackground(old)
 	return reg.Redacted(), nil
 }
@@ -683,7 +690,7 @@ func (m *Manager) RemoveRuntime(name string) {
 	old, _ := m.runtimes.load(name)
 	m.runtimes.delete(name)
 	m.mutations.Unlock()
-	m.evictExchangedTokens(name)
+	m.evictCallerTokens(name)
 	m.closeInBackground(old)
 }
 
@@ -703,10 +710,10 @@ func (m *Manager) closeInBackground(runtime *runtimeAgent) {
 	m.draining.Go(func() {
 		finishClose(generation, attempt)
 		// A request still running on this runtime when it was replaced can
-		// cache a token exchanged under its old settings after the eviction
+		// cache a caller's token under its old settings after the eviction
 		// made at the swap, so its tokens are dropped again once it drains.
-		if auth := runtime.config.runtimeAuth; auth != nil && auth.Type == schemas.MCPAuthTypeTokenExchange {
-			m.evictExchangedTokens(runtime.config.name)
+		if auth := runtime.config.runtimeAuth; auth != nil && (auth.Type == schemas.MCPAuthTypeTokenExchange || auth.Type == schemas.MCPAuthTypePerUserOauth) {
+			m.evictCallerTokens(runtime.config.name)
 		}
 	})
 }
@@ -719,6 +726,12 @@ func (m *Manager) closeInBackground(runtime *runtimeAgent) {
 // created disabled performs no upstream discovery at all and is stored but not
 // published, so an unreachable agent can still be registered ahead of time.
 func (m *Manager) Create(ctx context.Context, req CreateRequest) (schemas.AgentRegistrationView, error) {
+	// A new agent has no stored credential, so a masked placeholder is refused.
+	for _, auth := range []*schemas.UpstreamAuth{req.DiscoveryAuth, req.RuntimeAuth} {
+		if _, err := preserveMaskedAuth(auth, nil, false); err != nil {
+			return schemas.AgentRegistrationView{}, invalidRegistrationError(err)
+		}
+	}
 	reg, err := normalize(req)
 	reg.RequirePublicTarget = requiresPublicTargets(ctx)
 	if err != nil {
@@ -760,7 +773,9 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (schemas.AgentR
 // preserveMaskedAuth replaces masked credential placeholders in submitted with
 // the stored values they stand for. The management API returns credentials
 // masked, so a form that echoes a saved agent back carries placeholders.
-func preserveMaskedAuth(submitted, stored *schemas.UpstreamAuth) (*schemas.UpstreamAuth, error) {
+// agentCardMoved reports that the update changes the agent's card URL, which
+// moves where a per_user_oauth secret goes.
+func preserveMaskedAuth(submitted, stored *schemas.UpstreamAuth, agentCardMoved bool) (*schemas.UpstreamAuth, error) {
 	if submitted == nil {
 		return nil, nil
 	}
@@ -803,6 +818,29 @@ func preserveMaskedAuth(submitted, stored *schemas.UpstreamAuth) (*schemas.Upstr
 				return nil, err
 			}
 			exchange.RestoreMaskedSecretsFrom(stored.TokenExchange)
+		}
+	}
+	if perUserOAuth := submitted.PerUserOAuth; perUserOAuth != nil {
+		if stored == nil || stored.PerUserOAuth == nil {
+			if perUserOAuth.ClientID.IsMaskedPlaceholder() || perUserOAuth.ClientSecret.IsMaskedPlaceholder() {
+				return nil, errors.New("cannot preserve missing upstream per_user_oauth credentials")
+			}
+		} else {
+			if err := perUserOAuth.CredentialResendError(stored.PerUserOAuth, agentCardMoved); err != nil {
+				return nil, err
+			}
+			if perUserOAuth.ClientID.IsMaskedPlaceholder() {
+				if stored.PerUserOAuth.ClientID == nil {
+					return nil, errors.New("cannot preserve missing upstream per_user_oauth client_id")
+				}
+				perUserOAuth.ClientID = stored.PerUserOAuth.ClientID
+			}
+			if perUserOAuth.ClientSecret.IsMaskedPlaceholder() {
+				if stored.PerUserOAuth.ClientSecret == nil {
+					return nil, errors.New("cannot preserve missing upstream per_user_oauth client_secret")
+				}
+				perUserOAuth.ClientSecret = stored.PerUserOAuth.ClientSecret
+			}
 		}
 	}
 	if submitted.TLS != nil {
@@ -850,11 +888,12 @@ func (m *Manager) Update(ctx context.Context, name string, req UpdateRequest) (s
 	if req.AgentCardURL == nil || req.Enabled == nil {
 		return schemas.AgentRegistrationView{}, invalidRegistrationError(errors.New("agent_card_url and enabled are required"))
 	}
-	discoveryAuth, err := preserveMaskedAuth(req.DiscoveryAuth, existing.DiscoveryAuth)
+	agentCardMoved := *req.AgentCardURL != existing.AgentCardURL
+	discoveryAuth, err := preserveMaskedAuth(req.DiscoveryAuth, existing.DiscoveryAuth, agentCardMoved)
 	if err != nil {
 		return schemas.AgentRegistrationView{}, invalidRegistrationError(err)
 	}
-	runtimeAuth, err := preserveMaskedAuth(req.RuntimeAuth, existing.RuntimeAuth)
+	runtimeAuth, err := preserveMaskedAuth(req.RuntimeAuth, existing.RuntimeAuth, agentCardMoved)
 	if err != nil {
 		return schemas.AgentRegistrationView{}, invalidRegistrationError(err)
 	}
@@ -897,7 +936,7 @@ func (m *Manager) Update(ctx context.Context, name string, req UpdateRequest) (s
 	} else {
 		m.runtimes.delete(name)
 	}
-	m.evictExchangedTokens(name)
+	m.evictCallerTokens(name)
 	m.closeInBackground(old)
 	return reg.Redacted(), nil
 }
@@ -920,7 +959,7 @@ func (m *Manager) Inspect(ctx context.Context, name string, req InspectRequest) 
 			// still recognizable as not found.
 			return InspectResponse{}, fmt.Errorf("%w: %w", ErrRegistrationLookup, err)
 		}
-		if auth, err = preserveMaskedAuth(auth, existing.DiscoveryAuth); err != nil {
+		if auth, err = preserveMaskedAuth(auth, existing.DiscoveryAuth, false); err != nil {
 			return InspectResponse{}, invalidRegistrationError(err)
 		}
 	}
@@ -928,7 +967,7 @@ func (m *Manager) Inspect(ctx context.Context, name string, req InspectRequest) 
 	if err := validateUpstreamAuth(auth); err != nil {
 		return InspectResponse{}, invalidRegistrationError(err)
 	}
-	if err := ValidateTokenExchangeAuth(auth, nil, false); err != nil {
+	if err := ValidateCallerBoundAuth(auth, nil, false); err != nil {
 		return InspectResponse{}, invalidRegistrationError(err)
 	}
 	card, capabilities, err := m.resolveCardForInspection(ctx, req.AgentCardURL, auth, upstreamCredentialID(req.AgentCardURL, "discovery"))
@@ -1101,7 +1140,7 @@ func (m *Manager) Delete(ctx context.Context, name string) error {
 	}
 	m.runtimes.delete(name)
 	m.mutations.Unlock()
-	m.evictExchangedTokens(name)
+	m.evictCallerTokens(name)
 	m.closeInBackground(runtime)
 	return nil
 }
@@ -1344,6 +1383,7 @@ func (m *Manager) buildGeneration(ctx context.Context, config runtimeConfig) (*c
 	})
 	var candidates []upstreamCandidate
 	var candidateErrors []error
+	resourceURL := ""
 	for _, iface := range interfaces {
 		endpoint, parseErr := runtimeInterfaceURL(iface.URL)
 		if parseErr != nil || !permitsCredentialOrigin(config.agentCardURL, config.credentialOrigins, endpoint) {
@@ -1399,12 +1439,19 @@ func (m *Manager) buildGeneration(ctx context.Context, config runtimeConfig) (*c
 			continue
 		}
 		candidates = append(candidates, upstreamCandidate{client: client, transport: selectedTransport})
+		if resourceURL == "" && selectedTransport != string(a2a.TransportProtocolGRPC) {
+			resourceURL = iface.URL
+		}
 	}
 	if len(candidates) == 0 {
 		httpClient.CloseIdleConnections()
 		return nil, fmt.Errorf("create upstream SDK client: %w", errors.Join(candidateErrors...))
 	}
 	generation := newCandidateGeneration(card, candidates)
+	generation.resourceURL = resourceURL
+	if resourceURL == "" {
+		generation.resourceURL = config.agentCardURL
+	}
 	policy := httpClient.Transport.(*credentialTransport).networkPolicy
 	if !m.policyCurrent(policy) {
 		generation.retire()
@@ -1633,7 +1680,7 @@ func (m *Manager) resolveCardForInspection(ctx context.Context, agentCardURL str
 	// Discovery is an administrative operation. Preserve cancellation and
 	// deadlines without letting caller identity select a per-user credential.
 	requestCtx := schemas.NewBifrostContext(WithPublicTargetsOnly(contextWithoutValues{ctx}, requiresPublicTargets(ctx)), schemas.NoDeadline)
-	headers, err := m.resolveAuthHeaders(requestCtx, auth, credentialID, tokenExchangeCall{})
+	headers, err := m.resolveAuthHeaders(requestCtx, auth, credentialID, runtimeCall{})
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve upstream agent card authentication: %w", err)
 	}
@@ -1982,9 +2029,10 @@ func sameOrigin(left, right *url.URL) bool {
 }
 
 // resolveAuthHeaders builds the headers one upstream auth sends: its static
-// headers, plus a bearer for the oauth and token_exchange types. Only runtime
-// calls pass an exchange; without one, token_exchange is refused.
-func (m *Manager) resolveAuthHeaders(ctx context.Context, auth *schemas.UpstreamAuth, credentialID string, exchange tokenExchangeCall) (http.Header, error) {
+// headers, plus a bearer for the oauth, token_exchange and per_user_oauth
+// types. Only runtime calls pass a call; without one, the caller-bound types
+// are refused.
+func (m *Manager) resolveAuthHeaders(ctx context.Context, auth *schemas.UpstreamAuth, credentialID string, call runtimeCall) (http.Header, error) {
 	headers := make(http.Header, len(authHeaders(auth))+1)
 	for name, value := range authHeaders(auth) {
 		headers.Set(name, value.GetValue())
@@ -2000,7 +2048,9 @@ func (m *Manager) resolveAuthHeaders(ctx context.Context, auth *schemas.Upstream
 	case schemas.MCPAuthTypeOauth:
 		token, err = m.oauthAccessToken(ctx, credentialID, auth)
 	case schemas.MCPAuthTypeTokenExchange:
-		token, err = m.exchangedAccessToken(exchange)
+		token, err = m.exchangedAccessToken(call)
+	case schemas.MCPAuthTypePerUserOauth:
+		token, err = m.userAccessToken(call)
 	default:
 		return nil, fmt.Errorf("unsupported Agent Gateway upstream auth type %q", auth.Type)
 	}
@@ -2235,7 +2285,7 @@ func normalize(req CreateRequest) (schemas.AgentRegistration, error) {
 			return schemas.AgentRegistration{}, err
 		}
 	}
-	if err := ValidateTokenExchangeAuth(req.DiscoveryAuth, req.RuntimeAuth, req.ForwardAcceptedCredentialOverridesAuth); err != nil {
+	if err := ValidateCallerBoundAuth(req.DiscoveryAuth, req.RuntimeAuth, req.ForwardAcceptedCredentialOverridesAuth); err != nil {
 		return schemas.AgentRegistration{}, err
 	}
 	enabled := true
@@ -2267,39 +2317,92 @@ func normalize(req CreateRequest) (schemas.AgentRegistration, error) {
 	return schemas.AgentRegistration{CredentialOrigins: origins, AllowedCallerHeaders: slices.Clone(allowedCallerHeaders), DeniedCallerHeaders: slices.Clone(req.DeniedCallerHeaders), Name: name, AgentCardURL: req.AgentCardURL, Enabled: enabled, AllowByDefault: req.AllowByDefault, ForwardAcceptedCredential: req.ForwardAcceptedCredential, ForwardAcceptedCredentialOverridesAuth: req.ForwardAcceptedCredentialOverridesAuth, DiscoveryAuth: req.DiscoveryAuth, RuntimeAuth: req.RuntimeAuth, VirtualKeyIDs: ids, CreatedAt: now, UpdatedAt: now}, nil
 }
 
-// ValidateTokenExchangeAuth checks the token_exchange rules of an agent's
-// auth: discovery has no caller identity to exchange, the runtime block must be
-// complete, and the accepted credential may not replace the exchanged token,
-// which would send the caller's own identity-provider token upstream.
-func ValidateTokenExchangeAuth(discovery, runtime *schemas.UpstreamAuth, overridesAuth bool) error {
-	if discovery != nil && discovery.Type == schemas.MCPAuthTypeTokenExchange {
-		return errors.New("discovery_auth cannot use token_exchange: agent card discovery has no caller identity to exchange")
+// ValidateCallerBoundAuth checks the rules of the runtime auth types bound to
+// the caller, token_exchange and per_user_oauth: discovery has no caller, the
+// runtime block must be complete, and the accepted credential may not replace
+// the caller's token, which for token_exchange would send the caller's own
+// identity-provider token upstream.
+func ValidateCallerBoundAuth(discovery, runtime *schemas.UpstreamAuth, overridesAuth bool) error {
+	if discovery != nil {
+		switch discovery.Type {
+		case schemas.MCPAuthTypeTokenExchange:
+			return errors.New("discovery_auth cannot use token_exchange: agent card discovery has no caller identity to exchange")
+		case schemas.MCPAuthTypePerUserOauth:
+			return errors.New("discovery_auth cannot use per_user_oauth: agent card discovery has no caller to sign in")
+		}
 	}
-	if runtime == nil || runtime.Type != schemas.MCPAuthTypeTokenExchange {
+	if runtime == nil {
 		return nil
 	}
-	if err := runtime.TokenExchange.Validate(); err != nil {
-		return err
+	switch runtime.Type {
+	case schemas.MCPAuthTypeTokenExchange:
+		if err := runtime.TokenExchange.Validate(); err != nil {
+			return err
+		}
+		if overridesAuth {
+			return errors.New("forward_accepted_credential_overrides_auth cannot be used with token_exchange runtime auth: the caller's credential would replace the exchanged token")
+		}
+	case schemas.MCPAuthTypePerUserOauth:
+		if err := validatePerUserOAuth(runtime.PerUserOAuth); err != nil {
+			return err
+		}
+		if overridesAuth {
+			return errors.New("forward_accepted_credential_overrides_auth cannot be used with per_user_oauth runtime auth: the caller's credential would replace their signed-in token")
+		}
 	}
-	if overridesAuth {
-		return errors.New("forward_accepted_credential_overrides_auth cannot be used with token_exchange runtime auth: the caller's credential would replace the exchanged token")
+	return nil
+}
+
+// validatePerUserOAuth checks a per_user_oauth block. Every field is optional:
+// what is left out is discovered or registered at the first sign-in.
+func validatePerUserOAuth(config *schemas.AgentPerUserOAuth) error {
+	if config == nil {
+		return nil
+	}
+	for _, url := range []struct{ field, value string }{
+		{"authorize_url", config.AuthorizeURL},
+		{"token_url", config.TokenURL},
+		{"registration_url", config.RegistrationURL},
+		{"authorization_server_metadata_url", config.AuthorizationServerMetadataURL},
+		{"resource", config.Resource},
+	} {
+		if url.value == "" {
+			continue
+		}
+		if _, err := validatedHTTPURL(url.value); err != nil || strings.Contains(url.value, "#") {
+			return fmt.Errorf("per_user_oauth.%s must be an absolute HTTP(S) URL without user info or fragment", url.field)
+		}
+	}
+	for _, scope := range config.Scopes {
+		if scope == "" || strings.ContainsFunc(scope, unicode.IsSpace) {
+			return errors.New("per_user_oauth.scopes cannot contain an empty scope or whitespace")
+		}
+	}
+	if config.ClientSecret.IsSet() && !config.ClientID.IsSet() {
+		return errors.New("per_user_oauth.client_secret needs per_user_oauth.client_id")
+	}
+	if config.UseClientMetadataDocument && config.ClientID.IsSet() {
+		return errors.New("per_user_oauth.use_client_metadata_document cannot be combined with per_user_oauth.client_id: the document's URL is the client ID")
 	}
 	return nil
 }
 
 // validateUpstreamAuth checks the shape of one upstream auth block; the
-// token_exchange rules that depend on its role are in ValidateTokenExchangeAuth.
+// caller-bound rules that depend on its role are in ValidateCallerBoundAuth.
 func validateUpstreamAuth(auth *schemas.UpstreamAuth) error {
 	if auth == nil {
 		return nil
 	}
 	switch auth.Type {
-	case schemas.MCPAuthTypeNone, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeTokenExchange:
+	case schemas.MCPAuthTypeNone, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeTokenExchange, schemas.MCPAuthTypePerUserOauth:
 	default:
-		return fmt.Errorf("unsupported Agent Gateway upstream auth type %q; supported types are none, headers, oauth, and token_exchange", auth.Type)
+		return fmt.Errorf("unsupported Agent Gateway upstream auth type %q; supported types are none, headers, oauth, token_exchange, and per_user_oauth", auth.Type)
 	}
 	if auth.TokenExchange != nil && auth.Type != schemas.MCPAuthTypeTokenExchange {
 		return errors.New("token_exchange can only be set when the auth type is token_exchange")
+	}
+	if auth.PerUserOAuth != nil && auth.Type != schemas.MCPAuthTypePerUserOauth {
+		return errors.New("per_user_oauth can only be set when the auth type is per_user_oauth")
 	}
 	seenSchemes := make(map[string]struct{}, len(auth.SecuritySchemes))
 	for _, scheme := range auth.SecuritySchemes {
@@ -2734,19 +2837,21 @@ var _ a2asrv.RequestHandler = (*proxyRequestHandler)(nil)
 // before they are attached, keeping the downstream and upstream trust domains
 // separate. The downstream A2A-Version copy is dropped here because the gateway's
 // own SDK client stamps the version it speaks upstream; forwarding the downstream
-// copy would duplicate the header.
-func (h *proxyRequestHandler) upstreamContext(ctx context.Context) (context.Context, error) {
+// copy would duplicate the header. It also returns the bearer token the
+// runtime auth applied, which a 401 reports as rejected.
+func (h *proxyRequestHandler) upstreamContext(ctx context.Context, generation *clientGeneration) (context.Context, string, error) {
 	bifrostCtx, ok := ctx.(*schemas.BifrostContext)
 	if !ok {
 		bifrostCtx = schemas.NewBifrostContext(ctx, schemas.NoDeadline)
 	}
 	authCtx := WithPublicTargetsOnly(bifrostCtx, h.config.requirePublicTarget)
-	headers, err := h.manager.resolveAuthHeaders(authCtx, h.config.runtimeAuth, upstreamCredentialID(h.config.name, "runtime"), tokenExchangeCall{caller: bifrostCtx, agent: &h.config})
+	headers, err := h.manager.resolveAuthHeaders(authCtx, h.config.runtimeAuth, upstreamCredentialID(h.config.name, "runtime"), runtimeCall{caller: bifrostCtx, agent: &h.config, resourceURL: generation.resourceURL})
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
+	sentToken := strings.TrimPrefix(headers.Get("Authorization"), "Bearer ")
 	headers = withAcceptedCredential(bifrostCtx, headers, h.config.forwardAcceptedCredential, h.config.forwardAcceptedCredentialOverridesAuth)
-	return a2aclient.AttachServiceParams(ctx, a2aclient.ServiceParams(upstreamServiceParams(ctx, headers, h.config.callerHeaders))), nil
+	return a2aclient.AttachServiceParams(ctx, a2aclient.ServiceParams(upstreamServiceParams(ctx, headers, h.config.callerHeaders))), sentToken, nil
 }
 
 func withAcceptedCredential(ctx context.Context, headers http.Header, enabled, overrideConfigured bool) http.Header {
@@ -2881,7 +2986,7 @@ func forwardUpstream[T any](
 				defer cancelCall()
 				defer stopRuntimeWatch()
 
-				upstreamCtx, authErr := h.upstreamContext(callCtx)
+				upstreamCtx, sentToken, authErr := h.upstreamContext(callCtx, generation)
 				endPhaseSpan(prep)
 				prep = phaseSpan{}
 				if authErr != nil {
@@ -2899,7 +3004,7 @@ func forwardUpstream[T any](
 				if staleInterfaceHint(callErr) {
 					h.runtime.requestRefresh(h.manager, generation)
 				}
-				h.evictRejectedToken(gateCtx, callErr)
+				h.onUpstreamUnauthorized(gateCtx, callErr, sentToken)
 				return value, callErr, nil
 			}()
 			if authErr != nil {
@@ -3058,7 +3163,7 @@ func forwardUpstreamStream(ctx context.Context, h *proxyRequestHandler, envelope
 			stopRuntimeWatch := context.AfterFunc(h.runtime.ctx, cancelStream)
 			defer stopRuntimeWatch()
 			var streamErr error
-			upstreamCtx, authErr := h.upstreamContext(streamCtx)
+			upstreamCtx, sentToken, authErr := h.upstreamContext(streamCtx, lease.generation)
 			endPhaseSpan(prep)
 			if authErr != nil {
 				opErr = authErr
@@ -3100,7 +3205,7 @@ func forwardUpstreamStream(ctx context.Context, h *proxyRequestHandler, envelope
 				if staleInterfaceHint(streamErr) {
 					h.runtime.requestRefresh(h.manager, lease.generation)
 				}
-				h.evictRejectedToken(gateCtx, streamErr)
+				h.onUpstreamUnauthorized(gateCtx, streamErr, sentToken)
 			}
 			if streamErr != nil {
 				opErr = streamErr

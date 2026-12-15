@@ -119,7 +119,7 @@ func TestAgentGatewayBypassedSecretReferences(t *testing.T) {
 // TestAgentGatewayBypassedRuntimeAndTLSReferences covers credentials outside discovery headers.
 func TestAgentGatewayBypassedRuntimeAndTLSReferences(t *testing.T) {
 	for _, field := range []string{"runtime_auth", "discovery_auth"} {
-		for _, auth := range []string{`{"type":"oauth","oauth":{"client_id":"env.AGENT_ID","client_secret":"vault.agent-secret"}}`, `{"type":"none","tls":{"client_cert_pem":"env.AGENT_CERT","client_key_pem":"vault.agent-key"}}`, `{"type":"token_exchange","token_exchange":{"audience":"api://agent","client_id":"exchange-app","resource_private_key":"env.AGENT_KEY"}}`} {
+		for _, auth := range []string{`{"type":"oauth","oauth":{"client_id":"env.AGENT_ID","client_secret":"vault.agent-secret"}}`, `{"type":"none","tls":{"client_cert_pem":"env.AGENT_CERT","client_key_pem":"vault.agent-key"}}`, `{"type":"token_exchange","token_exchange":{"audience":"api://agent","client_id":"exchange-app","resource_private_key":"env.AGENT_KEY"}}`, `{"type":"per_user_oauth","per_user_oauth":{"client_id":"agent-app","client_secret":"vault.agent-secret"}}`} {
 			t.Run(field+"/"+auth, func(t *testing.T) {
 				h := &AgentGatewayHandler{}
 				ctx := &fasthttp.RequestCtx{}

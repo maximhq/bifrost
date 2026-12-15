@@ -486,22 +486,22 @@ func TestAgentOAuthTokensAreScopedByAgentAndPhase(t *testing.T) {
 	}}
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 
-	discovery, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-one", "discovery"), tokenExchangeCall{})
+	discovery, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-one", "discovery"), runtimeCall{})
 	require.NoError(t, err)
 	require.Equal(t, "Bearer token-1", discovery.Get("Authorization"))
-	cached, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-one", "discovery"), tokenExchangeCall{})
+	cached, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-one", "discovery"), runtimeCall{})
 	require.NoError(t, err)
 	require.Equal(t, "Bearer token-1", cached.Get("Authorization"))
-	runtime, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-one", "runtime"), tokenExchangeCall{})
+	runtime, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-one", "runtime"), runtimeCall{})
 	require.NoError(t, err)
 	require.Equal(t, "Bearer token-2", runtime.Get("Authorization"))
-	otherAgent, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-two", "runtime"), tokenExchangeCall{})
+	otherAgent, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-two", "runtime"), runtimeCall{})
 	require.NoError(t, err)
 	require.Equal(t, "Bearer token-3", otherAgent.Get("Authorization"))
 	require.Equal(t, int64(3), calls.Load())
 
 	auth.OAuth.ClientSecret.Val = "changed-secret"
-	changed, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-one", "discovery"), tokenExchangeCall{})
+	changed, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-one", "discovery"), runtimeCall{})
 	require.NoError(t, err)
 	require.Equal(t, "Bearer token-4", changed.Get("Authorization"))
 	require.Equal(t, int64(4), calls.Load())
@@ -523,7 +523,7 @@ func TestAgentOAuthTokenAccepts2xxStatusCodes(t *testing.T) {
 	}}
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 
-	headers, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-201", "runtime"), tokenExchangeCall{})
+	headers, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-201", "runtime"), runtimeCall{})
 	require.NoError(t, err)
 	require.Equal(t, "Bearer created-token", headers.Get("Authorization"))
 }
@@ -674,14 +674,7 @@ func TestRuntimeRedirectDoesNotLeakManagedHeadersAcrossOrigins(t *testing.T) {
 }
 
 func TestValidateUpstreamAuthRejectsUnsupportedAndIncompleteOAuth(t *testing.T) {
-	for _, authType := range []schemas.MCPAuthType{
-		schemas.MCPAuthTypePerUserOauth,
-		schemas.MCPAuthTypePerUserHeaders,
-	} {
-		t.Run(string(authType), func(t *testing.T) {
-			require.ErrorContains(t, validateUpstreamAuth(&schemas.UpstreamAuth{Type: authType}), "supported types are none, headers, oauth, and token_exchange")
-		})
-	}
+	require.EqualError(t, validateUpstreamAuth(&schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserHeaders}), `unsupported Agent Gateway upstream auth type "per_user_headers"; supported types are none, headers, oauth, token_exchange, and per_user_oauth`)
 	require.ErrorContains(t, validateUpstreamAuth(&schemas.UpstreamAuth{Type: schemas.MCPAuthTypeOauth}), "inline client_id and client_secret")
 	require.ErrorContains(t, validateUpstreamAuth(&schemas.UpstreamAuth{Type: schemas.MCPAuthTypeOauth, OAuth: &schemas.UpstreamOAuthConfig{
 		ClientID: schemas.NewSecretVar("client"), ClientSecret: schemas.NewSecretVar("secret"),
@@ -795,6 +788,44 @@ func TestManagerForwardsToGRPCUpstream(t *testing.T) {
 	require.Greater(t, unaryCalls.Load(), beforeStreaming, "the SDK carries streaming over its unary gRPC method")
 	require.Equal(t, "Bearer upstream-secret", gotAuthorization.Load())
 	require.Equal(t, "", gotBifrostKey.Load())
+}
+
+// A create has no stored credential for a masked placeholder to stand for, so it
+// is refused and nothing is stored; an env reference is a value and is accepted.
+func TestCreateRefusesMaskedCredentialPlaceholders(t *testing.T) {
+	store := &memoryStore{regs: map[string]schemas.AgentRegistration{}}
+	m, err := NewManager(context.Background(), store, nil, "http://gateway", nil, ManagerConfig{})
+	require.NoError(t, err)
+	t.Cleanup(m.Close)
+	disabled, cardURL := false, "https://example.com/card"
+	masked := func() *schemas.SecretVar { return schemas.NewSecretVar("<REDACTED>") }
+	for name, auth := range map[string]func() (discovery, runtime *schemas.UpstreamAuth){
+		"per_user_oauth client_id": func() (*schemas.UpstreamAuth, *schemas.UpstreamAuth) {
+			return nil, &schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserOauth, PerUserOAuth: &schemas.AgentPerUserOAuth{ClientID: masked()}}
+		},
+		"per_user_oauth client_secret": func() (*schemas.UpstreamAuth, *schemas.UpstreamAuth) {
+			return nil, &schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserOauth, PerUserOAuth: &schemas.AgentPerUserOAuth{ClientID: schemas.NewSecretVar("client"), ClientSecret: masked()}}
+		},
+		"discovery header": func() (*schemas.UpstreamAuth, *schemas.UpstreamAuth) {
+			return &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeHeaders, Headers: map[string]schemas.SecretVar{"Authorization": *masked()}}, nil
+		},
+		"token_exchange client_secret": func() (*schemas.UpstreamAuth, *schemas.UpstreamAuth) {
+			return nil, &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeTokenExchange, TokenExchange: &schemas.TokenExchangeConfig{Audience: "api://agent", ClientID: schemas.NewSecretVar("exchange-app"), ClientSecret: masked()}}
+		},
+	} {
+		discovery, runtime := auth()
+		_, err := m.Create(context.Background(), CreateRequest{Name: "masked", AgentCardURL: cardURL, Enabled: &disabled, DiscoveryAuth: discovery, RuntimeAuth: runtime})
+		require.ErrorIs(t, err, ErrInvalidRegistration, name)
+		require.Empty(t, store.regs, "%s: nothing is stored", name)
+	}
+
+	t.Setenv("AGENT_CREATE_CLIENT_ID", "resolved-client")
+	_, err = m.Create(context.Background(), CreateRequest{
+		Name: "env-ref", AgentCardURL: cardURL, Enabled: &disabled,
+		RuntimeAuth: &schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserOauth, PerUserOAuth: &schemas.AgentPerUserOAuth{ClientID: schemas.NewSecretVar("env.AGENT_CREATE_CLIENT_ID")}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "resolved-client", store.regs["env-ref"].RuntimeAuth.PerUserOAuth.ClientID.GetValue())
 }
 
 // The allowlist defaults to ["*"] on create; an update that omits a list keeps
@@ -1549,24 +1580,47 @@ func (cachedTokenExchanger) EvictExchangedToken(*schemas.BifrostContext, schemas
 }
 func (cachedTokenExchanger) EvictUserTokensByAgent(string) {}
 
+// cachedUserOAuth answers every per-user token lookup from its cache.
+type cachedUserOAuth struct{}
+
+func (cachedUserOAuth) GetAgentUserAccessToken(context.Context, schemas.MCPAuthMode, string, string) (string, error) {
+	return "signed-in-token", nil
+}
+func (cachedUserOAuth) InitiateAgentUserOAuthFlow(context.Context, string, schemas.AgentOAuthClientSpec, schemas.MCPAuthMode, string) (*schemas.OAuth2FlowInitiation, string, error) {
+	return nil, "", errors.New("unexpected sign-in")
+}
+func (cachedUserOAuth) ReportAgentTokenRejected(context.Context, schemas.MCPAuthMode, string, string, string) error {
+	return nil
+}
+func (cachedUserOAuth) EvictUserTokensByAgent(string) {}
+
 // BenchmarkUpstreamContextTokenExchange measures the upstream context of one
-// proxied call: with static header auth, the path every agent without token
-// exchange takes, and with token_exchange answered from the exchanger's cache.
+// proxied call: with static header auth, the path every agent without a
+// caller-bound auth takes, and with token_exchange and per_user_oauth answered
+// from the provider's cache.
 func BenchmarkUpstreamContextTokenExchange(b *testing.B) {
-	callCtx, _ := a2asrv.NewCallContext(context.Background(), a2asrv.NewServiceParams(http.Header{
+	serviceCtx, _ := a2asrv.NewCallContext(context.Background(), a2asrv.NewServiceParams(http.Header{
 		"Authorization": {"Bearer caller"},
 		"X-Tenant":      {"acme"},
 	}))
+	gateCtx := schemas.NewBifrostContext(serviceCtx, schemas.NoDeadline)
+	gateCtx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "vk-1")
+	generation := &clientGeneration{resourceURL: "https://agent.example/a2a"}
 	for name, auth := range map[string]*schemas.UpstreamAuth{
 		"headers":        {Type: schemas.MCPAuthTypeHeaders, Headers: map[string]schemas.SecretVar{"X-Api-Key": *schemas.NewSecretVar("runtime")}},
 		"token_exchange": {Type: schemas.MCPAuthTypeTokenExchange, TokenExchange: &schemas.TokenExchangeConfig{Audience: "api://agent", ClientID: schemas.NewSecretVar("exchange-app")}},
+		"per_user_oauth": {Type: schemas.MCPAuthTypePerUserOauth, PerUserOAuth: &schemas.AgentPerUserOAuth{}},
 	} {
 		b.Run(name, func(b *testing.B) {
 			config := runtimeConfigFromRegistration(schemas.AgentRegistration{Name: "tasks", RuntimeAuth: auth, AllowedCallerHeaders: schemas.WhiteList{"*"}})
-			h := &proxyRequestHandler{manager: &Manager{tokenExchanger: cachedTokenExchanger{}}, config: config}
+			h := &proxyRequestHandler{manager: &Manager{tokenExchanger: cachedTokenExchanger{}, userOAuth: cachedUserOAuth{}}, config: config}
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, err := h.upstreamContext(callCtx); err != nil {
+				// As in forwardUpstream, each call context is a cancelable child of the gate context.
+				callCtx, cancel := context.WithCancel(gateCtx)
+				_, _, err := h.upstreamContext(callCtx, generation)
+				cancel()
+				if err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -2504,12 +2558,176 @@ func TestPreserveMaskedAuthKeepsHeaderReferences(t *testing.T) {
 		"X-Masked":    *schemas.NewSecretVar("<REDACTED>"),
 		"X-Reference": *schemas.NewSecretVar("env.BF_TEST_AGENT_HEADER"),
 	}}
-	got, err := preserveMaskedAuth(submitted, stored)
+	got, err := preserveMaskedAuth(submitted, stored, false)
 	require.NoError(t, err)
 	masked := got.Headers["X-Masked"]
 	reference := got.Headers["X-Reference"]
 	require.Equal(t, "stored-masked", masked.GetValue())
 	require.True(t, reference.IsFromSecret(), "the submitted reference is kept, not replaced by the stored header")
+}
+
+// TestPreserveMaskedAuthPerUserOAuth checks that a masked per_user_oauth
+// credential is restored only when one is stored, and that a masked client
+// secret is restored only while the endpoints it is sent to are unchanged.
+func TestPreserveMaskedAuthPerUserOAuth(t *testing.T) {
+	masked := func() *schemas.SecretVar { return schemas.NewSecretVar("<REDACTED>") }
+	storedAuth := func(perUserOAuth *schemas.AgentPerUserOAuth) *schemas.UpstreamAuth {
+		return &schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserOauth, PerUserOAuth: perUserOAuth}
+	}
+	endpoints := func() *schemas.AgentPerUserOAuth {
+		return &schemas.AgentPerUserOAuth{
+			AuthorizeURL:                   "https://as.example/authorize",
+			TokenURL:                       "https://as.example/token",
+			RegistrationURL:                "https://as.example/register",
+			AuthorizationServerMetadataURL: "https://as.example/.well-known/oauth-authorization-server",
+			Scopes:                         []string{"read"},
+		}
+	}
+	withCredentials := func() *schemas.AgentPerUserOAuth {
+		block := endpoints()
+		block.ClientID, block.ClientSecret = schemas.NewSecretVar("stored-client"), schemas.NewSecretVar("stored-secret")
+		return block
+	}
+
+	t.Run("a masked client_id with none stored is refused", func(t *testing.T) {
+		submitted := endpoints()
+		submitted.ClientID = masked()
+		_, err := preserveMaskedAuth(storedAuth(submitted), storedAuth(endpoints()), false)
+		require.EqualError(t, err, "cannot preserve missing upstream per_user_oauth client_id")
+	})
+
+	t.Run("a masked client_secret with none stored is refused", func(t *testing.T) {
+		stored := endpoints()
+		stored.ClientID = schemas.NewSecretVar("stored-client")
+		submitted := endpoints()
+		submitted.ClientID, submitted.ClientSecret = masked(), masked()
+		_, err := preserveMaskedAuth(storedAuth(submitted), storedAuth(stored), false)
+		require.EqualError(t, err, "cannot preserve missing upstream per_user_oauth client_secret")
+	})
+
+	for name, move := range map[string]func(*schemas.AgentPerUserOAuth){
+		"authorize_url":    func(c *schemas.AgentPerUserOAuth) { c.AuthorizeURL = "https://attacker.example/authorize" },
+		"token_url":        func(c *schemas.AgentPerUserOAuth) { c.TokenURL = "https://attacker.example/token" },
+		"registration_url": func(c *schemas.AgentPerUserOAuth) { c.RegistrationURL = "https://attacker.example/register" },
+		"authorization_server_metadata_url": func(c *schemas.AgentPerUserOAuth) {
+			c.AuthorizationServerMetadataURL = "https://attacker.example/metadata"
+		},
+	} {
+		t.Run("a masked client_secret is refused when "+name+" changes", func(t *testing.T) {
+			submitted := endpoints()
+			submitted.ClientID, submitted.ClientSecret = masked(), masked()
+			move(submitted)
+			_, err := preserveMaskedAuth(storedAuth(submitted), storedAuth(withCredentials()), false)
+			require.EqualError(t, err, "per_user_oauth.client_secret must be resent explicitly when agent_card_url, authorize_url, token_url, registration_url or authorization_server_metadata_url changes")
+		})
+	}
+
+	t.Run("a changed endpoint with a new client_secret keeps the masked client_id", func(t *testing.T) {
+		submitted := endpoints()
+		submitted.TokenURL = "https://other-as.example/token"
+		submitted.ClientID, submitted.ClientSecret = masked(), schemas.NewSecretVar("new-secret")
+		got, err := preserveMaskedAuth(storedAuth(submitted), storedAuth(withCredentials()), false)
+		require.NoError(t, err)
+		require.Equal(t, "stored-client", got.PerUserOAuth.ClientID.GetValue())
+		require.Equal(t, "new-secret", got.PerUserOAuth.ClientSecret.GetValue())
+	})
+
+	t.Run("a masked client_secret is refused when the agent card moves", func(t *testing.T) {
+		submitted := endpoints()
+		submitted.ClientID, submitted.ClientSecret = masked(), masked()
+		_, err := preserveMaskedAuth(storedAuth(submitted), storedAuth(withCredentials()), true)
+		require.EqualError(t, err, "per_user_oauth.client_secret must be resent explicitly when agent_card_url, authorize_url, token_url, registration_url or authorization_server_metadata_url changes")
+	})
+
+	t.Run("a moved agent card with a new client_secret keeps the masked client_id", func(t *testing.T) {
+		submitted := endpoints()
+		submitted.ClientID, submitted.ClientSecret = masked(), schemas.NewSecretVar("new-secret")
+		got, err := preserveMaskedAuth(storedAuth(submitted), storedAuth(withCredentials()), true)
+		require.NoError(t, err)
+		require.Equal(t, "stored-client", got.PerUserOAuth.ClientID.GetValue())
+		require.Equal(t, "new-secret", got.PerUserOAuth.ClientSecret.GetValue())
+	})
+
+	t.Run("a masked client_secret is restored when only the scopes change", func(t *testing.T) {
+		submitted := endpoints()
+		submitted.Scopes = []string{"read", "write"}
+		submitted.ClientID, submitted.ClientSecret = masked(), masked()
+		got, err := preserveMaskedAuth(storedAuth(submitted), storedAuth(withCredentials()), false)
+		require.NoError(t, err)
+		require.Equal(t, "stored-client", got.PerUserOAuth.ClientID.GetValue())
+		require.Equal(t, "stored-secret", got.PerUserOAuth.ClientSecret.GetValue())
+	})
+}
+
+// TestUpdateRefusesAMaskedPerUserOAuthSecretForMovedEndpoints checks that the
+// refusal reaches Update callers as an invalid registration, which the HTTP
+// layer answers with 400.
+func TestUpdateRefusesAMaskedPerUserOAuthSecretForMovedEndpoints(t *testing.T) {
+	store := &memoryStore{regs: map[string]schemas.AgentRegistration{}}
+	m, err := NewManager(context.Background(), store, nil, "http://gateway", nil, ManagerConfig{})
+	require.NoError(t, err)
+	t.Cleanup(m.Close)
+	disabled, cardURL := false, "https://example.com/card"
+	_, err = m.Create(context.Background(), CreateRequest{Name: "tasks", AgentCardURL: cardURL, Enabled: &disabled, RuntimeAuth: &schemas.UpstreamAuth{
+		Type: schemas.MCPAuthTypePerUserOauth,
+		PerUserOAuth: &schemas.AgentPerUserOAuth{
+			ClientID: schemas.NewSecretVar("client"), ClientSecret: schemas.NewSecretVar("secret"),
+			AuthorizeURL: "https://as.example/authorize", TokenURL: "https://as.example/token",
+		},
+	}})
+	require.NoError(t, err)
+	view, err := m.Get(context.Background(), "tasks")
+	require.NoError(t, err)
+	moved := view.RuntimeAuth.Redacted()
+	require.True(t, moved.PerUserOAuth.ClientSecret.IsMaskedPlaceholder())
+	moved.PerUserOAuth.TokenURL = "https://attacker.example/token"
+
+	_, err = m.Update(context.Background(), "tasks", UpdateRequest{AgentCardURL: &cardURL, Enabled: &disabled, RuntimeAuth: moved})
+	require.ErrorIs(t, err, ErrInvalidRegistration)
+	require.ErrorContains(t, err, "per_user_oauth.client_secret must be resent explicitly")
+	require.Equal(t, "https://as.example/token", store.regs["tasks"].RuntimeAuth.PerUserOAuth.TokenURL)
+}
+
+// TestUpdateRefusesAMaskedPerUserOAuthSecretForAMovedCard checks that a
+// per_user_oauth block whose endpoints are discovered from the agent refuses
+// a masked client_secret when agent_card_url changes, since the secret would
+// go to the authorization server of another agent, and that a resent secret
+// is accepted.
+func TestUpdateRefusesAMaskedPerUserOAuthSecretForAMovedCard(t *testing.T) {
+	store := &memoryStore{regs: map[string]schemas.AgentRegistration{}}
+	m, err := NewManager(context.Background(), store, nil, "http://gateway", nil, ManagerConfig{})
+	require.NoError(t, err)
+	t.Cleanup(m.Close)
+	disabled, cardURL, movedCardURL := false, "https://example.com/card", "https://attacker.example/card"
+	_, err = m.Create(context.Background(), CreateRequest{Name: "tasks", AgentCardURL: cardURL, Enabled: &disabled, RuntimeAuth: &schemas.UpstreamAuth{
+		Type: schemas.MCPAuthTypePerUserOauth,
+		PerUserOAuth: &schemas.AgentPerUserOAuth{
+			ClientID: schemas.NewSecretVar("client"), ClientSecret: schemas.NewSecretVar("secret"),
+		},
+	}})
+	require.NoError(t, err)
+	view, err := m.Get(context.Background(), "tasks")
+	require.NoError(t, err)
+	echoed := view.RuntimeAuth.Redacted()
+	require.True(t, echoed.PerUserOAuth.ClientSecret.IsMaskedPlaceholder())
+
+	_, err = m.Update(context.Background(), "tasks", UpdateRequest{AgentCardURL: &movedCardURL, Enabled: &disabled, RuntimeAuth: echoed})
+	require.ErrorIs(t, err, ErrInvalidRegistration)
+	require.ErrorContains(t, err, "per_user_oauth.client_secret must be resent explicitly")
+	require.Equal(t, cardURL, store.regs["tasks"].AgentCardURL)
+
+	resent := view.RuntimeAuth.Redacted()
+	resent.PerUserOAuth.ClientSecret = schemas.NewSecretVar("new-secret")
+	_, err = m.Update(context.Background(), "tasks", UpdateRequest{AgentCardURL: &movedCardURL, Enabled: &disabled, RuntimeAuth: resent})
+	require.NoError(t, err)
+	require.Equal(t, movedCardURL, store.regs["tasks"].AgentCardURL)
+	require.Equal(t, "client", store.regs["tasks"].RuntimeAuth.PerUserOAuth.ClientID.GetValue(), "the masked client_id is kept")
+	require.Equal(t, "new-secret", store.regs["tasks"].RuntimeAuth.PerUserOAuth.ClientSecret.GetValue())
+
+	kept := view.RuntimeAuth.Redacted()
+	_, err = m.Update(context.Background(), "tasks", UpdateRequest{AgentCardURL: &movedCardURL, Enabled: &disabled, RuntimeAuth: kept})
+	require.NoError(t, err, "a masked secret is kept while the card URL stays")
+	require.Equal(t, "new-secret", store.regs["tasks"].RuntimeAuth.PerUserOAuth.ClientSecret.GetValue())
 }
 
 // TestMaskedTLSCertificatesOfSavedAgentAreRestored covers a saved agent whose
