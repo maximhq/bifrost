@@ -1481,3 +1481,46 @@ func TestParseOpenAIImageEditRequest_JSONFileIDRefused(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "file_id")
 }
+
+// TestOpenAITranscriptionAzureDeploymentRoutes pins an Azure deployment transcription in the text
+// format: the deployment path, api-version and response_format reach the upstream, and the
+// transcript comes back as the plain body with the upstream content type.
+func TestOpenAITranscriptionAzureDeploymentRoutes(t *testing.T) {
+	const transcript = " Azure transcript.\n"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		defer r.MultipartForm.RemoveAll()
+		if r.URL.Path != "/openai/deployments/whisper-1/audio/transcriptions" || r.FormValue("model") != "whisper-1" {
+			t.Errorf("deployment routing lost: %s, model=%q", r.URL.Path, r.FormValue("model"))
+		}
+		if r.URL.Query().Get("api-version") != "2025-04-01-preview" {
+			t.Errorf("api-version lost: %q", r.URL.RawQuery)
+		}
+		if r.FormValue("response_format") != "text" {
+			t.Errorf("upstream response_format = %q, want text", r.FormValue("response_format"))
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = io.WriteString(w, transcript)
+	}))
+	defer upstream.Close()
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: speechTestAccount{baseURL: upstream.URL}, Logger: bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	r := router.New()
+	identity := func(next fasthttp.RequestHandler) fasthttp.RequestHandler { return next }
+	NewOpenAIRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r, identity)
+	ctx := buildTranscriptionMultipartCtx(t, map[string][]string{"response_format": {"text"}})
+	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+	ctx.Request.SetRequestURI("/openai/openai/deployments/whisper-1/audio/transcriptions?api-version=2025-04-01-preview")
+	defer ctx.Request.RemoveMultipartFormFiles()
+	r.Handler(ctx)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
+	require.Equal(t, transcript, string(ctx.Response.Body()))
+	require.Equal(t, "text/plain; charset=utf-8", string(ctx.Response.Header.ContentType()))
+	require.Equal(t, "azure", string(ctx.Response.Header.Peek("x-bifrost-provider")))
+}
