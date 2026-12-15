@@ -585,6 +585,10 @@ func ClearContextForInternalRequest(ctx *schemas.BifrostContext) {
 	ctx.ClearValue(schemas.BifrostContextKeyInteractionsAPI)
 	ctx.ClearValue(schemas.BifrostContextKeyInteractionsLocation)
 	ctx.ClearValue(schemas.BifrostContextKeyInteractionsProject)
+	// An internal sub-request's result is not the caller's, so it is never
+	// priced for the caller. False, not cleared, so the global send-back-cost
+	// setting does not apply either.
+	ctx.SetValue(schemas.BifrostContextKeySendBackCost, false)
 }
 
 // PrepareContextForInternalRequest marks ctx as an internal sub-request issued
