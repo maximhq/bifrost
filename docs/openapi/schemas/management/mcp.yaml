@@ -611,6 +611,18 @@ MCPClientCreateRequestBase:
         Required when creating a client with auth_type "oauth" or "per_user_oauth".
         This will trigger the OAuth flow and return an authorization URL
         (see the pending_oauth response variant).
+    return_url:
+      type: string
+      maxLength: 2048
+      description: |
+        Where the browser lands when the sign-in ends, instead of a Bifrost
+        result page. Either a dashboard path under /workspace/, written
+        without server.base_path (for example /workspace/home?tab=access), or
+        an absolute URL whose origin is listed in
+        client_config.mcp_oauth_return_url_allowlist. Bifrost adds
+        status=success or status=failed and, on failure, error to its query.
+        A value that is neither is refused with 400 and no sign-in starts.
+        Only used when the request starts an OAuth sign-in.
     tools_to_execute:
       type: array
       items:
@@ -2205,9 +2217,40 @@ MCPSessionConnectRequest:
     origin:
       type: string
       enum: [home]
+      deprecated: true
       description: |
-        The dashboard page the sign-in starts from. The OAuth callback returns
-        the browser to that page. Omit it to return to the default page.
+        Deprecated: send the page as a return_url path instead, for example
+        /workspace/home?tab=access. Returns the browser to the Home page,
+        adding sign_in=connected|failed, mcp_client_id and, on failure, error.
+        Ignored when return_url is also sent.
+    return_url:
+      type: string
+      maxLength: 2048
+      description: |
+        Where the browser lands when the sign-in ends, instead of a Bifrost
+        result page. Either a dashboard path under /workspace/, written
+        without server.base_path (for example /workspace/home?tab=access), or
+        an absolute URL whose origin is listed in
+        client_config.mcp_oauth_return_url_allowlist. Bifrost adds
+        status=success or status=failed and, on failure, error to its query.
+        A value that is neither is refused with 400 and no sign-in starts.
+        Only used for a per_user_oauth server.
+
+MCPOAuthReturnURLRequest:
+  type: object
+  description: Optional body of a request that starts an MCP OAuth sign-in.
+  properties:
+    return_url:
+      type: string
+      maxLength: 2048
+      description: |
+        Where the browser lands when the sign-in ends, instead of a Bifrost
+        result page. Either a dashboard path under /workspace/, written
+        without server.base_path (for example /workspace/home?tab=access), or
+        an absolute URL whose origin is listed in
+        client_config.mcp_oauth_return_url_allowlist. Bifrost adds
+        status=success or status=failed and, on failure, error to its query.
+        A value that is neither is refused with 400 and no sign-in starts.
 
 MCPSessionConnectResponse:
   type: object

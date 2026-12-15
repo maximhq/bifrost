@@ -1163,10 +1163,16 @@ func TestMCPSessionsConnect_RecordsAnAllowedReturnURL(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, flows, "a refused return_url starts no flow")
 
+	status, home := callConnect(t, h, `{"mcp_client_id":"client-notes","return_url":"/workspace/home?tab=access"}`, "alice")
+	require.Equal(t, fasthttp.StatusOK, status, home)
+	flow, err := store.GetOauthUserSessionByID(context.Background(), home["flow_id"].(string))
+	require.NoError(t, err)
+	assert.Equal(t, "/workspace/home?tab=access", flow.ReturnURL, "a dashboard page needs no allowlist entry")
+
 	cfg.ClientConfig.MCPOAuthReturnURLAllowlist = []string{"https://app.example.com"}
 	status, answer := callConnect(t, h, `{"mcp_client_id":"client-notes","return_url":"https://app.example.com/done?tenant=acme"}`, "alice")
 	require.Equal(t, fasthttp.StatusOK, status, answer)
-	flow, err := store.GetOauthUserSessionByID(context.Background(), answer["flow_id"].(string))
+	flow, err = store.GetOauthUserSessionByID(context.Background(), answer["flow_id"].(string))
 	require.NoError(t, err)
 	assert.Equal(t, "https://app.example.com/done?tenant=acme", flow.ReturnURL)
 

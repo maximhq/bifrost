@@ -92,6 +92,8 @@ Available on `needs_reauth` OAuth token rows. Clicking it:
 
 The original identity (VK ID, user ID, or session ID) is preserved — re-auth doesn't let you re-bind to a different identity.
 
+Over the API, `POST /api/mcp/sessions/{id}/reauth` accepts an optional [`return_url`](./auth/oauth#returning-to-your-own-page-after-sign-in) for where the browser lands afterwards.
+
 ### Edit values (Headers)
 
 Available on `active` and `needs_update` header credential rows. Clicking it:
@@ -118,21 +120,25 @@ A signed-in user can start their own sign-in to a per-user server before any too
 curl -X POST http://localhost:8080/api/mcp/sessions/connect \
   -H "Authorization: Bearer <user-session-token>" \
   -H "Content-Type: application/json" \
-  -d '{"mcp_client_id": "<client-id>", "origin": "home"}'
+  -d '{"mcp_client_id": "<client-id>", "return_url": "/workspace/home?tab=access"}'
 ```
 
-- **Per-user OAuth** answers `{"kind": "oauth", "flow_id": "...", "authorize_url": "..."}`. Open `authorize_url` in the browser. With `origin` set to `home`, the OAuth callback returns the browser to Home instead of the standalone success page, adding `sign_in=connected` or `sign_in=failed`, `mcp_client_id` and, on failure, `error`. A pending sign-in for the same user and server is reused rather than duplicated.
+- **Per-user OAuth** answers `{"kind": "oauth", "flow_id": "...", "authorize_url": "..."}`. Open `authorize_url` in the browser. With a `return_url`, the browser comes back to that page instead of the standalone success page, with `status=success` or `status=failed` and, on failure, `error` added. It is a dashboard path under `/workspace/` or a URL on the [OAuth return URL allowlist](./auth/oauth#returning-to-your-own-page-after-sign-in). A pending sign-in for the same user and server is reused rather than duplicated.
 - **Per-user headers** answers `{"kind": "headers", "flow_id": "...", "required_header_keys": [...], "missing_header_keys": [...]}`. Send the values to `PUT /api/mcp/per-user-headers/flows/{flow_id}`. `missing_header_keys` names the required keys the user's saved credential lacks, such as keys an admin added since they last submitted. It is empty on a first connect, so build the form from `required_header_keys`.
 
 | Status | When |
 | ------ | ---- |
-| `400`  | `mcp_client_id` is missing or `origin` is not a known page |
+| `400`  | `mcp_client_id` is missing, or `return_url` is not an allowed page |
 | `403`  | No signed-in user |
 | `404`  | The server does not exist, or the user cannot call it |
 | `409`  | The server is disabled, awaits admin verification, or does not take a caller's own credential (`per_user_oauth` or `per_user_headers`); or, for OAuth, another sign-in replaced this one while it was starting (try again) |
 | `503`  | The OAuth or per-user headers provider is not configured |
 
 The credential lands in this table like any other, bound to the user.
+
+<Warning>
+`"origin": "home"` is deprecated and will be removed in a future major version. It still returns the browser to Home with `sign_in=connected` or `sign_in=failed`, `mcp_client_id` and, on failure, `error`. Send `"return_url": "/workspace/home?tab=access"` instead and read `status`; `return_url` wins when both are sent.
+</Warning>
 
 ### Complete authentication (Pending)
 
