@@ -6604,6 +6604,77 @@ func (s *RDBConfigStore) ClearProviderGovernance(ctx context.Context, name strin
 		Updates(map[string]interface{}{"budget_id": nil, "rate_limit_id": nil}).Error
 }
 
+// CalendarAlignedForUpdate reads calendar_aligned of the given rows, locked in id order on Postgres.
+func (s *RDBConfigStore) CalendarAlignedForUpdate(ctx context.Context, model any, ids []string, tx *gorm.DB) (map[string]bool, error) {
+	return readCalendarAligned(ctx, model, ids, tx, true)
+}
+
+// CalendarAligned reads calendar_aligned of the given rows without locking them.
+func (s *RDBConfigStore) CalendarAligned(ctx context.Context, model any, ids []string, tx *gorm.DB) (map[string]bool, error) {
+	return readCalendarAligned(ctx, model, ids, tx, false)
+}
+
+// GetBudgetsByIDs reads the given budgets; ids with no row are left out.
+func (s *RDBConfigStore) GetBudgetsByIDs(ctx context.Context, ids []string, tx *gorm.DB) ([]tables.TableBudget, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var budgets []tables.TableBudget
+	if err := tx.WithContext(ctx).Where("id IN ?", ids).Order("id").Find(&budgets).Error; err != nil {
+		return nil, err
+	}
+	return budgets, nil
+}
+
+// readCalendarAligned reads calendar_aligned of the given rows, locking them in id order on Postgres when
+// lock is set.
+func readCalendarAligned(ctx context.Context, model any, ids []string, tx *gorm.DB, lock bool) (map[string]bool, error) {
+	if len(ids) == 0 {
+		return map[string]bool{}, nil
+	}
+	q := tx.WithContext(ctx).Model(model).Select("id", "calendar_aligned").Where("id IN ?", ids)
+	if !lock {
+		q = q.Order("id")
+	} else if tx.Dialector.Name() == "postgres" {
+		q = q.Clauses(clause.Locking{Strength: "UPDATE"}).Order(`id COLLATE "C"`)
+	} else {
+		q = q.Order("id")
+	}
+	var rows []struct {
+		ID              string
+		CalendarAligned bool
+	}
+	if err := q.Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	aligned := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		aligned[row.ID] = row.CalendarAligned
+	}
+	return aligned, nil
+}
+
+// CalendarAlignedModelConfigIDs lists the model configs that are calendar-aligned.
+func (s *RDBConfigStore) CalendarAlignedModelConfigIDs(ctx context.Context, tx *gorm.DB) ([]string, error) {
+	var ids []string
+	if err := tx.WithContext(ctx).Model(&tables.TableModelConfig{}).Where("calendar_aligned = ?", true).Pluck("id", &ids).Error; err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// VirtualKeyRateLimitID returns a key's own rate_limit_id, or nil when it has none or does not exist.
+func (s *RDBConfigStore) VirtualKeyRateLimitID(ctx context.Context, id string, tx *gorm.DB) (*string, error) {
+	var key tables.TableVirtualKey
+	if err := tx.WithContext(ctx).Select("rate_limit_id").First(&key, "id = ?", id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return key.RateLimitID, nil
+}
+
 // ParkVirtualKeyValue writes a stand-in value on a key, encrypted when the row is and with its hash, so
 // reading the row back works like any other read. The stand-in matches no real value.
 func (s *RDBConfigStore) ParkVirtualKeyValue(ctx context.Context, id, standIn string, tx *gorm.DB) error {
@@ -6696,6 +6767,133 @@ func (s *RDBConfigStore) DetachRateLimits(ctx context.Context, ids []string, own
 		return s.parseGormError(err)
 	}
 	return nil
+}
+
+// forwardOnlyGuard is the WHERE clause that lets a boundary column only move forward. SQLite stores
+// timestamps as text with the writer's offset, so it compares julianday() instants instead.
+func forwardOnlyGuard(db *gorm.DB, column string) string {
+	if db.Dialector.Name() == "sqlite" {
+		return "julianday(" + column + ") < julianday(?)"
+	}
+	return column + " < ?"
+}
+
+// AdoptBudgetCalendarAlignment re-anchors a budget whose owner just switched calendar alignment on: the
+// open window's last_reset moves forward onto the calendar boundary, so the window reads as current and
+// keeps its usage instead of being reset by the next sweep. Only the boundary and the refreshed override
+// state are written, and last_reset never moves back. Reports whether the row moved.
+func (s *RDBConfigStore) AdoptBudgetCalendarAlignment(ctx context.Context, budgetID string, now time.Time, tx ...*gorm.DB) (bool, error) {
+	if len(tx) == 0 || tx[0] == nil {
+		var moved bool
+		err := s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
+			var err error
+			moved, err = s.AdoptBudgetCalendarAlignment(ctx, budgetID, now, transaction)
+			return err
+		})
+		return moved, err
+	}
+	txDB := tx[0].WithContext(ctx)
+	var budget tables.TableBudget
+	if err := dbForUpdate(txDB).First(&budget, "id = ?", budgetID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, ErrNotFound
+		}
+		return false, err
+	}
+	// Not persisted on the row, and the owner has just switched it on.
+	budget.IsCalendarAligned = true
+	if !budget.AdoptCalendarAlignment(now) {
+		return false, nil
+	}
+	budget.RefreshOverrideCyclesRemaining()
+	result := txDB.Session(&gorm.Session{SkipHooks: true}).Model(&tables.TableBudget{}).
+		Where("id = ? AND "+forwardOnlyGuard(txDB, "last_reset"), budgetID, budget.LastReset).
+		Updates(map[string]any{
+			"last_reset":                budget.LastReset,
+			"override_amount":           budget.OverrideAmount,
+			"override_mode":             budget.OverrideMode,
+			"override_cycles_remaining": budget.OverrideCyclesRemaining,
+			"override_cycles_total":     budget.OverrideCyclesTotal,
+			"override_anchor_reset":     budget.OverrideAnchorReset,
+		})
+	if result.Error != nil {
+		return false, s.parseGormError(result.Error)
+	}
+	return result.RowsAffected > 0, nil
+}
+
+// AdoptRateLimitCalendarAlignment is AdoptBudgetCalendarAlignment for a rate limit: the token and
+// request boundaries each move forward onto the calendar grid under their own guard, usage untouched.
+func (s *RDBConfigStore) AdoptRateLimitCalendarAlignment(ctx context.Context, rateLimitID string, now time.Time, tx ...*gorm.DB) (bool, error) {
+	if len(tx) == 0 || tx[0] == nil {
+		var moved bool
+		err := s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
+			var err error
+			moved, err = s.AdoptRateLimitCalendarAlignment(ctx, rateLimitID, now, transaction)
+			return err
+		})
+		return moved, err
+	}
+	txDB := tx[0].WithContext(ctx)
+	var rateLimit tables.TableRateLimit
+	if err := dbForUpdate(txDB).First(&rateLimit, "id = ?", rateLimitID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, ErrNotFound
+		}
+		return false, err
+	}
+	before := rateLimit
+	rateLimit.IsCalendarAligned = true
+	if !rateLimit.AdoptCalendarAlignment(now) {
+		return false, nil
+	}
+	moved := false
+	for _, column := range []struct {
+		name          string
+		before, after time.Time
+	}{
+		{"token_last_reset", before.TokenLastReset, rateLimit.TokenLastReset},
+		{"request_last_reset", before.RequestLastReset, rateLimit.RequestLastReset},
+	} {
+		if column.after.Equal(column.before) {
+			continue
+		}
+		result := txDB.Session(&gorm.Session{SkipHooks: true}).Model(&tables.TableRateLimit{}).
+			Where("id = ? AND "+forwardOnlyGuard(txDB, column.name), rateLimitID, column.after).
+			Update(column.name, column.after)
+		if result.Error != nil {
+			return false, s.parseGormError(result.Error)
+		}
+		moved = moved || result.RowsAffected > 0
+	}
+	return moved, nil
+}
+
+// GetModelConfigsByIDs loads the given model configs with their budgets and rate limit, through tx when
+// one is given.
+func (s *RDBConfigStore) GetModelConfigsByIDs(ctx context.Context, ids []string, tx ...*gorm.DB) ([]tables.TableModelConfig, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	db := s.DB()
+	if len(tx) > 0 && tx[0] != nil {
+		db = tx[0]
+	}
+	db = db.WithContext(ctx)
+	var modelConfigs []tables.TableModelConfig
+	for start := 0; start < len(ids); start += modelConfigScopeIDChunkSize {
+		end := min(start+modelConfigScopeIDChunkSize, len(ids))
+		inClause, arg := queryscope.InStrings(db, "id", ids[start:end])
+		var chunk []tables.TableModelConfig
+		if err := db.Where(inClause, arg).Order("id").Find(&chunk).Error; err != nil {
+			return nil, err
+		}
+		if err := loadModelConfigRelations(db, chunk); err != nil {
+			return nil, err
+		}
+		modelConfigs = append(modelConfigs, chunk...)
+	}
+	return modelConfigs, nil
 }
 
 // UpdateBudgetUsage updates only the current_usage field of a budget.

@@ -4556,6 +4556,21 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 // func publishes what must wait for the commit.
 func syncGovernanceConfig(ctx context.Context, config *Config, configData *ConfigData, governanceConfig *configstore.GovernanceConfig, tx *gorm.DB) (func(), error) {
 	logger.Debug("merging governance config from config file with store")
+	// Model configs aligned before this sync keep their windows when their key switches on: read before
+	// the merge updates the snapshot in place.
+	alignedBefore := map[string]bool{}
+	// Each stored budget's owner before the sync, so a budget the file moves onto an aligned owner is found.
+	budgetOwnerBefore := map[string]string{}
+	for _, b := range governanceConfig.Budgets {
+		budgetOwnerBefore[b.ID] = budgetOwnerKey(&b)
+	}
+	for _, mc := range governanceConfig.ModelConfigs {
+		if mc.CalendarAligned {
+			alignedBefore[mc.ID] = true
+		}
+	}
+	tierSwitches := map[string]bool{}
+	ctx = context.WithValue(ctx, tierAlignmentSwitchesKey{}, tierSwitches)
 	protected := protectedVirtualKeysForSync(ctx, config.ConfigStore, governanceConfig, configData)
 	plan := prepareGovernanceFile(configData, governanceConfig, protected, config.ConfigStore != nil, logger.Warn)
 	warnUnlinkedLimits(ctx, config.ConfigStore, plan.unlinkedBudgets, plan.unlinkedRateLimits, logger.Warn)
@@ -4643,6 +4658,11 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 			rateLimitsToAdd = append(rateLimitsToAdd, configData.Governance.RateLimits[i])
 		}
 	}
+	// Owners whose calendar_aligned the sync switches on, as "customer:<id>", "team:<id>", "key:<id>" or
+	// "mc:<id>": their open windows are re-anchored once they are written.
+	alignmentSwitchedOn := map[string]bool{}
+	// Every owner this sync writes as aligned, switch or not: the switch is decided again under the lock.
+	alignedWrites := map[string]bool{}
 	// Merge Customers by ID with hash comparison
 	customersToAdd := make([]configstoreTables.TableCustomer, 0)
 	customersToUpdate := make([]configstoreTables.TableCustomer, 0)
@@ -4667,6 +4687,12 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 				if forceFileSync || existingCustomer.ConfigHash != fileCustomerHash {
 					logger.Debug("config hash mismatch for customer %s, syncing from config file", newCustomer.ID)
 					configData.Governance.Customers[i].ConfigHash = fileCustomerHash
+					if configData.Governance.Customers[i].CalendarAligned {
+						alignedWrites["customer:"+existingCustomer.ID] = true
+					}
+					if !existingCustomer.CalendarAligned && configData.Governance.Customers[i].CalendarAligned {
+						alignmentSwitchedOn["customer:"+existingCustomer.ID] = true
+					}
 					customersToUpdate = append(customersToUpdate, configData.Governance.Customers[i])
 					governanceConfig.Customers[j] = configData.Governance.Customers[i]
 				} else {
@@ -4707,6 +4733,12 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 				if forceFileSync || existingTeam.ConfigHash != fileTeamHash {
 					logger.Debug("config hash mismatch for team %s, syncing from config file", newTeam.ID)
 					configData.Governance.Teams[i].ConfigHash = fileTeamHash
+					if configData.Governance.Teams[i].CalendarAligned {
+						alignedWrites["team:"+existingTeam.ID] = true
+					}
+					if !existingTeam.CalendarAligned && configData.Governance.Teams[i].CalendarAligned {
+						alignmentSwitchedOn["team:"+existingTeam.ID] = true
+					}
 					teamsToUpdate = append(teamsToUpdate, configData.Governance.Teams[i])
 					governanceConfig.Teams[j] = configData.Governance.Teams[i]
 				} else {
@@ -4818,6 +4850,12 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 					// keeps it too, and carrying it here keeps the in-memory copy in step.
 					if configData.Governance.VirtualKeys[i].Metadata == nil {
 						configData.Governance.VirtualKeys[i].Metadata = existingVirtualKey.Metadata
+					}
+					if configData.Governance.VirtualKeys[i].CalendarAligned {
+						alignedWrites["key:"+existingVirtualKey.ID] = true
+					}
+					if !existingVirtualKey.CalendarAligned && configData.Governance.VirtualKeys[i].CalendarAligned {
+						alignmentSwitchedOn["key:"+existingVirtualKey.ID] = true
 					}
 					virtualKeysToUpdate = append(virtualKeysToUpdate, configData.Governance.VirtualKeys[i])
 					// With a store the snapshot keeps the stored row: the writer orders renames by it, and
@@ -5036,6 +5074,12 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 				found = true
 				if forceFileSync || existingModelConfig.ConfigHash != fileModelConfigHash {
 					logger.Debug("config hash mismatch for model config %s, syncing from config file", newModelConfig.ID)
+					if configData.Governance.ModelConfigs[i].CalendarAligned {
+						alignedWrites["mc:"+existingModelConfig.ID] = true
+					}
+					if !existingModelConfig.CalendarAligned && configData.Governance.ModelConfigs[i].CalendarAligned {
+						alignmentSwitchedOn["mc:"+existingModelConfig.ID] = true
+					}
 					modelConfigsToUpdate = append(modelConfigsToUpdate, configData.Governance.ModelConfigs[i])
 					governanceConfig.ModelConfigs[j] = configData.Governance.ModelConfigs[i]
 				} else {
@@ -5055,6 +5099,12 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 				// The id never matches, so without the hash check every boot would rewrite the row
 				// from the file and revert what the dashboard changed.
 				if forceFileSync || adoptedHash != fileModelConfigHash {
+					if configData.Governance.ModelConfigs[i].CalendarAligned {
+						alignedWrites["mc:"+governanceConfig.ModelConfigs[j].ID] = true
+					}
+					if !governanceConfig.ModelConfigs[j].CalendarAligned && configData.Governance.ModelConfigs[i].CalendarAligned {
+						alignmentSwitchedOn["mc:"+governanceConfig.ModelConfigs[j].ID] = true
+					}
 					modelConfigsToUpdate = append(modelConfigsToUpdate, configData.Governance.ModelConfigs[i])
 					governanceConfig.ModelConfigs[j] = configData.Governance.ModelConfigs[i]
 				}
@@ -5128,6 +5178,9 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 		if err := lockGovernanceLimits(ctx, config.ConfigStore, tx, config.GovernanceConfig, configData.Governance); err != nil {
 			return nil, err
 		}
+		if err := settleAlignmentSwitches(ctx, config.ConfigStore, tx, alignedWrites, alignmentSwitchedOn, alignedBefore); err != nil {
+			return nil, err
+		}
 		if err := deleteGovernanceOwners(ctx, config.ConfigStore, tx); err != nil {
 			return nil, err
 		}
@@ -5155,7 +5208,8 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 			configData.Governance,
 			plan.clearedBudgetOwners,
 			plan.budgetListsDeclared,
-			plan.refusedBudgetLinks)
+			plan.refusedBudgetLinks,
+			alignmentSwitchedOn)
 		if err != nil {
 			return nil, err
 		}
@@ -5170,6 +5224,31 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 			return nil, fmt.Errorf("failed to prune governance config: %w", err)
 		}
 		if err := linkBudgetsAfterPrune(ctx, config.ConfigStore, tx, plan.linkAfterPrune); err != nil {
+			return nil, err
+		}
+	}
+	// Owners whose calendar_aligned was switched on keep their spend: each open window moves onto the
+	// calendar boundary, as the API does. Run after the prune, which can still move budgets, so a budget is
+	// re-anchored only for the owner that ends up holding it. Left behind, the first reset sweep would clear
+	// the spend. One instant for both passes, so a budget in both moves to the same boundary.
+	adoptAt := time.Now()
+	if tx != nil && config.ConfigStore != nil && len(alignmentSwitchedOn) > 0 {
+		if err := adoptCalendarAlignmentFromFile(ctx, config.ConfigStore, tx, alignmentSwitchedOn, alignedBefore, adoptAt); err != nil {
+			return nil, err
+		}
+	}
+	// A tier the writer or the prune switched on without an owner switch above (a budget-only edit on an
+	// aligned key, a key whose row was skipped) gets the same re-anchor.
+	if tx != nil && config.ConfigStore != nil && len(tierSwitches) > 0 {
+		if err := adoptTierCalendarAlignment(ctx, config.ConfigStore, tx, tierSwitches, alignedBefore, adoptAt); err != nil {
+			return nil, err
+		}
+	}
+
+	// A budget the file moved onto an owner that was already aligned gets the same re-anchor.
+	if tx != nil && config.ConfigStore != nil && configData.Governance != nil {
+		declared, _ := declaredGovernanceLimits(configData.Governance)
+		if err := adoptBudgetsMovedOntoAlignedOwners(ctx, config.ConfigStore, tx, declared, budgetOwnerBefore, adoptAt); err != nil {
 			return nil, err
 		}
 	}
@@ -7979,6 +8058,8 @@ func updateGovernanceConfigInStore(
 	budgetListsDeclared map[string]bool,
 	// refusedBudgetLinks collects the budget links an ownership check refused; nil records nothing.
 	refusedBudgetLinks map[string]bool,
+	// alignmentSwitchedOn are the owners whose calendar_aligned this sync turns on, re-anchored at the end.
+	alignmentSwitchedOn map[string]bool,
 ) error {
 	logger.Debug("updating governance config in store with merged items")
 	err := func() error {
@@ -8855,6 +8936,18 @@ func updateGovernanceConfigInStore(
 					provider.BudgetID,
 					provider.RateLimitID,
 				)
+			}
+		}
+
+		// Owners left as stored this boot are not re-anchored; the rest are, once every owner is final.
+		for id := range alignmentSwitchedOn {
+			if key, ok := strings.CutPrefix(id, "key:"); ok && governed.keys[key] == governorUnknown {
+				delete(alignmentSwitchedOn, id)
+			}
+		}
+		for _, mc := range modelConfigsToUpdate {
+			if governed.skipModelConfig(&mc) {
+				delete(alignmentSwitchedOn, "mc:"+mc.ID)
 			}
 		}
 
@@ -10356,6 +10449,257 @@ func resolveMCPConfigClientIDs(
 	return resolvedConfigs
 }
 
+// settleAlignmentSwitches decides, under a row lock held to commit, which owners this sync switches to
+// calendar-aligned. The plan read a snapshot taken before the lock, so it can be stale either way: a switch
+// another replica already applied is dropped (re-anchoring again would move its windows to a later boundary
+// with the earlier usage), and an owner an API write turned off since is recorded (the sync writes the
+// file's aligned flag, so its windows must be re-anchored). Model configs aligned by then join
+// alignedBefore. Owners are locked per table in id order, after the limits.
+func settleAlignmentSwitches(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, alignedWrites, switched, alignedBefore map[string]bool) error {
+	owners := maps.Clone(alignedWrites)
+	maps.Copy(owners, switched)
+	byKind := map[string][]string{}
+	for _, owner := range slices.Sorted(maps.Keys(owners)) {
+		kind, id, _ := strings.Cut(owner, ":")
+		byKind[kind] = append(byKind[kind], id)
+	}
+	models := []struct {
+		kind  string
+		model any
+	}{
+		{"team", &configstoreTables.TableTeam{}},
+		{"customer", &configstoreTables.TableCustomer{}},
+		{"key", &configstoreTables.TableVirtualKey{}},
+		{"mc", &configstoreTables.TableModelConfig{}},
+	}
+	for _, m := range models {
+		ids := byKind[m.kind]
+		if len(ids) == 0 {
+			continue
+		}
+		rows, err := store.CalendarAlignedForUpdate(ctx, m.model, ids, tx)
+		if err != nil {
+			return fmt.Errorf("failed to read calendar_aligned of %s rows: %w", m.kind, err)
+		}
+		for _, id := range slices.Sorted(maps.Keys(rows)) {
+			if rows[id] {
+				delete(switched, m.kind+":"+id)
+			} else {
+				switched[m.kind+":"+id] = true
+			}
+		}
+	}
+	alignedNow, err := store.CalendarAlignedModelConfigIDs(ctx, tx)
+	if err != nil {
+		return fmt.Errorf("failed to read aligned model configs: %w", err)
+	}
+	for _, id := range alignedNow {
+		alignedBefore[id] = true
+	}
+	return nil
+}
+
+// budgetOwnerKey names a budget's owner as "kind:id" ("team", "customer", "key", "mc"), or "" for none.
+func budgetOwnerKey(b *configstoreTables.TableBudget) string {
+	switch {
+	case b.TeamID != nil:
+		return "team:" + *b.TeamID
+	case b.CustomerID != nil:
+		return "customer:" + *b.CustomerID
+	case b.VirtualKeyID != nil:
+		return "key:" + *b.VirtualKeyID
+	case b.ModelConfigID != nil:
+		return "mc:" + *b.ModelConfigID
+	}
+	return ""
+}
+
+// adoptBudgetsMovedOntoAlignedOwners re-anchors each declared budget the sync moved to an owner that is
+// calendar-aligned, as a switch to aligned does: its open window moves onto the boundary with its usage.
+// A budget that stayed on its owner, or moved onto a rolling one, is left as it is.
+func adoptBudgetsMovedOntoAlignedOwners(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, declared map[string]bool, ownerBefore map[string]string, now time.Time) error {
+	var ids []string
+	for id := range declared {
+		if _, stored := ownerBefore[id]; stored {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	slices.Sort(ids)
+	budgets, err := store.GetBudgetsByIDs(ctx, ids, tx)
+	if err != nil {
+		return fmt.Errorf("failed to read moved budgets: %w", err)
+	}
+	moved := map[string][]string{} // owner key -> budget ids
+	for i := range budgets {
+		owner := budgetOwnerKey(&budgets[i])
+		if owner != "" && owner != ownerBefore[budgets[i].ID] {
+			moved[owner] = append(moved[owner], budgets[i].ID)
+		}
+	}
+	models := map[string]any{
+		"team":     &configstoreTables.TableTeam{},
+		"customer": &configstoreTables.TableCustomer{},
+		"key":      &configstoreTables.TableVirtualKey{},
+		"mc":       &configstoreTables.TableModelConfig{},
+	}
+	byKind := map[string][]string{}
+	for _, owner := range slices.Sorted(maps.Keys(moved)) {
+		kind, id, _ := strings.Cut(owner, ":")
+		byKind[kind] = append(byKind[kind], id)
+	}
+	for _, kind := range slices.Sorted(maps.Keys(byKind)) {
+		aligned, err := store.CalendarAligned(ctx, models[kind], byKind[kind], tx)
+		if err != nil {
+			return fmt.Errorf("failed to read calendar_aligned of %s rows: %w", kind, err)
+		}
+		for _, ownerID := range byKind[kind] {
+			if !aligned[ownerID] {
+				continue
+			}
+			for _, budgetID := range moved[kind+":"+ownerID] {
+				if _, err := store.AdoptBudgetCalendarAlignment(ctx, budgetID, now, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
+					return fmt.Errorf("failed to re-anchor budget %s on its calendar boundary: %w", budgetID, err)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// adoptTierCalendarAlignment re-anchors the budgets and rate limit of each tier the sync switched to
+// calendar-aligned, except one aligned before the sync, whose windows already follow the calendar, and one
+// a later step of the same sync set back to rolling: like the API turning alignment off, that leaves its
+// windows as they are.
+func adoptTierCalendarAlignment(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, tiers, alignedBefore map[string]bool, now time.Time) error {
+	for _, id := range slices.Sorted(maps.Keys(tiers)) {
+		if alignedBefore[id] {
+			continue
+		}
+		found, err := store.GetModelConfigsByIDs(ctx, []string{id}, tx)
+		if err != nil {
+			return fmt.Errorf("failed to read model config %s: %w", id, err)
+		}
+		if len(found) == 0 || !found[0].CalendarAligned {
+			continue
+		}
+		tier := found[0]
+		budgetIDs, err := store.BudgetIDsOfModelConfig(ctx, id, tx)
+		if err != nil {
+			return fmt.Errorf("failed to read budgets of model config %s: %w", id, err)
+		}
+		for _, budgetID := range budgetIDs {
+			if _, err := store.AdoptBudgetCalendarAlignment(ctx, budgetID, now, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
+				return fmt.Errorf("failed to re-anchor budget %s on its calendar boundary: %w", budgetID, err)
+			}
+		}
+		if tier.RateLimitID != nil && *tier.RateLimitID != "" {
+			if _, err := store.AdoptRateLimitCalendarAlignment(ctx, *tier.RateLimitID, now, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
+				return fmt.Errorf("failed to re-anchor rate limit %s on its calendar boundaries: %w", *tier.RateLimitID, err)
+			}
+		}
+	}
+	return nil
+}
+
+// adoptCalendarAlignmentFromFile re-anchors the budgets and rate limits of owners whose calendar_aligned
+// the sync switched on, in the sync's transaction, covering what the API does for the same switch: a key's
+// own limits and those of every model config scoped to it, a team's, a customer's, a model config's.
+func adoptCalendarAlignmentFromFile(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, owners, alignedBefore map[string]bool, now time.Time) error {
+	budgetIDs, rateLimitIDs := map[string]bool{}, map[string]bool{}
+	addBudgets := func(budgets []configstoreTables.TableBudget) {
+		for _, b := range budgets {
+			budgetIDs[b.ID] = true
+		}
+	}
+	addRateLimit := func(id *string) {
+		if id != nil && *id != "" {
+			rateLimitIDs[*id] = true
+		}
+	}
+	addModelConfigs := func(modelConfigs []configstoreTables.TableModelConfig) {
+		for _, mc := range modelConfigs {
+			// A model config that stays rolling (a key's tier declared so) is left alone, and so is one that
+			// was aligned before this sync: its window already follows the calendar.
+			if !mc.CalendarAligned || alignedBefore[mc.ID] {
+				continue
+			}
+			// The legacy budget_id column is not enforced, so only the budgets naming the model config.
+			addBudgets(mc.Budgets)
+			addRateLimit(mc.RateLimitID)
+		}
+	}
+	var modelConfigIDs []string
+	for _, owner := range slices.Sorted(maps.Keys(owners)) {
+		kind, id, _ := strings.Cut(owner, ":")
+		switch kind {
+		case "key":
+			held, err := store.GetVirtualKeyBudgets(ctx, id, tx)
+			if err != nil {
+				return fmt.Errorf("failed to read budgets of virtual key %s: %w", id, err)
+			}
+			addBudgets(held)
+			// The key row's own link, which enforcement reads; the file's moves to the key's tier.
+			keyRateLimit, err := store.VirtualKeyRateLimitID(ctx, id, tx)
+			if err != nil {
+				return fmt.Errorf("failed to read rate limit of virtual key %s: %w", id, err)
+			}
+			addRateLimit(keyRateLimit)
+			providerConfigs, err := store.GetVirtualKeyProviderConfigs(ctx, id, tx)
+			if err != nil {
+				return fmt.Errorf("failed to read provider configs of virtual key %s: %w", id, err)
+			}
+			for _, pc := range providerConfigs {
+				pcBudgets, err := store.GetVirtualKeyProviderConfigBudgets(ctx, pc.ID, tx)
+				if err != nil {
+					return fmt.Errorf("failed to read budgets of provider config %d: %w", pc.ID, err)
+				}
+				addBudgets(pcBudgets)
+				addRateLimit(pc.RateLimitID)
+			}
+			scoped, err := store.GetModelConfigsByScopeAndScopeIDs(ctx, configstoreTables.ModelConfigScopeVirtualKey, []string{id}, tx)
+			if err != nil {
+				return fmt.Errorf("failed to read model configs of virtual key %s: %w", id, err)
+			}
+			addModelConfigs(scoped)
+		case "team":
+			team, err := store.GetTeam(ctx, id, tx)
+			if err != nil {
+				return fmt.Errorf("failed to read team %s: %w", id, err)
+			}
+			addBudgets(team.Budgets)
+			addRateLimit(team.RateLimitID)
+		case "customer":
+			customer, err := store.GetCustomer(ctx, id, tx)
+			if err != nil {
+				return fmt.Errorf("failed to read customer %s: %w", id, err)
+			}
+			addBudgets(customer.Budgets)
+			addRateLimit(customer.RateLimitID)
+		case "mc":
+			modelConfigIDs = append(modelConfigIDs, id)
+		}
+	}
+	modelConfigs, err := store.GetModelConfigsByIDs(ctx, modelConfigIDs, tx)
+	if err != nil {
+		return fmt.Errorf("failed to read model configs: %w", err)
+	}
+	addModelConfigs(modelConfigs)
+	for _, id := range slices.Sorted(maps.Keys(budgetIDs)) {
+		if _, err := store.AdoptBudgetCalendarAlignment(ctx, id, now, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
+			return fmt.Errorf("failed to re-anchor budget %s on its calendar boundary: %w", id, err)
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(rateLimitIDs)) {
+		if _, err := store.AdoptRateLimitCalendarAlignment(ctx, id, now, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
+			return fmt.Errorf("failed to re-anchor rate limit %s on its calendar boundaries: %w", id, err)
+		}
+	}
+	return nil
+}
+
 // orderVirtualKeyUpdates orders key updates so one that releases a stored name or active value comes
 // before the one that takes it. A cycle (two keys swapping names or values) is broken by parking one key
 // under a stand-in name or value first (parkedNames, parkedValues), which its own update then replaces.
@@ -10471,6 +10815,10 @@ func orderVirtualKeyUpdates(updates []configstoreTables.TableVirtualKey, stored 
 	return ordered, parkedNames, parkedValues
 }
 
+// tierAlignmentSwitchesKey carries, on the sync's context, the tiers the sync switched to calendar-aligned,
+// so their open windows are re-anchored like an owner's switch.
+type tierAlignmentSwitchesKey struct{}
+
 // virtualKeyLimitModelConfigID find-or-creates a key's all-models tier, for a provider or the key itself.
 func virtualKeyLimitModelConfigID(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, vkID string, provider *string, calendarAligned *bool) (string, error) {
 	q := tx.WithContext(ctx).Model(&configstoreTables.TableModelConfig{}).
@@ -10500,10 +10848,16 @@ func virtualKeyLimitModelConfigID(ctx context.Context, store configstore.ConfigS
 	}
 	if len(ids) > 0 {
 		// The reset window the tier's budgets are judged on is the key's to change.
-		if err := tx.WithContext(ctx).Model(&configstoreTables.TableModelConfig{}).
+		result := tx.WithContext(ctx).Model(&configstoreTables.TableModelConfig{}).
 			Where("id = ? AND calendar_aligned <> ?", ids[0], *aligned).
-			UpdateColumn("calendar_aligned", *aligned).Error; err != nil {
-			return "", fmt.Errorf("failed to sync calendar alignment of model config %s: %w", ids[0], err)
+			UpdateColumn("calendar_aligned", *aligned)
+		if result.Error != nil {
+			return "", fmt.Errorf("failed to sync calendar alignment of model config %s: %w", ids[0], result.Error)
+		}
+		if *aligned && result.RowsAffected > 0 {
+			if switched, ok := ctx.Value(tierAlignmentSwitchesKey{}).(map[string]bool); ok {
+				switched[ids[0]] = true
+			}
 		}
 		return ids[0], nil
 	}
