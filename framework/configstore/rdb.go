@@ -22,6 +22,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	bifrost "github.com/maximhq/bifrost/core"
 	mcputils "github.com/maximhq/bifrost/core/mcp/utils"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -592,6 +593,22 @@ func (s *RDBConfigStore) parseGormError(err error) error {
 	// For other errors, return the original error
 	// Future: add handling for foreign key violations, not null constraints, etc.
 	return err
+}
+
+// IsRetryableTransactionError reports whether err is a Postgres deadlock (40P01) or serialization
+// failure (40001). Postgres rolls the whole transaction back on either, so the caller can run it again.
+func IsRetryableTransactionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == "40P01" || pgErr.Code == "40001"
+	}
+	// Some drivers and wrappers flatten the error to text.
+	msg := err.Error()
+	return strings.Contains(msg, "SQLSTATE 40P01") || strings.Contains(msg, "SQLSTATE 40001") ||
+		strings.Contains(msg, "deadlock detected")
 }
 
 // UpdateFrameworkConfig updates the framework configuration in the database.
@@ -6443,6 +6460,56 @@ func (s *RDBConfigStore) DeleteBudget(ctx context.Context, id string, tx ...*gor
 	}
 	if err := txDB.WithContext(ctx).Delete(&tables.TableBudget{}, "id = ?", id).Error; err != nil {
 		return s.parseGormError(err)
+	}
+	return nil
+}
+
+// lockRowsByIDInOrder takes FOR UPDATE locks on the rows of model with the given ids, in id order and
+// in chunks, so two transactions that lock overlapping sets cannot wait on each other. The order is byte
+// order (COLLATE "C"), the order Go sorts the chunks in, whatever the database collation. A no-op outside
+// Postgres, where the transaction already holds the database write lock.
+func lockRowsByIDInOrder(ctx context.Context, tx *gorm.DB, model any, ids []string) error {
+	if tx == nil || tx.Dialector.Name() != "postgres" || len(ids) == 0 {
+		return nil
+	}
+	sorted := slices.Clone(ids)
+	slices.Sort(sorted)
+	sorted = slices.Compact(sorted)
+	const chunk = 1000
+	for start := 0; start < len(sorted); start += chunk {
+		end := min(start+chunk, len(sorted))
+		var locked []string
+		if err := dbForUpdate(tx.WithContext(ctx)).Model(model).
+			Where("id IN ?", sorted[start:end]).Order(`id COLLATE "C"`).Pluck("id", &locked).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// LockBudgetsForUpdate locks the given budget rows in id order for the rest of tx. Taking them up front
+// keeps later writes in the same transaction from locking them in another order than the usage dump.
+func (s *RDBConfigStore) LockBudgetsForUpdate(ctx context.Context, ids []string, tx *gorm.DB) error {
+	if err := lockRowsByIDInOrder(ctx, tx, &tables.TableBudget{}, ids); err != nil {
+		return fmt.Errorf("failed to lock budgets: %w", err)
+	}
+	return nil
+}
+
+// UnlinkCustomerBudgets clears customer_id on the customer's budgets other than keep.
+func (s *RDBConfigStore) UnlinkCustomerBudgets(ctx context.Context, customerID string, keep []string, tx *gorm.DB) error {
+	q := tx.WithContext(ctx).Model(&tables.TableBudget{}).Where("customer_id = ?", customerID)
+	if len(keep) > 0 {
+		q = q.Where("id NOT IN ?", keep)
+	}
+	return q.UpdateColumn("customer_id", nil).Error
+}
+
+// LockRateLimitsForUpdate locks the given rate limit rows in id order for the rest of tx, as
+// LockBudgetsForUpdate does for budgets.
+func (s *RDBConfigStore) LockRateLimitsForUpdate(ctx context.Context, ids []string, tx *gorm.DB) error {
+	if err := lockRowsByIDInOrder(ctx, tx, &tables.TableRateLimit{}, ids); err != nil {
+		return fmt.Errorf("failed to lock rate limits: %w", err)
 	}
 	return nil
 }

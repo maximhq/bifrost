@@ -1824,6 +1824,21 @@ func (m *MockConfigStore) UpdateRateLimitUsage(ctx context.Context, id string, t
 	return nil
 }
 
+// LockBudgetsForUpdate is a no-op: the mock has no rows to lock.
+func (m *MockConfigStore) LockBudgetsForUpdate(ctx context.Context, ids []string, tx *gorm.DB) error {
+	return nil
+}
+
+// LockRateLimitsForUpdate is a no-op: the mock has no rows to lock.
+func (m *MockConfigStore) LockRateLimitsForUpdate(ctx context.Context, ids []string, tx *gorm.DB) error {
+	return nil
+}
+
+// UnlinkCustomerBudgets is a no-op in the mock.
+func (m *MockConfigStore) UnlinkCustomerBudgets(ctx context.Context, customerID string, keep []string, tx *gorm.DB) error {
+	return nil
+}
+
 // Distributed locks
 func (m *MockConfigStore) TryAcquireLock(ctx context.Context, lock *tables.TableDistributedLock) (bool, error) {
 	return true, nil
@@ -16893,6 +16908,233 @@ type fatalRecordingLogger struct {
 // Fatal records the message instead of exiting.
 func (l *fatalRecordingLogger) Fatal(msg string, args ...any) {
 	l.fatals = append(l.fatals, fmt.Sprintf(msg, args...))
+}
+
+// TestSQLite_GovernanceSyncRetriesTransactionConflicts: a deadlock or serialization failure aborts the
+// sync's transaction on Postgres, so the sync runs again from an untouched copy of the file and a fresh
+// store read. Any other error, or the last failed attempt, stays fatal. The error is injected with a
+// gorm callback because SQLite never raises one.
+func TestSQLite_GovernanceSyncRetriesTransactionConflicts(t *testing.T) {
+	inlineBudget := func(id string) []tables.TableBudget {
+		return []tables.TableBudget{{ID: id, MaxLimit: 10, ResetDuration: "1M"}}
+	}
+	governanceFile := func() *configstore.GovernanceConfig {
+		return &configstore.GovernanceConfig{
+			Budgets: []tables.TableBudget{{ID: "file-budget", MaxLimit: 100, ResetDuration: "1d"}},
+			// An id-less team is given an id by the merge, and its hash must still be the file's as written.
+			Teams:     []tables.TableTeam{{ID: "team-1", Name: "Team One", Budgets: inlineBudget("team-budget")}, {Name: "Team Two"}},
+			Customers: []tables.TableCustomer{{ID: "customer-1", Name: "Customer One", Budgets: inlineBudget("customer-budget")}},
+			VirtualKeys: []tables.TableVirtualKey{{ID: "vk-1", Name: "vk-1", Value: *schemas.NewSecretVar("sk-bf-vk-1"), IsActive: schemas.Ptr(true),
+				Budgets: inlineBudget("vk-budget"),
+				ProviderConfigs: []tables.TableVirtualKeyProviderConfig{{Provider: "openai", Weight: ptrFloat64(1), AllowedModels: []string{"*"},
+					Budgets: inlineBudget("pc-budget")}}}},
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		failures  int
+		err       error
+		wantFatal bool
+	}{
+		{name: "deadlock retried", failures: 2, err: errors.New("ERROR: deadlock detected (SQLSTATE 40P01)")},
+		{name: "serialization failure retried", failures: 1, err: errors.New("ERROR: could not serialize access (SQLSTATE 40001)")},
+		{name: "conflict on every attempt is fatal", failures: governanceSyncAttempts, err: errors.New("ERROR: deadlock detected (SQLSTATE 40P01)"), wantFatal: true},
+		{name: "other errors are not retried", failures: 1, err: errors.New("disk full"), wantFatal: true},
+	} {
+		for _, sourceOfTruth := range []string{"", SourceOfTruthConfigJSON} {
+			t.Run(tc.name+"/source_of_truth="+sourceOfTruth, func(t *testing.T) {
+				recorder := &fatalRecordingLogger{}
+				SetLogger(recorder)
+				defer initTestLogger()
+				tempDir := createTempDir(t)
+				configData := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+					"openai": {Keys: []schemas.Key{{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Weight: 1}}},
+				}, tempDir)
+				configData.SourceOfTruth = sourceOfTruth
+				configData.Governance = governanceFile()
+				createConfigFile(t, tempDir, configData)
+
+				// Fails the last budget insert of each attempt, after the attempt has edited its copy of the file.
+				attempts := 0
+				RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
+					require.NoError(t, store.DB().Callback().Create().Before("gorm:create").Register("test:fail_sync", func(tx *gorm.DB) {
+						if tx.Statement.Table != "governance_budgets" || tx.Statement.Schema == nil {
+							return
+						}
+						if budget, ok := tx.Statement.Dest.(*tables.TableBudget); ok && budget.ID == "pc-budget" && attempts < tc.failures {
+							attempts++
+							_ = tx.AddError(tc.err)
+						}
+					}))
+				})
+				defer RegisterConfigStoreReadyHook(nil)
+
+				ctx := context.Background()
+				config, err := LoadConfig(ctx, tempDir)
+				require.NoError(t, err)
+				if tc.wantFatal {
+					config.Close(ctx)
+					require.Len(t, recorder.fatals, 1)
+					assert.Contains(t, recorder.fatals[0], tc.err.Error())
+					// A conflict on every attempt uses all of them; any other error is not retried.
+					assert.Equal(t, tc.failures, attempts)
+					return
+				}
+				assert.Empty(t, recorder.fatals)
+				assert.Equal(t, tc.failures, attempts)
+				for _, id := range []string{"file-budget", "team-budget", "customer-budget", "vk-budget", "pc-budget"} {
+					exists, _ := countBudget(t, config, id)
+					assert.True(t, exists, "budget %s was not written by the retry", id)
+				}
+				var before tables.TableTeam
+				require.NoError(t, config.ConfigStore.DB().Where("name = ?", "Team Two").First(&before).Error)
+				config.Close(ctx)
+
+				// The same file again changes nothing.
+				config, err = LoadConfig(ctx, tempDir)
+				require.NoError(t, err)
+				defer config.Close(ctx)
+				var after tables.TableTeam
+				require.NoError(t, config.ConfigStore.DB().Where("name = ?", "Team Two").First(&after).Error)
+				assert.Equal(t, before.ID, after.ID)
+				assert.Equal(t, before.ConfigHash, after.ConfigHash)
+				// Source of truth rewrites every declared row on each boot, as in v2.9.2.
+				if sourceOfTruth == "" {
+					assert.True(t, before.UpdatedAt.Equal(after.UpdatedAt), "the retried sync stored a hash the next boot does not match")
+				}
+				assert.Empty(t, recorder.fatals)
+			})
+		}
+	}
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_CustomerBudgetLinkSurvivesRestarts: a customer with inline budgets
+// that also links a governance.budgets entry by budget_id keeps that budget on every restart. Written in id
+// order after the customers, the linked budget looked stale to the customer's inline reconcile and was
+// deleted before the budget pass rewrote it, which failed the sync.
+func TestSQLite_SourceOfTruthConfigJSON_CustomerBudgetLinkSurvivesRestarts(t *testing.T) {
+	for _, sourceOfTruth := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+sourceOfTruth, func(t *testing.T) {
+			recorder := &fatalRecordingLogger{}
+			SetLogger(recorder)
+			defer initTestLogger()
+			tempDir := createTempDir(t)
+			configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
+			configData.SourceOfTruth = sourceOfTruth
+			configData.Governance = &configstore.GovernanceConfig{
+				Budgets: []tables.TableBudget{{ID: "cust-linked", MaxLimit: 50, ResetDuration: "1M"}},
+				Customers: []tables.TableCustomer{{ID: "cust-1", Name: "Cust 1", BudgetID: schemas.Ptr("cust-linked"),
+					Budgets: []tables.TableBudget{{ID: "cust-inline", MaxLimit: 50, ResetDuration: "1M"}}}},
+			}
+			createConfigFile(t, tempDir, configData)
+			ctx := context.Background()
+			for boot := 1; boot <= 3; boot++ {
+				config, err := LoadConfig(ctx, tempDir)
+				require.NoError(t, err)
+				assert.Empty(t, recorder.fatals, "boot %d", boot)
+				for _, id := range []string{"cust-linked", "cust-inline"} {
+					var budget tables.TableBudget
+					require.NoError(t, config.ConfigStore.DB().First(&budget, "id = ?", id).Error, "boot %d: budget %s", boot, id)
+					if assert.NotNil(t, budget.CustomerID, "boot %d: budget %s lost its customer", boot, id) {
+						assert.Equal(t, "cust-1", *budget.CustomerID)
+					}
+				}
+				config.Close(ctx)
+			}
+		})
+	}
+}
+
+// TestSQLite_CustomerEditKeepsItsBudgets: editing a customer keeps every budget the file gives it, inline,
+// by budget_id or by customer_id on a governance.budgets entry, with its spend, on every later boot too.
+// Rewriting the customer used to delete or unlink the governance.budgets entry naming it.
+func TestSQLite_CustomerEditKeepsItsBudgets(t *testing.T) {
+	for _, sourceOfTruth := range []string{"", SourceOfTruthConfigJSON} {
+		for _, linked := range []bool{false, true} {
+			t.Run(fmt.Sprintf("source_of_truth=%s/budget_id=%v", sourceOfTruth, linked), func(t *testing.T) {
+				recorder := &fatalRecordingLogger{}
+				SetLogger(recorder)
+				defer initTestLogger()
+				tempDir := createTempDir(t)
+				ctx := context.Background()
+				ids := []string{"cust-inline", "cust-top"}
+				declare := func(name string) {
+					configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
+					configData.SourceOfTruth = sourceOfTruth
+					customer := tables.TableCustomer{ID: "cust-1", Name: name,
+						Budgets: []tables.TableBudget{{ID: "cust-inline", MaxLimit: 50, ResetDuration: "1M"}}}
+					budgets := []tables.TableBudget{{ID: "cust-top", MaxLimit: 50, ResetDuration: "1M", CustomerID: schemas.Ptr("cust-1")}}
+					if linked {
+						customer.BudgetID = schemas.Ptr("cust-linked")
+						budgets = append(budgets, tables.TableBudget{ID: "cust-linked", MaxLimit: 50, ResetDuration: "1M"})
+					}
+					configData.Governance = &configstore.GovernanceConfig{Budgets: budgets, Customers: []tables.TableCustomer{customer}}
+					createConfigFile(t, tempDir, configData)
+				}
+				if linked {
+					ids = append(ids, "cust-linked")
+				}
+				declare("Cust 1")
+				config, err := LoadConfig(ctx, tempDir)
+				require.NoError(t, err)
+				require.Empty(t, recorder.fatals)
+				require.NoError(t, config.ConfigStore.DB().Exec("UPDATE governance_budgets SET current_usage = 7").Error)
+				config.Close(ctx)
+
+				declare("Cust 1 renamed")
+				for boot := 2; boot <= 3; boot++ {
+					config, err := LoadConfig(ctx, tempDir)
+					require.NoError(t, err)
+					assert.Empty(t, recorder.fatals, "boot %d", boot)
+					for _, id := range ids {
+						var budget tables.TableBudget
+						require.NoError(t, config.ConfigStore.DB().First(&budget, "id = ?", id).Error, "boot %d: budget %s", boot, id)
+						if assert.NotNil(t, budget.CustomerID, "boot %d: budget %s lost its customer", boot, id) {
+							assert.Equal(t, "cust-1", *budget.CustomerID)
+						}
+						assert.EqualValues(t, 7, budget.CurrentUsage, "boot %d: budget %s lost its spend", boot, id)
+					}
+					config.Close(ctx)
+				}
+			})
+		}
+	}
+}
+
+// TestCloneGovernanceConfigIsIndependent: a retry starts from a copy the failed attempt could not reach,
+// including nested slices and the fields JSON leaves out.
+func TestCloneGovernanceConfigIsIndependent(t *testing.T) {
+	teamID := "team-1"
+	in := &configstore.GovernanceConfig{
+		Budgets: []tables.TableBudget{{ID: "b", TeamID: &teamID, ResetConfigJSON: `{"x":1}`}},
+		VirtualKeys: []tables.TableVirtualKey{{ID: "vk", Value: *schemas.NewSecretVar("env.SOME_VK"),
+			ProviderConfigs: []tables.TableVirtualKeyProviderConfig{{Provider: "openai", Budgets: []tables.TableBudget{{ID: "pc"}}}}}},
+	}
+	out := cloneGovernanceConfig(in)
+	require.Equal(t, in, out)
+	*out.Budgets[0].TeamID = "changed"
+	out.VirtualKeys[0].ProviderConfigs[0].Budgets[0].ID = "changed"
+	out.VirtualKeys[0].ProviderConfigs = nil
+	assert.Equal(t, "team-1", *in.Budgets[0].TeamID)
+	assert.Equal(t, "pc", in.VirtualKeys[0].ProviderConfigs[0].Budgets[0].ID)
+	assert.Equal(t, `{"x":1}`, out.Budgets[0].ResetConfigJSON)
+	assert.Equal(t, in.VirtualKeys[0].Value.GetRawRef(), out.VirtualKeys[0].Value.GetRawRef())
+	assert.Nil(t, cloneGovernanceConfig(nil))
+}
+
+// TestGovernanceSyncRetryDelayIsJittered: 100ms doubling per attempt, within ±50%.
+func TestGovernanceSyncRetryDelayIsJittered(t *testing.T) {
+	for attempt := 1; attempt < governanceSyncAttempts; attempt++ {
+		base := 100 * time.Millisecond << (attempt - 1)
+		seen := map[time.Duration]bool{}
+		for range 50 {
+			delay := governanceSyncRetryDelay(attempt)
+			assert.GreaterOrEqual(t, delay, base/2)
+			assert.Less(t, delay, base+base/2)
+			seen[delay] = true
+		}
+		assert.Greater(t, len(seen), 1, "attempt %d: every delay was the same, so there is no jitter", attempt)
+	}
 }
 
 // TestSQLite_SourceOfTruthConfigJSON_KeepsInlineLimitsAcrossRestarts: budgets and rate limits declared

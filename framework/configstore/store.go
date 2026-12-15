@@ -551,6 +551,13 @@ type ConfigStore interface {
 	DeleteBudget(ctx context.Context, id string, tx ...*gorm.DB) error
 	UpdateBudgetUsage(ctx context.Context, id string, currentUsage float64, tx ...*gorm.DB) error
 	UpdateRateLimitUsage(ctx context.Context, id string, tokenCurrentUsage int64, requestCurrentUsage int64, tx ...*gorm.DB) error
+	// LockBudgetsForUpdate and LockRateLimitsForUpdate lock the given rows in id order for the rest of
+	// tx, the order the usage dump writes them in. No-ops where the database has no row locks.
+	LockBudgetsForUpdate(ctx context.Context, ids []string, tx *gorm.DB) error
+	LockRateLimitsForUpdate(ctx context.Context, ids []string, tx *gorm.DB) error
+	// UnlinkCustomerBudgets clears customer_id on the customer's budgets other than keep, for a sync
+	// that replaces or removes the customer's budget link.
+	UnlinkCustomerBudgets(ctx context.Context, customerID string, keep []string, tx *gorm.DB) error
 
 	// Routing Rules CRUD
 	GetRoutingRules(ctx context.Context) ([]tables.TableRoutingRule, error)

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"math/rand/v2"
 	"net"
 	"net/url"
 	"os"
@@ -4191,14 +4192,56 @@ func syncAgentRegistrationsFromFile(ctx context.Context, config *Config, fileAge
 	}
 }
 
-// loadGovernanceConfig loads and merges governance config from file
+// loadGovernanceConfig loads and merges governance config from file. The sync is retried from an
+// untouched copy of the file and a fresh store read when Postgres aborts it as a deadlock or
+// serialization failure, which a usage dump on another node can cause; the last failure is fatal.
 func loadGovernanceConfig(ctx context.Context, config *Config, configData *ConfigData) {
 	if configData.Governance != nil {
 		if err := resolveGovernanceKeyReferences(ctx, config, configData.Governance); err != nil {
 			logger.Fatal("failed to resolve governance key references: %v", err)
 		}
 	}
+	// The merge edits the file's entries in place, so a retry starts from this copy.
+	var pristine *configstore.GovernanceConfig
+	if config.ConfigStore != nil {
+		pristine = cloneGovernanceConfig(configData.Governance)
+	}
+	for attempt := 1; ; attempt++ {
+		if attempt > 1 {
+			configData.Governance = cloneGovernanceConfig(pristine)
+		}
+		err := loadGovernanceConfigOnce(ctx, config, configData)
+		if err == nil {
+			return
+		}
+		if attempt >= governanceSyncAttempts || !configstore.IsRetryableTransactionError(err) {
+			logger.Fatal("failed to sync governance config: %v", err)
+			return
+		}
+		delay := governanceSyncRetryDelay(attempt)
+		logger.Warn("governance config sync conflicted with another transaction (attempt %d of %d), retrying in %s: %v", attempt, governanceSyncAttempts, delay, err)
+		select {
+		case <-ctx.Done():
+			logger.Fatal("failed to sync governance config: %v", ctx.Err())
+			return
+		case <-time.After(delay):
+		}
+	}
+}
 
+// governanceSyncAttempts bounds the startup governance sync retries.
+const governanceSyncAttempts = 5
+
+// governanceSyncRetryDelay is 100ms doubling per attempt with ±50% jitter, so nodes that conflicted
+// once do not retry in lockstep.
+func governanceSyncRetryDelay(attempt int) time.Duration {
+	base := 100 * time.Millisecond << (attempt - 1)
+	return base/2 + time.Duration(rand.Int64N(int64(base)))
+}
+
+// loadGovernanceConfigOnce runs one attempt of the governance sync: read the store, then merge the file
+// into it.
+func loadGovernanceConfigOnce(ctx context.Context, config *Config, configData *ConfigData) error {
 	var governanceConfig *configstore.GovernanceConfig
 	var err error
 	// Checking from the store
@@ -4229,7 +4272,68 @@ func loadGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 	}
 
 	if governanceConfig != nil && configData.Governance != nil {
-		mergeGovernanceConfig(ctx, config, configData, governanceConfig)
+		return mergeGovernanceConfig(ctx, config, configData, governanceConfig)
+	}
+	return nil
+}
+
+// cloneGovernanceConfig deep-copies the file's governance section. A JSON round trip would drop the
+// json:"-" fields the file carries, so it copies by reflection.
+func cloneGovernanceConfig(in *configstore.GovernanceConfig) *configstore.GovernanceConfig {
+	if in == nil {
+		return nil
+	}
+	return deepCopyValue(reflect.ValueOf(in)).Interface().(*configstore.GovernanceConfig)
+}
+
+// deepCopyValue copies pointers, slices, maps and the exported fields of structs recursively.
+// Unexported fields are copied by value with their struct.
+func deepCopyValue(v reflect.Value) reflect.Value {
+	switch v.Kind() {
+	case reflect.Pointer:
+		if v.IsNil() {
+			return v
+		}
+		out := reflect.New(v.Type().Elem())
+		out.Elem().Set(deepCopyValue(v.Elem()))
+		return out
+	case reflect.Slice:
+		if v.IsNil() {
+			return v
+		}
+		out := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+		for i := 0; i < v.Len(); i++ {
+			out.Index(i).Set(deepCopyValue(v.Index(i)))
+		}
+		return out
+	case reflect.Map:
+		if v.IsNil() {
+			return v
+		}
+		out := reflect.MakeMapWithSize(v.Type(), v.Len())
+		iter := v.MapRange()
+		for iter.Next() {
+			out.SetMapIndex(iter.Key(), deepCopyValue(iter.Value()))
+		}
+		return out
+	case reflect.Interface:
+		if v.IsNil() {
+			return v
+		}
+		out := reflect.New(v.Type()).Elem()
+		out.Set(deepCopyValue(v.Elem()))
+		return out
+	case reflect.Struct:
+		out := reflect.New(v.Type()).Elem()
+		out.Set(v)
+		for i := 0; i < v.NumField(); i++ {
+			if out.Field(i).CanSet() {
+				out.Field(i).Set(deepCopyValue(v.Field(i)))
+			}
+		}
+		return out
+	default:
+		return v
 	}
 }
 
@@ -4402,8 +4506,9 @@ func entityIDSet[T any](existing []T, id func(T) string, toAdd []T) map[string]b
 	return set
 }
 
-// mergeGovernanceConfig merges governance config from file with store
-func mergeGovernanceConfig(ctx context.Context, config *Config, configData *ConfigData, governanceConfig *configstore.GovernanceConfig) {
+// mergeGovernanceConfig merges governance config from file with store. A store error is returned, not
+// fatal, so the caller can retry the sync.
+func mergeGovernanceConfig(ctx context.Context, config *Config, configData *ConfigData, governanceConfig *configstore.GovernanceConfig) error {
 	logger.Debug("merging governance config from config file with store")
 	// When config.json is the source of truth, file-present entities must be
 	// re-synced even when the stored ConfigHash still matches the file. The stored
@@ -5005,7 +5110,7 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 			declaredBudgetIDs(configData.Governance.Budgets),
 			configData.Governance)
 		if err != nil {
-			logger.Fatal("failed to sync governance config: %v", err)
+			return err
 		}
 		config.GovernanceFileSync = fileSync
 	}
@@ -5027,8 +5132,11 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 		}
 	}
 	if configData.isConfigJSONSourceOfTruth() {
-		pruneGovernanceConfigToFile(ctx, config, configData)
+		if err := pruneGovernanceConfigToFile(ctx, config, configData); err != nil {
+			return fmt.Errorf("failed to prune governance config: %w", err)
+		}
 	}
+	return nil
 }
 
 // planComplexityAnalyzerConfigUpdate applies config.json complexity analyzer
@@ -5828,10 +5936,11 @@ func dropRoutingRulePriorityConflicts(
 	return keptAdds, keptUpdates
 }
 
-// pruneGovernanceConfigToFile removes DB-only governance rows for file-present collections.
-func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData *ConfigData) {
+// pruneGovernanceConfigToFile removes DB-only governance rows for file-present collections. Its error is
+// returned so the caller can retry the sync.
+func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData *ConfigData) error {
 	if config.ConfigStore == nil || config.GovernanceConfig == nil || configData.Governance == nil {
-		return
+		return nil
 	}
 	logger.Debug("source_of_truth=config.json: pruning governance rows not present in config file")
 	protected := resolveProtectedVirtualKeys(ctx, config.ConfigStore,
@@ -5845,6 +5954,9 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 	prunedFileRateLimitIDs := pruneDeclarations.rateLimitIDs
 	prunedFileTiers := pruneDeclarations.tiers
 	err := config.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		if err := lockGovernanceLimits(ctx, config.ConfigStore, tx, config.GovernanceConfig, configData.Governance); err != nil {
+			return err
+		}
 		if configData.governanceSectionPresent("virtual_keys") {
 			keep := make(map[string]bool, len(configData.Governance.VirtualKeys))
 			for i := range configData.Governance.VirtualKeys {
@@ -6011,9 +6123,7 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 		}
 		return nil
 	})
-	if err != nil {
-		logger.Fatal("failed to prune governance config: %v", err)
-	}
+	return err
 }
 
 // updateGovernanceConfigInStore updates governance config items in the store. governanceInConfigJSON is
@@ -6062,6 +6172,9 @@ func updateGovernanceConfigInStore(
 		pendingProviderConfigBudgetsToUpdate := make([]configstoreTables.TableBudget, 0)
 		pendingCustomerBudgetsToUpdate := make([]configstoreTables.TableBudget, 0)
 		pendingVKLimits := make([]virtualKeyTierState, 0)
+		if err := lockGovernanceLimits(ctx, config.ConfigStore, tx, config.GovernanceConfig, governanceInConfigJSON); err != nil {
+			return err
+		}
 		// Read from the file rather than the change sets, which hold only what changed.
 		declarations := declarationsInFile(governanceInConfigJSON)
 		fileModelConfigIDs := declarations.modelConfigIDs
@@ -6078,57 +6191,49 @@ func updateGovernanceConfigInStore(
 			return err
 		}
 
-		// Create budgets
+		// Budgets with no owner, or a model config owner, are written in the sorted pass after teams.
+		pendingStandaloneBudgetsToAdd := make([]configstoreTables.TableBudget, 0)
+		pendingStandaloneBudgetsToUpdate := make([]configstoreTables.TableBudget, 0)
 		for _, budget := range budgetsToAdd {
 			if governed.modelConfigBudgets[budget.ID] {
 				continue
 			}
-			if budget.TeamID != nil {
+			switch {
+			case budget.TeamID != nil:
 				pendingTeamBudgetsToAdd = append(pendingTeamBudgetsToAdd, budget)
-				continue
-			}
-			if budget.VirtualKeyID != nil {
+			case budget.VirtualKeyID != nil:
 				pendingVirtualKeyBudgetsToAdd = append(pendingVirtualKeyBudgetsToAdd, budget)
-				continue
-			}
-			if budget.ProviderConfigID != nil {
+			case budget.ProviderConfigID != nil:
 				pendingProviderConfigBudgetsToAdd = append(pendingProviderConfigBudgetsToAdd, budget)
-				continue
-			}
-			if budget.CustomerID != nil {
+			case budget.CustomerID != nil:
 				pendingCustomerBudgetsToAdd = append(pendingCustomerBudgetsToAdd, budget)
-				continue
-			}
-			if err := config.ConfigStore.CreateBudget(ctx, &budget, tx); err != nil {
-				return fmt.Errorf("failed to create budget %s: %w", budget.ID, err)
+			default:
+				pendingStandaloneBudgetsToAdd = append(pendingStandaloneBudgetsToAdd, budget)
 			}
 		}
-
-		// Update budgets (config.json changed)
 		for _, budget := range budgetsToUpdate {
 			if governed.modelConfigBudgets[budget.ID] {
 				continue
 			}
-			if budget.TeamID != nil {
+			switch {
+			case budget.TeamID != nil:
 				pendingTeamBudgetsToUpdate = append(pendingTeamBudgetsToUpdate, budget)
-				continue
-			}
-			if budget.VirtualKeyID != nil {
+			case budget.VirtualKeyID != nil:
 				pendingVirtualKeyBudgetsToUpdate = append(pendingVirtualKeyBudgetsToUpdate, budget)
-				continue
-			}
-			if budget.ProviderConfigID != nil {
+			case budget.ProviderConfigID != nil:
 				pendingProviderConfigBudgetsToUpdate = append(pendingProviderConfigBudgetsToUpdate, budget)
-				continue
-			}
-			if budget.CustomerID != nil {
+			case budget.CustomerID != nil:
 				pendingCustomerBudgetsToUpdate = append(pendingCustomerBudgetsToUpdate, budget)
-				continue
-			}
-			if err := config.ConfigStore.UpdateBudget(ctx, &budget, tx); err != nil {
-				return fmt.Errorf("failed to update budget %s: %w", budget.ID, err)
+			default:
+				pendingStandaloneBudgetsToUpdate = append(pendingStandaloneBudgetsToUpdate, budget)
 			}
 		}
+
+		// Rate limits in id order, the order the usage dump locks them in.
+		rateLimitsToAdd = slices.Clone(rateLimitsToAdd)
+		slices.SortStableFunc(rateLimitsToAdd, func(a, b configstoreTables.TableRateLimit) int { return strings.Compare(a.ID, b.ID) })
+		rateLimitsToUpdate = slices.Clone(rateLimitsToUpdate)
+		slices.SortStableFunc(rateLimitsToUpdate, func(a, b configstoreTables.TableRateLimit) int { return strings.Compare(a.ID, b.ID) })
 
 		// Create rate limits
 		for _, rateLimit := range rateLimitsToAdd {
@@ -6215,9 +6320,11 @@ func updateGovernanceConfigInStore(
 						pendingCustomerBudgetsToAdd = append(pendingCustomerBudgetsToAdd, customer.Budgets[j])
 					}
 				}
-				// Delete stale budgets one by one — mirrors the team/VK reconcile pattern.
+				// Delete stale budgets one by one — mirrors the team/VK reconcile pattern. A budget
+				// governance.budgets declares is not stale: the customer links it by budget_id, and the
+				// budget pass below rewrites it.
 				for _, existingID := range existingIDs {
-					if !desiredSet[existingID] {
+					if !desiredSet[existingID] && !budgetIDsInConfigJSON[existingID] {
 						if err := config.ConfigStore.DeleteBudget(ctx, existingID, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
 							return fmt.Errorf("failed to delete stale budget %s for customer %s: %w", existingID, customer.ID, err)
 						}
@@ -6227,37 +6334,6 @@ func updateGovernanceConfigInStore(
 			customer.Budgets = nil
 			if err := config.ConfigStore.UpdateCustomer(ctx, customer, tx); err != nil {
 				return fmt.Errorf("failed to update customer %s: %w", customer.ID, err)
-			}
-		}
-
-		// Link budget_id references: validate ownership and set customer_id.
-		// For adds: verify the budget is unowned before taking it.
-		// For updates: also clear any stale link from the old budget_id.
-		for _, customer := range customersToAdd {
-			if governed.customers[customer.ID] || customer.BudgetID == nil {
-				continue
-			}
-			if err := linkCustomerBudgetID(tx, customer.ID, *customer.BudgetID, false); err != nil {
-				return fmt.Errorf("failed to link budget %s to customer %s: %w", *customer.BudgetID, customer.ID, err)
-			}
-		}
-		for _, customer := range customersToUpdate {
-			// A governed customer keeps the links it has. Falling through would take the branch below on
-			// the file's silence and unlink the budgets the profile's arrival left in place.
-			if governed.customers[customer.ID] {
-				continue
-			}
-			if customer.BudgetID == nil {
-				// budget_id removed — unlink any budget previously owned via this path.
-				if err := tx.Model(&configstoreTables.TableBudget{}).
-					Where("customer_id = ?", customer.ID).
-					UpdateColumn("customer_id", nil).Error; err != nil {
-					return fmt.Errorf("failed to unlink stale budgets from customer %s: %w", customer.ID, err)
-				}
-				continue
-			}
-			if err := linkCustomerBudgetID(tx, customer.ID, *customer.BudgetID, true); err != nil {
-				return fmt.Errorf("failed to link budget %s to customer %s: %w", *customer.BudgetID, customer.ID, err)
 			}
 		}
 
@@ -6294,43 +6370,89 @@ func updateGovernanceConfigInStore(
 			}
 		}
 
-		// Create team-owned budgets after teams exist.
+		// Standalone, team and customer budgets in one pass in id order, after their owners exist: the
+		// usage dump locks budget rows in id order, so writing them in file order could deadlock with it.
+		type budgetWrite = struct {
+			budget     configstoreTables.TableBudget
+			create     bool
+			holderKind string
+			holderID   *string
+		}
+		budgetWrites := make([]budgetWrite, 0)
+		for _, budget := range pendingStandaloneBudgetsToAdd {
+			budgetWrites = append(budgetWrites, budgetWrite{budget: budget, create: true})
+		}
+		for _, budget := range pendingStandaloneBudgetsToUpdate {
+			budgetWrites = append(budgetWrites, budgetWrite{budget: budget})
+		}
 		for _, budget := range pendingTeamBudgetsToAdd {
-			if governed.skipBudget(ctx, governance.LegacyLimitHolderTeam, budget.TeamID, budget.ID) {
-				continue
-			}
-			if err := config.ConfigStore.CreateBudget(ctx, &budget, tx); err != nil {
-				return fmt.Errorf("failed to create budget %s: %w", budget.ID, err)
-			}
+			budgetWrites = append(budgetWrites, budgetWrite{budget: budget, create: true, holderKind: governance.LegacyLimitHolderTeam, holderID: budget.TeamID})
 		}
-
-		// Update team-owned budgets after teams exist.
 		for _, budget := range pendingTeamBudgetsToUpdate {
-			if governed.skipBudget(ctx, governance.LegacyLimitHolderTeam, budget.TeamID, budget.ID) {
-				continue
-			}
-			if err := config.ConfigStore.UpdateBudget(ctx, &budget, tx); err != nil {
-				return fmt.Errorf("failed to update budget %s: %w", budget.ID, err)
-			}
+			budgetWrites = append(budgetWrites, budgetWrite{budget: budget, holderKind: governance.LegacyLimitHolderTeam, holderID: budget.TeamID})
 		}
-
-		// Create customer-owned budgets after customers exist (inline budgets + top-level with customer_id).
 		for _, budget := range pendingCustomerBudgetsToAdd {
-			if governed.skipBudget(ctx, governance.LegacyLimitHolderCustomer, budget.CustomerID, budget.ID) {
-				continue
-			}
-			if err := config.ConfigStore.CreateBudget(ctx, &budget, tx); err != nil {
-				return fmt.Errorf("failed to create budget %s: %w", budget.ID, err)
+			budgetWrites = append(budgetWrites, budgetWrite{budget: budget, create: true, holderKind: governance.LegacyLimitHolderCustomer, holderID: budget.CustomerID})
+		}
+		for _, budget := range pendingCustomerBudgetsToUpdate {
+			budgetWrites = append(budgetWrites, budgetWrite{budget: budget, holderKind: governance.LegacyLimitHolderCustomer, holderID: budget.CustomerID})
+		}
+		slices.SortStableFunc(budgetWrites, func(a, b budgetWrite) int { return strings.Compare(a.budget.ID, b.budget.ID) })
+		// The customer links below must not unlink what this pass just wrote for the customer, nor a
+		// governance.budgets entry naming the customer, which is not rewritten when its hash is unchanged.
+		writtenCustomerBudgets := map[string][]string{}
+		if governanceInConfigJSON != nil {
+			for _, budget := range governanceInConfigJSON.Budgets {
+				if budget.CustomerID != nil && *budget.CustomerID != "" {
+					writtenCustomerBudgets[*budget.CustomerID] = append(writtenCustomerBudgets[*budget.CustomerID], budget.ID)
+				}
 			}
 		}
-
-		// Update customer-owned budgets declared in top-level governance.budgets.
-		for _, budget := range pendingCustomerBudgetsToUpdate {
-			if governed.skipBudget(ctx, governance.LegacyLimitHolderCustomer, budget.CustomerID, budget.ID) {
+		for _, write := range budgetWrites {
+			budget := write.budget
+			if write.holderKind != "" && governed.skipBudget(ctx, write.holderKind, write.holderID, budget.ID) {
+				continue
+			}
+			if budget.CustomerID != nil {
+				writtenCustomerBudgets[*budget.CustomerID] = append(writtenCustomerBudgets[*budget.CustomerID], budget.ID)
+			}
+			if write.create {
+				if err := config.ConfigStore.CreateBudget(ctx, &budget, tx); err != nil {
+					return fmt.Errorf("failed to create budget %s: %w", budget.ID, err)
+				}
 				continue
 			}
 			if err := config.ConfigStore.UpdateBudget(ctx, &budget, tx); err != nil {
 				return fmt.Errorf("failed to update budget %s: %w", budget.ID, err)
+			}
+		}
+
+		// Link budget_id references: validate ownership and set customer_id.
+		// For adds: verify the budget is unowned before taking it.
+		// For updates: also clear any stale link from the old budget_id.
+		for _, customer := range customersToAdd {
+			if governed.customers[customer.ID] || customer.BudgetID == nil {
+				continue
+			}
+			if err := linkCustomerBudgetID(ctx, config.ConfigStore, tx, customer.ID, *customer.BudgetID, false, nil); err != nil {
+				return fmt.Errorf("failed to link budget %s to customer %s: %w", *customer.BudgetID, customer.ID, err)
+			}
+		}
+		for _, customer := range customersToUpdate {
+			// A governed customer keeps the links it has. Falling through would take the branch below on
+			// the file's silence and unlink the budgets the profile's arrival left in place.
+			if governed.customers[customer.ID] {
+				continue
+			}
+			if customer.BudgetID == nil {
+				// budget_id removed — unlink any budget previously owned via this path.
+				if err := config.ConfigStore.UnlinkCustomerBudgets(ctx, customer.ID, writtenCustomerBudgets[customer.ID], tx); err != nil {
+					return fmt.Errorf("failed to unlink stale budgets from customer %s: %w", customer.ID, err)
+				}
+				continue
+			}
+			if err := linkCustomerBudgetID(ctx, config.ConfigStore, tx, customer.ID, *customer.BudgetID, true, writtenCustomerBudgets[customer.ID]); err != nil {
+				return fmt.Errorf("failed to link budget %s to customer %s: %w", *customer.BudgetID, customer.ID, err)
 			}
 		}
 
@@ -6704,6 +6826,81 @@ func updateGovernanceConfigInStore(
 	return nil
 }
 
+// lockGovernanceLimits locks, in id order, every budget and rate limit the given governance configs hold
+// or link, before the sync writes any of them. Later passes reach these rows in another order (tier
+// budgets, cascades of a delete), and the usage dump locks them in id order.
+func lockGovernanceLimits(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, govs ...*configstore.GovernanceConfig) error {
+	budgets, rateLimits := governanceLimitIDs(govs...)
+	if err := store.LockBudgetsForUpdate(ctx, budgets, tx); err != nil {
+		return err
+	}
+	return store.LockRateLimitsForUpdate(ctx, rateLimits, tx)
+}
+
+// governanceLimitIDs lists the budget and rate limit ids the configs declare or link, inline or by id.
+func governanceLimitIDs(govs ...*configstore.GovernanceConfig) (budgets, rateLimits []string) {
+	budgetSet, rateLimitSet := map[string]bool{}, map[string]bool{}
+	addBudget := func(id *string) {
+		if id != nil && *id != "" {
+			budgetSet[*id] = true
+		}
+	}
+	addBudgets := func(rows []configstoreTables.TableBudget) {
+		for i := range rows {
+			addBudget(&rows[i].ID)
+		}
+	}
+	addRateLimit := func(id *string, row *configstoreTables.TableRateLimit) {
+		if id != nil && *id != "" {
+			rateLimitSet[*id] = true
+		}
+		if row != nil && row.ID != "" {
+			rateLimitSet[row.ID] = true
+		}
+	}
+	for _, gov := range govs {
+		if gov == nil {
+			continue
+		}
+		addBudgets(gov.Budgets)
+		for i := range gov.RateLimits {
+			addRateLimit(&gov.RateLimits[i].ID, nil)
+		}
+		for i := range gov.Teams {
+			addBudgets(gov.Teams[i].Budgets)
+			addRateLimit(gov.Teams[i].RateLimitID, gov.Teams[i].RateLimit)
+		}
+		for i := range gov.Customers {
+			addBudgets(gov.Customers[i].Budgets)
+			addBudget(gov.Customers[i].BudgetID)
+			addRateLimit(gov.Customers[i].RateLimitID, gov.Customers[i].RateLimit)
+		}
+		for i := range gov.VirtualKeys {
+			vk := &gov.VirtualKeys[i]
+			addBudgets(vk.Budgets)
+			addRateLimit(vk.RateLimitID, vk.RateLimit)
+			for j := range vk.ProviderConfigs {
+				addBudgets(vk.ProviderConfigs[j].Budgets)
+				addRateLimit(vk.ProviderConfigs[j].RateLimitID, vk.ProviderConfigs[j].RateLimit)
+			}
+		}
+		for i := range gov.ModelConfigs {
+			addBudget(gov.ModelConfigs[i].BudgetID)
+			for j := range gov.ModelConfigs[i].BudgetIDs {
+				addBudget(&gov.ModelConfigs[i].BudgetIDs[j])
+			}
+			addRateLimit(gov.ModelConfigs[i].RateLimitID, nil)
+		}
+		for i := range gov.Providers {
+			addBudget(gov.Providers[i].BudgetID)
+			addRateLimit(gov.Providers[i].RateLimitID, nil)
+		}
+	}
+	budgets = slices.Sorted(maps.Keys(budgetSet))
+	rateLimits = slices.Sorted(maps.Keys(rateLimitSet))
+	return budgets, rateLimits
+}
+
 func validateModelConfigGovernanceOwnership(tx *gorm.DB, modelConfig configstoreTables.TableModelConfig) error {
 	if err := validateBudgetLinkOwnership(tx, modelConfig.BudgetID, "model config", modelConfig.ID); err != nil {
 		return err
@@ -6722,8 +6919,9 @@ func validateModelConfigGovernanceOwnership(tx *gorm.DB, modelConfig configstore
 
 // linkCustomerBudgetID sets customer_id on the referenced budget row, verifying that the budget
 // is either unowned or already owned by this customer. When clearStale is true it also
-// unlinks any other budget previously owned by the customer (handles budget_id changes).
-func linkCustomerBudgetID(tx *gorm.DB, customerID, budgetID string, clearStale bool) error {
+// unlinks any other budget previously owned by the customer (handles budget_id changes),
+// except keep: the budgets the sync just wrote for the customer.
+func linkCustomerBudgetID(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, customerID, budgetID string, clearStale bool, keep []string) error {
 	var existing configstoreTables.TableBudget
 	if err := tx.Select("id", "customer_id", "team_id", "virtual_key_id", "provider_config_id", "model_config_id").
 		First(&existing, "id = ?", budgetID).Error; err != nil {
@@ -6738,9 +6936,7 @@ func linkCustomerBudgetID(tx *gorm.DB, customerID, budgetID string, clearStale b
 		return fmt.Errorf("budget %s is already owned by another entity", budgetID)
 	}
 	if clearStale {
-		if err := tx.Model(&configstoreTables.TableBudget{}).
-			Where("customer_id = ? AND id != ?", customerID, budgetID).
-			UpdateColumn("customer_id", nil).Error; err != nil {
+		if err := store.UnlinkCustomerBudgets(ctx, customerID, append([]string{budgetID}, keep...), tx); err != nil {
 			return fmt.Errorf("failed to unlink stale budget from customer %s: %w", customerID, err)
 		}
 	}

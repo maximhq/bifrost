@@ -144,3 +144,83 @@ func TestDumpBatchSQLSkipsUnchangedRowsOnPostgres(t *testing.T) {
 	require.Equal(t, int64(7), gotRL.RequestCurrentUsage, "a stale token boundary dropped the request write")
 	require.True(t, gotRL.RequestLastReset.Equal(now))
 }
+
+// TestDumpBatchesDoNotDeadlockWithStartupSyncOnPostgres races the dump's batched writes against a
+// transaction shaped like the startup config sync, which writes budget and rate limit rows one statement
+// at a time in id order. Rows are inserted in reverse id order, so the dump's hash join reaches them
+// backwards; without the dump locking its batch in id order first, the two deadlock (40P01).
+func TestDumpBatchesDoNotDeadlockWithStartupSyncOnPostgres(t *testing.T) {
+	ctx := context.Background()
+	db := openDumpGuardPostgres(t)
+	gs := &LocalGovernanceStore{logger: NewMockLogger()}
+	const rows = 200
+	ids := make([]string, rows)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("race-%05d", i)
+	}
+	base := time.Now().UTC().Add(-time.Hour).Truncate(time.Microsecond)
+	for i := rows - 1; i >= 0; i-- {
+		b := buildBudgetWithUsage(ids[i], 1000, 1, "24h")
+		b.LastReset, b.CreatedAt, b.UpdatedAt = base, base, base
+		require.NoError(t, db.Create(b).Error)
+		rl := buildRateLimitWithUsage(ids[i], 1_000_000, 1, 1_000, 1)
+		rl.TokenLastReset, rl.RequestLastReset = base, base
+		require.NoError(t, db.Create(rl).Error)
+	}
+	// With statistics, as in production, the dump's update is a hash join over a seq scan.
+	require.NoError(t, db.Exec("ANALYZE governance_budgets, governance_rate_limits").Error)
+
+	syncWrite := func(table string) error {
+		return db.Transaction(func(tx *gorm.DB) error {
+			for _, id := range ids {
+				var locked []string
+				if err := tx.Raw("SELECT id FROM "+table+" WHERE id = ? FOR UPDATE", id).Scan(&locked).Error; err != nil {
+					return err
+				}
+				if err := tx.Exec("UPDATE "+table+" SET updated_at = now() WHERE id = ?", id).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+
+	for iter := 0; iter < 10; iter++ {
+		next := base.Add(time.Duration(iter+1) * time.Second)
+		budgetBatch := make([]budgetDumpRow, rows)
+		rateLimitBatch := make([]rateLimitDumpRow, rows)
+		boundaryBatch := make([]rateLimitBoundaryRow, rows)
+		for i, id := range ids {
+			budgetBatch[i] = budgetDumpRow{ID: id, CurrentUsage: float64(iter + 2), LastReset: next}
+			rateLimitBatch[i] = rateLimitDumpRow{ID: id, TokenCurrentUsage: int64(iter + 2), TokenLastReset: next, RequestCurrentUsage: 1, RequestLastReset: next}
+			boundaryBatch[i] = rateLimitBoundaryRow{ID: id, Boundary: next.Add(time.Millisecond)}
+		}
+		errs := make(chan error, 5)
+		start := make(chan struct{})
+		run := func(fn func() error) {
+			go func() {
+				<-start
+				errs <- fn()
+			}()
+		}
+		run(func() error { return syncWrite("governance_budgets") })
+		run(func() error { return syncWrite("governance_rate_limits") })
+		run(func() error {
+			return db.Transaction(func(tx *gorm.DB) error { return gs.writeBudgetBatch(ctx, tx, budgetBatch, "<=") })
+		})
+		run(func() error {
+			return db.Transaction(func(tx *gorm.DB) error { return gs.dumpRateLimitBatch(ctx, tx, rateLimitBatch) })
+		})
+		run(func() error {
+			return db.Transaction(func(tx *gorm.DB) error {
+				return gs.resetRateLimitDimensionBatch(ctx, tx, "request_current_usage", "request_last_reset", boundaryBatch)
+			})
+		})
+		close(start)
+		for range 5 {
+			err := <-errs
+			require.False(t, err != nil && isDumpDeadlock(err), "iteration %d deadlocked: %v", iter, err)
+			require.NoError(t, err, "iteration %d", iter)
+		}
+	}
+}

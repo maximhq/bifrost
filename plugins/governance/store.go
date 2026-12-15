@@ -3412,6 +3412,22 @@ func supportsBatchedDump(tx *gorm.DB) bool {
 	return tx.Dialector.Name() == "postgres"
 }
 
+// lockDumpBatch locks a batch's rows in byte order of id before the batched UPDATE, whose own lock order
+// follows the join plan. The startup config sync locks the same rows in the same order, so the two cannot
+// deadlock, whatever the database collation.
+func lockDumpBatch(ctx context.Context, tx *gorm.DB, table string, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	sorted := slices.Clone(ids)
+	slices.Sort(sorted)
+	var locked []string
+	if err := tx.WithContext(ctx).Raw("SELECT id FROM "+table+" WHERE id IN ? ORDER BY id COLLATE \"C\" FOR UPDATE", sorted).Scan(&locked).Error; err != nil {
+		return fmt.Errorf("failed to lock %d rows of %s: %w", len(ids), table, err)
+	}
+	return nil
+}
+
 // dumpRateLimitBatch persists one batch of rate-limit counters, as a single
 // multi-row statement on PostgreSQL and as per-row updates elsewhere.
 //
@@ -3441,6 +3457,13 @@ func (gs *LocalGovernanceStore) dumpRateLimitBatch(ctx context.Context, tx *gorm
 		return nil
 	}
 
+	ids := make([]string, 0, len(batch))
+	for _, row := range batch {
+		ids = append(ids, row.ID)
+	}
+	if err := lockDumpBatch(ctx, tx, configstoreTables.TableRateLimit{}.TableName(), ids); err != nil {
+		return err
+	}
 	var sb strings.Builder
 	args := make([]any, 0, len(batch)*5)
 	sb.WriteString("UPDATE " + configstoreTables.TableRateLimit{}.TableName() + " AS t SET " +
@@ -3513,6 +3536,13 @@ func (gs *LocalGovernanceStore) writeBudgetBatch(ctx context.Context, tx *gorm.D
 	}
 
 	table := configstoreTables.TableBudget{}.TableName()
+	ids := make([]string, 0, len(batch))
+	for _, row := range batch {
+		ids = append(ids, row.ID)
+	}
+	if err := lockDumpBatch(ctx, tx, table, ids); err != nil {
+		return err
+	}
 
 	var overrideSQL strings.Builder
 	overrideArgs := make([]any, 0, len(batch)*7)
@@ -3589,6 +3619,13 @@ func (gs *LocalGovernanceStore) resetRateLimitDimensionBatch(ctx context.Context
 		return nil
 	}
 
+	ids := make([]string, 0, len(batch))
+	for _, row := range batch {
+		ids = append(ids, row.ID)
+	}
+	if err := lockDumpBatch(ctx, tx, configstoreTables.TableRateLimit{}.TableName(), ids); err != nil {
+		return err
+	}
 	var sb strings.Builder
 	args := make([]any, 0, len(batch)*2)
 	sb.WriteString("UPDATE " + configstoreTables.TableRateLimit{}.TableName() + " AS t SET " +
