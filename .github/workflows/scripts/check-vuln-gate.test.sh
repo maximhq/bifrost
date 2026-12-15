@@ -79,6 +79,9 @@ set -euo pipefail
 #   VG-47: a default working-directory on the gate job or the workflow fails.
 #   VG-48: a Dockerfile or runner script the guard cannot read fails.
 #   VG-49: each of the 13 publishing jobs without the gate in needs fails.
+#   VG-60..63: gate env writes, scan shell and checkout inputs; the resolver's
+#          env bindings and checkout; direct needs and always(); image build
+#          context, Dockerfile and platform (each block below says more).
 #   VG-44: a Dockerfile with no literal FROM golang:<x.y.z>, no go build, a
 #          go build only in a comment, or one of another package fails.
 
@@ -110,16 +113,28 @@ def harden(*hosts):
             "with": {"egress-policy": "block", "allowed-endpoints": "\n".join(hosts) + "\n"}}
 
 
+COMMIT_IF = ("always() && needs.check-skip.outputs.should-skip != 'true'"
+             " && needs.check-skip.outputs.tests-only != 'true'"
+             " && needs.detect-changes.result == 'success'"
+             f" && ({GATEWAY_DUE} == 'true' || needs.detect-changes.outputs.docker-needs-release == 'true')"
+             " && (needs.bifrost-http-prep.result == 'success'"
+             f" || (needs.bifrost-http-prep.result == 'skipped' && {GATEWAY_DUE} != 'true'))")
+RESOLVE_RUN = ('./.github/workflows/scripts/resolve-scan-commit.sh "$PREP_RESULT" "$PREP_SHA" '
+               '"$GATEWAY_RELEASE" "$REPO_URL" "$BRANCH"\n')
+RESOLVE_ENV = {"PREP_RESULT": "${{ needs.bifrost-http-prep.result }}",
+               "PREP_SHA": "${{ needs.bifrost-http-prep.outputs.sha }}",
+               "GATEWAY_RELEASE": f"${{{{ {GATEWAY_DUE} }}}}",
+               "REPO_URL": "${{ github.server_url }}/${{ github.repository }}", "BRANCH": "${{ github.ref_name }}"}
+RESOLVE_STEP = "Resolve the commit to scan"
+RELEASE_STEP = "Check out the release commit and verify it is the scanned source"
+RELEASE_RUN = './.github/workflows/scripts/checkout-release-commit.sh "$RELEASE_SHA" "$BRANCH" "$SCANNED_SHA"'
+
+
 def gate_job():
     return {
         "needs": ["check-skip", "detect-changes", "bifrost-http-prep", "vuln-gate-commit"],
-        "if": ("always() && needs.check-skip.outputs.should-skip != 'true'"
-               " && needs.check-skip.outputs.tests-only != 'true'"
-               " && needs.detect-changes.result == 'success'"
-               " && needs.vuln-gate-commit.result == 'success'"
-               f" && ({GATEWAY_DUE} == 'true' || needs.detect-changes.outputs.docker-needs-release == 'true')"
-               " && (needs.bifrost-http-prep.result == 'success'"
-               f" || (needs.bifrost-http-prep.result == 'skipped' && {GATEWAY_DUE} != 'true'))"),
+        "if": COMMIT_IF.replace(" && needs.detect-changes.result == 'success'",
+                                " && needs.detect-changes.result == 'success' && needs.vuln-gate-commit.result == 'success'"),
         "strategy": {"fail-fast": False, "matrix": {"include": [
             {"leg": "x86", "runner": "builder-8-32"},
             {"leg": "arm64", "runner": "arm-64-2cpu-8gb"},
@@ -162,13 +177,12 @@ def docker_builder(arch, ubi):
         "steps": [
             harden("github.com:443", "registry-1.docker.io:443"),
             {"name": "Checkout repository", "uses": CHECKOUT, "with": {"fetch-depth": 0, "fetch-tags": True}},
+            {"name": RELEASE_STEP,
+             "env": {"RELEASE_SHA": "${{ needs.release-commit.outputs.sha }}", "BRANCH": "${{ github.ref_name }}",
+                     "SCANNED_SHA": SCANNED},
+             "run": RELEASE_RUN},
             {"name": "Determine Docker tags", "id": "tags",
-             "run": ('./.github/workflows/scripts/checkout-release-commit.sh'
-                     ' "${{ needs.release-commit.outputs.sha }}" "${{ github.ref_name }}"\n'
-                     'echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"\n')},
-            {"name": "Check transports is the scanned source",
-             "env": {"SCANNED": SCANNED},
-             "run": 'git diff --quiet "$SCANNED" HEAD -- transports/\n'},
+             "run": 'echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"\n'},
             {"name": f"Build and push {flavor}{arch} image", "id": "build", "uses": BUILD_PUSH,
              "with": {"context": ".", "file": dockerfile, "push": True, "platforms": f"linux/{arch}"}},
         ],
@@ -239,13 +253,12 @@ def workflow():
         },
         "vuln-gate-commit": {
             "needs": ["check-skip", "detect-changes", "bifrost-http-prep"],
-            "if": "always() && needs.detect-changes.result == 'success'",
+            "if": COMMIT_IF,
             "runs-on": "builder-8-32",
             "outputs": {"sha": "${{ steps.resolve.outputs.sha }}"},
             "steps": [harden("github.com:443"),
-                      {"name": "Resolve the commit to scan", "id": "resolve",
-                       "env": {"PREP_SHA": "${{ needs.bifrost-http-prep.outputs.sha }}"},
-                       "run": 'echo "sha=${PREP_SHA:-$(git ls-remote origin refs/heads/main | cut -f1)}" >> "$GITHUB_OUTPUT"'}],
+                      {"name": "Checkout the resolver", "uses": CHECKOUT, "with": {"persist-credentials": False}},
+                      {"name": RESOLVE_STEP, "id": "resolve", "env": dict(RESOLVE_ENV), "run": RESOLVE_RUN}],
         },
         "vuln-gate": gate_job(),
         "build-binaries-x86": binary_builder("darwin/amd64 darwin/arm64 linux/amd64 windows/amd64", "builder-8-32",
@@ -311,7 +324,11 @@ def move_step(job, name, index):
 
 GATE_SCAN = "Scan for reachable vulnerabilities"
 GATE_UI = "Prepare the embedded UI directory"
-DIFF = "Check transports is the scanned source"
+DIFF = RELEASE_STEP
+
+
+def insert_after(job, name, new):
+    job["steps"].insert(job["steps"].index(step(job, name)) + 1, new)
 PREP_CLAUSE = f"(needs.bifrost-http-prep.result == 'skipped' && {GATEWAY_DUE} != 'true')"
 
 
@@ -365,6 +382,76 @@ MUTATIONS = {
     "diff-missing": lambda j: drop_step(j["docker-build-ubi9-amd64"], DIFF),
     "diff-after-build": lambda j: move_step(j["docker-build-ubi9-arm64"], DIFF, 4),
     "diff-before-checkout": lambda j: move_step(j["docker-build-amd64"], DIFF, 1),
+    "pin-or-true": lambda j: step(j["docker-build-amd64"], DIFF).update({"run": RELEASE_RUN + " || true"}),
+    "pin-echo": lambda j: step(j["docker-build-arm64"], DIFF).update({"run": "echo " + RELEASE_RUN}),
+    "pin-other-revision": lambda j: step(j["docker-build-ubi9-amd64"], DIFF)["env"].update(
+        {"SCANNED_SHA": "${{ needs.release-commit.outputs.sha }}"}),
+    "pin-extra-env": lambda j: step(j["docker-build-amd64"], DIFF)["env"].update({"GIT_DIR": "/tmp/other"}),
+    "checkout-after-pin": lambda j: insert_after(j["docker-build-ubi9-arm64"], DIFF,
+                                                 {"name": "Checkout again", "uses": CHECKOUT}),
+    "git-checkout-after-pin": lambda j: insert_after(j["docker-build-amd64"], DIFF,
+                                                     {"name": "Use main", "run": "git checkout main"}),
+    "helper-in-tags": lambda j: step(j["docker-build-arm64"], "Determine Docker tags").update(
+        {"run": './.github/workflows/scripts/checkout-release-commit.sh "$RELEASE_SHA" main\n'}),
+    "commit-missing": lambda j: j.pop("vuln-gate-commit"),
+    **{f"git-{c}": (lambda c: lambda j: j["bifrost-http-release"]["steps"].append(
+        {"name": f"git {c}", "run": f"git -C . fetch origin && git {c} {a}"}))(c)
+       for c, a in (("switch", "main"), ("reset", "--hard origin/main"), ("merge", "origin/main"),
+                    ("rebase", "origin/main"), ("cherry-pick", "abc123"),
+                    ("restore", "--source origin/main -- transports"), ("read-tree", "-u --reset origin/main"),
+                    ("apply", "change.patch"), ("stash", "pop"))},
+    "commit-output-other": lambda j: j["vuln-gate-commit"]["outputs"].update({"sha": "${{ github.sha }}"}),
+    "commit-other-run": lambda j: step(j["vuln-gate-commit"], RESOLVE_STEP).update(
+        {"run": 'echo "sha=$PREP_SHA" >> "$GITHUB_OUTPUT"\n'}),
+    "commit-run-or-true": lambda j: step(j["vuln-gate-commit"], RESOLVE_STEP).update(
+        {"run": RESOLVE_RUN.strip() + " || true\n"}),
+    "commit-no-prep-sha": lambda j: step(j["vuln-gate-commit"], RESOLVE_STEP)["env"].pop("PREP_SHA"),
+    "commit-prep-sha-other": lambda j: step(j["vuln-gate-commit"], RESOLVE_STEP)["env"].update(
+        {"PREP_SHA": "${{ github.sha }}"}),
+    "commit-gateway-other": lambda j: step(j["vuln-gate-commit"], RESOLVE_STEP)["env"].update(
+        {"GATEWAY_RELEASE": "false"}),
+    "commit-no-checkout": lambda j: j["vuln-gate-commit"]["steps"].pop(1),
+    "commit-checkout-other": lambda j: step(j["vuln-gate-commit"], "Checkout the resolver")["with"].update(
+        {"ref": "main"}),
+    "commit-no-always": lambda j: replace_if(j["vuln-gate-commit"], "always() && ", ""),
+    "gate-no-always": lambda j: replace_if(j["vuln-gate"], "always() && ", ""),
+    "commit-no-prep-need": lambda j: j["vuln-gate-commit"]["needs"].remove("bifrost-http-prep"),
+    "gate-no-skip-need": lambda j: j["vuln-gate"]["needs"].remove("check-skip"),
+    "publisher-no-always": lambda j: replace_if(j["docker-manifest"], "always() && ", ""),
+    "image-build-before-pin": lambda j: insert_after(j["docker-build-amd64"], "Checkout repository", {
+        "name": "Early push", "uses": "docker/build-push-action@0000000000000000000000000000000000000000",
+        "with": {"context": ".", "file": "./transports/Dockerfile", "push": True, "platforms": "linux/amd64"}}),
+    "image-no-build": lambda j: drop_step(j["docker-build-arm64"], "Build and push arm64 image"),
+    "image-run-build-before-pin": lambda j: insert_after(j["docker-build-amd64"], "Checkout repository", {
+        "name": "Early push", "run": "docker buildx build --push --platform linux/amd64 -f transports/Dockerfile ."}),
+    "image-bake-before-pin": lambda j: insert_after(j["docker-build-ubi9-arm64"], "Checkout repository", {
+        "name": "Early push", "uses": "docker/bake-action@0000000000000000000000000000000000000000",
+        "with": {"push": True}}),
+    "gate-gh-checkout": lambda j: insert_after(j["vuln-gate"], "Checkout the scanned commit", {
+        "name": "Use a pull request", "run": "gh pr checkout 1"}),
+    "gate-git-option-move": lambda j: insert_after(j["vuln-gate"], "Checkout the scanned commit", {
+        "name": "Use an older commit", "run": "git -c advice.detachedHead=false checkout HEAD~1"}),
+    "gate-git-move": lambda j: insert_after(j["vuln-gate"], "Checkout the scanned commit", {
+        "name": "Use main", "run": "git fetch origin main && git checkout FETCH_HEAD"}),
+    "gate-git-restore": lambda j: insert_after(j["vuln-gate"], "Checkout the scanned commit", {
+        "name": "Use main sources", "run": "git restore --source origin/main -- transports"}),
+    "image-no-context": lambda j: step(j["docker-build-amd64"], "Build and push amd64 image")["with"].pop("context"),
+    "image-git-context": lambda j: step(j["docker-build-arm64"], "Build and push arm64 image")["with"].update(
+        {"context": "{{defaultContext}}"}),
+    "image-other-context": lambda j: step(j["docker-build-amd64"], "Build and push amd64 image")["with"].update(
+        {"context": "./transports"}),
+    "image-other-file": lambda j: step(j["docker-build-ubi9-amd64"], "Build and push UBI9 amd64 image")["with"].update(
+        {"file": "./transports/Dockerfile.local"}),
+    "image-other-platform": lambda j: step(j["docker-build-ubi9-arm64"], "Build and push UBI9 arm64 image")["with"].update(
+        {"platforms": "linux/amd64"}),
+    "gate-no-commit-term": lambda j: replace_if(j["vuln-gate"], " && needs.vuln-gate-commit.result == 'success'", ""),
+    "commit-on-tests-only": lambda j: replace_if(j["vuln-gate-commit"], " && needs.check-skip.outputs.tests-only != 'true'", ""),
+    "gate-on-skipped-pipeline": lambda j: replace_if(j["vuln-gate"], " && needs.check-skip.outputs.should-skip != 'true'", ""),
+    "commit-on-library-only": lambda j: replace_if(j["vuln-gate-commit"], f"({GATEWAY_DUE} == 'true' || needs.detect-changes.outputs.docker-needs-release == 'true')", "true"),
+    "gate-on-failed-prep": lambda j: replace_if(j["vuln-gate"], "(needs.bifrost-http-prep.result == 'success'",
+                                                "(needs.bifrost-http-prep.result != 'skipped'"),
+    "commit-on-cancelled-prep": lambda j: replace_if(j["vuln-gate-commit"], "(needs.bifrost-http-prep.result == 'success'",
+                                                     "(needs.bifrost-http-prep.result != 'failure'"),
     "prep-commit-only-on-push": lambda j: step(j["bifrost-http-prep"], "Record the commit to release").update(
         {"if": "steps.prep.outputs.pushed == 'true'"}),
     "prep-no-commit-output": lambda j: j["bifrost-http-prep"]["outputs"].pop("sha"),
@@ -379,6 +466,8 @@ MUTATIONS = {
     "gate-spaced-fn": lambda j: j["vuln-gate"].update({"if": j["vuln-gate"]["if"] + " && failure ()"}),
     "gate-success-fn": lambda j: j["vuln-gate"].update({"if": j["vuln-gate"]["if"] + " && success()"}),
     "gate-cancelled-fn": lambda j: j["vuln-gate"].update({"if": j["vuln-gate"]["if"] + " && Cancelled()"}),
+    "commit-failure-fn": lambda j: j["vuln-gate-commit"].update({"if": j["vuln-gate-commit"]["if"] + " && FAILURE()"}),
+    "commit-success-fn": lambda j: j["vuln-gate-commit"].update({"if": j["vuln-gate-commit"]["if"] + " && success()"}),
     "gate-other-fn": lambda j: j["vuln-gate"].update(
         {"if": j["vuln-gate"]["if"] + " && contains(github.ref, 'nothing')"}),
     "platforms-in-variable": lambda j: step(j["build-binaries-arm64"], "Build executables").update(
@@ -410,7 +499,7 @@ MUTATIONS = {
     "checkout-continue": lambda j: step(j["build-binaries-x86"], "Checkout the scanned commit").update(
         {"continue-on-error": True}),
     "diff-if-false": lambda j: step(j["docker-build-amd64"], DIFF).update({"if": "false"}),
-    "release-checkout-continue": lambda j: step(j["docker-build-arm64"], "Determine Docker tags").update(
+    "release-checkout-continue": lambda j: step(j["docker-build-arm64"], DIFF).update(
         {"continue-on-error": True}),
     "gate-harden-audit": lambda j: j["vuln-gate"]["steps"][0]["with"].update({"egress-policy": "audit"}),
     "commit-harden-audit": lambda j: j["vuln-gate-commit"]["steps"][0]["with"].update({"egress-policy": "audit"}),
@@ -577,14 +666,14 @@ fails VG-13 bifrost-http-release "does not check out the scanned commit" release
 fails VG-14 build-binaries-x86 "does not check out the scanned commit" binary-other-commit
 fails VG-15 docker-build-arm64 "can build with an empty release commit" docker-empty-commit
 passes VG-15b docker-commit-result
-fails VG-16 docker-build-ubi9-amd64 "has no transports diff step" diff-missing
-fails VG-17 docker-build-ubi9-arm64 "runs the transports diff step after the build" diff-after-build
-fails VG-18 docker-build-amd64 "runs the transports diff step before it checks out the release commit" diff-before-checkout
+fails VG-16 docker-build-ubi9-amd64 "in exactly one step" diff-missing
+fails VG-17 docker-build-ubi9-arm64 "builds before it verifies the release commit" diff-after-build
+fails VG-18 docker-build-amd64 "checks out code after it verifies the release commit" diff-before-checkout
 fails VG-19 bifrost-http-prep "does not always output the commit" prep-commit-only-on-push
 fails VG-20 bifrost-http-prep "does not always output the commit" prep-no-commit-output
-fails VG-21 vuln-gate "runs when bifrost-http-prep was skipped although a gateway release is due" prep-skipped-due
+fails VG-21 vuln-gate "runs for a prep skipped although a gateway release is due" prep-skipped-due
 passes VG-22 docker-only-false
-fails VG-23 vuln-gate "cannot run for a docker-only release" docker-only-blocked
+fails VG-23 vuln-gate "does not run for a docker-only release" docker-only-blocked
 
 # VG-24: a tag set no scan covers, then a scan table that drops the arm64
 # image configuration.
@@ -636,6 +725,8 @@ fails VG-66g vuln-gate "uses failure() in its if" gate-spaced-fn
 fails VG-66b vuln-gate "uses success() in its if" gate-success-fn
 fails VG-66c vuln-gate "uses cancelled() in its if" gate-cancelled-fn
 fails VG-66d vuln-gate "calls contains(), which the guard cannot evaluate" gate-other-fn
+fails VG-66e vuln-gate-commit "uses failure() in its if" commit-failure-fn
+fails VG-66f vuln-gate-commit "uses success() in its if" commit-success-fn
 
 fails VG-30 vuln-gate "no job 'vuln-gate'" no-gate
 
@@ -655,7 +746,7 @@ fails VG-40 docker-build-amd64 "has an if or continue-on-error" diff-if-false
 fails VG-40b docker-build-arm64 "has an if or continue-on-error" release-checkout-continue
 fails VG-41 "job 'vuln-gate'" "does not start with harden-runner blocking egress" gate-harden-audit
 fails VG-41b vuln-gate-commit "does not start with harden-runner blocking egress" commit-harden-audit
-fails VG-42 docker-build-ubi9-amd64 "has no transports diff step" diff-in-comment
+fails VG-42 docker-build-ubi9-amd64 "in exactly one step" diff-in-comment
 fails VG-42b bifrost-http-prep "does not always output the commit" prep-commit-in-comment
 fails VG-42c vuln-gate "does not run run-vuln-gate.sh" scan-in-comment
 
@@ -774,6 +865,82 @@ fails VG-60d vuln-gate "sets timeout-minutes" scan-timeout
 fails VG-60e "job 'vuln-gate'" "sets a default shell for the gate" gate-default-shell
 fails VG-60f "the workflow" "sets defaults" workflow-default-workdir
 fails VG-60g vuln-gate "sets checkout inputs other than ref and persist-credentials" gate-checkout-repository
+
+# VG-56: a docker builder verifies the release commit only through the pinned
+# helper step: changed, echoed, pointed at another revision, followed by
+# another checkout, or called from another step, it fails.
+fails VG-56 docker-build-amd64 "in exactly one step" pin-or-true
+fails VG-56b docker-build-arm64 "runs checkout-release-commit.sh other than as" pin-echo
+fails VG-56c docker-build-ubi9-amd64 "does not set exactly" pin-other-revision
+fails VG-56d docker-build-amd64 "does not set exactly" pin-extra-env
+fails VG-56e docker-build-ubi9-arm64 "checks out code after it verifies the release commit" checkout-after-pin
+fails VG-56f docker-build-amd64 "runs git checkout in step 'Use main'" git-checkout-after-pin
+fails VG-56g docker-build-arm64 "runs checkout-release-commit.sh other than as" helper-in-tags
+
+# VG-57: no publishing job runs a git command that moves HEAD or rewrites the
+# checked-out tree.
+for c in switch reset merge rebase cherry-pick restore read-tree apply stash; do
+  fails "VG-57-$c" bifrost-http-release "publishes the gateway and runs git $c" "git-$c"
+done
+
+# VG-58: the resolved commit is the output of the pinned resolve-scan-commit.sh
+# step of the one resolver job, and the gate requires that job's success.
+fails VG-58 vuln-gate-commit "no job 'vuln-gate-commit' resolves" commit-missing
+fails VG-58b vuln-gate-commit "does not output the commit" commit-output-other
+fails VG-58c vuln-gate-commit "does not output the commit" commit-other-run
+fails VG-58d vuln-gate-commit "does not output the commit" commit-run-or-true
+fails VG-58f vuln-gate "does not require needs.vuln-gate-commit.result == 'success'" gate-no-commit-term
+
+# VG-61: the resolver runs resolve-scan-commit.sh from the triggering commit,
+# with prep's result and commit and the gateway release flag bound exactly.
+fails VG-61 vuln-gate-commit "does not set exactly" commit-no-prep-sha
+fails VG-61b vuln-gate-commit "does not set exactly" commit-prep-sha-other
+fails VG-61c vuln-gate-commit "does not set exactly" commit-gateway-other
+fails VG-61d vuln-gate-commit "does not check out the triggering commit once" commit-no-checkout
+fails VG-61e vuln-gate-commit "does not check out the triggering commit once" commit-checkout-other
+
+# VG-62: the resolver and the gate need prep, detect-changes and check-skip
+# directly (the gate the resolver too) and keep always(), so a skipped prep
+# leaves a docker-only release scanned.
+fails VG-62 vuln-gate-commit "has no top-level always() term" commit-no-always
+fails VG-62b vuln-gate "has no top-level always() term" gate-no-always
+fails VG-62c vuln-gate-commit "does not need bifrost-http-prep" commit-no-prep-need
+fails VG-62d vuln-gate "does not need check-skip" gate-no-skip-need
+
+# VG-63: every image build builds its own Dockerfile for its own platform from
+# the checked-out tree.
+fails VG-63 docker-build-amd64 "from the checked-out tree" image-no-context
+fails VG-63b docker-build-arm64 "from the checked-out tree" image-git-context
+fails VG-63c docker-build-amd64 "from the checked-out tree" image-other-context
+fails VG-63d docker-build-ubi9-amd64 "from the checked-out tree" image-other-file
+fails VG-63e docker-build-ubi9-arm64 "from the checked-out tree" image-other-platform
+
+# VG-67: a docker builder verifies the release commit before every image
+# build, whichever build action a step uses, and builds at least once.
+fails VG-67 docker-build-amd64 "builds before it verifies the release commit" image-build-before-pin
+fails VG-67b docker-build-arm64 "has no image build step" image-no-build
+# VG-70: an image built or pushed by a run step or another build action before
+# the verification fails too.
+fails VG-70 docker-build-amd64 "builds before it verifies the release commit" image-run-build-before-pin
+fails VG-70b docker-build-ubi9-arm64 "builds before it verifies the release commit" image-bake-before-pin
+
+# VG-69: every publisher keeps always() as a top-level AND term.
+fails VG-69 docker-manifest "its if has no top-level always() term" publisher-no-always
+
+# VG-68: no step of the gate changes what its checkout left before the scan.
+fails VG-68 vuln-gate "job 'vuln-gate' runs git checkout in step 'Use main'" gate-git-move
+fails VG-68b vuln-gate "job 'vuln-gate' runs git restore in step 'Use main sources'" gate-git-restore
+fails VG-68c vuln-gate "job 'vuln-gate' runs git checkout in step 'Use an older commit'" gate-git-option-move
+# VG-71: a pull request checkout in the gate fails like a git one.
+fails VG-71 vuln-gate "in step 'Use a pull request'" gate-gh-checkout
+
+# VG-59: the resolver and the gate run exactly in the release modes that
+# publish the gateway.
+fails VG-59 vuln-gate-commit "runs for a tests-only run" commit-on-tests-only
+fails VG-59b vuln-gate "runs for a skipped pipeline" gate-on-skipped-pipeline
+fails VG-59c vuln-gate-commit "runs for a library-only release" commit-on-library-only
+fails VG-59d vuln-gate "runs for a failed prep" gate-on-failed-prep
+fails VG-59e vuln-gate-commit "runs for a cancelled prep" commit-on-cancelled-prep
 
 fails VG-50 build-binaries-arm64 "sets up Go ['1.27.5'] but job 'vuln-gate' sets up Go 1.27.4" build-go-version
 fails VG-51 vuln-gate "has no UI placeholder step before the scan" ui-dir-only

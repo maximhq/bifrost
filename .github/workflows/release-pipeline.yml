@@ -3877,8 +3877,8 @@ jobs:
   # image builds check out exactly this commit, and a rerun of one of them
   # reuses it, so both architectures of both flavors carry the same source
   # commit in their provenance. The signers bind the index to the commit the
-  # amd64 build reports it checked out, which a re-run of this job cannot change. When this job fails the builds use the branch
-  # tip, as they would without it.
+  # amd64 build reports it checked out, which a re-run of this job cannot change. When this job fails no image is built:
+  # the checkout helper refuses an empty commit.
   release-commit:
     needs: [detect-changes, core-release, framework-release, plugins-release, bifrost-http-release]
     if: "always() && needs.detect-changes.outputs.docker-needs-release == 'true'"
