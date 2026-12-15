@@ -1662,63 +1662,33 @@ func (h *LoggingHandler) withRouterRules(filters *logstore.SearchFilters) *logst
 	return WithRouterRules(h.liveStore(), filters)
 }
 
-// WithRouterRules resolves a router filter for the log store and returns filters, for any handler
-// that filters logs by router. Logs written before model routers replaced routing rules (or by a
-// node still on that release) name a routing rule and no router, and belong to the router
-// routerOfLogged finds for the rule. So a router asked for also asks for the rules whose rows belong
-// to it. A routing rule id a caller sends (an old routing_rule_ids link or body) is read as a
-// router id, since routerOfLogged finds a router by either. An id no router takes (a router since
-// deleted, or a rule no router was made from) is matched as a rule too. A router's own id is always
-// among the rules, since a router made from a rule keeps its id; the log list reads the router
-// column alone when none of the rules' rows falls in its window. A filter of blank ids only is
-// kept as sent, so it matches no row rather than resolving to no filter. Resolving filters it
-// already resolved gives the same filters.
+// WithRouterRules expands router filters and legacy routing_rule_ids links
+// using the same ownership snapshot as rankings. Each requested ID matches
+// its own logs and the rule IDs that belong to its router. Unknown IDs still
+// match historical rows, including those of deleted routers.
+//
+// A blank-only filter must keep matching nothing. Expanding an already
+// resolved filter leaves it unchanged.
 func WithRouterRules(live *livestore.Store, filters *logstore.SearchFilters) *logstore.SearchFilters {
 	if filters == nil || (len(filters.ModelRouterIDs) == 0 && len(filters.RoutingRuleIDs) == 0) || live == nil {
 		return filters
 	}
-	routers := live.Collections.ModelRouters
-	// Collected with repeats and made unique once at the end, so a long id list costs one pass,
-	// not one scan of the list per id.
+	groups := live.Views.RouterRankingGroups()
 	asked := append(slices.Clone(filters.ModelRouterIDs), filters.RoutingRuleIDs...)
 	if !slices.ContainsFunc(asked, func(id string) bool { return strings.TrimSpace(id) != "" }) {
 		return filters
 	}
 	var rules []string
-	for _, id := range slices.Clone(asked) {
-		if r, ok := routerOfLogged(routers, id); ok {
-			asked = append(asked, r.Router.ID)
-			rules = append(rules, routingRulesLoggedAs(routers, r)...)
+	for _, id := range asked {
+		if owner, ids := groups.Resolve(id); len(ids) > 0 {
+			asked = append(asked, owner)
+			rules = append(rules, ids...)
 		} else {
 			rules = append(rules, id)
 		}
 	}
 	filters.ModelRouterIDs, filters.RoutingRuleIDs = uniqueTrimmed(asked), uniqueTrimmed(rules)
 	return filters
-}
-
-// routerOfLogged returns the model router a log's router-or-rule id (logstore.ModelRouterOrRuleID)
-// belongs to: the router with that id, else the router made from the routing rule with that id, the
-// lowest id when the rule was split. ok is false when neither exists.
-func routerOfLogged(routers *livestore.Collection[registry.ModelRouter], id string) (*registry.ModelRouter, bool) {
-	if r, ok := routers.Get(id); ok {
-		return r, true
-	}
-	return routers.GetBy(registry.ModelRouterByRoutingRule, id)
-}
-
-// routingRulesLoggedAs returns the routing rules whose logged rows belong to r by routerOfLogged:
-// each rule in its meta that no other router takes first, and its own id, since a rule's rows go
-// with the router that has the rule's id whether or not that router was made from it.
-func routingRulesLoggedAs(routers *livestore.Collection[registry.ModelRouter], r *registry.ModelRouter) []string {
-	candidates := append(slices.Clone(registry.ModelRouterRoutingRules(r)), r.Router.ID)
-	var rules []string
-	for _, rule := range candidates {
-		if owner, ok := routerOfLogged(routers, rule); ok && owner.Router.ID == r.Router.ID {
-			rules = append(rules, rule)
-		}
-	}
-	return uniqueTrimmed(rules)
 }
 
 // parseComplexityFilters extracts the structured complexity and model routing
@@ -2417,7 +2387,7 @@ func (h *LoggingHandler) liveStore() *livestore.Store {
 
 // currentModelRouterNames lists each model router the logs name once, under its
 // current name, with a routing rule's rows (from before model routers replaced
-// them) listed under the router they belong to (routerOfLogged). One no router
+// them) listed under the router they belong to. One no router
 // takes keeps the name it was last logged under, marked as deleted, so its logs
 // can still be filtered. Without a live store the logged names stay as they are.
 func currentModelRouterNames(live *livestore.Store, logged []logging.KeyPair) []logging.KeyPair {
@@ -2425,10 +2395,12 @@ func currentModelRouterNames(live *livestore.Store, logged []logging.KeyPair) []
 		return logged
 	}
 	routers := live.Collections.ModelRouters
+	groups := live.Views.RouterRankingGroups()
 	listed := make(map[string]struct{}, len(logged))
 	current := make([]logging.KeyPair, 0, len(logged))
 	for _, pair := range logged {
-		if r, ok := routerOfLogged(routers, pair.ID); ok {
+		owner, _ := groups.Resolve(pair.ID)
+		if r, ok := routers.Get(owner); ok {
 			pair = logging.KeyPair{ID: r.Router.ID, Name: r.Router.Name}
 		} else {
 			pair.Name += " (deleted)"
@@ -2444,7 +2416,7 @@ func currentModelRouterNames(live *livestore.Store, logged []logging.KeyPair) []
 
 // readRuleRowAsRouter shows a log written before model routers replaced routing
 // rules, which stores its rule and no router, under the router its rule's rows
-// belong to (routerOfLogged), so the row links to that router. Like every other
+// belong to, so the row links to that router. Like every other
 // name a log row shows, the router's is the one logged with the request: the
 // rule's. A rule no router takes, or a read without a live store, shows the
 // rule's id. A row a router took is left as logged. It sets the router fields
@@ -2459,9 +2431,7 @@ func readRuleRowAsRouter(live *livestore.Store, log *logstore.Log) {
 		name = *log.RoutingRuleName
 	}
 	if live != nil {
-		if r, ok := routerOfLogged(live.Collections.ModelRouters, id); ok {
-			id = r.Router.ID
-		}
+		id, _ = live.Views.RouterRankingGroups().Resolve(id)
 	}
 	log.ModelRouterID, log.ModelRouterName = &id, &name
 }
@@ -2475,17 +2445,7 @@ func rankModelRouters(ctx context.Context, manager logging.LogManager, live *liv
 		return manager.GetDimensionRankings(ctx, filters, dimension)
 	}
 	routers := live.Collections.ModelRouters
-	groups := make(logstore.RouterRankingGroups)
-	routers.Range(func(r *registry.ModelRouter) bool {
-		rules := registry.ModelRouterRoutingRules(r)
-		if len(rules) == 0 || len(rules) == 1 && rules[0] == r.Router.ID {
-			return true
-		}
-		if ids := routingRulesLoggedAs(routers, r); len(ids) > 1 {
-			groups.Add(r.Router.ID, ids)
-		}
-		return true
-	})
+	groups := live.Views.RouterRankingGroups()
 	query := filters
 	if len(groups) > 0 {
 		ctx = logstore.WithRouterRankingGroups(ctx, groups)

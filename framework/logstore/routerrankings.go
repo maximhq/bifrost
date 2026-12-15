@@ -30,6 +30,15 @@ func (groups RouterRankingGroups) Add(router string, ids []string) {
 	}
 }
 
+// Resolve returns the current router and its shared, read-only list of
+// logged IDs. A standalone or unknown ID maps to itself with no extra IDs.
+func (groups RouterRankingGroups) Resolve(id string) (string, []string) {
+	if group, ok := groups[id]; ok {
+		return group.owner, group.ids
+	}
+	return id, nil
+}
+
 // WithRouterRankingGroups keeps the ownership snapshot on the same scoped
 // read as the ranking. The caller applies its limit after grouping.
 func WithRouterRankingGroups(ctx context.Context, groups RouterRankingGroups) context.Context {

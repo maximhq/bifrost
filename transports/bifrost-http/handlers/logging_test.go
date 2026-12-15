@@ -20,6 +20,8 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/queryscope"
 	"github.com/maximhq/bifrost/framework/sidekiq"
@@ -2923,4 +2925,48 @@ func TestRouterRankingIncludesPreviousOnlyRules(t *testing.T) {
 	visible := rank(scoped)
 	require.Len(t, visible.Rankings, 1)
 	require.Zero(t, visible.Rankings[0].Trend.RequestsTrend, "the previous period respects the same dimension scope")
+}
+
+func TestRouterRankingKeepsStoreLimitWithoutMergedIDs(t *testing.T) {
+	live, err := livestore.New()
+	require.NoError(t, err)
+	t.Cleanup(live.Close)
+	router := &registry.ModelRouter{Router: configstore.ModelRouter{
+		ID: "support", Meta: &tables.ModelRouterMeta{RoutingRuleIDs: []string{"support"}},
+	}}
+	require.NoError(t, live.LoadRecords(t.Context(), []livestore.Record{livestore.Rec(live.Collections.ModelRouters, router)}))
+	mgr := &dashboardLogManager{}
+	filters := &logstore.SearchFilters{RankingLimit: schemas.Ptr(3)}
+	_, err = rankModelRouters(t.Context(), mgr, live, filters)
+	require.NoError(t, err)
+	require.Equal(t, filters.RankingLimit, mgr.lastRankingFilters.RankingLimit)
+}
+
+// BenchmarkRankModelRouters isolates the work around the log manager. The
+// manager returns no rows so the benchmark excludes SQL and result handling.
+func BenchmarkRankModelRouters(b *testing.B) {
+	for _, merged := range []bool{false, true} {
+		b.Run(fmt.Sprintf("merged=%t", merged), func(b *testing.B) {
+			live, err := livestore.New()
+			require.NoError(b, err)
+			defer live.Close()
+			var records []livestore.Record
+			for i := range 1000 {
+				r := configstore.ModelRouter{ID: fmt.Sprintf("router-%d", i)}
+				if merged && i == 0 {
+					r.Meta = &tables.ModelRouterMeta{RoutingRuleIDs: []string{r.ID, "old-rule"}}
+				}
+				records = append(records, livestore.Rec(live.Collections.ModelRouters, &registry.ModelRouter{Router: r}))
+			}
+			ctx := b.Context()
+			require.NoError(b, live.LoadRecords(ctx, records))
+			mgr, filters := &dashboardLogManager{}, &logstore.SearchFilters{}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := rankModelRouters(ctx, mgr, live, filters); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
