@@ -379235,6 +379235,177 @@
           }
         }
       ]
+    },
+    {
+      "name": "496. Prefill progress frames reach the client before answer content on return_progress (PR #11301) (prompt-progress-stream)",
+      "description": "Local fixture regression, no live provider calls. Start tests/e2e/api/runners/provider-error-fixture.mjs, start an isolated gateway on tests/e2e/api/provider_config/provider-error-fixture.config.json (openai base_url -> the fixture, max_retries 0), and run with providerErrorFixture=1; every case is skipped otherwise. Upstreams that report live prefill progress (the llama.cpp/vLLM convention, served by mlx-serve) interleave prompt_progress frames - an empty choices array beside the top-level {total,cache,processed,time_ms} object - while the prompt forwards, opt-in via return_progress. Before PR #11301 the gateway never forwarded the flag, dropped the frames in the chat-stream rebuild's choiceless skip, withheld them behind the OpenAI-family startup preamble hold until the first content token (collapsing a whole prefill into one burst at commit, headers included), and re-marshal lost the typed field. The fixture answers model upstream-progress-stream: with return_progress it leads with two prompt_progress frames before the first content delta; without the flag it reports no progress at all. 496.1 is the regression guard - red before the PR (frames absent or burst-at-end), green after (present, empty-choices convention intact, strictly before the first content delta). 496.2 is the inertness control: the same model without the flag yields zero prompt_progress frames, so the feature cannot leak onto traffic that never asked for it. Arrival timing is deliberately not claimed here: newman buffers the completed body, so these cases pin wire contract, payload shape and body order - incremental arrival is pinned by the Go tests TestChatStreamProgressFramesRecordTiming (delayed fixture server; receive-time wall-clock gap through the provider loop) and TestIsAzureChatStreamPreamblePromptProgressCommits (a progress frame commits the startup hold where it arrives).",
+      "item": [
+        {
+          "name": "496.1 openai/upstream-progress-stream /v1/chat/completions streaming - prompt_progress frames precede the first content delta - #11301",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('496.1 streaming request succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.test('496.1 SSE content type', function () {",
+                  "  var ct = pm.response.headers.get('content-type') || '';",
+                  "  pm.expect(ct, 'expected SSE, got ' + ct).to.include('text/event-stream');",
+                  "});",
+                  "var frames = [];",
+                  "(pm.response.text() || '').split('\\n').forEach(function (l) {",
+                  "  if (l.indexOf('data: ') !== 0) { return; }",
+                  "  var p = l.slice(6).trim();",
+                  "  if (!p.length || p === '[DONE]') { return; }",
+                  "  try { frames.push(JSON.parse(p)); } catch (e) { frames.push({ __unparseable: p }); }",
+                  "});",
+                  "pm.test('496.1 every SSE frame parses', function () {",
+                  "  var bad = frames.filter(function (f) { return f.__unparseable; });",
+                  "  pm.expect(bad.length, 'unparseable frames: ' + JSON.stringify(bad)).to.equal(0);",
+                  "});",
+                  "pm.test('496.1 prompt_progress frames survived the gateway', function () {",
+                  "  var prog = frames.filter(function (f) { return f.prompt_progress; });",
+                  "  pm.expect(prog.length, 'no prompt_progress frames in: ' + pm.response.text()).to.be.at.least(1);",
+                  "  prog.forEach(function (f) {",
+                  "    pm.expect(f.choices, 'progress frame grew choices').to.have.length(0);",
+                  "    pm.expect(f.prompt_progress.total, 'total missing').to.be.a('number');",
+                  "    pm.expect(f.prompt_progress.processed, 'processed missing').to.be.a('number');",
+                  "    pm.expect(f.prompt_progress.time_ms, 'time_ms missing').to.be.a('number');",
+                  "  });",
+                  "});",
+                  "pm.test('496.1 progress precedes the first content delta', function () {",
+                  "  var firstProg = -1, firstContent = -1;",
+                  "  frames.forEach(function (f, i) {",
+                  "    if (firstProg < 0 && f.prompt_progress) { firstProg = i; }",
+                  "    var d = f.choices && f.choices[0] && f.choices[0].delta;",
+                  "    if (firstContent < 0 && d && typeof d.content === 'string' && d.content.length > 0) { firstContent = i; }",
+                  "  });",
+                  "  pm.expect(firstProg, 'no progress frame').to.be.at.least(0);",
+                  "  pm.expect(firstContent, 'no content delta').to.be.at.least(0);",
+                  "  pm.expect(firstProg, 'progress arrived after content').to.be.below(firstContent);",
+                  "});",
+                  "pm.test('496.1 stream terminated with [DONE]', function () {",
+                  "  pm.expect(pm.response.text() || '', 'missing [DONE]').to.include('data: [DONE]');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "header": [],
+              "raw": "{\n  \"model\": \"openai/upstream-progress-stream\",\n  \"stream\": true,\n  \"return_progress\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "496.2 openai/upstream-progress-stream /v1/chat/completions control - no prompt_progress without return_progress - #11301",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('496.2 control request succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var frames = [];",
+                  "(pm.response.text() || '').split('\\n').forEach(function (l) {",
+                  "  if (l.indexOf('data: ') !== 0) { return; }",
+                  "  var p = l.slice(6).trim();",
+                  "  if (!p.length || p === '[DONE]') { return; }",
+                  "  try { frames.push(JSON.parse(p)); } catch (e) { frames.push({ __unparseable: p }); }",
+                  "});",
+                  "pm.test('496.2 every SSE frame parses', function () {",
+                  "  var bad = frames.filter(function (f) { return f.__unparseable; });",
+                  "  pm.expect(bad.length, 'unparseable frames: ' + JSON.stringify(bad)).to.equal(0);",
+                  "});",
+                  "pm.test('496.2 no prompt_progress without return_progress', function () {",
+                  "  var prog = frames.filter(function (f) { return f.prompt_progress; });",
+                  "  pm.expect(prog.length, 'progress leaked into an unflagged stream: ' + pm.response.text()).to.equal(0);",
+                  "});",
+                  "pm.test('496.2 the answer still arrives', function () {",
+                  "  var sawContent = frames.some(function (f) { var d = f.choices && f.choices[0] && f.choices[0].delta; return d && d.content === 'hello'; });",
+                  "  pm.expect(sawContent, 'missing content in: ' + pm.response.text()).to.equal(true);",
+                  "});",
+                  "pm.test('496.2 stream terminated with [DONE]', function () {",
+                  "  pm.expect(pm.response.text() || '', 'missing [DONE]').to.include('data: [DONE]');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "header": [],
+              "raw": "{\n  \"model\": \"openai/upstream-progress-stream\",\n  \"stream\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

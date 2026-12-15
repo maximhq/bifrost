@@ -337,6 +337,57 @@ func BenchmarkHandleOpenAIChatCompletionStreaming(b *testing.B) {
 	}
 }
 
+// BenchmarkHandleOpenAIChatCompletionStreamingWithProgress is the progress-enabled
+// companion to the control above: eight prompt_progress frames (the llama.cpp/vLLM
+// convention - an empty choices array beside the top-level object) precede the
+// content frame, exercising the choiceless-forwarding branch of the streaming
+// loop - chunk-index assignment, Latency bookkeeping, verbatim passthrough. The
+// server mirrors the control's write/flush shape exactly (one flush for the
+// answer frames, one for [DONE]), so the delta against the control isolates the
+// eight progress frames' processing cost rather than syscall counts.
+func BenchmarkHandleOpenAIChatCompletionStreamingWithProgress(b *testing.B) {
+	stop := "stop"
+	contentFrame := []byte(chatChunk("hello", nil) + chatChunk("", &stop))
+	doneFrame := []byte("data: [DONE]\n\n")
+	progressLine := `data: {"id":"cmpl-bench","object":"chat.completion.chunk","created":1,"model":"repro-model","choices":[],"prompt_progress":{"total":100,"cache":0,"processed":96,"time_ms":400}}` + "\n\n"
+	var head []byte
+	for i := 0; i < 8; i++ {
+		head = append(head, progressLine...)
+	}
+	head = append(head, contentFrame...)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		_, _ = w.Write(head)
+		flusher.Flush()
+		_, _ = w.Write(doneFrame)
+		flusher.Flush()
+	}))
+	b.Cleanup(srv.Close)
+
+	client := newBenchOpenAIStreamingClient()
+	req := basicChatRequest()
+
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		stream, bifrostErr := HandleOpenAIChatCompletionStreaming(
+			ctx, client, srv.URL, req, nil, nil, 30,
+			false, false, schemas.OpenAI, passthroughPostHook,
+			nil, nil, nil, nil, nil, nil, testNoopLogger{}, nil,
+		)
+		if bifrostErr != nil {
+			b.Fatalf("stream setup failed: %v", bifrostErr)
+		}
+		for chunk := range stream {
+			if chunk != nil && chunk.BifrostError != nil {
+				b.Fatalf("stream chunk error: %v", chunk.BifrostError)
+			}
+		}
+	}
+}
+
 // BenchmarkHandleOpenAITextCompletionStreaming measures sequential text-completion
 // SSE streams ending with data: [DONE] over a shared streaming client.
 func BenchmarkHandleOpenAITextCompletionStreaming(b *testing.B) {
