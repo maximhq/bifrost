@@ -857,6 +857,26 @@ func (a wsRoutingAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClien
 	return nil, nil
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a wsRoutingAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a wsRoutingAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a wsRoutingAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a wsRoutingAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // routingChainPlugin rewrites the provider like two routing rules, A -> B and B -> C, with
 // A = OpenAI, B = OpenRouter and C = xAI, and counts how often its PreRequestHook runs.
 type routingChainPlugin struct{ preRequestCalls atomic.Int32 }
@@ -985,11 +1005,11 @@ func TestResponsesWSBridgeDispatchesARequestAHookReplaced(t *testing.T) {
 	assert.Zero(t, openAIHits.Load(), "the original provider must not be called")
 }
 
-// TestResponsesWSRoutesTheNativePath checks that a routing rule applies to a bare model name on
-// the native WebSocket path: the name parses to OpenAI, and the rule moves the turn to a custom
-// provider on the OpenAI base type, which also speaks native WebSocket. The rule matches on a query parameter
-// of the upgrade request and on the websocket_responses request type, and the target provider
-// disables store. The upstream response.create must reach the target over its native socket with
+// TestResponsesWSRoutesTheNativePath checks that a conditional router applies to a bare model name
+// on the native WebSocket path: the name parses to OpenAI, and the router moves the turn to a
+// custom provider on the OpenAI base type, which also speaks native WebSocket. Its condition
+// matches on a query parameter of the upgrade request and on the websocket_responses request type,
+// and the target provider disables store. The upstream response.create must reach the target over its native socket with
 // the routed model and store=false. Without the query parameter the turn stays on OpenAI.
 func TestResponsesWSRoutesTheNativePath(t *testing.T) {
 	const gateway = schemas.ModelProvider("ws-team-gateway")
@@ -1002,21 +1022,29 @@ func TestResponsesWSRoutesTheNativePath(t *testing.T) {
 		t.Cleanup(openAISrv.Close)
 		t.Cleanup(teamSrv.Close)
 
-		ruleStore, err := rules.NewTestRules(context.Background(), t.TempDir(), rules.NewMockLogger())
+		ctx := context.Background()
+		stores, err := rules.NewTestStores(ctx, t.TempDir(), rules.NewMockLogger())
 		require.NoError(t, err)
-		t.Cleanup(ruleStore.Close)
-		require.NoError(t, ruleStore.Put(context.Background(), &configstoreTables.TableRoutingRule{
-			ID:            "ws-team",
-			Name:          "Team gateway",
-			CelExpression: `params["team"] == "gateway" && request_type == "websocket_responses"`,
-			Targets: []configstoreTables.TableRoutingTarget{
+		t.Cleanup(stores.Close)
+		router, err := routing.Init(ctx, nil, rules.NewMockLogger(), nil, stores.Live(), routing.NewMockGovernance())
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, router.Cleanup()) })
+		require.NoError(t, stores.SaveModelRouter(ctx, &configstore.ModelRouter{
+			ID:   "ws-team",
+			Name: "Team gateway",
+			Mode: configstoreTables.ModelRouterModeConditional,
+			Targets: []configstoreTables.TableModelRouterTarget{
 				{Provider: schemas.Ptr(string(gateway)), Model: schemas.Ptr("gpt-5.5-team"), Weight: 1.0},
 			},
-			Enabled: schemas.Ptr(true),
-			Scope:   "global",
+			Routing: &configstore.ModelRouterRouting{
+				Enabled:       true,
+				Scope:         "global",
+				CelExpression: `params["team"] == "gateway" && request_type == "websocket_responses"`,
+			},
 		}))
-		router, err := routing.InitFromStore(context.Background(), nil, rules.NewMockLogger(), nil, ruleStore.Store, routing.NewMockGovernance())
-		require.NoError(t, err)
+		record, ok := stores.Live().Collections.ModelRouters.Get("ws-team")
+		require.True(t, ok)
+		require.NoError(t, router.ReloadModelRouter(&record.Router))
 
 		h, session, relayed := newWSResponsesHarness(t,
 			wsRoutingAccount{
@@ -1039,7 +1067,7 @@ func TestResponsesWSRoutesTheNativePath(t *testing.T) {
 
 	const event = `{"type":"response.create","model":"gpt-5.5","input":"hello"}`
 
-	t.Run("rule matches the upgrade query", func(t *testing.T) {
+	t.Run("condition matches the upgrade query", func(t *testing.T) {
 		h, session, relayed, setup, openAI, team := newRoutedHarness(t, "http://bifrost.test/v1/responses?Team=gateway")
 		h.handleResponseCreate(session, setup, []byte(event))
 		msg := awaitTerminalWSMessage(t, relayed)
@@ -1067,7 +1095,7 @@ func TestResponsesWSRoutesTheNativePath(t *testing.T) {
 		assert.Empty(t, openAI.httpBodies, "OpenAI was routed away")
 	})
 
-	t.Run("rule does not match without the query", func(t *testing.T) {
+	t.Run("condition does not match without the query", func(t *testing.T) {
 		h, session, relayed, setup, openAI, team := newRoutedHarness(t, "http://bifrost.test/v1/responses")
 		h.handleResponseCreate(session, setup, []byte(event))
 		msg := awaitTerminalWSMessage(t, relayed)
