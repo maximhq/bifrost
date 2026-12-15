@@ -40807,7 +40807,7 @@
             }
           },
           "500": {
-            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
+            "description": "Pricing or model parameters failed to sync. Bifrost keeps any committed rows.\nIf `error.code` is `saved_not_applied`, Bifrost saved the prices but could\nnot reload them into memory. The gateway may still serve the previous prices.\n",
             "content": {
               "application/json": {
                 "schema": {

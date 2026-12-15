@@ -246,12 +246,14 @@ def test_force_sync_pricing_errors():
     operation = load(PATHS_DIR / "config.yaml")["force-sync-pricing"]["post"]
     response = operation["responses"]["500"]
     assert response.get("$ref") == "../../openapi.yaml#/components/responses/SavedNotApplied", response
+    description = response.get("description", "")
+    assert "pricing" in description.lower() and "saved_not_applied" in description, response
     for filename in ("openapi.json", "openapi-oss.json"):
         bundle = json.loads((HERE / filename).read_text(encoding="utf-8"))
         post = bundle["paths"]["/api/pricing/force-sync"]["post"]
         response = post["responses"]["500"]
-        assert response == bundle["components"]["responses"]["SavedNotApplied"], filename
-        assert "saved_not_applied" in response["description"], filename
+        shared = bundle["components"]["responses"]["SavedNotApplied"]
+        assert response == {**shared, "description": description}, filename
         assert "failed to force pricing sync" in post["description"], filename
 
 

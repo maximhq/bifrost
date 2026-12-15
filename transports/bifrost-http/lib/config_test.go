@@ -21855,6 +21855,49 @@ func TestResolveFrameworkPricingConfig(t *testing.T) {
 		require.Equal(t, defaultSyncSeconds, *normalizedModelCatalog.PricingSyncInterval)
 	})
 
+	t.Run("first hash for an unresolved pricing URL preserves API edits", func(t *testing.T) {
+		const name = "BIFROST_TEST_LEGACY_PRICING_MIRROR"
+		t.Setenv(name, "")
+		require.NoError(t, os.Unsetenv(name))
+		for _, seconds := range []int64{7200, 0} {
+			file := &framework.FrameworkConfig{Pricing: &modelcatalog.Config{
+				PricingURL: new("env." + name), PricingSyncInterval: &seconds,
+				ModelParametersURL: new("https://file.example.com/params.json"),
+			}}
+			// The old resolver stored no hash while the environment variable was missing.
+			db, _, _ := ResolveFrameworkPricingConfig(nil, nil)
+			db.PricingURL, db.PricingURLPublicOnly = &dbURL, true
+			db.ModelParametersURL, db.ModelParametersURLPublicOnly = new("https://api.example.com/params.json"), true
+			db.PricingSyncInterval = new(int64(14400))
+			require.Empty(t, db.ConfigHash)
+
+			row, catalog, save := ResolveFrameworkPricingConfig(db, file)
+			require.True(t, save, "persist the first digest even if only the digest changed")
+			require.NotEmpty(t, row.ConfigHash)
+			want := int64(14400)
+			if seconds == 0 {
+				want = 0
+			}
+			require.Equal(t, want, *row.PricingSyncInterval)
+			require.Equal(t, want, *catalog.PricingSyncInterval)
+			require.Equal(t, dbURL, *catalog.PricingURL)
+			require.True(t, catalog.PricingURLPublicOnly)
+			require.Equal(t, db.ModelParametersURL, catalog.ModelParametersURL)
+			require.True(t, catalog.ModelParametersURLPublicOnly)
+
+			row.PricingSyncInterval = &dbSyncSeconds
+			_, catalog, save = ResolveFrameworkPricingConfig(row, file)
+			require.False(t, save)
+			require.Equal(t, dbSyncSeconds, *catalog.PricingSyncInterval)
+
+			file.Pricing.PricingSyncInterval = new(int64(10800))
+			changed, catalog, save := ResolveFrameworkPricingConfig(row, file)
+			require.True(t, save)
+			require.NotEqual(t, row.ConfigHash, changed.ConfigHash)
+			require.Equal(t, int64(10800), *catalog.PricingSyncInterval)
+		}
+	})
+
 	t.Run("unresolved pricing URL does not hide an explicit interval", func(t *testing.T) {
 		const name = "BIFROST_TEST_MISSING_PRICING_MIRROR"
 		t.Setenv(name, "")
@@ -21883,6 +21926,16 @@ func TestResolveFrameworkPricingConfig(t *testing.T) {
 			require.Equal(t, int64(14400), *catalog.PricingSyncInterval)
 			require.Equal(t, dbURL, *catalog.PricingURL)
 			require.True(t, catalog.PricingURLPublicOnly)
+
+			t.Run(fmt.Sprintf("environment resolves with interval %d", seconds), func(t *testing.T) {
+				t.Setenv(name, fileURL)
+				resolved, catalog, save := ResolveFrameworkPricingConfig(next, file)
+				require.True(t, save)
+				require.NotEqual(t, next.ConfigHash, resolved.ConfigHash)
+				require.Equal(t, fileURL, *catalog.PricingURL)
+				require.False(t, catalog.PricingURLPublicOnly)
+				require.Equal(t, seconds, *catalog.PricingSyncInterval)
+			})
 		}
 	})
 

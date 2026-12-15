@@ -7178,10 +7178,16 @@ func ResolveFrameworkPricingConfig(
 	}
 
 	hashChanged := fileHash != "" && fileHash != storedHash
-	fileChanged := hashChanged && !legacyZero
+	// The old resolver recorded no hash when pricing_url could not resolve.
+	// Save the first hash as a baseline and keep API edits. An explicit zero
+	// still opts out once, just as it does when upgrading the old zero hash.
+	firstUnresolvedHash := hashChanged && storedHash == "" && skipURLBackfill
+	fileChanged := hashChanged && !legacyZero && !firstUnresolvedHash
+	applyFileInterval := fileSyncSeconds != nil && (fileChanged || (hashChanged && *fileSyncSeconds == modelcatalog.PricingSyncDisabled))
 
 	if dbConfig != nil {
 		configID = dbConfig.ID
+		needsDBUpdate = firstUnresolvedHash
 
 		if dbConfig.PricingURL != nil {
 			if fileChanged && filePricingURL != nil && !skipURLBackfill {
@@ -7213,12 +7219,12 @@ func ResolveFrameworkPricingConfig(
 				needsDBUpdate = true
 			} else if val != modelcatalog.PricingSyncDisabled && val < modelcatalog.MinimumPricingSyncIntervalSec {
 				logger.Warn("pricing_sync_interval in DB is below minimum (%d seconds) — backfilling", val)
-				if !hashChanged || fileSyncSeconds == nil {
+				if !applyFileInterval {
 					clamped := modelcatalog.MinimumPricingSyncIntervalSec
 					resolvedSyncSeconds = &clamped
 				}
 				needsDBUpdate = true
-			} else if hashChanged && fileSyncSeconds != nil {
+			} else if applyFileInterval {
 				logger.Info("pricing_sync_interval from config.json overrides DB (file hash changed): file=%d db=%d seconds — updating DB", *fileSyncSeconds, val)
 				needsDBUpdate = true
 			} else {

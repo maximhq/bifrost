@@ -23,6 +23,20 @@ func TestAuditSnapshotRawMessagePassthroughWithoutDropFields(t *testing.T) {
 	}
 }
 
+func TestAuditRecordKeyDoesNotCollideWithString(t *testing.T) {
+	ctx := &fasthttp.RequestCtx{}
+	const otherKey = "bifrost-audit-changes"
+	ctx.SetUserValue(otherKey, "unrelated")
+	RecordAuditChange(ctx, "pricing.synced", "pricing", "pricing", "Pricing", nil, nil)
+	if ctx.UserValue(otherKey) != "unrelated" {
+		t.Fatal("audit record overwrote a string key with the same spelling")
+	}
+	changes, _ := ctx.Value(configstore.AuditChangesUserValueKey).([]configstore.AuditChange)
+	if len(changes) != 1 || changes[0].EventName != "pricing.synced" {
+		t.Fatalf("unexpected audit changes: %+v", changes)
+	}
+}
+
 func TestAuditRecordSetAfterAndDiscard(t *testing.T) {
 	ctx := &fasthttp.RequestCtx{}
 	first := RecordAuditChange(ctx, "team.created", "team", "t1", "Team", nil, map[string]any{"name": "as written"})

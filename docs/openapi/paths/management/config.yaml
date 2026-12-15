@@ -247,6 +247,10 @@ force-sync-pricing:
               $ref: '../../schemas/management/common.yaml#/SuccessResponse'
       '500':
         $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
+        description: |
+          Pricing or model parameters failed to sync. Bifrost keeps any committed rows.
+          If `error.code` is `saved_not_applied`, Bifrost saved the prices but could
+          not reload them into memory. The gateway may still serve the previous prices.
       '503':
         description: Config store not available
         content:
