@@ -379235,6 +379235,221 @@
           }
         }
       ]
+    },
+    {
+      "name": "496. OpenAI multipart image edits forward moderation and complexity (multipart edit params)",
+      "description": "OpenAI image edits sent as multipart uploads dropped moderation and complexity. /v1/images/edits collects unknown multipart fields into ExtraParams, but the OpenAI provider rebuilt the multipart request from typed fields only, so neither value reached OpenAI and the edit ran with OpenAI's defaults. The OpenAI provider now writes string-valued moderation and complexity from ExtraParams into the multipart request and leaves value checks to OpenAI. Each case sends an invalid value: before the fix OpenAI never saw it and returned an edited image (200); after the fix OpenAI rejects it with a 400 that names the field, so no image is generated. The streaming case pins the same writer on the streaming edit path. Run with FEATURE=\"multipart edit params\".",
+      "item": [
+        {
+          "name": "[EXPECT-4XX] openai/gpt-image-2 /v1/images/edits multipart invalid moderation is rejected by OpenAI - multipart edit params",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('OpenAI received the invalid moderation value and rejected it', function () {",
+                  "  pm.expect(pm.response.code, 'moderation was not forwarded to OpenAI: ' + raw.slice(0, 400)).to.equal(400);",
+                  "  pm.expect(raw, 'rejection does not name moderation: ' + raw.slice(0, 400)).to.include('moderation');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "model",
+                  "value": "openai/gpt-image-2",
+                  "type": "text"
+                },
+                {
+                  "key": "prompt",
+                  "value": "make the background a deep blue",
+                  "type": "text"
+                },
+                {
+                  "key": "quality",
+                  "value": "low",
+                  "type": "text"
+                },
+                {
+                  "key": "size",
+                  "value": "1024x1024",
+                  "type": "text"
+                },
+                {
+                  "key": "moderation",
+                  "value": "not-a-level",
+                  "type": "text"
+                },
+                {
+                  "key": "image",
+                  "src": "tests/e2e/api/fixtures/sample.png",
+                  "type": "file"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/images/edits",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "images",
+                "edits"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-4XX] openai/gpt-image-2 /v1/images/edits multipart invalid complexity is rejected by OpenAI - multipart edit params",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('OpenAI received the invalid complexity value and rejected it', function () {",
+                  "  pm.expect(pm.response.code, 'complexity was not forwarded to OpenAI: ' + raw.slice(0, 400)).to.equal(400);",
+                  "  pm.expect(raw, 'rejection does not name complexity: ' + raw.slice(0, 400)).to.include('complexity');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "model",
+                  "value": "openai/gpt-image-2",
+                  "type": "text"
+                },
+                {
+                  "key": "prompt",
+                  "value": "make the background a deep blue",
+                  "type": "text"
+                },
+                {
+                  "key": "quality",
+                  "value": "low",
+                  "type": "text"
+                },
+                {
+                  "key": "size",
+                  "value": "1024x1024",
+                  "type": "text"
+                },
+                {
+                  "key": "complexity",
+                  "value": "not-a-level",
+                  "type": "text"
+                },
+                {
+                  "key": "image",
+                  "src": "tests/e2e/api/fixtures/sample.png",
+                  "type": "file"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/images/edits",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "images",
+                "edits"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-4XX] openai/gpt-image-2 /v1/images/edits multipart streaming invalid moderation is rejected by OpenAI - multipart edit params",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('OpenAI received the invalid moderation value and rejected it', function () {",
+                  "  pm.expect(pm.response.code, 'moderation was not forwarded to OpenAI: ' + raw.slice(0, 400)).to.equal(400);",
+                  "  pm.expect(raw, 'rejection does not name moderation: ' + raw.slice(0, 400)).to.include('moderation');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "model",
+                  "value": "openai/gpt-image-2",
+                  "type": "text"
+                },
+                {
+                  "key": "prompt",
+                  "value": "make the background a deep blue",
+                  "type": "text"
+                },
+                {
+                  "key": "quality",
+                  "value": "low",
+                  "type": "text"
+                },
+                {
+                  "key": "size",
+                  "value": "1024x1024",
+                  "type": "text"
+                },
+                {
+                  "key": "stream",
+                  "value": "true",
+                  "type": "text"
+                },
+                {
+                  "key": "moderation",
+                  "value": "not-a-level",
+                  "type": "text"
+                },
+                {
+                  "key": "image",
+                  "src": "tests/e2e/api/fixtures/sample.png",
+                  "type": "file"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/images/edits",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "images",
+                "edits"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

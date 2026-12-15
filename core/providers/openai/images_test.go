@@ -97,6 +97,27 @@ func TestImageEditBytesOnlyStaysMultipart(t *testing.T) {
 	assert.True(t, strings.HasPrefix(got.contentType, "multipart/form-data"), "content-type = %q", got.contentType)
 }
 
+func TestImageEditMultipartForwardsModerationAndComplexity(t *testing.T) {
+	server, got := newImageEditCaptureServer(t, http.StatusOK, `{"created":1,"data":[{"b64_json":"aGk="}]}`)
+	provider := NewOpenAIProvider(&schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL}}, testNoopLogger{})
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	_, bifrostErr := provider.ImageEdit(ctx, schemas.Key{Value: *schemas.NewSecretVar("test-key")}, &schemas.BifrostImageEditRequest{
+		Model: "gpt-image-2",
+		Input: &schemas.ImageEditInput{Prompt: "make it blue", Images: []schemas.ImageInput{{Image: pngBytes}}},
+		Params: &schemas.ImageEditParameters{ExtraParams: map[string]any{
+			"moderation": "low",
+			"complexity": "medium",
+			"unrelated":  "not forwarded",
+		}},
+	})
+	require.Nil(t, bifrostErr)
+	require.True(t, strings.HasPrefix(got.contentType, "multipart/form-data"), "content-type = %q", got.contentType)
+	assert.Equal(t, "low", multipartFieldValue(t, got.contentType, got.body, "moderation"))
+	assert.Equal(t, "medium", multipartFieldValue(t, got.contentType, got.body, "complexity"))
+	assert.Empty(t, multipartFieldValue(t, got.contentType, got.body, "unrelated"))
+}
+
 // The streaming edit shares the same switch and carries stream:true in the JSON body.
 func TestImageEditStreamURLReferenceSendsJSONBody(t *testing.T) {
 	server, got := newImageEditCaptureServer(t, http.StatusBadRequest, `{"error":{"message":"stop here","type":"invalid_request_error"}}`)

@@ -270,6 +270,16 @@ func parseImageEditFormDataBodyFromRequest(writer *multipart.Writer, openaiReq *
 		}
 	}
 
+	if providerName == schemas.OpenAI {
+		for _, key := range []string{"moderation", "complexity"} {
+			if value, ok := openaiReq.ExtraParams[key].(string); ok && value != "" {
+				if err := writer.WriteField(key, value); err != nil {
+					return providerUtils.NewBifrostOperationError(fmt.Sprintf("failed to write %s field", key), err)
+				}
+			}
+		}
+	}
+
 	// Add image[] fields (one for each image)
 	for i, imageInput := range openaiReq.Input.Images {
 		fieldName := "image[]"
