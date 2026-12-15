@@ -130,3 +130,35 @@ func TestRequestToolsAreLoggedOnceInParams(t *testing.T) {
 		})
 	}
 }
+
+// BenchmarkCaptureRequestTools measures the synchronous request-capture work, excluding
+// async serialization and storage. Synthetic fixtures cover the common tool-free case
+// and a 12-tool agent request, on all three paths that previously copied the tools.
+func BenchmarkCaptureRequestTools(b *testing.B) {
+	for _, count := range []int{0, 12} {
+		tools := make([]schemas.ResponsesTool, count)
+		for i := range tools {
+			tools[i] = schemas.ResponsesTool{Type: schemas.ResponsesToolTypeFunction,
+				Name: schemas.Ptr(fmt.Sprintf("tool_%d", i)), Description: schemas.Ptr("Look up a synthetic value")}
+		}
+		response := &schemas.BifrostResponsesRequest{Params: &schemas.ResponsesParameters{Tools: tools}}
+		chat := response.ToChatRequest()
+		for _, kind := range []schemas.RequestType{schemas.ChatCompletionRequest, schemas.ResponsesRequest, schemas.RealtimeRequest} {
+			b.Run(fmt.Sprintf("%s/%d_tools", kind, count), func(b *testing.B) {
+				request := &schemas.BifrostRequest{RequestType: kind}
+				if kind == schemas.ChatCompletionRequest {
+					request.ChatRequest = chat
+				} else {
+					request.ResponsesRequest = response
+				}
+				plugin := &LoggerPlugin{}
+				initial := &InitialLogData{}
+				b.ReportAllocs()
+				b.ResetTimer()
+				for b.Loop() {
+					plugin.captureRequestInput(nil, request, initial)
+				}
+			})
+		}
+	}
+}

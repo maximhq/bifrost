@@ -392358,6 +392358,133 @@
           ]
         }
       ]
+    },
+    {
+      "name": "594. Request tools are logged once in params (single tools copy / PR #11042)",
+      "description": "Chat and Responses requests retain their function tools in params while the deprecated top-level tools field stays empty. Each case polls the persisted log row and fails on unexpected errors.",
+      "item": [
+        {
+          "name": "Logs: openai gpt-4o-mini /v1/chat/completions stores tools once in params (single tools copy)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('chat non-stream: request succeeded', function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });",
+                  "var reqId = pm.response.headers.get('x-bifrost-request-id');",
+                  "pm.test('chat non-stream: x-bifrost-request-id echoed', function () { pm.expect(reqId, 'x-bifrost-request-id header').to.be.a('string').and.not.empty; });",
+                  "// The log row is written by the batching writer (logs_store.writer.batch_interval), so poll the",
+                  "// logs API for it instead of asserting on the first read. Bounded: ten reads a second apart.",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      pm.test('tool definitions are stored once in params', function () {",
+                  "        var params = typeof j.params === 'string' ? JSON.parse(j.params) : j.params;",
+                  "        var tools = params.tools || (params.model_params || {}).tools;",
+                  "        pm.expect(tools, JSON.stringify(j)).to.have.lengthOf(1);",
+                  "        pm.expect(tools[0].name || (tools[0].function || {}).name, JSON.stringify(j)).to.equal('harness_weather');",
+                  "        pm.expect(j.tools == null || j.tools === '' || (Array.isArray(j.tools) && j.tools.length === 0), JSON.stringify(j)).to.equal(true);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (err || res.code !== 404) { pm.test('log lookup answered 200 or 404 (not written yet)', function () { pm.expect.fail('GET /api/logs/' + reqId + ' on read ' + (attempt + 1) + ': ' + (err ? String(err) : (res.code + ' ' + res.text()))); }); return; }",
+                  "    if (attempt < 10) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('chat non-stream: log row appeared', function () { pm.expect.fail('log ' + reqId + ' never appeared: ' + (err ? String(err) : (res.code + ' ' + res.text()))); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hi\"\n    }\n  ],\n  \"max_tokens\": 8,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"harness_weather\",\n        \"description\": \"Return weather for a city\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"city\": {\n              \"type\": \"string\"\n            }\n          },\n          \"required\": [\n            \"city\"\n          ]\n        }\n      }\n    }\n  ],\n  \"tool_choice\": \"none\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Logs: openai gpt-4o-mini /v1/responses stores tools once in params (single tools copy)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('responses non-stream: request succeeded', function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });",
+                  "var reqId = pm.response.headers.get('x-bifrost-request-id');",
+                  "pm.test('responses non-stream: x-bifrost-request-id echoed', function () { pm.expect(reqId, 'x-bifrost-request-id header').to.be.a('string').and.not.empty; });",
+                  "// The log row is written by the batching writer (logs_store.writer.batch_interval), so poll the",
+                  "// logs API for it instead of asserting on the first read. Bounded: ten reads a second apart.",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      pm.test('tool definitions are stored once in params', function () {",
+                  "        var params = typeof j.params === 'string' ? JSON.parse(j.params) : j.params;",
+                  "        var tools = params.tools || (params.model_params || {}).tools;",
+                  "        pm.expect(tools, JSON.stringify(j)).to.have.lengthOf(1);",
+                  "        pm.expect(tools[0].name || (tools[0].function || {}).name, JSON.stringify(j)).to.equal('harness_weather');",
+                  "        pm.expect(j.tools == null || j.tools === '' || (Array.isArray(j.tools) && j.tools.length === 0), JSON.stringify(j)).to.equal(true);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (err || res.code !== 404) { pm.test('log lookup answered 200 or 404 (not written yet)', function () { pm.expect.fail('GET /api/logs/' + reqId + ' on read ' + (attempt + 1) + ': ' + (err ? String(err) : (res.code + ' ' + res.text()))); }); return; }",
+                  "    if (attempt < 10) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('responses non-stream: log row appeared', function () { pm.expect.fail('log ' + reqId + ' never appeared: ' + (err ? String(err) : (res.code + ' ' + res.text()))); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"input\": \"Say hi\",\n  \"max_output_tokens\": 16,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"harness_weather\",\n      \"description\": \"Return weather for a city\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    }\n  ],\n  \"tool_choice\": \"none\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
