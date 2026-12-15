@@ -553,6 +553,12 @@ type ConfigStore interface {
 	UpdateRateLimitUsage(ctx context.Context, id string, tokenCurrentUsage int64, requestCurrentUsage int64, tx ...*gorm.DB) error
 	// LockBudgetsForUpdate and LockRateLimitsForUpdate lock the given rows in id order for the rest of
 	// tx, the order the usage dump writes them in. No-ops where the database has no row locks.
+	// DetachBudgets takes budgets off their owners, and off the budget_id of the listed model configs,
+	// keeping their usage, so deleting those owners leaves them.
+	DetachBudgets(ctx context.Context, ids []string, modelConfigIDs []string, tx *gorm.DB) error
+	// DetachRateLimits clears the listed owners' links to the given rate limits, so deleting those owners
+	// leaves them. owner is the owner's table model; provider configs are matched by their virtual key.
+	DetachRateLimits(ctx context.Context, ids []string, owner any, ownerIDs []string, tx *gorm.DB) error
 	// SetBudgetOwner sets a budget's owner columns to owner's and clears the others; nil detaches it.
 	// Usage and last_reset are kept.
 	SetBudgetOwner(ctx context.Context, budgetID string, owner *tables.TableBudget, tx ...*gorm.DB) error
@@ -570,6 +576,23 @@ type ConfigStore interface {
 	// ParkRowName writes a stand-in name on a row of model without its save hooks, so another row can take
 	// its name before the row's own update replaces the stand-in.
 	ParkRowName(ctx context.Context, model any, id, standIn string, tx *gorm.DB) error
+	// BudgetIDsThatExist returns the ids among ids that have a budget row.
+	BudgetIDsThatExist(ctx context.Context, ids []string, tx *gorm.DB) ([]string, error)
+	// ModelConfigIDWithShape returns the id of another model config with mc's scope, scope_id, model and
+	// provider, which their unique index would refuse mc next to, or "" when there is none.
+	ModelConfigIDWithShape(ctx context.Context, mc *tables.TableModelConfig, tx *gorm.DB) (string, error)
+	// DetachModelConfigBudgetID clears a model config's legacy budget_id, so deleting the model config
+	// leaves that budget in place.
+	DetachModelConfigBudgetID(ctx context.Context, modelConfigID string, tx *gorm.DB) error
+	// DetachProviderConfigRateLimit clears a provider config's rate_limit_id, so deleting the provider
+	// config leaves that rate limit in place.
+	DetachProviderConfigRateLimit(ctx context.Context, providerConfigID uint, tx *gorm.DB) error
+	// ClearProviderGovernance clears a provider's budget_id and rate_limit_id.
+	ClearProviderGovernance(ctx context.Context, name string, tx *gorm.DB) error
+	// ParkVirtualKeyValue writes a stand-in value on a key inside tx, so another key can take its value
+	// before the key's own update replaces the stand-in. It is stored as the row's save stores a value:
+	// encrypted when the row is, with its hash.
+	ParkVirtualKeyValue(ctx context.Context, id, standIn string, tx *gorm.DB) error
 
 	// Routing Rules CRUD
 	GetRoutingRules(ctx context.Context) ([]tables.TableRoutingRule, error)

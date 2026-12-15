@@ -6557,6 +6557,72 @@ func (s *RDBConfigStore) ParkRowName(ctx context.Context, model any, id, standIn
 	return tx.WithContext(ctx).Model(model).Where("id = ?", id).UpdateColumn("name", standIn).Error
 }
 
+// BudgetIDsThatExist returns the ids among ids that have a budget row.
+func (s *RDBConfigStore) BudgetIDsThatExist(ctx context.Context, ids []string, tx *gorm.DB) ([]string, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var existing []string
+	if err := tx.WithContext(ctx).Model(&tables.TableBudget{}).Where("id IN ?", ids).Pluck("id", &existing).Error; err != nil {
+		return nil, err
+	}
+	return existing, nil
+}
+
+// ModelConfigIDWithShape returns another model config with mc's scope, scope_id, model and provider, or "".
+// A null scope_id or provider never collides in their unique index.
+func (s *RDBConfigStore) ModelConfigIDWithShape(ctx context.Context, mc *tables.TableModelConfig, tx *gorm.DB) (string, error) {
+	if mc.ScopeID == nil || mc.Provider == nil {
+		return "", nil
+	}
+	var ids []string
+	if err := tx.WithContext(ctx).Model(&tables.TableModelConfig{}).
+		Where("scope = ? AND scope_id = ? AND model_name = ? AND provider = ? AND id <> ?", mc.Scope, *mc.ScopeID, mc.ModelName, *mc.Provider, mc.ID).
+		Limit(1).Pluck("id", &ids).Error; err != nil {
+		return "", err
+	}
+	if len(ids) == 0 {
+		return "", nil
+	}
+	return ids[0], nil
+}
+
+// DetachModelConfigBudgetID clears a model config's legacy budget_id.
+func (s *RDBConfigStore) DetachModelConfigBudgetID(ctx context.Context, modelConfigID string, tx *gorm.DB) error {
+	return tx.WithContext(ctx).Model(&tables.TableModelConfig{}).Where("id = ?", modelConfigID).UpdateColumn("budget_id", nil).Error
+}
+
+// DetachProviderConfigRateLimit clears a provider config's rate_limit_id.
+func (s *RDBConfigStore) DetachProviderConfigRateLimit(ctx context.Context, providerConfigID uint, tx *gorm.DB) error {
+	return tx.WithContext(ctx).Model(&tables.TableVirtualKeyProviderConfig{}).Where("id = ?", providerConfigID).UpdateColumn("rate_limit_id", nil).Error
+}
+
+// ClearProviderGovernance clears a provider's budget_id and rate_limit_id.
+func (s *RDBConfigStore) ClearProviderGovernance(ctx context.Context, name string, tx *gorm.DB) error {
+	return tx.WithContext(ctx).Model(&tables.TableProvider{}).Where("name = ?", name).
+		Select("budget_id", "rate_limit_id").
+		Updates(map[string]interface{}{"budget_id": nil, "rate_limit_id": nil}).Error
+}
+
+// ParkVirtualKeyValue writes a stand-in value on a key, encrypted when the row is and with its hash, so
+// reading the row back works like any other read. The stand-in matches no real value.
+func (s *RDBConfigStore) ParkVirtualKeyValue(ctx context.Context, id, standIn string, tx *gorm.DB) error {
+	var row tables.TableVirtualKey
+	if err := tx.WithContext(ctx).Select("encryption_status").First(&row, "id = ?", id).Error; err != nil {
+		return err
+	}
+	stored := standIn
+	if row.EncryptionStatus == tables.EncryptionStatusEncrypted {
+		encrypted, err := encrypt.Encrypt(standIn)
+		if err != nil {
+			return err
+		}
+		stored = encrypted
+	}
+	return tx.WithContext(ctx).Model(&tables.TableVirtualKey{}).Where("id = ?", id).
+		UpdateColumns(map[string]any{"value": stored, "value_hash": encrypt.HashSHA256(standIn)}).Error
+}
+
 // LockRateLimitsForUpdate locks the given rate limit rows in id order for the rest of tx, as
 // LockBudgetsForUpdate does for budgets.
 func (s *RDBConfigStore) LockRateLimitsForUpdate(ctx context.Context, ids []string, tx *gorm.DB) error {
@@ -6587,6 +6653,47 @@ func (s *RDBConfigStore) SetBudgetOwner(ctx context.Context, budgetID string, ow
 	}
 	if result.RowsAffected == 0 {
 		return ErrNotFound
+	}
+	return nil
+}
+
+// DetachBudgets takes the given budgets off their owners: the owner columns on each budget row, and the
+// budget_id of the listed model configs, the ones about to be deleted. Other model configs and providers
+// keep their budget_id. Usage, last_reset and business_unit_id stay, so a budget detached before its owner
+// is deleted keeps its spend instead of going with the owner.
+func (s *RDBConfigStore) DetachBudgets(ctx context.Context, ids []string, modelConfigIDs []string, tx *gorm.DB) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	db := tx.WithContext(ctx).Session(&gorm.Session{SkipHooks: true})
+	if err := db.Model(&tables.TableBudget{}).Where("id IN ?", ids).Updates(map[string]any{
+		"team_id": nil, "virtual_key_id": nil, "provider_config_id": nil, "model_config_id": nil, "customer_id": nil,
+	}).Error; err != nil {
+		return s.parseGormError(err)
+	}
+	if len(modelConfigIDs) > 0 {
+		if err := db.Model(&tables.TableModelConfig{}).Where("id IN ? AND budget_id IN ?", modelConfigIDs, ids).
+			Update("budget_id", nil).Error; err != nil {
+			return s.parseGormError(err)
+		}
+	}
+	return nil
+}
+
+// DetachRateLimits clears the link to the given rate limits on the listed owner rows only, so deleting
+// those owners leaves the rate limits for the owners that keep them. owner is the owner's table model;
+// for virtual key provider configs, ownerIDs are the ids of their virtual keys.
+func (s *RDBConfigStore) DetachRateLimits(ctx context.Context, ids []string, owner any, ownerIDs []string, tx *gorm.DB) error {
+	if len(ids) == 0 || len(ownerIDs) == 0 {
+		return nil
+	}
+	column := "id"
+	if _, ok := owner.(*tables.TableVirtualKeyProviderConfig); ok {
+		column = "virtual_key_id"
+	}
+	if err := tx.WithContext(ctx).Session(&gorm.Session{SkipHooks: true}).Model(owner).
+		Where(column+" IN ? AND rate_limit_id IN ?", ownerIDs, ids).Update("rate_limit_id", nil).Error; err != nil {
+		return s.parseGormError(err)
 	}
 	return nil
 }
