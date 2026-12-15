@@ -711,6 +711,91 @@ func TestGeminiPairsCallSignatureByCallID(t *testing.T) {
 			}
 		})
 	}
+
+	second := reasoning(markedCallSignature("call_a", []byte("second")))
+	legacyID := "call_a_ts_" + base64.RawURLEncoding.EncodeToString(sig)
+	for _, tc := range []struct {
+		name     string
+		items    []schemas.ResponsesMessage
+		adjacent []byte
+	}{
+		{"legacy duplicate", []schemas.ResponsesMessage{call(legacyID)}, sig},
+		{"named duplicate", []schemas.ResponsesMessage{reasoning(marked), call("call_a")}, sig},
+		{"different standalone signature", []schemas.ResponsesMessage{call(legacyID)}, []byte("other")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			extra := reasoning(base64.StdEncoding.EncodeToString(tc.adjacent))
+			extra.ResponsesReasoning.Summary = []schemas.ResponsesReasoningSummary{{Text: "keep me"}}
+			items := append(tc.items, extra, output(*tc.items[len(tc.items)-1].ResponsesToolMessage.CallID))
+			contents, _, err := convertResponsesMessagesToGeminiContents(items, "gemini-3-flash-preview", schemas.Gemini)
+			require.NoError(t, err)
+			var signatures [][]byte
+			var thoughts []string
+			for _, c := range contents {
+				for _, p := range c.Parts {
+					if p.Thought {
+						thoughts = append(thoughts, p.Text)
+					}
+					if p.FunctionCall != nil {
+						assert.Equal(t, sig, p.ThoughtSignature)
+					} else if len(p.ThoughtSignature) > 0 {
+						signatures = append(signatures, p.ThoughtSignature)
+					}
+				}
+			}
+			assert.Equal(t, []string{"keep me"}, thoughts)
+			if bytes.Equal(sig, tc.adjacent) {
+				assert.Empty(t, signatures)
+			} else {
+				assert.Equal(t, [][]byte{tc.adjacent}, signatures)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name  string
+		input []schemas.ResponsesMessage
+		want  []string
+	}{
+		{"reused ID with reordered signature", []schemas.ResponsesMessage{user, reasoning(marked), call("call_a"), output("call_a"), call("call_a"), second, output("call_a")}, []string{string(sig), "second"}},
+		{"legacy then new", []schemas.ResponsesMessage{user, call(legacyID), output(legacyID), second, call("call_a"), output("call_a")}, []string{string(sig), "second"}},
+		{"signed then unsigned", []schemas.ResponsesMessage{user, reasoning(marked), call("call_a"), output("call_a"), call("call_a"), output("call_a")}, []string{string(sig), skipThoughtSignatureValidator}},
+		{"unsigned then signed", []schemas.ResponsesMessage{user, call("call_a"), output("call_a"), second, call("call_a"), output("call_a")}, []string{skipThoughtSignatureValidator, "second"}},
+		{"orphan before user", []schemas.ResponsesMessage{reasoning(marked), user, call("call_a"), output("call_a")}, []string{skipThoughtSignatureValidator}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			contents, _, err := convertResponsesMessagesToGeminiContents(tc.input, "gemini-3-flash-preview", schemas.Gemini)
+			require.NoError(t, err)
+			var got []string
+			for _, content := range contents {
+				for _, part := range content.Parts {
+					if part.FunctionCall != nil {
+						got = append(got, string(part.ThoughtSignature))
+					}
+				}
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func BenchmarkGeminiCallSignatureReplay(b *testing.B) {
+	user := schemas.ResponsesMessage{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("go")}}
+	call := schemas.ResponsesMessage{Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall), ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("lookup"), Name: schemas.Ptr("lookup")}}
+	result := schemas.ResponsesMessage{Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput), ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("lookup")}}
+	input := []schemas.ResponsesMessage{user}
+	for i := 0; i < 8; i++ {
+		input = append(input, callSignatureReasoning("rs", "lookup", bytes.Repeat([]byte{byte(i)}, 330)), call, result)
+	}
+	for name, history := range map[string][]schemas.ResponsesMessage{"text": input[:1], "eight_turns": input} {
+		b.Run(name, func(b *testing.B) {
+			for b.Loop() {
+				if _, _, err := convertResponsesMessagesToGeminiContents(history, "gemini-3-flash-preview", schemas.Gemini); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 // A /genai client gets the signature back on the functionCall part it came on, not as a

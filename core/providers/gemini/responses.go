@@ -509,7 +509,7 @@ func ToGeminiResponsesResponse(bifrostResp *schemas.BifrostResponsesResponse) *G
 		// Track which message indices have been consumed as thought signatures
 		consumedIndices := make(map[int]bool)
 		// Signatures of function calls, carried by reasoning items that name their call.
-		signaturesByCallID := callSignatures(bifrostResp.Output)
+		signaturesByCallID := callSignatures(bifrostResp.Output, nil)
 
 		// Find last web_search_call and collect annotations and rendered_content for grounding metadata
 		var lastWebSearchCall *schemas.ResponsesMessage
@@ -1784,9 +1784,27 @@ func isCallSignatureItem(msg *schemas.ResponsesMessage) bool {
 		strings.HasPrefix(*msg.ResponsesReasoning.EncryptedContent, providerUtils.ThoughtSignatureCallMarker)
 }
 
-// callSignatures collects the function call signatures that reasoning items carry, by call ID; nil when none do.
-func callSignatures(messages []schemas.ResponsesMessage) map[string][]byte {
-	var signatures map[string][]byte
+// callTurn bounds the assistant turn containing a call. A client can move a
+// signature before or after the call, but IDs can be reused after a tool result
+// or a new user input.
+func callTurn(messages []schemas.ResponsesMessage, i int) (start, end int) {
+	boundary := func(msg *schemas.ResponsesMessage) bool {
+		return (msg.Type != nil && *msg.Type == schemas.ResponsesMessageTypeFunctionCallOutput) ||
+			(msg.Role != nil && *msg.Role != schemas.ResponsesInputMessageRoleAssistant)
+	}
+	start, end = i, i+1
+	for start > 0 && !boundary(&messages[start-1]) {
+		start--
+	}
+	for end < len(messages) && !boundary(&messages[end]) {
+		end++
+	}
+	return start, end
+}
+
+// callSignatures indexes a single turn, reusing the previous turn's map for parallel calls.
+func callSignatures(messages []schemas.ResponsesMessage, signatures map[string][]byte) map[string][]byte {
+	clear(signatures)
 	for i := range messages {
 		if messages[i].ResponsesReasoning == nil {
 			continue
@@ -5707,22 +5725,9 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 	var contents []Content
 	var systemInstruction *Content
 
-	// Build a map from callID → function name by scanning function_call messages.
 	callIDToName := make(map[string]string)
-	for i := range messages {
-		m := &messages[i]
-		if m.Type != nil && *m.Type == schemas.ResponsesMessageTypeFunctionCall &&
-			m.ResponsesToolMessage != nil &&
-			m.ResponsesToolMessage.CallID != nil &&
-			m.ResponsesToolMessage.Name != nil {
-			if name := strings.TrimSpace(*m.ResponsesToolMessage.Name); name != "" {
-				callIDToName[*m.ResponsesToolMessage.CallID] = name
-			}
-		}
-	}
-
-	// Signatures of function calls, carried by reasoning items that name their call.
-	signaturesByCallID := callSignatures(messages)
+	var signaturesByCallID map[string][]byte
+	var turnEnd int
 	// Index of the reasoning item a function call took its signature from by look-ahead.
 	lookAheadConsumed := -1
 
@@ -5900,6 +5905,9 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 						},
 					}
 					if msg.ResponsesToolMessage.CallID != nil {
+						if name := strings.TrimSpace(*msg.ResponsesToolMessage.Name); name != "" {
+							callIDToName[*msg.ResponsesToolMessage.CallID] = name
+						}
 						if strings.Contains(*msg.ResponsesToolMessage.CallID, thoughtSignatureSeparator) {
 							parts := strings.SplitN(*msg.ResponsesToolMessage.CallID, thoughtSignatureSeparator, 2)
 							if len(parts) == 2 {
@@ -5915,6 +5923,12 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 						part.FunctionCall.ID = providerUtils.StripThoughtSignature(*msg.ResponsesToolMessage.CallID)
 						pendingFunctionCallIDs = append(pendingFunctionCallIDs, part.FunctionCall.ID)
 					}
+					// Parallel calls share one signature index for the turn.
+					if i >= turnEnd {
+						var start int
+						start, turnEnd = callTurn(messages, i)
+						signaturesByCallID = callSignatures(messages[start:turnEnd], signaturesByCallID)
+					}
 					// The signature comes from a reasoning item naming this call, else from a
 					// "<id>_ts_<sig>" call ID (conversations from before the signature left call_id).
 					if signature, ok := signaturesByCallID[part.FunctionCall.ID]; ok {
@@ -5925,13 +5939,14 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 						}
 					}
 
-					// Else from an unnamed signed reasoning item right after the call (required for Gemini 3 Pro).
-					if part.ThoughtSignature == nil && i+1 < len(messages) {
-						nextMsg := &messages[i+1]
-						if nextMsg.Type != nil && *nextMsg.Type == schemas.ResponsesMessageTypeReasoning &&
-							nextMsg.ResponsesReasoning != nil && nextMsg.ResponsesReasoning.EncryptedContent != nil && !isCallSignatureItem(nextMsg) {
-							if decodedSig, err := base64.StdEncoding.DecodeString(*nextMsg.ResponsesReasoning.EncryptedContent); err == nil {
-								part.ThoughtSignature = decodedSig
+					// GenAI can also echo the call's signature in an adjacent unnamed
+					// reasoning item. Consume only the matching signature, keeping its text.
+					if i+1 < len(messages) {
+						next := &messages[i+1]
+						if next.Type != nil && *next.Type == schemas.ResponsesMessageTypeReasoning && next.ResponsesReasoning != nil && !isCallSignatureItem(next) {
+							sig := thoughtSignatureFromEncryptedContent(next.ResponsesReasoning.EncryptedContent)
+							if sig != nil && (part.ThoughtSignature == nil || bytes.Equal(part.ThoughtSignature, sig)) {
+								part.ThoughtSignature = sig
 								lookAheadConsumed = i + 1
 							}
 						}
