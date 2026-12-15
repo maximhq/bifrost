@@ -428,14 +428,16 @@ If `pricing_url` references a missing environment variable, Bifrost keeps the st
 
 API edits survive a restart while both the file settings and their resolved environment values stay the same. For example, if `pricing_url` is `env.PRICING_URL` and you later define `PRICING_URL`, the next restart applies the resolved URL and any `pricing_sync_interval` specified in the file.
 
-Only a full sync records `pricing.synced` and advances the last successful sync time. If either datasheet fails to sync, the endpoint returns HTTP 500.
+Only a full sync advances the last successful sync time. If either datasheet fails to sync, the endpoint returns HTTP 500.
 
 When `error.code` is `saved_not_applied`, Bifrost saved the prices but one of two steps failed.
 
 - **Reloading base prices.** Bifrost retries the database read without repeating the write. If the retries fail, the gateway may still serve the previous prices.
 - **Refreshing pricing overrides.** The new base prices are already in memory. The gateway may still apply the previous overrides to them.
 
-Bifrost keeps any committed writes and notifies peers to reload them, even if the rows are identical to those already stored. When a manual sync fails after a write, Bifrost records `pricing.partially_synced` with `pricing_updated` and `model_parameters_updated` flags. If neither feed commits a write, Bifrost sends no notification and records no change event.
+Bifrost keeps any committed writes and notifies peers to reload them, even if the rows are identical to those already stored. If neither feed commits a write, Bifrost sends no peer notification.
+
+Bifrost OSS keeps audit changes only in the request context. In Bifrost Enterprise with [audit logging](/enterprise/audit-logs) enabled, a successful manual sync records `pricing.synced`. If the request fails after a write, `pricing.partially_synced` uses the `pricing_updated` and `model_parameters_updated` flags to show which feeds committed rows. A request that writes no rows produces neither pricing event.
 
 The MCP library and provider model lists have independent intervals. See [Air-gapped deployment](/deployment-guides/how-to/airgapped) for local file sources.
 

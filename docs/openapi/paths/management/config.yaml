@@ -224,10 +224,14 @@ force-sync-pricing:
     description: |
       Syncs pricing and model parameters immediately, even when pricing_sync_interval is 0.
       A manual sync leaves automatic sync disabled if it was off.
-      A full sync records `pricing.synced`. If either feed fails to sync, the request returns HTTP 500.
+      If either feed fails to sync, the request returns HTTP 500.
       Bifrost retains committed writes and notifies peers even when the rows are identical.
-      On failure, `pricing.partially_synced` identifies the feeds that committed writes.
-      If neither feed commits a write, Bifrost sends no notification and records no change event.
+      If neither feed commits a write, Bifrost sends no peer notification.
+
+      Bifrost OSS keeps audit changes only in the request context.
+      With audit logging enabled, Bifrost Enterprise records `pricing.synced` after a full sync.
+      If the request fails after a write, `pricing.partially_synced` identifies which feeds
+      committed rows. A request that writes no rows produces neither pricing event.
 
       | Cause of HTTP 500 | Example `error` object |
       | --- | --- |
