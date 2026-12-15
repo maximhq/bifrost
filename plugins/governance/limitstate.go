@@ -203,6 +203,11 @@ func (gs *LocalGovernanceStore) BudgetSettings(id string) (*configstoreTables.Ta
 	return gs.budgetSettings(id)
 }
 
+// RateLimitSettings is BudgetSettings for rate limits.
+func (gs *LocalGovernanceStore) RateLimitSettings(id string) (*configstoreTables.TableRateLimit, bool) {
+	return gs.rateLimitSettings(id)
+}
+
 // budgetAt reads a budget's settings and state. ok is false when either is missing: a budget is
 // held once it has both, since a state alone has nothing to be checked against and settings alone
 // have no usage to check. Checks and charges both read a budget through it, so a budget whose record

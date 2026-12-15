@@ -2,9 +2,12 @@ package configstore
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"testing"
 
+	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/stretchr/testify/assert"
@@ -466,4 +469,73 @@ func TestRateLimitFromConfigJSONWithoutTheCachedReadFlagKeepsItsHash(t *testing.
 	got, err := GenerateRateLimitHash(rl)
 	require.NoError(t, err)
 	require.Equal(t, "d51c5aed45a0b2bc8c48e613f6d334ee44d0d74c7dfec8eb589a889626f7f6a7", got)
+}
+
+// legacyRateLimitDigest restates the hashing contract from before request limits
+// existed, independently of the implementation: an unowned shared-scope rate limit
+// must keep this digest, or every deployment would resync its rate limits on upgrade.
+func legacyRateLimitDigest(t *testing.T, rl tables.TableRateLimit) string {
+	t.Helper()
+	h := sha256.New()
+	h.Write([]byte(rl.ID))
+	if rl.TokenMaxLimit != nil {
+		data, err := sonic.Marshal(*rl.TokenMaxLimit)
+		require.NoError(t, err)
+		h.Write(data)
+	}
+	if rl.TokenResetDuration != nil {
+		h.Write([]byte(*rl.TokenResetDuration))
+	}
+	if rl.RequestMaxLimit != nil {
+		data, err := sonic.Marshal(*rl.RequestMaxLimit)
+		require.NoError(t, err)
+		h.Write(data)
+	}
+	if rl.RequestResetDuration != nil {
+		h.Write([]byte(*rl.RequestResetDuration))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func TestGenerateRateLimitHashRequestLimits(t *testing.T) {
+	hash := func(rl tables.TableRateLimit) string {
+		t.Helper()
+		h, err := GenerateRateLimitHash(rl)
+		require.NoError(t, err)
+		return h
+	}
+	combined := tables.TableRateLimit{ID: "rl-1", TokenMaxLimit: schemas.Ptr(int64(1000)), TokenResetDuration: schemas.Ptr("1h"), RequestMaxLimit: schemas.Ptr(int64(10)), RequestResetDuration: schemas.Ptr("1m")}
+	require.Equal(t, legacyRateLimitDigest(t, combined), hash(combined), "an unowned rate limit keeps its digest")
+	explicitShared := combined
+	explicitShared.Scope = tables.LimitScopeShared
+	require.Equal(t, hash(combined), hash(explicitShared), "an explicit shared scope hashes like an empty one")
+
+	owner := "mc-1"
+	rule := tables.TableRateLimit{ID: "rule-1", RequestMaxLimit: schemas.Ptr(int64(10)), RequestResetDuration: schemas.Ptr("1m")}
+	unowned := hash(rule)
+	rule.ModelConfigID = &owner
+	owned := hash(rule)
+	require.NotEqual(t, unowned, owned, "the owner is part of the hash")
+	asTeam := rule
+	asTeam.ModelConfigID = nil
+	asTeam.TeamID = &owner
+	require.NotEqual(t, owned, hash(asTeam), "the owner kind is part of the hash")
+	asCustomer := rule
+	asCustomer.ModelConfigID = nil
+	asCustomer.CustomerID = &owner
+	require.NotEqual(t, owned, hash(asCustomer), "a customer owner is part of the hash")
+	// Each owner's ID is hashed: two rules that differ only in that owner's ID hash apart.
+	for kind, setOwner := range map[string]func(*tables.TableRateLimit, string){
+		"model config": func(rl *tables.TableRateLimit, id string) { rl.ModelConfigID = &id },
+		"team":         func(rl *tables.TableRateLimit, id string) { rl.TeamID = &id },
+		"customer":     func(rl *tables.TableRateLimit, id string) { rl.CustomerID = &id },
+	} {
+		first := tables.TableRateLimit{ID: "rule-1", RequestMaxLimit: schemas.Ptr(int64(10)), RequestResetDuration: schemas.Ptr("1m")}
+		second := first
+		setOwner(&first, "owner-1")
+		setOwner(&second, "owner-2")
+		require.NotEqual(t, hash(first), hash(second), "the %s ID is part of the hash", kind)
+	}
+	rule.Scope = tables.LimitScopeMCP
+	require.NotEqual(t, owned, hash(rule), "a non-default scope is part of the hash")
 }
