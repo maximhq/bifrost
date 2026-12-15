@@ -261047,7 +261047,7 @@
           }
         },
         {
-          "name": "232.38 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice=none sends native none, keeps the tools, no function_call (parallel tool use)",
+          "name": "232.38 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice=none sends native none, keeps the tools, no function_call (parallel tool use) - #11064",
           "event": [
             {
               "listen": "test",
@@ -261109,7 +261109,7 @@
           }
         },
         {
-          "name": "232.39 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses stream tool_choice=none sends native none, keeps the tools, no function_call (parallel tool use)",
+          "name": "232.39 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses stream tool_choice=none sends native none, keeps the tools, no function_call (parallel tool use) - #11064",
           "event": [
             {
               "listen": "test",
@@ -261183,7 +261183,7 @@
           }
         },
         {
-          "name": "232.40 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice=none after a tool turn keeps the rebuilt tools, no function_call (parallel tool use)",
+          "name": "232.40 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice=none after a tool turn keeps the rebuilt tools, no function_call (parallel tool use) - #11064",
           "event": [
             {
               "listen": "test",
