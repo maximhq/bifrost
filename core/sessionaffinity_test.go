@@ -930,6 +930,30 @@ func TestSessionAffinityFailureDropsWhatTheRequestFollowed(t *testing.T) {
 			SessionStateKey(ctx, SessionStateKindKey, "azure", "gpt-4o")
 	}
 
+	t.Run("a late failure keeps another request's replacement bindings", func(t *testing.T) {
+		kv := newMockKVStore()
+		a := testAffinity(kv)
+		ctx := sessionCtx("session-1")
+		route, openaiKey, _ := keys(ctx)
+		kv.PutWithTTL(route, "openai/gpt-4o", time.Minute)
+		kv.PutWithTTL(openaiKey, "key-b", time.Minute)
+		a.ResolveRoute(ctx, requested, chain)
+		if key, ok := a.ResolveKey(ctx, schemas.OpenAI, "gpt-4o", sessionTestPool); !ok || key.ID != "key-b" {
+			t.Fatal("setup: the request did not follow key-b")
+		}
+
+		// Other requests finish while the first is still in flight.
+		kv.PutWithTTL(openaiKey, "key-a", time.Minute)
+		kv.PutWithTTL(route, "azure/gpt-4o", time.Minute)
+		a.Observe(ctx, requested, failed)
+		if got, _ := kv.Get(route); got != "azure/gpt-4o" {
+			t.Errorf("late failure changed the replacement route to %q", got)
+		}
+		if got, _ := kv.Get(openaiKey); got != "key-a" {
+			t.Errorf("late failure changed the replacement key to %q", got)
+		}
+	})
+
 	t.Run("a failed request drops the route and the key it followed", func(t *testing.T) {
 		kv := newMockKVStore()
 		a := testAffinity(kv)

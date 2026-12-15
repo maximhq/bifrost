@@ -105,7 +105,7 @@ func (a *sessionAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested sc
 	if !ok {
 		// Nothing can follow a binding that names no route, and keeping it would refuse the
 		// next served request's first-writer bind until it expired.
-		a.store.Delete(key)
+		a.forget(key, bound)
 		return chain
 	}
 	// A binding names a route, provider and model together, and only that route counts as the
@@ -119,7 +119,7 @@ func (a *sessionAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested sc
 		// The chain is what this request may use, so a binding outside it is stale. Dropping it
 		// lets the next served request bind afresh and the session converge there, instead of
 		// scattering across routing's picks until the binding expires.
-		a.store.Delete(key)
+		a.forget(key, bound)
 		ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("Session was last served by %s for %s, which this request cannot use, so the routing decision stands and the session rebinds on its next served request", bound, requested.Model))
 		// Refusing a stale binding, and dropping it, is as much a decision as following one: the
 		// engine is listed so a trail entry is never attributed to an engine the request does not
@@ -175,7 +175,7 @@ func (a *sessionAffinity) ResolveKey(ctx *schemas.BifrostContext, provider schem
 		schemas.AppendToContextList(ctx, schemas.BifrostContextKeyRoutingEnginesUsed, schemas.RoutingEngineSessionAffinity)
 		return candidate, true
 	}
-	a.store.Delete(key)
+	a.forget(key, boundID)
 	ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("The key this session last used for %s/%s is no longer eligible, so one is being picked", provider, model))
 	return schemas.Key{}, false
 }
@@ -207,13 +207,13 @@ func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas
 		return
 	}
 	if resolved.keyID != "" && (outcome.Served == nil || *outcome.Served != resolved.keyRoute) {
-		a.store.Delete(SessionStateKey(ctx, SessionStateKindKey, string(resolved.keyRoute.Provider), resolved.keyRoute.Model))
-		ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("The key this session followed for %s/%s failed, so the session forgets it and a key is picked normally next time", resolved.keyRoute.Provider, resolved.keyRoute.Model))
+		a.forget(SessionStateKey(ctx, SessionStateKindKey, string(resolved.keyRoute.Provider), resolved.keyRoute.Model), resolved.keyID)
+		ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("The key this session followed for %s/%s failed, so the binding is dropped if still current", resolved.keyRoute.Provider, resolved.keyRoute.Model))
 	}
 	if outcome.Served == nil {
 		if resolved.route != "" && requested.Provider == "" {
-			a.store.Delete(SessionStateKey(ctx, SessionStateKindRoute, string(requested.Provider), requested.Model))
-			ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("The provider this session followed for %s failed, so the session forgets it and the next request follows the routing decision", requested.Model))
+			a.forget(SessionStateKey(ctx, SessionStateKindRoute, string(requested.Provider), requested.Model), resolved.route)
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("The provider this session followed for %s failed, so the binding is dropped if still current", requested.Model))
 		}
 		return
 	}
@@ -228,7 +228,7 @@ func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas
 			// key to a provider it may not be for. A binding the request followed did not serve,
 			// so it is dropped as for a failure, and the next request follows the routing decision.
 			if resolved.route != "" {
-				a.store.Delete(routeKey)
+				a.forget(routeKey, resolved.route)
 			}
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("Fallback %s served %s without the caller's own key, so the session does not bind to it and the next request follows the routing decision", RouteStateValue(served), requested.Model))
 			schemas.AppendToContextList(ctx, schemas.BifrostContextKeyRoutingEnginesUsed, schemas.RoutingEngineSessionAffinity)
@@ -249,6 +249,21 @@ func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas
 		} else {
 			a.settle(key, outcome.KeyID, followed, ttl)
 		}
+	}
+}
+
+// forget drops only the binding this request saw. A sibling may already have moved
+// the session to a different route or key while this request was in flight.
+func (a *sessionAffinity) forget(key, seen string) {
+	if store, ok := a.store.(interface {
+		DeleteIf(string, func(string) bool) bool
+	}); ok {
+		store.DeleteIf(key, func(current string) bool { return current == seen })
+		return
+	}
+	// Existing custom stores can only check best-effort before deleting.
+	if current, ok := a.store.Get(key); ok && current == seen {
+		a.store.Delete(key)
 	}
 }
 
