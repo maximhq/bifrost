@@ -1192,10 +1192,19 @@ func compareFinalDelta(chunk *schemas.BifrostChatResponse, hold *commentaryHold,
 // commentary, logprobs included. A final text that continued past the commentary
 // was already released that way, on the delta that passed the end. A
 // final_answer that ended as a proper prefix releases the held commentary
-// instead, and does not write the shorter final text again.
+// instead, and does not write the shorter final text again. The one exception
+// is an empty final text: it carries no prefix bytes to suppress, so when the
+// held commentary is nonempty its text and logprobs are kept and the final
+// logprobs are written right after them on the same chunk. An empty held
+// commentary keeps the exact-repeat path above, which writes only the final
+// logprobs.
 func finishCommentaryComparison(chunk *schemas.BifrostChatResponse, hold *commentaryHold) *commentaryHold {
 	if hold.matched == len(hold.held) && hold.finalText.Len() == len(hold.held) {
 		writeFinalText(chunk, hold)
+		return nil
+	}
+	if len(hold.held) > 0 && hold.finalText.Len() == 0 && len(hold.finalLogprobs) > 0 {
+		deliverCommentaryThenFinal(chunk, hold)
 		return nil
 	}
 	flushCommentaryText(chunk, hold)

@@ -1806,6 +1806,80 @@ func TestWrapConvertedStreamPostHookRunnerCommentaryKeepsLogProbs(t *testing.T) 
 		assert.Equal(t, []string{"empty-f"}, tokens, "final logprobs are written and commentary logprobs are dropped on replace")
 	})
 
+	t.Run("empty final_answer text after nonempty commentary keeps both logprobs", func(t *testing.T) {
+		finalAdded := &schemas.BifrostResponsesStreamResponse{
+			Type:        schemas.ResponsesStreamResponseTypeOutputItemAdded,
+			OutputIndex: schemas.Ptr(1),
+			Item: &schemas.ResponsesMessage{
+				ID:    schemas.Ptr("msg_2"),
+				Type:  schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+				Role:  schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+				Phase: schemas.Ptr("final_answer"),
+			},
+		}
+		events := []*schemas.BifrostResponsesStreamResponse{
+			commentaryAdded,
+			deltaEvent(0, "msg_1", "Hello", "Hello", -0.1),
+			finalAdded,
+			deltaEvent(1, "msg_2", "", "empty-f", -0.3),
+			{Type: schemas.ResponsesStreamResponseTypeCompleted},
+		}
+		type chunkLog struct {
+			content  string
+			tokens   []string
+			logprobs []float64
+		}
+		var chunks []chunkLog
+		var text string
+		runner := wrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			if result != nil && result.ChatResponse != nil {
+				chunk := chunkLog{}
+				for _, choice := range result.ChatResponse.Choices {
+					if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && choice.Delta.Content != nil {
+						chunk.content += *choice.Delta.Content
+						text += *choice.Delta.Content
+					}
+					if choice.LogProbs != nil {
+						for _, lp := range choice.LogProbs.Content {
+							chunk.tokens = append(chunk.tokens, lp.Token)
+							chunk.logprobs = append(chunk.logprobs, lp.LogProb)
+						}
+					}
+				}
+				chunks = append(chunks, chunk)
+			}
+			return result, bifrostErr
+		}, schemas.ResponsesRequest)
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		for _, event := range events {
+			runner(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: event}, nil)
+		}
+		assert.Equal(t, "Hello", text)
+		var helloChunks []chunkLog
+		emptyFCount := 0
+		for _, chunk := range chunks {
+			if chunk.content == "Hello" {
+				helloChunks = append(helloChunks, chunk)
+			}
+			for _, token := range chunk.tokens {
+				if token == "empty-f" {
+					emptyFCount++
+				}
+			}
+		}
+		require.Len(t, helloChunks, 1, "exactly one chunk carries the full Hello text")
+		assert.Equal(t, []string{"Hello", "empty-f"}, helloChunks[0].tokens, "both logprobs arrive on the Hello chunk, in order")
+		require.Len(t, helloChunks[0].logprobs, 2)
+		assert.InDelta(t, -0.1, helloChunks[0].logprobs[0], 1e-9)
+		assert.InDelta(t, -0.3, helloChunks[0].logprobs[1], 1e-9)
+		assert.Equal(t, 1, emptyFCount, "empty-f appears exactly once across all chunks")
+		for i, chunk := range chunks {
+			if chunk.content != "Hello" {
+				assert.NotContains(t, chunk.tokens, "empty-f", "chunk %d must not carry empty-f separately", i)
+			}
+		}
+	})
+
 	t.Run("final_answer drops the commentary logprobs with its text", func(t *testing.T) {
 		finalAdded := &schemas.BifrostResponsesStreamResponse{
 			Type:        schemas.ResponsesStreamResponseTypeOutputItemAdded,
