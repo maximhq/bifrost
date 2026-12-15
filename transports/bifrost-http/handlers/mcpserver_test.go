@@ -2892,6 +2892,41 @@ func TestMCPGateway_ServerGivenNamesForPerCallerClients(t *testing.T) {
 	}
 }
 
+// A server tool whose draft-07 schema keeps its types under "definitions" is listed on /mcp with them
+// under $defs and every $ref pointing there.
+func TestMCPGateway_ListsALegacyDefinitionsSchemaWithResolvableRefs(t *testing.T) {
+	ctx := context.Background()
+	upstream := server.NewMCPServer("calendar", "1.0.0", server.WithToolCapabilities(false))
+	upstream.AddTool(mcp.NewToolWithRawSchema("suggest_time", "Suggests a time", json.RawMessage(`{
+		"$schema": "http://json-schema.org/draft-07/schema#",
+		"type": "object",
+		"definitions": {"Window": {"type": "object", "properties": {"startHour": {"type": "string"}, "next": {"$ref": "#/definitions/Window"}}}},
+		"properties": {"when": {"$ref": "#/definitions/Window"}}
+	}`)), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("ok"), nil
+	})
+
+	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
+	m := coremcp.NewMCPManager(ctx, schemas.MCPConfig{}, nil, logger, starlark.NewStarlarkCodeMode(nil, logger))
+	t.Cleanup(func() { _ = m.Cleanup() })
+	calendar := &schemas.MCPClientConfig{
+		ID: "calendar", Name: "calendar", EndpointSlug: "calendar", ConnectionType: schemas.MCPConnectionTypeInProcess,
+		InProcessServer: upstream, ToolsToExecute: []string{"*"},
+	}
+	require.NoError(t, m.AddClient(ctx, calendar))
+	cfg := &lib.Config{ClientConfig: &configstore.ClientConfig{}, MCPConfig: &schemas.MCPConfig{ClientConfigs: []*schemas.MCPClientConfig{calendar}}}
+	h, err := NewMCPServerHandler(ctx, cfg, coreGatewayManager{m}, slugAdmitter{clients: map[string][]string{"calendar": {"calendar-*"}}}, nil, nil)
+	require.NoError(t, err)
+
+	raw, rpcErr := gatewayRequest(t, h, callerContext(""), "tools/list", map[string]any{})
+	require.Nil(t, rpcErr)
+	schema := gjson.GetBytes(raw, `tools.#(name=="calendar-suggest_time").inputSchema`)
+	require.True(t, schema.Exists(), "the tool is listed: %s", raw)
+	assert.Equal(t, "#/$defs/Window", schema.Get("properties.when.$ref").String(), schema.Raw)
+	assert.Equal(t, "#/$defs/Window", schema.Get("$defs.Window.properties.next.$ref").String(), schema.Raw)
+	assert.False(t, schema.Get("definitions").Exists(), schema.Raw)
+}
+
 // A tool of an OpenAPI-generated server is called through /mcp, under its prefixed name or from an
 // executeToolCode script, and reaches the REST upstream whichever protocol revision the caller speaks.
 func TestMCPGateway_CallsAnOpenAPIServersTool(t *testing.T) {

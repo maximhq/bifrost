@@ -294476,6 +294476,62 @@
           }
         },
         {
+          "name": "[EXPECT-200] openai mcp-tool-metadata sse_mcp lists a draft-07 definitions schema with refs that resolve",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a tool whose draft-07 schema uses definitions is listed with $defs and refs that resolve', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200, got: ' + pm.response.text()).to.equal(200);",
+                  "  var mine = (pm.response.json().clients || []).filter(function (c) { return c.config && c.config.name === 'sse_mcp'; })[0];",
+                  "  pm.expect(mine, 'sse_mcp is not registered: ' + pm.response.text()).to.be.an('object');",
+                  "  var tool = (mine.tools || []).filter(function (t) { return t.name === 'suggest_time'; })[0];",
+                  "  pm.expect(tool, 'no suggest_time tool (stale fixture on :3012?): ' + JSON.stringify((mine.tools || []).map(function (t) { return t.name; }))).to.be.an('object');",
+                  "  var params = tool.parameters || {};",
+                  "  var shown = JSON.stringify(params);",
+                  "  pm.expect(params.$defs, 'the definitions were dropped: ' + shown).to.be.an('object');",
+                  "  pm.expect(params.$defs, shown).to.have.property('Window');",
+                  "  pm.expect(params, 'one definitions container: ' + shown).to.not.have.property('definitions');",
+                  "  pm.expect(params.properties.when.$ref, 'dangling $ref: ' + shown).to.equal('#/$defs/Window');",
+                  "  pm.expect(params.$defs.Window.properties.next.$ref, 'dangling nested $ref: ' + shown).to.equal('#/$defs/Window');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/mcp/clients?search=sse_mcp",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "mcp",
+                "clients"
+              ],
+              "query": [
+                {
+                  "key": "search",
+                  "value": "sse_mcp"
+                }
+              ]
+            }
+          }
+        },
+        {
           "name": "openai/gpt-4o-mini mcp-tool-metadata /v1/responses: a file an MCP tool returned is sent to OpenAI as a data URL",
           "event": [
             {
