@@ -153,7 +153,7 @@ test("a wiring runner resolves a relative --binary from the directory it was sta
     try {
       out = execFileSync("bash", [script, "--binary", "./fake-bifrost", "--port", port], {
         cwd: caller,
-        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+        env: { ...process.env, PATH: `${bin}:${dirname(process.execPath)}:${process.env.PATH}` },
         encoding: "utf8",
         timeout: 60000,
       });
