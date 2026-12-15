@@ -3440,6 +3440,15 @@ func HandleOpenAITranscriptionRequest(
 	}
 	// Extract provider response headers early so they're available on error paths too
 	providerResponseHeaders := timedExtractResponseHeaders(ctx, resp)
+	// Non-JSON bodies need the Content-Type excluded by the generic header filter.
+	if resp.StatusCode() == fasthttp.StatusOK && request.Params != nil && schemas.IsPlainTextTranscriptionFormat(request.Params.ResponseFormat) {
+		if contentType := resp.Header.Peek("Content-Type"); len(contentType) > 0 {
+			if providerResponseHeaders == nil {
+				providerResponseHeaders = make(map[string]string, 1)
+			}
+			providerResponseHeaders["Content-Type"] = string(contentType)
+		}
+	}
 	ctx.SetValue(schemas.BifrostContextKeyProviderResponseHeaders, providerResponseHeaders)
 
 	// Handle error response

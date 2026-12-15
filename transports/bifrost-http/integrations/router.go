@@ -1403,6 +1403,10 @@ func (g *GenericRouter) handleNonStreamingRequest(ctx *fasthttp.RequestCtx, conf
 		// Used for plain-text transcription formats (text, srt, vtt).
 		if err == nil {
 			if rawBytes, ok := response.([]byte); ok {
+				// The format's media type, unless the provider's Content-Type is forwarded.
+				if contentType := schemas.PlainTextTranscriptionContentType(transcriptionResponse.ResponseFormat); contentType != "" {
+					ctx.SetContentType(contentType)
+				}
 				lib.ApplyBifrostResponseHeaders(ctx, bifrostCtx, bifrostExtraFields)
 				ctx.SetStatusCode(fasthttp.StatusOK)
 				ctx.SetBody(rawBytes)
