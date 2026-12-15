@@ -767,7 +767,7 @@ Both are recorded on JSON-RPC, HTTP+JSON and gRPC, on the operation and on its s
 All of these must hold:
 
 1. The identity provider has a calling-agent rule (see the [table below](#what-each-identity-provider-records)).
-2. The provider checks the audience of access tokens: `audience`, or an additional allowed audience, is set in its configuration, so only tokens issued for Bifrost validate. Without an enforced audience, Bifrost would also accept a token the agent obtained for any other API, so it records no calling agent.
+2. The provider checks the audience of access tokens: `audience`, or an additional allowed audience, is set in its configuration, so only tokens issued for the listed audiences validate. List only audiences issued for Bifrost: a token issued for another API validates, and is recorded, when its audience is listed. Without an enforced audience, Bifrost would also accept a token the agent obtained for any other API, so it records no calling agent.
 3. The caller authenticates with an identity-provider token: `Authorization: Bearer <token>` over HTTP, or the `authorization` metadata over gRPC. The token resolves to a Bifrost user, and the user and the calling agent come from that same token.
 4. The claim value is not Bifrost's own sign-in client (the `clientId` in User Provisioning), is at most 255 characters, and has no control characters.
 
@@ -799,7 +799,7 @@ Bifrost reads the listed claims in order. The first non-empty string is the call
 
 ### Calls that pass through several agents
 
-Each agent in a chain must call Bifrost with its own token issued for Bifrost's audience: from its own user sign-in, or from its own on-behalf-of exchange. A token Bifrost [exchanged for an agent](#call-the-agent-as-the-caller-token-exchange) names Bifrost's exchange client and that agent's audience. If the agent sends it back to Bifrost, it fails the audience check (Microsoft Entra ID, Okta), or, on Keycloak, names Bifrost's own client and is not recorded. It is never attributed to the agent that sent it.
+Each agent in a chain must call Bifrost with its own token issued for Bifrost's audience: from its own user sign-in, or from its own on-behalf-of exchange. A token Bifrost [exchanged for an agent](#call-the-agent-as-the-caller-token-exchange) names Bifrost's exchange client and that agent's audience. If the agent sends it back to Bifrost, it fails the audience check, as long as the agent's audience is not one of Bifrost's allowed audiences. On Keycloak, Bifrost also accepts a token whose `azp` is Bifrost's own sign-in client, which is the case when the exchange runs as that client, and that value is never recorded; a token from a dedicated exchange application names that application and fails the audience check. Either way, it is never attributed to the agent that sent it.
 
 ### Limits
 
