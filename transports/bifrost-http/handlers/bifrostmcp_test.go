@@ -1507,17 +1507,23 @@ func TestBifrostMCPToolsListAsksToolAccess(t *testing.T) {
 		t.Errorf("the caller was resolved %d times for one tools/list, want once", resolved)
 	}
 
-	// mcp-go decodes "method" with encoding/json, which matches keys
-	// case-insensitively and keeps the last duplicate, so these all dispatch as a
-	// tools/list. Each must be filtered like the canonical spelling.
+	// mcp-go refuses a "method" key in another case or sent twice, so no spelling
+	// of tools/list is dispatched around the filter.
 	for _, body := range []string{
 		`{"jsonrpc":"2.0","id":1,"Method":"tools/list"}`,
 		`{"jsonrpc":"2.0","id":1,"METHOD":"tools/list"}`,
 		`{"jsonrpc":"2.0","id":1,"method":"ping","Method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list","Method":"ping"}`,
+		`{"jsonrpc":"2.0","id":1,"method":"ping","method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list","method":"ping"}`,
 	} {
-		listed := toolsListNamesFor(t, h, body, viewer)
-		if !listed["listProviders"] || listed["getVersion"] || listed["createVirtualKey"] {
-			t.Errorf("%s: want the filtered list, got listProviders=%v getVersion=%v createVirtualKey=%v", body, listed["listProviders"], listed["getVersion"], listed["createVirtualKey"])
+		status, resp := postBifrostMCP(t, h, body, viewer)
+		rpcErr, _ := resp["error"].(map[string]any)
+		if code, _ := rpcErr["code"].(float64); status != fasthttp.StatusOK || code != -32600 {
+			t.Errorf("%s: want an invalid request (-32600), got status %d %v", body, status, resp)
+		}
+		if _, listed := resp["result"]; listed {
+			t.Errorf("%s: a refused request must list nothing, got %v", body, resp["result"])
 		}
 	}
 
