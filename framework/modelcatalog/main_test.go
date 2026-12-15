@@ -278,6 +278,22 @@ func TestSyncTickGateOpenFiresHookOnce(t *testing.T) {
 	require.False(t, mc.datasheet.LastSyncedAt().IsZero(), "leader did not mark itself synced")
 }
 
+func TestSyncTickOnlyNotifiesForFreshRows(t *testing.T) {
+	mc, hooks := newSyncTestCatalog(t, true)
+	// An empty parameter feed keeps the old rows without failing an automatic sync.
+	require.NoError(t, os.WriteFile(strings.TrimPrefix(mc.datasheet.ModelParametersURL(), "file://"), []byte("{}"), 0o600))
+	mc.syncTick(t.Context())
+	require.Equal(t, 1, *hooks, "only pricing was updated")
+	require.NotNil(t, mc.GetPricingEntryForModel("gpt-4o", "openai"))
+	require.True(t, mc.datasheet.LastSyncedAt().IsZero())
+
+	require.NoError(t, os.WriteFile(strings.TrimPrefix(mc.datasheet.URL(), "file://"), []byte("{}"), 0o600))
+	mc.syncTick(t.Context())
+	require.Equal(t, 1, *hooks, "neither feed provided an update")
+	require.NotNil(t, mc.GetPricingEntryForModel("gpt-4o", "openai"))
+	require.True(t, mc.datasheet.LastSyncedAt().IsZero())
+}
+
 // Leadership can move after syncTick's pre-lock gate check, so one of the two
 // runs may sync while the other is skipped. Peers must still reload what was
 // written, but the node must not count the cycle as synced: a half-skipped
@@ -306,16 +322,30 @@ func TestForceReloadPricingGateClosedSkipsHook(t *testing.T) {
 }
 
 func TestForceReloadPricingRejectsEmptyFeeds(t *testing.T) {
+	mc, hooks := newSyncTestCatalog(t, true)
+	for _, url := range []string{mc.datasheet.URL(), mc.datasheet.ModelParametersURL()} {
+		require.NoError(t, os.WriteFile(strings.TrimPrefix(url, "file://"), []byte("{}"), 0o600))
+	}
+	require.Error(t, mc.ForceReloadPricing(t.Context()))
+	require.Zero(t, *hooks)
+	require.True(t, mc.datasheet.LastSyncedAt().IsZero())
+}
+
+func TestForceReloadPricingPartialSuccessNotifiesPeers(t *testing.T) {
 	for _, feed := range []string{"pricing", "parameters"} {
-		t.Run(feed, func(t *testing.T) {
+		t.Run(feed+" empty", func(t *testing.T) {
 			mc, hooks := newSyncTestCatalog(t, true)
 			url := mc.datasheet.URL()
 			if feed == "parameters" {
 				url = mc.datasheet.ModelParametersURL()
 			}
 			require.NoError(t, os.WriteFile(strings.TrimPrefix(url, "file://"), []byte("{}"), 0o600))
-			require.Error(t, mc.ForceReloadPricing(t.Context()))
-			require.Zero(t, *hooks)
+			var partial *PartialSyncError
+			require.ErrorAs(t, mc.ForceReloadPricing(t.Context()), &partial)
+			require.Equal(t, feed != "pricing", partial.PricingUpdated)
+			require.Equal(t, feed != "parameters", partial.ModelParametersUpdated)
+			require.False(t, partial.ReloadFailed)
+			require.Equal(t, 1, *hooks)
 			require.True(t, mc.datasheet.LastSyncedAt().IsZero())
 		})
 	}

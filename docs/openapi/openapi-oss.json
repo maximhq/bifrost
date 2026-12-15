@@ -40783,7 +40783,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Settings:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Force pricing sync",
-        "description": "Syncs pricing and model parameters immediately, even when pricing_sync_interval is 0.\nA manual sync leaves automatic sync disabled if it was off.\nIf either datasheet fails to sync, the request returns 500 and no success audit event is recorded.\nA successful update to one datasheet is retained if the other fails.\n",
+        "description": "Syncs pricing and model parameters immediately, even when pricing_sync_interval is 0.\nA manual sync leaves automatic sync disabled if it was off.\nA full sync records `pricing.synced`. If either sync fails, the request returns 500.\nAny committed updates are retained, peers are notified, and `pricing.partially_synced`\nidentifies the updated datasheets. No change event is recorded if neither was updated.\n",
         "tags": [
           "Configuration"
         ],

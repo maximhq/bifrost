@@ -423,7 +423,7 @@ Controls model pricing catalog sync and background model discovery:
 
 Set `framework.pricing.pricing_sync_interval` to `0` to skip pricing and model parameter downloads at startup, on settings changes and in the background. Bifrost loads any rows already in the config store. With an empty store, the datasheets stay empty until you select **Force Sync Now** in **Model Settings** or call `POST /api/pricing/force-sync`. A manual sync updates both datasheets and leaves automatic sync off.
 
-If either datasheet fails to sync, the endpoint returns HTTP 500 and skips the success audit event. An update that succeeded for the other datasheet stays in effect.
+Only a full sync records `pricing.synced` and advances the last successful sync time. If either datasheet fails, the endpoint returns HTTP 500. Bifrost keeps any committed updates, notifies peers to reload them, and records `pricing.partially_synced` with `pricing_updated` and `model_parameters_updated` flags. If neither datasheet changed, Bifrost sends no notification and records no change event.
 
 The MCP library and provider model lists have independent intervals. See [Air-gapped deployment](/deployment-guides/how-to/airgapped) for local file sources.
 

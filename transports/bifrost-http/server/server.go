@@ -2259,9 +2259,7 @@ func (s *BifrostHTTPServer) FetchAndStoreLiveForKey(ctx context.Context, provide
 	wg.Wait()
 }
 
-// ForceReloadPricing triggers an immediate pricing sync and resets the sync
-// timer. No longer triggers a list-models refresh — pricing reload is now
-// pricing-only.
+// ForceReloadPricing preserves the committed feed results when a local reload fails.
 func (s *BifrostHTTPServer) ForceReloadPricing(ctx context.Context) error {
 	if s.Config == nil {
 		return fmt.Errorf("server config not initialized")
@@ -2269,7 +2267,11 @@ func (s *BifrostHTTPServer) ForceReloadPricing(ctx context.Context) error {
 	if s.Config.ModelCatalog == nil {
 		return fmt.Errorf("pricing manager not found")
 	}
-	return s.Config.ModelCatalog.ForceReloadPricing(ctx)
+	err := s.Config.ModelCatalog.ForceReloadPricing(ctx)
+	if partial, ok := errors.AsType[*modelcatalog.PartialSyncError](err); ok && partial.ReloadFailed {
+		return &lib.SavedNotAppliedError{Err: err}
+	}
+	return err
 }
 
 // ReloadPricingFromDBAndPopulateModelPool reloads the pricing from DB. The

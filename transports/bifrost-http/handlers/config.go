@@ -1468,10 +1468,25 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	})
 }
 
-// forceSyncPricing triggers an immediate pricing sync and resets the pricing sync timer
+// forceSyncPricing audits the feeds that committed, even when the request fails.
 func (h *ConfigHandler) forceSyncPricing(ctx *fasthttp.RequestCtx) {
 	if err := h.manager.ForceReloadPricing(ctx); err != nil {
+		if partial, ok := errors.AsType[*modelcatalog.PartialSyncError](err); ok {
+			after := map[string]bool{
+				"forced":                   true,
+				"pricing_updated":          partial.PricingUpdated,
+				"model_parameters_updated": partial.ModelParametersUpdated,
+			}
+			if partial.ReloadFailed {
+				after["pricing_reload_failed"] = true
+			}
+			lib.RecordAuditChange(ctx, "pricing.partially_synced", "pricing", "pricing", "Pricing", nil, after)
+		}
 		logger.Warn("failed to force pricing sync: %v", err)
+		if lib.IsSavedNotApplied(err) {
+			SendReloadFailure(ctx, "Pricing updated")
+			return
+		}
 		// Fetch errors can include a local path or credentials in a feed URL.
 		SendError(ctx, fasthttp.StatusInternalServerError, "failed to force pricing sync")
 		return

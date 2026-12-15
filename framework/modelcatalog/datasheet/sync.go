@@ -97,11 +97,13 @@ const (
 
 // SyncFromURL refreshes pricing with the automatic sync's database fallback.
 func (s *Store) SyncFromURL(ctx context.Context) error {
-	return s.SyncPricing(ctx, AutomaticSync)
+	_, err := s.SyncPricing(ctx, AutomaticSync)
+	return err
 }
 
-// SyncPricing downloads and applies pricing. A manual sync must fetch fresh rows.
-func (s *Store) SyncPricing(ctx context.Context, mode SyncMode) error {
+// SyncPricing reports whether it wrote fresh prices. A committed batch counts
+// even if reloading the local cache fails. Falling back to stored rows does not.
+func (s *Store) SyncPricing(ctx context.Context, mode SyncMode) (updated bool, err error) {
 	// Only the fetch is bounded so a hung URL cannot starve the DB fallback below.
 	fetchCtx, cancel := context.WithTimeout(ctx, pricingFetchTimeout)
 	pricingData, err := withRetries(fetchCtx, urlFetchMaxRetries, urlFetchMaxBackoff, func() (map[string]Entry, error) {
@@ -110,25 +112,29 @@ func (s *Store) SyncPricing(ctx context.Context, mode SyncMode) error {
 	cancel()
 	if err != nil {
 		if mode == ManualSync {
-			return fmt.Errorf("failed to download pricing data: %w", err)
+			return false, fmt.Errorf("failed to download pricing data: %w", err)
 		}
 		// URL failed — fall back to existing DB records when we have them.
 		if s.configStore != nil {
 			records, dbErr := s.configStore.GetModelPrices(ctx)
 			if dbErr != nil {
-				return fmt.Errorf("failed to load pricing data from URL (%v) and failed to get pricing records: %w", err, dbErr)
+				return false, fmt.Errorf("failed to load pricing data from URL (%v) and failed to get pricing records: %w", err, dbErr)
 			}
 			if len(records) > 0 {
 				if s.logger != nil {
 					s.logger.Warn("failed to fetch pricing from URL, falling back to existing database records: %v", err)
 				}
-				return nil
+				return false, nil
 			}
 		}
-		return fmt.Errorf("failed to load pricing data from URL and no existing data available: %w", err)
+		return false, fmt.Errorf("failed to load pricing data from URL and no existing data available: %w", err)
 	}
-	if mode == ManualSync && len(pricingData) == 0 {
-		return errors.New("pricing datasheet contains no records")
+	if len(pricingData) == 0 {
+		if mode == ManualSync {
+			return false, errors.New("pricing datasheet contains no records")
+		}
+		// Without a database, applying an empty feed would erase the last good prices.
+		return false, nil
 	}
 
 	if s.configStore != nil {
@@ -137,11 +143,11 @@ func (s *Store) SyncPricing(ctx context.Context, mode SyncMode) error {
 		// statement whose VALUES list hits the same conflict target twice.
 		records := s.resolvePricingRows(pricingData)
 		if err := s.configStore.UpsertModelPricesBatch(ctx, records); err != nil {
-			return fmt.Errorf("failed to sync pricing data to database: %w", err)
+			return false, fmt.Errorf("failed to sync pricing data to database: %w", err)
 		}
 
 		if err := s.LoadFromDB(ctx); err != nil {
-			return fmt.Errorf("failed to reload pricing cache: %w", err)
+			return true, fmt.Errorf("failed to reload pricing cache: %w", err)
 		}
 	} else {
 		// No config store — apply the parsed data directly to in-memory state.
@@ -151,7 +157,7 @@ func (s *Store) SyncPricing(ctx context.Context, mode SyncMode) error {
 	if s.logger != nil {
 		s.logger.Debug("successfully synced %d pricing records", len(pricingData))
 	}
-	return nil
+	return true, nil
 }
 
 // pricingCandidate is one datasheet row competing for a stored key. Only the datasheet key is

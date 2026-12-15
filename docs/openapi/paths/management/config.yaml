@@ -224,8 +224,9 @@ force-sync-pricing:
     description: |
       Syncs pricing and model parameters immediately, even when pricing_sync_interval is 0.
       A manual sync leaves automatic sync disabled if it was off.
-      If either datasheet fails to sync, the request returns 500 and no success audit event is recorded.
-      A successful update to one datasheet is retained if the other fails.
+      A full sync records `pricing.synced`. If either sync fails, the request returns 500.
+      Any committed updates are retained, peers are notified, and `pricing.partially_synced`
+      identifies the updated datasheets. No change event is recorded if neither was updated.
     tags:
       - Configuration
     security:

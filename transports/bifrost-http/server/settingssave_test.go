@@ -21,6 +21,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/oauth2"
 	"github.com/maximhq/bifrost/plugins/compat"
@@ -533,18 +534,71 @@ func TestFrameworkSettingsManualPricingSyncWhenDisabled(t *testing.T) {
 	require.Equal(t, "pricing.synced", changes[0].EventName)
 	require.Zero(t, *s.Config.FrameworkSettings().Pricing.PricingSyncInterval)
 
-	// A failed download must not report the previous rows as a successful sync.
+	// The peer can only see a committed update when the hook tells it to reload.
 	pricing := s.Config.FrameworkSettings().Pricing
-	for _, url := range []*string{pricing.PricingURL, pricing.ModelParametersURL} {
-		path := strings.TrimPrefix(*url, "file://")
-		require.NoError(t, os.Rename(path, path+".bak"))
-		failed := serveSettings(r, "POST", "/api/pricing/force-sync", "")
-		require.NoError(t, os.Rename(path+".bak", path))
-		require.Equal(t, fasthttp.StatusInternalServerError, failed.Response.StatusCode())
-		require.Empty(t, failed.UserValue(configstore.AuditChangesUserValueKey))
-		require.NotContains(t, string(failed.Response.Body()), path)
+	live := livestoretest.New(t)
+	require.NoError(t, live.LoadAll(t.Context(), store.DB()))
+	peer, err := modelcatalog.Init(t.Context(), pricing, store, live, noopTestLogger{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = peer.Cleanup() })
+	var peerErr error
+	s.Config.ModelCatalog.SetAfterSyncHook(func(ctx context.Context) {
+		syncs.Add(1)
+		peerErr = peer.ReloadFromDB(ctx)
+	})
+	pricingPath := strings.TrimPrefix(*pricing.PricingURL, "file://")
+	paramsPath := strings.TrimPrefix(*pricing.ModelParametersURL, "file://")
+	require.NoError(t, os.WriteFile(pricingPath, []byte(`{"new-model":{"provider":"openai","mode":"chat","input_cost_per_token":0.00001}}`), 0o600))
+	require.NoError(t, os.WriteFile(paramsPath, []byte(`{"new-model":{"provider":"openai","mode":"chat","model_parameters":[{"id":"temperature"}]}}`), 0o600))
+	for _, path := range []string{pricingPath, paramsPath} {
+		t.Run(filepath.Base(path)+" unavailable", func(t *testing.T) {
+			before := syncs.Load()
+			require.NoError(t, os.Rename(path, path+".bak"))
+			failed := serveSettings(r, "POST", "/api/pricing/force-sync", "")
+			require.NoError(t, os.Rename(path+".bak", path))
+			require.Equal(t, fasthttp.StatusInternalServerError, failed.Response.StatusCode())
+			require.NotContains(t, string(failed.Response.Body()), path)
+			changes, _ := failed.UserValue(configstore.AuditChangesUserValueKey).([]configstore.AuditChange)
+			require.Len(t, changes, 1)
+			require.Equal(t, "pricing.partially_synced", changes[0].EventName)
+			expected := fmt.Sprintf(`{"forced":true,"pricing_updated":%t,"model_parameters_updated":%t}`, path != pricingPath, path != paramsPath)
+			require.JSONEq(t, expected, string(changes[0].After))
+			require.Equal(t, before+1, syncs.Load())
+			require.NoError(t, peerErr)
+			if path == pricingPath {
+				require.Contains(t, peer.GetSupportedParameters("new-model"), "temperature")
+				require.Nil(t, peer.GetPricingEntryForModel("new-model", schemas.OpenAI))
+			} else {
+				require.NotNil(t, peer.GetPricingEntryForModel("new-model", schemas.OpenAI))
+			}
+		})
 	}
+
+	// No fresh rows means no broadcast or audit, even with a populated DB.
+	require.NoError(t, os.WriteFile(pricingPath, []byte("{}"), 0o600))
+	require.NoError(t, os.WriteFile(paramsPath, []byte("{}"), 0o600))
+	before := syncs.Load()
+	failed := serveSettings(r, "POST", "/api/pricing/force-sync", "")
+	require.Equal(t, fasthttp.StatusInternalServerError, failed.Response.StatusCode())
+	require.Empty(t, failed.UserValue(configstore.AuditChangesUserValueKey))
+	require.Equal(t, before, syncs.Load())
+}
+
+func TestFrameworkSettingsManualPricingSyncReloadFailure(t *testing.T) {
+	silenceSettingsSaveLoggers(t)
+	s, r, store := settingsSaveServer(t, "", configstoreTables.TableModelPricing{}.TableName())
+	withSettingsSaveCatalog(t, s, store)
+	var syncs atomic.Int32
+	s.Config.ModelCatalog.SetAfterSyncHook(func(context.Context) { syncs.Add(1) })
+	store.failing.Store(true)
+	ctx := serveSettings(r, "POST", "/api/pricing/force-sync", "")
+	requireSavedNotLoaded(t, ctx, "Pricing updated")
+	require.Positive(t, store.failed.Load())
 	require.EqualValues(t, 1, syncs.Load())
+	changes, _ := ctx.UserValue(configstore.AuditChangesUserValueKey).([]configstore.AuditChange)
+	require.Len(t, changes, 1)
+	require.Equal(t, "pricing.partially_synced", changes[0].EventName)
+	require.JSONEq(t, `{"forced":true,"pricing_updated":true,"model_parameters_updated":true,"pricing_reload_failed":true}`, string(changes[0].After))
 }
 
 // TestFrameworkSettingsSaveSucceedsWhenThePricingSyncFails checks that a framework settings save is
@@ -553,9 +607,12 @@ func TestFrameworkSettingsSaveSucceedsWhenThePricingSyncFails(t *testing.T) {
 	silenceSettingsSaveLoggers(t)
 	s, r, store := settingsSaveServer(t, "", "framework_configs")
 	withSettingsSaveCatalog(t, s, store).Store(true)
+	var syncs atomic.Int32
+	s.Config.ModelCatalog.SetAfterSyncHook(func(context.Context) { syncs.Add(1) })
 
 	requireOK(t, serveSettings(r, "PUT", "/api/config", `{"client_config":{"log_retention_days":7},"framework_config":{"pricing_sync_interval":7200}}`))
 	require.EqualValues(t, 7200, *s.Config.FrameworkSettings().Pricing.PricingSyncInterval, "the record follows the save")
+	require.EqualValues(t, 1, syncs.Load(), "peers still reload the updated model parameters")
 }
 
 // TestFrameworkSettingsSentAgainAfterAFailedRereadAreApplied checks that a framework settings save

@@ -57,12 +57,13 @@ func (s *Store) LoadModelParamsFromDB(ctx context.Context) (int, error) {
 // persists to DB (when configStore != nil), and refreshes the in-memory
 // indexes. On URL failure it falls back to DB records when any exist.
 func (s *Store) SyncModelParamsFromURL(ctx context.Context) error {
-	return s.SyncModelParameters(ctx, AutomaticSync)
+	_, err := s.SyncModelParameters(ctx, AutomaticSync)
+	return err
 }
 
-// SyncModelParameters downloads and applies model parameters. A manual sync
-// must replace at least one row, even if the store holds previous values.
-func (s *Store) SyncModelParameters(ctx context.Context, mode SyncMode) error {
+// SyncModelParameters reports whether it wrote fresh parameters. Falling back
+// to stored rows or keeping all existing rows leaves updated false.
+func (s *Store) SyncModelParameters(ctx context.Context, mode SyncMode) (updated bool, err error) {
 	if s.logger != nil {
 		s.logger.Debug("starting model parameters synchronization")
 	}
@@ -75,21 +76,21 @@ func (s *Store) SyncModelParameters(ctx context.Context, mode SyncMode) error {
 	cancel()
 	if err != nil {
 		if mode == ManualSync {
-			return fmt.Errorf("failed to download model parameters: %w", err)
+			return false, fmt.Errorf("failed to download model parameters: %w", err)
 		}
 		if s.configStore != nil {
 			rows, dbErr := s.configStore.GetModelParameters(ctx)
 			if dbErr != nil {
-				return fmt.Errorf("failed to load model parameters from URL (%v) and failed to get model parameters records: %w", err, dbErr)
+				return false, fmt.Errorf("failed to load model parameters from URL (%v) and failed to get model parameters records: %w", err, dbErr)
 			}
 			if len(rows) > 0 {
 				if s.logger != nil {
 					s.logger.Error("failed to load model parameters from URL, falling back to existing database records: %v", err)
 				}
-				return nil
+				return false, nil
 			}
 		}
-		return fmt.Errorf("failed to load model parameters from URL and no existing data in database: %w", err)
+		return false, fmt.Errorf("failed to load model parameters from URL and no existing data in database: %w", err)
 	}
 
 	// Reject unusable rows before either persistence or publication. A valid
@@ -103,12 +104,12 @@ func (s *Store) SyncModelParameters(ctx context.Context, mode SyncMode) error {
 	}
 	if len(usableParams) == 0 {
 		if mode == ManualSync {
-			return fmt.Errorf("model parameters datasheet contains no usable records")
+			return false, fmt.Errorf("model parameters datasheet contains no usable records")
 		}
 		if s.logger != nil {
 			s.logger.Warn("model-parameters-sync: no usable records in URL feed, keeping existing model parameters and capabilities")
 		}
-		return nil
+		return false, nil
 	}
 
 	s.modelParamsSyncMu.Lock()
@@ -117,7 +118,7 @@ func (s *Store) SyncModelParameters(ctx context.Context, mode SyncMode) error {
 	if s.configStore != nil {
 		rows, err := s.configStore.GetModelParameters(ctx)
 		if err != nil {
-			return fmt.Errorf("failed to load model parameters before sync: %w", err)
+			return false, fmt.Errorf("failed to load model parameters before sync: %w", err)
 		}
 		merged := make(map[string]json.RawMessage, len(rows)+len(usableParams))
 		for _, row := range rows {
@@ -140,10 +141,10 @@ func (s *Store) SyncModelParameters(ctx context.Context, mode SyncMode) error {
 			merged[model] = data
 		}
 		if mode == ManualSync && len(records) == 0 {
-			return fmt.Errorf("no model parameters could be applied without losing provider metadata")
+			return false, fmt.Errorf("no model parameters could be applied without losing provider metadata")
 		}
 		if err := s.configStore.UpsertModelParametersBatch(ctx, records); err != nil {
-			return fmt.Errorf("failed to sync model parameters to database: %w", err)
+			return false, fmt.Errorf("failed to sync model parameters to database: %w", err)
 		}
 		synced = len(records)
 		s.applyModelParameters(merged)
@@ -153,7 +154,7 @@ func (s *Store) SyncModelParameters(ctx context.Context, mode SyncMode) error {
 	if s.logger != nil {
 		s.logger.Info("successfully synced %d model parameters records", synced)
 	}
-	return nil
+	return synced > 0, nil
 }
 
 // LoadModelParamsFromURLIntoMemory fetches model parameters from the URL and
