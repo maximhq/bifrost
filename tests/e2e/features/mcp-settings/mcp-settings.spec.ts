@@ -158,6 +158,56 @@ test.describe('MCP Settings', () => {
     })
   })
 
+  test.describe('OAuth Return URL Allowlist', () => {
+    // Every test here rewrites the shared mcp_oauth_return_url_allowlist, so they must not interleave.
+    test.describe.configure({ mode: 'serial' })
+    let originalAllowlist: string[]
+
+    test.beforeEach(async ({ request }) => {
+      originalAllowlist = ((await coreConfigApi.get(request)).client_config.mcp_oauth_return_url_allowlist as string[] | undefined) ?? []
+    })
+
+    test.afterEach(async ({ request }) => {
+      try {
+        await coreConfigApi.updateClientConfig(request, { mcp_oauth_return_url_allowlist: originalAllowlist })
+      } catch (e) {
+        console.error('[CLEANUP] Failed to restore mcp_oauth_return_url_allowlist:', e)
+      }
+    })
+
+    test('should add a return origin and persist it', async ({ mcpSettingsPage, request }) => {
+      const origin = `https://return-e2e-${Date.now()}.example.com`
+      await coreConfigApi.updateClientConfig(request, { mcp_oauth_return_url_allowlist: originalAllowlist.filter((e) => e !== origin) })
+      await mcpSettingsPage.goto()
+
+      await mcpSettingsPage.oauthReturnUrlAllowlistInput.fill(origin)
+      await mcpSettingsPage.oauthReturnUrlAllowlistInput.press('Enter')
+      await expect(mcpSettingsPage.oauthReturnUrlAllowlistEntry(origin)).toBeVisible()
+      await expect(mcpSettingsPage.saveBtn).toBeEnabled()
+      await mcpSettingsPage.saveBtn.click()
+      await mcpSettingsPage.waitForSuccessToast()
+
+      const saved = (await coreConfigApi.get(request)).client_config.mcp_oauth_return_url_allowlist as string[] | undefined
+      expect(saved).toContain(origin)
+
+      await mcpSettingsPage.goto()
+      await expect(mcpSettingsPage.oauthReturnUrlAllowlistEntry(origin)).toBeVisible()
+      await expect(mcpSettingsPage.saveBtn).toBeDisabled()
+    })
+
+    test('should reject an entry with a path without saving', async ({ mcpSettingsPage, request }) => {
+      await mcpSettingsPage.goto()
+
+      await mcpSettingsPage.oauthReturnUrlAllowlistInput.fill(`https://return-e2e-${Date.now()}.example.com/done`)
+      await mcpSettingsPage.oauthReturnUrlAllowlistInput.press('Enter')
+      await mcpSettingsPage.saveBtn.click()
+      await expect(mcpSettingsPage.getToast('error')).toContainText(/mcp_oauth_return_url_allowlist: invalid entry/i)
+
+      const saved = (await coreConfigApi.get(request)).client_config.mcp_oauth_return_url_allowlist as string[] | undefined
+      expect(saved ?? []).toEqual(originalAllowlist)
+    })
+  })
+
   test.describe('OAuth Allowed Redirect URIs', () => {
     // Every test here rewrites the shared auth mode and oauth2_server_config, so they must not interleave.
     test.describe.configure({ mode: 'serial' })

@@ -2973,6 +2973,46 @@ func TestUpdateClientConfig_MCPClientMetadataURLRoundTrip(t *testing.T) {
 	assert.NotEqual(t, unsetHash, hostedHash)
 }
 
+// TestUpdateClientConfig_MCPOAuthReturnURLAllowlistRoundTrip pins that the return URL allowlist
+// persists, is hashed only when present and whatever its order, and that a flow keeps its return URL.
+func TestUpdateClientConfig_MCPOAuthReturnURLAllowlistRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	unset := ClientConfig{EnableLogging: new(true), InitialPoolSize: 100, LogRetentionDays: 30, MaxRequestBodySizeMB: 50, EnforceVKObjectOwnership: true}
+	listed := unset
+	listed.MCPOAuthReturnURLAllowlist = []string{"https://app.example.com", "http://localhost:3000"}
+	require.NoError(t, store.UpdateClientConfig(ctx, &listed))
+	result, err := store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, listed.MCPOAuthReturnURLAllowlist, result.MCPOAuthReturnURLAllowlist)
+
+	require.NoError(t, store.UpdateClientConfig(ctx, &unset))
+	result, err = store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, result.MCPOAuthReturnURLAllowlist, "clearing the list is persisted")
+
+	unsetHash, err := unset.GenerateClientConfigHash()
+	require.NoError(t, err)
+	listedHash, err := listed.GenerateClientConfigHash()
+	require.NoError(t, err)
+	reordered := unset
+	reordered.MCPOAuthReturnURLAllowlist = []string{"http://localhost:3000", "https://app.example.com"}
+	reorderedHash, err := reordered.GenerateClientConfigHash()
+	require.NoError(t, err)
+	assert.NotEqual(t, unsetHash, listedHash)
+	assert.Equal(t, listedHash, reorderedHash)
+
+	require.NoError(t, store.CreateOauthUserSession(ctx, &tables.TableMCPOauthFlow{
+		ID: "flow-return", MCPClientID: "mcp-1", OauthConfigID: "cfg-1", State: "state-return", FlowMode: "vk",
+		Status: "pending", ExpiresAt: time.Now().Add(time.Minute), ReturnURL: "https://app.example.com/done?tenant=acme",
+	}))
+	flow, err := store.GetOauthUserSessionByState(ctx, "state-return")
+	require.NoError(t, err)
+	require.NotNil(t, flow)
+	assert.Equal(t, "https://app.example.com/done?tenant=acme", flow.ReturnURL)
+}
+
 // TestUpdateClientConfig_MCPOAuthClientIdentityRoundTrip pins that the client_name, client_uri and logo_uri
 // overrides persist and are hashed only when set.
 func TestUpdateClientConfig_MCPOAuthClientIdentityRoundTrip(t *testing.T) {

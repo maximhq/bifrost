@@ -130,6 +130,7 @@ type ClientConfig struct {
 	MCPCodeModeLimits                       *schemas.MCPCodeModeLimits            `json:"mcp_code_mode_limits,omitempty"`                // Per-execution code mode limits; nil or zero fields use the defaults
 	MCPOAuthPrivateAllowlist                []string                              `json:"mcp_oauth_private_allowlist,omitempty"`         // Private hosts, IPs and CIDRs the MCP OAuth chain may reach for clients registered with admin auth
 	A2APrivateAllowlist                     []string                              `json:"a2a_private_allowlist,omitempty"`               // Private hosts, IPs and CIDRs the Agent Gateway may reach for clients registered with admin auth
+	MCPOAuthReturnURLAllowlist              []string                              `json:"mcp_oauth_return_url_allowlist,omitempty"`      // Origins (scheme://host[:port]) an MCP OAuth callback may return the browser to
 	MCPToolExecutionTimeout                 int                                   `json:"mcp_tool_execution_timeout"`                    // The timeout for individual tool execution in seconds
 	MCPCodeModeBindingLevel                 string                                `json:"mcp_code_mode_binding_level"`                   // Code mode binding level: "server" or "tool"
 	MCPToolSyncInterval                     int                                   `json:"mcp_tool_sync_interval"`                        // Global tool sync interval in minutes (default: 10, 0 = built-in default)
@@ -405,6 +406,14 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 			return "", err
 		}
 		hash.Write([]byte("mcpOAuthPrivateAllowlist:"))
+		hash.Write(data)
+	}
+	if c.MCPOAuthReturnURLAllowlist != nil {
+		data, err := sortedStringsJSON(c.MCPOAuthReturnURLAllowlist)
+		if err != nil {
+			return "", err
+		}
+		hash.Write([]byte("mcpOAuthReturnURLAllowlist:"))
 		hash.Write(data)
 	}
 	if c.A2APrivateAllowlist != nil {
