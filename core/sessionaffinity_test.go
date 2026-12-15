@@ -2606,3 +2606,23 @@ func TestScenarioAffinityOffTurnsLeaveTheSession(t *testing.T) {
 	requireSessionState(t, kv, "off", SessionStateKindRoute, "", "m", "")
 	requireSessionState(t, kv, "off", SessionStateKindKey, provB, "m", "")
 }
+
+func BenchmarkSessionAffinityFailedRequest(b *testing.B) {
+	for _, current := range []string{"key-b", "replacement"} {
+		b.Run(current, func(b *testing.B) {
+			kv := newMockKVStore()
+			a := testAffinity(kv)
+			requested := routeOf(schemas.OpenAI, "gpt-4o")
+			failed := schemas.RouteOutcome{Err: &schemas.BifrostError{}}
+			key := SessionStateKey(sessionCtx("bench"), SessionStateKindKey, "openai", "gpt-4o")
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx := sessionCtx("bench")
+				kv.PutWithTTL(key, "key-b", time.Minute)
+				a.ResolveKey(ctx, schemas.OpenAI, "gpt-4o", sessionTestPool)
+				kv.PutWithTTL(key, current, time.Minute)
+				a.Observe(ctx, requested, failed)
+			}
+		})
+	}
+}
