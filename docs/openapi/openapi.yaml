@@ -1493,6 +1493,16 @@ paths:
     $ref: "./paths/management/agents.yaml#/agent-push-configs"
   /api/agents/push-configs/{agent}/{task}/{config}:
     $ref: "./paths/management/agents.yaml#/agent-push-config"
+  /api/agents/connections:
+    $ref: "./paths/management/agents.yaml#/agent-connections"
+  /api/agents/connections/connect:
+    $ref: "./paths/management/agents.yaml#/agent-connections-connect"
+  /api/agents/connections/{id}/reauth:
+    $ref: "./paths/management/agents.yaml#/agent-connection-reauth"
+  /api/agents/connections/{id}:
+    $ref: "./paths/management/agents.yaml#/agent-connection"
+  /api/agents/{name}/oauth/reregister:
+    $ref: "./paths/management/agents.yaml#/agent-oauth-reregister"
   /api/agents/history:
     $ref: "./paths/management/agents.yaml#/agent-history"
   /api/agents/history/stats:
@@ -1796,6 +1806,8 @@ components:
       $ref: "./schemas/management/agents.yaml#/AgentCreateRequest"
     AgentUpstreamAuth:
       $ref: "./schemas/management/agents.yaml#/AgentUpstreamAuth"
+    AgentPerUserOAuthConfig:
+      $ref: "./schemas/management/agents.yaml#/AgentPerUserOAuthConfig"
     AgentUpstreamOAuthConfig:
       $ref: "./schemas/management/agents.yaml#/AgentUpstreamOAuthConfig"
     AgentUpstreamTLSConfig:
@@ -1832,6 +1844,14 @@ components:
       $ref: "./schemas/management/agents.yaml#/AgentRegistrationView"
     AgentPushConfigView:
       $ref: "./schemas/management/agents.yaml#/AgentPushConfigView"
+    AgentConnection:
+      $ref: "./schemas/management/agents.yaml#/AgentConnection"
+    AgentConnectionsListResponse:
+      $ref: "./schemas/management/agents.yaml#/AgentConnectionsListResponse"
+    AgentConnectRequest:
+      $ref: "./schemas/management/agents.yaml#/AgentConnectRequest"
+    AgentSignInStartResponse:
+      $ref: "./schemas/management/agents.yaml#/AgentSignInStartResponse"
     AgentLogSummary:
       $ref: "./schemas/management/agents.yaml#/AgentLogSummary"
     AgentOverheadBucket:

@@ -147,9 +147,10 @@ MCPClientCredentialsConfig:
 MCPSecretSet:
   description: |
     A secret-capable value that is set, as the server reads one: a non-empty
-    string; a reference object, which needs its type (env or vault) and a
-    non-empty ref; or a literal object with a non-empty value, typed
-    plain_text or untyped without a ref.
+    string; a reference object with its type (env or vault) and a non-empty
+    ref; an untyped object with a value field and a ref starting with env. or
+    vault., whose type is taken from the ref; or an object with a non-empty
+    value, typed plain_text or untyped.
   anyOf:
     - type: string
       minLength: 1
@@ -159,16 +160,16 @@ MCPSecretSet:
         type: {enum: [env, vault]}
         ref: {type: string, minLength: 1}
     - type: object
+      required: [value, ref]
+      not:
+        required: [type]
+      properties:
+        ref: {type: string, pattern: '^(env|vault)\.'}
+    - type: object
       required: [value]
       properties:
         value: {type: string, minLength: 1}
         type: {const: plain_text}
-      if:
-        not:
-          required: [type]
-      then:
-        not:
-          required: [ref]
 
 MCPAWSSigV4Config:
   type: object

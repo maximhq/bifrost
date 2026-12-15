@@ -1393,6 +1393,161 @@ def test_access_programs_contract():
     assert not problems, "access_programs contract drift:\n    " + "\n    ".join(problems)
 
 
+def test_agent_per_user_oauth_client_metadata_document_rule():
+    """use_client_metadata_document refuses only a client_id that is set, as
+    core/agent/manager.go checks with SecretVar.IsSet: an empty one passes."""
+    import copy
+
+    try:
+        import jsonschema
+    except ImportError as exc:
+        raise AssertionError("needs the jsonschema package: pip install jsonschema") from exc
+    agents = load(HERE / "schemas" / "management" / "agents.yaml")
+    mcp = load(HERE / "schemas" / "management" / "mcp.yaml")
+    common = load(HERE / "schemas" / "management" / "common.yaml")
+
+    def inline(node):
+        if isinstance(node, dict):
+            ref = node.get("$ref", "")
+            if ref.endswith("common.yaml#/EnvVar"):
+                return inline(copy.deepcopy(common["EnvVar"]))
+            if ref.startswith("./mcp.yaml#/"):
+                return inline(copy.deepcopy(mcp[ref.split("#/")[1]]))
+            return {key: inline(value) for key, value in node.items()}
+        if isinstance(node, list):
+            return [inline(value) for value in node]
+        return node
+
+    validator = jsonschema.Draft202012Validator(inline(agents["AgentPerUserOAuthConfig"]))
+    cases = [
+        ("the document alone", {"use_client_metadata_document": True}, True),
+        ("the document with an empty client_id", {"use_client_metadata_document": True, "client_id": ""}, True),
+        ("the document with an empty client_id object", {"use_client_metadata_document": True, "client_id": {"value": ""}}, True),
+        ("the document with a client_id and an empty ref", {"use_client_metadata_document": True, "client_id": {"value": "app", "ref": ""}}, False),
+        ("the document with a client_id", {"use_client_metadata_document": True, "client_id": "app"}, False),
+        ("the document with a client_id reference", {"use_client_metadata_document": True, "client_id": {"type": "env", "ref": "env.APP_ID"}}, False),
+        ("a client_id without the document", {"use_client_metadata_document": False, "client_id": "app"}, True),
+    ]
+    wrong = [
+        f"{name}: OpenAPI says {'valid' if validator.is_valid(body) else 'invalid'}, server says {'valid' if want else 'invalid'}"
+        for name, body, want in cases
+        if validator.is_valid(body) != want
+    ]
+    assert not wrong, "AgentPerUserOAuthConfig drifted from the server:\n    " + "\n    ".join(wrong)
+
+
+def test_agent_requests_match_server_validation():
+    """The agent request rules core/agent/manager.go enforces: ValidateCallerBoundAuth refuses
+    forward_accepted_credential_overrides_auth true with token_exchange or per_user_oauth runtime
+    auth; validatePerUserOAuth skips an empty URL and otherwise requires an absolute HTTP(S) URL
+    without user info or fragment; the connect handler treats an empty origin as an omitted one."""
+    try:
+        import jsonschema
+    except ImportError as exc:
+        raise AssertionError("needs the jsonschema package: pip install jsonschema") from exc
+    agents = load(HERE / "schemas" / "management" / "agents.yaml")
+    wrong = []
+
+    def expect(label, schema, body, want):
+        got = jsonschema.Draft202012Validator(schema).is_valid(body)
+        if got != want:
+            wrong.append(f"{label}: OpenAPI says {'valid' if got else 'invalid'}, server says {'valid' if want else 'invalid'}")
+
+    override_cases = [
+        ("overrides with per_user_oauth", {"forward_accepted_credential_overrides_auth": True, "runtime_auth": {"type": "per_user_oauth"}}, False),
+        ("overrides with token_exchange", {"forward_accepted_credential_overrides_auth": True, "runtime_auth": {"type": "token_exchange"}}, False),
+        ("overrides with headers", {"forward_accepted_credential_overrides_auth": True, "runtime_auth": {"type": "headers"}}, True),
+        ("overrides without runtime_auth", {"forward_accepted_credential_overrides_auth": True}, True),
+        ("false with per_user_oauth", {"forward_accepted_credential_overrides_auth": False, "runtime_auth": {"type": "per_user_oauth"}}, True),
+        ("omitted with token_exchange", {"runtime_auth": {"type": "token_exchange"}}, True),
+    ]
+    for request in ("AgentCreateRequest", "AgentUpdateRequest"):
+        rule = agents[request].get("not")
+        if rule is None:
+            wrong.append(f"{request} has no forward_accepted_credential_overrides_auth rule")
+            continue
+        for name, body, want in override_cases:
+            expect(f"{request} {name}", {"not": rule}, body, want)
+
+    url_cases = [
+        ("empty", "", True),
+        ("https", "https://as.example.com/token", True),
+        ("http with port and query", "http://as.example.com:8080/token?tenant=a", True),
+        ("host only", "https://as.example.com", True),
+        ("user info", "https://user@as.example.com/token", False),
+        ("fragment", "https://as.example.com/token#x", False),
+        ("another scheme", "ftp://as.example.com/token", False),
+        ("relative", "/token", False),
+        ("valid escape in the path", "https://as.example.com/a%2Fb", True),
+        ("malformed escape in the path", "https://as.example.com/%zz", False),
+        ("escape the server does not check in the query", "https://as.example.com/token?x=%zz", True),
+        ("non-numeric port", "https://as.example.com:abc/token", False),
+        ("IPv6 host with port", "https://[::1]:8080/token", True),
+        ("uppercase scheme", "HTTPS://as.example.com/token", True),
+        ("bracketed host that is not IPv6", "https://[abc]/token", False),
+        ("IPv6 host with an IPv4 suffix", "https://[::ffff:192.0.2.1]/token", True),
+        ("IPv6 host with a zone identifier", "https://[fe80::1%25eth0]/token", True),
+        ("escaped separator in a zone identifier", "https://[fe80::1%25eth0%2F]/token", False),
+        ("control character in the path", "https://as.example.com/token\x01", False),
+        ("control character in the query", "https://as.example.com/token?x=\x7f", False),
+    ]
+    fields = agents["AgentPerUserOAuthConfig"]["properties"]
+    for field in ("authorization_server_metadata_url", "authorize_url", "token_url", "registration_url", "resource"):
+        for name, value, want in url_cases:
+            expect(f"per_user_oauth.{field} {name}", fields[field], value, want)
+
+    origin = agents["AgentConnectRequest"]["properties"]["origin"]
+    for value, want in (("", True), ("home", True), ("elsewhere", False)):
+        expect(f"origin {value!r}", origin, value, want)
+
+    assert not wrong, "agent requests drifted from the server:\n    " + "\n    ".join(wrong)
+
+
+def test_token_exchange_client_ids_must_be_set():
+    """TokenExchangeConfig.Validate (core/schemas/tokenexchange.go) refuses an empty client_id
+    unless the exchange runs as the SSO application, and an empty resource_client_id for id_jag."""
+    import copy
+
+    import jsonschema
+
+    exchange = load(HERE / "schemas" / "management" / "tokenexchange.yaml")
+    mcp = load(HERE / "schemas" / "management" / "mcp.yaml")
+    common = load(HERE / "schemas" / "management" / "common.yaml")
+
+    def inline(node):
+        if isinstance(node, dict):
+            ref = node.get("$ref", "")
+            if ref.endswith("common.yaml#/EnvVar"):
+                return inline(copy.deepcopy(common["EnvVar"]))
+            if ref.startswith("./mcp.yaml#/"):
+                return inline(copy.deepcopy(mcp[ref.split("#/")[1]]))
+            return {key: inline(value) for key, value in node.items()}
+        if isinstance(node, list):
+            return [inline(value) for value in node]
+        return node
+
+    validator = jsonschema.Draft202012Validator(inline(exchange["TokenExchangeConfig"]))
+    cases = [
+        ("an empty client_id", {"audience": "a", "client_id": ""}, False),
+        ("a client_id", {"audience": "a", "client_id": "app"}, True),
+        ("a client_id reference", {"audience": "a", "client_id": {"type": "env", "ref": "env.APP_ID"}}, True),
+        ("the SSO application without a client_id", {"audience": "a", "use_idp_credentials": True}, True),
+        ("id_jag with an empty resource_client_id", {"audience": "a", "profile": "id_jag", "resource_client_id": "", "resource_client_secret": "s"}, False),
+        ("id_jag with a resource_client_id", {"audience": "a", "profile": "id_jag", "resource_client_id": "app", "resource_client_secret": "s"}, True),
+        # An untyped object with a value field takes its type from its ref (SecretVar.UnmarshalJSON).
+        ("a client_id env reference without a type", {"audience": "a", "client_id": {"value": "", "ref": "env.APP_ID"}}, True),
+        ("id_jag with a resource_client_id vault reference without a type", {"audience": "a", "profile": "id_jag", "resource_client_id": {"value": "", "ref": "vault.app"}, "resource_client_secret": "s"}, True),
+        ("a client_id with an empty value and a plain ref", {"audience": "a", "client_id": {"value": "", "ref": "app"}}, False),
+        ("a client_id with a value and a plain ref", {"audience": "a", "client_id": {"value": "app", "ref": "other"}}, True),
+    ]
+    wrong = [
+        f"{name}: OpenAPI says {'valid' if validator.is_valid(body) else 'invalid'}, server says {'valid' if want else 'invalid'}"
+        for name, body, want in cases
+        if validator.is_valid(body) != want
+    ]
+    assert not wrong, "TokenExchangeConfig drifted from the server:\n    " + "\n    ".join(wrong)
+
+
 def test_users_service_account_contract():
     """Creating a user requires an email unless is_service_account is true, which refuses one; the
     list filters by user_type, role_id, team_id and business_unit_id; a user carries is_service_account."""
@@ -1454,6 +1609,9 @@ check("injected_tools schemas match config.schema.json", test_injected_tools_con
 check("oauth_key_config grant rules match server validation", test_oauth_key_config_contract_matches_server_validation)
 check("mcp client_credentials rules match server validation", test_mcp_client_credentials_contract_matches_server_validation)
 check("mcp aws_sigv4 rules match server validation", test_mcp_aws_sigv4_contract_matches_server_validation)
+check("agent per_user_oauth refuses only a set client_id with the client metadata document", test_agent_per_user_oauth_client_metadata_document_rule)
+check("agent requests: overrides_auth with caller-bound runtime auth, per_user_oauth URLs and connect origin match the server", test_agent_requests_match_server_validation)
+check("token exchange client IDs must be set, as Validate requires", test_token_exchange_client_ids_must_be_set)
 check("oauth token_url descriptions state the loopback and URL-part rules", test_oauth_token_url_descriptions_state_the_server_rules)
 check("adaptive routing legacy alias declares Link and Warning on every response", test_adaptive_routing_legacy_alias_declares_deprecation_headers_on_every_response)
 check("adaptive routing PUT descriptions state that an empty reroute_target is stored as pool", test_adaptive_routing_put_descriptions_state_the_empty_reroute_target)
