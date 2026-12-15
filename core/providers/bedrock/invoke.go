@@ -2434,10 +2434,11 @@ func toAnthropicInvokeStreamBytes(ctx *schemas.BifrostContext, resp *schemas.Bif
 
 	case schemas.ResponsesStreamResponseTypeContentPartAdded:
 		// Emit content_block_start here, where we know if it's thinking or text
-		idx := 0
-		if resp.ContentIndex != nil {
-			idx = *resp.ContentIndex
+		if resp.ExtraFields.ConvertedRequestType == schemas.ChatCompletionRequest &&
+			resp.Part != nil && resp.Part.Type == schemas.ResponsesOutputMessageContentTypeRefusal {
+			return nil, nil
 		}
+		idx := bedrockStreamTextIndex(resp)
 		// Check if this is a reasoning/thinking block
 		if resp.Part != nil && resp.Part.Type == schemas.ResponsesOutputMessageContentTypeReasoning {
 			event = map[string]interface{}{
@@ -2462,10 +2463,7 @@ func toAnthropicInvokeStreamBytes(ctx *schemas.BifrostContext, resp *schemas.Bif
 
 	case schemas.ResponsesStreamResponseTypeOutputTextDelta:
 		if resp.Delta != nil && *resp.Delta != "" {
-			idx := 0
-			if resp.ContentIndex != nil {
-				idx = *resp.ContentIndex
-			}
+			idx := bedrockStreamTextIndex(resp)
 			event = map[string]interface{}{
 				"type":  "content_block_delta",
 				"index": idx,
@@ -2526,6 +2524,9 @@ func toAnthropicInvokeStreamBytes(ctx *schemas.BifrostContext, resp *schemas.Bif
 		}
 
 	case schemas.ResponsesStreamResponseTypeOutputItemDone:
+		if isChatRefusalOnlyItem(resp) {
+			return nil, nil
+		}
 		idx := 0
 		if resp.ContentIndex != nil {
 			idx = *resp.ContentIndex

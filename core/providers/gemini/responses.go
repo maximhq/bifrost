@@ -1365,6 +1365,12 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 	case schemas.ResponsesStreamResponseTypeContentPartAdded:
 		// Handle content parts that contain images, audio, or files
 		if bifrostResp.Part != nil {
+			// Chat opens an empty refusal part before sending its text as deltas.
+			if bifrostResp.ExtraFields.ConvertedRequestType == schemas.ChatCompletionRequest &&
+				bifrostResp.Part.Type == schemas.ResponsesOutputMessageContentTypeRefusal &&
+				bifrostResp.Part.ResponsesOutputMessageContentRefusal != nil && bifrostResp.Part.Refusal == "" {
+				return nil
+			}
 			part, err := convertContentBlockToGeminiPart(*bifrostResp.Part)
 			if err == nil && part != nil {
 				candidate.Content.Parts = append(candidate.Content.Parts, part)
@@ -1444,6 +1450,11 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 		}
 
 	case schemas.ResponsesStreamResponseTypeRefusalDone:
+		// On a Chat fallback this closes a part, not the turn. The following
+		// terminal event carries the provider's actual finish reason.
+		if bifrostResp.ExtraFields.ConvertedRequestType == schemas.ChatCompletionRequest {
+			return nil
+		}
 		if bifrostResp.Refusal != nil && *bifrostResp.Refusal != "" {
 			candidate.FinishReason = FinishReasonSafety
 		}

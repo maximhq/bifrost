@@ -6,6 +6,51 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
+// TestCursorStreamRefusal keeps each fragment visible once, including on Chat-only providers.
+func TestCursorStreamRefusal(t *testing.T) {
+	state := schemas.AcquireChatToResponsesStreamState()
+	defer schemas.ReleaseChatToResponsesStreamState(state)
+	chat := schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+		ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{
+			Delta: &schemas.ChatStreamResponseChoiceDelta{Refusal: schemas.Ptr("first")},
+		},
+		FinishReason: schemas.Ptr("stop"),
+	}}}
+	for _, test := range []struct {
+		name   string
+		events []*schemas.BifrostResponsesStreamResponse
+		want   string
+	}{
+		{"chat fallback", chat.ToBifrostResponsesStreamResponse(state), "first"},
+		{"legacy", []*schemas.BifrostResponsesStreamResponse{{Type: schemas.ResponsesStreamResponseTypeRefusalDelta, Refusal: schemas.Ptr("old")}}, "old"},
+		{"prefer delta", []*schemas.BifrostResponsesStreamResponse{{Type: schemas.ResponsesStreamResponseTypeRefusalDelta, Delta: schemas.Ptr("new"), Refusal: schemas.Ptr("old")}}, "new"},
+		{"no replay", []*schemas.BifrostResponsesStreamResponse{{Type: schemas.ResponsesStreamResponseTypeRefusalDone, Refusal: schemas.Ptr("full")}}, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var got string
+			for _, event := range test.events {
+				_, out, err := convertResponsesStreamToChatChunk(event)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if out == nil {
+					continue
+				}
+				chunk, ok := out.(*cursorChatChunk)
+				if !ok || chunk == nil || len(chunk.Choices) != 1 {
+					t.Fatalf("expected one Cursor choice for %s, got %+v", event.Type, out)
+				}
+				if content := chunk.Choices[0].Delta.Content; content != nil {
+					got += *content
+				}
+			}
+			if got != test.want {
+				t.Fatalf("streamed content = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
 // Issue #7601: a truncated or filtered Responses stream ends with response.incomplete.
 // The Cursor chat-chunk converter handled only response.completed, so the final chunk
 // carrying finish_reason and usage was dropped, leaving the client to treat a

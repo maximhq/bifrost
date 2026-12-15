@@ -1726,6 +1726,21 @@ func buildBedrockTokenUsage(usage *schemas.ResponsesResponseUsage) *BedrockToken
 	return out
 }
 
+// Chat fallbacks expose at most one text block in Bedrock. A separate
+// refusal part has no Bedrock block, even if it arrived before the text.
+func bedrockStreamTextIndex(event *schemas.BifrostResponsesStreamResponse) int {
+	if event.ContentIndex == nil || event.ExtraFields.ConvertedRequestType == schemas.ChatCompletionRequest {
+		return 0
+	}
+	return *event.ContentIndex
+}
+
+func isChatRefusalOnlyItem(event *schemas.BifrostResponsesStreamResponse) bool {
+	return event.ExtraFields.ConvertedRequestType == schemas.ChatCompletionRequest &&
+		event.Item != nil && event.Item.Content != nil && len(event.Item.Content.ContentBlocks) == 1 &&
+		event.Item.Content.ContentBlocks[0].Type == schemas.ResponsesOutputMessageContentTypeRefusal
+}
+
 // ToBedrockConverseStreamResponse converts a Bifrost Responses stream response to Bedrock streaming format
 // Returns a BedrockStreamEvent that represents the streaming event in Bedrock's format
 func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStreamResponse) (*BedrockStreamEvent, error) {
@@ -1859,10 +1874,7 @@ func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 	case schemas.ResponsesStreamResponseTypeOutputTextDelta:
 		// Text delta
 		if bifrostResp.Delta != nil && *bifrostResp.Delta != "" {
-			contentBlockIndex := 0
-			if bifrostResp.ContentIndex != nil {
-				contentBlockIndex = *bifrostResp.ContentIndex
-			}
+			contentBlockIndex := bedrockStreamTextIndex(bifrostResp)
 			event.ContentBlockIndex = &contentBlockIndex
 			event.Delta = &BedrockContentBlockDelta{
 				Text: bifrostResp.Delta,
@@ -1923,6 +1935,9 @@ func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 		return nil, nil
 
 	case schemas.ResponsesStreamResponseTypeOutputItemDone:
+		if isChatRefusalOnlyItem(bifrostResp) {
+			return nil, nil
+		}
 		// Item done - emit contentBlockStop. Bedrock terminates every content block
 		// with a contentBlockStop event carrying the block's index; consumers that
 		// assemble the message on block boundaries never finalize a block without it.

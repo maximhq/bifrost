@@ -217,7 +217,11 @@ func convertResponsesStreamToChatChunk(resp *schemas.BifrostResponsesStreamRespo
 
 	case schemas.ResponsesStreamResponseTypeRefusalDelta:
 		// Map refusal to content so Cursor can display it
-		if resp.Refusal == nil {
+		refusal := resp.Delta
+		if refusal == nil {
+			refusal = resp.Refusal
+		}
+		if refusal == nil {
 			return "", nil, nil
 		}
 		return "", &cursorChatChunk{
@@ -227,7 +231,7 @@ func convertResponsesStreamToChatChunk(resp *schemas.BifrostResponsesStreamRespo
 			Model:   cursorModel(&resp.ExtraFields),
 			Choices: []cursorChatChoice{{
 				Index: 0,
-				Delta: cursorChatDelta{Content: resp.Refusal},
+				Delta: cursorChatDelta{Content: refusal},
 			}},
 		}, nil
 

@@ -1,3 +1,4 @@
+[fix]: Cursor - display streamed refusals received through the Responses adapter [@enonnay](https://github.com/enonnay)
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 
 ## 🔒 Security

@@ -378169,6 +378169,259 @@
       ]
     },
     {
+      "name": "451. Converted refusal streams (refusal stream fixture)",
+      "description": "Isolated provider-error-fixture only, with providerErrorFixture=1. Cerebras serves Responses over Chat, and gpt-5-pro serves Chat over Responses. Both upstreams are local; the fixture scripts the same two fragments in opposite wire formats.",
+      "item": [
+        {
+          "name": "cerebras/upstream-refusal /v1/responses keeps each converted refusal fragment once (refusal stream fixture)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"cerebras/upstream-refusal\",\"input\":\"refusal fixture\",\"stream\":true}"
+            },
+            "url": "{{baseUrl}}/v1/responses"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = pm.response.text();",
+                  "pm.test('gateway returns a complete SSE stream', function () {",
+                  "  pm.expect(pm.response.code, body).to.equal(200);",
+                  "  pm.expect(/^event:\\s*(?:error|response\\.failed)\\s*$/m.test(body), body).to.equal(false);",
+                  "});",
+                  "var frames = body.split(/\\r?\\n/).filter(function (line) { return /^data:/.test(line) && !/^data:\\s*\\[DONE\\]\\s*$/.test(line); })",
+                  "  .map(function (line) { return JSON.parse(line.slice(5)); });",
+                  "pm.test('the stream contains no error frames', function () {",
+                  "  frames.forEach(function (f) { pm.expect(Boolean(f.error || f.type === 'error' || f.type === 'response.failed'), body).to.equal(false); });",
+                  "});",
+                  "pm.test('refusal fragments address one stable part and match the completed message', function () {",
+                  "  function ofType(type) { return frames.filter(function (f) { return f.type === 'response.' + type; }); }",
+                  "  var deltas = ofType('refusal.delta');",
+                  "  pm.expect(deltas.map(function (d) { return d.delta; }), body).to.eql(['Not', ' available.']);",
+                  "  var done = ofType('refusal.done');",
+                  "  pm.expect(done.length, body).to.equal(1);",
+                  "  pm.expect(done[0].refusal, body).to.equal('Not available.');",
+                  "  var snapshot = ofType('completed');",
+                  "  pm.expect(snapshot.length, body).to.equal(1);",
+                  "  var message = snapshot[0].response.output[0];",
+                  "  pm.expect(Boolean(message.id), body).to.equal(true);",
+                  "  var part = { type: 'refusal', refusal: 'Not available.' };",
+                  "  pm.expect(message.content, body).to.eql([part]);",
+                  "  pm.expect(ofType('content_part.done')[0].part, body).to.eql(part);",
+                  "  deltas.concat(done).forEach(function (f) {",
+                  "    pm.expect([f.item_id, f.output_index, f.content_index], body).to.eql([message.id, 0, 0]);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "cerebras/upstream-refusal /v1/responses replays assistant refusal history (refusal stream fixture)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"cerebras/upstream-refusal\",\"stream\":true,\"input\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"Not available.\"}]},{\"role\":\"user\",\"content\":\"another question\"},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"A\"},{\"type\":\"refusal\",\"refusal\":\"不能\"},{\"type\":\"output_text\",\"text\":\"B\"}]},{\"role\":\"user\",\"content\":\"continue replay fixture\"}]}"
+            },
+            "url": "{{baseUrl}}/v1/responses"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = pm.response.text();",
+                  "pm.test('gateway returns a complete SSE stream', function () {",
+                  "  pm.expect(pm.response.code, body).to.equal(200);",
+                  "  pm.expect(/^event:\\s*(?:error|response\\.failed)\\s*$/m.test(body), body).to.equal(false);",
+                  "});",
+                  "var frames = body.split(/\\r?\\n/).filter(function (line) { return /^data:/.test(line) && !/^data:\\s*\\[DONE\\]\\s*$/.test(line); })",
+                  "  .map(function (line) { return JSON.parse(line.slice(5)); });",
+                  "pm.test('the stream contains no error frames', function () {",
+                  "  frames.forEach(function (f) { pm.expect(Boolean(f.error || f.type === 'error' || f.type === 'response.failed'), body).to.equal(false); });",
+                  "});",
+                  "pm.test('only an intact Chat history yields the replay acknowledgement', function () {",
+                  "  var done = frames.filter(function (f) { return f.type === 'response.completed'; });",
+                  "  pm.expect(done.length, body).to.equal(1);",
+                  "  pm.expect(frames.some(function (f) { return f.type === 'response.incomplete'; }), body).to.equal(false);",
+                  "  var response = done[0].response;",
+                  "  pm.expect(response.status, body).to.equal('completed');",
+                  "  pm.expect(response.output.length, body).to.equal(1);",
+                  "  pm.expect(response.output[0].content.length, body).to.equal(1);",
+                  "  var part = response.output[0].content[0];",
+                  "  pm.expect([part.type, part.text], body).to.eql(['output_text', 'replay-ok']);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "cerebras/upstream-refusal /v1/responses keeps a closed message across a truncated tool (refusal stream fixture)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"cerebras/upstream-refusal\",\"stream\":true,\"input\":\"refusal before truncated tool fixture\",\"tools\":[{\"type\":\"function\",\"name\":\"run\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}]}"
+            },
+            "url": "{{baseUrl}}/v1/responses"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = pm.response.text();",
+                  "pm.test('gateway returns a complete SSE stream', function () {",
+                  "  pm.expect(pm.response.code, body).to.equal(200);",
+                  "  pm.expect(/^event:\\s*(?:error|response\\.failed)\\s*$/m.test(body), body).to.equal(false);",
+                  "});",
+                  "var frames = body.split(/\\r?\\n/).filter(function (line) { return /^data:/.test(line) && !/^data:\\s*\\[DONE\\]\\s*$/.test(line); })",
+                  "  .map(function (line) { return JSON.parse(line.slice(5)); });",
+                  "pm.test('the stream contains no error frames', function () {",
+                  "  frames.forEach(function (f) { pm.expect(Boolean(f.error || f.type === 'error' || f.type === 'response.failed'), body).to.equal(false); });",
+                  "});",
+                  "pm.test('a truncated tool cannot change the earlier message snapshot', function () {",
+                  "  function ofType(type) { return frames.filter(function (f) { return f.type === 'response.' + type; }); }",
+                  "  var messages = ofType('output_item.done').filter(function (f) { return f.item.type === 'message'; });",
+                  "  pm.expect(messages.length, body).to.equal(1);",
+                  "  var message = messages[0].item;",
+                  "  pm.expect(Boolean(message.id), body).to.equal(true);",
+                  "  pm.expect(message.status, body).to.equal('completed');",
+                  "  pm.expect(message.content, body).to.eql([{ type: 'refusal', refusal: 'Not available.' }]);",
+                  "  pm.expect(ofType('completed').length, body).to.equal(0);",
+                  "  var terminal = ofType('incomplete');",
+                  "  pm.expect(terminal.length, body).to.equal(1);",
+                  "  var response = terminal[0].response;",
+                  "  pm.expect(response.status, body).to.equal('incomplete');",
+                  "  pm.expect(response.incomplete_details.reason, body).to.equal('max_output_tokens');",
+                  "  pm.expect(response.output.length, body).to.equal(2);",
+                  "  pm.expect(response.output[0], body).to.eql(message);",
+                  "  var tool = response.output[1];",
+                  "  pm.expect([tool.type, tool.name, tool.status], body).to.eql(['function_call', 'run', 'incomplete']);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "openai/gpt-5-pro /v1/chat/completions keeps each converted refusal fragment once (refusal stream fixture)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_chat_to_responses\"]"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-5-pro\",\"messages\":[{\"role\":\"user\",\"content\":\"refusal fixture\"}],\"stream\":true}"
+            },
+            "url": "{{baseUrl}}/v1/chat/completions"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = pm.response.text();",
+                  "pm.test('gateway returns a complete SSE stream', function () {",
+                  "  pm.expect(pm.response.code, body).to.equal(200);",
+                  "  pm.expect(/^event:\\s*(?:error|response\\.failed)\\s*$/m.test(body), body).to.equal(false);",
+                  "});",
+                  "var frames = body.split(/\\r?\\n/).filter(function (line) { return /^data:/.test(line) && !/^data:\\s*\\[DONE\\]\\s*$/.test(line); })",
+                  "  .map(function (line) { return JSON.parse(line.slice(5)); });",
+                  "pm.test('the stream contains no error frames', function () {",
+                  "  frames.forEach(function (f) { pm.expect(Boolean(f.error || f.type === 'error' || f.type === 'response.failed'), body).to.equal(false); });",
+                  "});",
+                  "pm.test('the Chat stream contains exactly the two refusal fragments and no text replay', function () {",
+                  "  var fragments = [];",
+                  "  frames.forEach(function (frame) {",
+                  "    var choice = frame.choices && frame.choices[0];",
+                  "    var delta = choice && choice.delta;",
+                  "    if (delta && delta.refusal) fragments.push(delta.refusal);",
+                  "    pm.expect(Boolean(delta && delta.content), body).to.equal(false);",
+                  "  });",
+                  "  pm.expect(fragments, body).to.eql(['Not', ' available.']);",
+                  "  pm.expect(frames.some(function (f) { return f.choices && f.choices[0] && f.choices[0].finish_reason === 'stop'; }), body).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
       "name": "450. Vertex Muse and GPT-6 passthrough usage (vertex publisher passthrough usage)",
       "description": "Vertex serves Muse (meta publisher) and GPT-6 (openai publisher) from each publisher's OpenAI-compatible Responses API at /publishers/{meta,openai}/v1/responses. Vertex passthrough classified only /publishers/anthropic/, /publishers/mistralai/ and /endpoints/openapi/ as non-Gemini, so these bodies went through the Gemini usage parser, found nothing, and the logs row carried zero tokens and zero cost on both unary and streamed calls. The fix routes both publisher paths to the OpenAI parsers (usage, cache reads and cache writes, and log parsing).\n\nThe usage assertions are made by the dbverify reporter: each row sends x-bf-expect-cost with an x-request-id, and dbverify requires the logs row to have cost>0 and total_tokens>0. The in-script assertions establish that usage was on the wire for the parser to read.\n\nBoth models are served only at the global location, and passthrough swaps in the key's region and project, so {{vertexProject}} needs no override. The harness profile routes muse-ember-1.1 and gpt-6.2-sol to global-region Vertex keys.",
       "item": [
