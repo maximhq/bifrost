@@ -32,6 +32,8 @@ Everything else returns `UnsupportedOperationError`. Batch and file requests are
 
 Bifrost calls `https://api.voyageai.com` by default and sends the key as a bearer token. Create a key in the [Voyage dashboard](https://dashboard.voyageai.com).
 
+Every request also carries `X-Voyage-Model`, the model of the body sent, and `X-Voyage-Wrapper: bifrost/<version>`, which identifies this integration to Voyage. The wrapper uses the same value as Bifrost's `User-Agent` and is left out when that `User-Agent` is turned off in the client settings (`disable_bifrost_user_agent`).
+
 <Tabs>
 <Tab title="Web UI">
 

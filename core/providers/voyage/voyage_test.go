@@ -14,6 +14,7 @@ import (
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/internal/llmtests"
+	"github.com/maximhq/bifrost/core/network"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/providers/voyage"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -58,12 +59,18 @@ type stub struct {
 	mu     sync.Mutex
 	path   string
 	auth   string
+	header http.Header
 	body   map[string]any
 }
 
 // Path, Auth and Body return what the handler goroutine captured, under the lock that guards it.
 func (s *stub) Path() string { s.mu.Lock(); defer s.mu.Unlock(); return s.path }
 func (s *stub) Auth() string { s.mu.Lock(); defer s.mu.Unlock(); return s.auth }
+func (s *stub) Header(name string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.header.Get(name)
+}
 func (s *stub) Body() map[string]any {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -79,7 +86,7 @@ func newStub(t *testing.T, status int, reply string) *stub {
 		var body map[string]any
 		_ = json.Unmarshal(raw, &body)
 		s.mu.Lock()
-		s.path, s.auth, s.body = r.URL.Path, r.Header.Get("Authorization"), body
+		s.path, s.auth, s.header, s.body = r.URL.Path, r.Header.Get("Authorization"), r.Header.Clone(), body
 		s.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
@@ -234,6 +241,63 @@ func TestUnlistedModelsAreSentToVoyage(t *testing.T) {
 		}
 		if s.Path() != "/v1/contextualizedembeddings" {
 			t.Errorf("path = %q", s.Path())
+		}
+	})
+}
+
+// Every Voyage request names its model and this integration in headers, on all four endpoints.
+func TestRequestsCarryVoyageClientHeaders(t *testing.T) {
+	const textReply = `{"object":"list","data":[{"object":"embedding","embedding":[0.1],"index":0}],"model":"voyage-4","usage":{"total_tokens":1}}`
+	const rerankReply = `{"object":"list","data":[{"index":0,"relevance_score":0.9}],"model":"rerank-2.5","usage":{"total_tokens":1}}`
+
+	t.Run("embeddings and rerank", func(t *testing.T) {
+		s := newStub(t, http.StatusOK, textReply)
+		if _, bifrostErr := s.provider(t).Embedding(ctx(), testKey, embeddingRequest("voyage-4", textInput("a"), nil)); bifrostErr != nil {
+			t.Fatalf("Embedding: %v", bifrostErr.Error.Message)
+		}
+		if got := s.Header("X-Voyage-Model"); got != "voyage-4" {
+			t.Errorf("X-Voyage-Model = %q, want voyage-4", got)
+		}
+		if got, want := s.Header("X-Voyage-Wrapper"), network.BifrostUserAgent(); got == "" || got != want {
+			t.Errorf("X-Voyage-Wrapper = %q, want %q", got, want)
+		}
+		if ua := s.Header("User-Agent"); strings.HasPrefix(ua, "voyageai") {
+			t.Errorf("User-Agent = %q, must not impersonate a Voyage SDK", ua)
+		}
+
+		r := newStub(t, http.StatusOK, rerankReply)
+		if _, bifrostErr := r.provider(t).Rerank(ctx(), testKey, &schemas.BifrostRerankRequest{Provider: schemas.Voyage, Model: "rerank-2.5", Query: "q", Documents: []schemas.RerankDocument{{Text: "d"}}}); bifrostErr != nil {
+			t.Fatalf("Rerank: %v", bifrostErr.Error.Message)
+		}
+		if got := r.Header("X-Voyage-Model"); got != "rerank-2.5" {
+			t.Errorf("rerank X-Voyage-Model = %q, want rerank-2.5", got)
+		}
+	})
+	t.Run("model follows a raw request body", func(t *testing.T) {
+		s := newStub(t, http.StatusOK, textReply)
+		rawCtx := ctx()
+		rawCtx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+		req := embeddingRequest("voyage-4", textInput("a"), nil)
+		req.RawRequestBody = []byte(`{"model":"voyage-4-lite","input":["a"]}`)
+		if _, bifrostErr := s.provider(t).Embedding(rawCtx, testKey, req); bifrostErr != nil {
+			t.Fatalf("Embedding: %v", bifrostErr.Error.Message)
+		}
+		if got := s.Header("X-Voyage-Model"); got != s.Body()["model"] {
+			t.Errorf("X-Voyage-Model = %q, body model = %v, want equal", got, s.Body()["model"])
+		}
+	})
+	t.Run("wrapper is left out when the Bifrost User-Agent is off", func(t *testing.T) {
+		network.SetBifrostUserAgent("dev", false)
+		t.Cleanup(func() { network.SetBifrostUserAgent("dev", true) })
+		s := newStub(t, http.StatusOK, textReply)
+		if _, bifrostErr := s.provider(t).Embedding(ctx(), testKey, embeddingRequest("voyage-4", textInput("a"), nil)); bifrostErr != nil {
+			t.Fatalf("Embedding: %v", bifrostErr.Error.Message)
+		}
+		if got := s.Header("X-Voyage-Wrapper"); got != "" {
+			t.Errorf("X-Voyage-Wrapper = %q, want none", got)
+		}
+		if got := s.Header("X-Voyage-Model"); got != "voyage-4" {
+			t.Errorf("X-Voyage-Model = %q, want voyage-4", got)
 		}
 	})
 }

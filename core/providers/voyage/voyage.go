@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/maximhq/bifrost/core/network"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 	"github.com/valyala/fasthttp"
@@ -83,9 +84,32 @@ func (provider *VoyageProvider) buildRequestURL(ctx *schemas.BifrostContext, def
 	return provider.networkConfig.BaseURL + path
 }
 
+// Voyage's client-identification headers (introduced with SDK 0.6.1). X-Voyage-Model repeats the
+// model of the body Voyage receives; X-Voyage-Wrapper names the integration, as "name/version".
+const (
+	headerVoyageModel   = "X-Voyage-Model"
+	headerVoyageWrapper = "X-Voyage-Wrapper"
+)
+
+// setVoyageHeaders adds the client-identification headers. The model is read from the body that is
+// sent (a raw request body may differ from the parsed request) and falls back to model when there
+// is no body in memory. The wrapper is the Bifrost User-Agent value, so it follows the operator's
+// setting for turning that User-Agent off. Voyage's own SDK User-Agent is never sent.
+func setVoyageHeaders(req *fasthttp.Request, jsonData []byte, model string) {
+	if bodyModel := providerUtils.GetJSONField(jsonData, "model").String(); bodyModel != "" {
+		model = bodyModel
+	}
+	if model != "" {
+		req.Header.Set(headerVoyageModel, model)
+	}
+	if wrapper := network.BifrostUserAgent(); wrapper != "" && len(req.Header.Peek(headerVoyageWrapper)) == 0 {
+		req.Header.Set(headerVoyageWrapper, wrapper)
+	}
+}
+
 // completeRequest posts jsonData to url with the key as a bearer token and returns the response
 // body. A non-200 reply is parsed as a Voyage error.
-func (provider *VoyageProvider) completeRequest(ctx *schemas.BifrostContext, jsonData []byte, url string, key string) ([]byte, time.Duration, map[string]string, *schemas.BifrostError) {
+func (provider *VoyageProvider) completeRequest(ctx *schemas.BifrostContext, jsonData []byte, url string, key string, model string) ([]byte, time.Duration, map[string]string, *schemas.BifrostError) {
 	req := fasthttp.AcquireRequest()
 	resp := fasthttp.AcquireResponse()
 	defer fasthttp.ReleaseRequest(req)
@@ -104,6 +128,7 @@ func (provider *VoyageProvider) completeRequest(ctx *schemas.BifrostContext, jso
 	if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
+	setVoyageHeaders(req, jsonData, model)
 
 	usedLargePayloadBody := providerUtils.ApplyLargePayloadRequestBodyWithModelNormalization(ctx, req, schemas.Voyage)
 	if !usedLargePayloadBody {
@@ -277,7 +302,7 @@ func doVoyage[W any, B any](
 	largeResponse func(time.Duration, map[string]string) *B,
 	extraFields func(*B) *schemas.BifrostResponseExtraFields,
 ) (*B, *schemas.BifrostError) {
-	responseBody, latency, providerResponseHeaders, err := provider.completeRequest(ctx, jsonBody, provider.buildRequestURL(ctx, path, requestType), key.Value.GetValue())
+	responseBody, latency, providerResponseHeaders, err := provider.completeRequest(ctx, jsonBody, provider.buildRequestURL(ctx, path, requestType), key.Value.GetValue(), model)
 	if providerResponseHeaders != nil {
 		ctx.SetValue(schemas.BifrostContextKeyProviderResponseHeaders, providerResponseHeaders)
 	}
