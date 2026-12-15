@@ -630,20 +630,45 @@ func isNativeWebSearchCall(message schemas.ResponsesMessage) bool {
 // checkResponsesInputMedia rejects, as an invalid request, input content the target model is
 // known not to accept, so the caller gets a 400 naming the model (and fallbacks still run)
 // instead of an upstream error or the model answering without the media. Known means the
-// datasheet row says no or, with no row, the target is OpenAI or Azure and the name fallback
-// does not list the model. Other providers pass through unless their row says no. Requests
+// datasheet row says no or, with no row, the name fallback says no: flat audio is refused on
+// OpenAI and Azure models other than gpt-6.3-astra and passes elsewhere, and a video reference
+// is refused wherever the video_read tool would be dropped. Requests
 // without such content only pay for the scan of their input blocks.
 func checkResponsesInputMedia(ctx *schemas.BifrostContext, req *schemas.BifrostResponsesRequest) error {
-	if req == nil || !responsesInputHasFlatAudio(req.Input) {
+	if req == nil {
+		return nil
+	}
+	media := scanResponsesInputMedia(req.Input)
+	if media == 0 {
 		return nil
 	}
 	capModel := schemas.ResolveCanonicalModel(ctx, req.Model)
 	baseProvider := schemas.ResolveBaseProvider(ctx, req.Provider)
 	caps := schemas.ResolveModelCaps(baseProvider, capModel)
-	if !caps.SupportsResponsesAudioInput(defaultSupportsAstraInput(baseProvider, capModel)) {
+	fallback := defaultSupportsAstraInput(baseProvider, capModel)
+	if media&inputMediaFlatAudio != 0 && !caps.SupportsResponsesAudioInput(fallback) {
 		return utils.InvalidParamErrorf("invalid_value", "input", "model %q does not accept input_audio with audio_url or file_id on the Responses API; route the request to a model that does", req.Model)
 	}
+	// A reference is only read by the video_read tool, so it follows the tool's gate, not the input one.
+	if media&inputMediaVideoReference != 0 && !caps.SupportsVideoRead(defaultSupportsAstraFeature(baseProvider, capModel)) {
+		return utils.InvalidParamErrorf("invalid_value", "tools", "model %q does not accept input_video_reference; video_read needs a model that supports it", req.Model)
+	}
 	return nil
+}
+
+// inputMedia flags the gated content kinds scanResponsesInputMedia found.
+type inputMedia uint8
+
+const (
+	inputMediaFlatAudio inputMedia = 1 << iota
+	inputMediaVideoReference
+)
+
+// defaultSupportsAstraFeature is the name-based fallback for the tools gpt-6.3-astra
+// introduced (video_read): with no datasheet row, only that model on OpenAI and Azure takes
+// them, and they are dropped elsewhere.
+func defaultSupportsAstraFeature(provider schemas.ModelProvider, model string) bool {
+	return (provider == schemas.OpenAI || provider == schemas.Azure) && schemas.IsGPT63AstraModel(model)
 }
 
 // defaultSupportsAstraInput is the name-based fallback for content gpt-6.3-astra introduced:
@@ -656,25 +681,30 @@ func defaultSupportsAstraInput(provider schemas.ModelProvider, model string) boo
 	return true
 }
 
-// responsesInputHasFlatAudio reports whether any message or tool output carries a flat
-// input_audio block (see ResponsesMessageContentBlock.HasFlatAudio).
-func responsesInputHasFlatAudio(input []schemas.ResponsesMessage) bool {
+// scanResponsesInputMedia reports which gated content kinds the messages and tool outputs in
+// input carry: a flat input_audio block (see ResponsesMessageContentBlock.HasFlatAudio) or an
+// input_video_reference.
+func scanResponsesInputMedia(input []schemas.ResponsesMessage) inputMedia {
+	var found inputMedia
 	for i := range input {
 		if input[i].Content != nil {
-			for j := range input[i].Content.ContentBlocks {
-				if input[i].Content.ContentBlocks[j].HasFlatAudio() {
-					return true
-				}
-			}
+			found |= scanResponsesBlocksMedia(input[i].Content.ContentBlocks)
 		}
-		blocks := responsesToolOutputBlocks(&input[i])
-		for j := range blocks {
-			if blocks[j].HasFlatAudio() {
-				return true
-			}
+		found |= scanResponsesBlocksMedia(responsesToolOutputBlocks(&input[i]))
+	}
+	return found
+}
+
+func scanResponsesBlocksMedia(blocks []schemas.ResponsesMessageContentBlock) inputMedia {
+	var found inputMedia
+	for j := range blocks {
+		if blocks[j].Type == schemas.ResponsesInputMessageContentBlockTypeVideoReference {
+			found |= inputMediaVideoReference
+		} else if blocks[j].HasFlatAudio() {
+			found |= inputMediaFlatAudio
 		}
 	}
-	return false
+	return found
 }
 
 func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.BifrostResponsesRequest) *OpenAIResponsesRequest {
@@ -1646,6 +1676,8 @@ func isOpenAISupportedToolType(t schemas.ResponsesToolType, provider schemas.Mod
 		return provider != schemas.BedrockMantle && provider != schemas.Bedrock
 	case schemas.ResponsesToolTypeXSearch:
 		return provider == schemas.XAI
+	case schemas.ResponsesToolTypeVideoRead:
+		return caps.SupportsVideoRead(defaultSupportsAstraFeature(provider, caps.Model()))
 	}
 	return false
 }
@@ -1682,6 +1714,8 @@ func vertexServesToolType(t schemas.ResponsesToolType, caps schemas.ModelCaps) b
 		return caps.SupportsApplyPatch(false)
 	case schemas.ResponsesToolTypeProgrammaticToolCalling:
 		return caps.SupportsProgrammaticToolCalling(false)
+	case schemas.ResponsesToolTypeVideoRead:
+		return caps.SupportsVideoRead(false)
 	}
 	return false
 }

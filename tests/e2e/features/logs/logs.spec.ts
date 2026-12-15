@@ -564,10 +564,10 @@ test.describe("LLM Logs", () => {
       });
     });
 
-    test.describe("Responses audio input", () => {
-      // Serves a Responses row whose input holds the given content blocks, as the only row of the
-      // logs page, and by id.
-      async function mockResponsesAudioLog(page: Page, content: Record<string, unknown>[]) {
+    test.describe("Responses media items", () => {
+      // Serves a Responses row whose input holds the given content blocks and whose output holds
+      // the given items, as the only row of the logs page, and by id.
+      async function mockResponsesMediaLog(page: Page, content: Record<string, unknown>[], output: Record<string, unknown>[] = []) {
         const timestamp = new Date().toISOString();
         const log = {
           id: `synthetic-responses-audio-${Date.now()}`,
@@ -583,7 +583,7 @@ test.describe("LLM Logs", () => {
           latency: 300,
           cost: 0,
           responses_input_history: [{ type: "message", role: "user", content }],
-          responses_output: [],
+          responses_output: output,
         };
         await page.route((url) => url.pathname === "/api/logs", async (route) => {
           if (route.request().method() !== "GET") return route.continue();
@@ -611,7 +611,7 @@ test.describe("LLM Logs", () => {
       }
 
       test("should play flat and nested input_audio blocks and skip raw pcm", async ({ page, logsPage }) => {
-        await mockResponsesAudioLog(page, [
+        await mockResponsesMediaLog(page, [
           { type: "input_text", text: "Transcribe both clips." },
           { type: "input_audio", audio_url: "data:audio/wav;base64,UklGRg==" },
           { type: "input_audio", input_audio: { data: "SUQz", format: "mp3" } },
@@ -623,6 +623,20 @@ test.describe("LLM Logs", () => {
         await expect(players).toHaveCount(2);
         await expect(players.nth(0)).toHaveAttribute("src", "data:audio/wav;base64,UklGRg==");
         await expect(players.nth(1)).toHaveAttribute("src", "data:audio/mpeg;base64,SUQz");
+      });
+
+      test("should name the video a video_read_call reads", async ({ page, logsPage }) => {
+        await mockResponsesMediaLog(
+          page,
+          [
+            { type: "input_text", text: "What happens in this clip?" },
+            { type: "input_video_reference", execution: "client", video_id: "vid_e2e_clip" },
+          ],
+          [{ type: "video_read_call", id: "vr_1", call_id: "call_1", execution: "client", status: "completed", video_id: "vid_e2e_clip", start_seconds: 0, end_seconds: 4, modalities: ["frames"] }],
+        );
+        await logsPage.goto();
+        await logsPage.viewLogDetails(0);
+        await expect(logsPage.logDetailSheet.getByText("video_read_call · vid_e2e_clip", { exact: true })).toBeVisible();
       });
     });
 

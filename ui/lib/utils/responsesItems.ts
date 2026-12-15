@@ -97,7 +97,7 @@ export function summarizeResponsesToolCall(msg: ResponsesMessage, mapping?: Reco
 		const operationType = typeof operation.type === "string" ? operation.type : undefined;
 		return [operationType, firstDetail([operation.path], mapping)].filter(Boolean).join(" · ") || undefined;
 	}
-	return summarizeQueries(item.queries, mapping) ?? firstDetail([item.server_label, item.container_id], mapping);
+	return summarizeQueries(item.queries, mapping) ?? firstDetail([item.server_label, item.container_id, item.video_id], mapping);
 }
 
 // responsesAudioSrc returns a playable data URL for an input_audio block in either shape: the

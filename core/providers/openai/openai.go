@@ -2221,6 +2221,10 @@ func HandleOpenAIResponsesRequest(
 
 	response.ExtraFields.Latency = latency.Milliseconds()
 	response.ExtraFields.ProviderResponseHeaders = providerResponseHeaders
+	// Report the tools the converter dropped for this target (x-bifrost-dropped-unsupported-tools).
+	if dropped, ok := ctx.Value(schemas.BifrostContextKeyDroppedUnsupportedTools).([]string); ok && len(dropped) > 0 {
+		response.ExtraFields.DroppedUnsupportedTools = dropped
+	}
 
 	// Set raw request if enabled
 	if sendBackRawRequest {
@@ -2570,6 +2574,11 @@ func HandleOpenAIResponsesStreaming(
 					providerUtils.ParseAndSetRawRequest(&response.ExtraFields, jsonBody)
 				}
 				response.ExtraFields.Latency = time.Since(startTime).Milliseconds()
+				// Report the tools and parameters the converter dropped, as the unary response does.
+				response.ExtraFields.DroppedUnsupportedTools, _ = ctx.Value(schemas.BifrostContextKeyDroppedUnsupportedTools).([]string)
+				if dropped, ok := ctx.Value(schemas.BifrostContextKeyCompatDroppedParams).([]string); ok && len(dropped) > 0 {
+					response.ExtraFields.DroppedCompatPluginParams = dropped
+				}
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 				providerUtils.ProcessAndSendResponse(ctx, postHookRunner, providerUtils.GetBifrostResponseForStreamResponse(nil, nil, &response, nil, nil, nil), responseChan, postHookSpanFinalizer)
 				return

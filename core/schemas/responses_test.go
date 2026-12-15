@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -3245,4 +3246,175 @@ func TestDeepCopyResponsesMessageCopiesFlatAudio(t *testing.T) {
 	assert.NotSame(t, src.AudioURL, got.AudioURL)
 	assert.NotSame(t, src.AudioFormat, got.AudioFormat)
 	assert.NotSame(t, src.AudioFormat.SampleRate, got.AudioFormat.SampleRate)
+}
+
+// TestResponsesVideoReadWireShapes pins OpenAI's video_read surface through decode and encode:
+// the tool keeps its execution mode, input_video_reference keeps file_id/video_id/execution, and
+// the three video_read items round-trip byte for byte with call_id and execution surfaced.
+func TestResponsesVideoReadWireShapes(t *testing.T) {
+	t.Run("tool", func(t *testing.T) {
+		for _, body := range []string{`{"type":"video_read","execution":"server"}`, `{"type":"video_read","execution":"client"}`} {
+			var tool ResponsesTool
+			require.NoError(t, json.Unmarshal([]byte(body), &tool))
+			require.Equal(t, ResponsesToolTypeVideoRead, tool.Type)
+			require.NotNil(t, tool.ResponsesToolVideoRead)
+			out, err := json.Marshal(tool)
+			require.NoError(t, err)
+			assert.JSONEq(t, body, string(out))
+		}
+	})
+	t.Run("input_video_reference", func(t *testing.T) {
+		for _, body := range []string{
+			`{"type":"input_video_reference","execution":"server","file_id":"file-abc"}`,
+			`{"type":"input_video_reference","execution":"client","video_id":"vid_1"}`,
+		} {
+			var block ResponsesMessageContentBlock
+			require.NoError(t, json.Unmarshal([]byte(body), &block))
+			assert.Equal(t, ResponsesInputMessageContentBlockTypeVideoReference, block.Type)
+			out, err := json.Marshal(block)
+			require.NoError(t, err)
+			assert.JSONEq(t, body, string(out))
+		}
+	})
+	t.Run("items", func(t *testing.T) {
+		for _, body := range []string{
+			`{"type":"video_read_call","id":"vr_1","call_id":"call_1","execution":"client","status":"completed","video_id":"vid_1","start_seconds":0,"end_seconds":4.5,"modalities":["frames","audio"],"frames":{"fps":2,"size":512,"crop":{"x":0,"y":0,"width":1,"height":1}},"compression":"jpeg"}`,
+			`{"type":"video_read_call_output","call_id":"call_1","execution":"client","status":"completed","output":{"frames":[{"timestamp_seconds":0,"image_url":"data:image/jpeg;base64,AAAA"}],"audio":{"start_seconds":0,"audio_url":"data:audio/wav;base64,UklGRg=="}}}`,
+			`{"type":"video_metadata_call","id":"vm_1","call_id":"call_1","execution":"server","status":"completed","file_id":"file-abc"}`,
+			`{"type":"video_metadata_call","id":"vm_2","call_id":"call_1","execution":"client","status":"completed","video_id":"vid_1"}`,
+			`{"type":"video_metadata_call_output","call_id":"call_1","execution":"client","output":{"duration_seconds":12.5,"width":1920,"height":1080,"source_fps":30,"has_audio":true}}`,
+		} {
+			var msg ResponsesMessage
+			require.NoError(t, json.Unmarshal([]byte(body), &msg))
+			require.True(t, msg.IsVerbatimItem())
+			require.NotNil(t, msg.ResponsesToolMessage)
+			assert.Equal(t, "call_1", *msg.CallID)
+			assert.Equal(t, gjson.Get(body, "execution").String(), *msg.Execution)
+			out, err := json.Marshal(msg)
+			require.NoError(t, err)
+			assert.Equal(t, body, string(out))
+		}
+	})
+}
+
+func TestResponsesMessageWithoutVideoReadMedia(t *testing.T) {
+	const body = `{"type":"video_read_call_output","call_id":"call_1","execution":"client","status":"completed","output":{"frames":[{"timestamp_seconds":0,"image_url":"data:image/jpeg;base64,AAAA"},{"timestamp_seconds":0.5,"image_url":"data:image/jpeg;base64,BBBBBB"}],"audio":{"start_seconds":0,"audio_url":"data:audio/wav;base64,UklGRg=="}}}`
+	var msg ResponsesMessage
+	require.NoError(t, json.Unmarshal([]byte(body), &msg))
+
+	stripped, changed := msg.WithoutVideoReadMedia()
+	require.True(t, changed)
+	out, err := json.Marshal(stripped)
+	require.NoError(t, err)
+	assert.Equal(t, "<image omitted: 27 bytes>", gjson.GetBytes(out, "output.frames.0.image_url").String())
+	assert.Equal(t, "<image omitted: 29 bytes>", gjson.GetBytes(out, "output.frames.1.image_url").String())
+	assert.Equal(t, 0.5, gjson.GetBytes(out, "output.frames.1.timestamp_seconds").Float())
+	assert.Equal(t, "<audio omitted: 30 bytes>", gjson.GetBytes(out, "output.audio.audio_url").String())
+	assert.Equal(t, "call_1", gjson.GetBytes(out, "call_id").String())
+
+	original, err := json.Marshal(msg)
+	require.NoError(t, err)
+	assert.Equal(t, body, string(original), "the receiver must not be modified")
+
+	var call ResponsesMessage
+	require.NoError(t, json.Unmarshal([]byte(`{"type":"video_read_call","call_id":"call_1","video_id":"vid_1"}`), &call))
+	_, changed = call.WithoutVideoReadMedia()
+	assert.False(t, changed)
+}
+
+// videoReadOutputItem returns a client-run video_read_call_output with frames frames of urlBytes
+// bytes each, and an audio clip.
+func videoReadOutputItem(frames, urlBytes int) string {
+	payload := strings.Repeat("A", urlBytes-len("data:image/jpeg;base64,"))
+	var b strings.Builder
+	b.WriteString(`{"type":"video_read_call_output","call_id":"call_1","execution":"client","status":"completed","output":{"frames":[`)
+	for i := 0; i < frames; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `{"timestamp_seconds":%d.25,"image_url":"data:image/jpeg;base64,%s"}`, i, payload)
+	}
+	b.WriteString(`],"audio":{"start_seconds":0,"audio_url":"data:audio/wav;base64,UklGRg=="}}}`)
+	return b.String()
+}
+
+// TestWithoutVideoReadMediaKeepsEveryOtherByte pins that only the media URLs change: every other
+// byte of the item, numbers and key order included, is the original's.
+func TestWithoutVideoReadMediaKeepsEveryOtherByte(t *testing.T) {
+	body := `{"type":"video_read_call_output","call_id":"call_1","output":{"frames":[{"timestamp_seconds":1.50,"image_url":"data:image/jpeg;base64,AAAA"},{"image_url":"","timestamp_seconds":2e0},{"timestamp_seconds":3,"image_url":"data:image/jpeg;base64,BB\"B"}],"audio":{"audio_url":"data:audio/wav;base64,UklGRg==","start_seconds":0}},"status":"completed"}`
+	var msg ResponsesMessage
+	require.NoError(t, json.Unmarshal([]byte(body), &msg))
+	stripped, changed := msg.WithoutVideoReadMedia()
+	require.True(t, changed)
+	out, err := stripped.MarshalJSON() // json.Marshal would HTML-escape the placeholders' < and >
+	require.NoError(t, err)
+	want := strings.NewReplacer(
+		`"data:image/jpeg;base64,AAAA"`, `"<image omitted: 27 bytes>"`,
+		`"data:image/jpeg;base64,BB\"B"`, `"<image omitted: 27 bytes>"`,
+		`"data:audio/wav;base64,UklGRg=="`, `"<audio omitted: 30 bytes>"`,
+	).Replace(body)
+	assert.Equal(t, want, string(out))
+}
+
+// TestWithoutVideoReadMediaRedactsRepeatedKeys pins that a repeated key cannot carry a data URL
+// into the logged copy: every image_url of every frame, every frames array, audio object and
+// output object is redacted, not only the first a lookup returns.
+func TestWithoutVideoReadMediaRedactsRepeatedKeys(t *testing.T) {
+	body := `{"type":"video_read_call_output","call_id":"call_1","output":{"frames":[{"image_url":"data:image/jpeg;base64,FIRST","image_url":"data:image/jpeg;base64,SECOND"}],"frames":[{"image_url":"data:image/jpeg;base64,THIRD"}],"audio":{"audio_url":"data:audio/wav;base64,AUD1","audio_url":"data:audio/wav;base64,AUD2"},"audio":{"audio_url":"data:audio/wav;base64,AUD3"}},"output":{"frames":[{"image_url":"data:image/jpeg;base64,FOURTH"}]}}`
+	var msg ResponsesMessage
+	require.NoError(t, json.Unmarshal([]byte(body), &msg))
+	stripped, changed := msg.WithoutVideoReadMedia()
+	require.True(t, changed)
+	out, err := stripped.MarshalJSON()
+	require.NoError(t, err)
+	for _, leaked := range []string{"FIRST", "SECOND", "THIRD", "FOURTH", "AUD1", "AUD2", "AUD3"} {
+		assert.NotContains(t, string(out), leaked, "a repeated key kept its media")
+	}
+	assert.Equal(t, 4, strings.Count(string(out), "<image omitted:"))
+	assert.Equal(t, 3, strings.Count(string(out), "<audio omitted:"))
+}
+
+// TestWithoutVideoReadMediaCopiesTheItemOnce pins that redaction builds the stripped item in one
+// pass: the bytes it allocates stay a small multiple of the item, however many frames it has, so a
+// long video does not cost frames times the item size before the provider call.
+func TestWithoutVideoReadMediaCopiesTheItemOnce(t *testing.T) {
+	body := videoReadOutputItem(200, 10_000)
+	var msg ResponsesMessage
+	require.NoError(t, json.Unmarshal([]byte(body), &msg))
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	_, changed := msg.WithoutVideoReadMedia()
+	runtime.ReadMemStats(&after)
+	require.True(t, changed)
+	allocated := after.TotalAlloc - before.TotalAlloc
+	assert.Less(t, allocated, uint64(3*len(body)), "redacting a %d-byte item with 200 frames allocated %d bytes", len(body), allocated)
+}
+
+func BenchmarkWithoutVideoReadMedia(b *testing.B) {
+	var msg ResponsesMessage
+	require.NoError(b, json.Unmarshal([]byte(videoReadOutputItem(100, 10_000)), &msg))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		msg.WithoutVideoReadMedia()
+	}
+}
+
+func TestDeepCopyResponsesMessageCopiesVideoReference(t *testing.T) {
+	original := ResponsesMessage{
+		Role: Ptr(ResponsesInputMessageRoleUser),
+		Content: &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{{
+			Type: ResponsesInputMessageContentBlockTypeVideoReference, VideoID: Ptr("vid_1"), Execution: Ptr("client"),
+		}}},
+	}
+	got := DeepCopyResponsesMessage(original).Content.ContentBlocks[0]
+	src := original.Content.ContentBlocks[0]
+	require.NotNil(t, got.VideoID)
+	require.NotNil(t, got.Execution)
+	assert.Equal(t, "vid_1", *got.VideoID)
+	assert.Equal(t, "client", *got.Execution)
+	assert.NotSame(t, src.VideoID, got.VideoID)
+	assert.NotSame(t, src.Execution, got.Execution)
 }
