@@ -206,30 +206,52 @@ func TestVirtualKeyMetricRemovedWithGovernanceKey(t *testing.T) {
 	ctx := context.Background()
 	const keyID = "temporary"
 	storeTestVirtualKey(t, server, keyID, "short-lived", "sk-bf-temporary")
-	_, err := server.ReloadVirtualKey(ctx, keyID)
-	require.NoError(t, err)
+	require.NoError(t, server.ReloadVirtualKey(ctx, keyID))
 
-	plugin, err := loadBuiltinPlugin(ctx, telemetry.PluginName, nil, server.Config)
+	plugin, err := loadBuiltinPlugin(ctx, telemetry.PluginName, map[string]any{"virtual_key_labels_enabled": true}, server.Config)
 	require.NoError(t, err)
 	metrics := plugin.(*telemetry.PrometheusPlugin)
 	t.Cleanup(func() { require.NoError(t, metrics.Cleanup()) })
-	labels := make(prometheus.Labels)
+	// The metric's declared label order: the bounded enrichment dimensions, key labels included.
+	var values []string
 	for _, name := range schemas.MetricSafeEnrichmentDimNames() {
-		labels[name] = ""
+		switch name {
+		case "virtual_key_id":
+			values = append(values, keyID)
+		case "virtual_key_name":
+			values = append(values, "short-lived")
+		default:
+			values = append(values, "")
+		}
 	}
-	labels["virtual_key_id"] = keyID
-	labels["virtual_key_name"] = "short-lived"
-	metrics.UpstreamRequestsTotal.With(labels).Inc()
+	metrics.UpstreamRequestsTotal.WithLabelValues(values...).Inc()
+	require.True(t, hasKeySeries(t, metrics, keyID), "the registry holds the key's series before it is deleted")
 
 	require.NoError(t, server.Config.ConfigStore.DeleteVirtualKey(ctx, keyID))
 	require.NoError(t, server.RemoveVirtualKey(ctx, keyID))
 	// Cleanup stops the plugin's delete worker after a final drain.
 	require.NoError(t, metrics.Cleanup())
+	require.False(t, hasKeySeries(t, metrics, keyID), "deleted virtual key still has a metric series")
+}
+
+// hasKeySeries reports whether the plugin's registry holds a series labelled with this key.
+func hasKeySeries(t *testing.T, metrics *telemetry.PrometheusPlugin, keyID string) bool {
+	t.Helper()
 	families, err := metrics.GetRegistry().Gather()
 	require.NoError(t, err)
 	for _, family := range families {
-		require.NotEqual(t, "bifrost_upstream_requests_total", family.GetName(), "deleted virtual key still has a metric series")
+		if family.GetName() != "bifrost_upstream_requests_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "virtual_key_id" && label.GetValue() == keyID {
+					return true
+				}
+			}
+		}
 	}
+	return false
 }
 
 // TestVirtualKeyIDAnswersAsyncJobKeyLookups checks the async job executor's key lookup: a key's
