@@ -35,8 +35,8 @@ type Options struct {
 const usage = `Usage: bifrost-migration-cli routers (--config <config.json> | --values <values.yaml>) [flags]
 
 Moves governance.routing_rules and governance.complexity_analyzer_config (Helm:
-bifrost.governance.routingRules and complexityAnalyzerConfig) into model routers, and writes the
-result to a new file. The input file is never changed.
+bifrost.governance.routingRules and complexityAnalyzerConfig) into model routers, updates custom role
+permissions and data scopes, and writes the result to a new file. The input file is never changed.
 
 Flags:
 `
@@ -99,9 +99,10 @@ func Run(ctx context.Context, opts Options, stdout, stderr io.Writer) error {
 		return fmt.Errorf("read %s: %w", input, err)
 	}
 	decl := doc.declared()
-	onlyTierBoundaries := !decl.hasRoutingRules && !decl.hasComplexity
-	if onlyTierBoundaries && !decl.setsTierBoundaries() {
-		fmt.Fprintf(out, "nothing to migrate: %s declares no routing rules, no Complexity Router settings and no model router tier_boundaries\n", input)
+	roles := planRoles(decl.roles)
+	noRuleConversion := !decl.hasRoutingRules && !decl.hasComplexity
+	if noRuleConversion && len(roles) == 0 && !decl.setsTierBoundaries() {
+		fmt.Fprintf(out, "nothing to migrate: %s declares no removed routing settings or role references\n", input)
 		return nil
 	}
 
@@ -109,11 +110,11 @@ func Run(ctx context.Context, opts Options, stdout, stderr io.Writer) error {
 	if outPath == "" {
 		outPath = migratedPath(input)
 	}
-	// A file whose only removed key is a router's tier_boundaries has no rules to match, so no
-	// config store is read. The store is still found when it can be, so --out cannot name its files.
+	// Only rule conversion needs to read the store. Still locate it for role
+	// and tier boundary edits so --out cannot overwrite its files.
 	var source storeSource
 	fromStore := false
-	if onlyTierBoundaries {
+	if noRuleConversion {
 		source, _, _ = findStore(opts, decl, input)
 	} else {
 		var err error
@@ -129,7 +130,7 @@ func Run(ctx context.Context, opts Options, stdout, stderr io.Writer) error {
 
 	var p *plan
 	switch {
-	case onlyTierBoundaries:
+	case noRuleConversion:
 		p = &plan{}
 	case fromStore:
 		fmt.Fprintf(out, "config store: %s, read-only\n", source.label)
@@ -152,6 +153,15 @@ func Run(ctx context.Context, opts Options, stdout, stderr io.Writer) error {
 		}
 	}
 	p.removeTierBoundaries(decl)
+	p.roles = roles
+	for _, edit := range roles {
+		scope := "keep the current Routers scope"
+		if edit.scope != "" {
+			scope = "set entity_dac.Routers to " + edit.scope
+		}
+		p.add("PLAN role %q (governance.roles[%d]): merge RoutingRules permissions into Routers, remove entity_dac.RoutingRules and %s",
+			decl.roles[edit.index].Name, edit.index, scope)
+	}
 	for _, line := range p.lines {
 		fmt.Fprintln(out, line)
 	}
@@ -207,7 +217,12 @@ func printSteps(p *plan, decl *declared, input string) string {
 	if len(p.moved) > 0 {
 		b.WriteString("  - give each router a MOVE line names the priority it gives, which the routers added need free\n")
 	}
-	b.WriteString("  - remove the keys the REMOVE lines name\n")
+	if len(p.roles) > 0 {
+		b.WriteString("  - apply the PLAN role lines to the roles in governance\n")
+	}
+	if decl.hasRoutingRules || decl.hasComplexity || len(p.tierBoundaries) > 0 {
+		b.WriteString("  - remove the keys the REMOVE lines name\n")
+	}
 	return b.String()
 }
 
