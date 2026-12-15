@@ -106028,6 +106028,14 @@
             }
           },
           {
+            "name": "provider_response_id",
+            "in": "query",
+            "description": "Exact response identifier assigned by the provider, as recorded in the client transcript. Combined with the other filters, including the selected time range.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "cache_hit_types",
             "in": "query",
             "description": "Comma-separated list of cache hit types to filter by",
@@ -107539,6 +107547,14 @@
             }
           },
           {
+            "name": "provider_response_id",
+            "in": "query",
+            "description": "Exact response identifier assigned by the provider, as recorded in the client transcript. Combined with the other filters, including the selected time range.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "cache_hit_types",
             "in": "query",
             "description": "Comma-separated list of cache hit types to filter by",
@@ -107970,6 +107986,14 @@
             "name": "agent_correlation_id",
             "in": "query",
             "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "provider_response_id",
+            "in": "query",
+            "description": "Exact response identifier assigned by the provider, as recorded in the client transcript. Combined with the other filters, including the selected time range.",
             "schema": {
               "type": "string"
             }
@@ -108429,6 +108453,14 @@
             "name": "agent_correlation_id",
             "in": "query",
             "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "provider_response_id",
+            "in": "query",
+            "description": "Exact response identifier assigned by the provider, as recorded in the client transcript. Combined with the other filters, including the selected time range.",
             "schema": {
               "type": "string"
             }
@@ -108896,6 +108928,14 @@
             "name": "agent_correlation_id",
             "in": "query",
             "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "provider_response_id",
+            "in": "query",
+            "description": "Exact response identifier assigned by the provider, as recorded in the client transcript. Combined with the other filters, including the selected time range.",
             "schema": {
               "type": "string"
             }
@@ -109377,6 +109417,14 @@
             "name": "agent_correlation_id",
             "in": "query",
             "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "provider_response_id",
+            "in": "query",
+            "description": "Exact response identifier assigned by the provider, as recorded in the client transcript. Combined with the other filters, including the selected time range.",
             "schema": {
               "type": "string"
             }
@@ -109878,6 +109926,14 @@
             }
           },
           {
+            "name": "provider_response_id",
+            "in": "query",
+            "description": "Exact response identifier assigned by the provider, as recorded in the client transcript. Combined with the other filters, including the selected time range.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "complexity_tiers",
             "in": "query",
             "description": "Comma-separated list of routing complexity tiers to filter by (SIMPLE, MEDIUM, COMPLEX, or the legacy REASONING tier recorded on historical rows before it was merged into COMPLEX)",
@@ -110365,6 +110421,14 @@
             }
           },
           {
+            "name": "provider_response_id",
+            "in": "query",
+            "description": "Exact response identifier assigned by the provider, as recorded in the client transcript. Combined with the other filters, including the selected time range.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "complexity_tiers",
             "in": "query",
             "description": "Comma-separated list of routing complexity tiers to filter by (SIMPLE, MEDIUM, COMPLEX, or the legacy REASONING tier recorded on historical rows before it was merged into COMPLEX)",
@@ -110831,6 +110895,14 @@
             "name": "agent_correlation_id",
             "in": "query",
             "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "provider_response_id",
+            "in": "query",
+            "description": "Exact response identifier assigned by the provider, as recorded in the client transcript. Combined with the other filters, including the selected time range.",
             "schema": {
               "type": "string"
             }
@@ -111314,6 +111386,14 @@
             "name": "agent_correlation_id",
             "in": "query",
             "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "provider_response_id",
+            "in": "query",
+            "description": "Exact response identifier assigned by the provider, as recorded in the client transcript. Combined with the other filters, including the selected time range.",
             "schema": {
               "type": "string"
             }
@@ -111826,6 +111906,14 @@
             }
           },
           {
+            "name": "provider_response_id",
+            "in": "query",
+            "description": "Exact response identifier assigned by the provider, as recorded in the client transcript. Combined with the other filters, including the selected time range.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "complexity_tiers",
             "in": "query",
             "description": "Comma-separated list of routing complexity tiers to filter by (SIMPLE, MEDIUM, COMPLEX, or the legacy REASONING tier recorded on historical rows before it was merged into COMPLEX)",
@@ -112326,6 +112414,14 @@
             "name": "agent_correlation_id",
             "in": "query",
             "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "provider_response_id",
+            "in": "query",
+            "description": "Exact response identifier assigned by the provider, as recorded in the client transcript. Combined with the other filters, including the selected time range.",
             "schema": {
               "type": "string"
             }
@@ -112842,6 +112938,14 @@
             "name": "agent_correlation_id",
             "in": "query",
             "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "provider_response_id",
+            "in": "query",
+            "description": "Exact response identifier assigned by the provider, as recorded in the client transcript. Combined with the other filters, including the selected time range.",
             "schema": {
               "type": "string"
             }
@@ -113522,6 +113626,14 @@
             }
           },
           {
+            "name": "provider_response_id",
+            "in": "query",
+            "description": "Exact response identifier assigned by the provider, as recorded in the client transcript. Combined with the other filters, including the selected time range.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "complexity_tiers",
             "in": "query",
             "description": "Comma-separated list of routing complexity tiers to filter by (SIMPLE, MEDIUM, COMPLEX, or the legacy REASONING tier recorded on historical rows before it was merged into COMPLEX)",
@@ -113981,6 +114093,14 @@
             "name": "agent_correlation_id",
             "in": "query",
             "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "provider_response_id",
+            "in": "query",
+            "description": "Exact response identifier assigned by the provider, as recorded in the client transcript. Combined with the other filters, including the selected time range.",
             "schema": {
               "type": "string"
             }
@@ -114469,6 +114589,14 @@
             "name": "agent_correlation_id",
             "in": "query",
             "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "provider_response_id",
+            "in": "query",
+            "description": "Exact response identifier assigned by the provider, as recorded in the client transcript. Combined with the other filters, including the selected time range.",
             "schema": {
               "type": "string"
             }
@@ -115037,6 +115165,14 @@
             "name": "agent_correlation_id",
             "in": "query",
             "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "provider_response_id",
+            "in": "query",
+            "description": "Exact response identifier assigned by the provider, as recorded in the client transcript. Combined with the other filters, including the selected time range.",
             "schema": {
               "type": "string"
             }
@@ -115855,6 +115991,14 @@
             "name": "agent_correlation_id",
             "in": "query",
             "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "provider_response_id",
+            "in": "query",
+            "description": "Exact response identifier assigned by the provider, as recorded in the client transcript. Combined with the other filters, including the selected time range.",
             "schema": {
               "type": "string"
             }

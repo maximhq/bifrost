@@ -1894,16 +1894,16 @@ func TestFilterDataListsProjects(t *testing.T) {
 // LLM list/stats/histogram and MCP list/stats/analytics endpoints.
 func TestCorrelationFilterParsing(t *testing.T) {
 	var ctx fasthttp.RequestCtx
-	ctx.Request.SetRequestURI("/api/logs?agent_names=library-research,code-reviewer&session_id=session-1&agent_correlation_id=agent-1")
+	ctx.Request.SetRequestURI("/api/logs?agent_names=library-research,code-reviewer&session_id=session-1&agent_correlation_id=agent-1&provider_response_id=%20resp%2C1%20")
 
 	llm := &logstore.SearchFilters{}
 	parseAgentNamesFilter(&ctx, llm)
 	llm.SessionID = strings.TrimSpace(string(ctx.QueryArgs().Peek("session_id")))
-	parseAgentCorrelationIDFilter(&ctx, llm)
-	if llm.SessionID != "session-1" || llm.AgentCorrelationID != "agent-1" || !reflect.DeepEqual(llm.AgentNames, []string{"library-research", "code-reviewer"}) {
+	parseCorrelationIDFilters(&ctx, llm)
+	if llm.ProviderResponseID != "resp,1" || llm.SessionID != "session-1" || llm.AgentCorrelationID != "agent-1" || !reflect.DeepEqual(llm.AgentNames, []string{"library-research", "code-reviewer"}) {
 		t.Fatalf("lost LLM correlation filters: %+v", llm)
 	}
-	if got := parseHistogramFilters(&ctx); got.SessionID != "session-1" || got.AgentCorrelationID != "agent-1" || !reflect.DeepEqual(got.AgentNames, llm.AgentNames) {
+	if got := parseHistogramFilters(&ctx); got.ProviderResponseID != "resp,1" || got.SessionID != "session-1" || got.AgentCorrelationID != "agent-1" || !reflect.DeepEqual(got.AgentNames, llm.AgentNames) {
 		t.Fatalf("lost LLM histogram correlation filters: %+v", got)
 	}
 

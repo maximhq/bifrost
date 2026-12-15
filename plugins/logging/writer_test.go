@@ -3489,3 +3489,48 @@ func BenchmarkApplyProviderResponseID(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkProviderResponseIDHooks measures the synchronous logging flow through both
+// hooks and enqueue, with content logging disabled. The benchmark drains the queue
+// itself, so database writes and background scheduling do not contaminate the result.
+func BenchmarkProviderResponseIDHooks(b *testing.B) {
+	for _, stream := range []bool{false, true} {
+		b.Run(fmt.Sprintf("stream_%t", stream), func(b *testing.B) {
+			plugin := &LoggerPlugin{ctx: context.Background(), logger: testLogger{},
+				live:         livestoretest.WithClientSettings(b, configstore.ClientConfig{DisableContentLogging: true}),
+				writerConfig: (&logstore.WriterConfig{}).WithDefaults(), writeQueue: make(chan *writeQueueEntry, 1)}
+			kind := schemas.ChatCompletionRequest
+			if stream {
+				kind = schemas.ChatCompletionStreamRequest
+			}
+			req := &schemas.BifrostRequest{RequestType: kind, ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4o-mini", Params: &schemas.ChatParameters{}}}
+			result := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{ID: "chatcmpl-benchmark", Model: "gpt-4o-mini", ExtraFields: schemas.BifrostResponseExtraFields{RequestType: kind, Provider: schemas.OpenAI}}}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				ctx.SetValue(schemas.BifrostContextKeyRequestID, "bench-response-id")
+				if _, _, err := plugin.PreLLMHook(ctx, req); err != nil {
+					b.Fatal(err)
+				}
+				if stream {
+					for range 199 {
+						if _, _, err := plugin.PostLLMHook(ctx, result, nil); err != nil {
+							b.Fatal(err)
+						}
+					}
+					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+				}
+				if _, _, err := plugin.PostLLMHook(ctx, result, nil); err != nil {
+					b.Fatal(err)
+				}
+				select {
+				case entry := <-plugin.writeQueue:
+					plugin.queuedLogBytes.Add(-entry.queuedBytes)
+				default:
+					b.Fatal("hooks did not enqueue a log row")
+				}
+			}
+		})
+	}
+}

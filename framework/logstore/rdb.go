@@ -572,6 +572,9 @@ func (s *RDBLogStore) applyFilters(baseQuery *gorm.DB, filters SearchFilters) *g
 	if filters.AgentCorrelationID != "" {
 		baseQuery = baseQuery.Where("agent_correlation_id = ?", filters.AgentCorrelationID)
 	}
+	if filters.ProviderResponseID != "" {
+		baseQuery = baseQuery.Where("provider_response_id = ?", filters.ProviderResponseID)
+	}
 	if len(filters.Objects) > 0 {
 		baseQuery = applyObjectsFilter(baseQuery, filters.Objects)
 	}

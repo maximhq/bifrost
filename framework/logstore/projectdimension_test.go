@@ -362,3 +362,28 @@ func TestHourlyMatView_FiltersByProject(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 3, stats.TotalRequests, "several projects union; the unattributed request stays out")
 }
+
+// Provider IDs are opaque exact matches, including commas and SQL metacharacters.
+func TestProviderResponseIDFilterNarrowsTheRawQuery(t *testing.T) {
+	s := newProjectDimensionStore(t)
+	for _, id := range []string{"resp-1", "resp-10", "resp,1", "resp_%' OR 1=1 --", ""} {
+		entry := &Log{ID: "request-" + id, Status: "success"}
+		if id != "" {
+			entry.ProviderResponseID = schemas.Ptr(id)
+		}
+		require.NoError(t, s.db.Create(entry).Error)
+	}
+	for _, id := range []string{"resp-1", "resp,1", "resp_%' OR 1=1 --", "missing", ""} {
+		var ids []string
+		require.NoError(t, s.applyFilters(s.db.Model(&Log{}), SearchFilters{ProviderResponseID: id}).Pluck("id", &ids).Error)
+		switch id {
+		case "":
+			assert.Len(t, ids, 5)
+		case "missing":
+			assert.Empty(t, ids)
+		default:
+			assert.Equal(t, []string{"request-" + id}, ids)
+		}
+	}
+	assert.False(t, canUseMatViewFilters(SearchFilters{ProviderResponseID: "resp-1"}), "response IDs are not an hourly-view dimension")
+}

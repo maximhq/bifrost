@@ -137,6 +137,7 @@ type SearchFilters struct {
 	AgentNames              []string   `json:"agent_names,omitempty"`           // Registered Agents whose context IDs correlate the matching LLM logs
 	SessionID               string     `json:"session_id,omitempty"`            // Exact Bifrost session ID used for key stickiness and request correlation
 	AgentCorrelationID      string     `json:"agent_correlation_id,omitempty"`  // Exact caller-supplied agent correlation ID
+	ProviderResponseID      string     `json:"provider_response_id,omitempty"`  // Exact provider response identifier
 	TeamIDs                 []string   `json:"team_ids,omitempty"`
 	CustomerIDs             []string   `json:"customer_ids,omitempty"`
 	UserIDs                 []string   `json:"user_ids,omitempty"`

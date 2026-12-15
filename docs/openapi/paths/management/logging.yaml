@@ -153,6 +153,7 @@ logs:
       - $ref: "#/_histogram-parameters/apps"
       - $ref: "#/_histogram-parameters/agent_names"
       - $ref: "#/_histogram-parameters/agent_correlation_id"
+      - $ref: "#/_histogram-parameters/provider_response_id"
       - $ref: "#/_histogram-parameters/cache_hit_types"
       - $ref: "#/_histogram-parameters/guardrail_outcomes"
       - $ref: "#/_histogram-parameters/guardrail_actions"
@@ -406,6 +407,7 @@ logs-stats:
       - $ref: "#/_histogram-parameters/apps"
       - $ref: "#/_histogram-parameters/agent_names"
       - $ref: "#/_histogram-parameters/agent_correlation_id"
+      - $ref: "#/_histogram-parameters/provider_response_id"
       - $ref: "#/_histogram-parameters/cache_hit_types"
       - $ref: "#/_histogram-parameters/guardrail_outcomes"
       - $ref: "#/_histogram-parameters/guardrail_actions"
@@ -808,6 +810,7 @@ logs-histogram:
       - $ref: "#/_histogram-parameters/agent_names"
       - $ref: "#/_histogram-parameters/session_id"
       - $ref: "#/_histogram-parameters/agent_correlation_id"
+      - $ref: "#/_histogram-parameters/provider_response_id"
       - $ref: "#/_histogram-parameters/complexity_tiers"
       - $ref: "#/_histogram-parameters/complexity_mechanisms"
       - $ref: "#/_histogram-parameters/guardrail_outcomes"
@@ -886,6 +889,7 @@ logs-histogram-tokens:
       - $ref: "#/_histogram-parameters/agent_names"
       - $ref: "#/_histogram-parameters/session_id"
       - $ref: "#/_histogram-parameters/agent_correlation_id"
+      - $ref: "#/_histogram-parameters/provider_response_id"
       - $ref: "#/_histogram-parameters/complexity_tiers"
       - $ref: "#/_histogram-parameters/complexity_mechanisms"
       - $ref: "#/_histogram-parameters/cache_hit_types"
@@ -965,6 +969,7 @@ logs-histogram-cost:
       - $ref: "#/_histogram-parameters/agent_names"
       - $ref: "#/_histogram-parameters/session_id"
       - $ref: "#/_histogram-parameters/agent_correlation_id"
+      - $ref: "#/_histogram-parameters/provider_response_id"
       - $ref: "#/_histogram-parameters/complexity_tiers"
       - $ref: "#/_histogram-parameters/complexity_mechanisms"
       - $ref: "#/_histogram-parameters/cache_hit_types"
@@ -1052,6 +1057,7 @@ logs-histogram-models:
       - $ref: "#/_histogram-parameters/agent_names"
       - $ref: "#/_histogram-parameters/session_id"
       - $ref: "#/_histogram-parameters/agent_correlation_id"
+      - $ref: "#/_histogram-parameters/provider_response_id"
       - $ref: "#/_histogram-parameters/complexity_tiers"
       - $ref: "#/_histogram-parameters/complexity_mechanisms"
       - $ref: "#/_histogram-parameters/cache_hit_types"
@@ -1132,6 +1138,7 @@ logs-histogram-latency:
       - $ref: "#/_histogram-parameters/agent_names"
       - $ref: "#/_histogram-parameters/session_id"
       - $ref: "#/_histogram-parameters/agent_correlation_id"
+      - $ref: "#/_histogram-parameters/provider_response_id"
       - $ref: "#/_histogram-parameters/complexity_tiers"
       - $ref: "#/_histogram-parameters/complexity_mechanisms"
       - $ref: "#/_histogram-parameters/cache_hit_types"
@@ -1211,6 +1218,7 @@ logs-histogram-cost-by-provider:
       - $ref: "#/_histogram-parameters/agent_names"
       - $ref: "#/_histogram-parameters/session_id"
       - $ref: "#/_histogram-parameters/agent_correlation_id"
+      - $ref: "#/_histogram-parameters/provider_response_id"
       - $ref: "#/_histogram-parameters/complexity_tiers"
       - $ref: "#/_histogram-parameters/complexity_mechanisms"
       - $ref: "#/_histogram-parameters/cache_hit_types"
@@ -1290,6 +1298,7 @@ logs-histogram-tokens-by-provider:
       - $ref: "#/_histogram-parameters/agent_names"
       - $ref: "#/_histogram-parameters/session_id"
       - $ref: "#/_histogram-parameters/agent_correlation_id"
+      - $ref: "#/_histogram-parameters/provider_response_id"
       - $ref: "#/_histogram-parameters/complexity_tiers"
       - $ref: "#/_histogram-parameters/complexity_mechanisms"
       - $ref: "#/_histogram-parameters/cache_hit_types"
@@ -1369,6 +1378,7 @@ logs-histogram-latency-by-provider:
       - $ref: "#/_histogram-parameters/agent_names"
       - $ref: "#/_histogram-parameters/session_id"
       - $ref: "#/_histogram-parameters/agent_correlation_id"
+      - $ref: "#/_histogram-parameters/provider_response_id"
       - $ref: "#/_histogram-parameters/complexity_tiers"
       - $ref: "#/_histogram-parameters/complexity_mechanisms"
       - $ref: "#/_histogram-parameters/cache_hit_types"
@@ -1449,6 +1459,7 @@ logs-histogram-throughput:
       - $ref: "#/_histogram-parameters/agent_names"
       - $ref: "#/_histogram-parameters/session_id"
       - $ref: "#/_histogram-parameters/agent_correlation_id"
+      - $ref: "#/_histogram-parameters/provider_response_id"
       - $ref: "#/_histogram-parameters/complexity_tiers"
       - $ref: "#/_histogram-parameters/complexity_mechanisms"
       - $ref: "#/_histogram-parameters/cache_hit_types"
@@ -1527,6 +1538,7 @@ logs-histogram-throughput-by-provider:
       - $ref: "#/_histogram-parameters/agent_names"
       - $ref: "#/_histogram-parameters/session_id"
       - $ref: "#/_histogram-parameters/agent_correlation_id"
+      - $ref: "#/_histogram-parameters/provider_response_id"
       - $ref: "#/_histogram-parameters/complexity_tiers"
       - $ref: "#/_histogram-parameters/complexity_mechanisms"
       - $ref: "#/_histogram-parameters/cache_hit_types"
@@ -1984,6 +1996,12 @@ _histogram-parameters:
     name: agent_names
     in: query
     description: Comma-separated list of registered agent names whose context IDs correlate the matching logs
+    schema:
+      type: string
+  provider_response_id:
+    name: provider_response_id
+    in: query
+    description: Exact response identifier assigned by the provider, as recorded in the client transcript. Combined with the other filters, including the selected time range.
     schema:
       type: string
   agent_correlation_id:
@@ -2833,6 +2851,7 @@ logs-rankings:
       - $ref: "#/_histogram-parameters/apps"
       - $ref: "#/_histogram-parameters/agent_names"
       - $ref: "#/_histogram-parameters/agent_correlation_id"
+      - $ref: "#/_histogram-parameters/provider_response_id"
       - $ref: "#/_histogram-parameters/complexity_tiers"
       - $ref: "#/_histogram-parameters/complexity_mechanisms"
       - $ref: "#/_histogram-parameters/guardrail_outcomes"
@@ -2928,6 +2947,7 @@ logs-rankings-by-dimension:
       - $ref: "#/_histogram-parameters/apps"
       - $ref: "#/_histogram-parameters/agent_names"
       - $ref: "#/_histogram-parameters/agent_correlation_id"
+      - $ref: "#/_histogram-parameters/provider_response_id"
       - $ref: "#/_histogram-parameters/complexity_tiers"
       - $ref: "#/_histogram-parameters/complexity_mechanisms"
       - $ref: "#/_histogram-parameters/guardrail_outcomes"
@@ -3081,6 +3101,7 @@ logs-dashboard:
       - $ref: "#/_histogram-parameters/apps"
       - $ref: "#/_histogram-parameters/agent_names"
       - $ref: "#/_histogram-parameters/agent_correlation_id"
+      - $ref: "#/_histogram-parameters/provider_response_id"
       - $ref: "#/_histogram-parameters/complexity_tiers"
       - $ref: "#/_histogram-parameters/complexity_mechanisms"
       - $ref: "#/_histogram-parameters/guardrail_outcomes"
@@ -3183,6 +3204,7 @@ logs-histogram-cost-by-dimension:
       - $ref: "#/_histogram-parameters/agent_names"
       - $ref: "#/_histogram-parameters/session_id"
       - $ref: "#/_histogram-parameters/agent_correlation_id"
+      - $ref: "#/_histogram-parameters/provider_response_id"
       - $ref: "#/_histogram-parameters/complexity_tiers"
       - $ref: "#/_histogram-parameters/complexity_mechanisms"
       - $ref: "#/_histogram-parameters/cache_hit_types"
@@ -3269,6 +3291,7 @@ logs-histogram-tokens-by-dimension:
       - $ref: "#/_histogram-parameters/agent_names"
       - $ref: "#/_histogram-parameters/session_id"
       - $ref: "#/_histogram-parameters/agent_correlation_id"
+      - $ref: "#/_histogram-parameters/provider_response_id"
       - $ref: "#/_histogram-parameters/complexity_tiers"
       - $ref: "#/_histogram-parameters/complexity_mechanisms"
       - $ref: "#/_histogram-parameters/cache_hit_types"
@@ -3355,6 +3378,7 @@ logs-histogram-latency-by-dimension:
       - $ref: "#/_histogram-parameters/agent_names"
       - $ref: "#/_histogram-parameters/session_id"
       - $ref: "#/_histogram-parameters/agent_correlation_id"
+      - $ref: "#/_histogram-parameters/provider_response_id"
       - $ref: "#/_histogram-parameters/complexity_tiers"
       - $ref: "#/_histogram-parameters/complexity_mechanisms"
       - $ref: "#/_histogram-parameters/cache_hit_types"

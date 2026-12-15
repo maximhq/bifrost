@@ -1263,6 +1263,7 @@ func canUseMatViewFilters(f SearchFilters) bool {
 		f.ParentRequestID == "" &&
 		f.SessionID == "" &&
 		f.AgentCorrelationID == "" &&
+		f.ProviderResponseID == "" &&
 		// Agent filtering correlates through per-row session IDs (see
 		// applyAgentContextFilter), which the hourly view does not carry.
 		len(f.AgentNames) == 0 &&

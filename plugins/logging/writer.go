@@ -74,16 +74,12 @@ type PendingLogData struct {
 	// goroutine reads it concurrently with per-chunk PostLLMHook writes.
 	LastActivity atomic.Int64
 	// Live is set for a GPT Live session's row: what its units have folded into it so far.
-	Live             *liveSessionState
-	ProvisionalInput bool           // Input captured before the virtual key's or project's content decision was known
-	ContentPolicy    *contentPolicy // Content policy resolved in PreLLMHook; nil means the global policy
-	EvictionAttempts int            // Sweeps that could not queue this entry's partial row
-	EvictedPartial   bool           // PostLLMHook stub for an already-evicted request; reconciles by UPDATE
-	// ProviderResponseID is the first response ID a stream's chunks carried, kept so a stream
-	// that fails or is cancelled after the provider named its response still records it.
-	// Atomic because the stream goroutine sets it per chunk while the cleanup goroutine may be
-	// building this entry's evicted partial row. Set once; the string it points to never changes.
-	ProviderResponseID atomic.Pointer[string]
+	Live               *liveSessionState
+	ProvisionalInput   bool                   // Input captured before the virtual key's or project's content decision was known
+	ContentPolicy      *contentPolicy         // Content policy resolved in PreLLMHook; nil means the global policy
+	EvictionAttempts   int                    // Sweeps that could not queue this entry's partial row
+	EvictedPartial     bool                   // PostLLMHook stub for an already-evicted request; reconciles by UPDATE
+	ProviderResponseID atomic.Pointer[string] // First stream response ID; see rememberStreamProviderResponseID.
 }
 
 // pendingInjectEntries wraps a slice of log entries so it can be used with sync.Map.
@@ -1574,7 +1570,9 @@ func applyServedModel(entry *logstore.Log, result *schemas.BifrostResponse) {
 }
 
 // applyProviderResponseID records the response identifier the provider put on the response
-// body. On a stream it is read from the final chunk, which carries the completed response.
+// body (Anthropic msg_*, chat completion, or Responses id). Clients can join a transcript
+// response to its log row through this value. On a stream it is read from the final
+// chunk; rememberStreamProviderResponseID also preserves early IDs for interrupted streams.
 func applyProviderResponseID(entry *logstore.Log, result *schemas.BifrostResponse) {
 	if entry == nil {
 		return
@@ -1593,6 +1591,8 @@ func applyProviderResponseID(entry *logstore.Log, result *schemas.BifrostRespons
 // chunks. Providers name the response on an early chunk, so the ID outlives a stream that later
 // fails or is cancelled and ends in a hook call with no response. One atomic load per chunk once
 // an ID is held; the single allocation is the stored ID, once per stream.
+// The pointer is atomic because the stream goroutine records it while cleanup can read
+// it to build an evicted partial row. It is set once and the pointed-to string is immutable.
 func rememberStreamProviderResponseID(pending *PendingLogData, result *schemas.BifrostResponse) {
 	if pending == nil || pending.ProviderResponseID.Load() != nil {
 		return

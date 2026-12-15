@@ -202,6 +202,7 @@ func TestWarpLogsViewLinkCarriesEveryFilter(t *testing.T) {
 		// gets no link at all (TestWarpResultsFilteredByErrorFieldsCarryNoLogsLink)
 		// rather than a link that is silently wider.
 		"error_types":           "the Logs page has no error-type filter",
+		"provider_response_id":  "the Logs page has no provider response ID filter",
 		"error_codes":           "the Logs page has no error-code filter",
 		"status_codes":          "the Logs page has no status-code filter",
 		"guardrail_outcomes":    "the Logs page has no guardrail-outcome filter",
@@ -584,6 +585,7 @@ func TestWarpLogsLinkPerFilterArgument(t *testing.T) {
 		"parent_request_id":     {arg: "req-0", want: "req-0"},
 		"agent_names":           {arg: []any{"support-bot", "triage-bot"}, want: "support-bot,triage-bot"},
 		"agent_correlation_id":  {arg: "corr-1", want: "corr-1"},
+		"provider_response_id":  {arg: "resp-1", noLink: true},
 		"missing_cost_only":     {arg: true, want: "true"},
 		"content_search":        {arg: "payment declined, 50% off", want: "payment declined, 50% off"},
 		"error_types":           {arg: []any{"overloaded_error"}, noLink: true},
