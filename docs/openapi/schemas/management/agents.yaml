@@ -68,7 +68,7 @@ AgentCreateRequest:
       description: Virtual key IDs granted access to the agent. Empty and duplicate IDs are rejected.
     idp_client_id:
       type: string
-      pattern: '^\s*[^\s\x00-\x1f\x7f-\x9f]{0,255}\s*$'
+      pattern: '^[\t\n\v\f\r \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*[^\x00-\x20\x7f-\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]{0,255}[\t\n\v\f\r \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$'
       description: >
         The identity-provider client ID this agent uses when it calls Bifrost on a user's behalf.
         Agent Logs name this agent as the calling agent on calls whose identity-provider token
@@ -354,7 +354,7 @@ AgentUpdateRequest:
       description: Virtual key IDs granted access to the agent. Empty and duplicate IDs are rejected.
     idp_client_id:
       type: string
-      pattern: '^\s*[^\s\x00-\x1f\x7f-\x9f]{0,255}\s*$'
+      pattern: '^[\t\n\v\f\r \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*[^\x00-\x20\x7f-\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]{0,255}[\t\n\v\f\r \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$'
       description: >
         The identity-provider client ID this agent uses when it calls Bifrost on a user's behalf.
         Agent Logs name this agent as the calling agent on calls whose identity-provider token

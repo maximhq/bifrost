@@ -1639,6 +1639,32 @@ check("mcp client_credentials rules match server validation", test_mcp_client_cr
 check("mcp aws_sigv4 rules match server validation", test_mcp_aws_sigv4_contract_matches_server_validation)
 check("agent per_user_oauth refuses only a set client_id with the client metadata document", test_agent_per_user_oauth_client_metadata_document_rule)
 check("agent requests: overrides_auth with caller-bound runtime auth, per_user_oauth URLs and connect origin match the server", test_agent_requests_match_server_validation)
+def test_agent_idp_client_id_matches_the_normalizer():
+    """NormalizeIdPClientID (core/agent/manager.go) trims unicode.IsSpace and refuses any space or
+    control character left inside, so the request schemas accept and refuse the same values."""
+    agents = load(HERE / "schemas" / "management" / "agents.yaml")
+    wrong = []
+    cases = [
+        ("plain", "planner", True),
+        ("empty", "", True),
+        ("ASCII padding", "  planner\t", True),
+        ("NEL padding", "\x85planner\x85", True),
+        ("no-break space padding", "\xa0planner\u3000", True),
+        ("BOM inside, not a Go space", "plan\ufeffner", True),
+        ("space inside", "plan ner", False),
+        ("NEL inside", "plan\x85ner", False),
+        ("control character inside", "plan\x01ner", False),
+        ("256 characters", "a" * 256, False),
+    ]
+    for request in ("AgentCreateRequest", "AgentUpdateRequest"):
+        field = agents[request]["properties"]["idp_client_id"]
+        for name, value, want in cases:
+            if (re.search(field["pattern"], value) is not None) != want:
+                wrong.append(f"{request} idp_client_id {name}: want {'accepted' if want else 'refused'}")
+    assert not wrong, "idp_client_id drifted from the server:\n    " + "\n    ".join(wrong)
+
+
+check("agent idp_client_id accepts and refuses what NormalizeIdPClientID does", test_agent_idp_client_id_matches_the_normalizer)
 check("calling_agent_client_id is an exploded form array on every agent history route", test_calling_agent_client_id_is_a_repeated_array)
 check("token exchange client IDs must be set, as Validate requires", test_token_exchange_client_ids_must_be_set)
 check("oauth token_url descriptions state the loopback and URL-part rules", test_oauth_token_url_descriptions_state_the_server_rules)
@@ -1652,3 +1678,4 @@ check("access_programs schema: cyber programs, forwarded unknown members, one co
 check("users: email required unless is_service_account, list filters by user type, role, team and business unit", test_users_service_account_contract)
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(0 if failed == 0 else 1)
+
