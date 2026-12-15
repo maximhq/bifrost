@@ -424,7 +424,7 @@ A tool call can fail after the upstream server already ran the tool, for example
 
 Any other tool is called once. A tool with no annotations, or one marked only `destructiveHint: false`, is not retried: a tool that adds a record adds it again when it runs twice. When such a call fails with a transient failure, the error says that the tool may have run, so check the upstream's state before calling it again.
 
-An error the tool itself returns, as a JSON-RPC error or an `isError` result, is never retried, whatever its text says. A request Bifrost could not send at all, such as an `aws_sigv4` call whose AWS credential fetch failed, is retried for every tool, since the upstream never received it.
+An error the tool itself returns, as a JSON-RPC error or an `isError` result, is never retried, whatever its text says. One failure is retried for every tool: an `aws_sigv4` call whose AWS credential fetch failed before the request was sent, since the upstream never received it.
 
 <Warning>
   Annotations are hints the server gives about its own tools, and Bifrost does not check them. Only rely on `readOnlyHint` and `idempotentHint` from servers you trust: a tool wrongly marked idempotent can still run twice.
