@@ -2636,8 +2636,9 @@ agent-connections-connect:
     description: |
       Starts the signed-in user's own sign-in to a `per_user_oauth` agent, or reuses their pending one, and
       returns the authorization server's URL for the browser to open. Open `authorize_url` in the same
-      browser that made this request: the callback refuses any other browser. The connection belongs to
-      the user.
+      browser that made this request: the callback refuses any other browser. A later start that reuses the
+      sign-in from another browser moves it there, so only the most recent browser can finish it. The
+      connection belongs to the user.
 
       Needs a signed-in user who may call the agent; an agent they may not call answers 404, as if it did
       not exist. OSS grants agents to virtual keys only, so on an OSS gateway this answers 403 without a
@@ -2707,7 +2708,8 @@ agent-connection-reauth:
     summary: Reconnect an agent connection
     description: Starts a sign-in for an existing connection, as its owner, or reuses the owner's pending one,
       and returns the authorization server's URL for the browser to open. Open `authorize_url` in the same browser that made this request,
-      since the callback refuses any other browser. Completing it replaces the connection's token. A user's
+      since the callback refuses any other browser. A later start that reuses the sign-in from another browser
+      moves it there, so only the most recent browser can finish it. Completing it replaces the connection's token. A user's
       connection is reconnected only by that user; a virtual key's by anyone who can see it.
     tags:
     - Agent Gateway
@@ -2731,7 +2733,7 @@ agent-connection-reauth:
       '401':
         $ref: ../../openapi.yaml#/components/responses/Unauthorized
       '403':
-        description: '`Only the user a connection belongs to can reconnect it.` Also `the settings of agent <name> changed while its sign-in was prepared: retry the request`, when an admin changed the agent''s settings while the sign-in started. If the agent still uses per-user OAuth, retrying starts the sign-in with the new settings; if it was switched to another auth type, a retry answers 404.'
+        description: '`Only the user a connection belongs to can reconnect it.` Also `the settings of agent <name> changed while its sign-in was prepared: retry the request`, when an admin changed the agent''s settings while the sign-in started. Retrying starts the sign-in with the new settings while the connection still exists and the agent still uses per-user OAuth. A retry answers 404 when the connection is gone, for example after it was revoked or the agent card URL changed, or when the agent was switched to another auth type; start a new sign-in with `POST /api/agents/connections/connect` then.'
         content:
           application/json:
             schema:

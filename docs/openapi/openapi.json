@@ -124435,7 +124435,7 @@
       "post": {
         "operationId": "agent_connections_connect_post",
         "summary": "Connect your own account to an agent",
-        "description": "Starts the signed-in user's own sign-in to a `per_user_oauth` agent, or reuses their pending one, and\nreturns the authorization server's URL for the browser to open. Open `authorize_url` in the same\nbrowser that made this request: the callback refuses any other browser. The connection belongs to\nthe user.\n\nNeeds a signed-in user who may call the agent; an agent they may not call answers 404, as if it did\nnot exist. OSS grants agents to virtual keys only, so on an OSS gateway this answers 403 without a\nsigned-in user and 404 otherwise.\n",
+        "description": "Starts the signed-in user's own sign-in to a `per_user_oauth` agent, or reuses their pending one, and\nreturns the authorization server's URL for the browser to open. Open `authorize_url` in the same\nbrowser that made this request: the callback refuses any other browser. A later start that reuses the\nsign-in from another browser moves it there, so only the most recent browser can finish it. The\nconnection belongs to the user.\n\nNeeds a signed-in user who may call the agent; an agent they may not call answers 404, as if it did\nnot exist. OSS grants agents to virtual keys only, so on an OSS gateway this answers 403 without a\nsigned-in user and 404 otherwise.\n",
         "tags": [
           "Agent Gateway"
         ],
@@ -124545,7 +124545,7 @@
       "post": {
         "operationId": "agent_connection_reauth_post",
         "summary": "Reconnect an agent connection",
-        "description": "Starts a sign-in for an existing connection, as its owner, or reuses the owner's pending one, and returns the authorization server's URL for the browser to open. Open `authorize_url` in the same browser that made this request, since the callback refuses any other browser. Completing it replaces the connection's token. A user's connection is reconnected only by that user; a virtual key's by anyone who can see it.",
+        "description": "Starts a sign-in for an existing connection, as its owner, or reuses the owner's pending one, and returns the authorization server's URL for the browser to open. Open `authorize_url` in the same browser that made this request, since the callback refuses any other browser. A later start that reuses the sign-in from another browser moves it there, so only the most recent browser can finish it. Completing it replaces the connection's token. A user's connection is reconnected only by that user; a virtual key's by anyone who can see it.",
         "tags": [
           "Agent Gateway"
         ],
@@ -124590,7 +124590,7 @@
             }
           },
           "403": {
-            "description": "`Only the user a connection belongs to can reconnect it.` Also `the settings of agent <name> changed while its sign-in was prepared: retry the request`, when an admin changed the agent's settings while the sign-in started. If the agent still uses per-user OAuth, retrying starts the sign-in with the new settings; if it was switched to another auth type, a retry answers 404.",
+            "description": "`Only the user a connection belongs to can reconnect it.` Also `the settings of agent <name> changed while its sign-in was prepared: retry the request`, when an admin changed the agent's settings while the sign-in started. Retrying starts the sign-in with the new settings while the connection still exists and the agent still uses per-user OAuth. A retry answers 404 when the connection is gone, for example after it was revoked or the agent card URL changed, or when the agent was switched to another auth type; start a new sign-in with `POST /api/agents/connections/connect` then.",
             "content": {
               "application/json": {
                 "schema": {
@@ -131897,22 +131897,22 @@
         "properties": {
           "authorization_server_metadata_url": {
             "type": "string",
-            "pattern": "^$|^[Hh][Tt][Tt][Pp][Ss]?://(\\[[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}\\]|[^/?#@\\s:%\\[\\]]+)(:[0-9]*)?(/([^?#\\s%]|%[0-9A-Fa-f]{2})*)?(\\?[^#\\s]*)?$",
+            "pattern": "^$|^[Hh][Tt][Tt][Pp][Ss]?://(\\[[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){1,7}(:[0-9]{1,3}(\\.[0-9]{1,3}){3})?\\]|[^/?#@\\s:%\\[\\]\\x00-\\x1f\\x7f]+)(:[0-9]*)?(/([^?#\\s%\\x00-\\x1f\\x7f]|%[0-9A-Fa-f]{2})*)?(\\?[^#\\s\\x00-\\x1f\\x7f]*)?$",
             "description": "Authorization server metadata (RFC 8414) to read the endpoints from instead of discovering them. Must be an absolute HTTP(S) URL without user info or fragment; an empty value is the same as leaving it out."
           },
           "authorize_url": {
             "type": "string",
-            "pattern": "^$|^[Hh][Tt][Tt][Pp][Ss]?://(\\[[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}\\]|[^/?#@\\s:%\\[\\]]+)(:[0-9]*)?(/([^?#\\s%]|%[0-9A-Fa-f]{2})*)?(\\?[^#\\s]*)?$",
+            "pattern": "^$|^[Hh][Tt][Tt][Pp][Ss]?://(\\[[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){1,7}(:[0-9]{1,3}(\\.[0-9]{1,3}){3})?\\]|[^/?#@\\s:%\\[\\]\\x00-\\x1f\\x7f]+)(:[0-9]*)?(/([^?#\\s%\\x00-\\x1f\\x7f]|%[0-9A-Fa-f]{2})*)?(\\?[^#\\s\\x00-\\x1f\\x7f]*)?$",
             "description": "Authorization endpoint. Must be an absolute HTTP(S) URL without user info or fragment; an empty value is the same as leaving it out."
           },
           "token_url": {
             "type": "string",
-            "pattern": "^$|^[Hh][Tt][Tt][Pp][Ss]?://(\\[[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}\\]|[^/?#@\\s:%\\[\\]]+)(:[0-9]*)?(/([^?#\\s%]|%[0-9A-Fa-f]{2})*)?(\\?[^#\\s]*)?$",
+            "pattern": "^$|^[Hh][Tt][Tt][Pp][Ss]?://(\\[[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){1,7}(:[0-9]{1,3}(\\.[0-9]{1,3}){3})?\\]|[^/?#@\\s:%\\[\\]\\x00-\\x1f\\x7f]+)(:[0-9]*)?(/([^?#\\s%\\x00-\\x1f\\x7f]|%[0-9A-Fa-f]{2})*)?(\\?[^#\\s\\x00-\\x1f\\x7f]*)?$",
             "description": "Token endpoint. Must be an absolute HTTP(S) URL without user info or fragment; an empty value is the same as leaving it out."
           },
           "registration_url": {
             "type": "string",
-            "pattern": "^$|^[Hh][Tt][Tt][Pp][Ss]?://(\\[[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}\\]|[^/?#@\\s:%\\[\\]]+)(:[0-9]*)?(/([^?#\\s%]|%[0-9A-Fa-f]{2})*)?(\\?[^#\\s]*)?$",
+            "pattern": "^$|^[Hh][Tt][Tt][Pp][Ss]?://(\\[[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){1,7}(:[0-9]{1,3}(\\.[0-9]{1,3}){3})?\\]|[^/?#@\\s:%\\[\\]\\x00-\\x1f\\x7f]+)(:[0-9]*)?(/([^?#\\s%\\x00-\\x1f\\x7f]|%[0-9A-Fa-f]{2})*)?(\\?[^#\\s\\x00-\\x1f\\x7f]*)?$",
             "description": "Dynamic Client Registration endpoint (RFC 7591). Must be an absolute HTTP(S) URL without user info or fragment; an empty value is the same as leaving it out."
           },
           "client_id": {
@@ -131988,7 +131988,7 @@
           },
           "resource": {
             "type": "string",
-            "pattern": "^$|^[Hh][Tt][Tt][Pp][Ss]?://(\\[[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}\\]|[^/?#@\\s:%\\[\\]]+)(:[0-9]*)?(/([^?#\\s%]|%[0-9A-Fa-f]{2})*)?(\\?[^#\\s]*)?$",
+            "pattern": "^$|^[Hh][Tt][Tt][Pp][Ss]?://(\\[[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){1,7}(:[0-9]{1,3}(\\.[0-9]{1,3}){3})?\\]|[^/?#@\\s:%\\[\\]\\x00-\\x1f\\x7f]+)(:[0-9]*)?(/([^?#\\s%\\x00-\\x1f\\x7f]|%[0-9A-Fa-f]{2})*)?(\\?[^#\\s\\x00-\\x1f\\x7f]*)?$",
             "description": "Resource indicator (RFC 8707) sent with the sign-in. Must be an absolute HTTP(S) URL without user info or fragment; an empty value is the same as leaving it out."
           },
           "use_client_metadata_document": {
