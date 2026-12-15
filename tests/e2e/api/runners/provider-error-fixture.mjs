@@ -156,6 +156,16 @@ const server = http.createServer((req, res) => {
 		// supported_endpoints/mode feed the catalog's per-model request types: gpt-5-pro answers on /v1/responses only.
 		return send(200, {}, JSON.stringify({ "gpt-5-pro": { provider: "openai", mode: "responses", supported_endpoints: ["/v1/responses"] } }));
 	}
+	// A provider whose base_url is "<fixture>/slow-models/<ms>" lists its models after <ms> milliseconds, so a
+	// GET /v1/models case can pin what the gateway does with a provider slower or faster than its
+	// network_config.list_models_timeout_in_seconds.
+	const slowModels = path.match(/^\/slow-models\/(\d+)\/v1\/models$/);
+	if (req.method === "GET" && slowModels) {
+		const body = JSON.stringify({ object: "list", data: [{ id: "upstream-ok", object: "model", created: 1, owned_by: "fixture" }] });
+		const timer = setTimeout(() => send(200, {}, body), Number(slowModels[1]));
+		res.on("close", () => clearTimeout(timer));
+		return;
+	}
 	if (req.method === "POST" && path === "/__reset") {
 		for (const k of Object.keys(hits)) delete hits[k];
 		return send(200, {}, JSON.stringify({ data: [{ reset: true }] }));

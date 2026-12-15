@@ -8439,6 +8439,12 @@
           "maximum": 3600,
           "description": "Idle keep-alive for pooled connections, in seconds. Set below the upstream server's keep-alive so Bifrost drops idle connections before the server closes them. Default: 30."
         },
+        "list_models_timeout_in_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600,
+          "description": "Per-page deadline, in seconds, for this provider's poll when GET /v1/models lists models across all providers. A provider whose model listing is slower (or that polls many keys) is otherwise dropped from that response. Default: 10."
+        },
         "max_conns_per_host": {
           "type": "integer",
           "minimum": 1,
@@ -8519,6 +8525,12 @@
           "minimum": 1,
           "maximum": 3600,
           "description": "Idle keep-alive for pooled connections, in seconds. Set below the upstream server's keep-alive so Bifrost drops idle connections before the server closes them. Default: 30."
+        },
+        "list_models_timeout_in_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600,
+          "description": "Per-page deadline, in seconds, for this provider's poll when GET /v1/models lists models across all providers. A provider whose model listing is slower (or that polls many keys) is otherwise dropped from that response. Default: 10."
         },
         "max_conns_per_host": {
           "type": "integer",

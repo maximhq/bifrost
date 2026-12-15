@@ -270,6 +270,8 @@ const buildProviderSettings = (source: ModelProvider, warnings: MigrationMessage
 		if (net.stream_idle_timeout_in_seconds !== undefined)
 			network_config.stream_idle_timeout_in_seconds = net.stream_idle_timeout_in_seconds;
 		if (net.keep_alive_timeout_in_seconds !== undefined) network_config.keep_alive_timeout_in_seconds = net.keep_alive_timeout_in_seconds;
+		if (net.list_models_timeout_in_seconds !== undefined)
+			network_config.list_models_timeout_in_seconds = net.list_models_timeout_in_seconds;
 		if (net.max_conns_per_host !== undefined) network_config.max_conns_per_host = net.max_conns_per_host;
 		if (net.enforce_http2 !== undefined) network_config.enforce_http2 = net.enforce_http2;
 		if (net.http2_ping_interval_in_seconds !== undefined)

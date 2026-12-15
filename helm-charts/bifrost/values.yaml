@@ -600,6 +600,7 @@ bifrost:
   #     retry_backoff_max_ms: 5000                    # Max retry backoff in ms
   #     stream_idle_timeout_in_seconds: 60            # Max wait for next stream chunk (default: 60)
   #     keep_alive_timeout_in_seconds: 30             # Idle keep-alive for pooled connections; set below the upstream's keep-alive (default: 30)
+  #     list_models_timeout_in_seconds: 10            # Deadline for one page of a live /v1/models poll; raise for slow providers (default: 10)
   #     max_conns_per_host: 5000                      # Max TCP connections per host (default: 5000)
   #     enforce_http2: false                          # Force HTTP/2 on provider connections (e.g. Bedrock)
   #     http2_ping_interval_in_seconds: 0             # Idle seconds before a client-initiated HTTP/2 keepalive PING (0 = disabled; only when enforce_http2). Max 3600.

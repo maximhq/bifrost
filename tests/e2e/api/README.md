@@ -388,6 +388,12 @@ newman run tests/e2e/api/collections/provider-harness.json \
   --env-var providerErrorFixture=1
 ```
 
+The fixture config also declares two custom providers whose base URL is the fixture's `/slow-models/<ms>`
+path, which lists models after that many milliseconds: `list-models-in-time` (11s, inside its
+`list_models_timeout_in_seconds` of 20) and `list-models-timed-out` (3s, past its timeout of 1), so
+154.11 pins that `GET /v1/models` lists the first and reports the second in `key_statuses`. The gateway
+takes about 11 seconds longer to start with them.
+
 The fixture answers by model name: `upstream-500` returns HTTP 500, `upstream-503` returns HTTP 503,
 `upstream-429` returns 429 with `Retry-After: 7`, `upstream-429-ms` returns 429 with
 `retry-after-ms: 2500`, `upstream-ok` returns a chat completion, and `upstream-slow` returns the
