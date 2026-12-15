@@ -514,6 +514,22 @@ func BenchmarkBifrostResponsesStreamResponseMarshalReasoningDelta(b *testing.B) 
 	}
 }
 
+func TestBifrostResponsesResponseWithDefaultsPreservesDeferredServiceTier(t *testing.T) {
+	resp := &BifrostResponsesResponse{ServiceTier: Ptr(BifrostServiceTierDeferred)}
+	assert.Equal(t, Ptr(BifrostServiceTierDeferred), resp.WithDefaults().ServiceTier)
+}
+
+func BenchmarkResponsesWithDefaultsServiceTier(b *testing.B) {
+	for _, tier := range []BifrostServiceTier{BifrostServiceTierAuto, BifrostServiceTierDeferred} {
+		b.Run(string(tier), func(b *testing.B) {
+			resp := &BifrostResponsesResponse{ServiceTier: &tier}
+			for b.Loop() {
+				resp.WithDefaults()
+			}
+		})
+	}
+}
+
 func TestBifrostResponsesResponseWithDefaultsPreservesUltrafastServiceTier(t *testing.T) {
 	tier := BifrostServiceTierUltrafast
 	got := (&BifrostResponsesResponse{ServiceTier: &tier}).WithDefaults()

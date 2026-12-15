@@ -592,7 +592,7 @@ func toGeminiInteractionsRequest(request *schemas.BifrostResponsesRequest, agent
 	out.Background = params.Background
 	if params.ServiceTier != nil {
 		switch *params.ServiceTier {
-		case schemas.BifrostServiceTierFlex, schemas.BifrostServiceTierPriority:
+		case schemas.BifrostServiceTierFlex, schemas.BifrostServiceTierPriority, schemas.BifrostServiceTierDeferred:
 			tier := string(*params.ServiceTier)
 			out.ServiceTier = &tier
 		case schemas.BifrostServiceTierDefault:
@@ -1359,6 +1359,8 @@ func (r *GeminiInteractionsRequest) ToBifrostResponsesRequest() (*schemas.Bifros
 			tier = schemas.BifrostServiceTierFlex
 		case "priority":
 			tier = schemas.BifrostServiceTierPriority
+		case "deferred":
+			tier = schemas.BifrostServiceTierDeferred
 		default:
 			tier = schemas.BifrostServiceTierDefault
 		}
