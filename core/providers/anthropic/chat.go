@@ -360,6 +360,12 @@ func decodeThinkingExtraParam(value interface{}) (AnthropicThinking, bool) {
 // ToAnthropicChatRequest converts a Bifrost request to Anthropic format
 // This is the reverse of ConvertChatRequestToBifrost for provider-side usage
 func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.BifrostChatRequest) (*AnthropicMessageRequest, error) {
+	return toAnthropicChatRequest(ctx, bifrostReq, false)
+}
+
+// toAnthropicChatRequest is ToAnthropicChatRequest; nativeStructuredOutput sends response_format as
+// output_config.format on hosts that otherwise get the synthetic tool.
+func toAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.BifrostChatRequest, nativeStructuredOutput bool) (*AnthropicMessageRequest, error) {
 	if bifrostReq == nil || bifrostReq.Input == nil {
 		return nil, fmt.Errorf("bifrost request is nil or input is nil")
 	}
@@ -645,8 +651,9 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 		}
 		if bifrostReq.Params.ResponseFormat != nil {
 			// Vertex, Bedrock Mantle, and Azure don't accept native structured outputs
-			// (output_config.format), so convert to a tool instead.
-			if ProviderRequiresSyntheticStructuredOutput(bifrostReq.Provider) {
+			// (output_config.format) unless the key opts in, so convert to a tool instead.
+			native := nativeStructuredOutput && useNativeStructuredOutput(ctx, caps, capModel)
+			if ProviderRequiresSyntheticStructuredOutput(bifrostReq.Provider) && !native {
 				responseFormatTool := convertChatResponseFormatToTool(ctx, bifrostReq.Params)
 				if responseFormatTool != nil {
 					anthropicReq.Tools = append(anthropicReq.Tools, *responseFormatTool)
@@ -1263,6 +1270,13 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 	// provider does not support. Fail-closed tool validation stays in
 	// ValidateToolsForProvider; this is strip-silently for additive fields.
 	stripUnsupportedAnthropicFields(anthropicReq, bifrostReq.Provider, capModel)
+
+	// An opted-in request whose messages Claude rejects beside output_config.format is built
+	// again with the synthetic tool.
+	if nativeStructuredOutput && anthropicReq.OutputConfig != nil && anthropicReq.OutputConfig.Format != nil &&
+		!nativeStructuredOutputAccepted(anthropicReq.Messages) {
+		return toAnthropicChatRequest(ctx, bifrostReq, false)
+	}
 
 	// Exceeding the provider's cache-checkpoint cap is a hard rejection, not a degradation, so
 	// trim the earliest markers rather than let the whole request fail. Runs last, after every

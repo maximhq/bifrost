@@ -133,6 +133,7 @@ export interface VertexKeyConfig {
 	auth_credentials?: SecretVar;
 	force_single_region?: boolean;
 	use_session_routing?: boolean;
+	use_native_structured_output?: boolean;
 	aws_workload_identity?: VertexAWSWorkloadIdentityConfig;
 }
 
@@ -154,6 +155,7 @@ export const DefaultVertexKeyConfig: VertexKeyConfig = {
 	auth_credentials: { value: "", ref: "" },
 	force_single_region: false,
 	use_session_routing: false,
+	use_native_structured_output: false,
 } as const satisfies Required<Omit<VertexKeyConfig, "aws_workload_identity">>;
 
 export interface S3BucketConfig {
