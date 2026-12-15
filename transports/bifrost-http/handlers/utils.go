@@ -198,13 +198,6 @@ func periodLocation(name string) *time.Location {
 	return loc
 }
 
-// pluginDisabledKey is a dedicated context key type for marking a plugin as disabled
-// rather than removed. Using a named type instead of a raw string follows Go best practices.
-type pluginDisabledKey struct{}
-
-// PluginDisabledKey is the context key used to indicate a plugin is being disabled.
-var PluginDisabledKey pluginDisabledKey
-
 // badRequestError wraps a client input validation error so that outer handlers
 // can distinguish it from internal server errors and return HTTP 400.
 type badRequestError struct{ err error }

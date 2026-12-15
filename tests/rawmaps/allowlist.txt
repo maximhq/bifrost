@@ -161,6 +161,7 @@ syncmap	plugins/semanticcache	Plugin.cacheStates	inflight: per-request cache sta
 syncmap	plugins/semanticcache	Plugin.streamAccumulators	inflight: per-request stream accumulators
 lockedmap	plugins/semanticcache	StreamAccumulator.Metadata	inflight: one stream being accumulated
 syncmap	plugins/telemetry	PrometheusPlugin.pendingOverheadLabels	inflight: labels handed from the post hook to Inject, swept
+lockedmap	plugins/telemetry	groupShard.records	decided: per-key metric records whose values change in place by atomics on every request, and whose map entry is replaced by a new chain head when two label sets share a hash; a table value is never changed after Put
 atomicmaps	transports/bifrost-http/handlers	BifrostMCP.loaded	handle: the loaded Bifrost MCP server
 atomicmaps	transports/bifrost-http/handlers	MCPServerHandler.perCaller	decided: derived view of per-user discovery placeholders, rebuilt from the MCP clients
 atomicmaps	transports/bifrost-http/handlers	MCPServerHandler.toolIndex	decided: derived view of installed tools, rebuilt from the MCP clients

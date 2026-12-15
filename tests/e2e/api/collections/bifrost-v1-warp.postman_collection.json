@@ -1707,7 +1707,7 @@
     {
       "id": "folder-latency",
       "name": "Latency",
-      "description": "The pinned slowest request is a 45s opus call in the last 24 hours; mini/haiku models are fastest.",
+      "description": "The pinned slowest request is a 750s (12.5 minute) opus call in the last 24 hours, above the 300s request timeout that bounds Warp's own logged calls; mini/haiku models are fastest.",
       "item": [
         {
           "id": "latency-slowest",
@@ -1719,7 +1719,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var warp = eval('(' + pm.collectionVariables.get('warp_lib') + ')')(pm);",
-                  "warp.prerequest({\"name\":\"Finds the pinned slowest request\",\"ask\":\"Show me the slowest requests across the whole deployment in the last 24 hours.\",\"expect\":{\"toolsAny\":[\"query_logs\"],\"answerAll\":[\"opus\"],\"answerAny\":[\"45[,.]?0{3}\\\\s*ms\",\"45(\\\\.0+)?\\\\s*s(ec|\\\\b)\",\"{{warp_slowest_id}}\"]}});"
+                  "warp.prerequest({\"name\":\"Finds the pinned slowest request\",\"ask\":\"Show me the slowest requests across the whole deployment in the last 24 hours.\",\"expect\":{\"toolsAny\":[\"query_logs\"],\"answerAll\":[\"opus\"],\"answerAny\":[\"750[,.]?0{3}\\\\s*ms\",\"750(\\\\.0+)?\\\\s*s(ec|\\\\b)\",\"12\\\\.5\\\\s*min\",\"{{warp_slowest_id}}\"]}});"
                 ]
               }
             },
@@ -1729,7 +1729,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var warp = eval('(' + pm.collectionVariables.get('warp_lib') + ')')(pm);",
-                  "warp.test({\"name\":\"Finds the pinned slowest request\",\"ask\":\"Show me the slowest requests across the whole deployment in the last 24 hours.\",\"expect\":{\"toolsAny\":[\"query_logs\"],\"answerAll\":[\"opus\"],\"answerAny\":[\"45[,.]?0{3}\\\\s*ms\",\"45(\\\\.0+)?\\\\s*s(ec|\\\\b)\",\"{{warp_slowest_id}}\"]}});"
+                  "warp.test({\"name\":\"Finds the pinned slowest request\",\"ask\":\"Show me the slowest requests across the whole deployment in the last 24 hours.\",\"expect\":{\"toolsAny\":[\"query_logs\"],\"answerAll\":[\"opus\"],\"answerAny\":[\"750[,.]?0{3}\\\\s*ms\",\"750(\\\\.0+)?\\\\s*s(ec|\\\\b)\",\"12\\\\.5\\\\s*min\",\"{{warp_slowest_id}}\"]}});"
                 ]
               }
             }
@@ -2847,7 +2847,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var warp = eval('(' + pm.collectionVariables.get('warp_lib') + ')')(pm);",
-                  "warp.prerequest({\"name\":\"Opens the slowest request today\",\"ask\":\"Show me the details of the slowest request today.\",\"expect\":{\"toolsAny\":[\"query_logs\",\"get_log_detail\",\"get_request_trace\"],\"answerAll\":[\"opus\"],\"answerAny\":[\"45[,.]?0{3}\\\\s*ms\",\"45(\\\\.0+)?\\\\s*s(ec|\\\\b)\",\"{{warp_slowest_id}}\"]}});"
+                  "warp.prerequest({\"name\":\"Opens the slowest request today\",\"ask\":\"Show me the details of the slowest request today.\",\"expect\":{\"toolsAny\":[\"query_logs\",\"get_log_detail\",\"get_request_trace\"],\"answerAll\":[\"opus\"],\"answerAny\":[\"750[,.]?0{3}\\\\s*ms\",\"750(\\\\.0+)?\\\\s*s(ec|\\\\b)\",\"12\\\\.5\\\\s*min\",\"{{warp_slowest_id}}\"]}});"
                 ]
               }
             },
@@ -2857,7 +2857,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var warp = eval('(' + pm.collectionVariables.get('warp_lib') + ')')(pm);",
-                  "warp.test({\"name\":\"Opens the slowest request today\",\"ask\":\"Show me the details of the slowest request today.\",\"expect\":{\"toolsAny\":[\"query_logs\",\"get_log_detail\",\"get_request_trace\"],\"answerAll\":[\"opus\"],\"answerAny\":[\"45[,.]?0{3}\\\\s*ms\",\"45(\\\\.0+)?\\\\s*s(ec|\\\\b)\",\"{{warp_slowest_id}}\"]}});"
+                  "warp.test({\"name\":\"Opens the slowest request today\",\"ask\":\"Show me the details of the slowest request today.\",\"expect\":{\"toolsAny\":[\"query_logs\",\"get_log_detail\",\"get_request_trace\"],\"answerAll\":[\"opus\"],\"answerAny\":[\"750[,.]?0{3}\\\\s*ms\",\"750(\\\\.0+)?\\\\s*s(ec|\\\\b)\",\"12\\\\.5\\\\s*min\",\"{{warp_slowest_id}}\"]}});"
                 ]
               }
             }
@@ -3611,7 +3611,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var warp = eval('(' + pm.collectionVariables.get('warp_lib') + ')')(pm);",
-                  "warp.prerequest({\"name\":\"Slowest request today\",\"ask\":\"Show me the slowest request today.\",\"chain\":\"latency\",\"chainStart\":true,\"expect\":{\"toolsAny\":[\"query_logs\"],\"answerAny\":[\"45[,.]?0{3}\\\\s*ms\",\"45(\\\\.0+)?\\\\s*s(ec|\\\\b)\",\"{{warp_slowest_id}}\"]}});"
+                  "warp.prerequest({\"name\":\"Slowest request today\",\"ask\":\"Show me the slowest request today.\",\"chain\":\"latency\",\"chainStart\":true,\"expect\":{\"toolsAny\":[\"query_logs\"],\"answerAny\":[\"750[,.]?0{3}\\\\s*ms\",\"750(\\\\.0+)?\\\\s*s(ec|\\\\b)\",\"12\\\\.5\\\\s*min\",\"{{warp_slowest_id}}\"]}});"
                 ]
               }
             },
@@ -3621,7 +3621,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var warp = eval('(' + pm.collectionVariables.get('warp_lib') + ')')(pm);",
-                  "warp.test({\"name\":\"Slowest request today\",\"ask\":\"Show me the slowest request today.\",\"chain\":\"latency\",\"chainStart\":true,\"expect\":{\"toolsAny\":[\"query_logs\"],\"answerAny\":[\"45[,.]?0{3}\\\\s*ms\",\"45(\\\\.0+)?\\\\s*s(ec|\\\\b)\",\"{{warp_slowest_id}}\"]}});"
+                  "warp.test({\"name\":\"Slowest request today\",\"ask\":\"Show me the slowest request today.\",\"chain\":\"latency\",\"chainStart\":true,\"expect\":{\"toolsAny\":[\"query_logs\"],\"answerAny\":[\"750[,.]?0{3}\\\\s*ms\",\"750(\\\\.0+)?\\\\s*s(ec|\\\\b)\",\"12\\\\.5\\\\s*min\",\"{{warp_slowest_id}}\"]}});"
                 ]
               }
             }

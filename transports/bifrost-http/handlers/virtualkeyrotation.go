@@ -51,11 +51,14 @@ func (r *VirtualKeyRotator) VKRotationCooldown(ctx context.Context) time.Duratio
 // RotateVirtualKey generates a fresh value for the virtual key, applies the
 // cooldown rules (the retired value stays valid until now+cooldown, or is
 // dropped immediately when no cooldown is configured), persists the change,
-// reloads in-memory governance and hydrates VK-scoped model-config governance
-// onto the returned row. When the reload fails after the commit it returns the
-// written key with a *lib.SavedNotAppliedError, so the caller can still hand out
-// the new value. Callers passing a background context run unscoped by
-// DAC, which is intended for system-initiated rotation.
+// reloads in-memory governance, then reads the key back and hydrates VK-scoped
+// model-config governance onto it. When that read fails, the answer is the row
+// the rotation stored with the relations of the read made before the write, so
+// it always carries the new value. When the reload fails after the commit it
+// returns that same answer with a *lib.SavedNotAppliedError, so the caller can
+// still hand out the new value.
+// Callers passing a background context run unscoped by DAC, which is intended
+// for system-initiated rotation.
 func (r *VirtualKeyRotator) RotateVirtualKey(ctx context.Context, vkID string) (*configstoreTables.TableVirtualKey, error) {
 	vk, err := r.configStore.GetVirtualKey(ctx, vkID)
 	if err != nil {
@@ -95,29 +98,31 @@ func (r *VirtualKeyRotator) RotateVirtualKey(ctx context.Context, vkID string) (
 		logger.Debug(oauth2TokenLogPrefix+" event=family.revoked at=%s reason=virtual_key_rotated virtual_key_id=%s revoked_rows=%d",
 			time.Now().UTC().Format(time.RFC3339Nano), vk.ID, revokedGrants)
 	}
-	preloadedVk, err := r.governanceManager.ReloadVirtualKey(ctx, vk.ID)
+	reloadErr := r.governanceManager.ReloadVirtualKey(ctx, vk.ID)
+	// The answer comes from the database, whatever the reload returned: the key read again after
+	// the commit, with its relations as they are stored now. The read is retried like any row read
+	// back after a write. The rotated value is shown once, so a read-back that still fails answers
+	// with the row the rotation stored rather than losing the value.
+	stored, err := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*configstoreTables.TableVirtualKey, error) {
+		return r.configStore.GetVirtualKey(readCtx, vk.ID)
+	})
 	if err != nil {
-		// Memory did not follow the write, so the answer comes from the database: the key read
-		// again after the commit, with its relations as they are stored now. The read is retried
-		// like any row read back after a write. Only if it still fails is the answer put together
-		// from the row the rotation stored.
-		stored, readErr := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*configstoreTables.TableVirtualKey, error) {
-			return r.configStore.GetVirtualKey(readCtx, vk.ID)
-		})
-		if readErr != nil || stored == nil {
-			stored = rotatedKeyWithRelations(rotated, vk)
-		}
-		hydrateVKGovernanceFromStore(ctx, r.configStore, stored)
-		return stored, &lib.SavedNotAppliedError{Err: fmt.Errorf("virtual key rotated in database but failed to reload in-memory state: %w", err)}
+		logger.Error("failed to load relationships for rotated VK: %v", err)
 	}
-	hydrateVKGovernanceFromStore(ctx, r.configStore, preloadedVk)
-	return preloadedVk, nil
+	if err != nil || stored == nil {
+		stored = rotatedKeyWithRelations(rotated, vk)
+	}
+	hydrateVKGovernanceFromStore(ctx, r.configStore, stored)
+	if reloadErr != nil {
+		return stored, &lib.SavedNotAppliedError{Err: fmt.Errorf("virtual key rotated in database but failed to reload in-memory state: %w", reloadErr)}
+	}
+	return stored, nil
 }
 
-// rotatedKeyWithRelations is the answer when memory could not be reloaded and the key could not
-// be read again either: the row as the rotation stored it, so a column another request changed since the first read is not
-// answered from that read, with the relations and resolver-filled fields of the first
-// read, which the store's row does not carry.
+// rotatedKeyWithRelations is the answer when the key could not be read again after the
+// rotation: the row as the rotation stored it, so a column another request changed since the
+// first read is not answered from that read, with the relations and resolver-filled fields of
+// the first read, which the store's row does not carry.
 func rotatedKeyWithRelations(rotated, read *configstoreTables.TableVirtualKey) *configstoreTables.TableVirtualKey {
 	out := *rotated
 	out.ProviderConfigs, out.MCPConfigs, out.AgentGrants, out.RelayGrants = read.ProviderConfigs, read.MCPConfigs, read.AgentGrants, read.RelayGrants

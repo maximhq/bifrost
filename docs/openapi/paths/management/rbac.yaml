@@ -78,7 +78,7 @@ roles:
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 roles-by-id:
   get:
@@ -172,7 +172,7 @@ roles-by-id:
       '404':
         description: Role not found
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
   delete:
     operationId: deleteRole
@@ -225,7 +225,7 @@ roles-by-id:
       '404':
         description: Role not found
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 roles-permissions:
   get:
@@ -319,7 +319,7 @@ roles-permissions:
       '404':
         description: Role not found
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 resources:
   get:

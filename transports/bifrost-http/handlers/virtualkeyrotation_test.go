@@ -20,19 +20,15 @@ import (
 	"gorm.io/gorm"
 )
 
-// rotationTestGovernanceManager reloads the rotated key straight from the
-// store, which is all RotateVirtualKey needs from the manager here.
+// rotationTestGovernanceManager is a governance manager whose virtual key reload
+// fails with reloadErr when one is set, which is all RotateVirtualKey needs here.
 type rotationTestGovernanceManager struct {
 	pricingOverrideTestGovernanceManager
-	store     configstore.ConfigStore
 	reloadErr error // when set, the reload fails with it
 }
 
-func (m rotationTestGovernanceManager) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
-	if m.reloadErr != nil {
-		return nil, m.reloadErr
-	}
-	return m.store.GetVirtualKey(ctx, id)
+func (m rotationTestGovernanceManager) ReloadVirtualKey(context.Context, string, ...livestore.RefreshOption) error {
+	return m.reloadErr
 }
 
 func newRotationTestStore(t *testing.T) *configstore.RDBConfigStore {
@@ -94,7 +90,7 @@ func TestRotateVirtualKeyRevokesItsOAuthGrants(t *testing.T) {
 		ExpiresAt: time.Now().Add(time.Minute), CreatedAt: time.Now(), UpdatedAt: time.Now(),
 	}).Error)
 
-	rotator, err := NewVirtualKeyRotator(store, rotationTestGovernanceManager{store: store}, livestoretest.Loaded(t))
+	rotator, err := NewVirtualKeyRotator(store, pricingOverrideTestGovernanceManager{}, livestoretest.Loaded(t))
 	require.NoError(t, err)
 	rotated, err := rotator.RotateVirtualKey(ctx, "vk-rotated")
 	require.NoError(t, err)
@@ -136,7 +132,7 @@ func TestRotateVirtualKeyLeavesKeyUntouchedWhenGrantRevocationFails(t *testing.T
 		},
 		revokeErr: errors.New("grants table unavailable"),
 	}
-	manager := &mockRotateGovernanceManager{store: store}
+	manager := &mockRotateGovernanceManager{}
 
 	rotator, err := NewVirtualKeyRotator(store, manager, livestoretest.Loaded(t))
 	require.NoError(t, err)
@@ -171,7 +167,7 @@ func TestRotateVirtualKeyRollsBackGrantRevocationWhenKeyUpdateFails(t *testing.T
 	seedRotationRefreshToken(t, rdb, "grant-1", string(schemas.MCPAuthModeVK), "vk-rotated")
 
 	store := failingUpdateStore{rdb}
-	rotator, err := NewVirtualKeyRotator(store, rotationTestGovernanceManager{store: rdb}, livestoretest.Loaded(t))
+	rotator, err := NewVirtualKeyRotator(store, pricingOverrideTestGovernanceManager{}, livestoretest.Loaded(t))
 	require.NoError(t, err)
 	_, err = rotator.RotateVirtualKey(ctx, "vk-rotated")
 
@@ -233,7 +229,7 @@ func TestRotateVirtualKeyKeepsAConcurrentDeactivation(t *testing.T) {
 		require.NoError(t, rdb.UpdateVirtualKey(ctx, vk))
 	}
 
-	rotator, err := NewVirtualKeyRotator(store, rotationTestGovernanceManager{store: rdb}, livestoretest.Loaded(t))
+	rotator, err := NewVirtualKeyRotator(store, rotationTestGovernanceManager{}, livestoretest.Loaded(t))
 	require.NoError(t, err)
 	rotated, err := rotator.RotateVirtualKey(ctx, "vk-rotated")
 	require.NoError(t, err)
@@ -291,7 +287,7 @@ func rotateWithAFailedReload(t *testing.T, failReadBacks, wantReads int) {
 		require.NoError(t, rdb.UpdateVirtualKey(ctx, vk))
 	}
 
-	manager := rotationTestGovernanceManager{store: rdb, reloadErr: errors.New("reload failed")}
+	manager := rotationTestGovernanceManager{reloadErr: errors.New("reload failed")}
 	rotator, err := NewVirtualKeyRotator(store, manager, livestoretest.Loaded(t))
 	require.NoError(t, err)
 	rotated, err := rotator.RotateVirtualKey(ctx, "vk-rotated")
