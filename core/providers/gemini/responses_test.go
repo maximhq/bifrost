@@ -4192,3 +4192,26 @@ func TestMalformedOutputFailsResponsesStream(t *testing.T) {
 		assert.NotEmpty(t, events)
 	})
 }
+
+// TestConvertContentBlockToGeminiPart_FlatInputAudio pins that the flat audio_url input_audio
+// shape reaches Gemini as inline data, the same way the nested object does.
+func TestConvertContentBlockToGeminiPart_FlatInputAudio(t *testing.T) {
+	part, err := convertContentBlockToGeminiPart(schemas.ResponsesMessageContentBlock{
+		Type:     schemas.ResponsesInputMessageContentBlockTypeAudio,
+		AudioURL: schemas.Ptr("data:audio/wav;base64,UklGRg=="),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, part)
+	require.NotNil(t, part.InlineData)
+	assert.Equal(t, "audio/wav", part.InlineData.MIMEType)
+	assert.Equal(t, "UklGRg==", part.InlineData.Data)
+
+	// Raw PCM has no rate in a Gemini blob, so it gets no part, as a file_id-only block does.
+	part, err = convertContentBlockToGeminiPart(schemas.ResponsesMessageContentBlock{
+		Type:        schemas.ResponsesInputMessageContentBlockTypeAudio,
+		AudioURL:    schemas.Ptr("data:audio/pcm;base64,AAAA"),
+		AudioFormat: &schemas.ResponsesInputAudioFormat{Type: "audio/pcm", SampleRate: schemas.Ptr(24000)},
+	})
+	require.NoError(t, err)
+	assert.Nil(t, part, "raw pcm must not reach Gemini as inline audio without its sample rate")
+}

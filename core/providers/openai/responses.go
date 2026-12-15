@@ -332,6 +332,9 @@ func isMarkableResponsesInputBlock(b schemas.ResponsesMessageContentBlock, openA
 		return b.Text != nil
 	case schemas.ResponsesInputMessageContentBlockTypeImage, schemas.ResponsesInputMessageContentBlockTypeFile:
 		return openAIFamily
+	case schemas.ResponsesInputMessageContentBlockTypeAudio:
+		// OpenAI documents a breakpoint on the flat input_audio item only.
+		return openAIFamily && b.HasFlatAudio()
 	}
 	return false
 }
@@ -620,6 +623,56 @@ func isNativeWebSearchCall(message schemas.ResponsesMessage) bool {
 	switch *message.Status {
 	case "in_progress", "searching", "completed", "failed", "incomplete":
 		return true
+	}
+	return false
+}
+
+// checkResponsesInputMedia rejects, as an invalid request, input content the target model is
+// known not to accept, so the caller gets a 400 naming the model (and fallbacks still run)
+// instead of an upstream error or the model answering without the media. Known means the
+// datasheet row says no or, with no row, the target is OpenAI or Azure and the name fallback
+// does not list the model. Other providers pass through unless their row says no. Requests
+// without such content only pay for the scan of their input blocks.
+func checkResponsesInputMedia(ctx *schemas.BifrostContext, req *schemas.BifrostResponsesRequest) error {
+	if req == nil || !responsesInputHasFlatAudio(req.Input) {
+		return nil
+	}
+	capModel := schemas.ResolveCanonicalModel(ctx, req.Model)
+	baseProvider := schemas.ResolveBaseProvider(ctx, req.Provider)
+	caps := schemas.ResolveModelCaps(baseProvider, capModel)
+	if !caps.SupportsResponsesAudioInput(defaultSupportsAstraInput(baseProvider, capModel)) {
+		return utils.InvalidParamErrorf("invalid_value", "input", "model %q does not accept input_audio with audio_url or file_id on the Responses API; route the request to a model that does", req.Model)
+	}
+	return nil
+}
+
+// defaultSupportsAstraInput is the name-based fallback for content gpt-6.3-astra introduced:
+// on OpenAI and Azure only that model takes it; elsewhere Bifrost does not know, so it passes.
+func defaultSupportsAstraInput(provider schemas.ModelProvider, model string) bool {
+	switch provider {
+	case schemas.OpenAI, schemas.Azure:
+		return schemas.IsGPT63AstraModel(model)
+	}
+	return true
+}
+
+// responsesInputHasFlatAudio reports whether any message or tool output carries a flat
+// input_audio block (see ResponsesMessageContentBlock.HasFlatAudio).
+func responsesInputHasFlatAudio(input []schemas.ResponsesMessage) bool {
+	for i := range input {
+		if input[i].Content != nil {
+			for j := range input[i].Content.ContentBlocks {
+				if input[i].Content.ContentBlocks[j].HasFlatAudio() {
+					return true
+				}
+			}
+		}
+		blocks := responsesToolOutputBlocks(&input[i])
+		for j := range blocks {
+			if blocks[j].HasFlatAudio() {
+				return true
+			}
+		}
 	}
 	return false
 }

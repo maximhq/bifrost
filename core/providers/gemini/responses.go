@@ -6178,9 +6178,10 @@ func buildGeminiPartFromContentBlock(block schemas.ResponsesMessageContentBlock,
 		}
 
 	case schemas.ResponsesInputMessageContentBlockTypeAudio:
-		if block.Audio != nil {
+		// Either input_audio shape: the nested object, or a flat audio_url data URL.
+		if audioData, audioFormat, ok := block.InlineAudio(); ok {
 			// Decode base64 audio data (handles both standard and URL-safe base64)
-			decodedData, err := decodeBase64StringToBytes(block.Audio.Data)
+			decodedData, err := decodeBase64StringToBytes(audioData)
 			if err != nil {
 				return nil, fmt.Errorf("failed to decode base64 audio data: %w", err)
 			}
@@ -6188,7 +6189,7 @@ func buildGeminiPartFromContentBlock(block schemas.ResponsesMessageContentBlock,
 			return &Part{
 				InlineData: &Blob{
 					MIMEType: func() string {
-						f := strings.ToLower(strings.TrimSpace(block.Audio.Format))
+						f := strings.ToLower(strings.TrimSpace(audioFormat))
 						if f == "" {
 							return "audio/mpeg"
 						}

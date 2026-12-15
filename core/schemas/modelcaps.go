@@ -624,6 +624,15 @@ func (c ModelCaps) SupportsApplyPatch(fallback bool) bool {
 	return fallback
 }
 
+// SupportsResponsesAudioInput reports whether the model accepts the flat Responses
+// input_audio block (audio_url data URL or file_id, OpenAI gpt-6.3-astra and later).
+func (c ModelCaps) SupportsResponsesAudioInput(fallback bool) bool {
+	if c.record != nil && c.record.SupportsResponsesAudioInput != nil {
+		return *c.record.SupportsResponsesAudioInput
+	}
+	return fallback
+}
+
 // SupportsProgrammaticToolCalling reports whether the model accepts OpenAI's
 // programmatic_tool_calling tool.
 func (c ModelCaps) SupportsProgrammaticToolCalling(fallback bool) bool {

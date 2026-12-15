@@ -1187,12 +1187,12 @@ func toGeminiInteractionsContentBlocks(content *schemas.ResponsesMessageContent)
 			}
 			blocks = append(blocks, item)
 		case schemas.ResponsesInputMessageContentBlockTypeAudio:
-			if block.Audio == nil || block.Audio.Data == "" {
-				return nil, providerUtils.InvalidRequestErrorf("input_audio block has no data")
+			data, format, ok := block.InlineAudio()
+			if !ok || data == "" {
+				return nil, providerUtils.InvalidRequestErrorf("input_audio block has no inline data the interactions API can take; send the nested input_audio object or a base64 audio_url data URL in a format other than raw PCM")
 			}
-			data := block.Audio.Data
-			mime := "audio/" + strings.TrimPrefix(block.Audio.Format, "audio/")
-			if block.Audio.Format == "" {
+			mime := "audio/" + strings.TrimPrefix(format, "audio/")
+			if format == "" {
 				mime = "audio/wav"
 			}
 			blocks = append(blocks, GeminiInteractionsItem{Type: GeminiContentTypeAudio, Data: &data, MimeType: &mime})

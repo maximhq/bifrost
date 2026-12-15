@@ -3,15 +3,22 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bytedance/sonic"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
 
@@ -6220,5 +6227,165 @@ func TestToOpenAIResponsesRequest_RootSchemaComposition(t *testing.T) {
 			requireRootUnion(t, result.Tools[0].ResponsesToolFunction.Parameters, tc.kept)
 			require.Len(t, params.OneOf, 2, "the caller's schema must not be mutated")
 		})
+	}
+}
+
+func flatAudioRequest(provider schemas.ModelProvider, model string) *schemas.BifrostResponsesRequest {
+	return &schemas.BifrostResponsesRequest{
+		Provider: provider,
+		Model:    model,
+		Input: []schemas.ResponsesMessage{{
+			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+				{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: schemas.Ptr("What is said here?")},
+				{
+					Type:        schemas.ResponsesInputMessageContentBlockTypeAudio,
+					AudioURL:    schemas.Ptr("data:audio/pcm;base64,AAAA"),
+					AudioFormat: &schemas.ResponsesInputAudioFormat{Type: "audio/pcm", SampleRate: schemas.Ptr(24000)},
+				},
+			}},
+		}},
+	}
+}
+
+// TestCheckResponsesInputMedia pins which targets accept the flat input_audio block: the datasheet
+// decides when it says anything, otherwise only gpt-6.3-astra on OpenAI and Azure, and providers
+// Bifrost has no knowledge of pass through.
+func TestCheckResponsesInputMedia(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	cases := []struct {
+		name     string
+		provider schemas.ModelProvider
+		model    string
+		record   *schemas.ModelCapabilities
+		wantErr  bool
+	}{
+		{"openai astra", schemas.OpenAI, "gpt-6.3-astra", nil, false},
+		{"openai dated astra snapshot", schemas.OpenAI, "gpt-6.3-astra-2026-05-18", nil, false},
+		{"openai earlier model", schemas.OpenAI, "gpt-6.2-sol", nil, true},
+		{"azure astra", schemas.Azure, "gpt-6.3-astra", nil, false},
+		{"azure earlier model", schemas.Azure, "gpt-5.6", nil, true},
+		{"unknown provider passes", schemas.VLLM, "my-audio-model", nil, false},
+		{"datasheet turns a model on", schemas.OpenAI, "gpt-6.2-sol", &schemas.ModelCapabilities{SupportsResponsesAudioInput: new(true)}, false},
+		{"datasheet turns a model off", schemas.OpenAI, "gpt-6.3-astra", &schemas.ModelCapabilities{SupportsResponsesAudioInput: new(false)}, true},
+		{"datasheet turns an unknown provider off", schemas.VLLM, "my-text-model", &schemas.ModelCapabilities{SupportsResponsesAudioInput: new(false)}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.record != nil {
+				installCapabilityRecord(t, tc.model, tc.record)
+			}
+			err := checkResponsesInputMedia(ctx, flatAudioRequest(tc.provider, tc.model))
+			if !tc.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			bifrostErr, ok := providerUtils.AsBifrostBadRequestError(err)
+			require.True(t, ok, "the rejection must surface as a 400, not a conversion failure")
+			require.NotNil(t, bifrostErr.StatusCode)
+			assert.Equal(t, http.StatusBadRequest, *bifrostErr.StatusCode)
+			assert.Contains(t, bifrostErr.Error.Message, tc.model)
+			// OpenAI's own refusal of audio input carries these, and clients branch on them.
+			require.NotNil(t, bifrostErr.Error.Code)
+			assert.Equal(t, "invalid_value", *bifrostErr.Error.Code)
+			assert.Equal(t, "input", bifrostErr.Error.Param)
+		})
+	}
+
+	t.Run("nested input_audio and requests without audio are not gated", func(t *testing.T) {
+		req := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-6.2-sol", Input: []schemas.ResponsesMessage{{
+			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+				Type:  schemas.ResponsesInputMessageContentBlockTypeAudio,
+				Audio: &schemas.ResponsesInputMessageContentBlockAudio{Format: "wav", Data: "UklGRg=="},
+			}}},
+		}}}
+		require.NoError(t, checkResponsesInputMedia(ctx, req))
+		req.Input[0].Content.ContentBlocks[0] = schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: schemas.Ptr("hi")}
+		require.NoError(t, checkResponsesInputMedia(ctx, req))
+	})
+
+	t.Run("flat audio in a function_call_output is gated too", func(t *testing.T) {
+		req := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-6.2-sol", Input: []schemas.ResponsesMessage{{
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: schemas.Ptr("call_1"),
+				Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesFunctionToolCallOutputBlocks: []schemas.ResponsesMessageContentBlock{{
+					Type: schemas.ResponsesInputMessageContentBlockTypeAudio, FileID: schemas.Ptr("file-abc123"),
+				}}},
+			},
+		}}}
+		require.Error(t, checkResponsesInputMedia(ctx, req))
+	})
+}
+
+// TestResponsesFlatInputAudioReachesTheWire drives the provider end to end: an astra request
+// carries audio_url and the PCM format to OpenAI unchanged, and an earlier model is refused with
+// a 400 before any upstream call.
+func TestResponsesFlatInputAudioReachesTheWire(t *testing.T) {
+	var hits atomic.Int32
+	var body atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		body.Store(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt-6.3-astra","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`))
+	}))
+	t.Cleanup(server.Close)
+	provider := NewOpenAIProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, DefaultRequestTimeoutInSeconds: 10, AllowPrivateNetwork: true},
+	}, nil)
+	key := schemas.Key{Value: *schemas.NewSecretVar("sk-test"), Models: []string{"*"}}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	_, bErr := provider.Responses(ctx, key, flatAudioRequest(schemas.OpenAI, "gpt-6.3-astra"))
+	require.Nil(t, bErr)
+	raw, _ := body.Load().([]byte)
+	block := gjson.GetBytes(raw, "input.0.content.1")
+	assert.Equal(t, "input_audio", block.Get("type").String())
+	assert.Equal(t, "data:audio/pcm;base64,AAAA", block.Get("audio_url").String())
+	assert.Equal(t, "audio/pcm", block.Get("format.type").String())
+	assert.Equal(t, int64(24000), block.Get("format.sample_rate").Int())
+	assert.False(t, block.Get("input_audio").Exists())
+
+	before := hits.Load()
+	_, bErr = provider.Responses(ctx, key, flatAudioRequest(schemas.OpenAI, "gpt-6.2-sol"))
+	require.NotNil(t, bErr)
+	require.NotNil(t, bErr.StatusCode)
+	assert.Equal(t, http.StatusBadRequest, *bErr.StatusCode)
+	assert.Equal(t, before, hits.Load(), "a refused request must not reach the upstream")
+}
+
+func TestIsMarkableResponsesInputBlockFlatAudio(t *testing.T) {
+	flat := schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesInputMessageContentBlockTypeAudio, AudioURL: schemas.Ptr("data:audio/wav;base64,UklGRg==")}
+	nested := schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesInputMessageContentBlockTypeAudio, Audio: &schemas.ResponsesInputMessageContentBlockAudio{Format: "wav", Data: "UklGRg=="}}
+	assert.True(t, isMarkableResponsesInputBlock(flat, true))
+	assert.False(t, isMarkableResponsesInputBlock(flat, false))
+	assert.False(t, isMarkableResponsesInputBlock(nested, true))
+}
+
+// BenchmarkCheckResponsesInputMedia measures the gate on the common case: a request without
+// flat audio pays only the scan of its input blocks.
+func BenchmarkCheckResponsesInputMedia(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	input := make([]schemas.ResponsesMessage, 0, 20)
+	for i := 0; i < 20; i++ {
+		input = append(input, schemas.ResponsesMessage{
+			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+				{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: schemas.Ptr("hello")},
+				{Type: schemas.ResponsesInputMessageContentBlockTypeImage, ResponsesInputMessageContentBlockImage: &schemas.ResponsesInputMessageContentBlockImage{ImageURL: schemas.Ptr("https://example.com/a.png")}},
+			}},
+		})
+	}
+	req := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-6.2-sol", Input: input}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := checkResponsesInputMedia(ctx, req); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
