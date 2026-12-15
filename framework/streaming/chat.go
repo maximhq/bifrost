@@ -745,8 +745,7 @@ func (a *Accumulator) processChatStreamingResponse(ctx *schemas.BifrostContext, 
 			chunk.ServiceTier = new(schemas.BifrostServiceTier(*result.ChatResponse.ServiceTier))
 		}
 		if result.ChatResponse.Provider != nil {
-			p := *result.ChatResponse.Provider
-			chunk.Provider = &p
+			chunk.Provider = result.ChatResponse.Provider
 		}
 		if result.ChatResponse.ExtraFields.RawResponse != nil {
 			chunk.RawResponse = bifrost.Ptr(fmt.Sprintf("%v", result.ChatResponse.ExtraFields.RawResponse))

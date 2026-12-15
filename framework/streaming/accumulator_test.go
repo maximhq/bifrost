@@ -155,6 +155,11 @@ func TestAccumulatedChatStreamPreservesProviderBeforeUsageOnlyChunk(t *testing.T
 	if data.Provider == nil || *data.Provider != provider {
 		t.Fatalf("expected provider %q, got %v", provider, data.Provider)
 	}
+	processed := &ProcessedStreamResponse{StreamType: StreamTypeChat, RequestID: requestID, Data: data}
+	resp := processed.ToBifrostResponse()
+	if resp.ChatResponse == nil || resp.ChatResponse.Provider == nil || *resp.ChatResponse.Provider != provider {
+		t.Fatalf("expected ToBifrostResponse ChatResponse.Provider %q, got %+v", provider, resp.ChatResponse)
+	}
 }
 
 // TestAccumulatedChatStreamKeepsRawResponseFormat verifies the joined raw keeps the format its chunks declared, so a

@@ -438,12 +438,13 @@ func (p *ProcessedStreamResponse) ToBifrostResponse() *schemas.BifrostResponse {
 			}
 		}
 		chatResp := &schemas.BifrostChatResponse{
-			ID:      p.RequestID,
-			Object:  "chat.completion",
-			Model:   p.RequestedModel,
-			Created: int(p.Data.StartTimestamp.Unix()),
-			Choices: p.Data.responseChoices(chatResponseChoice),
-			Usage:   usage,
+			ID:       p.RequestID,
+			Object:   "chat.completion",
+			Model:    p.RequestedModel,
+			Created:  int(p.Data.StartTimestamp.Unix()),
+			Choices:  p.Data.responseChoices(chatResponseChoice),
+			Usage:    usage,
+			Provider: p.Data.Provider,
 		}
 
 		resp.ChatResponse = chatResp
