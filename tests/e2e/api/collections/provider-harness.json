@@ -386882,6 +386882,368 @@
           }
         }
       ]
+    },
+    {
+      "name": "463. Bedrock Converse never sends an empty tool description (bedrock empty tool description)",
+      "description": "Converse rejects a toolSpec whose description is an empty string (\"Member must have length greater than or equal to 1\"), and a client's tool can carry one: an MCP tool without a description, through Claude Code. Bifrost replaced a missing description with \"Function tool\" but passed \"\" through, so a customer's Claude Code count_tokens requests failed with \"Value '' at 'input.converse.toolConfig.tools.1.member.toolSpec.description' failed to satisfy constraint\". The same converters build inference requests, so a Converse request with such a tool failed the same way. An empty description now gets the generic text like a missing one. Cases: the customer's Claude Code count on /anthropic/v1/messages/count_tokens; /anthropic/v1/messages (non-streaming with the toolSpecs read from raw_request, and streaming); /v1/chat/completions and /v1/responses with raw_request checks; and the native /bedrock converse route. The structured-output tool built from a Responses text.format schema with an empty description has the same fix and a unit test only: on Claude, Converse takes native structured output unless the request also pins tool_choice none.",
+      "item": [
+        {
+          "name": "bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /anthropic/v1/messages/count_tokens Claude Code count with an MCP tool that has no description - bedrock empty tool description",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "// The customer's failing request: Claude Code counts through /anthropic and Bifrost counts it with the",
+                  "// Converse form, which AWS validated and refused with \"Value '' at 'input.converse.toolConfig.tools.1.member.",
+                  "// toolSpec.description' failed to satisfy constraint: Member must have length greater than or equal to 1\".",
+                  "pm.test('bedrock count_tokens empty tool description: Bedrock did not reject the empty tool description', function () {",
+                  "  pm.expect(pm.response.code, 'want 200; a 400 naming toolSpec.description means \"\" reached Converse: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  pm.expect(txt, 'Converse rejected the empty description: ' + txt.slice(0, 400)).to.not.include('toolSpec.description');",
+                  "});",
+                  "pm.test('bedrock count_tokens empty tool description: a token count comes back', function () {",
+                  "  pm.expect(body.input_tokens, 'input_tokens missing: ' + txt.slice(0, 400)).to.be.a('number').and.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.1.346 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"name\": \"Read\",\n      \"description\": \"Read a file\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"path\": {\n            \"type\": \"string\"\n          }\n        }\n      }\n    },\n    {\n      \"name\": \"mcp__probe__ping\",\n      \"description\": \"\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {}\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages/count_tokens?beta=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages",
+                "count_tokens"
+              ],
+              "query": [
+                {
+                  "key": "beta",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /anthropic/v1/messages with an MCP tool that has no description goes through Converse - bedrock empty tool description",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "",
+                  "pm.test('bedrock /anthropic/v1/messages empty tool description: Bedrock did not reject the empty tool description', function () {",
+                  "  pm.expect(pm.response.code, 'want 200; a 400 naming toolSpec.description means \"\" reached Converse: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  pm.expect(txt, 'Converse rejected the empty description: ' + txt.slice(0, 400)).to.not.include('toolSpec.description');",
+                  "});",
+                  "pm.test('bedrock /anthropic/v1/messages empty tool description: every Converse toolSpec has a description, the empty one gets the generic text', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  var tools = ((rr.toolConfig || {}).tools || []).filter(function (t) { return t && t.toolSpec; });",
+                  "  pm.expect(tools.length, 'expected two toolSpecs: ' + wire.slice(0, 600)).to.eql(2);",
+                  "  tools.forEach(function (t) { pm.expect(t.toolSpec.description, 'empty description on ' + t.toolSpec.name + ': ' + wire.slice(0, 600)).to.be.a('string').and.not.empty; });",
+                  "  pm.expect(tools.map(function (t) { return t.toolSpec.description; }), wire.slice(0, 600)).to.eql(['Read a file', 'Function tool']);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0\",\n  \"max_tokens\": 64,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"name\": \"Read\",\n      \"description\": \"Read a file\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"path\": {\n            \"type\": \"string\"\n          }\n        }\n      }\n    },\n    {\n      \"name\": \"mcp__probe__ping\",\n      \"description\": \"\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {}\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /anthropic/v1/messages streaming with an MCP tool that has no description completes - bedrock empty tool description",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('bedrock /anthropic/v1/messages stream empty tool description: streams a complete reply (200, SSE)', function () {",
+                  "  pm.expect(pm.response.code, 'want 200; a 400 naming toolSpec.description means \"\" reached Converse: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  pm.expect(txt, 'expected an SSE message_start event: ' + txt.slice(0, 300)).to.include('message_start');",
+                  "  pm.expect(txt, 'expected the stream to close with message_stop: ' + txt.slice(-300)).to.include('message_stop');",
+                  "  pm.expect(txt, 'stream carried an error event: ' + txt.slice(0, 400)).to.not.include('\"type\":\"error\"');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0\",\n  \"max_tokens\": 64,\n  \"stream\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"name\": \"Read\",\n      \"description\": \"Read a file\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"path\": {\n            \"type\": \"string\"\n          }\n        }\n      }\n    },\n    {\n      \"name\": \"mcp__probe__ping\",\n      \"description\": \"\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {}\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /v1/chat/completions with a function tool whose description is empty - bedrock empty tool description",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "",
+                  "pm.test('bedrock /v1/chat/completions empty tool description: Bedrock did not reject the empty tool description', function () {",
+                  "  pm.expect(pm.response.code, 'want 200; a 400 naming toolSpec.description means \"\" reached Converse: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  pm.expect(txt, 'Converse rejected the empty description: ' + txt.slice(0, 400)).to.not.include('toolSpec.description');",
+                  "});",
+                  "pm.test('bedrock /v1/chat/completions empty tool description: every Converse toolSpec has a description, the empty one gets the generic text', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  var tools = ((rr.toolConfig || {}).tools || []).filter(function (t) { return t && t.toolSpec; });",
+                  "  pm.expect(tools.length, 'expected two toolSpecs: ' + wire.slice(0, 600)).to.eql(2);",
+                  "  tools.forEach(function (t) { pm.expect(t.toolSpec.description, 'empty description on ' + t.toolSpec.name + ': ' + wire.slice(0, 600)).to.be.a('string').and.not.empty; });",
+                  "  pm.expect(tools.map(function (t) { return t.toolSpec.description; }), wire.slice(0, 600)).to.eql(['Read a file', 'Function tool']);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0\",\n  \"max_tokens\": 64,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"Read\",\n        \"description\": \"Read a file\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {}\n        }\n      }\n    },\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"ping\",\n        \"description\": \"\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {}\n        }\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /v1/responses with a function tool whose description is empty - bedrock empty tool description",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "",
+                  "pm.test('bedrock /v1/responses empty tool description: Bedrock did not reject the empty tool description', function () {",
+                  "  pm.expect(pm.response.code, 'want 200; a 400 naming toolSpec.description means \"\" reached Converse: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  pm.expect(txt, 'Converse rejected the empty description: ' + txt.slice(0, 400)).to.not.include('toolSpec.description');",
+                  "});",
+                  "pm.test('bedrock /v1/responses empty tool description: every Converse toolSpec has a description, the empty one gets the generic text', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  var tools = ((rr.toolConfig || {}).tools || []).filter(function (t) { return t && t.toolSpec; });",
+                  "  pm.expect(tools.length, 'expected two toolSpecs: ' + wire.slice(0, 600)).to.eql(2);",
+                  "  tools.forEach(function (t) { pm.expect(t.toolSpec.description, 'empty description on ' + t.toolSpec.name + ': ' + wire.slice(0, 600)).to.be.a('string').and.not.empty; });",
+                  "  pm.expect(tools.map(function (t) { return t.toolSpec.description; }), wire.slice(0, 600)).to.eql(['Read a file', 'Function tool']);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0\",\n  \"max_output_tokens\": 64,\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"Read\",\n      \"description\": \"Read a file\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {}\n      }\n    },\n    {\n      \"type\": \"function\",\n      \"name\": \"ping\",\n      \"description\": \"\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {}\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "global.anthropic.claude-haiku-4-5-20251001-v1:0 /bedrock/model/{id}/converse with a toolSpec whose description is empty - bedrock empty tool description",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "// The native route rebuilds the Converse body, so an empty description the client sent gets the generic",
+                  "// text too, where AWS called directly would refuse it.",
+                  "pm.test('bedrock /bedrock converse empty tool description: Bedrock did not reject the empty tool description', function () {",
+                  "  pm.expect(pm.response.code, 'want 200; a 400 naming toolSpec.description means \"\" reached Converse: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  pm.expect(txt, 'Converse rejected the empty description: ' + txt.slice(0, 400)).to.not.include('toolSpec.description');",
+                  "});",
+                  "pm.test('bedrock /bedrock converse empty tool description: Converse answered', function () {",
+                  "  var content = ((body.output || {}).message || {}).content;",
+                  "  pm.expect(Array.isArray(content) && content.length > 0, 'expected output.message.content: ' + txt.slice(0, 400)).to.be.true;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"text\": \"Reply with the single word: ok\"\n        }\n      ]\n    }\n  ],\n  \"inferenceConfig\": {\n    \"maxTokens\": 64\n  },\n  \"toolConfig\": {\n    \"tools\": [\n      {\n        \"toolSpec\": {\n          \"name\": \"Read\",\n          \"description\": \"Read a file\",\n          \"inputSchema\": {\n            \"json\": {\n              \"type\": \"object\",\n              \"properties\": {}\n            }\n          }\n        }\n      },\n      {\n        \"toolSpec\": {\n          \"name\": \"ping\",\n          \"description\": \"\",\n          \"inputSchema\": {\n            \"json\": {\n              \"type\": \"object\",\n              \"properties\": {}\n            }\n          }\n        }\n      }\n    ]\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-haiku-4-5-20251001-v1:0/converse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+                "converse"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
