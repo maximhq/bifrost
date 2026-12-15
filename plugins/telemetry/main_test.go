@@ -2757,3 +2757,141 @@ func BenchmarkDeleteVirtualKeyMetrics(b *testing.B) {
 		p.deleteVirtualKeyMetrics("vk-0")
 	}
 }
+
+// newShutdownBarrierPlugin returns a plugin over a store holding vk-1, with a series for that key
+// and the store's subscriber already removed, as Cleanup leaves it before it waits.
+func newShutdownBarrierPlugin(t *testing.T) (*livestore.Store, *PrometheusPlugin, []string) {
+	t.Helper()
+	store, err := livestore.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	if err := store.LoadRecords(context.Background(), []livestore.Record{
+		livestore.Rec(store.Collections.VirtualKeys, &registry.VirtualKey{ID: "vk-1", Name: "name-1"}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Init(&Config{VirtualKeys: store.Collections.VirtualKeys, VirtualKeyLabelsEnabled: boolPtr(true)}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Cleanup() })
+	labels := getPrometheusLabelValues(p.defaultBifrostLabels, map[string]string{"virtual_key_id": "vk-1", "virtual_key_name": "name-1"})
+	p.UpstreamRequestsTotal.WithLabelValues(labels...).Inc()
+	return store, p, labels
+}
+
+// startCleanup runs Cleanup in the background and returns once it has refused new in-flight work,
+// which is after it unsubscribed from the store. The returned channel closes when Cleanup returns.
+func startCleanup(t *testing.T, p *PrometheusPlugin) <-chan struct{} {
+	t.Helper()
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		if err := p.Cleanup(); err != nil {
+			t.Error(err)
+		}
+	}()
+	select {
+	case <-p.virtualKeyClosing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Cleanup did not begin")
+	}
+	return returned
+}
+
+// requireCleanupBlocked fails when Cleanup has returned, or has closed the delete queue, while
+// in-flight work it accepted has not finished.
+func requireCleanupBlocked(t *testing.T, p *PrometheusPlugin, returned <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-returned:
+		t.Fatal("Cleanup returned before in-flight work finished")
+	default:
+	}
+	p.virtualKeyDeleteMu.Lock()
+	closed := p.virtualKeyDeleteClosed
+	p.virtualKeyDeleteMu.Unlock()
+	if closed {
+		t.Fatal("Cleanup closed the delete queue before in-flight work finished")
+	}
+}
+
+// A subscriber callback the collection captured before Cleanup unsubscribed can still be running
+// when Cleanup starts. Cleanup must wait for it to queue its id, or the deletion would be left
+// pending and the final push would carry the deleted key's series.
+func TestCleanupJoinsCapturedSubscriberCallback(t *testing.T) {
+	_, p, _ := newShutdownBarrierPlugin(t)
+	if !p.beginVirtualKeyWork() { // the callback's entry, before Cleanup begins
+		t.Fatal("work refused before Cleanup")
+	}
+	returned := startCleanup(t, p)
+	requireCleanupBlocked(t, p, returned)
+
+	p.virtualKeyDeletions.Add(1)
+	p.enqueueVirtualKeyDelete("vk-1") // the callback queues its id after the unsubscribe
+	requireCleanupBlocked(t, p, returned)
+	p.virtualKeyInflight.Done()
+
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Cleanup did not return after the callback finished")
+	}
+	if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 0 {
+		t.Fatalf("series after Cleanup = %d, want the deleted key's series drained", got)
+	}
+}
+
+// An observation accepted before Cleanup, whose settlement queues a deletion because its key was
+// removed meanwhile, must be drained before Cleanup returns.
+func TestCleanupJoinsAcceptedObservation(t *testing.T) {
+	store, p, labels := newShutdownBarrierPlugin(t)
+	if !p.beginVirtualKeyWork() { // what PostLLMHook does before it starts the goroutine
+		t.Fatal("work refused before Cleanup")
+	}
+	observed, pending := p.virtualKeyMetricLabels(labels, bifrostVirtualKeyLabels)
+	if pending.id != "vk-1" {
+		t.Fatalf("pending = %q, want the live key id", pending.id)
+	}
+	returned := startCleanup(t, p)
+	requireCleanupBlocked(t, p, returned)
+
+	// The subscriber is gone, so the removal is published without it and counted here.
+	if err := store.Refresh(context.Background(), []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-1", Remove: true}}); err != nil {
+		t.Fatal(err)
+	}
+	p.virtualKeyDeletions.Add(1)
+	p.UpstreamRequestsTotal.WithLabelValues(observed...).Inc() // recreates the series
+	p.settleVirtualKeyMetrics(pending)
+	requireCleanupBlocked(t, p, returned)
+	p.virtualKeyInflight.Done()
+
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Cleanup did not return after the observation finished")
+	}
+	if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 0 {
+		t.Fatalf("series after Cleanup = %d, want the recreated series drained", got)
+	}
+}
+
+// Work that arrives once Cleanup has closed the queue is deleted inline and nothing stays queued.
+func TestEnqueueAfterCleanupDeletesInline(t *testing.T) {
+	_, p, _ := newShutdownBarrierPlugin(t)
+	if err := p.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 1 {
+		t.Fatalf("live series after Cleanup = %d, want 1", got)
+	}
+	p.enqueueVirtualKeyDelete("vk-1")
+	if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 0 {
+		t.Fatalf("series after a late enqueue = %d, want 0", got)
+	}
+	if p.beginVirtualKeyWork() {
+		t.Fatal("work accepted after Cleanup")
+	}
+}

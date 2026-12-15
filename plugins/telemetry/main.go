@@ -199,6 +199,14 @@ type PrometheusPlugin struct {
 	virtualKeyDeleteFlush   chan chan struct{} // tests: the worker drains, then closes the reply
 	virtualKeyDeleteStop    chan struct{}
 	virtualKeyDeleteWG      sync.WaitGroup
+	virtualKeyDeleteClosed  bool // guarded by virtualKeyDeleteMu; set by Cleanup's last drain, after which a delete runs inline
+
+	// Shutdown barrier. Subscriber callbacks and detached observations register as in-flight work
+	// while Cleanup has not started; Cleanup closes virtualKeyClosing, waits for what registered,
+	// and only then stops the delete worker. See Cleanup.
+	virtualKeyClosingMu sync.Mutex
+	virtualKeyClosing   chan struct{} // closed by Cleanup; nil when the plugin has no virtual key store
+	virtualKeyInflight  sync.WaitGroup
 
 	// Built-in collectors registered by this plugin
 	GoCollector      prometheus.Collector
@@ -816,6 +824,7 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 		plugin.virtualKeyDeleteWake = make(chan struct{}, 1)
 		plugin.virtualKeyDeleteFlush = make(chan chan struct{})
 		plugin.virtualKeyDeleteStop = make(chan struct{})
+		plugin.virtualKeyClosing = make(chan struct{})
 		plugin.virtualKeyDeleteWG.Add(1)
 		go plugin.runVirtualKeyDeletes()
 		plugin.virtualKeyUnsubscribe = plugin.virtualKeys.Subscribe(plugin.clearDeletedVirtualKeyMetrics)
@@ -907,8 +916,15 @@ func (p *PrometheusPlugin) settleVirtualKeyMetrics(check virtualKeyMetricCheck) 
 
 // enqueueVirtualKeyDelete queues a key id for the delete worker. It is a map insert and a
 // non-blocking send, so neither the live store's publish nor a request waits on a series walk.
+//
+// Once Cleanup has run its last drain nothing is left to take the id, so it is deleted inline.
 func (p *PrometheusPlugin) enqueueVirtualKeyDelete(id string) {
 	p.virtualKeyDeleteMu.Lock()
+	if p.virtualKeyDeleteClosed {
+		p.virtualKeyDeleteMu.Unlock()
+		p.deleteVirtualKeyMetrics(id)
+		return
+	}
 	p.virtualKeyDeletePending[id] = struct{}{}
 	p.virtualKeyDeleteMu.Unlock()
 	select {
@@ -944,6 +960,49 @@ func (p *PrometheusPlugin) drainVirtualKeyDeletes() {
 	}
 }
 
+// closeVirtualKeyDeletes is Cleanup's last drain, run after the worker has exited. It marks the
+// queue closed in the same critical section that takes the pending ids, so an id is either in
+// the batch deleted here or deleted inline by the enqueue that found the queue closed.
+func (p *PrometheusPlugin) closeVirtualKeyDeletes() {
+	p.virtualKeyDeleteMu.Lock()
+	ids := p.virtualKeyDeletePending
+	p.virtualKeyDeletePending = make(map[string]struct{})
+	p.virtualKeyDeleteClosed = true
+	p.virtualKeyDeleteMu.Unlock()
+	for id := range ids {
+		p.deleteVirtualKeyMetrics(id)
+	}
+}
+
+// beginVirtualKeyWork registers one piece of in-flight work that can queue a key's series for
+// deletion, and reports whether it was accepted; the caller calls virtualKeyInflight.Done when
+// it finishes. It is refused once Cleanup has begun, so Cleanup's wait never races an Add.
+func (p *PrometheusPlugin) beginVirtualKeyWork() bool {
+	p.virtualKeyClosingMu.Lock()
+	defer p.virtualKeyClosingMu.Unlock()
+	select {
+	case <-p.virtualKeyClosing: // nil, and so never ready, without a virtual key store
+		return false
+	default:
+	}
+	p.virtualKeyInflight.Add(1)
+	return true
+}
+
+// closeVirtualKeyWork refuses new in-flight work and waits for what was accepted.
+func (p *PrometheusPlugin) closeVirtualKeyWork() {
+	p.virtualKeyClosingMu.Lock()
+	if p.virtualKeyClosing != nil {
+		select {
+		case <-p.virtualKeyClosing:
+		default:
+			close(p.virtualKeyClosing)
+		}
+	}
+	p.virtualKeyClosingMu.Unlock()
+	p.virtualKeyInflight.Wait()
+}
+
 // flushVirtualKeyDeletes blocks until every id queued before the call has been deleted. It does
 // nothing when the worker is not running. Tests use it to assert right after a store publish.
 func (p *PrometheusPlugin) flushVirtualKeyDeletes() {
@@ -958,7 +1017,14 @@ func (p *PrometheusPlugin) flushVirtualKeyDeletes() {
 	}
 }
 
+// clearDeletedVirtualKeyMetrics is the store subscriber. The collection copies its subscriber list
+// before it notifies, so a callback it captured can run after Cleanup has unsubscribed; it
+// registers as in-flight work so Cleanup waits for it to queue its ids. One that starts after
+// Cleanup began is not waited for, and its enqueue is deleted inline once the queue is closed.
 func (p *PrometheusPlugin) clearDeletedVirtualKeyMetrics(_ context.Context, changes []livestore.Change[liveregistry.VirtualKey]) {
+	if p.beginVirtualKeyWork() {
+		defer p.virtualKeyInflight.Done()
+	}
 	for _, change := range changes {
 		if change.New == nil {
 			p.virtualKeyDeletions.Add(1)
@@ -1560,8 +1626,14 @@ func (p *PrometheusPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 		}
 	}
 
-	// Calculate cost and record metrics in a separate goroutine to avoid blocking the main thread
+	// Calculate cost and record metrics in a separate goroutine to avoid blocking the main thread.
+	// Cleanup joins the goroutines it accepted before it stops the delete worker, so a settlement
+	// that queues a deletion is drained; one that starts after Cleanup began records nothing.
+	if !p.beginVirtualKeyWork() {
+		return result, bifrostErr, nil
+	}
 	go func() {
+		defer p.virtualKeyInflight.Done()
 		// For streaming requests, handle per-token metrics for intermediate chunks
 		if bifrost.IsStreamRequestType(requestType) {
 			// For intermediate chunks, record per-token metrics and exit.
@@ -2078,8 +2150,14 @@ func (p *PrometheusPlugin) Cleanup() error {
 			p.virtualKeyUnsubscribe()
 		}
 		if p.virtualKeyDeleteStop != nil {
+			// Order matters: the subscriber is gone, then the callbacks it had already handed out and
+			// the accepted observations finish and queue what they owe, then the worker stops and
+			// drains, then a last drain closes the queue. Nothing queues after that without being
+			// deleted inline.
+			p.closeVirtualKeyWork()
 			close(p.virtualKeyDeleteStop)
 			p.virtualKeyDeleteWG.Wait()
+			p.closeVirtualKeyDeletes()
 		}
 		if p.overheadSweepTicker != nil {
 			p.overheadSweepTicker.Stop()
