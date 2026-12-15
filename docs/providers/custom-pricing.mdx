@@ -54,7 +54,7 @@ By default, Bifrost syncs pricing and model parameters at startup and every 24 h
 |-------|------|----------|---------|-------------|
 | `pricing_url` | string (URI) | No | built-in | URL of the pricing datasheet. Supports `http://`, `https://`, and (in `config.json` only) `file://` |
 | `model_parameters_url` | string (URI) | No | built-in | URL of the model parameters datasheet. Supports `http://`, `https://`, and (in `config.json` only) `file://` |
-| `pricing_sync_interval` | integer | No | `86400` | Seconds between pricing and model parameter syncs. Use `0` to skip startup and background syncs or at least `3600` (1 hour) to enable them. |
+| `pricing_sync_interval` | integer | No | `86400` | Seconds between pricing and model parameter syncs. Use `0` to skip startup and background syncs or `3600` (1 hour) to `9223372036` to enable them. |
 
 </Tab>
 </Tabs>

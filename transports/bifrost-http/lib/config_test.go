@@ -22162,6 +22162,53 @@ func TestResolveFrameworkPricingConfig(t *testing.T) {
 		require.NotEmpty(t, table.ConfigHash)
 	})
 
+	t.Run("zero interval upgrades the old hash without resetting API edits", func(t *testing.T) {
+		for _, optional := range []bool{false, true} {
+			file := &framework.FrameworkConfig{Pricing: &modelcatalog.Config{PricingURL: &fileURL}}
+			if optional {
+				file.Pricing.LiveModelsSyncInterval = new(int64(300))
+				file.Pricing.MCPLibraryURL = new("https://example.com/mcp")
+			}
+			// The previous resolver ignored zero, hashing a nil pricing interval.
+			db, _, _ := ResolveFrameworkPricingConfig(nil, file)
+			oldHash := db.ConfigHash
+			db.PricingURL, db.PricingURLPublicOnly = &dbURL, true
+			db.LiveModelsSyncInterval = new(int64(600))
+			db.MCPLibraryURL = new("https://db.example.com/mcp")
+			file.Pricing.PricingSyncInterval = new(int64(0))
+			table, catalog, update := ResolveFrameworkPricingConfig(db, file)
+			require.True(t, update)
+			require.NotEqual(t, oldHash, table.ConfigHash)
+			require.Zero(t, *table.PricingSyncInterval)
+			require.Equal(t, dbURL, *table.PricingURL)
+			require.True(t, catalog.PricingURLPublicOnly)
+			require.Equal(t, db.MCPLibraryURL, catalog.MCPLibraryURL)
+			require.Equal(t, db.LiveModelsSyncInterval, catalog.LiveModelsSyncInterval)
+
+			table.PricingSyncInterval = &dbSyncSeconds
+			_, catalog, update = ResolveFrameworkPricingConfig(table, file)
+			require.False(t, update)
+			require.Equal(t, dbSyncSeconds, *catalog.PricingSyncInterval)
+			file.Pricing.PricingURL = new("https://changed.example.com/pricing")
+			_, catalog, update = ResolveFrameworkPricingConfig(table, file)
+			require.True(t, update)
+			require.Equal(t, file.Pricing.PricingURL, catalog.PricingURL)
+			require.Zero(t, *catalog.PricingSyncInterval)
+		}
+	})
+
+	t.Run("overflowing pricing interval cannot disable sync", func(t *testing.T) {
+		for _, seconds := range []int64{9223372037, 1 << 55} {
+			file := &framework.FrameworkConfig{Pricing: &modelcatalog.Config{PricingSyncInterval: &seconds}}
+			table, catalog, _ := ResolveFrameworkPricingConfig(nil, file)
+			require.Equal(t, defaultSyncSeconds, *catalog.PricingSyncInterval)
+			table.PricingSyncInterval = &seconds
+			_, catalog, update := ResolveFrameworkPricingConfig(table, nil)
+			require.True(t, update)
+			require.Equal(t, defaultSyncSeconds, *catalog.PricingSyncInterval)
+		}
+	})
+
 	t.Run("file interval negative is ignored and defaults apply", func(t *testing.T) {
 		neg := int64(-1)
 		fileConfig := &framework.FrameworkConfig{

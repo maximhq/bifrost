@@ -87,15 +87,21 @@ func FeedHTTPClient(timeout time.Duration, publicOnly bool) *http.Client {
 	return NewHTTPClient(timeout)
 }
 
-// SyncFromURL fetches the upstream pricing datasheet, persists it to the DB
-// (when configStore != nil), and refreshes the in-memory cache + derived
-// datasheet view. On URL failure it falls back to existing DB records when
-// any exist, otherwise propagates the error.
-//
-// The composer owns the distributed lock, the ticker, and the after-sync
-// gossip hook — none of that lives here. SyncFromURL is the pure
-// "URL → DB → memory" step.
+// SyncMode determines whether a failed download can fall back to stored rows.
+type SyncMode uint8
+
+const (
+	AutomaticSync SyncMode = iota
+	ManualSync
+)
+
+// SyncFromURL refreshes pricing with the automatic sync's database fallback.
 func (s *Store) SyncFromURL(ctx context.Context) error {
+	return s.SyncPricing(ctx, AutomaticSync)
+}
+
+// SyncPricing downloads and applies pricing. A manual sync must fetch fresh rows.
+func (s *Store) SyncPricing(ctx context.Context, mode SyncMode) error {
 	// Only the fetch is bounded so a hung URL cannot starve the DB fallback below.
 	fetchCtx, cancel := context.WithTimeout(ctx, pricingFetchTimeout)
 	pricingData, err := withRetries(fetchCtx, urlFetchMaxRetries, urlFetchMaxBackoff, func() (map[string]Entry, error) {
@@ -103,6 +109,9 @@ func (s *Store) SyncFromURL(ctx context.Context) error {
 	})
 	cancel()
 	if err != nil {
+		if mode == ManualSync {
+			return fmt.Errorf("failed to download pricing data: %w", err)
+		}
 		// URL failed — fall back to existing DB records when we have them.
 		if s.configStore != nil {
 			records, dbErr := s.configStore.GetModelPrices(ctx)
@@ -117,6 +126,9 @@ func (s *Store) SyncFromURL(ctx context.Context) error {
 			}
 		}
 		return fmt.Errorf("failed to load pricing data from URL and no existing data available: %w", err)
+	}
+	if mode == ManualSync && len(pricingData) == 0 {
+		return errors.New("pricing datasheet contains no records")
 	}
 
 	if s.configStore != nil {

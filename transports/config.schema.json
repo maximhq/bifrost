@@ -8598,7 +8598,7 @@
         },
         "pricing_sync_interval": {
           "type": "integer",
-          "description": "Pricing and model parameters sync interval in seconds. Set to 0 to skip startup and background syncs while allowing manual syncs. Defaults to 24 hours. Minimum when enabled is 3600 seconds (1 hour).",
+          "description": "Pricing and model parameters sync interval in seconds. Set to 0 for manual sync only or 3600 to 9223372036 for automatic sync. Defaults to 86400 (24 hours).",
           "default": 86400,
           "optional": true,
           "anyOf": [
@@ -8606,7 +8606,8 @@
               "const": 0
             },
             {
-              "minimum": 3600
+              "minimum": 3600,
+              "maximum": 9223372036
             }
           ]
         },

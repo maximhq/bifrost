@@ -497,8 +497,8 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
-	if v := payload.FrameworkConfig.PricingSyncInterval; v != nil && *v != modelcatalog.PricingSyncDisabled && *v < modelcatalog.MinimumPricingSyncIntervalSec {
-		msg := fmt.Sprintf("pricing sync interval must be 0 (disabled) or at least %d seconds", modelcatalog.MinimumPricingSyncIntervalSec)
+	if v := payload.FrameworkConfig.PricingSyncInterval; v != nil && *v != modelcatalog.PricingSyncDisabled && (*v < modelcatalog.MinimumPricingSyncIntervalSec || *v > modelcatalog.MaximumPricingSyncIntervalSec) {
+		msg := fmt.Sprintf("pricing sync interval must be 0 (disabled) or between %d and %d seconds", modelcatalog.MinimumPricingSyncIntervalSec, modelcatalog.MaximumPricingSyncIntervalSec)
 		logger.Warn(msg)
 		SendError(ctx, fasthttp.StatusBadRequest, msg)
 		return
@@ -1472,7 +1472,8 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 func (h *ConfigHandler) forceSyncPricing(ctx *fasthttp.RequestCtx) {
 	if err := h.manager.ForceReloadPricing(ctx); err != nil {
 		logger.Warn("failed to force pricing sync: %v", err)
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to force pricing sync: %v", err))
+		// Fetch errors can include a local path or credentials in a feed URL.
+		SendError(ctx, fasthttp.StatusInternalServerError, "failed to force pricing sync")
 		return
 	}
 	lib.RecordAuditChange(ctx, "pricing.synced", "pricing", "pricing", "Pricing", nil, map[string]any{"forced": true})

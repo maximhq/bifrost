@@ -163,19 +163,38 @@ function expandScenario(sc) {
   const provider = sc.provider;
   const seg = providerSeg(sid);
   const changesInterval = sc.steps.some((step) => step.type === "disablePricingSync");
-  const cleanupName = changesInterval ? `cleanup: restore pricing sync interval [${sid}]` : `cleanup: delete provider [${sid}]`;
+  const cleanupName = changesInterval ? `cleanup: read current client settings [${sid}]` : `cleanup: delete provider [${sid}]`;
   const items = [];
   let counter = 0;
   let ordinal = 0;
   const nextId = (tag) => `catwiring-${sid}-${String(++counter).padStart(2, "0")}-${tag}`;
   const uniq = (label) => `${String(++ordinal).padStart(2, "0")}. ${label} [${sid}]`;
 
-  const saveInterval = (name, interval) => item(
+  // PUT also writes client_config. Read it immediately before each write so
+  // cleanup keeps client edits made since the scenario started.
+  const readSettings = (name, captureInterval) => item(
+    nextId("read-settings"), name, request("GET", url(["api", "config"], [{ key: "from_db", value: "true" }])),
+    events(null, singleTest(name, [
+      "pm.collectionVariables.unset('catalog_client');",
+      "pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+      "var config = pm.response.json(), client = config.client_config;",
+      "pm.expect(client).to.be.an('object');",
+      ...(captureInterval ? [
+        "var interval = config.framework_config.pricing_sync_interval;",
+        "pm.expect(interval).to.be.a('number');",
+        "pm.collectionVariables.set('catalog_interval', String(interval));",
+      ] : []),
+      "if (!(client.log_retention_days >= 1)) { client.log_retention_days = 1; }",
+      "pm.collectionVariables.set('catalog_client', JSON.stringify(client));",
+    ], null))
+  );
+
+  const saveInterval = (name, interval, onFailure) => item(
     nextId("save-interval"), name, request("PUT", url(["api", "config"]), {}),
     events([
       "var client = JSON.parse(pm.collectionVariables.get('catalog_client'));",
       `pm.request.body.raw = JSON.stringify({ client_config: client, framework_config: { pricing_sync_interval: ${interval} } });`,
-    ], mutationTest(name, [200], name === cleanupName ? null : cleanupName))
+    ], mutationTest(name, [200], onFailure))
   );
 
   const addKey = (k) => {
@@ -191,17 +210,8 @@ function expandScenario(sc) {
   for (const step of sc.steps) {
     switch (step.type) {
       case "disablePricingSync": {
-        const name = uniq("read stored sync settings");
-        items.push(item(nextId("read-interval"), name, request("GET", url(["api", "config"], [{ key: "from_db", value: "true" }])),
-          events(null, singleTest(name, [
-            "pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
-            "var config = pm.response.json(), client = config.client_config, interval = config.framework_config.pricing_sync_interval;",
-            "pm.expect(interval).to.be.a('number');",
-            "if (!(client.log_retention_days >= 1)) { client.log_retention_days = 1; }",
-            "pm.collectionVariables.set('catalog_client', JSON.stringify(client));",
-            "pm.collectionVariables.set('catalog_interval', String(interval));",
-          ], null))));
-        items.push(saveInterval(uniq("disable automatic datasheet sync"), "0"));
+        items.push(readSettings(uniq("read stored sync settings"), true));
+        items.push(saveInterval(uniq("disable automatic datasheet sync"), "0", cleanupName));
         break;
       }
       case "forcePricingSync": {
@@ -309,17 +319,20 @@ function expandScenario(sc) {
     }
   }
 
-  const cleanupItem = changesInterval ? saveInterval(cleanupName, "Number(pm.collectionVariables.get('catalog_interval'))") : item(
+  const cleanupItems = changesInterval ? [
+    readSettings(cleanupName, false),
+    saveInterval(`cleanup: restore pricing sync interval [${sid}]`, "Number(pm.collectionVariables.get('catalog_interval'))", null),
+  ] : [item(
     `catwiring-${sid}-cleanup`,
     cleanupName,
     request("DELETE", url(["api", "providers", seg]), null),
     events(null, cleanupTest(cleanupName))
-  );
+  )];
 
   return {
     name: sc.title,
     description: sc.description,
-    item: [...items, { name: "Cleanup", item: [cleanupItem] }],
+    item: [...items, { name: "Cleanup", item: cleanupItems }],
     event: events(folderPrerequest([]), null),
   };
 }

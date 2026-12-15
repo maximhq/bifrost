@@ -78,6 +78,18 @@ type ModelCatalog struct {
 	cleanupOnce sync.Once
 }
 
+// resolvePricingSyncInterval checks the seconds before converting so only an
+// explicit zero can turn off automatic updates.
+func resolvePricingSyncInterval(config *Config) (time.Duration, error) {
+	if config == nil || config.PricingSyncInterval == nil || *config.PricingSyncInterval < 0 {
+		return DefaultSyncInterval, nil
+	}
+	if *config.PricingSyncInterval > MaximumPricingSyncIntervalSec {
+		return 0, fmt.Errorf("pricing_sync_interval exceeds %d seconds", MaximumPricingSyncIntervalSec)
+	}
+	return time.Duration(*config.PricingSyncInterval) * time.Second, nil
+}
+
 // resolveMCPLibrarySyncInterval maps the configured MCP library sync interval
 // onto a duration. MCPLibrarySyncDisabled (0) is an explicit opt-out and is
 // returned as a zero duration, which every scheduling path below reads as
@@ -137,9 +149,9 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 	}
 	urlRules := resolveURLRules(config, pricingURL, modelParametersURL, mcpLibraryURL)
 	mcpLibrarySyncInterval := resolveMCPLibrarySyncInterval(config)
-	syncInterval := DefaultSyncInterval
-	if config != nil && config.PricingSyncInterval != nil {
-		syncInterval = time.Duration(*config.PricingSyncInterval) * time.Second
+	syncInterval, err := resolvePricingSyncInterval(config)
+	if err != nil {
+		return nil, err
 	}
 
 	if syncInterval == 0 {
@@ -157,7 +169,6 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 		distributedLockManager:  configstore.NewDistributedLockManager(configStore, logger, configstore.WithDefaultTTL(30*time.Second)),
 		done:                    make(chan struct{}),
 	}
-	var err error
 	if mc.datasheet, err = datasheet.New(configStore, live, logger, datasheet.Config{
 		URL:                          pricingURL,
 		ModelParametersURL:           modelParametersURL,
@@ -229,7 +240,7 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 				go func() {
 					defer mc.wg.Done()
 					if err := mc.withDistributedLock(syncCtx, "model_catalog_pricing_startup_sync", 10, func() error {
-						_, err := mc.runPricingSync(syncCtx)
+						_, err := mc.runPricingSync(syncCtx, datasheet.AutomaticSync)
 						return err
 					}); err != nil {
 						logger.Warn("background startup pricing sync failed: %v", err)
@@ -239,7 +250,7 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 				}()
 			} else {
 				if err := mc.withDistributedLock(ctx, "model_catalog_pricing_startup_sync", 10, func() error {
-					_, err := mc.runPricingSync(ctx)
+					_, err := mc.runPricingSync(ctx, datasheet.AutomaticSync)
 					return err
 				}); err != nil {
 					pricingErr = fmt.Errorf("failed to sync pricing data: %w", err)
@@ -261,14 +272,14 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 				mc.wg.Add(1)
 				go func() {
 					defer mc.wg.Done()
-					if _, err := mc.runParamsSync(syncCtx); err != nil {
+					if _, err := mc.runParamsSync(syncCtx, datasheet.AutomaticSync); err != nil {
 						logger.Warn("background startup model parameters sync failed: %v", err)
 					} else {
 						logger.Info("background startup model parameters sync completed successfully")
 					}
 				}()
 			} else {
-				if _, err := mc.runParamsSync(ctx); err != nil {
+				if _, err := mc.runParamsSync(ctx, datasheet.AutomaticSync); err != nil {
 					paramsErr = fmt.Errorf("failed to sync model parameters data: %w", err)
 				}
 			}
@@ -385,6 +396,10 @@ func (mc *ModelCatalog) ReloadPricing(ctx context.Context) error {
 // UpdateSyncConfig applies the new sources and intervals and refreshes the
 // datasheets immediately when automatic sync is enabled.
 func (mc *ModelCatalog) UpdateSyncConfig(ctx context.Context, config *Config) error {
+	syncInterval, err := resolvePricingSyncInterval(config)
+	if err != nil {
+		return err
+	}
 	if mc.syncCancel != nil {
 		mc.syncCancel()
 	}
@@ -412,10 +427,6 @@ func (mc *ModelCatalog) UpdateSyncConfig(ctx context.Context, config *Config) er
 	mc.mcpLibrarySyncInterval = mcpLibrarySyncInterval
 	mc.syncMu.Unlock()
 
-	syncInterval := DefaultSyncInterval
-	if config != nil && config.PricingSyncInterval != nil {
-		syncInterval = time.Duration(*config.PricingSyncInterval) * time.Second
-	}
 	mc.datasheet.UpdateSyncConfig(datasheet.Config{
 		URL:                          pricingURL,
 		ModelParametersURL:           modelParametersURL,
@@ -436,7 +447,7 @@ func (mc *ModelCatalog) UpdateSyncConfig(ctx context.Context, config *Config) er
 	if syncInterval == 0 {
 		return nil
 	}
-	return mc.ForceReloadPricing(ctx)
+	return mc.reloadPricing(ctx, datasheet.AutomaticSync)
 }
 
 // ForceReloadPricing triggers an immediate URL→DB→memory sync for pricing
@@ -446,6 +457,10 @@ func (mc *ModelCatalog) UpdateSyncConfig(ctx context.Context, config *Config) er
 // list-models cache. List-models refresh is now driven by key/provider
 // edits, not by pricing reloads.
 func (mc *ModelCatalog) ForceReloadPricing(ctx context.Context) error {
+	return mc.reloadPricing(ctx, datasheet.ManualSync)
+}
+
+func (mc *ModelCatalog) reloadPricing(ctx context.Context, mode datasheet.SyncMode) error {
 	// The URL fetch is bounded inside the datasheet; DB fallback and overrides reload need a live ctx.
 	var wg sync.WaitGroup
 	var pricingErr, paramsErr error
@@ -453,7 +468,7 @@ func (mc *ModelCatalog) ForceReloadPricing(ctx context.Context) error {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		ran, err := mc.runPricingSync(ctx)
+		ran, err := mc.runPricingSync(ctx, mode)
 		pricingRan = ran
 		if err != nil {
 			pricingErr = fmt.Errorf("failed to sync pricing data: %w", err)
@@ -470,7 +485,7 @@ func (mc *ModelCatalog) ForceReloadPricing(ctx context.Context) error {
 	}()
 	go func() {
 		defer wg.Done()
-		ran, err := mc.runParamsSync(ctx)
+		ran, err := mc.runParamsSync(ctx, mode)
 		paramsRan = ran
 		if err != nil {
 			paramsErr = fmt.Errorf("failed to sync model parameters: %w", err)
@@ -493,6 +508,8 @@ func (mc *ModelCatalog) ForceReloadPricing(ctx context.Context) error {
 	// Only postpone the next pricing sync. The ticker also drives the MCP library.
 	if pricingRan && paramsRan {
 		mc.datasheet.MarkSynced(time.Now())
+	} else if mode == datasheet.ManualSync {
+		return fmt.Errorf("manual datasheet sync was skipped on this node")
 	}
 	return nil
 }
@@ -591,7 +608,7 @@ func (mc *ModelCatalog) syncTick(ctx context.Context) {
 				wg.Add(2)
 				go func() {
 					defer wg.Done()
-					ran, err := mc.runPricingSync(ctx)
+					ran, err := mc.runPricingSync(ctx, datasheet.AutomaticSync)
 					pricingRan = ran
 					if err != nil {
 						mc.logger.Error("background pricing sync failed: %v", err)
@@ -600,7 +617,7 @@ func (mc *ModelCatalog) syncTick(ctx context.Context) {
 				}()
 				go func() {
 					defer wg.Done()
-					ran, err := mc.runParamsSync(ctx)
+					ran, err := mc.runParamsSync(ctx, datasheet.AutomaticSync)
 					paramsRan = ran
 					if err != nil {
 						mc.logger.Error("background model parameters sync failed: %v", err)
@@ -660,23 +677,23 @@ func (mc *ModelCatalog) syncGateOpen(ctx context.Context) bool {
 // runPricingSync wraps the datasheet pricing sync with the gate check. ran is
 // false when the gate skipped the sync, so callers can tell a skip from a
 // sync that succeeded.
-func (mc *ModelCatalog) runPricingSync(ctx context.Context) (ran bool, err error) {
+func (mc *ModelCatalog) runPricingSync(ctx context.Context, mode datasheet.SyncMode) (ran bool, err error) {
 	if !mc.syncGateOpen(ctx) {
 		return false, nil
 	}
-	return true, mc.datasheet.SyncFromURL(ctx)
+	return true, mc.datasheet.SyncPricing(ctx, mode)
 }
 
 // runParamsSync serializes the DB snapshot, upsert and cache publication across
 // gateways. ran is false when the gate skips the sync, including after a lock
 // wait, so callers do not publish a skipped update.
-func (mc *ModelCatalog) runParamsSync(ctx context.Context) (ran bool, err error) {
+func (mc *ModelCatalog) runParamsSync(ctx context.Context, mode datasheet.SyncMode) (ran bool, err error) {
 	if !mc.syncGateOpen(ctx) {
 		mc.logger.Debug("model parameters sync cancelled by custom gate")
 		return false, nil
 	}
 	if mc.configStore == nil {
-		return true, mc.datasheet.SyncModelParamsFromURL(ctx)
+		return true, mc.datasheet.SyncModelParameters(ctx, mode)
 	}
 	heldCtx, release, err := mc.distributedLockManager.AcquireWithRetry(ctx, "model_catalog_params_sync", 10)
 	if err != nil {
@@ -686,7 +703,7 @@ func (mc *ModelCatalog) runParamsSync(ctx context.Context) (ran bool, err error)
 	if !mc.syncGateOpen(heldCtx) {
 		return false, nil
 	}
-	return true, mc.datasheet.SyncModelParamsFromURL(heldCtx)
+	return true, mc.datasheet.SyncModelParameters(heldCtx, mode)
 }
 
 // withDistributedLock acquires a named distributed lock and runs fn under

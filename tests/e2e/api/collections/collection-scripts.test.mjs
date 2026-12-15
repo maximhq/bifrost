@@ -99,6 +99,9 @@ function sandbox({ responseBody = "", responseCode = 200, variables = {} } = {})
     },
     expect: expectChain,
     execution: {
+      setNextRequest: (name) => {
+        state.nextRequest = name;
+      },
       skipRequest: () => {
         state.skipped = true;
       },
@@ -1011,15 +1014,31 @@ test("manual datasheet sync preserves client settings and restores the original 
     const { vars } = run(script("01. read stored sync settings", "test"), {
       responseBody: catalogBefore.replace("86400", String(interval)),
     });
-    const payload = (name) => JSON.parse(run(script(name, "prerequest"), { variables: vars }).pm.request.body.raw);
+    const payload = (name, variables) => JSON.parse(run(script(name, "prerequest"), { variables }).pm.request.body.raw);
     const client = { log_retention_days: 1, compat: { should_drop_params: true } };
-    assert.deepStrictEqual(payload("02. disable automatic datasheet sync"), {
+    assert.deepStrictEqual(payload("02. disable automatic datasheet sync", vars), {
       client_config: client, framework_config: { pricing_sync_interval: 0 },
     });
-    assert.deepStrictEqual(payload("Cleanup / cleanup: restore pricing sync interval"), {
-      client_config: client, framework_config: { pricing_sync_interval: interval },
+    const current = { log_retention_days: 60, compat: { should_drop_params: false } };
+    const refreshed = run(script("Cleanup / cleanup: read current client settings", "test"), {
+      variables: vars,
+      responseBody: JSON.stringify({ client_config: current, framework_config: { pricing_sync_interval: 0 } }),
+    });
+    assert.deepStrictEqual(payload("Cleanup / cleanup: restore pricing sync interval", refreshed.vars), {
+      client_config: current, framework_config: { pricing_sync_interval: interval },
     });
   }
+});
+
+test("manual datasheet cleanup stops without reusing stale client settings when the read fails", () => {
+  const read = scriptFor(
+    "Manual datasheet sync with automatic sync disabled / Cleanup / cleanup: read current client settings [manual-datasheet-sync]",
+    "test", modelCatalogWiring,
+  );
+  const { vars, state } = run(read, { responseCode: 503, responseBody: SPA_FALLBACK, variables: { catalog_client: "stale" } });
+  assert.strictEqual(vars.catalog_client, undefined);
+  assert.strictEqual(state.nextRequest, null);
+  assert.strictEqual(state.tests[0].passed, false);
 });
 
 test("catalog read stores a restore payload holding exactly the three earlier catalog URLs", () => {

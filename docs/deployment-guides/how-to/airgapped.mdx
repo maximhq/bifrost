@@ -54,7 +54,7 @@ An absolute `file://` URL takes three slashes followed by the path. Relative ref
 
 Set `pricing_sync_interval` to `0` to skip both startup and periodic syncs, including reads from `file://` sources. Bifrost serves pricing and model parameters already in the config store. With an empty store or no store, Bifrost starts without those datasheets.
 
-With a config store, select **Force Sync Now** in **Model Settings** to load both datasheets once from the configured sources. On an isolated host, point both URLs at local files before doing so. This leaves automatic sync off.
+With a config store, select **Force Sync Now** in **Model Settings** to load both datasheets once from the configured sources. On an isolated host, point both URLs at local files before doing so. If either file is unavailable, the manual sync reports a failure even when stored rows are available. Automatic sync stays off.
 
 To disable automatic datasheet and MCP library syncs together, and turn off periodic provider model discovery, use these independent settings.
 

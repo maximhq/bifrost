@@ -10715,7 +10715,7 @@
       "description": "Turn off automatic pricing and model parameter syncs, force one sync and verify the opt-out persists.",
       "item": [
         {
-          "id": "catwiring-manual-datasheet-sync-01-read-interval",
+          "id": "catwiring-manual-datasheet-sync-01-read-settings",
           "name": "01. read stored sync settings [manual-datasheet-sync]",
           "event": [
             {
@@ -10725,12 +10725,15 @@
                 "exec": [
                   "var cleanupReq = null;",
                   "function assertNow() {",
+                  "  pm.collectionVariables.unset('catalog_client');",
                   "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
-                  "  var config = pm.response.json(), client = config.client_config, interval = config.framework_config.pricing_sync_interval;",
+                  "  var config = pm.response.json(), client = config.client_config;",
+                  "  pm.expect(client).to.be.an('object');",
+                  "  var interval = config.framework_config.pricing_sync_interval;",
                   "  pm.expect(interval).to.be.a('number');",
+                  "  pm.collectionVariables.set('catalog_interval', String(interval));",
                   "  if (!(client.log_retention_days >= 1)) { client.log_retention_days = 1; }",
                   "  pm.collectionVariables.set('catalog_client', JSON.stringify(client));",
-                  "  pm.collectionVariables.set('catalog_interval', String(interval));",
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
@@ -10781,7 +10784,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var acceptable = [200];",
-                  "var cleanupReq = \"cleanup: restore pricing sync interval [manual-datasheet-sync]\";",
+                  "var cleanupReq = \"cleanup: read current client settings [manual-datasheet-sync]\";",
                   "pm.test(\"02. disable automatic datasheet sync [manual-datasheet-sync]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
@@ -10823,7 +10826,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var cleanupReq = \"cleanup: restore pricing sync interval [manual-datasheet-sync]\";",
+                  "var cleanupReq = \"cleanup: read current client settings [manual-datasheet-sync]\";",
                   "function assertNow() {",
                   "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
                   "  pm.expect(pm.response.json().framework_config.pricing_sync_interval).to.equal(0);",
@@ -10861,7 +10864,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var acceptable = [200];",
-                  "var cleanupReq = \"cleanup: restore pricing sync interval [manual-datasheet-sync]\";",
+                  "var cleanupReq = \"cleanup: read current client settings [manual-datasheet-sync]\";",
                   "pm.test(\"04. manually sync pricing and model parameters [manual-datasheet-sync]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
@@ -10895,7 +10898,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var cleanupReq = \"cleanup: restore pricing sync interval [manual-datasheet-sync]\";",
+                  "var cleanupReq = \"cleanup: read current client settings [manual-datasheet-sync]\";",
                   "function assertNow() {",
                   "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
                   "  pm.expect(pm.response.json().framework_config.pricing_sync_interval).to.equal(0);",
@@ -10933,7 +10936,54 @@
           "name": "Cleanup",
           "item": [
             {
-              "id": "catwiring-manual-datasheet-sync-06-save-interval",
+              "id": "catwiring-manual-datasheet-sync-06-read-settings",
+              "name": "cleanup: read current client settings [manual-datasheet-sync]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "var cleanupReq = null;",
+                      "function assertNow() {",
+                      "  pm.collectionVariables.unset('catalog_client');",
+                      "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                      "  var config = pm.response.json(), client = config.client_config;",
+                      "  pm.expect(client).to.be.an('object');",
+                      "  if (!(client.log_retention_days >= 1)) { client.log_retention_days = 1; }",
+                      "  pm.collectionVariables.set('catalog_client', JSON.stringify(client));",
+                      "}",
+                      "var ok = true, errMsg = '';",
+                      "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                      "pm.test(\"cleanup: read current client settings [manual-datasheet-sync]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                      "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/config?from_db=true",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "config"
+                  ],
+                  "query": [
+                    {
+                      "key": "from_db",
+                      "value": "true"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "id": "catwiring-manual-datasheet-sync-07-save-interval",
               "name": "cleanup: restore pricing sync interval [manual-datasheet-sync]",
               "event": [
                 {

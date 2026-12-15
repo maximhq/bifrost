@@ -509,6 +509,10 @@ func withSettingsSaveCatalog(t *testing.T, s *BifrostHTTPServer, store configsto
 func TestFrameworkSettingsManualPricingSyncWhenDisabled(t *testing.T) {
 	silenceSettingsSaveLoggers(t)
 	s, r, store := settingsSaveServer(t, "", "framework_configs")
+	unavailable := serveSettings(r, "POST", "/api/pricing/force-sync", "")
+	require.Equal(t, fasthttp.StatusInternalServerError, unavailable.Response.StatusCode())
+	require.Empty(t, unavailable.UserValue(configstore.AuditChangesUserValueKey))
+
 	withSettingsSaveCatalog(t, s, store)
 	var syncs atomic.Int32
 	s.Config.ModelCatalog.SetAfterSyncHook(func(context.Context) { syncs.Add(1) })
@@ -528,6 +532,19 @@ func TestFrameworkSettingsManualPricingSyncWhenDisabled(t *testing.T) {
 	require.Len(t, changes, 1)
 	require.Equal(t, "pricing.synced", changes[0].EventName)
 	require.Zero(t, *s.Config.FrameworkSettings().Pricing.PricingSyncInterval)
+
+	// A failed download must not report the previous rows as a successful sync.
+	pricing := s.Config.FrameworkSettings().Pricing
+	for _, url := range []*string{pricing.PricingURL, pricing.ModelParametersURL} {
+		path := strings.TrimPrefix(*url, "file://")
+		require.NoError(t, os.Rename(path, path+".bak"))
+		failed := serveSettings(r, "POST", "/api/pricing/force-sync", "")
+		require.NoError(t, os.Rename(path+".bak", path))
+		require.Equal(t, fasthttp.StatusInternalServerError, failed.Response.StatusCode())
+		require.Empty(t, failed.UserValue(configstore.AuditChangesUserValueKey))
+		require.NotContains(t, string(failed.Response.Body()), path)
+	}
+	require.EqualValues(t, 1, syncs.Load())
 }
 
 // TestFrameworkSettingsSaveSucceedsWhenThePricingSyncFails checks that a framework settings save is

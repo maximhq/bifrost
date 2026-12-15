@@ -211,6 +211,36 @@ def test_vk_rotation_cooldown_bounds_match_config_schema():
     assert not drifted, "vk_rotation_cooldown bounds drift from config.schema.json:\n    " + "\n    ".join(drifted)
 
 
+def test_pricing_sync_interval_bounds():
+    """All config entry points must reject seconds that overflow a Go duration."""
+    try:
+        import jsonschema
+    except ImportError as exc:
+        raise AssertionError("needs the jsonschema package: pip install jsonschema") from exc
+
+    config = json.loads((REPO_ROOT / "transports/config.schema.json").read_text(encoding="utf-8"))
+    helm = json.loads((REPO_ROOT / "helm-charts/bifrost/values.schema.json").read_text(encoding="utf-8"))
+    helm_framework = helm["properties"]["bifrost"]["properties"]["framework"]["properties"]
+    framework = load(HERE / "schemas/management/config.yaml")["FrameworkConfig"]
+    copies = {
+        "config.schema.json": config["$defs"]["pricing_config"]["properties"]["pricing_sync_interval"],
+        "values.schema.json": helm_framework["pricing"]["properties"]["pricingSyncInterval"],
+        "FrameworkConfig": framework["properties"]["pricing_sync_interval"],
+    }
+    for filename in ("openapi.json", "openapi-oss.json"):
+        schemas = json.loads((HERE / filename).read_text(encoding="utf-8"))["components"]["schemas"]
+        for name in ("GetConfigResponse", "UpdateConfigRequest"):
+            props = schemas[name]["properties"]["framework_config"]["properties"]
+            copies[f"{filename} {name}"] = props["pricing_sync_interval"]
+
+    for where, schema in copies.items():
+        validator = jsonschema.Draft202012Validator(schema)
+        for seconds in (0, 3600, 86400, 9223372036):
+            assert validator.is_valid(seconds), f"{where} rejected pricing_sync_interval={seconds}"
+        for seconds in (-1, 1, 3599, 3600.5, 9223372037, 1 << 55):
+            assert not validator.is_valid(seconds), f"{where} accepted pricing_sync_interval={seconds}"
+
+
 def test_bulk_rotate_ids_requires_min_items():
     """The bulk rotate handler 400s on an empty ids array; the schema must say so via
     minItems in both the YAML source and the bundle, or generated clients allow []."""
@@ -1439,6 +1469,7 @@ check("legacy aliases are mounted and their successors documented", test_legacy_
 check("secret-capable values accept bare strings (EnvVar oneOf)", test_secret_capable_values_accept_bare_strings)
 check("vertex aws_workload_identity matches config.schema.json", test_vertex_aws_workload_identity_contract)
 check("vk_rotation_cooldown bounds match config.schema.json", test_vk_rotation_cooldown_bounds_match_config_schema)
+check("pricing_sync_interval bounds agree across config, Helm and OpenAPI", test_pricing_sync_interval_bounds)
 check("bulk rotate ids schema rejects empty arrays", test_bulk_rotate_ids_requires_min_items)
 check("virtual key request contract uses budgets and provider-scoped key_ids", test_virtual_key_request_contract_is_current)
 check("virtual key metadata contract: nullable update, reserved keys, no templated filter param", test_virtual_key_metadata_contract)

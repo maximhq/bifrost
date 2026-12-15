@@ -1260,7 +1260,7 @@ func TestUpdateConfig_PricingSyncInterval(t *testing.T) {
 		h.updateConfig(ctx)
 		return ctx
 	}
-	for _, seconds := range []int64{0, modelcatalog.MinimumPricingSyncIntervalSec, 86400} {
+	for _, seconds := range []int64{0, modelcatalog.MinimumPricingSyncIntervalSec, 86400, 9223372036} {
 		ctx := put(seconds)
 		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "%d seconds: %s", seconds, ctx.Response.Body())
 		persisted, err := store.GetFrameworkConfig(bgCtx())
@@ -1268,7 +1268,7 @@ func TestUpdateConfig_PricingSyncInterval(t *testing.T) {
 		require.Equal(t, seconds, *persisted.PricingSyncInterval)
 		require.Equal(t, seconds, *cfg.FrameworkSettings().Pricing.PricingSyncInterval)
 	}
-	for _, seconds := range []int64{-1, 1, modelcatalog.MinimumPricingSyncIntervalSec - 1} {
+	for _, seconds := range []int64{-1, 1, modelcatalog.MinimumPricingSyncIntervalSec - 1, 9223372037, 1 << 55} {
 		ctx := put(seconds)
 		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), "%d seconds: %s", seconds, ctx.Response.Body())
 		require.Contains(t, string(ctx.Response.Body()), "pricing sync interval")

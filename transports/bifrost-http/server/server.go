@@ -2266,12 +2266,10 @@ func (s *BifrostHTTPServer) ForceReloadPricing(ctx context.Context) error {
 	if s.Config == nil {
 		return fmt.Errorf("server config not initialized")
 	}
-	if s.Config.ModelCatalog != nil {
-		if err := s.Config.ModelCatalog.ForceReloadPricing(ctx); err != nil {
-			return fmt.Errorf("failed to force reload pricing: %w", err)
-		}
+	if s.Config.ModelCatalog == nil {
+		return fmt.Errorf("pricing manager not found")
 	}
-	return nil
+	return s.Config.ModelCatalog.ForceReloadPricing(ctx)
 }
 
 // ReloadPricingFromDBAndPopulateModelPool reloads the pricing from DB. The

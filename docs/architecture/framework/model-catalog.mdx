@@ -25,7 +25,7 @@ The Model Catalog is a foundational component of Bifrost that provides a unified
 
 By default, the catalog syncs pricing and model parameters at startup and every 24 hours. With a config store, it loads saved rows first and refreshes each populated datasheet in the background. For an empty datasheet, startup waits for the initial download. Without a config store, the catalog loads the datasheets directly into memory.
 
-Set `PricingSyncInterval` to a pointer to `0` to load only stored data at startup and skip automatic updates. Call `ForceReloadPricing` to refresh both datasheets on demand.
+Set `PricingSyncInterval` to a pointer to `0` to load only stored data at startup and skip automatic updates. Call `ForceReloadPricing` to refresh both datasheets on demand. It returns an error if either sync fails or is skipped, even when the catalog can still serve stored rows.
 
 ### **2. Multi-Modal Cost Calculation**
 

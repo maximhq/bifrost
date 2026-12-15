@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -108,10 +109,23 @@ func TestPricingSyncDisabled(t *testing.T) {
 	require.Equal(t, DefaultSyncInterval, mc.datasheet.SyncInterval())
 	require.NotNil(t, mc.syncTicker)
 	checkFetches(3)
+	cfg.PricingSyncInterval = new(int64(1 << 55)) // Converts to a zero duration if unchecked.
+	require.Error(t, mc.UpdateSyncConfig(ctx, cfg))
+	require.Equal(t, DefaultSyncInterval, mc.datasheet.SyncInterval())
+	require.NotNil(t, mc.syncTicker)
 	cfg.PricingSyncInterval = new(int64(0))
 	require.NoError(t, mc.UpdateSyncConfig(ctx, cfg))
 	require.Nil(t, mc.syncTicker)
 	checkFetches(3)
+}
+
+func TestInitRejectsPricingIntervalOverflow(t *testing.T) {
+	cfg := &Config{PricingSyncInterval: new(int64(1 << 55))}
+	mc, err := Init(t.Context(), cfg, nil, livestoretest.New(t), bifrost.NewNoOpLogger())
+	if mc != nil {
+		t.Cleanup(func() { _ = mc.Cleanup() })
+	}
+	require.ErrorContains(t, err, "pricing_sync_interval")
 }
 
 // newSyncTestCatalog builds a catalog whose pricing and model-parameters URLs
@@ -207,13 +221,13 @@ func TestRunParamsSyncSerializesSharedDatabaseSnapshot(t *testing.T) {
 	secondLockStore := &observedLockStore{ConfigStore: csB, tried: make(chan bool, 1)}
 	second.distributedLockManager = configstore.NewDistributedLockManager(secondLockStore, logger)
 	firstDone, secondDone := make(chan error, 1), make(chan error, 1)
-	go func() { _, err := first.runParamsSync(ctx); firstDone <- err }()
+	go func() { _, err := first.runParamsSync(ctx, datasheet.AutomaticSync); firstDone <- err }()
 	select {
 	case <-paused.paused:
 	case <-ctx.Done():
 		t.Fatal("first gateway did not pause after reading its snapshot")
 	}
-	go func() { _, err := second.runParamsSync(ctx); secondDone <- err }()
+	go func() { _, err := second.runParamsSync(ctx, datasheet.AutomaticSync); secondDone <- err }()
 	select {
 	case acquired := <-secondLockStore.tried:
 		if acquired {
@@ -285,10 +299,26 @@ func TestSyncTickGateFlipMidSyncFiresHookButDoesNotMarkSynced(t *testing.T) {
 func TestForceReloadPricingGateClosedSkipsHook(t *testing.T) {
 	mc, hookCalls := newSyncTestCatalog(t, false)
 
-	require.NoError(t, mc.ForceReloadPricing(context.Background()))
+	require.Error(t, mc.ForceReloadPricing(context.Background()))
 
 	require.Equal(t, 0, *hookCalls, "after-sync hook fired on a force reload whose sync was gated off")
 	require.True(t, mc.datasheet.LastSyncedAt().IsZero())
+}
+
+func TestForceReloadPricingRejectsEmptyFeeds(t *testing.T) {
+	for _, feed := range []string{"pricing", "parameters"} {
+		t.Run(feed, func(t *testing.T) {
+			mc, hooks := newSyncTestCatalog(t, true)
+			url := mc.datasheet.URL()
+			if feed == "parameters" {
+				url = mc.datasheet.ModelParametersURL()
+			}
+			require.NoError(t, os.WriteFile(strings.TrimPrefix(url, "file://"), []byte("{}"), 0o600))
+			require.Error(t, mc.ForceReloadPricing(t.Context()))
+			require.Zero(t, *hooks)
+			require.True(t, mc.datasheet.LastSyncedAt().IsZero())
+		})
+	}
 }
 
 func TestForceReloadPricingGateOpenFiresHookOnce(t *testing.T) {

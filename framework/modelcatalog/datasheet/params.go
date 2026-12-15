@@ -57,6 +57,12 @@ func (s *Store) LoadModelParamsFromDB(ctx context.Context) (int, error) {
 // persists to DB (when configStore != nil), and refreshes the in-memory
 // indexes. On URL failure it falls back to DB records when any exist.
 func (s *Store) SyncModelParamsFromURL(ctx context.Context) error {
+	return s.SyncModelParameters(ctx, AutomaticSync)
+}
+
+// SyncModelParameters downloads and applies model parameters. A manual sync
+// must replace at least one row, even if the store holds previous values.
+func (s *Store) SyncModelParameters(ctx context.Context, mode SyncMode) error {
 	if s.logger != nil {
 		s.logger.Debug("starting model parameters synchronization")
 	}
@@ -68,6 +74,9 @@ func (s *Store) SyncModelParamsFromURL(ctx context.Context) error {
 	})
 	cancel()
 	if err != nil {
+		if mode == ManualSync {
+			return fmt.Errorf("failed to download model parameters: %w", err)
+		}
 		if s.configStore != nil {
 			rows, dbErr := s.configStore.GetModelParameters(ctx)
 			if dbErr != nil {
@@ -93,6 +102,9 @@ func (s *Store) SyncModelParamsFromURL(ctx context.Context) error {
 		}
 	}
 	if len(usableParams) == 0 {
+		if mode == ManualSync {
+			return fmt.Errorf("model parameters datasheet contains no usable records")
+		}
 		if s.logger != nil {
 			s.logger.Warn("model-parameters-sync: no usable records in URL feed, keeping existing model parameters and capabilities")
 		}
@@ -126,6 +138,9 @@ func (s *Store) SyncModelParamsFromURL(ctx context.Context) error {
 				Data:  string(data),
 			})
 			merged[model] = data
+		}
+		if mode == ManualSync && len(records) == 0 {
+			return fmt.Errorf("no model parameters could be applied without losing provider metadata")
 		}
 		if err := s.configStore.UpsertModelParametersBatch(ctx, records); err != nil {
 			return fmt.Errorf("failed to sync model parameters to database: %w", err)
