@@ -7150,7 +7150,9 @@ func ResolveFrameworkPricingConfig(
 	// Folded into the same predicate so a config.json edit that touches only
 	// live_models_sync_interval still registers as a file change.
 	fileHasHashableOptionalConfig := fileHasHashableMCPConfig || fileLiveModelsSyncSeconds != nil || fileOpenAPIURL != nil
-	if fileConfig != nil && fileConfig.Pricing != nil && !skipURLBackfill && (filePricingURL != nil || (fileModelParametersURL != nil && !skipModelParamsURLBackfill) || fileSyncSeconds != nil || fileHasHashableOptionalConfig) {
+	// An unresolved URL cannot replace a stored URL. Keep its literal in the
+	// digest when another field is set so an interval edit applies only once.
+	if (filePricingURL != nil && !skipURLBackfill) || (fileModelParametersURL != nil && !skipModelParamsURLBackfill) || fileSyncSeconds != nil || fileHasHashableOptionalConfig {
 		opts := configstore.FrameworkConfigHashOptions{
 			MCPLibraryURL:          fileMCPLibraryURL,
 			MCPLibrarySyncInterval: fileMCPLibrarySyncSeconds,
@@ -7182,7 +7184,7 @@ func ResolveFrameworkPricingConfig(
 		configID = dbConfig.ID
 
 		if dbConfig.PricingURL != nil {
-			if fileChanged && filePricingURL != nil {
+			if fileChanged && filePricingURL != nil && !skipURLBackfill {
 				logger.Info("pricing_url from config.json overrides DB (file hash changed) — updating DB")
 				needsDBUpdate = true
 			} else {

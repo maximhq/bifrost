@@ -156,13 +156,98 @@ func TestStartupSyncTracksOnlyCompleteUpdates(t *testing.T) {
 	require.True(t, mc.hasPricingData())
 	require.True(t, mc.datasheet.LastSyncedAt().IsZero())
 	require.False(t, mc.datasheet.SyncDue(time.Now()))
+	var notifications atomic.Int32
+	hook := func(context.Context) { notifications.Add(1) }
+	mc.SetAfterSyncHook(hook)
+	mc.SetAfterSyncHook(hook)
+	require.EqualValues(t, 1, notifications.Load(), "deliver a pricing-only startup write once to the late hook")
 	require.NoError(t, mc.Cleanup())
 
 	// On restart the stored prices refresh in the background while the
 	// first parameters download blocks startup.
 	require.NoError(t, os.WriteFile(params, []byte(`{"gpt-4o":{"max_output_tokens":16384}}`), 0o600))
 	mc = initDatasheetOverrideCatalog(t, cs, dir)
+	mc.SetAfterSyncHook(hook)
 	require.Eventually(t, func() bool { return !mc.datasheet.LastSyncedAt().IsZero() }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return notifications.Load() == 2 }, 5*time.Second, 10*time.Millisecond)
+	require.NoError(t, mc.Cleanup())
+
+	require.NoError(t, os.WriteFile(pricing, []byte("{}"), 0o600))
+	mc = initDatasheetOverrideCatalog(t, cs, dir)
+	mc.SetAfterSyncHook(hook)
+	require.Eventually(t, func() bool { return notifications.Load() == 3 }, 5*time.Second, 10*time.Millisecond, "parameters alone notify peers")
+	require.NoError(t, mc.Cleanup())
+
+	require.NoError(t, os.WriteFile(params, []byte("{}"), 0o600))
+	mc = initDatasheetOverrideCatalog(t, cs, dir)
+	mc.SetAfterSyncHook(hook)
+	require.Eventually(t, func() bool { return !mc.datasheet.SyncDue(time.Now()) }, 5*time.Second, 10*time.Millisecond)
+	require.NoError(t, mc.Cleanup())
+	require.EqualValues(t, 3, notifications.Load(), "keeping both stored feeds needs no broadcast")
+}
+
+// pausedPricingStore holds one database snapshot before the read returns.
+type pausedPricingStore struct {
+	configstore.ConfigStore
+	pause         atomic.Bool
+	read, release chan struct{}
+}
+
+func (s *pausedPricingStore) GetModelPrices(ctx context.Context) ([]tables.TableModelPricing, error) {
+	rows, err := s.ConfigStore.GetModelPrices(ctx)
+	if err == nil && s.pause.Swap(false) {
+		close(s.read)
+		select {
+		case <-s.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return rows, err
+}
+
+func TestPendingReloadCannotOverwriteForcedPrices(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cs, err := configstore.NewConfigStore(ctx, &configstore.Config{
+		Enabled: true, Type: configstore.ConfigStoreTypeSQLite,
+		Config: &configstore.SQLiteConfig{Path: filepath.Join(dir, "config.db")},
+	}, bifrost.NewNoOpLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cs.Close(context.Background()) })
+	store := &pausedPricingStore{ConfigStore: cs, read: make(chan struct{}), release: make(chan struct{})}
+	price := filepath.Join(dir, "pricing.json")
+	require.NoError(t, os.WriteFile(price, []byte(`{"old":{"provider":"openai","mode":"chat","input_cost_per_token":0.01}}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "params.json"), []byte(`{"old":{"max_output_tokens":100}}`), 0o600))
+	mc := initDatasheetOverrideCatalog(t, store, dir)
+	store.pause.Store(true)
+	mc.pricingReloadPending.Store(true)
+	ticked := make(chan struct{})
+	go func() { mc.syncTick(ctx); close(ticked) }()
+	select {
+	case <-store.read:
+	case <-ctx.Done():
+		t.Fatal("pending read did not take its snapshot")
+	}
+	require.NoError(t, os.WriteFile(price, []byte(`{"fresh":{"provider":"openai","mode":"chat","input_cost_per_token":0.02}}`), 0o600))
+	forced := make(chan error, 1)
+	go func() { forced <- mc.ForceReloadPricing(ctx) }()
+	require.Eventually(t, func() bool {
+		rows, err := cs.GetModelPrices(ctx)
+		return err == nil && len(rows) == 2
+	}, 5*time.Second, 10*time.Millisecond, "the newer prices must commit while the old snapshot is paused")
+	select {
+	case err := <-forced:
+		close(store.release)
+		<-ticked
+		t.Fatalf("force sync published ahead of the paused read: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(store.release)
+	<-ticked
+	require.NoError(t, <-forced)
+	require.NotNil(t, mc.GetPricingEntryForModel("fresh", "openai"))
 }
 
 type failingPricingReloadStore struct {
@@ -208,7 +293,7 @@ func TestAutomaticPricingReloadRetriesAfterCommit(t *testing.T) {
 				store = &failingPricingReloadStore{ConfigStore: cs}
 				store.fail.Store(true)
 				mc = initDatasheetOverrideCatalog(t, store, dir)
-				require.Eventually(t, func() bool { return !mc.datasheet.SyncDue(time.Now()) }, 5*time.Second, 10*time.Millisecond)
+				require.Eventually(t, func() bool { return !mc.datasheet.SyncDue(time.Now()) }, 10*time.Second, 10*time.Millisecond)
 			} else {
 				store.fail.Store(true)
 				mc.datasheet.MarkSynced(time.Time{})
@@ -222,6 +307,8 @@ func TestAutomaticPricingReloadRetriesAfterCommit(t *testing.T) {
 			writePrice("later-model")
 			var hooks atomic.Int32
 			mc.SetAfterSyncHook(func(context.Context) { hooks.Add(1) })
+			require.Eventually(t, func() bool { return hooks.Load() == 1 }, time.Second, 10*time.Millisecond, "the startup commit reaches the late hook even if its reload failed")
+			hooks.Store(0)
 			before := store.reads.Load()
 			mc.syncTick(t.Context())
 			require.Equal(t, before+1, store.reads.Load())
@@ -330,13 +417,13 @@ func TestRunParamsSyncSerializesSharedDatabaseSnapshot(t *testing.T) {
 	secondLockStore := &observedLockStore{ConfigStore: csB, tried: make(chan bool, 1)}
 	second.distributedLockManager = configstore.NewDistributedLockManager(secondLockStore, logger)
 	firstDone, secondDone := make(chan error, 1), make(chan error, 1)
-	go func() { _, err := first.runParamsSync(ctx, datasheet.AutomaticSync); firstDone <- err }()
+	go func() { _, err := first.runParamsSync(ctx, datasheet.AutomaticSync, nil); firstDone <- err }()
 	select {
 	case <-paused.paused:
 	case <-ctx.Done():
 		t.Fatal("first gateway did not pause after reading its snapshot")
 	}
-	go func() { _, err := second.runParamsSync(ctx, datasheet.AutomaticSync); secondDone <- err }()
+	go func() { _, err := second.runParamsSync(ctx, datasheet.AutomaticSync, nil); secondDone <- err }()
 	select {
 	case acquired := <-secondLockStore.tried:
 		if acquired {

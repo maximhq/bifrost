@@ -27,11 +27,13 @@ By default, the catalog syncs pricing and model parameters at startup and every 
 
 Set `PricingSyncInterval` to a pointer to `0` to load only stored data at startup and skip automatic updates. Call `ForceReloadPricing` to refresh both datasheets on demand. It returns an error if either sync fails or is skipped, even when the catalog can still serve stored rows.
 
-The two datasheets commit independently. If a sync fails after either write, `*modelcatalog.PartialSyncError` identifies the retained updates. The after-sync hook fires once so peers can reload both tables. A partial update leaves the last successful sync time unchanged.
+The two datasheets commit independently. If a sync fails after either write, `*modelcatalog.PartialSyncError` identifies the retained updates. A partial update leaves the last successful sync time unchanged.
+
+When either feed writes rows, the after-sync hook fires once so peers can reload both tables. This includes startup writes. If startup finishes before the hook is registered, the catalog delivers the notification when the first hook is installed. Reusing stored data for both feeds sends no notification.
 
 The scheduler tracks automatic attempts separately. If one feed is empty or falls back to stored rows, the next scheduled download waits for the configured interval. If the node loses leadership and skips a feed, the next check can retry as soon as the node regains leadership.
 
-With automatic sync enabled, a node that saves prices but fails to reload them into memory retries the database read on each five-minute check until it succeeds. This local retry leaves the download schedule unchanged and sends no peer notification.
+After saving prices, the catalog retries a failed database read using the same policy as other configuration writes, even with automatic sync disabled. If those retries fail and automatic sync is enabled, the node tries the read again at each five-minute check until it succeeds. Local retries leave the download schedule unchanged and send no peer notification.
 
 ### **2. Multi-Modal Cost Calculation**
 

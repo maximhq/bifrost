@@ -57,13 +57,14 @@ func (s *Store) LoadModelParamsFromDB(ctx context.Context) (int, error) {
 // persists to DB (when configStore != nil), and refreshes the in-memory
 // indexes. On URL failure it falls back to DB records when any exist.
 func (s *Store) SyncModelParamsFromURL(ctx context.Context) error {
-	_, err := s.SyncModelParameters(ctx, AutomaticSync)
+	_, err := s.SyncModelParameters(ctx, AutomaticSync, nil)
 	return err
 }
 
 // SyncModelParameters reports whether it wrote fresh parameters. Falling back
 // to stored rows or keeping all existing rows leaves updated false.
-func (s *Store) SyncModelParameters(ctx context.Context, mode SyncMode) (updated bool, err error) {
+// onCommit runs after a nonempty batch commits, before publication in memory.
+func (s *Store) SyncModelParameters(ctx context.Context, mode SyncMode, onCommit func()) (updated bool, err error) {
 	if s.logger != nil {
 		s.logger.Debug("starting model parameters synchronization")
 	}
@@ -147,6 +148,9 @@ func (s *Store) SyncModelParameters(ctx context.Context, mode SyncMode) (updated
 			return false, fmt.Errorf("failed to sync model parameters to database: %w", err)
 		}
 		synced = len(records)
+		if synced > 0 && onCommit != nil {
+			onCommit()
+		}
 		s.applyModelParameters(merged)
 	} else {
 		s.applyModelParameters(usableParams)

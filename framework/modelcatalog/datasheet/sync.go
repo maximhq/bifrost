@@ -18,6 +18,7 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/network"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 )
 
 const (
@@ -97,13 +98,13 @@ const (
 
 // SyncFromURL refreshes pricing with the automatic sync's database fallback.
 func (s *Store) SyncFromURL(ctx context.Context) error {
-	_, err := s.SyncPricing(ctx, AutomaticSync)
+	_, err := s.SyncPricing(ctx, AutomaticSync, nil)
 	return err
 }
 
 // SyncPricing reports whether it wrote fresh prices. A committed batch counts
-// even if reloading the local cache fails. Falling back to stored rows does not.
-func (s *Store) SyncPricing(ctx context.Context, mode SyncMode) (updated bool, err error) {
+// even if reloading the local cache fails. onCommit runs before that reload.
+func (s *Store) SyncPricing(ctx context.Context, mode SyncMode, onCommit func()) (updated bool, err error) {
 	// Only the fetch is bounded so a hung URL cannot starve the DB fallback below.
 	fetchCtx, cancel := context.WithTimeout(ctx, pricingFetchTimeout)
 	pricingData, err := withRetries(fetchCtx, urlFetchMaxRetries, urlFetchMaxBackoff, func() (map[string]Entry, error) {
@@ -146,7 +147,15 @@ func (s *Store) SyncPricing(ctx context.Context, mode SyncMode) (updated bool, e
 			return false, fmt.Errorf("failed to sync pricing data to database: %w", err)
 		}
 
-		if err := s.LoadFromDB(ctx); err != nil {
+		if onCommit != nil {
+			onCommit()
+		}
+		// A full table read can fail but has no missing-row case. Retry the
+		// read alone so a transient failure never repeats the batch write.
+		_, err := livestore.RetryRead(ctx, func(ctx context.Context) (bool, error) {
+			return true, s.LoadFromDB(ctx)
+		}, livestore.RetryWriteErrors())
+		if err != nil {
 			return true, fmt.Errorf("failed to reload pricing cache: %w", err)
 		}
 	} else {
@@ -278,6 +287,9 @@ func (s *Store) LoadFromDB(ctx context.Context) error {
 	if s.configStore == nil {
 		return nil
 	}
+	// Keep reads in publication order without blocking price lookups on I/O.
+	s.pricingLoadMu.Lock()
+	defer s.pricingLoadMu.Unlock()
 	records, err := s.configStore.GetModelPrices(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to load pricing from database: %w", err)

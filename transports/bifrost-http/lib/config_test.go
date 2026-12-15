@@ -21855,6 +21855,37 @@ func TestResolveFrameworkPricingConfig(t *testing.T) {
 		require.Equal(t, defaultSyncSeconds, *normalizedModelCatalog.PricingSyncInterval)
 	})
 
+	t.Run("unresolved pricing URL does not hide an explicit interval", func(t *testing.T) {
+		const name = "BIFROST_TEST_MISSING_PRICING_MIRROR"
+		t.Setenv(name, "")
+		require.NoError(t, os.Unsetenv(name))
+		for _, seconds := range []int64{0, 7200} {
+			file := &framework.FrameworkConfig{Pricing: &modelcatalog.Config{
+				PricingURL: new("env." + name), PricingSyncInterval: &seconds,
+			}}
+			db := &tables.TableFrameworkConfig{
+				PricingURL: &dbURL, PricingURLPublicOnly: true, PricingSyncInterval: &dbSyncSeconds,
+				ConfigHash: "previous-file",
+			}
+			row, catalog, save := ResolveFrameworkPricingConfig(db, file)
+			require.True(t, save)
+			require.Equal(t, seconds, *catalog.PricingSyncInterval)
+			require.Equal(t, seconds, *row.PricingSyncInterval)
+			require.Equal(t, dbURL, *row.PricingURL)
+			require.True(t, row.PricingURLPublicOnly)
+			require.NotEqual(t, db.ConfigHash, row.ConfigHash)
+
+			// An API edit survives a restart with the same unresolved file.
+			row.PricingSyncInterval = new(int64(14400))
+			next, catalog, save := ResolveFrameworkPricingConfig(row, file)
+			require.False(t, save)
+			require.Equal(t, row.ConfigHash, next.ConfigHash)
+			require.Equal(t, int64(14400), *catalog.PricingSyncInterval)
+			require.Equal(t, dbURL, *catalog.PricingURL)
+			require.True(t, catalog.PricingURLPublicOnly)
+		}
+	})
+
 	t.Run("pricing_url with missing env var falls back to literal string", func(t *testing.T) {
 		// Use a name that is guaranteed not to be set in the test environment
 		rawURL := "env.BIFROST_TEST_PRICING_URL_NONEXISTENT_XYZ"

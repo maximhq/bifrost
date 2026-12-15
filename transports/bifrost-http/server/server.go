@@ -2233,13 +2233,18 @@ func (s *BifrostHTTPServer) FetchAndStoreLiveForKey(ctx context.Context, provide
 
 // ForceReloadPricing preserves the committed feed results when a local reload fails.
 func (s *BifrostHTTPServer) ForceReloadPricing(ctx context.Context) error {
+	return s.ForceReloadPricingWithCommit(ctx, nil)
+}
+
+// ForceReloadPricingWithCommit reports each saved feed to the request's audit record.
+func (s *BifrostHTTPServer) ForceReloadPricingWithCommit(ctx context.Context, onCommit modelcatalog.PricingCommitFunc) error {
 	if s.Config == nil {
 		return fmt.Errorf("server config not initialized")
 	}
 	if s.Config.ModelCatalog == nil {
 		return fmt.Errorf("pricing manager not found")
 	}
-	err := s.Config.ModelCatalog.ForceReloadPricing(ctx)
+	err := s.Config.ModelCatalog.ForceReloadPricingWithCommit(ctx, onCommit)
 	if partial, ok := errors.AsType[*modelcatalog.PartialSyncError](err); ok && partial.ReloadFailed {
 		return &lib.SavedNotAppliedError{Err: err}
 	}

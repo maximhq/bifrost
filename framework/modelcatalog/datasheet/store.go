@@ -75,6 +75,7 @@ type Store struct {
 	supportedParams        *livestore.Table[string, []string]                            // model → [temperature, top_p, …]
 	modelParameterKeys     slot[[]string]                                                // usable parameter rows, including empty allowlists
 	modelParamsSyncMu      sync.Mutex                                                    // serialize DB snapshot, write, and publication
+	pricingLoadMu          sync.Mutex                                                    // serialize pricing snapshots through publication
 
 	// onModelParametersApplied fires after a model-parameters reload lands, so
 	// caches built from the previous sheet can be dropped.

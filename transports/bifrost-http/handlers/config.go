@@ -105,7 +105,7 @@ type ConfigManager interface {
 	ReloadClientConfigFromConfigStore(ctx context.Context, opts ...livestore.RefreshOption) error
 	// UpdateSyncConfig re-reads the framework settings record and restarts the refreshers from it.
 	UpdateSyncConfig(ctx context.Context, opts ...livestore.RefreshOption) error
-	ForceReloadPricing(ctx context.Context) error
+	ForceReloadPricingWithCommit(ctx context.Context, onCommit modelcatalog.PricingCommitFunc) error
 	// ReloadProxyConfig re-reads the global proxy settings record and rebuilds the outbound
 	// clients, providers and relays from it.
 	ReloadProxyConfig(ctx context.Context, opts ...livestore.RefreshOption) error
@@ -1485,17 +1485,21 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 
 // forceSyncPricing audits the feeds that committed, even when the request fails.
 func (h *ConfigHandler) forceSyncPricing(ctx *fasthttp.RequestCtx) {
-	if err := h.manager.ForceReloadPricing(ctx); err != nil {
-		if partial, ok := errors.AsType[*modelcatalog.PartialSyncError](err); ok {
-			after := map[string]bool{
-				"forced":                   true,
-				"pricing_updated":          partial.PricingUpdated,
-				"model_parameters_updated": partial.ModelParametersUpdated,
-			}
-			if partial.ReloadFailed {
-				after["pricing_reload_failed"] = true
-			}
-			lib.RecordAuditChange(ctx, "pricing.partially_synced", "pricing", "pricing", "Pricing", nil, after)
+	var audit *lib.AuditRecord
+	after := map[string]bool{"forced": true}
+	onCommit := func(pricing, params bool) {
+		after["pricing_updated"] = pricing
+		after["model_parameters_updated"] = params
+		if audit == nil {
+			audit = lib.RecordAuditChange(ctx, "pricing.partially_synced", "pricing", "pricing", "Pricing", nil, after)
+		} else {
+			audit.SetAfter(after)
+		}
+	}
+	if err := h.manager.ForceReloadPricingWithCommit(ctx, onCommit); err != nil {
+		if partial, ok := errors.AsType[*modelcatalog.PartialSyncError](err); ok && partial.ReloadFailed {
+			after["pricing_reload_failed"] = true
+			audit.SetAfter(after)
 		}
 		logger.Warn("failed to force pricing sync: %v", err)
 		if lib.IsSavedNotApplied(err) {
@@ -1506,7 +1510,7 @@ func (h *ConfigHandler) forceSyncPricing(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, "failed to force pricing sync")
 		return
 	}
-	lib.RecordAuditChange(ctx, "pricing.synced", "pricing", "pricing", "Pricing", nil, map[string]any{"forced": true})
+	audit.SetOutcome("pricing.synced", map[string]bool{"forced": true})
 
 	ctx.SetStatusCode(fasthttp.StatusOK)
 	SendJSON(ctx, map[string]any{

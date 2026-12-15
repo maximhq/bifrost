@@ -462,6 +462,8 @@ func withSettingsSaveCatalog(t *testing.T, s *BifrostHTTPServer, store configsto
 	catalog, err := modelcatalog.Init(context.Background(), s.Config.FrameworkSettings().Pricing, pricingWriteFailingStore{ConfigStore: store, failing: failing}, s.Config.LiveStore, noopTestLogger{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = catalog.Cleanup() })
+	// Drain the startup notification before counting settings and manual syncs.
+	catalog.SetAfterSyncHook(func(context.Context) {})
 	s.Config.ModelCatalog = catalog
 	return failing
 }
@@ -501,8 +503,11 @@ func TestFrameworkSettingsManualPricingSyncWhenDisabled(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = peer.Cleanup() })
 	var peerErr error
+	var atHook []configstore.AuditChange
 	s.Config.ModelCatalog.SetAfterSyncHook(func(ctx context.Context) {
 		syncs.Add(1)
+		changes, _ := ctx.Value(configstore.AuditChangesUserValueKey).([]configstore.AuditChange)
+		atHook = append(atHook[:0], changes...)
 		peerErr = peer.ReloadFromDB(ctx)
 	})
 	pricingPath := strings.TrimPrefix(*pricing.PricingURL, "file://")
@@ -523,6 +528,9 @@ func TestFrameworkSettingsManualPricingSyncWhenDisabled(t *testing.T) {
 			expected := fmt.Sprintf(`{"forced":true,"pricing_updated":%t,"model_parameters_updated":%t}`, path != pricingPath, path != paramsPath)
 			require.JSONEq(t, expected, string(changes[0].After))
 			require.Equal(t, before+1, syncs.Load())
+			require.Len(t, atHook, 1)
+			require.Equal(t, "pricing.partially_synced", atHook[0].EventName)
+			require.JSONEq(t, expected, string(atHook[0].After))
 			require.NoError(t, peerErr)
 			if path == pricingPath {
 				require.Contains(t, peer.GetSupportedParameters("new-model"), "temperature")
@@ -543,6 +551,53 @@ func TestFrameworkSettingsManualPricingSyncWhenDisabled(t *testing.T) {
 	require.Equal(t, before, syncs.Load())
 }
 
+type observedPricingSyncStore struct {
+	configstore.ConfigStore
+	writes            atomic.Int32
+	auditedBeforeRead atomic.Bool
+}
+
+func (s *observedPricingSyncStore) UpsertModelPricesBatch(ctx context.Context, rows []configstoreTables.TableModelPricing, tx ...*gorm.DB) error {
+	s.writes.Add(1)
+	return s.ConfigStore.UpsertModelPricesBatch(ctx, rows, tx...)
+}
+
+func (s *observedPricingSyncStore) GetModelPrices(ctx context.Context) ([]configstoreTables.TableModelPricing, error) {
+	changes, _ := ctx.Value(configstore.AuditChangesUserValueKey).([]configstore.AuditChange)
+	if len(changes) == 1 && changes[0].EventName == "pricing.partially_synced" {
+		s.auditedBeforeRead.Store(true)
+	}
+	return s.ConfigStore.GetModelPrices(ctx)
+}
+
+func TestFrameworkSettingsManualPricingSyncTransientRead(t *testing.T) {
+	silenceSettingsSaveLoggers(t)
+	s, r, store := settingsSaveServer(t, "", configstoreTables.TableModelPricing{}.TableName())
+	observed := &observedPricingSyncStore{ConfigStore: store}
+	withSettingsSaveCatalog(t, s, observed)
+	requireOK(t, serveSettings(r, "PUT", "/api/config", `{"client_config":{"log_retention_days":7},"framework_config":{"pricing_sync_interval":0}}`))
+	before := observed.writes.Load()
+	var atHook []configstore.AuditChange
+	s.Config.ModelCatalog.SetAfterSyncHook(func(ctx context.Context) {
+		changes, _ := ctx.Value(configstore.AuditChangesUserValueKey).([]configstore.AuditChange)
+		atHook = append(atHook, changes...)
+	})
+	store.failOnce.Store(true)
+	store.failing.Store(true)
+	ctx := serveSettings(r, "POST", "/api/pricing/force-sync", "")
+	requireOK(t, ctx)
+	require.EqualValues(t, 1, store.failed.Load())
+	require.Equal(t, before+1, observed.writes.Load(), "only the local read is retried")
+	require.True(t, observed.auditedBeforeRead.Load())
+	require.Len(t, atHook, 1)
+	require.JSONEq(t, `{"forced":true,"pricing_updated":true,"model_parameters_updated":true}`, string(atHook[0].After))
+	changes, _ := ctx.UserValue(configstore.AuditChangesUserValueKey).([]configstore.AuditChange)
+	require.Len(t, changes, 1)
+	require.Equal(t, "pricing.synced", changes[0].EventName)
+	require.JSONEq(t, `{"forced":true}`, string(changes[0].After))
+	require.Zero(t, *s.Config.FrameworkSettings().Pricing.PricingSyncInterval)
+}
+
 func TestFrameworkSettingsManualPricingSyncReloadFailure(t *testing.T) {
 	silenceSettingsSaveLoggers(t)
 	s, r, store := settingsSaveServer(t, "", configstoreTables.TableModelPricing{}.TableName())
@@ -552,7 +607,7 @@ func TestFrameworkSettingsManualPricingSyncReloadFailure(t *testing.T) {
 	store.failing.Store(true)
 	ctx := serveSettings(r, "POST", "/api/pricing/force-sync", "")
 	requireSavedNotLoaded(t, ctx, "Pricing updated")
-	require.Positive(t, store.failed.Load())
+	require.Greater(t, store.failed.Load(), int32(1), "a persistent failure exhausts the read retries")
 	require.EqualValues(t, 1, syncs.Load())
 	changes, _ := ctx.UserValue(configstore.AuditChangesUserValueKey).([]configstore.AuditChange)
 	require.Len(t, changes, 1)

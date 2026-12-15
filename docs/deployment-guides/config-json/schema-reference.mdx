@@ -424,7 +424,9 @@ Controls model pricing catalog sync and background model discovery:
 
 Set `framework.pricing.pricing_sync_interval` to `0` to skip pricing and model parameter downloads at startup, on settings changes and in the background. Bifrost loads any rows already in the config store. With an empty store, the datasheets stay empty until you select **Force Sync Now** in **Model Settings** or call `POST /api/pricing/force-sync`. A manual sync updates both datasheets and leaves automatic sync off.
 
-Only a full sync records `pricing.synced` and advances the last successful sync time. If either datasheet fails, the endpoint returns HTTP 500. If Bifrost saved pricing rows but could not reload them into memory, the response includes `error.code` set to `saved_not_applied`.
+If `pricing_url` references a missing environment variable, Bifrost keeps the stored URL and its access restrictions. An explicit interval in the file still takes effect. Later changes made through the API survive a restart while the file settings remain unchanged.
+
+Only a full sync records `pricing.synced` and advances the last successful sync time. If either datasheet fails, the endpoint returns HTTP 500. If Bifrost saved prices but could not reload them into memory, it retries the database read without repeating the write. If those retries fail, the response includes `error.code` set to `saved_not_applied`.
 
 Bifrost keeps any committed writes and notifies peers to reload them, even if the rows are identical to those already stored. When a manual sync fails after a write, Bifrost records `pricing.partially_synced` with `pricing_updated` and `model_parameters_updated` flags. If neither feed commits a write, Bifrost sends no notification and records no change event.
 
