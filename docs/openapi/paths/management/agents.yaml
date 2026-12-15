@@ -2554,8 +2554,8 @@ agent-connections:
     description: |
       Lists the per-user OAuth connections users and virtual keys hold to `per_user_oauth` agents together
       with the pending, unexpired sign-ins of owners that have no connection yet, as one list sorted newest
-      first and then paged with `limit` and `offset`. A sign-in for an owner that already has a connection
-      is a reconnect and is reported through that connection. Every filter is repeatable or
+      first and then paged with `limit` and `offset`. A sign-in for the same agent and owner as an existing
+      connection is a reconnect and is reported through that connection. Every filter is repeatable or
       comma-separated. No row carries a token.
     tags:
     - Agent Gateway
@@ -2669,7 +2669,7 @@ agent-connections-connect:
       '401':
         $ref: ../../openapi.yaml#/components/responses/Unauthorized
       '403':
-        description: '`Connecting to an agent needs a signed-in user.` Also `the settings of agent <name> changed while its sign-in was prepared: retry the request`, when an admin changed the agent''s settings while the sign-in started; retrying starts it with the new settings.'
+        description: '`Connecting to an agent needs a signed-in user.` Also `the settings of agent <name> changed while its sign-in was prepared: retry the request`, when an admin changed the agent''s settings while the sign-in started. If the agent still uses per-user OAuth, retrying starts the sign-in with the new settings; if it was switched to another auth type, a retry answers 404.'
         content:
           application/json:
             schema:
@@ -2682,7 +2682,7 @@ agent-connections-connect:
             schema:
               $ref: ../../openapi.yaml#/components/schemas/BifrostError
       '409':
-        description: '`Signing in was started again elsewhere; try again`'
+        description: '`Signing in was started again elsewhere; try again`, when another request restarted the sign-in or it expired before its link was built. Retry the request.'
         content:
           application/json:
             schema:
@@ -2731,7 +2731,7 @@ agent-connection-reauth:
       '401':
         $ref: ../../openapi.yaml#/components/responses/Unauthorized
       '403':
-        description: '`Only the user a connection belongs to can reconnect it.` Also `the settings of agent <name> changed while its sign-in was prepared: retry the request`, when an admin changed the agent''s settings while the sign-in started; retrying starts it with the new settings.'
+        description: '`Only the user a connection belongs to can reconnect it.` Also `the settings of agent <name> changed while its sign-in was prepared: retry the request`, when an admin changed the agent''s settings while the sign-in started. If the agent still uses per-user OAuth, retrying starts the sign-in with the new settings; if it was switched to another auth type, a retry answers 404.'
         content:
           application/json:
             schema:
@@ -2743,7 +2743,7 @@ agent-connection-reauth:
             schema:
               $ref: ../../openapi.yaml#/components/schemas/BifrostError
       '409':
-        description: '`Signing in was started again elsewhere; try again`'
+        description: '`Signing in was started again elsewhere; try again`, when another request restarted the sign-in or it expired before its link was built. Retry the request.'
         content:
           application/json:
             schema:
@@ -2801,7 +2801,9 @@ agent-oauth-reregister:
     summary: Re-register an agent's OAuth client
     description: For a `per_user_oauth` agent, deletes Bifrost's record of the OAuth client it prepared and the
       pending sign-ins, and marks the agent's active connections needs_reauth. The authorization server keeps
-      the client it registered. The next sign-in
+      the client it registered. For a client registered by hand (`client_id` set), Bifrost keeps using that
+      client, so add the new redirect URI, `<a2a_external_client_url>/api/oauth/callback`, to it at the
+      authorization server before re-registering, or the next sign-in is refused there. The next sign-in
       prepares a client for the gateway's current `a2a_external_client_url`. Use it after that URL or the
       authorization server changes. Disabled agents can be re-registered too.
     tags:

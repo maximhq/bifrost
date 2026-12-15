@@ -1483,6 +1483,8 @@ def test_agent_requests_match_server_validation():
         ("escape the server does not check in the query", "https://as.example.com/token?x=%zz", True),
         ("non-numeric port", "https://as.example.com:abc/token", False),
         ("IPv6 host with port", "https://[::1]:8080/token", True),
+        ("uppercase scheme", "HTTPS://as.example.com/token", True),
+        ("bracketed host that is not IPv6", "https://[abc]/token", False),
     ]
     fields = agents["AgentPerUserOAuthConfig"]["properties"]
     for field in ("authorization_server_metadata_url", "authorize_url", "token_url", "registration_url", "resource"):

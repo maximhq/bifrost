@@ -159,7 +159,8 @@ AgentUpstreamAuth:
     usable token gets the A2A Unauthenticated error with the sign-in link in its ErrorInfo metadata
     (authorizationUrl) once its sign-in starts. A sign-in that cannot start gets Internal without a link
     instead, for example when Bifrost's client was registered for another redirect URI, which an admin fixes
-    by re-registering the agent's OAuth client; a request with neither a Bifrost user nor a virtual key, possible when authentication
+    by re-registering the agent's OAuth client. The exception is an admin changing the agent's settings while
+    the sign-in is prepared, which answers Unauthenticated without a link and asks the caller to retry; a request with neither a Bifrost user nor a virtual key, possible when authentication
     is not enforced, gets Unauthenticated without a link and must send a virtual key or sign in to Bifrost
     first. It is accepted only on runtime_auth, never on discovery_auth, and is refused together
     with forward_accepted_credential_overrides_auth. Its client_id and client_secret are fully masked in
@@ -194,20 +195,20 @@ AgentPerUserOAuthConfig:
   properties:
     authorization_server_metadata_url:
       type: string
-      pattern: '^$|^https?://(\[[0-9A-Fa-f:.]+\]|[^/?#@\s:%\[\]]+)(:[0-9]*)?(/([^?#\s%]|%[0-9A-Fa-f]{2})*)?(\?[^#\s]*)?$'
+      pattern: '^$|^[Hh][Tt][Tt][Pp][Ss]?://(\[[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}\]|[^/?#@\s:%\[\]]+)(:[0-9]*)?(/([^?#\s%]|%[0-9A-Fa-f]{2})*)?(\?[^#\s]*)?$'
       description: Authorization server metadata (RFC 8414) to read the endpoints from instead of
         discovering them. Must be an absolute HTTP(S) URL without user info or fragment; an empty value is the same as leaving it out.
     authorize_url:
       type: string
-      pattern: '^$|^https?://(\[[0-9A-Fa-f:.]+\]|[^/?#@\s:%\[\]]+)(:[0-9]*)?(/([^?#\s%]|%[0-9A-Fa-f]{2})*)?(\?[^#\s]*)?$'
+      pattern: '^$|^[Hh][Tt][Tt][Pp][Ss]?://(\[[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}\]|[^/?#@\s:%\[\]]+)(:[0-9]*)?(/([^?#\s%]|%[0-9A-Fa-f]{2})*)?(\?[^#\s]*)?$'
       description: Authorization endpoint. Must be an absolute HTTP(S) URL without user info or fragment; an empty value is the same as leaving it out.
     token_url:
       type: string
-      pattern: '^$|^https?://(\[[0-9A-Fa-f:.]+\]|[^/?#@\s:%\[\]]+)(:[0-9]*)?(/([^?#\s%]|%[0-9A-Fa-f]{2})*)?(\?[^#\s]*)?$'
+      pattern: '^$|^[Hh][Tt][Tt][Pp][Ss]?://(\[[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}\]|[^/?#@\s:%\[\]]+)(:[0-9]*)?(/([^?#\s%]|%[0-9A-Fa-f]{2})*)?(\?[^#\s]*)?$'
       description: Token endpoint. Must be an absolute HTTP(S) URL without user info or fragment; an empty value is the same as leaving it out.
     registration_url:
       type: string
-      pattern: '^$|^https?://(\[[0-9A-Fa-f:.]+\]|[^/?#@\s:%\[\]]+)(:[0-9]*)?(/([^?#\s%]|%[0-9A-Fa-f]{2})*)?(\?[^#\s]*)?$'
+      pattern: '^$|^[Hh][Tt][Tt][Pp][Ss]?://(\[[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}\]|[^/?#@\s:%\[\]]+)(:[0-9]*)?(/([^?#\s%]|%[0-9A-Fa-f]{2})*)?(\?[^#\s]*)?$'
       description: Dynamic Client Registration endpoint (RFC 7591). Must be an absolute HTTP(S) URL without user info or fragment; an empty value is the same as leaving it out.
     client_id:
       $ref: ./common.yaml#/EnvVar
@@ -226,7 +227,7 @@ AgentPerUserOAuthConfig:
         pattern: ^\S+$
     resource:
       type: string
-      pattern: '^$|^https?://(\[[0-9A-Fa-f:.]+\]|[^/?#@\s:%\[\]]+)(:[0-9]*)?(/([^?#\s%]|%[0-9A-Fa-f]{2})*)?(\?[^#\s]*)?$'
+      pattern: '^$|^[Hh][Tt][Tt][Pp][Ss]?://(\[[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}\]|[^/?#@\s:%\[\]]+)(:[0-9]*)?(/([^?#\s%]|%[0-9A-Fa-f]{2})*)?(\?[^#\s]*)?$'
       description: Resource indicator (RFC 8707) sent with the sign-in. Must be an absolute HTTP(S) URL without user info or fragment; an empty value is the same as leaving it out.
     use_client_metadata_document:
       type: boolean
