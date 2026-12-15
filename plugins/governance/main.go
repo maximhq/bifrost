@@ -25,6 +25,7 @@ import (
 	"github.com/maximhq/bifrost/framework/jobaccounting"
 	"github.com/maximhq/bifrost/framework/mcpcatalog"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"gorm.io/gorm"
 )
 
 // PluginName is the name of the governance plugin
@@ -52,8 +53,10 @@ const (
 )
 
 // LegacyLimitGuard names what already governs an entity's spend, or "" when nothing does. An error
-// means the question could not be answered; callers fail closed rather than write a second cap.
-type LegacyLimitGuard func(ctx context.Context, holderKind, holderID string) (governedBy string, err error)
+// means the question could not be answered; callers fail closed rather than write a second cap. tx is
+// the caller's transaction, so rows it wrote are seen; nil means the guard reads through its own
+// connection.
+type LegacyLimitGuard func(ctx context.Context, tx *gorm.DB, holderKind, holderID string) (governedBy string, err error)
 
 var (
 	legacyLimitGuardMu sync.RWMutex
@@ -69,15 +72,25 @@ func RegisterLegacyLimitGuard(guard LegacyLimitGuard) {
 }
 
 // LegacyLimitsGovernedBy names what already governs this entity's spend, or "" when nothing does -
-// including every build where no guard is registered.
-func LegacyLimitsGovernedBy(ctx context.Context, holderKind, holderID string) (string, error) {
+// including every build where no guard is registered. With a tx the guard runs in a savepoint, so a
+// failed lookup is returned without aborting the caller's transaction on Postgres.
+func LegacyLimitsGovernedBy(ctx context.Context, tx *gorm.DB, holderKind, holderID string) (string, error) {
 	legacyLimitGuardMu.RLock()
 	guard := legacyLimitGuard
 	legacyLimitGuardMu.RUnlock()
 	if guard == nil || holderID == "" {
 		return "", nil
 	}
-	return guard(ctx, holderKind, holderID)
+	var governedBy string
+	err := configstore.RunInSavepoint(ctx, tx, "bifrost_legacy_limit_guard", func() error {
+		var err error
+		governedBy, err = guard(ctx, tx, holderKind, holderID)
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	return governedBy, nil
 }
 
 // Config is the configuration for the governance plugin

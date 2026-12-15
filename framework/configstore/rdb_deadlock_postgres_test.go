@@ -693,3 +693,26 @@ func TestPostgresLockGovernanceLimitsHoldsEveryRow(t *testing.T) {
 	require.NoError(t, <-done)
 	require.NoError(t, tryLock("governance_budgets", "lock-b1"), "the lock outlived the transaction")
 }
+
+// RunInSavepoint keeps the outer transaction usable when fn's statement fails on Postgres, and keeps
+// fn's writes when it succeeds.
+func TestPostgresRunInSavepointKeepsTheTransactionUsable(t *testing.T) {
+	store := setupPostgresDeadlockStore(t)
+	ctx := context.Background()
+	tx := store.DB().Begin()
+	require.NoError(t, tx.Error)
+	defer tx.Rollback()
+
+	err := RunInSavepoint(ctx, tx, "test_guard", func() error {
+		return tx.Exec("SELECT * FROM no_such_table").Error
+	})
+	require.Error(t, err)
+	require.NoError(t, tx.Exec("SELECT 1").Error, "the failed statement aborted the outer transaction")
+
+	require.NoError(t, RunInSavepoint(ctx, tx, "test_guard", func() error {
+		return tx.Create(&tables.TableRateLimit{ID: "rl-savepoint", RequestMaxLimit: bifrost.Ptr(int64(1)), RequestResetDuration: bifrost.Ptr("1m")}).Error
+	}))
+	var n int64
+	require.NoError(t, tx.Model(&tables.TableRateLimit{}).Where("id = ?", "rl-savepoint").Count(&n).Error)
+	require.Equal(t, int64(1), n)
+}
