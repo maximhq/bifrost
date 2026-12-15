@@ -4656,7 +4656,8 @@ func serveUntilReady(t *testing.T, srv *fasthttp.Server) string {
 	return addr
 }
 
-// An open streaming response must not hold shutdown past its deadline (#11278).
+// An open streaming response must not hold shutdown past its deadline, and the stream
+// still open at the deadline is closed then rather than left to process exit (#11278).
 func TestDrainHTTPServerReturnsWhenStreamStaysOpen(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
@@ -4671,6 +4672,7 @@ func TestDrainHTTPServerReturnsWhenStreamStaysOpen(t *testing.T) {
 			<-release
 		})
 	}, 1, 4096, t.Logf)
+	conns := trackHTTPConnections(srv)
 	addr := serveUntilReady(t, srv)
 
 	resp, err := http.Get("http://" + addr + "/stream")
@@ -4678,7 +4680,8 @@ func TestDrainHTTPServerReturnsWhenStreamStaysOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	line, err := bufio.NewReader(resp.Body).ReadString('\n')
+	body := bufio.NewReader(resp.Body)
+	line, err := body.ReadString('\n')
 	if err != nil || line != "data: first\n" {
 		t.Fatalf("stream did not start: %q, %v", line, err)
 	}
@@ -4686,7 +4689,13 @@ func TestDrainHTTPServerReturnsWhenStreamStaysOpen(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- drainHTTPServer(ctx, srv) }()
+	go func() {
+		closed, err := drainHTTPServer(ctx, srv, conns)
+		if err == nil && closed != 0 {
+			err = errors.New("closed connections without a deadline error")
+		}
+		done <- err
+	}()
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.DeadlineExceeded) {
@@ -4695,16 +4704,29 @@ func TestDrainHTTPServerReturnsWhenStreamStaysOpen(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("drain still blocked on the open stream after its deadline")
 	}
+
+	// The handler is still blocked, so only the drain can have ended the stream.
+	closed := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(io.Discard, body)
+		closed <- err
+	}()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("client stream still open after the drain deadline")
+	}
 }
 
 // With no open connections, drain finishes cleanly.
 func TestDrainHTTPServerIdle(t *testing.T) {
 	srv := newFastHTTPServer(func(ctx *fasthttp.RequestCtx) {}, 1, 4096, t.Logf)
+	conns := trackHTTPConnections(srv)
 	serveUntilReady(t, srv)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if err := drainHTTPServer(ctx, srv); err != nil {
-		t.Fatalf("idle drain: %v", err)
+	if closed, err := drainHTTPServer(ctx, srv, conns); err != nil || closed != 0 {
+		t.Fatalf("idle drain: closed=%d err=%v, want 0, nil", closed, err)
 	}
 }
 

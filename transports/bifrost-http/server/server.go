@@ -135,7 +135,10 @@ type BifrostHTTPServer struct {
 	HTTPClientFactory *network.HTTPClientFactory
 
 	Server *fasthttp.Server
-	Router *router.Router
+	// httpConns tracks Server's open connections so shutdown can close the ones still
+	// open at its deadline.
+	httpConns *httpConnTracker
+	Router    *router.Router
 
 	// ShellRewriter lets a build rewrite the pre-hydration HTML shell before it
 	// is served — the enterprise build uses it to swap in a custom logo.
@@ -4235,6 +4238,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	lib.ApplyBodyBufferPoolLimit(s.Config.ServerConfig, maxRequestBodySizeMB*1024*1024)
 	// Create fasthttp server instance
 	s.Server = newFastHTTPServer(handlers.ServerRootHandler(s.CORSMiddleware, s.Config, s.Router.Handler), maxRequestBodySizeMB, s.Config.ServerConfig.ReadBufferSize, logger.Warn)
+	s.httpConns = trackHTTPConnections(s.Server)
 	s.StartBifrostMCP(s.Ctx, handlers.DefaultOpenAPIURL, s.Server.Handler, s.Server.MaxRequestBodySize, s.Server.ReadBufferSize, apiChain...)
 	startSkillsOrphanCleanupWorker(s.Ctx, s.Config, nil)
 	// Keep the live model catalog current after boot. Without this, a model an
@@ -4377,9 +4381,9 @@ func (s *BifrostHTTPServer) Start() error {
 		// stream that holds the drain to its deadline does not eat into cleanup.
 		cleanupDone, _ := runGracefulShutdown(
 			func(drainCtx context.Context) error {
-				err := drainHTTPServer(drainCtx, s.Server)
+				closed, err := drainHTTPServer(drainCtx, s.Server, s.httpConns)
 				if err != nil {
-					logger.Error("error during graceful shutdown: %v", err)
+					logger.Error("error during graceful shutdown: %v (closed %d connection(s) still open)", err, closed)
 				} else {
 					logger.Info("server gracefully shutdown")
 				}
@@ -4571,10 +4575,57 @@ func runGracefulShutdown(drain func(context.Context) error, cleanup func(context
 // drainHTTPServer stops srv from accepting connections and waits for the open ones to
 // finish, but no longer than ctx allows. fasthttp's Shutdown waits indefinitely, so a
 // single long-lived stream (a chat completion stream, an MCP SSE stream) blocked the
-// whole shutdown until the runtime sent SIGKILL. On ctx expiry the remaining
-// connections are left to the process exit and ctx's error is returned.
-func drainHTTPServer(ctx context.Context, srv *fasthttp.Server) error {
-	return srv.ShutdownWithContext(ctx)
+// whole shutdown until the runtime sent SIGKILL. On ctx expiry the connections still
+// open are closed (when conns tracks them), so their streams end before cleanup starts
+// rather than at process exit. It returns how many connections it closed and ctx's error.
+func drainHTTPServer(ctx context.Context, srv *fasthttp.Server, conns *httpConnTracker) (closed int, err error) {
+	err = srv.ShutdownWithContext(ctx)
+	if err != nil && conns != nil {
+		closed = conns.closeAll()
+	}
+	return closed, err
+}
+
+// httpConnTracker records the server's open connections through fasthttp's ConnState
+// hook, so shutdown can close the ones still open at its deadline. A hijacked
+// connection (a WebSocket) leaves the set: its handler owns and closes it.
+type httpConnTracker struct {
+	mu    sync.Mutex
+	conns map[net.Conn]struct{}
+}
+
+// trackHTTPConnections installs a tracker on srv, chaining any ConnState hook already set.
+func trackHTTPConnections(srv *fasthttp.Server) *httpConnTracker {
+	t := &httpConnTracker{conns: make(map[net.Conn]struct{})}
+	prev := srv.ConnState
+	srv.ConnState = func(c net.Conn, state fasthttp.ConnState) {
+		t.mu.Lock()
+		switch state {
+		case fasthttp.StateNew:
+			t.conns[c] = struct{}{}
+		case fasthttp.StateHijacked, fasthttp.StateClosed:
+			delete(t.conns, c)
+		}
+		t.mu.Unlock()
+		if prev != nil {
+			prev(c, state)
+		}
+	}
+	return t
+}
+
+// closeAll closes every tracked connection and reports how many it closed.
+func (t *httpConnTracker) closeAll() int {
+	t.mu.Lock()
+	open := make([]net.Conn, 0, len(t.conns))
+	for c := range t.conns {
+		open = append(open, c)
+	}
+	t.mu.Unlock()
+	for _, c := range open {
+		_ = c.Close()
+	}
+	return len(open)
 }
 
 func newFastHTTPServer(root fasthttp.RequestHandler, maxRequestBodySizeMB, readBufferSize int, warn func(format string, args ...any)) *fasthttp.Server {
