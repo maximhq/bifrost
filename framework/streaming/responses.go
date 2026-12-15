@@ -1254,6 +1254,13 @@ func (a *Accumulator) processAccumulatedResponsesStreamingChunks(requestID strin
 		if streamChunk.FinishReason != nil && streamChunk.ChunkIndex > reasonChunkIndex {
 			data.FinishReason = streamChunk.FinishReason
 			reasonChunkIndex = streamChunk.ChunkIndex
+			// The matched sequence and refusal detail travel with the stop reason.
+			if streamChunk.StreamResponse != nil && streamChunk.StreamResponse.Response != nil {
+				data.StopSequence = streamChunk.StreamResponse.Response.StopSequence
+				data.StopDetails = streamChunk.StreamResponse.Response.StopDetails
+			} else {
+				data.StopSequence, data.StopDetails = nil, nil
+			}
 		}
 		if streamChunk.ServiceTier != nil && streamChunk.ChunkIndex > tierChunkIndex {
 			data.ServiceTier = streamChunk.ServiceTier

@@ -3464,3 +3464,33 @@ func TestResponsesPersistentReasoningWireShapes(t *testing.T) {
 		assert.Equal(t, body, string(out))
 	}
 }
+
+// WithDefaults shapes Responses for the OpenAI-compatible integration routes (/openai and the
+// routes built on it), which do not carry Anthropic's stop_sequence and stop_details. Native
+// /v1/responses serializes the response as-is and keeps both.
+func TestWithDefaultsOmitsStopSequenceAndStopDetails(t *testing.T) {
+	resp := &BifrostResponsesResponse{
+		StopReason:   new("stop"),
+		StopSequence: new("5"),
+		StopDetails:  &ResponsesStopDetails{Type: "refusal", Category: new("cyber"), Explanation: new("declined")},
+	}
+
+	native, err := Marshal(resp)
+	require.NoError(t, err)
+	assert.Equal(t, "5", gjson.GetBytes(native, "stop_sequence").String(), string(native))
+	assert.Equal(t, "cyber", gjson.GetBytes(native, "stop_details.category").String(), string(native))
+
+	encoded, err := Marshal(resp.WithDefaults())
+	require.NoError(t, err)
+	assert.Equal(t, "stop", gjson.GetBytes(encoded, "stop_reason").String(), string(encoded))
+	assert.False(t, gjson.GetBytes(encoded, "stop_sequence").Exists(), string(encoded))
+	assert.False(t, gjson.GetBytes(encoded, "stop_details").Exists(), string(encoded))
+
+	stream, err := Marshal((&BifrostResponsesStreamResponse{
+		Type:     ResponsesStreamResponseTypeCompleted,
+		Response: resp,
+	}).WithDefaults())
+	require.NoError(t, err)
+	assert.False(t, gjson.GetBytes(stream, "response.stop_sequence").Exists(), string(stream))
+	assert.False(t, gjson.GetBytes(stream, "response.stop_details").Exists(), string(stream))
+}
