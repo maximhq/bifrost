@@ -1,6 +1,24 @@
 package openai
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
+
+// TestErrorInSuccessfulChatBodySkipsBodiesWithoutAnErrorMember pins the fast path
+// for the bodies that reach this check on every successful response: one that never
+// spells the member at all returns without a full body validation.
+func TestErrorInSuccessfulChatBodySkipsBodiesWithoutAnErrorMember(t *testing.T) {
+	cases := []string{
+		`{"id":"cmpl-1","choices":[{"index":0,"message":{"role":"assistant","content":"` + strings.Repeat("a", 1<<16) + `"}}],"usage":{"total_tokens":5}}`,
+		`<html><body>upstream error</body></html>`,
+	}
+	for _, body := range cases {
+		if got := ErrorInSuccessfulChatBody([]byte(body)); got != nil {
+			t.Fatalf("expected no error for a %d byte body, got %+v", len(body), got.Error)
+		}
+	}
+}
 
 // TestErrorInSuccessfulChatBody pins that an error object smuggled into a 2xx
 // chat-completions body is surfaced as an error rather than reported as success.
