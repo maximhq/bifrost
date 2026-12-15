@@ -1609,12 +1609,23 @@ func (resp *OpenAIResponsesRequest) MarshalJSON() ([]byte, error) {
 			Context:         resp.Reasoning.Context,
 			Mode:            resp.Reasoning.Mode,
 			MaxTokens:       nil, // Always set to nil
+			Experimental:    resp.Reasoning.Experimental,
 		}
 	}
 
 	data, err := providerUtils.MarshalSorted(aux)
-	if err != nil || resp.Provider != schemas.BytePlus || resp.Reasoning == nil {
+	if err != nil || resp.Reasoning == nil {
 		return data, err
+	}
+	// Persistent reasoning requires reasoning.effort to be left unset, and Effort has no
+	// omitempty, so an unset effort is removed from the encoded body rather than sent as null.
+	if resp.Reasoning.Experimental != nil && resp.Reasoning.Effort == nil {
+		if data, err = providerUtils.DeleteJSONField(data, "reasoning.effort"); err != nil {
+			return nil, err
+		}
+	}
+	if resp.Provider != schemas.BytePlus {
+		return data, nil
 	}
 	// Ark's Responses decoder rejects reasoning.summary as an unknown field, even when it is null,
 	// and Summary has no omitempty, so the key is removed from the encoded body instead.

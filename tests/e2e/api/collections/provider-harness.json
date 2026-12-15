@@ -387850,6 +387850,369 @@
           ]
         }
       ]
+    },
+    {
+      "name": "465. OpenAI gpt-6.3-astra persistent reasoning and the clock tool on the Responses API (persistent reasoning)",
+      "description": "gpt-6.3-astra supports persistent reasoning (beta): reasoning.experimental.persistent.deadline plus the clock tool, run as a background response, with reasoning.effort left unset. Bifrost forwards reasoning.experimental and the clock tool unchanged to gpt-6.3-astra and sends no reasoning.effort. For any other model it drops both, runs the request as ordinary reasoning, and reports the drops in extra_fields.dropped_compat_plugin_params (reasoning.experimental) and extra_fields.dropped_unsupported_tools (clock), or the matching x-bifrost-dropped-* headers when extra fields go in headers. 465.1 and 465.3 create a background run on /v1/responses and the OpenAI SDK route /openai/v1/responses, 465.2 and 465.4 cancel each run so it stops billing (cancel goes through /v1/responses/{id}/cancel?provider=openai and /openai/v1/responses/{id}/cancel?provider=openai), 465.5 pins the drop on gpt-6.2-sol, 465.6 sends a reasoning.max_tokens budget beside persistent reasoning and expects no effort to be derived from it (OpenAI rejects an effort there), and 465.7 cancels that run. The runs are cancelled right away, so the reasoning_deadline, current_time_reminder and clock_call items and the reasoning_deadline_exceeded incomplete reason are not asserted.",
+      "item": [
+        {
+          "name": "465.1 openai/gpt-6.3-astra /v1/responses persistent reasoning background clock tool create (persistent reasoning)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-6.3-astra\",\n  \"background\": true,\n  \"max_output_tokens\": 256,\n  \"reasoning\": {\n    \"experimental\": {\n      \"persistent\": {\n        \"deadline\": \"24h\"\n      }\n    }\n  },\n  \"tools\": [\n    {\n      \"type\": \"clock\"\n    }\n  ],\n  \"input\": \"Think about the best name for a pet goldfish, then answer in one word.\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('465.1 status 200', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(200); });",
+                  "var j = pm.response.json();",
+                  "pm.test('465.1 background run accepted with an id', function () {",
+                  "  pm.expect(j.id, pm.response.text().slice(0, 500)).to.be.a('string').and.not.empty;",
+                  "  pm.expect(['queued', 'in_progress', 'completed'], pm.response.text().slice(0, 500)).to.include(j.status);",
+                  "  pm.expect(j.error || null, pm.response.text().slice(0, 500)).to.equal(null);",
+                  "});",
+                  "pm.test('465.1 neither reasoning.experimental nor clock is dropped on a model that supports them', function () {",
+                  "  var ef = j.extra_fields || {};",
+                  "  var params = (ef.dropped_compat_plugin_params || []).join(',') + ',' + (pm.response.headers.get('x-bifrost-dropped-compat-params') || '');",
+                  "  var tools = (ef.dropped_unsupported_tools || []).join(',') + ',' + (pm.response.headers.get('x-bifrost-dropped-unsupported-tools') || '');",
+                  "  pm.expect(params, 'reasoning.experimental was dropped; body: ' + pm.response.text().slice(0, 500)).to.not.include('reasoning.experimental');",
+                  "  pm.expect(tools, 'clock was dropped; body: ' + pm.response.text().slice(0, 500)).to.not.include('clock');",
+                  "});",
+                  "if (j.id) { pm.collectionVariables.set('h465RespId', j.id); }"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "465.2 openai/gpt-6.3-astra /v1/responses persistent reasoning cancel the background run (persistent reasoning)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/{{h465RespId}}/cancel?provider=openai",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "{{h465RespId}}",
+                "cancel"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "openai"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('465.2 create saved a response id', function () { pm.expect(pm.collectionVariables.get('h465RespId'), 'run 465.1 first: no saved response id').to.be.a('string').and.not.empty; });",
+                  "pm.test('465.2 cancel status 200', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(200); });",
+                  "var j = pm.response.json();",
+                  "pm.test('465.2 cancel returns the same response id', function () { pm.expect(j.id, pm.response.text().slice(0, 500)).to.equal(pm.collectionVariables.get('h465RespId')); });",
+                  "pm.test('465.2 the run is no longer running after the cancel', function () { pm.expect(['cancelled', 'completed', 'incomplete'], 'cancel left the run active: ' + pm.response.text().slice(0, 500)).to.include(j.status); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "465.3 openai/gpt-6.3-astra /openai/v1/responses persistent reasoning background clock tool create (persistent reasoning)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-6.3-astra\",\n  \"background\": true,\n  \"max_output_tokens\": 256,\n  \"reasoning\": {\n    \"experimental\": {\n      \"persistent\": {\n        \"deadline\": \"24h\"\n      }\n    }\n  },\n  \"tools\": [\n    {\n      \"type\": \"clock\"\n    }\n  ],\n  \"input\": \"Think about the best name for a pet goldfish, then answer in one word.\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('465.3 status 200', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(200); });",
+                  "var j = pm.response.json();",
+                  "pm.test('465.3 background run accepted with an id', function () {",
+                  "  pm.expect(j.id, pm.response.text().slice(0, 500)).to.be.a('string').and.not.empty;",
+                  "  pm.expect(['queued', 'in_progress', 'completed'], pm.response.text().slice(0, 500)).to.include(j.status);",
+                  "  pm.expect(j.error || null, pm.response.text().slice(0, 500)).to.equal(null);",
+                  "});",
+                  "pm.test('465.3 neither reasoning.experimental nor clock is dropped on a model that supports them', function () {",
+                  "  var ef = j.extra_fields || {};",
+                  "  var params = (ef.dropped_compat_plugin_params || []).join(',') + ',' + (pm.response.headers.get('x-bifrost-dropped-compat-params') || '');",
+                  "  var tools = (ef.dropped_unsupported_tools || []).join(',') + ',' + (pm.response.headers.get('x-bifrost-dropped-unsupported-tools') || '');",
+                  "  pm.expect(params, 'reasoning.experimental was dropped; body: ' + pm.response.text().slice(0, 500)).to.not.include('reasoning.experimental');",
+                  "  pm.expect(tools, 'clock was dropped; body: ' + pm.response.text().slice(0, 500)).to.not.include('clock');",
+                  "});",
+                  "if (j.id) { pm.collectionVariables.set('h465SdkRespId', j.id); }"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "465.4 openai/gpt-6.3-astra /openai/v1/responses persistent reasoning cancel the background run (persistent reasoning)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses/{{h465SdkRespId}}/cancel?provider=openai",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses",
+                "{{h465SdkRespId}}",
+                "cancel"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "openai"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('465.4 create saved a response id', function () { pm.expect(pm.collectionVariables.get('h465SdkRespId'), 'run 465.3 first: no saved response id').to.be.a('string').and.not.empty; });",
+                  "pm.test('465.4 cancel status 200', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(200); });",
+                  "var j = pm.response.json();",
+                  "pm.test('465.4 cancel returns the same response id', function () { pm.expect(j.id, pm.response.text().slice(0, 500)).to.equal(pm.collectionVariables.get('h465SdkRespId')); });",
+                  "pm.test('465.4 the run is no longer running after the cancel', function () { pm.expect(['cancelled', 'completed', 'incomplete'], 'cancel left the run active: ' + pm.response.text().slice(0, 500)).to.include(j.status); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "465.5 openai/gpt-6.2-sol /v1/responses persistent reasoning experimental and clock tool dropped for unsupported model (persistent reasoning)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-6.2-sol\",\n  \"max_output_tokens\": 256,\n  \"reasoning\": {\n    \"experimental\": {\n      \"persistent\": {\n        \"deadline\": \"24h\"\n      }\n    }\n  },\n  \"tools\": [\n    {\n      \"type\": \"clock\"\n    }\n  ],\n  \"input\": \"Think about the best name for a pet goldfish, then answer in one word.\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('465.5 status 200', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(200); });",
+                  "var j = pm.response.json();",
+                  "pm.test('465.5 ran as ordinary reasoning and finished (completed, or incomplete only on the max_output_tokens budget)', function () {",
+                  "  var reason = (j.incomplete_details || {}).reason;",
+                  "  var finished = j.status === 'completed' || (j.status === 'incomplete' && reason === 'max_output_tokens');",
+                  "  pm.expect(finished, 'unexpected status ' + j.status + ' (' + reason + '): ' + pm.response.text().slice(0, 500)).to.equal(true);",
+                  "});",
+                  "pm.test('465.5 extra_fields.dropped_compat_plugin_params (or its header) lists reasoning.experimental', function () {",
+                  "  var fromBody = (j.extra_fields || {}).dropped_compat_plugin_params;",
+                  "  var h = fromBody ? fromBody.join(',') : pm.response.headers.get('x-bifrost-dropped-compat-params');",
+                  "  pm.expect(h, 'dropped params missing; body: ' + pm.response.text().slice(0, 500)).to.be.a('string');",
+                  "  pm.expect(h).to.include('reasoning.experimental');",
+                  "});",
+                  "pm.test('465.5 extra_fields.dropped_unsupported_tools (or its header) lists clock', function () {",
+                  "  var fromBody = (j.extra_fields || {}).dropped_unsupported_tools;",
+                  "  var h = fromBody ? fromBody.join(',') : pm.response.headers.get('x-bifrost-dropped-unsupported-tools');",
+                  "  pm.expect(h, 'dropped tools missing; body: ' + pm.response.text().slice(0, 500)).to.be.a('string');",
+                  "  pm.expect(h).to.include('clock');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "465.6 openai/gpt-6.3-astra /v1/responses persistent reasoning with a reasoning.max_tokens budget sends no effort (persistent reasoning)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-6.3-astra\",\n  \"background\": true,\n  \"max_output_tokens\": 256,\n  \"reasoning\": {\n    \"max_tokens\": 2000,\n    \"experimental\": {\n      \"persistent\": {\n        \"deadline\": \"24h\"\n      }\n    }\n  },\n  \"tools\": [\n    {\n      \"type\": \"clock\"\n    }\n  ],\n  \"input\": \"Think about the best name for a pet goldfish, then answer in one word.\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('465.6 status 200: the budget is not turned into an effort OpenAI rejects beside persistent reasoning', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(200); });",
+                  "var j = pm.response.json();",
+                  "pm.test('465.6 background run accepted with an id', function () {",
+                  "  pm.expect(j.id, pm.response.text().slice(0, 500)).to.be.a('string').and.not.empty;",
+                  "  pm.expect(['queued', 'in_progress', 'completed'], pm.response.text().slice(0, 500)).to.include(j.status);",
+                  "  pm.expect(j.error || null, pm.response.text().slice(0, 500)).to.equal(null);",
+                  "});",
+                  "pm.test('465.6 neither reasoning.experimental nor clock is dropped beside the budget', function () {",
+                  "  var ef = j.extra_fields || {};",
+                  "  var params = (ef.dropped_compat_plugin_params || []).join(',') + ',' + (pm.response.headers.get('x-bifrost-dropped-compat-params') || '');",
+                  "  var tools = (ef.dropped_unsupported_tools || []).join(',') + ',' + (pm.response.headers.get('x-bifrost-dropped-unsupported-tools') || '');",
+                  "  pm.expect(params, 'reasoning.experimental was dropped; body: ' + pm.response.text().slice(0, 500)).to.not.include('reasoning.experimental');",
+                  "  pm.expect(tools, 'clock was dropped; body: ' + pm.response.text().slice(0, 500)).to.not.include('clock');",
+                  "});",
+                  "if (j.id) { pm.collectionVariables.set('h465BudgetRespId', j.id); }"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "465.7 openai/gpt-6.3-astra /v1/responses persistent reasoning cancel the budget run (persistent reasoning)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/{{h465BudgetRespId}}/cancel?provider=openai",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "{{h465BudgetRespId}}",
+                "cancel"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "openai"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('465.7 create saved a response id', function () { pm.expect(pm.collectionVariables.get('h465BudgetRespId'), 'run 465.6 first: no saved response id').to.be.a('string').and.not.empty; });",
+                  "pm.test('465.7 cancel status 200', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(200); });",
+                  "var j = pm.response.json();",
+                  "pm.test('465.7 cancel returns the same response id', function () { pm.expect(j.id, pm.response.text().slice(0, 500)).to.equal(pm.collectionVariables.get('h465BudgetRespId')); });",
+                  "pm.test('465.7 the run is no longer running after the cancel', function () { pm.expect(['cancelled', 'completed', 'incomplete'], 'cancel left the run active: ' + pm.response.text().slice(0, 500)).to.include(j.status); });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

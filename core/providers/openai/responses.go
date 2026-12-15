@@ -664,9 +664,9 @@ const (
 	inputMediaVideoReference
 )
 
-// defaultSupportsAstraFeature is the name-based fallback for the tools gpt-6.3-astra
-// introduced (video_read): with no datasheet row, only that model on OpenAI and Azure takes
-// them, and they are dropped elsewhere.
+// defaultSupportsAstraFeature is the name-based fallback for the tools and parameters
+// gpt-6.3-astra introduced (video_read, persistent reasoning and its clock tool): with no
+// datasheet row, only that model on OpenAI and Azure takes them, and they are dropped elsewhere.
 func defaultSupportsAstraFeature(provider schemas.ModelProvider, model string) bool {
 	return (provider == schemas.OpenAI || provider == schemas.Azure) && schemas.IsGPT63AstraModel(model)
 }
@@ -732,6 +732,8 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 	keepsReasoningItemIDs := baseProvider == schemas.BedrockMantle || baseProvider == schemas.Bedrock
 	joinsReasoningBlocks := baseProvider == schemas.VLLM
 	keepConfigurationUpdate := supportsConfigurationUpdateItem(ctx, bifrostReq.Provider)
+	persistentReasoning := caps.SupportsPersistentReasoning(defaultSupportsAstraFeature(baseProvider, capModel))
+	droppedExperimental := false
 	replayAssistantTextAsInput := isMantleGPTOSSResponses(ctx, bifrostReq.Provider, capModel)
 	// Like Codex, send encrypted_function_args to OpenAI only; custom providers are not assumed to be OpenAI.
 	keepEncryptedFunctionArgs := bifrostReq.Provider == schemas.OpenAI
@@ -745,9 +747,22 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			hoistedTools = append(hoistedTools, hoistAdditionalTools(message)...)
 			continue
 		}
-		if !keepConfigurationUpdate && message.Type != nil &&
-			*message.Type == schemas.ResponsesMessageTypeConfigurationUpdate {
-			continue
+		if message.Type != nil && *message.Type == schemas.ResponsesMessageTypeConfigurationUpdate {
+			// A configuration update cannot switch on persistent reasoning the request itself loses.
+			// This runs before the provider-wide skip so a dropped item still reports it.
+			if !persistentReasoning {
+				stripped, changed, keep := message.WithoutReasoningExperimental()
+				if changed {
+					droppedExperimental = true
+					if !keep {
+						continue
+					}
+					message = stripped
+				}
+			}
+			if !keepConfigurationUpdate {
+				continue
+			}
 		}
 		// Role is swapped for a new pointer, so the caller's message keeps "developer".
 		if developerAsSystem && (message.Type == nil || *message.Type == schemas.ResponsesMessageTypeMessage) &&
@@ -1250,6 +1265,9 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 				req.ResponsesParameters.Reasoning.Effort = schemas.Ptr(normalizeReasoningEffort(req.Provider, caps, effort))
 				// Clear max_tokens since OpenAI doesn't use it
 				req.ResponsesParameters.Reasoning.MaxTokens = nil
+			} else if req.ResponsesParameters.Reasoning.MaxTokens != nil && req.ResponsesParameters.Reasoning.Experimental != nil && persistentReasoning {
+				// OpenAI rejects an effort beside persistent reasoning, so the budget is not turned into one.
+				req.ResponsesParameters.Reasoning.MaxTokens = nil
 			} else if req.ResponsesParameters.Reasoning.MaxTokens != nil {
 				// Estimate effort from max_tokens
 				maxTokens := *req.ResponsesParameters.Reasoning.MaxTokens
@@ -1266,6 +1284,12 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			if e := req.ResponsesParameters.Reasoning.Effort; e != nil && *e == schemas.ReasoningEffortNone &&
 				!caps.CanDisableReasoning(defaultCanDisableReasoning(capModel)) {
 				req.ResponsesParameters.Reasoning.Effort = schemas.Ptr(caps.NormalizeReasoningEffort(schemas.ReasoningEffortMinimal, defaultEffortControl(req.Provider, capModel)))
+			}
+
+			// Persistent reasoning goes only where it is known to run; the drop is reported below.
+			if req.ResponsesParameters.Reasoning.Experimental != nil && !persistentReasoning {
+				req.ResponsesParameters.Reasoning.Experimental = nil
+				droppedExperimental = true
 			}
 
 			// summary:"none" is Anthropic-specific (maps to display:"omitted"); strip it for OpenAI.
@@ -1439,6 +1463,12 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 	// survives for a fallback to OpenAI.
 	if req.AccessPrograms != nil && schemas.ResolveBaseProvider(ctx, bifrostReq.Provider) != schemas.OpenAI {
 		req.AccessPrograms = nil
+	}
+
+	// Persistent reasoning dropped from the parameters or a configuration_update item is reported
+	// once (x-bifrost-dropped-compat-params); the request runs as ordinary reasoning.
+	if droppedExperimental {
+		schemas.AppendToContextList(ctx, schemas.BifrostContextKeyCompatDroppedParams, "reasoning.experimental")
 	}
 
 	return req
@@ -1678,6 +1708,8 @@ func isOpenAISupportedToolType(t schemas.ResponsesToolType, provider schemas.Mod
 		return provider == schemas.XAI
 	case schemas.ResponsesToolTypeVideoRead:
 		return caps.SupportsVideoRead(defaultSupportsAstraFeature(provider, caps.Model()))
+	case schemas.ResponsesToolTypeClock:
+		return caps.SupportsPersistentReasoning(defaultSupportsAstraFeature(provider, caps.Model()))
 	}
 	return false
 }
@@ -1716,6 +1748,8 @@ func vertexServesToolType(t schemas.ResponsesToolType, caps schemas.ModelCaps) b
 		return caps.SupportsProgrammaticToolCalling(false)
 	case schemas.ResponsesToolTypeVideoRead:
 		return caps.SupportsVideoRead(false)
+	case schemas.ResponsesToolTypeClock:
+		return caps.SupportsPersistentReasoning(false)
 	}
 	return false
 }

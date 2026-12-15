@@ -2225,6 +2225,11 @@ func HandleOpenAIResponsesRequest(
 	if dropped, ok := ctx.Value(schemas.BifrostContextKeyDroppedUnsupportedTools).([]string); ok && len(dropped) > 0 {
 		response.ExtraFields.DroppedUnsupportedTools = dropped
 	}
+	// And the parameters it dropped (x-bifrost-dropped-compat-params); the compat plugin, when
+	// enabled, reports the same list, since it appends to this context key too.
+	if dropped, ok := ctx.Value(schemas.BifrostContextKeyCompatDroppedParams).([]string); ok && len(dropped) > 0 {
+		response.ExtraFields.DroppedCompatPluginParams = dropped
+	}
 
 	// Set raw request if enabled
 	if sendBackRawRequest {
