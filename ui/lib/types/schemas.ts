@@ -596,6 +596,40 @@ export function clientCredentialsResendRequired(
 	return undefined;
 }
 
+// The per_user_oauth fields perUserOAuthSecretResendRequired compares.
+interface PerUserOAuthTarget {
+	authorization_server_metadata_url?: string;
+	authorize_url?: string;
+	token_url?: string;
+	registration_url?: string;
+	client_secret?: { value?: string; ref?: string; type?: string };
+	use_client_metadata_document?: boolean;
+}
+
+// perUserOAuthSecretResendRequired mirrors the server's rule for a per_user_oauth block: when the
+// saved block has a literal client secret (its mask) and an edit changes the metadata, authorize,
+// token or registration URL, or the agent card URL (agentCardMoved), from which endpoints left
+// empty are discovered, the edit must carry a newly entered secret or a reference, since the saved
+// secret was never sent to the new destination. The mask or no secret at all is refused then; a
+// block saved without a secret, or with a reference, needs none, and neither does an edit that
+// switches to the client metadata document, which carries no secret.
+export function perUserOAuthSecretResendRequired(
+	saved: PerUserOAuthTarget | undefined,
+	edited: PerUserOAuthTarget | undefined,
+	agentCardMoved = false,
+): boolean {
+	if (!saved || !edited || edited.use_client_metadata_document || !isSavedLiteral(saved.client_secret)) return false;
+	if (isSecretVarSet(edited.client_secret) && !isSavedLiteral(edited.client_secret)) return false;
+	const same = (a?: string, b?: string) => (a ?? "").trim() === (b ?? "").trim();
+	return (
+		agentCardMoved ||
+		!same(saved.authorization_server_metadata_url, edited.authorization_server_metadata_url) ||
+		!same(saved.authorize_url, edited.authorize_url) ||
+		!same(saved.token_url, edited.token_url) ||
+		!same(saved.registration_url, edited.registration_url)
+	);
+}
+
 // oauthKeyConfigComplete reports whether the block carries a usable credential for its grant.
 // It is the check the outer key schema uses to decide whether an empty key value is fine.
 export const oauthKeyConfigComplete = (data: Record<string, unknown> | undefined): boolean => {
@@ -2281,6 +2315,35 @@ export const agentTokenExchangeFormSchema = z
 		});
 	});
 export type AgentTokenExchangeForm = z.infer<typeof agentTokenExchangeFormSchema>;
+
+// Agent per_user_oauth runtime auth: every endpoint is optional (discovered
+// from the agent's card or metadata when empty); a secret needs a client ID.
+export const agentPerUserOAuthFormSchema = z
+	.object({
+		per_user_oauth: z.object({
+			authorization_server_metadata_url: httpUrlOrEmpty(msg("validation.mustBeAValidHttpOrHttpsUrl")),
+			authorize_url: httpUrlOrEmpty(msg("validation.mustBeAValidHttpOrHttpsUrl")),
+			token_url: httpUrlOrEmpty(msg("validation.mustBeAValidHttpOrHttpsUrl")),
+			registration_url: httpUrlOrEmpty(msg("validation.mustBeAValidHttpOrHttpsUrl")),
+			resource: httpUrlOrEmpty(msg("validation.mustBeAValidHttpOrHttpsUrl")),
+			client_id: secretVarSchema.optional(),
+			client_secret: secretVarSchema.optional(),
+			use_client_metadata_document: z.boolean().optional(),
+		}),
+	})
+	.superRefine(({ per_user_oauth: config }, ctx) => {
+		// With the client metadata document, the client fields are not sent.
+		if (config.use_client_metadata_document) return;
+		const hasSecret = !!(config.client_secret?.value || config.client_secret?.ref);
+		const hasClientID = !!(config.client_id?.value || config.client_id?.ref);
+		if (!hasSecret || hasClientID) return;
+		ctx.addIssue({
+			code: "custom",
+			path: ["per_user_oauth", "client_id"],
+			message: i18n.t("agentGateway.authFields.perUserOAuthClientIdRequired", { ns: "observability" }),
+		});
+	});
+export type AgentPerUserOAuthForm = z.infer<typeof agentPerUserOAuthFormSchema>;
 
 // MCP Client update schema
 // Mirrors the server's MaxMCPClientDescriptionLength: the description is one line of at most this many characters.
