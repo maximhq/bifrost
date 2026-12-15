@@ -177,6 +177,12 @@
 		"fiscalYearStarts": "Geschäftsjahr beginnt",
 		"nextReset": "Nächster Reset am <date>{{reset}}</date>. Das aktuelle Quartal endet am {{end}}."
 	},
+	"authScheme": {
+		"label": "Authentifizierungsschema",
+		"raw": "Roh",
+		"token": "Token",
+		"refSentAsIs": "Referenzen werden unverändert gesendet, daher muss der referenzierte Wert das Schema enthalten (z. B. \"Bearer <token>\")."
+	},
 	"headersTable": {
 		"headerName": "Header-Name",
 		"headerValue": "Header-Wert",

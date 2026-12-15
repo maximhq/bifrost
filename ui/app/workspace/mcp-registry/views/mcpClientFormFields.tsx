@@ -1402,6 +1402,7 @@ export function MCPClientFormFields({ form, satellites, headersValidationError, 
 									fixedKeys={stdioEnvKeys}
 									keyPlaceholder="API_KEY"
 									valuePlaceholder={t("registry.form.envValuePlaceholder")}
+									authSchemes={false}
 									label=""
 								/>
 							</div>

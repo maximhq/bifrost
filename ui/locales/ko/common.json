@@ -177,6 +177,12 @@
 		"fiscalYearStarts": "회계연도 시작",
 		"nextReset": "다음 초기화: <date>{{reset}}</date>. 현재 분기는 {{end}}에 끝나요."
 	},
+	"authScheme": {
+		"label": "인증 스킴",
+		"raw": "원시",
+		"token": "토큰",
+		"refSentAsIs": "참조는 그대로 전송되므로 참조된 값에 스킴이 포함되어야 합니다(예: \"Bearer <token>\")."
+	},
 	"headersTable": {
 		"headerName": "헤더 이름",
 		"headerValue": "헤더 값",
