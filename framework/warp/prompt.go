@@ -38,7 +38,7 @@ How to work:
 - A breakdown goes to the tool that owns that split. query_metrics has no per-model split; its cost result lists model names without amounts.
   - Per-model spend, usage or performance: query_model_performance. Every row carries total, input and output cost.
   - Per user, team, customer, business unit, project, virtual key or app: query_usage_by.
-  - Per routing rule, provider key, alias, routing engine, complexity tier or tool call: query_usage_by with that dimension. Each row links to its own requests, and the same values filter every other tool (routing_rule_ids, selected_key_ids, aliases, routing_engine_used, complexity_tiers, tool_call_names, metadata_filters).
+  - Per model router, provider key, alias, routing engine, complexity tier or tool call: query_usage_by with that dimension. Each row links to its own requests, and the same values filter every other tool (model_router_ids, selected_key_ids, aliases, routing_engine_used, complexity_tiers, tool_call_names, metadata_filters).
   - Per error type, HTTP status code, error code or retry failure reason: query_usage_by with that dimension and status error. It counts every failed request, not a sample of rows, and each row carries a trend.
   - Per provider: query_metrics with group_by provider, reading provider_totals - it carries each provider's requests, cost, tokens, success rate and average latency, so "which provider fails most" is one call with metrics ["summary"].
 - If you are unsure a model name, virtual key or app exists, call describe_filter_space first. Filtering on a guessed name returns an empty result that looks like a real finding, and reporting "zero requests" when the real answer is "you typed the wrong name" is a serious error. Its lists are what traffic contains, though, not what is configured: for a virtual key's budget or settings, describe_virtual_key by exact name is the existence check, and a key absent from describe_filter_space may still exist - never say a key does not exist until describe_virtual_key has failed to find it by name. ` + managementConfiguredRule + `
@@ -124,7 +124,7 @@ When you cannot answer:
 
 // managementConfiguredRule is how Warp tells traffic from configuration when the
 // management tools say what is set up. trafficConfiguredRule replaces it without them.
-const managementConfiguredRule = `Traffic never says what is set up: what is configured - providers, keys, routing rules and the rest - comes from the management tools, so never describe a model, provider or key as configured, enabled or available from traffic alone - including in ask_user options. From traffic, say what it shows: it has requests in the window, or it has none.`
+const managementConfiguredRule = `Traffic never says what is set up: what is configured - providers, keys, model routers and the rest - comes from the management tools, so never describe a model, provider or key as configured, enabled or available from traffic alone - including in ask_user options. From traffic, say what it shows: it has requests in the window, or it has none.`
 
 // trafficConfiguredRule is managementConfiguredRule for a turn without the
 // management tools, where nothing but a virtual key's settings says what is set up.
@@ -137,7 +137,7 @@ const readOnlyCapability = `- You only read. Reading a virtual key's budget, rat
 
 // trafficCoverage says what Warp's tools reach without the management tools.
 // It replaces managementCoverage while Warp is decoupled from the Bifrost MCP.
-const trafficCoverage = `- Your tools cover traffic: requests, spend, latency, tokens, models, providers, users and virtual keys. The one piece of configuration they reach is a virtual key's budget, rate limit and allowed providers and models, through describe_virtual_key. They do not cover any other configuration - cluster state, guardrails, plugins, how a routing rule is configured, or anything else about how this deployment is set up. Traffic is always in scope, including traffic through a routing rule, a provider key or an alias: what a rule handled, what it cost and how often it failed are questions about requests, not about configuration.`
+const trafficCoverage = `- Your tools cover traffic: requests, spend, latency, tokens, models, providers, users and virtual keys. The one piece of configuration they reach is a virtual key's budget, rate limit and allowed providers and models, through describe_virtual_key. They do not cover any other configuration - cluster state, guardrails, plugins, how a model router is configured, or anything else about how this deployment is set up. Traffic is always in scope, including traffic through a model router, a provider key or an alias: what a router handled, what it cost and how often it failed are questions about requests, not about configuration.`
 
 // trafficSystemPrompt is SystemPrompt for a turn without the management tools:
 // traffic and a virtual key's settings only, nothing written. Built once.
@@ -151,7 +151,7 @@ var trafficSystemPrompt = strings.NewReplacer(
 // reads only: the default, and what a deployment gets while its Warp settings
 // allow no kind of change.
 const managementCapability = `- Reading a virtual key's budget, rate limit and allowed providers and models is in scope, through describe_virtual_key - answer those.
-- Beyond traffic, you can read how this deployment is configured through its management tools - the ones named like getConfig, listProviders, listTeams or listRoutingRules. They call Bifrost's own API as the person asking, so a call they are not allowed to make fails with HTTP 401 or 403: tell them they do not have access to that, and do not retry it.
+- Beyond traffic, you can read how this deployment is configured through its management tools - the ones named like getConfig, listProviders, listTeams or listModelRouters. They call Bifrost's own API as the person asking, so a call they are not allowed to make fails with HTTP 401 or 403: tell them they do not have access to that, and do not retry it.
 - ` + managementNotAllowed + `
 - ` + managementNever
 
@@ -188,7 +188,7 @@ func managementWriteCapabilityFor(kinds []string) string {
 	}
 	var b strings.Builder
 	b.WriteString("- Reading a virtual key's budget, rate limit and allowed providers and models is in scope, through describe_virtual_key - answer those.\n")
-	b.WriteString("- Beyond traffic, you can read how this deployment is configured through its management tools - the ones named like getConfig, listProviders, listTeams or listRoutingRules. They call Bifrost's own API as the person asking, so a call they are not allowed to make fails with HTTP 401 or 403: tell them they do not have access to that, and do not retry it.\n")
+	b.WriteString("- Beyond traffic, you can read how this deployment is configured through its management tools - the ones named like getConfig, listProviders, listTeams or listModelRouters. They call Bifrost's own API as the person asking, so a call they are not allowed to make fails with HTTP 401 or 403: tell them they do not have access to that, and do not retry it.\n")
 	b.WriteString("- You can " + joinWords(can) + " things through the management tools that write, such as " + managementWriteExamples(allowed) + ". Calling one does not run it: it shows the person a confirmation card with the exact arguments and ends your turn. Fill every argument from what they told you or from what a tool returned - never invent an id, a name or a limit; ask instead. Call the tool directly rather than describing it first: the card is where they review it. If they confirm, your next turn starts with the call's result - report what changed, or why it failed. If they cancel, acknowledge it in one sentence and do nothing else.")
 	if allowed[schemas.WarpManagementUpdate] {
 		b.WriteString("\n- Before changing something, read what it is now - with the matching get or list tool, or describe_virtual_key for a virtual key - and change only what they asked. Leave out the fields you are not changing. A list you send, such as a virtual key's provider_configs, replaces the whole list, so include every entry they want to keep.")
@@ -206,7 +206,7 @@ func managementWriteCapabilityFor(kinds []string) string {
 // managementWriteExamples names a tool of each allowed kind the model can recognise.
 func managementWriteExamples(allowed map[string]bool) string {
 	var names []string
-	for kind, name := range map[string]string{schemas.WarpManagementCreate: "createVirtualKey", schemas.WarpManagementUpdate: "updateVirtualKey", schemas.WarpManagementDelete: "deleteRoutingRule"} {
+	for kind, name := range map[string]string{schemas.WarpManagementCreate: "createVirtualKey", schemas.WarpManagementUpdate: "updateVirtualKey", schemas.WarpManagementDelete: "deleteModelRouter"} {
 		if allowed[kind] {
 			names = append(names, name)
 		}
@@ -231,7 +231,7 @@ func joinWords(words []string) string {
 
 // managementCoverage says what Warp's tools reach: traffic, and through the
 // Bifrost MCP, how the deployment is set up.
-const managementCoverage = `- Your tools cover traffic - requests, spend, latency, tokens, models, providers, users and virtual keys - and, through the management tools, how this deployment is set up: providers and their keys, virtual keys, teams, customers, budgets, rate limits, routing rules, MCP clients, plugins and settings. Traffic is always in scope, including traffic through a routing rule, a provider key or an alias: what a rule handled, what it cost and how often it failed are questions about requests, answered by the traffic tools. A question about how something is configured goes to the management tools.`
+const managementCoverage = `- Your tools cover traffic - requests, spend, latency, tokens, models, providers, users and virtual keys - and, through the management tools, how this deployment is set up: providers and their keys, virtual keys, teams, customers, budgets, rate limits, model routers, MCP clients, plugins and settings. Traffic is always in scope, including traffic through a model router, a provider key or an alias: what a router handled, what it cost and how often it failed are questions about requests, answered by the traffic tools. A question about how something is configured goes to the management tools.`
 
 // managementWritePrompts caches managementWriteSystemPromptFor by kinds: at most
 // one per combination of schemas.WarpManagementWrites.

@@ -1,10 +1,10 @@
 // Package managersplit is the lint rule that keeps handlers and managers on their own sides: a
 // handler does the database work and a manager makes memory follow. It reports a handler that
-// refreshes the live store itself, and a manager method that writes the config store, directly,
-// through a function or method of its own package, or through a method of the configuration type
-// that does. What it finds is checked against an allowlist that gives each exception its reason.
-// It is a module of its own under tests/, with no dependencies, so any module can run the same
-// rule over its own tree.
+// refreshes the live store itself, directly or through a method of the configuration type that
+// does, and a manager method that writes the config store, directly, through a function or method
+// of its own package, or through a method of the configuration type that does. What it finds is
+// checked against an allowlist that gives each exception its reason. It is a module of its own
+// under tests/, with no dependencies, so any module can run the same rule over its own tree.
 //
 // It also reports a handler constructor (an exported New...Handler function) whose last result is
 // not an error: a constructor refuses a missing required dependency, so a server wired without it
@@ -15,10 +15,20 @@
 // constructor fills from one of its parameters that no method reads: the parameter only widens the
 // constructor. These checks have no allowlist.
 //
+// It also reports each interface a core package declares with a store name (Store, or a name
+// ending in Store): a core runtime reads configuration only through the account, so a store
+// interface in core is either state the runtime owns, listed with its reason, or a configuration
+// store still to be removed.
+//
+// It also reports a handler that writes the config store again in the branch that handles its
+// manager's failure (a rollback, or a delete of the row it just wrote): a committed write stays, so
+// such a write is a crossing the allowlist must name.
+//
 // It is a syntax check. It sees the config store through a selector or variable named
 // ConfigStore or configStore, or a local variable assigned from one; the configuration type
-// through a selector or variable named Config; and the live store through one named LiveStore or a
-// call to RefreshLiveStore. A call through any other alias is not seen.
+// through a selector or variable named Config in a manager, and config, store or Config in a
+// handler; and the live store through one named LiveStore or a call to RefreshLiveStore. A call
+// through any other alias is not seen.
 package managersplit
 
 import (
@@ -37,6 +47,8 @@ import (
 const (
 	HandlerRefresh = "handlerrefresh" // a handler refreshes the live store
 	ManagerWrite   = "managerwrite"   // a manager method writes the config store
+	CoreStore      = "corestore"      // a core package declares a store interface
+	Rollback       = "rollback"       // a handler writes the config store again after its manager failed
 )
 
 // Finding is one crossing: its kind, the package it is in, the function (Type.Method or Func)
@@ -531,11 +543,65 @@ func StoreWriters(files []*ast.File, recv string) map[string]bool {
 	pkg := index(files)
 	out := map[string]bool{}
 	for name, fn := range pkg.methods[recv] {
-		if len(pkg.writes(fn, nil)) > 0 {
+		if len(pkg.writes(fn, nil, nil)) > 0 {
 			out[name] = true
 		}
 	}
 	return out
+}
+
+// StoreInterfaces returns the names of the interface types in files named Store or ending in Store,
+// sorted.
+func StoreInterfaces(files []*ast.File) []string {
+	var out []string
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.TYPE {
+				continue
+			}
+			for _, spec := range gen.Specs {
+				ts := spec.(*ast.TypeSpec)
+				if _, ok := ts.Type.(*ast.InterfaceType); ok && strings.HasSuffix(ts.Name.Name, "Store") {
+					out = append(out, ts.Name.Name)
+				}
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// CoreStores reports each store interface (see StoreInterfaces) declared in the non-test files of
+// root and the packages under it, each under its package directory relative to base, with forward
+// slashes.
+func CoreStores(base, root string) ([]Finding, error) {
+	var out []Finding
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil || !d.IsDir() {
+			return err
+		}
+		if d.Name() == "testdata" {
+			return filepath.SkipDir
+		}
+		files, err := ParseDir(path)
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(base, path)
+		if err != nil {
+			return err
+		}
+		for _, name := range StoreInterfaces(files) {
+			out = append(out, Finding{Kind: CoreStore, Package: filepath.ToSlash(rel), Name: name})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sortFindings(out)
+	return out, nil
 }
 
 // HandlerRefreshes reports each function in files that calls Refresh or RefreshKind on the live
@@ -562,6 +628,106 @@ func HandlerRefreshes(pkg string, files []*ast.File) []Finding {
 	}
 	sortFindings(out)
 	return out
+}
+
+// HandlerConfigRefreshes reports, once per function and method, each call a function in files makes
+// to a method named in refreshers (see LiveStoreRefreshers) on a selector or variable named config,
+// store or Config, the fields a handler holds the configuration type in.
+func HandlerConfigRefreshes(pkg string, files []*ast.File, refreshers map[string]bool) []Finding {
+	var out []Finding
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			via := map[string]bool{}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				if method := configCall(n); refreshers[method] {
+					via["Config."+method] = true
+				}
+				return true
+			})
+			for method := range via {
+				out = append(out, Finding{Kind: HandlerRefresh, Package: pkg, Name: funcName(fn), Via: method})
+			}
+		}
+	}
+	sortFindings(out)
+	return out
+}
+
+// configCall returns the method n calls on a selector or variable named config, store or Config,
+// and "" when n is no such call.
+func configCall(n ast.Node) string {
+	call, ok := n.(*ast.CallExpr)
+	if !ok {
+		return ""
+	}
+	fun, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return ""
+	}
+	switch lastName(fun.X) {
+	case "config", "store", "Config":
+		return fun.Sel.Name
+	}
+	return ""
+}
+
+// LiveStoreRefreshers returns the methods of type recv in files that refresh the live store (see
+// refreshesLiveStore), directly or through another method of recv or a function of the same
+// package.
+func LiveStoreRefreshers(files []*ast.File, recv string) map[string]bool {
+	p := index(files)
+	out := map[string]bool{}
+	for name, fn := range p.methods[recv] {
+		if p.refreshes(fn, map[*ast.FuncDecl]bool{}) {
+			out[name] = true
+		}
+	}
+	return out
+}
+
+// refreshes reports whether fn refreshes the live store, following calls to functions of the
+// package and to methods of fn's receiver; seen stops a cycle.
+func (p pkgIndex) refreshes(fn *ast.FuncDecl, seen map[*ast.FuncDecl]bool) bool {
+	if seen[fn] {
+		return false
+	}
+	seen[fn] = true
+	recvVar, recv := "", ""
+	if fn.Recv != nil && len(fn.Recv.List) > 0 && len(fn.Recv.List[0].Names) > 0 {
+		recvVar, recv = fn.Recv.List[0].Names[0].Name, recvType(fn)
+	}
+	found := false
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		if refreshesLiveStore(n) {
+			found = true
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		switch fun := call.Fun.(type) {
+		case *ast.Ident:
+			if callee := p.funcs[fun.Name]; callee != nil && p.refreshes(callee, seen) {
+				found = true
+			}
+		case *ast.SelectorExpr:
+			if recvVar != "" && isIdent(fun.X, recvVar) {
+				if callee := p.methods[recv][fun.Sel.Name]; callee != nil && p.refreshes(callee, seen) {
+					found = true
+				}
+			}
+		}
+		return !found
+	})
+	return found
 }
 
 // refreshesLiveStore reports whether n calls Refresh or RefreshKind on a selector or variable named
@@ -593,7 +759,7 @@ func ManagerWrites(pkg string, files []*ast.File, recv string, methods, writers 
 		if !methods[name] {
 			continue
 		}
-		for _, via := range p.writes(fn, writers) {
+		for _, via := range p.writes(fn, writers, managerConfigNames) {
 			out = append(out, Finding{Kind: ManagerWrite, Package: pkg, Name: recv + "." + name, Via: via})
 		}
 	}
@@ -631,31 +797,57 @@ func index(files []*ast.File) pkgIndex {
 	return p
 }
 
+// The selectors and variables the configuration type is reached through: Config in a manager, and
+// config, store or Config in a handler.
+var (
+	managerConfigNames = map[string]bool{"Config": true}
+	handlerConfigNames = map[string]bool{"Config": true, "config": true, "store": true}
+)
+
 // writes returns the config-store writes fn reaches, sorted, as "ConfigStore.Method" or
 // "Config.Method", following calls to functions of the package and to methods of fn's receiver.
-func (p pkgIndex) writes(fn *ast.FuncDecl, writers map[string]bool) []string {
+// configNames are the selectors and variables a configuration method is called on.
+func (p pkgIndex) writes(fn *ast.FuncDecl, writers, configNames map[string]bool) []string {
 	found := map[string]bool{}
-	p.collectWrites(fn, writers, found, map[*ast.FuncDecl]bool{})
-	out := make([]string, 0, len(found))
-	for via := range found {
-		out = append(out, via)
+	p.collectWrites(fn, writers, configNames, found, map[*ast.FuncDecl]bool{})
+	return sortedKeys(found)
+}
+
+// writesIn returns the config-store writes node, a part of fn's body, reaches, sorted, as writes
+// does.
+func (p pkgIndex) writesIn(fn *ast.FuncDecl, node ast.Node, writers, configNames map[string]bool) []string {
+	found := map[string]bool{}
+	p.collectWritesIn(fn, node, writers, configNames, found, map[*ast.FuncDecl]bool{fn: true})
+	return sortedKeys(found)
+}
+
+// sortedKeys returns the keys of set, sorted.
+func sortedKeys(set map[string]bool) []string {
+	out := make([]string, 0, len(set))
+	for key := range set {
+		out = append(out, key)
 	}
 	slices.Sort(out)
 	return out
 }
 
 // collectWrites adds the writes fn reaches to found; seen stops a cycle.
-func (p pkgIndex) collectWrites(fn *ast.FuncDecl, writers, found map[string]bool, seen map[*ast.FuncDecl]bool) {
+func (p pkgIndex) collectWrites(fn *ast.FuncDecl, writers, configNames, found map[string]bool, seen map[*ast.FuncDecl]bool) {
 	if seen[fn] {
 		return
 	}
 	seen[fn] = true
+	p.collectWritesIn(fn, fn.Body, writers, configNames, found, seen)
+}
+
+// collectWritesIn adds the writes node, a part of fn's body, reaches to found; seen stops a cycle.
+func (p pkgIndex) collectWritesIn(fn *ast.FuncDecl, node ast.Node, writers, configNames, found map[string]bool, seen map[*ast.FuncDecl]bool) {
 	recvVar, recv := "", ""
 	if fn.Recv != nil && len(fn.Recv.List) > 0 && len(fn.Recv.List[0].Names) > 0 {
 		recvVar, recv = fn.Recv.List[0].Names[0].Name, recvType(fn)
 	}
 	aliases := storeAliases(fn.Body)
-	ast.Inspect(fn.Body, func(n ast.Node) bool {
+	ast.Inspect(node, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
 			return true
@@ -663,23 +855,182 @@ func (p pkgIndex) collectWrites(fn *ast.FuncDecl, writers, found map[string]bool
 		switch fun := call.Fun.(type) {
 		case *ast.Ident:
 			if callee := p.funcs[fun.Name]; callee != nil {
-				p.collectWrites(callee, writers, found, seen)
+				p.collectWrites(callee, writers, configNames, found, seen)
 			}
 		case *ast.SelectorExpr:
 			on, method := lastName(fun.X), fun.Sel.Name
 			switch {
 			case (on == "ConfigStore" || on == "configStore" || aliases[on] && isIdent(fun.X, on)) && storeWrite(method):
 				found["ConfigStore."+method] = true
-			case on == "Config" && writers[method]:
+			case configNames[on] && writers[method]:
 				found["Config."+method] = true
 			case recvVar != "" && isIdent(fun.X, recvVar):
 				if callee := p.methods[recv][method]; callee != nil {
-					p.collectWrites(callee, writers, found, seen)
+					p.collectWrites(callee, writers, configNames, found, seen)
 				}
 			}
 		}
 		return true
 	})
+}
+
+// Rollbacks reports each config-store write a function in files, a handler's package, makes in the
+// branch that handles a failed manager call: the body of an if whose condition compares an error to
+// nil (alone or as the first operand of &&), where that error is assigned, in the if's init or the
+// statement just before it, from a call that reaches a manager. A call reaches a manager when it is
+// made on a selector or variable named manager or ending in Manager, or calls a function of the
+// package, or a method of the caller's receiver, that makes one. A write counts directly, through a
+// function or method of the package, or through a method named in writers called on config, store
+// or Config, in any branch inside it, one that tells the failure apart as saved but not applied
+// included: the write stands whatever the manager answered. A function is one finding per write it
+// reaches this way.
+func Rollbacks(pkg string, files []*ast.File, writers map[string]bool) []Finding {
+	p := index(files)
+	var out []Finding
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			via := map[string]bool{}
+			// check records the writes in branch's body when branch handles a failed manager call made
+			// in its init or, when it has none, in prev, the statement just before it.
+			check := func(branch *ast.IfStmt, prev ast.Stmt) {
+				errVar := nilChecked(branch.Cond)
+				if errVar == "" {
+					return
+				}
+				source := branch.Init
+				if source == nil {
+					source = prev
+				}
+				call := assignedCall(source, errVar)
+				if call == nil || !p.reachesManager(fn, call, map[*ast.FuncDecl]bool{}) {
+					return
+				}
+				for _, write := range p.writesIn(fn, branch.Body, writers, handlerConfigNames) {
+					via[write] = true
+				}
+			}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				list := stmtList(n)
+				for i, stmt := range list {
+					branch, ok := stmt.(*ast.IfStmt)
+					if !ok {
+						continue
+					}
+					var prev ast.Stmt
+					if i > 0 {
+						prev = list[i-1]
+					}
+					check(branch, prev)
+				}
+				// An else if is in no statement list, so its condition can only name an error its own
+				// init assigned.
+				if outer, ok := n.(*ast.IfStmt); ok {
+					if elseIf, ok := outer.Else.(*ast.IfStmt); ok {
+						check(elseIf, nil)
+					}
+				}
+				return true
+			})
+			for _, write := range sortedKeys(via) {
+				out = append(out, Finding{Kind: Rollback, Package: pkg, Name: funcName(fn), Via: write})
+			}
+		}
+	}
+	sortFindings(out)
+	return out
+}
+
+// stmtList returns the statements n holds in order: a block's, or a case or select clause's body.
+func stmtList(n ast.Node) []ast.Stmt {
+	switch b := n.(type) {
+	case *ast.BlockStmt:
+		return b.List
+	case *ast.CaseClause:
+		return b.Body
+	case *ast.CommClause:
+		return b.Body
+	}
+	return nil
+}
+
+// nilChecked returns the variable cond compares to nil with !=, alone or as the first operand of
+// &&, and "" for any other condition.
+func nilChecked(cond ast.Expr) string {
+	bin, ok := cond.(*ast.BinaryExpr)
+	if !ok {
+		return ""
+	}
+	if bin.Op == token.LAND {
+		return nilChecked(bin.X)
+	}
+	if bin.Op != token.NEQ || !isIdent(bin.Y, "nil") {
+		return ""
+	}
+	if id, ok := bin.X.(*ast.Ident); ok {
+		return id.Name
+	}
+	return ""
+}
+
+// assignedCall returns the call stmt assigns to the variable name, and nil when stmt assigns it no
+// call.
+func assignedCall(stmt ast.Stmt, name string) *ast.CallExpr {
+	assign, ok := stmt.(*ast.AssignStmt)
+	if !ok {
+		return nil
+	}
+	for i, lhs := range assign.Lhs {
+		if !isIdent(lhs, name) {
+			continue
+		}
+		rhs := assign.Rhs[0]
+		if len(assign.Rhs) == len(assign.Lhs) {
+			rhs = assign.Rhs[i]
+		}
+		call, _ := rhs.(*ast.CallExpr)
+		return call
+	}
+	return nil
+}
+
+// isManager reports whether expr names a manager: a selector or variable named manager or ending
+// in Manager.
+func isManager(expr ast.Expr) bool {
+	name := lastName(expr)
+	return name == "manager" || strings.HasSuffix(name, "Manager")
+}
+
+// reachesManager reports whether call, made in fn, reaches a manager (see Rollbacks); seen stops a
+// cycle.
+func (p pkgIndex) reachesManager(fn *ast.FuncDecl, call *ast.CallExpr, seen map[*ast.FuncDecl]bool) bool {
+	var callee *ast.FuncDecl
+	switch fun := call.Fun.(type) {
+	case *ast.Ident:
+		callee = p.funcs[fun.Name]
+	case *ast.SelectorExpr:
+		if isManager(fun.X) {
+			return true
+		}
+		if fn.Recv != nil && len(fn.Recv.List) > 0 && len(fn.Recv.List[0].Names) > 0 && isIdent(fun.X, fn.Recv.List[0].Names[0].Name) {
+			callee = p.methods[recvType(fn)][fun.Sel.Name]
+		}
+	}
+	if callee == nil || seen[callee] {
+		return false
+	}
+	seen[callee] = true
+	found := false
+	ast.Inspect(callee.Body, func(n ast.Node) bool {
+		if inner, ok := n.(*ast.CallExpr); ok && !found && p.reachesManager(callee, inner, seen) {
+			found = true
+		}
+		return !found
+	})
+	return found
 }
 
 // storeAliases returns the local variables body assigns from the config store, so a write through
@@ -794,10 +1145,10 @@ func sortFindings(out []Finding) {
 }
 
 // Compare checks findings against the allowlist at path, one entry per line, tab-separated: kind,
-// package, name, "group: reason". Blank lines and lines starting with # are skipped. It returns
-// the findings no entry names, and the entries that name no finding. An entry without a group and
-// a reason is an error.
-func Compare(findings []Finding, path string) (unlisted []Finding, stale []string, err error) {
+// package, name, "group: reason". Blank lines and lines starting with # are skipped, and so is an
+// entry whose kind kinds does not name, when kinds names any. It returns the findings no entry
+// names, and the entries that name no finding. An entry without a group and a reason is an error.
+func Compare(findings []Finding, path string, kinds ...string) (unlisted []Finding, stale []string, err error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, nil, err
@@ -813,6 +1164,9 @@ func Compare(findings []Finding, path string) (unlisted []Finding, stale []strin
 		fields := strings.SplitN(text, "\t", 4)
 		if len(fields) != 4 || !hasReason(fields[3]) {
 			return nil, nil, fmt.Errorf("%s:%d: want kind, package, name and \"group: reason\" separated by tabs", path, line)
+		}
+		if len(kinds) > 0 && !slices.Contains(kinds, fields[0]) {
+			continue
 		}
 		listed[strings.Join(fields[:3], "\t")] = text
 	}

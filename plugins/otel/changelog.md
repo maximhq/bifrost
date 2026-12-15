@@ -1,2 +1,3 @@
 - fix: report partial OTLP trace rejections over HTTP and gRPC [@wsj040303](https://github.com/wsj040303)
 - refactor: `OtelPlugin.ExportStats()` is now keyed by profile index (`map[int]`) instead of `collector_url` (`map[string]`) and includes `RejectedSpans` and `PartialExports` [@wsj040303](https://github.com/wsj040303)
+- [feat]: expose trace export failures and circuit-breaker skips as OTLP counters [@Constantine3](https://github.com/Constantine3)
