@@ -451,6 +451,19 @@
                           "finish_reason": {
                             "type": "string"
                           },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
+                          },
                           "log_probs": {
                             "type": "object",
                             "properties": {
@@ -837,6 +850,19 @@
                           },
                           "finish_reason": {
                             "type": "string"
+                          },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -12457,6 +12483,19 @@
                           "finish_reason": {
                             "type": "string"
                           },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
+                          },
                           "log_probs": {
                             "type": "object",
                             "properties": {
@@ -12780,6 +12819,19 @@
                           "finish_reason": {
                             "type": "string"
                           },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
+                          },
                           "log_probs": {
                             "type": "object",
                             "properties": {
@@ -13082,6 +13134,19 @@
                           },
                           "finish_reason": {
                             "type": "string"
+                          },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -13400,6 +13465,19 @@
                           },
                           "finish_reason": {
                             "type": "string"
+                          },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -29045,6 +29123,19 @@
                           "finish_reason": {
                             "type": "string"
                           },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
+                          },
                           "log_probs": {
                             "type": "object",
                             "properties": {
@@ -30515,6 +30606,19 @@
                           "finish_reason": {
                             "type": "string"
                           },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
+                          },
                           "log_probs": {
                             "type": "object",
                             "properties": {
@@ -30814,6 +30918,19 @@
                           },
                           "finish_reason": {
                             "type": "string"
+                          },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -33613,6 +33730,19 @@
                           "finish_reason": {
                             "type": "string"
                           },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
+                          },
                           "log_probs": {
                             "type": "object",
                             "properties": {
@@ -33912,6 +34042,19 @@
                           },
                           "finish_reason": {
                             "type": "string"
+                          },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -36822,6 +36965,19 @@
                           "finish_reason": {
                             "type": "string"
                           },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
+                          },
                           "log_probs": {
                             "type": "object",
                             "properties": {
@@ -37121,6 +37277,19 @@
                           },
                           "finish_reason": {
                             "type": "string"
+                          },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -138375,6 +138544,19 @@
                 "finish_reason": {
                   "type": "string"
                 },
+                "stop_sequence": {
+                  "type": "string",
+                  "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                },
+                "stop_details": {
+                  "$ref": "#/components/schemas/ResponsesStopDetails",
+                  "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                },
+                "stop": {
+                  "type": "string",
+                  "deprecated": true,
+                  "description": "Deprecated; use stop_sequence. Removed in the next release."
+                },
                 "log_probs": {
                   "type": "object",
                   "properties": {
@@ -138998,6 +139180,19 @@
                 },
                 "finish_reason": {
                   "type": "string"
+                },
+                "stop_sequence": {
+                  "type": "string",
+                  "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                },
+                "stop_details": {
+                  "$ref": "#/components/schemas/ResponsesStopDetails",
+                  "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                },
+                "stop": {
+                  "type": "string",
+                  "deprecated": true,
+                  "description": "Deprecated; use stop_sequence. Removed in the next release."
                 },
                 "log_probs": {
                   "type": "object",
@@ -140817,7 +141012,15 @@
             ]
           },
           "stop_reason": {
-            "type": "string"
+            "type": "string",
+            "description": "Why the model stopped, in finish_reason terms (stop, length, tool_calls, ...). Not in OpenAI's spec."
+          },
+          "stop_sequence": {
+            "type": "string",
+            "description": "The custom stop sequence that ended generation, when the provider reports it. stop_reason is \"stop\"."
+          },
+          "stop_details": {
+            "$ref": "#/components/schemas/ResponsesStopDetails"
           },
           "store": {
             "type": "boolean"
@@ -141229,6 +141432,39 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "ResponsesStopDetails": {
+        "type": "object",
+        "description": "Refusal detail reported by Anthropic models when the model declines to answer.",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "Always \"refusal\"."
+          },
+          "category": {
+            "type": "string",
+            "description": "Refusal category, when the refusal maps to a named one."
+          },
+          "explanation": {
+            "type": "string",
+            "description": "Human-readable reason for the refusal."
+          },
+          "recommended_model": {
+            "type": "string",
+            "description": "A model to retry with directly when a fallback attempt was skipped."
+          },
+          "fallback_credit_token": {
+            "type": "string",
+            "description": "One-time credit redeemable on a manual retry, when one was minted."
+          },
+          "fallback_has_prefill_claim": {
+            "type": "boolean",
+            "description": "How to shape a retry. true means append an assistant message echoing the refused content; false means resend the original body unchanged. Absent means unknown (some hosts do not send it yet), so do not treat it as false and try the append shape first."
           }
         }
       },
