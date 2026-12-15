@@ -753,7 +753,7 @@ CustomProviderConfig:
         usage-only chunk is not dropped. A silent upstream then ends the stream on
         network_config.stream_idle_timeout_in_seconds.
     base_provider_type:
-      $ref: '../../schemas/inference/common.yaml#/ModelProvider'
+      $ref: '../../schemas/inference/common.yaml#/CustomProviderBaseType'
     allowed_requests:
       $ref: '#/AllowedRequests'
     request_path_overrides:

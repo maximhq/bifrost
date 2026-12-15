@@ -379241,7 +379241,7 @@
       "description": "NEAR AI Cloud is an OpenAI-compatible provider at https://cloud-api.near.ai with Bearer auth. Bifrost routes:\n\n  chat / chat streaming / tools  -> /v1/chat/completions\n  text completions               -> /v1/completions\n  Responses + streaming          -> /v1/chat/completions (converted; NEAR AI's /v1/responses is not OpenAI wire-compatible)\n  embeddings                     -> /v1/embeddings\n  list models                    -> /v1/models\n\nThe Responses case reads raw_request back and requires a chat-shaped body (messages, no input), so a regression to NEAR AI's non-compatible /v1/responses fails it. Rerank, images and transcription are served by NEAR AI but not routed by Bifrost yet; they return unsupported_operation and are pinned by Go unit tests instead.",
       "item": [
         {
-          "name": "nearai/z-ai/glm-5.3-flash /v1/chat/completions",
+          "name": "nearai/z-ai/glm-5.3-flash /v1/chat/completions - #8750",
           "event": [
             {
               "listen": "test",
@@ -379285,7 +379285,7 @@
           }
         },
         {
-          "name": "nearai/z-ai/glm-5.3-flash /v1/chat/completions streaming",
+          "name": "nearai/z-ai/glm-5.3-flash /v1/chat/completions streaming - #8750",
           "event": [
             {
               "listen": "test",
@@ -379329,7 +379329,7 @@
           }
         },
         {
-          "name": "nearai/z-ai/glm-5.3-flash /v1/chat/completions tool call",
+          "name": "nearai/z-ai/glm-5.3-flash /v1/chat/completions tool call - #8750",
           "event": [
             {
               "listen": "test",
@@ -379373,7 +379373,7 @@
           }
         },
         {
-          "name": "nearai/Qwen/Qwen3.8-27B /v1/completions text completion",
+          "name": "nearai/Qwen/Qwen3.8-27B /v1/completions text completion - #8750",
           "event": [
             {
               "listen": "test",
@@ -379416,7 +379416,7 @@
           }
         },
         {
-          "name": "nearai/z-ai/glm-5.3-flash /v1/responses through chat",
+          "name": "nearai/z-ai/glm-5.3-flash /v1/responses through chat - #8750",
           "event": [
             {
               "listen": "test",
@@ -379470,7 +379470,7 @@
           }
         },
         {
-          "name": "nearai/z-ai/glm-5.3-flash /v1/responses streaming through chat",
+          "name": "nearai/z-ai/glm-5.3-flash /v1/responses streaming through chat - #8750",
           "event": [
             {
               "listen": "test",
@@ -379512,7 +379512,7 @@
           }
         },
         {
-          "name": "nearai/Qwen/Qwen3-Embedding-0.6B /v1/embeddings",
+          "name": "nearai/Qwen/Qwen3-Embedding-0.6B /v1/embeddings - #8750",
           "event": [
             {
               "listen": "test",
@@ -379555,7 +379555,7 @@
           }
         },
         {
-          "name": "nearai /v1/models lists chat and embedding models",
+          "name": "nearai /v1/models lists chat and embedding models - #8750",
           "event": [
             {
               "listen": "test",
@@ -379595,20 +379595,25 @@
           }
         },
         {
-          "name": "[EXPECT-4XX] nearai/does-not-exist/model /v1/chat/completions unknown model surfaces the upstream error",
+          "name": "[EXPECT-400] nearai/does-not-exist/model /v1/chat/completions unknown model surfaces the upstream error - #8750",
           "event": [
             {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('nearai unknown model is reported as a client error carrying the upstream message', function () {",
+                  "// NEAR AI answers an unknown model with HTTP 400, type invalid_request_error, param model,",
+                  "// and a message naming the model. Anything else (401/402 auth or credits, 429, 5xx, a",
+                  "// different 4xx) means the case did not reach the unknown-model path, so it fails.",
+                  "pm.test('nearai unknown model is a 400 that names the model', function () {",
                   "  var body = pm.response.text() || '';",
-                  "  pm.expect(pm.response.code, 'expected a 4xx for an unknown model; got: ' + body).to.be.within(400, 499);",
+                  "  pm.expect(pm.response.code, 'expected HTTP 400 for an unknown model; got ' + pm.response.code + ': ' + body).to.equal(400);",
                   "  var json = {};",
                   "  try { json = pm.response.json() || {}; } catch (e) { json = {}; }",
                   "  var message = (json.error || {}).message;",
-                  "  pm.expect(message, 'the NEAR AI error message was not surfaced: ' + body).to.be.a('string').that.is.not.empty;",
+                  "  pm.expect(message, 'the NEAR AI error message was not surfaced: ' + body).to.be.a('string');",
+                  "  pm.expect(message, 'the error does not name the unknown model: ' + body).to.include('does-not-exist/model');",
+                  "  pm.expect(message.toLowerCase(), 'the error is not a model-not-found error: ' + body).to.include('not found');",
                   "});"
                 ]
               }

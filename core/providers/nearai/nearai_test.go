@@ -423,17 +423,43 @@ func TestResponsesFallback_RawRequestModeSendsChatBody(t *testing.T) {
 
 func TestChatCompletion_SurfacesNearAIErrorEnvelope(t *testing.T) {
 	t.Parallel()
-	server, _ := newJSONServer(t, http.StatusUnauthorized, `{"error":{"message":"Invalid API key","type":"invalid_api_key","param":null,"code":null}}`)
+	cases := []struct {
+		name    string
+		status  int
+		body    string
+		message string
+	}{
+		{
+			name:    "invalid key",
+			status:  http.StatusUnauthorized,
+			body:    `{"error":{"message":"Invalid API key","type":"invalid_api_key","param":null,"code":null}}`,
+			message: "Invalid API key",
+		},
+		{
+			// The body NEAR AI Cloud returns for a model it does not serve; the provider
+			// harness's unknown-model case expects this 400 and message through Bifrost.
+			name:    "unknown model",
+			status:  http.StatusBadRequest,
+			body:    `{"error":{"message":"Model 'does-not-exist/model' not found. It's not a valid model name or alias.","type":"invalid_request_error","param":"model","code":null}}`,
+			message: "Model 'does-not-exist/model' not found. It's not a valid model name or alias.",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			server, _ := newJSONServer(t, tc.status, tc.body)
 
-	_, bifrostErr := newTestProvider(t, server.URL).ChatCompletion(newTestContext(), newTestKey(), newChatRequest())
-	if bifrostErr == nil || bifrostErr.Error == nil {
-		t.Fatal("expected an error")
-	}
-	if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusUnauthorized {
-		t.Errorf("status = %v, want 401", bifrostErr.StatusCode)
-	}
-	if bifrostErr.Error.Message != "Invalid API key" {
-		t.Errorf("message = %q, want %q", bifrostErr.Error.Message, "Invalid API key")
+			_, bifrostErr := newTestProvider(t, server.URL).ChatCompletion(newTestContext(), newTestKey(), newChatRequest())
+			if bifrostErr == nil || bifrostErr.Error == nil {
+				t.Fatal("expected an error")
+			}
+			if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != tc.status {
+				t.Errorf("status = %v, want %d", bifrostErr.StatusCode, tc.status)
+			}
+			if bifrostErr.Error.Message != tc.message {
+				t.Errorf("message = %q, want %q", bifrostErr.Error.Message, tc.message)
+			}
+		})
 	}
 }
 

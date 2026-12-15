@@ -46,6 +46,22 @@ ModelProvider:
     - soniox
     - nearai
 
+CustomProviderBaseType:
+  type: string
+  description: >-
+    Provider a custom provider extends: its request format and handlers. Only the
+    providers in schemas.SupportedBaseProviders (core/schemas/bifrost.go) can be a
+    base; any other value is rejected with HTTP 400.
+  enum:
+    - anthropic
+    - bedrock
+    - cohere
+    - gemini
+    - openai
+    - huggingface
+    - replicate
+    - typesafe
+
 Fallback:
   type: object
   description: Fallback model configuration
