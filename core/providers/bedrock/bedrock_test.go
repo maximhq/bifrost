@@ -3963,15 +3963,26 @@ func TestToolCallDeduplication(t *testing.T) {
 // for the Bedrock Converse API.
 func TestAnthropicReasoningConfigUsesThinkingField(t *testing.T) {
 	tests := []struct {
-		name                     string
-		model                    string
-		effort                   *string
-		maxTokens                *int
-		expectedFieldName        string
-		expectedType             string
-		expectBudgetTokens       bool
-		expectNoOutputConfig     bool
-		expectOutputConfigEffort string // expected effort value in output_config (empty string means no output_config expected)
+		name                      string
+		model                     string
+		effort                    *string
+		maxTokens                 *int
+		display                   *string
+		temperature               *float64
+		topK                      *int
+		extraParams               map[string]any
+		toolChoice                *string // declares a function tool and sets this choice
+		enabled                   *bool
+		reasoningType             *string
+		syntheticStructuredOutput bool // response_format through the bf_so_* tool
+		expectedFieldName         string
+		expectDisplay             string
+		expectToolChoiceAny       bool
+		expectPinnedTool          bool
+		expectedType              string
+		expectBudgetTokens        bool
+		expectNoOutputConfig      bool
+		expectOutputConfigEffort  string // expected effort value in output_config (empty string means no output_config expected)
 	}{
 		{
 			name:                     "Opus4.6_AdaptiveThinking_UsesThinkingField",
@@ -4011,6 +4022,197 @@ func TestAnthropicReasoningConfigUsesThinkingField(t *testing.T) {
 			expectNoOutputConfig: true,
 		},
 		{
+			// No effort is sent, so the model keeps its own default effort.
+			name:                 "Opus5.5_DisplayOnly_AdaptiveWithoutEffort",
+			model:                "eu.anthropic.claude-opus-5-5",
+			display:              schemas.Ptr("summarized"),
+			expectedFieldName:    "thinking",
+			expectedType:         "adaptive",
+			expectDisplay:        "summarized",
+			expectNoOutputConfig: true,
+		},
+		{
+			name:                 "Sonnet4.6_DisplayOnly_AdaptiveWithoutEffort",
+			model:                "anthropic.claude-sonnet-4-6",
+			display:              schemas.Ptr("omitted"),
+			expectedFieldName:    "thinking",
+			expectedType:         "adaptive",
+			expectDisplay:        "omitted",
+			expectNoOutputConfig: true,
+		},
+		{
+			// A model without thinking.display:"updates" gets "omitted", as on every other adaptive path.
+			name:                 "Haiku5.5_DisplayOnlyUpdates_FallsBackToOmitted",
+			model:                "eu.anthropic.claude-haiku-5-5",
+			display:              schemas.Ptr("updates"),
+			expectedFieldName:    "thinking",
+			expectedType:         "adaptive",
+			expectDisplay:        "omitted",
+			expectNoOutputConfig: true,
+		},
+		{
+			name:                 "Opus4.5_DisplayOnly_StaysDisabled",
+			model:                "anthropic.claude-opus-4-5-v1",
+			display:              schemas.Ptr("summarized"),
+			expectedFieldName:    "thinking",
+			expectedType:         "disabled",
+			expectNoOutputConfig: true,
+		},
+		{
+			// Thinking rejects changed sampling, so thinking stays as it was before
+			// display-only reasoning turned it on.
+			name:                 "Sonnet4.6_DisplayOnlyWithTemperature_StaysDisabled",
+			model:                "anthropic.claude-sonnet-4-6",
+			display:              schemas.Ptr("summarized"),
+			temperature:          schemas.Ptr(0.0),
+			expectedFieldName:    "thinking",
+			expectedType:         "disabled",
+			expectNoOutputConfig: true,
+		},
+		{
+			name:                 "Sonnet4.6_DisplayOnlyWithTemperatureOne_Adaptive",
+			model:                "anthropic.claude-sonnet-4-6",
+			display:              schemas.Ptr("summarized"),
+			temperature:          schemas.Ptr(1.0),
+			expectedFieldName:    "thinking",
+			expectedType:         "adaptive",
+			expectDisplay:        "summarized",
+			expectNoOutputConfig: true,
+		},
+		{
+			// Thinking rejects a forced tool choice too; the caller's choice is kept.
+			name:                 "Sonnet4.6_DisplayOnlyWithRequiredToolChoice_StaysDisabled",
+			model:                "anthropic.claude-sonnet-4-6",
+			display:              schemas.Ptr("summarized"),
+			toolChoice:           schemas.Ptr("required"),
+			expectedFieldName:    "thinking",
+			expectedType:         "disabled",
+			expectToolChoiceAny:  true,
+			expectNoOutputConfig: true,
+		},
+		{
+			name:                 "Sonnet4.6_DisplayOnlyWithAutoToolChoice_Adaptive",
+			model:                "anthropic.claude-sonnet-4-6",
+			display:              schemas.Ptr("summarized"),
+			toolChoice:           schemas.Ptr("auto"),
+			expectedFieldName:    "thinking",
+			expectedType:         "adaptive",
+			expectDisplay:        "summarized",
+			expectNoOutputConfig: true,
+		},
+		{
+			name:                 "Sonnet4.6_DisplayOnlyWithReasoningOff_StaysDisabled",
+			model:                "anthropic.claude-sonnet-4-6",
+			display:              schemas.Ptr("summarized"),
+			enabled:              schemas.Ptr(false),
+			expectedFieldName:    "thinking",
+			expectedType:         "disabled",
+			expectNoOutputConfig: true,
+		},
+		{
+			// Sonnet 4.6 does not take between_tools, so thinking stays off and the
+			// synthetic structured-output tool stays pinned.
+			name:                      "Sonnet4.6_BetweenToolsWithDisplay_KeepsStructuredOutputToolPinned",
+			model:                     "anthropic.claude-sonnet-4-6",
+			display:                   schemas.Ptr("summarized"),
+			reasoningType:             schemas.Ptr("between_tools"),
+			syntheticStructuredOutput: true,
+			expectedFieldName:         "thinking",
+			expectedType:              "disabled",
+			expectPinnedTool:          true,
+			expectNoOutputConfig:      true,
+		},
+		{
+			// Converse has no top_k field and drops the neutral one, so it cannot clash with thinking.
+			name:                 "Sonnet4.6_DisplayOnlyWithTopK_Adaptive",
+			model:                "anthropic.claude-sonnet-4-6",
+			display:              schemas.Ptr("summarized"),
+			topK:                 schemas.Ptr(40),
+			expectedFieldName:    "thinking",
+			expectedType:         "adaptive",
+			expectDisplay:        "summarized",
+			expectNoOutputConfig: true,
+		},
+		{
+			// additionalModelRequestFieldPaths is how a Converse request does send top_k.
+			name:                 "Sonnet4.6_DisplayOnlyWithTopKInAdditionalFields_StaysDisabled",
+			model:                "anthropic.claude-sonnet-4-6",
+			display:              schemas.Ptr("summarized"),
+			extraParams:          map[string]any{"additionalModelRequestFieldPaths": map[string]any{"top_k": 40}},
+			expectedFieldName:    "thinking",
+			expectedType:         "disabled",
+			expectNoOutputConfig: true,
+		},
+		{
+			// The field paths may also arrive as an ordered map.
+			name:                 "Sonnet4.6_DisplayOnlyWithTopKInOrderedAdditionalFields_StaysDisabled",
+			model:                "anthropic.claude-sonnet-4-6",
+			display:              schemas.Ptr("summarized"),
+			extraParams:          map[string]any{"additionalModelRequestFieldPaths": schemas.NewOrderedMapFromPairs(schemas.Pair{Key: "top_k", Value: 40})},
+			expectedFieldName:    "thinking",
+			expectedType:         "disabled",
+			expectNoOutputConfig: true,
+		},
+		{
+			// A Go SDK caller may pass the field paths as raw JSON, which the merge decodes.
+			name:                 "Sonnet4.6_DisplayOnlyWithTopKInRawAdditionalFields_StaysDisabled",
+			model:                "anthropic.claude-sonnet-4-6",
+			display:              schemas.Ptr("summarized"),
+			extraParams:          map[string]any{"additionalModelRequestFieldPaths": json.RawMessage(`{"top_k":40}`)},
+			expectedFieldName:    "thinking",
+			expectedType:         "disabled",
+			expectNoOutputConfig: true,
+		},
+		{
+			name:                      "Sonnet4.6_DisplayOnlyWithThinkingInRawAdditionalFields_KeepsStructuredOutputToolPinned",
+			model:                     "anthropic.claude-sonnet-4-6",
+			display:                   schemas.Ptr("summarized"),
+			extraParams:               map[string]any{"additionalModelRequestFieldPaths": json.RawMessage(`{"thinking":{"type":"disabled"}}`)},
+			syntheticStructuredOutput: true,
+			expectedFieldName:         "thinking",
+			expectedType:              "disabled",
+			expectPinnedTool:          true,
+			expectNoOutputConfig:      true,
+		},
+		{
+			// A thinking value in additionalModelRequestFieldPaths replaces the one the converter
+			// builds, so it is the caller's own setting and wins: thinking stays as it was and the
+			// structured-output tool stays pinned.
+			name:                      "Sonnet4.6_DisplayOnlyWithThinkingInAdditionalFields_KeepsStructuredOutputToolPinned",
+			model:                     "anthropic.claude-sonnet-4-6",
+			display:                   schemas.Ptr("summarized"),
+			extraParams:               map[string]any{"additionalModelRequestFieldPaths": map[string]any{"thinking": map[string]any{"type": "disabled"}}},
+			syntheticStructuredOutput: true,
+			expectedFieldName:         "thinking",
+			expectedType:              "disabled",
+			expectPinnedTool:          true,
+			expectNoOutputConfig:      true,
+		},
+		{
+			// Converse has no "none": only the pinned structured-output tool keeps the model off
+			// the caller's tools, so thinking stays off and the pin stays.
+			name:                      "Sonnet4.6_DisplayOnlyWithToolChoiceNone_KeepsStructuredOutputToolPinned",
+			model:                     "anthropic.claude-sonnet-4-6",
+			display:                   schemas.Ptr("summarized"),
+			toolChoice:                schemas.Ptr("none"),
+			syntheticStructuredOutput: true,
+			expectedFieldName:         "thinking",
+			expectedType:              "disabled",
+			expectPinnedTool:          true,
+			expectNoOutputConfig:      true,
+		},
+		{
+			// Without the structured-output tool there is no pin to keep.
+			name:                 "Sonnet4.6_DisplayOnlyWithToolChoiceNone_Adaptive",
+			model:                "anthropic.claude-sonnet-4-6",
+			display:              schemas.Ptr("summarized"),
+			toolChoice:           schemas.Ptr("none"),
+			expectedFieldName:    "thinking",
+			expectedType:         "adaptive",
+			expectDisplay:        "summarized",
+			expectNoOutputConfig: true,
+		},
+		{
 			name:                 "Anthropic_DisabledReasoning_UsesThinkingField",
 			model:                "anthropic.claude-3-7-sonnet-v1",
 			effort:               schemas.Ptr("none"),
@@ -4030,6 +4232,35 @@ func TestAnthropicReasoningConfigUsesThinkingField(t *testing.T) {
 			if tt.maxTokens != nil {
 				reasoning.MaxTokens = tt.maxTokens
 			}
+			reasoning.Display = tt.display
+			reasoning.Enabled = tt.enabled
+			reasoning.Type = tt.reasoningType
+			params := &schemas.ChatParameters{
+				Reasoning:   reasoning,
+				Temperature: tt.temperature,
+				TopK:        tt.topK,
+				ExtraParams: tt.extraParams,
+			}
+			if tt.toolChoice != nil {
+				params.Tools = []schemas.ChatTool{{
+					Type:     schemas.ChatToolTypeFunction,
+					Function: &schemas.ChatToolFunction{Name: "get_weather", Parameters: &schemas.ToolFunctionParameters{Type: "object"}},
+				}}
+				params.ToolChoice = &schemas.ChatToolChoice{ChatToolChoiceStr: tt.toolChoice}
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			if tt.syntheticStructuredOutput {
+				responseFormat := any(map[string]any{
+					"type": "json_schema",
+					"json_schema": map[string]any{
+						"name":   "classification",
+						"schema": map[string]any{"type": "object", "properties": map[string]any{"topic": map[string]any{"type": "string"}}},
+					},
+				})
+				params.ResponseFormat = &responseFormat
+				// The grammar-limit retry forces the synthetic tool on a model that has native structured output.
+				ctx.SetValue(schemas.BifrostContextKeyStructuredOutputGrammarRetry, schemas.StructuredOutputForceTool)
+			}
 
 			bifrostReq := &schemas.BifrostChatRequest{
 				Model: tt.model,
@@ -4041,16 +4272,25 @@ func TestAnthropicReasoningConfigUsesThinkingField(t *testing.T) {
 						},
 					},
 				},
-				Params: &schemas.ChatParameters{
-					Reasoning: reasoning,
-				},
+				Params: params,
 			}
 
-			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 			result, err := bedrock.ToBedrockChatCompletionRequest(ctx, bifrostReq)
 			require.NoError(t, err)
 			require.NotNil(t, result)
 			require.NotNil(t, result.AdditionalModelRequestFields)
+
+			if tt.expectToolChoiceAny {
+				require.NotNil(t, result.ToolConfig)
+				require.NotNil(t, result.ToolConfig.ToolChoice)
+				assert.NotNil(t, result.ToolConfig.ToolChoice.Any, "expected the caller's forced tool choice to be kept")
+			}
+			if tt.expectPinnedTool {
+				require.NotNil(t, result.ToolConfig)
+				require.NotNil(t, result.ToolConfig.ToolChoice, "expected the synthetic structured-output tool to be pinned")
+				require.NotNil(t, result.ToolConfig.ToolChoice.Tool)
+				assert.Equal(t, "bf_so_classification", result.ToolConfig.ToolChoice.Tool.Name)
+			}
 
 			// Verify the correct field name is used
 			thinkingConfig, hasThinking := result.AdditionalModelRequestFields.Get(tt.expectedFieldName)
@@ -4083,8 +4323,17 @@ func TestAnthropicReasoningConfigUsesThinkingField(t *testing.T) {
 					_, hasBudget := configMap["budget_tokens"]
 					assert.True(t, hasBudget, "expected budget_tokens in thinking config")
 				}
+				if tt.expectDisplay != "" {
+					assert.Equal(t, tt.expectDisplay, configMap["display"])
+				}
 			} else if configMap, ok := thinkingConfig.(map[string]string); ok {
 				assert.Equal(t, tt.expectedType, configMap["type"])
+			} else if configMap, ok := thinkingConfig.(*schemas.OrderedMap); ok {
+				// A caller's thinking decoded from raw JSON field paths.
+				typeValue, _ := configMap.Get("type")
+				assert.Equal(t, tt.expectedType, typeValue)
+			} else {
+				t.Errorf("unexpected thinking config type %T", thinkingConfig)
 			}
 		})
 	}
