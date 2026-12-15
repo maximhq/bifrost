@@ -1000,11 +1000,13 @@ func (m *ToolsManager) executeToolInternal(
 	ApplyParamHeaders(clientConn, &callRequest, cachedTool)
 
 	// ToolCallRetryConfig, not ConnectRetryConfig/PerCallConnectRetryConfig:
-	// unlike a bare connect, this call may not be idempotent, so it only gets
-	// a couple of quick, latency-conscious attempts. isTransientToolCallError
-	// (ToolCallRetryConfig's configured classifier) already treats
-	// auth-shaped failures as non-retryable. Those fail immediately here
-	// with zero retries and reach the isAuthFailure check below unchanged.
+	// a caller is waiting, so it only gets a couple of quick, latency-conscious
+	// attempts, and only for a tool marked read-only or idempotent, since a
+	// failed attempt may still have run the tool (toolCallRetryConfig).
+	// isTransientToolCallError, its classifier, already treats auth-shaped
+	// failures as non-retryable. Those fail immediately here with zero retries
+	// and reach the isAuthFailure check below unchanged.
+	replaySafe := toolCallReplaySafe(cachedTool)
 	toolWait := schemas.BeginUpstreamWait(ctx)
 	var toolResponse *mcp.CallToolResult
 	callErr := ExecuteWithRetry(
@@ -1014,11 +1016,16 @@ func (m *ToolsManager) executeToolInternal(
 			toolResponse, err = CallUpstreamTool(toolCtx, clientConn, callRequest, true)
 			return err
 		},
-		ToolCallRetryConfig,
+		toolCallRetryConfig(cachedTool),
 		m.logger,
 	)
 	toolWait.End()
 	if callErr != nil {
+		// The upstream may have run the tool before the failure, and Bifrost did not send it
+		// again: say so, so the caller does not read the failure as nothing having happened.
+		if !replaySafe && isTransientToolCallError(callErr) && !isUnsentToolCallError(callErr) {
+			callErr = fmt.Errorf("%w (the tool may have run; it was not retried because it is not annotated read-only or idempotent)", callErr)
+		}
 		// Set by the recovery below when it gave up because the tool budget ran
 		// out, as opposed to because the reconnect or the retry failed on its
 		// own. Only the recovery can tell those apart, so it reports it rather
@@ -1166,48 +1173,31 @@ func (m *ToolsManager) attemptCallFailureRecovery(
 ) (*mcp.CallToolResult, bool, bool) {
 	state, stateDiscovery := m.clientManager.GetClientForTool(ctx, toolName)
 
-	// Safety opt-out: a spurious retry against a destructive, non-idempotent
-	// tool could cause a real-world side effect twice. This gates only the
-	// retry; on either path the credential or connection is still healed first.
-	//
-	// Fail closed on missing hints, matching the MCP spec's own defaults
-	// (destructiveHint defaults to true, idempotentHint to false, each only
-	// meaningful when readOnlyHint is false) rather than this package's
-	// unrelated Go zero-value default of false for both: an unannotated tool
-	// is common (both hints are optional per spec) and treating it as safe
-	// to retry would auto-retry an actually-destructive tool whose server
-	// simply never set the hint.
-	retryOptedOut := false
+	// Safety opt-out: the same rule as the ordinary retry (toolCallReplaySafe),
+	// so a tool is sent again only when it is marked read-only or idempotent,
+	// both as the call was made and as the client serves it now. This gates
+	// only the retry; on either path the credential or connection is still
+	// healed first. It fails closed: a tool with no annotations, one marked only
+	// non-destructive, and one no longer in the client's discovery are not
+	// retried.
 	retryTool := cachedTool
 	if state != nil {
 		if tool, ok := stateDiscovery.GetTools()[toolName]; ok {
 			retryTool = &tool
-			readOnly := false
-			destructive := true
-			idempotent := false
-			if tool.Annotations != nil {
-				if tool.Annotations.ReadOnlyHint != nil {
-					readOnly = *tool.Annotations.ReadOnlyHint
-				}
-				if tool.Annotations.DestructiveHint != nil {
-					destructive = *tool.Annotations.DestructiveHint
-				}
-				if tool.Annotations.IdempotentHint != nil {
-					idempotent = *tool.Annotations.IdempotentHint
-				}
-			}
-			if !readOnly && destructive && !idempotent {
-				m.logger.Debug("%s Skipping auth-failure auto-retry for destructive, non-idempotent tool %s", MCPLogPrefix, toolName)
-				retryOptedOut = true
-			}
+		} else {
+			retryTool = nil
 		}
+	}
+	retryOptedOut := !toolCallReplaySafe(cachedTool) || !toolCallReplaySafe(retryTool)
+	if retryOptedOut {
+		m.logger.Debug("%s Skipping call-failure auto-retry for tool %s, which is not annotated read-only or idempotent", MCPLogPrefix, toolName)
 	}
 
 	var retryResponse *mcp.CallToolResult
 	recovered, budgetExhausted := m.recoverCall(ctx, toolName, state, executionConfig, toolExecutionTimeout, retryOptedOut,
 		func(state *schemas.MCPClientState) bool {
 			reconnectedTools := m.clientManager.GetToolsForClient(ctx, state.ExecutionConfig.ID)
-			if updated, ok := reconnectedTools[toolName]; ok {
+			if updated, ok := reconnectedTools[toolName]; ok && toolCallReplaySafe(&updated) {
 				retryTool = &updated
 				return true
 			}
