@@ -168,9 +168,16 @@ type Key struct {
 	// when no peer says true. It is stamped when core selects the key.
 	DisableContentLogging *bool               `json:"disable_content_logging,omitempty"`
 	ServiceTier           *BifrostServiceTier `json:"service_tier,omitempty"` // Tier enforced on chat and responses requests over the request's own; an alias's service_tier wins
-	ConfigHash             string                  `json:"config_hash,omitempty"`               // Hash of config.json version, used for change detection
-	Status                 KeyStatusType           `json:"status,omitempty"`                    // Status of key
-	Description            string                  `json:"description,omitempty"`               // Description of key
+	ConfigHash            string              `json:"config_hash,omitempty"`  // Hash of config.json version, used for change detection
+	Status                KeyStatusType       `json:"status,omitempty"`       // Status of key
+	Description           string              `json:"description,omitempty"`  // Description of key
+}
+
+// SupportsVLLMModel reports whether model resolves to the key's configured vLLM
+// served name. A key without a configured served name accepts any model here.
+func (key *Key) SupportsVLLMModel(model string) bool {
+	config := key.VLLMKeyConfig
+	return config == nil || config.ModelName == "" || key.Aliases.Resolve(model) == config.ModelName
 }
 
 // ModelFamily is a typed enum identifying the underlying model family of an alias target.
