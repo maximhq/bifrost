@@ -4373,102 +4373,103 @@ func (s *BifrostHTTPServer) Start() error {
 		if s.webrtcLiveHandler != nil {
 			s.webrtcLiveHandler.Close()
 		}
-		// Create shutdown context with timeout
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		// Perform graceful shutdown, bounded by shutdownCtx so an open stream cannot hold it forever
-		if err := drainHTTPServer(shutdownCtx, s.Server); err != nil {
-			logger.Error("error during graceful shutdown: %v", err)
-		} else {
-			logger.Info("server gracefully shutdown")
-		}
-		// After the server: an in-flight /v1/mcp call finishes its /api hop first.
-		// Bounded by the shutdown timeout, so a stuck /api handler cannot hold it.
-		if err := s.bifrostMCPExec.Shutdown(shutdownCtx); err != nil {
-			logger.Warn("error closing the Bifrost MCP executor: %v", err)
-		}
-		// Cancelling main context
-		if s.cancel != nil {
-			s.cancel()
-		}
-		// Wait for shutdown to complete or timeout
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			// Warp first. Its indexer workers call s.Client.EmbeddingRequest (and its
-			// chat turns s.Client.ResponsesRequest), and
-			// LogIndexer.Close waits for them - so shutting the client down first
-			// cancelled its context underneath work that was still being waited on,
-			// and pending indexing failed during an orderly shutdown.
-			if s.WarpHandler != nil {
-				logger.Info("shutting down warp...")
-				s.WarpHandler.Shutdown()
-				logger.Info("warp shutdown completed")
-			}
-			logger.Info("closing agent gateway...")
-			s.CloseAgentGateway()
-			logger.Info("shutting down bifrost client...")
-			s.Client.Shutdown()
-			logger.Info("bifrost client shutdown completed")
-			logger.Info("cleaning up storage engines...")
-			// Cleanup server-specific components
-			if s.LogsCleaner != nil {
-				logger.Info("stopping log retention cleaner...")
-				s.LogsCleaner.StopCleanupRoutine()
-			}
-			if s.AsyncJobCleaner != nil {
-				logger.Info("stopping async job cleaner...")
-				s.AsyncJobCleaner.StopCleanupRoutine()
-			}
-			if s.WebhookDispatcher != nil {
-				logger.Info("stopping webhook dispatcher...")
-				s.WebhookDispatcher.Stop()
-			}
-			if s.WSTicketStore != nil {
-				logger.Info("stopping ws ticket store...")
-				s.WSTicketStore.Stop()
-			}
-			if s.TempTokenSweepWorker != nil {
-				logger.Info("stopping temp-token sweep worker...")
-				s.TempTokenSweepWorker.Stop()
-			}
-			logger.Info("stopping oauth2 sweep worker and client gateways...")
-			s.stopOAuth2Background()
-			if s.GovernanceHandler != nil {
-				s.GovernanceHandler.StopExpiryCleanupScheduler()
-			}
-			if s.SidekiqDispatcherStop != nil {
-				logger.Info("stopping sidekiq dispatcher...")
-				s.SidekiqDispatcherStop()
-			}
-			logger.Info("stopping live model refresher...")
-			s.stopLiveModelRefresher()
-			if s.SidekiqRunner != nil {
-				logger.Info("stopping sidekiq runner...")
-				s.SidekiqRunner.Shutdown()
-			}
-			if s.devPprofHandler != nil {
-				logger.Info("stopping dev pprof handler...")
-				s.devPprofHandler.Cleanup()
-			}
-			if s.skillsServingHandler != nil {
-				s.skillsServingHandler.Close()
-			}
-			if s.wsPool != nil {
-				logger.Info("closing websocket connection pool...")
-				s.wsPool.Close()
-			}
-			// Cleanup Config and all its background components
-			if s.Config != nil {
-				s.Config.Close(shutdownCtx)
-			}
-			logger.Info("storage engines cleanup completed")
-		}()
-		select {
-		case <-done:
+		// Drain the HTTP server first, then clean up. Each phase gets its own budget, so a
+		// stream that holds the drain to its deadline does not eat into cleanup.
+		cleanupDone, _ := runGracefulShutdown(
+			func(drainCtx context.Context) error {
+				err := drainHTTPServer(drainCtx, s.Server)
+				if err != nil {
+					logger.Error("error during graceful shutdown: %v", err)
+				} else {
+					logger.Info("server gracefully shutdown")
+				}
+				return err
+			},
+			func(cleanupCtx context.Context) {
+				// After the server: an in-flight /v1/mcp call finishes its /api hop first.
+				// Bounded by the cleanup timeout, so a stuck /api handler cannot hold it.
+				if err := s.bifrostMCPExec.Shutdown(cleanupCtx); err != nil {
+					logger.Warn("error closing the Bifrost MCP executor: %v", err)
+				}
+				// Cancelling main context
+				if s.cancel != nil {
+					s.cancel()
+				}
+				// Warp first. Its indexer workers call s.Client.EmbeddingRequest (and its
+				// chat turns s.Client.ResponsesRequest), and
+				// LogIndexer.Close waits for them - so shutting the client down first
+				// cancelled its context underneath work that was still being waited on,
+				// and pending indexing failed during an orderly shutdown.
+				if s.WarpHandler != nil {
+					logger.Info("shutting down warp...")
+					s.WarpHandler.Shutdown()
+					logger.Info("warp shutdown completed")
+				}
+				logger.Info("closing agent gateway...")
+				s.CloseAgentGateway()
+				logger.Info("shutting down bifrost client...")
+				s.Client.Shutdown()
+				logger.Info("bifrost client shutdown completed")
+				logger.Info("cleaning up storage engines...")
+				// Cleanup server-specific components
+				if s.LogsCleaner != nil {
+					logger.Info("stopping log retention cleaner...")
+					s.LogsCleaner.StopCleanupRoutine()
+				}
+				if s.AsyncJobCleaner != nil {
+					logger.Info("stopping async job cleaner...")
+					s.AsyncJobCleaner.StopCleanupRoutine()
+				}
+				if s.WebhookDispatcher != nil {
+					logger.Info("stopping webhook dispatcher...")
+					s.WebhookDispatcher.Stop()
+				}
+				if s.WSTicketStore != nil {
+					logger.Info("stopping ws ticket store...")
+					s.WSTicketStore.Stop()
+				}
+				if s.TempTokenSweepWorker != nil {
+					logger.Info("stopping temp-token sweep worker...")
+					s.TempTokenSweepWorker.Stop()
+				}
+				logger.Info("stopping oauth2 sweep worker and client gateways...")
+				s.stopOAuth2Background()
+				if s.GovernanceHandler != nil {
+					s.GovernanceHandler.StopExpiryCleanupScheduler()
+				}
+				if s.SidekiqDispatcherStop != nil {
+					logger.Info("stopping sidekiq dispatcher...")
+					s.SidekiqDispatcherStop()
+				}
+				logger.Info("stopping live model refresher...")
+				s.stopLiveModelRefresher()
+				if s.SidekiqRunner != nil {
+					logger.Info("stopping sidekiq runner...")
+					s.SidekiqRunner.Shutdown()
+				}
+				if s.devPprofHandler != nil {
+					logger.Info("stopping dev pprof handler...")
+					s.devPprofHandler.Cleanup()
+				}
+				if s.skillsServingHandler != nil {
+					s.skillsServingHandler.Close()
+				}
+				if s.wsPool != nil {
+					logger.Info("closing websocket connection pool...")
+					s.wsPool.Close()
+				}
+				// Cleanup Config and all its background components
+				if s.Config != nil {
+					s.Config.Close(cleanupCtx)
+				}
+				logger.Info("storage engines cleanup completed")
+			},
+			httpDrainTimeout, shutdownCleanupTimeout,
+		)
+		if cleanupDone {
 			logger.Info("cleanup completed")
-		case <-shutdownCtx.Done():
-			logger.Warn("cleanup timed out after 30 seconds")
+		} else {
+			logger.Warn("cleanup timed out after %s", shutdownCleanupTimeout)
 		}
 
 	case err := <-errChan:
@@ -4536,6 +4537,37 @@ func (s *BifrostHTTPServer) stopClientGateways() {
 // its size; parsed later from the stream, the file spills after 8 KB. RequestBodyMiddleware reads
 // every non-multipart body into memory as before and enforces MaxRequestBodySize, which a
 // streaming server no longer does itself.
+// httpDrainTimeout bounds how long shutdown waits for open HTTP connections (streams
+// included) to finish; shutdownCleanupTimeout separately bounds the cleanup that follows.
+// Vars rather than consts so tests can shrink them.
+var (
+	httpDrainTimeout       = 30 * time.Second
+	shutdownCleanupTimeout = 30 * time.Second
+)
+
+// runGracefulShutdown runs drain under a drainTimeout context, then cleanup under a fresh
+// cleanupTimeout context, so a drain that uses its whole budget still leaves cleanup its
+// own. It reports whether cleanup finished before its deadline, and drain's error.
+func runGracefulShutdown(drain func(context.Context) error, cleanup func(context.Context), drainTimeout, cleanupTimeout time.Duration) (cleanupDone bool, drainErr error) {
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), drainTimeout)
+	drainErr = drain(drainCtx)
+	cancelDrain()
+
+	cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), cleanupTimeout)
+	defer cancelCleanup()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cleanup(cleanupCtx)
+	}()
+	select {
+	case <-done:
+		return true, drainErr
+	case <-cleanupCtx.Done():
+		return false, drainErr
+	}
+}
+
 // drainHTTPServer stops srv from accepting connections and waits for the open ones to
 // finish, but no longer than ctx allows. fasthttp's Shutdown waits indefinitely, so a
 // single long-lived stream (a chat completion stream, an MCP SSE stream) blocked the

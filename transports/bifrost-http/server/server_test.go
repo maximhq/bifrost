@@ -4631,3 +4631,115 @@ func TestAFailedBuildKeepsThePreviousRuntime(t *testing.T) {
 		})
 	}
 }
+
+// serveUntilReady starts srv on a loopback listener and returns its address once a
+// request has round-tripped, so Serve has registered the listener before the caller
+// shuts it down. The listener is closed when the test ends.
+func serveUntilReady(t *testing.T, srv *fasthttp.Server) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() { _ = srv.Serve(ln) }()
+	addr := ln.Addr().String()
+	c := &fasthttp.Client{}
+	req, resp := fasthttp.AcquireRequest(), fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseRequest(req)
+	defer fasthttp.ReleaseResponse(resp)
+	req.SetRequestURI("http://" + addr + "/ready")
+	if err := c.DoTimeout(req, resp, 5*time.Second); err != nil {
+		t.Fatalf("server not ready: %v", err)
+	}
+	c.CloseIdleConnections()
+	return addr
+}
+
+// An open streaming response must not hold shutdown past its deadline (#11278).
+func TestDrainHTTPServerReturnsWhenStreamStaysOpen(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	srv := newFastHTTPServer(func(ctx *fasthttp.RequestCtx) {
+		if string(ctx.Path()) != "/stream" {
+			return
+		}
+		ctx.SetContentType("text/event-stream")
+		ctx.SetBodyStreamWriter(func(w *bufio.Writer) {
+			_, _ = w.WriteString("data: first\n\n")
+			_ = w.Flush()
+			<-release
+		})
+	}, 1, 4096, t.Logf)
+	addr := serveUntilReady(t, srv)
+
+	resp, err := http.Get("http://" + addr + "/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	line, err := bufio.NewReader(resp.Body).ReadString('\n')
+	if err != nil || line != "data: first\n" {
+		t.Fatalf("stream did not start: %q, %v", line, err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- drainHTTPServer(ctx, srv) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("drain returned %v, want context.DeadlineExceeded", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("drain still blocked on the open stream after its deadline")
+	}
+}
+
+// With no open connections, drain finishes cleanly.
+func TestDrainHTTPServerIdle(t *testing.T) {
+	srv := newFastHTTPServer(func(ctx *fasthttp.RequestCtx) {}, 1, 4096, t.Logf)
+	serveUntilReady(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := drainHTTPServer(ctx, srv); err != nil {
+		t.Fatalf("idle drain: %v", err)
+	}
+}
+
+// A drain that uses its whole budget must still leave cleanup a live context of its own.
+func TestRunGracefulShutdownGivesCleanupItsOwnBudget(t *testing.T) {
+	var cleanupCtxErr error
+	cleanupDone, drainErr := runGracefulShutdown(
+		func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() },
+		func(ctx context.Context) {
+			time.Sleep(50 * time.Millisecond)
+			cleanupCtxErr = ctx.Err()
+		},
+		100*time.Millisecond, 2*time.Second,
+	)
+	if !errors.Is(drainErr, context.DeadlineExceeded) {
+		t.Fatalf("drain error %v, want context.DeadlineExceeded", drainErr)
+	}
+	if !cleanupDone {
+		t.Fatal("cleanup reported as timed out although it had its own budget")
+	}
+	if cleanupCtxErr != nil {
+		t.Fatalf("cleanup ran on an expired context: %v", cleanupCtxErr)
+	}
+}
+
+// Cleanup that overruns its own budget is reported as not done.
+func TestRunGracefulShutdownCleanupTimeout(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	cleanupDone, drainErr := runGracefulShutdown(
+		func(context.Context) error { return nil },
+		func(context.Context) { <-release },
+		time.Second, 100*time.Millisecond,
+	)
+	if drainErr != nil || cleanupDone {
+		t.Fatalf("got cleanupDone=%v drainErr=%v, want false, nil", cleanupDone, drainErr)
+	}
+}
