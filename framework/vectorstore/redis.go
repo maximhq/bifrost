@@ -73,6 +73,22 @@ func (s *RedisStore) Ping(ctx context.Context) error {
 	return s.client.Ping(ctx).Err()
 }
 
+// CheckNamespaceDimension runs the check CreateNamespace runs on
+// an existing index. An FT.INFO that fails is read as no index, as CreateNamespace reads it.
+func (s *RedisStore) CheckNamespaceDimension(ctx context.Context, namespace string, dimension int) error {
+	ctx, cancel := withTimeout(ctx, time.Duration(s.config.ContextTimeout))
+	defer cancel()
+
+	infoResult := s.client.Do(ctx, "FT.INFO", namespace)
+	if infoResult.Err() != nil {
+		return nil
+	}
+	if existing, ok := vectorDimensionFromFTInfo(infoResult.Val()); ok && existing != dimension {
+		return dimensionMismatchError(namespace, existing, dimension, "index")
+	}
+	return nil
+}
+
 // CreateNamespace creates a new namespace in the Redis vector store.
 func (s *RedisStore) CreateNamespace(ctx context.Context, namespace string, dimension int, properties map[string]VectorStoreProperties) error {
 	ctx, cancel := withTimeout(ctx, time.Duration(s.config.ContextTimeout))

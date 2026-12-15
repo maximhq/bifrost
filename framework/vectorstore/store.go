@@ -92,6 +92,11 @@ type VectorStore interface {
 	Ping(ctx context.Context) error
 	// CreateNamespace creates a new namespace in the vector store.
 	CreateNamespace(ctx context.Context, namespace string, dimension int, properties map[string]VectorStoreProperties) error
+	// CheckNamespaceDimension tells, without creating or changing anything, whether CreateNamespace
+	// would refuse dimension for namespace: an error wrapping ErrDimensionMismatch when the namespace
+	// already holds vectors of another size, nil when it does not exist yet or its size matches, and
+	// any other error when the store could not be read.
+	CheckNamespaceDimension(ctx context.Context, namespace string, dimension int) error
 	// DeleteNamespace deletes a namespace from the vector store.
 	DeleteNamespace(ctx context.Context, namespace string) error
 	// ListNamespaces returns the names of existing namespaces beginning with

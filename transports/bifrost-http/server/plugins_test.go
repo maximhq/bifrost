@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -11,6 +13,8 @@ import (
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
+	"github.com/maximhq/bifrost/framework/vectorstore"
+	"github.com/maximhq/bifrost/plugins/semanticcache"
 	"github.com/maximhq/bifrost/plugins/telemetry"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
@@ -130,4 +134,84 @@ func TestSavedPluginsKeepTheOrderTheyWereSavedIn(t *testing.T) {
 		names = append(names, p.Name)
 	}
 	require.Equal(t, []string{"zeta", "alpha", "mid"}, names)
+}
+
+// dimensionCheckingStore answers CheckNamespaceDimension from the dimensions it holds and records
+// each namespace it is asked about. It embeds a nil VectorStore, so any other call, CreateNamespace
+// included, panics: the check before a save must only read.
+type dimensionCheckingStore struct {
+	vectorstore.VectorStore
+	dimensions map[string]int
+	readErr    error
+	asked      []string
+}
+
+func (s *dimensionCheckingStore) CheckNamespaceDimension(_ context.Context, namespace string, dimension int) error {
+	s.asked = append(s.asked, namespace)
+	if s.readErr != nil {
+		return s.readErr
+	}
+	if existing, ok := s.dimensions[namespace]; ok && existing != dimension {
+		return fmt.Errorf("%w: namespace %q already exists with dimension %d but config requires %d", vectorstore.ErrDimensionMismatch, namespace, existing, dimension)
+	}
+	return nil
+}
+
+// ValidatePlugin refuses a semantic_cache config whose dimension differs from the one its namespace
+// already holds, before the config is saved, and lets every other config through without changing
+// the store.
+func TestValidatePluginChecksTheSemanticCacheNamespaceDimension(t *testing.T) {
+	SetLogger(bifrost.NewNoOpLogger())
+	directOnly := func(namespace string) map[string]any {
+		config := map[string]any{"dimension": 1}
+		if namespace != "" {
+			config["vector_store_namespace"] = namespace
+		}
+		return config
+	}
+	server := func(store vectorstore.VectorStore) *BifrostHTTPServer {
+		return &BifrostHTTPServer{Config: &lib.Config{VectorStore: store}}
+	}
+
+	t.Run("a namespace holding another dimension is refused", func(t *testing.T) {
+		store := &dimensionCheckingStore{dimensions: map[string]int{"held": 1536}}
+		err := server(store).ValidatePlugin(semanticcache.PluginName, true, directOnly("held"))
+		require.ErrorIs(t, err, lib.ErrInvalidPluginConfig)
+		require.ErrorIs(t, err, vectorstore.ErrDimensionMismatch)
+		require.Contains(t, err.Error(), "already exists with dimension 1536 but config requires 1")
+		require.Equal(t, []string{"held"}, store.asked)
+	})
+
+	t.Run("a namespace holding the same dimension passes", func(t *testing.T) {
+		store := &dimensionCheckingStore{dimensions: map[string]int{"held": 1}}
+		require.NoError(t, server(store).ValidatePlugin(semanticcache.PluginName, true, directOnly("held")))
+	})
+
+	t.Run("a namespace that does not exist yet passes", func(t *testing.T) {
+		store := &dimensionCheckingStore{dimensions: map[string]int{"held": 1536}}
+		require.NoError(t, server(store).ValidatePlugin(semanticcache.PluginName, true, directOnly("fresh")))
+		require.Equal(t, []string{"fresh"}, store.asked)
+	})
+
+	t.Run("an unset namespace is checked under the plugin's default", func(t *testing.T) {
+		store := &dimensionCheckingStore{dimensions: map[string]int{semanticcache.DefaultVectorStoreNamespace: 1536}}
+		err := server(store).ValidatePlugin(semanticcache.PluginName, true, directOnly(""))
+		require.ErrorIs(t, err, vectorstore.ErrDimensionMismatch)
+		require.Equal(t, []string{semanticcache.DefaultVectorStoreNamespace}, store.asked)
+	})
+
+	t.Run("a store it cannot read leaves the config to the build", func(t *testing.T) {
+		store := &dimensionCheckingStore{readErr: errors.New("connection refused")}
+		require.NoError(t, server(store).ValidatePlugin(semanticcache.PluginName, true, directOnly("held")))
+	})
+
+	t.Run("a disabled plugin is not checked", func(t *testing.T) {
+		store := &dimensionCheckingStore{dimensions: map[string]int{"held": 1536}}
+		require.NoError(t, server(store).ValidatePlugin(semanticcache.PluginName, false, directOnly("held")))
+		require.Empty(t, store.asked)
+	})
+
+	t.Run("no store at all passes", func(t *testing.T) {
+		require.NoError(t, server(nil).ValidatePlugin(semanticcache.PluginName, true, directOnly("held")))
+	})
 }

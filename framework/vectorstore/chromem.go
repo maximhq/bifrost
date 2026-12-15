@@ -134,25 +134,49 @@ func (s *ChromemStore) CreateNamespace(ctx context.Context, namespace string, di
 		return fmt.Errorf("failed to create chromem collection %s: %w", namespace, err)
 	}
 
-	// Refuse to reopen a collection at a dimension other than the one its
-	// vectors already have, as every store does. chromem records no dimension
-	// and has no listing call, so one query at the requested size is the
-	// probe: chromem compares it against every stored vector and fails on a
-	// length difference. An empty collection has nothing to compare and passes.
-	if col.Count() > 0 {
-		probe := make([]float32, dimension)
-		probe[0] = 1
-		if _, err := col.QueryEmbedding(ctx, probe, 1, nil, nil); err != nil {
-			if strings.Contains(err.Error(), "same length") {
-				return dimensionMismatchError(namespace, 0, dimension, "collection")
-			}
-			return fmt.Errorf("failed to validate chromem collection %s dimension: %w", namespace, err)
-		}
+	if err := checkChromemCollectionDimension(ctx, col, namespace, dimension); err != nil {
+		return err
 	}
 
 	s.mu.Lock()
 	s.namespaceDimensions[namespace] = dimension
 	s.mu.Unlock()
+	return nil
+}
+
+// CheckNamespaceDimension runs the check CreateNamespace runs,
+// on a collection that already exists; it creates none.
+func (s *ChromemStore) CheckNamespaceDimension(ctx context.Context, namespace string, dimension int) error {
+	if dimension <= 0 {
+		return nil
+	}
+	col := s.db.GetCollection(namespace, chromemStubEmbeddingFunc)
+	if col == nil {
+		return nil
+	}
+	return checkChromemCollectionDimension(ctx, col, namespace, dimension)
+}
+
+// checkChromemCollectionDimension refuses a dimension other than the one a collection's vectors
+// already have, as every store does. chromem records no dimension and has no listing call, so one
+// query at the requested size is the probe: chromem compares it against every stored vector and
+// fails on a length difference. An empty collection has nothing to compare and passes. A dimension
+// above maxChromemDimension is refused before the probe is allocated.
+func checkChromemCollectionDimension(ctx context.Context, col *chromem.Collection, namespace string, dimension int) error {
+	if col.Count() == 0 {
+		return nil
+	}
+	if dimension > maxChromemDimension {
+		return fmt.Errorf("dimension must be at most %d, got %d", maxChromemDimension, dimension)
+	}
+	probe := make([]float32, dimension)
+	probe[0] = 1
+	if _, err := col.QueryEmbedding(ctx, probe, 1, nil, nil); err != nil {
+		if strings.Contains(err.Error(), "same length") {
+			return dimensionMismatchError(namespace, 0, dimension, "collection")
+		}
+		return fmt.Errorf("failed to validate chromem collection %s dimension: %w", namespace, err)
+	}
 	return nil
 }
 

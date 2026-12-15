@@ -199,6 +199,8 @@ func (f *fakeWarpVectorStore) GetNearest(_ context.Context, _ string, vector []f
 	}
 	return f.nearest, nil
 }
+func (f *fakeWarpVectorStore) CheckNamespaceDimension(context.Context, string, int) error { return nil }
+
 func (f *fakeWarpVectorStore) RequiresVectors() bool { return true }
 
 func (f *fakeWarpVectorStore) Add(_ context.Context, namespace string, id string, embedding []float32, metadata map[string]interface{}) error {

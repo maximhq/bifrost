@@ -634,6 +634,11 @@ func TestPineconeStore_CreateNamespaceRejectsDimensionChange(t *testing.T) {
 	// vector of the stored dimension, which the index refuses at any other size.
 	_, _, err = setup.Store.GetAll(setup.ctx, PineconeTestNamespace, nil, nil, nil, 10)
 	assert.NoError(t, err, "a refused CreateNamespace must not change the store's dimension")
+
+	// CheckNamespaceDimension answers what CreateNamespace would.
+	err = setup.Store.CheckNamespaceDimension(setup.ctx, PineconeTestNamespace, 1)
+	assert.ErrorIs(t, err, ErrDimensionMismatch)
+	assert.NoError(t, setup.Store.CheckNamespaceDimension(setup.ctx, PineconeTestNamespace, PineconeTestDimension))
 }
 
 // TestPineconeStore_GetNearestScoresCosineSimilarity pins GetNearest's threshold and score to

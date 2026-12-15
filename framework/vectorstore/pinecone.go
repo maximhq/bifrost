@@ -44,6 +44,19 @@ func (s *PineconeStore) Ping(ctx context.Context) error {
 	return err
 }
 
+// CheckNamespaceDimension refuses any size but the index's: the index has one dimension for every
+// namespace in it, so CreateNamespace refuses any other.
+func (s *PineconeStore) CheckNamespaceDimension(ctx context.Context, namespace string, dimension int) error {
+	stats, err := s.indexConn.DescribeIndexStats(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to verify index connection: %w", err)
+	}
+	if stats != nil && stats.Dimension != nil && dimension > 0 && int(*stats.Dimension) != dimension {
+		return dimensionMismatchError(namespace, int(*stats.Dimension), dimension, "index")
+	}
+	return nil
+}
+
 // CreateNamespace creates a new namespace in the Pinecone vector store.
 // Note: Pinecone namespaces are created implicitly when upserting vectors.
 // This method is a no-op but ensures the connection is valid.

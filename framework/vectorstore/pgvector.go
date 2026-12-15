@@ -343,6 +343,19 @@ func pgCreateNamespaceSQL(table string, dimension int, properties map[string]Vec
 	return statements
 }
 
+// CheckNamespaceDimension runs the registry lookup
+// CreateNamespace runs, without its lock: it only reads.
+func (s *PgVectorStore) CheckNamespaceDimension(ctx context.Context, namespace string, dimension int) error {
+	var existing []int
+	if err := s.db.WithContext(ctx).Raw("SELECT dimension FROM "+pgRegistryTable+" WHERE name = ?", namespace).Scan(&existing).Error; err != nil {
+		return fmt.Errorf("failed to look up namespace %s: %w", namespace, err)
+	}
+	if len(existing) > 0 && existing[0] != dimension {
+		return dimensionMismatchError(namespace, existing[0], dimension, "table "+pgTableName(namespace, existing[0]))
+	}
+	return nil
+}
+
 // CreateNamespace creates the namespace's table and indexes and records it,
 // or confirms an existing namespace has the requested dimension. Idempotent:
 // callers invoke it on every startup.
