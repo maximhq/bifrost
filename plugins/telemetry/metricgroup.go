@@ -520,16 +520,37 @@ func (g *metricGroup) deleteMatching(match prometheus.Labels) int {
 	if len(wants) == 0 {
 		return 0
 	}
-	deleted := 0
-	dst := make([]string, len(g.labels))
-	matches := func(r *groupRecord) bool {
-		r.values(g, dst)
+	return g.deleteWhere(func(values []string) bool {
 		for _, w := range wants {
-			if dst[w.index] != w.value {
+			if values[w.index] != w.value {
 				return false
 			}
 		}
 		return true
+	})
+}
+
+// deleteLabelValues drops every record whose value of the named label is in set, in one walk of
+// the group however many values the set holds.
+func (g *metricGroup) deleteLabelValues(name string, set map[string]struct{}) int {
+	i := slices.Index(g.labels, name)
+	if i < 0 || len(set) == 0 {
+		return 0
+	}
+	return g.deleteWhere(func(values []string) bool {
+		_, ok := set[values[i]]
+		return ok
+	})
+}
+
+// deleteWhere drops every record whose label values match reports true for, and returns how many
+// went. The slice match receives is reused between calls.
+func (g *metricGroup) deleteWhere(match func(values []string) bool) int {
+	deleted := 0
+	dst := make([]string, len(g.labels))
+	matches := func(r *groupRecord) bool {
+		r.values(g, dst)
+		return match(dst)
 	}
 	for i := range g.shards {
 		shard := &g.shards[i]
