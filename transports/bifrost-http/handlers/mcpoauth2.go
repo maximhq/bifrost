@@ -173,8 +173,9 @@ func (h *OAuthHandler) handleOAuthCallback(ctx *fasthttp.RequestCtx) {
 // redirectToReturnURL sends the browser to the page the flow's caller named at initiation, with
 // status (success or failed) and, on failure, error appended, and reports whether it did. The URL is
 // checked against mcp_oauth_return_url_allowlist again, since the list may have changed since the
-// flow started; one no longer allowed keeps the Bifrost page. pendingClient marks a sign-in whose
-// tools are not loaded yet, as withToolsPending does.
+// flow started; one no longer allowed keeps the Bifrost page. A root-relative one is a dashboard
+// page and gets server.base_path. pendingClient marks a sign-in whose tools are not loaded yet, as
+// withToolsPending does.
 func (h *OAuthHandler) redirectToReturnURL(ctx *fasthttp.RequestCtx, returnURL string, success bool, userMsg, pendingClient string) bool {
 	if returnURL == "" {
 		return false
@@ -201,6 +202,10 @@ func (h *OAuthHandler) redirectToReturnURL(ctx *fasthttp.RequestCtx, returnURL s
 		query.Set("client", pendingClient)
 	}
 	target.RawQuery = query.Encode()
+	if lib.IsMCPOAuthReturnPath(resolved) {
+		ctx.Redirect(lib.WithBasePath(target.String()), fasthttp.StatusFound)
+		return true
+	}
 	markLocationExternal(ctx)
 	ctx.Redirect(target.String(), fasthttp.StatusFound)
 	return true

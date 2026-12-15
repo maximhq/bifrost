@@ -2309,7 +2309,7 @@ type MCPClientRequest struct {
 	configstoreTables.TableMCPClient
 	OauthConfig      *OAuthConfigRequest `json:"oauth_config,omitempty"`
 	UserHeaders      map[string]string   `json:"user_headers,omitempty"`
-	ReturnURL        string              `json:"return_url,omitempty"`         // Page the OAuth callback redirects to; its origin must be on mcp_oauth_return_url_allowlist
+	ReturnURL        string              `json:"return_url,omitempty"`         // Page the OAuth callback redirects to: a /workspace/ path, or a URL whose origin is on mcp_oauth_return_url_allowlist
 	ToolSyncInterval *MCPSyncInterval    `json:"tool_sync_interval,omitempty"` // Request units; shadows the embedded seconds column.
 }
 

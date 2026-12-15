@@ -28194,16 +28194,31 @@ func TestMCPOAuthReturnURL(t *testing.T) {
 		{"HTTPS://APP.EXAMPLE.COM/done", "https://APP.EXAMPLE.COM/done"},
 		{"http://localhost:3000/cb", "http://localhost:3000/cb"},
 		{"https://other.example.com:8443/cb", "https://other.example.com:8443/cb"},
-		{"https://other.example.com/cb", ""},                         // another port
-		{"http://app.example.com/done", ""},                          // another scheme
-		{"http://localhost:3001/cb", ""},                             // another port
-		{"https://app.example.com.evil.test/done", ""},               // suffix of another host
-		{"https://evil.test/https://app.example.com", ""},            // allowed origin in the path
-		{"https://[EMAIL-3]/done", ""},                               // userinfo
-		{"https://evil.test\\@app.example.com/done", ""},             // backslash a browser reads as a slash
-		{"https://app.example.com\\.evil.test/done", ""},             // backslash in the host
-		{"//app.example.com/done", ""},                               // scheme-relative
-		{"/workspace/home", ""},                                      // relative
+		{"https://other.example.com/cb", ""},              // another port
+		{"http://app.example.com/done", ""},               // another scheme
+		{"http://localhost:3001/cb", ""},                  // another port
+		{"https://app.example.com.evil.test/done", ""},    // suffix of another host
+		{"https://evil.test/https://app.example.com", ""}, // allowed origin in the path
+		{"https://[EMAIL-3]/done", ""},                    // userinfo
+		{"https://evil.test\\@app.example.com/done", ""},  // backslash a browser reads as a slash
+		{"https://app.example.com\\.evil.test/done", ""},  // backslash in the host
+		{"//app.example.com/done", ""},                    // scheme-relative
+		{"/workspace/home", "/workspace/home"},            // a dashboard page needs no entry
+		{"/workspace/home?tab=access&mcp_client_id=c1", "/workspace/home?tab=access&mcp_client_id=c1"},
+		{"/workspace/mcp-sessions/", "/workspace/mcp-sessions/"},
+		{"/workspace", ""},                                           // not under /workspace/
+		{"/", ""},                                                    // not a dashboard page
+		{"/api/session/logout", ""},                                  // an API route
+		{"/workspace/../api/session/logout", ""},                     // walks out of the dashboard
+		{"/workspace/%2e%2e/api/session/logout", ""},                 // encoded dot segment
+		{"/workspace//evil.test", ""},                                // empty segment
+		{"/\\evil.test/workspace/", ""},                              // backslash a browser reads as a slash
+		{"/workspace/\\evil.test", ""},                               // backslash
+		{"/workspace/%5cevil.test", ""},                              // encoded backslash
+		{"/workspace/home#frag", ""},                                 // fragment
+		{"/workspace/home\tx", ""},                                   // control character a browser drops
+		{"/workspace/\r\nSet-Cookie: a=b", ""},                       // header injection
+		{"workspace/home", ""},                                       // no leading slash
 		{"javascript:alert(1)", ""},                                  // not http(s)
 		{"https://app.example.com/done#frag", ""},                    // fragment
 		{"https://app.example.com/\r\nSet-Cookie: a=b", ""},          // header injection
@@ -28220,7 +28235,10 @@ func TestMCPOAuthReturnURL(t *testing.T) {
 	require.NoError(t, err, "no return_url keeps the Bifrost page")
 	require.Empty(t, got)
 	_, err = ResolveMCPOAuthReturnURL("https://app.example.com/done", nil)
-	require.ErrorContains(t, err, "mcp_oauth_return_url_allowlist", "an empty allowlist refuses every return_url")
+	require.ErrorContains(t, err, "mcp_oauth_return_url_allowlist", "an empty allowlist refuses every absolute return_url")
+	got, err = ResolveMCPOAuthReturnURL("/workspace/home?tab=access", nil)
+	require.NoError(t, err, "a dashboard page is allowed with nothing allowlisted")
+	require.Equal(t, "/workspace/home?tab=access", got)
 
 	cfg := &Config{ClientConfig: &configstore.ClientConfig{MCPOAuthReturnURLAllowlist: []string{"https://app.example.com"}}}
 	listed := cfg.GetMCPOAuthReturnURLAllowlist()

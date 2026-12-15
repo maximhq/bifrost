@@ -966,8 +966,8 @@ func (h *MCPSessionsHandler) reauthHeaderCredential(ctx *fasthttp.RequestCtx, bf
 // mcpSessionConnectRequest is the body of POST /api/mcp/sessions/connect.
 type mcpSessionConnectRequest struct {
 	MCPClientID string `json:"mcp_client_id"`
-	Origin      string `json:"origin,omitempty"`     // dashboard page the sign-in starts from (tables.MCPOauthFlowOrigin*), which the OAuth callback returns to
-	ReturnURL   string `json:"return_url,omitempty"` // caller's own page the OAuth callback returns to instead; its origin must be on mcp_oauth_return_url_allowlist
+	Origin      string `json:"origin,omitempty"`     // Deprecated: send the dashboard page as a return_url path instead
+	ReturnURL   string `json:"return_url,omitempty"` // page the OAuth callback returns to: a /workspace/ path, or a URL whose origin is on mcp_oauth_return_url_allowlist
 }
 
 // connect starts the calling user's own sign-in to an MCP client: the first
@@ -979,9 +979,9 @@ type mcpSessionConnectRequest struct {
 // own credential.
 //
 // per_user_oauth: starts or reuses the user's pending flow for the client and
-// answers the provider's authorize URL, for the browser to open directly. An
-// origin makes the callback return a signed-in caller to that page; a
-// return_url makes it return to the caller's own page instead.
+// answers the provider's authorize URL, for the browser to open directly. A
+// return_url makes the callback return to that dashboard path or to the
+// caller's own page; the deprecated origin names the Home page.
 // per_user_headers: starts a submission flow and answers its ID and the header
 // names to submit, for PUT /api/mcp/per-user-headers/flows/{id}.
 func (h *MCPSessionsHandler) connect(ctx *fasthttp.RequestCtx) {

@@ -310,6 +310,8 @@ func (t *TableMCPOauthToken) AfterFind(tx *gorm.DB) error {
 // MCPOauthFlowOriginHome marks a per-user sign-in started from the Home page, so
 // the OAuth callback returns a signed-in caller there. A flow with no origin
 // returns to the default page.
+//
+// Deprecated: a caller names the page as a return_url path instead.
 const MCPOauthFlowOriginHome = "home"
 
 type TableMCPOauthFlow struct {

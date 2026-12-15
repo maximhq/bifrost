@@ -477,7 +477,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Origins (scheme://host[:port], no path) an MCP OAuth callback may send the browser back to. A request that starts an MCP OAuth sign-in may carry a return_url; when its origin is listed here, the callback redirects there with status and error appended instead of showing a Bifrost page. Entries must use https unless the host is localhost. Empty refuses every return_url."
+          "description": "Origins (scheme://host[:port], no path) an MCP OAuth callback may send the browser back to. A request that starts an MCP OAuth sign-in may carry a return_url; when its origin is listed here, the callback redirects there with status and error appended instead of showing a Bifrost page. Entries must use https unless the host is localhost. Empty refuses every absolute return_url; a return_url that is a dashboard path under /workspace/ needs no entry."
         },
         "mcp_enable_temp_token_auth": {
           "type": "boolean",

@@ -3350,7 +3350,7 @@ func TestMCPClientAdminSignIn_RecordsAnAllowedReturnURL(t *testing.T) {
 
 			for _, refused := range []string{
 				`{"return_url":"` + returnURL + `"}`,   // nothing allowlisted yet
-				`{"return_url":"/workspace/home"}`,     // not absolute
+				`{"return_url":"/api/mcp/clients"}`,    // a path off the dashboard
 				`{"return_url":"javascript:alert(1)"}`, // not http(s)
 				`{"return_url":"https://[EMAIL-1]"}`,   // userinfo
 				`{not json`,
@@ -3364,6 +3364,11 @@ func TestMCPClientAdminSignIn_RecordsAnAllowedReturnURL(t *testing.T) {
 			status, body, raw := f.callWithBody(t, tc.route(f), `{"return_url":"`+returnURL+`"}`)
 			require.Equal(t, fasthttp.StatusOK, status, raw)
 			assert.Equal(t, returnURL, flowReturnURL(body))
+
+			f.handler.store.ClientConfig.MCPOAuthReturnURLAllowlist = nil
+			status, body, raw = f.callWithBody(t, tc.route(f), `{"return_url":"/workspace/mcp-registry?from=sign-in"}`)
+			require.Equal(t, fasthttp.StatusOK, status, raw)
+			assert.Equal(t, "/workspace/mcp-registry?from=sign-in", flowReturnURL(body), "a dashboard page needs no allowlist entry")
 
 			status, body, raw = f.call(t, tc.route(f))
 			require.Equal(t, fasthttp.StatusOK, status, raw)

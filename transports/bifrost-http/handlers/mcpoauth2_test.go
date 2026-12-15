@@ -367,6 +367,37 @@ func TestOAuthCallback_RedirectsToTheFlowsReturnURL(t *testing.T) {
 		assert.True(t, external, "the base path must not be added to the caller's own page")
 	})
 
+	t.Run("a dashboard path needs no allowlist entry and gets the base path", func(t *testing.T) {
+		lib.SetBasePath("/bifrost")
+		t.Cleanup(func() { lib.SetBasePath("") })
+		cfg, store, _ := newOAuthSignIn(t, false)
+		setFlowReturnURL(t, store, "state-1", "/workspace/home?tab=access&mcp_client_id=client-notes")
+
+		location, external := callOAuthCallbackLocation(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), code)
+
+		assert.Equal(t, "http:///bifrost/workspace/home?mcp_client_id=client-notes&status=success&tab=access", location)
+		assert.False(t, external, "a dashboard page is not a third party")
+	})
+
+	t.Run("a dashboard path carries a failure", func(t *testing.T) {
+		cfg, store, _ := newOAuthSignIn(t, false)
+		setFlowReturnURL(t, store, "state-1", "/workspace/home?tab=access")
+
+		location, external := callOAuthCallbackLocation(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), "state=state-1&error=access_denied")
+
+		assert.Equal(t, "http:///workspace/home?error="+url.QueryEscape("Authentication was denied or failed. Please try again.")+"&status=failed&tab=access", location)
+		assert.False(t, external)
+	})
+
+	t.Run("a stored path that is no dashboard page keeps the Bifrost page", func(t *testing.T) {
+		cfg, store, _ := newOAuthSignIn(t, false)
+		setFlowReturnURL(t, store, "state-1", "/api/session/logout")
+
+		location, _ := callOAuthCallbackLocation(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), code)
+
+		assert.Equal(t, "http:///workspace/mcp-sessions/auth-success", location)
+	})
+
 	t.Run("return_url wins over a dashboard origin", func(t *testing.T) {
 		cfg, store, _ := newOAuthSignIn(t, false)
 		allow(cfg)
