@@ -5018,8 +5018,7 @@ func (r *GeminiGenerationRequest) convertParamsToGenerationConfigResponses(param
 	if params.Reasoning != nil && caps.SupportsReasoning(defaultSupportsReasoning(capModel)) {
 		includeThoughts := params.Reasoning.Summary == nil || *params.Reasoning.Summary != "none"
 		config.ThinkingConfig = &GenerationConfigThinkingConfig{
-			IncludeThoughts:    includeThoughts,
-			includeThoughtsSet: true,
+			IncludeThoughts: schemas.Ptr(includeThoughts),
 		}
 
 		hasMaxTokens := params.Reasoning.MaxTokens != nil

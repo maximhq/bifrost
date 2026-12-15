@@ -1708,16 +1708,12 @@ func (s *SpeechConfig) UnmarshalJSON(data []byte) error {
 type GenerationConfigThinkingConfig struct {
 	// Optional. Indicates whether to include thoughts in the response. If true, thoughts
 	// are returned only when available.
-	IncludeThoughts bool `json:"includeThoughts,omitempty"`
+	IncludeThoughts *bool `json:"includeThoughts,omitempty"`
 	// Optional. Indicates the thinking budget in tokens.
 	ThinkingBudget *int32 `json:"thinkingBudget,omitempty"`
 
 	// Optional. Indicates the thinking level.
 	ThinkingLevel *string `json:"thinkingLevel,omitempty"`
-
-	// Tracks whether includeThoughts / include_thoughts was explicitly present in JSON
-	// so an explicit false can be distinguished from an omitted field.
-	includeThoughtsSet bool
 }
 
 // Gemini API supports Camel case but genai sdk sends thinking fields as snake_case
@@ -1740,11 +1736,9 @@ func (tc *GenerationConfigThinkingConfig) UnmarshalJSON(data []byte) error {
 
 	// Prefer camelCase, fall back to snake_case
 	if aux.IncludeThoughts != nil {
-		tc.IncludeThoughts = *aux.IncludeThoughts
-		tc.includeThoughtsSet = true
+		tc.IncludeThoughts = aux.IncludeThoughts
 	} else if aux.IncludeThoughtsSnake != nil {
-		tc.IncludeThoughts = *aux.IncludeThoughtsSnake
-		tc.includeThoughtsSet = true
+		tc.IncludeThoughts = aux.IncludeThoughtsSnake
 	}
 
 	if aux.ThinkingBudget != nil {
@@ -1760,24 +1754,6 @@ func (tc *GenerationConfigThinkingConfig) UnmarshalJSON(data []byte) error {
 	}
 
 	return nil
-}
-
-// MarshalJSON preserves an explicit false for IncludeThoughts when includeThoughtsSet is true.
-func (tc GenerationConfigThinkingConfig) MarshalJSON() ([]byte, error) {
-	type Alias struct {
-		IncludeThoughts *bool   `json:"includeThoughts,omitempty"`
-		ThinkingBudget  *int32  `json:"thinkingBudget,omitempty"`
-		ThinkingLevel   *string `json:"thinkingLevel,omitempty"`
-	}
-	aux := Alias{
-		ThinkingBudget: tc.ThinkingBudget,
-		ThinkingLevel:  tc.ThinkingLevel,
-	}
-	if tc.IncludeThoughts || tc.includeThoughtsSet {
-		v := tc.IncludeThoughts
-		aux.IncludeThoughts = &v
-	}
-	return sonic.Marshal(aux)
 }
 
 type GeminiBatchEmbeddingRequest struct {

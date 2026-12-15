@@ -111,7 +111,8 @@ func TestGenerationConfig_AcceptsSnakeCaseCommonFields(t *testing.T) {
 	require.NotNil(t, cfg.ThinkingConfig, "thinking_config dropped")
 	require.NotNil(t, cfg.ThinkingConfig.ThinkingBudget)
 	assert.Equal(t, int32(1024), *cfg.ThinkingConfig.ThinkingBudget)
-	assert.True(t, cfg.ThinkingConfig.IncludeThoughts)
+	require.NotNil(t, cfg.ThinkingConfig.IncludeThoughts)
+	assert.True(t, *cfg.ThinkingConfig.IncludeThoughts)
 }
 
 func TestThinkingConfig_IncludeThoughtsExplicitFalse(t *testing.T) {
@@ -177,7 +178,15 @@ func TestThinkingConfig_IncludeThoughtsExplicitFalse(t *testing.T) {
 			outCfg, err := req.convertParamsToGenerationConfigResponses(params, schemas.Vertex, model)
 			require.NoError(t, err)
 			require.NotNil(t, outCfg.ThinkingConfig)
-			assert.Equal(t, tc.wantIncludeOut, outCfg.ThinkingConfig.IncludeThoughts)
+			require.NotNil(t, outCfg.ThinkingConfig.IncludeThoughts)
+			assert.Equal(t, tc.wantIncludeOut, *outCfg.ThinkingConfig.IncludeThoughts)
+			wireJSON, err := json.Marshal(outCfg)
+			require.NoError(t, err)
+			if tc.wantIncludeOut {
+				assert.Contains(t, string(wireJSON), `"includeThoughts":true`)
+			} else {
+				assert.Contains(t, string(wireJSON), `"includeThoughts":false`)
+			}
 		})
 	}
 }
@@ -204,7 +213,11 @@ func TestToGeminiChatCompletionRequest_ReasoningSummaryNone(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NotNil(t, outNone.GenerationConfig.ThinkingConfig)
-	assert.False(t, outNone.GenerationConfig.ThinkingConfig.IncludeThoughts)
+	require.NotNil(t, outNone.GenerationConfig.ThinkingConfig.IncludeThoughts)
+	assert.False(t, *outNone.GenerationConfig.ThinkingConfig.IncludeThoughts)
+	noneWire, err := json.Marshal(outNone)
+	require.NoError(t, err)
+	assert.Contains(t, string(noneWire), `"includeThoughts":false`)
 
 	outDefault, err := ToGeminiChatCompletionRequest(ctx, &schemas.BifrostChatRequest{
 		Provider: schemas.Vertex,
@@ -223,5 +236,9 @@ func TestToGeminiChatCompletionRequest_ReasoningSummaryNone(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NotNil(t, outDefault.GenerationConfig.ThinkingConfig)
-	assert.True(t, outDefault.GenerationConfig.ThinkingConfig.IncludeThoughts)
+	require.NotNil(t, outDefault.GenerationConfig.ThinkingConfig.IncludeThoughts)
+	assert.True(t, *outDefault.GenerationConfig.ThinkingConfig.IncludeThoughts)
+	defaultWire, err := json.Marshal(outDefault)
+	require.NoError(t, err)
+	assert.Contains(t, string(defaultWire), `"includeThoughts":true`)
 }
