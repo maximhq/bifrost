@@ -4242,6 +4242,10 @@ func governanceSyncRetryDelay(attempt int) time.Duration {
 // loadGovernanceConfigOnce runs one attempt of the governance sync: read the store, then merge the file
 // into it.
 func loadGovernanceConfigOnce(ctx context.Context, config *Config, configData *ConfigData) error {
+	if config.ConfigStore != nil && configData.Governance != nil {
+		// The merge reads the store inside its own transaction.
+		return mergeGovernanceConfig(ctx, config, configData, nil)
+	}
 	var governanceConfig *configstore.GovernanceConfig
 	var err error
 	// Checking from the store
@@ -4506,9 +4510,65 @@ func entityIDSet[T any](existing []T, id func(T) string, toAdd []T) map[string]b
 	return set
 }
 
-// mergeGovernanceConfig merges governance config from file with store. A store error is returned, not
-// fatal, so the caller can retry the sync.
+// mergeGovernanceConfig merges governance config from file with store. With a config store the snapshot
+// is read, and every write and delete made, in one transaction, and memory is read back from the store
+// after it commits; governanceConfig is then ignored. A store error is returned, not fatal, so the caller
+// can retry the sync.
 func mergeGovernanceConfig(ctx context.Context, config *Config, configData *ConfigData, governanceConfig *configstore.GovernanceConfig) error {
+	if config.ConfigStore == nil {
+		if config.GovernanceConfig == nil {
+			config.GovernanceConfig = governanceConfig
+		}
+		afterCommit, err := syncGovernanceConfig(ctx, config, configData, governanceConfig, nil)
+		if err != nil {
+			return err
+		}
+		afterCommit()
+		return nil
+	}
+	var afterCommit func()
+	firstImport := false
+	err := config.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		snapshot, err := config.ConfigStore.GetGovernanceConfig(ctx, tx)
+		if err != nil {
+			return fmt.Errorf("failed to read governance config from store: %w", err)
+		}
+		firstImport = snapshot == nil
+		if snapshot == nil {
+			// Nothing stored yet: merge against an empty snapshot so the first import follows the same
+			// id normalization and persistence path.
+			snapshot = &configstore.GovernanceConfig{AuthConfig: configData.Governance.AuthConfig}
+		}
+		config.GovernanceConfig = snapshot
+		afterCommit, err = syncGovernanceConfig(ctx, config, configData, snapshot, tx)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	// Reported now: a retry after a failed read finds the rows stored and has nothing to report.
+	afterCommit()
+	// Memory is what the store holds, never assembled by hand: the writer derives rows (tiers, inline
+	// budgets) and deletes cascade, which a copy built from the file misses.
+	stored, err := config.ConfigStore.GetGovernanceConfig(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to read governance config from store after the sync: %w", err)
+	}
+	if stored == nil {
+		stored = &configstore.GovernanceConfig{}
+	}
+	// The file's auth config only on the first import, as in v2.9.2; loadAuthConfig settles it after.
+	if stored.AuthConfig == nil && firstImport {
+		stored.AuthConfig = configData.Governance.AuthConfig
+	}
+	config.GovernanceConfig = stored
+	return nil
+}
+
+// syncGovernanceConfig diffs the file against the stored snapshot and, inside tx, writes the changes and
+// prunes under source of truth. Without a config store tx is nil and only memory is merged. The returned
+// func publishes what must wait for the commit.
+func syncGovernanceConfig(ctx context.Context, config *Config, configData *ConfigData, governanceConfig *configstore.GovernanceConfig, tx *gorm.DB) (func(), error) {
 	logger.Debug("merging governance config from config file with store")
 	// When config.json is the source of truth, file-present entities must be
 	// re-synced even when the stored ConfigHash still matches the file. The stored
@@ -5064,16 +5124,18 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 			providersToAdd = append(providersToAdd, configData.Governance.Providers[i])
 		}
 	}
-	// Add merged items to config
-	config.GovernanceConfig.Budgets = append(governanceConfig.Budgets, budgetsToAdd...)
-	config.GovernanceConfig.RateLimits = append(governanceConfig.RateLimits, rateLimitsToAdd...)
-	config.GovernanceConfig.Customers = append(governanceConfig.Customers, customersToAdd...)
-	config.GovernanceConfig.Teams = append(governanceConfig.Teams, teamsToAdd...)
-	config.GovernanceConfig.VirtualKeys = append(governanceConfig.VirtualKeys, virtualKeysToAdd...)
-	config.GovernanceConfig.RoutingRules = dropRoutingRulesByID(append(governanceConfig.RoutingRules, routingRulesToAdd...), routingRulesToDelete)
-	config.GovernanceConfig.PricingOverrides = append(governanceConfig.PricingOverrides, pricingOverridesToAdd...)
-	config.GovernanceConfig.ModelConfigs = append(governanceConfig.ModelConfigs, modelConfigsToAdd...)
-	config.GovernanceConfig.Providers = append(governanceConfig.Providers, providersToAdd...)
+	// Without a store, memory is the merged file. With one, it is read back from the store after commit.
+	if config.ConfigStore == nil {
+		config.GovernanceConfig.Budgets = append(governanceConfig.Budgets, budgetsToAdd...)
+		config.GovernanceConfig.RateLimits = append(governanceConfig.RateLimits, rateLimitsToAdd...)
+		config.GovernanceConfig.Customers = append(governanceConfig.Customers, customersToAdd...)
+		config.GovernanceConfig.Teams = append(governanceConfig.Teams, teamsToAdd...)
+		config.GovernanceConfig.VirtualKeys = append(governanceConfig.VirtualKeys, virtualKeysToAdd...)
+		config.GovernanceConfig.RoutingRules = dropRoutingRulesByID(append(governanceConfig.RoutingRules, routingRulesToAdd...), routingRulesToDelete)
+		config.GovernanceConfig.PricingOverrides = append(governanceConfig.PricingOverrides, pricingOverridesToAdd...)
+		config.GovernanceConfig.ModelConfigs = append(governanceConfig.ModelConfigs, modelConfigsToAdd...)
+		config.GovernanceConfig.Providers = append(governanceConfig.Providers, providersToAdd...)
+	}
 	complexityAnalyzerConfigToUpdate := planComplexityAnalyzerConfigUpdate(config, configData)
 	// Update store with merged config items
 	hasChanges := len(budgetsToAdd) > 0 || len(budgetsToUpdate) > 0 ||
@@ -5089,13 +5151,14 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 	if config.ConfigStore == nil && complexityAnalyzerConfigToUpdate != nil {
 		config.GovernanceConfig.ComplexityAnalyzerConfig = complexityAnalyzerConfigToUpdate
 	}
+	var fileSync *GovernanceFileSync
 	if config.ConfigStore != nil && hasChanges {
 		// Taken before the write, which strips the customers' inline budgets in place.
-		fileSync := GovernanceFileSync{
+		fileSync = &GovernanceFileSync{
 			Teams:     append(append([]configstoreTables.TableTeam{}, teamsToAdd...), teamsToUpdate...),
 			Customers: append(append([]configstoreTables.TableCustomer{}, customersToAdd...), customersToUpdate...),
 		}
-		err := updateGovernanceConfigInStore(ctx, config,
+		err := updateGovernanceConfigInStore(ctx, config, tx,
 			budgetsToAdd, budgetsToUpdate,
 			rateLimitsToAdd, rateLimitsToUpdate,
 			customersToAdd, customersToUpdate,
@@ -5110,33 +5173,34 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 			declaredBudgetIDs(configData.Governance.Budgets),
 			configData.Governance)
 		if err != nil {
-			return err
-		}
-		config.GovernanceFileSync = fileSync
-	}
-
-	// Sync pricing overrides into the model catalog in one batch to avoid
-	// rebuilding the lookup map on every iteration.
-	if config.ModelCatalog != nil {
-		rows := make([]*configstoreTables.TablePricingOverride, 0, len(pricingOverridesToAdd)+len(pricingOverridesToUpdate))
-		for i := range pricingOverridesToAdd {
-			rows = append(rows, &pricingOverridesToAdd[i])
-		}
-		for i := range pricingOverridesToUpdate {
-			rows = append(rows, &pricingOverridesToUpdate[i])
-		}
-		if len(rows) > 0 {
-			if err := config.ModelCatalog.UpsertPricingOverrides(rows...); err != nil {
-				logger.Error("failed to upsert pricing overrides into model catalog: %v", err)
-			}
+			return nil, err
 		}
 	}
 	if configData.isConfigJSONSourceOfTruth() {
-		if err := pruneGovernanceConfigToFile(ctx, config, configData); err != nil {
-			return fmt.Errorf("failed to prune governance config: %w", err)
+		if err := pruneGovernanceConfigToFile(ctx, config, configData, tx); err != nil {
+			return nil, fmt.Errorf("failed to prune governance config: %w", err)
 		}
 	}
-	return nil
+
+	pricingRows := make([]*configstoreTables.TablePricingOverride, 0, len(pricingOverridesToAdd)+len(pricingOverridesToUpdate))
+	for i := range pricingOverridesToAdd {
+		pricingRows = append(pricingRows, &pricingOverridesToAdd[i])
+	}
+	for i := range pricingOverridesToUpdate {
+		pricingRows = append(pricingRows, &pricingOverridesToUpdate[i])
+	}
+	return func() {
+		if fileSync != nil {
+			config.GovernanceFileSync = *fileSync
+		}
+		// Sync pricing overrides into the model catalog in one batch to avoid
+		// rebuilding the lookup map on every iteration.
+		if config.ModelCatalog != nil && len(pricingRows) > 0 {
+			if err := config.ModelCatalog.UpsertPricingOverrides(pricingRows...); err != nil {
+				logger.Error("failed to upsert pricing overrides into model catalog: %v", err)
+			}
+		}
+	}, nil
 }
 
 // planComplexityAnalyzerConfigUpdate applies config.json complexity analyzer
@@ -5432,28 +5496,28 @@ func virtualKeyTierIndex(stored []configstoreTables.TableModelConfig, declared c
 	return 0, false
 }
 
-// providerConfigTiers maps each stored provider config id to the tier it belongs to. The second
-// result is false when the mapping is unknown, which must not be read as "nothing is declared".
-func providerConfigTiers(ctx context.Context, store configstore.ConfigStore) (map[uint]string, bool) {
+// providerConfigTiers maps each stored provider config id to the tier it belongs to, read through the
+// sync's transaction so provider configs it created are included. The second result is false when the
+// mapping is unknown, which must not be read as "nothing is declared".
+func providerConfigTiers(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB) (map[uint]string, bool, error) {
 	tiers := map[uint]string{}
-	if store == nil || store.DB() == nil {
-		return tiers, false
+	if store == nil {
+		return tiers, false, nil
 	}
-	var rows []struct {
-		ID           uint
-		VirtualKeyID string
-		Provider     string
+	// A failed read inside the transaction aborts it on Postgres, so it is returned for the sync to retry.
+	stored, err := store.GetGovernanceConfig(ctx, tx)
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to read provider configs: %w", err)
 	}
-	if err := store.DB().WithContext(ctx).
-		Model(&configstoreTables.TableVirtualKeyProviderConfig{}).
-		Select("id", "virtual_key_id", "provider").Find(&rows).Error; err != nil {
-		logger.Warn("failed to read provider configs, so no tier is pruned this boot: %v", err)
-		return tiers, false
+	if stored == nil {
+		return tiers, true, nil
 	}
-	for _, row := range rows {
-		tiers[row.ID] = row.VirtualKeyID + "\x00" + row.Provider
+	for _, vk := range stored.VirtualKeys {
+		for _, pc := range vk.ProviderConfigs {
+			tiers[pc.ID] = vk.ID + "\x00" + pc.Provider
+		}
 	}
-	return tiers, true
+	return tiers, true, nil
 }
 
 // virtualKeyLimitModelConfigs names the tiers holding limits config.json declares, which the prune keeps.
@@ -5936,9 +6000,9 @@ func dropRoutingRulePriorityConflicts(
 	return keptAdds, keptUpdates
 }
 
-// pruneGovernanceConfigToFile removes DB-only governance rows for file-present collections. Its error is
-// returned so the caller can retry the sync.
-func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData *ConfigData) error {
+// pruneGovernanceConfigToFile removes DB-only governance rows for file-present collections, as the last
+// step of the sync's transaction tx. Its error is returned so the caller can retry the sync.
+func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData *ConfigData, tx *gorm.DB) error {
 	if config.ConfigStore == nil || config.GovernanceConfig == nil || configData.Governance == nil {
 		return nil
 	}
@@ -5946,14 +6010,17 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 	protected := resolveProtectedVirtualKeys(ctx, config.ConfigStore,
 		virtualKeyPruneCandidates(config.GovernanceConfig.VirtualKeys, configData))
 	// From the store: the merged entries came from the file, which carries no provider-config ids.
-	tierOfProviderConfig, tiersKnown := providerConfigTiers(ctx, config.ConfigStore)
+	tierOfProviderConfig, tiersKnown, err := providerConfigTiers(ctx, config.ConfigStore, tx)
+	if err != nil {
+		return err
+	}
 	keepBudgets, keepRateLimits := governanceLimitsToKeep(ctx, config.ConfigStore, config.GovernanceConfig, configData, protected, tierOfProviderConfig, tiersKnown)
 	budgetIDsInConfigJSON := declaredBudgetIDs(configData.Governance.Budgets)
 	pruneDeclarations := declarationsInFile(configData.Governance)
 	prunedFileModelConfigIDs := pruneDeclarations.modelConfigIDs
 	prunedFileRateLimitIDs := pruneDeclarations.rateLimitIDs
 	prunedFileTiers := pruneDeclarations.tiers
-	err := config.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+	err = func() error {
 		if err := lockGovernanceLimits(ctx, config.ConfigStore, tx, config.GovernanceConfig, configData.Governance); err != nil {
 			return err
 		}
@@ -5982,15 +6049,6 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 					return fmt.Errorf("failed to delete virtual key %s: %w", vkID, err)
 				}
 			}
-			// Guarded keys survive in the DB, so they must survive in memory too -
-			// the governance store is seeded from this slice.
-			nextVKs := append([]configstoreTables.TableVirtualKey(nil), configData.Governance.VirtualKeys...)
-			for _, existing := range config.GovernanceConfig.VirtualKeys {
-				if protected[existing.ID] && !keep[existing.ID] {
-					nextVKs = append(nextVKs, existing)
-				}
-			}
-			config.GovernanceConfig.VirtualKeys = nextVKs
 		}
 		// Routing rules are pruned in mergeGovernanceConfig instead, where the deletes can run
 		// in the same transaction as the inserts and before them.
@@ -6006,7 +6064,6 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 					}
 				}
 			}
-			config.GovernanceConfig.PricingOverrides = configData.Governance.PricingOverrides
 		}
 		if configData.governanceSectionPresent("model_configs") {
 			keep := make(map[string]bool, len(configData.Governance.ModelConfigs))
@@ -6014,20 +6071,17 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 				keep[row.ID] = true
 			}
 			keyLimits := virtualKeyLimitModelConfigs(config.GovernanceConfig, configData, protected, tierOfProviderConfig, tiersKnown)
-			nextModelConfigs := append([]configstoreTables.TableModelConfig(nil), configData.Governance.ModelConfigs...)
 			for _, existing := range config.GovernanceConfig.ModelConfigs {
 				if existing.ID == "" || keep[existing.ID] {
 					continue
 				}
 				if !fileManagedModelConfigScope(existing.Scope) || keyLimits[existing.ID] {
-					nextModelConfigs = append(nextModelConfigs, existing)
 					continue
 				}
 				if err := config.ConfigStore.DeleteModelConfig(ctx, existing.ID, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
 					return fmt.Errorf("failed to delete model config %s: %w", existing.ID, err)
 				}
 			}
-			config.GovernanceConfig.ModelConfigs = nextModelConfigs
 		}
 		if configData.governanceSectionPresent("teams") {
 			keep := make(map[string]bool, len(configData.Governance.Teams))
@@ -6041,7 +6095,6 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 					}
 				}
 			}
-			config.GovernanceConfig.Teams = configData.Governance.Teams
 		}
 		if configData.governanceSectionPresent("customers") {
 			keep := make(map[string]bool, len(configData.Governance.Customers))
@@ -6055,7 +6108,6 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 					}
 				}
 			}
-			config.GovernanceConfig.Customers = configData.Governance.Customers
 		}
 		if configData.governanceSectionPresent("providers") {
 			keep := make(map[string]configstoreTables.TableProvider, len(configData.Governance.Providers))
@@ -6073,40 +6125,34 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 					return fmt.Errorf("failed to clear provider governance mapping for %s: %w", existing.Name, err)
 				}
 			}
-			config.GovernanceConfig.Providers = configData.Governance.Providers
 		}
 		if configData.governanceSectionPresent("budgets") {
 			keep := make(map[string]bool, len(configData.Governance.Budgets))
 			for _, row := range configData.Governance.Budgets {
 				keep[row.ID] = true
 			}
-			nextBudgets := append([]configstoreTables.TableBudget(nil), configData.Governance.Budgets...)
 			for _, existing := range config.GovernanceConfig.Budgets {
 				if existing.ID == "" || keep[existing.ID] {
 					continue
 				}
 				if keepBudgets[existing.ID] {
-					nextBudgets = append(nextBudgets, existing)
 					continue
 				}
 				if err := config.ConfigStore.DeleteBudget(ctx, existing.ID, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
 					return fmt.Errorf("failed to delete budget %s: %w", existing.ID, err)
 				}
 			}
-			config.GovernanceConfig.Budgets = nextBudgets
 		}
 		if configData.governanceSectionPresent("rate_limits") {
 			keep := make(map[string]bool, len(configData.Governance.RateLimits))
 			for _, row := range configData.Governance.RateLimits {
 				keep[row.ID] = true
 			}
-			nextRateLimits := append([]configstoreTables.TableRateLimit(nil), configData.Governance.RateLimits...)
 			for _, existing := range config.GovernanceConfig.RateLimits {
 				if existing.ID == "" || keep[existing.ID] {
 					continue
 				}
 				if keepRateLimits[existing.ID] {
-					nextRateLimits = append(nextRateLimits, existing)
 					continue
 				}
 				if err := tx.Exec(
@@ -6119,19 +6165,20 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 					return fmt.Errorf("failed to delete rate limit %s: %w", existing.ID, err)
 				}
 			}
-			config.GovernanceConfig.RateLimits = nextRateLimits
 		}
 		return nil
-	})
+	}()
 	return err
 }
 
-// updateGovernanceConfigInStore updates governance config items in the store. governanceInConfigJSON is
+// updateGovernanceConfigInStore updates governance config items in the store, inside the sync's
+// transaction tx. governanceInConfigJSON is
 // everything config.json declares, changed or not, which decides what a governed key owns and which
 // limits the file states for each virtual key tier.
 func updateGovernanceConfigInStore(
 	ctx context.Context,
 	config *Config,
+	tx *gorm.DB,
 	budgetsToAdd []configstoreTables.TableBudget,
 	budgetsToUpdate []configstoreTables.TableBudget,
 	rateLimitsToAdd []configstoreTables.TableRateLimit,
@@ -6157,7 +6204,7 @@ func updateGovernanceConfigInStore(
 	governanceInConfigJSON *configstore.GovernanceConfig,
 ) error {
 	logger.Debug("updating governance config in store with merged items")
-	err := config.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+	err := func() error {
 		// Owner-scoped budgets require owner rows to exist first:
 		// - team_id -> governance_teams
 		// - virtual_key_id -> governance_virtual_keys
@@ -6812,18 +6859,9 @@ func updateGovernanceConfigInStore(
 		}
 
 		return nil
-	})
-	if err != nil {
-		return err
-	}
-
-	// Published only after the commit: a rollback would otherwise leave the
-	// in-memory config advertising a complexity config the store never kept.
-	if complexityAnalyzerConfigToUpdate != nil {
-		config.GovernanceConfig.ComplexityAnalyzerConfig = complexityAnalyzerConfigToUpdate
-	}
-
-	return nil
+	}()
+	// Memory, the complexity config included, is read back from the store once the sync commits.
+	return err
 }
 
 // lockGovernanceLimits locks, in id order, every budget and rate limit the given governance configs hold
@@ -8677,7 +8715,7 @@ func reconcileVirtualKeyAssociations(
 	budgetIDsInConfigJSON map[string]bool,
 ) error {
 	// Reconcile ProviderConfigs
-	existingProviderConfigs, err := store.GetVirtualKeyProviderConfigs(ctx, vkID)
+	existingProviderConfigs, err := store.GetVirtualKeyProviderConfigs(ctx, vkID, tx)
 	if err != nil {
 		return fmt.Errorf("failed to get existing provider configs: %w", err)
 	}
@@ -8823,7 +8861,7 @@ func reconcileVirtualKeyAssociations(
 	}
 
 	// Reconcile MCPConfigs
-	existingMCPConfigs, err := store.GetVirtualKeyMCPConfigs(ctx, vkID)
+	existingMCPConfigs, err := store.GetVirtualKeyMCPConfigs(ctx, vkID, tx)
 	if err != nil {
 		return fmt.Errorf("failed to get existing MCP configs: %w", err)
 	}
