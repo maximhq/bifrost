@@ -11,36 +11,47 @@ set -euo pipefail
 # the gate scanned, and the docker builders, which build a later commit,
 # prove transports/ did not change since it. The gate itself cannot be
 # skipped, softened or pointed at other code, and it scans every Go version
-# and tag set the image Dockerfiles build with.
+# and tag set the image Dockerfiles build with. Each gate leg runs on the
+# runner of the build it scans, installs the C compilers that build installs,
+# and runs run-vuln-gate.sh unchanged; that script's lines that fix the scan's
+# directory, cgo, GOOS, tags and package are required. Its scan table is
+# exactly the builds: one row per platform each builder job passes to
+# build-executables.sh, with the tags and compiler that script uses for it,
+# and one per image build. Comments satisfy no check, and a construct the
+# guard cannot read fails it.
 #
-# Usage: check-vuln-gate.sh [--workflow FILE] [--runner FILE] [--dockerfile FILE]...
+# Usage: check-vuln-gate.sh [--workflow FILE] [--runner FILE] [--builder FILE] [--dockerfile FILE]...
 #   Defaults: .github/workflows/release-pipeline.yml,
-#   .github/workflows/scripts/run-vuln-gate.sh, transports/Dockerfile and
+#   .github/workflows/scripts/run-vuln-gate.sh,
+#   .github/workflows/scripts/build-executables.sh, transports/Dockerfile and
 #   transports/Dockerfile.redhat. Each failure prints "FAIL <file> :: <message>".
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 WORKFLOW="${REPO_ROOT}/.github/workflows/release-pipeline.yml"
 RUNNER="${SCRIPT_DIR}/run-vuln-gate.sh"
+BUILDER="${SCRIPT_DIR}/build-executables.sh"
 DOCKERFILES=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --workflow) WORKFLOW="$2"; shift 2 ;;
     --runner) RUNNER="$2"; shift 2 ;;
+    --builder) BUILDER="$2"; shift 2 ;;
     --dockerfile) DOCKERFILES+=("$2"); shift 2 ;;
-    *) echo "usage: $0 [--workflow FILE] [--runner FILE] [--dockerfile FILE]..." >&2; exit 2 ;;
+    *) echo "usage: $0 [--workflow FILE] [--runner FILE] [--builder FILE] [--dockerfile FILE]..." >&2; exit 2 ;;
   esac
 done
 if [[ ${#DOCKERFILES[@]} -eq 0 ]]; then
   DOCKERFILES=("${REPO_ROOT}/transports/Dockerfile" "${REPO_ROOT}/transports/Dockerfile.redhat")
 fi
 
-python3 - "$WORKFLOW" "$RUNNER" "${DOCKERFILES[@]}" <<'PY'
+python3 - "$WORKFLOW" "$RUNNER" "$BUILDER" "${DOCKERFILES[@]}" <<'PY'
+import fnmatch
 import re
 import sys
 import yaml
 
-workflow, runner, dockerfiles = sys.argv[1], sys.argv[2], sys.argv[3:]
+workflow, runner, builder, dockerfiles = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
 GATE, COMMIT, PREP = "vuln-gate", "vuln-gate-commit", "bifrost-http-prep"
 SCANNED = "${{needs.vuln-gate-commit.outputs.sha}}"
 PUBLISHERS = {
@@ -65,11 +76,71 @@ OTHERS = {
 }
 SCANNED_CHECKOUT = ("build-binaries-x86", "build-binaries-arm64", "bifrost-http-release", GATE)
 DOCKER_BUILDERS = ("docker-build-amd64", "docker-build-arm64", "docker-build-ubi9-amd64", "docker-build-ubi9-arm64")
+SCAN_RUN = "./.github/workflows/scripts/run-vuln-gate.sh ${{ matrix.leg }}"
+# The build job each gate leg scans and how that build installs its C
+# compilers, keyed by leg. The leg runs on the build's runner and its job runs
+# the same installers before the scan.
+LEG_BUILDS = {
+    "x86": ("build-binaries-x86", r"install-cross-compilers\.sh"),
+    "arm64": ("build-binaries-arm64", r"install-arm64-runner-deps\.sh[^\n]*\bbuild\b"),
+}
+# Settings that would change what a scan loads if set around run-vuln-gate.sh.
+SCAN_ENV = re.compile(r"^(GO\w*|CGO_\w+|CC|CXX|VULN_GATE_\w+)$")
+# The lines of run-vuln-gate.sh that fix how every scan runs.
+RUNNER_LINES = (
+    ("set -euo pipefail", "stop on the first unhandled error"),
+    ("STATUS=1", "record a failed scan"),
+    ('exit "$STATUS"', "exit with the scans' status"),
+    ("unset GOVULNDB GOFLAGS GOEXPERIMENT", "drop GOVULNDB, GOFLAGS and GOEXPERIMENT, so no earlier step changes the database or the build"),
+    ("FORKS=true", "check the forked dependencies on a leg's first scan"),
+    ('-forks="$FORKS"', "pass the fork check setting"),
+    ('cd "${REPO_ROOT}/transports"', "scan from transports/"),
+    ('CGO="${VULN_GATE_CGO:-1}"', "scan with cgo on unless VULN_GATE_CGO=0"),
+    ('CGO_ENABLED="$CGO"', "pass the cgo setting to the scan"),
+    ('GOOS="${platform%/*}"', "set GOOS from the scan row"),
+    ('CC="$cc"', "pass the scan row's compiler"),
+    ('args+=(-tags "$tags")', "pass the scan row's tags"),
+    ('-scanner "${BIN}/govulncheck"', "run the scanner it installed once"),
+    ('"${args[@]}" ./bifrost-http)', "scan ./bifrost-http"),
+)
 failures = []
+TAGS = re.compile(r"""-tags(?:=|\s+)(?:"([^"]*)"|'([^']*)'|([^\s"'\\]+))""")
 
 
 def fail(path, message):
     failures.append(f"FAIL {path} :: {message}")
+
+
+def code(text):
+    """Drops comments: whole comment lines and a trailing comment after
+    whitespace, so text in a comment satisfies no check."""
+    lines = (re.sub(r"\s+#.*$", "", line) for line in str(text or "").splitlines()
+             if not line.lstrip().startswith("#"))
+    return "\n".join(lines)
+
+
+def tags_of(text, path, what):
+    """Returns the build tags of the one -tags flag in text as a sorted,
+    comma-joined set ("" without the flag). A second -tags flag, or a value
+    other than names separated by commas or spaces, fails."""
+    found = TAGS.findall(text)
+    if len(re.findall(r"-tags\b", text)) != len(found) or len(found) > 1:
+        fail(path, f"{path} has a -tags flag in {what} the guard cannot read")
+        return None
+    value = "".join(found[0]) if found else ""
+    if not re.fullmatch(r"\s*([\w.]+([\s,]+[\w.]+)*)?\s*,?\s*", value):
+        fail(path, f"{path} spells -tags '{value}' in {what} in a way the guard cannot read")
+        return None
+    names = set(re.split(r"[\s,]+", value.strip(" ,"))) - {""}
+    return ",".join(sorted(names))
+
+
+def run_of(step):
+    return code(step.get("run"))
+
+
+def softened(step):
+    return "if" in step or "continue-on-error" in step
 
 
 def squash(text):
@@ -88,7 +159,8 @@ def expression(job):
 
 
 def top_level_terms(text):
-    """Splits an if expression at &&s outside parentheses and strings. An
+    """Splits an if expression at &&s outside parentheses and strings, in
+    lower case, since GitHub compares names and strings case-insensitively. An
     expression with an || outside parentheses has no top-level AND terms."""
     terms, depth, quoted, start, i = [], 0, False, 0, 0
     while i < len(text):
@@ -109,7 +181,7 @@ def top_level_terms(text):
     terms.append(text[start:])
     out = []
     for term in terms:
-        term = squash(term)
+        term = squash(term).lower()
         while wrapped(term):
             term = term[1:-1]
         out.append(term)
@@ -146,8 +218,9 @@ def unevaluable(name, text):
 
 
 def evaluate(text, values):
-    """Evaluates an if expression with the given context values. always() holds
-    and any other function is an error (check unevaluable first). A value
+    """Evaluates an if expression with the given context values. Names and
+    strings are read in lower case, as GitHub reads them. always() holds and
+    any other function is an error (check unevaluable first). A value
     this check does not model is taken to hold, so only the modelled
     conditions decide the result."""
     tokens, pos = [], 0
@@ -183,7 +256,7 @@ def evaluate(text, values):
             if token.lower() != "always" or take() != ")":
                 raise ValueError(f"cannot evaluate {token}()")
             return True
-        return values.get(token)
+        return values.get(token.lower())
 
     def comparison():
         left = primary()
@@ -248,15 +321,18 @@ for name, job in jobs.items():
         if (COMMIT not in needs_of(job) or not checkouts
                 or any(squash((s.get("with") or {}).get("ref")) != SCANNED for s in checkouts)):
             fail(workflow, f"job '{name}' does not check out the scanned commit (needs.{COMMIT}.outputs.sha)")
+        for step in checkouts:
+            if softened(step):
+                fail(workflow, f"job '{name}' step '{step_label(step)}' has an if or continue-on-error")
     if name in DOCKER_BUILDERS:
         terms = top_level_terms(expression(job))
         if not {"needs.release-commit.outputs.sha!=''", "needs.release-commit.result=='success'"} & set(terms):
             fail(workflow, f"job '{name}' can build with an empty release commit")
         steps = steps_of(job)
-        diff = step_index(steps, lambda s: "git diff --quiet" in (s.get("run") or "")
-                          and "HEAD -- transports/" in (s.get("run") or "")
-                          and "needs.vuln-gate-commit.outputs.sha" in squash([s.get("run"), s.get("env")]))
-        checkout = step_index(steps, lambda s: "checkout-release-commit.sh" in (s.get("run") or ""))
+        diff = step_index(steps, lambda s: "git diff --quiet" in run_of(s)
+                          and "HEAD -- transports/" in run_of(s)
+                          and "needs.vuln-gate-commit.outputs.sha" in squash([run_of(s), s.get("env")]))
+        checkout = step_index(steps, lambda s: "checkout-release-commit.sh" in run_of(s))
         build = step_index(steps, lambda s: "docker-build-push-action" in (s.get("uses") or ""))
         if diff is None:
             fail(workflow, f"job '{name}' has no transports diff step against the scanned commit")
@@ -264,6 +340,16 @@ for name, job in jobs.items():
             fail(workflow, f"job '{name}' runs the transports diff step after the build")
         elif checkout is None or diff < checkout:
             fail(workflow, f"job '{name}' runs the transports diff step before it checks out the release commit")
+        for index in (diff, checkout):
+            if index is not None and softened(steps[index]):
+                fail(workflow, f"job '{name}' step '{step_label(steps[index])}' has an if or continue-on-error")
+    if name in (GATE, COMMIT):
+        first = (steps_of(job) or [{}])[0]
+        if ("step-security/harden-runner" not in (first.get("uses") or "")
+                or (first.get("with") or {}).get("egress-policy") != "block" or softened(first)):
+            fail(workflow, f"job '{name}' does not start with harden-runner blocking egress")
+        if name == COMMIT and ("continue-on-error" in job or any(softened(s) for s in steps_of(job))):
+            fail(workflow, f"job '{name}' has a step with an if or continue-on-error, or continue-on-error")
 
 prep = jobs.get(PREP)
 if prep:
@@ -272,7 +358,7 @@ if prep:
     record = step_index(steps, lambda s: match and s.get("id") == match.group(1))
     prepared = step_index(steps, lambda s: s.get("id") == "prep")
     if (record is None or prepared is None or record < prepared or "if" in steps[record]
-            or "continue-on-error" in steps[record] or "git rev-parse HEAD" not in (steps[record].get("run") or "")):
+            or "continue-on-error" in steps[record] or "git rev-parse HEAD" not in run_of(steps[record])):
         fail(workflow, f"job '{PREP}' does not always output the commit it leaves (outputs.sha from an "
                        f"unconditional git rev-parse HEAD step after the prep step)")
 
@@ -308,18 +394,68 @@ if gate:
             fail(workflow, f"job '{GATE}' cannot run for a docker-only release")
         if not runs("success", "true", "false"):
             fail(workflow, f"job '{GATE}' does not run for a gateway release")
-    scan = step_index(steps, lambda s: "run-vuln-gate.sh" in (s.get("run") or ""))
-    ui = step_index(steps, lambda s: "bifrost-http/ui" in (s.get("run") or ""))
+    scan = step_index(steps, lambda s: "run-vuln-gate.sh" in run_of(s))
+    ui = step_index(steps, lambda s: re.search(r"^\s*(?:mkdir -p transports/bifrost-http/ui && )?"
+                                               r"touch transports/bifrost-http/ui/\.placeholder\s*$", run_of(s), re.M))
     if scan is None:
         fail(workflow, f"job '{GATE}' does not run run-vuln-gate.sh")
     elif ui is None or ui > scan:
         fail(workflow, f"job '{GATE}' has no UI placeholder step before the scan")
-    legs = {str(entry.get("leg")) for entry in ((gate.get("strategy") or {}).get("matrix") or {}).get("include") or []}
-    if not {"x86", "arm64"} <= legs:
+    include = ((gate.get("strategy") or {}).get("matrix") or {}).get("include") or []
+    legs = {str(entry.get("leg")): entry.get("runner") for entry in include}
+    if not {"x86", "arm64"} <= set(legs):
         fail(workflow, f"job '{GATE}' does not scan both legs (x86, arm64)")
+    want = {leg: (jobs.get(build) or {}).get("runs-on") for leg, (build, _) in LEG_BUILDS.items()}
+    if legs != want or squash(gate.get("runs-on")) != "${{matrix.runner}}":
+        fail(workflow, f"job '{GATE}' legs {legs} do not run on the runners of the builds they scan {want}")
+    for build, installer in LEG_BUILDS.values():
+        if build in jobs and not any(re.search(installer, run_of(s)) for s in steps_of(jobs[build])):
+            fail(workflow, f"job '{build}' no longer runs {installer}; install the gate's compilers the way it does")
+    install = step_index(steps, lambda s: all(re.search(i, run_of(s)) for _, i in LEG_BUILDS.values()))
+    if install is None or scan is None or install > scan:
+        fail(workflow, f"job '{GATE}' does not install the C compilers its builds install before the scan")
+    else:
+        step = steps[install]
+        if squash((step.get("env") or {}).get("LEG")) != "${{matrix.leg}}":
+            fail(workflow, f"job '{GATE}' step '{step_label(step)}' does not pick the installer by LEG=${{{{ matrix.leg }}}}")
+        for leg, (_, installer) in LEG_BUILDS.items():
+            arm = re.search(rf"^\s*{leg}\)([^\n]*?);;", run_of(step), re.M)
+            others = [i for other, (_, i) in LEG_BUILDS.items() if other != leg]
+            if not arm or not re.search(installer, arm.group(1)) or any(re.search(i, arm.group(1)) for i in others):
+                fail(workflow, f"job '{GATE}' step '{step_label(step)}' does not run {installer} alone for leg {leg}")
+    for step in steps:
+        if re.search(r"GITHUB_(ENV|PATH)\b", run_of(step)):
+            fail(workflow, f"job '{GATE}' step '{step_label(step)}' writes GITHUB_ENV or GITHUB_PATH, which changes what later steps run")
+        if "actions/checkout" in (step.get("uses") or "") and set(step.get("with") or {}) - {"ref", "persist-credentials"}:
+            fail(workflow, f"job '{GATE}' step '{step_label(step)}' sets checkout inputs other than ref and persist-credentials")
+        if "run-vuln-gate.sh" in run_of(step):
+            for key in ("shell", "timeout-minutes"):
+                if key in step:
+                    fail(workflow, f"job '{GATE}' step '{step_label(step)}' sets {key}")
+            if run_of(step).strip() != SCAN_RUN:
+                fail(workflow, f"job '{GATE}' step '{step_label(step)}' runs more than {SCAN_RUN}")
+            if "working-directory" in step:
+                fail(workflow, f"job '{GATE}' step '{step_label(step)}' sets a working-directory")
+    if doc.get("defaults"):
+        fail(workflow, "the workflow sets defaults, which reach the gate's steps")
+    for scope, env, defaults in (("the workflow", doc.get("env"), doc.get("defaults")),
+                                 (f"job '{GATE}'", gate.get("env"), gate.get("defaults")),
+                                 *((f"job '{GATE}' step '{step_label(s)}'", s.get("env"), None)
+                                   for s in steps if "run-vuln-gate.sh" in run_of(s))):
+        for key in env or {}:
+            if SCAN_ENV.match(str(key)):
+                fail(workflow, f"{scope} sets {key}, which changes what the gate scans")
+        if ((defaults or {}).get("run") or {}).get("working-directory"):
+            fail(workflow, f"{scope} sets a default working-directory for the gate")
+        if ((defaults or {}).get("run") or {}).get("shell"):
+            fail(workflow, f"{scope} sets a default shell for the gate")
     go_version = next((str((s.get("with") or {}).get("go-version")) for s in steps
                        if "actions/setup-go" in (s.get("uses") or "")), None)
-
+    for build, _ in LEG_BUILDS.values():
+        versions = {str((s.get("with") or {}).get("go-version")) for s in steps_of(jobs.get(build) or {})
+                    if "actions/setup-go" in (s.get("uses") or "")}
+        if versions != {go_version}:
+            fail(workflow, f"job '{build}' sets up Go {sorted(versions)} but job '{GATE}' sets up Go {go_version}")
 
 
 def read(path):
@@ -331,29 +467,97 @@ def read(path):
         return None
 
 
-scans = set()
-for line in (read(runner) or "").splitlines():
-    match = re.match(r"\s*scan\s+(\S+)\s+linux/(\S+)\s+(\S+)\s*$", line)
-    if match:
-        tags = "" if match.group(3) == "-" else match.group(3)
-        scans.add((match.group(2), frozenset(t for t in tags.split(",") if t)))
+runner_code = code(read(runner))
+for line, what in RUNNER_LINES:
+    if line not in runner_code:
+        fail(runner, f"{runner} does not {what} ({line})")
+for pattern, what in ((r"\bGOWORK=(?!off\b)", "GOWORK"), (r"\bGOFLAGS=", "GOFLAGS")):
+    if re.search(pattern, runner_code):
+        fail(runner, f"{runner} sets {what}, which changes what the gate scans")
 
+# The runner's scan table: (leg, goos/goarch, tags, compiler) rows, the
+# compiler from its case on the platform.
+compilers = re.findall(r'^\s*([\w/*]+)\)\s*cc="([^"]*)"', runner_code, re.M)
+scans = set()
+for line in runner_code.splitlines():
+    match = re.match(r"\s*scan\s+(\S+)\s+(\S+)\s+(\S+)\s*$", line)
+    if match:
+        leg, platform, tags = match.groups()
+        cc = next((c for pattern, c in compilers if fnmatch.fnmatch(platform, pattern)), None)
+        scans.add((leg, platform, "" if tags == "-" else ",".join(sorted(set(tags.split(",")) - {""})), cc))
+
+# What build-executables.sh uses per OS: the -tags of its go build and the
+# first compiler set for each architecture (linux builds are native on each
+# leg's runner, so the first branch is the one taken). Its final else builds
+# the one OS left, darwin. Every build sets CGO_ENABLED=1.
+builds = {}
+builder_code = code(read(builder))
+builder_code = builder_code[max(builder_code.find('if [[ "$GOOS" = '), 0):]
+blocks = re.split(r'^\s*(?:el)?if \[\[ "\$GOOS" = "(\w+)" \]\];[^\n]*$|^\s*(else)\s*$', builder_code, flags=re.M)
+for i in range(1, len(blocks) - 2, 3):
+    goos = blocks[i] or "darwin"
+    body = blocks[i + 2]
+    tags = tags_of(body, builder, f"its {goos} build")
+    if "CGO_ENABLED=1" not in body:
+        fail(builder, f"{builder} does not build {goos} with CGO_ENABLED=1")
+    for arch in ("amd64", "arm64"):
+        cc = re.search(rf'"\$GOARCH" = "{arch}"[^\n]*\n\s*(?:echo[^\n]*\n\s*)?CC_COMPILER="(?:\$\{{CC:-)?([\w-]+)', body)
+        if cc:
+            builds[f"{goos}/{arch}"] = (tags, cc.group(1))
+
+want = set()
+for leg, (build, _) in LEG_BUILDS.items():
+    calls = [m for s in steps_of(jobs.get(build) or {})
+             for m in re.findall(r'build-executables\.sh\s+"[^"]*"\s+"([^"]*)"', run_of(s))]
+    if not calls and build in jobs:
+        fail(workflow, f"job '{build}' runs no build-executables.sh with a platform list the guard can read")
+    for platform in " ".join(calls).split():
+        if platform not in builds:
+            fail(builder, f"{builder} has no tags and compiler the guard can read for {platform}")
+            continue
+        want.add((leg, platform) + builds[platform])
 for path in dockerfiles:
     text = read(path)
     if text is None:
         continue
-    match = re.search(r"^\s*FROM\s+golang:(\d+(?:\.\d+)+)", text, re.M)
+    text = code(text)
+    match = re.search(r"^\s*FROM\s+golang:(\d+\.\d+\.\d+)\b", text, re.M)
     if not match:
-        fail(path, f"{path} has no golang builder stage")
+        fail(path, f"{path} has no golang builder stage with a literal FROM golang:<x.y.z>")
         continue
     if gate and match.group(1) != go_version:
         fail(path, f"{path} uses Go {match.group(1)} but job '{GATE}' sets up Go {go_version}")
-    build = re.search(r"go build(?:[^\n]*\\\n)*[^\n]*", text)
-    tags_match = re.search(r"-tags[= ]+\"?([\w,]*)\"?", build.group(0) if build else "")
-    tags = tags_match.group(1) if tags_match else ""
-    for arch in ("amd64", "arm64"):
-        if (arch, frozenset(t for t in tags.split(",") if t)) not in scans:
-            fail(path, f"{path} builds with tags '{tags}' that no linux/{arch} scan covers in {runner}")
+    image_builds = re.findall(r"go build(?:[^\n]*\\\n)*[^\n]*", text)
+    if not image_builds:
+        fail(path, f"{path} has no go build the guard can read")
+    if not re.search(r"^\s*ENV\b[^\n]*\bCGO_ENABLED=1\b", text, re.M):
+        fail(path, f"{path} does not build with CGO_ENABLED=1")
+    # The build reads its target and flags only from the scanned settings: no
+    # ENV or shell export may change them before go build.
+    allowed = {"CGO_ENABLED": "1", "GOOS": "linux"}
+    env_lines = "\n".join(re.findall(r"^\s*ENV\b([^\n]*)", text, re.M))
+    for setting, value in re.findall(r"\b(CGO_ENABLED|GOOS|GOARCH|GOFLAGS|GOEXPERIMENT)=(\S*)", env_lines):
+        if allowed.get(setting) != value:
+            fail(path, f"{path} sets {setting} for the build ({setting}={value})")
+    for run in re.findall(r"^\s*RUN\b((?:[^\n]*\\\n)*[^\n]*)", text, re.M):
+        before = run.split("go build")[0] if "go build" in run else ""
+        for setting in re.findall(r"\b(CGO_ENABLED|GOOS|GOARCH|GOFLAGS|GOEXPERIMENT)=", before):
+            fail(path, f"{path} sets {setting} for the build in a RUN before go build")
+    for image_build in image_builds:
+        if not re.search(r"\s\./bifrost-http\s*$", image_build):
+            fail(path, f"{path} has a go build that does not build ./bifrost-http")
+        tags = tags_of(image_build, path, "its go build")
+        if tags is None:
+            continue
+        for leg, arch in (("x86", "amd64"), ("arm64", "arm64")):
+            if (leg, f"linux/{arch}", tags, "gcc") not in scans:
+                fail(path, f"{path} builds with tags '{tags}' that no linux/{arch} scan covers in {runner}")
+            want.add((leg, f"linux/{arch}", tags, "gcc"))
+
+for leg, platform, tags, cc in sorted(want - scans):
+    fail(runner, f"{runner} has no {leg} scan of {platform} with tags '{tags}' and CC {cc}, which a build uses")
+for leg, platform, tags, cc in sorted(scans - want, key=str):
+    fail(runner, f"{runner} scans {leg} {platform} with tags '{tags}' and CC {cc}, which no build uses")
 
 for line in failures:
     print(line, file=sys.stderr)
