@@ -240,11 +240,7 @@ func TestBuildComplexityInput_SupportsStreamingRequestTypes(t *testing.T) {
 	}
 }
 
-// The Anthropic→Responses conversion tags user text blocks as output_text for
-// bedrock/-prefixed models (keepToolsGrouped path), emitting one message per
-// text block. Complexity extraction must still treat these as text, otherwise
-// Claude Code traffic using a bedrock/ alias never classifies and always falls
-// through to the default routing rule.
+// Every Responses request type, including WebSocket turns, classifies on its user text.
 func TestBuildComplexityInput_EveryResponsesRequestType(t *testing.T) {
 	userRole := schemas.ResponsesInputMessageRoleUser
 	for _, requestType := range []schemas.RequestType{
@@ -274,6 +270,11 @@ func TestBuildComplexityInput_EveryResponsesRequestType(t *testing.T) {
 	}
 }
 
+// The Anthropic→Responses conversion tags user text blocks as output_text for
+// bedrock/-prefixed models (keepToolsGrouped path), emitting one message per
+// text block. Complexity extraction must still treat these as text, otherwise
+// Claude Code traffic using a bedrock/ alias never classifies and always falls
+// through to the default routing rule.
 func TestBuildComplexityInput_ResponsesOutputTextTypedUserBlocks(t *testing.T) {
 	systemRole := schemas.ResponsesInputMessageRoleSystem
 	userRole := schemas.ResponsesInputMessageRoleUser
