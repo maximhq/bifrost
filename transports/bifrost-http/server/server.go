@@ -4599,14 +4599,18 @@ func trackHTTPConnections(srv *fasthttp.Server) *httpConnTracker {
 	t := &httpConnTracker{conns: make(map[net.Conn]struct{})}
 	prev := srv.ConnState
 	srv.ConnState = func(c net.Conn, state fasthttp.ConnState) {
-		t.mu.Lock()
+		// Only a connection opening or leaving changes the set. StateActive and StateIdle fire on
+		// every keep-alive request, so they return without taking the lock.
 		switch state {
 		case fasthttp.StateNew:
+			t.mu.Lock()
 			t.conns[c] = struct{}{}
+			t.mu.Unlock()
 		case fasthttp.StateHijacked, fasthttp.StateClosed:
+			t.mu.Lock()
 			delete(t.conns, c)
+			t.mu.Unlock()
 		}
-		t.mu.Unlock()
 		if prev != nil {
 			prev(c, state)
 		}

@@ -4765,3 +4765,41 @@ func TestRunGracefulShutdownCleanupTimeout(t *testing.T) {
 		t.Fatalf("got cleanupDone=%v drainErr=%v, want false, nil", cleanupDone, drainErr)
 	}
 }
+
+// BenchmarkKeepAliveConnTracking measures keep-alive requests on one connection with and without
+// the shutdown connection tracker, whose ConnState hook runs on every request (#11278).
+func BenchmarkKeepAliveConnTracking(b *testing.B) {
+	for _, tracked := range []bool{false, true} {
+		name := "untracked"
+		if tracked {
+			name = "tracked"
+		}
+		b.Run(name, func(b *testing.B) {
+			srv := newFastHTTPServer(func(ctx *fasthttp.RequestCtx) { ctx.SetBodyString("ok") }, 10, 64<<10, nil)
+			if tracked {
+				_ = trackHTTPConnections(srv)
+			}
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer ln.Close()
+			go func() { _ = srv.Serve(ln) }()
+			c := &fasthttp.HostClient{Addr: ln.Addr().String(), MaxConns: 1}
+			req, resp := fasthttp.AcquireRequest(), fasthttp.AcquireResponse()
+			defer fasthttp.ReleaseRequest(req)
+			defer fasthttp.ReleaseResponse(resp)
+			req.SetRequestURI("http://" + ln.Addr().String() + "/")
+			if err := c.Do(req, resp); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := c.Do(req, resp); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

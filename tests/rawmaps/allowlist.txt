@@ -193,6 +193,7 @@ atomicmaps	transports/bifrost-http/lib	Config.headerMatcher	decided: compiled he
 lockedmap	transports/bifrost-http/lib	Config.pluginOrderMap	decided: plugin ordering metadata, kept as a map
 lockedmap	transports/bifrost-http/lib	Config.pluginStatus	decided: process-local plugin status, kept as a map
 lockedmap	transports/bifrost-http/server	BifrostHTTPServer.refreshInFlight	inflight: provider refreshes in flight
+lockedmap	transports/bifrost-http/server	httpConnTracker.conns	handle: open HTTP connections tracked for shutdown
 lockedmap	transports/bifrost-http/websocket	Pool.idle	handle: idle upstream connections
 lockedmap	transports/bifrost-http/websocket	Pool.probingPerKey	handle: connection probes in flight
 lockedmap	transports/bifrost-http/websocket	SessionManager.sessions	handle: open websocket sessions
