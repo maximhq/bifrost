@@ -5076,3 +5076,32 @@ func BenchmarkRootErrorMessage(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkHandleProviderAPIError measures building the error for an upstream 400, with and without
+// the provider's request-ID headers.
+func BenchmarkHandleProviderAPIError(b *testing.B) {
+	body := []byte(`{"type":"error","error":{"type":"invalid_request_error","message":"messages.2.content.0: Content that preceded this block when it was created is missing from this request"}}`)
+	for _, tc := range []struct {
+		name    string
+		headers map[string]string
+	}{
+		{"NoRequestID", nil},
+		{"AzureFoundry", map[string]string{"request-id": "req_011CVxA7Lw6nWm2y8Pq3dXzR", "apim-request-id": "4f1c2a7e-9d0b-4c61-8f3e-2b7a5d9e1c04"}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			resp := fasthttp.AcquireResponse()
+			defer fasthttp.ReleaseResponse(resp)
+			resp.SetStatusCode(fasthttp.StatusBadRequest)
+			resp.Header.SetContentType("application/json")
+			for k, v := range tc.headers {
+				resp.Header.Set(k, v)
+			}
+			resp.SetBody(body)
+			b.ReportAllocs()
+			for b.Loop() {
+				var target map[string]any
+				_ = HandleProviderAPIError(resp, &target)
+			}
+		})
+	}
+}

@@ -1430,6 +1430,7 @@ func HandleAnthropicChatCompletionStreaming(
 			schemas.AddStreamConvert(ctx, time.Since(convStart))
 			if bifrostErr != nil {
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+				providerUtils.ApplyProviderRequestIDs(bifrostErr, &resp.Header)
 				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, eventDataBytes, sendBackRawRequest, sendBackRawResponse), responseChan, logger, postHookSpanFinalizer)
 				// Already reported; returning (rather than breaking) keeps the
 				// post-loop truncation check from reporting the same stream twice.
@@ -2032,6 +2033,7 @@ func HandleAnthropicResponsesStream(
 					return
 				}
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+				providerUtils.ApplyProviderRequestIDs(bifrostErr, &resp.Header)
 				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, eventDataBytes, sendBackRawRequest, sendBackRawResponse), responseChan, logger, postHookSpanFinalizer)
 				// Already reported; returning (rather than breaking) keeps the
 				// post-loop truncation check from reporting the same stream twice.

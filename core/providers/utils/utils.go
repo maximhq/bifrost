@@ -2960,14 +2960,15 @@ func rootErrorMessage(raw interface{}) string {
 
 // HandleProviderAPIError processes error responses from provider APIs.
 // It attempts to unmarshal the error response and returns a BifrostError
-// with the appropriate status code and error information, and the retry hint from the
-// response headers (see ApplyRetryAfter).
+// with the appropriate status code and error information, and the retry hint and the
+// provider's request IDs from the response headers (see ApplyRetryAfter, ApplyProviderRequestIDs).
 // HTML detection only runs if JSON parsing fails to avoid expensive regex operations
 // on responses that are almost certainly valid JSON. errorResp must be a pointer to
 // the target struct for unmarshaling.
 func HandleProviderAPIError(resp *fasthttp.Response, errorResp any) *schemas.BifrostError {
 	bifrostErr := handleProviderAPIError(resp, errorResp)
 	ApplyRetryAfter(bifrostErr, &resp.Header)
+	ApplyProviderRequestIDs(bifrostErr, &resp.Header)
 	return bifrostErr
 }
 

@@ -22,6 +22,7 @@ import (
 	"github.com/maximhq/bifrost/core/internal/memtest"
 	"github.com/maximhq/bifrost/core/keyselectors"
 	"github.com/maximhq/bifrost/core/mcp"
+	"github.com/maximhq/bifrost/core/providers/anthropic"
 	mistralprovider "github.com/maximhq/bifrost/core/providers/mistral"
 	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -30,6 +31,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"github.com/valyala/fasthttp"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
 )
@@ -12276,5 +12278,189 @@ func TestTurnHooksUseTheConnectionsProcessingRegion(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// warnCapture records the warnings a retry loop logs; every other method is the default logger's.
+type warnCapture struct {
+	schemas.Logger
+	warns []string
+}
+
+func (w *warnCapture) Warn(msg string, args ...any) {
+	w.warns = append(w.warns, fmt.Sprintf(msg, args...))
+}
+
+// TestExecuteRequestWithRetries_RetryLogsNameTheUpstreamRequest pins that a retry names the
+// provider's own IDs for the failed attempt, in the console warning and in the request's routing
+// log. Once the retry succeeds the client sees only the retry's response, so these lines are the
+// only record of the request the provider refused. The IDs come from the error, never from the
+// response headers on the context, which can belong to another attempt or fallback.
+func TestExecuteRequestWithRetries_RetryLogsNameTheUpstreamRequest(t *testing.T) {
+	ids := map[string]string{"request-id": "req_011refused", "apim-request-id": "4f1c-apim"}
+	const named = "upstream request-id=req_011refused apim-request-id=4f1c-apim"
+	const bindingMessage = "messages.3.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."
+	bindingRequest := func() *schemas.BifrostRequest {
+		raw := `{"model":"claude-sonnet-5-5","messages":[` +
+			`{"role":"user","content":"run the tests"},` +
+			`{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"EsgBsig1"},{"type":"text","text":"On it."}]},` +
+			`{"role":"user","content":"next"}` +
+			`],"max_tokens":1024,"thinking":{"type":"adaptive"}}`
+		return &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.Azure, Model: "claude-sonnet-5-5", RawRequestBody: []byte(raw),
+			Input: []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("next")}}}}}
+	}
+	bindingError := func(ids map[string]string) func(*schemas.BifrostContext) *schemas.BifrostError {
+		return func(*schemas.BifrostContext) *schemas.BifrostError {
+			err := &schemas.BifrostError{StatusCode: new(400), Error: &schemas.ErrorField{Type: new("invalid_request_error"), Message: bindingMessage}}
+			err.ExtraFields.ProviderRequestIDs = ids
+			return err
+		}
+	}
+	chatRequest := &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.Anthropic, Model: "claude-sonnet-5-5",
+		Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("next")}}}}}
+
+	cases := []struct {
+		name        string
+		provider    schemas.ModelProvider
+		model       string
+		requestType schemas.RequestType
+		maxRetries  int
+		req         *schemas.BifrostRequest
+		refuse      func(*schemas.BifrostContext) *schemas.BifrostError
+		wantWarn    string // the warning's tail; empty when the retry logs no warning
+		wantRetry   string // what the routing log's retry line says failed
+	}{
+		{"drop_block retry on Azure Foundry", schemas.Azure, "claude-sonnet-5-5", schemas.ResponsesRequest, 0, bindingRequest(), bindingError(ids),
+			bindingMessage + " (" + named + ")", "invalid_request_error HTTP 400 " + named},
+		{"encrypted reasoning strip", schemas.OpenAI, "gpt-5.6-sol", schemas.ResponsesRequest, 0, newEncryptedReasoningRequest("gAAAAABqc9R3ciphertext.eyJlbmRwb2ludF9zbHVnIjoieCJ9"),
+			func(*schemas.BifrostContext) *schemas.BifrostError {
+				err := encryptedContentError()
+				err.ExtraFields.ProviderRequestIDs = map[string]string{"x-request-id": "req_9f2openai"}
+				return err
+			}, "(upstream x-request-id=req_9f2openai)", "invalid_request_error HTTP 400 upstream x-request-id=req_9f2openai"},
+		{"structured output re-sent as a tool", schemas.Bedrock, "us.anthropic.claude-sonnet-4-5-20250929-v1:0", schemas.ChatCompletionRequest, 0, grammarLimitRequest(schemas.ChatCompletionRequest),
+			func(ctx *schemas.BifrostContext) *schemas.BifrostError {
+				ctx.SetValue(schemas.BifrostContextKeyStructuredOutputGrammarRetry, schemas.StructuredOutputGrammarRejected)
+				err := grammarLimitError()
+				err.ExtraFields.ProviderRequestIDs = map[string]string{"x-amzn-requestid": "1b7e-aws"}
+				return err
+			}, "(upstream x-amzn-requestid=1b7e-aws)", "HTTP 400 upstream x-amzn-requestid=1b7e-aws"},
+		{"transient retry", schemas.Anthropic, "claude-sonnet-5-5", schemas.ChatCompletionRequest, 1, chatRequest,
+			func(*schemas.BifrostContext) *schemas.BifrostError {
+				err := &schemas.BifrostError{StatusCode: new(529), Error: &schemas.ErrorField{Type: new("overloaded_error"), Message: "Overloaded"}}
+				err.ExtraFields.ProviderRequestIDs = map[string]string{"request-id": "req_011overloaded"}
+				return err
+			}, "", "overloaded_error HTTP 529 upstream request-id=req_011overloaded"},
+		{"an error without IDs logs as before", schemas.Azure, "claude-sonnet-5-5", schemas.ResponsesRequest, 0, bindingRequest(), bindingError(nil),
+			bindingMessage, "invalid_request_error HTTP 400"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+			if c.provider == schemas.Azure {
+				ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+				ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "anthropic")
+			}
+			// Headers left by an earlier response, as after a fallback restores the primary's.
+			ctx.SetValue(schemas.BifrostContextKeyProviderResponseHeaders, map[string]string{"Request-Id": "req_stale"})
+			logger := &warnCapture{Logger: NewDefaultLogger(schemas.LogLevelError)}
+			attempts := 0
+			handler := func(_ schemas.Key) (string, *schemas.BifrostError) {
+				attempts++
+				if attempts == 1 {
+					return "", c.refuse(ctx)
+				}
+				ctx.SetValue(schemas.BifrostContextKeyProviderResponseHeaders, map[string]string{"Request-Id": "req_retry"})
+				return "ok", nil
+			}
+			config := createTestConfig(c.maxRetries, time.Millisecond, time.Millisecond)
+			if _, err := executeRequestWithRetries(ctx, config, handler, nil, c.requestType, c.provider, c.model, c.req, logger); err != nil {
+				t.Fatalf("the retry should succeed: %v", err)
+			}
+			if attempts != 2 {
+				t.Fatalf("attempts = %d, want 2", attempts)
+			}
+			if c.wantWarn == "" {
+				if len(logger.warns) != 0 {
+					t.Errorf("warnings = %q, want none", logger.warns)
+				}
+			} else if len(logger.warns) != 1 || !strings.HasSuffix(logger.warns[0], c.wantWarn) {
+				t.Errorf("warnings = %q, want one ending in %q", logger.warns, c.wantWarn)
+			}
+			var retryLine string
+			for _, entry := range ctx.GetRoutingEngineLogs() {
+				if strings.HasPrefix(entry.Message, "Retry 1/") {
+					retryLine = entry.Message
+				}
+				if strings.Contains(entry.Message, "req_stale") || strings.Contains(entry.Message, "req_retry") {
+					t.Errorf("routing log names another response's IDs: %s", entry.Message)
+				}
+			}
+			if !strings.Contains(retryLine, "(previous attempt failed: "+c.wantRetry+")") {
+				t.Errorf("retry line = %q, want it to say the previous attempt failed with %q", retryLine, c.wantRetry)
+			}
+			for _, warn := range logger.warns {
+				if strings.Contains(warn, "req_stale") || strings.Contains(warn, "req_retry") {
+					t.Errorf("warning names another response's IDs: %s", warn)
+				}
+			}
+		})
+	}
+}
+
+// TestExecuteRequestWithRetries_StreamErrorEventRetryNamesTheUpstreamRequest pins the drop_block
+// warning when the host answers 200 and refuses in the stream's first event, as a real Anthropic
+// stream handler parses it: the warning names the IDs that 200 carried.
+func TestExecuteRequestWithRetries_StreamErrorEventRetryNamesTheUpstreamRequest(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("request-id", "req_011stream")
+		w.Header().Set("apim-request-id", "4f1c-stream")
+		io.WriteString(w, "event: error\ndata: "+`{"type":"error","error":{"type":"invalid_request_error","message":"messages.3.content.0: Invalid signature in thinking block. The block is bound to a different conversation."}}`+"\n\n")
+	}))
+	defer server.Close()
+
+	raw := `{"model":"claude-sonnet-5-5","messages":[` +
+		`{"role":"user","content":"run the tests"},` +
+		`{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"EsgBsig1"},{"type":"text","text":"On it."}]},` +
+		`{"role":"user","content":"next"}` +
+		`],"max_tokens":1024,"stream":true,"thinking":{"type":"adaptive"}}`
+	req := &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.Azure, Model: "claude-sonnet-5-5", RawRequestBody: []byte(raw),
+		Input: []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("next")}}}}}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+	ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+	ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "anthropic")
+	logger := &warnCapture{Logger: NewDefaultLogger(schemas.LogLevelError)}
+	passthrough := func(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return resp, err
+	}
+
+	attempts := 0
+	handler := func(_ schemas.Key) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+		attempts++
+		if attempts == 1 {
+			return anthropic.HandleAnthropicResponsesStream(ctx, &fasthttp.Client{}, server.URL, []byte(raw), map[string]string{"Accept": "text/event-stream"},
+				nil, 30, nil, false, false, schemas.Azure, passthrough, nil, nil, logger, nil)
+		}
+		answer := make(chan *schemas.BifrostStreamChunk, 1)
+		answer <- &schemas.BifrostStreamChunk{BifrostResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, Delta: new("ok")}}
+		close(answer)
+		return answer, nil
+	}
+	stream, err := executeRequestWithRetries(ctx, createTestConfig(0, time.Millisecond, time.Millisecond), handler, nil,
+		schemas.ResponsesStreamRequest, schemas.Azure, "claude-sonnet-5-5", req, logger)
+	if err != nil {
+		t.Fatalf("the drop_block retry should answer: %v", err)
+	}
+	for range stream {
+	}
+	if attempts != 2 {
+		t.Fatalf("attempts = %d, want the refused stream and one drop_block retry", attempts)
+	}
+	const want = "(upstream request-id=req_011stream apim-request-id=4f1c-stream)"
+	if len(logger.warns) != 1 || !strings.HasSuffix(logger.warns[0], want) {
+		t.Errorf("warnings = %q, want one drop_block warning ending in %q", logger.warns, want)
 	}
 }
