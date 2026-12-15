@@ -3393,7 +3393,11 @@ func TestChatStreamProgressFramesConsumeUniqueChunkIndexes(t *testing.T) {
 // determinism scheme as the core-pipeline hold test: content is written only
 // after the consumer has observed the progress frame, so the incremental
 // delivery assertion is structural - those bytes cannot exist on the wire
-// earlier. Every latency lower bound rests on a producer-side sleep between
+// earlier. The role-first row acknowledges the role frame before the
+// producer-side delay starts: without it a late-starting provider could
+// batch-read role and progress from the socket buffer and process them back
+// to back, resetting lastChunkTime for the role just before measuring the
+// progress latency and collapsing the floor. Every latency lower bound rests on a producer-side sleep between
 // controlled points (which only ever ADDS time, never subtracts), waits are
 // bounded, and cleanup order (defers run LIFO) unblocks the gated handler
 // before the server closes.
@@ -3409,6 +3413,9 @@ func TestChatStreamProgressFramesRecordTiming(t *testing.T) {
 		release := make(chan struct{})
 		var releaseOnce sync.Once
 		closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+		roleSeen := make(chan struct{})
+		var roleOnce sync.Once
+		closeRoleSeen := func() { roleOnce.Do(func() { close(roleSeen) }) }
 
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -3427,6 +3434,16 @@ func TestChatStreamProgressFramesRecordTiming(t *testing.T) {
 			}
 			if withRole {
 				if !write(frame + roleFrame) {
+					return
+				}
+				// The delay starts only once the consumer has observed the role:
+				// batched reading must not be able to reset lastChunkTime for the
+				// role after the progress bytes already exist.
+				select {
+				case <-roleSeen:
+				case <-r.Context().Done():
+					return
+				case <-time.After(15 * time.Second): // bounded wait; the test fails far sooner
 					return
 				}
 			}
@@ -3448,7 +3465,8 @@ func TestChatStreamProgressFramesRecordTiming(t *testing.T) {
 			write("[DONE]")
 		}))
 		defer server.Close()
-		defer closeRelease() // unblock a still-gated handler before Close waits
+		defer closeRelease()  // unblock a still-gated handler before Close waits
+		defer closeRoleSeen() // likewise for the role handshake
 
 		provider := newStreamTestProvider(server.URL)
 		stream, bifrostErr := provider.ChatCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), basicChatRequest())
@@ -3487,10 +3505,15 @@ func TestChatStreamProgressFramesRecordTiming(t *testing.T) {
 				}
 				if len(resp.Choices) > 0 {
 					delta := resp.Choices[0].ChatStreamResponseChoice
-					if delta != nil && delta.Delta != nil && delta.Delta.Content != nil &&
-						*delta.Delta.Content == "hello" && contentLatency < 0 {
-						contentLatency = resp.ExtraFields.Latency
-						contentWall = now
+					if delta != nil && delta.Delta != nil {
+						if delta.Delta.Role != nil {
+							closeRoleSeen() // release the producer-side delay
+						}
+						if delta.Delta.Content != nil &&
+							*delta.Delta.Content == "hello" && contentLatency < 0 {
+							contentLatency = resp.ExtraFields.Latency
+							contentWall = now
+						}
 					}
 				}
 			case <-deadline:
