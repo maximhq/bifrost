@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -1728,15 +1729,22 @@ func ValidateMCPOAuthReturnURLAllowlist(entries []string) error {
 	return nil
 }
 
-// ResolveMCPOAuthReturnURL checks a caller's return_url against allowlist and returns the form the
-// callback redirects to, re-serialized from the parsed URL so the browser reads the origin that was
-// checked. "" stays "": the callback then keeps its Bifrost page.
+// mcpOAuthReturnPathPrefix is the dashboard root a root-relative return_url must sit under.
+const mcpOAuthReturnPathPrefix = "/workspace/"
+
+// ResolveMCPOAuthReturnURL checks a caller's return_url and returns the form the callback redirects
+// to, re-serialized from the parsed URL so the browser reads what was checked. An absolute URL must
+// have its origin on allowlist; a root-relative one names a dashboard page and needs no entry.
+// "" stays "": the callback then keeps its Bifrost page.
 func ResolveMCPOAuthReturnURL(returnURL string, allowlist []string) (string, error) {
 	if returnURL == "" {
 		return "", nil
 	}
 	if len(returnURL) > maxMCPOAuthReturnURLLength {
 		return "", fmt.Errorf("return_url must be at most %d characters", maxMCPOAuthReturnURLLength)
+	}
+	if IsMCPOAuthReturnPath(returnURL) {
+		return mcpOAuthReturnPath(returnURL)
 	}
 	origin, err := mcpOAuthReturnOrigin(returnURL, false)
 	if err != nil {
@@ -1749,6 +1757,29 @@ func ResolveMCPOAuthReturnURL(returnURL string, allowlist []string) (string, err
 		}
 	}
 	return "", fmt.Errorf("return_url origin %s is not in mcp_oauth_return_url_allowlist", origin)
+}
+
+// IsMCPOAuthReturnPath reports whether a return_url is the root-relative form, a page on Bifrost itself.
+func IsMCPOAuthReturnPath(returnURL string) bool {
+	return strings.HasPrefix(returnURL, "/")
+}
+
+// mcpOAuthReturnPath checks a root-relative return_url: a dashboard path, written without
+// server.base_path, that a browser cannot read as another host or walk out of the dashboard with.
+func mcpOAuthReturnPath(value string) (string, error) {
+	refused := fmt.Errorf("return_url must be an absolute http(s) URL or a path under %s", mcpOAuthReturnPathPrefix)
+	if strings.ContainsFunc(value, func(r rune) bool { return r == '\\' || r == '#' || r < 0x20 || r == 0x7f }) {
+		return "", refused
+	}
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Scheme != "" || parsed.Host != "" || parsed.User != nil || parsed.Opaque != "" {
+		return "", refused
+	}
+	// parsed.Path is decoded, so an encoded dot segment or backslash is caught here too.
+	if !strings.HasPrefix(parsed.Path, mcpOAuthReturnPathPrefix) || strings.Contains(parsed.Path, "\\") || path.Clean(parsed.Path) != strings.TrimSuffix(parsed.Path, "/") {
+		return "", refused
+	}
+	return parsed.String(), nil
 }
 
 // mcpOAuthReturnOrigin parses value as an absolute http(s) URL without userinfo or fragment and

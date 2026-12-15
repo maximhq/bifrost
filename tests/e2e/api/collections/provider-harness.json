@@ -386496,7 +386496,7 @@
     },
     {
       "name": "462. MCP OAuth sign-in returns to an allowlisted return_url (mcp-oauth-return-url)",
-      "description": "A request that starts an MCP OAuth sign-in (POST /api/mcp/client, /api/mcp/client/{id}/initiate-verification, /reauthorize, /reregister, /api/mcp/sessions/{id}/reauth and /api/mcp/sessions/connect) may carry return_url. When its origin is on client_config.mcp_oauth_return_url_allowlist, /api/oauth/callback redirects the browser there with status and error appended instead of to a Bifrost dashboard page, so a caller with no dashboard login never meets a sign-in. These cases pin the refusals, which need no upstream authorization server and write nothing: a return_url whose origin is not allowlisted, one that is not an absolute http(s) URL, and an allowlist entry that is not a bare origin. They expect a profile whose allowlist does not list example.invalid. The redirects themselves (create, reauthorize, per-user reauth, denial, an origin removed mid-flow) run against a mock authorization server in the MCP harness folder AUTH-71 and in Go tests (TestOAuthCallback_RedirectsToTheFlowsReturnURL). No provider calls; run with PROVIDER=mcp FEATURE=mcp-oauth-return-url.",
+      "description": "A request that starts an MCP OAuth sign-in (POST /api/mcp/client, /api/mcp/client/{id}/initiate-verification, /reauthorize, /reregister, /api/mcp/sessions/{id}/reauth and /api/mcp/sessions/connect) may carry return_url. When its origin is on client_config.mcp_oauth_return_url_allowlist, /api/oauth/callback redirects the browser there with status and error appended instead of to a Bifrost dashboard page, so a caller with no dashboard login never meets a sign-in. A root-relative return_url under /workspace/ names a dashboard page instead and needs no allowlist entry. These cases pin the checks, which need no upstream authorization server and write nothing: a return_url whose origin is not allowlisted, one that is not an absolute http(s) URL, a path outside /workspace/ or one that walks out of it, a dashboard path passing the check, and an allowlist entry that is not a bare origin. They expect a profile whose allowlist does not list example.invalid. The redirects themselves (create, reauthorize, per-user reauth, denial, an origin removed mid-flow) run against a mock authorization server in the MCP harness folder AUTH-71 and in Go tests (TestOAuthCallback_RedirectsToTheFlowsReturnURL). No provider calls; run with PROVIDER=mcp FEATURE=mcp-oauth-return-url.",
       "item": [
         {
           "name": "[EXPECT-400] mcp-oauth-return-url POST /api/mcp/client return_url off the allowlist is refused",
@@ -386633,6 +386633,246 @@
             "body": {
               "mode": "raw",
               "raw": "{\n  \"client_config\": {\n    \"mcp_oauth_return_url_allowlist\": [\n      \"https://app.example.invalid/mcp/done\"\n    ],\n    \"skills_external_client_url\": \"https://skills.example.invalid?token=refused\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] mcp-oauth-return-url POST /api/mcp/client return_url path outside the dashboard is refused",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Before a dashboard path was accepted the refusal did not offer one (no 'path under /workspace/' in the message): red.",
+                  "pm.test('a root-relative return_url that is not under /workspace/ is a 400 and starts no sign-in', function () {",
+                  "  pm.expect(pm.response.code, 'expected 400, got: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'error: ' + pm.response.text()).to.include('or a path under /workspace/');",
+                  "  pm.expect(pm.response.text()).to.not.include('authorize_url');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/mcp/client",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "mcp",
+                "client"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"harness_return_url_probe\",\n  \"connection_type\": \"http\",\n  \"connection_string\": \"https://mcp.example.invalid/mcp\",\n  \"auth_type\": \"oauth\",\n  \"oauth_config\": {\n    \"client_id\": \"harness-return-url-probe\",\n    \"authorize_url\": \"https://auth.example.invalid/authorize\",\n    \"token_url\": \"https://auth.example.invalid/token\"\n  },\n  \"return_url\": \"/api/mcp/clients\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] mcp-oauth-return-url POST /api/mcp/client return_url path with dot segments is refused",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a return_url that walks out of /workspace/ is a 400 and starts no sign-in', function () {",
+                  "  pm.expect(pm.response.code, 'expected 400, got: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'error: ' + pm.response.text()).to.include('or a path under /workspace/');",
+                  "  pm.expect(pm.response.text()).to.not.include('authorize_url');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/mcp/client",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "mcp",
+                "client"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"harness_return_url_probe\",\n  \"connection_type\": \"http\",\n  \"connection_string\": \"https://mcp.example.invalid/mcp\",\n  \"auth_type\": \"oauth\",\n  \"oauth_config\": {\n    \"client_id\": \"harness-return-url-probe\",\n    \"authorize_url\": \"https://auth.example.invalid/authorize\",\n    \"token_url\": \"https://auth.example.invalid/token\"\n  },\n  \"return_url\": \"/workspace/../api/mcp/clients\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] mcp-oauth-return-url POST /api/mcp/client return_url path with a backslash is refused",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a return_url path a browser could read as another host is a 400 and starts no sign-in', function () {",
+                  "  pm.expect(pm.response.code, 'expected 400, got: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'error: ' + pm.response.text()).to.include('or a path under /workspace/');",
+                  "  pm.expect(pm.response.text()).to.not.include('authorize_url');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/mcp/client",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "mcp",
+                "client"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"harness_return_url_probe\",\n  \"connection_type\": \"http\",\n  \"connection_string\": \"https://mcp.example.invalid/mcp\",\n  \"auth_type\": \"oauth\",\n  \"oauth_config\": {\n    \"client_id\": \"harness-return-url-probe\",\n    \"authorize_url\": \"https://auth.example.invalid/authorize\",\n    \"token_url\": \"https://auth.example.invalid/token\"\n  },\n  \"return_url\": \"/workspace/\\\\evil.example.invalid\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] mcp-oauth-return-url POST /api/mcp/sessions/connect return_url path outside the dashboard is refused",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('connect refuses a root-relative return_url that is not under /workspace/', function () {",
+                  "  pm.expect(pm.response.code, 'expected 400, got: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'error: ' + pm.response.text()).to.include('or a path under /workspace/');",
+                  "  pm.expect(pm.response.text()).to.not.include('authorize_url');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/mcp/sessions/connect",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "mcp",
+                "sessions",
+                "connect"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"mcp_client_id\": \"harness-return-url-missing\",\n  \"return_url\": \"/api/mcp/clients\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-403] mcp-oauth-return-url POST /api/mcp/sessions/connect dashboard-path return_url needs no allowlist entry",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The return_url is checked before the caller, so getting as far as the signed-in-user refusal shows the path was",
+                  "// accepted with nothing allowlisted. Before a dashboard path was accepted this was a 400 for the return_url: red.",
+                  "pm.test('a /workspace/ return_url passes the check and the request is refused only for lacking a signed-in user', function () {",
+                  "  pm.expect(pm.response.code, 'expected 403, got: ' + pm.response.text()).to.equal(403);",
+                  "  pm.expect(pm.response.text(), 'error: ' + pm.response.text()).to.include('signed-in user');",
+                  "  pm.expect(pm.response.text()).to.not.include('return_url');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/mcp/sessions/connect",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "mcp",
+                "sessions",
+                "connect"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"mcp_client_id\": \"harness-return-url-missing\",\n  \"return_url\": \"/workspace/home?tab=access\"\n}",
               "options": {
                 "raw": {
                   "language": "json"
