@@ -763,6 +763,16 @@ func (bc *BifrostContext) MarkPreRequestHooksDone() {
 	bc.preRequestHooksDone.Store(true)
 }
 
+// PreRequestHooksDone reports whether a transport already ran the PreRequestHook phase for the
+// request this context carries, without clearing the mark (used by core - DO NOT CALL THIS
+// MANUALLY). See MarkPreRequestHooksDone.
+func (bc *BifrostContext) PreRequestHooksDone() bool {
+	if bc.valueDelegate != nil {
+		return bc.valueDelegate.PreRequestHooksDone()
+	}
+	return bc.preRequestHooksDone.Load()
+}
+
 // TakePreRequestHooksDone reports whether a transport already ran the PreRequestHook phase for
 // the request this context carries, and clears the mark (used by core - DO NOT CALL THIS
 // MANUALLY). See MarkPreRequestHooksDone.

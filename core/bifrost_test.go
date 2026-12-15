@@ -4287,9 +4287,12 @@ func (p *modelRewritingPlugin) PostLLMHook(ctx *schemas.BifrostContext, resp *sc
 // TestRequestedRouteSurvivesPreRequestRewrite pins that the provider/model the caller sent stay
 // readable after a PreRequestHook rewrites the model: on the context for a later plugin's
 // PreLLMHook, and on RoutingInfo next to the routed model, for JSON and streaming responses.
+// With transportRouted the hooks run first through RunPreRequestHooks, as a transport such as the
+// WebSocket Responses HTTP bridge runs them, and the inference call then skips them.
 func TestRequestedRouteSurvivesPreRequestRewrite(t *testing.T) {
-	for _, stream := range []bool{false, true} {
-		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
+	for _, tc := range []struct{ stream, transportRouted bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
+		stream := tc.stream
+		t.Run(fmt.Sprintf("stream=%v/transportRouted=%v", stream, tc.transportRouted), func(t *testing.T) {
 			server, _ := openAICompatFallbackServer(t)
 			account := NewMockAccount()
 			account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, server.URL)
@@ -4316,6 +4319,17 @@ func TestRequestedRouteSurvivesPreRequestRewrite(t *testing.T) {
 				Input: []schemas.ChatMessage{
 					{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}},
 				},
+			}
+
+			if tc.transportRouted {
+				requestType := schemas.ChatCompletionRequest
+				if stream {
+					requestType = schemas.ChatCompletionStreamRequest
+				}
+				client.RunPreRequestHooks(ctx, &schemas.BifrostRequest{RequestType: requestType, ChatRequest: req})
+				if req.Model != "gpt-4o" {
+					t.Fatalf("RunPreRequestHooks left model %q, want the rewritten gpt-4o", req.Model)
+				}
 			}
 
 			var got schemas.RoutingInfo

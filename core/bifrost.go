@@ -5700,6 +5700,13 @@ func (bifrost *Bifrost) RunPreRequestHooks(ctx *schemas.BifrostContext, req *sch
 		ctx.SetValue(schemas.BifrostContextKeyRequestID, uuid.New().String())
 	}
 	bifrost.setModelCatalogOnContext(ctx)
+	// Record what the caller asked for before a hook rewrites it. When the transport hands this
+	// context to the inference path next, that path skips the hooks and keeps this route as the
+	// requested one instead of the rewritten provider/model the request now carries.
+	if req != nil {
+		provider, model, _ := req.GetRequestFields()
+		stampRequestedRoute(ctx, schemas.Route{Provider: provider, Model: model})
+	}
 
 	pipeline := bifrost.getPluginPipeline()
 	defer bifrost.releasePluginPipeline(pipeline)
@@ -6349,7 +6356,10 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	// An MCP agent loop's later turn continues a request that was already routed: it keeps
 	// turn 1's requested route rather than stamping the rewritten model it now carries.
 	continuation := agentContinuationRoute(ctx)
-	if continuation != nil {
+	// A transport that already ran the hooks (Bifrost.RunPreRequestHooks) stamped the caller's
+	// route before they rewrote it; keep that one.
+	transportRouted := continuation == nil && ctx.PreRequestHooksDone()
+	if continuation != nil || transportRouted {
 		requested = requestedRouteFromContext(ctx)
 	}
 	// Read now: the first fallback clears a direct key from the context.
@@ -6359,7 +6369,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	defer func() {
 		bifrost.observeSessionOutcome(ctx, requested, served, servedFallback, directKey, bifrostErr)
 	}()
-	if continuation == nil {
+	if continuation == nil && !transportRouted {
 		stampRequestedRoute(ctx, requested)
 	}
 
@@ -6641,6 +6651,12 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	// What the caller asked for, before any hook rewrites it: the name under which a session
 	// remembers where these requests were served. Reported back with how the request ended.
 	requested := schemas.Route{Provider: provider, Model: model}
+	// A transport that already ran the hooks (Bifrost.RunPreRequestHooks, e.g. the WebSocket
+	// Responses HTTP bridge) stamped the caller's route before they rewrote it; keep that one.
+	transportRouted := ctx.PreRequestHooksDone()
+	if transportRouted {
+		requested = requestedRouteFromContext(ctx)
+	}
 	// Read now: the first fallback clears a direct key from the context.
 	_, directKey := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key)
 	var served *schemas.Route
@@ -6648,7 +6664,9 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	defer func() {
 		bifrost.observeSessionOutcome(ctx, requested, served, servedFallback, directKey, bifrostErr)
 	}()
-	stampRequestedRoute(ctx, requested)
+	if !transportRouted {
+		stampRequestedRoute(ctx, requested)
+	}
 
 	ctx.ResetUpstreamLatency()
 	ctx.ResetStreamOverhead()
