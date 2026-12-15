@@ -51,7 +51,9 @@ const openaiResponsesFailure = [
 // precedes a function call instead, and its text must survive as reply content.
 // With fixture-scenario: diverge the final_answer differs from the commentary,
 // and the converted stream must emit the preamble first, then the final text.
-// Bifrost forwards x-bf-eh-fixture-scenario as fixture-scenario.
+// With fixture-scenario: empty-logprobs the commentary's only delta carries no
+// text but one logprob, and that logprob must survive the conversion ahead of
+// the function call. Bifrost forwards x-bf-eh-fixture-scenario as fixture-scenario.
 const codexText = "The capital of France is Paris.";
 const codexDeltas = ["The capital ", "of France is Paris."];
 const codexPreamble = "Let me check the weather.";
@@ -71,19 +73,32 @@ const codexMessageEvents = (seq, outputIndex, id, phase, deltas) => {
 	return events.map((event) => JSON.stringify({ ...event, sequence_number: seq++ }));
 };
 
+const codexEmptyLogprobMessageEvents = (seq) => {
+	const events = [
+		{ type: "response.output_item.added", output_index: 0, item: { id: "msg_commentary", type: "message", role: "assistant", status: "in_progress", phase: "commentary", content: [] } },
+		{ type: "response.content_part.added", item_id: "msg_commentary", output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } },
+		{ type: "response.output_text.delta", item_id: "msg_commentary", output_index: 0, content_index: 0, delta: "", logprobs: [{ token: "empty-c", logprob: -0.1, bytes: [101], top_logprobs: [] }] },
+		{ type: "response.output_text.done", item_id: "msg_commentary", output_index: 0, content_index: 0, text: "" },
+		{ type: "response.content_part.done", item_id: "msg_commentary", output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } },
+		{ type: "response.output_item.done", output_index: 0, item: { id: "msg_commentary", type: "message", role: "assistant", status: "completed", phase: "commentary", content: [{ type: "output_text", text: "", annotations: [] }] } },
+	];
+	return events.map((event) => JSON.stringify({ ...event, sequence_number: seq++ }));
+};
+
 const codexStream = (scenario) => {
 	const events = [
 		'{"type":"response.created","sequence_number":0,"response":{"id":"resp-codex-phase","object":"response","status":"in_progress","model":"gpt-5.3-codex","output":[]}}',
 		'{"type":"response.in_progress","sequence_number":1,"response":{"id":"resp-codex-phase","object":"response","status":"in_progress","model":"gpt-5.3-codex","output":[]}}',
 	];
 	let seq = 2;
-	const commentary = codexMessageEvents(seq, 0, "msg_commentary", "commentary", scenario === "tool-call" || scenario === "diverge" ? [codexPreamble] : codexDeltas);
+	const emptyLogprobs = scenario === "empty-logprobs";
+	const commentary = emptyLogprobs ? codexEmptyLogprobMessageEvents(seq) : codexMessageEvents(seq, 0, "msg_commentary", "commentary", scenario === "tool-call" || scenario === "diverge" ? [codexPreamble] : codexDeltas);
 	seq += commentary.length;
 	events.push(...commentary);
 	const output = [
-		{ id: "msg_commentary", type: "message", role: "assistant", status: "completed", phase: "commentary", content: [{ type: "output_text", text: scenario === "tool-call" || scenario === "diverge" ? codexPreamble : codexText, annotations: [] }] },
+		{ id: "msg_commentary", type: "message", role: "assistant", status: "completed", phase: "commentary", content: [{ type: "output_text", text: emptyLogprobs ? "" : scenario === "tool-call" || scenario === "diverge" ? codexPreamble : codexText, annotations: [] }] },
 	];
-	if (scenario === "tool-call") {
+	if (scenario === "tool-call" || emptyLogprobs) {
 		const callEvents = [
 			{ type: "response.output_item.added", output_index: 1, item: { id: "fc_1", type: "function_call", status: "in_progress", call_id: "call_weather", name: "get_weather", arguments: "" } },
 			{ type: "response.function_call_arguments.delta", item_id: "fc_1", output_index: 1, delta: '{"city":"Paris"}' },

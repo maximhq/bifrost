@@ -1442,6 +1442,8 @@ func TestWrapConvertedStreamPostHookRunnerCommentaryPhase(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var content strings.Builder
+			var contentAtFirstTool string
+			firstToolSeen := false
 			tools := 0
 			chunks := 0
 			runner := wrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
@@ -1455,6 +1457,10 @@ func TestWrapConvertedStreamPostHookRunnerCommentaryPhase(t *testing.T) {
 						content.WriteString(*choice.Delta.Content)
 					}
 					tools += len(choice.Delta.ToolCalls)
+					if !firstToolSeen && len(choice.Delta.ToolCalls) > 0 {
+						firstToolSeen = true
+						contentAtFirstTool = content.String()
+					}
 				}
 				return result, bifrostErr
 			}, schemas.ResponsesRequest)
@@ -1465,6 +1471,10 @@ func TestWrapConvertedStreamPostHookRunnerCommentaryPhase(t *testing.T) {
 			}
 
 			assert.Equal(t, tt.wantContent, content.String(), "chat stream content")
+			if tt.wantTools > 0 {
+				assert.True(t, firstToolSeen, "a tool_calls delta was seen")
+				assert.Equal(t, tt.wantContent, contentAtFirstTool, "commentary present on or before the first tool_calls delta")
+			}
 			assert.Equal(t, tt.wantTools, tools, "tool call fragments")
 			assert.Equal(t, len(tt.events), chunks, "one chat chunk per event")
 		})
@@ -1670,11 +1680,19 @@ func TestWrapConvertedStreamPostHookRunnerCommentaryKeepsLogProbs(t *testing.T) 
 			{Type: schemas.ResponsesStreamResponseTypeCompleted},
 		}
 		var flushed *schemas.BifrostChatResponse
+		var seen strings.Builder
+		var contentAtFirstTool string
+		firstToolSeen := false
 		runner := wrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 			if result != nil && result.ChatResponse != nil {
 				for _, choice := range result.ChatResponse.Choices {
 					if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && choice.Delta.Content != nil {
 						flushed = result.ChatResponse
+						seen.WriteString(*choice.Delta.Content)
+					}
+					if !firstToolSeen && choice.ChatStreamResponseChoice != nil && choice.Delta != nil && len(choice.Delta.ToolCalls) > 0 {
+						firstToolSeen = true
+						contentAtFirstTool = seen.String()
 					}
 				}
 			}
@@ -1685,6 +1703,8 @@ func TestWrapConvertedStreamPostHookRunnerCommentaryKeepsLogProbs(t *testing.T) 
 			runner(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: event}, nil)
 		}
 		require.NotNil(t, flushed, "commentary text was flushed onto a chunk")
+		assert.True(t, firstToolSeen, "a tool_calls delta was seen")
+		assert.Equal(t, "Hello", contentAtFirstTool, "commentary present on or before the first tool_calls delta")
 		require.Len(t, flushed.Choices, 1)
 		require.NotNil(t, flushed.Choices[0].LogProbs, "flushed chunk keeps the held logprobs")
 		content := flushed.Choices[0].LogProbs.Content
@@ -1693,6 +1713,97 @@ func TestWrapConvertedStreamPostHookRunnerCommentaryKeepsLogProbs(t *testing.T) 
 		assert.InDelta(t, -0.1, content[0].LogProb, 1e-9)
 		assert.Equal(t, "lo", content[1].Token)
 		assert.InDelta(t, -0.2, content[1].LogProb, 1e-9)
+	})
+
+	t.Run("empty commentary text still flushes its logprobs", func(t *testing.T) {
+		functionAdded := &schemas.BifrostResponsesStreamResponse{
+			Type:        schemas.ResponsesStreamResponseTypeOutputItemAdded,
+			OutputIndex: schemas.Ptr(1),
+			Item: &schemas.ResponsesMessage{
+				ID:                   schemas.Ptr("item_call_1"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("call_1"), Name: schemas.Ptr("get_weather")},
+			},
+		}
+		events := []*schemas.BifrostResponsesStreamResponse{
+			commentaryAdded,
+			deltaEvent(0, "msg_1", "", "empty-c", -0.1),
+			functionAdded,
+			{Type: schemas.ResponsesStreamResponseTypeCompleted},
+		}
+		var tokens []string
+		var tokensAtFirstTool []string
+		firstToolSeen := false
+		var text string
+		runner := wrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			if result != nil && result.ChatResponse != nil {
+				for _, choice := range result.ChatResponse.Choices {
+					if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && choice.Delta.Content != nil {
+						text += *choice.Delta.Content
+					}
+					if choice.LogProbs != nil {
+						for _, lp := range choice.LogProbs.Content {
+							tokens = append(tokens, lp.Token)
+						}
+					}
+					if !firstToolSeen && choice.ChatStreamResponseChoice != nil && choice.Delta != nil && len(choice.Delta.ToolCalls) > 0 {
+						firstToolSeen = true
+						tokensAtFirstTool = append([]string(nil), tokens...)
+					}
+				}
+			}
+			return result, bifrostErr
+		}, schemas.ResponsesRequest)
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		for _, event := range events {
+			runner(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: event}, nil)
+		}
+		assert.Empty(t, text)
+		assert.True(t, firstToolSeen, "a tool_calls delta was seen")
+		assert.Equal(t, []string{"empty-c"}, tokensAtFirstTool, "logprobs of an empty commentary delta are flushed on or before the first tool_calls delta")
+	})
+
+	t.Run("empty final_answer text still writes its own logprobs", func(t *testing.T) {
+		finalAdded := &schemas.BifrostResponsesStreamResponse{
+			Type:        schemas.ResponsesStreamResponseTypeOutputItemAdded,
+			OutputIndex: schemas.Ptr(1),
+			Item: &schemas.ResponsesMessage{
+				ID:    schemas.Ptr("msg_2"),
+				Type:  schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+				Role:  schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+				Phase: schemas.Ptr("final_answer"),
+			},
+		}
+		events := []*schemas.BifrostResponsesStreamResponse{
+			commentaryAdded,
+			deltaEvent(0, "msg_1", "", "empty-c", -0.1),
+			finalAdded,
+			deltaEvent(1, "msg_2", "", "empty-f", -0.3),
+			{Type: schemas.ResponsesStreamResponseTypeCompleted},
+		}
+		var tokens []string
+		var text string
+		runner := wrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			if result != nil && result.ChatResponse != nil {
+				for _, choice := range result.ChatResponse.Choices {
+					if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && choice.Delta.Content != nil {
+						text += *choice.Delta.Content
+					}
+					if choice.LogProbs != nil {
+						for _, lp := range choice.LogProbs.Content {
+							tokens = append(tokens, lp.Token)
+						}
+					}
+				}
+			}
+			return result, bifrostErr
+		}, schemas.ResponsesRequest)
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		for _, event := range events {
+			runner(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: event}, nil)
+		}
+		assert.Empty(t, text)
+		assert.Equal(t, []string{"empty-f"}, tokens, "final logprobs are written and commentary logprobs are dropped on replace")
 	})
 
 	t.Run("final_answer drops the commentary logprobs with its text", func(t *testing.T) {

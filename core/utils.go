@@ -1284,15 +1284,17 @@ func deliverCommentaryThenFinal(chunk *schemas.BifrostChatResponse, hold *commen
 }
 
 func writeFinalText(chunk *schemas.BifrostChatResponse, hold *commentaryHold) {
-	if hold.finalText.Len() == 0 || len(chunk.Choices) == 0 {
+	if len(chunk.Choices) == 0 {
 		return
 	}
 	choice := chunk.Choices[0].ChatStreamResponseChoice
 	if choice == nil || choice.Delta == nil {
 		return
 	}
-	text := hold.finalText.String()
-	choice.Delta.Content = &text
+	if hold.finalText.Len() > 0 {
+		text := hold.finalText.String()
+		choice.Delta.Content = &text
+	}
 	if len(hold.finalLogprobs) > 0 {
 		chunk.Choices[0].LogProbs = &schemas.BifrostLogProbs{Content: hold.finalLogprobs}
 	}
@@ -1317,15 +1319,17 @@ func commentaryOwnsDelta(hold *commentaryHold, event *schemas.BifrostResponsesSt
 }
 
 func flushCommentaryText(chunk *schemas.BifrostChatResponse, hold *commentaryHold) {
-	if hold.text.Len() == 0 || len(chunk.Choices) == 0 {
+	if len(chunk.Choices) == 0 {
 		return
 	}
 	choice := chunk.Choices[0].ChatStreamResponseChoice
 	if choice == nil || choice.Delta == nil {
 		return
 	}
-	text := hold.text.String()
-	choice.Delta.Content = &text
+	if hold.text.Len() > 0 {
+		text := hold.text.String()
+		choice.Delta.Content = &text
+	}
 	if len(hold.logprobs) > 0 {
 		chunk.Choices[0].LogProbs = &schemas.BifrostLogProbs{Content: hold.logprobs}
 	}
