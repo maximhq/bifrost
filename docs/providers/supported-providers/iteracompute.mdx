@@ -29,9 +29,12 @@ icon: "i"
 ## Setup & Configuration
 
 <Note>
-**Upgrading from a custom provider named `iteracompute`:** Because `iteracompute` is now a built-in standard provider, existing `config.json` entries that define `"iteracompute"` with `custom_provider_config` will be rejected by custom-provider validation in non-authoritative config mode. Before upgrading, either remove `custom_provider_config` to use the built-in `iteracompute` provider directly, or rename your custom provider key (for example, `iteracompute-custom`).
+**Upgrading from a custom provider named `iteracompute`:** Because `iteracompute` is now a built-in standard provider, existing `config.json` entries that define `"iteracompute"` with `custom_provider_config` will be rejected by custom-provider validation in non-authoritative config mode.
 
-If you rename the custom provider in non-authoritative mode with a config database, you must also ensure its keys are created under the new provider name rather than matching the existing database row by `name` or `id` (otherwise the key stays attached to `iteracompute` and requests to the renamed provider fail with `no keys found for provider`): give each key a new `name` (and a new `id` if one is set), or recreate the key under the renamed provider.
+- **Switch to the built-in `iteracompute` provider in place (recommended):** Remove `custom_provider_config` from `"iteracompute"` in `config.json` (note that in non-authoritative mode with a config database, changing the provider config hash reconciles keys from `config.json`), or call `PUT /api/providers/iteracompute` with `"custom_provider_config": null` (along with the required `network_config` and `concurrency_and_buffer_size` fields; omitting `custom_provider_config` leaves the stored block unchanged, whereas explicit `null` clears it) to convert the stored provider in place while keeping its keys and governance records.
+- **Keep a renamed custom provider or free the `iteracompute` name:** In non-authoritative mode with a config database, renaming the `config.json` entry (for example, to `iteracompute-custom`) leaves the previously stored `iteracompute` provider in the database:
+  - To keep using the renamed custom provider, give each key a new `name` (and a new `id` if one is set) or recreate the key under the renamed provider so keys do not remain attached to the old `iteracompute` row (which otherwise causes `no keys found for provider`).
+  - To create the built-in provider under the `iteracompute` name instead of converting it in place (avoiding `Provider iteracompute already exists` from `POST /api/providers`), first remove the old stored provider via `DELETE /api/providers/iteracompute` (or from the Bifrost UI). Deleting the provider also removes its dependent configuration—its keys, model configs, and virtual-key provider configs referencing `iteracompute`—so recreate any needed keys and dependent configs after adding the built-in provider.
 </Note>
 
 <Tabs>
