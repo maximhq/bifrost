@@ -1,0 +1,10 @@
+# Accepted advisories for the bifrost-http release vulnerability gate.
+# Read by .github/workflows/scripts/run-vuln-gate.sh; see
+# .github/workflows/scripts/vulngate/README.md.
+#
+# One entry per line: <advisory ID> <expiry YYYY-MM-DD> <reason>
+#
+# An entry accepts its advisory through its expiry date (UTC) and blocks it
+# from the next day on. The reason must be true for the gateway as shipped.
+# Prefer raising the dependency; add an entry only while no fixed version can
+# ship, and remove it with the fix.

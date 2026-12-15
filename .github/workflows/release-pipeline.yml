@@ -3490,6 +3490,7 @@ jobs:
       contents: write
     outputs:
       success: ${{ steps.prep.outputs.success }}
+      sha: ${{ steps.commit.outputs.sha }}
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
@@ -3535,10 +3536,133 @@ jobs:
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
         run: ./.github/workflows/scripts/release-bifrost-http-prep.sh "${{ needs.detect-changes.outputs.transport-version }}"
 
+      # The commit the gate scans and the binaries and release tag are built
+      # from: the dependency commit the prep step pushed, or the tip it pulled.
+      - name: Record the commit to release
+        id: commit
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  # Resolves, once, the commit the vulnerability gate scans: the commit
+  # bifrost-http-prep left, or for a docker-only release (no new bifrost-http
+  # version, prep skipped) the branch tip. Every gate leg scans it, the binary
+  # builders and the release tag use it, and the docker builders prove that
+  # transports/ is unchanged in the later commit they build.
+  vuln-gate-commit:
+    needs: [check-skip, detect-changes, bifrost-http-prep]
+    if: "always() && needs.check-skip.outputs.should-skip != 'true' && needs.check-skip.outputs.tests-only != 'true' && needs.detect-changes.result == 'success' && (needs.detect-changes.outputs.bifrost-http-needs-release == 'true' || needs.detect-changes.outputs.docker-needs-release == 'true') && (needs.bifrost-http-prep.result == 'success' || (needs.bifrost-http-prep.result == 'skipped' && needs.detect-changes.outputs.bifrost-http-needs-release != 'true'))"
+    runs-on: builder-8-32
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+
+      # The resolver script comes from the commit that started the run.
+      - name: Checkout the resolver
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Resolve the commit to scan
+        id: resolve
+        env:
+          PREP_RESULT: ${{ needs.bifrost-http-prep.result }}
+          PREP_SHA: ${{ needs.bifrost-http-prep.outputs.sha }}
+          GATEWAY_RELEASE: ${{ needs.detect-changes.outputs.bifrost-http-needs-release }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: ./.github/workflows/scripts/resolve-scan-commit.sh "$PREP_RESULT" "$PREP_SHA" "$GATEWAY_RELEASE" "$REPO_URL" "$BRANCH"
+
+  # Release gate: fails when the gateway, as the release builds it, can reach a
+  # function with a known vulnerability (transports/vulnallow.txt holds dated
+  # acceptances). Every job that publishes the gateway needs this job's
+  # success; check-vuln-gate.sh enforces that. The x86 leg scans what
+  # build-binaries-x86 and the amd64 images build, the arm64 leg what
+  # build-binaries-arm64 and the arm64 images build. skip-tests does not skip it.
+  vuln-gate:
+    needs: [check-skip, detect-changes, bifrost-http-prep, vuln-gate-commit]
+    if: "always() && needs.check-skip.outputs.should-skip != 'true' && needs.check-skip.outputs.tests-only != 'true' && needs.detect-changes.result == 'success' && needs.vuln-gate-commit.result == 'success' && (needs.detect-changes.outputs.bifrost-http-needs-release == 'true' || needs.detect-changes.outputs.docker-needs-release == 'true') && (needs.bifrost-http-prep.result == 'success' || (needs.bifrost-http-prep.result == 'skipped' && needs.detect-changes.outputs.bifrost-http-needs-release != 'true'))"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: x86
+            runner: builder-8-32
+          - leg: arm64
+            runner: arm-64-2cpu-8gb
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            _https._tcp.archive.ubuntu.com:443
+            _https._tcp.esm.ubuntu.com:443
+            _https._tcp.motd.ubuntu.com:443
+            _https._tcp.packages.microsoft.com:443
+            _https._tcp.ports.ubuntu.com:443
+            api.github.com:443
+            archive.ubuntu.com:443
+            esm.ubuntu.com:443
+            github.com:443
+            packages.microsoft.com:443
+            ports.ubuntu.com:443
+            proxy.golang.org:443
+            release-assets.githubusercontent.com:443
+            storage.googleapis.com:443
+            sum.golang.org:443
+            vuln.go.dev:443
+
+      - name: Checkout the scanned commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.vuln-gate-commit.outputs.sha }}
+          persist-credentials: false
+
+      # The C compilers each leg's build installs (build-binaries-x86 and
+      # build-binaries-arm64), so the scan loads cgo code as the release builds it.
+      - name: Install the C compilers the builds use
+        env:
+          LEG: ${{ matrix.leg }}
+        run: |
+          case "$LEG" in
+            x86) bash ./.github/workflows/scripts/install-cross-compilers.sh ;;
+            arm64) bash ./.github/workflows/scripts/install-arm64-runner-deps.sh build ;;
+            *) echo "::error::unknown leg $LEG"; exit 1 ;;
+          esac
+
+      - name: Set up Go
+        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version: "1.27.4"
+          # A cache restored from another run could change what the scan
+          # reads, so the gate builds from a clean module and build cache.
+          cache: false
+
+      # bifrost-http embeds the built UI (//go:embed all:ui). Its contents do
+      # not change which Go functions are reachable, so a placeholder lets the
+      # package load without building the UI.
+      - name: Prepare the embedded UI directory
+        run: mkdir -p transports/bifrost-http/ui && touch transports/bifrost-http/ui/.placeholder
+
+      - name: Scan for reachable vulnerabilities
+        run: ./.github/workflows/scripts/run-vuln-gate.sh ${{ matrix.leg }}
+
   # Build darwin, windows, linux/amd64 binaries and upload to R2
   build-binaries-x86:
-    needs: [bifrost-http-prep, detect-changes]
-    if: "always() && needs.bifrost-http-prep.result == 'success' && needs.bifrost-http-prep.outputs.success == 'true'"
+    needs: [bifrost-http-prep, detect-changes, vuln-gate, vuln-gate-commit]
+    if: "always() && needs.vuln-gate.result == 'success' && needs.bifrost-http-prep.result == 'success' && needs.bifrost-http-prep.outputs.success == 'true'"
     runs-on: builder-8-32
     permissions:
       contents: read
@@ -3571,12 +3695,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          ref: ${{ needs.vuln-gate-commit.outputs.sha }}
           fetch-depth: 0
           fetch-tags: true
           token: ${{ secrets.GH_TOKEN }}
-
-      - name: Pull latest changes
-        run: git pull origin ${{ github.ref_name }}
 
       - name: Set up Go
         uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
@@ -3627,8 +3749,8 @@ jobs:
 
   # Build linux/arm64 natively on ARM runner and upload to R2
   build-binaries-arm64:
-    needs: [bifrost-http-prep, detect-changes]
-    if: "always() && needs.bifrost-http-prep.result == 'success' && needs.bifrost-http-prep.outputs.success == 'true'"
+    needs: [bifrost-http-prep, detect-changes, vuln-gate, vuln-gate-commit]
+    if: "always() && needs.vuln-gate.result == 'success' && needs.bifrost-http-prep.result == 'success' && needs.bifrost-http-prep.outputs.success == 'true'"
     runs-on: arm-64-2cpu-8gb
     permissions:
       contents: read
@@ -3656,12 +3778,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          ref: ${{ needs.vuln-gate-commit.outputs.sha }}
           fetch-depth: 0
           fetch-tags: true
           token: ${{ secrets.GH_TOKEN }}
-
-      - name: Pull latest changes
-        run: git pull origin ${{ github.ref_name }}
 
       # The arm-64-2cpu-8gb image ships without Docker, libatomic (needed by the
       # linux-arm64 Node binary) or build tools; see the script for details.
@@ -3719,8 +3839,8 @@ jobs:
   # release, unless vars.REQUIRE_SIGNATURES is "true". vars.SKIP_SIGNING (a
   # reason) skips signing.
   sign-gateway-binaries:
-    needs: [detect-changes, build-binaries-x86, build-binaries-arm64]
-    if: "always() && needs.build-binaries-x86.result == 'success' && needs.build-binaries-arm64.result == 'success'"
+    needs: [detect-changes, build-binaries-x86, build-binaries-arm64, vuln-gate]
+    if: "always() && needs.vuln-gate.result == 'success' && needs.build-binaries-x86.result == 'success' && needs.build-binaries-arm64.result == 'success'"
     runs-on: builder-8-32
     timeout-minutes: 15
     permissions:
@@ -3816,8 +3936,8 @@ jobs:
   # vars.REQUIRE_SIGNATURES "true" does its first step fail on a missing
   # signature; SKIP_SIGNING then holds the release as well.
   bifrost-http-release:
-    needs: [build-binaries-x86, build-binaries-arm64, detect-changes, bifrost-http-prep, sign-gateway-binaries]
-    if: "always() && needs.build-binaries-x86.result == 'success' && needs.build-binaries-arm64.result == 'success'"
+    needs: [build-binaries-x86, build-binaries-arm64, detect-changes, bifrost-http-prep, sign-gateway-binaries, vuln-gate, vuln-gate-commit]
+    if: "always() && needs.vuln-gate.result == 'success' && needs.build-binaries-x86.result == 'success' && needs.build-binaries-arm64.result == 'success'"
     runs-on: builder-8-32
     permissions:
       contents: write
@@ -3850,12 +3970,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          ref: ${{ needs.vuln-gate-commit.outputs.sha }}
           fetch-depth: 0
           fetch-tags: true
           token: ${{ secrets.GH_TOKEN }}
-
-      - name: Pull latest changes
-        run: git pull origin ${{ github.ref_name }}
 
       - name: Configure R2
         env:
@@ -3878,7 +3996,7 @@ jobs:
   # reuses it, so both architectures of both flavors carry the same source
   # commit in their provenance. The signers bind the index to the commit the
   # amd64 build reports it checked out, which a re-run of this job cannot change. When this job fails no image is built:
-  # the checkout helper refuses an empty commit.
+  # each build compares this commit's transports/ with the commit the vulnerability gate scanned.
   release-commit:
     needs: [detect-changes, core-release, framework-release, plugins-release, bifrost-http-release]
     if: "always() && needs.detect-changes.outputs.docker-needs-release == 'true'"
@@ -3937,8 +4055,10 @@ jobs:
         plugins-release,
         bifrost-http-release,
         release-commit,
+        vuln-gate,
+        vuln-gate-commit,
       ]
-    if: "always() && needs.check-skip.outputs.should-skip != 'true' && needs.check-skip.outputs.tests-only != 'true' && needs.detect-changes.result == 'success' && needs.detect-changes.outputs.docker-needs-release == 'true' && (needs.test-core.result == 'success' || needs.test-core.result == 'skipped' || (needs.test-core.result == 'failure' && needs.approve-flaky-test-core.result == 'success')) && (needs.test-proxy-e2e.result == 'success' || needs.test-proxy-e2e.result == 'skipped') && (needs.test-memory.result == 'success' || needs.test-memory.result == 'skipped' || (needs.test-memory.result == 'failure' && needs.approve-memory-regression.result == 'success')) && (needs.test-core-integrations.result == 'success' || needs.test-core-integrations.result == 'skipped') && (needs.test-core-unit.result == 'success' || needs.test-core-unit.result == 'skipped') && (needs.test-cli-harness.result == 'success' || needs.test-cli-harness.result == 'skipped') && (needs.resolve-cli-versions.result == 'success' || needs.resolve-cli-versions.result == 'skipped') && (needs.test-framework.result == 'success' || needs.test-framework.result == 'skipped') && (needs.test-plugins.result == 'success' || needs.test-plugins.result == 'skipped') && (needs.test-bifrost-http.result == 'success' || needs.test-bifrost-http.result == 'skipped') && (needs.test-live.result == 'success' || needs.test-live.result == 'skipped') && (needs.test-migrations.result == 'success' || needs.test-migrations.result == 'skipped') && (needs.test-agentgateway.result == 'success' || needs.test-agentgateway.result == 'skipped') && (needs.test-api-integrations.result == 'success' || needs.test-api-integrations.result == 'skipped') && (needs.test-warp.result == 'success' || needs.test-warp.result == 'skipped') && (needs.test-cost-accuracy.result == 'success' || needs.test-cost-accuracy.result == 'skipped') && (needs.test-docker-image-amd64.result == 'success' || needs.test-docker-image-amd64.result == 'skipped') && (needs.test-docker-image-arm64.result == 'success' || needs.test-docker-image-arm64.result == 'skipped') && (needs.detect-changes.outputs.core-needs-release == 'false' || needs.core-release.result == 'success' || needs.core-release.result == 'skipped') && (needs.detect-changes.outputs.framework-needs-release == 'false' || needs.framework-release.result == 'success' || needs.framework-release.result == 'skipped') && (needs.detect-changes.outputs.plugins-need-release == 'false' || needs.plugins-release.result == 'success' || needs.plugins-release.result == 'skipped') && (needs.detect-changes.outputs.bifrost-http-needs-release == 'false' || needs.bifrost-http-release.result == 'success' || needs.bifrost-http-release.result == 'skipped')"
+    if: "always() && needs.vuln-gate.result == 'success' && needs.release-commit.outputs.sha != '' && needs.check-skip.outputs.should-skip != 'true' && needs.check-skip.outputs.tests-only != 'true' && needs.detect-changes.result == 'success' && needs.detect-changes.outputs.docker-needs-release == 'true' && (needs.test-core.result == 'success' || needs.test-core.result == 'skipped' || (needs.test-core.result == 'failure' && needs.approve-flaky-test-core.result == 'success')) && (needs.test-proxy-e2e.result == 'success' || needs.test-proxy-e2e.result == 'skipped') && (needs.test-memory.result == 'success' || needs.test-memory.result == 'skipped' || (needs.test-memory.result == 'failure' && needs.approve-memory-regression.result == 'success')) && (needs.test-core-integrations.result == 'success' || needs.test-core-integrations.result == 'skipped') && (needs.test-core-unit.result == 'success' || needs.test-core-unit.result == 'skipped') && (needs.test-cli-harness.result == 'success' || needs.test-cli-harness.result == 'skipped') && (needs.resolve-cli-versions.result == 'success' || needs.resolve-cli-versions.result == 'skipped') && (needs.test-framework.result == 'success' || needs.test-framework.result == 'skipped') && (needs.test-plugins.result == 'success' || needs.test-plugins.result == 'skipped') && (needs.test-bifrost-http.result == 'success' || needs.test-bifrost-http.result == 'skipped') && (needs.test-live.result == 'success' || needs.test-live.result == 'skipped') && (needs.test-migrations.result == 'success' || needs.test-migrations.result == 'skipped') && (needs.test-agentgateway.result == 'success' || needs.test-agentgateway.result == 'skipped') && (needs.test-api-integrations.result == 'success' || needs.test-api-integrations.result == 'skipped') && (needs.test-warp.result == 'success' || needs.test-warp.result == 'skipped') && (needs.test-cost-accuracy.result == 'success' || needs.test-cost-accuracy.result == 'skipped') && (needs.test-docker-image-amd64.result == 'success' || needs.test-docker-image-amd64.result == 'skipped') && (needs.test-docker-image-arm64.result == 'success' || needs.test-docker-image-arm64.result == 'skipped') && (needs.detect-changes.outputs.core-needs-release == 'false' || needs.core-release.result == 'success' || needs.core-release.result == 'skipped') && (needs.detect-changes.outputs.framework-needs-release == 'false' || needs.framework-release.result == 'success' || needs.framework-release.result == 'skipped') && (needs.detect-changes.outputs.plugins-need-release == 'false' || needs.plugins-release.result == 'success' || needs.plugins-release.result == 'skipped') && (needs.detect-changes.outputs.bifrost-http-needs-release == 'false' || needs.bifrost-http-release.result == 'success' || needs.bifrost-http-release.result == 'skipped')"
     runs-on: builder-8-32
     permissions:
       contents: write
@@ -4001,10 +4121,19 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # The image is built from the release commit, later than the commit the
+      # gate scanned. The helper checks it out and stops the build unless what
+      # the image build reads under transports/ is the scanned commit's.
+      - name: Check out the release commit and verify it is the scanned source
+        env:
+          RELEASE_SHA: ${{ needs.release-commit.outputs.sha }}
+          BRANCH: ${{ github.ref_name }}
+          SCANNED_SHA: ${{ needs.vuln-gate-commit.outputs.sha }}
+        run: ./.github/workflows/scripts/checkout-release-commit.sh "$RELEASE_SHA" "$BRANCH" "$SCANNED_SHA"
+
       - name: Determine Docker tags
         id: tags
         run: |
-          ./.github/workflows/scripts/checkout-release-commit.sh "${{ needs.release-commit.outputs.sha }}" "${{ github.ref_name }}"
           VERSION="${{ needs.detect-changes.outputs.transport-version }}"
           BASE_TAG="${{ env.REGISTRY }}/${{ env.ACCOUNT }}/${{ env.IMAGE_NAME }}:v${VERSION}-amd64"
           GHCR_REPO=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
@@ -4068,8 +4197,10 @@ jobs:
         plugins-release,
         bifrost-http-release,
         release-commit,
+        vuln-gate,
+        vuln-gate-commit,
       ]
-    if: "always() && needs.check-skip.outputs.should-skip != 'true' && needs.check-skip.outputs.tests-only != 'true' && needs.detect-changes.result == 'success' && needs.detect-changes.outputs.docker-needs-release == 'true' && (needs.test-core.result == 'success' || needs.test-core.result == 'skipped' || (needs.test-core.result == 'failure' && needs.approve-flaky-test-core.result == 'success')) && (needs.test-proxy-e2e.result == 'success' || needs.test-proxy-e2e.result == 'skipped') && (needs.test-memory.result == 'success' || needs.test-memory.result == 'skipped' || (needs.test-memory.result == 'failure' && needs.approve-memory-regression.result == 'success')) && (needs.test-core-integrations.result == 'success' || needs.test-core-integrations.result == 'skipped') && (needs.test-core-unit.result == 'success' || needs.test-core-unit.result == 'skipped') && (needs.test-cli-harness.result == 'success' || needs.test-cli-harness.result == 'skipped') && (needs.resolve-cli-versions.result == 'success' || needs.resolve-cli-versions.result == 'skipped') && (needs.test-framework.result == 'success' || needs.test-framework.result == 'skipped') && (needs.test-plugins.result == 'success' || needs.test-plugins.result == 'skipped') && (needs.test-bifrost-http.result == 'success' || needs.test-bifrost-http.result == 'skipped') && (needs.test-live.result == 'success' || needs.test-live.result == 'skipped') && (needs.test-migrations.result == 'success' || needs.test-migrations.result == 'skipped') && (needs.test-agentgateway.result == 'success' || needs.test-agentgateway.result == 'skipped') && (needs.test-api-integrations.result == 'success' || needs.test-api-integrations.result == 'skipped') && (needs.test-warp.result == 'success' || needs.test-warp.result == 'skipped') && (needs.test-cost-accuracy.result == 'success' || needs.test-cost-accuracy.result == 'skipped') && (needs.test-docker-image-amd64.result == 'success' || needs.test-docker-image-amd64.result == 'skipped') && (needs.test-docker-image-arm64.result == 'success' || needs.test-docker-image-arm64.result == 'skipped') && (needs.detect-changes.outputs.core-needs-release == 'false' || needs.core-release.result == 'success' || needs.core-release.result == 'skipped') && (needs.detect-changes.outputs.framework-needs-release == 'false' || needs.framework-release.result == 'success' || needs.framework-release.result == 'skipped') && (needs.detect-changes.outputs.plugins-need-release == 'false' || needs.plugins-release.result == 'success' || needs.plugins-release.result == 'skipped') && (needs.detect-changes.outputs.bifrost-http-needs-release == 'false' || needs.bifrost-http-release.result == 'success' || needs.bifrost-http-release.result == 'skipped')"
+    if: "always() && needs.vuln-gate.result == 'success' && needs.release-commit.outputs.sha != '' && needs.check-skip.outputs.should-skip != 'true' && needs.check-skip.outputs.tests-only != 'true' && needs.detect-changes.result == 'success' && needs.detect-changes.outputs.docker-needs-release == 'true' && (needs.test-core.result == 'success' || needs.test-core.result == 'skipped' || (needs.test-core.result == 'failure' && needs.approve-flaky-test-core.result == 'success')) && (needs.test-proxy-e2e.result == 'success' || needs.test-proxy-e2e.result == 'skipped') && (needs.test-memory.result == 'success' || needs.test-memory.result == 'skipped' || (needs.test-memory.result == 'failure' && needs.approve-memory-regression.result == 'success')) && (needs.test-core-integrations.result == 'success' || needs.test-core-integrations.result == 'skipped') && (needs.test-core-unit.result == 'success' || needs.test-core-unit.result == 'skipped') && (needs.test-cli-harness.result == 'success' || needs.test-cli-harness.result == 'skipped') && (needs.resolve-cli-versions.result == 'success' || needs.resolve-cli-versions.result == 'skipped') && (needs.test-framework.result == 'success' || needs.test-framework.result == 'skipped') && (needs.test-plugins.result == 'success' || needs.test-plugins.result == 'skipped') && (needs.test-bifrost-http.result == 'success' || needs.test-bifrost-http.result == 'skipped') && (needs.test-live.result == 'success' || needs.test-live.result == 'skipped') && (needs.test-migrations.result == 'success' || needs.test-migrations.result == 'skipped') && (needs.test-agentgateway.result == 'success' || needs.test-agentgateway.result == 'skipped') && (needs.test-api-integrations.result == 'success' || needs.test-api-integrations.result == 'skipped') && (needs.test-warp.result == 'success' || needs.test-warp.result == 'skipped') && (needs.test-cost-accuracy.result == 'success' || needs.test-cost-accuracy.result == 'skipped') && (needs.test-docker-image-amd64.result == 'success' || needs.test-docker-image-amd64.result == 'skipped') && (needs.test-docker-image-arm64.result == 'success' || needs.test-docker-image-arm64.result == 'skipped') && (needs.detect-changes.outputs.core-needs-release == 'false' || needs.core-release.result == 'success' || needs.core-release.result == 'skipped') && (needs.detect-changes.outputs.framework-needs-release == 'false' || needs.framework-release.result == 'success' || needs.framework-release.result == 'skipped') && (needs.detect-changes.outputs.plugins-need-release == 'false' || needs.plugins-release.result == 'success' || needs.plugins-release.result == 'skipped') && (needs.detect-changes.outputs.bifrost-http-needs-release == 'false' || needs.bifrost-http-release.result == 'success' || needs.bifrost-http-release.result == 'skipped')"
     runs-on: arm-64-2cpu-8gb
     permissions:
       contents: write
@@ -4141,10 +4272,19 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # The image is built from the release commit, later than the commit the
+      # gate scanned. The helper checks it out and stops the build unless what
+      # the image build reads under transports/ is the scanned commit's.
+      - name: Check out the release commit and verify it is the scanned source
+        env:
+          RELEASE_SHA: ${{ needs.release-commit.outputs.sha }}
+          BRANCH: ${{ github.ref_name }}
+          SCANNED_SHA: ${{ needs.vuln-gate-commit.outputs.sha }}
+        run: ./.github/workflows/scripts/checkout-release-commit.sh "$RELEASE_SHA" "$BRANCH" "$SCANNED_SHA"
+
       - name: Determine Docker tags
         id: tags
         run: |
-          ./.github/workflows/scripts/checkout-release-commit.sh "${{ needs.release-commit.outputs.sha }}" "${{ github.ref_name }}"
           VERSION="${{ needs.detect-changes.outputs.transport-version }}"
           BASE_TAG="${{ env.REGISTRY }}/${{ env.ACCOUNT }}/${{ env.IMAGE_NAME }}:v${VERSION}-arm64"
           GHCR_REPO=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
@@ -4178,8 +4318,8 @@ jobs:
 
   # Docker manifest
   docker-manifest:
-    needs: [check-skip, detect-changes, docker-build-amd64, docker-build-arm64]
-    if: "always() && needs.check-skip.outputs.should-skip != 'true' && needs.check-skip.outputs.tests-only != 'true' && needs.docker-build-amd64.result == 'success' && needs.docker-build-arm64.result == 'success'"
+    needs: [check-skip, detect-changes, docker-build-amd64, docker-build-arm64, vuln-gate]
+    if: "always() && needs.vuln-gate.result == 'success' && needs.check-skip.outputs.should-skip != 'true' && needs.check-skip.outputs.tests-only != 'true' && needs.docker-build-amd64.result == 'success' && needs.docker-build-arm64.result == 'success'"
     runs-on: builder-8-32
     permissions:
       contents: read
@@ -4263,8 +4403,10 @@ jobs:
         plugins-release,
         bifrost-http-release,
         release-commit,
+        vuln-gate,
+        vuln-gate-commit,
       ]
-    if: "always() && needs.check-skip.outputs.should-skip != 'true' && needs.check-skip.outputs.tests-only != 'true' && needs.detect-changes.result == 'success' && needs.detect-changes.outputs.docker-needs-release == 'true' && (needs.test-core.result == 'success' || needs.test-core.result == 'skipped' || (needs.test-core.result == 'failure' && needs.approve-flaky-test-core.result == 'success')) && (needs.test-proxy-e2e.result == 'success' || needs.test-proxy-e2e.result == 'skipped') && (needs.test-memory.result == 'success' || needs.test-memory.result == 'skipped' || (needs.test-memory.result == 'failure' && needs.approve-memory-regression.result == 'success')) && (needs.test-core-integrations.result == 'success' || needs.test-core-integrations.result == 'skipped') && (needs.test-core-unit.result == 'success' || needs.test-core-unit.result == 'skipped') && (needs.test-cli-harness.result == 'success' || needs.test-cli-harness.result == 'skipped') && (needs.resolve-cli-versions.result == 'success' || needs.resolve-cli-versions.result == 'skipped') && (needs.test-framework.result == 'success' || needs.test-framework.result == 'skipped') && (needs.test-plugins.result == 'success' || needs.test-plugins.result == 'skipped') && (needs.test-bifrost-http.result == 'success' || needs.test-bifrost-http.result == 'skipped') && (needs.test-live.result == 'success' || needs.test-live.result == 'skipped') && (needs.test-migrations.result == 'success' || needs.test-migrations.result == 'skipped') && (needs.test-agentgateway.result == 'success' || needs.test-agentgateway.result == 'skipped') && (needs.test-api-integrations.result == 'success' || needs.test-api-integrations.result == 'skipped') && (needs.test-warp.result == 'success' || needs.test-warp.result == 'skipped') && (needs.test-cost-accuracy.result == 'success' || needs.test-cost-accuracy.result == 'skipped') && (needs.test-docker-image-amd64.result == 'success' || needs.test-docker-image-amd64.result == 'skipped') && (needs.test-docker-image-arm64.result == 'success' || needs.test-docker-image-arm64.result == 'skipped') && (needs.detect-changes.outputs.core-needs-release == 'false' || needs.core-release.result == 'success' || needs.core-release.result == 'skipped') && (needs.detect-changes.outputs.framework-needs-release == 'false' || needs.framework-release.result == 'success' || needs.framework-release.result == 'skipped') && (needs.detect-changes.outputs.plugins-need-release == 'false' || needs.plugins-release.result == 'success' || needs.plugins-release.result == 'skipped') && (needs.detect-changes.outputs.bifrost-http-needs-release == 'false' || needs.bifrost-http-release.result == 'success' || needs.bifrost-http-release.result == 'skipped')"
+    if: "always() && needs.vuln-gate.result == 'success' && needs.release-commit.outputs.sha != '' && needs.check-skip.outputs.should-skip != 'true' && needs.check-skip.outputs.tests-only != 'true' && needs.detect-changes.result == 'success' && needs.detect-changes.outputs.docker-needs-release == 'true' && (needs.test-core.result == 'success' || needs.test-core.result == 'skipped' || (needs.test-core.result == 'failure' && needs.approve-flaky-test-core.result == 'success')) && (needs.test-proxy-e2e.result == 'success' || needs.test-proxy-e2e.result == 'skipped') && (needs.test-memory.result == 'success' || needs.test-memory.result == 'skipped' || (needs.test-memory.result == 'failure' && needs.approve-memory-regression.result == 'success')) && (needs.test-core-integrations.result == 'success' || needs.test-core-integrations.result == 'skipped') && (needs.test-core-unit.result == 'success' || needs.test-core-unit.result == 'skipped') && (needs.test-cli-harness.result == 'success' || needs.test-cli-harness.result == 'skipped') && (needs.resolve-cli-versions.result == 'success' || needs.resolve-cli-versions.result == 'skipped') && (needs.test-framework.result == 'success' || needs.test-framework.result == 'skipped') && (needs.test-plugins.result == 'success' || needs.test-plugins.result == 'skipped') && (needs.test-bifrost-http.result == 'success' || needs.test-bifrost-http.result == 'skipped') && (needs.test-live.result == 'success' || needs.test-live.result == 'skipped') && (needs.test-migrations.result == 'success' || needs.test-migrations.result == 'skipped') && (needs.test-agentgateway.result == 'success' || needs.test-agentgateway.result == 'skipped') && (needs.test-api-integrations.result == 'success' || needs.test-api-integrations.result == 'skipped') && (needs.test-warp.result == 'success' || needs.test-warp.result == 'skipped') && (needs.test-cost-accuracy.result == 'success' || needs.test-cost-accuracy.result == 'skipped') && (needs.test-docker-image-amd64.result == 'success' || needs.test-docker-image-amd64.result == 'skipped') && (needs.test-docker-image-arm64.result == 'success' || needs.test-docker-image-arm64.result == 'skipped') && (needs.detect-changes.outputs.core-needs-release == 'false' || needs.core-release.result == 'success' || needs.core-release.result == 'skipped') && (needs.detect-changes.outputs.framework-needs-release == 'false' || needs.framework-release.result == 'success' || needs.framework-release.result == 'skipped') && (needs.detect-changes.outputs.plugins-need-release == 'false' || needs.plugins-release.result == 'success' || needs.plugins-release.result == 'skipped') && (needs.detect-changes.outputs.bifrost-http-needs-release == 'false' || needs.bifrost-http-release.result == 'success' || needs.bifrost-http-release.result == 'skipped')"
     runs-on: builder-8-32
     permissions:
       contents: write
@@ -4329,10 +4471,19 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # The image is built from the release commit, later than the commit the
+      # gate scanned. The helper checks it out and stops the build unless what
+      # the image build reads under transports/ is the scanned commit's.
+      - name: Check out the release commit and verify it is the scanned source
+        env:
+          RELEASE_SHA: ${{ needs.release-commit.outputs.sha }}
+          BRANCH: ${{ github.ref_name }}
+          SCANNED_SHA: ${{ needs.vuln-gate-commit.outputs.sha }}
+        run: ./.github/workflows/scripts/checkout-release-commit.sh "$RELEASE_SHA" "$BRANCH" "$SCANNED_SHA"
+
       - name: Determine Docker tags
         id: tags
         run: |
-          ./.github/workflows/scripts/checkout-release-commit.sh "${{ needs.release-commit.outputs.sha }}" "${{ github.ref_name }}"
           VERSION="${{ needs.detect-changes.outputs.transport-version }}"
           BASE_TAG="${{ env.REGISTRY }}/${{ env.ACCOUNT }}/${{ env.IMAGE_NAME }}:v${VERSION}-ubi9-amd64"
           GHCR_REPO=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
@@ -4398,8 +4549,10 @@ jobs:
         plugins-release,
         bifrost-http-release,
         release-commit,
+        vuln-gate,
+        vuln-gate-commit,
       ]
-    if: "always() && needs.check-skip.outputs.should-skip != 'true' && needs.check-skip.outputs.tests-only != 'true' && needs.detect-changes.result == 'success' && needs.detect-changes.outputs.docker-needs-release == 'true' && (needs.test-core.result == 'success' || needs.test-core.result == 'skipped' || (needs.test-core.result == 'failure' && needs.approve-flaky-test-core.result == 'success')) && (needs.test-proxy-e2e.result == 'success' || needs.test-proxy-e2e.result == 'skipped') && (needs.test-memory.result == 'success' || needs.test-memory.result == 'skipped' || (needs.test-memory.result == 'failure' && needs.approve-memory-regression.result == 'success')) && (needs.test-core-integrations.result == 'success' || needs.test-core-integrations.result == 'skipped') && (needs.test-core-unit.result == 'success' || needs.test-core-unit.result == 'skipped') && (needs.test-cli-harness.result == 'success' || needs.test-cli-harness.result == 'skipped') && (needs.resolve-cli-versions.result == 'success' || needs.resolve-cli-versions.result == 'skipped') && (needs.test-framework.result == 'success' || needs.test-framework.result == 'skipped') && (needs.test-plugins.result == 'success' || needs.test-plugins.result == 'skipped') && (needs.test-bifrost-http.result == 'success' || needs.test-bifrost-http.result == 'skipped') && (needs.test-live.result == 'success' || needs.test-live.result == 'skipped') && (needs.test-migrations.result == 'success' || needs.test-migrations.result == 'skipped') && (needs.test-agentgateway.result == 'success' || needs.test-agentgateway.result == 'skipped') && (needs.test-api-integrations.result == 'success' || needs.test-api-integrations.result == 'skipped') && (needs.test-warp.result == 'success' || needs.test-warp.result == 'skipped') && (needs.test-cost-accuracy.result == 'success' || needs.test-cost-accuracy.result == 'skipped') && (needs.test-docker-image-amd64.result == 'success' || needs.test-docker-image-amd64.result == 'skipped') && (needs.test-docker-image-arm64.result == 'success' || needs.test-docker-image-arm64.result == 'skipped') && (needs.detect-changes.outputs.core-needs-release == 'false' || needs.core-release.result == 'success' || needs.core-release.result == 'skipped') && (needs.detect-changes.outputs.framework-needs-release == 'false' || needs.framework-release.result == 'success' || needs.framework-release.result == 'skipped') && (needs.detect-changes.outputs.plugins-need-release == 'false' || needs.plugins-release.result == 'success' || needs.plugins-release.result == 'skipped') && (needs.detect-changes.outputs.bifrost-http-needs-release == 'false' || needs.bifrost-http-release.result == 'success' || needs.bifrost-http-release.result == 'skipped')"
+    if: "always() && needs.vuln-gate.result == 'success' && needs.release-commit.outputs.sha != '' && needs.check-skip.outputs.should-skip != 'true' && needs.check-skip.outputs.tests-only != 'true' && needs.detect-changes.result == 'success' && needs.detect-changes.outputs.docker-needs-release == 'true' && (needs.test-core.result == 'success' || needs.test-core.result == 'skipped' || (needs.test-core.result == 'failure' && needs.approve-flaky-test-core.result == 'success')) && (needs.test-proxy-e2e.result == 'success' || needs.test-proxy-e2e.result == 'skipped') && (needs.test-memory.result == 'success' || needs.test-memory.result == 'skipped' || (needs.test-memory.result == 'failure' && needs.approve-memory-regression.result == 'success')) && (needs.test-core-integrations.result == 'success' || needs.test-core-integrations.result == 'skipped') && (needs.test-core-unit.result == 'success' || needs.test-core-unit.result == 'skipped') && (needs.test-cli-harness.result == 'success' || needs.test-cli-harness.result == 'skipped') && (needs.resolve-cli-versions.result == 'success' || needs.resolve-cli-versions.result == 'skipped') && (needs.test-framework.result == 'success' || needs.test-framework.result == 'skipped') && (needs.test-plugins.result == 'success' || needs.test-plugins.result == 'skipped') && (needs.test-bifrost-http.result == 'success' || needs.test-bifrost-http.result == 'skipped') && (needs.test-live.result == 'success' || needs.test-live.result == 'skipped') && (needs.test-migrations.result == 'success' || needs.test-migrations.result == 'skipped') && (needs.test-agentgateway.result == 'success' || needs.test-agentgateway.result == 'skipped') && (needs.test-api-integrations.result == 'success' || needs.test-api-integrations.result == 'skipped') && (needs.test-warp.result == 'success' || needs.test-warp.result == 'skipped') && (needs.test-cost-accuracy.result == 'success' || needs.test-cost-accuracy.result == 'skipped') && (needs.test-docker-image-amd64.result == 'success' || needs.test-docker-image-amd64.result == 'skipped') && (needs.test-docker-image-arm64.result == 'success' || needs.test-docker-image-arm64.result == 'skipped') && (needs.detect-changes.outputs.core-needs-release == 'false' || needs.core-release.result == 'success' || needs.core-release.result == 'skipped') && (needs.detect-changes.outputs.framework-needs-release == 'false' || needs.framework-release.result == 'success' || needs.framework-release.result == 'skipped') && (needs.detect-changes.outputs.plugins-need-release == 'false' || needs.plugins-release.result == 'success' || needs.plugins-release.result == 'skipped') && (needs.detect-changes.outputs.bifrost-http-needs-release == 'false' || needs.bifrost-http-release.result == 'success' || needs.bifrost-http-release.result == 'skipped')"
     runs-on: arm-64-2cpu-8gb
     permissions:
       contents: write
@@ -4473,10 +4626,19 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # The image is built from the release commit, later than the commit the
+      # gate scanned. The helper checks it out and stops the build unless what
+      # the image build reads under transports/ is the scanned commit's.
+      - name: Check out the release commit and verify it is the scanned source
+        env:
+          RELEASE_SHA: ${{ needs.release-commit.outputs.sha }}
+          BRANCH: ${{ github.ref_name }}
+          SCANNED_SHA: ${{ needs.vuln-gate-commit.outputs.sha }}
+        run: ./.github/workflows/scripts/checkout-release-commit.sh "$RELEASE_SHA" "$BRANCH" "$SCANNED_SHA"
+
       - name: Determine Docker tags
         id: tags
         run: |
-          ./.github/workflows/scripts/checkout-release-commit.sh "${{ needs.release-commit.outputs.sha }}" "${{ github.ref_name }}"
           VERSION="${{ needs.detect-changes.outputs.transport-version }}"
           BASE_TAG="${{ env.REGISTRY }}/${{ env.ACCOUNT }}/${{ env.IMAGE_NAME }}:v${VERSION}-ubi9-arm64"
           GHCR_REPO=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
@@ -4512,8 +4674,8 @@ jobs:
 
   # Docker UBI9 manifest — merges amd64 + arm64 into a single multi-arch tag
   docker-manifest-ubi9:
-    needs: [check-skip, detect-changes, docker-build-ubi9-amd64, docker-build-ubi9-arm64]
-    if: "always() && needs.check-skip.outputs.should-skip != 'true' && needs.check-skip.outputs.tests-only != 'true' && needs.docker-build-ubi9-amd64.result == 'success' && needs.docker-build-ubi9-arm64.result == 'success'"
+    needs: [check-skip, detect-changes, docker-build-ubi9-amd64, docker-build-ubi9-arm64, vuln-gate]
+    if: "always() && needs.vuln-gate.result == 'success' && needs.check-skip.outputs.should-skip != 'true' && needs.check-skip.outputs.tests-only != 'true' && needs.docker-build-ubi9-amd64.result == 'success' && needs.docker-build-ubi9-arm64.result == 'success'"
     runs-on: builder-8-32
     permissions:
       contents: read
@@ -4575,8 +4737,8 @@ jobs:
   # vars.SKIP_SIGNING (a reason) skips signing; with REQUIRE_SIGNATURES it holds
   # latest and the pins for as long as it is set, since nothing is signed.
   docker-sign:
-    needs: [detect-changes, docker-build-amd64, docker-manifest, release-commit]
-    if: "always() && needs.docker-manifest.result == 'success' && needs.docker-manifest.outputs.index-digest != ''"
+    needs: [detect-changes, docker-build-amd64, docker-manifest, release-commit, vuln-gate]
+    if: "always() && needs.vuln-gate.result == 'success' && needs.docker-manifest.result == 'success' && needs.docker-manifest.outputs.index-digest != ''"
     runs-on: builder-8-32
     timeout-minutes: 15
     permissions:
@@ -4670,8 +4832,8 @@ jobs:
           exit 1
 
   docker-sign-ubi9:
-    needs: [detect-changes, docker-build-ubi9-amd64, docker-manifest-ubi9, release-commit]
-    if: "always() && needs.docker-manifest-ubi9.result == 'success' && needs.docker-manifest-ubi9.outputs.index-digest != ''"
+    needs: [detect-changes, docker-build-ubi9-amd64, docker-manifest-ubi9, release-commit, vuln-gate]
+    if: "always() && needs.vuln-gate.result == 'success' && needs.docker-manifest-ubi9.result == 'success' && needs.docker-manifest-ubi9.outputs.index-digest != ''"
     runs-on: builder-8-32
     timeout-minutes: 15
     permissions:
@@ -4767,8 +4929,8 @@ jobs:
   # With REQUIRE_SIGNATURES on, the manifest jobs leave latest and latest-ubi9
   # where they are; this job moves them once each index is signed.
   docker-promote-latest:
-    needs: [detect-changes, docker-manifest, docker-manifest-ubi9, docker-sign, docker-sign-ubi9]
-    if: "always() && vars.REQUIRE_SIGNATURES == 'true' && (needs.docker-sign.outputs.signature == 'signed' || needs.docker-sign-ubi9.outputs.signature == 'signed')"
+    needs: [detect-changes, docker-manifest, docker-manifest-ubi9, docker-sign, docker-sign-ubi9, vuln-gate]
+    if: "always() && needs.vuln-gate.result == 'success' && vars.REQUIRE_SIGNATURES == 'true' && (needs.docker-sign.outputs.signature == 'signed' || needs.docker-sign-ubi9.outputs.signature == 'signed')"
     runs-on: builder-8-32
     timeout-minutes: 15
     permissions:
