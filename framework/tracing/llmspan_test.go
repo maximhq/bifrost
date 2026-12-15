@@ -1177,3 +1177,29 @@ func TestPopulateFileUploadRequestAttributesReportsUploadedSize(t *testing.T) {
 		}
 	}
 }
+
+// TestResponsesSummariesTagVideoReadItems pins that video_read items appear in span summaries as
+// tags, and that a client-run output's frames never reach the span.
+func TestResponsesSummariesTagVideoReadItems(t *testing.T) {
+	var items []schemas.ResponsesMessage
+	if err := schemas.Unmarshal([]byte(`[
+		{"type":"video_read_call","id":"vr_1","call_id":"call_1","execution":"client","video_id":"vid_1"},
+		{"type":"video_read_call_output","call_id":"call_1","execution":"client","output":{"frames":[{"timestamp_seconds":0,"image_url":"data:image/jpeg;base64,AAAA"}]}}
+	]`), &items); err != nil {
+		t.Fatal(err)
+	}
+	got := extractResponsesInputMessages(items)
+	if len(got) != 2 {
+		t.Fatalf("len = %d, want 2: %+v", len(got), got)
+	}
+	if got[0].Role != "assistant" || got[0].Content != "[video_read_call]" {
+		t.Fatalf("call summary = %+v", got[0])
+	}
+	if got[1].Role != "tool" || got[1].Content != "[video_read_call_output]" || got[1].ToolCallID != "call_1" {
+		t.Fatalf("output summary = %+v", got[1])
+	}
+	out := extractResponsesOutputMessages(&schemas.BifrostResponsesResponse{Output: items[:1]})
+	if len(out) != 1 || out[0].Content != "[video_read_call]" {
+		t.Fatalf("output side = %+v", out)
+	}
+}

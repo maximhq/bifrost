@@ -387565,6 +387565,291 @@
           ]
         }
       ]
+    },
+    {
+      "name": "464. OpenAI gpt-6.3-astra video_read tool and input_video_reference on the Responses API (video_read)",
+      "description": "gpt-6.3-astra supports the video_read tool ({type: video_read, execution: server|client}) and input_video_reference content parts on the Responses API. In client mode the model first returns a video_metadata_call and the caller answers with video_metadata_call_output (duration_seconds, width, height, source_fps, has_audio); the model then returns video_read_call items and the caller answers with video_read_call_output frames. Bifrost forwards the tool and video items unchanged to gpt-6.3-astra on OpenAI and Azure, drops the video_read tool for any other model (extra_fields.dropped_unsupported_tools lists video_read, or the x-bifrost-dropped-unsupported-tools header when extra fields go in headers), and rejects input_video_reference for any other model with 400 before calling upstream. 464.1 pins the client-mode first turn on /v1/responses (a video_metadata_call) and saves its call_id and response id, 464.2 answers it with video_metadata_call_output and previous_response_id and expects a video_read_call, saving its call_id and response id, 464.3 the first turn on the OpenAI SDK route /openai/v1/responses, 464.4 the tool drop for gpt-6.2-sol, 464.5 the 400 gate for input_video_reference, 464.6 the third turn with video_read_call_output frames and previous_response_id. 464.2 and 464.6 need the earlier turns to have run and fail loudly otherwise. Server mode (input_video_reference with a Files API file_id) is not covered: the harness has no video fixture to upload.",
+      "item": [
+        {
+          "name": "464.1 openai/gpt-6.3-astra /v1/responses video_read client mode turn 1 video_metadata_call (video_read)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-6.3-astra\",\n  \"max_output_tokens\": 256,\n  \"tools\": [\n    {\n      \"type\": \"video_read\",\n      \"execution\": \"client\"\n    }\n  ],\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Describe what happens in this video.\"\n        },\n        {\n          \"type\": \"input_video_reference\",\n          \"execution\": \"client\",\n          \"video_id\": \"harness-clip-1\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('464.1 status 200', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(200); });",
+                  "var j = pm.response.json();",
+                  "var mc = (j.output || []).filter(function (o) { return o.type === 'video_metadata_call'; });",
+                  "pm.test('464.1 output asks for the video metadata first: a client video_metadata_call with call_id and the video_id', function () {",
+                  "  pm.expect(mc.length, pm.response.text().slice(0, 500)).to.be.above(0);",
+                  "  pm.expect(mc[0].execution, pm.response.text().slice(0, 500)).to.equal('client');",
+                  "  pm.expect(mc[0].call_id, pm.response.text().slice(0, 500)).to.be.a('string').and.not.empty;",
+                  "  pm.expect(mc[0].video_id, pm.response.text().slice(0, 500)).to.equal('harness-clip-1');",
+                  "});",
+                  "if (mc.length) { pm.collectionVariables.set('videoMetadataCallId', mc[0].call_id); pm.collectionVariables.set('videoMetadataResponseId', j.id); }"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "464.2 openai/gpt-6.3-astra /v1/responses video_read client mode turn 2 video_metadata_call_output then video_read_call (video_read)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-6.3-astra\",\n  \"max_output_tokens\": 256,\n  \"previous_response_id\": \"{{videoMetadataResponseId}}\",\n  \"tools\": [\n    {\n      \"type\": \"video_read\",\n      \"execution\": \"client\"\n    }\n  ],\n  \"input\": [\n    {\n      \"type\": \"video_metadata_call_output\",\n      \"call_id\": \"{{videoMetadataCallId}}\",\n      \"execution\": \"client\",\n      \"output\": {\n        \"duration_seconds\": 4,\n        \"width\": 16,\n        \"height\": 16,\n        \"source_fps\": 2,\n        \"has_audio\": false\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('464.2 turn 1 saved video_metadata variables', function () {",
+                  "  pm.expect(pm.collectionVariables.get('videoMetadataCallId'), 'run 464.1 first: no saved call_id').to.be.a('string').and.not.empty;",
+                  "  pm.expect(pm.collectionVariables.get('videoMetadataResponseId'), 'run 464.1 first: no saved response id').to.be.a('string').and.not.empty;",
+                  "});",
+                  "pm.test('464.2 status 200', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(200); });",
+                  "var j = pm.response.json();",
+                  "var vc = (j.output || []).filter(function (o) { return o.type === 'video_read_call'; });",
+                  "pm.test('464.2 with the metadata answered, output has a client video_read_call with call_id', function () {",
+                  "  pm.expect(vc.length, pm.response.text().slice(0, 500)).to.be.above(0);",
+                  "  pm.expect(vc[0].execution, pm.response.text().slice(0, 500)).to.equal('client');",
+                  "  pm.expect(vc[0].call_id, pm.response.text().slice(0, 500)).to.be.a('string').and.not.empty;",
+                  "});",
+                  "if (vc.length) { pm.collectionVariables.set('videoReadCallId', vc[0].call_id); pm.collectionVariables.set('videoReadResponseId', j.id); }"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "464.3 openai/gpt-6.3-astra /openai/v1/responses video_read client mode turn 1 video_metadata_call (video_read)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-6.3-astra\",\n  \"max_output_tokens\": 256,\n  \"tools\": [\n    {\n      \"type\": \"video_read\",\n      \"execution\": \"client\"\n    }\n  ],\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Describe what happens in this video.\"\n        },\n        {\n          \"type\": \"input_video_reference\",\n          \"execution\": \"client\",\n          \"video_id\": \"harness-clip-1\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('464.3 status 200', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(200); });",
+                  "var j = pm.response.json();",
+                  "var mc = (j.output || []).filter(function (o) { return o.type === 'video_metadata_call'; });",
+                  "pm.test('464.3 output asks for the video metadata first: a client video_metadata_call with call_id and the video_id', function () {",
+                  "  pm.expect(mc.length, pm.response.text().slice(0, 500)).to.be.above(0);",
+                  "  pm.expect(mc[0].execution, pm.response.text().slice(0, 500)).to.equal('client');",
+                  "  pm.expect(mc[0].call_id, pm.response.text().slice(0, 500)).to.be.a('string').and.not.empty;",
+                  "  pm.expect(mc[0].video_id, pm.response.text().slice(0, 500)).to.equal('harness-clip-1');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "464.4 openai/gpt-6.2-sol /v1/responses video_read tool dropped for unsupported model (video_read)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-6.2-sol\",\n  \"max_output_tokens\": 256,\n  \"tools\": [\n    {\n      \"type\": \"video_read\",\n      \"execution\": \"client\"\n    }\n  ],\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Say hello.\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('464.4 status 200', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(200); });",
+                  "pm.test('464.4 extra_fields.dropped_unsupported_tools (or its header) lists video_read', function () {",
+                  "  var j = pm.response.json();",
+                  "  var fromBody = (j.extra_fields || {}).dropped_unsupported_tools;",
+                  "  var h = fromBody ? fromBody.join(',') : pm.response.headers.get('x-bifrost-dropped-unsupported-tools');",
+                  "  pm.expect(h, 'dropped tools missing; body: ' + pm.response.text().slice(0, 500)).to.be.a('string');",
+                  "  pm.expect(h).to.include('video_read');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "464.5 [EXPECT-400] openai/gpt-6.2-sol /v1/responses video_read input_video_reference rejected before upstream (video_read)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-6.2-sol\",\n  \"max_output_tokens\": 256,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Describe what happens in this video.\"\n        },\n        {\n          \"type\": \"input_video_reference\",\n          \"execution\": \"client\",\n          \"video_id\": \"harness-clip-1\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('464.5 status exactly 400', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(400); });",
+                  "var body = pm.response.text();",
+                  "pm.test('464.5 error names the model and input_video_reference', function () {",
+                  "  pm.expect(body, body.slice(0, 500)).to.include('gpt-6.2-sol');",
+                  "  pm.expect(body, body.slice(0, 500)).to.include('input_video_reference');",
+                  "});",
+                  "pm.test('464.5 error.code is invalid_value and error.param is tools', function () {",
+                  "  var e = (JSON.parse(body) || {}).error || {};",
+                  "  pm.expect(e.code, body.slice(0, 500)).to.equal('invalid_value');",
+                  "  pm.expect(e.param, body.slice(0, 500)).to.equal('tools');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "464.6 openai/gpt-6.3-astra /v1/responses video_read client mode turn 3 video_read_call_output frames (video_read)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-6.3-astra\",\n  \"max_output_tokens\": 256,\n  \"previous_response_id\": \"{{videoReadResponseId}}\",\n  \"tools\": [\n    {\n      \"type\": \"video_read\",\n      \"execution\": \"client\"\n    }\n  ],\n  \"input\": [\n    {\n      \"type\": \"video_read_call_output\",\n      \"call_id\": \"{{videoReadCallId}}\",\n      \"execution\": \"client\",\n      \"status\": \"completed\",\n      \"output\": {\n        \"frames\": [\n          {\n            \"timestamp_seconds\": 0,\n            \"image_url\": \"data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAEKADAAQAAAABAAAAEAAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgAEAAQAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAgICAgICAwICAwUDAwMFBgUFBQUGCAYGBgYGCAoICAgICAgKCgoKCgoKCgwMDAwMDA4ODg4ODw8PDw8PDw8PD//bAEMBAgICBAQEBwQEBxALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/dAAQAAf/aAAwDAQACEQMRAD8A+Q6KKK/Cz/VQ/9k=\"\n          },\n          {\n            \"timestamp_seconds\": 1,\n            \"image_url\": \"data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAEKADAAQAAAABAAAAEAAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgAEAAQAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAgICAgICAwICAwUDAwMFBgUFBQUGCAYGBgYGCAoICAgICAgKCgoKCgoKCgwMDAwMDA4ODg4ODw8PDw8PDw8PD//bAEMBAgICBAQEBwQEBxALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/dAAQAAf/aAAwDAQACEQMRAD8A+Q6KKK/Cz/VQ/9k=\"\n          }\n        ]\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('464.6 turn 2 saved video_read variables', function () {",
+                  "  pm.expect(pm.collectionVariables.get('videoReadCallId'), 'run 464.2 first: no saved call_id').to.be.a('string').and.not.empty;",
+                  "  pm.expect(pm.collectionVariables.get('videoReadResponseId'), 'run 464.2 first: no saved response id').to.be.a('string').and.not.empty;",
+                  "});",
+                  "pm.test('464.6 status 200', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(200); });",
+                  "var j = pm.response.json();",
+                  "pm.test('464.6 no error and completed or another video_read_call', function () {",
+                  "  pm.expect(j.error || null, pm.response.text().slice(0, 500)).to.equal(null);",
+                  "  var more = (j.output || []).some(function (o) { return o.type === 'video_read_call'; });",
+                  "  pm.expect(j.status === 'completed' || more, pm.response.text().slice(0, 500)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

@@ -633,6 +633,15 @@ func (c ModelCaps) SupportsResponsesAudioInput(fallback bool) bool {
 	return fallback
 }
 
+// SupportsVideoRead reports whether the model accepts OpenAI's video_read tool and the
+// input_video_reference content block (gpt-6.3-astra and later).
+func (c ModelCaps) SupportsVideoRead(fallback bool) bool {
+	if c.record != nil && c.record.SupportsVideoRead != nil {
+		return *c.record.SupportsVideoRead
+	}
+	return fallback
+}
+
 // SupportsProgrammaticToolCalling reports whether the model accepts OpenAI's
 // programmatic_tool_calling tool.
 func (c ModelCaps) SupportsProgrammaticToolCalling(fallback bool) bool {
