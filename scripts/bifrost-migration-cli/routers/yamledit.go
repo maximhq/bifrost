@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -92,6 +93,11 @@ func parseYAMLDocument(data []byte) (*yamlDocument, error) {
 	d.bifrost = bifrost.value()
 	if governance, ok := d.find(bifrost, "governance"); ok && governance.value().Kind == yaml.MappingNode {
 		d.governance = governance.value()
+		if roles, ok := d.find(governance, "roles"); ok {
+			if err := decodeYAMLAsJSON(roles.value(), &d.decl.roles); err != nil {
+				return nil, fmt.Errorf("bifrost.governance.roles: %w", err)
+			}
+		}
 		if rules, ok := d.find(governance, "routingRules"); ok {
 			d.decl.hasRoutingRules = true
 			if err := decodeYAMLAsJSON(rules.value(), &d.decl.rules); err != nil {
@@ -271,6 +277,26 @@ func (d *yamlDocument) edit(p *plan) ([]byte, error) {
 	}
 
 	if governance, ok := d.find(bifrost, "governance"); ok && d.governance != nil {
+		if len(p.roles) > 0 {
+			roles, ok := d.find(governance, "roles")
+			if !ok {
+				return nil, errEditMismatch
+			}
+			if err := editRoleNodes(roles.value(), p.roles); err != nil {
+				return nil, err
+			}
+			// Inline governance is already rendered as a whole below.
+			if d.governance.Style&yaml.FlowStyle == 0 {
+				start, end := d.blockRange(roles)
+				key := *roles.key()
+				key.HeadComment = "" // outside blockRange
+				lines, err := blockLines(&yaml.Node{Kind: yaml.MappingNode, Content: []*yaml.Node{&key, roles.value()}}, key.Column-1, unit)
+				if err != nil {
+					return nil, err
+				}
+				edits = append(edits, lineEdit{start: start, end: end, lines: lines})
+			}
+		}
 		removed := map[string]bool{"routingRules": true, "complexityAnalyzerConfig": true}
 		kept := &yaml.Node{Kind: yaml.MappingNode}
 		for i := 0; i+1 < len(d.governance.Content); i += 2 {
@@ -692,4 +718,53 @@ func (d *yamlDocument) renderRouters(routers []configstore.ModelRouter) ([]byte,
 		return nil, err
 	}
 	return []byte("bifrost:\n  modelRouters:\n" + strings.Join(items, "\n") + "\n"), nil
+}
+
+// editRoleNodes edits the existing nodes so comments on retained permissions
+// and scopes stay attached. Never rewrite a shared YAML anchor through an alias.
+func editRoleNodes(roles *yaml.Node, edits []roleEdit) error {
+	for _, edit := range edits {
+		if roles.Kind != yaml.SequenceNode || edit.index >= len(roles.Content) {
+			return errEditMismatch
+		}
+		role := roles.Content[edit.index]
+		permissions := mappingValue(role, "permissions")
+		for _, i := range edit.rename {
+			if permissions == nil || permissions.Kind != yaml.SequenceNode || i >= len(permissions.Content) {
+				return errEditMismatch
+			}
+			resource := mappingValue(permissions.Content[i], "resource")
+			if resource == nil || resource.Kind != yaml.ScalarNode {
+				return errEditMismatch
+			}
+			resource.Value = "Routers"
+		}
+		for _, j := range edit.drop {
+			if permissions == nil || permissions.Kind != yaml.SequenceNode || j >= len(permissions.Content) {
+				return errEditMismatch
+			}
+			permissions.Content = slices.Delete(permissions.Content, j, j+1)
+		}
+		scopes := mappingValue(role, "entity_dac")
+		if scopes == nil {
+			continue
+		}
+		router := mappingValue(scopes, "Routers")
+		if router != nil && edit.scope != "" {
+			router.SetString(edit.scope)
+		}
+		for j := 0; j+1 < len(scopes.Content); j += 2 {
+			if scopes.Content[j].Value != "RoutingRules" {
+				continue
+			}
+			if router == nil && edit.scope != "" {
+				scopes.Content[j].Value = "Routers"
+				scopes.Content[j+1].SetString(edit.scope)
+			} else {
+				scopes.Content = slices.Delete(scopes.Content, j, j+2)
+			}
+			break
+		}
+	}
+	return nil
 }
