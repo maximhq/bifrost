@@ -175,11 +175,27 @@ func TestValidateConfigSchema_GlobalProxyTypes(t *testing.T) {
 }
 
 // TestValidateConfigSchema_CustomProviderAuthScheme pins that the custom_provider_config
-// definition in config.schema.json accepts and refuses the same auth_scheme values as
+// definitions in config.schema.json and the Helm values schema accept and refuse the same auth_scheme values as
 // ValidateCustomProvider. The schema leaves provider names it does not list unvalidated
 // (providers.additionalProperties is true), so the definition is exercised here through a
 // listed name; for a custom-named provider ValidateCustomProvider is what refuses the value.
 func TestValidateConfigSchema_CustomProviderAuthScheme(t *testing.T) {
+	helmSchema, err := os.ReadFile(filepath.Join(repoRoot(t), "helm-charts", "bifrost", "values.schema.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var helm map[string]json.RawMessage
+	if err := json.Unmarshal(helmSchema, &helm); err != nil {
+		t.Fatal(err)
+	}
+	// Validate the chart's provider definition directly, without requiring unrelated values.
+	helm["$ref"] = json.RawMessage(`"#/$defs/provider"`)
+	delete(helm, "properties")
+	delete(helm, "required")
+	helmSchema, err = json.Marshal(helm)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name   string
 		custom string
@@ -192,12 +208,18 @@ func TestValidateConfigSchema_CustomProviderAuthScheme(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			config := `{"providers": {"openai": {"keys": [{"name": "k", "value": "v", "weight": 1.0}], "custom_provider_config": ` + tc.custom + `}}}`
-			err := ValidateConfigSchema([]byte(config), loadLocalSchema(t))
-			if tc.valid && err != nil {
-				t.Fatalf("expected %s to pass validation: %v", tc.custom, err)
-			}
-			if !tc.valid && err == nil {
-				t.Fatalf("expected %s to fail validation", tc.custom)
+			for name, schema := range map[string][]byte{"gateway": loadLocalSchema(t), "helm": helmSchema} {
+				input := config
+				if name == "helm" {
+					input = `{"keys": [{"name": "k", "value": "v", "weight": 1.0}], "custom_provider_config": ` + tc.custom + `}`
+				}
+				err := ValidateConfigSchema([]byte(input), schema)
+				if tc.valid && err != nil {
+					t.Fatalf(name+": expected %s to pass validation: %v", tc.custom, err)
+				}
+				if !tc.valid && err == nil {
+					t.Fatalf(name+": expected %s to fail validation", tc.custom)
+				}
 			}
 		})
 	}

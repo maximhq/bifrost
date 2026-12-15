@@ -9122,7 +9122,11 @@
               }
             }
           },
-          "required": ["base_provider_type"]
+          "required": ["base_provider_type"],
+          "if": {"required": ["auth_scheme"]},
+          "then": {
+            "properties": {"base_provider_type": {"const": "anthropic"}}
+          }
         },
         "pricing_overrides": {
           "type": "array",

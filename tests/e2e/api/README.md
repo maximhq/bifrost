@@ -232,9 +232,10 @@ listener's promise, answers nothing, and takes the fixture down mid-folder.
 
 ## Custom provider auth scheme
 
-Two deterministic cases pin the header an Anthropic-type custom provider sends its key in:
+Three deterministic cases pin the header an Anthropic-type custom provider sends its key in:
 `Authorization: Bearer` with `custom_provider_config.auth_scheme: "bearer"`, and `x-api-key`
-without it. They use a local synthetic Anthropic endpoint that answers with the header its key
+without it. Bearer is checked on both `/v1/chat/completions` and the native
+`/anthropic/v1/messages` route. They use a local synthetic Anthropic endpoint that answers with the header its key
 arrived in, make no live provider calls and need no real key. Run the following commands from the
 repository root.
 
@@ -253,7 +254,7 @@ make run-provider-harness-test PROVIDER=anthropic FEATURE="custom provider auth 
 ```
 
 Each case creates a run-scoped provider whose base URL is the fixture and stores the fixture's key
-on it, sends one chat request through it, checks the reply and deletes the provider. The fixture
+on it, sends one inference request through it, checks the reply and deletes the provider. The fixture
 answers 200 with `key arrived as: authorization-bearer` or `key arrived as: x-api-key` only when
 its key is in exactly one of the two headers; with both, neither, or another value it answers 401
 naming the headers that were present. Set `anthropicAuthSchemeFixtureUrl` when the fixture
@@ -263,7 +264,7 @@ On a gateway with dashboard auth on, the folder's management calls also need a m
 token: add a `managementApiKey` entry to the same environment file. A gateway still behind its
 setup token needs nothing extra, because the make target passes the token itself.
 
-The two cases are skipped unless `anthropicAuthSchemeFixture=1`. The folder's first case, which
+The three wire cases are skipped unless `anthropicAuthSchemeFixture=1`. The folder's first case, which
 pins the management API, needs no fixture and always runs.
 
 ## Rate limits that leave cached read tokens out
