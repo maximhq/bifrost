@@ -25,7 +25,7 @@ import { resetDurationLabels } from "@/lib/constants/governance";
 import { getErrorMessage, useDeleteTeamMutation } from "@/lib/store";
 import { Team } from "@/lib/types/governance";
 import { cn } from "@/lib/utils";
-import { formatCurrency, getEffectiveBudgetLimit } from "@/lib/utils/governance";
+import { formatCurrency, getEffectiveBudgetLimit, isRequestLimitExhausted, requestLimitsOf } from "@/lib/utils/governance";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { Link } from "@tanstack/react-router";
 import { ChevronLeft, ChevronRight, Edit, MoreHorizontal, Plus, ScrollText, Search, Trash2 } from "lucide-react";
@@ -322,18 +322,11 @@ export default function TeamsTable({
 												team.rate_limit?.token_max_limit &&
 												team.rate_limit.token_max_limit > 0 &&
 												team.rate_limit.token_current_usage >= team.rate_limit.token_max_limit;
-											const isRequestLimitExhausted =
-												team.rate_limit?.request_max_limit &&
-												team.rate_limit.request_max_limit > 0 &&
-												team.rate_limit.request_current_usage >= team.rate_limit.request_max_limit;
-											const isRateLimitExhausted = isTokenLimitExhausted || isRequestLimitExhausted;
+											const requestLimits = requestLimitsOf(team);
+											const isRateLimitExhausted = isTokenLimitExhausted || requestLimits.some(isRequestLimitExhausted);
 											const tokenPercentage =
 												team.rate_limit?.token_max_limit && team.rate_limit.token_max_limit > 0
 													? Math.min((team.rate_limit.token_current_usage / team.rate_limit.token_max_limit) * 100, 100)
-													: 0;
-											const requestPercentage =
-												team.rate_limit?.request_max_limit && team.rate_limit.request_max_limit > 0
-													? Math.min((team.rate_limit.request_current_usage / team.rate_limit.request_max_limit) * 100, 100)
 													: 0;
 
 											const isExhausted = isBudgetExhausted || isRateLimitExhausted;
@@ -408,9 +401,9 @@ export default function TeamsTable({
 														)}
 													</TableCell>
 													<TableCell className="min-w-[180px]">
-														{team.rate_limit ? (
+														{team.rate_limit?.token_max_limit || requestLimits.length > 0 ? (
 															<div className="space-y-2.5">
-																{team.rate_limit.token_max_limit && (
+																{team.rate_limit?.token_max_limit && (
 																	<Tooltip>
 																		<TooltipTrigger asChild>
 																			<div className="space-y-1.5">
@@ -449,45 +442,50 @@ export default function TeamsTable({
 																		</TooltipContent>
 																	</Tooltip>
 																)}
-																{team.rate_limit.request_max_limit && (
-																	<Tooltip>
-																		<TooltipTrigger asChild>
-																			<div className="space-y-1.5">
-																				<div className="flex items-center justify-between gap-4 text-xs">
-																					<span className="font-medium">
-																						{t("usage.req", { value: team.rate_limit.request_max_limit.toLocaleString(getLocale()) })}
-																					</span>
-																					<span className="text-muted-foreground">
-																						{formatResetDuration(team.rate_limit.request_reset_duration || "1h")}
-																					</span>
+																{requestLimits.map((rule) => {
+																	const max = rule.request_max_limit ?? 0;
+																	const percentage = max > 0 ? Math.min((rule.request_current_usage / max) * 100, 100) : 0;
+																	return (
+																		<Tooltip key={rule.id}>
+																			<TooltipTrigger asChild>
+																				<div className="space-y-1.5">
+																					<div className="flex items-center justify-between gap-4 text-xs">
+																						<span className="flex items-center gap-1.5 font-medium">
+																							{t("usage.req", { value: max.toLocaleString(getLocale()) })}
+																							<BudgetScopeBadge scope={rule.scope} />
+																						</span>
+																						<span className="text-muted-foreground">
+																							{formatResetDuration(rule.request_reset_duration || "1h")}
+																						</span>
+																					</div>
+																					<Progress
+																						aria-label={t("usage.requestAria")}
+																						value={percentage}
+																						className={cn(
+																							"bg-muted/70 dark:bg-muted/30 h-1",
+																							isRequestLimitExhausted(rule)
+																								? "[&>div]:bg-red-500/70"
+																								: percentage > 80
+																									? "[&>div]:bg-amber-500/70"
+																									: "[&>div]:bg-emerald-500/70",
+																						)}
+																					/>
 																				</div>
-																				<Progress
-																					aria-label={t("usage.requestAria")}
-																					value={requestPercentage}
-																					className={cn(
-																						"bg-muted/70 dark:bg-muted/30 h-1",
-																						isRequestLimitExhausted
-																							? "[&>div]:bg-red-500/70"
-																							: requestPercentage > 80
-																								? "[&>div]:bg-amber-500/70"
-																								: "[&>div]:bg-emerald-500/70",
-																					)}
-																				/>
-																			</div>
-																		</TooltipTrigger>
-																		<TooltipContent className="pointer-events-none">
-																			<p className="font-medium">
-																				{t("usage.requestTooltip", {
-																					used: team.rate_limit.request_current_usage.toLocaleString(getLocale()),
-																					max: team.rate_limit.request_max_limit.toLocaleString(getLocale()),
-																				})}
-																			</p>
-																			<p className="text-primary-foreground/80 text-xs">
-																				{t("usage.resets", { period: formatResetDuration(team.rate_limit.request_reset_duration || "1h") })}
-																			</p>
-																		</TooltipContent>
-																	</Tooltip>
-																)}
+																			</TooltipTrigger>
+																			<TooltipContent className="pointer-events-none">
+																				<p className="font-medium">
+																					{t("usage.requestTooltip", {
+																						used: rule.request_current_usage.toLocaleString(getLocale()),
+																						max: max.toLocaleString(getLocale()),
+																					})}
+																				</p>
+																				<p className="text-primary-foreground/80 text-xs">
+																					{t("usage.resets", { period: formatResetDuration(rule.request_reset_duration || "1h") })}
+																				</p>
+																			</TooltipContent>
+																		</Tooltip>
+																	);
+																})}
 															</div>
 														) : (
 															<span className="text-muted-foreground text-sm">-</span>
