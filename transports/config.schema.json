@@ -16678,8 +16678,7 @@
             "sarvam",
             "wafer",
             "cloudflare",
-            "typesafe",
-            "nearai"
+            "typesafe"
           ],
           "description": "Base provider type to extend"
         },
