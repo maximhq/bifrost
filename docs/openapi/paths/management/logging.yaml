@@ -2878,9 +2878,12 @@ logs-rankings-by-dimension:
     summary: Get rankings by dimension
     description: |
       Returns usage and trends by dimension. Use `user` for governance users
-      or `metadata_user` for the caller label in `metadata.user` (for example,
-      from `x-bf-dim-user`). The latter skips missing, empty and non-string
-      values. Caller labels are self-reported and do not establish identity.
+      or `metadata_user` for the label in `metadata.user`. The latter skips
+      missing, empty and non-string values. The label comes from the request's
+      logging headers (`x-bf-lh-user` or a configured logging header, which
+      take precedence over `x-bf-dim-user`), unless the virtual key's metadata
+      sets `user`, which overrides them. Labels sent by the caller are
+      self-reported and do not establish identity.
 
       Note that the accepted `dimension` values differ from the ones the
       `/by-dimension` histogram endpoints take: rankings use `project` where the
