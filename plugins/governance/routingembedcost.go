@@ -41,7 +41,7 @@ func (p *GovernancePlugin) AttributeRoutingEmbeddingCost(provider schemas.ModelP
 	budgets := make([]schemas.Limit, 0, len(providerBudgets)+len(modelBudgets))
 	budgets = append(budgets, providerBudgets...)
 	budgets = append(budgets, modelBudgets...)
-	budgets = budgetsForRequestKind(ctx, p.store, budgets, configstoreTables.LimitScopeModel)
+	budgets = BudgetsForRequestKind(ctx, p.store, budgets, configstoreTables.LimitScopeModel)
 	if err := p.store.ChargeBudgets(ctx, budgets, cost); err != nil && p.logger != nil {
 		p.logger.Error("failed to attribute warmup embedding cost to provider/model budgets: %v", err)
 	}
