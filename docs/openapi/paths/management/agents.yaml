@@ -2733,7 +2733,7 @@ agent-connection-reauth:
       '401':
         $ref: ../../openapi.yaml#/components/responses/Unauthorized
       '403':
-        description: '`Only the user a connection belongs to can reconnect it.` Also `the settings of agent <name> changed while its sign-in was prepared: retry the request`, when an admin changed the agent''s settings while the sign-in started. Retrying starts the sign-in with the new settings while the connection still exists and the agent still uses per-user OAuth. A retry answers 404 when the connection is gone, for example after it was revoked or the agent card URL changed, or when the agent was switched to another auth type; start a new sign-in with `POST /api/agents/connections/connect` then.'
+        description: '`Only the user a connection belongs to can reconnect it.` Also `the settings of agent <name> changed while its sign-in was prepared: retry the request`, when an admin changed the agent''s settings while the sign-in started. Retrying starts the sign-in with the new settings while the connection still exists and the agent still uses per-user OAuth. A retry answers 404 when the connection is gone, for example after it was revoked or the agent card URL changed, or when the agent was switched to another auth type. While the agent still uses per-user OAuth, the owner signs in again: a user with `POST /api/agents/connections/connect`, a virtual key by calling the agent with that key and opening the sign-in link in the error.'
         content:
           application/json:
             schema:

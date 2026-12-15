@@ -636,7 +636,7 @@ A sign-in completed from a dashboard session returns to this page. Without a das
 
 Each listed row has a `kind` of `connection` or `sign_in`, and `can_reconnect` and `can_revoke` say what the caller may do with it.
 
-`connect` and `reauth` answer `403` `the settings of agent <name> changed while its sign-in was prepared: retry the request` when an admin changed the agent's settings while the sign-in started. If the agent still uses per-user OAuth, retrying starts the sign-in with the new settings; if it was switched to another auth type, a retry answers `404`. A `reauth` retry also answers `404` when its connection is gone, for example after it was revoked or the agent card URL changed: start a new sign-in with `connect` instead.
+`connect` and `reauth` answer `403` `the settings of agent <name> changed while its sign-in was prepared: retry the request` when an admin changed the agent's settings while the sign-in started. If the agent still uses per-user OAuth, retrying starts the sign-in with the new settings; if it was switched to another auth type, a retry answers `404`. A `reauth` retry also answers `404` when its connection is gone, for example after it was revoked or the agent card URL changed. If the agent still uses per-user OAuth, the owner signs in again: A user signs in again with `connect`; a virtual key calls the agent with that key and opens the sign-in link in the error.
 
 <Note>
 Connecting from the dashboard's **Home** tab before a first call is a Bifrost Enterprise feature. `POST /api/agents/connections/connect` needs a signed-in user who may call the agent; OSS grants agents to virtual keys only, so on OSS it answers `403` without a signed-in user and `404` otherwise. Virtual-key callers sign in through the link in the error.
