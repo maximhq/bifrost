@@ -3170,3 +3170,79 @@ func BenchmarkDeepCopyResponsesMessage(b *testing.B) {
 		})
 	}
 }
+
+// TestResponsesFlatInputAudioRoundTrip pins the flat input_audio shape gpt-6.3-astra takes
+// (audio_url, raw PCM format, bare file_id) through decode and encode, beside the nested shape.
+func TestResponsesFlatInputAudioRoundTrip(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		flat bool
+	}{
+		{"audio_url data URL", `{"type":"input_audio","audio_url":"data:audio/mpeg;base64,SUQz"}`, true},
+		{"raw pcm with sample rate", `{"type":"input_audio","audio_url":"data:audio/pcm;base64,AAAA","format":{"type":"audio/pcm","sample_rate":24000}}`, true},
+		{"uploaded file", `{"type":"input_audio","file_id":"file-abc123"}`, true},
+		{"nested object", `{"type":"input_audio","input_audio":{"format":"wav","data":"UklGRg=="}}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var block ResponsesMessageContentBlock
+			require.NoError(t, json.Unmarshal([]byte(tc.body), &block))
+			assert.Equal(t, tc.flat, block.HasFlatAudio())
+			out, err := json.Marshal(block)
+			require.NoError(t, err)
+			assert.JSONEq(t, tc.body, string(out))
+		})
+	}
+}
+
+func TestResponsesInlineAudio(t *testing.T) {
+	cases := []struct {
+		name       string
+		block      ResponsesMessageContentBlock
+		wantData   string
+		wantFormat string
+		wantOK     bool
+	}{
+		{"nested object", ResponsesMessageContentBlock{Type: ResponsesInputMessageContentBlockTypeAudio, Audio: &ResponsesInputMessageContentBlockAudio{Format: "wav", Data: "UklGRg=="}}, "UklGRg==", "wav", true},
+		{"audio_url mpeg", ResponsesMessageContentBlock{Type: ResponsesInputMessageContentBlockTypeAudio, AudioURL: Ptr("data:audio/mpeg;base64,SUQz")}, "SUQz", "mp3", true},
+		{"audio_url x-wav", ResponsesMessageContentBlock{Type: ResponsesInputMessageContentBlockTypeAudio, AudioURL: Ptr("data:audio/x-wav;base64,UklGRg==")}, "UklGRg==", "wav", true},
+		{"audio_url ogg keeps subtype", ResponsesMessageContentBlock{Type: ResponsesInputMessageContentBlockTypeAudio, AudioURL: Ptr("data:audio/ogg;base64,T2dn")}, "T2dn", "ogg", true},
+		{"file_id only", ResponsesMessageContentBlock{Type: ResponsesInputMessageContentBlockTypeAudio, FileID: Ptr("file-abc123")}, "", "", false},
+		{"https audio_url", ResponsesMessageContentBlock{Type: ResponsesInputMessageContentBlockTypeAudio, AudioURL: Ptr("https://example.com/a.wav")}, "", "", false},
+		{"non-audio data URL", ResponsesMessageContentBlock{Type: ResponsesInputMessageContentBlockTypeAudio, AudioURL: Ptr("data:image/png;base64,AAAA")}, "", "", false},
+		{"raw pcm with format", ResponsesMessageContentBlock{Type: ResponsesInputMessageContentBlockTypeAudio, AudioURL: Ptr("data:audio/pcm;base64,AAAA"), AudioFormat: &ResponsesInputAudioFormat{Type: "audio/pcm", SampleRate: Ptr(24000)}}, "", "", false},
+		{"raw pcm data URL without format", ResponsesMessageContentBlock{Type: ResponsesInputMessageContentBlockTypeAudio, AudioURL: Ptr("data:audio/pcm;base64,AAAA")}, "", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data, format, ok := tc.block.InlineAudio()
+			assert.Equal(t, tc.wantOK, ok)
+			assert.Equal(t, tc.wantData, data)
+			assert.Equal(t, tc.wantFormat, format)
+		})
+	}
+}
+
+func TestDeepCopyResponsesMessageCopiesFlatAudio(t *testing.T) {
+	original := ResponsesMessage{
+		Type: Ptr(ResponsesMessageTypeMessage),
+		Role: Ptr(ResponsesInputMessageRoleUser),
+		Content: &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{{
+			Type:        ResponsesInputMessageContentBlockTypeAudio,
+			AudioURL:    Ptr("data:audio/pcm;base64,AAAA"),
+			AudioFormat: &ResponsesInputAudioFormat{Type: "audio/pcm", SampleRate: Ptr(24000)},
+		}}},
+	}
+	copied := DeepCopyResponsesMessage(original)
+	got := copied.Content.ContentBlocks[0]
+	src := original.Content.ContentBlocks[0]
+	require.NotNil(t, got.AudioURL)
+	require.NotNil(t, got.AudioFormat)
+	require.NotNil(t, got.AudioFormat.SampleRate)
+	assert.Equal(t, *src.AudioURL, *got.AudioURL)
+	assert.Equal(t, 24000, *got.AudioFormat.SampleRate)
+	assert.NotSame(t, src.AudioURL, got.AudioURL)
+	assert.NotSame(t, src.AudioFormat, got.AudioFormat)
+	assert.NotSame(t, src.AudioFormat.SampleRate, got.AudioFormat.SampleRate)
+}

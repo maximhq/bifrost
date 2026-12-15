@@ -2144,6 +2144,17 @@ func deepCopyResponsesMessageContentBlock(original ResponsesMessageContentBlock)
 		}
 		copy.Audio = copyAudio
 	}
+	if original.AudioURL != nil {
+		copyAudioURL := *original.AudioURL
+		copy.AudioURL = &copyAudioURL
+	}
+	if original.AudioFormat != nil {
+		copyAudioFormat := *original.AudioFormat
+		if original.AudioFormat.SampleRate != nil {
+			copyAudioFormat.SampleRate = new(*original.AudioFormat.SampleRate)
+		}
+		copy.AudioFormat = &copyAudioFormat
+	}
 
 	// Deep copy ResponsesOutputMessageContentText
 	if original.ResponsesOutputMessageContentText != nil {
@@ -2383,6 +2394,18 @@ func IsMoonshotModel(model string) bool {
 		start = end
 	}
 	return false
+}
+
+// IsGPT63AstraModel reports whether the model is OpenAI's gpt-6.3-astra (dated snapshots and
+// provider-prefixed names included). It is the name-based fallback for the Responses features
+// that model introduced (flat input_audio, video_read, persistent reasoning) until the
+// datasheet row says otherwise.
+func IsGPT63AstraModel(model string) bool {
+	const needle = "gpt-6.3-astra"
+	if len(model) < len(needle) {
+		return false
+	}
+	return strings.Contains(strings.ToLower(model), needle)
 }
 
 // IsGPT56Model reports whether the model belongs to the gpt-5.6 family, which is the

@@ -1,5 +1,5 @@
 import i18n from "@/lib/i18n";
-import type { ResponsesMessage } from "@/lib/types/logs";
+import type { ResponsesMessage, ResponsesMessageContentBlock } from "@/lib/types/logs";
 import { applyRedactionMapping } from "@/lib/utils/redaction";
 
 // Item fields the log timeline renders on its own: the role label, meta line, message text,
@@ -98,4 +98,20 @@ export function summarizeResponsesToolCall(msg: ResponsesMessage, mapping?: Reco
 		return [operationType, firstDetail([operation.path], mapping)].filter(Boolean).join(" · ") || undefined;
 	}
 	return summarizeQueries(item.queries, mapping) ?? firstDetail([item.server_label, item.container_id], mapping);
+}
+
+// responsesAudioSrc returns a playable data URL for an input_audio block in either shape: the
+// flat audio_url, or the nested input_audio object. Raw PCM has no container a browser can
+// play, so it returns undefined, as does a block that only references an uploaded file.
+export function responsesAudioSrc(block: ResponsesMessageContentBlock): string | undefined {
+	if (block.type !== "input_audio") return undefined;
+	if (typeof block.audio_url === "string") {
+		const url = block.audio_url;
+		return url.startsWith("data:audio/") && !url.startsWith("data:audio/pcm") ? url : undefined;
+	}
+	const nested = block.input_audio;
+	if (!nested?.data) return undefined;
+	const format = (nested.format || "wav").toLowerCase().replace(/^audio\//, "");
+	if (format === "pcm" || format.startsWith("pcm")) return undefined;
+	return `data:audio/${format === "mp3" ? "mpeg" : format};base64,${nested.data}`;
 }

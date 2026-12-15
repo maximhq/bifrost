@@ -2318,6 +2318,10 @@ type ResponsesMessageContentBlock struct {
 	*ResponsesInputMessageContentBlockImage
 	*ResponsesInputMessageContentBlockFile
 	Audio *ResponsesInputMessageContentBlockAudio `json:"input_audio,omitempty"`
+	// AudioURL and AudioFormat are the flat input_audio shape (OpenAI gpt-6.3-astra): a data URL,
+	// or file_id, instead of the nested input_audio object. AudioFormat is set for raw PCM only.
+	AudioURL    *string                    `json:"audio_url,omitempty"`
+	AudioFormat *ResponsesInputAudioFormat `json:"format,omitempty"`
 
 	*ResponsesOutputMessageContentText            // Normal text output from the model
 	*ResponsesOutputMessageContentRefusal         // Model refusal to answer
@@ -2413,6 +2417,56 @@ type ResponsesInputMessageContentBlockFile struct {
 type ResponsesInputMessageContentBlockAudio struct {
 	Format string `json:"format"` // "mp3" or "wav"
 	Data   string `json:"data"`   // base64 encoded audio data
+}
+
+// ResponsesInputAudioFormat describes raw PCM sent as a flat input_audio block's audio_url
+// ("audio/pcm", mono signed 16-bit little-endian at SampleRate Hz, 8000-48000).
+type ResponsesInputAudioFormat struct {
+	Type       string `json:"type"`
+	SampleRate *int   `json:"sample_rate,omitempty"`
+}
+
+// HasFlatAudio reports whether an input_audio block uses the flat shape (audio_url, format,
+// or a bare file_id) rather than the nested input_audio object.
+func (b *ResponsesMessageContentBlock) HasFlatAudio() bool {
+	if b.Type != ResponsesInputMessageContentBlockTypeAudio {
+		return false
+	}
+	return b.AudioURL != nil || b.AudioFormat != nil || (b.Audio == nil && b.FileID != nil)
+}
+
+// InlineAudio returns the block's audio as base64 data plus a short format ("wav", "mp3",
+// "pcm", ...), from either the nested input_audio object or a base64 audio_url data URL.
+// ok is true whenever the nested object is present (its data is returned as is), and false for
+// a file_id-only block, an audio_url that is not a base64 audio data URL, and raw PCM (a format
+// object or an audio/pcm data URL): the first two carry no bytes a provider without file
+// references can take, and PCM bytes mean nothing without the sample rate an inline form drops.
+func (b *ResponsesMessageContentBlock) InlineAudio() (data, format string, ok bool) {
+	if b.Audio != nil {
+		return b.Audio.Data, b.Audio.Format, true
+	}
+	if b.AudioURL == nil || b.AudioFormat != nil {
+		return "", "", false
+	}
+	mediaType, isBase64, payload, parsed := ParseDataURL(*b.AudioURL)
+	if !parsed || !isBase64 || payload == "" || !strings.HasPrefix(mediaType, "audio/") || mediaType == "audio/pcm" {
+		return "", "", false
+	}
+	return payload, audioFormatFromMediaType(mediaType), true
+}
+
+// audioFormatFromMediaType maps an audio media type to the short format name the nested
+// input_audio shape and chat input_audio use: audio/mpeg is "mp3" and the wav aliases are
+// "wav"; any other subtype is returned as is.
+func audioFormatFromMediaType(mediaType string) string {
+	switch sub := strings.TrimPrefix(mediaType, "audio/"); sub {
+	case "mpeg", "mp3":
+		return "mp3"
+	case "wav", "x-wav", "wave", "vnd.wave":
+		return "wav"
+	default:
+		return sub
+	}
 }
 
 // =============================================================================

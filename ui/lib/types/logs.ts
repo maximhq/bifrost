@@ -1291,6 +1291,8 @@ export interface ResponsesMessageContentBlock {
 		format: string; // "mp3" or "wav"
 		data: string; // base64 encoded audio data
 	};
+	audio_url?: string; // flat input_audio: data URL (gpt-6.3-astra)
+	format?: { type: string; sample_rate?: number }; // flat input_audio raw PCM format
 	annotations?: Array<{
 		type: string;
 		index?: number;

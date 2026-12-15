@@ -5348,3 +5348,33 @@ func TestToGeminiResponsesRequestLeavesContextAlone(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, geminiClientToolSearchFrom(ctx))
 }
+
+// TestToGeminiInteractionsContentBlocks_FlatInputAudio pins that the Interactions converter takes
+// the flat audio_url input_audio shape, and names the problem for a file_id-only or raw PCM block.
+func TestToGeminiInteractionsContentBlocks_FlatInputAudio(t *testing.T) {
+	items, err := toGeminiInteractionsContentBlocks(&schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+		Type:     schemas.ResponsesInputMessageContentBlockTypeAudio,
+		AudioURL: schemas.Ptr("data:audio/mpeg;base64,SUQz"),
+	}}})
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	require.NotNil(t, items[0].Data)
+	require.NotNil(t, items[0].MimeType)
+	assert.Equal(t, "SUQz", *items[0].Data)
+	assert.Equal(t, "audio/mp3", *items[0].MimeType)
+
+	_, err = toGeminiInteractionsContentBlocks(&schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+		Type:   schemas.ResponsesInputMessageContentBlockTypeAudio,
+		FileID: schemas.Ptr("file-abc123"),
+	}}})
+	require.Error(t, err)
+	assert.True(t, providerUtils.IsInvalidRequestError(err))
+
+	_, err = toGeminiInteractionsContentBlocks(&schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+		Type:        schemas.ResponsesInputMessageContentBlockTypeAudio,
+		AudioURL:    schemas.Ptr("data:audio/pcm;base64,AAAA"),
+		AudioFormat: &schemas.ResponsesInputAudioFormat{Type: "audio/pcm", SampleRate: schemas.Ptr(24000)},
+	}}})
+	require.Error(t, err, "raw pcm must be refused, not sent without its sample rate")
+	assert.True(t, providerUtils.IsInvalidRequestError(err))
+}
