@@ -27,11 +27,16 @@ By default, the catalog syncs pricing and model parameters at startup and every 
 
 Set `PricingSyncInterval` to a pointer to `0` to load only stored data at startup and skip automatic updates. Call `ForceReloadPricing` to refresh both datasheets on demand. It returns an error if either sync fails or is skipped, even when the catalog can still serve stored rows.
 
-If a deployment installs a gate with `SetShouldSyncGate`, the catalog checks it before fetching each datasheet. A closed gate skips that fetch. During a manual sync, a skipped feed produces the same HTTP 500 error as a failed download. With no gate installed, the node can sync both feeds.
+If a deployment installs a gate with `SetShouldSyncGate`, the catalog checks it before fetching each datasheet. A closed gate skips that fetch. With no gate installed, the node can sync both feeds.
 
-The two datasheets commit independently. If a sync fails after either write, `*modelcatalog.PartialSyncError` identifies the retained updates. A partial update leaves the last successful sync time unchanged.
+With a config store, the two datasheets commit independently. If a sync fails after either write, `*modelcatalog.PartialSyncError` identifies the retained updates. A partial update leaves the last successful sync time unchanged.
 
-During a manual sync, the catalog reloads the saved base prices before refreshing pricing overrides. A failure at either step sets `PartialSyncError.ReloadFailed` and the HTTP endpoint returns `saved_not_applied`. If only the override refresh fails, the new base prices are already in memory.
+After the pricing feed commits during a manual sync, the catalog reloads the saved base prices and then refreshes pricing overrides. If either step fails, the catalog sets `PartialSyncError.ReloadFailed` and the endpoint returns HTTP 500 with `saved_not_applied`. If only the override refresh fails, the new base prices are already in memory.
+
+When the gate skips pricing, the catalog still attempts to refresh overrides from the config store. The endpoint returns HTTP 500 with `failed to force pricing sync` even if that refresh fails.
+
+- If the gate stays closed for both feeds, neither commits and the catalog returns a plain error.
+- If only model parameters commit, the catalog returns `*modelcatalog.PartialSyncError` with `ReloadFailed` set to `false`.
 
 The Bifrost OSS gateway does not register an after-sync hook. A sync on one node does not trigger a reload on other nodes, even if they share a database. In a Bifrost Enterprise cluster, the gateway uses `SetAfterSyncHook` to notify peers to reload both tables with `ReloadFromDB`.
 
