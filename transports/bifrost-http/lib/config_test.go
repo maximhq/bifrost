@@ -17521,6 +17521,7 @@ func TestUpdateGovernanceConfigInStore_RejectsSharedGovernanceIDs(t *testing.T) 
 			nil,
 			nil,
 			nil,
+			nil,
 		)
 	}
 
@@ -31763,4 +31764,274 @@ func TestSQLite_SourceOfTruthConfigJSON_VirtualKeyDeleteRollsBackWithTheSync(t *
 	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Where("id = ?", "budget-of-vk-old").
 		Pluck("current_usage", &usage).Error)
 	assert.EqualValues(t, 7, usage, "the rollback lost the old key's budget usage")
+}
+
+// TestSQLite_CalendarAlignedFromConfigKeepsSpend: config.json turning calendar_aligned on for a stored
+// key, team, customer or model config re-anchors their open windows as the API does. A window opened
+// before this month's boundary used to keep its last reset, so the first sweep cleared the spend.
+// Outside source of truth an owner is only rewritten when its hash changes, which the flag alone does not.
+func TestSQLite_CalendarAlignedFromConfigKeepsSpend(t *testing.T) {
+	now := time.Now().UTC()
+	boundary := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	monthStart := func(t time.Time) time.Time { return time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, time.UTC) }
+	month, rolling := "1M", "60d"
+	tokenMax, requestMax := int64(1000), int64(1000)
+	// mc-rl's request window stays rolling, so one rate limit has a dimension that moves and one that does not.
+	rollingRequests := map[string]bool{"mc-rl": true}
+	rateLimit := func(id string) tables.TableRateLimit {
+		requestDuration := &month
+		if rollingRequests[id] {
+			requestDuration = &rolling
+		}
+		return tables.TableRateLimit{ID: id, TokenMaxLimit: &tokenMax, TokenResetDuration: &month,
+			RequestMaxLimit: &requestMax, RequestResetDuration: requestDuration}
+	}
+	// edited changes another field of every owner too, so default mode rewrites them from the file.
+	declare := func(aligned, edited bool) configstore.GovernanceConfig {
+		suffix, model := "", "gpt-4o"
+		if edited {
+			suffix, model = "-edited", "gpt-4o-mini"
+		}
+		return configstore.GovernanceConfig{
+			RateLimits: []tables.TableRateLimit{rateLimit("vk-rl"), rateLimit("pc-rl"), rateLimit("team-rl"), rateLimit("cust-rl"), rateLimit("mc-rl")},
+			Budgets: []tables.TableBudget{
+				{ID: "team-b", MaxLimit: 100, ResetDuration: month, TeamID: schemas.Ptr("team-1")},
+				{ID: "mc-b", MaxLimit: 100, ResetDuration: month},
+			},
+			Customers: []tables.TableCustomer{{ID: "cust-1", Name: "cust-1" + suffix, RateLimitID: schemas.Ptr("cust-rl"), CalendarAligned: aligned,
+				Budgets: []tables.TableBudget{{ID: "cust-b", MaxLimit: 100, ResetDuration: month}}}},
+			Teams: []tables.TableTeam{{ID: "team-1", Name: "team-1" + suffix, RateLimitID: schemas.Ptr("team-rl"), CalendarAligned: aligned}},
+			ModelConfigs: []tables.TableModelConfig{{ID: "mc-1", ModelName: model, RateLimitID: schemas.Ptr("mc-rl"),
+				BudgetIDs: []string{"mc-b"}, CalendarAligned: aligned}},
+			VirtualKeys: []tables.TableVirtualKey{{
+				ID: "vk-1", Name: "vk-1", Description: suffix, Value: *schemas.NewSecretVar("sk-bf-vk-1"), IsActive: schemas.Ptr(true),
+				CalendarAligned: aligned, RateLimitID: schemas.Ptr("vk-rl"),
+				Budgets: []tables.TableBudget{{ID: "vk-b", MaxLimit: 100, ResetDuration: month}},
+				ProviderConfigs: []tables.TableVirtualKeyProviderConfig{{
+					Provider: "openai", Weight: ptrFloat64(1), AllowedModels: []string{"*"}, RateLimitID: schemas.Ptr("pc-rl"),
+					Budgets: []tables.TableBudget{{ID: "pc-b", MaxLimit: 100, ResetDuration: month}},
+				}},
+			}},
+		}
+	}
+	budgetIDs := []string{"vk-b", "pc-b", "team-b", "cust-b", "mc-b"}
+	rateLimitIDs := []string{"vk-rl", "pc-rl", "team-rl", "cust-rl", "mc-rl"}
+	// Every copy of each limit's last reset the in-memory config holds, wherever it is attached.
+	memoryResets := func(governance *configstore.GovernanceConfig) (budgets, tokens, requests map[string][]time.Time) {
+		budgets, tokens, requests = map[string][]time.Time{}, map[string][]time.Time{}, map[string][]time.Time{}
+		addBudgets := func(list ...tables.TableBudget) {
+			for _, b := range list {
+				budgets[b.ID] = append(budgets[b.ID], b.LastReset)
+			}
+		}
+		addRateLimit := func(rl *tables.TableRateLimit) {
+			if rl != nil {
+				tokens[rl.ID] = append(tokens[rl.ID], rl.TokenLastReset)
+				requests[rl.ID] = append(requests[rl.ID], rl.RequestLastReset)
+			}
+		}
+		addBudgets(governance.Budgets...)
+		for i := range governance.RateLimits {
+			addRateLimit(&governance.RateLimits[i])
+		}
+		for _, vk := range governance.VirtualKeys {
+			addBudgets(vk.Budgets...)
+			addRateLimit(vk.RateLimit)
+			for _, pc := range vk.ProviderConfigs {
+				addBudgets(pc.Budgets...)
+				addRateLimit(pc.RateLimit)
+			}
+		}
+		for _, team := range governance.Teams {
+			addBudgets(team.Budgets...)
+			addRateLimit(team.RateLimit)
+		}
+		for _, customer := range governance.Customers {
+			addBudgets(customer.Budgets...)
+			addRateLimit(customer.RateLimit)
+		}
+		for _, mc := range governance.ModelConfigs {
+			addBudgets(mc.Budgets...)
+			addRateLimit(mc.RateLimit)
+		}
+		return budgets, tokens, requests
+	}
+	for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+		for _, tc := range []struct {
+			name   string
+			opened time.Time
+			// Where the windows stand after the switch: on the boundary, or untouched when already current.
+			want time.Time
+			// edited also changes another field; flagOnly leaves the owners as stored in default mode.
+			edited, flagOnly bool
+		}{
+			{"window opened before the boundary", boundary.AddDate(0, 0, -10), boundary, mode == "", false},
+			{"window opened after the boundary", boundary.Add(now.Sub(boundary) / 2), boundary.Add(now.Sub(boundary) / 2), mode == "", false},
+			{"only the flag changes", boundary.AddDate(0, 0, -10), boundary, false, mode == ""},
+		} {
+			t.Run(fmt.Sprintf("mode=%q/%s", mode, tc.name), func(t *testing.T) {
+				initTestLogger()
+				ctx := context.Background()
+				tempDir := createTempDir(t)
+				config, fatals := bootGovernance(t, tempDir, mode, declare(false, false), nil)
+				require.Empty(t, fatals)
+				db := config.ConfigStore.DB()
+				require.NoError(t, db.Exec("UPDATE governance_budgets SET current_usage = 7, last_reset = ?, created_at = ?", tc.opened, tc.opened).Error)
+				require.NoError(t, db.Exec("UPDATE governance_rate_limits SET token_current_usage = 50, token_last_reset = ?, request_current_usage = 9, request_last_reset = ?, created_at = ?",
+					tc.opened, tc.opened, tc.opened).Error)
+				config.Close(ctx)
+
+				config, fatals = bootGovernance(t, tempDir, mode, declare(true, tc.edited), nil)
+				require.Empty(t, fatals)
+				defer config.Close(ctx)
+				// Adoption reads the clock: a run that crosses a month boundary expects another one.
+				if !monthStart(time.Now().UTC()).Equal(boundary) {
+					t.Skip("the run crossed a month boundary")
+				}
+				db = config.ConfigStore.DB()
+				if tc.flagOnly {
+					// Default mode does not rewrite an owner whose hash is unchanged, so nothing moves, as on main.
+					var aligned []bool
+					require.NoError(t, db.Model(&tables.TableVirtualKey{}).Where("id = ?", "vk-1").Pluck("calendar_aligned", &aligned).Error)
+					assert.Equal(t, []bool{false}, aligned, "a flag-only change rewrote the key")
+					for _, id := range budgetIDs {
+						var row tables.TableBudget
+						require.NoError(t, db.First(&row, "id = ?", id).Error)
+						assert.EqualValues(t, 7, row.CurrentUsage, "%s lost its spend", id)
+						assert.True(t, row.LastReset.Equal(tc.opened), "%s: last_reset moved to %s", id, row.LastReset)
+					}
+					return
+				}
+				for _, owner := range []struct {
+					model any
+					id    string
+				}{{&tables.TableVirtualKey{}, "vk-1"}, {&tables.TableTeam{}, "team-1"}, {&tables.TableCustomer{}, "cust-1"}, {&tables.TableModelConfig{}, "mc-1"}} {
+					var aligned []bool
+					require.NoError(t, db.Model(owner.model).Where("id = ?", owner.id).Pluck("calendar_aligned", &aligned).Error)
+					require.Len(t, aligned, 1, owner.id)
+					assert.True(t, aligned[0], "calendar_aligned was not applied to %s", owner.id)
+				}
+				memBudgets, memTokens, memRequests := memoryResets(config.GovernanceConfig)
+				moved := !tc.want.Equal(tc.opened)
+				for _, id := range budgetIDs {
+					var row tables.TableBudget
+					require.NoError(t, db.First(&row, "id = ?", id).Error)
+					assert.EqualValues(t, 7, row.CurrentUsage, "%s lost its spend", id)
+					assert.True(t, row.LastReset.Equal(tc.want), "%s: last_reset %s, want %s", id, row.LastReset, tc.want)
+					require.NotEmpty(t, memBudgets[id], "%s is not in memory", id)
+					for _, lastReset := range memBudgets[id] {
+						// An unmoved window's inline copies carry no last reset of their own; a moved one's must all follow.
+						if lastReset.IsZero() && !moved {
+							continue
+						}
+						assert.True(t, lastReset.Equal(row.LastReset), "%s: memory has last_reset %s, the store %s", id, lastReset, row.LastReset)
+					}
+				}
+				for _, id := range rateLimitIDs {
+					var row tables.TableRateLimit
+					require.NoError(t, db.First(&row, "id = ?", id).Error)
+					assert.EqualValues(t, 50, row.TokenCurrentUsage, "%s lost its token usage", id)
+					assert.True(t, row.TokenLastReset.Equal(tc.want), "%s: token_last_reset %s, want %s", id, row.TokenLastReset, tc.want)
+					require.NotEmpty(t, memTokens[id], "%s is not in memory", id)
+					for _, lastReset := range memTokens[id] {
+						assert.True(t, lastReset.Equal(row.TokenLastReset), "%s: memory has token_last_reset %s, the store %s", id, lastReset, row.TokenLastReset)
+					}
+					// Each window is judged on its own duration: a rolling one keeps its start.
+					wantRequest := tc.want
+					if rollingRequests[id] {
+						wantRequest = tc.opened
+					}
+					assert.EqualValues(t, 9, row.RequestCurrentUsage, "%s lost its request usage", id)
+					assert.True(t, row.RequestLastReset.Equal(wantRequest), "%s: request_last_reset %s, want %s", id, row.RequestLastReset, wantRequest)
+					for _, lastReset := range memRequests[id] {
+						assert.True(t, lastReset.Equal(row.RequestLastReset), "%s: memory has request_last_reset %s, the store %s", id, lastReset, row.RequestLastReset)
+					}
+				}
+				// The governance store loads from the database at boot; its sweep must find nothing due.
+				store, err := governance.NewLocalGovernanceStore(ctx, governance.NewMockLogger(), config.ConfigStore, config.GovernanceConfig, nil, nil)
+				require.NoError(t, err)
+				for _, id := range budgetIDs {
+					live := store.LoadBudget(ctx, id)
+					require.NotNil(t, live, id)
+					assert.True(t, live.IsCalendarAligned, "%s is not aligned in the governance store", id)
+				}
+				if !monthStart(time.Now().UTC()).Equal(boundary) {
+					t.Skip("the run crossed a month boundary")
+				}
+				assert.Empty(t, store.ResetExpiredBudgetsInMemory(ctx, false, budgetIDs...), "the reset sweep clears the budgets")
+				for _, reset := range store.ResetExpiredRateLimitsInMemory(ctx, false, rateLimitIDs...) {
+					assert.Failf(t, "the reset sweep clears a rate limit", "%+v", reset)
+				}
+			})
+		}
+	}
+}
+
+// A model config the sync leaves as stored, because an access profile governs its key, keeps its windows:
+// its flag did not change, so there is nothing to re-anchor, as in the API.
+func TestSQLite_CalendarAlignedSkippedModelConfigKeepsItsWindows(t *testing.T) {
+	now := time.Now().UTC()
+	opened := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, -10)
+	month := "1M"
+	tokenMax := int64(1000)
+	declare := func(aligned bool, model string) configstore.GovernanceConfig {
+		return configstore.GovernanceConfig{
+			Teams:      []tables.TableTeam{{ID: "team-1", Name: "team-1"}},
+			RateLimits: []tables.TableRateLimit{{ID: "mc-rl", TokenMaxLimit: &tokenMax, TokenResetDuration: &month}},
+			Budgets:    []tables.TableBudget{{ID: "mc-b", MaxLimit: 100, ResetDuration: month}},
+			VirtualKeys: []tables.TableVirtualKey{{ID: "vk-gov", Name: "vk-gov", Value: *schemas.NewSecretVar("sk-bf-vk-gov"),
+				IsActive: schemas.Ptr(true), TeamID: schemas.Ptr("team-1")}},
+			ModelConfigs: []tables.TableModelConfig{{ID: "mc-gov", ModelName: model, Scope: tables.ModelConfigScopeVirtualKey,
+				ScopeID: schemas.Ptr("vk-gov"), RateLimitID: schemas.Ptr("mc-rl"), BudgetIDs: []string{"mc-b"}, CalendarAligned: aligned}},
+		}
+	}
+	for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run(fmt.Sprintf("mode=%q", mode), func(t *testing.T) {
+			initTestLogger()
+			ctx := context.Background()
+			tempDir := createTempDir(t)
+			config, fatals := bootGovernance(t, tempDir, mode, declare(false, "gpt-4o"), nil)
+			require.Empty(t, fatals)
+			db := config.ConfigStore.DB()
+			var budgets int64
+			require.NoError(t, db.Model(&tables.TableBudget{}).Where("id = ? AND model_config_id = ?", "mc-b", "mc-gov").Count(&budgets).Error)
+			require.EqualValues(t, 1, budgets, "mc-b was not stored on mc-gov")
+			require.NoError(t, db.Exec("UPDATE governance_budgets SET current_usage = 7, last_reset = ?, created_at = ?", opened, opened).Error)
+			require.NoError(t, db.Exec("UPDATE governance_rate_limits SET token_current_usage = 50, token_last_reset = ?, created_at = ?", opened, opened).Error)
+			config.Close(ctx)
+
+			governance.RegisterLegacyLimitGuard(func(ctx context.Context, holderKind, holderID string) (string, error) {
+				if holderKind == governance.LegacyLimitHolderTeam && holderID == "team-1" {
+					return "gold", nil
+				}
+				return "", nil
+			})
+			defer governance.RegisterLegacyLimitGuard(nil)
+			// The model name changes too, so default mode rewrites the entry from the file.
+			config, fatals = bootGovernance(t, tempDir, mode, declare(true, "gpt-4o-mini"), nil)
+			require.Empty(t, fatals)
+			defer config.Close(ctx)
+			if time.Now().UTC().Month() != now.Month() {
+				t.Skip("the run crossed a month boundary")
+			}
+			db = config.ConfigStore.DB()
+			// Default mode skips the governed key's model config; source of truth writes it, as on main.
+			// Either way the windows move only when the flag was written.
+			var aligned []bool
+			require.NoError(t, db.Model(&tables.TableModelConfig{}).Where("id = ?", "mc-gov").Pluck("calendar_aligned", &aligned).Error)
+			require.Len(t, aligned, 1)
+			require.Equal(t, mode == SourceOfTruthConfigJSON, aligned[0], "mc-gov's calendar_aligned")
+			want := opened
+			if aligned[0] {
+				want = time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+			}
+			var budget tables.TableBudget
+			require.NoError(t, db.First(&budget, "id = ?", "mc-b").Error)
+			assert.EqualValues(t, 7, budget.CurrentUsage, "mc-b lost its spend")
+			assert.True(t, budget.LastReset.Equal(want), "mc-b: last_reset %s, want %s", budget.LastReset, want)
+			var rateLimit tables.TableRateLimit
+			require.NoError(t, db.First(&rateLimit, "id = ?", "mc-rl").Error)
+			assert.True(t, rateLimit.TokenLastReset.Equal(want), "mc-rl: token_last_reset %s, want %s", rateLimit.TokenLastReset, want)
+		})
+	}
 }

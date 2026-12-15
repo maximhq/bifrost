@@ -6466,6 +6466,51 @@ func (s *RDBConfigStore) UpdateBudgetUsage(ctx context.Context, id string, curre
 	return nil
 }
 
+// UpdateBudgetLastReset moves only a budget's window start. UpdateBudget keeps the stored one, since
+// usage accounting is runtime-owned, so re-anchoring a window on calendar alignment goes through here.
+func (s *RDBConfigStore) UpdateBudgetLastReset(ctx context.Context, id string, lastReset time.Time, tx ...*gorm.DB) error {
+	db := s.DB()
+	if len(tx) > 0 && tx[0] != nil {
+		db = tx[0]
+	}
+	result := db.WithContext(ctx).
+		Session(&gorm.Session{SkipHooks: true}).
+		Model(&tables.TableBudget{}).
+		Where("id = ?", id).
+		Update("last_reset", lastReset)
+	if result.Error != nil {
+		return s.parseGormError(result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateRateLimitLastReset moves only a rate limit's token and request window starts, for the same
+// reason as UpdateBudgetLastReset.
+func (s *RDBConfigStore) UpdateRateLimitLastReset(ctx context.Context, id string, tokenLastReset, requestLastReset time.Time, tx ...*gorm.DB) error {
+	db := s.DB()
+	if len(tx) > 0 && tx[0] != nil {
+		db = tx[0]
+	}
+	result := db.WithContext(ctx).
+		Session(&gorm.Session{SkipHooks: true}).
+		Model(&tables.TableRateLimit{}).
+		Where("id = ?", id).
+		Updates(map[string]interface{}{
+			"token_last_reset":   tokenLastReset,
+			"request_last_reset": requestLastReset,
+		})
+	if result.Error != nil {
+		return s.parseGormError(result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // UpdateRateLimitUsage updates only the usage fields of a rate limit.
 // Uses SkipHooks to avoid triggering BeforeSave validation since we're only updating usage.
 func (s *RDBConfigStore) UpdateRateLimitUsage(ctx context.Context, id string, tokenCurrentUsage int64, requestCurrentUsage int64, tx ...*gorm.DB) error {
@@ -7152,6 +7197,28 @@ func (s *RDBConfigStore) GetModelConfigByID(ctx context.Context, id string) (*ta
 		return nil, err
 	}
 	return &modelConfig, nil
+}
+
+// GetModelConfigsByIDs retrieves the model configs with the given ids, with their budgets and rate
+// limit, inside the caller's transaction when one is given. Missing ids are left out.
+func (s *RDBConfigStore) GetModelConfigsByIDs(ctx context.Context, ids []string, tx ...*gorm.DB) ([]tables.TableModelConfig, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	txDB := s.DB()
+	if len(tx) > 0 && tx[0] != nil {
+		txDB = tx[0]
+	}
+	db := txDB.WithContext(ctx)
+	var modelConfigs []tables.TableModelConfig
+	inClause, arg := queryscope.InStrings(db, "id", ids)
+	if err := db.Where(inClause, arg).Find(&modelConfigs).Error; err != nil {
+		return nil, err
+	}
+	if err := loadModelConfigRelations(db, modelConfigs); err != nil {
+		return nil, err
+	}
+	return modelConfigs, nil
 }
 
 // deleteModelConfigsWhere deletes every model config matching the given condition,
