@@ -8109,7 +8109,11 @@ func executeRequestWithRetries[T any](
 		// key may have free quota by the time we come back to it.
 		isPermanentKeyFailure := false
 		if isPerKeyFailure && keyProvider != nil {
-			isPermanentKeyFailure = class.IsPermanentPerKey()
+			// A per-key billing failure reported under a transient 5xx (#11287) says to retry
+			// later, so the key rotates like a rate limit instead of dying: the other keys
+			// are tried first, and a pool with no other key (one configured key, a pinned
+			// key) still retries it within max_retries.
+			isPermanentKeyFailure = class.IsPermanentPerKey() && !isRetryableQuotaFailure(bifrostError, class)
 			if isPermanentKeyFailure {
 				if deadKeyIDs == nil {
 					deadKeyIDs = make(map[string]bool)

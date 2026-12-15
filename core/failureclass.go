@@ -73,7 +73,8 @@ var quotaCodes = []string{"insufficient_quota", "blocked_api_access"}
 // scopes to the key or its group, so sibling keys in the pool still serve: an aggregator's
 // billing_service_error ("Billing service temporarily unavailable") answers 503 for one key
 // while the others succeed (#11287). Retrying the same key burns the budget on it, so they
-// are classed as quota, which moves to the next key.
+// are classed as quota, which moves to the next key. Being temporary, the key is not excluded
+// for the rest of the request (see isRetryableQuotaFailure): with no other key it is retried.
 var perKeyBillingTypes = []string{"billing_service_error"}
 
 // regionMarkers say the provider refuses the request's location: Gemini's
@@ -409,10 +410,18 @@ func retriesWithoutRotation(err *schemas.BifrostError, class schemas.FailureClas
 	}
 	// A quota failure reported under a transient 5xx says to retry later, and was retried
 	// on the same key before it was classed per key, so a single key keeps that retry.
-	if class == schemas.FailureClassQuota && err.StatusCode != nil && slices.Contains(transientServerStatusCodes, *err.StatusCode) {
+	if isRetryableQuotaFailure(err, class) {
 		return true
 	}
 	return (err.StatusCode != nil && slices.Contains(perKeyStatusCodes, *err.StatusCode)) || hasRateLimitSignal(err)
+}
+
+// isRetryableQuotaFailure reports a quota failure the provider sent under a transient 5xx
+// (perKeyBillingTypes): bound to the key, but temporary, so the retry loop rotates away from
+// the key without excluding it for the rest of the request.
+func isRetryableQuotaFailure(err *schemas.BifrostError, class schemas.FailureClass) bool {
+	return class == schemas.FailureClassQuota && err != nil && err.StatusCode != nil &&
+		slices.Contains(transientServerStatusCodes, *err.StatusCode)
 }
 
 // hasBody reports whether the message came from a provider error body rather than from
