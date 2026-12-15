@@ -9028,7 +9028,7 @@ const INF86 = folder("INF-86 A caller-declared code-mode tool is returned, an in
   ...cmSetup("INF-86"),
   llmScript("INF-86", "inf86-inj", { turns: [{ tool_calls: [llmCall("t1", "listToolFiles", {})] }, { text: "done" }] }),
   infPost("INF-86", "injected listToolFiles runs in the loop", "/v1/chat/completions", chatBody("inf86-inj"), [A.status(200), finishIs("stop"), chatContent("done"), toolCallNames([])]),
-  llmCaptured("INF-86", "two model requests; turn 2 carries listToolFiles's result for t1", "inf86-inj", [reqCount(2), A.custom("the tool message for t1 lists servers/cm.pyi", [REQS, TOOL_MSGS(1), "pm.expect(tm.t1, JSON.stringify(reqs[1].json.messages)).to.include('servers/cm.pyi');"])]),
+  llmCaptured("INF-86", "two model requests; turn 2 carries listToolFiles's result for t1", "inf86-inj", [reqCount(2), A.custom("the tool message for t1 lists cm.pyi under servers/", [REQS, TOOL_MSGS(1), "pm.expect(tm.t1, JSON.stringify(reqs[1].json.messages)).to.include('servers/');", "pm.expect(tm.t1, JSON.stringify(reqs[1].json.messages)).to.match(/^\\s+cm\\.pyi$/m);"])]),
   ...CODE_MODE_META_TOOLS.flatMap((name, i) => [
     llmScript("INF-86", `inf86-d${i}`, { then: { tool_calls: [llmCall(`d${i}`, name, codeModeMetaArgs(name))] } }),
     infPost("INF-86", `caller-declared ${name} is returned`, "/v1/chat/completions", chatBody(`inf86-d${i}`, { tools: [callerMeta(name)] }), [A.status(200), finishIs("tool_calls"), toolCallNames([name])]),
