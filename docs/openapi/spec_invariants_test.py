@@ -1487,6 +1487,7 @@ def test_agent_requests_match_server_validation():
         ("bracketed host that is not IPv6", "https://[abc]/token", False),
         ("IPv6 host with an IPv4 suffix", "https://[::ffff:192.0.2.1]/token", True),
         ("IPv6 host with a zone identifier", "https://[fe80::1%25eth0]/token", True),
+        ("escaped separator in a zone identifier", "https://[fe80::1%25eth0%2F]/token", False),
         ("control character in the path", "https://as.example.com/token\x01", False),
         ("control character in the query", "https://as.example.com/token?x=\x7f", False),
     ]
