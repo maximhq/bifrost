@@ -2287,15 +2287,12 @@ func (h *LoggingHandler) getDimensionRankings(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	rank := func(f *logstore.SearchFilters) (*logstore.DimensionRankingResult, error) {
-		return h.logManager.GetDimensionRankings(ctx, f, dim)
-	}
 	var result *logstore.DimensionRankingResult
 	var err error
 	if dim == logstore.RankingDimensionModelRouter {
-		result, err = rankModelRouters(h.liveStore(), filters, rank)
+		result, err = rankModelRouters(ctx, h.logManager, h.liveStore(), filters)
 	} else {
-		result, err = rank(filters)
+		result, err = h.logManager.GetDimensionRankings(ctx, filters, dim)
 	}
 	if err != nil {
 		logger.Error("failed to get dimension rankings: %v", err)
@@ -2469,125 +2466,51 @@ func readRuleRowAsRouter(live *livestore.Store, log *logstore.Log) {
 	log.ModelRouterID, log.ModelRouterName = &id, &name
 }
 
-// rankModelRouters ranks model routers through rank, which reads the log store. Each ranked
-// routing rule (a row from before model routers replaced them) is added to the router its rows
-// belong to (routerOfLogged) before the limit applies, so a router ranks by the sum of its rows;
-// the rows come under the router's current name, and one no router takes keeps its logged name.
-// A merged row's trend compares its summed totals with the sum of its rows' previous totals
-// (previousTotals); a row nothing was added to keeps the store's trend. Without a live store the
-// store's ranking is returned as it is.
-func rankModelRouters(live *livestore.Store, filters *logstore.SearchFilters, rank func(*logstore.SearchFilters) (*logstore.DimensionRankingResult, error)) (*logstore.DimensionRankingResult, error) {
-	if live == nil {
-		return rank(filters)
+// rankModelRouters shares the scoped log manager between the HTTP and Warp
+// readers. Only migrated routers can own multiple logged IDs. They must be
+// summed in both windows before the ranking limit is applied.
+func rankModelRouters(ctx context.Context, manager logging.LogManager, live *livestore.Store, filters *logstore.SearchFilters) (*logstore.DimensionRankingResult, error) {
+	const dimension = logstore.RankingDimensionModelRouter
+	if live == nil || filters == nil {
+		return manager.GetDimensionRankings(ctx, filters, dimension)
 	}
-	all := *filters
-	unlimited := 0
-	all.RankingLimit = &unlimited
-	result, err := rank(&all)
+	routers := live.Collections.ModelRouters
+	groups := make(logstore.RouterRankingGroups)
+	routers.Range(func(r *registry.ModelRouter) bool {
+		rules := registry.ModelRouterRoutingRules(r)
+		if len(rules) == 0 || len(rules) == 1 && rules[0] == r.Router.ID {
+			return true
+		}
+		if ids := routingRulesLoggedAs(routers, r); len(ids) > 1 {
+			groups.Add(r.Router.ID, ids)
+		}
+		return true
+	})
+	query := filters
+	if len(groups) > 0 {
+		ctx = logstore.WithRouterRankingGroups(ctx, groups)
+		all := *filters
+		all.RankingLimit = schemas.Ptr(0)
+		query = &all
+	}
+	result, err := manager.GetDimensionRankings(ctx, query, dimension)
 	if err != nil || result == nil {
 		return result, err
 	}
-	routers := live.Collections.ModelRouters
-	merged := make([]logstore.DimensionRankingWithTrend, 0, len(result.Rankings))
-	previous := make([]rankingTotals, 0, len(result.Rankings))
-	added := make([]bool, 0, len(result.Rankings))
-	at := make(map[string]int, len(result.Rankings))
-	for _, row := range result.Rankings {
-		if r, ok := routerOfLogged(routers, row.ID); ok {
-			row.ID, row.Name = r.Router.ID, r.Router.Name
-		}
-		if i, ok := at[row.ID]; ok {
-			merged[i].TotalRequests += row.TotalRequests
-			merged[i].TotalTokens += row.TotalTokens
-			merged[i].TotalCost += row.TotalCost
-			previous[i] = previous[i].plus(previousTotals(row))
-			added[i] = true
-			continue
-		}
-		at[row.ID] = len(merged)
-		merged = append(merged, row)
-		previous = append(previous, previousTotals(row))
-		added = append(added, false)
-	}
-	for i := range merged {
-		if added[i] {
-			merged[i].Trend = previous[i].trendTo(merged[i].DimensionRankingEntry)
+	if len(groups) > 0 {
+		rows := result.Rankings
+		sort.SliceStable(rows, func(i, j int) bool { return rows[i].TotalRequests > rows[j].TotalRequests })
+		if limit := filters.EffectiveRankingLimit(logstore.DefaultRankingLimit); limit > 0 && len(rows) > limit {
+			result.Rankings = rows[:limit]
 		}
 	}
-	sort.SliceStable(merged, func(i, j int) bool { return merged[i].TotalRequests > merged[j].TotalRequests })
-	if limit := filters.EffectiveRankingLimit(logstore.DefaultRankingLimit); limit > 0 && len(merged) > limit {
-		merged = merged[:limit]
+	for i := range result.Rankings {
+		row := &result.Rankings[i]
+		if r, ok := routers.Get(row.ID); ok {
+			row.Name = r.Router.Name
+		}
 	}
-	result.Rankings = merged
 	return result, nil
-}
-
-// rankingTotals is a ranking row's requests, tokens and cost over one period.
-type rankingTotals struct {
-	requests, tokens int64
-	cost             float64
-}
-
-// plus adds o to t.
-func (t rankingTotals) plus(o rankingTotals) rankingTotals {
-	return rankingTotals{requests: t.requests + o.requests, tokens: t.tokens + o.tokens, cost: t.cost + o.cost}
-}
-
-// trendTo is the trend from t to current by the store's rules: none when t has no requests, and a
-// nil token or cost trend when t's total is zero and current's is not.
-func (t rankingTotals) trendTo(current logstore.DimensionRankingEntry) logstore.DimensionRankingTrend {
-	if t.requests <= 0 {
-		return logstore.DimensionRankingTrend{}
-	}
-	return logstore.DimensionRankingTrend{
-		HasPreviousPeriod: true,
-		RequestsTrend:     percentChange(float64(t.requests), float64(current.TotalRequests)),
-		TokensTrend:       percentChangeOrNil(float64(t.tokens), float64(current.TotalTokens)),
-		CostTrend:         percentChangeOrNil(t.cost, current.TotalCost),
-	}
-}
-
-// previousTotals is row's totals over the period before the ranking window, read back from its
-// trend: the store sets a trend only for a row with requests then, as a percent change. A token or
-// cost total with a nil trend was zero then, and one that fell to zero has no ratio to read back,
-// so both count as zero.
-func previousTotals(row logstore.DimensionRankingWithTrend) rankingTotals {
-	if !row.Trend.HasPreviousPeriod {
-		return rankingTotals{}
-	}
-	return rankingTotals{
-		requests: int64(math.Round(beforeChange(float64(row.TotalRequests), &row.Trend.RequestsTrend))),
-		tokens:   int64(math.Round(beforeChange(float64(row.TotalTokens), row.Trend.TokensTrend))),
-		cost:     beforeChange(row.TotalCost, row.Trend.CostTrend),
-	}
-}
-
-// beforeChange is the value a change of percent led from to current, or zero when there is none
-// to read back: a nil percent, or a fall of 100% or more.
-func beforeChange(current float64, percent *float64) float64 {
-	if percent == nil || *percent <= -100 {
-		return 0
-	}
-	return current / (1 + *percent/100)
-}
-
-// percentChange is the percent change from old to current, and zero when old is zero, as the log
-// store computes ranking trends.
-func percentChange(old, current float64) float64 {
-	if old == 0 {
-		return 0
-	}
-	return (current - old) / old * 100
-}
-
-// percentChangeOrNil is percentChange, but nil when old is zero and current is not, as the log
-// store reports a token or cost trend with no base.
-func percentChangeOrNil(old, current float64) *float64 {
-	if old == 0 && current != 0 {
-		return nil
-	}
-	change := percentChange(old, current)
-	return &change
 }
 
 // rankingNameLookupBatchSize bounds how many ids one ranking name lookup
