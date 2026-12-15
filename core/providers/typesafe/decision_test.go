@@ -882,6 +882,38 @@ func TestToTypesafeNativeDecisionResponse(t *testing.T) {
 	}
 }
 
+func TestToTypesafeAnswersOmitsPredicateConfidence(t *testing.T) {
+	confidence := 0.9850702481630765
+	answers := []schemas.DecisionAnswer{
+		{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("q_noul"), Probability: schemas.Ptr(confidence), Confidence: &confidence},
+		{Type: schemas.DecisionTypeChoice, Name: schemas.Ptr("q_choice"), Choice: &schemas.DecisionScalar{Str: schemas.Ptr("yes")}, Confidence: &confidence},
+	}
+
+	converted := ToTypesafeAnswers(answers)
+	noul := converted["q_noul"]
+	if noul.Noul == nil || *noul.Noul != confidence {
+		t.Errorf("noul answer = %+v", noul)
+	}
+	if noul.Confidence != nil {
+		t.Errorf("noul confidence = %v, want omitted", *noul.Confidence)
+	}
+	if converted["q_choice"].Confidence == nil {
+		t.Error("choice confidence was cleared")
+	}
+
+	wire, err := sonic.Marshal(noul)
+	if err != nil {
+		t.Fatalf("marshal noul answer: %v", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(wire, &raw); err != nil {
+		t.Fatalf("decode noul answer %s: %v", wire, err)
+	}
+	if _, ok := raw["confidence"]; ok {
+		t.Errorf("noul wire answer contains confidence: %s", wire)
+	}
+}
+
 // noopLogger satisfies schemas.Logger for constructor calls in unit tests.
 // schemas cannot provide one and core's DefaultLogger would import-cycle here.
 type noopLogger struct{}
