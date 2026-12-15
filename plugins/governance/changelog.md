@@ -1,3 +1,4 @@
+- fix: the MCP tool allow-list check skips the code mode meta tools (`listToolFiles`, `readToolFile`, `getToolDocs`, `executeToolCode`) that core now records as injected, so a governed request with code mode on is not refused (`policy_tool_blocked`). Ship with or before the core release that records them
 - feat: a request whose access settles on a resolved virtual key is marked so providers can limit the storage locations its caller names to the ones a key allows
 - feat: the Codex passthrough model list is filtered to the caller's allowed models
 - feat: virtual keys are read from the `xi-api-key` header for ElevenLabs clients
