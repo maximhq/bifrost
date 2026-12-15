@@ -337,6 +337,13 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 	const overridesAuthAllowed = canForwardedCredentialOverrideAuth(runtimeAuth);
 	const [inspection, setInspection] = useState<InspectAgentCardResponse | null>(null);
 	const [inspectionError, setInspectionError] = useState<string | null>(null);
+	// Advanced by every fetch and every edit that clears the inspection, so a fetch that
+	// completes after its card URL or fetch options changed is ignored.
+	const inspectGeneration = useRef(0);
+	const clearInspection = () => {
+		inspectGeneration.current++;
+		setInspection(null);
+	};
 	const [selectedRequirement, setSelectedRequirement] = useState(0);
 	const [manualMode, setManualMode] = useState(!!agent?.runtime_auth?.advanced || agent?.runtime_auth?.type === "token_exchange");
 	const [cardOptionsOpen, setCardOptionsOpen] = useState(
@@ -433,14 +440,17 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 			return;
 		}
 		setInspectionError(null);
+		const generation = ++inspectGeneration.current;
 		try {
 			const result = await inspectCard({
 				name: agent?.name,
 				data: { agent_card_url: agentCardUrl.trim(), discovery_auth: normalizeAuth(cardAuth) },
 			}).unwrap();
+			if (generation !== inspectGeneration.current) return;
 			setInspection(result);
 			applyRequirement(result, 0);
 		} catch (error) {
+			if (generation !== inspectGeneration.current) return;
 			setInspectionError(getErrorMessage(error));
 		}
 	};
@@ -618,7 +628,7 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 									onChange={(event) => {
 										setAgentCardUrl(event.target.value);
 										setAgentCardUrlError(null);
-										setInspection(null);
+										clearInspection();
 									}}
 								/>
 								{fetchButton(inspection ? t("agentGateway.sheet.refetch") : t("agentGateway.sheet.fetch"))}
@@ -637,7 +647,7 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 								value={cardAuth}
 								onChange={(next) => {
 									setCardAuth(next);
-									setInspection(null);
+									clearInspection();
 								}}
 							/>
 							<div className="flex flex-col gap-2 border-t pt-4">
@@ -646,7 +656,7 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 									value={cardAuth.tls ?? {}}
 									onChange={(tls) => {
 										setCardAuth({ ...cardAuth, tls });
-										setInspection(null);
+										clearInspection();
 									}}
 								/>
 							</div>

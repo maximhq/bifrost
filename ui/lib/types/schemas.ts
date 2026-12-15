@@ -603,6 +603,7 @@ interface PerUserOAuthTarget {
 	token_url?: string;
 	registration_url?: string;
 	client_secret?: { value?: string; ref?: string; type?: string };
+	use_client_metadata_document?: boolean;
 }
 
 // perUserOAuthSecretResendRequired mirrors the server's rule for a per_user_oauth block: when the
@@ -610,13 +611,14 @@ interface PerUserOAuthTarget {
 // token or registration URL, or the agent card URL (agentCardMoved), from which endpoints left
 // empty are discovered, the edit must carry a newly entered secret or a reference, since the saved
 // secret was never sent to the new destination. The mask or no secret at all is refused then; a
-// block saved without a secret, or with a reference, needs none.
+// block saved without a secret, or with a reference, needs none, and neither does an edit that
+// switches to the client metadata document, which carries no secret.
 export function perUserOAuthSecretResendRequired(
 	saved: PerUserOAuthTarget | undefined,
 	edited: PerUserOAuthTarget | undefined,
 	agentCardMoved = false,
 ): boolean {
-	if (!saved || !edited || !isSavedLiteral(saved.client_secret)) return false;
+	if (!saved || !edited || edited.use_client_metadata_document || !isSavedLiteral(saved.client_secret)) return false;
 	if (isSecretVarSet(edited.client_secret) && !isSavedLiteral(edited.client_secret)) return false;
 	const same = (a?: string, b?: string) => (a ?? "").trim() === (b ?? "").trim();
 	return (

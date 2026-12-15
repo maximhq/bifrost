@@ -205,6 +205,12 @@ describe("perUserOAuthSecretResendRequired", () => {
 		expect(perUserOAuthSecretResendRequired(saved, { ...saved, client_secret: { value: "new" } }, true)).toBe(false);
 	});
 
+	it("needs no secret for an edit that switches to the client metadata document", () => {
+		const moved = { ...saved, token_url: "https://new.example.com/token", client_secret: undefined };
+		expect(perUserOAuthSecretResendRequired(saved, { ...moved, use_client_metadata_document: true }, true)).toBe(false);
+		expect(perUserOAuthSecretResendRequired(saved, moved, true)).toBe(true);
+	});
+
 	it("needs no secret for a block saved without one or with a reference", () => {
 		const noSecret = { ...saved, client_secret: undefined };
 		const moved = { ...noSecret, token_url: "https://new.example.com/token" };
