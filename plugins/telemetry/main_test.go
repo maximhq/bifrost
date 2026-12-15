@@ -139,7 +139,7 @@ func TestVirtualKeyMetricRemovalDuringObservation(t *testing.T) {
 
 	// The pre-check sees the key, then the removal and its subscriber delete finish before the
 	// observation is recorded, so the write recreates a series for the deleted key.
-	labels, pending := p.virtualKeyMetricLabels(labels, bifrostVirtualKeyLabels)
+	labels, pending := p.virtualKeyMetricLabels(labels, p.virtualKeyLabels.bifrost)
 	if pending.id != "vk-race" {
 		t.Fatalf("pending = %q, want the live key id", pending.id)
 	}
@@ -277,7 +277,7 @@ func BenchmarkVirtualKeyMetricGuard(b *testing.B) {
 			labels := getPrometheusLabelValues(p.defaultBifrostLabels, map[string]string{"virtual_key_id": id})
 			b.ReportAllocs()
 			for b.Loop() {
-				_, pending := p.virtualKeyMetricLabels(labels, bifrostVirtualKeyLabels)
+				_, pending := p.virtualKeyMetricLabels(labels, p.virtualKeyLabels.bifrost)
 				p.settleVirtualKeyMetrics(pending)
 			}
 		})
@@ -287,7 +287,7 @@ func BenchmarkVirtualKeyMetricGuard(b *testing.B) {
 		b.ReportAllocs()
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
-				_, pending := p.virtualKeyMetricLabels(labels, bifrostVirtualKeyLabels)
+				_, pending := p.virtualKeyMetricLabels(labels, p.virtualKeyLabels.bifrost)
 				p.settleVirtualKeyMetrics(pending)
 			}
 		})
@@ -1019,17 +1019,15 @@ func TestPushGatewayPushesBifrostButNotRuntimeCollectors(t *testing.T) {
 }
 
 func TestPushGatewayFinalPushDrainsVirtualKeyDeletes(t *testing.T) {
-	p := newKeyLabelPlugin(t)
+	store := virtualKeyStore(t, "live-key")
+	p, err := Init(&Config{VirtualKeys: store.Collections.VirtualKeys, VirtualKeyLabelsEnabled: boolPtr(true)}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, id := range []string{"removed-key", "live-key"} {
 		labels := getPrometheusLabelValues(p.defaultBifrostLabels, map[string]string{"virtual_key_id": id})
 		p.UpstreamRequestsTotal.WithLabelValues(labels...).Inc()
 	}
-
-	// Leave wake and flush unset so the worker only sees the queued removal on shutdown.
-	p.virtualKeyDeletePending = make(map[string]struct{})
-	p.virtualKeyDeleteStop = make(chan struct{})
-	p.virtualKeyDeleteWG.Add(1)
-	go p.runVirtualKeyDeletes()
 
 	bodies := make(chan []byte, 2)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2758,6 +2756,39 @@ func BenchmarkDeleteVirtualKeyMetrics(b *testing.B) {
 	}
 }
 
+// BenchmarkDeleteVirtualKeyMetricsBatch times one worker pass over a batch of removed keys, which
+// walks each group once however many keys the batch holds.
+func BenchmarkDeleteVirtualKeyMetricsBatch(b *testing.B) {
+	_, p, closeBench := newVirtualKeyBench(b)
+	defer closeBench()
+	const batch = 16
+	populate := func(id string) {
+		for m := range benchModelsPerKey {
+			labels := getPrometheusLabelValues(p.defaultBifrostLabels, map[string]string{
+				"virtual_key_id": id, "virtual_key_name": "name-" + id, "model": "model-" + strconv.Itoa(m),
+			})
+			p.UpstreamRequestsTotal.WithLabelValues(labels...).Inc()
+			p.CostTotal.WithLabelValues(labels...).Inc()
+		}
+	}
+	for i := range benchVirtualKeys {
+		populate("vk-" + strconv.Itoa(i))
+	}
+	ids := make([]string, batch)
+	for i := range ids {
+		ids[i] = "vk-" + strconv.Itoa(i)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		for _, id := range ids {
+			populate(id)
+		}
+		b.StartTimer()
+		p.deleteVirtualKeyMetrics(ids...)
+	}
+}
+
 // newShutdownBarrierPlugin returns a plugin over a store holding vk-1, with a series for that key
 // and the store's subscriber already removed, as Cleanup leaves it before it waits.
 func newShutdownBarrierPlugin(t *testing.T) (*livestore.Store, *PrometheusPlugin, []string) {
@@ -2794,10 +2825,13 @@ func startCleanup(t *testing.T, p *PrometheusPlugin) <-chan struct{} {
 		}
 	}()
 	select {
-	case <-p.virtualKeyClosing:
+	case <-p.closing:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Cleanup did not begin")
 	}
+	// Cleanup refuses observations, then unsubscribes; unsubscribing again is harmless, and it
+	// makes the subscriber's absence certain before the caller publishes.
+	p.virtualKeyUnsubscribe()
 	return returned
 }
 
@@ -2823,16 +2857,15 @@ func requireCleanupBlocked(t *testing.T, p *PrometheusPlugin, returned <-chan st
 // pending and the final push would carry the deleted key's series.
 func TestCleanupJoinsCapturedSubscriberCallback(t *testing.T) {
 	_, p, _ := newShutdownBarrierPlugin(t)
-	if !p.beginVirtualKeyWork() { // the callback's entry, before Cleanup begins
+	if !p.beginObservation() { // the callback's entry, before Cleanup begins
 		t.Fatal("work refused before Cleanup")
 	}
 	returned := startCleanup(t, p)
 	requireCleanupBlocked(t, p, returned)
 
-	p.virtualKeyDeletions.Add(1)
 	p.enqueueVirtualKeyDelete("vk-1") // the callback queues its id after the unsubscribe
 	requireCleanupBlocked(t, p, returned)
-	p.virtualKeyInflight.Done()
+	p.inflight.Done()
 
 	select {
 	case <-returned:
@@ -2848,25 +2881,25 @@ func TestCleanupJoinsCapturedSubscriberCallback(t *testing.T) {
 // removed meanwhile, must be drained before Cleanup returns.
 func TestCleanupJoinsAcceptedObservation(t *testing.T) {
 	store, p, labels := newShutdownBarrierPlugin(t)
-	if !p.beginVirtualKeyWork() { // what PostLLMHook does before it starts the goroutine
+	if !p.beginObservation() { // what PostLLMHook does before it starts the goroutine
 		t.Fatal("work refused before Cleanup")
 	}
-	observed, pending := p.virtualKeyMetricLabels(labels, bifrostVirtualKeyLabels)
+	observed, pending := p.virtualKeyMetricLabels(labels, p.virtualKeyLabels.bifrost)
 	if pending.id != "vk-1" {
 		t.Fatalf("pending = %q, want the live key id", pending.id)
 	}
 	returned := startCleanup(t, p)
 	requireCleanupBlocked(t, p, returned)
 
-	// The subscriber is gone, so the removal is published without it and counted here.
+	// The subscriber is gone, so the removal is published without a notification and the
+	// deletion count stays put; settlement rechecks the store because Cleanup has begun.
 	if err := store.Refresh(context.Background(), []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-1", Remove: true}}); err != nil {
 		t.Fatal(err)
 	}
-	p.virtualKeyDeletions.Add(1)
 	p.UpstreamRequestsTotal.WithLabelValues(observed...).Inc() // recreates the series
 	p.settleVirtualKeyMetrics(pending)
 	requireCleanupBlocked(t, p, returned)
-	p.virtualKeyInflight.Done()
+	p.inflight.Done()
 
 	select {
 	case <-returned:
@@ -2891,7 +2924,285 @@ func TestEnqueueAfterCleanupDeletesInline(t *testing.T) {
 	if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 0 {
 		t.Fatalf("series after a late enqueue = %d, want 0", got)
 	}
-	if p.beginVirtualKeyWork() {
+	if p.beginObservation() {
 		t.Fatal("work accepted after Cleanup")
+	}
+}
+
+// virtualKeyStore returns a store holding the given keys.
+func virtualKeyStore(t *testing.T, ids ...string) *livestore.Store {
+	t.Helper()
+	store, err := livestore.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	records := make([]livestore.Record, 0, len(ids))
+	for _, id := range ids {
+		records = append(records, livestore.Rec(store.Collections.VirtualKeys, &registry.VirtualKey{ID: id, Name: "name-" + id}))
+	}
+	if err := store.LoadRecords(context.Background(), records); err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
+// metricLabels returns the label values of the series of a family, by label name, one map per series.
+func metricLabels(t *testing.T, p *PrometheusPlugin, family string) []map[string]string {
+	t.Helper()
+	families, err := p.registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []map[string]string
+	for _, mf := range families {
+		if mf.GetName() != family {
+			continue
+		}
+		for _, metric := range mf.GetMetric() {
+			labels := map[string]string{}
+			for _, label := range metric.GetLabel() {
+				labels[label.GetName()] = label.GetValue()
+			}
+			out = append(out, labels)
+		}
+	}
+	return out
+}
+
+// With the labels on, the guard blanks the key labels of a key the store lacks and leaves the
+// other labels alone. With them off, the lists no longer hold those labels and the provider-key
+// and team labels that sit at their old positions must come through untouched.
+func TestVirtualKeyGuardUsesFinalLabelIndexes(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("labels_enabled=%v", enabled), func(t *testing.T) {
+			store := virtualKeyStore(t, "vk-live")
+			p, err := Init(&Config{VirtualKeys: store.Collections.VirtualKeys, VirtualKeyLabelsEnabled: boolPtr(enabled)}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = p.Cleanup() })
+
+			requestCtx := newHookContext(schemas.ChatCompletionRequest)
+			requestCtx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "vk-missing")
+			requestCtx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyName, "name-missing")
+			requestCtx.SetValue(schemas.BifrostContextKeySelectedKeyID, "pk-1")
+			requestCtx.SetValue(schemas.BifrostContextKeySelectedKeyName, "provider-key")
+			requestCtx.SetValue(schemas.BifrostContextKeyGovernanceTeamID, "team-1")
+			requestCtx.SetValue(schemas.BifrostContextKeyGovernanceTeamName, "team-name")
+			response := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}
+			response.PopulateExtraFields(schemas.ChatCompletionRequest, schemas.OpenAI, "mock", "mock")
+			if _, _, err := p.PostLLMHook(requestCtx, response, nil); err != nil {
+				t.Fatal(err)
+			}
+			waitForCounter(t, p.registry, "bifrost_upstream_requests_total", 1)
+
+			series := metricLabels(t, p, "bifrost_upstream_requests_total")
+			if len(series) != 1 {
+				t.Fatalf("series = %d, want 1", len(series))
+			}
+			got := series[0]
+			for label, want := range map[string]string{"selected_key_id": "pk-1", "selected_key_name": "provider-key", "team_id": "team-1", "team_name": "team-name"} {
+				if got[label] != want {
+					t.Errorf("%s = %q, want %q", label, got[label], want)
+				}
+			}
+			for _, label := range []string{"virtual_key_id", "virtual_key_name"} {
+				value, present := got[label]
+				if enabled && (!present || value != "") {
+					t.Errorf("%s = %q (present %v), want the blanked label", label, value, present)
+				}
+				if !enabled && present {
+					t.Errorf("%s present with the labels off", label)
+				}
+			}
+		})
+	}
+}
+
+// For every metric family the guard blanks exactly the key labels of the final list, and does
+// nothing when the labels are off.
+func TestVirtualKeyGuardBlanksOnlyKeyLabels(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		store := virtualKeyStore(t, "vk-live")
+		p, err := Init(&Config{VirtualKeys: store.Collections.VirtualKeys, VirtualKeyLabelsEnabled: boolPtr(enabled)}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.Cleanup() })
+		families := map[string]struct {
+			names   []string
+			indexes virtualKeyLabelIndexes
+		}{
+			"bifrost": {p.bifrostLabelNames, p.virtualKeyLabels.bifrost},
+			"mcp":     {p.mcpLabelNames, p.virtualKeyLabels.mcp},
+			"a2a":     {p.a2aLabels, p.virtualKeyLabels.a2a},
+			"relay":   {p.relayLabels, p.virtualKeyLabels.relay},
+		}
+		for name, family := range families {
+			labels := slices.Clone(family.names)
+			got, pending := p.virtualKeyMetricLabels(labels, family.indexes)
+			if pending.id != "" {
+				t.Errorf("enabled=%v %s: a missing key left a pending check", enabled, name)
+			}
+			for i, label := range family.names {
+				blanked := enabled && (label == "virtual_key_id" || label == "virtual_key_name")
+				want := label
+				if blanked {
+					want = ""
+				}
+				if got[i] != want {
+					t.Errorf("enabled=%v %s: label %s = %q, want %q", enabled, name, label, got[i], want)
+				}
+			}
+		}
+	}
+}
+
+// A removal the plugin never hears about, because Cleanup has already unsubscribed, still ends
+// with the series gone: settlement rechecks the store once Cleanup has begun.
+func TestCleanupRecheckKeyWhenNotificationIsSuppressed(t *testing.T) {
+	store, p, labels := newShutdownBarrierPlugin(t)
+	if !p.beginObservation() {
+		t.Fatal("observation refused before Cleanup")
+	}
+	observed, pending := p.virtualKeyMetricLabels(labels, p.virtualKeyLabels.bifrost)
+	returned := startCleanup(t, p)
+	if err := store.Refresh(context.Background(), []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-1", Remove: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.virtualKeyDeletions.Load(); got != 0 {
+		t.Fatalf("deletion count = %d, the removal must go unnoticed by the plugin", got)
+	}
+	p.UpstreamRequestsTotal.WithLabelValues(observed...).Inc()
+	p.settleVirtualKeyMetrics(pending)
+	p.inflight.Done()
+	<-returned
+	if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 0 {
+		t.Fatalf("series after Cleanup = %d, want 0", got)
+	}
+}
+
+// A notification the collection delivers while subscribed is counted and drained by Cleanup.
+func TestCleanupDrainsDeliveredNotification(t *testing.T) {
+	store, p, labels := newShutdownBarrierPlugin(t)
+	if !p.beginObservation() {
+		t.Fatal("observation refused before Cleanup")
+	}
+	observed, pending := p.virtualKeyMetricLabels(labels, p.virtualKeyLabels.bifrost)
+	if err := store.Refresh(context.Background(), []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-1", Remove: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.virtualKeyDeletions.Load(); got != 1 {
+		t.Fatalf("deletion count = %d, want the delivered notification counted", got)
+	}
+	p.flushVirtualKeyDeletes()
+	p.UpstreamRequestsTotal.WithLabelValues(observed...).Inc() // recreates the series after the delete
+	p.settleVirtualKeyMetrics(pending)
+	p.inflight.Done()
+	if err := p.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 0 {
+		t.Fatalf("series after Cleanup = %d, want 0", got)
+	}
+}
+
+// Cleanup's sweep deletes the series of a key the store lost without a notification the plugin
+// received, before the final push gathers the registry.
+func TestCleanupSweepsKeysRemovedWithoutNotification(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		pushed string
+	)
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body io.Reader = r.Body
+		if r.Header.Get("Content-Encoding") == "gzip" {
+			zr, err := gzip.NewReader(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			body = zr
+		}
+		data, _ := io.ReadAll(body)
+		mu.Lock()
+		pushed = string(data)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer gateway.Close()
+
+	store := virtualKeyStore(t, "vk-1", "vk-2")
+	p, err := Init(&Config{
+		VirtualKeys:             store.Collections.VirtualKeys,
+		VirtualKeyLabelsEnabled: boolPtr(true),
+		PushGateway:             &PushGatewayConfig{Enabled: true, PushGatewayURL: schemas.NewSecretVar(gateway.URL), JobName: "sweep", PushInterval: 3600},
+	}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Cleanup() })
+	for _, id := range []string{"vk-1", "vk-2"} {
+		labels := getPrometheusLabelValues(p.defaultBifrostLabels, map[string]string{"virtual_key_id": id, "virtual_key_name": "name-" + id})
+		p.UpstreamRequestsTotal.WithLabelValues(labels...).Inc()
+	}
+	// The plugin has stopped listening, as when a callback copied before Cleanup lands late.
+	p.virtualKeyUnsubscribe()
+	if err := store.Refresh(context.Background(), []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-1", Remove: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 2 {
+		t.Fatalf("series before Cleanup = %d, want 2", got)
+	}
+	if err := p.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	for _, series := range metricLabels(t, p, "bifrost_upstream_requests_total") {
+		if series["virtual_key_id"] == "vk-1" {
+			t.Fatal("the removed key's series survived Cleanup")
+		}
+	}
+	if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 1 {
+		t.Fatalf("series after Cleanup = %d, want the live key's", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Contains(pushed, `virtual_key_id="vk-1"`) {
+		t.Fatal("the final push carried the removed key's series")
+	}
+	if !strings.Contains(pushed, `virtual_key_id="vk-2"`) {
+		t.Fatalf("the final push is missing the live key's series:\n%s", pushed)
+	}
+}
+
+// Without a virtual key store Cleanup still closes admission, and a refused PostLLMHook publishes
+// neither the transport overhead labels nor the breakdown handoff.
+func TestPostLLMHookRefusedAfterCleanupPublishesNothing(t *testing.T) {
+	p, err := Init(&Config{OverheadBreakdownEnabled: boolPtr(true)}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	slot := &overheadSlot{}
+	requestCtx := newHookContext(schemas.ChatCompletionRequest)
+	requestCtx.SetValue(overheadSlotKey, slot)
+	requestCtx.SetValue(schemas.BifrostContextKeyTraceID, "trace-1")
+	response := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}
+	response.PopulateExtraFields(schemas.ChatCompletionRequest, schemas.OpenAI, "mock", "mock")
+	if _, _, err := p.PostLLMHook(requestCtx, response, nil); err != nil {
+		t.Fatal(err)
+	}
+	if slot.capture.Load() != nil {
+		t.Error("a refused hook published transport overhead labels")
+	}
+	if _, ok := p.pendingOverheadLabels.Load("trace-1"); ok {
+		t.Error("a refused hook stored a breakdown handoff")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := counterTotal(t, p.registry, "bifrost_upstream_requests_total"); got != 0 {
+		t.Errorf("a refused hook recorded %v requests", got)
 	}
 }

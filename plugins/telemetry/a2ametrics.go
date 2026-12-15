@@ -51,7 +51,7 @@ func (p *PrometheusPlugin) recordA2AMetrics(trace *schemas.Trace) {
 		} else if !span.StartTime.IsZero() && !span.EndTime.IsZero() {
 			seconds = span.EndTime.Sub(span.StartTime).Seconds()
 		}
-		values, pending := p.virtualKeyMetricLabels(values, a2aVirtualKeyLabels)
+		values, pending := p.virtualKeyMetricLabels(values, p.virtualKeyLabels.a2a)
 		p.A2AOperationDuration.WithLabelValues(values...).Observe(seconds)
 		p.settleVirtualKeyMetrics(pending)
 	}
