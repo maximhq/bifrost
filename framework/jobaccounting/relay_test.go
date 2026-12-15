@@ -28,7 +28,8 @@ type fakeEndpointPoller struct {
 	onPoll func()
 }
 
-func (p *fakeEndpointPoller) PollJob(_ *schemas.BifrostContext, _ string, _ relay.JobPollRequest) (*relay.JobPollResponse, *schemas.BifrostError) {
+// PollRelayJob counts the poll, runs onPoll, and answers with err, or with status and body.
+func (p *fakeEndpointPoller) PollRelayJob(_ *schemas.BifrostContext, _ string, _ relay.JobPollRequest) (*relay.JobPollResponse, *schemas.BifrostError) {
 	p.calls++
 	if p.onPoll != nil {
 		p.onPoll()

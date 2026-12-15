@@ -86,6 +86,10 @@ virtual-key-users:
           application/json:
             schema:
               $ref: '../../schemas/management/common.yaml#/MessageResponse'
+      '404':
+        description: The virtual key does not exist, or was deleted while the request ran
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 virtual-key-user:
   delete:
@@ -126,6 +130,10 @@ virtual-key-user:
           application/json:
             schema:
               $ref: '../../schemas/management/common.yaml#/MessageResponse'
+      '404':
+        description: The virtual key does not exist
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 user-virtual-keys:
   get:
@@ -232,7 +240,7 @@ user-virtual-keys:
       '409':
         description: A virtual key with this name already exists
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 user-vk-creation-policy:
   get:
@@ -371,6 +379,10 @@ team-customers:
           application/json:
             schema:
               $ref: '../../schemas/management/common.yaml#/MessageResponse'
+      '404':
+        description: A customer named in the request does not exist
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 team-customer:
   delete:
@@ -411,6 +423,10 @@ team-customer:
           application/json:
             schema:
               $ref: '../../schemas/management/common.yaml#/MessageResponse'
+      '404':
+        description: The customer does not exist, or is not attached to this team
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 customer-teams:
   get:
@@ -554,6 +570,10 @@ business-unit-customers:
           application/json:
             schema:
               $ref: '../../schemas/management/common.yaml#/MessageResponse'
+      '404':
+        description: The business unit, or a customer named in the request, does not exist
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 business-unit-customer:
   delete:
@@ -594,6 +614,10 @@ business-unit-customer:
           application/json:
             schema:
               $ref: '../../schemas/management/common.yaml#/MessageResponse'
+      '404':
+        description: The business unit or the customer does not exist, or the customer is not attached to this business unit
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 customer-business-units:
   get:
@@ -698,7 +722,10 @@ budget-request-approve:
       - BasicAuth: []
     responses:
       "200":
-        description: Request approved and override applied
+        description: |
+          Request approved and override saved. `loaded` is `false` when the override is saved but not applied
+          yet, so the previous limit is still enforced until the virtual key or the requester's access profile
+          is saved again or Bifrost restarts.
         content:
           application/json:
             schema:
