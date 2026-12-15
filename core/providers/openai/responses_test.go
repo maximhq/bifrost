@@ -6389,3 +6389,190 @@ func BenchmarkCheckResponsesInputMedia(b *testing.B) {
 		}
 	}
 }
+
+// A stream reports the tools dropped for its model on the final chunk, as the unary response does.
+func TestResponsesStreamReportsDroppedTools(t *testing.T) {
+	server := completeSSEServer(t, "event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":2,\"response\":"+
+		strings.ReplaceAll(codeInterpreterResponse, "\n", "")+"}\n\n")
+	defer server.Close()
+
+	req := containerSessionsRequest4g()
+	req.Params.Tools = []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeVideoRead, ResponsesToolVideoRead: &schemas.ResponsesToolVideoRead{Execution: schemas.Ptr("client")}}}
+	stream, bifrostErr := newStreamTestProvider(server.URL).ResponsesStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), req)
+	require.Nil(t, bifrostErr)
+	chunks := collectChunks(t, stream)
+	require.NotEmpty(t, chunks)
+	last := chunks[len(chunks)-1].BifrostResponsesStreamResponse
+	require.NotNil(t, last)
+	assert.Equal(t, []string{"video_read"}, last.ExtraFields.DroppedUnsupportedTools)
+}
+
+// TestVideoReadToolGate pins where the video_read tool is sent: the datasheet decides when it
+// says anything; otherwise gpt-6.3-astra on OpenAI and Azure only. Everywhere else, Vertex
+// included, the tool is dropped unless the row turns it on.
+func TestVideoReadToolGate(t *testing.T) {
+	cases := []struct {
+		name     string
+		provider schemas.ModelProvider
+		model    string
+		record   *schemas.ModelCapabilities
+		want     bool
+	}{
+		{"openai astra", schemas.OpenAI, "gpt-6.3-astra", nil, true},
+		{"openai earlier model", schemas.OpenAI, "gpt-6.2-sol", nil, false},
+		{"azure astra", schemas.Azure, "gpt-6.3-astra", nil, true},
+		{"vertex astra without a row", schemas.Vertex, "gpt-6.3-astra", nil, false},
+		{"vertex astra with a row", schemas.Vertex, "gpt-6.3-astra", &schemas.ModelCapabilities{SupportsVideoRead: new(true)}, true},
+		{"openai-compatible provider", schemas.Groq, "gpt-6.3-astra", nil, false},
+		{"bedrock", schemas.Bedrock, "gpt-6.3-astra", nil, false},
+		{"datasheet turns a model on", schemas.OpenAI, "gpt-6.2-sol", &schemas.ModelCapabilities{SupportsVideoRead: new(true)}, true},
+		{"datasheet turns astra off", schemas.OpenAI, "gpt-6.3-astra", &schemas.ModelCapabilities{SupportsVideoRead: new(false)}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.record != nil {
+				installCapabilityRecord(t, tc.model, tc.record)
+			}
+			caps := schemas.ResolveModelCaps(tc.provider, tc.model)
+			assert.Equal(t, tc.want, isOpenAISupportedToolType(schemas.ResponsesToolTypeVideoRead, tc.provider, caps))
+		})
+	}
+
+	t.Run("a dropped video_read is reported and clears a tool_choice naming it", func(t *testing.T) {
+		req := &OpenAIResponsesRequest{ResponsesParameters: schemas.ResponsesParameters{
+			Tools:      []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeVideoRead, ResponsesToolVideoRead: &schemas.ResponsesToolVideoRead{Execution: schemas.Ptr("server")}}},
+			ToolChoice: &schemas.ResponsesToolChoice{ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{Type: "video_read"}},
+		}}
+		dropped := req.filterUnsupportedTools(true, schemas.OpenAI, schemas.ResolveModelCaps(schemas.OpenAI, "gpt-6.2-sol"))
+		assert.Equal(t, []string{"video_read"}, dropped)
+		assert.Empty(t, req.Tools)
+		assert.Nil(t, req.ToolChoice)
+	})
+}
+
+func TestCheckResponsesInputMediaVideoReference(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	req := func(model string) *schemas.BifrostResponsesRequest {
+		return &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: model, Input: []schemas.ResponsesMessage{{
+			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+				Type: schemas.ResponsesInputMessageContentBlockTypeVideoReference, Execution: schemas.Ptr("server"), FileID: schemas.Ptr("file-abc"),
+			}}},
+		}}}
+	}
+	require.NoError(t, checkResponsesInputMedia(ctx, req("gpt-6.3-astra")))
+	err := checkResponsesInputMedia(ctx, req("gpt-6.2-sol"))
+	require.Error(t, err)
+	bifrostErr, ok := providerUtils.AsBifrostBadRequestError(err)
+	require.True(t, ok)
+	assert.Contains(t, bifrostErr.Error.Message, "input_video_reference")
+	require.NotNil(t, bifrostErr.Error.Code)
+	assert.Equal(t, "invalid_value", *bifrostErr.Error.Code)
+	assert.Equal(t, "tools", bifrostErr.Error.Param, "OpenAI points a video refusal at the video tool")
+
+	installCapabilityRecord(t, "gpt-6.3-astra", &schemas.ModelCapabilities{SupportsVideoRead: new(false)})
+	require.Error(t, checkResponsesInputMedia(ctx, req("gpt-6.3-astra")), "a row turning video_read off rejects the reference too")
+}
+
+// TestVideoReferenceGateMatchesTheVideoReadToolGate pins that an input_video_reference is
+// accepted exactly where the video_read tool is kept, for every standard provider with and without
+// a datasheet row: a reference that passed while the tool was dropped would reach the upstream
+// with no tool to read it.
+func TestVideoReferenceGateMatchesTheVideoReadToolGate(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	req := func(provider schemas.ModelProvider, model string) *schemas.BifrostResponsesRequest {
+		return &schemas.BifrostResponsesRequest{Provider: provider, Model: model, Input: []schemas.ResponsesMessage{{
+			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+				Type: schemas.ResponsesInputMessageContentBlockTypeVideoReference, Execution: schemas.Ptr("server"), FileID: schemas.Ptr("file-abc"),
+			}}},
+		}}}
+	}
+	check := func(t *testing.T, row string) {
+		for _, provider := range schemas.StandardProviders {
+			for _, model := range []string{"gpt-6.3-astra", "gpt-6.2-sol"} {
+				toolKept := isOpenAISupportedToolType(schemas.ResponsesToolTypeVideoRead, provider, schemas.ResolveModelCaps(provider, model))
+				err := checkResponsesInputMedia(ctx, req(provider, model))
+				assert.Equal(t, toolKept, err == nil, "%s/%s (%s): video_read kept=%v but the reference error is %v", provider, model, row, toolKept, err)
+			}
+		}
+	}
+	t.Run("no row", func(t *testing.T) { check(t, "no row") })
+	t.Run("row on", func(t *testing.T) {
+		installCapabilityRecord(t, "gpt-6.2-sol", &schemas.ModelCapabilities{SupportsVideoRead: new(true)})
+		check(t, "row on")
+	})
+	t.Run("row off", func(t *testing.T) {
+		installCapabilityRecord(t, "gpt-6.3-astra", &schemas.ModelCapabilities{SupportsVideoRead: new(false)})
+		check(t, "row off")
+	})
+}
+
+// TestResponsesVideoReadReachesTheWire drives the provider end to end for a client-run
+// video_read turn: the tool, the reference and the replayed call/output items reach OpenAI as
+// the caller sent them, and the same request on an earlier model loses the tool (reported in
+// the dropped-tools list) and is refused for the reference.
+func TestResponsesVideoReadReachesTheWire(t *testing.T) {
+	var body atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		body.Store(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt-6.3-astra","output":[{"type":"video_read_call","id":"vr_2","call_id":"call_2","execution":"client","status":"completed","video_id":"vid_1","start_seconds":4,"end_seconds":8,"modalities":["frames"]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`))
+	}))
+	t.Cleanup(server.Close)
+	provider := NewOpenAIProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, DefaultRequestTimeoutInSeconds: 10, AllowPrivateNetwork: true},
+	}, nil)
+	key := schemas.Key{Value: *schemas.NewSecretVar("sk-test"), Models: []string{"*"}}
+
+	const input = `[
+		{"role":"user","content":[{"type":"input_text","text":"What happens in this clip?"},{"type":"input_video_reference","execution":"client","video_id":"vid_1"}]},
+		{"type":"video_read_call","id":"vr_1","call_id":"call_1","execution":"client","status":"completed","video_id":"vid_1","start_seconds":0,"end_seconds":4,"modalities":["frames"]},
+		{"type":"video_read_call_output","call_id":"call_1","execution":"client","status":"completed","output":{"frames":[{"timestamp_seconds":0,"image_url":"data:image/jpeg;base64,AAAA"}]}}
+	]`
+	build := func(model string) *schemas.BifrostResponsesRequest {
+		var messages []schemas.ResponsesMessage
+		require.NoError(t, json.Unmarshal([]byte(input), &messages))
+		return &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: model, Input: messages, Params: &schemas.ResponsesParameters{
+			Tools: []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeVideoRead, ResponsesToolVideoRead: &schemas.ResponsesToolVideoRead{Execution: schemas.Ptr("client")}}},
+		}}
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	resp, bErr := provider.Responses(ctx, key, build("gpt-6.3-astra"))
+	require.Nil(t, bErr)
+	raw, _ := body.Load().([]byte)
+	assert.JSONEq(t, `[{"type":"video_read","execution":"client"}]`, gjson.GetBytes(raw, "tools").Raw)
+	assert.JSONEq(t, `{"type":"input_video_reference","execution":"client","video_id":"vid_1"}`, gjson.GetBytes(raw, "input.0.content.1").Raw)
+	var sent []json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(gjson.GetBytes(raw, "input").Raw), &sent))
+	var want []json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(input), &want))
+	require.Len(t, sent, 3)
+	assert.JSONEq(t, string(want[1]), string(sent[1]))
+	assert.JSONEq(t, string(want[2]), string(sent[2]))
+	require.Len(t, resp.Output, 1)
+	out, err := json.Marshal(resp.Output[0])
+	require.NoError(t, err)
+	assert.Equal(t, "video_read_call", gjson.GetBytes(out, "type").String())
+	assert.Equal(t, 8.0, gjson.GetBytes(out, "end_seconds").Float())
+
+	// The same turn on an earlier model: the reference is refused with a 400.
+	ctx = schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	_, bErr = provider.Responses(ctx, key, build("gpt-6.2-sol"))
+	require.NotNil(t, bErr)
+	require.NotNil(t, bErr.StatusCode)
+	assert.Equal(t, http.StatusBadRequest, *bErr.StatusCode)
+
+	// Without the reference, the tool alone is dropped and reported.
+	ctx = schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	toolOnly := build("gpt-6.2-sol")
+	toolOnly.Input = toolOnly.Input[:1]
+	toolOnly.Input[0].Content.ContentBlocks = toolOnly.Input[0].Content.ContentBlocks[:1]
+	resp, bErr = provider.Responses(ctx, key, toolOnly)
+	require.Nil(t, bErr)
+	raw, _ = body.Load().([]byte)
+	assert.False(t, gjson.GetBytes(raw, "tools").Exists() && len(gjson.GetBytes(raw, "tools").Array()) > 0, "video_read must not reach an earlier model")
+	assert.Equal(t, []string{"video_read"}, resp.ExtraFields.DroppedUnsupportedTools, "the drop reaches the response, which sets x-bifrost-dropped-unsupported-tools")
+}

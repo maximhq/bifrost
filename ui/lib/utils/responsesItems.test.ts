@@ -121,6 +121,10 @@ describe("summarizeResponsesToolCall", () => {
 		);
 	});
 
+	it("names the video a video_read_call read", () => {
+		expect(summarizeResponsesToolCall(item({ type: "video_read_call", call_id: "c1", video_id: "vid_123", start_seconds: 0 }))).toBe("vid_123");
+	});
+
 	it("uses the action type alone when it carries no detail", () => {
 		expect(summarizeResponsesToolCall(item({ type: "computer_call", action: { type: "screenshot" } }))).toBe("screenshot");
 	});

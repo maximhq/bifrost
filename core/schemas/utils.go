@@ -2155,6 +2155,12 @@ func deepCopyResponsesMessageContentBlock(original ResponsesMessageContentBlock)
 		}
 		copy.AudioFormat = &copyAudioFormat
 	}
+	if original.VideoID != nil {
+		copy.VideoID = new(*original.VideoID)
+	}
+	if original.Execution != nil {
+		copy.Execution = new(*original.Execution)
+	}
 
 	// Deep copy ResponsesOutputMessageContentText
 	if original.ResponsesOutputMessageContentText != nil {

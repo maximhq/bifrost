@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/bytedance/sonic"
 	"github.com/tidwall/gjson"
@@ -1684,6 +1685,14 @@ const (
 	ResponsesMessageTypeAgentMessage         ResponsesMessageType = "agent_message"        // Codex multi-agent message between agents: author and recipient, no role
 )
 
+// OpenAI's video_read items (gpt-6.3-astra), carried verbatim (see isVideoReadItem).
+const (
+	ResponsesMessageTypeVideoReadCall           ResponsesMessageType = "video_read_call"
+	ResponsesMessageTypeVideoReadCallOutput     ResponsesMessageType = "video_read_call_output"     // client-mode result: frames and audio as data URLs
+	ResponsesMessageTypeVideoMetadataCall       ResponsesMessageType = "video_metadata_call"        // carries the video's file_id (server) or video_id (client)
+	ResponsesMessageTypeVideoMetadataCallOutput ResponsesMessageType = "video_metadata_call_output" // duration, size, fps, has_audio
+)
+
 // ResponsesMessage is a union type that can contain different types of input items
 // Only one of the fields should be set at a time
 type ResponsesMessage struct {
@@ -1757,7 +1766,18 @@ func isRawPreservedItem(t string) bool {
 	return t == string(ResponsesMessageTypeToolSearchCall) ||
 		t == string(ResponsesMessageTypeToolSearchOutput) ||
 		t == string(ResponsesMessageTypeAdditionalTools) ||
-		t == string(ResponsesMessageTypeConfigurationUpdate)
+		t == string(ResponsesMessageTypeConfigurationUpdate) ||
+		isVideoReadItem(t)
+}
+
+// isVideoReadItem reports whether t is one of OpenAI's video_read items. They are carried
+// verbatim: Bifrost only routes them, and a client-mode output holds every sampled frame and
+// the audio track as data URLs that nothing in the gateway needs to decode.
+func isVideoReadItem(t string) bool {
+	return t == string(ResponsesMessageTypeVideoReadCall) ||
+		t == string(ResponsesMessageTypeVideoReadCallOutput) ||
+		t == string(ResponsesMessageTypeVideoMetadataCall) ||
+		t == string(ResponsesMessageTypeVideoMetadataCallOutput)
 }
 
 // UnmarshalJSON preserves codex tool_search/additional_tools items verbatim
@@ -2251,6 +2271,10 @@ func (rc *ResponsesMessageContent) UnmarshalJSON(data []byte) error {
 
 type ResponsesMessageContentBlockType string
 
+// ResponsesInputMessageContentBlockTypeVideoReference is OpenAI's input_video_reference: a video
+// for the video_read tool, by file_id (server execution) or video_id (client execution).
+const ResponsesInputMessageContentBlockTypeVideoReference ResponsesMessageContentBlockType = "input_video_reference"
+
 const (
 	ResponsesInputMessageContentBlockTypeText          ResponsesMessageContentBlockType = "input_text"
 	ResponsesInputMessageContentBlockTypeImage         ResponsesMessageContentBlockType = "input_image"
@@ -2322,6 +2346,10 @@ type ResponsesMessageContentBlock struct {
 	// or file_id, instead of the nested input_audio object. AudioFormat is set for raw PCM only.
 	AudioURL    *string                    `json:"audio_url,omitempty"`
 	AudioFormat *ResponsesInputAudioFormat `json:"format,omitempty"`
+	// VideoID and Execution belong to input_video_reference: a server-run video_read takes the
+	// video by FileID, a client-run one by the caller's own VideoID.
+	VideoID   *string `json:"video_id,omitempty"`
+	Execution *string `json:"execution,omitempty"`
 
 	*ResponsesOutputMessageContentText            // Normal text output from the model
 	*ResponsesOutputMessageContentRefusal         // Model refusal to answer
@@ -2613,6 +2641,68 @@ func (m ResponsesMessage) WithoutEncryptedContent() (ResponsesMessage, bool) {
 		}
 	}
 	return m, changed
+}
+
+// WithoutVideoReadMedia returns m with the frame and audio data URLs of a video_read_call_output
+// replaced by "<image omitted: N bytes>" / "<audio omitted: N bytes>", and whether any were. The
+// item is otherwise byte for byte the same, so its timestamps, call_id and status stay readable.
+// Repeated keys are redacted too. The stripped item is built in one pass over the original, whatever the number of frames. m is
+// not modified. Any other item is returned as is with false, without copying.
+func (m ResponsesMessage) WithoutVideoReadMedia() (ResponsesMessage, bool) {
+	if m.Type == nil || *m.Type != ResponsesMessageTypeVideoReadCallOutput || len(m.rawPreserved) == 0 {
+		return m, false
+	}
+	raw := m.rawPreserved
+	type mediaSpan struct {
+		start, end int    // the quoted JSON string in raw
+		kind       string // "image" or "audio"
+		size       int    // length of the decoded URL
+	}
+	var spans []mediaSpan
+	add := func(value gjson.Result, index int, kind string) {
+		if value.Type != gjson.String || value.String() == "" || index <= 0 ||
+			index+len(value.Raw) > len(raw) || string(raw[index:index+len(value.Raw)]) != value.Raw {
+			return
+		}
+		spans = append(spans, mediaSpan{start: index, end: index + len(value.Raw), kind: kind, size: len(value.String())})
+	}
+	// raw is only read, so a zero-copy view keeps gjson from copying the item; every offset is
+	// checked against raw before it is used. Every key is walked rather than looked up, so a
+	// repeated output, frames, audio, image_url or audio_url key cannot keep its media.
+	view := unsafe.String(unsafe.SliceData(raw), len(raw))
+	eachKey := func(object gjson.Result, name string, visit func(gjson.Result)) {
+		object.ForEach(func(key, value gjson.Result) bool {
+			if key.String() == name {
+				visit(value)
+			}
+			return true
+		})
+	}
+	eachKey(gjson.Parse(view), "output", func(output gjson.Result) {
+		eachKey(output, "frames", func(frames gjson.Result) {
+			frames.ForEach(func(_, frame gjson.Result) bool {
+				eachKey(frame, "image_url", func(url gjson.Result) { add(url, url.Index, "image") })
+				return true
+			})
+		})
+		eachKey(output, "audio", func(audio gjson.Result) {
+			eachKey(audio, "audio_url", func(url gjson.Result) { add(url, url.Index, "audio") })
+		})
+	})
+	if len(spans) == 0 {
+		return m, false
+	}
+	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+
+	stripped := make([]byte, 0, len(raw))
+	prev := 0
+	for _, span := range spans {
+		stripped = append(stripped, raw[prev:span.start]...)
+		stripped = fmt.Appendf(stripped, `"<%s omitted: %d bytes>"`, span.kind, span.size)
+		prev = span.end
+	}
+	m.rawPreserved = append(stripped, raw[prev:]...)
+	return m, true
 }
 
 // WithoutPreservedBytes returns m without the bytes it was decoded from, so it is re-emitted, and can be
@@ -3764,6 +3854,7 @@ const (
 	ResponsesToolTypeNamespace               ResponsesToolType = "namespace"
 	ResponsesToolTypeXSearch                 ResponsesToolType = "x_search"
 	ResponsesToolTypeAdvisor                 ResponsesToolType = "advisor"
+	ResponsesToolTypeVideoRead               ResponsesToolType = "video_read"
 )
 
 // ResponsesToolTypeOpenRouterPrefix is the namespace prefix for OpenRouter server
@@ -3893,6 +3984,7 @@ type ResponsesTool struct {
 	*ResponsesToolNamespace
 	*ResponsesToolXSearch
 	*ResponsesToolAdvisor
+	*ResponsesToolVideoRead
 }
 
 // mergeJSONFields merges all top-level fields from src into dst using sjson,
@@ -4048,6 +4140,10 @@ func (t ResponsesTool) MarshalJSON() ([]byte, error) {
 	case ResponsesToolTypeAdvisor: // Anthropic advisor server tool
 		if t.ResponsesToolAdvisor != nil {
 			typeBytes, err = MarshalSorted(t.ResponsesToolAdvisor)
+		}
+	case ResponsesToolTypeVideoRead:
+		if t.ResponsesToolVideoRead != nil {
+			typeBytes, err = MarshalSorted(t.ResponsesToolVideoRead)
 		}
 	}
 	if err != nil {
@@ -4302,6 +4398,13 @@ func (t *ResponsesTool) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		t.ResponsesToolAdvisor = &advisorTool
+
+	case ResponsesToolTypeVideoRead:
+		var videoReadTool ResponsesToolVideoRead
+		if err := Unmarshal(data, &videoReadTool); err != nil {
+			return err
+		}
+		t.ResponsesToolVideoRead = &videoReadTool
 	}
 
 	return nil
@@ -4813,6 +4916,13 @@ type ResponsesToolCustomFormat struct {
 type ResponsesToolWebSearchPreview struct {
 	SearchContextSize *string                             `json:"search_context_size,omitempty"` // "low" | "medium" | "high"
 	UserLocation      *ResponsesToolWebSearchUserLocation `json:"user_location,omitempty"`       // The user's location
+}
+
+// ResponsesToolVideoRead is OpenAI's video_read tool (gpt-6.3-astra). With Execution "server"
+// OpenAI reads the video named by an input_video_reference file_id; with "client" the model
+// emits video_read_call items and the caller answers with video_read_call_output.
+type ResponsesToolVideoRead struct {
+	Execution *string `json:"execution,omitempty"` // "server" | "client"
 }
 
 // ResponsesToolToolSearch represents a Responses API tool_search tool.
