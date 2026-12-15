@@ -323,7 +323,7 @@ Declare routers in the top-level `model_routers` list. Each entry has an `id`, a
 - Each router is applied on its own, so one bad entry is logged and skipped without holding back the others. A gateway without a config store logs a warning and skips `model_routers`.
 
 <Note>
-`governance.routing_rules`, `governance.complexity_analyzer_config`, and `tier_boundaries` on a router were removed in v3.0.0: a `config.json` that still declares any of them is refused at startup. See [Migrating to v3.0.0](/migration-guides/v3.0.0).
+`governance.routing_rules`, `governance.complexity_analyzer_config`, and `tier_boundaries` on a router were removed in v3.0.0. Startup fails if `governance.routing_rules` is non-empty, or if `governance.complexity_analyzer_config` or a router's `tier_boundaries` is non-null. See [Migrating to v3.0.0](/migration-guides/v3.0.0).
 </Note>
 
 </Tab>
@@ -442,12 +442,12 @@ A router's routing decides which requests it takes.
 
 ### Conditions
 
-A condition is a CEL expression over the request as it reaches the router: its `model` and `provider`, `request_type`, `headers` and `params`, the virtual key, user, team, and customer, and the budget and rate-limit usage of its provider and model. A missing header or parameter makes the condition false.
+A condition is a CEL expression over the request as it reaches the router: its `model` and `provider`, `request_type`, `headers` and `params`, the virtual key, user, team, and customer, and the budget and rate-limit usage of its provider and model. A missing header or parameter can cause an evaluation error, but a true branch of `||` still matches.
 
 ```cel
 headers["x-tier"] == "premium"                      // One customer tier
 request_type == "chat_completion"                   // Chat only, not streaming
-team_name == "research" && budget_used < 80         // A team, while it has budget left
+team_name == "research" && budget_used < 80.0         // A team, while it has budget left
 ```
 
 A condition cannot use `complexity_tier`: a classifier router decides the tier only after it takes the request. A condition that does not compile, or that uses `complexity_tier`, is refused when you save it. See [Router conditions](/features/router-conditions) for every variable, operator, and example.
@@ -617,7 +617,7 @@ Routers run **before** the virtual key's weighted provider selection and can ove
 **Example:**
 
 - The virtual key is configured with 70% Azure, 30% OpenAI.
-- A conditional router has the condition `budget_used > 85` and a Groq target.
+- A conditional router has the condition `budget_used > 85.0` and a Groq target.
 - A request arrives with `budget_used` at 90%.
 - **Result:** the router sends it to Groq, and the virtual key's weights are **not used**. Groq must still be allowed by the virtual key: governance checks every attempt and refuses a provider the virtual key does not allow with `403`.
 
@@ -676,7 +676,7 @@ Move to a cheaper provider when the budget is nearly spent:
   "name": "Budget exhaustion fallback",
   "mode": "conditional",
   "targets": [{ "provider": "groq", "model": "llama-3.3-70b-versatile", "weight": 1 }],
-  "routing": { "scope": "global", "cel_expression": "budget_used > 90", "priority": 5 }
+  "routing": { "scope": "global", "cel_expression": "budget_used > 90.0", "priority": 5 }
 }
 ```
 
@@ -708,7 +708,7 @@ Combine several criteria:
   "targets": [{ "provider": "openai", "model": "gpt-5", "weight": 1, "fallbacks": ["azure/gpt-5"] }],
   "routing": {
     "scope": "global",
-    "cel_expression": "headers[\"x-environment\"] == \"production\" && headers[\"x-priority\"] == \"high\" && tokens_used < 75",
+    "cel_expression": "headers[\"x-environment\"] == \"production\" && headers[\"x-priority\"] == \"high\" && tokens_used < 75.0",
     "priority": 5
   }
 }
@@ -735,12 +735,12 @@ Each request this router takes has a 70% chance of going to OpenAI and a 30% cha
 
 ### Use case 6: regional routing
 
-Keep a region's requests on a provider deployed in that region:
+Route requests marked `eu` to an Azure deployment configured in the EU. This selects a primary deployment only. The target has no fallbacks, so Bifrost keeps the caller's fallback chain. For EU residency, restrict caller fallbacks to EU deployments or set an EU-only fallback chain on the target. Any load balancer that can reroute requests or append fallbacks must also use only EU deployments.
 
 ```json
 {
-  "id": "eu-data-residency",
-  "name": "EU data residency",
+  "id": "eu-primary",
+  "name": "EU primary",
   "mode": "conditional",
   "targets": [{ "provider": "azure", "model": "gpt-5", "weight": 1 }],
   "routing": { "scope": "global", "cel_expression": "headers[\"x-region\"] == \"eu\"", "priority": 0 }
@@ -1369,7 +1369,7 @@ In the log explorer, filter by **Routers**, tier, and mechanism; a log's detail 
 curl "http://localhost:8080/api/logs?model_router_ids=support&complexity_tiers=COMPLEX"
 ```
 
-A link made before v3.0.0 with `routing_rule_ids` still works: the IDs are read as router IDs, and a router the upgrade made from a rule keeps the rule's ID.
+Log filters still accept pre-v3.0.0 links with `routing_rule_ids`. Bifrost uses the original rule IDs to find historical logs even when several rules share a router. For router API calls, use the [migrated router ID](/migration-guides/v3.0.0#update-api-clients).
 
 The routing decision log shows each step:
 
@@ -1426,7 +1426,7 @@ Enterprise only.
     headers["x-tier"] == "premium"                   // Exact match
     headers["x-region"] in ["us", "eu", "asia"]      // Membership
     team_name.startsWith("prod-")                    // Prefix check
-    budget_used > 80                                 // Numeric comparison
+    budget_used > 80.0                                 // Numeric comparison
     ```
 
     ❌ **Risky patterns:**
@@ -1485,7 +1485,7 @@ Enterprise only.
 
 ### A header or parameter does not match
 
-Header names are lowercase in a condition, whatever case the client sent: use `headers["x-tier"]`, not `headers["X-Tier"]`. A condition that reads a header or parameter the request did not send is false, and the routing decision log names the missing key.
+Header names are lowercase in a condition, whatever case the client sent: use `headers["x-tier"]`, not `headers["X-Tier"]`. If a missing header or parameter causes the whole expression to fail, Bifrost skips the router and logs the error. A true branch of `||` can still make the expression match.
 
 ### Requests reach a classifier router but keep their model
 
@@ -1528,7 +1528,7 @@ The startup log names the router and why:
 - Its condition does not compile, or a target or fallback is invalid.
 - The gateway has no config store.
 
-A `config.json` that still declares `governance.routing_rules`, `governance.complexity_analyzer_config`, or `tier_boundaries` does not start at all; see [Migrating to v3.0.0](/migration-guides/v3.0.0).
+If the gateway fails to start, check the [legacy settings that block startup](/migration-guides/v3.0.0#migrate-a-configjson).
 
 ### Requests landing in the wrong tier
 

@@ -223,7 +223,7 @@ Attach a rate limit to a virtual key via `virtual_keys[].rate_limit_id`, or to a
 Routers pick the provider and model for each request. They are declared in the top-level `model_routers` array, next to `governance` rather than inside it. A **conditional** router sends the requests its [CEL](https://cel.dev) condition matches to weighted targets. A **classifier** router classifies each request it takes as `SIMPLE`, `MEDIUM`, or `COMPLEX` and sends it to that tier's targets. See [Routers](/features/routers) for how a request is routed and [Router conditions](/features/router-conditions) for the variables a condition can read.
 
 <Note>
-Routing rules (`governance.routing_rules`) and the Complexity Router (`governance.complexity_analyzer_config`) were replaced by routers in v3.0.0. A `config.json` that still declares either, or `tier_boundaries` on a router, is refused at startup with the command that rewrites it. See [Migrating to v3.0.0](/migration-guides/v3.0.0).
+Routing rules (`governance.routing_rules`) and the Complexity Router (`governance.complexity_analyzer_config`) were replaced by routers in v3.0.0. Startup fails if `governance.routing_rules` is non-empty, or if `governance.complexity_analyzer_config` or a router's `tier_boundaries` is non-null. See [Migrating to v3.0.0](/migration-guides/v3.0.0).
 </Note>
 
 Routers live in the config store, so `model_routers` needs `config_store` enabled. Without one, the section is skipped with a warning.
@@ -372,7 +372,7 @@ On every startup each entry in `model_routers` is matched to a stored router by 
 - **Changing an `id` creates a new router.** With the default `source_of_truth` (`split`), the router under the old `id` stays in the database, still holding its priority.
 - **Dashboard edits survive until the entry changes** (default `split` mode). While an entry is unchanged, edits made in the dashboard stand. When its name, description, targets, or routing change, the targets and routing it declares are applied again. Edits to a classifier router's settings are kept while the file leaves those settings unchanged.
 - **Priority clashes skip the entry.** If an entry's priority is already held in its scope by another router, the entry is skipped and startup continues. The warning names the clash; give each router in a scope its own priority.
-- **An unknown scope skips the routing.** Routing whose `scope_id` names no existing team, customer, or virtual key is skipped with a warning.
+- **An unknown scope skips the whole router entry.** If Bifrost cannot resolve the team, customer, or virtual key in `scope_id` when applying routing, it logs a warning. It leaves a stored router unchanged and skips creating a new one. A later startup retries the entry once the entity exists.
 - **With `source_of_truth: "config.json"`**, routers the file does not declare are deleted, except a router the [v3.0.0 upgrade](/migration-guides/v3.0.0) made from a routing rule that the file has never declared.
 
 
