@@ -280,6 +280,11 @@ func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHe
 		ResponsesRequest: bifrostReq,
 	}
 	h.client.RunPreRequestHooks(bifrostCtx, preReq)
+	// A hook may replace the request rather than edit it. The HTTP bridge skips the hooks, so
+	// it must dispatch the replacement, with its input, params and fallbacks.
+	if preReq.ResponsesRequest != nil {
+		bifrostReq = preReq.ResponsesRequest
+	}
 	routedProvider, routedModel, _ := preReq.GetRequestFields()
 	if routedProvider == "" {
 		// Mirror the empty-provider check in core handleRequest: no routing layer could

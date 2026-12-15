@@ -932,6 +932,59 @@ func TestResponsesWSRoutesOnceThroughTheHTTPBridge(t *testing.T) {
 	assert.Zero(t, xAIHits.Load(), "a second pass of the rules would have moved the turn on to C")
 }
 
+// requestReplacingPlugin routes the way a hook may: it replaces the Responses request with an
+// edited copy instead of editing it in place.
+type requestReplacingPlugin struct{}
+
+func (requestReplacingPlugin) GetName() string { return "request-replacing" }
+func (requestReplacingPlugin) Cleanup() error  { return nil }
+
+func (requestReplacingPlugin) PreRequestHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	replacement := *req.ResponsesRequest
+	replacement.Provider = schemas.OpenRouter
+	replacement.Params = &schemas.ResponsesParameters{Instructions: schemas.Ptr("instructions set by the hook")}
+	req.ResponsesRequest = &replacement
+	return nil
+}
+
+func (requestReplacingPlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	return req, nil, nil
+}
+
+func (requestReplacingPlugin) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, bifrostErr, nil
+}
+
+// TestResponsesWSBridgeDispatchesARequestAHookReplaced covers a pre-request hook that replaces the
+// Responses request rather than editing it. The HTTP bridge skips the hooks, so it must dispatch
+// the replacement: the turn reaches the replacement's provider with the replacement's params.
+func TestResponsesWSBridgeDispatchesARequestAHookReplaced(t *testing.T) {
+	var openAIHits atomic.Int32
+	openAISrv := countingServer(t, &openAIHits)
+	openRouter := &fakeOpenAIResponses{}
+	openRouterSrv := httptest.NewServer(openRouter)
+	t.Cleanup(openRouterSrv.Close)
+
+	h, session, relayed := newWSResponsesHarness(t,
+		wsRoutingAccount{baseURLs: map[schemas.ModelProvider]string{
+			schemas.OpenAI:     openAISrv.URL,
+			schemas.OpenRouter: openRouterSrv.URL,
+		}},
+		[]schemas.LLMPlugin{requestReplacingPlugin{}},
+		map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}, schemas.OpenRouter: {}},
+	)
+
+	h.handleResponseCreate(session, nil, []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"hello"}`))
+	msg := awaitTerminalWSMessage(t, relayed)
+	require.Contains(t, msg, `"response.completed"`, "the turn should complete on the replacement's provider: %s", msg)
+
+	openRouter.mu.Lock()
+	defer openRouter.mu.Unlock()
+	require.Len(t, openRouter.httpBodies, 1, "the turn should reach the replacement's provider through the HTTP bridge")
+	assert.Contains(t, openRouter.httpBodies[0], "instructions set by the hook", "the bridge must send the replacement's params")
+	assert.Zero(t, openAIHits.Load(), "the original provider must not be called")
+}
+
 // TestResponsesWSRoutesTheNativePath checks that a routing rule applies to a bare model name on
 // the native WebSocket path: the name parses to OpenAI, and the rule moves the turn to a custom
 // provider on the OpenAI base type, which also speaks native WebSocket. The rule matches on a query parameter
