@@ -298,6 +298,7 @@ export const vertexKeyConfigSchema = z
 		auth_credentials: secretVarSchema.optional(),
 		force_single_region: z.boolean().optional(),
 		use_session_routing: z.boolean().optional(),
+		use_native_structured_output: z.boolean().optional(),
 		aws_workload_identity: vertexAWSWorkloadIdentitySchema.optional(),
 	})
 	.refine((data) => isSecretVarSet(data.project_id), {

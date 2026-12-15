@@ -1774,6 +1774,127 @@ func TestToAnthropicChatRequest_StructuredOutput_NativeOutputConfig_Anthropic(t 
 	}
 }
 
+// requireStructuredOutputShape checks how body carries the schema: "native" as output_config.format,
+// "tool" as the named synthetic tool, "none" as neither.
+func requireStructuredOutputShape(t *testing.T, body []byte, toolName, want string) {
+	t.Helper()
+	var got struct {
+		OutputConfig *struct {
+			Format json.RawMessage `json:"format"`
+		} `json:"output_config"`
+		Tools []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
+		ToolChoice json.RawMessage `json:"tool_choice"`
+	}
+	require.NoError(t, json.Unmarshal(body, &got), string(body))
+	hasFormat := got.OutputConfig != nil && len(got.OutputConfig.Format) > 0
+	hasTool := false
+	for _, tool := range got.Tools {
+		hasTool = hasTool || tool.Name == toolName
+	}
+	switch want {
+	case "native":
+		assert.True(t, hasFormat && !hasTool && len(got.ToolChoice) == 0, "want output_config.format only; body %s", body)
+	case "tool":
+		assert.True(t, hasTool && !hasFormat, "want the %s tool only; body %s", toolName, body)
+	default:
+		assert.True(t, !hasTool && !hasFormat, "want no structured output; body %s", body)
+	}
+}
+
+// TestBuildAnthropicChatRequestBody_VertexNativeStructuredOutput pins the Vertex key opt-in on the chat
+// path: Claude 4.5 and later get output_config.format, older models and keys without it keep the tool,
+// and the datasheet's supports_native_structured_output outranks the name fallback. A body that ends with
+// an assistant prefill or enables citations, and core's re-send after a schema rejection, also keep the
+// tool, since Claude rejects those natively. An opted-in request that keeps the tool is built exactly as
+// it is without the opt-in.
+func TestBuildAnthropicChatRequestBody_VertexNativeStructuredOutput(t *testing.T) {
+	citedFile := schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+		{Type: schemas.ChatContentBlockTypeText, Text: new("Summarise the budget.")},
+		{Type: schemas.ChatContentBlockTypeFile, File: &schemas.ChatInputFile{FileData: new("Budget: $4.2M."), Filename: new("budget.txt"), FileType: new("text/plain")}, Citations: &schemas.Citations{Enabled: new(true)}},
+	}}}
+	for _, tc := range []struct {
+		name          string
+		model         string
+		optIn         bool
+		override      *bool
+		lastAssistant bool
+		tail          []schemas.ChatMessage
+		noPrefill     bool
+		forceTool     bool
+		effort        string
+		want          string
+	}{
+		{name: "sonnet 5.5", model: "claude-sonnet-5-5", optIn: true, want: "native"},
+		{name: "native keeps the reasoning effort", model: "claude-opus-4-7", optIn: true, effort: "high", want: "native"},
+		{name: "dated sonnet 4.5", model: "claude-sonnet-4-5@20250929", optIn: true, want: "native"},
+		{name: "haiku 4.5", model: "claude-haiku-4-5", optIn: true, want: "native"},
+		{name: "opus 4.7", model: "claude-opus-4-7", optIn: true, want: "native"},
+		{name: "fable 5.2", model: "claude-fable-5-2", optIn: true, want: "native"},
+		{name: "opus 4.1 keeps the tool", model: "claude-opus-4-1", optIn: true, want: "tool"},
+		{name: "sonnet 4 keeps the tool", model: "claude-sonnet-4@20250514", optIn: true, want: "tool"},
+		{name: "haiku 3.5 keeps the tool", model: "claude-3-5-haiku@20241022", optIn: true, want: "tool"},
+		{name: "datasheet false outranks the name", model: "claude-sonnet-5-5", optIn: true, override: new(false), want: "tool"},
+		{name: "datasheet true outranks the name", model: "claude-opus-4-1", optIn: true, override: new(true), want: "native"},
+		{name: "key without the opt-in", model: "claude-sonnet-5-5", want: "tool"},
+		{name: "assistant prefill keeps the tool", model: "claude-sonnet-4-5", optIn: true, lastAssistant: true, want: "tool"},
+		{name: "prefill the model trims goes native", model: "claude-sonnet-5-5", optIn: true, lastAssistant: true, noPrefill: true, want: "native"},
+		{name: "re-send after a schema rejection keeps the tool", model: "claude-sonnet-5-5", optIn: true, forceTool: true, want: "tool"},
+		{name: "a file with citations keeps the tool", model: "claude-sonnet-5-5", optIn: true, tail: []schemas.ChatMessage{citedFile}, want: "tool"},
+		{name: "a file without the opt-in keeps the tool", model: "claude-sonnet-5-5", tail: []schemas.ChatMessage{citedFile}, want: "tool"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.override != nil {
+				setProviderOverride(t, schemas.Vertex, tc.model, schemas.ModelCapabilities{SupportsNativeStructuredOutput: tc.override})
+			}
+			build := func(optIn bool) []byte {
+				rf := makeSOResponseFormat("my_schema")
+				req := &schemas.BifrostChatRequest{
+					Provider: schemas.Vertex,
+					Model:    tc.model,
+					Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("Hello")}}},
+					Params:   &schemas.ChatParameters{ResponseFormat: &rf},
+				}
+				if tc.lastAssistant {
+					req.Input = append(req.Input, schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: new("{")}})
+				}
+				req.Input = append(req.Input, tc.tail...)
+				if tc.effort != "" {
+					req.Params.Reasoning = &schemas.ChatReasoning{Effort: new(tc.effort)}
+				}
+				ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+				defer cancel()
+				if tc.noPrefill {
+					ctx.SetValue(schemas.BifrostContextKeySupportsAssistantPrefill, false)
+				}
+				if tc.forceTool {
+					ctx.SetValue(schemas.BifrostContextKeyStructuredOutputGrammarRetry, schemas.StructuredOutputForceTool)
+				}
+				body, bifrostErr := BuildAnthropicChatRequestBody(ctx, req, AnthropicRequestBuildConfig{
+					Provider: schemas.Vertex, Model: tc.model, NativeStructuredOutput: optIn,
+				})
+				require.Nil(t, bifrostErr)
+				return body
+			}
+			body := build(tc.optIn)
+			requireStructuredOutputShape(t, body, "bf_so_my_schema", tc.want)
+			if tc.optIn && tc.want == "tool" {
+				assert.Equal(t, string(build(false)), string(body), "an opted-in request that keeps the tool must be built as it is without the opt-in")
+			}
+			if tc.effort != "" {
+				var got struct {
+					OutputConfig struct {
+						Effort string `json:"effort"`
+					} `json:"output_config"`
+				}
+				require.NoError(t, json.Unmarshal(body, &got))
+				assert.Equal(t, tc.effort, got.OutputConfig.Effort, "output_config.effort lost beside the format; body %s", body)
+			}
+		})
+	}
+}
+
 // TestToBifrostChatResponse_StructuredOutput_FinishReasonStop verifies that when
 // the model responds with only the synthetic SO tool (no real tool calls), the
 // finish_reason is mapped to "stop", not "tool_calls".

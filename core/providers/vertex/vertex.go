@@ -740,6 +740,7 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 			ProviderExtraHeaders:      provider.networkConfig.ExtraHeaders,
 			ShouldSendBackRawRequest:  provider.sendBackRawRequest,
 			ShouldSendBackRawResponse: provider.sendBackRawResponse,
+			NativeStructuredOutput:    key.VertexKeyConfig != nil && key.VertexKeyConfig.UseNativeStructuredOutput,
 		})
 	} else {
 		jsonBody, bifrostErr = providerUtils.CheckContextAndGetRequestBody(
@@ -940,7 +941,9 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 		if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
 			provider.removeVertexClient(key)
 		}
-		return nil, providerUtils.EnrichError(ctx, parseVertexError(resp), jsonBody, nil, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+		vertexErr := parseVertexError(resp)
+		markClaudeNativeSchemaRejection(ctx, jsonBody, vertexErr)
+		return nil, providerUtils.EnrichError(ctx, vertexErr, jsonBody, nil, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 	}
 
 	responseBody, isLargeResp, decodeErr := providerUtils.FinalizeResponseWithLargeDetection(ctx, resp, provider.logger)
@@ -1074,6 +1077,7 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 			ProviderExtraHeaders:      provider.networkConfig.ExtraHeaders,
 			ShouldSendBackRawRequest:  provider.sendBackRawRequest,
 			ShouldSendBackRawResponse: provider.sendBackRawResponse,
+			NativeStructuredOutput:    key.VertexKeyConfig != nil && key.VertexKeyConfig.UseNativeStructuredOutput,
 		})
 		if bifrostErr != nil {
 			return nil, bifrostErr
@@ -1127,7 +1131,7 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 		headers["Authorization"] = "Bearer " + token.AccessToken
 
 		// Use shared Anthropic streaming logic
-		return anthropic.HandleAnthropicChatCompletionStreaming(
+		stream, streamErr := anthropic.HandleAnthropicChatCompletionStreaming(
 			ctx,
 			provider.streamingClient,
 			completeURL,
@@ -1145,6 +1149,8 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 			provider.logger,
 			postHookSpanFinalizer,
 		)
+		markClaudeNativeSchemaRejection(ctx, jsonData, streamErr)
+		return stream, streamErr
 	} else if schemas.IsGeminiModelFamily(ctx, request.Model) || schemas.IsAllDigitsASCII(request.Model) || schemas.IsGemmaModelFamily(ctx, request.Model) {
 		// Use Gemini-style streaming for Gemini models
 		jsonData, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
@@ -1342,6 +1348,7 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 			ValidateTools:             true,
 			ShouldSendBackRawRequest:  provider.sendBackRawRequest,
 			ShouldSendBackRawResponse: provider.sendBackRawResponse,
+			NativeStructuredOutput:    key.VertexKeyConfig != nil && key.VertexKeyConfig.UseNativeStructuredOutput,
 		})
 		if bifrostErr != nil {
 			return nil, bifrostErr
@@ -1410,7 +1417,9 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 			if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
 				provider.removeVertexClient(key)
 			}
-			return nil, providerUtils.EnrichError(ctx, parseVertexError(resp), jsonBody, nil, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+			vertexErr := parseVertexError(resp)
+			markClaudeNativeSchemaRejection(ctx, jsonBody, vertexErr)
+			return nil, providerUtils.EnrichError(ctx, vertexErr, jsonBody, nil, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 		}
 
 		responseBody, isLargeResp, decodeErr := providerUtils.FinalizeResponseWithLargeDetection(ctx, resp, provider.logger)
@@ -1666,6 +1675,7 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 			ValidateTools:             true,
 			ShouldSendBackRawRequest:  provider.sendBackRawRequest,
 			ShouldSendBackRawResponse: provider.sendBackRawResponse,
+			NativeStructuredOutput:    key.VertexKeyConfig != nil && key.VertexKeyConfig.UseNativeStructuredOutput,
 		})
 		if bifrostErr != nil {
 			return nil, bifrostErr
@@ -1692,7 +1702,7 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 		headers["Authorization"] = "Bearer " + token.AccessToken
 
 		// Use shared streaming logic from Anthropic
-		return anthropic.HandleAnthropicResponsesStream(
+		stream, streamErr := anthropic.HandleAnthropicResponsesStream(
 			ctx,
 			provider.streamingClient,
 			url,
@@ -1710,6 +1720,8 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 			provider.logger,
 			postHookSpanFinalizer,
 		)
+		markClaudeNativeSchemaRejection(ctx, jsonBody, streamErr)
+		return stream, streamErr
 	} else if schemas.IsGeminiModelFamily(ctx, request.Model) || schemas.IsAllDigitsASCII(request.Model) || schemas.IsGemmaModelFamily(ctx, request.Model) {
 		region := resolveVertexRegion(ctx, key)
 		if region == "" {

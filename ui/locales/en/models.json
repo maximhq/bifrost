@@ -790,6 +790,8 @@
 			"storedSecurely": "Stored securely. Edit to update.",
 			"sessionRouting": "Session routing",
 			"sessionRoutingHelp": "Send each request's prompt_cache_key to Gemini models as session_id. Vertex routes requests with the same session ID to one replica, so they reuse its implicit cache. Enable only if Google has turned on session routing for this key's project.",
+			"nativeStructuredOutput": "Native structured outputs",
+			"nativeStructuredOutputHelp": "Send Claude response formats as native structured outputs instead of a synthetic tool. Enable only after your GCP organization policy allows Claude structured outputs.",
 			"cloudflareAccountIdHelp": "The Cloudflare account that runs Workers AI.",
 			"oauthTab": "OAuth (minted token)",
 			"oauthHelp": "Bifrost requests an access token from the token endpoint, sends it as the bearer, caches it per credential and refreshes it before it expires. Use this for upstreams that issue short-lived tokens instead of a static key.",

@@ -662,6 +662,7 @@ bifrost:
   #         auth_credentials: "env.GOOGLE_CREDENTIALS"
   #         force_single_region: false  # Set true for provisioned throughput to skip multi-region promotion
   #         use_session_routing: false  # Set true only on projects where Google enabled Vertex session routing
+  #         use_native_structured_output: false  # Set true only when the GCP org policy allows Claude structured outputs
   #
   # # AWS Bedrock example (requires bedrock_key_config)
   # bedrock:

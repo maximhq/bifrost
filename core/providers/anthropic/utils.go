@@ -1998,6 +1998,43 @@ func DefaultSupportsNativeEffort(model string) bool {
 	return false
 }
 
+// DefaultSupportsNativeStructuredOutput is the name-based fallback for
+// ModelCaps.SupportsNativeStructuredOutput: Claude 4.5 and later, the models Vertex serves
+// output_config.format for.
+//
+// Source: https://docs.cloud.google.com/gemini/platform/models/partner-models/claude/structured-outputs
+func DefaultSupportsNativeStructuredOutput(model string) bool {
+	m := strings.ToLower(model)
+	return strings.Contains(m, "4-5") || strings.Contains(m, "4.5") || strings.Contains(m, "4-6") || strings.Contains(m, "4.6") ||
+		IsOpus47Plus(m) || IsSonnet5Plus(m) || IsHaiku5Plus(m) || IsFableFamily(m)
+}
+
+// useNativeStructuredOutput reports whether an opted-in request can carry its schema as
+// output_config.format: the model supports it and core is not re-sending after a schema rejection.
+// The converters then check the messages they built with nativeStructuredOutputAccepted.
+func useNativeStructuredOutput(ctx *schemas.BifrostContext, caps schemas.ModelCaps, model string) bool {
+	return ctx.Value(schemas.BifrostContextKeyStructuredOutputGrammarRetry) != schemas.StructuredOutputForceTool &&
+		caps.SupportsNativeStructuredOutput(DefaultSupportsNativeStructuredOutput(model))
+}
+
+// nativeStructuredOutputAccepted reports whether Claude accepts output_config.format beside the
+// converted messages: it rejects an assistant prefill and a message block that enables citations.
+// A cited document inside a tool result is accepted, so nested blocks are not checked.
+func nativeStructuredOutputAccepted(messages []AnthropicMessage) bool {
+	if n := len(messages); n > 0 && messages[n-1].Role == AnthropicMessageRoleAssistant {
+		return false
+	}
+	for i := range messages {
+		blocks := messages[i].Content.ContentBlocks
+		for j := range blocks {
+			if c := blocks[j].Citations; c != nil && c.Config != nil && c.Config.Enabled != nil && *c.Config.Enabled {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // appendToSystemContent merges newContent into existing.
 // If existing is nil the new content is returned as-is (preserving ContentStr
 // vs ContentBlocks wire format). When both sides are non-empty both are
@@ -3921,6 +3958,24 @@ func convertChatResponseFormatToTool(ctx *schemas.BifrostContext, params *schema
 		Description: schemas.Ptr(description),
 		InputSchema: schemaParams,
 	}
+}
+
+// responsesInputHasCitations reports whether any input file block enables citations.
+func responsesInputHasCitations(input []schemas.ResponsesMessage) bool {
+	for _, message := range input {
+		if message.Content == nil {
+			continue
+		}
+		for _, block := range message.Content.ContentBlocks {
+			if block.Type == schemas.ResponsesInputMessageContentBlockTypeFile &&
+				block.Citations != nil &&
+				block.Citations.Enabled != nil &&
+				*block.Citations.Enabled {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // convertResponsesTextFormatToTool converts a text config to an Anthropic tool for structured output

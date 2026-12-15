@@ -259,6 +259,7 @@ func tableKeyFromSchemaKey(provider tables.TableProvider, key schemas.Key) (tabl
 		dbKey.VertexAuthCredentials = &key.VertexKeyConfig.AuthCredentials
 		dbKey.VertexForceSingleRegion = &key.VertexKeyConfig.ForceSingleRegion
 		dbKey.VertexUseSessionRouting = &key.VertexKeyConfig.UseSessionRouting
+		dbKey.VertexUseNativeStructuredOutput = &key.VertexKeyConfig.UseNativeStructuredOutput
 		wif, err := tables.MarshalVertexAWSWorkloadIdentityJSON(key.VertexKeyConfig.AWSWorkloadIdentity)
 		if err != nil {
 			return tables.TableKey{}, err
@@ -931,6 +932,7 @@ func (s *RDBConfigStore) UpdateProvidersConfig(ctx context.Context, providers ma
 				dbKey.VertexAuthCredentials = &key.VertexKeyConfig.AuthCredentials
 				dbKey.VertexForceSingleRegion = &key.VertexKeyConfig.ForceSingleRegion
 				dbKey.VertexUseSessionRouting = &key.VertexKeyConfig.UseSessionRouting
+				dbKey.VertexUseNativeStructuredOutput = &key.VertexKeyConfig.UseNativeStructuredOutput
 				wif, err := tables.MarshalVertexAWSWorkloadIdentityJSON(key.VertexKeyConfig.AWSWorkloadIdentity)
 				if err != nil {
 					return err

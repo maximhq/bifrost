@@ -2778,6 +2778,259 @@ func TestVertexSessionRoutingSendsPromptCacheKey(t *testing.T) {
 	}
 }
 
+// TestVertexNativeStructuredOutputKey pins use_native_structured_output on the wire: a Claude 4.5+
+// response format goes out as output_config.format on every Claude route when the key opts in, and as
+// the forced bf_so_* tool otherwise. Older Claude models and count tokens keep the tool either way.
+func TestVertexNativeStructuredOutputKey(t *testing.T) {
+	const message = `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"{\"n\":3}"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
+	const stream = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n" +
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"{}\"}}\n\n" +
+		"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" +
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	type sent struct{ path, body string }
+	var mu sync.Mutex
+	var requests []sent
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		requests = append(requests, sent{r.URL.Path, string(body)})
+		mu.Unlock()
+		native := gjson.GetBytes(body, "output_config.format").Exists()
+		switch {
+		case native && strings.Contains(r.URL.Path, "schema-reject"):
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"output_config.format.schema: Schemas contains too many optional parameters (25), which would make grammar compilation inefficient. Reduce the number of optional parameters in your tool schemas (limit: 24)."}}`))
+		case native && strings.Contains(r.URL.Path, "policy-denied"):
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":400,"message":"Feature structured_outputs is not allowed by the organization policy constraint vertexai.allowedPartnerModelFeatures.","status":"FAILED_PRECONDITION"}}`))
+		case strings.HasSuffix(r.URL.Path, ":streamRawPredict"):
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(stream))
+		case strings.Contains(r.URL.Path, "/count-tokens:"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"input_tokens":3}`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(message))
+		}
+	}))
+	defer upstream.Close()
+
+	config := &schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{DefaultRequestTimeoutInSeconds: 10}}
+	config.CheckAndSetDefaults()
+	provider, err := NewVertexProvider(config, nil)
+	if err != nil {
+		t.Fatalf("NewVertexProvider: %v", err)
+	}
+	for _, client := range []*fasthttp.Client{provider.client, provider.streamingClient} {
+		client.Dial = func(string) (net.Conn, error) { return net.Dial("tcp", upstream.Listener.Addr().String()) }
+		client.TLSConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+	keyWith := func(native bool) schemas.Key {
+		key := schemas.Key{VertexKeyConfig: &schemas.VertexKeyConfig{
+			ProjectID:                 *schemas.NewSecretVar("proj"),
+			Region:                    *schemas.NewSecretVar("global"),
+			AuthCredentials:           *schemas.NewSecretVar("test-credentials"),
+			UseNativeStructuredOutput: native,
+		}}
+		provider.tokenSources.Store(getClientKey(vertexCredentialIdentity(key)), oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "test-token"}))
+		return key
+	}
+	on, off := keyWith(true), keyWith(false)
+	noHooks := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return result, err
+	}
+	drain := func(stream chan *schemas.BifrostStreamChunk, bifrostErr *schemas.BifrostError) *schemas.BifrostError {
+		if bifrostErr != nil {
+			return bifrostErr
+		}
+		for {
+			select {
+			case _, ok := <-stream:
+				if !ok {
+					return nil
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("stream did not finish")
+			}
+		}
+	}
+	newCtx := func() *schemas.BifrostContext {
+		return schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	}
+	var responseFormat interface{} = json.RawMessage(`{"type":"json_schema","json_schema":{"name":"r","strict":true,"schema":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false}}}`)
+	chat := func(model string) *schemas.BifrostChatRequest {
+		return &schemas.BifrostChatRequest{
+			Provider: schemas.Vertex,
+			Model:    model,
+			Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}},
+			Params:   &schemas.ChatParameters{ResponseFormat: &responseFormat},
+		}
+	}
+	responses := func(model string) *schemas.BifrostResponsesRequest {
+		return &schemas.BifrostResponsesRequest{
+			Provider: schemas.Vertex,
+			Model:    model,
+			Input:    []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}}},
+			Params: &schemas.ResponsesParameters{Text: &schemas.ResponsesTextConfig{Format: &schemas.ResponsesTextConfigFormat{
+				Type: "json_schema",
+				Name: new("r"),
+				JSONSchema: &schemas.ResponsesTextConfigFormatJSONSchema{
+					Type:       new("object"),
+					Properties: schemas.OrderedMapFromMap(map[string]any{"n": map[string]any{"type": "integer"}}),
+					Required:   []string{"n"},
+				},
+			}}},
+		}
+	}
+
+	var anthropicIngress anthropic.AnthropicMessageRequest
+	if err := json.Unmarshal([]byte(`{"model":"vertex/claude-sonnet-5-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false}}}}`), &anthropicIngress); err != nil {
+		t.Fatalf("anthropic body: %v", err)
+	}
+	fromAnthropic := func() *schemas.BifrostResponsesRequest {
+		req := anthropicIngress.ToBifrostResponsesRequest(newCtx())
+		req.Provider, req.Model = schemas.Vertex, "claude-sonnet-5-5"
+		return req
+	}
+
+	for _, tc := range []struct {
+		name       string
+		call       func() *schemas.BifrostError
+		wantPath   string
+		wantNative bool
+	}{
+		{"/v1/chat/completions", func() *schemas.BifrostError {
+			_, e := provider.ChatCompletion(newCtx(), on, chat("claude-sonnet-5-5"))
+			return e
+		}, ":rawPredict", true},
+		{"/v1/chat/completions stream", func() *schemas.BifrostError {
+			return drain(provider.ChatCompletionStream(newCtx(), noHooks, nil, on, chat("claude-sonnet-5-5")))
+		}, ":streamRawPredict", true},
+		{"/v1/responses", func() *schemas.BifrostError {
+			_, e := provider.Responses(newCtx(), on, responses("claude-sonnet-5-5"))
+			return e
+		}, ":rawPredict", true},
+		{"/v1/responses stream", func() *schemas.BifrostError {
+			return drain(provider.ResponsesStream(newCtx(), noHooks, nil, on, responses("claude-sonnet-5-5")))
+		}, ":streamRawPredict", true},
+		{"/anthropic/v1/messages output_config.format", func() *schemas.BifrostError {
+			_, e := provider.Responses(newCtx(), on, fromAnthropic())
+			return e
+		}, ":rawPredict", true},
+		{"key without the flag keeps the tool", func() *schemas.BifrostError {
+			_, e := provider.ChatCompletion(newCtx(), off, chat("claude-sonnet-4-5"))
+			return e
+		}, ":rawPredict", false},
+		{"key without the flag keeps the tool on responses", func() *schemas.BifrostError {
+			_, e := provider.Responses(newCtx(), off, responses("claude-sonnet-4-5"))
+			return e
+		}, ":rawPredict", false},
+		{"Claude before 4.5 keeps the tool", func() *schemas.BifrostError {
+			_, e := provider.ChatCompletion(newCtx(), on, chat("claude-opus-4-1"))
+			return e
+		}, ":rawPredict", false},
+		{"count tokens keeps the tool", func() *schemas.BifrostError {
+			_, e := provider.CountTokens(newCtx(), on, responses("claude-sonnet-5-5"))
+			return e
+		}, "/count-tokens:rawPredict", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			requests = nil
+			mu.Unlock()
+			if bifrostErr := tc.call(); bifrostErr != nil {
+				t.Fatalf("call failed: %s", bifrostErr.GetErrorString())
+			}
+			mu.Lock()
+			got := requests
+			mu.Unlock()
+			if len(got) != 1 || !strings.HasSuffix(got[0].path, tc.wantPath) {
+				t.Fatalf("upstream requests = %+v, want one to *%s", got, tc.wantPath)
+			}
+			body := got[0].body
+			format := gjson.Get(body, "output_config.format")
+			soTool := gjson.Get(body, `tools.#(name=="bf_so_r")`)
+			if tc.wantNative {
+				if format.Get("type").String() != "json_schema" || !format.Get("schema.properties.n").Exists() {
+					t.Fatalf("output_config.format = %s, want the json_schema; body %s", format.Raw, body)
+				}
+				if soTool.Exists() || gjson.Get(body, "tool_choice").Exists() {
+					t.Fatalf("native request still carries the synthetic tool; body %s", body)
+				}
+				return
+			}
+			if format.Exists() {
+				t.Fatalf("output_config.format sent without the opt-in; body %s", body)
+			}
+			if !soTool.Exists() {
+				t.Fatalf("bf_so_r tool missing; body %s", body)
+			}
+		})
+	}
+
+	// A schema Claude will not compile natively is marked so core re-sends it once as the tool, which the
+	// upstream accepts; an org policy that denies the feature is returned as-is.
+	for _, tc := range []struct {
+		name     string
+		call     func(ctx *schemas.BifrostContext, model string) *schemas.BifrostError
+		model    string
+		wantMark bool
+	}{
+		{"/v1/chat/completions schema rejection", func(ctx *schemas.BifrostContext, model string) *schemas.BifrostError {
+			_, e := provider.ChatCompletion(ctx, on, chat(model))
+			return e
+		}, "claude-sonnet-4-5-schema-reject", true},
+		{"/v1/chat/completions stream schema rejection", func(ctx *schemas.BifrostContext, model string) *schemas.BifrostError {
+			return drain(provider.ChatCompletionStream(ctx, noHooks, nil, on, chat(model)))
+		}, "claude-sonnet-4-5-schema-reject", true},
+		{"/v1/responses schema rejection", func(ctx *schemas.BifrostContext, model string) *schemas.BifrostError {
+			_, e := provider.Responses(ctx, on, responses(model))
+			return e
+		}, "claude-sonnet-4-5-schema-reject", true},
+		{"/v1/responses stream schema rejection", func(ctx *schemas.BifrostContext, model string) *schemas.BifrostError {
+			return drain(provider.ResponsesStream(ctx, noHooks, nil, on, responses(model)))
+		}, "claude-sonnet-4-5-schema-reject", true},
+		{"org policy denial is not retried", func(ctx *schemas.BifrostContext, model string) *schemas.BifrostError {
+			_, e := provider.ChatCompletion(ctx, on, chat(model))
+			return e
+		}, "claude-sonnet-4-5-policy-denied", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newCtx()
+			bifrostErr := tc.call(ctx, tc.model)
+			if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusBadRequest {
+				t.Fatalf("want the upstream 400, got %+v", bifrostErr)
+			}
+			mark := ctx.Value(schemas.BifrostContextKeyStructuredOutputGrammarRetry)
+			if (mark == schemas.StructuredOutputGrammarRejected) != tc.wantMark {
+				t.Fatalf("grammar retry mark = %v, want marked=%v", mark, tc.wantMark)
+			}
+			if !tc.wantMark {
+				return
+			}
+			// Core's one re-send: the same request with the schema as the synthetic tool.
+			ctx.SetValue(schemas.BifrostContextKeyStructuredOutputGrammarRetry, schemas.StructuredOutputForceTool)
+			mu.Lock()
+			requests = nil
+			mu.Unlock()
+			if bifrostErr := tc.call(ctx, tc.model); bifrostErr != nil {
+				t.Fatalf("re-send failed: %s", bifrostErr.GetErrorString())
+			}
+			mu.Lock()
+			got := requests
+			mu.Unlock()
+			if len(got) != 1 || gjson.Get(got[0].body, "output_config.format").Exists() || !gjson.Get(got[0].body, `tools.#(name=="bf_so_r")`).Exists() {
+				t.Fatalf("re-send body = %+v, want the bf_so_r tool and no output_config.format", got)
+			}
+		})
+	}
+}
+
 func BenchmarkApplyVertexSessionRouting(b *testing.B) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	promptCacheKey := new("prefix-1")
