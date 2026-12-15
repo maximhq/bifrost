@@ -1,3 +1,4 @@
+- feat: add the migrate-offload maintenance command
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 
 ## 🔒 Security
