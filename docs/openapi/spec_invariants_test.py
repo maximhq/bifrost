@@ -242,12 +242,14 @@ def test_pricing_sync_interval_bounds():
 
 
 def test_force_sync_pricing_errors():
-    """Both failure modes use HTTP 500. Only a failed reload carries saved_not_applied."""
+    """A failed reload of base prices or pricing overrides can return saved_not_applied."""
     operation = load(PATHS_DIR / "config.yaml")["force-sync-pricing"]["post"]
     response = operation["responses"]["500"]
     assert response.get("$ref") == "../../openapi.yaml#/components/responses/SavedNotApplied", response
     description = response.get("description", "")
-    assert "pricing" in description.lower() and "saved_not_applied" in description, response
+    for text in (operation["description"], description):
+        assert "saved_not_applied" in text, text
+        assert "base prices" in text.lower() and "pricing overrides" in text.lower(), text
     for filename in ("openapi.json", "openapi-oss.json"):
         bundle = json.loads((HERE / filename).read_text(encoding="utf-8"))
         post = bundle["paths"]["/api/pricing/force-sync"]["post"]

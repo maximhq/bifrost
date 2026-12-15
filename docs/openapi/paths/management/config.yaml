@@ -232,7 +232,7 @@ force-sync-pricing:
       | Cause of HTTP 500 | Example `error` object |
       | --- | --- |
       | A feed failed to sync | `{"message":"failed to force pricing sync"}` |
-      | Pricing rows were saved but the in-memory reload failed | `{"code":"saved_not_applied","message":"Pricing updated in database but failed to reload in-memory state"}` |
+      | After saving prices, Bifrost failed to reload base prices or refresh pricing overrides | `{"code":"saved_not_applied","message":"Pricing updated in database but failed to reload in-memory state"}` |
     tags:
       - Configuration
     security:
@@ -249,8 +249,10 @@ force-sync-pricing:
         $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
         description: |
           Pricing or model parameters failed to sync. Bifrost keeps any committed rows.
-          If `error.code` is `saved_not_applied`, Bifrost saved the prices but could
-          not reload them into memory. The gateway may still serve the previous prices.
+          If `error.code` is `saved_not_applied`, Bifrost saved the prices but failed
+          to reload the base prices or refresh pricing overrides. If the override
+          refresh failed, the new base prices are already in memory and the previous
+          overrides may still apply.
       '503':
         description: Config store not available
         content:

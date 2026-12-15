@@ -29,11 +29,13 @@ Set `PricingSyncInterval` to a pointer to `0` to load only stored data at startu
 
 The two datasheets commit independently. If a sync fails after either write, `*modelcatalog.PartialSyncError` identifies the retained updates. A partial update leaves the last successful sync time unchanged.
 
+During a manual sync, the catalog reloads the saved base prices before refreshing pricing overrides. A failure at either step sets `PartialSyncError.ReloadFailed` and the HTTP endpoint returns `saved_not_applied`. If only the override refresh fails, the new base prices are already in memory.
+
 When either feed writes rows, the after-sync hook fires once so peers can reload both tables. This includes startup writes. If startup finishes before the hook is registered, the catalog delivers the notification when the first hook is installed. Reusing stored data for both feeds sends no notification.
 
 The scheduler tracks automatic attempts separately. If one feed is empty or falls back to stored rows, the next scheduled download waits for the configured interval. If the node loses leadership and skips a feed, the next check can retry as soon as the node regains leadership.
 
-After saving prices, the catalog retries a failed database read using the same policy as other configuration writes, even with automatic sync disabled. If those retries fail and automatic sync is enabled, the node tries the read again at each five-minute check until it succeeds. Local retries leave the download schedule unchanged and send no peer notification.
+After saving prices, the catalog retries a failed read of the base prices using the same policy as other configuration writes, even with automatic sync disabled. If those retries fail and automatic sync is enabled, the node tries the read again at each five-minute check until it succeeds. These retries only reload base prices. They leave the download schedule unchanged and send no peer notification.
 
 ### **2. Multi-Modal Cost Calculation**
 

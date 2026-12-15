@@ -40783,7 +40783,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Settings:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Force pricing sync",
-        "description": "Syncs pricing and model parameters immediately, even when pricing_sync_interval is 0.\nA manual sync leaves automatic sync disabled if it was off.\nA full sync records `pricing.synced`. If either feed fails to sync, the request returns HTTP 500.\nBifrost retains committed writes and notifies peers even when the rows are identical.\nOn failure, `pricing.partially_synced` identifies the feeds that committed writes.\nIf neither feed commits a write, Bifrost sends no notification and records no change event.\n\n| Cause of HTTP 500 | Example `error` object |\n| --- | --- |\n| A feed failed to sync | `{\"message\":\"failed to force pricing sync\"}` |\n| Pricing rows were saved but the in-memory reload failed | `{\"code\":\"saved_not_applied\",\"message\":\"Pricing updated in database but failed to reload in-memory state\"}` |\n",
+        "description": "Syncs pricing and model parameters immediately, even when pricing_sync_interval is 0.\nA manual sync leaves automatic sync disabled if it was off.\nA full sync records `pricing.synced`. If either feed fails to sync, the request returns HTTP 500.\nBifrost retains committed writes and notifies peers even when the rows are identical.\nOn failure, `pricing.partially_synced` identifies the feeds that committed writes.\nIf neither feed commits a write, Bifrost sends no notification and records no change event.\n\n| Cause of HTTP 500 | Example `error` object |\n| --- | --- |\n| A feed failed to sync | `{\"message\":\"failed to force pricing sync\"}` |\n| After saving prices, Bifrost failed to reload base prices or refresh pricing overrides | `{\"code\":\"saved_not_applied\",\"message\":\"Pricing updated in database but failed to reload in-memory state\"}` |\n",
         "tags": [
           "Configuration"
         ],
@@ -40807,7 +40807,7 @@
             }
           },
           "500": {
-            "description": "Pricing or model parameters failed to sync. Bifrost keeps any committed rows.\nIf `error.code` is `saved_not_applied`, Bifrost saved the prices but could\nnot reload them into memory. The gateway may still serve the previous prices.\n",
+            "description": "Pricing or model parameters failed to sync. Bifrost keeps any committed rows.\nIf `error.code` is `saved_not_applied`, Bifrost saved the prices but failed\nto reload the base prices or refresh pricing overrides. If the override\nrefresh failed, the new base prices are already in memory and the previous\noverrides may still apply.\n",
             "content": {
               "application/json": {
                 "schema": {
