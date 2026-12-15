@@ -613,6 +613,41 @@ func (bifrost *Bifrost) ListModelsRequest(ctx *schemas.BifrostContext, req *sche
 // 3.5-4.8s alone). A var rather than a const so package tests can shrink it.
 var listAllModelsProviderTimeout = 10 * time.Second
 
+// listModelsPollTimeout is the per-page deadline for a provider's poll in ListAllModels:
+// the provider's network_config.list_models_timeout_in_seconds when set, otherwise
+// listAllModelsProviderTimeout. A provider whose /models is slow (or whose many keys are
+// all polled before the page answers) can be given more time without raising the
+// bound for every other provider.
+func listModelsPollTimeout(nc schemas.NetworkConfig) time.Duration {
+	if nc.ListModelsTimeoutInSeconds > 0 {
+		return time.Duration(nc.ListModelsTimeoutInSeconds) * time.Second
+	}
+	return listAllModelsProviderTimeout
+}
+
+// listModelsPollTimeoutError describes a ListAllModels page that was abandoned at its
+// deadline, keeping the provider's own error and naming the setting that raises it.
+func listModelsPollTimeoutError(provider schemas.ModelProvider, timeout time.Duration, cause *schemas.BifrostError) *schemas.BifrostError {
+	timedOut := schemas.RequestTimedOut
+	err := &schemas.BifrostError{
+		IsBifrostError: true,
+		StatusCode:     schemas.Ptr(504),
+		Error: &schemas.ErrorField{
+			Type: &timedOut,
+			Message: fmt.Sprintf("listing models for provider %s did not finish within %s; raise network_config.list_models_timeout_in_seconds for this provider to wait longer",
+				provider, timeout),
+		},
+		ExtraFields: schemas.BifrostErrorExtraFields{
+			Provider:    provider,
+			RequestType: schemas.ListModelsRequest,
+		},
+	}
+	if cause != nil && cause.Error != nil && cause.Error.Error != nil {
+		err.Error.Error = cause.Error.Error
+	}
+	return err
+}
+
 // providerModelLister is the optional model-catalog capability ListAllModels
 // falls back on when a provider's live poll fails. The framework's
 // modelcatalog.ModelCatalog implements it already; the public
@@ -699,7 +734,9 @@ func (bifrost *Bifrost) lastKnownListModelsResponse(ctx *schemas.BifrostContext,
 // provider cannot block the aggregate, while a reachable provider still gets every page.
 // A provider whose poll fails contributes its last-known models from the model catalog (when one with per-provider listings is configured) instead; that
 // list is substituted in the worker, so the plugin post-hooks filter it like a live listing.
-// A poll still running at the deadline contributes nothing, since no post-hook has seen it.
+// A poll still running at the deadline contributes no models, since no post-hook has seen it,
+// and is reported in the key statuses as list_models_failed with a timeout error. A provider
+// can raise its own deadline with network_config.list_models_timeout_in_seconds.
 func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
 	if req == nil {
 		req = &schemas.BifrostListModelsRequest{}
@@ -762,15 +799,18 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 		// Custom providers can disable list_models via allowed_requests; the call would
 		// only bounce with "unsupported operation", so don't spend a request on it here.
 		// Scoped to the fan-out: a direct ListModelsRequest still returns the error.
-		if config, err := bifrost.account.GetConfigForProvider(providerKey); err == nil && config != nil &&
-			config.CustomProviderConfig != nil &&
-			!config.CustomProviderConfig.IsOperationAllowed(schemas.ListModelsRequest) {
-			bifrost.logger.Debug("skipping provider %s in list all models: list_models is disabled via allowed_requests", providerKey)
-			continue
+		pollTimeout := listAllModelsProviderTimeout
+		if config, err := bifrost.account.GetConfigForProvider(providerKey); err == nil && config != nil {
+			if config.CustomProviderConfig != nil &&
+				!config.CustomProviderConfig.IsOperationAllowed(schemas.ListModelsRequest) {
+				bifrost.logger.Debug("skipping provider %s in list all models: list_models is disabled via allowed_requests", providerKey)
+				continue
+			}
+			pollTimeout = listModelsPollTimeout(config.NetworkConfig)
 		}
 
 		wg.Add(1)
-		go func(providerKey schemas.ModelProvider) {
+		go func(providerKey schemas.ModelProvider, pollTimeout time.Duration) {
 			defer wg.Done()
 
 			requestID := uuid.New().String()
@@ -806,12 +846,20 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 				// aggregate until the shared request timeout: at the deadline
 				// tryRequest stops waiting on the worker (the in-flight HTTP call
 				// is abandoned, not cancelled) and wg.Wait() finishes.
-				pageCtx := schemas.NewBifrostContext(ctx, time.Now().Add(listAllModelsProviderTimeout))
+				pageDeadline := time.Now().Add(pollTimeout)
+				pageCtx := schemas.NewBifrostContext(ctx, pageDeadline)
 				pageCtx.SetValue(schemas.BifrostContextKeyRequestID, requestID)
 				pageCtx.SetValue(listAllModelsFallbackKey, true)
 				response, bifrostErr := bifrost.ListModelsRequest(pageCtx, providerRequest)
+				pageTimedOut := bifrostErr != nil && !time.Now().Before(pageDeadline) && ctx.Err() == nil
 				pageCtx.Cancel()
 				if bifrostErr != nil {
+					// A page abandoned at its deadline comes back with no key statuses, so
+					// the provider would vanish from the aggregate without a trace. Name
+					// it, so a caller can tell "not polled in time" from "no models".
+					if pageTimedOut {
+						bifrostErr = listModelsPollTimeoutError(providerKey, pollTimeout, bifrostErr)
+					}
 					// Some per-provider failures are expected when fanning out across all
 					// configured providers and must not be surfaced as a top-level error
 					if !isExpectedListModelsError(bifrostErr) {
@@ -821,6 +869,12 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 					// Collect key statuses from error (failure case)
 					if len(bifrostErr.ExtraFields.KeyStatuses) > 0 {
 						providerKeyStatuses = append(providerKeyStatuses, bifrostErr.ExtraFields.KeyStatuses...)
+					} else if pageTimedOut {
+						providerKeyStatuses = append(providerKeyStatuses, schemas.KeyStatus{
+							Provider: providerKey,
+							Status:   schemas.KeyStatusListModelsFailed,
+							Error:    bifrostErr,
+						})
 					}
 					break
 				}
@@ -850,7 +904,7 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 				keyStatuses: providerKeyStatuses,
 				err:         providerErr,
 			}
-		}(providerKey)
+		}(providerKey, pollTimeout)
 	}
 
 	// Wait for all goroutines to complete

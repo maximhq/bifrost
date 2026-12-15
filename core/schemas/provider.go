@@ -74,6 +74,7 @@ type NetworkConfig struct {
 	CACertPEM                      *SecretVar           `json:"ca_cert_pem,omitempty"`                    // PEM-encoded CA certificate to trust for provider endpoint connections (supports env.*)
 	StreamIdleTimeoutInSeconds     int                  `json:"stream_idle_timeout_in_seconds,omitempty"` // Idle timeout per stream chunk (0 = use default 60s)
 	KeepAliveTimeoutInSeconds      int                  `json:"keep_alive_timeout_in_seconds,omitempty"`  // Idle keep-alive for pooled connections; set below the upstream server's keep-alive to avoid reusing connections it has already closed. Default: 30s
+	ListModelsTimeoutInSeconds     int                  `json:"list_models_timeout_in_seconds,omitempty"` // Per-page deadline for this provider's poll in the aggregate model listing (GET /v1/models across providers). 0 = default 10s
 	MaxConnsPerHost                int                  `json:"max_conns_per_host,omitempty"`             // Max TCP connections per provider host (default: 5000)
 	EnforceHTTP2                   bool                 `json:"enforce_http2,omitempty"`                  // Force HTTP/2 on provider connections (relevant for net/http-based providers like Bedrock)
 	HTTP2PingIntervalInSeconds     int                  `json:"http2_ping_interval_in_seconds,omitempty"` // Seconds of stream idle before an HTTP/2 keepalive PING (0 = disabled; only when enforce_http2)
@@ -100,6 +101,7 @@ func (nc *NetworkConfig) UnmarshalJSON(data []byte) error {
 		CACertPEM                      *SecretVar           `json:"ca_cert_pem,omitempty"`
 		StreamIdleTimeoutInSeconds     int                  `json:"stream_idle_timeout_in_seconds,omitempty"`
 		KeepAliveTimeoutInSeconds      int                  `json:"keep_alive_timeout_in_seconds,omitempty"`
+		ListModelsTimeoutInSeconds     int                  `json:"list_models_timeout_in_seconds,omitempty"`
 		MaxConnsPerHost                int                  `json:"max_conns_per_host,omitempty"`
 		EnforceHTTP2                   bool                 `json:"enforce_http2,omitempty"`
 		HTTP2PingIntervalInSeconds     int                  `json:"http2_ping_interval_in_seconds,omitempty"`
@@ -121,6 +123,7 @@ func (nc *NetworkConfig) UnmarshalJSON(data []byte) error {
 	nc.CACertPEM = alias.CACertPEM
 	nc.StreamIdleTimeoutInSeconds = alias.StreamIdleTimeoutInSeconds
 	nc.KeepAliveTimeoutInSeconds = alias.KeepAliveTimeoutInSeconds
+	nc.ListModelsTimeoutInSeconds = alias.ListModelsTimeoutInSeconds
 	nc.MaxConnsPerHost = alias.MaxConnsPerHost
 	nc.EnforceHTTP2 = alias.EnforceHTTP2
 	nc.HTTP2PingIntervalInSeconds = alias.HTTP2PingIntervalInSeconds
@@ -210,6 +213,7 @@ func (nc NetworkConfig) MarshalJSON() ([]byte, error) {
 		CACertPEM                      string            `json:"ca_cert_pem,omitempty"`
 		StreamIdleTimeoutInSeconds     int               `json:"stream_idle_timeout_in_seconds,omitempty"`
 		KeepAliveTimeoutInSeconds      int               `json:"keep_alive_timeout_in_seconds,omitempty"`
+		ListModelsTimeoutInSeconds     int               `json:"list_models_timeout_in_seconds,omitempty"`
 		MaxConnsPerHost                int               `json:"max_conns_per_host,omitempty"`
 		EnforceHTTP2                   bool              `json:"enforce_http2,omitempty"`
 		HTTP2PingIntervalInSeconds     int               `json:"http2_ping_interval_in_seconds,omitempty"`
@@ -228,6 +232,7 @@ func (nc NetworkConfig) MarshalJSON() ([]byte, error) {
 		InsecureSkipVerify:         nc.InsecureSkipVerify,
 		StreamIdleTimeoutInSeconds: nc.StreamIdleTimeoutInSeconds,
 		KeepAliveTimeoutInSeconds:  nc.KeepAliveTimeoutInSeconds,
+		ListModelsTimeoutInSeconds: nc.ListModelsTimeoutInSeconds,
 		MaxConnsPerHost:            nc.MaxConnsPerHost,
 		EnforceHTTP2:               nc.EnforceHTTP2,
 		HTTP2PingIntervalInSeconds: nc.HTTP2PingIntervalInSeconds,

@@ -51,6 +51,10 @@ NetworkConfig:
       type: integer
       minimum: 0
       description: Idle keep-alive for pooled connections in seconds; set below the upstream server's keep-alive to avoid reusing connections it has already closed (default 30s)
+    list_models_timeout_in_seconds:
+      type: integer
+      minimum: 0
+      description: Per-page deadline in seconds for this provider's poll when GET /v1/models lists models across all providers; a provider that does not answer in time is reported in key_statuses as list_models_failed (default 10s)
     max_conns_per_host:
       type: integer
       minimum: 0

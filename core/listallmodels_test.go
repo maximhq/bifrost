@@ -454,3 +454,99 @@ func TestListModelsRequestDoesNotServeLastKnownModels(t *testing.T) {
 		t.Fatalf("expected the poll error from a single-provider list call; got %v", modelIDs(resp))
 	}
 }
+
+// A provider whose /models answers after the default per-page deadline is kept in the
+// aggregate when its own network_config.list_models_timeout_in_seconds allows the wait,
+// while other providers stay on the default (issue #11288).
+func TestListAllModelsHonoursPerProviderListModelsTimeout(t *testing.T) {
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(1500 * time.Millisecond)
+		openAIStyleModelsHandler("slow-model")(w, r)
+	}))
+	t.Cleanup(slowSrv.Close)
+
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 10, slowSrv.URL)
+	account.SetKeysForProvider(schemas.OpenAI, wildcardKey(schemas.OpenAI))
+	tuneProviderForTest(t, account, schemas.OpenAI)
+	account.configs[schemas.OpenAI].NetworkConfig.DefaultRequestTimeoutInSeconds = 5
+	account.configs[schemas.OpenAI].NetworkConfig.ListModelsTimeoutInSeconds = 4
+
+	oldTimeout := listAllModelsProviderTimeout
+	listAllModelsProviderTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { listAllModelsProviderTimeout = oldTimeout })
+
+	client := newListModelsTestClient(t, account, nil)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+
+	resp, bfErr := client.ListAllModels(ctx, &schemas.BifrostListModelsRequest{})
+	if bfErr != nil {
+		t.Fatalf("ListAllModels returned error: %s", bfErr.GetErrorString())
+	}
+	if !containsModelID(resp, "openai/slow-model") {
+		t.Fatalf("a 1.5s page was dropped although the provider allows 4s; got %v", modelIDs(resp))
+	}
+}
+
+// A provider whose poll is abandoned at the page deadline must not vanish silently: it is
+// reported in key_statuses as list_models_failed with a timeout error, so a caller can tell
+// "not polled in time" from "no models" (issue #11288).
+func TestListAllModelsReportsAProviderThatTimedOut(t *testing.T) {
+	healthySrv := httptest.NewServer(openAIStyleModelsHandler("gpt-4o"))
+	t.Cleanup(healthySrv.Close)
+	hang := make(chan struct{})
+	hangingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-hang
+	}))
+	t.Cleanup(func() {
+		close(hang)
+		hangingSrv.Close()
+	})
+
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 10, healthySrv.URL)
+	account.AddProviderWithBaseURL(schemas.Groq, 1, 10, hangingSrv.URL)
+	account.SetKeysForProvider(schemas.OpenAI, wildcardKey(schemas.OpenAI))
+	account.SetKeysForProvider(schemas.Groq, wildcardKey(schemas.Groq))
+	tuneProviderForTest(t, account, schemas.OpenAI)
+	tuneProviderForTest(t, account, schemas.Groq)
+
+	oldTimeout := listAllModelsProviderTimeout
+	listAllModelsProviderTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { listAllModelsProviderTimeout = oldTimeout })
+
+	client := newListModelsTestClient(t, account, nil)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+
+	resp, bfErr := client.ListAllModels(ctx, &schemas.BifrostListModelsRequest{})
+	if bfErr != nil {
+		t.Fatalf("ListAllModels returned error: %s", bfErr.GetErrorString())
+	}
+	if !containsModelID(resp, "openai/gpt-4o") {
+		t.Fatalf("healthy provider's models missing; got %v", modelIDs(resp))
+	}
+	var groq *schemas.KeyStatus
+	for i := range resp.KeyStatuses {
+		if resp.KeyStatuses[i].Provider == schemas.Groq {
+			groq = &resp.KeyStatuses[i]
+		}
+	}
+	if groq == nil {
+		t.Fatalf("timed-out provider missing from key_statuses: %+v", resp.KeyStatuses)
+	}
+	if groq.Status != schemas.KeyStatusListModelsFailed || groq.Error == nil || groq.Error.Error == nil ||
+		groq.Error.Error.Type == nil || *groq.Error.Error.Type != schemas.RequestTimedOut {
+		t.Fatalf("timed-out provider status=%q error=%+v, want list_models_failed with a %s error", groq.Status, groq.Error, schemas.RequestTimedOut)
+	}
+}
+
+func TestListModelsPollTimeout(t *testing.T) {
+	if got := listModelsPollTimeout(schemas.NetworkConfig{}); got != listAllModelsProviderTimeout {
+		t.Errorf("unset: got %v, want the default %v", got, listAllModelsProviderTimeout)
+	}
+	if got := listModelsPollTimeout(schemas.NetworkConfig{ListModelsTimeoutInSeconds: 45}); got != 45*time.Second {
+		t.Errorf("set: got %v, want 45s", got)
+	}
+}
