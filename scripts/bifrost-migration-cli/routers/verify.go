@@ -97,7 +97,14 @@ func verifyEdit(input, output []byte, p *plan, l layout) error {
 				if err := l.decode([]byte(fmt.Sprint(previous)), &value); err != nil {
 					return err
 				}
-				item["migration"] = map[string]any{"previous_priority": value}
+				if _, exists := item["migration"]; !exists {
+					item["migration"] = map[string]any{}
+				}
+				migration, ok := item["migration"].(map[string]any)
+				if !ok {
+					return errEditMismatch
+				}
+				migration["previous_priority"] = value
 			}
 		}
 		for _, router := range p.routers {
