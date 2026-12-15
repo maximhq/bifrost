@@ -248,11 +248,11 @@ def test_force_sync_pricing_errors():
     assert response.get("$ref") == "../../openapi.yaml#/components/responses/SavedNotApplied", response
     for filename in ("openapi.json", "openapi-oss.json"):
         bundle = json.loads((HERE / filename).read_text(encoding="utf-8"))
-        response = bundle["paths"]["/api/pricing/force-sync"]["post"]["responses"]["500"]
-        media = response["content"]["application/json"]
-        assert media["schema"].get("$ref") == "#/components/schemas/BifrostError", filename
-        codes = {ex["value"]["error"].get("code") for ex in media.get("examples", {}).values()}
-        assert codes == {"saved_not_applied", None}, f"{filename} force-sync 500 codes: {codes}"
+        post = bundle["paths"]["/api/pricing/force-sync"]["post"]
+        response = post["responses"]["500"]
+        assert response == bundle["components"]["responses"]["SavedNotApplied"], filename
+        assert "saved_not_applied" in response["description"], filename
+        assert "failed to force pricing sync" in post["description"], filename
 
 
 def test_bulk_rotate_ids_requires_min_items():
@@ -1265,7 +1265,7 @@ CLAMPED_LIST_HANDLERS = {
     "getCustomers": ("governance.yaml", "customers"),
     "getModelConfigs": ("governance.yaml", "model-configs"),
     "getPricingOverrides": ("governance.yaml", "pricing-overrides"),
-    "getRoutingRules": ("routing.yaml", "rules"),
+    "listModelRouters": ("routing.yaml", "model-routers"),
     "getMCPClientsPaginated": ("mcp.yaml", "clients"),
     "listVirtualMCPs": ("virtualmcps.yaml", "virtual-mcps"),
     "listPushConfigs": ("agents.yaml", "agent-push-configs"),

@@ -303,6 +303,10 @@ ClientConfig:
       type: boolean
       default: false
       description: Dump error details in console logs.
+    disable_bifrost_user_agent:
+      type: boolean
+      default: false
+      description: Send the HTTP library's default User-Agent to providers and relays instead of bifrost/<version>. Takes a restart.
     dual_credential_conflict_behavior:
       type: string
       enum: ['', prefer_idp, prefer_vk, error]
@@ -351,7 +355,7 @@ ClientConfig:
     routing_chain_max_depth:
       type: integer
       minimum: 0
-      description: Maximum depth for routing rule chain evaluation (default 10). 0 or omitted keeps the stored value.
+      description: The most times the model routers are walked for one request, the first walk included (default 10). A chained router's choice is walked again only while fewer walks than this have run. 0 or omitted keeps the stored value.
     a2a_store_raw_request_response:
       type: boolean
       default: false
