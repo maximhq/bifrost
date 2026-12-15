@@ -78,6 +78,7 @@ jobs:
             api.cerebras.ai:443
             api.minimax.io:443
             api.soniox.com:443
+            cloud-api.near.ai:443
             tts-rt.soniox.com:443
             ark.ap-southeast.bytepluses.com:443
             inference.baseten.co:443
@@ -226,6 +227,7 @@ jobs:
           ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
           SGL_API_KEY: ${{ secrets.SGL_API_KEY }}
           CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          NEARAI_API_KEY: ${{ secrets.NEARAI_API_KEY }}
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           SONIOX_API_KEY: ${{ secrets.SONIOX_API_KEY }}
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}

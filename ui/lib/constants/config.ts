@@ -77,6 +77,7 @@ export const ModelPlaceholders = {
 	"github-copilot": "e.g. gpt-5.5, claude-sonnet-4-6",
 	typesafe: "e.g. jev-1.13.0, jev-latest, jev-preview",
 	soniox: "e.g. stt-async-v6, stt-rt-v6, tts-rt-v2",
+	nearai: "e.g. z-ai/glm-5.3-flash, Qwen/Qwen3-Embedding-0.6B",
 };
 
 export const isKeyRequiredByProvider: Record<ProviderName, boolean> = {
@@ -121,6 +122,7 @@ export const isKeyRequiredByProvider: Record<ProviderName, boolean> = {
 	"github-copilot": true,
 	typesafe: true,
 	soniox: true,
+	nearai: true,
 };
 
 export const DefaultNetworkConfig = {

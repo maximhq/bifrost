@@ -25,6 +25,7 @@
 
 ## ✨ Features
 
+- **NEAR AI Provider** - New `nearai` provider for [NEAR AI Cloud](https://docs.near.ai/cloud/), OpenAI-compatible at `https://cloud-api.near.ai`. Chat completions, text completions, embeddings and list models, with streaming, tools and structured outputs; Responses requests are served through chat completions. Configure it from the providers page, config.json (`providers.nearai`) or Helm, with the key in `NEARAI_API_KEY` (#8750) (thanks [@sidbharth](https://github.com/sidbharth)!)
 - **Bedrock S3 locations for virtual keys** - Bedrock reads and writes S3 with the key's own AWS credentials, so a request made with a virtual key may now name only the S3 locations a key allows: file operations, batch input, output and inline records, batch results and job counts, and `s3://` media in Converse, Nova embeddings, rerank and passthrough bodies. Maps keyed by names the caller picks (request metadata, prompt variables, agent session attributes) are not read as locations. Bifrost picks only among the keys that allow the request's locations. A key that lists buckets in `batch_s3_config.buckets` accepts only those buckets (inside their prefix). A key that lists none refuses them with a 403 unless it sets the new `batch_s3_config.allow_any_bucket`, and Bifrost logs one warning per provider at startup, naming such keys. Requests without a virtual key are unchanged
   <Warning>
   Breaking for Bedrock keys that list no buckets and serve virtual-key file, batch or `s3://` media requests. To keep the old behavior on a key, set:
@@ -201,6 +202,7 @@ All new migrations add tables, nullable columns or indexes and never rewrite exi
 - [#8073](https://github.com/maximhq/bifrost/issues/8073) - Custom model-parameters rows stop applying after the background model-parameters URL sync
 - [#8094](https://github.com/maximhq/bifrost/issues/8094) - [Bug]: Provider config hash is non-deterministic when maps have 2+ entries; API-added keys dropped on restart
 - [#8467](https://github.com/maximhq/bifrost/issues/8467) - [Bug]: ElevenLabs Scribe is blocked by wildcard virtual-key permissions despite appearing in Models
+- [#8750](https://github.com/maximhq/bifrost/issues/8750) - [Feature]: Add NEAR AI Cloud as a provider
 - [#8976](https://github.com/maximhq/bifrost/issues/8976) - [Bug]: /bedrock/model/{id}/invoke drops tool_reference blocks inside tool_result, so deferred tools are never expanded
 - [#9276](https://github.com/maximhq/bifrost/issues/9276) - [Feature]: Add Kimchi as a first-class provider
 - [#9579](https://github.com/maximhq/bifrost/issues/9579) - [Bug]: bifrost_upstream_latency_seconds includes provider queue wait

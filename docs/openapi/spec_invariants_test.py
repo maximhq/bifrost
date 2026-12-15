@@ -962,6 +962,56 @@ def test_injected_tools_contract_matches_config_schema():
 
 
 
+def test_custom_provider_base_type_matches_supported_base_providers():
+    """ValidateCustomProvider (transports/bifrost-http/lib/config.go) rejects a
+    base_provider_type outside schemas.SupportedBaseProviders (core/schemas/bifrost.go)
+    with HTTP 400. ModelProvider lists every provider, so base_provider_type must use
+    the narrowed CustomProviderBaseType enum, and that enum must list exactly the Go
+    slice: a provider added to either side without the other fails here by name."""
+    go = (REPO_ROOT / "core" / "schemas" / "bifrost.go").read_text(encoding="utf-8")
+    consts = dict(re.findall(r'^\s*(\w+)\s+ModelProvider\s*=\s*"([^"]+)"', go, re.M))
+    block = re.search(r"^var SupportedBaseProviders = \[\]ModelProvider\{(.*?)^\}", go, re.M | re.S)
+    assert block, "SupportedBaseProviders not found in core/schemas/bifrost.go"
+    names = re.findall(r"^\s*(\w+),", block.group(1), re.M)
+    unknown = [n for n in names if n not in consts]
+    assert not unknown, f"SupportedBaseProviders names consts with no ModelProvider value: {unknown}"
+    want = {consts[n] for n in names}
+
+    common = load(HERE / "schemas" / "inference" / "common.yaml")
+    got = set(common["CustomProviderBaseType"]["enum"])
+    assert got == want, (
+        "CustomProviderBaseType drifts from SupportedBaseProviders: "
+        f"missing {sorted(want - got)}, extra {sorted(got - want)}"
+    )
+    ref = load(HERE / "schemas" / "management" / "providers.yaml")["CustomProviderConfig"]["properties"]["base_provider_type"].get("$ref", "")
+    assert ref.endswith("common.yaml#/CustomProviderBaseType"), f"CustomProviderConfig.base_provider_type refs {ref!r}"
+
+    # The bundler inlines a schema referenced from one fragment, so check every bundled
+    # base_provider_type by value, resolving a component $ref when it hoists one.
+    for bundle in ("openapi.json", "openapi-oss.json"):
+        doc = json.loads((HERE / bundle).read_text(encoding="utf-8"))
+        components = doc["components"]["schemas"]
+        found = []
+
+        def walk(node, path):
+            if isinstance(node, dict):
+                prop = (node.get("properties") or {}).get("base_provider_type")
+                if isinstance(prop, dict):
+                    ref = prop.get("$ref", "")
+                    resolved = components[ref.rsplit("/", 1)[-1]] if ref else prop
+                    found.append((path, set(resolved.get("enum") or [])))
+                for key, value in node.items():
+                    walk(value, f"{path}/{key}")
+            elif isinstance(node, list):
+                for i, value in enumerate(node):
+                    walk(value, f"{path}/{i}")
+
+        walk(components, "#/components/schemas")
+        assert found, f"{bundle} has no base_provider_type property"
+        bad = [f"{path}: missing {sorted(want - got)}, extra {sorted(got - want)}" for path, got in found if got != want]
+        assert not bad, f"{bundle} base_provider_type drifts from SupportedBaseProviders:\n    " + "\n    ".join(bad)
+
+
 def test_oauth_key_config_contract_matches_server_validation():
     """OAuthKeyConfig.Validate (core/schemas/account.go) requires client_id and client_secret
     for client_credentials and private_key, issuer and audience for jwt_bearer, and
@@ -1463,5 +1513,6 @@ check("clamped list endpoints document limit maximum 100 and default 25", test_c
 check("genai interactions input types match the decoder", test_genai_interactions_input_types_match_the_decoder)
 check("access_programs schema: cyber programs, forwarded unknown members, one component on every Responses body", test_access_programs_contract)
 check("users: email required unless is_service_account, list filters by user type, role, team and business unit", test_users_service_account_contract)
+check("custom provider base_provider_type enum matches SupportedBaseProviders", test_custom_provider_base_type_matches_supported_base_providers)
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(0 if failed == 0 else 1)

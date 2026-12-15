@@ -791,6 +791,47 @@ test.describe("Providers", () => {
       expect(saved, "saved key must be listed").toBeTruthy();
       expect(saved?.models).toEqual(["*"]);
     });
+
+    test("should add NEAR AI from the provider list and save a key", async ({
+      providersPage,
+      page,
+    }) => {
+      if (!(await providersPage.providerExists("nearai"))) {
+        // The add-provider list labels the option with the display name, not the id.
+        await providersPage.addProviderBtn.click();
+        const option = page.getByTestId("add-provider-option-nearai");
+        await expect(option).toBeVisible({ timeout: 5000 });
+        await expect(option).toContainText("NEAR AI");
+        await page.keyboard.press("Escape");
+
+        await providersPage.addKnownProviderFromDropdown("nearai");
+        createdProviders.push("nearai");
+      }
+      const item = providersPage.getProviderItem("nearai");
+      await expect(item).toBeVisible({ timeout: 15000 });
+      await expect(item).toContainText("NEAR AI");
+      await providersPage.selectProvider("nearai");
+
+      const keyData = createProviderKeyData({
+        name: `NearAI-Key-${Date.now()}`,
+        value: "sk-e2e-nearai-key",
+        weight: 1.0,
+      });
+      createdKeys.push({ provider: "nearai", keyName: keyData.name });
+
+      // Model discovery runs on save and fails against a fake key; the key must still save.
+      await providersPage.addKey(keyData);
+      expect(await providersPage.keyExists(keyData.name)).toBe(true);
+
+      const keysResponse = await page.request.get("/api/providers/nearai/keys");
+      expect(keysResponse.ok()).toBe(true);
+      const provider = (await keysResponse.json()) as {
+        keys: { name: string; models?: string[] }[];
+      };
+      const saved = provider.keys.find((k) => k.name === keyData.name);
+      expect(saved, "saved key must be listed").toBeTruthy();
+      expect(saved?.models).toEqual(["*"]);
+    });
   });
 
   test.describe("Custom Providers", () => {

@@ -1927,7 +1927,8 @@
                         "databricks",
                         "cloudflare",
                         "byteplus",
-                        "baseten"
+                        "baseten",
+                        "nearai"
                       ]
                     },
                     "embedding_model": {

@@ -47,6 +47,7 @@ var dynamicallyConfigurableProviders = []schemas.ModelProvider{
 	schemas.Kimchi,
 	schemas.MiniMax,
 	schemas.Mistral,
+	schemas.NearAI,
 	schemas.Nebius,
 	schemas.OpenAI,
 	schemas.OpenRouter,
