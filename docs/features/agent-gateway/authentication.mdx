@@ -805,7 +805,7 @@ Each agent in a chain must call Bifrost with its own token issued for Bifrost's 
 
 - **Bearer tokens are not bound to their sender.** The claim proves which client the identity provider issued the token to, not that this client presented it. Anyone holding the token is recorded as that client.
 - **Google web clients cannot be attributed.** A web client cannot obtain a Google ID token for another client, so with an enforced audience the only token Bifrost accepts names Bifrost's own client.
-- **Keycloak delegation tokens cannot be exchanged.** Keycloak refuses a token carrying `act` as the subject of a standard token exchange (`Subject token with a delegation claim is not allowed`), so callers using delegation tokens cannot reach agents whose request authentication is [token exchange](#call-the-agent-as-the-caller-token-exchange).
+- **Keycloak delegation tokens cannot be exchanged.** Keycloak refuses a token carrying `act` as the subject of a standard token exchange (`Subject token with a delegation claim is not allowed`). With the direct [token exchange](#call-the-agent-as-the-caller-token-exchange) profile, the caller's token is the subject, so the exchange fails when that token is a delegation token. The Cross App Access profile is not affected: its subject is the user's Bifrost sign-in, not the token on the request.
 
 ## TLS and certificates
 
