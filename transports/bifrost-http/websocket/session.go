@@ -27,6 +27,14 @@ type Session struct {
 	// nil when using HTTP bridge.
 	upstream *UpstreamConn
 
+	steerTarget     *UpstreamConn // upstream carrying the in-flight Responses turn, nil between turns
+	steersForwarded int           // steers written upstream whose continuation has not started
+	steersAccepted  int           // of those, the ones the upstream acknowledged
+	lastSteer       []byte        // the latest steer event, the input of the response it starts
+
+	responsesModelProvider schemas.ModelProvider // provider of responsesModel
+	responsesModel         string                // model of this session's last native Responses turn
+
 	// LastResponseID tracks the most recent response ID for previous_response_id chaining.
 	lastResponseID string
 
@@ -230,6 +238,126 @@ func (s *Session) SetUpstream(conn *UpstreamConn) {
 		s.upstream.Close()
 	}
 	s.upstream = conn
+}
+
+// SetSteerTarget records the upstream that carries the in-flight Responses turn, or clears it
+// with nil. A response.steer event is forwarded mid-turn only while a target is set.
+func (s *Session) SetSteerTarget(conn *UpstreamConn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.steerTarget = conn
+}
+
+// ClaimSteerTarget returns the upstream carrying the in-flight turn and counts message as a
+// steer forwarded to it, or returns nil when no turn can take a steer. The check and the count
+// share one lock with EndSteerWindow, so a turn that ends concurrently either sees this steer
+// as pending or the caller sees no target.
+func (s *Session) ClaimSteerTarget(message []byte) *UpstreamConn {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.steerTarget == nil || s.steerTarget.IsClosed() {
+		return nil
+	}
+	s.steersForwarded++
+	s.lastSteer = append(s.lastSteer[:0], message...)
+	return s.steerTarget
+}
+
+// AddForwardedSteer counts message as a steer written to the session's upstream between turns.
+func (s *Session) AddForwardedSteer(message []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.steersForwarded++
+	s.lastSteer = append(s.lastSteer[:0], message...)
+}
+
+// SteerAccepted records a response.steer.accepted from the upstream.
+func (s *Session) SteerAccepted() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.steersAccepted < s.steersForwarded {
+		s.steersAccepted++
+	}
+}
+
+// SteerResolved drops one forwarded steer that will start no response of its own: the write
+// failed, or the upstream answered response.steer.failed or response.steer.pending.
+func (s *Session) SteerResolved() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.steersForwarded > 0 {
+		s.steersForwarded--
+	}
+	s.steersAccepted = min(s.steersAccepted, s.steersForwarded)
+}
+
+// StartSteeredResponse records that the upstream started the response carrying the accepted
+// steers and returns a copy of the latest steer, the input of that response. Steers the upstream
+// had not acknowledged yet stay pending for a later response. The copy is taken under the same
+// lock, so a steer claimed afterwards cannot replace the input of the response that started.
+func (s *Session) StartSteeredResponse() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.steersForwarded = max(0, s.steersForwarded-max(1, s.steersAccepted))
+	s.steersAccepted = 0
+	return append([]byte(nil), s.lastSteer...)
+}
+
+// EndSteerWindow clears the steer target at the end of a response and returns how many
+// forwarded steers still wait for the response they start.
+func (s *Session) EndSteerWindow() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.steerTarget = nil
+	return s.steersForwarded
+}
+
+// CloseSteerWindowIfIdle clears the steer target and reports true when no forwarded steer still
+// waits for its response. The check and the clear share one lock with ClaimSteerTarget, so a steer
+// claimed concurrently either keeps the window open, and the caller reads its answer, or finds no
+// target.
+func (s *Session) CloseSteerWindowIfIdle() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.steersForwarded > 0 {
+		return false
+	}
+	s.steerTarget = nil
+	return true
+}
+
+// PendingSteers returns how many forwarded steers still wait for the response they start.
+func (s *Session) PendingSteers() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.steersForwarded
+}
+
+// ClearSteers forgets every pending steer and closes the steer window, for an upstream that can no
+// longer answer them: no steer can be claimed for it afterwards.
+func (s *Session) ClearSteers() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.steerTarget = nil
+	s.steersForwarded = 0
+	s.steersAccepted = 0
+}
+
+// SetResponsesModel records the provider and model of the last native Responses turn, which
+// a response started by a steer is attributed to. An empty model marks a last turn that was not
+// served on the native socket, which leaves no response to steer.
+func (s *Session) SetResponsesModel(provider schemas.ModelProvider, model string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.responsesModelProvider = provider
+	s.responsesModel = model
+}
+
+// ResponsesModel returns what SetResponsesModel recorded, or empty values.
+func (s *Session) ResponsesModel() (schemas.ModelProvider, string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.responsesModelProvider, s.responsesModel
 }
 
 // Upstream returns the currently pinned upstream connection, or nil.

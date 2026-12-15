@@ -234,6 +234,22 @@ OpenAI's [Daybreak](https://developers.openai.com/api/docs/guides/daybreak) prog
 - With persistent reasoning and no `reasoning.effort`, Bifrost leaves `effort` out of the request instead of sending a default. A `reasoning.max_tokens` budget is dropped rather than converted to an effort, since OpenAI rejects an effort beside persistent reasoning.
 - Over the native Responses WebSocket, Bifrost forwards the `response.create` input without these checks, so OpenAI rejects unsupported input instead.
 
+### Mid-turn steering on the Responses WebSocket
+
+GPT-6 models accept [mid-turn steering](https://developers.openai.com/api/docs/guides/steering) over the Responses WebSocket: the client adds input to a response while it runs. GPT-5.6 and earlier models don't support it, and OpenAI answers their steers with `response.steer.failed`. Bifrost relays that answer as it does any other.
+
+```json
+{"type":"response.steer","previous_response_id":"resp_...","input":"Keep it under a week."}
+```
+
+- Bifrost reads client events while a response streams, so a steer reaches the OpenAI socket that carries the response instead of waiting for it to end. Bifrost relays `response.steer.accepted`, `response.steer.pending` and `response.steer.failed` as they arrive.
+- After an accepted steer, OpenAI either ends the response with `incomplete_details.reason: "steered"` or lets it complete, then starts a new response for the steer on the same socket. Bifrost relays that response without another `response.create` and logs it as its own request. A response ended by a steer is logged and billed as served, with its usage, not as an error.
+- A steer sent after a response finished starts a new response on the same socket. Bifrost runs key selection and plugins for it first, as for a `response.create`, so a refused steer sends nothing to OpenAI.
+- A steer needs the session's last turn to have been served on a native OpenAI socket. After a turn that failed, came from a plugin's cached response, ran over Bifrost's HTTP bridge or used forwarded headers, a steer gets an `error` event and nothing goes upstream. Steering state lives on the connection, so a steer must arrive on the same WebSocket as its response, as OpenAI requires.
+- A steer sent while a response runs joins a turn that was already admitted. Bifrost runs key selection and plugins for the response it starts when that response's first event arrives. If a plugin refuses it, Bifrost closes the OpenAI socket.
+- While a response runs, Bifrost ignores `response.interrupt`, as OpenAI does. Other events wait in a queue of 16 and run in order after the response. An event that finds the queue full gets an `error` event and does not run.
+- Bifrost forwards a `response.create` with the provider prefix removed from `model` (`openai/gpt-6.3-astra` becomes `gpt-6.3-astra`) and with `store` set. The rest of the event goes as sent.
+
 **Streaming:** Server-Sent Events. `stream_options: { include_usage: true }` is set by default for all streaming calls. Each event carries a `type` field ([`ResponsesStreamResponseType`](https://github.com/maximhq/bifrost/blob/main/core/schemas/responses.go#L3039)) with one of the following values:
 
 | Category | Event Types |
