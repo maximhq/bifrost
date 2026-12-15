@@ -1375,6 +1375,21 @@ type ResponsesParametersReasoning struct {
 	Type            *string `json:"type,omitempty"`             // Anthropic thinking.type: "between_tools" (no up-front thinking); independent of effort
 
 	BlockBinding *ReasoningBlockBinding `json:"block_binding,omitempty"` // Anthropic thinking.block_binding; sent only to hosts that take it
+
+	Experimental *ResponsesReasoningExperimental `json:"experimental,omitempty"` // OpenAI reasoning.experimental (persistent reasoning)
+}
+
+// ResponsesReasoningExperimental is OpenAI's reasoning.experimental object. Persistent asks the
+// model to keep working toward the goal across tool calls until the deadline (gpt-6.3-astra,
+// beta, Responses API only); OpenAI requires reasoning.effort to be left unset with it.
+type ResponsesReasoningExperimental struct {
+	Persistent *ResponsesReasoningPersistent `json:"persistent,omitempty"`
+}
+
+// ResponsesReasoningPersistent configures persistent reasoning. "24h" is the only deadline OpenAI
+// accepts today; the value is forwarded as sent.
+type ResponsesReasoningPersistent struct {
+	Deadline *string `json:"deadline,omitempty"`
 }
 
 // ReasoningBlockBinding is Anthropic's thinking.block_binding: what the host does with a replayed
@@ -1416,6 +1431,9 @@ const (
 const (
 	ResponsesResponseIncompleteReasonMaxOutputTokens = "max_output_tokens"
 	ResponsesResponseIncompleteReasonContentFilter   = "content_filter"
+	// ResponsesResponseIncompleteReasonReasoningDeadlineExceeded: a persistent-reasoning run
+	// (reasoning.experimental.persistent) reached its deadline before finishing.
+	ResponsesResponseIncompleteReasonReasoningDeadlineExceeded = "reasoning_deadline_exceeded"
 )
 
 // ResponsesStopDetails carries Anthropic's stop_details for a "refusal" stop_reason.
@@ -1685,6 +1703,14 @@ const (
 	ResponsesMessageTypeAgentMessage         ResponsesMessageType = "agent_message"        // Codex multi-agent message between agents: author and recipient, no role
 )
 
+// OpenAI's persistent-reasoning items (gpt-6.3-astra), carried verbatim (see isPersistentReasoningItem).
+const (
+	ResponsesMessageTypeReasoningDeadline   ResponsesMessageType = "reasoning_deadline"    // deadline set, renewed or started: deadline, reason
+	ResponsesMessageTypeCurrentTimeReminder ResponsesMessageType = "current_time_reminder" // current_time
+	ResponsesMessageTypeClockCall           ResponsesMessageType = "clock_call"
+	ResponsesMessageTypeClockCallOutput     ResponsesMessageType = "clock_call_output"
+)
+
 // OpenAI's video_read items (gpt-6.3-astra), carried verbatim (see isVideoReadItem).
 const (
 	ResponsesMessageTypeVideoReadCall           ResponsesMessageType = "video_read_call"
@@ -1767,7 +1793,17 @@ func isRawPreservedItem(t string) bool {
 		t == string(ResponsesMessageTypeToolSearchOutput) ||
 		t == string(ResponsesMessageTypeAdditionalTools) ||
 		t == string(ResponsesMessageTypeConfigurationUpdate) ||
-		isVideoReadItem(t)
+		isVideoReadItem(t) ||
+		isPersistentReasoningItem(t)
+}
+
+// isPersistentReasoningItem reports whether t is one of the items OpenAI emits around a
+// persistent-reasoning run. The server runs the clock itself, so Bifrost only replays them.
+func isPersistentReasoningItem(t string) bool {
+	return t == string(ResponsesMessageTypeReasoningDeadline) ||
+		t == string(ResponsesMessageTypeCurrentTimeReminder) ||
+		t == string(ResponsesMessageTypeClockCall) ||
+		t == string(ResponsesMessageTypeClockCallOutput)
 }
 
 // isVideoReadItem reports whether t is one of OpenAI's video_read items. They are carried
@@ -2641,6 +2677,85 @@ func (m ResponsesMessage) WithoutEncryptedContent() (ResponsesMessage, bool) {
 		}
 	}
 	return m, changed
+}
+
+// WithoutReasoningExperimental returns a configuration_update item with the experimental block
+// removed from every reasoning object it holds, for a model that does not take persistent
+// reasoning. changed reports whether there was one; keep is false when no reasoning setting is
+// left, since OpenAI requires the item's reasoning object and the item then has nothing to say.
+// Every key is walked, so a repeated reasoning or experimental key cannot keep its block. Other
+// bytes are copied as they are, m is not modified, and any other item is returned as is.
+func (m ResponsesMessage) WithoutReasoningExperimental() (out ResponsesMessage, changed, keep bool) {
+	if m.Type == nil || *m.Type != ResponsesMessageTypeConfigurationUpdate || len(m.rawPreserved) == 0 {
+		return m, false, true
+	}
+	// Keys are compared decoded, so an escaped spelling of either key is caught too. The first
+	// pass only looks, over a zero-copy view, so an item without the block is not copied.
+	root := gjson.Parse(unsafe.String(unsafe.SliceData(m.rawPreserved), len(m.rawPreserved)))
+	if !root.IsObject() {
+		return m, false, true
+	}
+	found := false
+	root.ForEach(func(key, value gjson.Result) bool {
+		if key.String() == "reasoning" && value.IsObject() {
+			value.ForEach(func(k, _ gjson.Result) bool {
+				found = k.String() == "experimental"
+				return !found
+			})
+		}
+		return !found
+	})
+	if !found {
+		return m, false, true
+	}
+	var b strings.Builder
+	b.Grow(len(m.rawPreserved))
+	b.WriteByte('{')
+	fields, reasoningLeft := 0, false
+	write := func(key, value string) {
+		if fields > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(key)
+		b.WriteByte(':')
+		b.WriteString(value)
+		fields++
+	}
+	root.ForEach(func(key, value gjson.Result) bool {
+		if key.String() != "reasoning" || !value.IsObject() {
+			write(key.Raw, value.Raw)
+			return true
+		}
+		var inner strings.Builder
+		inner.WriteByte('{')
+		kept := 0
+		value.ForEach(func(k, v gjson.Result) bool {
+			if k.String() == "experimental" {
+				changed = true
+				return true
+			}
+			if kept > 0 {
+				inner.WriteByte(',')
+			}
+			inner.WriteString(k.Raw)
+			inner.WriteByte(':')
+			inner.WriteString(v.Raw)
+			kept++
+			return true
+		})
+		if kept > 0 {
+			inner.WriteByte('}')
+			write(key.Raw, inner.String())
+			reasoningLeft = true
+		}
+		return true
+	})
+	if !changed {
+		return m, false, true
+	}
+	b.WriteByte('}')
+	m.rawPreserved = []byte(b.String())
+	return m, true, reasoningLeft
 }
 
 // WithoutVideoReadMedia returns m with the frame and audio data URLs of a video_read_call_output
@@ -3855,6 +3970,7 @@ const (
 	ResponsesToolTypeXSearch                 ResponsesToolType = "x_search"
 	ResponsesToolTypeAdvisor                 ResponsesToolType = "advisor"
 	ResponsesToolTypeVideoRead               ResponsesToolType = "video_read"
+	ResponsesToolTypeClock                   ResponsesToolType = "clock" // OpenAI persistent reasoning's server-run clock; no config
 )
 
 // ResponsesToolTypeOpenRouterPrefix is the namespace prefix for OpenRouter server

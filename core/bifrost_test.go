@@ -4250,6 +4250,17 @@ func TestClearCtxForFallback_DropsCallerSuppliedKey(t *testing.T) {
 		t.Fatalf("ProviderResponseHeaders survived clearCtxForFallback: %v", headers)
 	}
 
+	// Tools and parameters a provider dropped are reported for the attempt that dropped them.
+	schemas.AppendToContextList(ctx, schemas.BifrostContextKeyDroppedUnsupportedTools, "video_read")
+	schemas.AppendToContextList(ctx, schemas.BifrostContextKeyCompatDroppedParams, "reasoning.experimental")
+	clearCtxForFallback(ctx)
+	if dropped, ok := ctx.Value(schemas.BifrostContextKeyDroppedUnsupportedTools).([]string); ok {
+		t.Fatalf("DroppedUnsupportedTools survived clearCtxForFallback: %v", dropped)
+	}
+	if dropped, ok := ctx.Value(schemas.BifrostContextKeyCompatDroppedParams).([]string); ok {
+		t.Fatalf("CompatDroppedParams survived clearCtxForFallback: %v", dropped)
+	}
+
 	keys, _, err := bifrost.selectKeyFromProviderForModelWithPool(ctx, schemas.ChatCompletionRequest, schemas.Anthropic, "claude-opus-4-5", schemas.Anthropic)
 	if err != nil {
 		t.Fatalf("selectKeyFromProviderForModelWithPool: %v", err)

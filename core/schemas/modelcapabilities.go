@@ -43,6 +43,7 @@ type ModelCapabilities struct {
 	SupportsProgrammaticToolCalling *bool `json:"supports_programmatic_tool_calling,omitempty"` // accepts OpenAI's programmatic_tool_calling tool
 	SupportsResponsesAudioInput     *bool `json:"supports_responses_audio_input,omitempty"`     // accepts the flat Responses input_audio block (audio_url / file_id)
 	SupportsVideoRead               *bool `json:"supports_video_read,omitempty"`                // accepts OpenAI's video_read tool and input_video_reference
+	SupportsPersistentReasoning     *bool `json:"supports_persistent_reasoning,omitempty"`      // accepts OpenAI's reasoning.experimental.persistent and clock tool
 	ToolNameMaxLength               *int  `json:"tool_name_max_length,omitempty"`     // longest tool name the wire accepts; absent falls back to the per-provider default in core/providers/utils (64 for OpenAI-compatible wires and Bedrock, 128 for Anthropic and Gemini)
 	SupportsNamespaceTools          *bool `json:"supports_namespace_tools,omitempty"` // accepts the OpenAI Responses `namespace` tool container on the wire; absent falls back to the per-provider default in core/providers/utils
 	SupportsFilesAPI                *bool `json:"supports_files_api,omitempty"`

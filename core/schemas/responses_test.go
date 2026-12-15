@@ -3418,3 +3418,33 @@ func TestDeepCopyResponsesMessageCopiesVideoReference(t *testing.T) {
 	assert.NotSame(t, src.VideoID, got.VideoID)
 	assert.NotSame(t, src.Execution, got.Execution)
 }
+
+// TestResponsesPersistentReasoningWireShapes pins reasoning.experimental.persistent through decode
+// and encode, the clock tool, and the items a persistent run emits round-tripping byte for byte.
+func TestResponsesPersistentReasoningWireShapes(t *testing.T) {
+	var params ResponsesParameters
+	require.NoError(t, json.Unmarshal([]byte(`{"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},"tools":[{"type":"clock"}]}`), &params))
+	require.NotNil(t, params.Reasoning)
+	require.NotNil(t, params.Reasoning.Experimental)
+	require.NotNil(t, params.Reasoning.Experimental.Persistent)
+	assert.Equal(t, "24h", *params.Reasoning.Experimental.Persistent.Deadline)
+	require.Len(t, params.Tools, 1)
+	assert.Equal(t, ResponsesToolTypeClock, params.Tools[0].Type)
+	tool, err := json.Marshal(params.Tools[0])
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"type":"clock"}`, string(tool))
+
+	for _, body := range []string{
+		`{"type":"reasoning_deadline","id":"rd_1","deadline":"2026-12-16T12:00:00Z","reason":"activated"}`,
+		`{"type":"current_time_reminder","id":"ctr_1","current_time":"2026-12-15T13:00:00Z"}`,
+		`{"type":"clock_call","id":"cc_1","call_id":"call_9"}`,
+		`{"type":"clock_call_output","id":"cco_1","call_id":"call_9","output":"2026-12-15T13:00:01Z"}`,
+	} {
+		var msg ResponsesMessage
+		require.NoError(t, json.Unmarshal([]byte(body), &msg))
+		require.True(t, msg.IsVerbatimItem(), body)
+		out, err := json.Marshal(msg)
+		require.NoError(t, err)
+		assert.Equal(t, body, string(out))
+	}
+}
