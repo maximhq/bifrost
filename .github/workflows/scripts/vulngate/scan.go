@@ -77,10 +77,11 @@ func resolveScanner(path string) (string, error) {
 }
 
 // scannerCommand builds the govulncheck run for one target over packages, in
-// module mode with the target's tags and architecture. GOOS, CGO_ENABLED and
+// module mode with the target's tags and architecture, against the database
+// the fork check reads. GOOS, CGO_ENABLED and
 // CC stay as env sets them.
 func scannerCommand(ctx context.Context, binary string, tgt target, packages []string, env []string) *exec.Cmd {
-	args := []string{"-format", "json"}
+	args := []string{"-format", "json", "-db", databaseBase()}
 	if tgt.tags != "" {
 		args = append(args, "-tags", tgt.tags)
 	}

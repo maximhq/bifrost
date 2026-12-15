@@ -48,9 +48,10 @@ func readRecord(t *testing.T, record string) string {
 // packages, architecture and build tags to load, in module mode, with GOOS,
 // CGO_ENABLED and CC left as the environment sets them.
 func TestScannerCommandTargetsTheBuild(t *testing.T) {
+	t.Setenv("GOVULNDB", "")
 	env := []string{"PATH=/bin", "GOARCH=amd64", "GOOS=darwin", "CGO_ENABLED=1", "CC=oa64-clang"}
 	cmd := scannerCommand(context.Background(), "/opt/govulncheck", target{arch: "arm64", tags: "netgo,osusergo,sqlite_static"}, []string{"./bifrost-http"}, env)
-	if got := strings.Join(cmd.Args, " "); got != "/opt/govulncheck -format json -tags netgo,osusergo,sqlite_static ./bifrost-http" {
+	if got := strings.Join(cmd.Args, " "); got != "/opt/govulncheck -format json -db https://vuln.go.dev -tags netgo,osusergo,sqlite_static ./bifrost-http" {
 		t.Fatalf("args = %q", got)
 	}
 	joined := strings.Join(cmd.Env, " ")
@@ -159,7 +160,7 @@ func TestLiveScannerRunsTheGivenBinary(t *testing.T) {
 		t.Fatalf("data=%q err=%v", data, err)
 	}
 	got := readRecord(t, record)
-	for _, want := range []string{"args=-format json -tags sqlite_static ./cmd/server", "GOWORK=off", "GOARCH=arm64", "GOOS=linux"} {
+	for _, want := range []string{"args=-format json -db https://vuln.go.dev -tags sqlite_static ./cmd/server", "GOWORK=off", "GOARCH=arm64", "GOOS=linux"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("the scanner saw %q, want %s", got, want)
 		}
@@ -221,7 +222,7 @@ func TestExecuteLiveModeUsesTheScannerPath(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "1 reachable") {
 		t.Fatalf("err = %v, want the fake scanner's advisory to block", err)
 	}
-	if got := readRecord(t, record); !strings.Contains(got, "args=-format json ./...") {
+	if got := readRecord(t, record); !strings.Contains(got, "args=-format json -db https://vuln.go.dev ./...") {
 		t.Fatalf("the scanner saw %q", got)
 	}
 }
@@ -242,7 +243,7 @@ func fakeGo(t *testing.T, report string, installCode int) {
 		"  [ " + strconv.Itoa(installCode) + " -eq 0 ] || exit " + strconv.Itoa(installCode) + "\n" +
 		"  printf '#!/bin/sh\\ncat %s\\n' '" + out + "' > \"$GOBIN/govulncheck\"\n" +
 		"  chmod +x \"$GOBIN/govulncheck\" ;;\n" +
-		"list) echo github.com/maximhq/bifrost/tools/vulngate ;;\n" +
+		"list) if [ \"$2\" = -m ]; then echo '{\"Path\": \"github.com/maximhq/bifrost/tools/vulngate\", \"Main\": true}'; else echo github.com/maximhq/bifrost/tools/vulngate; fi ;;\n" +
 		"esac\n"
 	if err := os.WriteFile(filepath.Join(dir, "go"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)

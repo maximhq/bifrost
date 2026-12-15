@@ -40,6 +40,8 @@ type options struct {
 	tags        string
 	packages    []string
 	scannerPath string
+	checkForks  bool
+	forks       func() ([]reachable, error) // upstream advisories of forked dependencies, gated with the scans
 }
 
 // scanner produces a govulncheck JSON report for one target.
@@ -68,6 +70,9 @@ func execute(args []string, now func() time.Time) error {
 		return err
 	}
 	defer cleanup()
+	if opts.checkForks {
+		opts.forks = liveForkCheck()
+	}
 	return run(opts, scan, liveLister(opts.packages), now)
 }
 
@@ -76,10 +81,11 @@ func execute(args []string, now func() time.Time) error {
 func parseArgs(args []string) (options, error) {
 	flags := flag.NewFlagSet("vulngate", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	report := flags.String("json", "", "check this saved govulncheck -format json report instead of running the scanner; go list still resolves the packages")
+	report := flags.String("json", "", "check this saved govulncheck -format json report instead of running the scanner; go list still resolves the packages and the fork check still runs")
 	allowFile := flags.String("allow", "", "file listing accepted advisories (required)")
 	arches := flags.String("goarch", "", "comma-separated GOARCH values to scan, one scan each (default: the environment's)")
 	tags := flags.String("tags", "", "comma-separated build tags the release is built with")
+	checkForks := flags.Bool("forks", true, "check forked dependencies against upstream advisories (one run per module graph is enough)")
 	scannerPath := flags.String("scanner", "", "installed govulncheck to run (default: install the pinned version)")
 	if err := flags.Parse(args); err != nil {
 		return options{}, err
@@ -87,7 +93,7 @@ func parseArgs(args []string) (options, error) {
 	if *allowFile == "" {
 		return options{}, errors.New("-allow is required: name the allow file of the product being released")
 	}
-	opts := options{reportFile: *report, allowFile: *allowFile, tags: *tags, packages: flags.Args(), scannerPath: *scannerPath}
+	opts := options{reportFile: *report, allowFile: *allowFile, tags: *tags, packages: flags.Args(), scannerPath: *scannerPath, checkForks: *checkForks}
 	for _, pattern := range opts.packages {
 		if strings.HasPrefix(pattern, "-") {
 			return options{}, fmt.Errorf("%s: flags must come before the packages", pattern)
@@ -162,6 +168,13 @@ func run(opts options, scan scanner, list lister, now func() time.Time) error {
 		}
 		fmt.Printf("vulngate: scanned %s (%d root packages): %d reachable advisories\n", targetLabel(tgt), len(roots), len(items))
 		found = append(found, items...)
+	}
+	if opts.forks != nil {
+		forked, err := opts.forks()
+		if err != nil {
+			return fmt.Errorf("check forked dependencies: %w", err)
+		}
+		found = append(found, forked...)
 	}
 	return decide(opts, found, now)
 }
