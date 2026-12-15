@@ -200271,7 +200271,7 @@
           }
         },
         {
-          "name": "154.11 a slow provider's models listing follows its own list_models_timeout_in_seconds, and a provider past it is reported (list models timeout)",
+          "name": "154.11 a slow provider's models listing follows its own list_models_timeout_in_seconds, and a provider past it is reported (list models timeout) - openai upstream-ok - #11288",
           "event": [
             {
               "listen": "prerequest",
