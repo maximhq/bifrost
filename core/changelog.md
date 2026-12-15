@@ -1,3 +1,4 @@
+- [fix]: retry - a 503/5xx `billing_service_error` is classed as per-key quota, so the key is excluded and the next key in the pool is tried instead of retrying the same key (#11287) [@ronaksingh27](https://github.com/ronaksingh27)
 - fix: vLLM - share the configured model and alias check between routing and model listing
 - [fix]: bedrock - PartiallyCompleted batch jobs report completed, unreached records count as failed [@kasyap1234](https://github.com/kasyap1234)
 - fix: agent - the A2A get-push-config operation reads push configuration metadata only, without callback secrets
