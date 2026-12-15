@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -2063,6 +2064,23 @@ func TestHeldCommentaryCountsAsFirstTokenOutput(t *testing.T) {
 		assertWithheld(t, got[len(startup)], "Hello")
 	})
 
+	t.Run("every held delta carries the same output mark map", func(t *testing.T) {
+		second := *commentaryDelta
+		second.Delta = schemas.Ptr(" world")
+		events := append(append([]*schemas.BifrostResponsesStreamResponse{}, startup...), commentaryDelta, &second)
+		got := convert(t, events)
+		require.Len(t, got, len(events))
+		first := got[len(startup)]
+		assert.Equal(t, true, first.ExtraParams[heldStreamOutputParam], "first held delta must carry the output mark")
+		assert.False(t, azure.IsStreamPreamble(&schemas.BifrostStreamChunk{BifrostChatResponse: first}))
+		mark := first.ExtraParams
+		for _, chunk := range got[len(startup)+1:] {
+			assert.Equal(t, true, chunk.ExtraParams[heldStreamOutputParam], "every held delta must carry the output mark, so skipping an earlier chunk with SkipStream leaves the stream marked")
+			assert.False(t, azure.IsStreamPreamble(&schemas.BifrostStreamChunk{BifrostChatResponse: chunk}))
+			assert.Equal(t, reflect.ValueOf(mark).Pointer(), reflect.ValueOf(chunk.ExtraParams).Pointer(), "every held delta must share the stream's single mark map")
+		}
+	})
+
 	t.Run("matching final_answer prefix is output while its text stays held", func(t *testing.T) {
 		events := append(append([]*schemas.BifrostResponsesStreamResponse{}, startup...),
 			commentaryDelta,
@@ -2079,7 +2097,18 @@ func TestHeldCommentaryCountsAsFirstTokenOutput(t *testing.T) {
 		)
 		got := convert(t, events)
 		require.Len(t, got, len(events))
-		assertWithheld(t, got[len(events)-1], "Hel")
+		// The held commentary delta and the held final_answer prefix delta carry
+		// the stream's shared mark map.
+		assertWithheld(t, got[len(startup)], "Hello")
+		last := got[len(events)-1]
+		assert.Equal(t, true, last.ExtraParams[heldStreamOutputParam])
+		assert.False(t, azure.IsStreamPreamble(&schemas.BifrostStreamChunk{BifrostChatResponse: last}))
+		assert.Equal(t, reflect.ValueOf(got[len(startup)].ExtraParams).Pointer(), reflect.ValueOf(last.ExtraParams).Pointer(), "the final_answer prefix delta must share the commentary delta's mark map")
+		require.NotEmpty(t, last.Choices)
+		if c := last.Choices[0]; c.ChatStreamResponseChoice != nil && c.ChatStreamResponseChoice.Delta != nil && c.ChatStreamResponseChoice.Delta.Content != nil {
+			t.Fatalf("withheld final text leaked onto the chunk: %q", *c.ChatStreamResponseChoice.Delta.Content)
+		}
+		assert.Nil(t, last.Choices[0].LogProbs, "withheld final logprobs must stay off the chunk")
 		// The commentary that opened the comparison is still held, not sent ahead of the prefix.
 		for _, chunk := range got {
 			for _, choice := range chunk.Choices {

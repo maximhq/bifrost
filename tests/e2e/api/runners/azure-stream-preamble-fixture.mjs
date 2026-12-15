@@ -49,10 +49,14 @@ const openaiResponsesFailure = [
 // a phase "final_answer" message carrying the same text; the chat conversion
 // must send that text once. With fixture-scenario: tool-call the commentary
 // precedes a function call instead, and its text must survive as reply content.
+// With fixture-scenario: diverge the final_answer differs from the commentary,
+// and the converted stream must emit the preamble first, then the final text.
 // Bifrost forwards x-bf-eh-fixture-scenario as fixture-scenario.
 const codexText = "The capital of France is Paris.";
 const codexDeltas = ["The capital ", "of France is Paris."];
 const codexPreamble = "Let me check the weather.";
+const codexDivergeText = "It is sunny in Paris.";
+const codexDivergeDeltas = ["It is sunny ", "in Paris."];
 
 const codexMessageEvents = (seq, outputIndex, id, phase, deltas) => {
 	const text = deltas.join("");
@@ -73,11 +77,11 @@ const codexStream = (scenario) => {
 		'{"type":"response.in_progress","sequence_number":1,"response":{"id":"resp-codex-phase","object":"response","status":"in_progress","model":"gpt-5.3-codex","output":[]}}',
 	];
 	let seq = 2;
-	const commentary = codexMessageEvents(seq, 0, "msg_commentary", "commentary", scenario === "tool-call" ? [codexPreamble] : codexDeltas);
+	const commentary = codexMessageEvents(seq, 0, "msg_commentary", "commentary", scenario === "tool-call" || scenario === "diverge" ? [codexPreamble] : codexDeltas);
 	seq += commentary.length;
 	events.push(...commentary);
 	const output = [
-		{ id: "msg_commentary", type: "message", role: "assistant", status: "completed", phase: "commentary", content: [{ type: "output_text", text: scenario === "tool-call" ? codexPreamble : codexText, annotations: [] }] },
+		{ id: "msg_commentary", type: "message", role: "assistant", status: "completed", phase: "commentary", content: [{ type: "output_text", text: scenario === "tool-call" || scenario === "diverge" ? codexPreamble : codexText, annotations: [] }] },
 	];
 	if (scenario === "tool-call") {
 		const callEvents = [
@@ -89,10 +93,11 @@ const codexStream = (scenario) => {
 		events.push(...callEvents.map((event) => JSON.stringify({ ...event, sequence_number: seq++ })));
 		output.push({ id: "fc_1", type: "function_call", status: "completed", call_id: "call_weather", name: "get_weather", arguments: '{"city":"Paris"}' });
 	} else {
-		const finalAnswer = codexMessageEvents(seq, 1, "msg_final", "final_answer", codexDeltas);
+		const diverge = scenario === "diverge";
+		const finalAnswer = codexMessageEvents(seq, 1, "msg_final", "final_answer", diverge ? codexDivergeDeltas : codexDeltas);
 		seq += finalAnswer.length;
 		events.push(...finalAnswer);
-		output.push({ id: "msg_final", type: "message", role: "assistant", status: "completed", phase: "final_answer", content: [{ type: "output_text", text: codexText, annotations: [] }] });
+		output.push({ id: "msg_final", type: "message", role: "assistant", status: "completed", phase: "final_answer", content: [{ type: "output_text", text: diverge ? codexDivergeText : codexText, annotations: [] }] });
 	}
 	events.push(JSON.stringify({
 		type: "response.completed",

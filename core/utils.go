@@ -984,9 +984,10 @@ func isPromptOptionalVideoEditType(t *string) bool {
 func wrapConvertedStreamPostHookRunner(postHookRunner schemas.PostHookRunner, targetType schemas.RequestType) schemas.PostHookRunner {
 	roleSent := false
 	var identity chatStreamIdentity
-	var streamedInput map[string]struct{} // custom calls whose input arrived as deltas
-	var toolIndexes map[int]uint16        // chat tool call index by Responses output index
-	var commentary *commentaryHold        // phase "commentary" text awaiting the next item
+	var streamedInput map[string]struct{}     // custom calls whose input arrived as deltas
+	var toolIndexes map[int]uint16            // chat tool call index by Responses output index
+	var commentary *commentaryHold            // phase "commentary" text awaiting the next item
+	var heldOutputMark map[string]interface{} // created once, lazily, and shared by every held delta of this stream
 	return func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 		if result != nil {
 			switch targetType {
@@ -1003,7 +1004,7 @@ func wrapConvertedStreamPostHookRunner(postHookRunner schemas.PostHookRunner, ta
 				if event := result.ResponsesStreamResponse; event != nil {
 					event, streamedInput = customInputAsDelta(event, streamedInput)
 					if converted := event.ToBifrostChatResponse(); converted != nil {
-						commentary = holdCommentaryText(converted, event, commentary)
+						commentary = holdCommentaryText(converted, event, commentary, &heldOutputMark)
 						toolIndexes = setChatToolCallIndex(converted, event, toolIndexes)
 						roleSent = setAssistantRoleOnce(converted, roleSent)
 						identity.apply(converted)
@@ -1079,7 +1080,7 @@ type commentaryHold struct {
 // start of the commentary and the rest never arrived. Any other next item, or
 // the end of the stream on the commentary, writes the held commentary on that
 // chunk. A message without a phase is left untouched.
-func holdCommentaryText(chunk *schemas.BifrostChatResponse, event *schemas.BifrostResponsesStreamResponse, hold *commentaryHold) *commentaryHold {
+func holdCommentaryText(chunk *schemas.BifrostChatResponse, event *schemas.BifrostResponsesStreamResponse, hold *commentaryHold, heldOutputMark *map[string]interface{}) *commentaryHold {
 	switch event.Type {
 	case schemas.ResponsesStreamResponseTypeOutputItemAdded:
 		if hold != nil && hold.comparing {
@@ -1108,7 +1109,7 @@ func holdCommentaryText(chunk *schemas.BifrostChatResponse, event *schemas.Bifro
 		}
 		if hold.comparing {
 			if finalOwnsDelta(hold, event) {
-				hold = compareFinalDelta(chunk, hold, event)
+				hold = compareFinalDelta(chunk, hold, event, heldOutputMark)
 			}
 			break
 		}
@@ -1116,7 +1117,7 @@ func holdCommentaryText(chunk *schemas.BifrostChatResponse, event *schemas.Bifro
 			if event.Delta != nil {
 				hold.text.WriteString(*event.Delta)
 			}
-			if lp := takeChatDeltaText(chunk); len(lp) > 0 {
+			if lp := takeChatDeltaText(chunk, heldOutputMark); len(lp) > 0 {
 				hold.logprobs = append(hold.logprobs, lp...)
 			}
 		}
@@ -1159,12 +1160,12 @@ func beginFinalComparison(hold *commentaryHold, event *schemas.BifrostResponsesS
 // once on this chunk, with the final text's own logprobs. Later final deltas
 // stream live. A delta that diverges before the commentary is consumed releases
 // the commentary and then the final text on this chunk.
-func compareFinalDelta(chunk *schemas.BifrostChatResponse, hold *commentaryHold, event *schemas.BifrostResponsesStreamResponse) *commentaryHold {
+func compareFinalDelta(chunk *schemas.BifrostChatResponse, hold *commentaryHold, event *schemas.BifrostResponsesStreamResponse, heldOutputMark *map[string]interface{}) *commentaryHold {
 	delta := ""
 	if event.Delta != nil {
 		delta = *event.Delta
 	}
-	if lp := takeChatDeltaText(chunk); len(lp) > 0 {
+	if lp := takeChatDeltaText(chunk, heldOutputMark); len(lp) > 0 {
 		hold.finalLogprobs = append(hold.finalLogprobs, lp...)
 	}
 	hold.finalText.WriteString(delta)
@@ -1223,8 +1224,11 @@ const heldStreamOutputParam = "held_output"
 
 // takeChatDeltaText removes the converted delta's text and returns its logprobs.
 // A delta that carried text or logprobs still counts as output after they move
-// into the hold.
-func takeChatDeltaText(chunk *schemas.BifrostChatResponse) []schemas.ContentLogProb {
+// into the hold. Every held delta carries the same per-stream mark map, created
+// on the first held delta: a plugin may skip the chunk that first carried the
+// mark with SkipStream, and the remaining deltas must still count as output for
+// the preamble check.
+func takeChatDeltaText(chunk *schemas.BifrostChatResponse, heldOutputMark *map[string]interface{}) []schemas.ContentLogProb {
 	if chunk == nil || len(chunk.Choices) == 0 {
 		return nil
 	}
@@ -1242,19 +1246,22 @@ func takeChatDeltaText(chunk *schemas.BifrostChatResponse) []schemas.ContentLogP
 		choice.Delta.Content = nil
 	}
 	if countsAsOutput {
-		noteHeldStreamOutput(chunk)
+		noteHeldStreamOutput(chunk, heldOutputMark)
 	}
 	return lp
 }
 
 // noteHeldStreamOutput marks chunk as output for the converted-stream startup
-// check without putting the withheld text back. A map that is already set is
-// already output for that check.
-func noteHeldStreamOutput(chunk *schemas.BifrostChatResponse) {
-	if len(chunk.ExtraParams) > 0 {
-		return
+// check without putting the withheld text back. The mark map is created once
+// per stream and assigned, not copied, to every held delta, so marking later
+// deltas allocates nothing. Nothing downstream writes to a response's
+// ExtraParams, so sharing the map across chunks cannot leak a mutation from
+// one chunk into another.
+func noteHeldStreamOutput(chunk *schemas.BifrostChatResponse, heldOutputMark *map[string]interface{}) {
+	if *heldOutputMark == nil {
+		*heldOutputMark = map[string]interface{}{heldStreamOutputParam: true}
 	}
-	chunk.ExtraParams = map[string]interface{}{heldStreamOutputParam: true}
+	chunk.ExtraParams = *heldOutputMark
 }
 
 func deliverCommentaryThenFinal(chunk *schemas.BifrostChatResponse, hold *commentaryHold) {
