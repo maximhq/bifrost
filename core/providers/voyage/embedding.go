@@ -128,28 +128,42 @@ func readEmbeddingOptions(name string, model voyageModel, params *schemas.Embedd
 	return opts, nil
 }
 
-// followRawBody makes the response decoding follow a raw request body, which is what Voyage answers:
-// encoding_format, output_dtype and input_type come from the body, not from the typed request, which a raw body
-// may not match. A body that is not available (large-payload passthrough) leaves the options as
-// they are.
-func (o *embeddingOptions) followRawBody(ctx *schemas.BifrostContext, body []byte) {
+// rawBodyOptions derives the response-decoding options (encoding_format/output_encoding,
+// output_dtype and input_type) from a raw request body without validating unused typed parameters.
+func rawBodyOptions(body []byte) *embeddingOptions {
+	opts := &embeddingOptions{dtypeRequested: schemas.EmbeddingEncodingFloat}
 	if len(body) == 0 {
-		return
+		return opts
 	}
-	if raw, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); !raw {
-		return
-	}
-	o.base64 = providerUtils.GetJSONField(body, "encoding_format").String() == schemas.EmbeddingEncodingBase64
-	o.dtypeRequested = schemas.EmbeddingEncodingFloat
+	opts.base64 = providerUtils.GetJSONField(body, "encoding_format").String() == schemas.EmbeddingEncodingBase64 ||
+		providerUtils.GetJSONField(body, "output_encoding").String() == schemas.EmbeddingEncodingBase64
 	switch dtype := providerUtils.GetJSONField(body, "output_dtype").String(); dtype {
 	case schemas.EmbeddingEncodingInt8, schemas.EmbeddingEncodingUint8, schemas.EmbeddingEncodingBinary, schemas.EmbeddingEncodingUbinary:
-		o.dtypeRequested = dtype
+		opts.dtypeRequested = dtype
 	}
-	o.inputType = nil
 	switch inputType := providerUtils.GetJSONField(body, "input_type").String(); inputType {
 	case inputTypeQuery, inputTypeDocument:
-		o.inputType = &inputType
+		opts.inputType = &inputType
 	}
+	return opts
+}
+
+// responseEmbeddingOptions returns the options needed to decode Voyage's reply.
+// When raw-body or large-payload passthrough mode selected the body sent to Voyage, options come
+// from that body (or default to float when no body is in memory) so unused typed parameters on
+// request.Params are not validated. Otherwise, the request converter validated request.Params.
+func responseEmbeddingOptions(ctx *schemas.BifrostContext, name string, model voyageModel, request *schemas.BifrostEmbeddingRequest, jsonBody []byte) (*embeddingOptions, *schemas.BifrostError) {
+	if providerUtils.IsLargePayloadPassthroughEnabled(ctx) {
+		return &embeddingOptions{dtypeRequested: schemas.EmbeddingEncodingFloat}, nil
+	}
+	if _, raw := providerUtils.CheckAndGetRawRequestBody(ctx, request); raw {
+		return rawBodyOptions(jsonBody), nil
+	}
+	opts, err := readEmbeddingOptions(name, model, request.Params)
+	if err != nil {
+		return nil, badRequest(err)
+	}
+	return opts, nil
 }
 
 // singleText returns the text of an input item that is exactly one text part: the only shape the

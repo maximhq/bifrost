@@ -533,6 +533,61 @@ func TestEmbeddingOutputEncodings(t *testing.T) {
 			t.Errorf("entry = %+v, want one flat vector and no chunks", got)
 		}
 	})
+	t.Run("raw body skips validation of unused typed parameters across all three embedding endpoints", func(t *testing.T) {
+		t.Parallel()
+		badTyped := &schemas.EmbeddingParameters{Dimensions: schemas.Ptr(768)}
+
+		t.Run("text", func(t *testing.T) {
+			t.Parallel()
+			s := newStub(t, http.StatusOK, `{"object":"list","data":[{"object":"embedding","embedding":[-3,4,127],"index":0}],"model":"voyage-4","usage":{"total_tokens":2}}`)
+			request := embeddingRequest("voyage-4", textInput("a"), badTyped)
+			request.RawRequestBody = []byte(`{"model":"voyage-4","input":["a"],"output_dimension":512,"output_dtype":"int8"}`)
+			rawCtx := ctx()
+			rawCtx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+			resp, bifrostErr := s.provider(t).Embedding(rawCtx, testKey, request)
+			if bifrostErr != nil {
+				t.Fatalf("Embedding: %v", bifrostErr.Error.Message)
+			}
+			if s.Body()["output_dimension"] != float64(512) {
+				t.Errorf("output_dimension = %v, want 512", s.Body()["output_dimension"])
+			}
+			if got := resp.Data[0]; got.EncodingFormat != schemas.EmbeddingEncodingInt8 || len(got.Embedding.EmbeddingInt8Array) != 3 {
+				t.Errorf("entry = %+v, want int8 vector", got)
+			}
+		})
+
+		t.Run("contextualized", func(t *testing.T) {
+			t.Parallel()
+			s := newStub(t, http.StatusOK, `{"object":"list","data":[{"object":"list","index":0,"data":[{"object":"embedding","embedding":[0.1,0.2],"index":0}]}],"model":"voyage-context-4","usage":{"total_tokens":2}}`)
+			request := embeddingRequest("voyage-context-4", textInput("q"), badTyped)
+			request.RawRequestBody = []byte(`{"model":"voyage-context-4","inputs":[["q"]],"input_type":"query","output_dimension":512}`)
+			rawCtx := ctx()
+			rawCtx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+			resp, bifrostErr := s.provider(t).Embedding(rawCtx, testKey, request)
+			if bifrostErr != nil {
+				t.Fatalf("Embedding: %v", bifrostErr.Error.Message)
+			}
+			if got := resp.Data[0]; len(got.Embedding.EmbeddingArray) != 2 || len(got.Chunks) != 0 {
+				t.Errorf("entry = %+v, want one flat vector and no chunks", got)
+			}
+		})
+
+		t.Run("multimodal", func(t *testing.T) {
+			t.Parallel()
+			s := newStub(t, http.StatusOK, `{"object":"list","data":[{"object":"embedding","embedding":"AAAA","index":0}],"model":"voyage-multimodal-3.5","usage":{"text_tokens":2,"image_pixels":0,"video_pixels":0,"total_tokens":2}}`)
+			request := embeddingRequest("voyage-multimodal-3.5", textInput("a"), badTyped)
+			request.RawRequestBody = []byte(`{"model":"voyage-multimodal-3.5","inputs":[{"content":[{"type":"text","text":"a"}]}],"output_dimension":512,"output_encoding":"base64"}`)
+			rawCtx := ctx()
+			rawCtx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+			resp, bifrostErr := s.provider(t).Embedding(rawCtx, testKey, request)
+			if bifrostErr != nil {
+				t.Fatalf("Embedding: %v", bifrostErr.Error.Message)
+			}
+			if got := resp.Data[0]; got.EncodingFormat != schemas.EmbeddingEncodingBase64 || got.Embedding.EmbeddingStr == nil || *got.Embedding.EmbeddingStr != "AAAA" {
+				t.Errorf("entry = %+v, want base64 vector AAAA", got)
+			}
+		})
+	})
 	t.Run("int8 vectors keep their dtype", func(t *testing.T) {
 		t.Parallel()
 		s := newStub(t, http.StatusOK, `{"object":"list","data":[{"object":"embedding","embedding":[-3,4,127],"index":0}],"model":"voyage-4","usage":{"total_tokens":2}}`)
