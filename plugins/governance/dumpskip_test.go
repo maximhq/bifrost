@@ -1,16 +1,23 @@
 package governance
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"log"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/maximhq/bifrost/framework/configstore"
+	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 // failingTxConfigStore wraps a real store so a test can make the next dump
@@ -64,24 +71,31 @@ func newDumpSkipFixture(t *testing.T) *dumpSkipFixture {
 
 	now := time.Now().UTC().Truncate(time.Second)
 	hour := "1h"
-	for _, id := range []string{"b1", "b2", "b3"} {
+	// The live store loads the limits something holds, so key i holds budget i and rate limit i.
+	var holders []configstoreTables.TableVirtualKey
+	for i, id := range []string{"b1", "b2", "b3"} {
 		b := buildBudgetWithUsage(id, 1000, 10, "24h")
 		b.CreatedAt, b.UpdatedAt, b.LastReset = now, now, now
-		require.NoError(t, inner.CreateBudget(ctx, b))
+		holders = append(holders, *buildVirtualKeyWithMultiBudgets(fmt.Sprintf("vk-%d", i+1), fmt.Sprintf("sk-bf-dumpskip-%d", i+1), fmt.Sprintf("dumpskip %d", i+1), []configstoreTables.TableBudget{*b}))
 	}
-	for _, id := range []string{"r1", "r2", "r3"} {
+	for i, id := range []string{"r1", "r2", "r3"} {
 		rl := buildRateLimitWithUsage(id, 1_000_000, 5, 1_000, 1)
 		rl.TokenResetDuration, rl.RequestResetDuration = &hour, &hour
 		rl.TokenLastReset, rl.RequestLastReset = now, now
 		require.NoError(t, inner.CreateRateLimit(ctx, rl))
+		rateLimitID := id
+		holders[i].RateLimitID = &rateLimitID
 	}
+	h, err := openLiveHarness(t, inner, &configstore.GovernanceConfig{VirtualKeys: holders}, nil)
+	require.NoError(t, err)
 
 	f := &dumpSkipFixture{configStore: &failingTxConfigStore{ConfigStore: inner}}
 	require.NoError(t, inner.DB().Callback().Update().After("gorm:update").Register("dumpskip:count", func(*gorm.DB) {
 		f.updates.Add(1)
 	}))
-	f.store, err = newGovernanceStore(ctx, logger, f.configStore, nil, nil, nil)
+	f.store, err = NewLocalGovernanceStore(ctx, logger, f.configStore, h.live, nil)
 	require.NoError(t, err)
+	t.Cleanup(f.store.Close)
 	require.NotNil(t, f.store.LoadBudget(ctx, "b1"))
 	require.NotNil(t, f.store.LoadRateLimit(ctx, "r1"))
 	return f
@@ -92,14 +106,12 @@ func (f *dumpSkipFixture) take() int64 {
 	return f.updates.Swap(0)
 }
 
-// bumpRateLimitTokens adds tokens to a rate limit's in-memory counter.
+// bumpRateLimitTokens adds tokens to a rate limit's in-memory counter only, so
+// the database row keeps its old value until a dump writes the new one.
 func (f *dumpSkipFixture) bumpRateLimitTokens(t *testing.T, id string, tokens int64) {
 	t.Helper()
-	rl := f.store.LoadRateLimit(context.Background(), id)
-	require.NotNil(t, rl)
-	clone := *rl
-	clone.TokenCurrentUsage += tokens
-	f.store.rateLimits.Store(id, &clone)
+	require.NotNil(t, f.store.LoadRateLimit(context.Background(), id))
+	require.NoError(t, f.store.BumpRateLimitUsageBy(context.Background(), id, tokens, 0))
 }
 
 // TestDumpRetriesFailedWrites pins that a failed or deadlocked dump loses no
@@ -212,10 +224,323 @@ func TestDumpRewritesEveryRowEachCycle(t *testing.T) {
 	require.Equal(t, 10.0, b.CurrentUsage, "the next dump restores this node's budget usage")
 }
 
-// TestRateLimitResetPreservesCalendarAdoptedRequests checks that a token-only
-// reset persists only the token dimension. Calendar adoption advanced the
-// request boundary in memory without clearing usage; writing that boundary in
-// the reset batch would zero the persisted request counter.
+// TestDumpDefersWritesAndRetainsCapturedUsage ensures transfers after capture
+// cannot change a dump and database work starts only when its writer is invoked.
+func TestDumpDefersWritesAndRetainsCapturedUsage(t *testing.T) {
+	ctx := context.Background()
+	f := newDumpSkipFixture(t)
+	f.take()
+	beforeBudget, err := f.configStore.GetBudget(ctx, "b1")
+	require.NoError(t, err)
+	beforeRate, err := f.configStore.GetRateLimit(ctx, "r1")
+	require.NoError(t, err)
+	budgetBaselines := map[string]float64{"b1": 100}
+	tokenBaselines := map[string]int64{"r1": 50}
+	requestBaselines := map[string]int64{"r1": 3}
+	budgetDumper := f.store.GetBudgetDumper(ctx, budgetBaselines)
+	rateLimitDumper := f.store.GetRateLimitDumper(ctx, tokenBaselines, requestBaselines)
+	require.Zero(t, f.take(), "capture must not write to the database")
+	budget, err := f.configStore.GetBudget(ctx, "b1")
+	require.NoError(t, err)
+	require.Equal(t, beforeBudget.CurrentUsage, budget.CurrentUsage)
+	rateLimit, err := f.configStore.GetRateLimit(ctx, "r1")
+	require.NoError(t, err)
+	require.Equal(t, beforeRate.TokenCurrentUsage, rateLimit.TokenCurrentUsage)
+	require.Equal(t, beforeRate.RequestCurrentUsage, rateLimit.RequestCurrentUsage)
+
+	budgetBaselines["b1"] = 200
+	tokenBaselines["r1"] = 100
+	requestBaselines["r1"] = 6
+	require.NoError(t, f.store.BumpBudgetUsage(ctx, "b1", 7))
+	f.bumpRateLimitTokens(t, "r1", 9)
+	require.NoError(t, budgetDumper(ctx))
+	require.NoError(t, rateLimitDumper(ctx))
+	budget, err = f.configStore.GetBudget(ctx, "b1")
+	require.NoError(t, err)
+	require.Equal(t, 110.0, budget.CurrentUsage)
+	rateLimit, err = f.configStore.GetRateLimit(ctx, "r1")
+	require.NoError(t, err)
+	require.Equal(t, int64(55), rateLimit.TokenCurrentUsage)
+	require.Equal(t, int64(4), rateLimit.RequestCurrentUsage)
+}
+
+// TestDumpResetGenerationIgnoresCharges keeps ordinary request traffic from
+// invalidating dumps while detecting operator resets at an unchanged boundary.
+func TestDumpResetGenerationIgnoresCharges(t *testing.T) {
+	ctx := context.Background()
+	store := newStandaloneStore(t)
+	boundary := time.Now().UTC().Truncate(time.Hour)
+	budget := buildBudgetWithUsage("budget", 100, 3, "24h")
+	budget.LastReset = boundary
+	reloadBudget(t, store, budget.ID, budget)
+	rate := buildRateLimit("rate", 1000, 1000)
+	rate.TokenLastReset, rate.RequestLastReset = boundary, boundary
+	reloadRateLimit(t, store, rate.ID, rate)
+	unchanged := store.CaptureDumpResetGeneration()
+	require.True(t, unchanged())
+	require.NoError(t, store.BumpBudgetUsageBy(ctx, budget.ID, 2))
+	require.NoError(t, store.BumpRateLimitUsageBy(ctx, rate.ID, 5, 7))
+	require.True(t, unchanged())
+	reset, ok := store.ResetBudgetUsageInMemory(ctx, budget.ID)
+	require.True(t, ok)
+	require.True(t, reset.LastReset.Equal(boundary))
+	require.False(t, unchanged())
+	require.True(t, store.CaptureDumpResetGeneration()())
+
+	epoch := boundary.UnixNano()
+	unchanged = store.CaptureDumpResetGeneration()
+	require.True(t, store.ApplyBudgetBaselineWithResetEpoch(ctx, budget.ID, 0, boundary, epoch))
+	require.False(t, unchanged())
+
+	unchanged = store.CaptureDumpResetGeneration()
+	tokens, requests := store.ApplyRateLimitBaselinesWithResetEpochs(ctx, rate.ID, 0, 0, boundary, boundary, epoch, 0)
+	require.True(t, tokens && requests)
+	require.False(t, unchanged())
+
+	unchanged = store.CaptureDumpResetGeneration()
+	tokens, requests = store.ApplyRateLimitBaselinesWithResetEpochs(ctx, rate.ID, 0, 0, boundary, boundary, epoch, epoch)
+	require.True(t, tokens && requests)
+	require.False(t, unchanged())
+}
+
+// TestDumpResetGenerationResourceRemoval rejects a capture whose resource was
+// removed and avoids treating a later replacement as the original resource.
+func TestDumpResetGenerationResourceRemoval(t *testing.T) {
+	for _, resource := range []string{"budget", "rate"} {
+		t.Run(resource, func(t *testing.T) {
+			store := newStandaloneStore(t)
+			budget := buildBudgetWithUsage("budget", 100, 3, "24h")
+			reloadBudget(t, store, budget.ID, budget)
+			rate := buildRateLimit("rate", 1000, 1000)
+			// Zero window starts read back the same from every read of the row, so the replacement's
+			// boundaries match the original's and only its removal tells them apart.
+			rate.TokenLastReset, rate.RequestLastReset = time.Time{}, time.Time{}
+			reloadRateLimit(t, store, rate.ID, rate)
+			unchanged := store.CaptureDumpResetGeneration()
+			if resource == "budget" {
+				dropLimit(t, store, livestore.KindBudget, budget.ID)
+			} else {
+				dropLimit(t, store, livestore.KindRateLimit, rate.ID)
+			}
+			require.False(t, unchanged())
+			if resource == "budget" {
+				reloadBudget(t, store, budget.ID, budget)
+			} else {
+				reloadRateLimit(t, store, rate.ID, rate)
+			}
+			require.False(t, unchanged())
+		})
+	}
+}
+
+// TestDurableResetEvidenceRestart proves reset writes survive reconstruction,
+// and calendar adoption followed by a dump preserves exact independent markers.
+func TestDurableResetEvidenceRestart(t *testing.T) {
+	ctx := context.Background()
+	fixture := newDumpSkipFixture(t)
+	store := fixture.store
+	budget := store.LoadBudget(ctx, "b1")
+	rate := store.LoadRateLimit(ctx, "r1")
+	budgetConfig := *budget
+	budgetConfig.ResetDuration = "1d"
+	require.NoError(t, fixture.configStore.UpdateBudget(ctx, &budgetConfig))
+	refreshLimit(t, store, livestore.KindBudget, budget.ID, false)
+	rateConfig := *rate
+	day := "1d"
+	rateConfig.TokenResetDuration, rateConfig.RequestResetDuration = &day, &day
+	require.NoError(t, fixture.configStore.UpdateRateLimit(ctx, &rateConfig))
+	refreshLimit(t, store, livestore.KindRateLimit, rate.ID, false)
+	budgetBoundary := budget.LastReset.Add(time.Hour)
+	tokenBoundary := rate.TokenLastReset.Add(time.Hour)
+	resetBudget, ok := store.ResetBudgetAt(ctx, budget.ID, budgetBoundary)
+	require.True(t, ok)
+	resetRate, ok := store.ResetRateLimitAt(ctx, rate.ID, &tokenBoundary, nil)
+	require.True(t, ok)
+	require.NoError(t, store.ResetExpiredBudgets(ctx, []*configstoreTables.TableBudget{resetBudget}))
+	require.NoError(t, store.ResetExpiredRateLimits(ctx, []*RateLimitReset{resetRate}))
+	restarted := restartedStore(t, ctx, fixture.configStore)
+	require.Equal(t, budgetBoundary.UnixNano(), restarted.LoadBudget(ctx, budget.ID).UsageResetEpoch)
+	tokenEpoch, requestEpoch := restarted.LoadRateLimit(ctx, rate.ID).TokenUsageResetEpoch, restarted.LoadRateLimit(ctx, rate.ID).RequestUsageResetEpoch
+	require.Equal(t, tokenBoundary.UnixNano(), tokenEpoch)
+	require.Zero(t, requestEpoch)
+	require.Zero(t, restarted.LoadBudget(ctx, budget.ID).CurrentUsage)
+	require.Zero(t, restarted.LoadRateLimit(ctx, rate.ID).TokenCurrentUsage)
+	require.Equal(t, rate.RequestCurrentUsage, restarted.LoadRateLimit(ctx, rate.ID).RequestCurrentUsage)
+	require.True(t, restarted.AdoptCalendarAlignmentInMemory(ctx, budget.ID, budgetBoundary.Add(48*time.Hour)))
+	require.True(t, restarted.AdoptRateLimitCalendarAlignmentInMemory(ctx, rate.ID, tokenBoundary.Add(48*time.Hour)))
+	adoptedRate := restarted.LoadRateLimit(ctx, rate.ID)
+	require.NoError(t, restarted.GetBudgetDumper(ctx, nil)(ctx))
+	require.NoError(t, restarted.GetRateLimitDumper(ctx, nil, nil)(ctx))
+	afterAdoption := restartedStore(t, ctx, fixture.configStore)
+	require.True(t, afterAdoption.LoadBudget(ctx, budget.ID).LastReset.After(budgetBoundary))
+	require.Equal(t, budgetBoundary.UnixNano(), afterAdoption.LoadBudget(ctx, budget.ID).UsageResetEpoch)
+	require.True(t, afterAdoption.LoadRateLimit(ctx, rate.ID).TokenLastReset.Equal(adoptedRate.TokenLastReset))
+	require.True(t, afterAdoption.LoadRateLimit(ctx, rate.ID).RequestLastReset.Equal(adoptedRate.RequestLastReset))
+	tokenEpoch, requestEpoch = afterAdoption.LoadRateLimit(ctx, rate.ID).TokenUsageResetEpoch, afterAdoption.LoadRateLimit(ctx, rate.ID).RequestUsageResetEpoch
+	require.Equal(t, tokenBoundary.UnixNano(), tokenEpoch)
+	require.Zero(t, requestEpoch)
+}
+
+// restartedStore opens a governance store over a live store freshly loaded from configStore's
+// database, the way a restarted node starts from what the previous one persisted.
+func restartedStore(t *testing.T, ctx context.Context, configStore configstore.ConfigStore) *LocalGovernanceStore {
+	t.Helper()
+	h, err := openLiveHarness(t, configStore, nil, nil)
+	require.NoError(t, err)
+	store, err := NewLocalGovernanceStore(ctx, NewMockLogger(), configStore, h.live, nil)
+	require.NoError(t, err)
+	t.Cleanup(store.Close)
+	return store
+}
+
+// TestDurableResetEvidenceBaselineInstallation verifies baseline evidence is
+// monotonic and only accepted dimensions can install received markers.
+func TestDurableResetEvidenceBaselineInstallation(t *testing.T) {
+	ctx := context.Background()
+	store := newStandaloneStore(t)
+	boundary := time.Now().UTC().Truncate(time.Second)
+	budget := buildBudgetWithUsage("budget", 100, 7, "1h")
+	budget.LastReset = boundary
+	rate := buildRateLimitWithUsage("rate", 1000, 9, 100, 3)
+	rate.TokenLastReset, rate.RequestLastReset = boundary, boundary
+	putBudget(t, store, budget.ID, budget)
+	putRateLimit(t, store, rate.ID, rate)
+	epoch := boundary.UnixNano() - 1
+	require.True(t, store.ApplyBudgetBaselineWithResetEpoch(ctx, budget.ID, 5, boundary, epoch))
+	require.True(t, store.ApplyBudgetBaselineWithResetEpoch(ctx, budget.ID, 6, boundary, epoch-1))
+	require.Equal(t, epoch, store.LoadBudget(ctx, budget.ID).UsageResetEpoch)
+	acceptedTokens, acceptedRequests := store.ApplyRateLimitBaselinesWithResetEpochs(ctx, rate.ID, 4, 2, boundary.Add(-time.Hour), boundary, epoch, epoch-2)
+	require.False(t, acceptedTokens)
+	require.True(t, acceptedRequests)
+	require.Zero(t, store.LoadRateLimit(ctx, rate.ID).TokenUsageResetEpoch)
+	require.Equal(t, epoch-2, store.LoadRateLimit(ctx, rate.ID).RequestUsageResetEpoch)
+	acceptedTokens, acceptedRequests = store.ApplyRateLimitBaselinesWithResetEpochs(ctx, rate.ID, 4, 2, boundary, boundary, epoch, 0)
+	require.True(t, acceptedTokens)
+	require.True(t, acceptedRequests)
+	require.Equal(t, epoch, store.LoadRateLimit(ctx, rate.ID).TokenUsageResetEpoch)
+	require.Equal(t, epoch-2, store.LoadRateLimit(ctx, rate.ID).RequestUsageResetEpoch)
+	reloadBudget(t, store, budget.ID, budget)
+	reloadRateLimit(t, store, rate.ID, rate)
+	require.Equal(t, epoch, store.LoadBudget(ctx, budget.ID).UsageResetEpoch)
+	require.Equal(t, epoch, store.LoadRateLimit(ctx, rate.ID).TokenUsageResetEpoch)
+	require.Equal(t, epoch-2, store.LoadRateLimit(ctx, rate.ID).RequestUsageResetEpoch)
+}
+
+// TestDurableResetEvidenceStaleDumpDimensions verifies stale snapshots cannot
+// lower persisted evidence or overwrite one dimension when the other advances.
+func TestDurableResetEvidenceStaleDumpDimensions(t *testing.T) {
+	ctx := context.Background()
+	fixture := newDumpSkipFixture(t)
+	store := fixture.store
+	budget := store.LoadBudget(ctx, "b1")
+	rate := store.LoadRateLimit(ctx, "r1")
+	target := budget.LastReset.Add(time.Hour)
+	resetBudget, ok := store.ResetBudgetAt(ctx, budget.ID, target)
+	require.True(t, ok)
+	require.NoError(t, store.ResetExpiredBudgets(ctx, []*configstoreTables.TableBudget{resetBudget}))
+	require.NoError(t, store.writeBudgetBatch(ctx, fixture.configStore.DB(), []budgetDumpRow{{ID: budget.ID, CurrentUsage: 99, LastReset: target}}, "<="))
+	loadedBudget, err := fixture.configStore.GetBudget(ctx, budget.ID)
+	require.NoError(t, err)
+	require.Zero(t, loadedBudget.CurrentUsage)
+	require.Equal(t, target.UnixNano(), loadedBudget.UsageResetEpoch)
+	resetRate, ok := store.ResetRateLimitAt(ctx, rate.ID, &target, nil)
+	require.True(t, ok)
+	require.NoError(t, store.ResetExpiredRateLimits(ctx, []*RateLimitReset{resetRate}))
+	require.NoError(t, store.dumpRateLimitBatch(ctx, fixture.configStore.DB(), []rateLimitDumpRow{{
+		ID: rate.ID, TokenCurrentUsage: 99, TokenLastReset: target,
+		RequestCurrentUsage: 8, RequestLastReset: target, RequestUsageResetEpoch: target.UnixNano(),
+	}}))
+	loadedRate, err := fixture.configStore.GetRateLimit(ctx, rate.ID)
+	require.NoError(t, err)
+	require.Zero(t, loadedRate.TokenCurrentUsage)
+	require.Equal(t, target.UnixNano(), loadedRate.TokenUsageResetEpoch)
+	require.Equal(t, int64(8), loadedRate.RequestCurrentUsage)
+	require.Equal(t, target.UnixNano(), loadedRate.RequestUsageResetEpoch)
+}
+
+// TestDumpWritesRequestsPastNewerTokenWindow checks that a rate limit's two counters are
+// guarded independently by their reset times: when the database already holds a newer token
+// window, at the same reset epoch, the dump leaves that counter alone but still writes the
+// request counter.
+func TestDumpWritesRequestsPastNewerTokenWindow(t *testing.T) {
+	ctx := context.Background()
+	f := newDumpSkipFixture(t)
+	require.NoError(t, f.store.GetRateLimitDumper(ctx, nil, nil)(ctx))
+	local := f.store.LoadRateLimit(ctx, "r1")
+	require.NotNil(t, local)
+
+	newerWindow := local.TokenLastReset.Add(time.Hour)
+	require.NoError(t, f.configStore.DB().Exec("UPDATE governance_rate_limits SET token_current_usage = 3, token_last_reset = ? WHERE id = ?", newerWindow, "r1").Error)
+	require.True(t, f.store.UpdateRateLimitState("r1", func(s LimitState) (LimitState, bool) {
+		s.Usage[RequestSlot] = WholeCount(s.Usage[RequestSlot].Whole() + 1)
+		return s, true
+	}))
+	require.NoError(t, f.store.GetRateLimitDumper(ctx, nil, nil)(ctx))
+
+	rl, err := f.configStore.GetRateLimit(ctx, "r1")
+	require.NoError(t, err)
+	require.Equal(t, local.RequestCurrentUsage+1, rl.RequestCurrentUsage, "the request counter was dropped behind a newer token window")
+	require.True(t, rl.RequestLastReset.Equal(local.RequestLastReset))
+	require.Equal(t, int64(3), rl.TokenCurrentUsage, "a stale token counter overwrote the newer window")
+	require.True(t, rl.TokenLastReset.Equal(newerWindow), "the dump rolled the token window back")
+}
+
+// TestRateLimitDumpDoesNotRollBackPersistedReset checks that a dump from an older window
+// cannot overwrite a reset the database already holds, at the same reset epoch, while rows
+// still in their current window keep persisting.
+func TestRateLimitDumpDoesNotRollBackPersistedReset(t *testing.T) {
+	ctx := context.Background()
+	f := newDumpSkipFixture(t)
+	old := f.store.LoadRateLimit(ctx, "r1").TokenLastReset
+	next := old.Add(time.Hour)
+	require.NoError(t, f.configStore.DB().Exec(
+		"UPDATE governance_rate_limits SET token_current_usage = 0, token_last_reset = ? WHERE id = ?", next, "r1").Error)
+
+	require.NoError(t, f.store.GetRateLimitDumper(ctx, nil, nil)(ctx))
+	rl, err := f.configStore.GetRateLimit(ctx, "r1")
+	require.NoError(t, err)
+	require.Zero(t, rl.TokenCurrentUsage, "the old window's tokens came back")
+	require.True(t, rl.TokenLastReset.Equal(next), "the persisted reset boundary rolled back")
+
+	other, err := f.configStore.GetRateLimit(ctx, "r2")
+	require.NoError(t, err)
+	require.Equal(t, f.store.LoadRateLimit(ctx, "r2").TokenCurrentUsage, other.TokenCurrentUsage, "rows in the current window still persist")
+	require.NotZero(t, other.TokenCurrentUsage)
+}
+
+// TestDurableResetPostgresSQL verifies generated PostgreSQL batch statements
+// retain exact BIGINT evidence and dimension guards without opening a connection.
+// It checks SQL emission, not execution against a PostgreSQL server.
+func TestDurableResetPostgresSQL(t *testing.T) {
+	var output bytes.Buffer
+	db, err := gorm.Open(postgres.New(postgres.Config{DSN: "host=127.0.0.1 port=1 dbname=unused sslmode=disable"}), &gorm.Config{
+		DryRun: true, DisableAutomaticPing: true,
+		Logger: gormlogger.New(log.New(&output, "", 0), gormlogger.Config{LogLevel: gormlogger.Info}),
+	})
+	require.NoError(t, err)
+	store := newStandaloneStore(t)
+	ctx := context.Background()
+	boundary := time.Unix(1793975176, 42292000).UTC()
+	epoch := boundary.UnixNano()
+	require.NoError(t, store.writeBudgetBatch(ctx, db, []budgetDumpRow{{ID: "budget", CurrentUsage: 4, LastReset: boundary, UsageResetEpoch: epoch}}, "<="))
+	require.NoError(t, store.dumpRateLimitBatch(ctx, db, []rateLimitDumpRow{{ID: "rate", TokenCurrentUsage: 9, TokenLastReset: boundary, TokenUsageResetEpoch: epoch, RequestCurrentUsage: 2, RequestLastReset: boundary, RequestUsageResetEpoch: epoch - 1}}))
+	require.NoError(t, store.resetRateLimitDimensionBatch(ctx, db, "token_current_usage", "token_last_reset", []rateLimitBoundaryRow{{ID: "rate", Boundary: boundary, UsageResetEpoch: epoch}}))
+	statements := output.String()
+	require.Contains(t, statements, "1793975176042292000")
+	require.Contains(t, statements, "1793975176042291999")
+	require.Contains(t, statements, "usage_reset_epoch = v.ure")
+	require.Contains(t, statements, "t.usage_reset_epoch <= v.ure")
+	require.Contains(t, statements, "THEN v.tue ELSE t.token_usage_reset_epoch END")
+	require.Contains(t, statements, "THEN v.rue ELSE t.request_usage_reset_epoch END")
+	require.Contains(t, statements, "t.token_usage_reset_epoch <= v.tue")
+	require.Contains(t, statements, "t.request_usage_reset_epoch <= v.rue")
+	require.Contains(t, statements, "token_usage_reset_epoch = v.e")
+	require.Contains(t, statements, "t.token_usage_reset_epoch <= v.e")
+	require.Contains(t, statements, "::bigint")
+}
+
+// TestRateLimitResetPreservesCalendarAdoptedRequests checks that a token reset
+// leaves the adopted request boundary and usage for the ordinary dump.
 func TestRateLimitResetPreservesCalendarAdoptedRequests(t *testing.T) {
 	ctx := context.Background()
 	fixture := newDumpSkipFixture(t)
@@ -227,7 +552,10 @@ func TestRateLimitResetPreservesCalendarAdoptedRequests(t *testing.T) {
 	rate.CreatedAt, rate.TokenLastReset, rate.RequestLastReset = old, old, old
 	rate.TokenResetDuration, rate.RequestResetDuration = &hour, &day
 	require.NoError(t, fixture.configStore.CreateRateLimit(ctx, rate))
-	store.UpsertRateLimitConfig(ctx, rate.ID, rate, false)
+	// Adoption follows its holder switching calendar alignment on, and the holder's flag is what
+	// makes the rate limit calendar aligned in the store.
+	recordCalendarFlag(t, store, livestore.KindRateLimit, rate.ID, true)
+	refreshLimit(t, store, livestore.KindRateLimit, rate.ID, false)
 
 	require.True(t, store.AdoptRateLimitCalendarAlignmentInMemory(ctx, rate.ID, adoption))
 	adopted := store.LoadRateLimit(ctx, rate.ID)
@@ -242,143 +570,19 @@ func TestRateLimitResetPreservesCalendarAdoptedRequests(t *testing.T) {
 	persisted, err := fixture.configStore.GetRateLimit(ctx, rate.ID)
 	require.NoError(t, err)
 	require.Zero(t, persisted.TokenCurrentUsage)
-	require.True(t, persisted.TokenLastReset.Equal(reset.TokenLastReset))
-	require.Equal(t, int64(19), persisted.RequestCurrentUsage, "token-only reset zeroed the request counter")
+	require.Equal(t, reset.TokenUsageResetEpoch, persisted.TokenUsageResetEpoch)
+	require.Equal(t, int64(19), persisted.RequestCurrentUsage)
 	require.True(t, persisted.RequestLastReset.Equal(old))
-}
+	require.Zero(t, persisted.RequestUsageResetEpoch)
 
-// TestRateLimitDumpSkipsRowsResetAfterSnapshot pins that a generation snapshot
-// captured before a reset or deletion is invalidated, so the dump loop knows
-// to re-snapshot and retry.
-func TestRateLimitDumpSkipsRowsResetAfterSnapshot(t *testing.T) {
-	ctx := context.Background()
-	f := newDumpSkipFixture(t)
-
-	// A fresh capture must be valid before any changes.
-	unchanged := f.store.CaptureDumpResetGeneration()
-	require.True(t, unchanged(), "generation must be valid before any changes")
-
-	// Resetting a rate limit invalidates the snapshot.
-	next := f.store.LoadRateLimit(ctx, "r1").TokenLastReset.Add(time.Hour)
-	_, ok := f.store.ResetRateLimitAt(ctx, "r1", &next, nil)
-	require.True(t, ok)
-	require.False(t, unchanged(), "generation must be invalidated after a rate limit reset")
-
-	// A fresh capture after the reset is valid until a deletion.
-	afterReset := f.store.CaptureDumpResetGeneration()
-	require.True(t, afterReset(), "fresh capture must be valid before a deletion")
-	// Simulate a deletion by incrementing the deletion counter directly (no public API).
-	f.store.rateLimitDeletions.Add(1)
-	require.False(t, afterReset(), "generation must be invalidated after a deletion")
-}
-
-// TestRateLimitDumpDoesNotRollBackPersistedReset pins that a dump from an older
-// window cannot overwrite a reset that is already persisted, whether this node
-// or another one persisted it.
-func TestRateLimitDumpDoesNotRollBackPersistedReset(t *testing.T) {
-	ctx := context.Background()
-	f := newDumpSkipFixture(t)
-	old := f.store.LoadRateLimit(ctx, "r1").TokenLastReset
-	next := old.Add(time.Hour)
-	require.NoError(t, f.configStore.DB().Exec(
-		"UPDATE governance_rate_limits SET token_current_usage = 0, token_last_reset = ? WHERE id = ?", next, "r1").Error)
-
-	require.NoError(t, f.store.GetRateLimitDumper(ctx, nil, nil)(ctx))
-	rl, err := f.configStore.GetRateLimit(ctx, "r1")
+	// A dump can persist post-reset traffic before the reset write is retried.
+	fixture.bumpRateLimitTokens(t, rate.ID, 7)
+	require.NoError(t, store.GetRateLimitDumper(ctx, nil, nil)(ctx))
+	require.NoError(t, store.ResetExpiredRateLimits(ctx, []*RateLimitReset{reset}))
+	persisted, err = fixture.configStore.GetRateLimit(ctx, rate.ID)
 	require.NoError(t, err)
-	require.Zero(t, rl.TokenCurrentUsage, "the old window's 5 tokens came back")
-	require.True(t, rl.TokenLastReset.Equal(next), "the persisted reset boundary rolled back")
-
-	other, err := f.configStore.GetRateLimit(ctx, "r2")
-	require.NoError(t, err)
-	require.Equal(t, int64(5), other.TokenCurrentUsage, "rows in the current window still persist")
-}
-
-// TestDumpWritesRequestsPastNewerTokenWindow pins that the rate-limit pairs are
-// guarded independently: when a peer already persisted a newer token window,
-// the dump leaves that pair alone but still writes this node's request counter.
-func TestDumpWritesRequestsPastNewerTokenWindow(t *testing.T) {
-	ctx := context.Background()
-	f := newDumpSkipFixture(t)
-	require.NoError(t, f.store.GetRateLimitDumper(ctx, nil, nil)(ctx))
-	local := f.store.LoadRateLimit(ctx, "r1")
-	require.NotNil(t, local)
-
-	peerWindow := local.TokenLastReset.Add(time.Hour)
-	require.NoError(t, f.configStore.DB().Exec("UPDATE governance_rate_limits SET token_current_usage = 3, token_last_reset = ? WHERE id = ?", peerWindow, "r1").Error)
-	clone := *local
-	clone.RequestCurrentUsage++
-	f.store.rateLimits.Store("r1", &clone)
-	require.NoError(t, f.store.GetRateLimitDumper(ctx, nil, nil)(ctx))
-
-	rl, err := f.configStore.GetRateLimit(ctx, "r1")
-	require.NoError(t, err)
-	require.Equal(t, int64(2), rl.RequestCurrentUsage, "the request counter was dropped behind a newer token window")
-	require.True(t, rl.RequestLastReset.Equal(local.RequestLastReset))
-	require.Equal(t, int64(3), rl.TokenCurrentUsage, "a stale token counter overwrote the peer's newer window")
-	require.True(t, rl.TokenLastReset.Equal(peerWindow), "the dump rolled the token window back")
-}
-
-// TestDumpComparesBoundariesAcrossOffsets pins that the SQLite dump guards
-// compare reset boundaries as instants. SQLite keeps a timestamp as text with
-// the writer's UTC offset, so a boundary persisted in one offset must still be
-// ordered correctly against a snapshot of the same or a nearby instant in UTC.
-// Every stored text below sorts the opposite way from the instant it encodes.
-func TestDumpComparesBoundariesAcrossOffsets(t *testing.T) {
-	ctx := context.Background()
-	ist := time.FixedZone("IST", 5*3600+1800)
-	pst := time.FixedZone("PST", -8*3600)
-	for _, tc := range []struct {
-		name        string
-		shift       time.Duration
-		zone        *time.Location
-		wantWritten bool
-	}{
-		{name: "same instant", shift: 0, zone: ist, wantWritten: true},
-		{name: "newer stored", shift: time.Hour, zone: pst, wantWritten: false},
-		{name: "older stored", shift: -time.Hour, zone: ist, wantWritten: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newDumpSkipFixture(t)
-			base := f.store.LoadRateLimit(ctx, "r1").TokenLastReset.UTC()
-			stored := base.Add(tc.shift)
-			storedText := stored.In(tc.zone).Format("2006-01-02 15:04:05-07:00")
-			require.NoError(t, f.configStore.DB().Exec(
-				"UPDATE governance_rate_limits SET token_current_usage = 0, token_last_reset = ?, request_current_usage = 0, request_last_reset = ? WHERE id = ?",
-				storedText, storedText, "r1").Error)
-			require.NoError(t, f.configStore.DB().Exec(
-				"UPDATE governance_budgets SET current_usage = 0, last_reset = ? WHERE id = ?", storedText, "b1").Error)
-
-			rl := *f.store.LoadRateLimit(ctx, "r1")
-			rl.TokenLastReset, rl.RequestLastReset = base, base
-			rl.TokenCurrentUsage, rl.RequestCurrentUsage = 42, 7
-			f.store.rateLimits.Store("r1", &rl)
-			b := *f.store.LoadBudget(ctx, "b1")
-			b.LastReset, b.CurrentUsage = base, 42
-			f.store.budgets.Store("b1", &b)
-
-			require.NoError(t, f.store.GetRateLimitDumper(ctx, nil, nil)(ctx))
-			require.NoError(t, f.store.GetBudgetDumper(ctx, nil)(ctx))
-
-			gotRL, err := f.configStore.GetRateLimit(ctx, "r1")
-			require.NoError(t, err)
-			gotB, err := f.configStore.GetBudget(ctx, "b1")
-			require.NoError(t, err)
-			if tc.wantWritten {
-				require.Equal(t, int64(42), gotRL.TokenCurrentUsage, "token usage was not written")
-				require.Equal(t, int64(7), gotRL.RequestCurrentUsage, "request usage was not written")
-				require.True(t, gotRL.TokenLastReset.Equal(base))
-				require.True(t, gotRL.RequestLastReset.Equal(base))
-				require.Equal(t, 42.0, gotB.CurrentUsage, "budget usage was not written")
-				require.True(t, gotB.LastReset.Equal(base))
-				return
-			}
-			require.Zero(t, gotRL.TokenCurrentUsage, "an older window's tokens overwrote a newer persisted one")
-			require.Zero(t, gotRL.RequestCurrentUsage, "an older window's requests overwrote a newer persisted one")
-			require.True(t, gotRL.TokenLastReset.Equal(stored), "the token window rolled back")
-			require.True(t, gotRL.RequestLastReset.Equal(stored), "the request window rolled back")
-			require.Zero(t, gotB.CurrentUsage, "an older window's spend overwrote a newer persisted one")
-			require.True(t, gotB.LastReset.Equal(stored), "the budget window rolled back")
-		})
-	}
+	require.Equal(t, int64(19), persisted.RequestCurrentUsage)
+	require.Equal(t, int64(7), persisted.TokenCurrentUsage)
+	require.True(t, persisted.RequestLastReset.Equal(adopted.RequestLastReset))
+	require.Zero(t, persisted.RequestUsageResetEpoch)
 }

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/tidwall/gjson"
 )
 
 // The customer's tagged union: two object alternatives sharing a const discriminator.
@@ -244,5 +246,124 @@ func BenchmarkFlattenRootComposition(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestBoundRecursiveToolSchemaMaps(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, path, want string
+	}{
+		{
+			name:  "ordinary shared reference",
+			input: `{"$defs":{"A":{"type":"string"}},"properties":{"z":{"$ref":"#/$defs/A"},"a":{"$ref":"#/$defs/A"}}}`,
+		},
+		{
+			name:  "optional property recursion",
+			input: `{"$defs":{"A":{"type":"object","properties":{"child":{"$ref":"#/$defs/A"}}}},"properties":{"root":{"$ref":"#/$defs/A"}}}`,
+		},
+		{
+			name:  "literal ref in an example",
+			input: `{"examples":[{"$ref":"#/$defs/A"}],"$defs":{"A":{"additionalProperties":{"$ref":"#/$defs/A"}}}}`,
+		},
+		{
+			name:  "mutual recursion through legacy definitions with escaped names",
+			input: `{"properties":{"root":{"$ref":"#/definitions/A~1B"}},"definitions":{"A/B":{"anyOf":[{"type":"integer"},{"type":"object","additionalProperties":{"$ref":"#/definitions/C"}}]},"C":{"$ref":"#/definitions/A~1B"}}}`,
+			path:  "properties.root.anyOf.1.additionalProperties.anyOf.0.type", want: "integer",
+		},
+		{
+			name:  "annotated references",
+			input: `{"$defs":{"Filter":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/Filter","description":"nested"}}]}},"properties":{"filter":{"$ref":"#/$defs/Filter","description":"top"}}}`,
+			path:  "properties.filter.description", want: "top",
+		},
+		{
+			name:  "malformed reference in an unused definition",
+			input: `{"$defs":{"Bad":{"$ref":null},"R":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/R"}}]}},"properties":{"r":{"$ref":"#/$defs/R"}}}`,
+		},
+		{
+			name:  "pruning an anyOf reached through oneOf",
+			input: `{"$defs":{"A":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/A"}}]}},"properties":{"v":{"oneOf":[{"$ref":"#/$defs/A"},{"type":"object"}]}}}`,
+		},
+		{
+			name:  "integer beyond float64 precision",
+			input: `{"$defs":{"R":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/R"}}]}},"properties":{"id":{"const":9007199254740993},"r":{"$ref":"#/$defs/R"}}}`,
+		},
+		{
+			name:  "zod json value recursing through items and additionalProperties",
+			input: `{"$defs":{"__schema0":{"anyOf":[{"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"null"},{"type":"array","items":{"$ref":"#/$defs/__schema0"}},{"type":"object","propertyNames":{"type":"string"},"additionalProperties":{"$ref":"#/$defs/__schema0"}}]}},"properties":{"value":{"$ref":"#/$defs/__schema0"}},"required":["value"],"type":"object"}`,
+			path:  "properties.value.anyOf.5.additionalProperties.anyOf.0.type", want: "string",
+		},
+		{
+			name:  "recursion through items only",
+			input: `{"$defs":{"T":{"anyOf":[{"type":"string"},{"type":"array","items":{"$ref":"#/$defs/T"}}]}},"properties":{"t":{"$ref":"#/$defs/T"}}}`,
+		},
+		{
+			name:  "no finite alternative",
+			input: `{"properties":{"root":{"$ref":"#/$defs/A"}},"$defs":{"A":{"type":"object","additionalProperties":{"$ref":"#/$defs/A"}}}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := BoundRecursiveToolSchemaMaps([]byte(tc.input))
+			if tc.path == "" {
+				if string(out) != tc.input {
+					t.Fatalf("schema changed: %s", out)
+				}
+				return
+			}
+			if strings.Contains(string(out), `"$ref"`) {
+				t.Fatalf("schema still has a reference: %s", out)
+			}
+			if got := gjson.GetBytes(out, tc.path).String(); got != tc.want {
+				t.Fatalf("%s = %q, want %q", tc.path, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBoundRecursiveToolSchemaMapsBudget(t *testing.T) {
+	nested := strings.Repeat(`{"items":`, maxRecursiveToolSchemaDepth) + `{"type":"string"}` + strings.Repeat("}", maxRecursiveToolSchemaDepth)
+	raw := []byte(`{"properties":{"recursive":{"$ref":"#/$defs/R"},"large":` + nested + `},"$defs":{"R":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/R"}}]}}}`)
+	if out := BoundRecursiveToolSchemaMaps(raw); string(out) != string(raw) {
+		t.Fatalf("schema exceeding the depth budget should pass through unchanged, got %s", out)
+	}
+}
+
+func TestBoundRecursiveToolSchemaMapsOutputBudget(t *testing.T) {
+	var properties strings.Builder
+	for i := range 128 {
+		fmt.Fprintf(&properties, `"p%d":{"$ref":"#/$defs/Big"},`, i)
+	}
+	raw := []byte(`{"$defs":{"Big":{"enum":["` + strings.Repeat("x", 64<<10) + `"]},"R":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/R"}}]}},"properties":{` + properties.String() + `"r":{"$ref":"#/$defs/R"}}}`)
+	if out := BoundRecursiveToolSchemaMaps(raw); string(out) != string(raw) {
+		t.Fatalf("schema whose expansion exceeds the output budget should pass through unchanged, got %d bytes", len(out))
+	}
+}
+
+func TestToolSchemaReferenceGraphHasCycle(t *testing.T) {
+	edges := map[string][]string{
+		"root":   {"left", "right"},
+		"left":   {"shared"},
+		"right":  {"shared"},
+		"shared": {"external"},
+	}
+	if ToolSchemaReferenceGraphHasCycle(edges) {
+		t.Fatal("shared and unknown references do not form a cycle")
+	}
+	edges["shared"] = []string{"root"}
+	if !ToolSchemaReferenceGraphHasCycle(edges) {
+		t.Fatal("expected a cycle through the root")
+	}
+}
+
+func TestCollectToolSchemaReferences(t *testing.T) {
+	root := gjson.Parse(`{"examples":[{"$ref":"#/example"}],"$ref":{"$ref":"#/nested"},"description":"$ref","items":{"$ref":"#/$defs/Item"}}`)
+	got := CollectToolSchemaReferences(root)
+	if strings.Join(got, ",") != "#/example,#/nested,#/$defs/Item" {
+		t.Fatalf("unexpected references: %v", got)
+	}
+	if _, found := collectToolSchemaReferences(gjson.Parse(`{"$ref":null}`), nil); !found {
+		t.Fatal("a malformed reference must still prevent a rewrite")
+	}
+	if _, found := collectToolSchemaReferences(gjson.Parse(`{"description":"$ref"}`), nil); found {
+		t.Fatal("a literal value is not a reference")
 	}
 }

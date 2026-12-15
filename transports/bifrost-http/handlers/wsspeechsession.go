@@ -48,14 +48,18 @@ type WSSpeechSessionHandler struct {
 	sessions *bfws.SessionManager
 }
 
-// NewWSSpeechSessionHandler creates a new speech session WebSocket handler.
-func NewWSSpeechSessionHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) *WSSpeechSessionHandler {
+// NewWSSpeechSessionHandler creates a new speech session WebSocket handler. client, config and
+// pool are required.
+func NewWSSpeechSessionHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) (*WSSpeechSessionHandler, error) {
+	if err := requireWSDependencies("ws speech session", client, config, pool); err != nil {
+		return nil, err
+	}
 	return &WSSpeechSessionHandler{
 		client:   client,
 		config:   config,
 		pool:     pool,
 		sessions: bfws.NewSessionManager(config.WebSocketConfig.MaxConnections),
-	}
+	}, nil
 }
 
 // RegisterRoutes registers the speech session endpoint.
@@ -79,7 +83,7 @@ func (h *WSSpeechSessionHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 	setupHeaders := captureSessionHeaders(ctx)
 	preReqCtx, cancel := createBifrostContextFromHeaders(h.config, setupHeaders)
 	preReqCtx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.SpeechStreamRequest)
-	if h.config.ClientConfig.EnforceAuthOnInference && !governance.PresentedAnyCredential(preReqCtx) {
+	if h.config.ClientSettings().EnforceAuthOnInference && !governance.PresentedAnyCredential(preReqCtx) {
 		cancel()
 		SendBifrostError(ctx, newRealtimeWireBifrostError(401, "invalid_request_error", speechSessionAuthRefusalMessage))
 		return
@@ -92,7 +96,7 @@ func (h *WSSpeechSessionHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 		WriteBufferSize: 4096,
 		CheckOrigin: func(ctx *fasthttp.RequestCtx) bool {
 			origin := string(ctx.Request.Header.Peek("Origin"))
-			return origin == "" || IsOriginAllowed(origin, h.config.ClientConfig.AllowedOrigins)
+			return origin == "" || IsOriginAllowed(origin, h.config.ClientSettings().AllowedOrigins)
 		},
 	}
 	err := upgrader.Upgrade(ctx, func(conn *ws.Conn) {
@@ -210,7 +214,7 @@ func (h *WSSpeechSessionHandler) serve(clientConn *realtimeClientConn, preReqCtx
 func (h *WSSpeechSessionHandler) resolveTarget(preReqCtx *schemas.BifrostContext, req *schemas.BifrostSpeechRequest) (schemas.SpeechSessionProvider, *schemas.BifrostError) {
 	preReq := &schemas.BifrostRequest{RequestType: schemas.SpeechStreamRequest, SpeechRequest: req}
 	h.client.RunPreRequestHooks(preReqCtx, preReq)
-	if h.config.ClientConfig.EnforceAuthOnInference && !governance.PresentedCredentialResolved(preReqCtx) {
+	if h.config.ClientSettings().EnforceAuthOnInference && !governance.PresentedCredentialResolved(preReqCtx) {
 		return nil, newRealtimeWireBifrostError(401, "invalid_request_error", realtimeUnresolvedCredentialMessage)
 	}
 	providerKey, model, _ := preReq.GetRequestFields()

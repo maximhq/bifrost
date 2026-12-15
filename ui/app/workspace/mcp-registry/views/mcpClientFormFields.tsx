@@ -31,6 +31,7 @@ import {
 	isHTTPSOrLoopbackURL,
 	isSecretVarSet,
 	mcpOpenAPIConfigSchema,
+	normalizeMCPClientDescription,
 	privateKeyRequiredMessage,
 	secretRequiredForMethodMessage,
 } from "@/lib/types/schemas";
@@ -529,6 +530,7 @@ export function buildMCPClientPayload(data: CreateMCPClientRequest, satellites: 
 
 	return {
 		...data,
+		description: data.description === undefined ? undefined : normalizeMCPClientDescription(data.description),
 		// An openapi server's upstream is openapi_config.base_url, not a connection URL.
 		connection_string: isStdio || isOpenAPI ? undefined : data.connection_string,
 		openapi_config: isOpenAPI

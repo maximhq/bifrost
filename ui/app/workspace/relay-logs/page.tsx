@@ -1,4 +1,5 @@
 import { LogsVolumeChart } from "@/app/workspace/logs/views/logsVolumeChart";
+import { useCustomAppIcons } from "@/hooks/useCustomAppIcons";
 import { useTranslation } from "react-i18next";
 import { RelayFilterSidebar } from "@/components/filters/relayFilterSidebar";
 import FullPageLoader from "@/components/fullPageLoader";
@@ -12,7 +13,6 @@ import {
 	useGetRelayLogLatencyHistogramQuery,
 	useGetRelayLogsQuery,
 	useGetRelayLogStatsQuery,
-	useGetUserAgentMappingsQuery,
 	useLazyGetRelayLogsQuery,
 } from "@/lib/store";
 import type { RelayLog, RelayLogFilters, RelayLogPagination } from "@/lib/types/relays";
@@ -40,7 +40,7 @@ export default function RelayLogsPage() {
 	const [deleteLogs] = useDeleteRelayLogsMutation();
 	// Lazy query kept only for handleLogNavigate (fetches the adjacent page on demand).
 	const [triggerGetLogs] = useLazyGetRelayLogsQuery();
-	const { data: userAgentMappingsData } = useGetUserAgentMappingsQuery();
+	const customAppIcons = useCustomAppIcons();
 	const defaultTimeRange = useMemo(() => dateUtils.getDefaultTimeRange(), []);
 	const { search } = useLocation();
 	const hasExplicitTimeRange = (search as Record<string, unknown>)?.start_time && (search as Record<string, unknown>)?.end_time;
@@ -322,15 +322,6 @@ export default function RelayLogsPage() {
 	);
 
 	// Custom app icons from user-agent mappings, keyed by app name (as the LLM and MCP log tables).
-	const customAppIcons = useMemo(() => {
-		const icons: Record<string, string> = {};
-		for (const mapping of userAgentMappingsData?.mappings ?? []) {
-			if (mapping.app && mapping.logo && mapping.logo_mime) {
-				icons[mapping.app] = `data:${mapping.logo_mime};base64,${mapping.logo}`;
-			}
-		}
-		return icons;
-	}, [userAgentMappingsData?.mappings]);
 	const columns = useMemo(
 		() => createRelayColumns(handleDelete, hasDeleteAccess, customAppIcons, t, handleFilterBySessionId),
 		[customAppIcons, handleDelete, hasDeleteAccess, t, handleFilterBySessionId],

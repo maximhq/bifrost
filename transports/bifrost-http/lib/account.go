@@ -119,6 +119,33 @@ func (baseAccount *BaseAccount) GetConfigForMCPClientByName(name string) (*schem
 	return &client.Config, nil
 }
 
+// GetConfiguredRelays returns the names of the relays in the live store. Implements the Account
+// interface.
+func (baseAccount *BaseAccount) GetConfiguredRelays() ([]string, error) {
+	if baseAccount.config == nil {
+		return nil, fmt.Errorf("store not initialized")
+	}
+	names := []string{}
+	baseAccount.config.LiveStore.Collections.Relays.Range(func(r *registry.Relay) bool {
+		names = append(names, registry.RelayName(r))
+		return true
+	})
+	return names, nil
+}
+
+// GetConfigForRelay returns a relay's configuration as the live store holds it, so the caller must
+// not change it. Implements the Account interface.
+func (baseAccount *BaseAccount) GetConfigForRelay(name string) (*schemas.RelayConfig, error) {
+	if baseAccount.config == nil {
+		return nil, fmt.Errorf("store not initialized")
+	}
+	r, ok := baseAccount.config.LiveStore.Collections.Relays.Get(name)
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return &r.Config, nil
+}
+
 // GetConfigForProvider returns the complete configuration for a specific provider.
 // Configuration is already fully processed (environment variables, key configs) by the store.
 // Implements the Account interface.
@@ -140,7 +167,7 @@ func (baseAccount *BaseAccount) GetConfigForProvider(providerKey schemas.ModelPr
 	} else {
 		providerConfig.NetworkConfig = schemas.DefaultNetworkConfig
 	}
-	inherited, ok, err := inheritGlobalProxy(providerConfig.ProxyConfig, baseAccount.config.GetGlobalProxyConfig())
+	inherited, ok, err := inheritGlobalProxy(providerConfig.ProxyConfig, baseAccount.config.GlobalProxyConfig())
 	if err != nil {
 		return nil, fmt.Errorf("provider %s: %w", providerKey, err)
 	}
@@ -159,6 +186,7 @@ func (baseAccount *BaseAccount) GetConfigForProvider(providerKey schemas.ModelPr
 	providerConfig.SendBackRawResponse = config.SendBackRawResponse
 	providerConfig.StoreRawRequestResponse = config.StoreRawRequestResponse
 	providerConfig.IgnoreProviderCost = config.IgnoreProviderCost
+	providerConfig.RawRequestResponseMode = config.RawRequestResponseMode
 	if config.CustomProviderConfig != nil {
 		providerConfig.CustomProviderConfig = config.CustomProviderConfig
 	}
@@ -258,4 +286,31 @@ func plainSecret(value string) *schemas.SecretVar {
 		return nil
 	}
 	return &schemas.SecretVar{Val: value, SecretType: schemas.SecretTypePlainText}
+}
+
+// GetConfiguredAgents returns the names of the agent registrations in the live store, disabled ones
+// included. Implements the Account interface.
+func (baseAccount *BaseAccount) GetConfiguredAgents() ([]string, error) {
+	if baseAccount.config == nil {
+		return nil, fmt.Errorf("config not initialized")
+	}
+	names := []string{}
+	baseAccount.config.LiveStore.Collections.Agents.Range(func(a *registry.Agent) bool {
+		names = append(names, a.Name)
+		return true
+	})
+	return names, nil
+}
+
+// GetConfigForAgent returns an agent registration as the live store holds it, without its grants,
+// so the caller must not change it. Implements the Account interface.
+func (baseAccount *BaseAccount) GetConfigForAgent(name string) (*schemas.AgentRegistration, error) {
+	if baseAccount.config == nil {
+		return nil, fmt.Errorf("config not initialized")
+	}
+	a, ok := baseAccount.config.LiveStore.Collections.Agents.Get(name)
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return &a.AgentRegistration, nil
 }

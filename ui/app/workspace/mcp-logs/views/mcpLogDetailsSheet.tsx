@@ -31,9 +31,10 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
+import { useCustomAppIcons } from "@/hooks/useCustomAppIcons";
 import { useSheetNavigation } from "@/hooks/useSheetNavigation";
 import { mapAppToClientApp, mapUserAgentToApp } from "@/lib/constants/logs";
-import { useGetMCPLogByIdQuery, useGetMCPLogsStatsQuery, useGetUserAgentMappingsQuery } from "@/lib/store";
+import { useGetMCPLogByIdQuery, useGetMCPLogsStatsQuery } from "@/lib/store";
 import type { MCPToolLogEntry } from "@/lib/types/logs";
 import { cn } from "@/lib/utils";
 import { downloadAsJson } from "@/lib/utils/browser-download";
@@ -249,7 +250,7 @@ export function MCPLogDetailView({
 	const { t } = useTranslation("observability");
 	const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
 	const [dropdownOpen, setDropdownOpen] = useState(false);
-	const { data: userAgentMappings } = useGetUserAgentMappingsQuery();
+	const customAppIcons = useCustomAppIcons();
 	const [showRevealedValues, setShowRevealedValues] = useState(false);
 	const {
 		data: fullLog,
@@ -311,8 +312,7 @@ export function MCPLogDetailView({
 
 	const appKey = displayLog.app || displayLog.app_key;
 	const app = appKey ? mapAppToClientApp(appKey) : mapUserAgentToApp(displayLog.user_agent);
-	const mapping = userAgentMappings?.mappings.find((item) => item.app === appKey && item.logo && item.logo_mime);
-	const appIcon = mapping ? `data:${mapping.logo_mime};base64,${mapping.logo}` : app.icon;
+	const appIcon = (appKey && customAppIcons[appKey]) || app.icon;
 	const displayedArguments = applyRedactionMappingToValue(displayLog.arguments, inputRevealMapping);
 	const displayedResult = applyRedactionMappingToValue(displayLog.result, outputRevealMapping);
 	const displayedErrorDetails = applyRedactionMappingToValue(displayLog.error_details, mixedRevealMapping);

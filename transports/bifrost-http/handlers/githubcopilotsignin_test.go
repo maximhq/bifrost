@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/fasthttp/router"
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
@@ -45,8 +46,8 @@ func newFakeGithubDeviceFlow(t *testing.T) *fakeGithubDeviceFlow {
 	return f
 }
 
-func (f *fakeGithubDeviceFlow) handler() *GithubCopilotSignInHandler {
-	h := NewGithubCopilotSignInHandler()
+func (f *fakeGithubDeviceFlow) handler(t *testing.T) *GithubCopilotSignInHandler {
+	h := newGithubCopilotSignInHandler(t)
 	h.endpoints = githubSignInEndpoints{
 		deviceCodeURL: f.server.URL + "/login/device/code",
 		tokenURL:      f.server.URL + "/login/oauth/access_token",
@@ -66,13 +67,27 @@ func signInRequest(provider, body string) *fasthttp.RequestCtx {
 // beside the provider routes; a conflicting pattern panics at startup.
 func TestGithubCopilotSignInRoutesCoexistWithKeyRoutes(t *testing.T) {
 	r := router.New()
-	NewProviderHandler(nil, &lib.Config{}, nil).RegisterRoutes(r)
-	NewGithubCopilotSignInHandler().RegisterRoutes(r)
+	providers, err := NewProviderHandler(&mockProviderManager{}, &lib.Config{LiveStore: liveStoreForTest(t)}, &bifrost.Bifrost{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	providers.RegisterRoutes(r)
+	newGithubCopilotSignInHandler(t).RegisterRoutes(r)
+}
+
+// newGithubCopilotSignInHandler builds the sign-in handler, failing the test on an error.
+func newGithubCopilotSignInHandler(t *testing.T) *GithubCopilotSignInHandler {
+	t.Helper()
+	h, err := NewGithubCopilotSignInHandler()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
 }
 
 func TestGithubCopilotSignInRejectsOtherProviders(t *testing.T) {
 	ctx := signInRequest("openai", "")
-	NewGithubCopilotSignInHandler().start(ctx)
+	newGithubCopilotSignInHandler(t).start(ctx)
 
 	if ctx.Response.StatusCode() != fasthttp.StatusBadRequest {
 		t.Fatalf("status %d, want 400 for a non-Copilot provider: %s", ctx.Response.StatusCode(), ctx.Response.Body())
@@ -99,7 +114,7 @@ func TestGithubCopilotSignInUsesGlobalProxy(t *testing.T) {
 	}, nil))
 	t.Cleanup(func() { network.SetDefaultHTTPClientFactory(previous) })
 
-	h := NewGithubCopilotSignInHandler()
+	h := newGithubCopilotSignInHandler(t)
 	h.endpoints.deviceCodeURL = "http://github.invalid/login/device/code"
 	start := signInRequest("github-copilot", "")
 	h.start(start)
@@ -116,7 +131,7 @@ func TestGithubCopilotSignInUsesGlobalProxy(t *testing.T) {
 // the poll outcomes, and the token handed back on completion for the form to save.
 func TestGithubCopilotSignIn(t *testing.T) {
 	fake := newFakeGithubDeviceFlow(t)
-	h := fake.handler()
+	h := fake.handler(t)
 
 	start := signInRequest("github-copilot", "")
 	h.start(start)
@@ -166,7 +181,7 @@ func TestGithubCopilotSignIn(t *testing.T) {
 // caller's to restart (400), not a gateway failure (502).
 func TestGithubCopilotSignInPollUnknownCode(t *testing.T) {
 	fake := newFakeGithubDeviceFlow(t)
-	h := fake.handler()
+	h := fake.handler(t)
 	for _, code := range []string{"incorrect_device_code", "bad_verification_code"} {
 		fake.pollBody.Store(`{"error":"` + code + `"}`)
 		ctx := signInRequest("github-copilot", `{"device_code":"dc_stale"}`)
@@ -183,7 +198,7 @@ func TestGithubCopilotSignInPollUnknownCode(t *testing.T) {
 
 func TestGithubCopilotSignInPollRequiresDeviceCode(t *testing.T) {
 	ctx := signInRequest("github-copilot", `{}`)
-	NewGithubCopilotSignInHandler().poll(ctx)
+	newGithubCopilotSignInHandler(t).poll(ctx)
 
 	if ctx.Response.StatusCode() != fasthttp.StatusBadRequest {
 		t.Fatalf("status %d, want 400 without a device_code", ctx.Response.StatusCode())

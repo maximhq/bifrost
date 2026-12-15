@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -359,6 +360,11 @@ var logstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"logs_add_model_routing_columns"}, run: migrationAddModelRoutingColumns},
 	{IDs: []string{"logs_tune_retention_autovacuum"}, run: migrationTuneRetentionAutovacuum},
 	{IDs: []string{"relay_logs_add_job_debug_widen_job_status"}, run: migrationRelayLogJobColumns},
+	{IDs: []string{"logs_add_object_store_id_column"}, run: migrationAddObjectStoreIDColumn},
+	{IDs: []string{"relay_logs_widen_job_id"}, run: migrationRelayLogWidenJobID},
+	{IDs: []string{"logs_add_safeguards_column"}, run: migrationAddSafeguardsColumn},
+	{IDs: []string{"logs_widen_model_router_id_columns"}, run: migrationWidenModelRouterIDColumns},
+	{IDs: []string{"logs_add_model_router_timestamp_index"}, run: migrationAddModelRouterTimestampIndex},
 }
 
 // areThereAnyPendingMigrations returns true if there are any pending migrations to be applied.
@@ -3013,11 +3019,6 @@ var performanceIndexes = []performanceIndexDef{
 	},
 	{
 		table: "logs",
-		name:  "idx_logs_model_router_id",
-		sql:   "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_logs_model_router_id ON logs(model_router_id) WHERE model_router_id IS NOT NULL",
-	},
-	{
-		table: "logs",
 		name:  "idx_logs_session_id",
 		sql:   "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_logs_session_id ON logs(session_id) WHERE session_id IS NOT NULL",
 	},
@@ -3212,11 +3213,17 @@ type ownerTimestampIndexDef struct {
 	name     string
 	column   string
 	replaces string
+	// where, when set, makes the composite partial, as its struct tag does.
+	where string
 }
 
 // createSQL returns the CONCURRENTLY build statement for the composite.
 func (d ownerTimestampIndexDef) createSQL() string {
-	return fmt.Sprintf("CREATE INDEX CONCURRENTLY IF NOT EXISTS %s ON %s(%s, timestamp)", d.name, d.table, d.column)
+	stmt := fmt.Sprintf("CREATE INDEX CONCURRENTLY IF NOT EXISTS %s ON %s(%s, timestamp)", d.name, d.table, d.column)
+	if d.where != "" {
+		stmt += " WHERE " + d.where
+	}
+	return stmt
 }
 
 // ownerTimestampIndexes back the logs and MCP lists filtered by virtual key,
@@ -3244,6 +3251,15 @@ var rankingNameTimestampIndexes = []ownerTimestampIndexDef{
 	{table: "logs", name: "idx_logs_customer_ts", column: "customer_id", replaces: "idx_logs_customer_id"},
 	{table: "logs", name: "idx_logs_business_unit_ts", column: "business_unit_id", replaces: "idx_logs_business_unit_id"},
 	{table: "logs", name: "idx_logs_project_ts", column: "project_id", replaces: "idx_logs_project_id"},
+}
+
+// modelRouterTimestampIndexes back the logs filtered and ranked by model router: a
+// (model_router_id, timestamp) composite over the rows a router took, partial like the
+// single-column index it replaces, since most requests are taken by no router. It came
+// after logs_add_ranking_name_timestamp_indexes, which a database from before that step
+// runs before model_router_id exists, so it is built by a step of its own.
+var modelRouterTimestampIndexes = []ownerTimestampIndexDef{
+	{table: "logs", name: "idx_logs_model_router_ts", column: "model_router_id", replaces: "idx_logs_model_router_id", where: "model_router_id IS NOT NULL"},
 }
 
 // pgIndexValid reports whether the named index on table exists and is valid in
@@ -3364,7 +3380,7 @@ func ensureOwnerTimestampIndexes(ctx context.Context, conn *sql.Conn, logger sch
 	_, _ = conn.ExecContext(ctx, "SET maintenance_work_mem = '512MB'")
 	_, _ = conn.ExecContext(ctx, "SET max_parallel_maintenance_workers = 4")
 
-	for _, idx := range append(append([]ownerTimestampIndexDef{}, ownerTimestampIndexes...), rankingNameTimestampIndexes...) {
+	for _, idx := range slices.Concat(ownerTimestampIndexes, rankingNameTimestampIndexes, modelRouterTimestampIndexes) {
 		valid, err := pgIndexValid(ctx, conn, idx.table, idx.name)
 		if err != nil {
 			return err
@@ -4585,6 +4601,101 @@ func modelRoutingColumnsMigration(ctx context.Context, logger schemas.Logger) *m
 			return nil
 		},
 	}
+}
+
+// modelRouterIDColumns hold a model router's id in the log store, with what has
+// to go before the column can be widened: a partial index on it, which the
+// widening would rebuild under the lock, and the materialized views that read
+// it, which Postgres refuses to widen it under. The team, customer and business
+// unit filter views select every column of logs (teamOrBUFanoutFrom), so they
+// read this one when they were made after it was added.
+var modelRouterIDColumns = []struct {
+	model        any
+	table        string
+	column       string
+	partialIndex string
+	views        []string
+}{
+	{&Log{}, "logs", "model_router_id", "idx_logs_model_router_id", []string{"mv_filter_teams", "mv_filter_customers", "mv_filter_business_units"}},
+	{&ComplexitySuggestion{}, "model_routing_suggestions", "router_id", "", nil},
+	{&ComplexitySuggestionRun{}, "model_routing_suggestion_runs", "router_id", "", nil},
+}
+
+// migrationWidenModelRouterIDColumns widens the columns that hold a model
+// router's id to 255 characters, the width of the id itself since a router can
+// keep the id of the routing rule it is made from. A column already that wide
+// is left as it is. Before widening a column the step drops its partial index,
+// which the background index build replaces without blocking writes (until
+// then a router-filtered log read scans logs), and the views that read it,
+// which the view upkeep after the migrations makes again (until then their
+// readers read logs). Raising a varchar's length then rewrites neither the
+// table nor its other indexes, so the lock is held briefly, and its wait is
+// bounded as for any other change to that table. SQLite does not enforce
+// varchar(n), so nothing runs there. There is no rollback: narrowing would
+// fail on an id written since.
+func migrationWidenModelRouterIDColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "logs_widen_model_router_id_columns"
+	logger.Info("[logstore] starting migration %s", migrationName)
+	defer logger.Info("[logstore] finished migration %s", migrationName)
+	opts := *migrator.DefaultOptions
+	opts.UseTransaction = true
+	m := migrator.New(db, &opts, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if tx.Dialector.Name() != "postgres" {
+				return nil
+			}
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			mg := tx.Migrator()
+			for _, c := range modelRouterIDColumns {
+				if !mg.HasTable(c.model) || !mg.HasColumn(c.model, c.column) {
+					continue
+				}
+				var width *int64
+				if err := tx.Raw(`SELECT character_maximum_length FROM information_schema.columns
+					WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?`, c.table, c.column).Scan(&width).Error; err != nil {
+					return fmt.Errorf("read the width of %s.%s: %w", c.table, c.column, err)
+				}
+				if width == nil || *width >= 255 {
+					continue
+				}
+				for _, view := range c.views {
+					if err := tx.Exec("DROP MATERIALIZED VIEW IF EXISTS " + view + " CASCADE").Error; err != nil {
+						return fmt.Errorf("drop %s: %w", view, err)
+					}
+				}
+				if c.partialIndex != "" {
+					if err := tx.Exec("DROP INDEX IF EXISTS " + c.partialIndex).Error; err != nil {
+						return fmt.Errorf("drop %s: %w", c.partialIndex, err)
+					}
+				}
+				if err := tx.Exec("ALTER TABLE " + c.table + " ALTER COLUMN " + c.column + " TYPE varchar(255)").Error; err != nil {
+					return fmt.Errorf("widen %s.%s: %w", c.table, c.column, err)
+				}
+			}
+			return nil
+		},
+		// Non-rollbackable: narrowing the columns back fails once an id longer than the old
+		// width is stored, and it reads the whole logs table under a lock that blocks log writes.
+		Rollback: func(tx *gorm.DB) error {
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error while widening model router id columns: %w", err)
+	}
+	return nil
+}
+
+// migrationAddModelRouterTimestampIndex builds modelRouterTimestampIndexes on SQLite and
+// other non-Postgres databases, after logs_add_model_routing_columns has added
+// model_router_id; Postgres builds them in the background with the other composites
+// (ensureOwnerTimestampIndexes), once every migration has run.
+func migrationAddModelRouterTimestampIndex(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	return runTimestampIndexMigration(ctx, db, logger, "logs_add_model_router_timestamp_index", modelRouterTimestampIndexes)
 }
 
 // migrationAddSessionIDColumn adds the generic session identity resolved at
@@ -6261,6 +6372,32 @@ func migrationRelayLogJobColumns(ctx context.Context, db *gorm.DB, logger schema
 	return m.Migrate()
 }
 
+// migrationRelayLogWidenJobID makes relay_logs.job_id text, as batch_jobs keeps the id: an upstream
+// job id has no length cap, and one past 255 bytes failed the start and job rows' inserts on
+// Postgres, so the job never finished settling. varchar to text is metadata-only on Postgres (no
+// rewrite, index kept); SQLite does not enforce the length.
+func migrationRelayLogWidenJobID(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	opts := *migrator.DefaultOptions
+	opts.UseTransaction = true
+	m := migrator.New(db, &opts, []*migrator.Migration{{
+		ID: "relay_logs_widen_job_id",
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if tx.Dialector.Name() != "postgres" {
+				return nil
+			}
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			return tx.Exec("ALTER TABLE relay_logs ALTER COLUMN job_id TYPE TEXT").Error
+		},
+		Rollback: func(*gorm.DB) error {
+			return fmt.Errorf("relay_logs_widen_job_id is non-rollbackable: narrowing job_id would cut recorded job ids")
+		},
+	}})
+	return m.Migrate()
+}
+
 // migrationAddRelayLogCorrelationColumns adds parent_request_id and agent_correlation_id, so a
 // relay call carries the same caller correlation an LLM row records: the baggage session-id that
 // names its parent, and x-bf-agent-correlation-id. As relay_logs_add_session_id does, Postgres
@@ -6612,6 +6749,73 @@ func retentionAutovacuumMigration(ctx context.Context, logger schemas.Logger) *m
 			return eachTable(tx, func(table string) string {
 				return "ALTER TABLE " + table + " RESET (" + strings.Join(retentionAutovacuumOptionNames(), ", ") + ")"
 			})
+		},
+	}
+}
+
+// objectStoreIDColumnModels are the tables whose payloads can be offloaded to object storage.
+var objectStoreIDColumnModels = []any{&Log{}, &MCPToolLog{}, &AgentLog{}, &RelayLog{}}
+
+// migrationAddObjectStoreIDColumn adds object_store_id, naming the bucket a row's payload went to.
+func migrationAddObjectStoreIDColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	opts := *migrator.DefaultOptions
+	opts.UseTransaction = true
+	return migrator.New(db, &opts, []*migrator.Migration{objectStoreIDColumnMigration(ctx, logger)}).Migrate()
+}
+
+func objectStoreIDColumnMigration(ctx context.Context, logger schemas.Logger) *migrator.Migration {
+	eachTable := func(tx *gorm.DB, apply func(*gorm.DB, schemas.Logger, interface{}, string) error) error {
+		tx = tx.WithContext(ctx)
+		if err := boundDDLLockWait(tx); err != nil {
+			return err
+		}
+		for _, model := range objectStoreIDColumnModels {
+			if err := apply(tx, logger, model, "ObjectStoreID"); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return &migrator.Migration{
+		ID:      "logs_add_object_store_id_column",
+		Migrate: func(tx *gorm.DB) error { return eachTable(tx, addColumnIfNotExists) },
+		Rollback: func(tx *gorm.DB) error {
+			// Dropping recorded ids would send every peer row's reads to the local bucket.
+			if err := refuseRollbackWhileRecorded(tx.WithContext(ctx), "logs_add_object_store_id_column", objectStoreIDColumnModels, "object_store_id"); err != nil {
+				return err
+			}
+			return eachTable(tx, dropColumnIfExists)
+		},
+	}
+}
+
+// migrationAddSafeguardsColumn adds the safeguards column to logs.
+func migrationAddSafeguardsColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	opts := *migrator.DefaultOptions
+	opts.UseTransaction = true
+	return migrator.New(db, &opts, []*migrator.Migration{safeguardsColumnMigration(ctx, logger)}).Migrate()
+}
+
+func safeguardsColumnMigration(ctx context.Context, logger schemas.Logger) *migrator.Migration {
+	return &migrator.Migration{
+		ID: "logs_add_safeguards_column",
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			return addColumnIfNotExists(tx, logger, &Log{}, "safeguards")
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			// Recorded verdicts cannot be regenerated, so the column is only dropped while empty.
+			if err := refuseRollbackWhileRecorded(tx, "logs_add_safeguards_column", []any{&Log{}}, "safeguards"); err != nil {
+				return err
+			}
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			return dropColumnIfExists(tx, logger, &Log{}, "safeguards")
 		},
 	}
 }

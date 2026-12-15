@@ -1003,6 +1003,21 @@ func TestGeminiInteractionsStreamServerToolsAndCitations(t *testing.T) {
 
 // TestToGeminiInteractionsToolsComputerUse pins the computer use tool both ways: a Responses
 // computer tool is Interactions computer_use with its environment, and back.
+func TestToGeminiInteractionsToolsBoundRecursiveParameters(t *testing.T) {
+	const recursive = `{"type":"object","required":["filter"],"properties":{"filter":{"$ref":"#/$defs/Filter"}},"$defs":{"Filter":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/Filter"}}]}}}`
+	var params schemas.ResponsesParameters
+	require.NoError(t, schemas.Unmarshal([]byte(`{"tools":[{"type":"function","name":"search_records","parameters":`+recursive+`}]}`), &params))
+	tools, err := toGeminiInteractionsTools(params.Tools)
+	require.NoError(t, err)
+	wire, err := providerUtils.MarshalSorted(tools[0].Parameters)
+	require.NoError(t, err)
+	assert.NotContains(t, string(wire), `"$ref"`)
+	assert.Equal(t, "string", gjson.GetBytes(wire, "properties.filter.anyOf.1.additionalProperties.anyOf.0.type").String())
+	original, err := providerUtils.MarshalSorted(params.Tools[0].ResponsesToolFunction.Parameters)
+	require.NoError(t, err)
+	assert.JSONEq(t, recursive, string(original))
+}
+
 func TestToGeminiInteractionsToolsComputerUse(t *testing.T) {
 	tools, err := toGeminiInteractionsTools([]schemas.ResponsesTool{{
 		Type:                            schemas.ResponsesToolTypeComputerUsePreview,

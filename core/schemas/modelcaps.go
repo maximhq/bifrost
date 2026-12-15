@@ -112,7 +112,7 @@ func (c ModelCaps) SupportsFastMode(fallback bool) bool {
 // `safeguard_results` response field) on surfaces where the feature is
 // model-gated. Auto mode on Amazon Bedrock, Google Cloud's Agent Platform,
 // Microsoft Foundry, and Claude apps gateway sessions is supported only on
-// Sonnet 5, Opus 4.7 or later, and the Fable models. Anthropic direct uses the
+// Sonnet 5, Opus 4.7 or later, Haiku 5.5, and the Fable models. Anthropic direct uses the
 // same model gate. Payloads are forwarded opaquely after capability filtering.
 //
 // Sources:
@@ -601,6 +601,48 @@ func (c ModelCaps) SupportsMemoryTool(fallback bool) bool {
 	return fallback
 }
 
+// SupportsComputerUse reports whether the model accepts OpenAI's hosted computer
+// (or computer_use_preview) tool.
+func (c ModelCaps) SupportsComputerUse(fallback bool) bool {
+	if c.record != nil && c.record.SupportsComputerUse != nil {
+		return *c.record.SupportsComputerUse
+	}
+	return fallback
+}
+
+// SupportsFileSearch reports whether the model accepts OpenAI's hosted file_search tool.
+func (c ModelCaps) SupportsFileSearch(fallback bool) bool {
+	if c.record != nil && c.record.SupportsFileSearch != nil {
+		return *c.record.SupportsFileSearch
+	}
+	return fallback
+}
+
+// SupportsImageGenTool reports whether the model accepts OpenAI's hosted image_generation tool.
+func (c ModelCaps) SupportsImageGenTool(fallback bool) bool {
+	if c.record != nil && c.record.SupportsImageGenTool != nil {
+		return *c.record.SupportsImageGenTool
+	}
+	return fallback
+}
+
+// SupportsApplyPatch reports whether the model accepts OpenAI's apply_patch tool.
+func (c ModelCaps) SupportsApplyPatch(fallback bool) bool {
+	if c.record != nil && c.record.SupportsApplyPatch != nil {
+		return *c.record.SupportsApplyPatch
+	}
+	return fallback
+}
+
+// SupportsProgrammaticToolCalling reports whether the model accepts OpenAI's
+// programmatic_tool_calling tool.
+func (c ModelCaps) SupportsProgrammaticToolCalling(fallback bool) bool {
+	if c.record != nil && c.record.SupportsProgrammaticToolCalling != nil {
+		return *c.record.SupportsProgrammaticToolCalling
+	}
+	return fallback
+}
+
 // SupportsToolSearch reports whether the model accepts the tool_search server
 // tool and tool.defer_loading.
 func (c ModelCaps) SupportsToolSearch(fallback bool) bool {
@@ -750,6 +792,15 @@ func (c ModelCaps) SupportsInputExamples(fallback bool) bool {
 func (c ModelCaps) SupportsEagerInputStreaming(fallback bool) bool {
 	if c.record != nil && c.record.SupportsEagerInputStreaming != nil {
 		return *c.record.SupportsEagerInputStreaming
+	}
+	return fallback
+}
+
+// SupportsStreamFunctionCallArguments reports whether the model streams function call
+// arguments when asked (Vertex Gemini toolConfig.functionCallingConfig.streamFunctionCallArguments).
+func (c ModelCaps) SupportsStreamFunctionCallArguments(fallback bool) bool {
+	if c.record != nil && c.record.SupportsStreamFunctionCallArgs != nil {
+		return *c.record.SupportsStreamFunctionCallArgs
 	}
 	return fallback
 }

@@ -110,9 +110,6 @@ func (h *MCPServerHandler) perUserDiscoveryClients() map[string]mcpPerUserDiscov
 // or nil when there is none. When the names cannot be read it returns the clients' connect tools
 // with the read error, and the caller keeps the names it already installed.
 func (h *MCPServerHandler) loadPerCallerEntries(ctx context.Context) (*perCallerEntries, error) {
-	if h.config == nil {
-		return nil, nil
-	}
 	clients := h.perUserDiscoveryClients()
 	if len(clients) == 0 {
 		return nil, nil
@@ -220,7 +217,7 @@ func (h *MCPServerHandler) perCallerServerTools(entries *perCallerEntries, share
 // Bifrost, which answers it as on every other path (already connected, a sign-in link, or refused).
 func (h *MCPServerHandler) perCallerToolHandler(name string, connect bool) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		own, ok := callersTool(h.toolManager.GetAvailableMCPTools(ctx), name)
+		own, ok := callersTool(h.toolExecutor.GetAvailableMCPTools(ctx), name)
 		if !ok && connect {
 			return h.runTool(ctx, name, false, request), nil
 		}

@@ -132,15 +132,17 @@ func streamingGateway(t *testing.T, plugins ...*recordingA2APlugin) (*streamingU
 	mux.Handle(agentCardPath, a2asrv.NewStaticAgentCardHandler(card))
 	mux.Handle("/rpc", a2asrv.NewJSONRPCHandler(upstreamHandler))
 
-	m, err := NewManager(context.Background(), &memoryStore{regs: map[string]schemas.AgentRegistration{}}, nil, "http://gateway", nil, ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }})
+	store := &memoryStore{regs: map[string]schemas.AgentRegistration{}}
+	m, err := NewManager(store, nil, "http://gateway", nil, ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }})
 	require.NoError(t, err)
 	t.Cleanup(m.Close)
 	if len(plugins) > 0 {
 		pipeline := &fakePipeline{plugins: plugins}
 		m.SetPluginPipeline(func() PluginPipeline { return pipeline }, func(PluginPipeline) {})
 	}
-	_, err = m.Create(context.Background(), CreateRequest{Name: "tasks", AgentCardURL: upstream.URL + agentCardPath})
+	_, err = store.create(context.Background(), m, CreateRequest{Name: "tasks", AgentCardURL: upstream.URL + agentCardPath})
 	require.NoError(t, err)
+	warm(t, m, "tasks")
 	protocol, ok := m.ProtocolHandler("tasks")
 	require.True(t, ok)
 	proxy := httptest.NewServer(protocol)
@@ -224,6 +226,17 @@ func waitClosed(t *testing.T, what string, ch <-chan struct{}) {
 	case <-time.After(5 * time.Second):
 		t.Fatalf("%s never finished", what)
 	}
+}
+
+// warm builds the runtime's client generation, as its first request would, so a test can count
+// leases or upstream calls from a runtime that is already serving.
+func warm(t *testing.T, m *Manager, name string) {
+	t.Helper()
+	runtime, ok := m.runtimes.load(name)
+	require.True(t, ok)
+	lease, err := runtime.acquire(context.Background(), m)
+	require.NoError(t, err)
+	lease.release()
 }
 
 // leaseCount reports how many in-flight operations hold the runtime's current
@@ -410,7 +423,7 @@ func TestStreamIsLazyAndPreHookPrecedesUpstreamCreation(t *testing.T) {
 	_, _, m := streamingGateway(t, plugin)
 	runtime, ok := m.runtimes.load("tasks")
 	require.True(t, ok)
-	handler := &proxyRequestHandler{runtime: runtime, manager: m, config: runtime.config}
+	handler := &proxyRequestHandler{runtime: runtime, manager: m, reg: runtime.reg}
 	var calls atomic.Int64
 
 	stream := forwardUpstreamStream(context.Background(), handler, handler.taskEnvelope(schemas.A2ARequestTypeSubscribeToTask, &a2a.SubscribeToTaskRequest{ID: "task-1"}, "task-1"), func(context.Context, sdkClient) iter.Seq2[a2a.Event, error] {
@@ -433,7 +446,7 @@ func TestStreamDenialPrecedesLeaseAndUpstreamCreation(t *testing.T) {
 	_, _, m := streamingGateway(t, denier)
 	runtime, ok := m.runtimes.load("tasks")
 	require.True(t, ok)
-	handler := &proxyRequestHandler{runtime: runtime, manager: m, config: runtime.config}
+	handler := &proxyRequestHandler{runtime: runtime, manager: m, reg: runtime.reg}
 	var calls atomic.Int64
 	var yielded int
 
@@ -459,7 +472,7 @@ func TestStreamConsumerStopHonorsYieldAndEmitsNothingFurther(t *testing.T) {
 	_, _, m := streamingGateway(t, plugin)
 	runtime, ok := m.runtimes.load("tasks")
 	require.True(t, ok)
-	handler := &proxyRequestHandler{runtime: runtime, manager: m, config: runtime.config}
+	handler := &proxyRequestHandler{runtime: runtime, manager: m, reg: runtime.reg}
 	var upstreamYields atomic.Int64
 	var downstreamYields atomic.Int64
 
@@ -491,7 +504,7 @@ func TestStreamObservesForwardedEventsInOrderAndNotAbandonedEvent(t *testing.T) 
 	_, _, m := streamingGateway(t, plugin)
 	runtime, ok := m.runtimes.load("tasks")
 	require.True(t, ok)
-	handler := &proxyRequestHandler{runtime: runtime, manager: m, config: runtime.config}
+	handler := &proxyRequestHandler{runtime: runtime, manager: m, reg: runtime.reg}
 	pipeline, _ := m.pluginPipeline()
 	fake := pipeline.(*fakePipeline)
 
@@ -522,7 +535,7 @@ func TestStreamObservesAcceptedEventsInGatewayOrder(t *testing.T) {
 	_, _, m := streamingGateway(t, plugin)
 	runtime, ok := m.runtimes.load("tasks")
 	require.True(t, ok)
-	handler := &proxyRequestHandler{runtime: runtime, manager: m, config: runtime.config}
+	handler := &proxyRequestHandler{runtime: runtime, manager: m, reg: runtime.reg}
 	pipeline, _ := m.pluginPipeline()
 	fake := pipeline.(*fakePipeline)
 
@@ -579,7 +592,7 @@ func TestPanicUnwindingStreamReleasesLease(t *testing.T) {
 	_, _, m := streamingGateway(t)
 	runtime, ok := m.runtimes.load("tasks")
 	require.True(t, ok)
-	handler := &proxyRequestHandler{runtime: runtime, manager: m, config: runtime.config}
+	handler := &proxyRequestHandler{runtime: runtime, manager: m, reg: runtime.reg}
 
 	stream := forwardUpstreamStream(context.Background(), handler, handler.taskEnvelope(schemas.A2ARequestTypeSubscribeToTask, &a2a.SubscribeToTaskRequest{ID: "task-1"}, "task-1"),
 		func(context.Context, sdkClient) iter.Seq2[a2a.Event, error] {
@@ -606,20 +619,20 @@ func TestRuntimeLifecycleTerminatesInFlightStreams(t *testing.T) {
 		require.NotNil(t, waitEvent(t, downstream))
 		runtime, ok := m.runtimes.load("tasks")
 		require.True(t, ok)
-		return upstreamHandler, m, upstream, runtime.config.agentCardURL
+		return upstreamHandler, m, upstream, runtime.reg.AgentCardURL
 	}
 
 	t.Run("update", func(t *testing.T) {
 		_, m, upstream, url := inFlight(t)
 		enabled := true
-		_, err := m.Update(context.Background(), "tasks", UpdateRequest{AgentCardURL: &url, Enabled: &enabled})
+		_, err := m.account.(*memoryStore).update(context.Background(), m, "tasks", UpdateRequest{AgentCardURL: &url, Enabled: &enabled})
 		require.NoError(t, err)
 		waitClosed(t, "upstream stream", upstream.done)
 	})
 
 	t.Run("delete", func(t *testing.T) {
 		_, m, upstream, _ := inFlight(t)
-		require.NoError(t, m.Delete(context.Background(), "tasks"))
+		m.account.(*memoryStore).remove(m, "tasks")
 		waitClosed(t, "upstream stream", upstream.done)
 	})
 

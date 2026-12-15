@@ -74,7 +74,7 @@ export function BudgetDisplay({ budgets, calendarAligned, maxVisible, sharedNote
 								/>
 							</div>
 						</TooltipTrigger>
-						<TooltipContent>
+						<TooltipContent className="pointer-events-none">
 							<p className="font-medium">
 								{formatCurrency(b.current_usage)} / {formatCurrency(effectiveMaxLimit)}
 							</p>
@@ -102,7 +102,7 @@ export function BudgetDisplay({ budgets, calendarAligned, maxVisible, sharedNote
 							{t("providerList.moreCount", { count: hidden.length })}
 						</button>
 					</TooltipTrigger>
-					<TooltipContent>
+					<TooltipContent className="pointer-events-none">
 						{hidden.map((b, idx) => (
 							<p key={b.id ?? idx} className="text-xs">
 								{formatCurrency(b.current_usage)} / {formatCurrency(getEffectiveBudgetLimit(b))}

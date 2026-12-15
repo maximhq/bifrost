@@ -22,6 +22,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"gorm.io/gorm"
 )
 
@@ -46,7 +47,6 @@ type testConfigStore struct {
 	oauthConfigs map[string]*tables.TableOauthConfig
 	oauthTokens  map[string]*tables.TableMCPOauthToken
 	oauthFlows   map[string]*tables.TableMCPOauthFlow
-	clientConfig *configstore.ClientConfig
 	mcpClients   map[string]*schemas.MCPClientConfig
 	locks        map[string]tables.TableDistributedLock
 }
@@ -268,15 +268,6 @@ func (s *testConfigStore) MarkTokensNeedsReauthByConfigID(_ context.Context, oau
 		}
 	}
 	return nil
-}
-
-func (s *testConfigStore) GetClientConfig(_ context.Context) (*configstore.ClientConfig, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.clientConfig == nil {
-		return nil, nil
-	}
-	return bifrost.Ptr(*s.clientConfig), nil
 }
 
 func (s *testConfigStore) GetExpiringOauthTokens(_ context.Context, before time.Time, authModes []string) ([]*tables.TableMCPOauthToken, error) {
@@ -586,17 +577,18 @@ func TestTokenRefreshWorker_DefaultAuthModes_ExcludesUserModeTokens(t *testing.T
 	assert.Equal(t, "old-user-access-token", userToken.AccessToken, "user-mode token must not be picked up under the default auth modes")
 }
 
-func TestMCPTempTokenAuthEnabled(t *testing.T) {
-	store := newTestConfigStore()
-	provider := newCachingProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError))
-
-	assert.False(t, provider.mcpTempTokenAuthEnabled(context.Background()))
-
-	store.clientConfig = &configstore.ClientConfig{}
-	assert.False(t, provider.mcpTempTokenAuthEnabled(context.Background()))
-
-	store.clientConfig.MCPEnableTempTokenAuth = true
-	assert.True(t, provider.mcpTempTokenAuthEnabled(context.Background()))
+// TestMCPTempTokenAuthEnabledReadsTheClientSettings checks that the temp-token setting is the live
+// store's client setting, never read from the config store, whose test double has none to read.
+func TestMCPTempTokenAuthEnabledReadsTheClientSettings(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		live := livestoretest.WithClientSettings(t, configstore.ClientConfig{MCPEnableTempTokenAuth: enabled})
+		provider, err := NewOAuth2Provider(newTestConfigStore(), live, bifrost.NewDefaultLogger(schemas.LogLevelError))
+		require.NoError(t, err)
+		assert.Equal(t, enabled, provider.mcpTempTokenAuthEnabled())
+	}
+	notLoaded, err := NewOAuth2Provider(newTestConfigStore(), livestoretest.New(t), bifrost.NewDefaultLogger(schemas.LogLevelError))
+	require.NoError(t, err)
+	assert.False(t, notLoaded.mcpTempTokenAuthEnabled(), "off until the client settings load")
 }
 
 func TestBuildAuthorizeURLWithPKCE_IncludesResource(t *testing.T) {

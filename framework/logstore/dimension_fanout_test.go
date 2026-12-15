@@ -636,9 +636,8 @@ func assertFilterMatchesFanoutRankings(t *testing.T, s *RDBLogStore, insert func
 		require.NoError(t, err, c.idCol)
 		checked := 0
 		for _, row := range res.Rankings {
-			if row.ID == unassignedDimensionID {
-				continue
-			}
+			// The Unassigned row is checked too: its id is a filter value that
+			// matches the owner-less rows it counts.
 			filters := fanoutWindow(now)
 			c.filter(&filters, []string{row.ID})
 			found, err := s.SearchLogs(ctx, filters, PaginationOptions{Limit: 50})
@@ -648,7 +647,7 @@ func assertFilterMatchesFanoutRankings(t *testing.T, s *RDBLogStore, insert func
 		}
 		// Rows of the other dimensions leave this column empty and rank as
 		// Unassigned, so the cases share one table without clearing it.
-		require.Equal(t, 3, checked, "%s: x-a, x-b and x-c each ranked, x-d never", c.idCol)
+		require.Equal(t, 4, checked, "%s: x-a, x-b, x-c and Unassigned each ranked, x-d never", c.idCol)
 
 		shadowed := fanoutWindow(now)
 		c.filter(&shadowed, []string{"x-d"})
@@ -668,6 +667,72 @@ func assertFilterMatchesFanoutRankings(t *testing.T, s *RDBLogStore, insert func
 			got = append(got, entry.ID)
 		}
 		assert.ElementsMatch(t, []string{prefix + "array", prefix + "malformed", prefix + "both"}, got, "%s: two ids match the array rows and the scalar row", c.idCol)
+
+		// "unassigned" beside a real id matches the owner-less row as well.
+		filters = fanoutWindow(now)
+		c.filter(&filters, []string{"x-c", unassignedDimensionID})
+		found, err = s.SearchLogs(ctx, filters, PaginationOptions{Limit: 50})
+		require.NoError(t, err, "%s x-c + unassigned", c.idCol)
+		got = got[:0]
+		for _, entry := range found.Logs {
+			if strings.HasPrefix(entry.ID, prefix) {
+				got = append(got, entry.ID)
+			}
+		}
+		assert.ElementsMatch(t, []string{prefix + "malformed", prefix + "none"}, got, "%s: x-c and unassigned", c.idCol)
+	}
+}
+
+// TestDimensionFilters_SingleOwnerUnassignedMatchesRankings pins that the
+// "unassigned" filter value on the user, virtual key and project dimensions
+// selects the rows those rankings count as Unassigned, and that it combines
+// with real ids.
+func TestDimensionFilters_SingleOwnerUnassignedMatchesRankings(t *testing.T) {
+	s, db := newFanoutTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	for _, row := range []struct{ id, owner string }{{"owned", "o-1"}, {"empty", ""}, {"null", "-"}} {
+		var owner any = row.owner
+		if row.owner == "-" {
+			owner = nil
+		}
+		require.NoError(t, db.Exec(`
+			INSERT INTO logs (id, timestamp, object_type, provider, model, status,
+				user_id, virtual_key_id, project_id, created_at, latency, cost,
+				prompt_tokens, completion_tokens, total_tokens)
+			VALUES (?, ?, 'chat_completion', 'openai', 'gpt-4', 'success', ?, ?, ?, ?, 100, 0.01, 10, 5, 15)
+		`, row.id, now, owner, owner, owner, now).Error)
+	}
+	cases := []struct {
+		dimension RankingDimension
+		filter    func(*SearchFilters, []string)
+	}{
+		{RankingDimensionUser, func(f *SearchFilters, ids []string) { f.UserIDs = ids }},
+		{RankingDimensionVirtualKey, func(f *SearchFilters, ids []string) { f.VirtualKeyIDs = ids }},
+		{RankingDimensionProject, func(f *SearchFilters, ids []string) { f.ProjectIDs = ids }},
+	}
+	for _, c := range cases {
+		res, err := s.GetDimensionRankings(ctx, fanoutWindow(now), c.dimension)
+		require.NoError(t, err, c.dimension)
+		var unassignedRequests int64
+		for _, row := range res.Rankings {
+			if row.ID == unassignedDimensionID {
+				unassignedRequests = row.TotalRequests
+			}
+		}
+		require.Equal(t, int64(2), unassignedRequests, "%s: the NULL and empty rows rank as Unassigned", c.dimension)
+
+		filters := fanoutWindow(now)
+		c.filter(&filters, []string{unassignedDimensionID})
+		found, err := s.SearchLogs(ctx, filters, PaginationOptions{Limit: 50})
+		require.NoError(t, err, c.dimension)
+		assert.Equal(t, unassignedRequests, int64(len(found.Logs)), "%s: Unassigned ranking vs its filter", c.dimension)
+
+		filters = fanoutWindow(now)
+		c.filter(&filters, []string{"o-1", unassignedDimensionID})
+		found, err = s.SearchLogs(ctx, filters, PaginationOptions{Limit: 50})
+		require.NoError(t, err, c.dimension)
+		assert.Len(t, found.Logs, 3, "%s: a real id plus unassigned", c.dimension)
 	}
 }
 

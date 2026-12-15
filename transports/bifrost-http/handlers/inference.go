@@ -39,23 +39,30 @@ func forwardProviderHeadersFromContext(ctx *fasthttp.RequestCtx, bifrostCtx *sch
 
 // CompletionHandler manages HTTP requests for completion operations
 type CompletionHandler struct {
-	modelsManager ModelsManager
-	client        *bifrost.Bifrost
-	config        *lib.Config
+	accessResolver AccessResolver
+	client         *bifrost.Bifrost
+	config         *lib.Config
 }
 
-// NewInferenceHandler creates a new completion handler instance
-func NewInferenceHandler(modelsManager ModelsManager, client *bifrost.Bifrost, config *lib.Config) *CompletionHandler {
-	return &CompletionHandler{
-		modelsManager: modelsManager,
-		client:        client,
-		config:        config,
+// NewInferenceHandler creates a new completion handler instance. client and config are required;
+// accessResolver may be nil, which leaves a model listing's provider fan-out unnarrowed.
+func NewInferenceHandler(accessResolver AccessResolver, client *bifrost.Bifrost, config *lib.Config) (*CompletionHandler, error) {
+	if client == nil {
+		return nil, MissingDependency("inference", "client")
 	}
+	if config == nil {
+		return nil, MissingDependency("inference", "config")
+	}
+	return &CompletionHandler{
+		accessResolver: accessResolver,
+		client:         client,
+		config:         config,
+	}, nil
 }
 
 // resolveModelAndProvider parses the model string. An empty provider is allowed here —
 // the ModelCatalogResolver built-in PreRequestHook plugin fills it in as the last routing
-// layer when no other routing plugin (governance routing rules, governance VK LB, enterprise
+// layer when no other routing plugin (model routers, governance VK LB, enterprise
 // LB) picked one. The empty-provider validation in handleRequest/handleStreamRequest catches
 // the case where catalog resolution also fails.
 func resolveModelAndProvider(_ *fasthttp.RequestCtx, _ *lib.Config, model string) (schemas.ModelProvider, string, error) {
@@ -975,10 +982,10 @@ func (h *CompletionHandler) RegisterRoutes(r *router.Router, middlewares ...sche
 // integration routes that list models; a handler wired without one leaves the fan-out alone,
 // because narrowing is an optimization over the answer and not the check that produces it.
 func (h *CompletionHandler) applyListModelsProviderFilter(bifrostCtx *schemas.BifrostContext) {
-	if h.modelsManager == nil {
+	if h.accessResolver == nil {
 		return
 	}
-	h.modelsManager.NarrowListModelsProviders(bifrostCtx)
+	h.accessResolver.NarrowListModelsProviders(bifrostCtx)
 }
 
 // listModels handles GET /v1/models - Process list models requests

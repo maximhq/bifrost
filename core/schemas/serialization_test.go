@@ -1428,16 +1428,41 @@ func TestDeepCopyChatTool_PreservesMCPMetadata(t *testing.T) {
 	original := ChatTool{
 		Type:     ChatToolTypeFunction,
 		Function: &ChatToolFunction{Name: "chart"},
-		MCP:      &MCPToolMetadata{Title: "Chart", Icons: []mcp.Icon{{Src: "https://example.com/c.png"}}, OutputSchema: json.RawMessage(`{"type":"object"}`)},
+		MCP:      &MCPToolMetadata{Title: "Chart", Icons: []mcp.Icon{{Src: "https://example.com/c.png"}}, OutputSchema: json.RawMessage(`{"type":"object"}`), HasParamHeaders: Ptr(true)},
 	}
 	copied := DeepCopyChatTool(original)
-	if copied.MCP == nil || copied.MCP.Title != "Chart" || len(copied.MCP.Icons) != 1 || string(copied.MCP.OutputSchema) != `{"type":"object"}` {
+	if copied.MCP == nil || copied.MCP.Title != "Chart" || len(copied.MCP.Icons) != 1 || string(copied.MCP.OutputSchema) != `{"type":"object"}` || copied.MCP.HasParamHeaders == nil || !*copied.MCP.HasParamHeaders {
 		t.Fatalf("metadata lost in copy: %+v", copied.MCP)
 	}
 	copied.MCP.Icons[0].Src = "changed"
 	copied.MCP.OutputSchema[0] = '['
-	if original.MCP.Icons[0].Src != "https://example.com/c.png" || original.MCP.OutputSchema[0] != '{' {
+	*copied.MCP.HasParamHeaders = false
+	if original.MCP.Icons[0].Src != "https://example.com/c.png" || original.MCP.OutputSchema[0] != '{' || !*original.MCP.HasParamHeaders {
 		t.Fatal("copy shares memory with the original")
+	}
+}
+
+func TestApplyToolDetails_BackfillsHasParamHeadersOnLegacyRecord(t *testing.T) {
+	var details map[string]MCPToolDetails
+	if err := json.Unmarshal([]byte(`{"srv-t":{"metadata":{"title":"Saved"}}}`), &details); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	tools := map[string]ChatTool{
+		"srv-t": {
+			Type: ChatToolTypeFunction,
+			Function: &ChatToolFunction{
+				Name: "t",
+				Parameters: &ToolFunctionParameters{
+					Type:       "object",
+					Properties: OrderedMapFromMap(map[string]any{"action": map[string]any{"type": "string", "x-mcp-header": "Action"}}),
+				},
+			},
+		},
+	}
+	ApplyToolDetails(tools, details)
+	meta := tools["srv-t"].MCP
+	if meta == nil || meta.HasParamHeaders == nil || !*meta.HasParamHeaders {
+		t.Fatalf("expected HasParamHeaders=true after legacy restore, got %+v", meta)
 	}
 }
 
@@ -1665,6 +1690,70 @@ func TestSonic_ToolFunctionParameters_DeepCopy_KeyOrderIndependent(t *testing.T)
 
 	assert.NotEqual(t, original.keyOrder.keys[0], copied.keyOrder.keys[0], "copy must not share JSONKeyOrder.keys backing array")
 	assert.Equal(t, "$defs", copied.keyOrder.keys[0])
+}
+
+func TestSonic_ToolFunctionParameters_DeepCopy_PreservesExplicitEmptyRequired(t *testing.T) {
+	copied := DeepCopyToolFunctionParameters(&ToolFunctionParameters{Type: "object", Required: []string{}})
+
+	require.NotNil(t, copied)
+	assert.NotNil(t, copied.Required, "an explicit empty required must stay distinct from an absent one")
+	assert.Empty(t, copied.Required)
+}
+
+// --- ToolFunctionParameters required: nil vs [] ---
+// Strict zero-argument tools need required: [] on the wire, so an explicit empty
+// slice is emitted while a nil one stays omitted.
+
+func TestSonic_ToolFunctionParameters_ProgrammaticEmptyRequiredKeepsSchemaOrder(t *testing.T) {
+	params := ToolFunctionParameters{
+		Type:                 "object",
+		Required:             []string{},
+		AdditionalProperties: &AdditionalPropertiesStruct{AdditionalPropertiesBool: Ptr(false)},
+	}
+
+	out, err := MarshalSorted(params)
+	require.NoError(t, err)
+	assert.Equal(t, `{"type":"object","properties":{},"required":[],"additionalProperties":false}`, string(out))
+}
+
+func TestSonic_ToolFunctionParameters_NilRequiredStaysOmitted(t *testing.T) {
+	var params ToolFunctionParameters
+	require.NoError(t, Unmarshal([]byte(`{"type":"object","properties":{}}`), &params))
+	require.Nil(t, params.Required)
+
+	out, err := MarshalSorted(params)
+	require.NoError(t, err)
+	assert.Equal(t, `{"type":"object","properties":{}}`, string(out))
+}
+
+func TestSonic_ToolFunctionParameters_NormalizedPreservesEmptyRequired(t *testing.T) {
+	var params ToolFunctionParameters
+	require.NoError(t, Unmarshal([]byte(`{"additionalProperties":false,"required":[],"properties":{},"type":"object"}`), &params))
+
+	out, err := MarshalSorted(params.Normalized())
+	require.NoError(t, err)
+	assert.Equal(t, `{"type":"object","properties":{},"required":[],"additionalProperties":false}`, string(out))
+}
+
+// An explicit raw {} must not swallow a required list set after decoding, which
+// is what the Anthropic, Bedrock and Gemini converters do.
+func TestSonic_ToolFunctionParameters_ExplicitEmptyObjectKeepsLaterRequired(t *testing.T) {
+	var params ToolFunctionParameters
+	require.NoError(t, Unmarshal([]byte(`{}`), &params))
+	params.Required = []string{"x"}
+
+	out, err := MarshalSorted(params)
+	require.NoError(t, err)
+	assert.Contains(t, string(out), `"required":["x"]`)
+}
+
+func TestSonic_ToolFunctionParameters_ExplicitEmptyObjectStaysEmpty(t *testing.T) {
+	var params ToolFunctionParameters
+	require.NoError(t, Unmarshal([]byte(`{}`), &params))
+
+	out, err := MarshalSorted(params)
+	require.NoError(t, err)
+	assert.Equal(t, `{}`, string(out))
 }
 
 // --- ChatPromptTokensDetails / ResponsesResponseInputTokens cached_tokens ---

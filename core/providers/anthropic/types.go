@@ -231,7 +231,7 @@ type ProviderFeatureSupport struct {
 	MidConvToolChanges     bool // tool_addition/tool_removal blocks — mid-conversation-tool-changes-2026-07-01 (+ inline-tools-2026-09-15). Model gate enforced upstream; Bedrock carries them on InvokeModel only.
 	MidConvOutputConfig    bool // per-message output_config.effort on role:"system" messages — mid-conversation-output-config-2026-07-01. Claude API direct only; model-gated by DefaultSupportsMidConversationOutputConfig.
 	ThinkingDisplayUpdates bool // thinking.display:"updates" — thinking-display-updates-2026-08-18. Surface-level; SupportsThinkingDisplayUpdates adds the per-model gate.
-	ThinkingBinding        bool // thinking.block_binding — thinking-binding-controls-2026-08-01. Claude API only until another host is verified; stripped elsewhere.
+	ThinkingBinding        bool // thinking.block_binding — thinking-binding-controls-2026-08-01. Claude API, Foundry, Vertex, Bedrock and Bedrock Mantle (verified); stripped elsewhere.
 }
 
 // ProviderFeatures maps each provider to its supported Anthropic features.
@@ -293,6 +293,7 @@ var ProviderFeatures = map[schemas.ModelProvider]ProviderFeatureSupport{
 		FastModeHeaderless:     true, // V-fast: "No anthropic-beta header is required"
 		MidConvToolChanges:     true, // mid-conversation-tool-changes-2026-07-01 — accepted on rawPredict for Claude 5 (verified live 2026-11-10).
 		Safeguards:             true, // Claude Code auto-mode classifier — Vertex shares Anthropic's native request shape via BuildAnthropicResponsesRequestBody, so this is model-gated the same way as Anthropic direct's own model list (Sonnet 5 / Opus 4.7+ / Fable) via SupportsSafeguards.
+		ThinkingBinding:        true, // thinking-binding-controls-2026-08-01 — accepted on rawPredict (verified live: "error" returns the binding 400, "drop_block" drops only the bound-elsewhere block).
 	},
 	// AWS Bedrock — cite: A + B-header (definitive beta-header list).
 	// Notably NOT supported per docs: MCP, Skills, FilesAPI, WebFetch,
@@ -325,6 +326,7 @@ var ProviderFeatures = map[schemas.ModelProvider]ProviderFeatureSupport{
 
 		ThinkingDisplayUpdates: true, // thinking-display-updates-2026-08-18 — accepted on Converse (verified live, beta in additionalModelRequestFields.anthropic_beta); InvokeModel carries the same body field.
 		MidConvToolChanges:     true, // mid-conversation-tool-changes-2026-07-01 — InvokeModel only; responsesUsesAnthropicInvokePath routes requests carrying the blocks there.
+		ThinkingBinding:        true, // thinking-binding-controls-2026-08-01 — honored on InvokeModel and Converse (verified live: "error" returns the binding 400, "drop_block" drops only the bound-elsewhere block; Converse returns no input_transformations).
 	},
 	// Bedrock Mantle — same AWS-hosted Claude models as Bedrock, reached through
 	// the native Anthropic Messages surface (/anthropic/v1/messages) instead of
@@ -369,6 +371,7 @@ var ProviderFeatures = map[schemas.ModelProvider]ProviderFeatureSupport{
 		MidConvToolChanges:     true, // mid-conversation-tool-changes-2026-07-01 — Opus 5 on Bedrock, enforced upstream.
 		ThinkingDisplayUpdates: true, // thinking-display-updates-2026-08-18 — accepted on Mantle (verified live with the beta forwarded).
 		Safeguards:             true,
+		ThinkingBinding:        true, // thinking-binding-controls-2026-08-01 — accepted on Mantle (verified live: "error" returns the binding 400, "drop_block" drops only the bound-elsewhere block).
 	},
 	// Microsoft Azure AI Foundry — cite: A (most features azureAiBeta) +
 	// Az-platform ("supports most of Claude's features"). Excluded per
@@ -391,6 +394,7 @@ var ProviderFeatures = map[schemas.ModelProvider]ProviderFeatureSupport{
 
 		ThinkingDisplayUpdates: true, // thinking-display-updates-2026-08-18 — accepted on Foundry (verified live with the beta forwarded).
 		MidConvToolChanges:     true, // mid-conversation-tool-changes-2026-07-01.
+		ThinkingBinding:        true, // thinking-binding-controls-2026-08-01 — accepted on Foundry (verified live with the beta forwarded; the field alone 400s).
 	},
 	schemas.DeepSeek: {
 		WebSearch:              true,
@@ -2109,6 +2113,9 @@ type AnthropicMessageResponse struct {
 	// verdicts (opaque, undocumented shape; the gateway compatibility guide requires
 	// forwarding it unchanged). Present only when the request carried safeguards.
 	SafeguardResults json.RawMessage `json:"safeguard_results,omitempty"`
+	// InputTransformations lists the thinking blocks the API dropped or let through
+	// (thinking-binding-controls-2026-08-01); an empty array means none.
+	InputTransformations *[]schemas.InputTransformation `json:"input_transformations,omitempty"`
 
 	// ExtraFields carries Bifrost's own response metadata (raw_request, raw_response,
 	// routing info, latency) on this route, mirroring the extra_fields member that
@@ -2363,6 +2370,7 @@ type AnthropicModel struct {
 	ID             string          `json:"id"`
 	Type           string          `json:"type"`
 	DisplayName    string          `json:"display_name"`
+	Description    string          `json:"description,omitempty"`
 	CreatedAt      time.Time       `json:"created_at"`
 	MaxInputTokens *int            `json:"max_input_tokens,omitempty"`
 	MaxTokens      *int            `json:"max_tokens,omitempty"`

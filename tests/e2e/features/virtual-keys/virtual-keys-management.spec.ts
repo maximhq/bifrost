@@ -308,7 +308,7 @@ test.describe('Virtual Key Management', () => {
       expect(currentUnselected).toBe(oldUnselected)
     })
 
-    // A reload failure cannot be forced from the browser, so these rotate for real and add the server's warning to the response.
+    // A reload failure cannot be forced from the browser, so these rotate for real and mark the rotated keys as not loaded in the response.
     test('should warn when a rotated key is saved but not loaded', async ({ virtualKeysManagementPage }) => {
       const vkName = `Rotate Warning VK ${Date.now()}`
       managementVKs.push(vkName)
@@ -317,7 +317,7 @@ test.describe('Virtual Key Management', () => {
 
       await virtualKeysManagementPage.page.route('**/api/governance/virtual-keys/*/rotate', async (route) => {
         const response = await route.fetch()
-        await route.fulfill({ response, json: { ...(await response.json()), warning: 'not loaded' } })
+        await route.fulfill({ response, json: { ...(await response.json()), loaded: false } })
       })
       await virtualKeysManagementPage.rotateVirtualKey(vkName, ['The old value may still work'])
 
@@ -339,9 +339,9 @@ test.describe('Virtual Key Management', () => {
         await virtualKeysManagementPage.page.route('**/api/governance/virtual-keys/rotate', async (route) => {
           const response = await route.fetch()
           const body = (await response.json()) as BulkRotateVirtualKeysApiResponse
-          const warnings = Object.fromEntries(body.virtual_keys.map((vk) => [vk.id, 'not loaded']))
+          const loaded = Object.fromEntries(body.virtual_keys.map((vk) => [vk.id, false]))
           const errors = withError ? { 'missing-vk-id': 'virtual key not found' } : undefined
-          await route.fulfill({ response, json: { ...body, warnings, errors } })
+          await route.fulfill({ response, json: { ...body, loaded, errors } })
         })
         await virtualKeysManagementPage.bulkRotateVirtualKeys(
           [first, second],

@@ -237,7 +237,7 @@ test.describe("MCP Registry - Authentication", () => {
       await expect(mcpRegistryPage.sheet).not.toBeVisible({ timeout: 10000 });
     });
 
-    test("should switch to a private key, clearing the secret, and send the key's fields", async ({ mcpRegistryPage }) => {
+    test("should switch to a private key, clearing the secret, and send the key's fields and audience", async ({ mcpRegistryPage }) => {
       const page = mcpRegistryPage.page;
       let sent: Record<string, any> | undefined;
       await page.route("**/api/mcp/client", async (route) => {
@@ -259,6 +259,7 @@ test.describe("MCP Registry - Authentication", () => {
       // The algorithm defaults to "Automatic": the server chooses it from the key.
       await expect(page.getByTestId("client-credentials-signing-algorithm-select")).toContainText("Automatic");
       await page.getByTestId("client-credentials-omit-resource-switch").click();
+      await page.getByTestId("client-credentials-audience-input").fill(" https://api.example.com/mcp ");
       await mcpRegistryPage.saveBtn.click({ force: true });
 
       await expect.poll(() => sent?.client_credentials).toBeDefined();
@@ -269,6 +270,7 @@ test.describe("MCP Registry - Authentication", () => {
       expect(cc.key_id).toBe("key-1");
       expect(cc.signing_algorithm).toBeUndefined();
       expect(cc.resource).toBe("");
+      expect(cc.audience).toBe("https://api.example.com/mcp");
     });
 
     test("should ask for the secret again when the token URL changes, then send the whole block", async ({ mcpRegistryPage }) => {
