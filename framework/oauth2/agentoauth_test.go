@@ -134,7 +134,12 @@ func TestPrepareAgentOAuthClient_RegistersOncePerAgent(t *testing.T) {
 			}
 		})
 	}
-	<-as.registering
+	select {
+	case <-as.registering:
+	case <-time.After(10 * time.Second):
+		close(as.registerGate)
+		t.Fatal("neither preparation reached client registration")
+	}
 	select {
 	case <-store.contended:
 	case <-time.After(10 * time.Second):
