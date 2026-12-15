@@ -449,10 +449,10 @@ func TestGeminiDecisionQuestionKeys(t *testing.T) {
 // question order by the names the questions were sent under, a boolean choice
 // answered with its boolean, probabilities ordered by the question, Gemini's
 // legend kept, the requested model reported, and usage split by modality.
-func TestGeminiDecisionTypeSafeMapRestoresAnswerOrder(t *testing.T) {
+func TestGeminiDecisionKeepsCallerAnswerOrder(t *testing.T) {
 	request := &schemas.BifrostDecisionRequest{Questions: []schemas.DecisionQuestion{
-		{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("z"), FromTypeSafeMap: true},
-		{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("a"), FromTypeSafeMap: true},
+		{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("z")},
+		{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("a")},
 	}}
 	response := &GeminiDecisionResponse{Answers: map[string]GeminiDecisionAnswer{
 		"a": {Type: GeminiDecisionQuestionTypeNoul, Noul: schemas.Ptr(0.1)},
@@ -584,11 +584,11 @@ func BenchmarkToGeminiDecisionRequest(b *testing.B) {
 	}
 }
 
-func TestGeminiDecisionPromptPreservesPreviousSortedInput(t *testing.T) {
+func TestGeminiDecisionPromptKeepsCallerInputOrder(t *testing.T) {
 	var input schemas.DecisionInput
 	require.NoError(t, input.UnmarshalJSON([]byte(`{ "z": 9007199254740993, "a": "two  spaces" }`)))
 	request, err := toGeminiDecisionInput(input)
 	require.NoError(t, err)
 	require.NotNil(t, request.Text)
-	require.Equal(t, `{"a":"two  spaces","z":9007199254740992}`, *request.Text)
+	require.Equal(t, `{"z":9007199254740993,"a":"two  spaces"}`, *request.Text)
 }

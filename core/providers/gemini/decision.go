@@ -32,9 +32,6 @@ const geminiDecisionMaxKeyLength = 64
 // geminiDecisionQuestionKeys gives its name, by which its answer is matched
 // back. The request is not modified.
 func ToGeminiDecisionRequest(request *schemas.BifrostDecisionRequest) (*GeminiDecisionRequest, error) {
-	normalized := *request
-	normalized.Questions = schemas.DecisionQuestionsForText(request.Questions)
-	request = &normalized
 	if len(request.Questions) == 0 {
 		return nil, providerUtils.InvalidRequestErrorf("decision request requires at least one question")
 	}
@@ -436,12 +433,8 @@ func geminiDecisionResolution(detail *string, blockType string) *string {
 }
 
 // geminiDecisionJSONText renders a structured value as JSON text. Go maps are sorted,
-// while raw JSON supplied by Go callers keeps its key order.
+// while raw JSON supplied by Go callers keeps the key order it already has.
 func geminiDecisionJSONText(value interface{}) (string, error) {
-	value, err := schemas.DecisionInputForText(value)
-	if err != nil {
-		return "", providerUtils.InvalidRequestErrorf("decision input could not be decoded: %v", err)
-	}
 	raw, err := providerUtils.MarshalSorted(value)
 	if err != nil {
 		return "", providerUtils.InvalidRequestErrorf("decision input could not be encoded as JSON text: %v", err)
@@ -680,10 +673,6 @@ func isDecisionInstructionPartList(parts []interface{}) bool {
 // model, so the requested one is reported, and a score answer without a legend
 // gets the one its levels give.
 func ToBifrostDecisionResponse(resp *GeminiDecisionResponse, request *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
-	originalQuestions := request.Questions
-	normalized := *request
-	normalized.Questions = schemas.DecisionQuestionsForText(request.Questions)
-	request = &normalized
 	names, err := schemas.DecisionQuestionNames(request.Questions)
 	if err != nil {
 		return nil, providerUtils.NewBifrostOperationError(err.Error(), nil)
@@ -733,7 +722,7 @@ func ToBifrostDecisionResponse(resp *GeminiDecisionResponse, request *schemas.Bi
 		answers = append(answers, answer)
 	}
 
-	response := &schemas.BifrostDecisionResponse{Model: request.Model, Answers: schemas.DecisionAnswersInRequestOrder(originalQuestions, request.Questions, answers)}
+	response := &schemas.BifrostDecisionResponse{Model: request.Model, Answers: answers}
 	if resp.Usage != nil {
 		response.Usage = resp.Usage.toBifrostLLMUsage()
 	}

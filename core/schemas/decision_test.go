@@ -435,21 +435,3 @@ func BenchmarkDecisionInputMessagesJSON(b *testing.B) {
 		}
 	}
 }
-
-func TestDecisionQuestionsForTextOnlySortsTypeSafeMapInputs(t *testing.T) {
-	questions := []DecisionQuestion{
-		{Name: Ptr("z"), FromTypeSafeMap: true, Choices: []DecisionChoice{
-			{Value: DecisionScalar{Str: Ptr("z")}},
-			{Value: DecisionScalar{Str: Ptr("a")}},
-		}},
-		{Name: Ptr("a"), FromTypeSafeMap: true},
-	}
-	sorted := DecisionQuestionsForText(questions)
-	require.Equal(t, "a", *sorted[0].Name)
-	require.Equal(t, "a", *sorted[1].Choices[0].Value.Str)
-	require.Equal(t, "z", *questions[0].Name)
-	require.Equal(t, "z", *questions[0].Choices[0].Value.Str)
-
-	questions[0].FromTypeSafeMap = false
-	require.Equal(t, questions, DecisionQuestionsForText(questions))
-}

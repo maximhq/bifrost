@@ -119,13 +119,13 @@ func questionDescription(t *testing.T, req *schemas.BifrostResponsesRequest, que
 	return desc
 }
 
-func TestEmulateDecisionTypeSafeMapRestoresAnswerOrder(t *testing.T) {
+func TestEmulateDecisionKeepsCallerAnswerOrder(t *testing.T) {
 	provider := &decisionEmulationProvider{response: emulationFunctionCallResponse(`{"a":{"value":0.1},"z":{"value":0.9}}`)}
 	req := &schemas.BifrostDecisionRequest{
 		Provider: schemas.OpenAI, Model: "gpt-4o-mini", Input: schemas.DecisionInput{Text: schemas.Ptr("state")},
 		Questions: []schemas.DecisionQuestion{
-			{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("z"), FromTypeSafeMap: true},
-			{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("a"), FromTypeSafeMap: true},
+			{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("z")},
+			{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("a")},
 		},
 	}
 	var b Bifrost
@@ -482,13 +482,13 @@ func TestSafeguardLargeResponseThreshold(t *testing.T) {
 	}
 }
 
-func TestDecisionStateTextPreservesPreviousSortedInput(t *testing.T) {
+func TestDecisionStateTextKeepsCallerInputOrder(t *testing.T) {
 	var input schemas.DecisionInput
 	if err := input.UnmarshalJSON([]byte(`{ "z": 9007199254740993, "a": "two  spaces" }`)); err != nil {
 		t.Fatal(err)
 	}
 	got, err := decisionStateText(input)
-	want := `{"a":"two  spaces","z":9007199254740992}`
+	want := `{"z":9007199254740993,"a":"two  spaces"}`
 	if err != nil || got != want {
 		t.Fatalf("decision prompt = %q, err = %v, want %q", got, err, want)
 	}

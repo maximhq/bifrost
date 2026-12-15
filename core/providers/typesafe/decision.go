@@ -624,7 +624,7 @@ func ToBifrostDecisionQuestions(questions map[string]TypesafeQuestion) ([]schema
 		if err != nil {
 			return nil, err
 		}
-		converted := schemas.DecisionQuestion{Name: schemas.Ptr(name), Instructions: instructions, FromTypeSafeMap: true}
+		converted := schemas.DecisionQuestion{Name: schemas.Ptr(name), Instructions: instructions}
 		switch question.Type {
 		case TypesafeQuestionTypeNoul:
 			converted.Type = schemas.DecisionTypePredicate

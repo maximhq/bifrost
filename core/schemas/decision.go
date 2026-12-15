@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"sort"
 	"strconv"
 	"strings"
 )
@@ -75,25 +74,12 @@ type DecisionInput struct {
 	Structured interface{} // JSON objects decoded from the wire are OrderedDecisionJSON.
 }
 
-// OrderedDecisionJSON retains a wire input's key order for TypeSafe.
+// OrderedDecisionJSON retains a wire input's key order and JSON number
+// precision through to the provider.
 type OrderedDecisionJSON json.RawMessage
 
 func (value OrderedDecisionJSON) MarshalJSON() ([]byte, error) {
 	return json.RawMessage(value).MarshalJSON()
-}
-
-// DecisionInputForText restores the pre-existing decoded representation for
-// providers that render structured decision input as prompt text.
-func DecisionInputForText(value interface{}) (interface{}, error) {
-	raw, ok := value.(OrderedDecisionJSON)
-	if !ok {
-		return value, nil
-	}
-	var decoded interface{}
-	if err := Unmarshal(raw, &decoded); err != nil {
-		return nil, err
-	}
-	return decoded, nil
 }
 
 // IsEmpty reports whether no member is set, that is, whether the input is an
@@ -450,68 +436,12 @@ func (p DecisionInputPart) IsTextual() bool {
 // answers carry it back. Criteria applies to predicate questions only, Choices
 // to choice questions, and Levels to score questions.
 type DecisionQuestion struct {
-	Type            DecisionType      `json:"type"`
-	Name            *string           `json:"name,omitempty"`
-	Instructions    *DecisionText     `json:"instructions,omitempty"`
-	Criteria        *DecisionCriteria `json:"criteria,omitempty"`
-	Choices         []DecisionChoice  `json:"choices,omitempty"`
-	Levels          []DecisionLevel   `json:"levels,omitempty"`
-	FromTypeSafeMap bool              `json:"-"`
-}
-
-// DecisionQuestionsForText restores the prior provider wire ordering for
-// TypeSafe map inputs. Array inputs are unchanged. Responses must still follow
-// the original request order (see DecisionAnswersInRequestOrder).
-func DecisionQuestionsForText(questions []DecisionQuestion) []DecisionQuestion {
-	if len(questions) == 0 || !questions[0].FromTypeSafeMap {
-		return questions
-	}
-	result := append([]DecisionQuestion(nil), questions...)
-	sort.SliceStable(result, func(i, j int) bool {
-		if result[i].Name == nil || result[j].Name == nil {
-			return result[i].Name == nil && result[j].Name != nil
-		}
-		return *result[i].Name < *result[j].Name
-	})
-	for i := range result {
-		if result[i].Choices == nil {
-			continue
-		}
-		result[i].Choices = append([]DecisionChoice{}, result[i].Choices...)
-		sort.SliceStable(result[i].Choices, func(a, b int) bool {
-			left, _ := result[i].Choices[a].Key()
-			right, _ := result[i].Choices[b].Key()
-			return left < right
-		})
-	}
-	return result
-}
-
-// DecisionAnswersInRequestOrder reverses the wire ordering for TypeSafe map
-// inputs after answers have been matched to the wire questions.
-func DecisionAnswersInRequestOrder(original, wire []DecisionQuestion, answers []DecisionAnswer) []DecisionAnswer {
-	if len(original) == 0 || !original[0].FromTypeSafeMap || len(original) != len(wire) || len(wire) != len(answers) {
-		return answers
-	}
-	positions := make(map[string]int, len(original))
-	for i, question := range original {
-		if question.Name == nil {
-			return answers
-		}
-		positions[*question.Name] = i
-	}
-	result := make([]DecisionAnswer, len(answers))
-	for i, question := range wire {
-		if question.Name == nil {
-			return answers
-		}
-		position, ok := positions[*question.Name]
-		if !ok {
-			return answers
-		}
-		result[position] = answers[i]
-	}
-	return result
+	Type         DecisionType      `json:"type"`
+	Name         *string           `json:"name,omitempty"`
+	Instructions *DecisionText     `json:"instructions,omitempty"`
+	Criteria     *DecisionCriteria `json:"criteria,omitempty"`
+	Choices      []DecisionChoice  `json:"choices,omitempty"`
+	Levels       []DecisionLevel   `json:"levels,omitempty"`
 }
 
 // DecisionText is a piece of question text: a string, or a structured value

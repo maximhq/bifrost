@@ -33,12 +33,10 @@ func ToDatabricksDecisionRequest(request *schemas.BifrostDecisionRequest) (*Data
 	if err != nil {
 		return nil, err
 	}
-	state, err := schemas.DecisionInputForText(native.State)
-	if err != nil {
-		return nil, providerUtils.InvalidRequestErrorf("decision state could not be decoded: %v", err)
-	}
-	// ai_decide retains its existing sorted wire order; unlike the System One
-	// route, it does not opt into TypeSafe's caller-order serialization.
+	state := native.State
+	// ai_decide serializes questions as a map, so their wire order is sorted;
+	// the structured state keeps the caller's key order and JSON number
+	// precision because it is forwarded as it was received.
 	questions := make(map[string]typesafe.TypesafeQuestion, len(native.Questions))
 	for name, question := range native.Questions {
 		questions[name] = typesafe.TypesafeQuestion{

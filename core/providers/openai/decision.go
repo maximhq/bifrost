@@ -33,9 +33,6 @@ func ToOpenAIDecisionRequest(request *schemas.BifrostDecisionRequest) (*OpenAIDe
 	if request == nil {
 		return nil, providerUtils.InvalidRequestErrorf("decision request is nil")
 	}
-	normalized := *request
-	normalized.Questions = schemas.DecisionQuestionsForText(request.Questions)
-	request = &normalized
 	if len(request.Questions) == 0 {
 		return nil, providerUtils.InvalidRequestErrorf("decision request requires at least one question")
 	}
@@ -51,11 +48,7 @@ func ToOpenAIDecisionRequest(request *schemas.BifrostDecisionRequest) (*OpenAIDe
 
 	input := request.Input
 	if input.Structured != nil {
-		value, err := schemas.DecisionInputForText(input.Structured)
-		if err != nil {
-			return nil, providerUtils.InvalidRequestErrorf("decision input could not be decoded: %v", err)
-		}
-		text, err := providerUtils.MarshalSorted(value)
+		text, err := providerUtils.MarshalSorted(input.Structured)
 		if err != nil {
 			return nil, providerUtils.InvalidRequestErrorf("decision input could not be encoded as text: %v", err)
 		}
@@ -251,10 +244,6 @@ func openAIText(text *schemas.DecisionText) *string {
 // request. A refusal is kept as it is, an answer of any other type than its
 // question's is an error, and an answer without a name takes its question's.
 func (response *OpenAIDecisionResponse) ToBifrostDecisionResponse(request *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, error) {
-	originalQuestions := request.Questions
-	normalized := *request
-	normalized.Questions = schemas.DecisionQuestionsForText(request.Questions)
-	request = &normalized
 	if len(response.Answers) != len(request.Questions) {
 		return nil, fmt.Errorf("OpenAI returned %d decision answers for %d questions", len(response.Answers), len(request.Questions))
 	}
@@ -280,7 +269,7 @@ func (response *OpenAIDecisionResponse) ToBifrostDecisionResponse(request *schem
 	}
 	return &schemas.BifrostDecisionResponse{
 		Model:   response.Model,
-		Answers: schemas.DecisionAnswersInRequestOrder(originalQuestions, request.Questions, answers),
+		Answers: answers,
 		Usage:   response.Usage.ToBifrostLLMUsage(),
 	}, nil
 }
