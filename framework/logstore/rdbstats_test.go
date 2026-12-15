@@ -293,6 +293,42 @@ func TestListAgentLogHistoryFiltersByCallerCorrelationID(t *testing.T) {
 	require.Equal(t, parentTask, *detail.CallerCorrelationID)
 }
 
+// TestListAgentLogHistoryFiltersByCallingAgent verifies that the history filters by one or several calling-agent
+// client IDs and that the list projection and the detail carry the calling agent.
+func TestListAgentLogHistoryFiltersByCallingAgent(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&AgentLog{}))
+	store := &RDBLogStore{db: db, logger: bifrost.NewDefaultLogger(schemas.LogLevelInfo)}
+	ctx := context.Background()
+	now := time.Now().UTC()
+	clientA, clientB, planner := "client-a", "client-b", "planner"
+	rows := []*AgentLog{
+		{ID: "linked", Timestamp: now, RecordKind: "request", Operation: "SendMessage", Status: "success", AgentName: "support-analyst", RequestID: "request-linked", CallingAgentClientID: &clientA, CallingAgentName: &planner},
+		{ID: "unlinked", Timestamp: now.Add(time.Second), RecordKind: "request", Operation: "SendMessage", Status: "success", AgentName: "support-analyst", RequestID: "request-unlinked", CallingAgentClientID: &clientB},
+		{ID: "virtual-key", Timestamp: now.Add(2 * time.Second), RecordKind: "request", Operation: "SendMessage", Status: "success", AgentName: "support-analyst", RequestID: "request-virtual-key"},
+	}
+	require.NoError(t, agentLogsCreateError(store.BatchCreateAgentLogsIfNotExists(ctx, rows)))
+
+	result, err := store.ListAgentLogHistory(ctx, AgentLogHistoryFilter{CallingAgentClientID: []string{clientA}}, PaginationOptions{Limit: 10, Order: "desc"})
+	require.NoError(t, err)
+	require.Len(t, result.Logs, 1)
+	require.Equal(t, "linked", result.Logs[0].ID)
+	require.Equal(t, clientA, *result.Logs[0].CallingAgentClientID)
+	require.Equal(t, planner, *result.Logs[0].CallingAgentName)
+
+	result, err = store.ListAgentLogHistory(ctx, AgentLogHistoryFilter{CallingAgentClientID: []string{clientA, clientB}}, PaginationOptions{Limit: 10, Order: "desc"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"unlinked", "linked"}, []string{result.Logs[0].ID, result.Logs[1].ID})
+	require.Len(t, result.Logs, 2)
+	require.Nil(t, result.Logs[0].CallingAgentName)
+
+	detail, err := store.FindAgentLog(ctx, "linked")
+	require.NoError(t, err)
+	require.Equal(t, clientA, *detail.CallingAgentClientID)
+	require.Equal(t, planner, *detail.CallingAgentName)
+}
+
 // TestAgentLogLatencyBreakdownRoundTrip verifies that the upstream/overhead
 // latency columns and the JSON overhead breakdown survive persistence
 // (BeforeCreate/AfterFind) and appear in both the list projection and the
@@ -438,6 +474,51 @@ func TestGetAgentFilterDataUsesMembershipFanout(t *testing.T) {
 	data, err = store.GetAgentFilterData(scoped, []string{"teams"}, 100, "")
 	require.NoError(t, err)
 	require.Equal(t, []AgentFilterKeyPair{{ID: "team-a", Name: "Alpha"}, {ID: "team-b", Name: "Beta"}}, data.Teams)
+}
+
+// TestGetAgentFilterDataListsCallingAgents verifies the calling_agents dimension: a linked client is labelled by
+// its agent, a client no registration links by its ID, and a scoped reader sees only the calling agents of rows
+// in its scope.
+func TestGetAgentFilterDataListsCallingAgents(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&AgentLog{}))
+	store := &RDBLogStore{db: db, logger: bifrost.NewDefaultLogger(schemas.LogLevelInfo)}
+	now := time.Now().UTC()
+	userA, userB := "user-a", "user-b"
+	clientA, clientB, clientHidden, planner, empty := "client-a", "client-b", "client-hidden", "planner", ""
+	rows := []*AgentLog{
+		{ID: "linked", Timestamp: now, RecordKind: "request", Status: "success", AgentName: "fixture", RequestID: "request-linked", UserID: &userA, CallingAgentClientID: &clientA, CallingAgentName: &planner},
+		{ID: "unlinked", Timestamp: now, RecordKind: "request", Status: "success", AgentName: "fixture", RequestID: "request-unlinked", UserID: &userA, CallingAgentClientID: &clientB, CallingAgentName: &empty},
+		{ID: "hidden", Timestamp: now, RecordKind: "request", Status: "success", AgentName: "fixture", RequestID: "request-hidden", UserID: &userB, CallingAgentClientID: &clientHidden},
+		{ID: "virtual-key", Timestamp: now, RecordKind: "request", Status: "success", AgentName: "fixture", RequestID: "request-virtual-key"},
+		{ID: "before-link", Timestamp: now, RecordKind: "request", Status: "success", AgentName: "fixture", RequestID: "request-before-link", UserID: &userA, CallingAgentClientID: &clientA},
+	}
+	require.NoError(t, agentLogsCreateError(store.BatchCreateAgentLogsIfNotExists(context.Background(), rows)))
+
+	data, err := store.GetAgentFilterData(context.Background(), []string{"calling_agents"}, 100, "")
+	require.NoError(t, err)
+	require.Equal(t, []AgentFilterKeyPair{{ID: clientB, Name: clientB}, {ID: clientHidden, Name: clientHidden}, {ID: clientA, Name: planner}}, data.CallingAgents, "a client with rows from before and after it was linked is listed once, by name")
+	require.Empty(t, data.Users, "only the requested dimension is loaded")
+
+	data, err = store.GetAgentFilterData(context.Background(), nil, 100, "")
+	require.NoError(t, err)
+	require.Len(t, data.CallingAgents, 3, "calling_agents is one of the default dimensions")
+
+	data, err = store.GetAgentFilterData(context.Background(), []string{"calling_agents"}, 100, "plan")
+	require.NoError(t, err)
+	require.Equal(t, []AgentFilterKeyPair{{ID: clientA, Name: planner}}, data.CallingAgents, "the search matches the label")
+
+	data, err = store.GetAgentFilterData(context.Background(), []string{"calling_agents"}, 100, "CLIENT-A")
+	require.NoError(t, err)
+	require.Equal(t, []AgentFilterKeyPair{{ID: clientA, Name: planner}}, data.CallingAgents, "the search matches the client ID of a linked client")
+
+	scoped := queryscope.WithQueryScope(context.Background(), func(db *gorm.DB) *gorm.DB {
+		return db.Where("user_id = ?", userA)
+	})
+	data, err = store.GetAgentFilterData(scoped, []string{"calling_agents"}, 100, "")
+	require.NoError(t, err)
+	require.Equal(t, []AgentFilterKeyPair{{ID: clientB, Name: clientB}, {ID: clientA, Name: planner}}, data.CallingAgents)
 }
 
 // TestGetAgentFilterDataAppliesDimensionCeiling verifies the agent filter

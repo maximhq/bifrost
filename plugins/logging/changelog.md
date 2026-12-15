@@ -1,0 +1,1 @@
+- feat: agent logs record the calling agent (its identity-provider client ID and linked agent name) on request and event rows

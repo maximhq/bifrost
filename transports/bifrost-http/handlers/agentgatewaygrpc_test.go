@@ -256,8 +256,8 @@ func TestAgentGatewayGRPCAuthenticate(t *testing.T) {
 
 	t.Run("validated user authorization is captured and stripped", func(t *testing.T) {
 		server := newServer(true)
-		server.identityResolver = func(_ context.Context, credential string) (string, bool) {
-			return "user-1", credential == "Bearer valid-jwt"
+		server.identityResolver = func(_ context.Context, credential string) (AgentGatewayIdentity, bool) {
+			return AgentGatewayIdentity{UserID: "user-1"}, credential == "Bearer valid-jwt"
 		}
 		authedCtx, cancel, err := server.authenticate(grpcTestContext(metadata.Pairs("authorization", "Bearer valid-jwt")))
 		require.NoError(t, err)
@@ -268,21 +268,55 @@ func TestAgentGatewayGRPCAuthenticate(t *testing.T) {
 		md, ok := metadata.FromIncomingContext(authedCtx)
 		require.True(t, ok)
 		require.Empty(t, md.Get("authorization"))
+		require.Nil(t, authedCtx.Value(schemas.BifrostContextKeyUserName))
+		require.Nil(t, authedCtx.Value(schemas.BifrostContextKeyCallingAgentClientID))
+		require.Nil(t, authedCtx.Value(schemas.BifrostContextKeyCallingAgentName))
 	})
+
+	for _, tc := range []struct {
+		name     string
+		linkedTo string
+		wantName any
+	}{
+		{"linked calling agent", "client-a", "planner"},
+		{"calling client no agent links", "client-b", nil},
+	} {
+		t.Run("user with a "+tc.name+" records it", func(t *testing.T) {
+			server := newServer(true)
+			server.config.LiveStore = liveStoreWithLinkedAgent(t, "planner", tc.linkedTo, server.config.ClientSettings())
+			server.identityResolver = func(context.Context, string) (AgentGatewayIdentity, bool) {
+				return AgentGatewayIdentity{UserID: "user-1", UserName: "User One", CallingClientID: "client-a"}, true
+			}
+			authedCtx, cancel, err := server.authenticate(grpcTestContext(metadata.Pairs("authorization", "Bearer valid-jwt")))
+			require.NoError(t, err)
+			defer cancel()
+			require.Equal(t, "user-1", authedCtx.Value(schemas.BifrostContextKeyUserID))
+			require.Equal(t, "User One", authedCtx.Value(schemas.BifrostContextKeyUserName))
+			require.Equal(t, "client-a", authedCtx.Value(schemas.BifrostContextKeyCallingAgentClientID))
+			require.Equal(t, tc.wantName, authedCtx.Value(schemas.BifrostContextKeyCallingAgentName))
+		})
+	}
 
 	t.Run("virtual key with an identity token exchanges nothing", func(t *testing.T) {
 		server := newServer(true)
-		server.identityResolver = func(context.Context, string) (string, bool) { return "user-1", true }
+		server.identityResolver = func(context.Context, string) (AgentGatewayIdentity, bool) {
+			return AgentGatewayIdentity{UserID: "user-1", CallingClientID: "client-a"}, true
+		}
 		authedCtx, cancel, err := server.authenticate(grpcTestContext(metadata.Pairs("x-bf-vk", "sk-bf-one", "authorization", "Bearer valid-jwt")))
 		require.NoError(t, err)
 		defer cancel()
 		require.Equal(t, "sk-bf-one", authedCtx.Value(schemas.BifrostContextKeyVirtualKey))
 		require.Nil(t, authedCtx.Value(schemas.BifrostContextKeyExchangeSubjectToken))
+		require.Nil(t, authedCtx.Value(schemas.BifrostContextKeyUserName))
+		require.Nil(t, authedCtx.Value(schemas.BifrostContextKeyCallingAgentClientID))
+		require.Nil(t, authedCtx.Value(schemas.BifrostContextKeyCallingAgentName))
 	})
 
 	t.Run("explicit invalid virtual key never falls back to resolver", func(t *testing.T) {
 		server := newServer(false)
-		server.identityResolver = func(context.Context, string) (string, bool) { return "user-1", true }
+		server.identityResolver = func(context.Context, string) (AgentGatewayIdentity, bool) {
+			return AgentGatewayIdentity{UserID: "user-1", CallingClientID: "client-a"}, true
+		}
 		ctx := grpcTestContext(metadata.Pairs("x-bf-vk", "sk-bf-wrong", "authorization", "Bearer valid-jwt"))
 		_, _, err := server.authenticate(ctx)
 		require.Equal(t, codes.Unauthenticated, status.Code(err))
