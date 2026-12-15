@@ -13,6 +13,7 @@ export default function ModelRoutersPage() {
 	const [urlState, setUrlState] = useQueryStates(
 		{
 			router: parseAsString,
+			action: parseAsString,
 			create: parseAsBoolean.withDefault(false),
 			// The router page's own tab, cleared when leaving it.
 			tab: parseAsString,
@@ -20,7 +21,17 @@ export default function ModelRoutersPage() {
 		{ history: "push" },
 	);
 	const openWizard = () => void setUrlState({ create: true });
-	useActionParam("create", openWizard, { isOpen: urlState.create, enabled: canCreate });
+	useActionParam(
+		"create",
+		() => {
+			// Consume the shortcut on the list entry before pushing the wizard.
+			// Otherwise Back can replay the shortcut after the wizard is closed.
+			void setUrlState({ action: null }, { history: "replace" }).then(() => {
+				if (!urlState.create) openWizard();
+			});
+		},
+		{ isOpen: urlState.create, enabled: canCreate },
+	);
 
 	if (urlState.create && canCreate) {
 		return (

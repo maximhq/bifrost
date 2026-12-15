@@ -400,6 +400,16 @@ test.describe('Routers', () => {
     await expect(page.getByTestId('model-router-create-button')).toBeVisible()
   })
 
+  test('action=create cancellation does not reopen the wizard on browser Back', async ({ page }) => {
+    await page.goto('/workspace/model-routers?action=create')
+    await expect(page).toHaveURL(/create=true/)
+    await page.getByTestId('model-router-wizard-back').click()
+    await expect(page.getByTestId('model-router-create-button')).toBeVisible()
+    await page.goBack()
+    await expect(page).toHaveURL(/\/workspace\/model-routers$/)
+    await expect(page.getByTestId('model-router-create-button')).toBeVisible()
+  })
+
   test('should create a router in the wizard and open it', async ({ page }) => {
     await page.goto('/workspace/model-routers')
     await page.getByTestId('model-router-create-button').click()
