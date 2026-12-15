@@ -386,6 +386,37 @@ describe("runDatabricksMigration", () => {
 		expect(steps.at(-1)).toContain("failed");
 	});
 
+	it("carries the list-models timeout into both the created provider and its settings update", async () => {
+		const source = custom("my-dbx", {
+			custom_provider_config: { base_provider_type: "openai" },
+			network_config: { ...custom("x").network_config!, list_models_timeout_in_seconds: 45 },
+		});
+		const plan = buildDatabricksMigrationPlan(source, [key("k1", "prod", { value: { value: "", ref: "env.A", type: "env" } })]);
+		expect(plan.providerSettings.network_config.list_models_timeout_in_seconds).toBe(45);
+		const { api } = fakeApi();
+		const sent: { op: string; timeout?: number }[] = [];
+		const result = await runDatabricksMigration(
+			plan,
+			{
+				...api,
+				createProvider: (body) => {
+					sent.push({ op: "create", timeout: body.network_config?.list_models_timeout_in_seconds });
+					return api.createProvider(body);
+				},
+				updateProvider: (name, body) => {
+					sent.push({ op: "update", timeout: body.network_config?.list_models_timeout_in_seconds });
+					return api.updateProvider(name, body);
+				},
+			},
+			() => {},
+		);
+		expect(result.ok).toBe(true);
+		expect(sent).toEqual([
+			{ op: "create", timeout: 45 },
+			{ op: "update", timeout: 45 },
+		]);
+	});
+
 	it("skips create and settings when the target already exists", async () => {
 		const target = {
 			provider: custom("databricks", { custom_provider_config: undefined }),

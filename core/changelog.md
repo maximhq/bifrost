@@ -1,4 +1,4 @@
-- [fix]: list models - a provider's `network_config.list_models_timeout_in_seconds` sets its per-page deadline in the cross-provider model listing, and a provider abandoned at that deadline is reported in `key_statuses` as `list_models_failed` instead of vanishing (#11288) [@ronaksingh27](https://github.com/ronaksingh27)
+- fix: list models - a provider's `network_config.list_models_timeout_in_seconds` sets its per-page deadline in the cross-provider model listing, and a provider abandoned at that deadline is reported in `key_statuses` as `list_models_failed` instead of vanishing (#11288) [@ronaksingh27](https://github.com/ronaksingh27)
 - fix: vLLM - share the configured model and alias check between routing and model listing
 - [fix]: bedrock - PartiallyCompleted batch jobs report completed, unreached records count as failed [@kasyap1234](https://github.com/kasyap1234)
 - fix: agent - the A2A get-push-config operation reads push configuration metadata only, without callback secrets

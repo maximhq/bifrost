@@ -199792,7 +199792,7 @@
     },
     {
       "name": "154. Provider 5xx failover and 429 retry-hint propagation (provider error fixture)",
-      "description": "Local fixture regression, no live provider calls. Start tests/e2e/api/runners/provider-error-fixture.mjs, start an isolated gateway on tests/e2e/api/provider_config/provider-error-fixture.config.json (openai base_url -> the fixture, max_retries 0), and run with providerErrorFixture=1; every case is skipped otherwise. The fixture answers by model name: upstream-503 returns HTTP 503, upstream-429 returns 429 with Retry-After: 7, upstream-429-ms returns 429 with retry-after-ms: 2500, upstream-ok returns a chat completion. Bifrost does not emit a Retry-After HTTP header: the provider hint is carried in the error body as extra_fields.retry_after_ms (clamped to 1s..5m), and that is what 154.3/154.4 pin. 154.1 and 154.7 talk to the fixture directly to reset and read per-model hit counts, which proves a failover tried the primary once and the fallback once.",
+      "description": "Local fixture regression, no live provider calls. Start tests/e2e/api/runners/provider-error-fixture.mjs, start an isolated gateway on tests/e2e/api/provider_config/provider-error-fixture.config.json (openai base_url -> the fixture, max_retries 0), and run with providerErrorFixture=1; every case is skipped otherwise. The fixture answers by model name: upstream-503 returns HTTP 503, upstream-429 returns 429 with Retry-After: 7, upstream-429-ms returns 429 with retry-after-ms: 2500, upstream-ok returns a chat completion. Bifrost does not emit a Retry-After HTTP header: the provider hint is carried in the error body as extra_fields.retry_after_ms (clamped to 1s..5m), and that is what 154.3/154.4 pin. 154.1 and 154.7 talk to the fixture directly to reset and read per-model hit counts, which proves a failover tried the primary once and the fallback once. 154.11 lists models across every provider: the fixture answers list-models-in-time's /v1/models after 11s, past the old fixed 10s page deadline but inside its network_config.list_models_timeout_in_seconds of 20, so it must come back as a success; list-models-timed-out answers after 3s against a timeout of 1s, so it must be reported in key_statuses as list_models_failed with a 504 request_timed_out error naming the setting, instead of being listed or dropped.",
       "item": [
         {
           "name": "154.1 fixture hit counters reset",
@@ -200268,6 +200268,64 @@
               "raw": "{\n  \"model\": \"anthropic/upstream-anthropic-error-code\",\n  \"input\": \"hi\",\n  \"max_output_tokens\": 16\n}"
             },
             "url": "{{baseUrl}}/v1/responses"
+          }
+        },
+        {
+          "name": "154.11 a slow provider's models listing follows its own list_models_timeout_in_seconds, and a provider past it is reported (list models timeout)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var j = pm.response.json();",
+                  "var statuses = j.key_statuses || [];",
+                  "function statusOf(provider) { return statuses.filter(function (s) { return s.provider === provider; }); }",
+                  "pm.test('GET /v1/models answers 200', function () { pm.expect(pm.response.code, pm.response.text().slice(0, 600)).to.equal(200); });",
+                  "pm.test('a provider slower than 10s but inside its own timeout is listed successfully', function () {",
+                  "  var s = statusOf('list-models-in-time');",
+                  "  pm.expect(s.length, JSON.stringify(statuses)).to.be.above(0);",
+                  "  s.forEach(function (x) { pm.expect(x.status, JSON.stringify(x)).to.equal('success'); });",
+                  "  var ids = (j.data || []).map(function (m) { return m.id; });",
+                  "  pm.expect(ids, JSON.stringify(ids)).to.include('list-models-in-time/upstream-ok');",
+                  "});",
+                  "pm.test('a provider past its timeout is reported as list_models_failed with a 504 request_timed_out naming the setting', function () {",
+                  "  var s = statusOf('list-models-timed-out');",
+                  "  pm.expect(s.length, JSON.stringify(statuses)).to.equal(1);",
+                  "  pm.expect(s[0].status, JSON.stringify(s[0])).to.equal('list_models_failed');",
+                  "  var err = s[0].error || {};",
+                  "  pm.expect(err.status_code, JSON.stringify(err)).to.equal(504);",
+                  "  pm.expect((err.error || {}).type, JSON.stringify(err)).to.equal('request_timed_out');",
+                  "  pm.expect((err.error || {}).message, JSON.stringify(err)).to.include('list_models_timeout_in_seconds');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/v1/models",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "models"
+              ]
+            }
           }
         }
       ]
