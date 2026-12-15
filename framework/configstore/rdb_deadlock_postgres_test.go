@@ -677,3 +677,30 @@ func TestPostgresLockGovernanceLimitsHoldsEveryRow(t *testing.T) {
 	require.NoError(t, <-done)
 	require.NoError(t, tryLock("governance_budgets", "lock-b1"), "the lock outlived the transaction")
 }
+
+// TestPostgresSetBudgetOwnerKeepsSpend: moving a budget to another owner, or detaching it, writes only
+// the owner columns, so its usage and window survive the move.
+func TestPostgresSetBudgetOwnerKeepsSpend(t *testing.T) {
+	store := setupPostgresDeadlockStore(t)
+	ctx := context.Background()
+	lastReset := time.Now().UTC().Add(-time.Hour).Truncate(time.Microsecond)
+	require.NoError(t, store.CreateTeam(ctx, &tables.TableTeam{ID: "owner-team", Name: "owner-team"}))
+	require.NoError(t, store.CreateCustomer(ctx, &tables.TableCustomer{ID: "owner-customer", Name: "owner-customer"}))
+	require.NoError(t, store.CreateBudget(ctx, &tables.TableBudget{ID: "moving", MaxLimit: 10, ResetDuration: "1d",
+		CurrentUsage: 7, LastReset: lastReset, TeamID: bifrost.Ptr("owner-team")}))
+
+	require.NoError(t, store.SetBudgetOwner(ctx, "moving", &tables.TableBudget{CustomerID: bifrost.Ptr("owner-customer")}))
+	got, err := store.GetBudget(ctx, "moving")
+	require.NoError(t, err)
+	require.Nil(t, got.TeamID)
+	require.Equal(t, "owner-customer", *got.CustomerID)
+	require.EqualValues(t, 7, got.CurrentUsage)
+	require.True(t, got.LastReset.Equal(lastReset))
+
+	require.NoError(t, store.SetBudgetOwner(ctx, "moving", nil))
+	got, err = store.GetBudget(ctx, "moving")
+	require.NoError(t, err)
+	require.Nil(t, got.CustomerID)
+	require.EqualValues(t, 7, got.CurrentUsage)
+	require.ErrorIs(t, store.SetBudgetOwner(ctx, "missing", nil), ErrNotFound)
+}
