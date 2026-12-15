@@ -8,16 +8,25 @@ import (
 )
 
 // Agent is one agent-gateway registration as governance reads it: whether the agent is enabled,
-// and whether it is open to every identified caller without a grant. A disabled registration keeps
-// its record, so a refresh that reads it disabled replaces the enabled one.
+// whether it is open to every identified caller without a grant, and the identity-provider client
+// it calls Bifrost with. A disabled registration keeps its record, so a refresh that reads it
+// disabled replaces the enabled one.
 type Agent struct {
 	Name           string
 	Enabled        bool
 	AllowByDefault bool
+	IdPClientID    string `gorm:"column:idp_client_id"` // "" when no client is linked
 }
 
 // AgentName is an agent record's primary key.
 func AgentName(a *Agent) string { return a.Name }
+
+// AgentsByIdPClientID is the unique index of agents by their identity-provider client ID; an
+// agent with none is not indexed.
+const AgentsByIdPClientID = "idp_client_id"
+
+// AgentIdPClientID is an agent's key in AgentsByIdPClientID.
+func AgentIdPClientID(a *Agent) string { return a.IdPClientID }
 
 // AgentsAllowedByDefault is the index of the enabled agents allowed by default, all under
 // AllowedByDefaultKey, so a request can ask whether any agent is open to every identified caller
@@ -57,7 +66,7 @@ func AgentsByName(ctx context.Context, db *gorm.DB, names []string) ([]*Agent, e
 // credentials a registration holds are neither loaded nor decrypted.
 func readAgents(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.DB) ([]*Agent, error) {
 	var rows []*Agent
-	q := db.WithContext(ctx).Table("config_agent_registrations").Select("name, enabled, allow_by_default")
+	q := db.WithContext(ctx).Table("config_agent_registrations").Select("name, enabled, allow_by_default, COALESCE(idp_client_id, '') AS idp_client_id")
 	if err := where(q).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
