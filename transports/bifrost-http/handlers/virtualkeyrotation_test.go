@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -269,8 +270,15 @@ func TestRotateVirtualKeyAnswersWithTheStoredRowWhenTheReloadFails(t *testing.T)
 func rotateWithAFailedReload(t *testing.T, failReadBacks, wantReads int) {
 	rdb := newRotationTestStore(t)
 	ctx := context.Background()
+	for _, name := range []string{"whole-relay", "scoped-relay"} {
+		require.NoError(t, rdb.DB().Create(&configstoreTables.TableRelay{Name: name, ConfigJSON: "{}"}).Error)
+	}
 	require.NoError(t, rdb.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
 		ID: "vk-rotated", Name: "vk-rotated", Description: "before", Value: *schemas.NewSecretVar("sk-bf-vk-rotated"), IsActive: schemas.Ptr(true),
+		RelayConfigs: []configstoreTables.TableVirtualKeyRelayGrant{
+			{VirtualKeyID: "vk-rotated", RelayName: "whole-relay", Routes: schemas.WhiteList{"*"}},
+			{VirtualKeyID: "vk-rotated", RelayName: "scoped-relay", Routes: schemas.WhiteList{"00000000-0000-4000-8000-000000000001"}},
+		},
 	}))
 	require.NoError(t, rdb.CreateVirtualKeyProviderConfig(ctx, &configstoreTables.TableVirtualKeyProviderConfig{
 		VirtualKeyID: "vk-rotated", Provider: "openai",
@@ -307,6 +315,60 @@ func rotateWithAFailedReload(t *testing.T, failReadBacks, wantReads int) {
 	require.Equal(t, wantReads, store.reads, "the rotation read the key before the write and again after the commit")
 	require.Len(t, rotated.ProviderConfigs, 1, "the answer carries the key's relations")
 	assert.Equal(t, "openai", rotated.ProviderConfigs[0].Provider)
+	assert.Equal(t, stored.RelayConfigs, rotated.RelayConfigs, "fallback preserves whole and route-scoped relay grants")
+	wire, err := sonic.Marshal(rotated)
+	require.NoError(t, err)
+	var response struct {
+		RelayConfigs []configstoreTables.TableVirtualKeyRelayGrant `json:"relay_configs"`
+		RelayGrants  []configstoreTables.TableVirtualKeyRelayGrant `json:"relay_grants"`
+	}
+	require.NoError(t, sonic.Unmarshal(wire, &response))
+	assert.Len(t, response.RelayConfigs, 2)
+	require.Len(t, response.RelayGrants, 1)
+	assert.Equal(t, "whole-relay", response.RelayGrants[0].RelayName)
+}
+
+func TestRotatedKeyWithRelationsKeepsOnlyMatchingOwners(t *testing.T) {
+	read := &configstoreTables.TableVirtualKey{
+		Team:         &configstoreTables.TableTeam{ID: "old"},
+		Customer:     &configstoreTables.TableCustomer{ID: "old"},
+		BusinessUnit: &configstoreTables.VirtualKeyBusinessUnit{ID: "old"},
+		RateLimit:    &configstoreTables.TableRateLimit{ID: "old"},
+	}
+	for _, tc := range []struct {
+		name string
+		id   *string
+		keep bool
+	}{
+		{name: "same owner", id: schemas.Ptr("old"), keep: true},
+		{name: "changed owner", id: schemas.Ptr("new")},
+		{name: "removed owner"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rotated := &configstoreTables.TableVirtualKey{
+				ID: "vk-rotated", Value: *schemas.NewSecretVar("sk-bf-new"),
+				TeamID: tc.id, CustomerID: tc.id, BusinessUnitID: tc.id, RateLimitID: tc.id,
+			}
+			got := rotatedKeyWithRelations(rotated, read)
+			assert.Equal(t, "sk-bf-new", got.Value.GetValue())
+			assert.Equal(t, tc.id, got.TeamID)
+			assert.Equal(t, tc.id, got.CustomerID)
+			assert.Equal(t, tc.id, got.BusinessUnitID)
+			assert.Equal(t, tc.id, got.RateLimitID)
+			if tc.keep {
+				assert.Same(t, read.Team, got.Team)
+				assert.Same(t, read.Customer, got.Customer)
+				assert.Same(t, read.BusinessUnit, got.BusinessUnit)
+				assert.Same(t, read.RateLimit, got.RateLimit)
+			} else {
+				assert.Nil(t, got.Team)
+				assert.Nil(t, got.Customer)
+				assert.Nil(t, got.BusinessUnit)
+				assert.Nil(t, got.RateLimit)
+			}
+			assert.Nil(t, rotated.Team, "the stored row is not mutated")
+		})
+	}
 }
 
 // TestVKRotationCooldownReadsTheClientSettingsRecord checks that the rotation cooldown is the

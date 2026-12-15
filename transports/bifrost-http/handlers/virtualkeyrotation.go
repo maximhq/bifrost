@@ -121,12 +121,24 @@ func (r *VirtualKeyRotator) RotateVirtualKey(ctx context.Context, vkID string) (
 
 // rotatedKeyWithRelations is the answer when the key could not be read again after the
 // rotation: the row as the rotation stored it, so a column another request changed since the
-// first read is not answered from that read, with the relations and resolver-filled fields of
-// the first read, which the store's row does not carry.
+// first read is not answered from that read. Relations come from the first read, but an owner
+// or rate limit is carried only when it still matches the stored row's foreign key.
 func rotatedKeyWithRelations(rotated, read *configstoreTables.TableVirtualKey) *configstoreTables.TableVirtualKey {
 	out := *rotated
 	out.ProviderConfigs, out.MCPConfigs, out.AgentGrants, out.RelayGrants = read.ProviderConfigs, read.MCPConfigs, read.AgentGrants, read.RelayGrants
-	out.Team, out.Customer, out.RateLimit, out.Budgets = read.Team, read.Customer, read.RateLimit, read.Budgets
-	out.IsAccessProfileManaged, out.AssignedUser, out.AssigneeResolved, out.BusinessUnit = read.IsAccessProfileManaged, read.AssignedUser, read.AssigneeResolved, read.BusinessUnit
+	out.RelayConfigs, out.Budgets = read.RelayConfigs, read.Budgets
+	out.IsAccessProfileManaged, out.AssignedUser, out.AssigneeResolved = read.IsAccessProfileManaged, read.AssignedUser, read.AssigneeResolved
+	if read.Team != nil && out.TeamID != nil && read.Team.ID == *out.TeamID {
+		out.Team = read.Team
+	}
+	if read.Customer != nil && out.CustomerID != nil && read.Customer.ID == *out.CustomerID {
+		out.Customer = read.Customer
+	}
+	if read.BusinessUnit != nil && out.BusinessUnitID != nil && read.BusinessUnit.ID == *out.BusinessUnitID {
+		out.BusinessUnit = read.BusinessUnit
+	}
+	if read.RateLimit != nil && out.RateLimitID != nil && read.RateLimit.ID == *out.RateLimitID {
+		out.RateLimit = read.RateLimit
+	}
 	return &out
 }
