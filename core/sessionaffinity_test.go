@@ -2626,3 +2626,53 @@ func BenchmarkSessionAffinityFailedRequest(b *testing.B) {
 		})
 	}
 }
+
+// Between resolution and observation, a sibling follows the same session and moves
+// it. Check the next HTTP attempt rather than inferring routing from store contents.
+func TestScenarioLateFailureKeepsSiblingBinding(t *testing.T) {
+	for _, move := range []string{"key", "route"} {
+		t.Run(move, func(t *testing.T) {
+			u := newScenarioUpstream(t)
+			kv := newMockKVStore()
+			account := scenarioAccount(u, threeProviders())
+			client := scenarioClient(t, account, &scenarioRouter{route: chainOf(provA, provB)}, kv)
+			served, err := scenarioChat(client, sessionCtx("s"), "", "m")
+			requireServed(t, served, err, provA)
+
+			a := testAffinity(kv)
+			ctx := sessionCtx("s")
+			requested := routeOf("", "m")
+			a.ResolveRoute(ctx, requested, []schemas.Route{routeOf(provA, "m"), routeOf(provB, "m")})
+			first, ok := a.ResolveKey(ctx, provA, "m", threeProviders()[provA])
+			if !ok {
+				t.Fatal("first turn did not bind a key")
+			}
+
+			want := provA
+			if move == "key" {
+				u.answer("sk-"+first.ID, http.StatusUnauthorized)
+			} else {
+				want = provB
+				u.answer("sk-a1", http.StatusInternalServerError)
+				u.answer("sk-a2", http.StatusInternalServerError)
+			}
+			sibling, err := scenarioChatInfo(client, sessionCtx("s"), "", "m")
+			requireServed(t, sibling.Provider, err, want)
+			if sibling.Key == first.Name {
+				t.Fatal("sibling did not move")
+			}
+			u.heal("sk-a1")
+			u.heal("sk-a2")
+
+			a.Observe(ctx, requested, schemas.RouteOutcome{Err: &schemas.BifrostError{}})
+			u.clearHits()
+			next := sessionCtx("s")
+			served, err = scenarioChat(client, next, "", "m")
+			requireServed(t, served, err, want)
+			requireHits(t, u, map[string]int{"sk-" + sibling.Key: 1})
+			if move == "key" && !trailMentions(next, "Session reused key "+sibling.Key) {
+				t.Fatal("the next turn did not reuse the sibling's key")
+			}
+		})
+	}
+}

@@ -138,6 +138,34 @@ const responsesFor = (body, count) => {
 // Hit counters are keyed by the request body's model, so they must not inherit Object.prototype names.
 const hits = Object.create(null);
 
+// A tag identifies one isolated race. Only the fixture's literal fake keys can
+// participate. Release the held response after the sibling has finished.
+const pendingSessions = new Map();
+const releasedSessions = new Set();
+function sessionAttempt(tag, phase, auth, send, model) {
+	const bad = () => send(400, {}, errorBody("delayed rejection", "invalid_request_error", "invalid_request"));
+	if (!/^Bearer race-[ab]$/.test(auth)) return bad();
+	const pending = pendingSessions.get(tag);
+	if (phase === "hold") {
+		if (pending || releasedSessions.has(tag)) return bad(); // fallback on another provider
+		const release = () => {
+			clearTimeout(timer);
+			pendingSessions.delete(tag);
+			releasedSessions.add(tag);
+			setTimeout(() => releasedSessions.delete(tag), 30000).unref();
+			bad();
+		};
+		const timer = setTimeout(release, 20000);
+		pendingSessions.set(tag, { auth, release });
+		return;
+	}
+	if (phase === "move" && pending?.auth === auth) {
+		return send(401, {}, errorBody("Incorrect API key provided", "invalid_request_error", "invalid_api_key"));
+	}
+	const reply = completionResponse(model);
+	send(reply.status, reply.headers, reply.body);
+}
+
 const server = http.createServer((req, res) => {
 	const path = new URL(req.url, "http://localhost").pathname;
 	const send = (status, headers, body) => {
@@ -147,6 +175,12 @@ const server = http.createServer((req, res) => {
 	// A fresh gateway downloads a pricing datasheet and a model-parameters datasheet on first start, and the model
 	// catalog decides which request types a model supports (gpt-5-pro is Responses-only, so a chat request to it is
 	// converted). Serving both from here keeps the run offline and the result independent of a remote file.
+	const barrier = path.match(/^\/__session\/([a-zA-Z0-9_-]+)$/);
+	if (barrier) {
+		const held = pendingSessions.get(barrier[1]);
+		if (req.method === "POST") held?.release();
+		return send(200, {}, JSON.stringify({ held: !!held }));
+	}
 	if (req.method === "GET" && path === "/pricing.json") {
 		return send(200, {}, JSON.stringify({
 			"upstream-usage-truncated": { provider: "openai", mode: "chat", input_cost_per_token: 0.001, output_cost_per_token: 0.002 },
@@ -237,6 +271,10 @@ const server = http.createServer((req, res) => {
 		// than reaching the string handling below, which would throw and stop the fixture.
 		const model = typeof parsed.model === "string" ? parsed.model : "";
 		hits[model] = (hits[model] || 0) + 1;
+		const session = /^session:([a-zA-Z0-9_-]+):(seed|hold|move|next)$/.exec(Array.isArray(parsed.messages) ? parsed.messages.at(-1)?.content : "");
+		if (path === "/v1/chat/completions" && model === "upstream-ok" && session) {
+			return sessionAttempt(session[1], session[2], req.headers.authorization, send, model);
+		}
 		if (path === "/v1/messages") {
 			if (req.headers["x-api-key"] !== "test-key") {
 				return send(401, {}, errorBody("Incorrect API key provided", "authentication_error", "invalid_api_key"));
@@ -380,5 +418,5 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(port, "127.0.0.1", () => {
-	console.log(`provider-error-fixture listening on http://127.0.0.1:${port}`);
+	console.log(`provider-error-fixture listening on http://127.0.0.1:${server.address().port}`);
 });

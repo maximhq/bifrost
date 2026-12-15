@@ -27,6 +27,11 @@
       "type": "string"
     },
     {
+      "key": "fixture_url",
+      "value": "http://127.0.0.1:8791",
+      "type": "string"
+    },
+    {
       "key": "bedrock_s3_media_bucket",
       "value": "bifrost-routing-listed",
       "type": "string"
@@ -28642,6 +28647,1083 @@
                     "api",
                     "providers",
                     "openai"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "A late failure preserves a sibling's replacement key",
+      "description": "Hold a session request, move its binding, then fail the held request and verify what the next turn followed.",
+      "item": [
+        {
+          "id": "rt-session-late-key-01-add-provider",
+          "name": "01. add provider [session-late-key]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [session-late-key]\";",
+                  "pm.test(\"01. add provider [session-late-key]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"catwiring-rt-session-late-key-{{run_id}}\",\"network_config\":{\"base_url\":\"{{fixture_url}}\"},\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+            }
+          }
+        },
+        {
+          "id": "rt-session-late-key-02-add-key",
+          "name": "02. add key a [session-late-key]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [session-late-key]\";",
+                  "pm.test(\"02. add key a [session-late-key]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-rt-session-late-key-{{run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-rt-session-late-key-{{run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"a-{{run_id}}\",\"name\":\"catwiring-rt-session-late-key-a-{{run_id}}\",\"models\":[\"upstream-ok\"],\"enabled\":true,\"value\":\"race-a\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-session-late-key-03-add-key",
+          "name": "03. add key b [session-late-key]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [session-late-key]\";",
+                  "pm.test(\"03. add key b [session-late-key]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-rt-session-late-key-{{run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-rt-session-late-key-{{run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"b-{{run_id}}\",\"name\":\"catwiring-rt-session-late-key-b-{{run_id}}\",\"models\":[\"upstream-ok\"],\"enabled\":true,\"value\":\"race-b\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-session-late-key-04-create-vk",
+          "name": "04. create vk [session-late-key]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [session-late-key]\";",
+                  "var ok = pm.response.code === 200 || pm.response.code === 201;",
+                  "pm.test(\"04. create vk [session-late-key]\", function () {",
+                  "  pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (ok) {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  pm.collectionVariables.set('vkval_session-late-key', vk.value || '');",
+                  "  pm.collectionVariables.set('vkid_session-late-key', vk.id || '');",
+                  "  var pcIds = {};",
+                  "  (vk.provider_configs || []).forEach(function (pc) { pcIds[pc.provider] = pc.id; });",
+                  "  pm.collectionVariables.set('vkpc_session-late-key', JSON.stringify(pcIds));",
+                  "} else { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/governance/virtual-keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"catwiring-rtvk-session-late-key-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-session-late-key-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-session-late-key-05-await-catalog",
+          "name": "05. wait for the catalog to list the provider's models [session-late-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete vk [session-late-key]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-rt-session-late-key-' + pm.variables.get('run_id');",
+                  "  var expected = [\"upstream-ok\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. wait for the catalog to list the provider's models [session-late-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. wait for the catalog to list the provider's models [session-late-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-session-late-key-{{run_id}}&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-rt-session-late-key-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-session-late-key-06-race",
+          "name": "06. a late failure preserves the replacement key [session-late-key]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "(function exerciseSession(pm, mode, fixture, headers, model) {",
+                  "  const base = pm.variables.get(\"base_url\");",
+                  "  const tag = mode + \"-\" + pm.variables.get(\"run_id\");",
+                  "  const barrier = fixture + \"/__session/\" + encodeURIComponent(tag);",
+                  "  const fail = (message) => pm.test(\"session \" + mode, () => { throw new Error(message); });",
+                  "  const info = (res) => res.json().extra_fields.routing_info;",
+                  "  if (pm.response.code !== 200) return fail(\"seed status \" + pm.response.code);",
+                  "  const original = info(pm.response);",
+                  "  let replacement;",
+                  "  const id = \"late-\" + tag;",
+                  "  function turn(phase, callback) {",
+                  "    const body = { model, messages: [{ role: \"user\", content: \"session:\" + tag + \":\" + phase }] };",
+                  "    const header = headers.map(h => ({ key: h.key, value: pm.variables.replaceIn(h.value) }));",
+                  "    header.push({ key: \"Content-Type\", value: \"application/json\" });",
+                  "    if (phase === \"next\") header.push({ key: \"x-request-id\", value: id });",
+                  "    pm.sendRequest({ method: \"POST\", url: base + \"/v1/chat/completions\", header, body: { mode: \"raw\", raw: JSON.stringify(body) } },",
+                  "      (err, res) => err ? fail(phase + \" failed\") : callback(res));",
+                  "  }",
+                  "  function readTrail(n) {",
+                  "    const header = [{ key: \"X-Bifrost-Setup-Token\", value: pm.variables.get(\"setup_token\") }];",
+                  "    pm.sendRequest({ method: \"GET\", url: base + \"/api/logs/\" + id, header }, (err, res) => {",
+                  "      const row = !err && res.code === 200 && res.json();",
+                  "      if (!row || row.id !== id || row.status === \"processing\") {",
+                  "        if (n > 0) return setTimeout(() => readTrail(n - 1), 300);",
+                  "        return fail(\"missing next-request log\");",
+                  "      }",
+                  "      const marker = mode === \"key\" ? \"Session reused key \" + replacement.key : \"Session stays on \" + replacement.provider + \"/\";",
+                  "      pm.test(\"next request followed the replacement binding\", () => pm.expect(String(row.routing_engine_logs)).to.include(marker));",
+                  "    });",
+                  "  }",
+                  "  function waitForHold(n) {",
+                  "    pm.sendRequest({ method: \"GET\", url: barrier }, (err, res) => {",
+                  "      if (err || res.code !== 200) return fail(\"fixture unavailable\");",
+                  "      if (!res.json().held) {",
+                  "        if (n > 0) return setTimeout(() => waitForHold(n - 1), 100);",
+                  "        return fail(\"first request never reached fixture\");",
+                  "      }",
+                  "      turn(\"move\", r => {",
+                  "        if (r.code === 200) replacement = info(r);",
+                  "        pm.sendRequest({ method: \"POST\", url: barrier }, (e, result) => {",
+                  "          if (e || result.code !== 200 || !result.json().held) fail(\"fixture release failed\");",
+                  "        });",
+                  "      });",
+                  "    });",
+                  "  }",
+                  "  turn(\"hold\", r => {",
+                  "    if (r.code !== 400 || !replacement) return fail(\"expected a late 400 after a successful move\");",
+                  "    const field = mode === \"key\" ? \"key\" : \"provider\";",
+                  "    if (!original[field] || !replacement[field] || original[field] === replacement[field]) return fail(\"sibling did not move\");",
+                  "    turn(\"next\", next => {",
+                  "      if (next.code !== 200 || info(next)[field] !== replacement[field]) return fail(\"late failure erased the replacement\");",
+                  "      readTrail(30);",
+                  "    });",
+                  "  });",
+                  "  waitForHold(40);",
+                  "})(pm, \"key\", pm.variables.get(\"fixture_url\"), [{\"key\":\"x-bf-vk\",\"value\":\"{{vkval_session-late-key}}\"},{\"key\":\"x-bf-session-id\",\"value\":\"session-late-key-{{run_id}}\"}], \"upstream-ok\");"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_session-late-key}}"
+              },
+              {
+                "key": "x-bf-session-id",
+                "value": "session-late-key-{{run_id}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"upstream-ok\",\"messages\":[{\"role\":\"user\",\"content\":\"session:key-{{run_id}}:seed\"}]}"
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "rt-session-late-key-cleanup-vk",
+              "name": "cleanup: delete vk [session-late-key]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete vk [session-late-key]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/governance/virtual-keys/{{vkid_session-late-key}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "governance",
+                    "virtual-keys",
+                    "{{vkid_session-late-key}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-session-late-key-cleanup-provider-self",
+              "name": "cleanup: delete provider [session-late-key]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider [session-late-key]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-session-late-key-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "catwiring-rt-session-late-key-{{run_id}}"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "A late failure preserves a sibling's replacement route",
+      "description": "Hold a session request, move its binding, then fail the held request and verify what the next turn followed.",
+      "item": [
+        {
+          "id": "rt-session-late-route-01-add-provider",
+          "name": "01. add provider [session-late-route]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [session-late-route]\";",
+                  "pm.test(\"01. add provider [session-late-route]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"catwiring-rt-session-late-route-{{run_id}}\",\"network_config\":{\"base_url\":\"{{fixture_url}}\"},\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+            }
+          }
+        },
+        {
+          "id": "rt-session-late-route-02-add-key",
+          "name": "02. add key a [session-late-route]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [session-late-route]\";",
+                  "pm.test(\"02. add key a [session-late-route]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-rt-session-late-route-{{run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-rt-session-late-route-{{run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"a-{{run_id}}\",\"name\":\"catwiring-rt-session-late-route-a-{{run_id}}\",\"models\":[\"upstream-ok\"],\"enabled\":true,\"value\":\"race-a\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-session-late-route-03-add-provider",
+          "name": "03. add provider (other) [session-late-route]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [session-late-route]\";",
+                  "pm.test(\"03. add provider (other) [session-late-route]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"catwiring-rt-session-late-route-other-{{run_id}}\",\"network_config\":{\"base_url\":\"{{fixture_url}}\"},\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+            }
+          }
+        },
+        {
+          "id": "rt-session-late-route-04-add-key",
+          "name": "04. add key b (other) [session-late-route]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [session-late-route]\";",
+                  "pm.test(\"04. add key b (other) [session-late-route]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-rt-session-late-route-other-{{run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-rt-session-late-route-other-{{run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"b-{{run_id}}\",\"name\":\"catwiring-rt-session-late-route-b-{{run_id}}\",\"models\":[\"upstream-ok\"],\"enabled\":true,\"value\":\"race-b\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-session-late-route-05-create-vk",
+          "name": "05. create vk [session-late-route]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [session-late-route]\";",
+                  "var ok = pm.response.code === 200 || pm.response.code === 201;",
+                  "pm.test(\"05. create vk [session-late-route]\", function () {",
+                  "  pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (ok) {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  pm.collectionVariables.set('vkval_session-late-route', vk.value || '');",
+                  "  pm.collectionVariables.set('vkid_session-late-route', vk.id || '');",
+                  "  var pcIds = {};",
+                  "  (vk.provider_configs || []).forEach(function (pc) { pcIds[pc.provider] = pc.id; });",
+                  "  pm.collectionVariables.set('vkpc_session-late-route', JSON.stringify(pcIds));",
+                  "} else { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/governance/virtual-keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"catwiring-rtvk-session-late-route-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-session-late-route-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1},{\"provider\":\"catwiring-rt-session-late-route-other-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-session-late-route-06-await-catalog",
+          "name": "06. wait for the catalog to list the provider's models [session-late-route]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete vk [session-late-route]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-rt-session-late-route-' + pm.variables.get('run_id');",
+                  "  var expected = [\"upstream-ok\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"06. wait for the catalog to list the provider's models [session-late-route]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"06. wait for the catalog to list the provider's models [session-late-route]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-session-late-route-{{run_id}}&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-rt-session-late-route-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-session-late-route-07-await-catalog",
+          "name": "07. wait for the catalog to list other's models [session-late-route]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete vk [session-late-route]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-rt-session-late-route-other-' + pm.variables.get('run_id');",
+                  "  var expected = [\"upstream-ok\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"07. wait for the catalog to list other's models [session-late-route]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"07. wait for the catalog to list other's models [session-late-route]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-session-late-route-other-{{run_id}}&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-rt-session-late-route-other-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-session-late-route-08-race",
+          "name": "08. a late failure preserves the replacement route [session-late-route]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "(function exerciseSession(pm, mode, fixture, headers, model) {",
+                  "  const base = pm.variables.get(\"base_url\");",
+                  "  const tag = mode + \"-\" + pm.variables.get(\"run_id\");",
+                  "  const barrier = fixture + \"/__session/\" + encodeURIComponent(tag);",
+                  "  const fail = (message) => pm.test(\"session \" + mode, () => { throw new Error(message); });",
+                  "  const info = (res) => res.json().extra_fields.routing_info;",
+                  "  if (pm.response.code !== 200) return fail(\"seed status \" + pm.response.code);",
+                  "  const original = info(pm.response);",
+                  "  let replacement;",
+                  "  const id = \"late-\" + tag;",
+                  "  function turn(phase, callback) {",
+                  "    const body = { model, messages: [{ role: \"user\", content: \"session:\" + tag + \":\" + phase }] };",
+                  "    const header = headers.map(h => ({ key: h.key, value: pm.variables.replaceIn(h.value) }));",
+                  "    header.push({ key: \"Content-Type\", value: \"application/json\" });",
+                  "    if (phase === \"next\") header.push({ key: \"x-request-id\", value: id });",
+                  "    pm.sendRequest({ method: \"POST\", url: base + \"/v1/chat/completions\", header, body: { mode: \"raw\", raw: JSON.stringify(body) } },",
+                  "      (err, res) => err ? fail(phase + \" failed\") : callback(res));",
+                  "  }",
+                  "  function readTrail(n) {",
+                  "    const header = [{ key: \"X-Bifrost-Setup-Token\", value: pm.variables.get(\"setup_token\") }];",
+                  "    pm.sendRequest({ method: \"GET\", url: base + \"/api/logs/\" + id, header }, (err, res) => {",
+                  "      const row = !err && res.code === 200 && res.json();",
+                  "      if (!row || row.id !== id || row.status === \"processing\") {",
+                  "        if (n > 0) return setTimeout(() => readTrail(n - 1), 300);",
+                  "        return fail(\"missing next-request log\");",
+                  "      }",
+                  "      const marker = mode === \"key\" ? \"Session reused key \" + replacement.key : \"Session stays on \" + replacement.provider + \"/\";",
+                  "      pm.test(\"next request followed the replacement binding\", () => pm.expect(String(row.routing_engine_logs)).to.include(marker));",
+                  "    });",
+                  "  }",
+                  "  function waitForHold(n) {",
+                  "    pm.sendRequest({ method: \"GET\", url: barrier }, (err, res) => {",
+                  "      if (err || res.code !== 200) return fail(\"fixture unavailable\");",
+                  "      if (!res.json().held) {",
+                  "        if (n > 0) return setTimeout(() => waitForHold(n - 1), 100);",
+                  "        return fail(\"first request never reached fixture\");",
+                  "      }",
+                  "      turn(\"move\", r => {",
+                  "        if (r.code === 200) replacement = info(r);",
+                  "        pm.sendRequest({ method: \"POST\", url: barrier }, (e, result) => {",
+                  "          if (e || result.code !== 200 || !result.json().held) fail(\"fixture release failed\");",
+                  "        });",
+                  "      });",
+                  "    });",
+                  "  }",
+                  "  turn(\"hold\", r => {",
+                  "    if (r.code !== 400 || !replacement) return fail(\"expected a late 400 after a successful move\");",
+                  "    const field = mode === \"key\" ? \"key\" : \"provider\";",
+                  "    if (!original[field] || !replacement[field] || original[field] === replacement[field]) return fail(\"sibling did not move\");",
+                  "    turn(\"next\", next => {",
+                  "      if (next.code !== 200 || info(next)[field] !== replacement[field]) return fail(\"late failure erased the replacement\");",
+                  "      readTrail(30);",
+                  "    });",
+                  "  });",
+                  "  waitForHold(40);",
+                  "})(pm, \"route\", pm.variables.get(\"fixture_url\"), [{\"key\":\"x-bf-vk\",\"value\":\"{{vkval_session-late-route}}\"},{\"key\":\"x-bf-session-id\",\"value\":\"session-late-route-{{run_id}}\"}], \"upstream-ok\");"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_session-late-route}}"
+              },
+              {
+                "key": "x-bf-session-id",
+                "value": "session-late-route-{{run_id}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"upstream-ok\",\"messages\":[{\"role\":\"user\",\"content\":\"session:route-{{run_id}}:seed\"}]}"
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "rt-session-late-route-cleanup-vk",
+              "name": "cleanup: delete vk [session-late-route]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete vk [session-late-route]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/governance/virtual-keys/{{vkid_session-late-route}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "governance",
+                    "virtual-keys",
+                    "{{vkid_session-late-route}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-session-late-route-cleanup-provider-self",
+              "name": "cleanup: delete provider [session-late-route]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider [session-late-route]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-session-late-route-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "catwiring-rt-session-late-route-{{run_id}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-session-late-route-cleanup-provider-other",
+              "name": "cleanup: delete provider other [session-late-route]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider other [session-late-route]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-session-late-route-other-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "catwiring-rt-session-late-route-other-{{run_id}}"
                   ]
                 }
               }
