@@ -7919,7 +7919,7 @@ func TestPerUserCallbackRedirect_CookieSessionOtherSiteNavigation(t *testing.T) 
 	ctx.Request.Header.SetHost(cookieOriginGatewayHost)
 	ctx.Request.Header.Set("Sec-Fetch-Site", fetchSiteOtherSite)
 	ctx.Request.Header.SetCookie("token", "admin-session")
-	got := perUserCallbackRedirect(ctx, store, "", true, "", "client-1")
+	got := perUserCallbackRedirect(ctx, store, "", true, "", schemas.MCPClientRef("client-1"))
 	if !strings.HasSuffix(got, "/workspace/mcp-sessions?completed=1") {
 		t.Fatalf("admin landing after a OAuth callback from another site = %q, want the sessions list", got)
 	}

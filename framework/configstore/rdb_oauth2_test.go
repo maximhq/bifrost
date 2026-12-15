@@ -1042,20 +1042,23 @@ func TestMarkOauthTokenNeedsReauthIfUnrenewable_DeletesTheCallersDiscovery(t *te
 }
 
 // MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged flips only an active row still holding the
-// redeemed refresh token, so a rejection for a token another writer already replaced never
-// overwrites working credentials. The flip deletes the caller's discovery.
+// redeemed refresh token, and the rejected access token when one is given, so a rejection for a
+// token another writer already replaced never overwrites working credentials. The flip deletes
+// the caller's discovery.
 func TestMarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(t *testing.T) {
 	s := setupRDBTestStore(t)
 	require.NoError(t, s.DB().AutoMigrate(&tables.TableMCPOauthToken{}))
 	ctx := context.Background()
 	future := time.Now().Add(time.Hour)
 	for _, tc := range []struct {
-		id, status, storedRefreshToken string
-		wantMarked                     bool
+		id, status, storedRefreshToken, rejectedAccessToken string
+		wantMarked                                          bool
 	}{
-		{"still-holds-redeemed", "active", "rt-redeemed", true},
-		{"refreshed-elsewhere", "active", "rt-newer", false},
-		{"already-needs-reauth", "needs_reauth", "rt-redeemed", false},
+		{"still-holds-redeemed", "active", "rt-redeemed", "", true},
+		{"refreshed-elsewhere", "active", "rt-newer", "", false},
+		{"already-needs-reauth", "needs_reauth", "rt-redeemed", "", false},
+		{"still-holds-rejected-access", "active", "rt-redeemed", "at", true},
+		{"access-renewed-elsewhere", "active", "rt-redeemed", "at-older", false},
 	} {
 		t.Run(tc.id, func(t *testing.T) {
 			user := "user-" + tc.id
@@ -1066,7 +1069,7 @@ func TestMarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(t *testing.T) {
 			}).Error)
 			require.NoError(t, s.UpsertMCPPerUserDiscovery(ctx, samplePerUserDiscovery(schemas.MCPAuthModeUser, user, "notion", "search")))
 
-			marked, err := s.MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(ctx, tc.id, "rt-redeemed", "provider rejected the refresh (HTTP 400, invalid_grant)")
+			marked, err := s.MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(ctx, tc.id, "rt-redeemed", tc.rejectedAccessToken, "provider rejected the refresh (HTTP 400, invalid_grant)")
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantMarked, marked)
 			stored, err := s.GetOauthTokenByID(ctx, tc.id)

@@ -309,3 +309,45 @@ func TestEvictUserTokenByIDDoesNotCallOnTokenWritten(t *testing.T) {
 
 	assert.Empty(t, rec.got())
 }
+
+// TestUserOAuthFlowKeepsItsUpstream pins that completing an agent's sign-in
+// stores an agent credential, reports the agent, and is found only by the
+// agent's reference: an MCP client with the same ID gets no token from it.
+func TestUserOAuthFlowKeepsItsUpstream(t *testing.T) {
+	store := &reauthStore{testConfigStore: newTestConfigStore()}
+	seedSessionTokenFor(store.testConfigStore, countingTokenServer(t).URL+"/token")
+	p := newCachingProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	alice := "alice"
+	store.flow = &tables.TableMCPOauthFlow{
+		ID:            "flow-agent",
+		UpstreamKind:  schemas.UpstreamKindAgent,
+		AgentName:     "mcp-1",
+		OauthConfigID: "cfg-1",
+		State:         "state-agent",
+		CodeVerifier:  "verifier",
+		UserID:        &alice,
+		FlowMode:      string(schemas.MCPAuthModeUser),
+		Status:        "claiming",
+		ExpiresAt:     time.Now().Add(10 * time.Minute),
+	}
+
+	completion, err := p.CompleteUserOAuthFlow(context.Background(), "state-agent", "code-1")
+	require.NoError(t, err)
+	assert.Equal(t, schemas.UserOAuthCompletion{AuthMode: schemas.MCPAuthModeUser, Identity: alice, Upstream: schemas.AgentRef("mcp-1")}, *completion)
+
+	var stored *tables.TableMCPOauthToken
+	for _, tok := range store.oauthTokens {
+		if tok.AuthMode == string(schemas.MCPAuthModeUser) {
+			stored = tok
+		}
+	}
+	require.NotNil(t, stored)
+	assert.Equal(t, schemas.AgentRef("mcp-1"), stored.Upstream())
+	assert.Empty(t, stored.MCPClientID)
+
+	access, err := p.userAccessToken(context.Background(), schemas.MCPAuthModeUser, alice, schemas.AgentRef("mcp-1"))
+	require.NoError(t, err)
+	assert.Equal(t, "access-1", access)
+	_, err = p.GetUserAccessTokenByMode(context.Background(), schemas.MCPAuthModeUser, alice, "mcp-1")
+	assert.ErrorIs(t, err, schemas.ErrOAuth2TokenNotFound, "the MCP client mcp-1 has no credential of its own")
+}

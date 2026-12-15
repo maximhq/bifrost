@@ -48,6 +48,7 @@ type testConfigStore struct {
 	oauthTokens  map[string]*tables.TableMCPOauthToken
 	oauthFlows   map[string]*tables.TableMCPOauthFlow
 	mcpClients   map[string]*schemas.MCPClientConfig
+	agents       map[string]*schemas.AgentRegistration
 	locks        map[string]tables.TableDistributedLock
 }
 
@@ -230,12 +231,13 @@ func (s *testConfigStore) MarkOauthUserTokenNeedsReauthByID(_ context.Context, t
 }
 
 // MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged is the test-double equivalent of the real
-// store's conditional flip: only an active row still holding the redeemed refresh token.
-func (s *testConfigStore) MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(_ context.Context, tokenID, redeemedRefreshToken, reason string) (bool, error) {
+// store's conditional flip: only an active row still holding the redeemed refresh token (and the
+// rejected access token, when given).
+func (s *testConfigStore) MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(_ context.Context, tokenID, redeemedRefreshToken, rejectedAccessToken, reason string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	token := s.oauthTokens[tokenID]
-	if token == nil || token.Status != "active" || token.RefreshToken != redeemedRefreshToken {
+	if token == nil || token.Status != "active" || token.RefreshToken != redeemedRefreshToken || (rejectedAccessToken != "" && token.AccessToken != rejectedAccessToken) {
 		return false, nil
 	}
 	token.Status = "needs_reauth"
@@ -301,6 +303,28 @@ func (s *testConfigStore) UpdateOauthUserSession(_ context.Context, session *tab
 	defer s.mu.Unlock()
 	s.oauthFlows[session.ID] = bifrost.Ptr(*session)
 	return nil
+}
+
+// RenewOAuthFlowAttempt mirrors the real store's: the attempt's OAuth fields,
+// only while the flow is still pending with state and a kept attempt has not expired.
+func (s *testConfigStore) RenewOAuthFlowAttempt(_ context.Context, id, state string, attempt *tables.TableMCPOauthFlow) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	flow, ok := s.oauthFlows[id]
+	if !ok || flow.State != state || flow.Status != "pending" {
+		return false, nil
+	}
+	if attempt.State == state && !flow.ExpiresAt.After(time.Now()) {
+		return false, nil
+	}
+	renewed := *flow
+	renewed.OauthConfigID, renewed.State, renewed.RedirectURI, renewed.CodeVerifier = attempt.OauthConfigID, attempt.State, attempt.RedirectURI, attempt.CodeVerifier
+	renewed.ExpiresAt, renewed.Issuer, renewed.IssParameterSupported = attempt.ExpiresAt, attempt.Issuer, attempt.IssParameterSupported
+	if attempt.State != state || attempt.Origin != "" {
+		renewed.Origin = attempt.Origin
+	}
+	s.oauthFlows[id] = &renewed
+	return true, nil
 }
 
 // GetOauthUserSessionByModeIdentityAndUpstream is the test-double
@@ -1415,6 +1439,76 @@ func TestInitiateUserOAuthFlow_RecordsTheOriginOfTheLatestSignIn(t *testing.T) {
 
 	require.Equal(t, flowID, reusedID, "the pending row is reused")
 	assert.Empty(t, store.oauthFlows[reusedID].Origin)
+}
+
+// renamedBeforeRenewStore stores origin on a flow just before renewing it, as a
+// concurrent sign-in naming that page does between the lookup and the renewal.
+type renamedBeforeRenewStore struct {
+	*testConfigStore
+	origin string
+}
+
+func (s renamedBeforeRenewStore) RenewOAuthFlowAttempt(ctx context.Context, id, state string, attempt *tables.TableMCPOauthFlow) (bool, error) {
+	s.mu.Lock()
+	if flow, ok := s.oauthFlows[id]; ok {
+		flow.Origin = s.origin
+	}
+	s.mu.Unlock()
+	return s.testConfigStore.RenewOAuthFlowAttempt(ctx, id, state, attempt)
+}
+
+// TestInitiateUserOAuthFlow_KeptAttemptNamingNoOriginKeepsTheStoredOrigin pins
+// that a kept attempt whose caller names no page leaves the stored origin as it
+// is, so a sign-in that named a page meanwhile is not overwritten with the one
+// read before it.
+func TestInitiateUserOAuthFlow_KeptAttemptNamingNoOriginKeepsTheStoredOrigin(t *testing.T) {
+	base := newTestConfigStore()
+	oauthConfigID := "user-oauth-config"
+	seedAdminOauthConfig(base, oauthConfigID)
+	store := renamedBeforeRenewStore{testConfigStore: base, origin: "agents"}
+	provider, err := NewOAuth2Provider(store, testLiveStore(t), bifrost.NewDefaultLogger(schemas.LogLevelError))
+	require.NoError(t, err)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyUserID, "alice")
+	const redirect = "http://localhost/api/oauth/callback"
+
+	_, flowID, err := provider.initiateUserOAuthFlow(ctx, oauthConfigID, schemas.AgentRef("github"), redirect, schemas.MCPAuthModeUser, tables.MCPOauthFlowOriginHome, true)
+	require.NoError(t, err)
+	started := *base.oauthFlows[flowID]
+
+	_, keptID, err := provider.initiateUserOAuthFlow(ctx, oauthConfigID, schemas.AgentRef("github"), redirect, schemas.MCPAuthModeUser, "", true)
+	require.NoError(t, err)
+	require.Equal(t, flowID, keptID)
+	assert.Equal(t, started.State, base.oauthFlows[flowID].State, "the pending attempt is kept")
+	assert.Equal(t, "agents", base.oauthFlows[flowID].Origin)
+}
+
+// TestInitiateUserOAuthFlow_KeepsUpstreamsApart pins that a caller's pending
+// sign-ins for an MCP client and for an agent with the same ID are separate
+// rows, each reused only by later sign-ins for its own upstream.
+func TestInitiateUserOAuthFlow_KeepsUpstreamsApart(t *testing.T) {
+	store := newTestConfigStore()
+	oauthConfigID := "user-oauth-config"
+	seedAdminOauthConfig(store, oauthConfigID)
+	provider, err := NewOAuth2Provider(store, testLiveStore(t), bifrost.NewDefaultLogger(schemas.LogLevelError))
+	require.NoError(t, err)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyUserID, "alice")
+	const redirect = "http://localhost/api/oauth/callback"
+
+	_, mcpFlow, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, "shared-id", redirect, schemas.MCPAuthModeUser, "")
+	require.NoError(t, err)
+	_, agentFlow, err := provider.initiateUserOAuthFlow(ctx, oauthConfigID, schemas.AgentRef("shared-id"), redirect, schemas.MCPAuthModeUser, "", true)
+	require.NoError(t, err)
+	require.NotEqual(t, mcpFlow, agentFlow)
+	assert.Equal(t, schemas.MCPClientRef("shared-id"), store.oauthFlows[mcpFlow].Upstream())
+	assert.Equal(t, schemas.AgentRef("shared-id"), store.oauthFlows[agentFlow].Upstream())
+	assert.Empty(t, store.oauthFlows[agentFlow].MCPClientID)
+
+	_, again, err := provider.initiateUserOAuthFlow(ctx, oauthConfigID, schemas.AgentRef("shared-id"), redirect, schemas.MCPAuthModeUser, "", true)
+	require.NoError(t, err)
+	assert.Equal(t, agentFlow, again, "the agent's pending sign-in is reused")
+	assert.Len(t, store.oauthFlows, 2)
 }
 
 // TestPerUserOAuthSweepWorker_SweepsAbandonedSharedInstall reproduces an
