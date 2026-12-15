@@ -27,27 +27,24 @@ func (p *PrometheusPlugin) recordRelayMetrics(trace *schemas.Trace) {
 		if relayName == "" {
 			continue
 		}
-		values := make([]string, len(relayMetricLabelNames), len(relayMetricLabelNames)+len(p.relayCustomLabels))
-		values[0] = relayName
-		values[1] = schemas.RelayMethodLabel(schemas.GetStringAttr(span.Attributes, schemas.AttrHTTPRequestMethod))
-		values[2] = schemas.GetStringAttr(span.Attributes, schemas.AttrBifrostRelayRoutePath)
-		if code := schemas.GetIntAttr(span.Attributes, schemas.AttrHTTPResponseStatusCode); code > 0 {
-			values[3] = strconv.Itoa(code)
-		}
-		if span.Status == schemas.SpanStatusError {
-			values[4] = schemas.GetStringAttr(span.Attributes, schemas.AttrErrorTypeSpec)
-			if values[4] == "" {
-				values[4] = "_OTHER"
+		values := make([]string, len(p.relayLabels), len(p.relayLabels)+len(p.relayCustomLabels))
+		for i, name := range p.relayLabels {
+			switch name {
+			case "relay_name":
+				values[i] = relayName
+			case "method":
+				values[i] = schemas.RelayMethodLabel(schemas.GetStringAttr(span.Attributes, schemas.AttrHTTPRequestMethod))
+			case "route_path":
+				values[i] = schemas.GetStringAttr(span.Attributes, schemas.AttrBifrostRelayRoutePath)
+			case "status_code":
+				if code := schemas.GetIntAttr(span.Attributes, schemas.AttrHTTPResponseStatusCode); code > 0 {
+					values[i] = strconv.Itoa(code)
+				}
+			case "error_type":
+				values[i] = spanErrorType(span)
+			default:
+				values[i] = schemas.GetStringAttr(span.Attributes, identityLabelAttrs[name])
 			}
-		}
-		for i, key := range []string{
-			schemas.AttrBifrostVirtualKeyID, schemas.AttrBifrostVirtualKeyName,
-			schemas.AttrBifrostTeamID, schemas.AttrBifrostTeamName,
-			schemas.AttrBifrostCustomerID, schemas.AttrBifrostCustomerName,
-			schemas.AttrBifrostBusinessUnitID, schemas.AttrBifrostBusinessUnitName,
-			schemas.AttrBifrostProjectID, schemas.AttrBifrostProjectName,
-		} {
-			values[i+5] = schemas.GetStringAttr(span.Attributes, key)
 		}
 		// Custom labels are read from the trace's dimensions (x-bf-dim-*): relay metrics are
 		// recorded from the completed trace, where no request context is left.

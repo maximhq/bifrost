@@ -58,6 +58,25 @@ test.describe('Observability', () => {
       expect(hasMetrics).toBe(true)
     })
 
+    test('should offer the virtual key and user label toggles on a new profile, off by default', async ({ observabilityPage }) => {
+      await observabilityPage.selectConnector('otel')
+      // A new, unsaved profile shows the defaults; a stored one may have had the labels turned on.
+      const page = observabilityPage.page
+      await page.getByTestId('otel-profile-0').waitFor()
+      const index = await page.getByTestId(/^otel-profile-\d+$/).count()
+      await page.getByTestId('otel-add-profile-btn').click()
+      await observabilityPage.expandOtelProfile(index)
+      await page.getByTestId(`otel-profile-${index}-tab-metrics`).click()
+
+      for (const name of ['virtual-key-labels-toggle', 'user-labels-toggle']) {
+        const toggle = page.getByTestId(`otel-profile-${index}-${name}`)
+        await expect(toggle).toBeVisible()
+        await expect(toggle).toHaveAttribute('data-state', 'unchecked')
+        await toggle.click()
+        await expect(toggle).toHaveAttribute('data-state', 'checked')
+      }
+    })
+
     test('should toggle OTel connector', async ({ observabilityPage }) => {
       await observabilityPage.selectConnector('otel')
 
@@ -254,6 +273,44 @@ test.describe('Observability', () => {
 
       const newState = await observabilityPage.isConnectorEnabled('prometheus')
       expect(newState).toBe(!initialState)
+    })
+
+    test('should save the virtual key labels setting and show it after a reload', async ({ observabilityPage }) => {
+      const isAvailable = await observabilityPage.isConnectorAvailable('prometheus')
+
+      if (!isAvailable) {
+        test.skip(true, 'Prometheus connector not available')
+        return
+      }
+
+      await observabilityPage.selectConnector('prometheus')
+
+      const toggle = observabilityPage.page.getByTestId('prometheus-virtual-key-labels-toggle')
+      const saveBtn = observabilityPage.page.getByTestId('prometheus-save-btn')
+      await expect(toggle).toBeVisible()
+      await expect(toggle).toHaveAccessibleName('Virtual key labels')
+      const initial = (await toggle.getAttribute('data-state')) ?? 'unchecked'
+      const flipped = initial === 'checked' ? 'unchecked' : 'checked'
+
+      try {
+        await toggle.click()
+        await expect(toggle).toHaveAttribute('data-state', flipped)
+        await saveBtn.click()
+        await observabilityPage.waitForSuccessToast()
+
+        await observabilityPage.goto()
+        await observabilityPage.selectConnector('prometheus')
+        await expect(toggle).toHaveAttribute('data-state', flipped)
+      } finally {
+        // Put the setting back so the gateway's metric labels are left as they were.
+        await observabilityPage.goto()
+        await observabilityPage.selectConnector('prometheus')
+        if ((await toggle.getAttribute('data-state')) !== initial) {
+          await toggle.click()
+          await saveBtn.click()
+          await observabilityPage.waitForSuccessToast()
+        }
+      }
     })
 
     test('should display Prometheus delete button when connector is configured', async ({ observabilityPage }) => {
