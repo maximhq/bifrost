@@ -82,3 +82,52 @@ func TestChatStreamForwardsPromptProgressFrames(t *testing.T) {
 		t.Errorf("the content frame after the progress frame never arrived")
 	}
 }
+
+// A progress-first stream used to lose its first content delta from the
+// accumulated and logged answer: the forwarding bypass skipped the emission
+// bookkeeping, so the progress frame went out with no ChunkIndex assigned and
+// the next content frame then reused index 0. Regular bookkeeping applies -
+// progress frames consume an index like any other emitted frame, keeping
+// indexes unique and increasing across the stream.
+func TestChatStreamProgressFramesConsumeUniqueChunkIndexes(t *testing.T) {
+	const frame = `{"id":"chatcmpl-idx","object":"chat.completion.chunk","created":1,"model":"repro-model",`
+	body :=
+		`data: ` + frame + `"choices":[],"prompt_progress":{"total":50,"cache":0,"processed":10,"time_ms":100}}` + "\n\n" +
+			`data: ` + frame + `"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}` + "\n\n" +
+			`data: ` + frame + `"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n" +
+			`data: [DONE]` + "\n\n"
+
+	server := completeSSEServer(t, body)
+	defer server.Close()
+
+	provider := newStreamTestProvider(server.URL)
+	stream, bifrostErr := provider.ChatCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), basicChatRequest())
+	if bifrostErr != nil {
+		t.Fatalf("stream setup failed: %v", bifrostErr)
+	}
+	chunks := collectChunks(t, stream)
+
+	progressIdxSeen, contentIdxSeen := -1, -1
+	for _, chunk := range chunks {
+		resp := chunk.BifrostChatResponse
+		if resp == nil {
+			continue
+		}
+		if resp.PromptProgress != nil && progressIdxSeen < 0 {
+			progressIdxSeen = resp.ExtraFields.ChunkIndex
+		}
+		if len(resp.Choices) > 0 {
+			delta := resp.Choices[0].ChatStreamResponseChoice
+			if delta != nil && delta.Delta != nil && delta.Delta.Content != nil &&
+				*delta.Delta.Content == "hello" && contentIdxSeen < 0 {
+				contentIdxSeen = resp.ExtraFields.ChunkIndex
+			}
+		}
+	}
+	if progressIdxSeen < 0 || contentIdxSeen < 0 {
+		t.Fatalf("expected a progress frame and the content delta, got progress=%d content=%d", progressIdxSeen, contentIdxSeen)
+	}
+	if contentIdxSeen <= progressIdxSeen {
+		t.Errorf("chunk indexes not unique/increasing: progress=%d content=%d (a progress-first stream must not reuse index 0 for the first content delta)", progressIdxSeen, contentIdxSeen)
+	}
+}

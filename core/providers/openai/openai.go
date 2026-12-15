@@ -1955,6 +1955,13 @@ func HandleOpenAIChatCompletionStreaming(
 					// the gateway; they are not answer-bearing and skip the delta machinery
 					// below. Every other choiceless frame (a usage-only tail) stays skipped.
 					if response.PromptProgress != nil {
+						// Regular emission bookkeeping applies: the frame consumes a chunk
+						// index like any other emitted frame, so a progress-first stream does
+						// not hand index 0 to both the progress frame and the first content
+						// delta - which would drop that delta from the accumulated and logged
+						// answer even though direct SSE delivery still carried it.
+						chunkIndex++
+						response.ExtraFields.ChunkIndex = chunkIndex
 						providerUtils.ProcessAndSendResponse(ctx, postHookRunner, providerUtils.GetBifrostResponseForStreamResponse(nil, &response, nil, nil, nil, nil), responseChan, postHookSpanFinalizer)
 					}
 					continue
