@@ -202,6 +202,7 @@ Enter the credentials you copied in Step 3:
 | **Client ID** | Application Client ID |
 | **Client Secret** | Application Client Secret |
 | **Audience** | Optional - the expected `aud` claim. Defaults to Client ID. |
+| **Calling Agent Claims** | Optional - the claims, in order, that name the client a user's token was issued to, recorded as the [calling agent](/enterprise/user-provisioning#calling-agent-claims-generic-oidc) in Agent Logs. Takes effect only when an audience is set. |
 
 Click **Discover endpoints** to auto-fill the authorize, token, and userinfo endpoints from your issuer's discovery document. Then click **Verify & Next**.
 

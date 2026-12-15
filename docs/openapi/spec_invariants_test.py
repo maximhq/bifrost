@@ -1548,6 +1548,34 @@ def test_token_exchange_client_ids_must_be_set():
     assert not wrong, "TokenExchangeConfig drifted from the server:\n    " + "\n    ".join(wrong)
 
 
+def test_calling_agent_client_id_is_a_repeated_array():
+    """calling_agent_client_id is read with PeekMulti in parseAgentHistoryRepeatedValue, each
+    value taken whole, so every route that takes it declares an exploded form array."""
+    want = {"style": "form", "explode": True, "schema": {"type": "array", "items": {"type": "string"}}}
+    source = load(PATHS_DIR / "agents.yaml")
+    problems = []
+    for where, document in (
+        ("paths/management/agents.yaml", source),
+        ("openapi.json", json.loads((HERE / "openapi.json").read_text(encoding="utf-8"))["paths"]),
+        ("openapi-oss.json", json.loads((HERE / "openapi-oss.json").read_text(encoding="utf-8"))["paths"]),
+    ):
+        found = 0
+        for path, item in document.items():
+            for method, operation in (item or {}).items():
+                if not isinstance(operation, dict):
+                    continue
+                for param in operation.get("parameters") or []:
+                    if param.get("name") != "calling_agent_client_id":
+                        continue
+                    found += 1
+                    got = {key: param.get(key) for key in want}
+                    if got != want:
+                        problems.append(f"{where} {method} {path}: {got}")
+        if found != 4:
+            problems.append(f"{where} declares calling_agent_client_id on {found} operations, want 4")
+    assert not problems, "calling_agent_client_id drift:\n    " + "\n    ".join(problems)
+
+
 def test_users_service_account_contract():
     """Creating a user requires an email unless is_service_account is true, which refuses one; the
     list filters by user_type, role_id, team_id and business_unit_id; a user carries is_service_account."""
@@ -1611,6 +1639,33 @@ check("mcp client_credentials rules match server validation", test_mcp_client_cr
 check("mcp aws_sigv4 rules match server validation", test_mcp_aws_sigv4_contract_matches_server_validation)
 check("agent per_user_oauth refuses only a set client_id with the client metadata document", test_agent_per_user_oauth_client_metadata_document_rule)
 check("agent requests: overrides_auth with caller-bound runtime auth, per_user_oauth URLs and connect origin match the server", test_agent_requests_match_server_validation)
+def test_agent_idp_client_id_matches_the_normalizer():
+    """NormalizeIdPClientID (core/agent/manager.go) trims unicode.IsSpace and refuses any space or
+    control character left inside, so the request schemas accept and refuse the same values."""
+    agents = load(HERE / "schemas" / "management" / "agents.yaml")
+    wrong = []
+    cases = [
+        ("plain", "planner", True),
+        ("empty", "", True),
+        ("ASCII padding", "  planner\t", True),
+        ("NEL padding", "\x85planner\x85", True),
+        ("no-break space padding", "\xa0planner\u3000", True),
+        ("BOM inside, not a Go space", "plan\ufeffner", True),
+        ("space inside", "plan ner", False),
+        ("NEL inside", "plan\x85ner", False),
+        ("control character inside", "plan\x01ner", False),
+        ("256 characters", "a" * 256, False),
+    ]
+    for request in ("AgentCreateRequest", "AgentUpdateRequest"):
+        field = agents[request]["properties"]["idp_client_id"]
+        for name, value, want in cases:
+            if (re.search(field["pattern"], value) is not None) != want:
+                wrong.append(f"{request} idp_client_id {name}: want {'accepted' if want else 'refused'}")
+    assert not wrong, "idp_client_id drifted from the server:\n    " + "\n    ".join(wrong)
+
+
+check("agent idp_client_id accepts and refuses what NormalizeIdPClientID does", test_agent_idp_client_id_matches_the_normalizer)
+check("calling_agent_client_id is an exploded form array on every agent history route", test_calling_agent_client_id_is_a_repeated_array)
 check("token exchange client IDs must be set, as Validate requires", test_token_exchange_client_ids_must_be_set)
 check("oauth token_url descriptions state the loopback and URL-part rules", test_oauth_token_url_descriptions_state_the_server_rules)
 check("adaptive routing legacy alias declares Link and Warning on every response", test_adaptive_routing_legacy_alias_declares_deprecation_headers_on_every_response)
@@ -1623,3 +1678,4 @@ check("access_programs schema: cyber programs, forwarded unknown members, one co
 check("users: email required unless is_service_account, list filters by user type, role, team and business unit", test_users_service_account_contract)
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(0 if failed == 0 else 1)
+
