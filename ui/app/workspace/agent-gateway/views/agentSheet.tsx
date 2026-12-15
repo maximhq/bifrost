@@ -32,6 +32,7 @@ import {
 	type AgentTokenExchangeForm,
 	agentPerUserOAuthFormSchema,
 	agentTokenExchangeFormSchema,
+	isSecretVarSet,
 	perUserOAuthSecretResendRequired,
 	resourceCredentialResendMessage,
 	resourceCredentialResendRequired,
@@ -156,11 +157,13 @@ export function authForRequirement(result: InspectAgentCardResponse, index: numb
  * endpoints and scopes replace the current ones as a set (empty where the card names
  * none), the registration endpoint included, while the client fields entered so far
  * are kept. A saved client secret is cleared when the endpoints move, since the server
- * sends a saved secret only to the endpoints it was saved with.
+ * sends a saved secret only to the endpoints it was saved with, and restored from saved,
+ * the agent's stored block, when they return to its endpoints, so a save keeps it.
  */
 export function seededPerUserOAuth(
 	current: AgentPerUserOAuthForm,
 	fromCard: AgentPerUserOAuthConfig,
+	saved?: AgentPerUserOAuthConfig,
 ): { values: AgentPerUserOAuthForm; scopesText: string } {
 	const seeded = agentPerUserOAuthFormValues(fromCard).per_user_oauth;
 	const next = {
@@ -171,6 +174,15 @@ export function seededPerUserOAuth(
 		registration_url: seeded.registration_url,
 	};
 	if (perUserOAuthSecretResendRequired(current.per_user_oauth, next)) next.client_secret = emptySecret();
+	const savedSecret = saved ? agentPerUserOAuthFormValues(saved).per_user_oauth.client_secret : undefined;
+	if (
+		saved &&
+		isSecretVarSet(savedSecret) &&
+		!isSecretVarSet(next.client_secret) &&
+		!perUserOAuthSecretResendRequired(saved, { ...next, client_secret: undefined })
+	) {
+		next.client_secret = savedSecret;
+	}
 	return {
 		values: { per_user_oauth: next },
 		scopesText: (fromCard.scopes ?? []).join(", "),
@@ -401,7 +413,7 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 	// seedPerUserOAuth takes the card scheme's endpoints and scopes as one set, so no
 	// endpoint of another scheme is kept, and keeps the client entered so far.
 	const seedPerUserOAuth = (fromCard: AgentPerUserOAuthConfig) => {
-		const seeded = seededPerUserOAuth(perUserOAuthForm.getValues(), fromCard);
+		const seeded = seededPerUserOAuth(perUserOAuthForm.getValues(), fromCard, storedPerUserOAuth);
 		perUserOAuthForm.reset(seeded.values, { keepDefaultValues: true });
 		setPerUserOAuthScopesText(seeded.scopesText);
 	};
@@ -715,7 +727,11 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 						{inspection && inspection.security_requirements.length > 1 && !manualMode && (
 							<div className="flex flex-col gap-2">
 								<Label>{t("agentGateway.sheet.cardRequirement")}</Label>
-								<Select value={String(selectedRequirement)} onValueChange={(value) => applyRequirement(inspection, Number(value))}>
+								<Select
+									value={String(selectedRequirement)}
+									disabled={isInspecting}
+									onValueChange={(value) => applyRequirement(inspection, Number(value))}
+								>
 									<SelectTrigger className="w-full">
 										<SelectValue />
 									</SelectTrigger>

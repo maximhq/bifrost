@@ -1,4 +1,5 @@
 import type { AgentSecurityScheme, InspectAgentCardResponse } from "@/lib/types/agents";
+import { perUserOAuthSecretResendRequired } from "@/lib/types/schemas";
 import { describe, expect, it } from "vitest";
 import { agentPerUserOAuthFormValues } from "./agentAuthFields";
 import { authForRequirement, reseedsPerUserOAuth, seededPerUserOAuth } from "./agentSheet";
@@ -121,6 +122,35 @@ describe("authForRequirement", () => {
 			token_url: "https://as-a.example/token",
 		});
 		expect(same.values.per_user_oauth.client_secret).toEqual({ value: "<redacted>", ref: "" });
+	});
+
+	it("restores the saved client secret when the endpoints return to the saved ones", () => {
+		const saved = {
+			client_id: { value: "agent-app", ref: "" },
+			client_secret: { value: "<redacted>", ref: "" },
+			authorize_url: "https://as-a.example/authorize",
+			token_url: "https://as-a.example/token",
+		};
+		const away = seededPerUserOAuth(
+			agentPerUserOAuthFormValues(saved),
+			{ authorize_url: "https://as-b.example/authorize", token_url: "https://as-b.example/token" },
+			saved,
+		);
+		expect(away.values.per_user_oauth.client_secret?.value ?? "").toBe("");
+		const back = seededPerUserOAuth(
+			away.values,
+			{ authorize_url: "https://as-a.example/authorize", token_url: "https://as-a.example/token" },
+			saved,
+		);
+		expect(back.values.per_user_oauth.client_secret).toEqual({ value: "<redacted>", ref: "" });
+		expect(perUserOAuthSecretResendRequired(saved, back.values.per_user_oauth)).toBe(false);
+
+		const entered = seededPerUserOAuth(
+			{ per_user_oauth: { ...away.values.per_user_oauth, client_secret: { value: "new-secret", ref: "" } } },
+			{ authorize_url: "https://as-a.example/authorize", token_url: "https://as-a.example/token" },
+			saved,
+		);
+		expect(entered.values.per_user_oauth.client_secret).toEqual({ value: "new-secret", ref: "" });
 	});
 
 	it("serves a client-credentials scheme with Bifrost's own client", () => {
