@@ -243,11 +243,13 @@ func (p transcriptionTestPlugin) PostLLMHook(_ *schemas.BifrostContext, resp *sc
 
 func TestTranscriptionPluginResponseFormats(t *testing.T) {
 	for _, tc := range []struct {
-		name, format string
-		postFormat   *string
+		name, format, contentType string
+		postFormat                *string
 	}{
 		{name: "default"},
-		{name: "text", format: "text"},
+		{name: "text", format: "text", contentType: "text/plain; charset=utf-8"},
+		{name: "srt", format: "srt", contentType: "application/x-subrip; charset=utf-8"},
+		{name: "vtt", format: "vtt", contentType: "text/vtt; charset=utf-8"},
 		{name: "explicit post-hook JSON", format: "text", postFormat: schemas.Ptr("json")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -281,6 +283,7 @@ func TestTranscriptionPluginResponseFormats(t *testing.T) {
 						require.Equal(t, "edited\n", gjson.GetBytes(ctx.Response.Body(), "text").String())
 					} else {
 						require.Equal(t, "edited\n", string(ctx.Response.Body()))
+						require.Equal(t, tc.contentType, string(ctx.Response.Header.ContentType()))
 					}
 				})
 			}

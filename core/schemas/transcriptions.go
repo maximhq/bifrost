@@ -139,6 +139,24 @@ func IsPlainTextTranscriptionFormat(format *string) bool {
 	}
 }
 
+// PlainTextTranscriptionContentType returns the media type of a plain-text
+// transcription format (text, srt, vtt), or "" for any other format.
+func PlainTextTranscriptionContentType(format *string) string {
+	if format == nil {
+		return ""
+	}
+	switch *format {
+	case "text":
+		return "text/plain; charset=utf-8"
+	case "srt":
+		return "application/x-subrip; charset=utf-8"
+	case "vtt":
+		return "text/vtt; charset=utf-8"
+	default:
+		return ""
+	}
+}
+
 // IsDiarizedTranscriptionFormat returns true if the given response format
 // produces speaker-diarized segments (OpenAI's response_format=diarized_json,
 // used by models like gpt-4o-transcribe-diarize).

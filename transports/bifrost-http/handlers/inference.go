@@ -1983,6 +1983,10 @@ func (h *CompletionHandler) transcription(ctx *fasthttp.RequestCtx) {
 	}
 
 	if resp != nil {
+		// A plain-text format gets its media type unless the provider's Content-Type is forwarded.
+		if contentType := schemas.PlainTextTranscriptionContentType(resp.ResponseFormat); contentType != "" {
+			ctx.SetContentType(contentType)
+		}
 		lib.ApplyBifrostResponseHeaders(ctx, bifrostCtx, resp.ExtraFields)
 	}
 	if streamLargeResponseIfActive(ctx, bifrostCtx) {
