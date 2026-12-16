@@ -4075,7 +4075,7 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 		Method:       string(ctx.Method()),
 		Path:         path,
 		APIVersion:   apiVersion,
-		RawQuery:     string(ctx.URI().QueryString()),
+		RawQuery:     passthroughSafeQuery(baseProvider, string(ctx.URI().QueryString())),
 		UpstreamURL:  cfg.UpstreamURL,
 		Body:         body,
 		BodySource:   bodySource,
