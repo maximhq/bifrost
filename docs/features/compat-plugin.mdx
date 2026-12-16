@@ -128,7 +128,7 @@ With `convert_decision_to_responses` on, Bifrost instead:
 2. If it is, calls the provider's decisions endpoint without any conversion
 3. If not, encodes the questions as a forced function tool, sends the input to the model's Responses API, and maps the call's arguments back to typed answers
 
-**Why it breaks custom providers.** The check relies on the model catalog, which has no entries for custom providers. With the setting on, a custom provider serving decisions, such as [Laya or Nimble](/providers/self-hosted-decision-models) on the Typesafe base format, or `gpt-6-luna` behind a custom provider on the OpenAI base format, is emulated through a Responses API it may not serve instead of answered natively. This applies to Complexity Router classification too.
+**Why it breaks custom providers.** The check relies on the model catalog, which has no entries for custom providers. With the setting on, a custom provider serving decisions, such as [Laya or Nimble](/providers/self-hosted-decision-models) on the Typesafe base format, or `gpt-6-luna` behind a custom provider on the OpenAI base format, is emulated through a Responses API it may not serve instead of answered natively. This applies to a [classifier router](/features/routers#classifier-routers) that classifies with a decision model too.
 
 We recommend keeping this setting off and sending decisions to a model that serves them natively. An emulated answer is a chat model's guess, not a calibrated judgment, and it costs a full chat call.
 
