@@ -371,6 +371,40 @@ func TestRouterTarget_FallbacksReachResponsesRequests(t *testing.T) {
 	}, req.ResponsesRequest.Fallbacks)
 }
 
+// TestRouterTarget_DecisionAliasRouter pins the logical decision alias recipe in the routers docs:
+// a router on request_type == "decisions" && model == "judge" rewrites a bare "judge" decision
+// request to its target and installs the target's ordered fallbacks, while a chat request for the
+// same name is left alone.
+func TestRouterTarget_DecisionAliasRouter(t *testing.T) {
+	plugin, _ := pinRouterPlugin(t, NewMockGovernance(), "Judge alias", `request_type == "decisions" && model == "judge"`, configstoreTables.TableModelRouterTarget{
+		Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-6-luna"), Weight: 1,
+	},
+		configstoreTables.RoutingFallback{Fallback: schemas.Fallback{Provider: schemas.Cloudflare, Model: "clef-flash"}},
+		configstoreTables.RoutingFallback{Fallback: schemas.Fallback{Provider: schemas.Azure, Model: "Microsoft-Decision-1"}},
+	)
+
+	decisionReq := &schemas.BifrostRequest{
+		RequestType:     schemas.DecisionRequest,
+		DecisionRequest: &schemas.BifrostDecisionRequest{Model: "judge"},
+	}
+	require.NoError(t, plugin.PreRequestHook(schemas.NewBifrostContext(context.Background(), time.Now()), decisionReq))
+	assert.Equal(t, schemas.OpenAI, decisionReq.DecisionRequest.Provider)
+	assert.Equal(t, "gpt-6-luna", decisionReq.DecisionRequest.Model)
+	assert.Equal(t, []schemas.Fallback{
+		{Provider: schemas.Cloudflare, Model: "clef-flash"},
+		{Provider: schemas.Azure, Model: "Microsoft-Decision-1"},
+	}, decisionReq.DecisionRequest.Fallbacks)
+
+	chatReq := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{Model: "judge"},
+	}
+	require.NoError(t, plugin.PreRequestHook(schemas.NewBifrostContext(context.Background(), time.Now()), chatReq))
+	assert.Equal(t, schemas.ModelProvider(""), chatReq.ChatRequest.Provider)
+	assert.Equal(t, "judge", chatReq.ChatRequest.Model)
+	assert.Empty(t, chatReq.ChatRequest.Fallbacks)
+}
+
 // TestRouterTarget_FallbacksVersusCallerFallbacks pins how a chosen target treats the fallbacks
 // the caller sent: a target without fallbacks leaves them alone, a target with fallbacks replaces
 // them, and a target whose every fallback is dropped still replaces them with an empty list.

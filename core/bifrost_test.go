@@ -11189,6 +11189,202 @@ func TestCompaction_ReplayedCustomCallsAsFunctions(t *testing.T) {
 	}
 }
 
+// TestExecuteRequestWithRetries_DisableRetriesMakesOneAttempt pins
+// BifrostContextKeyDisableRetries: with a retry budget configured, a retryable
+// status, or a per-key failure that would otherwise walk to the next key, still
+// produces exactly one upstream call, and its error is the one returned.
+func TestExecuteRequestWithRetries_DisableRetriesMakesOneAttempt(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+	}{
+		{name: "retryable 503", status: 503},
+		{name: "rate limit 429 rotates keys", status: 429},
+		{name: "rejected credential 401 walks to the next key", status: 401},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+			ctx.SetValue(schemas.BifrostContextKeyDisableRetries, true)
+			keys := []schemas.Key{{ID: "k1", Value: *schemas.NewSecretVar("sk-1")}, {ID: "k2", Value: *schemas.NewSecretVar("sk-2")}}
+			keyProvider := func(used, dead map[string]bool) (schemas.Key, error) {
+				for _, key := range keys {
+					if !used[key.ID] && !dead[key.ID] {
+						return key, nil
+					}
+				}
+				return keys[0], nil
+			}
+			calls := 0
+			handler := func(schemas.Key) (string, *schemas.BifrostError) {
+				calls++
+				return "", createBifrostError("upstream failed", Ptr(tc.status), nil, false)
+			}
+
+			_, err := executeRequestWithRetries(ctx, createTestConfig(3, time.Millisecond, time.Millisecond), handler, keyProvider,
+				schemas.ChatCompletionRequest, schemas.OpenAI, "gpt-4o", nil, NewDefaultLogger(schemas.LogLevelError))
+
+			if calls != 1 {
+				t.Fatalf("upstream calls got %d, want 1", calls)
+			}
+			if err == nil || err.StatusCode == nil || *err.StatusCode != tc.status {
+				t.Fatalf("error got %v, want the first attempt's %d", err, tc.status)
+			}
+		})
+	}
+}
+
+// TestExecuteRequestWithRetries_DisableRetriesSkipsSpecialRecoveries pins the
+// BifrostContextKeyDisableRetries guards on the three recoveries that grant an
+// attempt outside max_retries: the encrypted-reasoning strip, the thinking
+// drop_block re-send and the structured-output tool re-send. With the flag the
+// first error comes back from one call and the request is left as sent: the
+// ciphertext is not stripped, the grammar marker is not switched to ForceTool
+// and no recovery is logged. Without the flag each case recovers on a second
+// call, so the inputs really reach the recovery the guard skips.
+func TestExecuteRequestWithRetries_DisableRetriesSkipsSpecialRecoveries(t *testing.T) {
+	const ciphertext = "gAAAAABqc9R3ciphertext.eyJlbmRwb2ludF9zbHVnIjoieCJ9"
+	bindingError := func() *schemas.BifrostError {
+		return &schemas.BifrostError{StatusCode: schemas.Ptr(400), Error: &schemas.ErrorField{Type: schemas.Ptr("invalid_request_error"), Message: "messages.3.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."}}
+	}
+	cases := []struct {
+		name        string
+		provider    schemas.ModelProvider
+		requestType schemas.RequestType
+		model       string
+		req         func() *schemas.BifrostRequest
+		// fail returns the first attempt's error and applies any provider-side mark.
+		fail func(ctx *schemas.BifrostContext) *schemas.BifrostError
+		// untouched reports why the request or context no longer looks as sent, or "".
+		untouched func(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) string
+	}{
+		{
+			name: "encrypted reasoning strip", provider: schemas.OpenAI, requestType: schemas.ResponsesRequest, model: "gpt-5.6-sol",
+			req:  func() *schemas.BifrostRequest { return newEncryptedReasoningRequest(ciphertext) },
+			fail: func(*schemas.BifrostContext) *schemas.BifrostError { return encryptedContentError() },
+			untouched: func(_ *schemas.BifrostContext, req *schemas.BifrostRequest) string {
+				reasoning := req.ResponsesRequest.Input[1].ResponsesReasoning
+				if reasoning == nil || reasoning.EncryptedContent == nil || *reasoning.EncryptedContent != ciphertext {
+					return "the encrypted reasoning was stripped"
+				}
+				return ""
+			},
+		},
+		{
+			name: "thinking drop_block", provider: schemas.Anthropic, requestType: schemas.ChatCompletionRequest, model: "claude-sonnet-5-5",
+			req: func() *schemas.BifrostRequest {
+				return &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.Anthropic, Model: "claude-sonnet-5-5", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("next")}}}}}
+			},
+			fail:      func(*schemas.BifrostContext) *schemas.BifrostError { return bindingError() },
+			untouched: func(*schemas.BifrostContext, *schemas.BifrostRequest) string { return "" },
+		},
+		{
+			name: "structured-output grammar", provider: schemas.Bedrock, requestType: schemas.ChatCompletionRequest, model: "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+			req: func() *schemas.BifrostRequest { return grammarLimitRequest(schemas.ChatCompletionRequest) },
+			fail: func(ctx *schemas.BifrostContext) *schemas.BifrostError {
+				ctx.SetValue(schemas.BifrostContextKeyStructuredOutputGrammarRetry, schemas.StructuredOutputGrammarRejected)
+				return grammarLimitError()
+			},
+			untouched: func(ctx *schemas.BifrostContext, _ *schemas.BifrostRequest) string {
+				if got := ctx.Value(schemas.BifrostContextKeyStructuredOutputGrammarRetry); got != schemas.StructuredOutputGrammarRejected {
+					return fmt.Sprintf("the grammar marker is %v, want it left at Rejected", got)
+				}
+				return ""
+			},
+		},
+	}
+	for _, tc := range cases {
+		for _, disabled := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/retries disabled %v", tc.name, disabled), func(t *testing.T) {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+				if disabled {
+					ctx.SetValue(schemas.BifrostContextKeyDisableRetries, true)
+				}
+				req := tc.req()
+				calls := 0
+				var first *schemas.BifrostError
+				handler := func(schemas.Key) (string, *schemas.BifrostError) {
+					calls++
+					if calls == 1 {
+						first = tc.fail(ctx)
+						return "", first
+					}
+					return "ok", nil
+				}
+
+				result, err := executeRequestWithRetries(ctx, createTestConfig(0, time.Millisecond, time.Millisecond), handler, nil,
+					tc.requestType, tc.provider, tc.model, req, NewDefaultLogger(schemas.LogLevelError))
+
+				if !disabled {
+					if err != nil || result != "ok" || calls != 2 {
+						t.Fatalf("with retries enabled got %q, err %v after %d call(s), want the recovery to succeed on call 2", result, err, calls)
+					}
+					return
+				}
+				if calls != 1 {
+					t.Fatalf("upstream calls got %d, want 1", calls)
+				}
+				if err != first {
+					t.Fatalf("error got %v, want the first attempt's error %v", err, first)
+				}
+				if why := tc.untouched(ctx, req); why != "" {
+					t.Fatal(why)
+				}
+				for _, entry := range ctx.GetRoutingEngineLogs() {
+					if entry.Engine == schemas.RoutingEngineCore && entry.Level == schemas.LogLevelWarn {
+						t.Fatalf("a recovery that never ran was logged: %q", entry.Message)
+					}
+				}
+			})
+		}
+	}
+}
+
+// BenchmarkExecuteRequestWithRetries_PlainRequest measures the retry loop for an
+// ordinary request that succeeds on its first attempt with retries enabled. It is
+// the success-path control: the handler returns before the loop reads
+// BifrostContextKeyDisableRetries, so it performs no lookup (see
+// BenchmarkExecuteRequestWithRetries_TerminalFailure for the path that does).
+func BenchmarkExecuteRequestWithRetries_PlainRequest(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+	key := schemas.Key{ID: "k1", Value: *schemas.NewSecretVar("sk-1")}
+	keyProvider := func(map[string]bool, map[string]bool) (schemas.Key, error) { return key, nil }
+	handler := func(schemas.Key) (string, *schemas.BifrostError) { return "ok", nil }
+	config := createTestConfig(3, time.Millisecond, time.Millisecond)
+	logger := NewDefaultLogger(schemas.LogLevelError)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = executeRequestWithRetries(ctx, config, handler, keyProvider, schemas.ChatCompletionRequest, schemas.OpenAI, "gpt-4o", nil, logger)
+	}
+}
+
+// BenchmarkExecuteRequestWithRetries_TerminalFailure measures the path the
+// BifrostContextKeyDisableRetries lookup was added to: an attempt that fails with
+// a status nothing retries (a plain 400), so the loop reads the flag once and
+// returns that error without backoff or a second dispatch.
+func BenchmarkExecuteRequestWithRetries_TerminalFailure(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+	key := schemas.Key{ID: "k1", Value: *schemas.NewSecretVar("sk-1")}
+	keyProvider := func(map[string]bool, map[string]bool) (schemas.Key, error) { return key, nil }
+	failure := createBifrostError("invalid request", Ptr(400), nil, false)
+	handler := func(schemas.Key) (string, *schemas.BifrostError) { return "", failure }
+	config := createTestConfig(3, time.Millisecond, time.Millisecond)
+	logger := NewDefaultLogger(schemas.LogLevelError)
+
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _ = executeRequestWithRetries(ctx, config, handler, keyProvider, schemas.ChatCompletionRequest, schemas.OpenAI, "gpt-4o", nil, logger)
+	}
+}
+
 // grammarLimitRequest is a chat request for the structured-output grammar-limit retry tests.
 func grammarLimitRequest(requestType schemas.RequestType) *schemas.BifrostRequest {
 	return &schemas.BifrostRequest{

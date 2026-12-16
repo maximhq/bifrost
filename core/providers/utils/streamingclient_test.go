@@ -937,6 +937,88 @@ func TestContextTransport_PooledConnTruncatedBodyNotRetried(t *testing.T) {
 	}
 }
 
+// TestContextTransport_DisableRetriesNeverResendsOnPooledConn: an upstream that
+// reads a POST on a pooled keep-alive socket and then closes it without an answer
+// looks like a stale socket, so fasthttp would resend the request on a new one.
+// For a request carrying BifrostContextKeyDisableRetries (a route probe) that
+// resend is a second billed call: the upstream must see the request once and the
+// caller get the connection failure. The same failure without the flag keeps the
+// ordinary stale-connection recovery.
+func TestContextTransport_DisableRetriesNeverResendsOnPooledConn(t *testing.T) {
+	for _, disabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("retries disabled %v", disabled), func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			t.Cleanup(func() { ln.Close() })
+			var requests atomic.Int32
+			go func() {
+				for {
+					conn, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer conn.Close()
+						br := bufio.NewReader(conn)
+						for {
+							httpReq, err := http.ReadRequest(br)
+							if err != nil {
+								return
+							}
+							_, _ = io.Copy(io.Discard, httpReq.Body)
+							if requests.Add(1) == 2 {
+								// Read the second request in full, then drop the warmed socket unanswered.
+								return
+							}
+							_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
+						}
+					}()
+				}
+			}()
+
+			client := ConfigureDialer(&fasthttp.Client{ReadTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second}, true)
+			target := "http://" + ln.Addr().String()
+
+			req, resp := newSilentStreamingRequest(target)
+			if err := client.Do(req, resp); err != nil {
+				t.Fatalf("warm-up request failed: %v", err)
+			}
+			fasthttp.ReleaseRequest(req)
+			fasthttp.ReleaseResponse(resp)
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			defer ctx.Cancel()
+			if disabled {
+				ctx.SetValue(schemas.BifrostContextKeyDisableRetries, true)
+			}
+			req, resp = newSilentStreamingRequest(target)
+			defer fasthttp.ReleaseRequest(req)
+			defer fasthttp.ReleaseResponse(resp)
+			_, bifrostErr, wait := MakeRequestWithContext(ctx, client, req, resp)
+			wait()
+
+			got := requests.Load()
+			if disabled {
+				if got != 2 {
+					t.Fatalf("upstream read %d request(s), want 2: the probe was resent after the upstream read it (err=%v)", got, bifrostErr)
+				}
+				if bifrostErr == nil {
+					t.Fatal("probe succeeded although its only upstream call got no answer")
+				}
+				return
+			}
+			if got != 3 {
+				t.Fatalf("upstream read %d request(s), want 3: a pooled socket closed under the request must still be retried on a new one (err=%v)", got, bifrostErr)
+			}
+			if bifrostErr != nil || resp.StatusCode() != http.StatusOK {
+				t.Fatalf("stale-connection recovery got status %d, err %v; want 200", resp.StatusCode(), bifrostErr)
+			}
+		})
+	}
+}
+
 // TestDoStreamingRequest_FirstTokenDeadlineClosesSocketDuringHeaderWait: a
 // stream attempt whose upstream never answers is cut off at its first-token
 // deadline. The socket closes and the call returns ErrStreamFirstTokenTimeout,
