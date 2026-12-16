@@ -3508,6 +3508,26 @@ func BenchmarkCodeModeDiscoveryReplies(b *testing.B) {
 	}
 }
 
+// BenchmarkExecuteToolCodeDictReply measures a successful executeToolCode call through its
+// handler, including the reply formatting and the JSON encoding of a dictionary result.
+func BenchmarkExecuteToolCodeDictReply(b *testing.B) {
+	mode := newGithubCodeMode(map[string]string{"search_repos": "Search repositories by query."})
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	call := schemas.ChatAssistantMessageToolCall{
+		ID: schemas.Ptr("bench"),
+		Function: schemas.ChatAssistantMessageToolCallFunction{
+			Name:      schemas.Ptr("executeToolCode"),
+			Arguments: `{"code":"result = {\"rows\": [{\"id\": i, \"name\": \"repo-\" + str(i), \"stars\": i * 7} for i in range(20)], \"total\": 20}"}`,
+		},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if msg, err := mode.handleExecuteToolCode(ctx, call); err != nil || msg == nil {
+			b.Fatalf("executeToolCode failed: %v", err)
+		}
+	}
+}
+
 func TestExecuteToolCodeOutputIsCompact(t *testing.T) {
 	mode := newOutputTestMode(t)
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
