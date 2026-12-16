@@ -154,6 +154,14 @@ type writeQueueEntry struct {
 	settled           atomic.Bool // set once the entry ended (written, dropped, swept); its charge is released then
 }
 
+// dropPayload releases what the entry carries once it settled without being
+// written (dropped by age), so the writer's remaining references to the entry
+// keep none of its payload.
+func (e *writeQueueEntry) dropPayload() {
+	e.realtimeInput, e.log, e.logUpdate, e.mcpLog, e.agentLog = nil, nil, nil, nil, nil
+	e.endpointLog, e.endpointLogUpdate, e.callback, e.mcpCallback = nil, nil, nil, nil
+}
+
 // batchWriter is the single writer goroutine that drains the write queue
 // and processes entries in batched transactions.
 func (p *LoggerPlugin) batchWriter() {
@@ -459,69 +467,73 @@ func (p *LoggerPlugin) retryTransientBatch(ctx context.Context, size int, kind s
 //     the row's outcome: persisted, dropped (and counted), or interrupted
 //     because ctx ended before the row was settled.
 //
-// done receives each row's outcome when the store call that decided it
-// returns (persisted, dropped and counted, or interrupted and to be handed
-// back), so the caller settles rows as they end and runs callbacks and
-// follow-up work only for the rows a store call confirmed. A row dropped after
-// an ambiguous failure may still exist in the database.
+// done receives the outcome of each queue entry when the store call that
+// decided it returns (persisted, dropped, or interrupted and to be handed
+// back), with the rows those entries carry, so the caller settles entries as
+// they end and runs callbacks and follow-up work only for the rows a store
+// call confirmed. Outcomes belong to queue entries, not rows: one row carried
+// by two entries settles both. A row dropped after an ambiguous failure may
+// still exist in the database. Rows dropped by age are settled and counted
+// where their expiry is decided (dropAged).
 //
 // rows and queued (the entries that carry them) are parallel slices.
-func writeWithRecovery[T any](p *LoggerPlugin, ctx context.Context, kind string, rows []T, queued []*writeQueueEntry, write func(context.Context, []T) error, perRow func(context.Context, T) rowOutcome, done func([]T, rowOutcome)) {
+func writeWithRecovery[T any](p *LoggerPlugin, ctx context.Context, kind string, rows []T, queued []*writeQueueEntry, write func(context.Context, []T) error, perRow func(context.Context, T) rowOutcome, done func([]T, []*writeQueueEntry, rowOutcome)) {
 	if len(rows) == 0 {
 		return
 	}
-	entries := rows
+	allRows, allQueued := rows, queued
 	var err error
-	var aged []T
 	if p.draining.Load() {
 		// The drain checks age before each of its attempts too.
 		err = p.retryTransientBatch(ctx, len(rows), kind, func() error {
-			var expired []T
-			entries, queued, expired = dropAged(p, entries, queued, p.writerNow())
-			aged = append(aged, expired...)
-			if len(entries) == 0 {
+			rows, queued = dropAged(p, rows, queued, p.writerNow())
+			if len(rows) == 0 {
 				return nil
 			}
-			return write(ctx, entries)
+			return write(ctx, rows)
 		})
 	} else {
-		entries, queued, aged, err = pacedWrite(p, ctx, kind, rows, queued, write)
+		rows, queued, err = pacedWrite(p, ctx, kind, rows, queued, write)
 	}
-	if len(aged) > 0 {
-		done(aged, rowDropped)
+	if err != nil {
+		// Recover only the rows still outstanding: a store call may have
+		// confirmed some of them (relay updates are confirmed one by one), and
+		// some may have aged out.
+		rows, queued = dropAged(p, rows, queued, p.writerNow())
+		if len(rows) == 0 {
+			return
+		}
 	}
 	switch {
 	case err == nil:
-		// Written, or every row aged out: the rows not dropped above were persisted.
-		done(rows, rowPersisted)
+		// Written, or every row aged out: the entries still owned were persisted.
+		done(allRows, allQueued, rowPersisted)
 	case ctx.Err() != nil:
 		// The write was interrupted, not refused: hand the rows back whole.
-		p.logger.Warn("batch insert of %d %s entries interrupted (%v), handing them back for the drain", len(entries), kind, ctx.Err())
-		done(entries, rowInterrupted)
+		p.logger.Warn("batch insert of %d %s entries interrupted (%v), handing them back for the drain", len(rows), kind, ctx.Err())
+		done(rows, queued, rowInterrupted)
 	case logstore.IsPostgresStatementTimeoutError(err):
-		if len(entries) == 1 {
-			p.logger.Warn("batch insert of %d %s entries timed out and cannot be split further, dropping: %v", len(entries), kind, err)
-			p.droppedRequests.Add(int64(len(entries)))
-			done(entries, rowDropped)
+		if len(rows) == 1 {
+			p.logger.Warn("batch insert of %d %s entries timed out and cannot be split further, dropping: %v", len(rows), kind, err)
+			done(rows, queued, rowDropped)
 			return
 		}
-		mid := len(entries) / 2
-		p.logger.Warn("batch insert of %d %s entries hit statement_timeout, splitting into %d + %d: %v", len(entries), kind, mid, len(entries)-mid, err)
-		for _, half := range [][2]int{{0, mid}, {mid, len(entries)}} {
-			writeWithRecovery(p, ctx, kind, entries[half[0]:half[1]], queued[half[0]:half[1]], write, perRow, done)
+		mid := len(rows) / 2
+		p.logger.Warn("batch insert of %d %s entries hit statement_timeout, splitting into %d + %d: %v", len(rows), kind, mid, len(rows)-mid, err)
+		for _, half := range [][2]int{{0, mid}, {mid, len(rows)}} {
+			writeWithRecovery(p, ctx, kind, rows[half[0]:half[1]], queued[half[0]:half[1]], write, perRow, done)
 		}
 	case logstore.IsTransientWriteError(err):
-		p.logger.Warn("batch insert of %d %s entries dropped after transient store failure (per-row retry cannot help): %v", len(entries), kind, err)
-		p.droppedRequests.Add(int64(len(entries)))
-		done(entries, rowDropped)
+		p.logger.Warn("batch insert of %d %s entries dropped after transient store failure (per-row retry cannot help): %v", len(rows), kind, err)
+		done(rows, queued, rowDropped)
 	default:
-		p.logger.Warn("batch insert failed for %d %s entries, falling back to individual inserts: %v", len(entries), kind, err)
-		for i := range entries {
+		p.logger.Warn("batch insert failed for %d %s entries, falling back to individual inserts: %v", len(rows), kind, err)
+		for i := range rows {
 			if ctx.Err() != nil {
-				done(entries[i:], rowInterrupted)
+				done(rows[i:], queued[i:], rowInterrupted)
 				return
 			}
-			done(entries[i:i+1], writeRow(p, ctx, kind, entries[i:i+1], queued[i:i+1], write, perRow))
+			done(rows[i:i+1], queued[i:i+1], writeRow(p, ctx, kind, rows[i:i+1], queued[i:i+1], write, perRow))
 		}
 	}
 }
@@ -532,73 +544,70 @@ func writeWithRecovery[T any](p *LoggerPlugin, ctx context.Context, kind string,
 // A transient failure is retried, never a reason to drop the row, and a
 // written row resets the backoff. Only an error that is not transient hands
 // the row to perRow, which isolates it (and may strip its payload) under
-// writeStoreCallLimit; a call cap expiring there drops the row and counts it.
+// writeStoreCallLimit; a call cap expiring there drops the row.
 func writeRow[T any](p *LoggerPlugin, ctx context.Context, kind string, row []T, queued []*writeQueueEntry, write func(context.Context, []T) error, perRow func(context.Context, T) rowOutcome) rowOutcome {
+	entry, target := queued[0], row[0]
 	var err error
 	if p.draining.Load() {
 		err = p.retryTransientBatch(ctx, 1, kind, func() error { return write(ctx, row) })
 	} else {
-		var aged []T
-		_, _, aged, err = pacedWrite(p, ctx, kind, row, queued, write)
-		if len(aged) > 0 {
-			return rowDropped // counted by dropAged
-		}
+		_, _, err = pacedWrite(p, ctx, kind, row, queued, write)
 	}
 	switch {
+	case entry.settled.Load():
+		return rowDropped // aged out: settled and counted by dropAged
 	case err == nil:
 		return rowPersisted
 	case ctx.Err() != nil:
 		return rowInterrupted
 	case logstore.IsTransientWriteError(err) && !logstore.IsPostgresStatementTimeoutError(err):
 		p.logger.Warn("individual insert of a %s entry dropped after transient store failures: %v", kind, err)
-		p.droppedRequests.Add(1)
 		return rowDropped
 	}
 	callCtx, cancel := context.WithTimeout(ctx, writeStoreCallLimit)
 	defer cancel()
-	outcome := perRow(callCtx, row[0])
+	outcome := perRow(callCtx, target)
 	switch {
 	case outcome == rowPersisted:
 		p.pacer.succeeded()
 	case outcome == rowInterrupted && ctx.Err() == nil:
 		p.logger.Warn("individual insert of a %s entry exceeded the %s store call limit, dropping it", kind, writeStoreCallLimit)
-		p.droppedRequests.Add(1)
 		return rowDropped
 	}
 	return outcome
 }
 
-// rowSettler ends one kind's entries as the outcomes of their rows become
-// known, each when its store call returns, so a later call that panics finds
-// the confirmed and dropped ones already settled. Entries of persisted rows
-// are ended (endEntry, running their callback) or, with keep, collected in
+// rowSettler ends one kind's queue entries as their outcomes become known,
+// each when its store call returns, so a later call that panics finds the
+// confirmed and dropped ones already settled. Entries of persisted rows are
+// ended (endEntry, running their callback) or, with keep, collected in
 // persisted for the caller to end; entries of dropped rows are settled with no
-// callback; entries of interrupted rows are added to held and stay owned. An
-// outcome for an entry already settled or held is ignored.
+// callback and counted once each in dropped_requests; entries of interrupted
+// rows are added to held and stay owned. An outcome for an entry already
+// settled or held is ignored. Once an entry of a subset is settled, every
+// reference the writer keeps to it and its row (the batch, the kind's lists
+// and the slices of the call that reported it) is cleared, so its memory can
+// be collected while the rest of the kind is still being written.
 type rowSettler[T comparable] struct {
 	p         *LoggerPlugin
 	entries   []*writeQueueEntry // parallel to rows
 	rows      []T
+	batch     []*writeQueueEntry
 	held      map[*writeQueueEntry]struct{}
 	keep      bool
 	persisted []*writeQueueEntry
-	index     map[T]int // row to position, built on the first outcome for a subset
+	position  map[*writeQueueEntry]int // entry to position in entries, built on the first outcome for a subset
+	cursor    int                      // batch position after the last entry cleared from it
 }
 
-// done applies outcome to the entries of rows.
-func (k *rowSettler[T]) done(rows []T, outcome rowOutcome) {
-	whole := len(rows) == len(k.rows) && len(rows) > 0 && &rows[0] == &k.rows[0]
-	if !whole && k.index == nil {
-		k.index = make(map[T]int, len(k.rows))
-		for i, row := range k.rows {
-			k.index[row] = i
+// done applies outcome to queued, the entries carrying rows.
+func (k *rowSettler[T]) done(rows []T, queued []*writeQueueEntry, outcome rowOutcome) {
+	whole := len(queued) == len(k.entries) && len(queued) > 0 && &queued[0] == &k.entries[0]
+	var lost int64
+	for i, entry := range queued {
+		if entry == nil {
+			continue // cleared once settled
 		}
-	}
-	for i, row := range rows {
-		if !whole {
-			i = k.index[row]
-		}
-		entry := k.entries[i]
 		if _, held := k.held[entry]; held || entry.settled.Load() {
 			continue
 		}
@@ -610,9 +619,56 @@ func (k *rowSettler[T]) done(rows []T, outcome rowOutcome) {
 				k.p.endEntry(entry)
 			}
 		case rowDropped:
-			k.p.settle(entry)
+			if k.p.settle(entry) {
+				lost++
+			}
 		default:
 			k.held[entry] = struct{}{}
+		}
+		if !whole && entry.settled.Load() {
+			var zero T
+			rows[i], queued[i] = zero, nil
+			k.forget(entry)
+		}
+	}
+	if lost > 0 {
+		k.p.droppedRequests.Add(lost)
+	}
+}
+
+// doneRow applies outcome to the entry carrying row, for a write that
+// confirms rows one at a time.
+func (k *rowSettler[T]) doneRow(row T, outcome rowOutcome) {
+	for i, r := range k.rows {
+		if r == row && k.entries[i] != nil {
+			k.done(k.rows[i:i+1], k.entries[i:i+1], outcome)
+			return
+		}
+	}
+}
+
+// forget clears the kind's lists and the batch of a settled entry.
+func (k *rowSettler[T]) forget(entry *writeQueueEntry) {
+	if k.position == nil {
+		k.position = make(map[*writeQueueEntry]int, len(k.entries))
+		for i, e := range k.entries {
+			k.position[e] = i
+		}
+	}
+	if i, ok := k.position[entry]; ok {
+		// dropAged compacts the lists in place, so the entry may have moved:
+		// clear the slot only if it still holds it (done cleared its new one).
+		if k.entries[i] == entry {
+			var zero T
+			k.rows[i], k.entries[i] = zero, nil
+		}
+		delete(k.position, entry)
+	}
+	for n := 0; n < len(k.batch); n++ {
+		j := (k.cursor + n) % len(k.batch)
+		if k.batch[j] == entry {
+			k.batch[j], k.cursor = nil, j+1
+			return
 		}
 	}
 }
@@ -650,7 +706,6 @@ func (p *LoggerPlugin) insertLogIndividually(ctx context.Context, log *logstore.
 		return rowInterrupted
 	}
 	p.logger.Warn("payload-stripped insert failed for log %s: %v", log.ID, err)
-	p.droppedRequests.Add(1)
 	return rowDropped
 }
 
@@ -665,7 +720,6 @@ func (p *LoggerPlugin) insertMCPLogIndividually(ctx context.Context, log *logsto
 		return rowInterrupted
 	}
 	p.logger.Warn("individual insert failed for MCP tool log %s: %v", log.ID, err)
-	p.droppedRequests.Add(1)
 	return rowDropped
 }
 
@@ -680,7 +734,6 @@ func (p *LoggerPlugin) insertAgentLogIndividually(ctx context.Context, log *logs
 		return rowInterrupted
 	}
 	p.logger.Warn("individual insert failed for Agent log %s: %v", log.ID, err)
-	p.droppedRequests.Add(1)
 	return rowDropped
 }
 
@@ -695,14 +748,16 @@ func (p *LoggerPlugin) insertEndpointLogIndividually(ctx context.Context, log *l
 		return rowInterrupted
 	}
 	p.logger.Warn("individual insert failed for relay log %s: %v", log.ID, err)
-	p.droppedRequests.Add(1)
 	return rowDropped
 }
 
 // updateEndpointLogIndividually is the per-row fallback for a relay reconcile whose batch failed.
 // A row the processing-row flush already reaped is nothing to retry.
-func (p *LoggerPlugin) updateEndpointLogIndividually(ctx context.Context, update *relayLogUpdate) rowOutcome {
+func (p *LoggerPlugin) updateEndpointLogIndividually(ctx context.Context, update *relayLogUpdate, wrote *bool) rowOutcome {
 	err := p.store.UpdateRelayLog(ctx, update.id, update.updates)
+	if err == nil {
+		*wrote = true
+	}
 	if err == nil || errors.Is(err, logstore.ErrNotFound) {
 		return rowPersisted
 	}
@@ -710,7 +765,6 @@ func (p *LoggerPlugin) updateEndpointLogIndividually(ctx context.Context, update
 		return rowInterrupted
 	}
 	p.logger.Warn("individual update failed for relay log %s: %v", update.id, err)
-	p.droppedRequests.Add(1)
 	return rowDropped
 }
 
@@ -726,7 +780,6 @@ func (p *LoggerPlugin) updateLogIndividually(ctx context.Context, log *logstore.
 		return rowInterrupted
 	}
 	p.logger.Warn("individual update failed for log %s: %v", log.ID, err)
-	p.droppedRequests.Add(1)
 	return rowDropped
 }
 
@@ -783,13 +836,13 @@ func (p *LoggerPlugin) processBatch(ctx context.Context, batch []*writeQueueEntr
 			entry.admittedAt = p.writerNow()
 		}
 	}
-	logDone := &rowSettler[*logstore.Log]{p: p, entries: logEntries, rows: logs, held: held}
+	logDone := &rowSettler[*logstore.Log]{p: p, entries: logEntries, rows: logs, batch: batch, held: held}
 	writeWithRecovery(p, ctx, "log", logs, logEntries, func(ctx context.Context, chunk []*logstore.Log) error {
 		return p.store.BatchCreateIfNotExists(ctx, chunk)
 	}, p.insertLogIndividually, logDone.done)
 	clear(logs)
 	forgetSettled(batch, logEntries)
-	mcpDone := &rowSettler[*logstore.MCPToolLog]{p: p, entries: mcpEntries, rows: mcpRows, held: held}
+	mcpDone := &rowSettler[*logstore.MCPToolLog]{p: p, entries: mcpEntries, rows: mcpRows, batch: batch, held: held}
 	writeWithRecovery(p, ctx, "MCP tool log", mcpRows, mcpEntries, func(ctx context.Context, chunk []*logstore.MCPToolLog) error {
 		return p.store.BatchCreateMCPToolLogsIfNotExists(ctx, chunk)
 	}, p.insertMCPLogIndividually, mcpDone.done)
@@ -798,7 +851,7 @@ func (p *LoggerPlugin) processBatch(ctx context.Context, batch []*writeQueueEntr
 	// Persisted agent rows stay owned and charged until their reconciliation
 	// below has read them; the deferred end also runs if a later step panics,
 	// since the rows were written.
-	agentDone := &rowSettler[*logstore.AgentLog]{p: p, entries: agentEntries, rows: agentLogs, held: held, keep: true}
+	agentDone := &rowSettler[*logstore.AgentLog]{p: p, entries: agentEntries, rows: agentLogs, batch: batch, held: held, keep: true}
 	defer func() {
 		for _, entry := range agentDone.persisted {
 			p.endEntry(entry)
@@ -808,7 +861,11 @@ func (p *LoggerPlugin) processBatch(ctx context.Context, batch []*writeQueueEntr
 		_, err := p.store.BatchCreateAgentLogsIfNotExists(ctx, chunk)
 		return err
 	}, p.insertAgentLogIndividually, agentDone.done)
-	endpointDone := &rowSettler[*logstore.RelayLog]{p: p, entries: endpointEntries, rows: endpointLogs, held: held}
+	// Persisted agent rows stay in agentDone.persisted for reconciliation;
+	// dropped ones leave the batch now, as the earlier kinds' do.
+	clear(agentLogs)
+	forgetSettled(batch, agentEntries)
+	endpointDone := &rowSettler[*logstore.RelayLog]{p: p, entries: endpointEntries, rows: endpointLogs, batch: batch, held: held}
 	writeWithRecovery(p, ctx, "relay log", endpointLogs, endpointEntries, func(ctx context.Context, chunk []*logstore.RelayLog) error {
 		_, err := p.store.BatchCreateRelayLogsIfNotExists(ctx, chunk)
 		return err
@@ -819,7 +876,7 @@ func (p *LoggerPlugin) processBatch(ctx context.Context, batch []*writeQueueEntr
 	// update landing in the same batch resolve correctly: the row exists by the
 	// time the update runs. The queue is FIFO and the insert is always enqueued
 	// first (at eviction), so it is never in a later batch than its update.
-	updateDone := &rowSettler[*logstore.Log]{p: p, entries: updateEntries, rows: logUpdates, held: held}
+	updateDone := &rowSettler[*logstore.Log]{p: p, entries: updateEntries, rows: logUpdates, batch: batch, held: held}
 	writeWithRecovery(p, ctx, "log update", logUpdates, updateEntries, func(ctx context.Context, chunk []*logstore.Log) error {
 		return p.store.BatchUpdate(ctx, chunk)
 	}, p.updateLogIndividually, updateDone.done)
@@ -827,32 +884,50 @@ func (p *LoggerPlugin) processBatch(ctx context.Context, batch []*writeQueueEntr
 	forgetSettled(batch, updateEntries)
 	// Relay reconciles run after the relay inserts for the same reason. A row the processing-row
 	// flush already reaped is skipped, not retried. They are applied one by one, and each one a
-	// store call confirmed is settled at once and remembered in applied: a retry, split or
-	// per-row fallback resumes after it, and only the updates not confirmed are handed back.
-	var applied map[*relayLogUpdate]struct{}
-	endpointUpdateDone := &rowSettler[*relayLogUpdate]{p: p, entries: endpointUpdateEntries, rows: endpointLogUpdates, held: held}
+	// store call confirmed is settled at once and cleared from the lists the write is using
+	// (doneRow): a retry, split or per-row fallback resumes with the updates still outstanding,
+	// and only those are handed back.
+	endpointUpdateDone := &rowSettler[*relayLogUpdate]{p: p, entries: endpointUpdateEntries, rows: endpointLogUpdates, batch: batch, held: held}
+	// paced is the backoff as the most recent failure left it, taken before
+	// each store call, so a reset that wrote nothing returns to it: before the
+	// next call (a per-row write resets on any call that returns, a missing
+	// row included) and after the last.
+	paced, wroteUpdate := p.pacer, false
+	notePaced := func() {
+		if !wroteUpdate && p.pacer.step == 0 && paced.step != 0 {
+			p.pacer = paced
+		}
+		if p.pacer.step != 0 {
+			paced = p.pacer
+			wroteUpdate = false // only a write after this failure undoes its step
+		}
+	}
 	writeWithRecovery(p, ctx, "relay log update", endpointLogUpdates, endpointUpdateEntries, func(ctx context.Context, chunk []*relayLogUpdate) error {
-		for i, update := range chunk {
-			if _, done := applied[update]; done {
-				continue
+		notePaced()
+		for _, update := range chunk {
+			if update == nil {
+				continue // confirmed by an earlier call and cleared
 			}
-			if err := p.store.UpdateRelayLog(ctx, update.id, update.updates); err != nil && !errors.Is(err, logstore.ErrNotFound) {
+			err := p.store.UpdateRelayLog(ctx, update.id, update.updates)
+			if err != nil && !errors.Is(err, logstore.ErrNotFound) {
 				return err
 			}
-			if applied == nil {
-				applied = make(map[*relayLogUpdate]struct{}, len(chunk))
+			if err == nil {
+				wroteUpdate = true
+				p.pacer.succeeded() // a confirmed write resets the backoff; a reaped row wrote nothing
 			}
-			applied[update] = struct{}{}
-			p.pacer.succeeded() // a confirmed write resets the backoff, as for any row
-			endpointUpdateDone.done(chunk[i:i+1], rowPersisted)
+			endpointUpdateDone.doneRow(update, rowPersisted)
 		}
 		return nil
 	}, func(ctx context.Context, update *relayLogUpdate) rowOutcome {
-		if _, done := applied[update]; done {
-			return rowPersisted
-		}
-		return p.updateEndpointLogIndividually(ctx, update)
+		notePaced()
+		return p.updateEndpointLogIndividually(ctx, update, &wroteUpdate)
 	}, endpointUpdateDone.done)
+	// Updates that all found their rows gone wrote nothing: the reset a
+	// successful call gives does not stand.
+	if !wroteUpdate && p.pacer.step == 0 && paced.step != 0 {
+		p.pacer = paced
+	}
 	clear(endpointLogUpdates)
 	forgetSettled(batch, endpointUpdateEntries)
 	for i, entry := range batch {
@@ -870,13 +945,11 @@ func (p *LoggerPlugin) processBatch(ctx context.Context, batch []*writeQueueEntr
 				return p.writeRealtimeInputUpdate(callCtx, entry.realtimeInput)
 			})
 		} else {
-			var aged []*writeQueueEntry
-			_, _, aged, err = pacedWrite(p, ctx, "realtime transcript", batch[i:i+1], batch[i:i+1], func(ctx context.Context, rows []*writeQueueEntry) error {
+			_, _, err = pacedWrite(p, ctx, "realtime transcript", batch[i:i+1], batch[i:i+1], func(ctx context.Context, rows []*writeQueueEntry) error {
 				return p.writeRealtimeInputUpdate(ctx, rows[0].realtimeInput)
 			})
-			if len(aged) > 0 {
-				p.settle(entry) // counted by dropAged
-				continue
+			if entry.settled.Load() {
+				continue // aged out: settled and counted by dropAged
 			}
 		}
 		if err != nil && ctx.Err() != nil {

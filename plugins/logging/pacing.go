@@ -109,17 +109,17 @@ func (w *writePacer) succeeded() {
 // retention plus one store call and none is dropped before its retention ends. Each store call runs under
 // writeStoreCallLimit; an expired call is a failed attempt and its rows stay
 // outstanding. A resumed write first waits out another node's migration lock.
-// It returns the outstanding rows and their entries, the rows dropped by age,
-// and the error that ended it: nil once written (or nothing is left), the
+// It returns the outstanding rows and their entries (rows dropped by age are
+// settled and counted by dropAged), and the error that ended it: nil once written (or nothing is left), the
 // parent's error when ctx ended (the rows go back to the drain), or an error
 // that is not transient (a row-level error, a Postgres statement timeout) for
 // the caller's split or per-row recovery.
-func pacedWrite[T any](p *LoggerPlugin, ctx context.Context, kind string, rows []T, entries []*writeQueueEntry, write func(context.Context, []T) error) (left []T, leftEntries []*writeQueueEntry, aged []T, err error) {
+func pacedWrite[T any](p *LoggerPlugin, ctx context.Context, kind string, rows []T, entries []*writeQueueEntry, write func(context.Context, []T) error) (left []T, leftEntries []*writeQueueEntry, err error) {
 	for attempt := 0; ; attempt++ {
 		waited := false
 		if wait := p.pacer.nextAllowed.Sub(p.writerNow()); wait > 0 {
 			if err := p.writerSleep(ctx, wait); err != nil {
-				return rows, entries, aged, err
+				return rows, entries, err
 			}
 			waited = true
 		}
@@ -128,14 +128,12 @@ func pacedWrite[T any](p *LoggerPlugin, ctx context.Context, kind string, rows [
 		if attempt > 0 || waited {
 			p.awaitMigrationWindow(ctx)
 			if err := ctx.Err(); err != nil {
-				return rows, entries, aged, err
+				return rows, entries, err
 			}
 		}
-		var expired []T
-		rows, entries, expired = dropAged(p, rows, entries, p.writerNow())
-		aged = append(aged, expired...)
+		rows, entries = dropAged(p, rows, entries, p.writerNow())
 		if len(rows) == 0 {
-			return nil, nil, aged, nil
+			return nil, nil, nil
 		}
 		callCtx, cancel := context.WithTimeout(ctx, writeStoreCallLimit)
 		err = write(callCtx, rows)
@@ -144,47 +142,54 @@ func pacedWrite[T any](p *LoggerPlugin, ctx context.Context, kind string, rows [
 		switch {
 		case err == nil:
 			p.pacer.succeeded()
-			return nil, nil, aged, nil
+			return nil, nil, nil
 		case ctx.Err() != nil:
-			return rows, entries, aged, ctx.Err()
+			return rows, entries, ctx.Err()
 		case !expiredCall && (!logstore.IsTransientWriteError(err) || logstore.IsPostgresStatementTimeoutError(err)):
-			return rows, entries, aged, err
+			return rows, entries, err
 		}
 		p.pacer.failed(p.writerNow())
 		p.logger.Warn("batch insert of %d %s entries failed transiently (attempt %d), retrying whole batch in about %s: %v", len(rows), kind, attempt+1, p.pacer.step, err)
 	}
 }
 
-// dropAged removes from rows (and the parallel entries) the rows admitted more
-// than writeRowRetention before at, counting each as dropped by age and in
-// dropped_requests, and returns the rest with the removed rows. It allocates
-// only when it removes a row.
-func dropAged[T any](p *LoggerPlugin, rows []T, entries []*writeQueueEntry, at time.Time) (keptRows []T, keptEntries []*writeQueueEntry, aged []T) {
+// dropAged removes from rows (and the parallel entries) the rows admitted
+// more than writeRowRetention before at, and the rows whose entries are
+// already settled (a relay update a store call confirmed) or cleared. Each
+// expired entry is settled when its expiry is decided, counted once as
+// dropped by age and in dropped_requests, so nothing later counts it again,
+// and its payload is released (dropPayload). It compacts the slices in place
+// and clears the slots it vacates, so no copy keeps a removed row reachable,
+// and returns the rest. It allocates nothing.
+func dropAged[T any](p *LoggerPlugin, rows []T, entries []*writeQueueEntry, at time.Time) (keptRows []T, keptEntries []*writeQueueEntry) {
 	cutoff := at.Add(-writeRowRetention)
-	first := -1
+	var aged int64
+	n := 0
 	for i, entry := range entries {
-		if entry.admittedAt.Before(cutoff) {
-			first = i
-			break
+		switch {
+		case entry == nil || entry.settled.Load():
+		case entry.admittedAt.Before(cutoff):
+			if p.settle(entry) {
+				aged++
+				entry.dropPayload()
+			}
+		default:
+			rows[n], entries[n] = rows[i], entry
+			n++
 		}
 	}
-	if first < 0 {
-		return rows, entries, nil
+	if n == len(entries) {
+		return rows, entries
 	}
-	keptRows = append(make([]T, 0, len(rows)), rows[:first]...)
-	keptEntries = append(make([]*writeQueueEntry, 0, len(entries)), entries[:first]...)
-	for i := first; i < len(entries); i++ {
-		if entries[i].admittedAt.Before(cutoff) {
-			aged = append(aged, rows[i])
-			continue
+	clear(rows[n:])
+	clear(entries[n:])
+	if aged > 0 {
+		p.droppedRequests.Add(aged) // the total first: a reader never sees the subset above it
+		p.admissionStats.droppedByAge.Add(aged)
+		now := time.Now().UnixNano()
+		if last := p.admissionStats.lastAgeWarn.Load(); now-last >= int64(refusalWarnInterval) && p.admissionStats.lastAgeWarn.CompareAndSwap(last, now) {
+			p.logger.Warn("dropping %d log rows kept longer than %s while the store kept failing; further age drops are counted", aged, writeRowRetention)
 		}
-		keptRows, keptEntries = append(keptRows, rows[i]), append(keptEntries, entries[i])
 	}
-	p.droppedRequests.Add(int64(len(aged))) // the total first: a reader never sees the subset above it
-	p.admissionStats.droppedByAge.Add(int64(len(aged)))
-	now := time.Now().UnixNano()
-	if last := p.admissionStats.lastAgeWarn.Load(); now-last >= int64(refusalWarnInterval) && p.admissionStats.lastAgeWarn.CompareAndSwap(last, now) {
-		p.logger.Warn("dropping %d log rows kept longer than %s while the store kept failing; further age drops are counted", len(aged), writeRowRetention)
-	}
-	return keptRows, keptEntries, aged
+	return rows[:n], entries[:n]
 }

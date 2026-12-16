@@ -7260,6 +7260,229 @@ func TestRelayUpdateConfirmedResetsTheBackoff(t *testing.T) {
 	}
 }
 
+// relayMissingStore answers ErrNotFound for every relay update: their rows
+// were reaped.
+type relayMissingStore struct{ logstore.LogStore }
+
+// UpdateRelayLog reports the row missing.
+func (relayMissingStore) UpdateRelayLog(context.Context, string, map[string]any) error {
+	return logstore.ErrNotFound
+}
+
+// TestRelayChunkOfMissingRowsKeepsTheBackoff: a chunk whose relay updates all
+// find their rows gone wrote nothing, so the writer's backoff stays where the
+// failures before it left it, and the entries are settled.
+func TestRelayChunkOfMissingRowsKeepsTheBackoff(t *testing.T) {
+	p, _ := pacedPlugin(t, relayMissingStore{LogStore: newTestStore(t)})
+	p.pacer.step = writeBackoffMax // the store was failing before
+	for _, id := range []string{"gone-a", "gone-b"} {
+		p.enqueueEndpointLogUpdate(&relayLogUpdate{id: id, updates: map[string]any{"status": "success"}})
+	}
+	p.safeProcessBatch(context.Background(), p.takeQueued(nil))
+	if p.pacer.step != writeBackoffMax {
+		t.Fatalf("backoff step %s after a chunk that wrote nothing, want %s kept", p.pacer.step, writeBackoffMax)
+	}
+	if p.chargedBytes.Load() != 0 || p.droppedRequests.Load() != 0 {
+		t.Fatalf("charged %d, dropped %d; want both updates settled and not counted", p.chargedBytes.Load(), p.droppedRequests.Load())
+	}
+}
+
+// relayMissingThenFlakyStore answers ErrNotFound for update "a" (its row was
+// reaped) and refuses every other update once with a transient error.
+type relayMissingThenFlakyStore struct {
+	logstore.LogStore
+	refused map[string]bool
+}
+
+// UpdateRelayLog reports a missing, refuses the others once.
+func (s *relayMissingThenFlakyStore) UpdateRelayLog(ctx context.Context, id string, u map[string]any) error {
+	if id == "a" {
+		return logstore.ErrNotFound
+	}
+	if s.refused[id] {
+		return nil
+	}
+	s.refused[id] = true
+	return fmt.Errorf("update: %w", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED})
+}
+
+// TestRelayUpdateNotFoundKeepsTheBackoff: a relay update whose row is gone
+// wrote nothing, so it settles its entry but leaves the writer's backoff as
+// it was; the next update's transient failure waits from that step, not the
+// first one.
+func TestRelayUpdateNotFoundKeepsTheBackoff(t *testing.T) {
+	store := &relayMissingThenFlakyStore{LogStore: newTestStore(t), refused: map[string]bool{}}
+	p, clock := pacedPlugin(t, store)
+	p.pacer.step = writeBackoffMax // the store was failing before
+	for _, id := range []string{"a", "b"} {
+		p.enqueueEndpointLogUpdate(&relayLogUpdate{id: id, updates: map[string]any{"status": "success"}})
+	}
+	p.safeProcessBatch(context.Background(), p.takeQueued(nil))
+	pauses := clock.pauses()
+	if len(pauses) == 0 {
+		t.Fatal("b's retry did not wait for the backoff")
+	}
+	if last := pauses[len(pauses)-1]; last < time.Duration(float64(writeBackoffMax)*(1-writeBackoffJitter)) {
+		t.Fatalf("b's retry waited %s, want the backed-off step (%s): a missing row wrote nothing", last, writeBackoffMax)
+	}
+	if got := p.droppedRequests.Load(); got != 0 || p.chargedBytes.Load() != 0 {
+		t.Fatalf("dropped %d, charged %d; want both updates settled", got, p.chargedBytes.Load())
+	}
+}
+
+// relayScriptedStore answers each relay update call with the next error of
+// script, then nil, and counts the calls.
+type relayScriptedStore struct {
+	logstore.LogStore
+	script []error
+	calls  int
+}
+
+// UpdateRelayLog returns the next scripted answer.
+func (s *relayScriptedStore) UpdateRelayLog(context.Context, string, map[string]any) error {
+	s.calls++
+	if len(s.script) == 0 {
+		return nil
+	}
+	err := s.script[0]
+	s.script = s.script[1:]
+	return err
+}
+
+// TestRelayFailureThenMissingKeepsTheLatestStep: an update that fails
+// transiently and then finds its row gone wrote nothing, so the writer keeps
+// the backoff step that failure reached rather than the step from before it.
+func TestRelayFailureThenMissingKeepsTheLatestStep(t *testing.T) {
+	transient := fmt.Errorf("update: %w", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED})
+	store := &relayScriptedStore{LogStore: newTestStore(t), script: []error{transient, logstore.ErrNotFound}}
+	p, _ := pacedPlugin(t, store)
+	p.enqueueEndpointLogUpdate(&relayLogUpdate{id: "flaky-then-gone", updates: map[string]any{"status": "success"}})
+	p.safeProcessBatch(context.Background(), p.takeQueued(nil))
+	if store.calls != 2 {
+		t.Fatalf("%d store calls, want the failure and the retry", store.calls)
+	}
+	if p.pacer.step != writeBackoffMin {
+		t.Fatalf("backoff step %s, want %s from the failure before the missing row", p.pacer.step, writeBackoffMin)
+	}
+	if p.chargedBytes.Load() != 0 || p.droppedRequests.Load() != 0 {
+		t.Fatalf("charged %d, dropped %d; want the update settled", p.chargedBytes.Load(), p.droppedRequests.Load())
+	}
+}
+
+// relayPrefixThenFlakyStore writes update "first", fails "second" once
+// transiently and then reports its row gone.
+type relayPrefixThenFlakyStore struct {
+	logstore.LogStore
+	failed bool
+}
+
+// UpdateRelayLog answers as described on the type.
+func (s *relayPrefixThenFlakyStore) UpdateRelayLog(_ context.Context, id string, _ map[string]any) error {
+	if id == "first" {
+		return nil
+	}
+	if !s.failed {
+		s.failed = true
+		return fmt.Errorf("update: %w", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED})
+	}
+	return logstore.ErrNotFound
+}
+
+// TestRelayWriteBeforeAFailureDoesNotEraseItsStep: an update written before a
+// later update fails transiently does not count once that update's retry
+// finds its row gone, so the backoff keeps the failure's step.
+func TestRelayWriteBeforeAFailureDoesNotEraseItsStep(t *testing.T) {
+	store := &relayPrefixThenFlakyStore{LogStore: newTestStore(t)}
+	p, _ := pacedPlugin(t, store)
+	for _, id := range []string{"first", "second"} {
+		p.enqueueEndpointLogUpdate(&relayLogUpdate{id: id, updates: map[string]any{"status": "success"}})
+	}
+	p.safeProcessBatch(context.Background(), p.takeQueued(nil))
+	if p.pacer.step != writeBackoffMin {
+		t.Fatalf("backoff step %s, want %s from the failure after the written update", p.pacer.step, writeBackoffMin)
+	}
+	if p.chargedBytes.Load() != 0 || p.droppedRequests.Load() != 0 {
+		t.Fatalf("charged %d, dropped %d; want both updates settled", p.chargedBytes.Load(), p.droppedRequests.Load())
+	}
+}
+
+// agentTimeoutRelayStore refuses agent inserts with a statement timeout and
+// runs onRelay inside each relay insert.
+type agentTimeoutRelayStore struct {
+	logstore.LogStore
+	onRelay func()
+}
+
+// BatchCreateAgentLogsIfNotExists fails with a statement timeout.
+func (s *agentTimeoutRelayStore) BatchCreateAgentLogsIfNotExists(context.Context, []*logstore.AgentLog) ([]string, error) {
+	return nil, fmt.Errorf("insert: %w", sqlStateErr("57014"))
+}
+
+// BatchCreateRelayLogsIfNotExists runs onRelay, then writes.
+func (s *agentTimeoutRelayStore) BatchCreateRelayLogsIfNotExists(ctx context.Context, logs []*logstore.RelayLog) ([]string, error) {
+	s.onRelay()
+	return s.LogStore.BatchCreateRelayLogsIfNotExists(ctx, logs)
+}
+
+// TestDroppedAgentRowsAreForgottenBeforeTheNextKind: an agent row dropped by
+// its write is cleared from the batch before the relay rows are written, as
+// the earlier kinds are.
+func TestDroppedAgentRowsAreForgottenBeforeTheNextKind(t *testing.T) {
+	store := &agentTimeoutRelayStore{LogStore: newTestStore(t)}
+	p := limitedPlugin(t, store, 256<<20, 4)
+	batch := []*writeQueueEntry{{agentLog: makeTestAgentLog("agent-dropped")}, {endpointLog: &logstore.RelayLog{ID: "relay-after", Timestamp: time.Now(), CreatedAt: time.Now()}}}
+	held := true
+	store.onRelay = func() { held = batch[0] != nil }
+	p.processBatch(context.Background(), batch)
+	if held {
+		t.Fatal("the dropped agent row is still in the batch while the relay rows are written")
+	}
+	if p.droppedRequests.Load() != 1 {
+		t.Fatalf("dropped %d, want the agent row", p.droppedRequests.Load())
+	}
+}
+
+// TestRelayMissingRowDoesNotResetTheBackoffForTheNext: in the per-row
+// fallback, an update whose row is gone wrote nothing, so the next update's
+// transient failure advances from the backoff in effect before it.
+func TestRelayMissingRowDoesNotResetTheBackoffForTheNext(t *testing.T) {
+	rowLevel := errors.New("value out of range")
+	transient := fmt.Errorf("update: %w", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED})
+	// The batch call fails row-level; then the missing row, then the next
+	// update fails once transiently and is written on its retry.
+	store := &relayScriptedStore{LogStore: newTestStore(t), script: []error{rowLevel, logstore.ErrNotFound, transient}}
+	p, clock := pacedPlugin(t, store)
+	const before = 2 * time.Second
+	p.pacer.step = before // the store was failing before
+	for _, id := range []string{"missing", "next"} {
+		p.enqueueEndpointLogUpdate(&relayLogUpdate{id: id, updates: map[string]any{"status": "success"}})
+	}
+	p.safeProcessBatch(context.Background(), p.takeQueued(nil))
+	if len(clock.sleeps) != 1 || float64(clock.sleeps[0]) < float64(2*before)*(1-writeBackoffJitter) {
+		t.Fatalf("waits %v before the retry, want one of about %s: the failure advances from %s", clock.sleeps, 2*before, before)
+	}
+	if p.pacer.step != 0 || p.droppedRequests.Load() != 0 {
+		t.Fatalf("backoff step %s, dropped %d; want the written retry to reset it and nothing dropped", p.pacer.step, p.droppedRequests.Load())
+	}
+}
+
+// TestRelayPerRowConfirmedUpdateResetsTheBackoff: an update the per-row
+// fallback writes is a confirmed write, so it resets the writer's backoff.
+func TestRelayPerRowConfirmedUpdateResetsTheBackoff(t *testing.T) {
+	rowLevel := errors.New("value out of range")
+	store := &relayScriptedStore{LogStore: newTestStore(t), script: []error{rowLevel, rowLevel}}
+	p, _ := pacedPlugin(t, store)
+	p.pacer.step = writeBackoffMax // the store was failing before
+	p.enqueueEndpointLogUpdate(&relayLogUpdate{id: "per-row", updates: map[string]any{"status": "success"}})
+	p.safeProcessBatch(context.Background(), p.takeQueued(nil))
+	if store.calls != 3 {
+		t.Fatalf("%d store calls, want the batch, the single-row retry and the per-row write", store.calls)
+	}
+	if p.pacer.step != 0 {
+		t.Fatalf("backoff step %s after the per-row write confirmed the update, want it reset", p.pacer.step)
+	}
+}
+
 // migrationRecordingStore fails its first insert transiently, holds the
 // migration lock until a gate probe has seen it held, and records whether the
 // lock was held at each insert.
@@ -8059,4 +8282,381 @@ func TestWriterStaysWithinItsLimitThroughAStoreOutage(t *testing.T) {
 	}
 	t.Logf("sent %d, written %d, dropped %d (capacity %d), store refusals %d, callbacks %d, shed %d, max charged %d, max live heap %d, limit %d",
 		sent.Load(), len(store.written), dropped, c.RefusedCapacity, store.refused.Load(), ran, c.ShedCallbacks, maxCharged.Load(), maxHeap.Load(), limit)
+}
+
+// splitBlockingStore times out every insert of more than one row, writes
+// one-row calls, and holds the one-row call for blockID until release closes.
+type splitBlockingStore struct {
+	logstore.LogStore
+	blockID string
+	entered chan struct{}
+	release chan struct{}
+}
+
+// BatchCreateIfNotExists splits by statement timeout and blocks on blockID.
+func (s *splitBlockingStore) BatchCreateIfNotExists(ctx context.Context, entries []*logstore.Log) error {
+	if len(entries) > 1 {
+		return fmt.Errorf("insert: %w", sqlStateErr("57014"))
+	}
+	if entries[0].ID == s.blockID {
+		close(s.entered)
+		<-s.release
+	}
+	return s.LogStore.BatchCreateIfNotExists(ctx, entries)
+}
+
+// TestConfirmedSubsetIsCollectableWhileItsSiblingIsWritten: once the first
+// half of a split batch is confirmed, nothing in the writer keeps its rows
+// while the second half of the same kind is still being written.
+func TestConfirmedSubsetIsCollectableWhileItsSiblingIsWritten(t *testing.T) {
+	store := &splitBlockingStore{LogStore: newTestStore(t), blockID: "subset-second", entered: make(chan struct{}), release: make(chan struct{})}
+	p := limitedPlugin(t, store, 256<<20, 4)
+	row := makeTestLog("subset-first")
+	row.InputHistory = bigText(4 << 20)
+	collected := make(chan struct{})
+	runtime.SetFinalizer(row, func(*logstore.Log) { close(collected) })
+	p.enqueueLogEntry(row, nil)
+	p.enqueueLogEntry(makeTestLog("subset-second"), nil)
+	row = nil
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		drainAndWrite(p)
+	}()
+	<-store.entered
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		runtime.GC()
+		select {
+		case <-collected:
+			close(store.release)
+			<-done
+			if p.chargedBytes.Load() != 0 {
+				t.Fatalf("charged %d after the batch", p.chargedBytes.Load())
+			}
+			return
+		default:
+		}
+		if time.Now().After(deadline) {
+			close(store.release)
+			<-done
+			t.Fatal("the confirmed half is still reachable while its sibling of the same kind is written")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestSameLogEnqueuedTwiceSettlesBothEntries: outcomes belong to queue
+// entries, not row pointers, so one Log enqueued twice settles both entries
+// after a split, and the charge returns to zero.
+func TestSameLogEnqueuedTwiceSettlesBothEntries(t *testing.T) {
+	p := limitedPlugin(t, &splitPanicStore{LogStore: newTestStore(t)}, 256<<20, 4)
+	row := makeTestLog("twice")
+	row.InputHistory = bigText(64 << 10)
+	p.EnqueueLogEntry(row)
+	p.EnqueueLogEntry(row)
+	var batch []*writeQueueEntry
+	for len(p.writeQueue) > 0 {
+		batch = append(batch, <-p.writeQueue)
+	}
+	p.safeProcessBatch(context.Background(), batch)
+	for i, entry := range batch {
+		if entry != nil && !entry.settled.Load() {
+			t.Errorf("entry %d is not settled", i)
+		}
+	}
+	waitFor(t, "both charges released once their callbacks ran", func() bool { return p.chargedBytes.Load() == 0 })
+	if got := p.droppedRequests.Load(); got != 0 {
+		t.Fatalf("dropped %d", got)
+	}
+}
+
+// relayConfirmingStore confirms the relay updates in ok and refuses the
+// others with a transient error, counting the calls per update.
+type relayConfirmingStore struct {
+	logstore.LogStore
+	ok    map[string]bool
+	mu    sync.Mutex
+	calls map[string]int
+}
+
+// UpdateRelayLog confirms the updates in ok and refuses the others.
+func (s *relayConfirmingStore) UpdateRelayLog(ctx context.Context, id string, u map[string]any) error {
+	s.mu.Lock()
+	s.calls[id]++
+	s.mu.Unlock()
+	if s.ok[id] {
+		return nil
+	}
+	return fmt.Errorf("update: %w", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED})
+}
+
+// TestConfirmedRelayUpdatesAreNotCountedAsLost: when three of four relay
+// updates are confirmed and the fourth is given up (the drain's attempts run
+// out, or it ages out in the writer), only the fourth is dropped, and the
+// confirmed ones are not sent again.
+func TestConfirmedRelayUpdatesAreNotCountedAsLost(t *testing.T) {
+	for _, drain := range []bool{true, false} {
+		t.Run(fmt.Sprintf("drain %v", drain), func(t *testing.T) {
+			store := &relayConfirmingStore{LogStore: newTestStore(t), ok: map[string]bool{"a": true, "b": true, "c": true}, calls: map[string]int{}}
+			p, _ := pacedPlugin(t, store)
+			for _, id := range []string{"a", "b", "c", "d"} {
+				p.enqueueEndpointLogUpdate(&relayLogUpdate{id: id, updates: map[string]any{"status": "success"}})
+			}
+			p.draining.Store(drain)
+			drainAndWrite(p)
+			if got := p.droppedRequests.Load(); got != 1 {
+				t.Errorf("dropped_requests = %d, want 1", got)
+			}
+			if !drain {
+				if got := p.writerCounters().DroppedByAge; got != 1 {
+					t.Errorf("dropped_by_age = %d, want 1", got)
+				}
+			}
+			for _, id := range []string{"a", "b", "c"} {
+				if store.calls[id] != 1 {
+					t.Errorf("update %s sent %d times, want once", id, store.calls[id])
+				}
+			}
+			if got := p.chargedBytes.Load(); got != 0 {
+				t.Errorf("charged %d, want 0", got)
+			}
+		})
+	}
+}
+
+// panickingInsertStore panics on every LLM insert.
+type panickingInsertStore struct{ logstore.LogStore }
+
+// BatchCreateIfNotExists panics.
+func (panickingInsertStore) BatchCreateIfNotExists(context.Context, []*logstore.Log) error {
+	panic("store failed")
+}
+
+// TestAgedRowIsCountedOnceWhenTheBatchPanics: a row dropped by age is settled
+// and counted when its expiry is decided, so a panic later in the batch counts
+// only the rows still owned: two entries, two drops.
+func TestAgedRowIsCountedOnceWhenTheBatchPanics(t *testing.T) {
+	p, clock := pacedPlugin(t, panickingInsertStore{newTestStore(t)})
+	p.enqueueLogEntry(makeTestLog("aged-panic-old"), nil)
+	clock.advance(writeRowRetention + time.Minute)
+	p.enqueueLogEntry(makeTestLog("aged-panic-new"), nil)
+	drainAndWrite(p)
+	if got := p.droppedRequests.Load(); got != 2 {
+		t.Fatalf("dropped_requests = %d for two entries, want 2", got)
+	}
+	if got := p.writerCounters().DroppedByAge; got != 1 {
+		t.Fatalf("dropped_by_age = %d, want 1", got)
+	}
+}
+
+// lastResortStore refuses the first two inserts (the batch and the row's own
+// paced write) with a row-level error and records the deadline of the third,
+// the last-resort individual insert, which it writes.
+type lastResortStore struct {
+	logstore.LogStore
+	calls       int
+	budget      time.Duration // time left to the third call's deadline when it entered
+	hasDeadline bool
+}
+
+// BatchCreateIfNotExists refuses twice, then records and writes.
+func (s *lastResortStore) BatchCreateIfNotExists(ctx context.Context, entries []*logstore.Log) error {
+	s.calls++
+	if s.calls <= 2 {
+		return errors.New("row rejected by the store")
+	}
+	var deadline time.Time
+	deadline, s.hasDeadline = ctx.Deadline()
+	s.budget = time.Until(deadline)
+	return s.LogStore.BatchCreateIfNotExists(ctx, entries)
+}
+
+// TestLastResortWriteIsCappedAndResetsThePacer: the last-resort individual
+// insert runs under writeStoreCallLimit, and a row it writes resets the
+// writer-wide backoff.
+func TestLastResortWriteIsCappedAndResetsThePacer(t *testing.T) {
+	store := &lastResortStore{LogStore: newTestStore(t)}
+	p, clock := pacedPlugin(t, store)
+	p.pacer.failed(clock.Now())
+	p.pacer.failed(clock.Now())
+	p.enqueueLogEntry(makeTestLog("last-resort"), nil)
+	drainAndWrite(p)
+	if store.calls != 3 {
+		t.Fatalf("%d store calls, want the batch, the paced row and the last resort", store.calls)
+	}
+	if !store.hasDeadline || store.budget <= 0 || store.budget > writeStoreCallLimit {
+		t.Fatalf("the last-resort insert ran without the %s call cap (deadline set %v, %s left when it entered)", writeStoreCallLimit, store.hasDeadline, store.budget)
+	}
+	if p.pacer.step != 0 {
+		t.Fatalf("backoff step %s after the last resort wrote the row, want it reset", p.pacer.step)
+	}
+}
+
+// relayRowErrorStore confirms every relay update but bad, which it refuses
+// with an error that is not transient (every time, or only the first time
+// when failOnce is set), recording the updates it was sent.
+type relayRowErrorStore struct {
+	logstore.LogStore
+	bad      string
+	failOnce bool
+	mu       sync.Mutex
+	calls    []string
+	refused  int
+}
+
+// UpdateRelayLog records id and refuses the bad update.
+func (s *relayRowErrorStore) UpdateRelayLog(ctx context.Context, id string, u map[string]any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = append(s.calls, id)
+	if id == s.bad && (!s.failOnce || s.refused == 0) {
+		s.refused++
+		return errors.New("invalid byte sequence for encoding UTF8")
+	}
+	return nil
+}
+
+// TestRelayUpdateRowErrorKeepsItsNeighbours: when a relay update fails with
+// a row-level error after earlier updates of its chunk were confirmed, only
+// the outstanding updates go to the per-row fallback: the healthy ones after
+// it are written, the bad one is dropped once, and nothing is resent.
+func TestRelayUpdateRowErrorKeepsItsNeighbours(t *testing.T) {
+	for _, drain := range []bool{false, true} {
+		t.Run(fmt.Sprintf("drain %v", drain), func(t *testing.T) {
+			store := &relayRowErrorStore{LogStore: newTestStore(t), bad: "b"}
+			p, _ := pacedPlugin(t, store)
+			for _, id := range []string{"a", "b", "c", "d"} {
+				p.enqueueEndpointLogUpdate(&relayLogUpdate{id: id, updates: map[string]any{"status": "success"}})
+			}
+			p.draining.Store(drain)
+			p.safeProcessBatch(context.Background(), p.takeQueued(nil))
+			if got := strings.Join(store.calls, ""); strings.Count(got, "a") != 1 || strings.Count(got, "c") != 1 || strings.Count(got, "d") != 1 {
+				t.Errorf("updates sent %q; want a, c and d once each", got)
+			}
+			if got := p.droppedRequests.Load(); got != 1 {
+				t.Errorf("dropped_requests = %d, want 1", got)
+			}
+			if got := p.chargedBytes.Load(); got != 0 {
+				t.Errorf("charged %d, want 0", got)
+			}
+		})
+	}
+	// The rejected update succeeds on its own attempt: a is not resent, b is
+	// written by the per-row fallback, c and d follow, and nothing is dropped.
+	for _, drain := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rejected once, drain %v", drain), func(t *testing.T) {
+			store := &relayRowErrorStore{LogStore: newTestStore(t), bad: "b", failOnce: true}
+			p, _ := pacedPlugin(t, store)
+			for _, id := range []string{"a", "b", "c", "d"} {
+				p.enqueueEndpointLogUpdate(&relayLogUpdate{id: id, updates: map[string]any{"status": "success"}})
+			}
+			p.draining.Store(drain)
+			p.safeProcessBatch(context.Background(), p.takeQueued(nil))
+			if got := strings.Join(store.calls, ""); got != "abbcd" {
+				t.Errorf("updates sent %q; want a once, b rejected then written alone, then c and d", got)
+			}
+			if got := p.droppedRequests.Load(); got != 0 {
+				t.Errorf("dropped_requests = %d, want 0", got)
+			}
+			if got := p.chargedBytes.Load(); got != 0 {
+				t.Errorf("charged %d, want 0", got)
+			}
+		})
+	}
+}
+
+// relayBlockingStore confirms relay update "a", refuses "b" once with a
+// transient error and blocks its second attempt until release is closed.
+type relayBlockingStore struct {
+	logstore.LogStore
+	attempts         int
+	entered, release chan struct{}
+}
+
+// UpdateRelayLog confirms a, then fails and blocks b.
+func (s *relayBlockingStore) UpdateRelayLog(ctx context.Context, id string, u map[string]any) error {
+	if id == "a" {
+		return nil
+	}
+	s.attempts++
+	if s.attempts == 1 {
+		return fmt.Errorf("update: %w", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED})
+	}
+	close(s.entered)
+	<-s.release
+	return nil
+}
+
+// awaitCollected runs GC until collected is closed, then releases the store
+// and waits for the write to end; it fails the test when the value stays
+// reachable for two seconds.
+func awaitCollected(t *testing.T, what string, collected, release, done chan struct{}) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		runtime.GC()
+		select {
+		case <-collected:
+			close(release)
+			<-done
+			return
+		default:
+		}
+		if time.Now().After(deadline) {
+			close(release)
+			<-done
+			t.Fatalf("%s is still reachable while its sibling of the same kind is written", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestSettledRowsAreCollectableWhileTheirSiblingIsWritten: a row dropped by
+// age, and a relay update a store call confirmed while its sibling of the
+// same kind is retried, are no longer reachable from the writer once their
+// charge is released.
+func TestSettledRowsAreCollectableWhileTheirSiblingIsWritten(t *testing.T) {
+	t.Run("expired row", func(t *testing.T) {
+		store := &splitBlockingStore{LogStore: newTestStore(t), blockID: "expiry-fresh", entered: make(chan struct{}), release: make(chan struct{})}
+		p, clock := pacedPlugin(t, store)
+		row := makeTestLog("expiry-old")
+		row.InputHistory = bigText(4 << 20)
+		collected := make(chan struct{})
+		runtime.SetFinalizer(row, func(*logstore.Log) { close(collected) })
+		p.enqueueLogEntry(row, nil)
+		row = nil
+		clock.advance(writeRowRetention + time.Minute)
+		p.enqueueLogEntry(makeTestLog("expiry-fresh"), nil)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			drainAndWrite(p)
+		}()
+		<-store.entered
+		awaitCollected(t, "the expired row", collected, store.release, done)
+		if got := p.writerCounters().DroppedByAge; got != 1 || p.chargedBytes.Load() != 0 {
+			t.Fatalf("dropped_by_age %d, charged %d; want 1, 0", got, p.chargedBytes.Load())
+		}
+	})
+	t.Run("confirmed relay update", func(t *testing.T) {
+		store := &relayBlockingStore{LogStore: newTestStore(t), entered: make(chan struct{}), release: make(chan struct{})}
+		p, _ := pacedPlugin(t, store)
+		update := &relayLogUpdate{id: "a", updates: map[string]any{"body": bigText(4 << 20)}}
+		collected := make(chan struct{})
+		runtime.SetFinalizer(update, func(*relayLogUpdate) { close(collected) })
+		p.enqueueEndpointLogUpdate(update)
+		p.enqueueEndpointLogUpdate(&relayLogUpdate{id: "b", updates: map[string]any{"status": "success"}})
+		update = nil
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			drainAndWrite(p)
+		}()
+		<-store.entered
+		awaitCollected(t, "the confirmed relay update", collected, store.release, done)
+		if p.droppedRequests.Load() != 0 || p.chargedBytes.Load() != 0 {
+			t.Fatalf("dropped %d, charged %d; want 0, 0", p.droppedRequests.Load(), p.chargedBytes.Load())
+		}
+	})
 }
