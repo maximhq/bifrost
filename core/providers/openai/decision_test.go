@@ -606,3 +606,24 @@ func TestOpenAIDecisionUsageKeepsTokenDetails(t *testing.T) {
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"input_tokens":3,"output_tokens":0,"total_tokens":3}`, string(plain), "absent details are left out")
 }
+
+// BenchmarkToOpenAIDecisionRequestText measures the common path without media options.
+func BenchmarkToOpenAIDecisionRequestText(b *testing.B) {
+	req := &schemas.BifrostDecisionRequest{
+		Questions: []schemas.DecisionQuestion{{Name: schemas.Ptr("q"), Type: schemas.DecisionTypePredicate, Instructions: schemas.NewDecisionText("Is this a refund?")}},
+	}
+	for range 32 {
+		req.Input.Messages = append(req.Input.Messages, schemas.DecisionInputMessage{
+			Role: "user",
+			Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{
+				{Type: schemas.DecisionInputPartTypeText, Text: schemas.NewDecisionText("Refund requested")},
+			}},
+		})
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := ToOpenAIDecisionRequest(req); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

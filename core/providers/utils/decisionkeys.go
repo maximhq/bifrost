@@ -8,17 +8,25 @@ import (
 	schemas "github.com/maximhq/bifrost/core/schemas"
 )
 
-// DecisionMessagesWithoutMediaOptions strips optional media fields for providers
-// that forward normalized parts verbatim. Clone only the changed slices so a
-// fallback to Gemini still sees the original annotations and image MIME type.
-func DecisionMessagesWithoutMediaOptions(messages []schemas.DecisionInputMessage) []schemas.DecisionInputMessage {
+// PrepareDecisionMessages checks the part types accepted by OpenAI or Typesafe
+// and strips Gemini-only fields in the same pass. It returns the first unsupported
+// type, or an empty string. Clone only changed slices to preserve fallback input.
+func PrepareDecisionMessages(messages []schemas.DecisionInputMessage, provider schemas.ModelProvider) ([]schemas.DecisionInputMessage, string) {
 	var out []schemas.DecisionInputMessage
 	for i := range messages {
 		msg := &messages[i]
-		parts := withoutDecisionMediaOptions(msg.Content.Parts)
+		// OpenAI checks message content and passes through tool output types.
+		// Typesafe checks the output instead of the content when one is present.
+		parts, unsupported := prepareDecisionParts(msg.Content.Parts, provider, provider == schemas.OpenAI || msg.Output == nil)
+		if unsupported != "" {
+			return nil, unsupported
+		}
 		var output []schemas.DecisionInputPart
 		if msg.Output != nil {
-			output = withoutDecisionMediaOptions(msg.Output.Parts)
+			output, unsupported = prepareDecisionParts(msg.Output.Parts, provider, provider == schemas.Typesafe)
+			if unsupported != "" {
+				return nil, unsupported
+			}
 		}
 		if parts == nil && output == nil {
 			continue
@@ -35,16 +43,22 @@ func DecisionMessagesWithoutMediaOptions(messages []schemas.DecisionInputMessage
 		}
 	}
 	if out == nil {
-		return messages
+		return messages, ""
 	}
-	return out
+	return out, ""
 }
 
-// A nil result means the original parts can be used unchanged.
-func withoutDecisionMediaOptions(parts []schemas.DecisionInputPart) []schemas.DecisionInputPart {
+// A nil slice means the original parts can be used unchanged.
+func prepareDecisionParts(parts []schemas.DecisionInputPart, provider schemas.ModelProvider, checkType bool) ([]schemas.DecisionInputPart, string) {
 	var out []schemas.DecisionInputPart
 	for i := range parts {
 		p := &parts[i]
+		if checkType && !p.IsTextual() && !(provider == schemas.OpenAI && p.Type == schemas.DecisionInputPartTypeImage) {
+			if p.Type == "" {
+				return nil, "untyped"
+			}
+			return nil, p.Type
+		}
 		if len(p.Annotations) == 0 && (p.MimeType == nil || p.Type == schemas.DecisionInputPartTypeFile) &&
 			p.Channels == nil && p.SampleRate == nil && p.Processing == nil && p.VideoName == nil {
 			continue
@@ -58,7 +72,7 @@ func withoutDecisionMediaOptions(parts []schemas.DecisionInputPart) []schemas.De
 		out[i].Annotations, out[i].Processing = nil, nil
 		out[i].Channels, out[i].SampleRate, out[i].VideoName = nil, nil, nil
 	}
-	return out
+	return out, ""
 }
 
 // Some decision providers key choices by option name and score levels by index

@@ -278376,7 +278376,9 @@
                 "exec": [
                   "pm.test('a request that cannot be built is a local 400', function () {",
                   "  pm.expect(pm.response.code, 'expected 400, got: ' + pm.response.text()).to.eql(400);",
-                  "  pm.expect(pm.response.text()).to.include('which the request does not carry');",
+                  "  var detail = pm.response.json().detail;",
+                  "  pm.expect(detail.error_type, pm.response.text()).to.eql('api_error');",
+                  "  pm.expect(detail.message, pm.response.text()).to.eql('failed to parse request');",
                   "});"
                 ]
               }
@@ -318116,7 +318118,7 @@
           }
         },
         {
-          "name": "/v1/decisions - decision media options - multipart PDF pages - gemini/gemini-decision-2",
+          "name": "/v1/decisions - decision media options - multipart PDF pages - gemini/gemini-decision-2 - #11384",
           "event": [
             {
               "listen": "test",
@@ -318177,7 +318179,7 @@
           }
         },
         {
-          "name": "/v1/decisions - decision media options - audio clip - gemini/gemini-decision-2",
+          "name": "/v1/decisions - decision media options - audio clip - gemini/gemini-decision-2 - #11384",
           "event": [
             {
               "listen": "test",
@@ -318228,7 +318230,7 @@
           }
         },
         {
-          "name": "/v1/decisions - decision media options - video sampling - gemini/gemini-decision-2",
+          "name": "/v1/decisions - decision media options - video sampling - gemini/gemini-decision-2 - #11384",
           "event": [
             {
               "listen": "test",

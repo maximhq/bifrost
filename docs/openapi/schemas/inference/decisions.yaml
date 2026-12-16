@@ -370,7 +370,7 @@ DecisionMediaProcessing:
     type:
       type: string
       default: static
-      enum: [static, agentic]
+      enum: [static]
     start_offset:
       type: string
       description: Start time for audio or video in seconds, such as 1.5s

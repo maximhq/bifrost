@@ -75,7 +75,9 @@ func ToTypesafeDecisionRequest(request *schemas.BifrostDecisionRequest) (*Typesa
 	if err != nil {
 		return nil, err
 	}
-	if partType := input.NonTextPartType(); partType != "" {
+	var partType string
+	input.Messages, partType = providerUtils.PrepareDecisionMessages(input.Messages, schemas.Typesafe)
+	if partType != "" {
 		return nil, providerUtils.InvalidRequestErrorf("decision input carries an %q part, which this provider cannot read; route the request to a provider that accepts it", partType)
 	}
 	state := typesafeState(input)
@@ -193,7 +195,7 @@ func typesafeState(input schemas.DecisionInput) interface{} {
 	case input.Text != nil:
 		return *input.Text
 	case input.Messages != nil:
-		return providerUtils.DecisionMessagesWithoutMediaOptions(input.Messages)
+		return input.Messages
 	}
 	return input.Structured
 }
