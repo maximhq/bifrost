@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,7 +18,13 @@ function withTempDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), "scrub-secrets-test-"));
   return Promise.resolve()
     .then(() => fn(dir))
-    .finally(() => rmSync(dir, { recursive: true, force: true }));
+    .finally(() => {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch (err) {
+        console.error(`[scrub-secrets.test] could not remove ${dir}: ${err.message}`);
+      }
+    });
 }
 
 test("replaces secret values in a file and prefers longest match first", async () => {
@@ -196,5 +202,59 @@ test("CLI prints one-line summary without leaking secrets and exits non-zero on 
         }),
       (err) => err.status !== 0
     );
+  });
+});
+
+test("scrubPaths sorts explicit patterns so a longer secret is replaced whole", async () => {
+  await withTempDir(async (dir) => {
+    const file = join(dir, "report.json");
+    writeFileSync(file, "a=short-key-extended b=short-key");
+    const res = await scrubPaths([file], { patterns: ["short-key", "short-key-extended"], chunkSize: 4 });
+    assert.equal(res.replacements, 2);
+    assert.equal(readFileSync(file, "utf8"), `a=${REDACTED} b=${REDACTED}`);
+  });
+});
+
+test("a failed rename removes the temp file and leaves the original untouched", async () => {
+  await withTempDir(async (dir) => {
+    const file = join(dir, "report.json");
+    writeFileSync(file, "token=secret-value-123");
+    await assert.rejects(
+      scrubFile(file, ["secret-value-123"], {
+        _rename: async () => {
+          throw new Error("rename failed");
+        },
+      }),
+      /rename failed/
+    );
+    assert.deepEqual(readdirSync(dir), ["report.json"]);
+    assert.equal(readFileSync(file, "utf8"), "token=secret-value-123");
+  });
+});
+
+test("a failed temp cleanup is logged and the original error is kept", async () => {
+  await withTempDir(async (dir) => {
+    const file = join(dir, "report.json");
+    writeFileSync(file, "token=secret-value-123");
+    const logged = [];
+    const origError = console.error;
+    console.error = (msg) => logged.push(String(msg));
+    try {
+      await assert.rejects(
+        scrubFile(file, ["secret-value-123"], {
+          _rename: async () => {
+            throw new Error("rename failed");
+          },
+          _unlink: async () => {
+            throw Object.assign(new Error("unlink failed"), { code: "EACCES" });
+          },
+        }),
+        /rename failed/
+      );
+    } finally {
+      console.error = origError;
+    }
+    assert.equal(logged.length, 1);
+    assert.match(logged[0], /could not remove temp file .*unlink failed/);
   });
 });

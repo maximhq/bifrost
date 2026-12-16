@@ -50,17 +50,11 @@ source "$SCRIPT_DIR/harness-gateway.sh"
 
 VERTEX_ACCESS_TOKEN_START=""
 
+# Scrubs secret values from every file the upload and R2 publish steps read.
+# If the scrub cannot run or fails, the files are deleted instead, so an
+# unscrubbed report is never uploaded. The harness exit code is not changed.
 scrub_harness_artifacts() {
   local scrubber="$REPO_ROOT/tests/e2e/api/runners/lib/scrub-secrets.mjs"
-  [ -f "$scrubber" ] || return 0
-  command -v node >/dev/null 2>&1 || return 0
-
-  # Include any cached Vertex access token minted by gcloud during the run so
-  # direct-provider parity requests are scrubbed alongside static env secrets.
-  local vertex_token_now=""
-  if command -v gcloud >/dev/null 2>&1; then
-    vertex_token_now="$(gcloud auth print-access-token 2>/dev/null || true)"
-  fi
 
   local targets=()
   local p
@@ -82,11 +76,25 @@ scrub_harness_artifacts() {
     return 0
   fi
 
+  if [ ! -f "$scrubber" ] || ! command -v node >/dev/null 2>&1; then
+    echo "⚠️  Secret scrubber or node is missing; deleting harness artifacts instead of uploading them unscrubbed" >&2
+    rm -rf "${targets[@]}"
+    return 0
+  fi
+
+  # Include any cached Vertex access token minted by gcloud during the run so
+  # direct-provider parity requests are scrubbed alongside static env secrets.
+  local vertex_token_now=""
+  if command -v gcloud >/dev/null 2>&1; then
+    vertex_token_now="$(gcloud auth print-access-token 2>/dev/null || true)"
+  fi
+
   echo "🧹 Scrubbing secrets from provider harness artifacts..."
   if ! VERTEX_ACCESS_TOKEN_START="${VERTEX_ACCESS_TOKEN_START:-}" \
        VERTEX_ACCESS_TOKEN_END="$vertex_token_now" \
        node "$scrubber" "${targets[@]}"; then
-    echo "⚠️  Secret scrubbing failed" >&2
+    echo "⚠️  Secret scrubbing failed; deleting harness artifacts instead of uploading them unscrubbed" >&2
+    rm -rf "${targets[@]}"
   fi
 }
 

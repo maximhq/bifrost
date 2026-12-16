@@ -66,6 +66,9 @@ export async function scrubFile(filePath, patterns, options = {}) {
   }
 
   const chunkSize = options.chunkSize ?? DEFAULT_CHUNK_SIZE;
+  // Tests override these to force a failed rename or cleanup.
+  const renameFile = options._rename ?? rename;
+  const unlinkFile = options._unlink ?? unlink;
   if (!Number.isInteger(chunkSize) || chunkSize < 1) {
     throw new RangeError(`chunkSize must be a positive integer, got ${chunkSize}`);
   }
@@ -146,24 +149,25 @@ export async function scrubFile(filePath, patterns, options = {}) {
     writeStream.end();
     await once(writeStream, "finish");
     if (writeErr) throw writeErr;
+
+    if (replacements > 0) {
+      await renameFile(tmpPath, filePath);
+      return { replacements, modified: true };
+    }
+    await unlinkFile(tmpPath);
+    return { replacements: 0, modified: false };
   } catch (err) {
     readStream.destroy();
     writeStream.destroy();
     try {
-      await unlink(tmpPath);
-    } catch {
-      // Best-effort temp file cleanup.
+      await unlinkFile(tmpPath);
+    } catch (cleanupErr) {
+      if (cleanupErr?.code !== "ENOENT") {
+        console.error(`[scrub-secrets] could not remove temp file ${tmpPath}: ${cleanupErr.message}`);
+      }
     }
     throw err;
   }
-
-  if (replacements > 0) {
-    await rename(tmpPath, filePath);
-    return { replacements, modified: true };
-  }
-
-  await unlink(tmpPath);
-  return { replacements: 0, modified: false };
 }
 
 async function collectFiles(targetPath, out) {
@@ -186,7 +190,11 @@ async function collectFiles(targetPath, out) {
 // patterns derived from options.env (or process.env) unless options.patterns
 // is provided explicitly.
 export async function scrubPaths(paths, options = {}) {
-  const patterns = options.patterns ?? collectSecretPatterns(options.env ?? process.env);
+  // Longest first, so a secret that starts with a shorter secret is replaced
+  // whole and the chunk lookahead covers the longest value.
+  const patterns = options.patterns
+    ? [...options.patterns].sort((a, b) => b.length - a.length)
+    : collectSecretPatterns(options.env ?? process.env);
   if (patterns.length === 0 || !paths || paths.length === 0) {
     return { filesScanned: 0, filesModified: 0, replacements: 0 };
   }
