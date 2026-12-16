@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1961,6 +1962,142 @@ func TestExecuteWithRetry_AWSSigV4CredentialDeadline(t *testing.T) {
 		assert.Equal(t, 1, attempts)
 		assert.Less(t, time.Since(start), 5*time.Second, "the backoff ends with the caller's context")
 	})
+}
+
+// TestIsTransientToolCallError_ReadsOnlyTheTransportFrame: only a failure the transport produced
+// can be a blip. A JSON-RPC error is the tool's own answer, whatever its text says, and a status is
+// read only where the transport reports one, never from digits in a port or session ID.
+func TestIsTransientToolCallError_ReadsOnlyTheTransportFrame(t *testing.T) {
+	tests := []struct {
+		name  string
+		err   error
+		retry bool
+	}{
+		{"nil", nil, false},
+		{"tool error saying temporary failure", errors.New("internal error: temporary failure, try again"), false},
+		{"tool error saying status 503", errors.New("internal error: status 503"), false},
+		{"tool error saying timeout", errors.New("upstream operation timeout"), false},
+		{"status 503", transport.NewError(errors.New("request failed with status 503: unavailable")), true},
+		{"status 503 with auth text in its body", transport.NewError(errors.New("request failed with status 503: downstream said 401 unauthorized")), true},
+		{"status 429", transport.NewError(errors.New("request failed with status 429: slow down")), true},
+		{"status 500", transport.NewError(errors.New("request failed with status 500: oops")), true},
+		{"status 502", transport.NewError(errors.New("request failed with status 502: bad gateway")), true},
+		{"status 504", transport.NewError(errors.New("request failed with status 504: gateway timeout")), true},
+		{"status 401", transport.NewError(errors.New("request failed with status 401: try again")), false},
+		{"status 422 with timeout text", transport.NewError(errors.New("request failed with status 422: timeout")), false},
+		{"connection reset", transport.NewError(errors.New("read: connection reset by peer")), true},
+		{"broken pipe", transport.NewError(errors.New("write: broken pipe")), true},
+		{"EOF on a port holding 500", transport.NewError(fmt.Errorf("Post http://127.0.0.1:35004/mcp: %w", io.EOF)), false},
+		{"EOF on a session ID holding 504", transport.NewError(fmt.Errorf("Post http://localhost/message?sessionId=abc504def: %w", io.EOF)), false},
+		{"EOF on a URL path holding status500", transport.NewError(fmt.Errorf("Post http://localhost/status500/mcp: %w", io.EOF)), false},
+		{"connection reset on a URL path holding status401", transport.NewError(errors.New("Post http://localhost/status401/mcp: read: connection reset by peer")), true},
+		{"status 503 on a URL path holding status401", transport.NewError(errors.New("Post http://localhost/status401/mcp: request failed with status 503: unavailable")), true},
+		{"cancelled on a URL holding timeout", transport.NewError(fmt.Errorf("Post http://localhost/timeout: %w", context.Canceled)), false},
+		{"network timeout without timeout text", transport.NewError(&net.DNSError{Err: "slow", Name: "mcp.invalid", IsTimeout: true}), true},
+		{"dead session", transport.NewError(transport.ErrSessionTerminated), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) { assert.Equal(t, tt.retry, isTransientToolCallError(tt.err)) })
+	}
+}
+
+// TestToolCallReplaySafe: only an explicit read-only or idempotent annotation lets a tool be sent
+// again after a failure that may have run it. Missing annotations and a non-destructive hint alone
+// do not: an additive tool repeats its effect.
+func TestToolCallReplaySafe(t *testing.T) {
+	tests := []struct {
+		name        string
+		annotations *schemas.MCPToolAnnotations
+		safe        bool
+	}{
+		{"no annotations", nil, false},
+		{"empty annotations", &schemas.MCPToolAnnotations{}, false},
+		{"non-destructive only", &schemas.MCPToolAnnotations{DestructiveHint: schemas.Ptr(false)}, false},
+		{"non-destructive, not idempotent", &schemas.MCPToolAnnotations{DestructiveHint: schemas.Ptr(false), IdempotentHint: schemas.Ptr(false)}, false},
+		{"destructive", &schemas.MCPToolAnnotations{DestructiveHint: schemas.Ptr(true)}, false},
+		{"read-only", &schemas.MCPToolAnnotations{ReadOnlyHint: schemas.Ptr(true)}, true},
+		{"destructive but idempotent", &schemas.MCPToolAnnotations{DestructiveHint: schemas.Ptr(true), IdempotentHint: schemas.Ptr(true)}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.safe, toolCallReplaySafe(&schemas.ChatTool{Annotations: tt.annotations}))
+		})
+	}
+	assert.False(t, toolCallReplaySafe(nil), "a tool that could not be resolved")
+}
+
+// TestToolCallRetryConfig_UnsafeToolRetriesOnlyAnUnsentRequest: a tool that is not replay-safe is
+// still sent again when its first request never left Bifrost (an aws_sigv4 credential fetch that
+// failed in the signer), but not after a failure the upstream may have run it through.
+func TestToolCallRetryConfig_UnsafeToolRetriesOnlyAnUnsentRequest(t *testing.T) {
+	unsent := fmt.Errorf("transport error: %w", utils.NewAWSSigV4CredentialError(context.Background(), "us-east-1",
+		&smithyhttp.RequestSendError{Err: &url.Error{Op: "Get", URL: "http://169.254.170.2/", Err: errors.New("connection refused")}}))
+	sent := transport.NewError(errors.New("request failed with status 503: unavailable"))
+	unsafe := toolCallRetryConfig(&schemas.ChatTool{})
+	assert.True(t, unsafe.IsRetryable(unsent), "a request the upstream never received")
+	assert.False(t, unsafe.IsRetryable(sent), "a request the upstream may have run")
+	assert.False(t, unsafe.IsRetryable(&laterRoundError{err: unsent}), "a later round, after the upstream ran the first")
+
+	safe := toolCallRetryConfig(&schemas.ChatTool{Annotations: &schemas.MCPToolAnnotations{IdempotentHint: schemas.Ptr(true)}})
+	assert.True(t, safe.IsRetryable(unsent))
+	assert.True(t, safe.IsRetryable(sent))
+	assert.Equal(t, ToolCallRetryConfig.MaxRetries, unsafe.MaxRetries)
+}
+
+// TestExecuteTool_UnsafeToolRetriesAnUnsentRequest: an unannotated tool's call whose aws_sigv4
+// credential fetch failed before it was sent is sent again, and when every attempt fails the
+// same way the error does not say the tool may have run: the upstream never received it.
+func TestExecuteTool_UnsafeToolRetriesAnUnsentRequest(t *testing.T) {
+	unsent := utils.NewAWSSigV4CredentialError(context.Background(), "us-east-1",
+		&smithyhttp.RequestSendError{Err: &url.Error{Op: "Get", URL: "http://169.254.170.2/", Err: errors.New("connection refused")}})
+	for _, tc := range []struct {
+		name      string
+		failures  int
+		wantCalls int
+	}{
+		{"recovers", 1, 2},
+		{"keeps failing", 1 + ToolCallRetryConfig.MaxRetries, 1 + ToolCallRetryConfig.MaxRetries},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, stateDiscovery, toolName := newAuthRetryClientState("testclient", "dotool", nil, nil)
+			ft := &fakeCallToolTransport{}
+			for range tc.failures {
+				ft.callErrs = append(ft.callErrs, unsent)
+			}
+			conn := client.NewClient(ft, client.WithSession())
+			cm := &authRetryClientManager{state: state, stateDiscovery: stateDiscovery, acquireConn: conn}
+			tm := newAuthRetryToolsManager(cm, &authRetryCredStore{requiresPerCall: true})
+
+			_, err := tm.ExecuteTool(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), newAuthRetryToolCallRequest(toolName), conn, state.ExecutionConfig)
+
+			assert.Equal(t, tc.wantCalls, ft.CallCount())
+			if tc.failures < tc.wantCalls {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), "the tool may have run")
+		})
+	}
+}
+
+// TestExecuteTool_UnsafeToolLaterRoundCredentialFailureSaysItMayHaveRun: a later round's
+// retryable credential failure is not sent again from the first round, which the upstream
+// already ran, so an unannotated tool's error says the tool may have run.
+func TestExecuteTool_UnsafeToolLaterRoundCredentialFailureSaysItMayHaveRun(t *testing.T) {
+	later := &laterRoundError{err: utils.NewAWSSigV4CredentialError(context.Background(), "us-east-1",
+		&smithyhttp.RequestSendError{Err: errors.New("connection refused")})}
+	state, stateDiscovery, toolName := newAuthRetryClientState("testclient", "dotool", nil, nil)
+	ft := &fakeCallToolTransport{callErrs: []error{later}}
+	conn := client.NewClient(ft, client.WithSession())
+	cm := &authRetryClientManager{state: state, stateDiscovery: stateDiscovery, acquireConn: conn}
+	tm := newAuthRetryToolsManager(cm, &authRetryCredStore{requiresPerCall: true})
+
+	_, err := tm.ExecuteTool(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), newAuthRetryToolCallRequest(toolName), conn, state.ExecutionConfig)
+
+	require.Error(t, err)
+	assert.Equal(t, 1, ft.CallCount(), "the call is not started over")
+	assert.Contains(t, err.Error(), "the tool may have run")
 }
 
 // TestIsTransientToolCallError_AWSSigV4CredentialFailure: a tool call whose aws_sigv4

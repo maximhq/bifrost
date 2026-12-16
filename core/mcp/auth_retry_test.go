@@ -1069,10 +1069,74 @@ func TestExecuteTool_AuthFailureRetry_DestructiveNonIdempotent_SkipsRetry(t *tes
 	}
 }
 
-// TestExecuteTool_AuthFailureRetry_DestructiveButIdempotent_StillRetries
-// pins the exact opt-out condition (destructive AND NOT idempotent): a tool
-// that is BOTH destructive and idempotent is safe to retry (repeated calls
-// have no additional effect), so it must not be skipped.
+// TestExecuteTool_AuthFailureRetry_NonDestructiveNonIdempotent_SkipsRetry: a non-destructive
+// hint alone does not make a tool safe to send again. An additive tool repeats its effect, so it
+// is not retried either; its rejected credential is still refreshed.
+func TestExecuteTool_AuthFailureRetry_NonDestructiveNonIdempotent_SkipsRetry(t *testing.T) {
+	state, stateDiscovery, toolName := newAuthRetryClientState("testclient", "dotool", boolPtr(false), boolPtr(false))
+
+	ft := &fakeCallToolTransport{callErrs: []error{errors.New("tool call failed: 401 Unauthorized")}}
+	conn := client.NewClient(ft, client.WithSession())
+
+	cm := &authRetryClientManager{state: state, stateDiscovery: stateDiscovery, acquireConn: conn}
+	cs := &authRetryCredStore{requiresPerCall: true, forceRefreshSignal: make(chan struct{}, 1)}
+	tm := newAuthRetryToolsManager(cm, cs)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	_, err := tm.ExecuteTool(ctx, newAuthRetryToolCallRequest(toolName), conn, state.ExecutionConfig)
+	if err == nil {
+		t.Fatal("expected the original error to surface")
+	}
+	if got := ft.CallCount(); got != 1 {
+		t.Errorf("a non-destructive, non-idempotent tool must not be retried, got %d CallTool invocations", got)
+	}
+	awaitDetachedRefresh(t, cs)
+	if got := cm.acquireCalls.Load(); got != 0 {
+		t.Errorf("AcquireClientConn must not run when the retry is skipped, got %d calls", got)
+	}
+}
+
+// TestExecuteTool_AuthFailureRetry_Shared_ToolNoLongerReplaySafeAfterReconnect_RejectsRetry: the
+// reconnected client is checked against the same rule as the call. A tool that is no longer
+// annotated idempotent once the client reconnects is not sent again, though the connection heals.
+func TestExecuteTool_AuthFailureRetry_Shared_ToolNoLongerReplaySafeAfterReconnect_RejectsRetry(t *testing.T) {
+	state, stateDiscovery, toolName := newAuthRetryClientState("sharedclient", "dotool", nil, boolPtr(true))
+	_, changedDiscovery, _ := newAuthRetryClientState("sharedclient", "dotool", nil, boolPtr(false))
+
+	ft := &fakeCallToolTransport{callErrs: []error{errors.New("tool call failed: 401 Unauthorized")}}
+	conn := client.NewClient(ft, client.WithSession())
+
+	reconnectSignal := make(chan struct{}, 1)
+	reconnectGate := make(chan struct{})
+	cm := &authRetryClientManager{state: state, stateDiscovery: stateDiscovery, acquireConn: conn,
+		reconnectSignal: reconnectSignal, reconnectGate: reconnectGate}
+	tm := newAuthRetryToolsManager(cm, &authRetryCredStore{requiresPerCall: false})
+
+	go func() {
+		<-reconnectSignal
+		cm.stateDiscovery = changedDiscovery // the reconnect rediscovers the tool without its idempotent hint
+		close(reconnectGate)
+	}()
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	_, err := tm.ExecuteTool(ctx, newAuthRetryToolCallRequest(toolName), conn, state.ExecutionConfig)
+	if err == nil {
+		t.Fatal("expected the original error to surface")
+	}
+	if got := ft.CallCount(); got != 1 {
+		t.Errorf("a tool no longer marked idempotent must not be retried, got %d CallTool invocations", got)
+	}
+	if got := cm.reconnectCalls.Load(); got != 1 {
+		t.Errorf("the connection must still be healed, got %d reconnects", got)
+	}
+	if got := cm.acquireCalls.Load(); got != 0 {
+		t.Errorf("AcquireClientConn must not run when the retry is rejected, got %d calls", got)
+	}
+}
+
+// TestExecuteTool_AuthFailureRetry_DestructiveButIdempotent_StillRetries: an
+// idempotent hint allows the retry whatever the destructive hint says, since
+// repeated calls have no additional effect.
 func TestExecuteTool_AuthFailureRetry_DestructiveButIdempotent_StillRetries(t *testing.T) {
 	state, stateDiscovery, toolName := newAuthRetryClientState("testclient", "dotool", boolPtr(true), boolPtr(true))
 
@@ -1099,11 +1163,11 @@ func TestExecuteTool_AuthFailureRetry_DestructiveButIdempotent_StillRetries(t *t
 }
 
 // TestExecuteTool_AuthFailureRetry_NoAnnotations_SkipsRetry pins the
-// fail-closed default: a tool with no Annotations at all (both hints
-// optional per the MCP spec, so this is common) must be treated the same as
-// an explicitly destructive, non-idempotent one and skip the retry, rather
-// than defaulting to "safe" because neither hint was set. Its rejected
-// credential is still refreshed, as for any skipped retry.
+// fail-closed default: a tool with no Annotations at all (every hint is
+// optional per the MCP spec, so this is common) is not annotated read-only or
+// idempotent, so it skips the retry rather than defaulting to "safe" because
+// no hint was set. Its rejected credential is still refreshed, as for any
+// skipped retry.
 func TestExecuteTool_AuthFailureRetry_NoAnnotations_SkipsRetry(t *testing.T) {
 	state, stateDiscovery, toolName := newAuthRetryClientState("testclient", "dotool", nil, nil)
 

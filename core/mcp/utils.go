@@ -108,12 +108,13 @@ var ProbeRetryConfig = RetryConfig{
 
 // ToolCallRetryConfig backs the live tool-call invocation itself
 // (executeToolInternal's CallTool). Deliberately the lightest of the three —
-// a caller is waiting synchronously on this, and unlike a bare connect, the
-// call itself may not be safe to retry blindly (non-idempotent tools), so it
-// trades retry depth for latency: a couple of quick attempts to ride out a
-// genuine blip, nothing more. Uses isTransientToolCallError, not the default
-// isTransientError, so an unrecognized (likely application-level) failure
-// is never retried — see that function's doc comment.
+// a caller is waiting synchronously on this, so it trades retry depth for
+// latency: a couple of quick attempts to ride out a genuine blip, nothing
+// more. Uses isTransientToolCallError, not the default isTransientError, so
+// an unrecognized (likely application-level) failure is never retried — see
+// that function's doc comment. A blip does not say whether the upstream ran
+// the tool, so a call gets this config only for a tool marked read-only or
+// idempotent: see toolCallRetryConfig.
 var ToolCallRetryConfig = RetryConfig{
 	MaxRetries:     2,
 	InitialBackoff: 200 * time.Millisecond,
@@ -551,6 +552,12 @@ func isTransientError(err error) bool {
 			return true
 		}
 	}
+	// Bare digits, as with dialBarePermanentStatusCodes above.
+	for _, status := range transientHTTPStatusCodes {
+		if strings.Contains(errStr, status) {
+			return true
+		}
+	}
 
 	// Check for net.Error types (timeout-related errors)
 	if netErr, ok := errors.AsType[net.Error](err); ok {
@@ -612,8 +619,10 @@ var dialBarePermanentStatusCodes = []string{"400", "401", "403", "405", "422"}
 // statuses ahead of the timeout rule, because a port (8422) or a latency
 // (400ms) carries no keyword and so is never mistaken for one. The digits must
 // follow the keyword directly, separated by nothing but spaces and an optional
-// colon, so "HTTP transport error: ... 8422" does not match either.
-var httpStatusPattern = regexp.MustCompile(`(?i)\b(?:http|status(?:\s+code)?)\s*:?\s*(\d{3})\b`)
+// colon, so "HTTP transport error: ... 8422" does not match either. The keyword must
+// also stand apart from the digits and not follow a "/", so a URL path such as
+// "/status500" or "/http401" in the text is not read as a status.
+var httpStatusPattern = regexp.MustCompile(`(?i)(?:^|[^/\w])(?:http|status(?:\s+code)?)(?:\s*:\s*|\s+)(\d{3})\b`)
 
 // extractHTTPStatus returns the status code an error text reports, or "" when
 // it reports none. Covers "status 422", "status: 422", "status code: 401" and
@@ -654,8 +663,6 @@ var transientErrorSubstrings = []string{
 	"timeout", "deadline exceeded", "i/o timeout",
 	// DNS errors
 	"no such host", "name resolution failed",
-	// HTTP errors
-	"503", "502", "504", "429", "500", // Service Unavailable, Bad Gateway, Gateway Timeout, Too Many Requests, Internal Server Error
 	// Connection errors
 	"connection error", "connection lost", "connection failed",
 	// I/O errors
@@ -664,40 +671,54 @@ var transientErrorSubstrings = []string{
 	"temporary failure", "try again",
 }
 
+// transientHTTPStatusCodes are the statuses that mark a transport blip: Service Unavailable, Bad
+// Gateway, Gateway Timeout, Too Many Requests and Internal Server Error. Held apart from
+// transientErrorSubstrings for the reason permanentHTTPStatusCodes is: isTransientError matches
+// them as bare digits, while isTransientToolCallError reads them only where httpStatusPattern
+// finds a status, so a port or session ID holding the digits is not taken for one.
+var transientHTTPStatusCodes = []string{"503", "502", "504", "429", "500"}
+
 // isTransientToolCallError is ToolCallRetryConfig's classifier: a live tool
 // call already has a working connection (AcquireClientConn succeeded to get
-// here), so an error at this point is either a genuine transport blip
-// (matches transientErrorSubstrings — worth one quick retry) or something
-// application-level (a tool's own business-logic failure, bad arguments, a
-// panic in the tool implementation) that retrying can't fix and might
-// actively harm if the tool isn't idempotent. Unlike isTransientError, this
-// does NOT default to true for unrecognized text — only a positive match
-// against known transport-failure shapes triggers a retry; everything else
-// (including net.Error timeouts, which isTransientError treats as transient
-// but which already have "timeout"/"deadline exceeded" in the substring list
-// above anyway) goes straight through as non-retryable.
+// here), so an error at this point is either a genuine transport blip or
+// something application-level (a tool's own business-logic failure, bad
+// arguments, a panic in the tool implementation) that retrying can't fix.
+// Only an error inside the transport's error frame can be a blip: a JSON-RPC
+// error is the tool's own answer, whatever its text says. Within that frame a
+// status the transport reports decides on its own; otherwise the text must
+// match transientErrorSubstrings or be a network timeout. Unlike
+// isTransientError, this does NOT default to true for unrecognized text.
+//
+// A blip does not say whether the upstream ran the tool, so this decides
+// only whether a failure is worth another attempt; toolCallRetryConfig
+// decides whether the tool may be sent again at all.
 func isTransientToolCallError(err error) bool {
 	if err == nil {
 		return false
 	}
-	// A later round's failure is never retried from the first round, which the upstream
-	// already processed (see retryUnsentRound).
-	if _, later := errors.AsType[*laterRoundError](err); later {
-		return false
-	}
 	// An aws_sigv4 credential fetch fails in the signer before the request is sent, so
 	// the upstream never saw this round; the signer's typed decision says whether a
-	// later attempt can succeed (its text is fixed and names no cause).
-	if credErr, ok := errors.AsType[*utils.AWSSigV4CredentialError](err); ok {
-		return credErr.Retryable
+	// later attempt can succeed (its text is fixed and names no cause). A later round's
+	// failure is never retried from the first round, which the upstream already
+	// processed (see retryUnsentRound).
+	_, later := errors.AsType[*laterRoundError](err)
+	if _, credential := errors.AsType[*utils.AWSSigV4CredentialError](err); credential || later {
+		return isUnsentToolCallError(err)
 	}
-	errStr := strings.ToLower(err.Error())
-	// Auth failures, and any error that reads like one, are checked first,
-	// before the transient substring scan: error text like "401 unauthorized:
-	// try again" would otherwise match "try again" below and get retried,
-	// contradicting the non-retryable auth-failure rule this classifier exists
-	// to enforce for tool calls.
-	if isAuthFailure(err) || isAuthFailureErrorText(errStr) {
+	transportErr, ok := errors.AsType[*transport.Error](err)
+	if !ok || errors.Is(err, context.Canceled) {
+		return false
+	}
+	errStr := strings.ToLower(transportErr.Error())
+	if status := extractHTTPStatus(errStr); status != "" {
+		return slices.Contains(transientHTTPStatusCodes, status)
+	}
+	// Auth failures, and any error that reads like one, are checked before the
+	// transient substring scan: error text like "401 unauthorized: try again"
+	// would otherwise match "try again" below and get retried, contradicting the
+	// non-retryable auth-failure rule this classifier exists to enforce for tool
+	// calls.
+	if isAuthFailure(err) || isAuthFailureErrorText(errStr) || strings.Contains(errStr, "context canceled") {
 		return false
 	}
 	for _, transientErr := range transientErrorSubstrings {
@@ -705,7 +726,44 @@ func isTransientToolCallError(err error) bool {
 			return true
 		}
 	}
-	return false
+	netErr, ok := errors.AsType[net.Error](err)
+	return ok && netErr.Timeout()
+}
+
+// isUnsentToolCallError reports whether a tool call failed before its request
+// left Bifrost, so the upstream cannot have run it, and a later attempt can
+// succeed: a retryable aws_sigv4 credential failure of its first round. A later
+// round's (a laterRoundError) is not: the upstream ran the first.
+func isUnsentToolCallError(err error) bool {
+	if _, later := errors.AsType[*laterRoundError](err); later {
+		return false
+	}
+	credErr, ok := errors.AsType[*utils.AWSSigV4CredentialError](err)
+	return ok && credErr.Retryable
+}
+
+// toolCallReplaySafe reports whether tool may be sent again after a failure
+// that does not say whether the upstream ran it: only when its annotations
+// mark it read-only or idempotent. A tool with no annotations, or one marked
+// only non-destructive (an additive tool still repeats its effect), is not.
+// MCP's own defaults agree: readOnlyHint and idempotentHint default to false.
+func toolCallReplaySafe(tool *schemas.ChatTool) bool {
+	if tool == nil || tool.Annotations == nil {
+		return false
+	}
+	a := tool.Annotations
+	return (a.ReadOnlyHint != nil && *a.ReadOnlyHint) || (a.IdempotentHint != nil && *a.IdempotentHint)
+}
+
+// toolCallRetryConfig is the retry a call of tool gets: ToolCallRetryConfig
+// when the tool is replay-safe, and otherwise one that sends again only a
+// request the upstream never received.
+func toolCallRetryConfig(tool *schemas.ChatTool) RetryConfig {
+	config := ToolCallRetryConfig
+	if !toolCallReplaySafe(tool) {
+		config.IsRetryable = isUnsentToolCallError
+	}
+	return config
 }
 
 // isAuthRequiredError reports whether err is mcp-go's 401: since v1.3.0 its text says only
@@ -733,8 +791,9 @@ func isAuthFailure(err error) bool {
 }
 
 // authStatusCode matches 401 or 403 as a number of its own, so a port, path or id that merely
-// contains those digits (":4010", "/tenants/84013") is not read as an auth status.
-var authStatusCode = regexp.MustCompile(`(?:^|[^0-9])40[13](?:[^0-9]|$)`)
+// contains those digits (":4010", "/tenants/84013", "/status401") is not read as an auth status.
+// The text is lowercased before it is matched.
+var authStatusCode = regexp.MustCompile(`(?:^|[^0-9a-z/])40[13](?:[^0-9]|$)`)
 
 // isAuthFailureErrorText reports whether an error's text reads like an auth
 // rejection (401/403/unauthorized/forbidden). isAuthFailure applies it only
@@ -771,7 +830,8 @@ func isAuthFailureErrorText(errStr string) bool {
 //
 // Deliberately narrow. Generic transport failures (connection refused, broken
 // pipe, 5xx) are left out even though a reconnect would sometimes help: they
-// are already retried by ToolCallRetryConfig, the periodic connection checker
+// are retried by ToolCallRetryConfig for a tool that is replay-safe (and
+// reported as possibly run for any other), the periodic connection checker
 // repairs the ones a reconnect can fix, and a false positive here costs a
 // needless session swap plus one extra attempt at the tool.
 var deadSessionErrorSubstrings = []string{
