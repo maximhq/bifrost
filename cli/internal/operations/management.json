@@ -533,16 +533,6 @@
         "x-source": "Enterprise:transports/bifrost-http/handlers/clusterstorage.go"
       }
     },
-    "/api/config/metadata": {
-      "post": {
-        "operationId": "managementPostConfigMetadata",
-        "summary": "POST /api/config/metadata (OSS management)",
-        "tags": [
-          "Config"
-        ],
-        "x-source": "OSS:transports/bifrost-http/handlers/config.go"
-      }
-    },
     "/api/devices": {
       "get": {
         "operationId": "managementGetDevices",
@@ -768,26 +758,6 @@
           "Edge"
         ],
         "x-source": "Enterprise:transports/bifrost-http/handlers/devices.go"
-      }
-    },
-    "/api/feature-flags": {
-      "get": {
-        "operationId": "managementGetFeatureFlags",
-        "summary": "GET /api/feature-flags (OSS management)",
-        "tags": [
-          "Feature Flags"
-        ],
-        "x-source": "OSS:transports/bifrost-http/handlers/featureflags.go"
-      }
-    },
-    "/api/feature-flags/{id}": {
-      "put": {
-        "operationId": "managementPutFeatureFlagsId",
-        "summary": "PUT /api/feature-flags/{id} (OSS management)",
-        "tags": [
-          "Feature Flags"
-        ],
-        "x-source": "OSS:transports/bifrost-http/handlers/featureflags.go"
       }
     },
     "/api/governance/audit-logs/sources": {
@@ -1369,42 +1339,6 @@
         "x-cli-auth": "none"
       }
     },
-    "/api/logs/user-agent-mappings": {
-      "get": {
-        "operationId": "managementGetLogsUserAgentMappings",
-        "summary": "GET /api/logs/user-agent-mappings (OSS management)",
-        "tags": [
-          "Logs"
-        ],
-        "x-source": "OSS:transports/bifrost-http/handlers/logging.go"
-      },
-      "post": {
-        "operationId": "managementPostLogsUserAgentMappings",
-        "summary": "POST /api/logs/user-agent-mappings (OSS management)",
-        "tags": [
-          "Logs"
-        ],
-        "x-source": "OSS:transports/bifrost-http/handlers/logging.go"
-      }
-    },
-    "/api/logs/user-agent-mappings/{id}": {
-      "put": {
-        "operationId": "managementPutLogsUserAgentMappingsId",
-        "summary": "PUT /api/logs/user-agent-mappings/{id} (OSS management)",
-        "tags": [
-          "Logs"
-        ],
-        "x-source": "OSS:transports/bifrost-http/handlers/logging.go"
-      },
-      "delete": {
-        "operationId": "managementDeleteLogsUserAgentMappingsId",
-        "summary": "DELETE /api/logs/user-agent-mappings/{id} (OSS management)",
-        "tags": [
-          "Logs"
-        ],
-        "x-source": "OSS:transports/bifrost-http/handlers/logging.go"
-      }
-    },
     "/api/mcp-servers": {
       "get": {
         "operationId": "managementGetMcpServers",
@@ -1455,54 +1389,6 @@
         "x-source": "Enterprise:transports/bifrost-http/handlers/accessprofiles.go"
       }
     },
-    "/api/mcp/library": {
-      "get": {
-        "operationId": "managementGetMcpLibrary",
-        "summary": "GET /api/mcp/library (OSS management)",
-        "tags": [
-          "Mcp"
-        ],
-        "x-source": "OSS:transports/bifrost-http/handlers/mcp.go"
-      },
-      "post": {
-        "operationId": "managementPostMcpLibrary",
-        "summary": "POST /api/mcp/library (OSS management)",
-        "tags": [
-          "Mcp"
-        ],
-        "x-source": "OSS:transports/bifrost-http/handlers/mcp.go"
-      }
-    },
-    "/api/mcp/library/filterdata": {
-      "get": {
-        "operationId": "managementGetMcpLibraryFilterdata",
-        "summary": "GET /api/mcp/library/filterdata (OSS management)",
-        "tags": [
-          "Mcp"
-        ],
-        "x-source": "OSS:transports/bifrost-http/handlers/mcp.go"
-      }
-    },
-    "/api/mcp/library/force-sync": {
-      "post": {
-        "operationId": "managementPostMcpLibraryForceSync",
-        "summary": "POST /api/mcp/library/force-sync (OSS management)",
-        "tags": [
-          "Mcp"
-        ],
-        "x-source": "OSS:transports/bifrost-http/handlers/mcp.go"
-      }
-    },
-    "/api/mcp/library/{id}": {
-      "delete": {
-        "operationId": "managementDeleteMcpLibraryId",
-        "summary": "DELETE /api/mcp/library/{id} (OSS management)",
-        "tags": [
-          "Mcp"
-        ],
-        "x-source": "OSS:transports/bifrost-http/handlers/mcp.go"
-      }
-    },
     "/api/mcp/virtual-mcps/{id}/access-profiles": {
       "get": {
         "operationId": "managementGetMcpVirtualMcpsIdAccessProfiles",
@@ -1511,16 +1397,6 @@
           "Access Profiles"
         ],
         "x-source": "Enterprise:transports/bifrost-http/handlers/accessprofiles.go"
-      }
-    },
-    "/api/models/catalog": {
-      "put": {
-        "operationId": "managementPutModelsCatalog",
-        "summary": "PUT /api/models/catalog (OSS management)",
-        "tags": [
-          "Models"
-        ],
-        "x-source": "OSS:transports/bifrost-http/handlers/providers.go"
       }
     },
     "/api/network-trust": {
@@ -1547,36 +1423,6 @@
           "Network Trust"
         ],
         "x-source": "Enterprise:transports/bifrost-http/handlers/networktrust.go"
-      }
-    },
-    "/api/oauth2/sessions": {
-      "get": {
-        "operationId": "managementGetOauth2Sessions",
-        "summary": "GET /api/oauth2/sessions (OSS management)",
-        "tags": [
-          "Oauth2"
-        ],
-        "x-source": "OSS:transports/bifrost-http/handlers/mcpoauth2sessions.go"
-      }
-    },
-    "/api/oauth2/sessions/{id}": {
-      "delete": {
-        "operationId": "managementDeleteOauth2SessionsId",
-        "summary": "DELETE /api/oauth2/sessions/{id} (OSS management)",
-        "tags": [
-          "Oauth2"
-        ],
-        "x-source": "OSS:transports/bifrost-http/handlers/mcpoauth2sessions.go"
-      }
-    },
-    "/api/plugins/loaded": {
-      "get": {
-        "operationId": "managementGetPluginsLoaded",
-        "summary": "GET /api/plugins/loaded (OSS management)",
-        "tags": [
-          "Plugins"
-        ],
-        "x-source": "OSS:transports/bifrost-http/handlers/plugins.go"
       }
     },
     "/api/prompt-repo/deployments": {
@@ -1621,26 +1467,6 @@
           "Prompt Repo"
         ],
         "x-source": "Enterprise:transports/bifrost-http/handlers/prompt_deployments.go"
-      }
-    },
-    "/api/providers/{provider}/keys/{key_id}/refresh-models": {
-      "post": {
-        "operationId": "managementPostProvidersProviderKeysKeyIdRefreshModels",
-        "summary": "POST /api/providers/{provider}/keys/{key_id}/refresh-models (OSS management)",
-        "tags": [
-          "Providers"
-        ],
-        "x-source": "OSS:transports/bifrost-http/handlers/providers.go"
-      }
-    },
-    "/api/providers/{provider}/refresh-models": {
-      "post": {
-        "operationId": "managementPostProvidersProviderRefreshModels",
-        "summary": "POST /api/providers/{provider}/refresh-models (OSS management)",
-        "tags": [
-          "Providers"
-        ],
-        "x-source": "OSS:transports/bifrost-http/handlers/providers.go"
       }
     },
     "/api/providers/{provider}/sign-in": {

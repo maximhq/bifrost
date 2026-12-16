@@ -1,5 +1,5 @@
 /**
- * CEL Converter for Routing Rules
+ * CEL Converter for routing conditions
  * Converts react-querybuilder rules to CEL expressions
  */
 
@@ -291,10 +291,10 @@ export function convertRuleGroupToCEL(ruleGroup: RuleGroupType | undefined): str
 }
 
 /**
- * Validate routing rules for regex pattern errors
+ * Validate a routing condition's regex patterns
  * Returns array of error messages, empty if valid
  */
-export function validateRoutingRules(ruleGroup: RuleGroupType | undefined): string[] {
+export function validateRoutingRegexes(ruleGroup: RuleGroupType | undefined): string[] {
 	const errors: string[] = [];
 
 	if (!ruleGroup || !ruleGroup.rules) {
