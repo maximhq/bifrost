@@ -1155,8 +1155,9 @@ func CallToolWithin(ctx context.Context, conn *client.Client, req mcp.CallToolRe
 // remaining budget ran out, as opposed to because the reconnect or the retry
 // failed on its own. Only this function can tell those apart, and the caller
 // needs the distinction to classify the failure as a timeout rather than a
-// tool error: see executeToolInternal. Always false on the per-user branch,
-// which has no budget to exhaust.
+// tool error: see executeToolInternal. On the per-user branch, which has no
+// reconnect budget of its own, it is true only when re-acquiring the
+// connection or the retry failed after the call's deadline had passed.
 func (m *ToolsManager) attemptCallFailureRecovery(
 	ctx *schemas.BifrostContext,
 	toolName string,
