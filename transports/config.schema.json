@@ -8375,7 +8375,7 @@
         },
         "artificial_analysis_api_key": {
           "type": "string",
-          "description": "Artificial Analysis API key. While it is set, the model catalog fetches Artificial Analysis capability scores (intelligence, coding and agentic indices) and GET /v1/models reports them under benchmarks. Supports env var syntax (\"env.MY_VAR\") and vault references. Leave unset to send nothing to Artificial Analysis.",
+          "description": "Artificial Analysis API key. While it is set, the model catalog fetches Artificial Analysis capability scores (intelligence, coding and agentic indices) and GET /v1/models reports them under benchmarks. Supports env var syntax (\"env.MY_VAR\") and vault references. Leave unset to send nothing to Artificial Analysis. A key already stored in the config store stays active when it is removed from this file; to stop score requests, also clear it with an empty value through PUT /api/config or the Model Settings page.",
           "optional": true
         },
         "capability_scores_sync_interval": {

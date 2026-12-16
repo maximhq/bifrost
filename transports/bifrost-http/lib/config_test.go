@@ -22001,6 +22001,78 @@ func TestResolveFrameworkPricingConfig(t *testing.T) {
 		tableOut, _, _ = ResolveFrameworkPricingConfig(fullDB(&uiURL, storedHash), unresolvedAndSync)
 		require.Equal(t, uiURL, *tableOut.OpenAPIURL, "an unresolved env reference keeps the stored override")
 	})
+
+	t.Run("capability scores settings: the stored key and interval stand until config.json changes", func(t *testing.T) {
+		fileKey := "aa-file-key"
+		fileInterval := int64(7200)
+		withScores := func(key *schemas.SecretVar, interval *int64) *framework.FrameworkConfig {
+			return &framework.FrameworkConfig{Pricing: &modelcatalog.Config{ArtificialAnalysisAPIKey: key, CapabilityScoresSyncInterval: interval}}
+		}
+		fileConfig := withScores(schemas.NewSecretVar(fileKey), &fileInterval)
+
+		// No row yet: the file values apply.
+		firstTable, firstCatalog, _ := ResolveFrameworkPricingConfig(nil, fileConfig)
+		require.Equal(t, fileKey, firstTable.ArtificialAnalysisAPIKey.GetValue())
+		require.Equal(t, fileInterval, *firstTable.CapabilityScoresSyncInterval)
+		require.Equal(t, fileKey, firstCatalog.ArtificialAnalysisAPIKey.GetValue())
+		require.Equal(t, fileInterval, *firstCatalog.CapabilityScoresSyncInterval)
+
+		// The API then saves another key and interval; a restart with the same config.json keeps them.
+		apiInterval := int64(14400)
+		apiRow := *firstTable
+		apiRow.ArtificialAnalysisAPIKey = schemas.NewSecretVar("aa-api-key")
+		apiRow.CapabilityScoresSyncInterval = &apiInterval
+		tableOut, catalogOut, needsDBUpdate := ResolveFrameworkPricingConfig(&apiRow, fileConfig)
+		require.False(t, needsDBUpdate, "an unchanged config.json must not rewrite the row")
+		require.Equal(t, "aa-api-key", tableOut.ArtificialAnalysisAPIKey.GetValue())
+		require.Equal(t, apiInterval, *tableOut.CapabilityScoresSyncInterval)
+		require.Equal(t, "aa-api-key", catalogOut.ArtificialAnalysisAPIKey.GetValue())
+		require.Equal(t, apiInterval, *catalogOut.CapabilityScoresSyncInterval)
+
+		// A key cleared through the API stays cleared while config.json is unchanged.
+		clearedRow := apiRow
+		clearedRow.ArtificialAnalysisAPIKey = nil
+		tableOut, catalogOut, needsDBUpdate = ResolveFrameworkPricingConfig(&clearedRow, fileConfig)
+		require.False(t, needsDBUpdate)
+		require.Nil(t, tableOut.ArtificialAnalysisAPIKey)
+		require.Nil(t, catalogOut.ArtificialAnalysisAPIKey)
+
+		// A changed config.json that sets them wins and is saved under the new hash.
+		changedKey := "aa-rotated-key"
+		changedInterval := int64(10800)
+		tableOut, catalogOut, needsDBUpdate = ResolveFrameworkPricingConfig(&apiRow, withScores(schemas.NewSecretVar(changedKey), &changedInterval))
+		require.True(t, needsDBUpdate)
+		require.Equal(t, changedKey, tableOut.ArtificialAnalysisAPIKey.GetValue())
+		require.Equal(t, changedInterval, *tableOut.CapabilityScoresSyncInterval)
+		require.Equal(t, changedKey, catalogOut.ArtificialAnalysisAPIKey.GetValue())
+		require.Equal(t, changedInterval, *catalogOut.CapabilityScoresSyncInterval)
+		require.NotEqual(t, apiRow.ConfigHash, tableOut.ConfigHash)
+
+		// A changed config.json that omits them keeps the stored values.
+		otherURL := "https://changed.example.com/pricing.json"
+		tableOut, catalogOut, needsDBUpdate = ResolveFrameworkPricingConfig(&apiRow, &framework.FrameworkConfig{Pricing: &modelcatalog.Config{PricingURL: &otherURL}})
+		require.True(t, needsDBUpdate)
+		require.Equal(t, otherURL, *tableOut.PricingURL)
+		require.Equal(t, "aa-api-key", tableOut.ArtificialAnalysisAPIKey.GetValue())
+		require.Equal(t, apiInterval, *tableOut.CapabilityScoresSyncInterval)
+		require.Equal(t, "aa-api-key", catalogOut.ArtificialAnalysisAPIKey.GetValue())
+		require.Equal(t, apiInterval, *catalogOut.CapabilityScoresSyncInterval)
+
+		// A file interval out of bounds is clamped; zero or negative is ignored.
+		for _, tc := range []struct {
+			file int64
+			want *int64
+		}{
+			{file: 60, want: new(modelcatalog.MinimumCapabilityScoresSyncIntervalSec)},
+			{file: modelcatalog.MaximumCapabilityScoresSyncIntervalSec + 1, want: new(modelcatalog.MaximumCapabilityScoresSyncIntervalSec)},
+			{file: 0, want: nil},
+			{file: -5, want: nil},
+		} {
+			tableOut, catalogOut, _ = ResolveFrameworkPricingConfig(nil, withScores(nil, &tc.file))
+			require.Equal(t, tc.want, tableOut.CapabilityScoresSyncInterval, "file interval %d", tc.file)
+			require.Equal(t, tc.want, catalogOut.CapabilityScoresSyncInterval, "file interval %d", tc.file)
+		}
+	})
 }
 
 func TestIsPasswordHash(t *testing.T) {

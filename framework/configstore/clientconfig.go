@@ -3181,10 +3181,11 @@ func GeneratePluginHash(p tables.TablePlugin) (string, error) {
 
 // frameworkConfigHashPayload holds the config.json-sourced fields used for hashing.
 //
-// LiveModelsSyncInterval and OpenAPIURL carry omitempty deliberately: a nil pointer must
-// marshal to exactly the bytes this struct produced before the field existed,
-// so hashes already persisted in framework_configs stay valid and no upgraded
-// deployment sees a spurious "file changed" override on first boot.
+// LiveModelsSyncInterval, OpenAPIURL and the two capability scores fields carry omitempty
+// deliberately: a nil pointer must marshal to exactly the bytes this struct produced before
+// the field existed, so hashes already persisted in framework_configs stay valid and no
+// upgraded deployment sees a spurious "file changed" override on first boot. The same holds
+// for frameworkConfigHashPayloadWithMCP.
 type frameworkConfigHashPayload struct {
 	PricingURL                   *string `json:"pricing_url"`
 	ModelParametersURL           *string `json:"model_parameters_url"`
@@ -3196,15 +3197,13 @@ type frameworkConfigHashPayload struct {
 }
 
 type frameworkConfigHashPayloadWithMCP struct {
-	PricingURL             *string `json:"pricing_url"`
-	ModelParametersURL     *string `json:"model_parameters_url"`
-	PricingSyncInterval    *int64  `json:"pricing_sync_interval"`
-	MCPLibraryURL          *string `json:"mcp_library_url"`
-	MCPLibrarySyncInterval *int64  `json:"mcp_library_sync_interval"`
-	LiveModelsSyncInterval *int64  `json:"live_models_sync_interval,omitempty"`
-	OpenAPIURL             *string `json:"openapi_url,omitempty"`
-	// The two capability scores fields carry omitempty for the same reason as
-	// LiveModelsSyncInterval: unset, they leave existing hashes unchanged.
+	PricingURL                   *string `json:"pricing_url"`
+	ModelParametersURL           *string `json:"model_parameters_url"`
+	PricingSyncInterval          *int64  `json:"pricing_sync_interval"`
+	MCPLibraryURL                *string `json:"mcp_library_url"`
+	MCPLibrarySyncInterval       *int64  `json:"mcp_library_sync_interval"`
+	LiveModelsSyncInterval       *int64  `json:"live_models_sync_interval,omitempty"`
+	OpenAPIURL                   *string `json:"openapi_url,omitempty"`
 	ArtificialAnalysisAPIKey     *string `json:"artificial_analysis_api_key,omitempty"`
 	CapabilityScoresSyncInterval *int64  `json:"capability_scores_sync_interval,omitempty"`
 }

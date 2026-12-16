@@ -452,3 +452,21 @@ func BenchmarkEnrichCapabilityScores(b *testing.B) {
 	})
 	b.Run("on", func(b *testing.B) { run(b, newTestScores(b, rows)) })
 }
+
+// initCaches returns the first table it cannot register and builds no score index past it.
+func TestInitCachesReturnsTableRegistrationFailure(t *testing.T) {
+	for _, taken := range []string{maxOutputTokensTable, capabilityScoresTable, capabilityScoresResolvedTable} {
+		t.Run(taken, func(t *testing.T) {
+			live, err := livestore.New()
+			require.NoError(t, err)
+			t.Cleanup(live.Close)
+			_, err = live.NewTable[string, int](context.Background(), taken)
+			require.NoError(t, err)
+			mc := &ModelCatalog{logger: bifrost.NewNoOpLogger()}
+			err = mc.initCaches(live)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), taken)
+			require.Nil(t, mc.scores, "no score index after a failed registration")
+		})
+	}
+}
