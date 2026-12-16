@@ -411,10 +411,15 @@ func TestExecuteAgentForChatRequest_WithNonAutoExecutableTools(t *testing.T) {
 	}
 }
 
-// codeModeAgentClients serves one code mode client, tavily, with one tool.
-type codeModeAgentClients struct{ MockClientManager }
+// codeModeAgentClients serves one code mode client, tavily, with one tool, and counts the reads of
+// which servers the caller reaches.
+type codeModeAgentClients struct {
+	MockClientManager
+	toolReads int
+}
 
 func (m *codeModeAgentClients) GetToolPerClient(context.Context) map[string][]schemas.ChatTool {
+	m.toolReads++
 	return map[string][]schemas.ChatTool{"tavily": {{Type: "function", Function: &schemas.ChatToolFunction{Name: "tavily-tavily_search"}}}}
 }
 
@@ -475,13 +480,17 @@ func TestExecuteAgentForChatRequest_AnswersCallsThatPointAtCodeMode(t *testing.T
 			}
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 			executor := &AgentModeExecutor{logger: &MockLogger{}}
-			result, err := executor.ExecuteAgentForChatRequest(ctx, 10, req, chatToolCallResponse(tc.call), makeReq, nil, nil, &codeModeAgentClients{})
+			clients := &codeModeAgentClients{}
+			result, err := executor.ExecuteAgentForChatRequest(ctx, 10, req, chatToolCallResponse(tc.call), makeReq, nil, nil, clients)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 			if !tc.wantContinue {
 				if len(sent) != 0 {
 					t.Fatalf("expected the call handed back without another model call, got %d calls", len(sent))
+				}
+				if len(tc.offered) > 0 && clients.toolReads != 0 {
+					t.Errorf("a call to the caller's own tool read the code mode servers %d time(s)", clients.toolReads)
 				}
 				return
 			}
@@ -504,6 +513,24 @@ func TestExecuteAgentForChatRequest_AnswersCallsThatPointAtCodeMode(t *testing.T
 				t.Errorf("tool result %q does not contain %q", content, tc.wantHint)
 			}
 		})
+	}
+}
+
+// BenchmarkExecuteAgentForChatRequest_CallersOwnTool measures a turn whose call names a tool the
+// caller offered, which is handed back unexecuted: the path every manual tool takes.
+func BenchmarkExecuteAgentForChatRequest_CallersOwnTool(b *testing.B) {
+	req := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4", Params: &schemas.ChatParameters{
+		Tools: []schemas.ChatTool{{Type: "function", Function: &schemas.ChatToolFunction{Name: "send_email"}}},
+	}}
+	response := chatToolCallResponse("send_email")
+	executor := &AgentModeExecutor{logger: &MockLogger{}}
+	clients := &codeModeAgentClients{}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := executor.ExecuteAgentForChatRequest(ctx, 10, req, response, nil, nil, nil, clients); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
@@ -558,6 +585,46 @@ func TestExecuteAgentForResponsesRequest_AnswersCallsThatPointAtCodeMode(t *test
 	}
 	if len(sent) != 0 {
 		t.Errorf("a namespace member the caller declared was answered with a hint instead of handed back (%d model calls)", len(sent))
+	}
+}
+
+// A turn that mixes a guided call with a call to the caller's own namespaced function is handed
+// back with the caller's call as the model made it: its namespace survives the synthesized output.
+func TestExecuteAgentForResponsesRequest_GuidedCallKeepsTheCallersNamespace(t *testing.T) {
+	functionCall := func(id, name string, namespace *string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: schemas.Ptr(id), Name: schemas.Ptr(name), Namespace: namespace, Arguments: schemas.Ptr(`{}`),
+			},
+		}
+	}
+	turn := &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{
+		functionCall("call_email", "send_email", schemas.Ptr("search")),
+		functionCall("call_tavily", "tavily", nil),
+	}}
+	req := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-4", Params: &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{{
+		Type: schemas.ResponsesToolTypeNamespace, Name: schemas.Ptr("search"),
+		ResponsesToolNamespace: &schemas.ResponsesToolNamespace{Tools: []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeFunction, Name: schemas.Ptr("send_email")}}},
+	}}}}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	executor := &AgentModeExecutor{logger: &MockLogger{}}
+	result, err := executor.ExecuteAgentForResponsesRequest(ctx, 10, req, turn, nil, nil, nil, &codeModeAgentClients{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var handedBack *schemas.ResponsesToolMessage
+	for _, item := range result.Output {
+		if item.ResponsesToolMessage != nil && item.ResponsesToolMessage.CallID != nil && *item.ResponsesToolMessage.CallID == "call_email" {
+			handedBack = item.ResponsesToolMessage
+		}
+	}
+	if handedBack == nil {
+		t.Fatalf("the caller's send_email call is not handed back: %+v", result.Output)
+	}
+	if handedBack.Namespace == nil || *handedBack.Namespace != "search" {
+		t.Errorf("send_email lost its namespace: %v", handedBack.Namespace)
 	}
 }
 

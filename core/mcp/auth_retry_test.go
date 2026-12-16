@@ -364,7 +364,7 @@ func (m *authRetryClientManager) ReconnectClient(_ string) error {
 		default:
 			m.inflightMu.Unlock()
 			m.reconnectRejected.Add(1)
-			return errors.New("reconnect already in progress for this client")
+			return ErrMCPClientBusy
 		}
 	}
 	m.inflight = op
