@@ -4800,6 +4800,7 @@ func setupLegacyCustomIteraComputeHandler(t *testing.T, dir string, storedBaseUR
 
 	h, err := NewProviderHandler(&mockProviderManager{}, cfg, client)
 	require.NoError(t, err)
+	withLiveProviders(h)
 
 	// Read the redacted placeholder from GET /api/providers/iteracompute as documented.
 	getCtx := newBareRequestCtx()
@@ -4826,8 +4827,7 @@ func setupLegacyCustomIteraComputeHandler(t *testing.T, dir string, storedBaseUR
 // "iteracompute" provider in place via PUT /api/providers/iteracompute:
 //   - With dashboard auth bypassed, changing base_url from a stored /v1 URL to a different
 //     non-empty explicit URL returns 403 and leaves stored config unchanged.
-//   - Omitting custom_provider_config leaves the stored custom block intact (and fails standard
-//     provider validation rather than clearing it).
+//   - Omitting custom_provider_config leaves the stored custom block intact rather than clearing it.
 //   - Sending explicit "custom_provider_config": null with base_url: "" (and redacted existing
 //     extra_headers) succeeds even when auth is bypassed, preserves stored extra headers and
 //     API keys, and survives a server restart.
@@ -4863,11 +4863,11 @@ func TestUpdateProvider_IteraComputeNullConfigUpgrade(t *testing.T) {
 		require.NotNil(t, after403.CustomProviderConfig, "403 must not persist conversion")
 		assert.Equal(t, "https://1.1.1.1/v1", after403.NetworkConfig.BaseURL)
 
-		// 2. Omitting custom_provider_config leaves the stored custom block intact, which fails
-		// UpdateProviderConfig standard-provider validation rather than clearing it.
+		// 2. Omitting custom_provider_config leaves the stored custom block intact rather than
+		// clearing it (only explicit "custom_provider_config": null clears it).
 		putBodyOmitted := fmt.Sprintf(`{
 			"network_config": {
-				"base_url": "",
+				"base_url": "https://1.1.1.1/v1",
 				"default_request_timeout_in_seconds": 1,
 				"extra_headers": {"X-Custom-Header": %q}
 			},
@@ -4881,11 +4881,13 @@ func TestUpdateProvider_IteraComputeNullConfigUpgrade(t *testing.T) {
 		ctxOmit.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
 		h.updateProvider(ctxOmit)
 
-		require.Equal(t, fasthttp.StatusInternalServerError, ctxOmit.Response.StatusCode(), "body=%s", ctxOmit.Response.Body())
-		assert.Contains(t, string(ctxOmit.Response.Body()), "cannot be created on standard providers")
+		require.Equal(t, fasthttp.StatusOK, ctxOmit.Response.StatusCode(), "body=%s", ctxOmit.Response.Body())
 		afterOmit, err := h.config.ConfigStore.GetProviderConfig(context.Background(), schemas.IteraCompute)
 		require.NoError(t, err)
 		require.NotNil(t, afterOmit.CustomProviderConfig, "omitting custom_provider_config must leave stored block unchanged")
+		liveAfterOmit, ok := h.config.LiveStore.Collections.Providers.Get(string(schemas.IteraCompute))
+		require.True(t, ok)
+		require.NotNil(t, liveAfterOmit.Config.CustomProviderConfig, "live provider must still carry custom_provider_config when omitted")
 
 		// 3. Explicit "custom_provider_config": null with base_url: "" converts in place cleanly.
 		putBodyOK := fmt.Sprintf(`{
@@ -4913,6 +4915,12 @@ func TestUpdateProvider_IteraComputeNullConfigUpgrade(t *testing.T) {
 		require.NotNil(t, stored.NetworkConfig)
 		assert.Equal(t, "", stored.NetworkConfig.BaseURL, "empty base_url selects built-in default")
 		assert.Equal(t, "secret-header-value", extraHeaderValue(t, stored.NetworkConfig, "X-Custom-Header"), "redacted extra_headers placeholder must restore stored secret")
+
+		liveEntry, ok := h.config.LiveStore.Collections.Providers.Get(string(schemas.IteraCompute))
+		require.True(t, ok)
+		assert.Nil(t, liveEntry.Config.CustomProviderConfig, "reload must clear custom_provider_config in live store")
+		require.NotNil(t, liveEntry.Config.NetworkConfig)
+		assert.Equal(t, "", liveEntry.Config.NetworkConfig.BaseURL, "reload must apply empty base_url in live store")
 
 		liveKeys := h.config.GetProviderKeys(schemas.IteraCompute)
 		require.Len(t, liveKeys, 1)
@@ -4978,6 +4986,12 @@ func TestUpdateProvider_IteraComputeNullConfigUpgrade(t *testing.T) {
 		require.NotNil(t, stored.NetworkConfig)
 		assert.Equal(t, "https://1.1.1.1", stored.NetworkConfig.BaseURL)
 		assert.Equal(t, "secret-header-value", extraHeaderValue(t, stored.NetworkConfig, "X-Custom-Header"))
+
+		liveEntry, ok := h.config.LiveStore.Collections.Providers.Get(string(schemas.IteraCompute))
+		require.True(t, ok)
+		assert.Nil(t, liveEntry.Config.CustomProviderConfig, "reload must clear custom_provider_config in live store")
+		require.NotNil(t, liveEntry.Config.NetworkConfig)
+		assert.Equal(t, "https://1.1.1.1", liveEntry.Config.NetworkConfig.BaseURL, "reload must apply explicit base_url in live store")
 
 		keys := h.config.GetProviderKeys(schemas.IteraCompute)
 		require.Len(t, keys, 1)
