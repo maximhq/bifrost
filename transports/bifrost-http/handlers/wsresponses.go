@@ -331,6 +331,11 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		return false
 	}
 
+	if policyErr := h.client.CheckOpenAIQuotaRoute(ctx, provider.GetProviderKey(), schemas.WebSocketResponsesRequest); policyErr != nil {
+		writeWSBifrostError(session, policyErr)
+		return true
+	}
+
 	key, err := h.client.SelectKeyForProviderRequestType(ctx, schemas.WebSocketResponsesRequest, req.Provider, req.Model)
 	if err != nil {
 		writeWSError(session, 400, "invalid_request_error", err.Error())

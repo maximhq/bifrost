@@ -21,6 +21,7 @@ import (
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/mcpcatalog"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"github.com/maximhq/bifrost/plugins/governance/freequota"
 )
 
 // PluginName is the name of the governance plugin
@@ -81,7 +82,10 @@ func LegacyLimitsGovernedBy(ctx context.Context, holderKind, holderID string) (s
 // objects are client settings, which the plugin reads from the live store on every request that needs
 // them, so a change applies from the next request.
 type Config struct {
-	IsEnterprise bool `json:"is_enterprise"`
+	// OpenAIFreeOnly enables the opt-in OpenAI free-only allowance guard. Nil (the default)
+	// leaves request handling unchanged.
+	OpenAIFreeOnly *freequota.Config `json:"openai_free_only,omitempty"`
+	IsEnterprise   bool              `json:"is_enterprise"`
 	// LogTimestampPrecision is the precision the log store keeps request timestamps at; zero keeps
 	// them exact. Usage counted around a reset compares the request's start at this precision, so
 	// live counters and the logs put a request on the same side of the reset.
@@ -148,6 +152,9 @@ type GovernancePlugin struct {
 	live *livestore.Store
 
 	isEnterprise bool
+
+	// freeOnly is the OpenAI free-only allowance guard; nil unless configured.
+	freeOnly *freequota.Guard
 }
 
 // Init initializes and returns a governance plugin instance.
@@ -205,6 +212,21 @@ func Init(
 		return nil, err
 	}
 
+	var freeOnly *freequota.Guard
+	if config != nil && config.OpenAIFreeOnly != nil {
+		var err error
+		freeOnly, err = freequota.Open(*config.OpenAIFreeOnly)
+		if err != nil {
+			return nil, fmt.Errorf("initialize free-only policy: %w", err)
+		}
+	}
+	initialized := false
+	defer func() {
+		if !initialized && freeOnly != nil {
+			_ = freeOnly.Close()
+		}
+	}()
+
 	newStoreStart := time.Now()
 	governanceStore, err := NewLocalGovernanceStore(ctx, logger, configStore, live, modelCatalog)
 	if err != nil {
@@ -239,7 +261,9 @@ func Init(
 		logger:       logger,
 		isEnterprise: config != nil && config.IsEnterprise,
 		live:         live,
+		freeOnly:     freeOnly,
 	}
+	initialized = true
 	return plugin, nil
 }
 
@@ -292,6 +316,21 @@ func InitFromStore(
 	if err := requireClientSettings(live); err != nil {
 		return nil, err
 	}
+	var freeOnly *freequota.Guard
+	if config != nil && config.OpenAIFreeOnly != nil {
+		var err error
+		freeOnly, err = freequota.Open(*config.OpenAIFreeOnly)
+		if err != nil {
+			return nil, fmt.Errorf("initialize free-only policy: %w", err)
+		}
+	}
+	initialized := false
+	defer func() {
+		if !initialized && freeOnly != nil {
+			_ = freeOnly.Close()
+		}
+	}()
+
 	if config != nil {
 		// Set before the tracker exists, so no charge reads it while it is written. A store that
 		// keeps no precision of its own has no setter and is left as it is.
@@ -317,7 +356,9 @@ func InitFromStore(
 		logger:       logger,
 		live:         live,
 		isEnterprise: config != nil && config.IsEnterprise,
+		freeOnly:     freeOnly,
 	}
+	initialized = true
 	return plugin, nil
 }
 
@@ -978,6 +1019,16 @@ func (p *GovernancePlugin) PreRequestHook(ctx *schemas.BifrostContext, req *sche
 	return nil
 }
 
+// OpenAIQuotaGuard returns this instance's free-only guard for dispatch paths that
+// never run plugin hooks. The guard is fixed when the plugin is constructed.
+// An unconfigured policy returns a genuine nil interface, not a typed nil pointer.
+func (p *GovernancePlugin) OpenAIQuotaGuard() schemas.OpenAIQuotaGuard {
+	if p == nil || p.freeOnly == nil {
+		return nil
+	}
+	return p.freeOnly
+}
+
 // PreLLMHook intercepts requests before they are processed (governance decision point)
 // Parameters:
 //   - ctx: The Bifrost context
@@ -988,6 +1039,31 @@ func (p *GovernancePlugin) PreRequestHook(ctx *schemas.BifrostContext, req *sche
 //   - *schemas.LLMPluginShortCircuit: The plugin short circuit if the request is not allowed
 //   - error: Any error that occurred during processing
 func (p *GovernancePlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	if p.freeOnly != nil {
+		ctx.SetValue(schemas.OpenAIQuotaGuardContextKey, p.freeOnly)
+		provider, _, _ := req.GetRequestFields()
+		schemas.InitOpenAIQuotaProtection(ctx)
+		protected := schemas.IsOpenAIQuotaProtected(ctx)
+		refuse := func(message string) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+			ctx.SetValue(governanceRejectedContextKey, true)
+			return req, &schemas.LLMPluginShortCircuit{Error: schemas.NewFreeOnlyError("free_only_route", message)}, nil
+		}
+		if protected && provider != schemas.OpenAI {
+			return refuse("paid fallback from free-only OpenAI is forbidden")
+		}
+		if provider == schemas.OpenAI {
+			schemas.ProtectOpenAIQuota(ctx)
+			switch req.RequestType {
+			case schemas.ChatCompletionRequest, schemas.ChatCompletionStreamRequest, schemas.ResponsesRequest, schemas.ResponsesStreamRequest:
+			default:
+				return refuse("this OpenAI operation is not verified for complimentary usage")
+			}
+			if large, _ := ctx.Value(schemas.BifrostContextKeyLargePayloadMode).(bool); large {
+				return refuse("unbounded large-payload passthrough is not permitted on a free-only route")
+			}
+		}
+	}
+
 	// Validate required headers are present
 	if headerErr := p.validateRequiredHeaders(ctx); headerErr != nil {
 		return req, &schemas.LLMPluginShortCircuit{Error: headerErr}, nil
@@ -1104,6 +1180,10 @@ func (p *GovernancePlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.
 //   - *schemas.BifrostError: The processed error
 //   - error: Any error that occurred during processing
 func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	if schemas.IsOpenAIQuotaProtected(ctx) && err != nil {
+		err.AllowFallbacks = schemas.Ptr(false)
+	}
+
 	if _, ok := ctx.Value(governanceRejectedContextKey).(bool); ok {
 		return result, err, nil
 	}
@@ -1560,6 +1640,9 @@ func (p *GovernancePlugin) Cleanup() error {
 		p.wg.Wait() // Wait for all background workers to complete
 		if err := p.tracker.Cleanup(); err != nil {
 			cleanupErr = err
+		}
+		if p.freeOnly != nil {
+			cleanupErr = errors.Join(cleanupErr, p.freeOnly.Close())
 		}
 		// The store stops following the live store only after the tracker's final flush above.
 		p.store.Close()

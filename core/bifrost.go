@@ -5499,6 +5499,8 @@ func (bifrost *Bifrost) RunPreRequestHooks(ctx *schemas.BifrostContext, req *sch
 	if cancelCtx != nil {
 		defer cancelCtx()
 	}
+	provider, _, _ := req.GetRequestFields()
+	bifrost.attachOpenAIQuotaGuard(ctx, provider)
 
 	if _, ok := ctx.Value(schemas.BifrostContextKeyRequestID).(string); !ok {
 		ctx.SetValue(schemas.BifrostContextKeyRequestID, uuid.New().String())
@@ -5519,6 +5521,13 @@ func (bifrost *Bifrost) RunPreRequestHooks(ctx *schemas.BifrostContext, req *sch
 // Used by WebSocket handlers that bypass the normal inference path but still need plugin hooks.
 func (bifrost *Bifrost) RunStreamPreHooks(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*WSStreamHooks, *schemas.BifrostError) {
 	ctx, cancelCtx := bifrost.newRequestContext(ctx)
+	initialProvider, _, _ := req.GetRequestFields()
+	if refusal := bifrost.CheckOpenAIQuotaRoute(ctx, initialProvider, req.RequestType); refusal != nil {
+		if cancelCtx != nil {
+			cancelCtx()
+		}
+		return nil, refusal
+	}
 
 	if _, ok := ctx.Value(schemas.BifrostContextKeyRequestID).(string); !ok {
 		ctx.SetValue(schemas.BifrostContextKeyRequestID, uuid.New().String())
@@ -5618,6 +5627,10 @@ func (bifrost *Bifrost) RunStreamPreHooks(ctx *schemas.BifrostContext, req *sche
 	}
 
 	wsProvider, wsModel, _ := preReq.GetRequestFields()
+	if refusal := bifrost.CheckOpenAIQuotaRoute(ctx, wsProvider, preReq.RequestType); refusal != nil {
+		cleanup()
+		return nil, refusal
+	}
 	postHookRunner := func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 		ctx.SetValue(schemas.BifrostContextKeyRequestStartTime, requestStartedAt)
 		// Populate extra fields before RunPostLLMHooks so plugins (e.g. logging)
@@ -5663,6 +5676,13 @@ func (bifrost *Bifrost) RunRealtimeTurnPreHooks(ctx *schemas.BifrostContext, req
 		return nil, bifrostErr
 	}
 	ctx, cancelCtx := bifrost.newRequestContext(ctx)
+	initialProvider, _, _ := req.GetRequestFields()
+	if refusal := bifrost.CheckOpenAIQuotaRoute(ctx, initialProvider, schemas.RealtimeRequest); refusal != nil {
+		if cancelCtx != nil {
+			cancelCtx()
+		}
+		return nil, refusal
+	}
 
 	if _, ok := ctx.Value(schemas.BifrostContextKeyRequestID).(string); !ok {
 		ctx.SetValue(schemas.BifrostContextKeyRequestID, uuid.New().String())
@@ -5750,6 +5770,10 @@ func (bifrost *Bifrost) RunRealtimeTurnPreHooks(ctx *schemas.BifrostContext, req
 	// since its copied values do not include the context's private log store.
 	drainAndAttachPluginLogs(ctx)
 	provider, model, _ = preReq.GetRequestFields()
+	if refusal := bifrost.CheckOpenAIQuotaRoute(ctx, provider, schemas.RealtimeRequest); refusal != nil {
+		cleanup()
+		return nil, refusal
+	}
 
 	return &RealtimeTurnHooks{
 		PostHookRunner: func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
@@ -6122,6 +6146,70 @@ func (b *liveContentCancelBody) endContext() {
 	}
 }
 
+func (bifrost *Bifrost) configuredOpenAIQuotaGuard() schemas.OpenAIQuotaGuard {
+	if plugins := bifrost.llmPlugins.Load(); plugins != nil {
+		for _, plugin := range *plugins {
+			if source, ok := plugin.(interface {
+				OpenAIQuotaGuard() schemas.OpenAIQuotaGuard
+			}); ok {
+				if guard := source.OpenAIQuotaGuard(); guard != nil {
+					return guard
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// attachOpenAIQuotaGuard also covers internal requests that skip plugin hooks.
+// Read the instance's current plugin snapshot; never use process-global policy.
+func (bifrost *Bifrost) attachOpenAIQuotaGuard(ctx *schemas.BifrostContext, provider schemas.ModelProvider) {
+	if ctx.Value(schemas.OpenAIQuotaGuardContextKey) == nil {
+		if guard := bifrost.configuredOpenAIQuotaGuard(); guard != nil {
+			ctx.SetValue(schemas.OpenAIQuotaGuardContextKey, guard)
+		}
+	}
+	if ctx.Value(schemas.OpenAIQuotaGuardContextKey) != nil {
+		schemas.InitOpenAIQuotaProtection(ctx)
+		if provider == schemas.OpenAI {
+			schemas.ProtectOpenAIQuota(ctx)
+		}
+	}
+}
+
+// CheckOpenAIQuotaRoute rejects an unaccounted OpenAI route before any upstream
+// contact. Transports must pass the actual destination, before dialing or copying
+// request context values. The same check also runs at worker dispatch.
+func (bifrost *Bifrost) CheckOpenAIQuotaRoute(ctx *schemas.BifrostContext, actualProvider schemas.ModelProvider, requestType schemas.RequestType) *schemas.BifrostError {
+	ctx, cancelCtx := bifrost.newRequestContext(ctx)
+	if cancelCtx != nil {
+		defer cancelCtx()
+	}
+	bifrost.attachOpenAIQuotaGuard(ctx, actualProvider)
+	return enforceOpenAIQuotaDispatch(ctx, actualProvider, requestType)
+}
+
+// enforceOpenAIQuotaDispatch uses the actual queue destination, not the provider
+// field that a late plugin may have changed after the queue was selected.
+func enforceOpenAIQuotaDispatch(ctx *schemas.BifrostContext, provider schemas.ModelProvider, operation schemas.RequestType) *schemas.BifrostError {
+	if schemas.IsOpenAIQuotaProtected(ctx) && provider != schemas.OpenAI {
+		return schemas.NewFreeOnlyError("free_only_route", "paid fallback from free-only OpenAI is forbidden")
+	}
+	if provider != schemas.OpenAI || ctx.Value(schemas.OpenAIQuotaGuardContextKey) == nil {
+		return nil
+	}
+	schemas.ProtectOpenAIQuota(ctx)
+	switch operation {
+	case schemas.ChatCompletionRequest, schemas.ChatCompletionStreamRequest, schemas.ResponsesRequest, schemas.ResponsesStreamRequest:
+	default:
+		return schemas.NewFreeOnlyError("free_only_route", "this OpenAI operation is not verified for complimentary usage")
+	}
+	if large, _ := ctx.Value(schemas.BifrostContextKeyLargePayloadMode).(bool); large {
+		return schemas.NewFreeOnlyError("free_only_route", "unbounded large-payload passthrough is not permitted on a free-only route")
+	}
+	return nil
+}
+
 // handleRequest handles the request to the provider based on the request type
 // It handles plugin hooks, request validation, response processing, and fallback providers.
 // If the primary provider fails, it will try each fallback provider in order until one succeeds.
@@ -6144,6 +6232,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 			cancelCtx()
 		}()
 	}
+	bifrost.attachOpenAIQuotaGuard(ctx, provider)
 
 	// What the caller asked for, before any hook rewrites it: the name under which a session
 	// remembers where these requests were served. Reported back with how the request ended.
@@ -6210,6 +6299,8 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	preReqPipeline := bifrost.getPluginPipeline()
 	preReqPipeline.RunPreRequestHooks(ctx, req)
 	bifrost.releasePluginPipeline(preReqPipeline)
+	provider, _, _ = req.GetRequestFields()
+	bifrost.attachOpenAIQuotaGuard(ctx, provider)
 	// The session has the last word on the chain the hooks produced.
 	bifrost.resolveSessionRoute(ctx, requested, req)
 	bifrost.endCoreSpan(setupSpan)
@@ -6245,6 +6336,10 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 		}
 	}
 
+	// Policy remains terminal even when post-hooks were skipped.
+	if primaryErr != nil && schemas.IsOpenAIQuotaProtected(ctx) {
+		primaryErr.AllowFallbacks = schemas.Ptr(false)
+	}
 	// Check if we should proceed with fallbacks
 	shouldTryFallbacks := bifrost.shouldTryFallbacks(ctx, req, primaryErr)
 	if !shouldTryFallbacks {
@@ -6439,6 +6534,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 			}()
 		}()
 	}
+	bifrost.attachOpenAIQuotaGuard(ctx, provider)
 
 	// What the caller asked for, before any hook rewrites it: the name under which a session
 	// remembers where these requests were served. Reported back with how the request ended.
@@ -6473,6 +6569,8 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	preReqPipeline := bifrost.getPluginPipeline()
 	preReqPipeline.RunPreRequestHooks(ctx, req)
 	bifrost.releasePluginPipeline(preReqPipeline)
+	provider, _, _ = req.GetRequestFields()
+	bifrost.attachOpenAIQuotaGuard(ctx, provider)
 	// The session has the last word on the chain the hooks produced.
 	bifrost.resolveSessionRoute(ctx, requested, req)
 	// "miscellaneous" phase: pre-dispatch glue (field re-read + validation) on no other
@@ -6517,6 +6615,10 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 		}
 	}
 
+	// Policy remains terminal even when post-hooks were skipped.
+	if primaryErr != nil && schemas.IsOpenAIQuotaProtected(ctx) {
+		primaryErr.AllowFallbacks = schemas.Ptr(false)
+	}
 	// Check if we should proceed with fallbacks
 	shouldTryFallbacks := bifrost.shouldTryFallbacks(ctx, req, primaryErr)
 	if !shouldTryFallbacks {
@@ -7425,6 +7527,9 @@ func executeRequestWithRetries[T any](
 	req *schemas.BifrostRequest,
 	logger schemas.Logger,
 ) (result T, bifrostError *schemas.BifrostError) {
+	if refusal := enforceOpenAIQuotaDispatch(ctx, providerKey, requestType); refusal != nil {
+		return result, refusal
+	}
 	var attempts int
 	isStreamRequest := IsStreamRequestType(requestType)
 
@@ -8492,6 +8597,13 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					return
 				}
 			}
+		}
+
+		if refusal := bifrost.CheckOpenAIQuotaRoute(req.Context, provider.GetProviderKey(), req.RequestType); refusal != nil {
+			_, model, _ := req.GetRequestFields()
+			refusal.PopulateExtraFields(req.RequestType, provider.GetProviderKey(), model, model)
+			bifrost.sendWorkerError(req, *refusal)
+			continue
 		}
 
 		// "worker-setup" overhead phase: the dequeue field re-read, per-attempt

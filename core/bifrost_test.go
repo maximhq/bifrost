@@ -12682,3 +12682,297 @@ func TestResolveRawAdvisorToolAliases_NoMatchDoesNotAllocatePerTool(t *testing.T
 		t.Fatalf("no-match allocations grew with the tools array: %.0f allocs for 1 tool, %.0f for 200", one, many)
 	}
 }
+
+func TestFreeOnlyNilContextIsolationAndCleanup(t *testing.T) {
+	for _, streaming := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", streaming), func(t *testing.T) {
+			var hits atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				if streaming {
+					anthropicMessagesHandler()(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"id":"msg_test","type":"message","role":"assistant","model":"claude","content":[{"type":"text","text":"allowed"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
+			}))
+			defer upstream.Close()
+			account := NewMockAccount()
+			for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Anthropic} {
+				account.AddProviderWithBaseURL(provider, 1, 1, upstream.URL)
+				account.configs[provider].NetworkConfig.MaxRetries = 0
+				account.SetKeysForProvider(provider, []schemas.Key{{ID: "test-key", Value: *schemas.NewSecretVar("test-key"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+			}
+			plugin := &freeOnlyDispatchPlugin{guard: &freeOnlyDispatchGuard{}}
+			client, err := Init(t.Context(), schemas.BifrostConfig{Account: account, Logger: NewDefaultLogger(schemas.LogLevelError), LLMPlugins: []schemas.LLMPlugin{plugin}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(client.Shutdown)
+			request := func(provider schemas.ModelProvider) *schemas.BifrostChatRequest {
+				return &schemas.BifrostChatRequest{Provider: provider, Model: "gpt-4o-mini", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}}}
+			}
+			var refusal *schemas.BifrostError
+			if streaming {
+				_, refusal = client.ChatCompletionStreamRequest(nil, request(schemas.OpenAI))
+			} else {
+				_, refusal = client.ChatCompletionRequest(nil, request(schemas.OpenAI))
+			}
+			requireFreeOnlyRefusal(t, refusal, "free_only_test")
+			select {
+			case <-plugin.lastContext.Done():
+			default:
+				t.Fatal("refused nil-context request retained its cancellation watcher")
+			}
+			if streaming {
+				stream, e := client.ChatCompletionStreamRequest(nil, request(schemas.Anthropic))
+				if e != nil {
+					t.Fatalf("unrelated nil-context request was refused: %#v", e)
+				}
+				text, errs := drainChatStream(stream)
+				if text != "hello" || len(errs) != 0 {
+					t.Fatalf("stream ended before completion: text=%q errors=%v", text, errs)
+				}
+			} else {
+				resp, e := client.ChatCompletionRequest(nil, request(schemas.Anthropic))
+				if e != nil || resp == nil {
+					t.Fatalf("unrelated nil-context request was refused: %#v", e)
+				}
+			}
+			select {
+			case <-plugin.lastContext.Done():
+			case <-time.After(5 * time.Second):
+				t.Fatal("completed request retained its cancellation watcher")
+			}
+			if hits.Load() != 1 {
+				t.Fatalf("upstream requests=%d, want only the unrelated request", hits.Load())
+			}
+		})
+	}
+}
+
+type freeOnlyDispatchGuard struct {
+	calls atomic.Int32
+}
+
+func (g *freeOnlyDispatchGuard) Reserve(context.Context, schemas.OpenAIQuotaRequest, schemas.OpenAIInputCounter) ([]byte, schemas.OpenAIQuotaLease, *schemas.BifrostError) {
+	g.calls.Add(1)
+	return nil, nil, schemas.NewFreeOnlyError("free_only_test", "test policy is deliberately unarmed")
+}
+
+type freeOnlyDispatchPlugin struct {
+	fakeRoutingPlugin
+	guard          schemas.OpenAIQuotaGuard
+	mutateProvider schemas.ModelProvider
+	lastContext    *schemas.BifrostContext
+}
+
+func (p *freeOnlyDispatchPlugin) OpenAIQuotaGuard() schemas.OpenAIQuotaGuard { return p.guard }
+func (p *freeOnlyDispatchPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	p.lastContext = ctx.Root()
+	if p.mutateProvider != "" {
+		req.SetProvider(p.mutateProvider)
+	}
+	return req, nil, nil
+}
+
+func requireFreeOnlyRefusal(t *testing.T, err *schemas.BifrostError, code string) {
+	t.Helper()
+	if err == nil || err.Error == nil || err.Error.Code == nil || *err.Error.Code != code || err.StatusCode == nil || *err.StatusCode != 403 || err.AllowFallbacks == nil || *err.AllowFallbacks {
+		t.Fatalf("want terminal 403 %s, got %#v", code, err)
+	}
+}
+
+func TestFreeOnlyDispatchWithoutPluginPipeline(t *testing.T) {
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusTeapot)
+	}))
+	defer upstream.Close()
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, upstream.URL)
+	account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{ID: "test-key", Value: *schemas.NewSecretVar("test-key"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+	guard := &freeOnlyDispatchGuard{}
+	client, err := Init(t.Context(), schemas.BifrostConfig{Account: account, Logger: NewDefaultLogger(schemas.LogLevelError), LLMPlugins: []schemas.LLMPlugin{&freeOnlyDispatchPlugin{guard: guard}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Shutdown)
+	chat := func() *schemas.BifrostChatRequest {
+		return &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4o-mini", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}}}
+	}
+	responses := func() *schemas.BifrostResponsesRequest {
+		return &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-4o-mini", Input: []schemas.ResponsesMessage{{Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")}}}}
+	}
+	for _, name := range []string{"chat", "chat-stream", "responses", "responses-stream", "embedding", "list-models", "large-body", "websocket", "realtime"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+			PrepareContextForInternalRequest(ctx)
+			before := guard.calls.Load()
+			var refusal *schemas.BifrostError
+			code := "free_only_route"
+			switch name {
+			case "chat":
+				_, refusal = client.ChatCompletionRequest(ctx, chat())
+				code = "free_only_test"
+			case "chat-stream":
+				_, refusal = client.ChatCompletionStreamRequest(ctx, chat())
+				code = "free_only_test"
+			case "responses":
+				_, refusal = client.ResponsesRequest(ctx, responses())
+				code = "free_only_test"
+			case "responses-stream":
+				_, refusal = client.ResponsesStreamRequest(ctx, responses())
+				code = "free_only_test"
+			case "embedding":
+				_, refusal = client.EmbeddingRequest(ctx, &schemas.BifrostEmbeddingRequest{Provider: schemas.OpenAI, Model: "text-embedding-3-small", Input: []schemas.EmbeddingInputItem{{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeText, Text: schemas.Ptr("hi")}}}}})
+			case "list-models":
+				_, refusal = client.ListModelsRequest(ctx, &schemas.BifrostListModelsRequest{Provider: schemas.OpenAI})
+			case "large-body":
+				ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
+				_, refusal = client.ChatCompletionRequest(ctx, chat())
+			case "websocket":
+				hooks, e := client.RunStreamPreHooks(ctx, &schemas.BifrostRequest{RequestType: schemas.WebSocketResponsesRequest, ResponsesRequest: responses()})
+				if hooks != nil {
+					hooks.Cleanup()
+				}
+				refusal = e
+			case "realtime":
+				hooks, e := client.RunRealtimeTurnPreHooks(ctx, &schemas.BifrostRequest{RequestType: schemas.RealtimeRequest, ResponsesRequest: responses()})
+				if hooks != nil {
+					hooks.Cleanup()
+				}
+				refusal = e
+			}
+			requireFreeOnlyRefusal(t, refusal, code)
+			wantCalls := before
+			if code == "free_only_test" {
+				wantCalls++
+			}
+			if guard.calls.Load() != wantCalls {
+				t.Fatalf("quota reservations = %d, want %d", guard.calls.Load(), wantCalls)
+			}
+			if hits.Load() != 0 {
+				t.Fatalf("policy bypass reached upstream %d times", hits.Load())
+			}
+		})
+	}
+}
+
+func TestFreeOnlyDispatchUsesActualWorkerProvider(t *testing.T) {
+	for _, actual := range []schemas.ModelProvider{schemas.OpenAI, schemas.Anthropic} {
+		t.Run(string(actual), func(t *testing.T) {
+			var hits atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"id":"msg_test","type":"message","role":"assistant","model":"claude","content":[{"type":"text","text":"allowed"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
+			}))
+			defer upstream.Close()
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(actual, 1, 1, upstream.URL)
+			account.configs[actual].NetworkConfig.MaxRetries = 0
+			account.SetKeysForProvider(actual, []schemas.Key{{ID: "test-key", Value: *schemas.NewSecretVar("test-key"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+			mutated := schemas.OpenAI
+			if actual == schemas.OpenAI {
+				mutated = schemas.Anthropic
+			}
+			guard := &freeOnlyDispatchGuard{}
+			client, err := Init(t.Context(), schemas.BifrostConfig{Account: account, Logger: NewDefaultLogger(schemas.LogLevelError), LLMPlugins: []schemas.LLMPlugin{&freeOnlyDispatchPlugin{guard: guard, mutateProvider: mutated}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(client.Shutdown)
+			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+			resp, refusal := client.ChatCompletionRequest(ctx, &schemas.BifrostChatRequest{Provider: actual, Model: "gpt-4o-mini", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}}})
+			if actual == schemas.OpenAI {
+				requireFreeOnlyRefusal(t, refusal, "free_only_test")
+				if hits.Load() != 0 || guard.calls.Load() != 1 {
+					t.Fatalf("OpenAI escaped quota: hits=%d reservations=%d", hits.Load(), guard.calls.Load())
+				}
+			} else {
+				if refusal != nil || resp == nil {
+					t.Fatalf("unprotected actual provider was refused: %#v", refusal)
+				}
+				if hits.Load() != 1 || guard.calls.Load() != 0 {
+					t.Fatalf("wrong destination governed: hits=%d reservations=%d", hits.Load(), guard.calls.Load())
+				}
+			}
+		})
+	}
+}
+
+func TestFreeOnlyLateProtectionSurvivesPrecreatedFallbackContext(t *testing.T) {
+	root := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	client := &Bifrost{}
+	plugins := []schemas.LLMPlugin{&freeOnlyDispatchPlugin{guard: &freeOnlyDispatchGuard{}}}
+	client.llmPlugins.Store(&plugins)
+	client.attachOpenAIQuotaGuard(root, schemas.Anthropic)
+	// Realtime and fallback paths may snapshot user values rather than retain a parent.
+	attempt := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	fallback := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	for key, value := range root.GetUserValues() {
+		attempt.SetValue(key, value)
+		fallback.SetValue(key, value)
+	}
+	attempt.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+	fallback.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+	calls := 0
+	_, upstreamErr := executeRequestWithRetries(attempt, createTestConfig(0, 0, 0), func(schemas.Key) (string, *schemas.BifrostError) {
+		calls++
+		return "", createBifrostError("upstream unavailable", schemas.Ptr(503), nil, false)
+	}, nil, schemas.ChatCompletionRequest, schemas.OpenAI, "gpt-4o-mini", nil, NewDefaultLogger(schemas.LogLevelError))
+	if upstreamErr == nil || calls != 1 {
+		t.Fatal("primary attempt did not exercise failure")
+	}
+	clearCtxForFallback(fallback)
+	_, refusal := executeRequestWithRetries(fallback, createTestConfig(0, 0, 0), func(schemas.Key) (string, *schemas.BifrostError) {
+		calls++
+		return "paid", nil
+	}, nil, schemas.ChatCompletionRequest, schemas.Anthropic, "claude", nil, NewDefaultLogger(schemas.LogLevelError))
+	requireFreeOnlyRefusal(t, refusal, "free_only_route")
+	if calls != 1 {
+		t.Fatalf("paid fallback handler called: attempts=%d", calls)
+	}
+}
+
+// Routing plugins run after governance. Enforcement must use the provider that
+// actually reaches dispatch, not only the provider seen by an earlier pre-hook.
+func TestFreeOnlyDispatchRefusesLateRoutingAndPaidFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		provider  schemas.ModelProvider
+		operation schemas.RequestType
+		protected bool
+	}{
+		{"late-openai-embedding", schemas.OpenAI, schemas.EmbeddingRequest, false},
+		{"late-openai-batch", schemas.OpenAI, schemas.BatchCreateRequest, false},
+		{"late-openai-passthrough", schemas.OpenAI, schemas.PassthroughRequest, false},
+		{"paid-fallback", schemas.Anthropic, schemas.ChatCompletionRequest, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+			ctx.SetValue(schemas.OpenAIQuotaGuardContextKey, struct{}{})
+			if tc.protected {
+				schemas.ProtectOpenAIQuota(ctx)
+			}
+			ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+			calls := 0
+			_, e := executeRequestWithRetries(ctx, createTestConfig(0, 0, 0), func(_ schemas.Key) (string, *schemas.BifrostError) {
+				calls++
+				return "unguarded", nil
+			}, nil, tc.operation, tc.provider, "test", nil, NewDefaultLogger(schemas.LogLevelError))
+			if calls != 0 {
+				t.Errorf("policy bypass reached provider handler %d times", calls)
+			}
+			if e == nil || e.Error == nil || e.Error.Code == nil || *e.Error.Code != "free_only_route" {
+				t.Fatalf("expected free-only refusal, got %#v", e)
+			}
+			if e.AllowFallbacks == nil || *e.AllowFallbacks {
+				t.Fatal("policy refusal allowed paid fallback")
+			}
+		})
+	}
+}

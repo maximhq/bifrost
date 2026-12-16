@@ -4950,6 +4950,43 @@
                   "type": "object",
                   "description": "Configuration for the governance plugin",
                   "properties": {
+                    "openai_free_only": {
+                      "type": "object",
+                      "description": "Mandatory opt-in, organization-wide complimentary-token admission. No defaults infer enrollment or eligibility.",
+                      "additionalProperties": false,
+                      "required": ["enrollment_verified", "exclusive_organization_traffic", "organization_id", "allowed_key_ids", "database_path", "start_at_utc", "large_daily_tokens", "small_daily_tokens", "max_output_tokens", "models"],
+                      "allOf": [
+                        {
+                          "if": {"required": ["usage_tier"], "properties": {"usage_tier": {"enum": ["launch", "grow"]}}},
+                          "else": {"properties": {"large_daily_tokens": {"maximum": 250000}, "small_daily_tokens": {"maximum": 2500000}}}
+                        }
+                      ],
+                      "properties": {
+                        "usage_tier": {"type": "string", "enum": ["build", "launch", "grow"], "default": "build", "description": "Verified OpenAI organization usage tier. Omission uses the conservative Build caps (250,000 / 2,500,000 daily tokens); Launch and Grow allow up to 1,000,000 / 10,000,000."},
+                        "enrollment_verified": {"type": "boolean", "const": true},
+                        "exclusive_organization_traffic": {"type": "boolean", "const": true},
+                        "organization_id": {"type": "string", "minLength": 1},
+                        "project_id": {"type": "string"},
+                        "allowed_key_ids": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+                        "database_path": {"type": "string", "minLength": 1},
+                        "start_at_utc": {"type": "string", "format": "date-time", "description": "UTC midnight. A new ledger must be created before this time; missing ledgers after activation fail closed."},
+                        "large_daily_tokens": {"type": "integer", "minimum": 1, "maximum": 1000000},
+                        "small_daily_tokens": {"type": "integer", "minimum": 1, "maximum": 10000000},
+                        "max_output_tokens": {"type": "integer", "minimum": 1, "maximum": 1000000},
+                        "safety_tokens": {"type": "integer", "minimum": 0, "maximum": 1000000},
+                        "models": {
+                          "type": "object", "minProperties": 1,
+                          "additionalProperties": {
+                            "type": "object", "additionalProperties": false, "required": ["pool"],
+                            "properties": {
+                              "pool": {"type": "string", "enum": ["large", "small"]},
+                              "verified_chat_input_ceiling_tokens": {"type": "integer", "minimum": 0, "maximum": 100000000, "description": "Verified maximum accepted input context, not a client estimate. Zero/omitted denies Chat; Responses uses exact counting."}
+                            }
+                          }
+                        }
+                      }
+                    },
+
                     "is_vk_mandatory": {
                       "type": "boolean",
                       "description": "Not read. Set client.enforce_auth_on_inference instead."

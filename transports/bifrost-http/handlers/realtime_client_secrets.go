@@ -131,6 +131,11 @@ func (h *RealtimeClientSecretsHandler) handleRequest(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	if policyErr := h.client.CheckOpenAIQuotaRoute(bifrostCtx, provider.GetProviderKey(), schemas.RealtimeRequest); policyErr != nil {
+		SendBifrostError(ctx, policyErr)
+		return
+	}
+
 	key, keyErr := h.client.SelectKeyForProviderRequestType(bifrostCtx, schemas.RealtimeRequest, providerKey, model)
 	if keyErr != nil {
 		SendBifrostError(ctx, newRealtimeClientSecretHandlerError(

@@ -13,11 +13,14 @@ package governance
 // carried rather than what it resolved to.
 
 import (
+	"encoding/json"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/plugins/governance/freequota"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -154,4 +157,62 @@ func TestTheAccessChecksAllowACredentialThatResolvedToNothing(t *testing.T) {
 		schemas.OpenAI, "gpt-4o", schemas.ChatCompletionRequest, false, false)
 
 	assertDecision(t, DecisionAllow, allowed)
+}
+
+// An explicitly requested spending guard must never be silently ignored.
+func TestOpenAIFreeOnlyRequiresVerifiedEnrollment(t *testing.T) {
+	var config Config
+	require.NoError(t, json.Unmarshal([]byte(`{"openai_free_only":{"enrollment_verified":false}}`), &config))
+	base := refusalTestPlugin(t, nil)
+	plugin, err := InitFromStore(t.Context(), &config, base.logger, base.store, nil, nil, nil, nil)
+	if plugin != nil {
+		t.Cleanup(func() { _ = plugin.Cleanup() })
+	}
+	require.Error(t, err, "enabling free-only without verified enrollment must fail closed")
+}
+
+// Free-only is enforced at dispatch, so the hook must hand the guard to every
+// request (routing may move it to OpenAI later) and must pin a request that
+// reached OpenAI there: no unverified operation, no paid fallback.
+func TestOpenAIFreeOnlyHookPropagatesGuardAndForbidsPaidFallback(t *testing.T) {
+	start := time.Now().UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
+	guard, err := freequota.Open(freequota.Config{EnrollmentVerified: true, ExclusiveTraffic: true, OrganizationID: "org-test",
+		AllowedKeyIDs: []string{"key-test"}, DatabasePath: filepath.Join(t.TempDir(), "quota.db"), StartAtUTC: start,
+		LargeDailyTokens: 100, SmallDailyTokens: 1000, MaxOutputTokens: 10, Models: map[string]freequota.Model{"gpt-5.6-luna": {Pool: "small"}}})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = guard.Close() })
+	plugin := refusalTestPlugin(t, nil)
+	plugin.freeOnly = guard
+	refused := func(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) *schemas.BifrostError {
+		t.Helper()
+		_, shortCircuit, err := plugin.PreLLMHook(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, shortCircuit)
+		require.Equal(t, "free_only_route", *shortCircuit.Error.Error.Code)
+		require.False(t, *shortCircuit.Error.AllowFallbacks)
+		require.Equal(t, true, ctx.Value(governanceRejectedContextKey), "a refused request must not be billed")
+		return shortCircuit.Error
+	}
+	anthropic := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.Anthropic, Model: "claude"}}
+
+	ctx := emptyCtx()
+	_, shortCircuit, err := plugin.PreLLMHook(ctx, anthropic)
+	require.NoError(t, err)
+	require.Nil(t, shortCircuit)
+	require.Same(t, guard, ctx.Value(schemas.OpenAIQuotaGuardContextKey), "late routing to OpenAI must still reach the guard")
+	require.False(t, schemas.IsOpenAIQuotaProtected(ctx))
+
+	refused(emptyCtx(), &schemas.BifrostRequest{RequestType: schemas.EmbeddingRequest,
+		EmbeddingRequest: &schemas.BifrostEmbeddingRequest{Provider: schemas.OpenAI, Model: "text-embedding-3-small"}})
+
+	ctx = emptyCtx()
+	_, shortCircuit, err = plugin.PreLLMHook(ctx, newChatRequest())
+	require.NoError(t, err)
+	require.Nil(t, shortCircuit)
+	require.True(t, schemas.IsOpenAIQuotaProtected(ctx))
+	refused(ctx, anthropic)
+	upstream := &schemas.BifrostError{Error: &schemas.ErrorField{Message: "exhausted"}, AllowFallbacks: schemas.Ptr(true)}
+	_, out, err := plugin.PostLLMHook(ctx, nil, upstream)
+	require.NoError(t, err)
+	require.False(t, *out.AllowFallbacks, "a failed free-only attempt must not fall back to a paid provider")
 }
