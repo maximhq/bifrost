@@ -3,7 +3,25 @@ package lib
 import (
 	"bytes"
 	"strings"
+
+	"github.com/maximhq/bifrost/core/providers/gemini"
+	"github.com/maximhq/bifrost/core/schemas"
 )
+
+// SpeechLabels returns the Content-Type and download filename of a speech response. Gemini TTS answers
+// in headerless 24 kHz PCM unless wav was asked for, so its raw PCM is labelled as PCM (the same
+// audio/L16 type the GenAI route uses) whatever format was requested; everything else follows
+// SpeechContentType and SpeechAttachmentFilename.
+func SpeechLabels(responseFormat string, resp *schemas.BifrostSpeechResponse) (contentType, filename string) {
+	if resp != nil && gemini.IsTTSPCM(resp.Audio, resp.ExtraFields.RoutingInfo) {
+		return gemini.PCMMimeType, "speech.pcm"
+	}
+	var audio []byte
+	if resp != nil {
+		audio = resp.Audio
+	}
+	return SpeechContentType(responseFormat, audio), SpeechAttachmentFilename(responseFormat)
+}
 
 // SpeechContentType returns the media type of a speech response: the audio's own signature when it has
 // one, since a provider can return a different container than was asked for, then the requested format.

@@ -1,5 +1,6 @@
 - fix: vLLM - filter discovered models by the served name configured on each key
 - fix: vLLM - share the configured model and alias check between routing and model listing
+- fix: gemini - speech accepts `response_format: "pcm"` for the raw 24 kHz PCM Gemini TTS returns, and a speech request without parameters no longer panics (thanks [@Xytronix](https://github.com/Xytronix)!)
 - [fix]: bedrock - PartiallyCompleted batch jobs report completed, unreached records count as failed [@kasyap1234](https://github.com/kasyap1234)
 - feat: CoreWeave Forge provider for chat, text completions, Responses and model listing
 - fix: agent - the A2A get-push-config operation reads push configuration metadata only, without callback secrets

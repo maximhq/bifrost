@@ -94,7 +94,7 @@ func TestToVertexSpeechRequest_UnsupportedFormatsAreRefused(t *testing.T) {
 // Gemini TTS served by Vertex shares the Gemini converter, so its unsupported formats are caller errors too.
 func TestToVertexGeminiSpeechRequest_UnsupportedFormatsAreRefused(t *testing.T) {
 	voice := "Kore"
-	for _, format := range []string{"mp3", "opus", "pcm"} {
+	for _, format := range []string{"mp3", "opus", "flac"} {
 		request := &schemas.BifrostSpeechRequest{
 			Provider: schemas.Vertex,
 			Model:    "gemini-2.5-flash-tts",

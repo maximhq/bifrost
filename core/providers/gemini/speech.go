@@ -94,9 +94,13 @@ func ToGeminiSpeechRequest(bifrostReq *schemas.BifrostSpeechRequest) (*GeminiGen
 	if bifrostReq == nil {
 		return nil, fmt.Errorf("bifrostReq is nil")
 	}
-	// Gemini TTS returns raw PCM; only wav (wrapped here) or empty (raw PCM) can be produced.
-	if bifrostReq.Params != nil && bifrostReq.Params.ResponseFormat != "" && bifrostReq.Params.ResponseFormat != "wav" {
-		return nil, utils.InvalidRequestErrorf("gemini speech does not support response_format %q; use wav, or leave it empty for raw 24 kHz PCM", bifrostReq.Params.ResponseFormat)
+	// Gemini TTS returns raw PCM; wav (wrapped here) or pcm/empty (raw PCM) can be produced.
+	if bifrostReq.Params != nil {
+		switch bifrostReq.Params.ResponseFormat {
+		case "", "pcm", "wav":
+		default:
+			return nil, utils.InvalidRequestErrorf("gemini speech does not support response_format %q; use wav, or pcm (or leave it empty) for raw 24 kHz PCM", bifrostReq.Params.ResponseFormat)
+		}
 	}
 	// Create the base Gemini generation request
 	geminiReq := &GeminiGenerationRequest{
@@ -160,9 +164,9 @@ func (response *GenerateContentResponse) ToBifrostSpeechResponse(ctx context.Con
 				}
 			}
 			if len(audioData) > 0 {
-				responseFormat := ctx.Value(BifrostContextKeyResponseFormat).(string)
-				// Gemini returns PCM audio (s16le, 24000 Hz, mono)
-				// Convert to WAV for standard playable output format
+				// A request without parameters sets no format, so the raw PCM is returned as is.
+				responseFormat, _ := ctx.Value(BifrostContextKeyResponseFormat).(string)
+				// Gemini returns PCM audio (s16le, 24000 Hz, mono); wav wraps it in a playable container.
 				if responseFormat == "wav" {
 					wavData, err := utils.ConvertPCMToWAV(audioData, utils.DefaultGeminiPCMConfig())
 					if err != nil {
@@ -183,22 +187,27 @@ func (response *GenerateContentResponse) ToBifrostSpeechResponse(ctx context.Con
 	return bifrostResp, nil
 }
 
-// geminiPCMMimeType labels the headerless signed 16-bit 24 kHz PCM that Gemini TTS answers with.
-const geminiPCMMimeType = "audio/L16;codec=pcm;rate=24000"
+// PCMMimeType labels the headerless signed 16-bit 24 kHz PCM that Gemini TTS answers with.
+const PCMMimeType = "audio/L16;codec=pcm;rate=24000"
 
-// geminiSpeechMimeType labels speech audio for a GenAI client; Gemini TTS answers in raw PCM or WAV, so audio without a WAV header is PCM whatever its first bytes look like.
-func geminiSpeechMimeType(audio []byte, routing schemas.RoutingInfo) string {
-	mimeType := utils.DetectAudioMimeType(audio)
+// IsTTSPCM reports whether speech audio is Gemini TTS raw PCM. Gemini TTS answers in raw PCM or WAV, so
+// audio without a WAV header is PCM whatever its first bytes look like.
+func IsTTSPCM(audio []byte, routing schemas.RoutingInfo) bool {
 	model := routing.Model
 	if routing.ResolvedKeyAlias != nil && routing.ResolvedKeyAlias.ModelID != "" {
 		model = routing.ResolvedKeyAlias.ModelID // a key alias hides the model behind its own name
 	}
 	isGeminiTTS := (routing.Provider == schemas.Gemini || routing.Provider == schemas.Vertex) &&
 		strings.HasPrefix(strings.TrimPrefix(model, "models/"), "gemini")
-	if isGeminiTTS && mimeType != "audio/wav" {
-		return geminiPCMMimeType
+	return isGeminiTTS && utils.DetectAudioMimeType(audio) != "audio/wav"
+}
+
+// geminiSpeechMimeType labels speech audio for a GenAI client.
+func geminiSpeechMimeType(audio []byte, routing schemas.RoutingInfo) string {
+	if IsTTSPCM(audio, routing) {
+		return PCMMimeType
 	}
-	return mimeType
+	return utils.DetectAudioMimeType(audio)
 }
 
 // ToGeminiSpeechResponse converts a BifrostSpeechResponse to Gemini's GenerateContentResponse
@@ -247,7 +256,7 @@ func ToGeminiSpeechStreamResponse(bifrostResp *schemas.BifrostSpeechStreamRespon
 			// Gemini TTS stream chunks are headerless signed 16-bit PCM. Generic
 			// header detection falls back to audio/mp3 for headerless data, which
 			// makes native GenAI clients decode valid PCM as the wrong format.
-			mimeType = geminiPCMMimeType
+			mimeType = PCMMimeType
 		}
 		genaiResp.Candidates = []*Candidate{{
 			Content: &Content{

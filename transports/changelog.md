@@ -84,6 +84,7 @@
 
 - **vLLM model discovery** - Model listings now respect each key’s configured served name on both native and OpenAI-compatible routes.
 - **vLLM model listings by key** - Both management endpoints now report only models each selected key can serve, including shared aliases.
+- **Gemini speech PCM labelling** - On `/v1/audio/speech` and `/openai/v1/audio/speech`, raw PCM from Gemini TTS (no `response_format`, or the newly accepted `pcm`) is labelled `audio/L16;codec=pcm;rate=24000` with the filename `speech.pcm`, not `audio/mpeg` and `speech.mp3`
 
 - **A2A push callback secrets stay the caller's values** - The notification token and callback credentials a client registers for an Agent Gateway push callback are stored exactly as given and sent back as the caller's values (HTTP drops leading whitespace from a token header), even when they start with `env.` or `vault.`; the gateway no longer reads them as references to its own environment or vault, and never writes them to a vault. With an encryption key they are encrypted. On a deployment with vault writes and no encryption key, a registration that carries a token or credentials is refused (JSON-RPC invalid params, REST `400`, naming the encryption key); registrations without them still work. Configure the same encryption key on every node before sending push traffic: a node that cannot decrypt a registration's secrets dead-letters its deliveries with `encryption key unavailable or wrong`.
   <Warning>
