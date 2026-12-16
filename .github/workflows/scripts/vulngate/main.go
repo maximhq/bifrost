@@ -4,10 +4,11 @@
 //
 // Usage, from the module to scan:
 //
-//	vulngate -allow <file> [-tags t] [-goarch a,b] [-json report] [packages]
+//	vulngate -allow <file> [-tags t] [-goarch a,b] [-scanner path] [-json report] [packages]
 //
 // Packages default to ./... . GOOS, CGO_ENABLED and CC come from the
-// environment. A scan counts only when its root packages are exactly the
+// environment. -scanner names an installed govulncheck; without it the
+// pinned version is installed for this machine. A scan counts only when its root packages are exactly the
 // packages go list resolves for the same patterns and settings.
 package main
 
@@ -33,11 +34,12 @@ type target struct {
 
 // options are the gate's settings from the command line.
 type options struct {
-	reportFile string
-	allowFile  string
-	arches     []string
-	tags       string
-	packages   []string
+	reportFile  string
+	allowFile   string
+	arches      []string
+	tags        string
+	packages    []string
+	scannerPath string
 }
 
 // scanner produces a govulncheck JSON report for one target.
@@ -61,10 +63,11 @@ func execute(args []string, now func() time.Time) error {
 	if err != nil {
 		return err
 	}
-	scan, err := newScanner(opts)
+	scan, cleanup, err := newScanner(opts)
 	if err != nil {
 		return err
 	}
+	defer cleanup()
 	return run(opts, scan, liveLister(opts.packages), now)
 }
 
@@ -77,13 +80,14 @@ func parseArgs(args []string) (options, error) {
 	allowFile := flags.String("allow", "", "file listing accepted advisories (required)")
 	arches := flags.String("goarch", "", "comma-separated GOARCH values to scan, one scan each (default: the environment's)")
 	tags := flags.String("tags", "", "comma-separated build tags the release is built with")
+	scannerPath := flags.String("scanner", "", "installed govulncheck to run (default: install the pinned version)")
 	if err := flags.Parse(args); err != nil {
 		return options{}, err
 	}
 	if *allowFile == "" {
 		return options{}, errors.New("-allow is required: name the allow file of the product being released")
 	}
-	opts := options{reportFile: *report, allowFile: *allowFile, tags: *tags, packages: flags.Args()}
+	opts := options{reportFile: *report, allowFile: *allowFile, tags: *tags, packages: flags.Args(), scannerPath: *scannerPath}
 	for _, pattern := range opts.packages {
 		if strings.HasPrefix(pattern, "-") {
 			return options{}, fmt.Errorf("%s: flags must come before the packages", pattern)
@@ -103,13 +107,32 @@ func parseArgs(args []string) (options, error) {
 	return opts, nil
 }
 
-// newScanner returns a scanner that reads the saved report. A live scan is
-// refused, so the gate never passes with nothing scanned.
-func newScanner(opts options) (scanner, error) {
+// newScanner returns a scanner that reads the saved report, or one that runs
+// govulncheck: the binary -scanner names, else the pinned version installed
+// for this run into a temporary directory. The returned cleanup removes that
+// directory; the caller runs it when the run ends.
+func newScanner(opts options) (scanner, func(), error) {
 	if opts.reportFile != "" {
-		return func(target) ([]byte, error) { return os.ReadFile(opts.reportFile) }, nil
+		return func(target) ([]byte, error) { return os.ReadFile(opts.reportFile) }, func() {}, nil
 	}
-	return nil, errors.New("live scanning is not available; pass a saved govulncheck report with -json")
+	if opts.scannerPath != "" {
+		binary, err := resolveScanner(opts.scannerPath)
+		if err != nil {
+			return nil, nil, err
+		}
+		return liveScanner(binary, opts.packages), func() {}, nil
+	}
+	dir, err := os.MkdirTemp("", "vulngate-")
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanup := func() { os.RemoveAll(dir) }
+	binary, err := installScanner(dir)
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	return liveScanner(binary, opts.packages), cleanup, nil
 }
 
 // run lists and scans every target, one per architecture, merges what is
