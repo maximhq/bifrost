@@ -21,6 +21,7 @@ func registerHealthyClientWithChecker(t *testing.T, m *MCPManager, id string, pe
 		Name:                   id,
 		AuthType:               schemas.MCPAuthTypeHeaders,
 		ConnectionType:         schemas.MCPConnectionTypeHTTP,
+		ConnectionString:       schemas.NewSecretVar("http://127.0.0.1:0/mcp"),
 		ToolSyncInterval:       perClientInterval,
 		NeedsSessionStickiness: &sticky,
 	}
@@ -141,6 +142,7 @@ func TestUpdateClient_RetimesCheckerOnToolSyncIntervalChange(t *testing.T) {
 			Name:                   "retime",
 			AuthType:               schemas.MCPAuthTypeHeaders,
 			ConnectionType:         schemas.MCPConnectionTypeHTTP,
+			ConnectionString:       schemas.NewSecretVar("http://127.0.0.1:0/mcp"),
 			ToolSyncInterval:       interval,
 			NeedsSessionStickiness: &sticky,
 		})
@@ -174,6 +176,7 @@ func TestUpdateClient_StickyToPerCall_KeepsCheckerRunning(t *testing.T) {
 		Name:                   "flip",
 		AuthType:               schemas.MCPAuthTypeHeaders,
 		ConnectionType:         schemas.MCPConnectionTypeHTTP,
+		ConnectionString:       schemas.NewSecretVar("http://127.0.0.1:0/mcp"),
 		NeedsSessionStickiness: &perCall,
 	})
 	require.NoError(t, m.UpdateClient("flip"))
@@ -198,6 +201,7 @@ func TestUpdateClient_StickyToPerCall_DisabledClientGetsNoChecker(t *testing.T) 
 		Name:                   "flipdisabled",
 		AuthType:               schemas.MCPAuthTypeHeaders,
 		ConnectionType:         schemas.MCPConnectionTypeHTTP,
+		ConnectionString:       schemas.NewSecretVar("http://127.0.0.1:0/mcp"),
 		NeedsSessionStickiness: &sticky,
 		Disabled:               true,
 	}
@@ -209,6 +213,7 @@ func TestUpdateClient_StickyToPerCall_DisabledClientGetsNoChecker(t *testing.T) 
 		Name:                   config.Name,
 		AuthType:               schemas.MCPAuthTypeHeaders,
 		ConnectionType:         schemas.MCPConnectionTypeHTTP,
+		ConnectionString:       schemas.NewSecretVar("http://127.0.0.1:0/mcp"),
 		NeedsSessionStickiness: &perCall,
 		Disabled:               true,
 	})
