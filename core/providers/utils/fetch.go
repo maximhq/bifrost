@@ -329,11 +329,17 @@ var fetchClients sync.Map // fetchClientKey -> *http.Client
 // direct client when there is none.
 func fetchClientFor(ctx context.Context) (*http.Client, error) {
 	proxyConfig, _ := ctx.Value(schemas.BifrostContextKeyProviderProxyConfig).(*schemas.ProxyConfig)
-	key := fetchClientKeyFor(proxyConfig)
+	// A pool sends each fetch through the exit it picks, so the fetch client is keyed by that exit.
+	exit := resolvePoolExit(proxyConfig, sessionIDOf(ctx))
+	key := fetchClientKeyFor(exit)
+	// A pool exit that names a proxy but cannot set it up fails its fetches instead of
+	// sending them from this host; a plain provider proxy keeps its direct fallback.
+	failClosed := exit != proxyConfig && namesProxy(exit)
+	key.failClosed = failClosed
 	if cached, ok := fetchClients.Load(key); ok {
 		return cached.(*http.Client), nil
 	}
-	actual, _ := fetchClients.LoadOrStore(key, newFetchClient(proxyConfig))
+	actual, _ := fetchClients.LoadOrStore(key, newFetchClient(exit, failClosed))
 	return actual.(*http.Client), nil
 }
 
@@ -379,7 +385,7 @@ func proxyBypassFunc(proxyConfig *schemas.ProxyConfig) func(host, port string) b
 // can stand in for DNS.
 var fetchResolveTarget = network.ResolvePublicTarget
 
-func newFetchClient(proxyConfig *schemas.ProxyConfig) *http.Client {
+func newFetchClient(proxyConfig *schemas.ProxyConfig, failClosed bool) *http.Client {
 	ssrfDial := network.SSRFSafeDialContext(10 * time.Second)
 	direct := func(addr string) (net.Conn, error) {
 		return ssrfDial(context.Background(), "tcp", addr)
@@ -431,6 +437,16 @@ func newFetchClient(proxyConfig *schemas.ProxyConfig) *http.Client {
 	}
 	if !proxied {
 		client.Dial = direct
+		if failClosed && namesProxy(proxyConfig) {
+			client.Dial = dialErrorFunc(fmt.Sprintf("invalid proxy configuration: pool exit (%s) did not set up its proxy", proxyConfig.Type))
+		}
+	}
+	// ConfigureProxy only logs a CA it cannot parse and keeps the proxy, but a pool exit with
+	// one fails its inference requests (configurePool), so it fails its fetches too.
+	if failClosed && proxyConfig.CACertPEM.IsSet() {
+		if _, err := createTLSConfigWithCA(proxyConfig.CACertPEM.GetValue()); err != nil {
+			client.Dial = dialErrorFunc(fmt.Sprintf("invalid proxy configuration: pool exit has an invalid CA certificate: %v", err))
+		}
 	}
 	client.Transport = NewContextTransport()
 
@@ -466,6 +482,8 @@ type fetchClientKey struct {
 	// env holds the proxy variables for type "environment": EnvProxyFunc reads them
 	// when the client is built, so the values it read are part of which client this is.
 	env string
+	// failClosed marks the client of a pool exit, which never falls back to a direct dial.
+	failClosed bool
 }
 
 func fetchClientKeyFor(proxyConfig *schemas.ProxyConfig) fetchClientKey {

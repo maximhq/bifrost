@@ -304,7 +304,7 @@ func (h *WSCodexPassthroughHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 		SendBifrostError(ctx, refusal)
 		return
 	}
-	upstream, upgradeHeaders, refusal := h.dialUpstream(safeHeaders, callerAuth)
+	upstream, upgradeHeaders, refusal := h.dialUpstream(admissionCtx, safeHeaders, callerAuth)
 	if refusal != nil {
 		releaseCaller()
 		releaseSlot()
@@ -390,7 +390,7 @@ func (h *WSCodexPassthroughHandler) enforceAuthOnInference() bool {
 // dialUpstream opens the chatgpt.com socket with the caller's token. On failure it returns the
 // response to send instead of upgrading: the upstream's own refusal when it answered, 502 when
 // it could not be reached.
-func (h *WSCodexPassthroughHandler) dialUpstream(safeHeaders map[string]string, callerAuth string) (*ws.Conn, map[string]string, func(*fasthttp.RequestCtx)) {
+func (h *WSCodexPassthroughHandler) dialUpstream(ctx *schemas.BifrostContext, safeHeaders map[string]string, callerAuth string) (*ws.Conn, map[string]string, func(*fasthttp.RequestCtx)) {
 	headers := http.Header{}
 	var proxyConfig *schemas.ProxyConfig
 	if h.config != nil {
@@ -414,7 +414,7 @@ func (h *WSCodexPassthroughHandler) dialUpstream(safeHeaders map[string]string, 
 	}
 	headers.Set("Authorization", callerAuth)
 
-	conn, resp, err := bfws.Dial(h.upstreamURL, headers, proxyConfig)
+	conn, resp, err := bfws.Dial(ctx, h.upstreamURL, headers, proxyConfig)
 	if err != nil {
 		if resp != nil && resp.StatusCode != http.StatusSwitchingProtocols {
 			return nil, nil, mirrorUpstreamRefusal(resp)

@@ -561,6 +561,7 @@
 		"proxyAlert": "Применяется к HTTP-запросам и соединениям Realtime/Responses на WebSocket. Сеансы Realtime на WebRTC используют отдельный медиапуть, не покрываемый этим прокси.",
 		"proxyCaHelp": "PEM-кодированный CA-сертификат для доверия TLS через SSL-intercepting прокси. Также можно использовать <code> env.YOUR_PROXY_CA_CERT_VAR</code>.",
 		"proxyEnvironment": "Окружение",
+		"proxyPool": "Пул",
 		"concurrency": "Параллелизм",
 		"bufferSize": "Размер буфера",
 		"rateLimitingConfiguration": "Конфигурация лимитов скорости",

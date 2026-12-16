@@ -540,6 +540,7 @@
 		"proxyAlert": "S'applique aux requêtes HTTP et aux connexions Realtime/Responses basées sur WebSocket. Les sessions Realtime basées sur WebRTC utilisent un chemin média distinct non couvert par ce proxy.",
 		"proxyCaHelp": "Certificat CA encodé en PEM auquel faire confiance pour les connexions TLS via des proxys d'interception SSL. Vous pouvez également utiliser <code> env.YOUR_PROXY_CA_CERT_VAR</code>.",
 		"proxyEnvironment": "Environnement",
+		"proxyPool": "Pool",
 		"concurrency": "Concurrence",
 		"bufferSize": "Taille du tampon",
 		"rateLimitingConfiguration": "Configuration de la limitation de débit",

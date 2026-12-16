@@ -329,6 +329,8 @@ const (
 	Socks5Proxy ProxyType = "socks5"
 	// EnvProxy indicates the proxy should be read from environment variables
 	EnvProxy ProxyType = "environment"
+	// PoolProxy spreads requests over Exits, each exit being one egress address (see ProxyConfig.Exits).
+	PoolProxy ProxyType = "pool"
 )
 
 // ProxyConfig holds the configuration for proxy settings.
@@ -338,6 +340,13 @@ type ProxyConfig struct {
 	Username  *SecretVar `json:"username"`    // Username for proxy authentication (supports env.*)
 	Password  *SecretVar `json:"password"`    // Password for proxy authentication (supports env.*)
 	CACertPEM *SecretVar `json:"ca_cert_pem"` // PEM-encoded CA certificate to trust for TLS connections through the proxy, and for the proxy itself when its URL is https:// (supports env.*)
+
+	// Strategy and Exits apply when Type is "pool". Each exit is a complete proxy of its own
+	// (its type, URL, credentials and CA), so an exit can be another machine's proxy, or
+	// "none" for the address Bifrost itself runs on. Requests are spread over the exits, and
+	// every exit has its own connections, so a request leaves from exactly one exit's address.
+	Strategy PoolStrategy `json:"strategy,omitempty"`
+	Exits    []PoolExit   `json:"exits,omitempty"`
 
 	// NoProxy is a comma-separated list of hosts that connect directly instead of
 	// through the proxy (".example.com" for a domain and its subdomains, "*.example.com"
@@ -353,6 +362,71 @@ type ProxyConfig struct {
 	SkipTLSVerify bool `json:"-"`
 }
 
+// PoolExit is one exit of a pool proxy (see ProxyConfig.Exits). It has the fields of a
+// ProxyConfig but not Strategy or Exits, so a pool cannot nest inside a pool. Its type must
+// still be none, http, socks5 or environment, which ValidatePool checks. It is a type of its
+// own, rather than a ProxyConfig, because a self-referencing config type cannot be walked by
+// the config schema sync check.
+type PoolExit struct {
+	Type      ProxyType  `json:"type"`
+	URL       *SecretVar `json:"url"`
+	Username  *SecretVar `json:"username"`
+	Password  *SecretVar `json:"password"`
+	CACertPEM *SecretVar `json:"ca_cert_pem"`
+}
+
+// Proxy returns the exit as the proxy it sets up.
+func (e PoolExit) Proxy() *ProxyConfig {
+	return &ProxyConfig{Type: e.Type, URL: e.URL, Username: e.Username, Password: e.Password, CACertPEM: e.CACertPEM}
+}
+
+// Redacted returns the exit with its secrets masked, as ProxyConfig.Redacted does.
+func (e PoolExit) Redacted() PoolExit {
+	redacted := e.Proxy().Redacted()
+	return PoolExit{Type: redacted.Type, URL: redacted.URL, Username: redacted.Username, Password: redacted.Password, CACertPEM: redacted.CACertPEM}
+}
+
+// PoolStrategy chooses the exit a pool request leaves through.
+type PoolStrategy string
+
+const (
+	// PoolRoundRobin sends each request, and each retry, through the next exit in turn. It is the default.
+	PoolRoundRobin PoolStrategy = "round_robin"
+	// PoolSessionSticky sends every request of one session through the same exit, chosen by
+	// hashing the session id. Requests without a session id round-robin.
+	PoolSessionSticky PoolStrategy = "session_sticky"
+)
+
+// ValidatePool reports whether a pool proxy can be used: a known strategy, at least one
+// exit, and every exit a direct, http, socks5 or environment proxy (never a pool). Other
+// proxy types pass.
+func (pc *ProxyConfig) ValidatePool() error {
+	if pc == nil || pc.Type != PoolProxy {
+		return nil
+	}
+	switch pc.Strategy {
+	case "", PoolRoundRobin, PoolSessionSticky:
+	default:
+		return fmt.Errorf("invalid proxy configuration: unknown pool strategy %q (use %q or %q)", pc.Strategy, PoolRoundRobin, PoolSessionSticky)
+	}
+	// Requests leave only through the exits, so connection fields on the pool itself would be
+	// stored but never used.
+	if pc.URL.IsSet() || pc.Username.IsSet() || pc.Password.IsSet() || pc.CACertPEM.IsSet() {
+		return fmt.Errorf("invalid proxy configuration: a pool proxy takes url, username, password and ca_cert_pem on its exits, not on the pool")
+	}
+	if len(pc.Exits) == 0 {
+		return fmt.Errorf("invalid proxy configuration: a pool proxy needs at least one exit")
+	}
+	for i := range pc.Exits {
+		switch pc.Exits[i].Type {
+		case NoProxy, HTTPProxy, Socks5Proxy, EnvProxy:
+		default:
+			return fmt.Errorf("invalid proxy configuration: pool exit %d has type %q; exits must be none, http, socks5 or environment", i, pc.Exits[i].Type)
+		}
+	}
+	return nil
+}
+
 // MarshalForStorage serializes proxy settings for persistence (e.g. proxy_config_json).
 // SecretVar fields are stored as plain strings (env.* token or literal). For HTTP API responses
 // use json.Marshal on *ProxyConfig so clients receive value/env_var/from_env objects.
@@ -360,35 +434,46 @@ func (pc *ProxyConfig) MarshalForStorage() ([]byte, error) {
 	if pc == nil {
 		return []byte("null"), nil
 	}
-	type proxyConfigStorage struct {
-		Type      ProxyType `json:"type"`
-		URL       string    `json:"url,omitempty"`
-		Username  string    `json:"username,omitempty"`
-		Password  string    `json:"password,omitempty"`
-		CACertPEM string    `json:"ca_cert_pem,omitempty"`
-	}
-	alias := proxyConfigStorage{Type: pc.Type}
-	if pc.URL != nil {
-		alias.URL = SecretVarAsString(pc.URL)
-	}
-	if pc.Username != nil {
-		alias.Username = SecretVarAsString(pc.Username)
-	}
-	if pc.Password != nil {
-		alias.Password = SecretVarAsString(pc.Password)
-	}
-	if pc.CACertPEM != nil {
-		alias.CACertPEM = SecretVarAsString(pc.CACertPEM)
-	}
-	return json.Marshal(alias)
+	return json.Marshal(pc.storageView())
 }
 
-// Redacted returns a redacted copy of the proxy configuration.
+// proxyConfigStorage is the persisted shape of a ProxyConfig; exits nest the same shape.
+type proxyConfigStorage struct {
+	Type      ProxyType            `json:"type"`
+	URL       string               `json:"url,omitempty"`
+	Username  string               `json:"username,omitempty"`
+	Password  string               `json:"password,omitempty"`
+	CACertPEM string               `json:"ca_cert_pem,omitempty"`
+	Strategy  PoolStrategy         `json:"strategy,omitempty"`
+	Exits     []proxyConfigStorage `json:"exits,omitempty"`
+}
+
+func (pc *ProxyConfig) storageView() proxyConfigStorage {
+	view := proxyConfigStorage{Type: pc.Type, Strategy: pc.Strategy}
+	if pc.URL != nil {
+		view.URL = SecretVarAsString(pc.URL)
+	}
+	if pc.Username != nil {
+		view.Username = SecretVarAsString(pc.Username)
+	}
+	if pc.Password != nil {
+		view.Password = SecretVarAsString(pc.Password)
+	}
+	if pc.CACertPEM != nil {
+		view.CACertPEM = SecretVarAsString(pc.CACertPEM)
+	}
+	for i := range pc.Exits {
+		view.Exits = append(view.Exits, pc.Exits[i].Proxy().storageView())
+	}
+	return view
+}
+
+// Redacted returns a redacted copy of the proxy configuration, exits included.
 func (pc *ProxyConfig) Redacted() *ProxyConfig {
 	if pc == nil {
 		return nil
 	}
-	redactedConfig := ProxyConfig{Type: pc.Type}
+	redactedConfig := ProxyConfig{Type: pc.Type, Strategy: pc.Strategy}
 	if pc.CACertPEM != nil && pc.CACertPEM.IsSet() {
 		redactedConfig.CACertPEM = pc.CACertPEM.FullyRedacted()
 	}
@@ -400,6 +485,9 @@ func (pc *ProxyConfig) Redacted() *ProxyConfig {
 	}
 	if pc.Password != nil && pc.Password.IsSet() {
 		redactedConfig.Password = pc.Password.FullyRedacted()
+	}
+	for i := range pc.Exits {
+		redactedConfig.Exits = append(redactedConfig.Exits, pc.Exits[i].Redacted())
 	}
 	return &redactedConfig
 }

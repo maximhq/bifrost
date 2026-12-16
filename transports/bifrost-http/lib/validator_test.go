@@ -174,6 +174,74 @@ func TestValidateConfigSchema_GlobalProxyTypes(t *testing.T) {
 	}
 }
 
+// TestValidateConfigSchema_ProxyURLForms pins that a provider proxy URL and a pool exit URL each
+// accept an env.VAR reference and a literal URL: the two oneOf branches must not both match.
+func TestValidateConfigSchema_ProxyURLForms(t *testing.T) {
+	for _, url := range []string{"env.PROXY_URL", "http://proxy.example:3128"} {
+		for name, proxy := range map[string]string{
+			"provider proxy": `{"type": "http", "url": "` + url + `"}`,
+			"pool exit":      `{"type": "pool", "exits": [{"type": "http", "url": "` + url + `"}]}`,
+		} {
+			t.Run(name+" "+url, func(t *testing.T) {
+				config := `{"providers": {"openai": {"keys": [{"name": "k", "value": "sk-x", "models": ["*"], "weight": 1}], "proxy_config": ` + proxy + `}}}`
+				if err := ValidateConfigSchema([]byte(config), loadLocalSchema(t)); err != nil {
+					t.Fatalf("proxy url %q refused: %v", url, err)
+				}
+			})
+		}
+	}
+}
+
+// TestValidateConfigSchema_PoolRequiresExits pins that a pool proxy must list its exits, in
+// config.schema.json and in the Helm values schema: a missing or empty exit list is refused,
+// a pool without a strategy and a non-pool proxy without exits are accepted.
+func TestValidateConfigSchema_PoolRequiresExits(t *testing.T) {
+	cases := []struct {
+		name  string
+		proxy string
+		ok    bool
+	}{
+		{"pool without exits", `{"type": "pool"}`, false},
+		{"pool with an empty exit list", `{"type": "pool", "exits": []}`, false},
+		{"pool without strategy", `{"type": "pool", "exits": [{"type": "none"}]}`, true},
+		{"http proxy without exits", `{"type": "http", "url": "http://proxy.example:3128"}`, true},
+	}
+
+	configSchema := loadLocalSchema(t)
+	helmData, err := os.ReadFile(filepath.Join(repoRoot(t), "helm-charts", "bifrost", "values.schema.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	helmDoc, err := jsonschema.UnmarshalJSON(bytes.NewReader(helmData))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := jsonschema.NewCompiler()
+	if err := c.AddResource("values.schema.json", helmDoc); err != nil {
+		t.Fatal(err)
+	}
+	helmProxy, err := c.Compile("values.schema.json#/$defs/proxyConfig")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			config := `{"providers": {"openai": {"keys": [{"name": "k", "value": "sk-x", "models": ["*"], "weight": 1}], "proxy_config": ` + tc.proxy + `}}}`
+			if err := ValidateConfigSchema([]byte(config), configSchema); (err == nil) != tc.ok {
+				t.Errorf("config.schema.json: err = %v, want accepted = %v", err, tc.ok)
+			}
+			var proxy any
+			if err := json.Unmarshal([]byte(tc.proxy), &proxy); err != nil {
+				t.Fatal(err)
+			}
+			if err := helmProxy.Validate(proxy); (err == nil) != tc.ok {
+				t.Errorf("values.schema.json: err = %v, want accepted = %v", err, tc.ok)
+			}
+		})
+	}
+}
+
 // TestValidateConfigSchema_RelayBodyOverrides pins that body_overrides is accepted on a relay and a
 // route with any JSON value, and that a key the relay would refuse (path syntax, an array index) is
 // refused when config.json loads.
