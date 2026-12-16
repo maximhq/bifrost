@@ -79,51 +79,6 @@ bifrost:
         team_id: "team-mcp-demo"
         rate_limit_id: "rl-mcp-default"
 
-    # Keep routing config compatible with released schema versions.
-    routingRules:
-      - id: "route-mcp-openai-mini"
-        name: "MCP route OpenAI mini"
-        description: "UI-friendly MCP routing rule."
-        enabled: true
-        chain_rule: true
-        cel_expression: "model == 'gpt-4o-mini' && provider == 'openai'"
-        targets:
-          - provider: "openai"
-            model: "gpt-4o-mini"
-            weight: 0.7
-          - provider: "anthropic"
-            model: "claude-3-5-sonnet-latest"
-            weight: 0.3
-        fallbacks:
-          - "openai/gpt-4o-mini"
-          - "anthropic/claude-3-5-sonnet-latest"
-        scope: "global"
-        priority: 10
-        query:
-          combinator: and
-          rules:
-            - id: route-mini-model
-              field: model
-              operator: "="
-              value: "gpt-4o-mini"
-            - id: route-mini-provider
-              field: provider
-              operator: "="
-              value: "openai"
-      - id: "route-vk-scoped-anthropic"
-        name: "VK scoped Anthropic route"
-        description: "Example scoped rule with virtual_key scope and no query metadata."
-        enabled: false
-        chain_rule: false
-        cel_expression: "provider == 'anthropic'"
-        targets:
-          - provider: "anthropic"
-            model: "claude-3-5-sonnet-latest"
-            weight: 1
-        scope: "virtual_key"
-        scope_id: "vk-mcp-demo"
-        priority: 20
-
     pricingOverrides:
       - id: "override-global-mini"
         name: "Global mini pricing override"
@@ -134,3 +89,55 @@ bifrost:
           - "chat_completion"
           - "responses"
         pricing_patch: "{\"input_cost_per_token\":0.00000050,\"output_cost_per_token\":0.00000150}"
+  # Model routers (CEL condition + weighted targets + scope). They need a Bifrost image that reads
+  # model_routers: the shared image.tag in values.yaml predates it, so set image.tag to a release
+  # with conditional model routers, or the chart renders them and the gateway creates no router.
+  modelRouters:
+    - id: route-mcp-openai-mini
+      name: MCP route OpenAI mini
+      description: UI-friendly MCP router.
+      mode: conditional
+      targets:
+        - provider: openai
+          model: gpt-4o-mini
+          weight: 0.7
+          fallbacks:
+            - openai/gpt-4o-mini
+            - anthropic/claude-3-5-sonnet-latest
+        - provider: anthropic
+          model: claude-3-5-sonnet-latest
+          weight: 0.3
+          fallbacks:
+            - openai/gpt-4o-mini
+            - anthropic/claude-3-5-sonnet-latest
+      routing:
+        enabled: true
+        scope: global
+        cel_expression: model == 'gpt-4o-mini' && provider == 'openai'
+        query:
+          combinator: and
+          rules:
+            - field: model
+              id: route-mini-model
+              operator: =
+              value: gpt-4o-mini
+            - field: provider
+              id: route-mini-provider
+              operator: =
+              value: openai
+        priority: 10
+        chain: true
+    - id: route-vk-scoped-anthropic
+      name: VK scoped Anthropic route
+      description: Example scoped router with virtual_key scope and no query metadata.
+      mode: conditional
+      targets:
+        - provider: anthropic
+          model: claude-3-5-sonnet-latest
+          weight: 1
+      routing:
+        enabled: false
+        scope: virtual_key
+        scope_id: vk-mcp-demo
+        cel_expression: provider == 'anthropic'
+        priority: 20

@@ -188,8 +188,8 @@ func (a *AgentModeExecutor) executeAgent(
 		// tool, ListToolFiles for listToolFiles): answered with how to reach it, so the loop goes on.
 		var guidedTools []schemas.ChatAssistantMessageToolCall
 		var guidedResults []*schemas.ChatMessage
-		var offered map[string]bool
 		var codeModeServers []codeModeServer
+		codeModeServersRead := false
 
 		for _, toolCall := range toolCalls {
 			if toolCall.Function.Name == nil {
@@ -280,12 +280,13 @@ func (a *AgentModeExecutor) executeAgent(
 				}
 				// A name the request never offered that points at code mode: the model misread a server
 				// or a code mode tool. Tell it how to reach it rather than ending the turn on a call
-				// nothing can run. A tool the caller offered under that name is still the caller's.
-				if offered == nil {
-					offered = offeredToolNames(adapter.getOriginalRequest())
-					codeModeServers = codeModeServersFor(ctx, clientManager)
-				}
-				if !offered[toolName] {
+				// nothing can run. A tool the caller offered under that name is still the caller's, and
+				// is handed back without reading which code mode servers the caller reaches.
+				if !requestOffersTool(adapter.getOriginalRequest(), toolName) {
+					if !codeModeServersRead {
+						codeModeServers = codeModeServersFor(ctx, clientManager)
+						codeModeServersRead = true
+					}
 					if hint := codeModeCallHint(toolName, codeModeServers); hint != "" {
 						a.logger.Debug("%s Tool %s points at code mode, answering with how to reach it", CodeModeLogPrefix, toolName)
 						guidedTools = append(guidedTools, toolCall)
@@ -482,37 +483,36 @@ func answeredToolCalls(executed, guided []schemas.ChatAssistantMessageToolCall) 
 	return append(slices.Clone(executed), guided...)
 }
 
-// offeredToolNames is the set of tool names the request declared (the caller's own tools and the
-// ones Bifrost added), for the chat and Responses requests the agent loop runs.
-func offeredToolNames(request interface{}) map[string]bool {
-	names := make(map[string]bool)
+// requestOffersTool reports whether the request declared a tool named name (the caller's own tools
+// and the ones Bifrost added), for the chat and Responses requests the agent loop runs.
+func requestOffersTool(request interface{}, name string) bool {
 	switch req := request.(type) {
 	case *schemas.BifrostChatRequest:
 		if req != nil && req.Params != nil {
 			for _, tool := range req.Params.Tools {
-				if tool.Function != nil {
-					names[tool.Function.Name] = true
+				if tool.Function != nil && tool.Function.Name == name {
+					return true
 				}
 			}
 		}
 	case *schemas.BifrostResponsesRequest:
 		if req != nil && req.Params != nil {
 			for _, tool := range req.Params.Tools {
-				if tool.Name != nil {
-					names[*tool.Name] = true
+				if tool.Name != nil && *tool.Name == name {
+					return true
 				}
 				// A namespace tool's functions are called by their own names.
 				if tool.ResponsesToolNamespace != nil {
 					for _, member := range tool.ResponsesToolNamespace.Tools {
-						if member.Name != nil {
-							names[*member.Name] = true
+						if member.Name != nil && *member.Name == name {
+							return true
 						}
 					}
 				}
 			}
 		}
 	}
-	return names
+	return false
 }
 
 // createToolResultMessage creates a tool result message from tool execution.

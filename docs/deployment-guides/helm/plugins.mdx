@@ -156,7 +156,7 @@ bifrost:
     enforceAuthOnInference: true   # require virtual key on all inference requests
 ```
 
-Define virtual keys, budgets, rate limits, and routing rules in `bifrost.governance.*`. See the [Governance](/deployment-guides/helm/governance) page.
+Define virtual keys, budgets, and rate limits in `bifrost.governance.*`, and routers in `bifrost.modelRouters`. See the [Governance](/deployment-guides/helm/governance) page.
 
 </Tab>
 
@@ -518,6 +518,9 @@ bifrost:
     name: "bifrost-encryption"
     key: "encryption-key"
 
+  client:
+    enforceAuthOnInference: true   # require a virtual key (or other credential) on inference requests
+
   plugins:
     telemetry:
       enabled: true
@@ -535,8 +538,6 @@ bifrost:
 
     governance:
       enabled: true
-      config:
-        is_vk_mandatory: true
 
     semanticCache:
       enabled: true
