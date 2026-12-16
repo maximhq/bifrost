@@ -1212,7 +1212,8 @@ test("routing-wiring: a trail check resolves run variables in the lines it expec
 
 // fixtureHitsCheck runs the generated fixture-hits check with its expectations replaced by spec,
 // against a fixture that reports hits, and returns the error it throws (null when it passes).
-function fixtureHitsCheck(spec, hits) {
+// vars holds the collection variables, so successive calls can share the previous sample.
+function fixtureHitsCheck(spec, hits, vars = new Map()) {
   const check = routingWiringRequests().find((item) => item.id && item.id.endsWith("-fixture-hits"));
   assert.ok(check, "no fixture-hits check found");
   const src = listenScript(check, "test");
@@ -1222,6 +1223,7 @@ function fixtureHitsCheck(spec, hits) {
   const pm = {
     response: { code: 200, json: () => ({ data: [{ hits }] }) },
     variables: { replaceIn: (v) => v.split("{{run_id}}").join("run7") },
+    collectionVariables: { get: (k) => vars.get(k), set: (k, v) => vars.set(k, v) },
   };
   try {
     new Function("pm", probe)(pm);
@@ -1253,6 +1255,19 @@ test("routing-wiring: a fixture-hits check accepts both bounds of min to max", (
   assert.strictEqual(fixtureHitsCheck(spec, { m: 4 }), null);
   assert.match(String(fixtureHitsCheck(spec, { m: 1 })), /saw 1 requests for m, expected 2 to 4/);
   assert.match(String(fixtureHitsCheck(spec, { m: 5 })), /saw 5 requests for m, expected 2 to 4/);
+});
+
+test("routing-wiring: a fixture-hits check rejects a count that is not a nonnegative integer", () => {
+  for (const bad of ["unknown", 1.5, -1, null, "1"]) {
+    assert.match(String(fixtureHitsCheck([{ model: "m", min: 0 }], { m: bad })), /not a nonnegative integer/, JSON.stringify(bad));
+  }
+});
+
+test("routing-wiring: a delta fixture-hits check counts only the requests since the previous sample", () => {
+  const vars = new Map();
+  assert.strictEqual(fixtureHitsCheck([{ model: "a", min: 2, max: 20 }], { a: 5 }, vars), null);
+  assert.strictEqual(fixtureHitsCheck([{ model: "a", min: 21, delta: true }, { model: "b", min: 1, delta: true }], { a: 26, b: 1 }, vars), null);
+  assert.match(String(fixtureHitsCheck([{ model: "a", min: 21, delta: true }], { a: 37 }, vars)), /saw 11 requests since the last sample for a, expected 21$/);
 });
 
 // streamCutCheck runs the generated started-stream timeout check against a stream body and returns
@@ -1303,6 +1318,11 @@ test("routing-wiring: a started-stream timeout check counts an empty data event 
   assert.strictEqual(streamCutCheck(stream + ": keep-alive\n\n"), null, "a comment-only event is not a frame");
 });
 
+test("routing-wiring: a started-stream timeout check counts a bare data field after the timeout", () => {
+  const stream = contentFrame + timeoutFrame(STREAM_DEADLINE) + "\n\n";
+  assert.match(String(streamCutCheck(stream + "data\n\n")), /frames after the request_timed_out frame/);
+});
+
 test("routing-wiring: a failed fixture-hits check reports the fixture's body", () => {
   const check = routingWiringRequests().find((item) => item.id && item.id.endsWith("-fixture-hits"));
   const src = listenScript(check, "test");
@@ -1311,22 +1331,27 @@ test("routing-wiring: a failed fixture-hits check reports the fixture's body", (
   assert.throws(() => new Function("pm", probe)(pm), /fixture hits status 503 body fixture is down/);
 });
 
-test("routing-wiring: the retry-cap timeout case accepts the deadline in flight or during retry backoff", () => {
-  const check = routingWiringRequests().find((item) => listenScript(item, "test").includes("expected to contain one of"));
-  assert.ok(check, "no route check with alternative error messages found");
-  const src = listenScript(check, "test");
-  const probe = src.slice(src.indexOf("function assertNow() {") + "function assertNow() {".length, src.indexOf("\n}\nvar ok = true"));
-  const run = (message) => {
-    const body = { error: { type: "request_timed_out", message } };
-    const pm = {
-      response: { code: 504, responseTime: 10, text: () => JSON.stringify(body), json: () => body, headers: { get: () => null } },
-      variables: { get: () => "run7", replaceIn: (v) => v },
+test("routing-wiring: the timeout cases accept the deadline in flight, during retry backoff or at the provider worker", () => {
+  const checks = routingWiringRequests().filter((item) => listenScript(item, "test").includes("expected to contain one of") && item.name.includes("[request-timeout-caps-"));
+  assert.strictEqual(checks.length, 2, "the retry-cap and fallback-chain timeout rows both accept alternative messages");
+  for (const check of checks) {
+    const src = listenScript(check, "test");
+    const probe = src.slice(src.indexOf("function assertNow() {") + "function assertNow() {".length, src.indexOf("\n}\nvar ok = true"));
+    const run = (message) => {
+      const body = { error: { type: "request_timed_out", message } };
+      const pm = {
+        response: { code: 504, responseTime: 10, text: () => JSON.stringify(body), json: () => body, headers: { get: () => null } },
+        variables: { get: () => "run7", replaceIn: (v) => v },
+      };
+      new Function("pm", probe)(pm);
     };
-    new Function("pm", probe)(pm);
-  };
-  run("request timed out waiting for provider response: context deadline exceeded");
-  run("request timed out during retry backoff: context deadline exceeded");
-  assert.throws(() => run("request timed out after something else"), /expected to contain one of/);
+    run("request timed out waiting for provider response: context deadline exceeded");
+    run("Request timed out by context: context deadline exceeded");
+    if (check.name.includes("[request-timeout-caps-retries]")) {
+      run("request timed out during retry backoff: context deadline exceeded");
+    }
+    assert.throws(() => run("request timed out after something else"), /expected to contain one of/);
+  }
 });
 
 // Folder 590's streamed row in provider-harness.json, run against a stream body; returns the names
@@ -1361,6 +1386,7 @@ test("request-timeout folder: the streamed row reads whole events and the exact 
   assert.deepStrictEqual(requestTimeoutStreamRow(contentFrame + timeoutFrame("any") + "\n"), ["the stream ends with a complete event", "the stream ends with a request_timed_out error frame"]);
   assert.deepStrictEqual(requestTimeoutStreamRow(complete, "text/event-streaming"), ["the response is an event stream"]);
   assert.deepStrictEqual(requestTimeoutStreamRow(complete + "data:\n\n"), ["the stream ends with a request_timed_out error frame"]);
+  assert.deepStrictEqual(requestTimeoutStreamRow(complete + "data\n\n"), ["the stream ends with a request_timed_out error frame"]);
 });
 
 // Exercise provider-harness assertions with valid and misleading wire responses.

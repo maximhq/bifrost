@@ -3250,6 +3250,11 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 			} else {
 				select {
 				case <-bifrostCtx.Done():
+					// A deadline that passes while the review holds the stream back ends it with the
+					// same timeout frame as an unreviewed stream; a client that left gets nothing.
+					if deadlineErr := lib.StreamDeadlineError(bifrostCtx, streamRequestType); deadlineErr != nil {
+						sendConvertedStreamError(deadlineErr)
+					}
 					return
 				case <-reader.Closed():
 					cancel()
@@ -3265,7 +3270,11 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 					if !ok {
 						chunks = nil
 						if !reviewStream.completeAtEOF() {
-							sendConvertedStreamError(newBifrostError(nil, "incomplete safeguard stream"))
+							if deadlineErr := lib.StreamDeadlineError(bifrostCtx, streamRequestType); deadlineErr != nil {
+								sendConvertedStreamError(deadlineErr)
+							} else {
+								sendConvertedStreamError(newBifrostError(nil, "incomplete safeguard stream"))
+							}
 							cancel()
 							return
 						}

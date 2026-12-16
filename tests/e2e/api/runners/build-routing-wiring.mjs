@@ -213,8 +213,9 @@ function streamCutAssertLines(step) {
     "var chunks = txt.split('\\n\\n');",
     "var tail = chunks.pop();",
     "if (tail !== '') { throw new Error('the stream ends with an unterminated event: ' + JSON.stringify(tail.slice(-600))); }",
-    // An event with a data field is a frame even when its data is empty; a comment-only event is not.
-    "var frames = chunks.map(function (ev) { return ev.split('\\n').filter(function (l) { return l.indexOf('data:') === 0; }); }).filter(function (data) { return data.length > 0; }).map(function (data) { return data.map(function (l) { return l.slice(5).replace(/^ /, ''); }).join('\\n'); });",
+    // An event with a data field is a frame even when its data is empty, including a bare "data" line
+    // with no colon; a comment-only event is not.
+    "var frames = chunks.map(function (ev) { return ev.split('\\n').filter(function (l) { return l === 'data' || l.indexOf('data:') === 0; }); }).filter(function (data) { return data.length > 0; }).map(function (data) { return data.map(function (l) { return l.slice(5).replace(/^ /, ''); }).join('\\n'); });",
     "var firstContent = -1, timeoutAt = -1, done = 0;",
     `var deadlineMessage = ${JSON.stringify(STREAM_DEADLINE_MESSAGE)};`,
     "frames.forEach(function (p, i) {",
@@ -848,16 +849,24 @@ function expandScenario(sc) {
       }
       case "fixtureHits": {
         // The provider-error-fixture's request counts per upstream model: each entry of step.hits is
-        // { model, min, max } (max defaults to min), the model with its run-scoped "~tag".
+        // { model, min, max } (max defaults to min), the model with its run-scoped "~tag". With
+        // delta: true the bounds apply to the requests since the scenario's previous sample of that
+        // model, so a later request's own attempts can be counted. A count the fixture reports must be
+        // a nonnegative integer; a model it never saw counts as 0.
         const name = uniq(step.label);
         const lines = [
           "if (pm.response.code !== 200) { throw new Error('fixture hits status ' + pm.response.code + ' body ' + pm.response.text()); }",
           "var hits = (((pm.response.json() || {}).data || [])[0] || {}).hits || {};",
           `${JSON.stringify(step.hits)}.forEach(function (h) {`,
           "  var model = pm.variables.replaceIn(h.model);",
-          "  var n = hits[model] || 0;",
+          "  var raw = hits[model];",
+          "  if (raw !== undefined && !(Number.isInteger(raw) && raw >= 0)) { throw new Error('the fixture reported ' + JSON.stringify(raw) + ' requests for ' + model + ', not a nonnegative integer'); }",
+          "  var total = raw || 0;",
+          `  var key = 'fixture_hits_${sid}_' + model;`,
+          "  var n = h.delta ? total - Number(pm.collectionVariables.get(key) || 0) : total;",
+          "  pm.collectionVariables.set(key, String(total));",
           "  var max = h.max === undefined ? h.min : h.max;",
-          "  if (n < h.min || n > max) { throw new Error('the fixture saw ' + n + ' requests for ' + model + ', expected ' + h.min + (max === h.min ? '' : ' to ' + max)); }",
+          "  if (n < h.min || n > max) { throw new Error('the fixture saw ' + n + ' requests' + (h.delta ? ' since the last sample' : '') + ' for ' + model + ', expected ' + h.min + (max === h.min ? '' : ' to ' + max)); }",
           "});",
         ];
         items.push(item(nextId("fixture-hits"), name, request("GET", { raw: "{{fixture_url}}/__hits", host: ["{{fixture_url}}"], path: ["__hits"] }, null),
@@ -1458,28 +1467,32 @@ const SCENARIOS = [
   {
     id: "request-timeout-caps-retries",
     title: "x-bf-request-timeout ends a request whose primary keeps failing before its retries and fallback run out",
-    description: "A answers 503 to every attempt and may retry 20 times (100 to 200ms backoff); B, the caller's fallback, would answer at once. Under a 1500ms x-bf-request-timeout the request ends with a 504 request_timed_out within the cap plus a 1000ms allowance: A was tried more than once, so retries ran under the deadline, and B was never called, so the deadline also stops the fallback chain. Without the cap the same request runs out A's retries and B serves (#10267).",
+    description: "A answers 503 to every attempt and may retry 20 times (100 to 200ms backoff); B, the caller's fallback, would answer at once. Under a 1500ms x-bf-request-timeout the request ends with a 504 request_timed_out within the cap plus a 1000ms allowance: A was tried more than once, so retries ran under the deadline, and B was never called, so the deadline also stops the fallback chain. Under a 60s cap, and with no x-bf-request-timeout at all, the same request runs out all 21 of A's attempts and B serves (#10267).",
     steps: [
       { type: "addProvider", ref: "self", providerType: "fixture", networkConfig: { max_retries: 20, retry_backoff_initial: 100, retry_backoff_max: 200 }, keys: [key({ id: "ka", models: ["catwiring-rto1-{{run_id}}"], aliases: { "catwiring-rto1-{{run_id}}": "upstream-503~rto1-a-{{run_id}}" } })] },
       { type: "addProvider", ref: "b", providerType: "fixture", networkConfig: { max_retries: 0 }, keys: [key({ id: "kb", models: ["catwiring-rto1-{{run_id}}"], aliases: { "catwiring-rto1-{{run_id}}": "upstream-ok~rto1-b-{{run_id}}" } })] },
       // The deadline can pass during A's retry backoff or while an attempt is in flight; both end the request.
-      { type: "route", model: "catwiring-rto1-{{run_id}}", routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: "catwiring-rto1-{{run_id}}" }], requestTimeout: "1500ms", expectStatus: 504, expectErrorFieldType: "request_timed_out", expectErrorSubstrOneOf: ["request timed out waiting for provider response: context deadline exceeded", "request timed out during retry backoff: context deadline exceeded"], expectMaxMs: 2500, label: "a 1500ms cap ends the retries with a 504 request_timed_out" },
+      { type: "route", model: "catwiring-rto1-{{run_id}}", routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: "catwiring-rto1-{{run_id}}" }], requestTimeout: "1500ms", expectStatus: 504, expectErrorFieldType: "request_timed_out", expectErrorSubstrOneOf: ["request timed out waiting for provider response: context deadline exceeded", "request timed out during retry backoff: context deadline exceeded", "Request timed out by context: context deadline exceeded"], expectMaxMs: 2500, label: "a 1500ms cap ends the retries with a 504 request_timed_out" },
       { type: "fixtureHits", hits: [{ model: "upstream-503~rto1-a-{{run_id}}", min: 2, max: 20 }, { model: "upstream-ok~rto1-b-{{run_id}}", min: 0 }], label: "A was retried under the deadline and B was never called" },
       { type: "route", model: "catwiring-rto1-{{run_id}}", routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: "catwiring-rto1-{{run_id}}" }], requestTimeout: "60s", expectStatus: 200, expectProviderOneOf: ["b"], expectKeyId: "kb", expectIsFallback: true, label: "under a 60s cap A's retries run out and B serves" },
+      { type: "fixtureHits", hits: [{ model: "upstream-503~rto1-a-{{run_id}}", min: 21, delta: true }, { model: "upstream-ok~rto1-b-{{run_id}}", min: 1, delta: true }], label: "under the 60s cap A made all 21 attempts and B was called once" },
+      { type: "route", model: "catwiring-rto1-{{run_id}}", routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: "catwiring-rto1-{{run_id}}" }], expectStatus: 200, expectProviderOneOf: ["b"], expectKeyId: "kb", expectIsFallback: true, label: "with no x-bf-request-timeout A's retries run out and B serves" },
+      { type: "fixtureHits", hits: [{ model: "upstream-503~rto1-a-{{run_id}}", min: 21, delta: true }, { model: "upstream-ok~rto1-b-{{run_id}}", min: 1, delta: true }], label: "with no header A made all 21 attempts and B was called once" },
       { type: "cleanup" },
     ],
   },
   {
     id: "request-timeout-caps-fallback-chain",
     title: "x-bf-request-timeout cancels the fallback in flight and starts no later fallback",
-    description: "A answers 503 with no retries, its first fallback B answers only after 2s, and its second fallback C would answer at once. Under a 1000ms x-bf-request-timeout the deadline passes while B is in flight: the request ends with a 504 request_timed_out within the cap plus a 1000ms allowance and C is never called. With a 60s cap the same chain is served by B (#10267).",
+    description: "A answers 503 with no retries, its first fallback B answers only after 2s, and its second fallback C would answer at once. Under a 1000ms x-bf-request-timeout the deadline passes while B is in flight: the request ends with a 504 request_timed_out within the cap plus a 1000ms allowance and C is never called. With a 60s cap, and with no x-bf-request-timeout at all, the same chain is served by B (#10267).",
     steps: [
       { type: "addProvider", ref: "self", providerType: "fixture", networkConfig: { max_retries: 0 }, keys: [key({ id: "ka", models: ["catwiring-rto2-{{run_id}}"], aliases: { "catwiring-rto2-{{run_id}}": "upstream-503~rto2-a-{{run_id}}" } })] },
       { type: "addProvider", ref: "b", providerType: "fixture", networkConfig: { max_retries: 0 }, keys: [key({ id: "kb", models: ["catwiring-rto2-{{run_id}}"], aliases: { "catwiring-rto2-{{run_id}}": "upstream-slow~rto2-b-{{run_id}}" } })] },
       { type: "addProvider", ref: "c", providerType: "fixture", networkConfig: { max_retries: 0 }, keys: [key({ id: "kc", models: ["catwiring-rto2-{{run_id}}"], aliases: { "catwiring-rto2-{{run_id}}": "upstream-ok~rto2-c-{{run_id}}" } })] },
-      { type: "route", model: "catwiring-rto2-{{run_id}}", routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: "catwiring-rto2-{{run_id}}" }, { providerRef: "c", model: "catwiring-rto2-{{run_id}}" }], requestTimeout: "1000ms", expectStatus: 504, expectErrorFieldType: "request_timed_out", expectErrorSubstr: "request timed out waiting for provider response: context deadline exceeded", expectMaxMs: 2000, label: "a 1000ms cap ends the chain while B is in flight with a 504 request_timed_out" },
+      { type: "route", model: "catwiring-rto2-{{run_id}}", routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: "catwiring-rto2-{{run_id}}" }, { providerRef: "c", model: "catwiring-rto2-{{run_id}}" }], requestTimeout: "1000ms", expectStatus: 504, expectErrorFieldType: "request_timed_out", expectErrorSubstrOneOf: ["request timed out waiting for provider response: context deadline exceeded", "Request timed out by context: context deadline exceeded"], expectMaxMs: 2000, label: "a 1000ms cap ends the chain while B is in flight with a 504 request_timed_out" },
       { type: "fixtureHits", hits: [{ model: "upstream-503~rto2-a-{{run_id}}", min: 1 }, { model: "upstream-slow~rto2-b-{{run_id}}", min: 1 }, { model: "upstream-ok~rto2-c-{{run_id}}", min: 0 }], label: "A and B were each called once and C never" },
       { type: "route", model: "catwiring-rto2-{{run_id}}", routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: "catwiring-rto2-{{run_id}}" }, { providerRef: "c", model: "catwiring-rto2-{{run_id}}" }], requestTimeout: "60s", expectStatus: 200, expectProviderOneOf: ["b"], expectKeyId: "kb", expectIsFallback: true, label: "under a 60s cap the slow B serves" },
+      { type: "route", model: "catwiring-rto2-{{run_id}}", routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: "catwiring-rto2-{{run_id}}" }, { providerRef: "c", model: "catwiring-rto2-{{run_id}}" }], expectStatus: 200, expectProviderOneOf: ["b"], expectKeyId: "kb", expectIsFallback: true, label: "with no x-bf-request-timeout the slow B serves" },
       { type: "cleanup" },
     ],
   },

@@ -11788,6 +11788,133 @@ func TestRequestDeadlineCapsRetriesAndFallbacks(t *testing.T) {
 	}
 }
 
+// deadlineHookPlugin answers every attempt from PreLLMHook with a fallback-eligible 503, with
+// no provider or worker involved, so nothing can race the routing decision. On the models in
+// expireOn it first waits until the request deadline has passed.
+type deadlineHookPlugin struct {
+	deadline time.Time
+	expireOn map[string]bool
+	mu       sync.Mutex
+	seen     []string
+}
+
+func (p *deadlineHookPlugin) GetName() string { return "deadline-hook" }
+func (p *deadlineHookPlugin) Cleanup() error  { return nil }
+func (p *deadlineHookPlugin) PreRequestHook(_ *schemas.BifrostContext, _ *schemas.BifrostRequest) error {
+	return nil
+}
+
+func (p *deadlineHookPlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	_, model, _ := req.GetRequestFields()
+	p.mu.Lock()
+	p.seen = append(p.seen, model)
+	p.mu.Unlock()
+	if p.expireOn[model] {
+		time.Sleep(time.Until(p.deadline) + 20*time.Millisecond)
+	}
+	return req, &schemas.LLMPluginShortCircuit{Error: &schemas.BifrostError{
+		StatusCode: schemas.Ptr(http.StatusServiceUnavailable),
+		Error:      &schemas.ErrorField{Message: "overloaded " + model},
+	}}, nil
+}
+
+func (p *deadlineHookPlugin) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, bifrostErr, nil
+}
+
+// TestRequestDeadlineStopsFallbacksAfterEligibleError pins the routing decision itself: an attempt
+// that fails with a fallback-eligible 503 after the request deadline has passed starts no further
+// fallback, on the sync and the streaming entry point, and its error is returned unchanged. That
+// holds for the last fallback too: its own error is returned rather than the exhausted chain's
+// primary error, so the result does not depend on whether the deadline won a race against it.
+func TestRequestDeadlineStopsFallbacksAfterEligibleError(t *testing.T) {
+	const primary, fallback1, fallback2 = "gpt-4o-mini", "claude-3-5-haiku-20241022", "gpt-4o"
+	for _, tc := range []struct {
+		name      string
+		fallbacks []schemas.Fallback
+		expireOn  string
+		wantSeen  []string
+		// wantErrModel names the attempt whose 503 the caller gets.
+		wantErrModel string
+		wantAttempts int
+	}{
+		{
+			name:      "deadline passes during the primary",
+			fallbacks: []schemas.Fallback{{Provider: schemas.Anthropic, Model: fallback1}, {Provider: schemas.OpenAI, Model: fallback2}},
+			expireOn:  primary, wantSeen: []string{primary}, wantErrModel: primary,
+		},
+		{
+			name:      "deadline passes during a fallback with another left",
+			fallbacks: []schemas.Fallback{{Provider: schemas.Anthropic, Model: fallback1}, {Provider: schemas.OpenAI, Model: fallback2}},
+			expireOn:  fallback1, wantSeen: []string{primary, fallback1}, wantErrModel: fallback1,
+		},
+		{
+			name:      "deadline passes during the last fallback",
+			fallbacks: []schemas.Fallback{{Provider: schemas.Anthropic, Model: fallback1}},
+			expireOn:  fallback1, wantSeen: []string{primary, fallback1}, wantErrModel: fallback1,
+		},
+	} {
+		for _, stream := range []bool{false, true} {
+			name := tc.name
+			if stream {
+				name += " (stream)"
+			}
+			t.Run(name, func(t *testing.T) {
+				account := NewMockAccount()
+				for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Anthropic} {
+					account.AddProvider(provider, 4, 10)
+					account.SetKeysForProvider(provider, []schemas.Key{
+						{ID: string(provider) + "-key", Value: *schemas.NewSecretVar("sk-" + string(provider)), Models: schemas.WhiteList{"*"}, Weight: 100},
+					})
+				}
+				deadline := time.Now().Add(300 * time.Millisecond)
+				plugin := &deadlineHookPlugin{deadline: deadline, expireOn: map[string]bool{tc.expireOn: true}}
+				client := newStreamTestClient(t, account, plugin)
+
+				ctx := schemas.NewBifrostContext(context.Background(), deadline)
+				defer ctx.Cancel()
+				req := &schemas.BifrostChatRequest{
+					Provider: schemas.OpenAI,
+					Model:    primary,
+					Input: []schemas.ChatMessage{
+						{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}},
+					},
+					Fallbacks: tc.fallbacks,
+				}
+				var bifrostErr *schemas.BifrostError
+				if stream {
+					var ch chan *schemas.BifrostStreamChunk
+					ch, bifrostErr = client.ChatCompletionStreamRequest(ctx, req)
+					if ch != nil {
+						drainStream(ch)
+					}
+				} else {
+					_, bifrostErr = client.ChatCompletionRequest(ctx, req)
+				}
+
+				plugin.mu.Lock()
+				seen := slices.Clone(plugin.seen)
+				plugin.mu.Unlock()
+				if !slices.Equal(seen, tc.wantSeen) {
+					t.Fatalf("attempts = %q, want %q: no fallback may start once the deadline has passed", seen, tc.wantSeen)
+				}
+				if bifrostErr == nil {
+					t.Fatal("request succeeded, want the 503")
+				}
+				if got := bifrostErr.GetErrorString(); !strings.Contains(got, "overloaded "+tc.wantErrModel) {
+					t.Errorf("error = %q, want the 503 of %s", got, tc.wantErrModel)
+				}
+				if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusServiceUnavailable {
+					t.Errorf("status = %v, want the 503 unchanged", bifrostErr.StatusCode)
+				}
+				if got := len(bifrostErr.ExtraFields.FallbackAttempts); got != tc.wantAttempts {
+					t.Errorf("fallback attempts = %d, want %d", got, tc.wantAttempts)
+				}
+			})
+		}
+	}
+}
+
 type uniqueTraceTracer struct {
 	schemas.NoOpTracer
 	seq atomic.Int64

@@ -345,6 +345,56 @@ func TestSafeguardAnthropicStream(t *testing.T) {
 	require.Contains(t, stream, "event: message_stop")
 }
 
+// A request deadline that passes after safeguard review has taken over the stream still ends it
+// with a request_timed_out error event, not with a bare EOF or an incomplete-stream error.
+func TestSafeguardAnthropicStreamRequestDeadline(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if gjson.GetBytes(body, "model").Str == "default-reviewer" {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"id":"rev","object":"chat.completion","model":"default-reviewer","choices":[{"index":0,"message":{"role":"assistant","content":"<severity>49"},"finish_reason":"stop"}]}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, payload := range []string{
+			`{"type":"message_start","message":{"id":"msg","model":"claude-haiku-4-5","role":"assistant","type":"message","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}`,
+			`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool1","name":"list","input":{}}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}`,
+			`{"type":"content_block_stop","index":0}`,
+		} {
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", gjson.Get(payload, "type").Str, payload)
+		}
+		w.(http.Flusher).Flush()
+		// The upstream stalls before its final message_delta until the caller gives up.
+		select {
+		case <-r.Context().Done():
+		case <-time.After(10 * time.Second):
+		}
+	}))
+	defer upstream.Close()
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: reviewAccount{directKeyTestAccount{upstream.URL, upstream.URL}}, Logger: bifrost.NewNoOpLogger()})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	r := router.New()
+	NewAnthropicRouter(client, reviewStore{mockHandlerStore: &mockHandlerStore{availableProviders: []schemas.ModelProvider{schemas.OpenAI, schemas.Anthropic}}}, nil, &testLogger{}).RegisterRoutes(r)
+	var ctx fasthttp.RequestCtx
+	ctx.Request.Header.SetMethod("POST")
+	ctx.Request.Header.SetContentType("application/json")
+	ctx.Request.Header.Set("x-bf-request-timeout", "1s")
+	ctx.Request.SetRequestURI("/anthropic/v1/messages")
+	ctx.Request.SetBodyString(`{"model":"anthropic/claude-haiku-4-5","stream":true,"messages":[{"role":"user","content":"List files"}],"max_tokens":20,"safeguards":[{"type":"dangerous_tool_use"}]}`)
+	start := time.Now()
+	r.Handler(&ctx)
+	stream := string(ctx.Response.Body())
+	require.Less(t, time.Since(start), 5*time.Second, "the deadline did not end the stream")
+	require.Equal(t, 200, ctx.Response.StatusCode(), stream)
+	require.Contains(t, stream, "event: content_block_stop", "the review held back content it should forward: %q", stream)
+	require.Contains(t, stream, "event: error\n", "the stream ended without an error event: %q", stream)
+	require.Contains(t, stream, string(schemas.RequestTimedOut), stream)
+	require.NotContains(t, stream, "incomplete safeguard stream")
+	require.NotContains(t, stream, "event: message_stop")
+}
+
 func TestSafeguardHistoryPrivacy(t *testing.T) {
 	var msgs []anthropic.AnthropicMessage
 	require.NoError(t, json.Unmarshal([]byte(`[{"role":"user","content":"<user_claude_md>project rule</user_claude_md>go"},{"role":"assistant","content":[{"type":"text","text":"secret one"},{"type":"thinking","thinking":"secret two"},{"type":"tool_use","name":"Read","input":{"path":"README"}}]},{"role":"user","content":[{"type":"tool_result","content":"secret three"}]}]`), &msgs))
