@@ -1413,6 +1413,48 @@ func TestValidateConfigSchema_MCPClientConfig_PerUserDiscovery(t *testing.T) {
 	}
 }
 
+// last_user_credential "enabled" is accepted by the config schema only on
+// per_user_oauth, the one auth type that keeps an admin discovery credential.
+func TestValidateConfigSchema_MCPClientConfig_LastUserCredential(t *testing.T) {
+	schema := loadLocalSchema(t)
+	for _, tc := range []struct {
+		name   string
+		client string
+		valid  bool
+	}{
+		{"oauth", `"connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "oauth"`, false},
+		{"per_user_oauth", `"connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "per_user_oauth"`, true},
+		{"headers", `"connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "headers"`, false},
+		{"per_user_headers", `"connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "per_user_headers", "per_user_header_keys": ["x-api-key"]`, false},
+		{"token_exchange", `"connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "token_exchange", "token_exchange": {"audience": "api://notes", "client_id": "exchange-app"}`, false},
+		{"no auth_type", `"connection_type": "http", "connection_string": "http://localhost:3001/mcp"`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := `{"mcp": {"client_configs": [{"name": "notes", ` + tc.client + `, "last_user_credential": "enabled"}]}}`
+			err := ValidateConfigSchema([]byte(config), schema)
+			if tc.valid && err != nil {
+				t.Errorf("expected last_user_credential to be accepted, got: %v", err)
+			}
+			if !tc.valid && err == nil {
+				t.Error("expected last_user_credential to be rejected")
+			}
+		})
+	}
+
+	for value, valid := range map[string]bool{`"inherit"`: true, `"disabled"`: true, `"on"`: false, `true`: false} {
+		config := `{"mcp": {"client_configs": [{"name": "notes", "connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "headers", "last_user_credential": ` + value + `}]}}`
+		if err := ValidateConfigSchema([]byte(config), schema); valid != (err == nil) {
+			t.Errorf("last_user_credential %s on a headers client: valid = %v, got: %v", value, valid, err)
+		}
+	}
+	for value, valid := range map[string]bool{`true`: true, `false`: true, `"enabled"`: false} {
+		config := `{"client": {"mcp_last_user_credential": ` + value + `}}`
+		if err := ValidateConfigSchema([]byte(config), schema); valid != (err == nil) {
+			t.Errorf("client.mcp_last_user_credential %s: valid = %v, got: %v", value, valid, err)
+		}
+	}
+}
+
 func TestValidateConfigSchema_MCPClientConfig_MissingName(t *testing.T) {
 	// Missing required field: name
 	invalidConfig := `{

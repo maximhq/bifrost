@@ -191550,7 +191550,7 @@
     },
     {
       "name": "137. MCP client registration validation (mcp-registration-validation)",
-      "description": "Management-endpoint checks with no live provider involved. POST /api/mcp/client must validate connection_type against the enum (http, sse, stdio) before anything else, and an unauthenticated (auth-bypassed) registration whose target hostname cannot be resolved must be refused rather than handed to the connect path. Both run against the harness profile, which has no admin auth configured. DELETE /api/mcp/client/<id> for an id no client has must answer 404, not 500. per_user_discovery is refused, on create and update alike, for a shared auth type and for an openapi client.",
+      "description": "Management-endpoint checks with no live provider involved. POST /api/mcp/client must validate connection_type against the enum (http, sse, stdio) before anything else, and an unauthenticated (auth-bypassed) registration whose target hostname cannot be resolved must be refused rather than handed to the connect path. Both run against the harness profile, which has no admin auth configured. DELETE /api/mcp/client/<id> for an id no client has must answer 404, not 500. per_user_discovery is refused, on create and update alike, for a shared auth type and for an openapi client. last_user_credential \"enabled\" is refused, on create and update alike, for an auth type other than per_user_oauth.",
       "item": [
         {
           "name": "POST /api/mcp/client · unknown connection_type is rejected with 400",
@@ -191742,6 +191742,59 @@
           }
         },
         {
+          "name": "[EXPECT-400] POST /api/mcp/client · last_user_credential on an auth type other than per_user_oauth is rejected with 400",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// last_user_credential stands a caller's sign-in in for the admin discovery credential of a per_user_oauth client: a headers client keeps none, so the flag is refused before anything is dialed.",
+                  "// A probe the server should refuse but accepted would persist and block later runs with a name conflict: remove it (the assertion below still fails).",
+                  "if (pm.response.code === 200) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/mcp/clients?search=harness_mcp_luc_headers_probe&limit=10', method: 'GET' }, function (err, res) {",
+                  "    if (err || res.code !== 200) { return; }",
+                  "    (res.json().clients || []).forEach(function (c) {",
+                  "      if (c.config && c.config.name === 'harness_mcp_luc_headers_probe') {",
+                  "        pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/mcp/client/' + encodeURIComponent(c.config.client_id), method: 'DELETE' }, function () {});",
+                  "      }",
+                  "    });",
+                  "  });",
+                  "}",
+                  "pm.test('last_user_credential on a headers client is a 400', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.eql(400);",
+                  "  pm.expect(pm.response.text()).to.include(\"can only be enabled for the per_user_oauth auth type\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"harness_mcp_luc_headers_probe\",\n  \"connection_type\": \"http\",\n  \"connection_string\": \"https://example.com/mcp\",\n  \"auth_type\": \"headers\",\n  \"tools_to_execute\": [\n    \"*\"\n  ],\n  \"last_user_credential\": \"enabled\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/mcp/client",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "mcp",
+                "client"
+              ]
+            }
+          }
+        },
+        {
           "name": "[EXPECT-400] POST /api/mcp/client · per_user_discovery on an openapi client is rejected with 400",
           "event": [
             {
@@ -191896,6 +191949,92 @@
             "body": {
               "mode": "raw",
               "raw": "{\n  \"per_user_discovery\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/mcp/client/{{pudUpdateProbeId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "mcp",
+                "client",
+                "{{pudUpdateProbeId}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] PUT /api/mcp/client/{id} · turning last_user_credential on for a client that is not per_user_oauth is rejected with 400",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The update path accepts last_user_credential too, under the same rule as create: refused for a client that is not per_user_oauth.",
+                  "pm.test('last_user_credential on a client that is not per_user_oauth is a 400', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.eql(400);",
+                  "  pm.expect(pm.response.text()).to.include('can only be enabled for the per_user_oauth auth type');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"last_user_credential\": \"enabled\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/mcp/client/{{pudUpdateProbeId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "mcp",
+                "client",
+                "{{pudUpdateProbeId}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] PUT /api/mcp/client/{id} · an unknown last_user_credential value is rejected with 400",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// last_user_credential takes inherit, enabled or disabled: anything else, the earlier boolean form included, is refused.",
+                  "pm.test('an unknown last_user_credential value is a 400', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.eql(400);",
+                  "  pm.expect(pm.response.text()).to.include('invalid last_user_credential');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"last_user_credential\": \"on\"\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/api/mcp/client/{{pudUpdateProbeId}}",

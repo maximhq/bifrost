@@ -4505,6 +4505,33 @@ func TestMigrationAddMCPOAuthReturnURLColumns(t *testing.T) {
 	assert.True(t, allowlist == nil || *allowlist == "", "no origin is allowed until one is listed")
 }
 
+// TestMigrationAddMCPLastUserCredentialColumns: the columns are added, twice
+// over without error, and existing rows read as inherit, off and never signed in.
+func TestMigrationAddMCPLastUserCredentialColumns(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("CREATE TABLE config_mcp_clients (id INTEGER PRIMARY KEY, client_id VARCHAR(255))").Error)
+	require.NoError(t, db.Exec("CREATE TABLE config_client (id INTEGER PRIMARY KEY)").Error)
+	require.NoError(t, db.Exec("CREATE TABLE mcp_oauth_tokens (id VARCHAR(255) PRIMARY KEY, auth_mode VARCHAR(20))").Error)
+	require.NoError(t, db.Exec("INSERT INTO config_mcp_clients (id, client_id) VALUES (1, 'existing')").Error)
+	require.NoError(t, db.Exec("INSERT INTO config_client (id) VALUES (1)").Error)
+	require.NoError(t, db.Exec("INSERT INTO mcp_oauth_tokens (id, auth_mode) VALUES ('existing', 'vk')").Error)
+	for range 2 {
+		require.NoError(t, migrationAddMCPLastUserCredentialColumns(context.Background(), db, testMigrationLogger))
+	}
+	require.True(t, db.Migrator().HasColumn(&tables.TableMCPClient{}, "last_user_credential"))
+	require.True(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, "mcp_last_user_credential"))
+	require.True(t, db.Migrator().HasColumn(&tables.TableMCPOauthToken{}, "signed_in_at"))
+	require.True(t, db.Migrator().HasColumn(&tables.TableMCPOauthToken{}, "stood_in_at"))
+	var inheriting, globalOff, unmarked int64
+	require.NoError(t, db.Raw("SELECT COUNT(*) FROM config_mcp_clients WHERE client_id = 'existing' AND COALESCE(last_user_credential, '') = ''").Scan(&inheriting).Error)
+	assert.EqualValues(t, 1, inheriting, "an existing client inherits the global setting")
+	require.NoError(t, db.Raw("SELECT COUNT(*) FROM config_client WHERE COALESCE(mcp_last_user_credential, 0) = 0").Scan(&globalOff).Error)
+	assert.EqualValues(t, 1, globalOff, "the global setting starts off")
+	require.NoError(t, db.Raw("SELECT COUNT(*) FROM mcp_oauth_tokens WHERE id = 'existing' AND signed_in_at IS NULL AND stood_in_at IS NULL").Scan(&unmarked).Error)
+	assert.EqualValues(t, 1, unmarked)
+}
+
 // TestMigrationAddMCPOauthFlowOriginColumnBoundsLockWait pins that on postgres the migration
 // gives up on a held mcp_oauth_flows lock (lock_not_available, which the startup retry handles)
 // instead of queueing every OAuth callback behind it.

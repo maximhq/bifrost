@@ -3714,3 +3714,175 @@ func TestAddMCPClient_WithPerUserDiscoveryKeepsNothingFromVerification(t *testin
 		assert.Empty(t, recorder.added)
 	})
 }
+
+// lastUserCredentialClient is a verified per_user_oauth client for the last_user_credential tests.
+func lastUserCredentialClient(id, name string, flag schemas.MCPLastUserCredential) *schemas.MCPClientConfig {
+	return &schemas.MCPClientConfig{
+		ID: id, Name: name, ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar("http://upstream.invalid/mcp"), AuthType: schemas.MCPAuthTypePerUserOauth,
+		OauthConfigID: schemas.Ptr("oauth-" + name), ToolsToExecute: []string{"*"}, LastUserCredential: flag,
+	}
+}
+
+// createLastUserCredentialClient stores client with the OAuth registration it names.
+func createLastUserCredentialClient(t *testing.T, store configstore.ConfigStore, client *schemas.MCPClientConfig) {
+	t.Helper()
+	require.NoError(t, store.CreateOauthConfig(context.Background(), &configtables.TableOauthConfig{
+		ID: *client.OauthConfigID, ClientID: schemas.NewSecretVar("bifrost"), TokenURL: "http://127.0.0.1:1/token",
+		AuthorizeURL: "https://idp.example/authorize", RedirectURI: "http://localhost/api/oauth/callback", Status: "authorized",
+	}))
+	require.NoError(t, store.CreateMCPClientConfig(context.Background(), client))
+}
+
+// TestGetMCPClients_ACallersSignInStandsInForADeadAdminCredential: a
+// per_user_oauth client whose admin credential is dead is listed needs_reauth,
+// unless last_user_credential is on for it (its own setting, or the global one
+// it inherits) and an active caller sign-in is recorded as its stand-in. The
+// response then names that sign-in.
+func TestGetMCPClients_ACallersSignInStandsInForADeadAdminCredential(t *testing.T) {
+	ctx := context.Background()
+	enabled, disabled, inherit := schemas.MCPLastUserCredentialEnabled, schemas.MCPLastUserCredentialDisabled, schemas.MCPLastUserCredentialInherit
+	standIn := lastUserCredentialClient("client-standin", "standin", enabled)
+	unrecorded := lastUserCredentialClient("client-unrecorded", "unrecorded", enabled)
+	deadSignIn := lastUserCredentialClient("client-dead", "dead", enabled)
+	off := lastUserCredentialClient("client-off", "off", disabled)
+	inheriting := lastUserCredentialClient("client-inherit", "inherit", inherit)
+	clients := []*schemas.MCPClientConfig{standIn, unrecorded, deadSignIn, off, inheriting}
+	h, _ := newVerificationHandler(t, newVerificationRuntime(t, clients...))
+	store := h.store.ConfigStore
+	usedAt := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
+	for _, client := range clients {
+		createLastUserCredentialClient(t, store, client)
+		require.NoError(t, store.CreateOauthToken(ctx, &configtables.TableMCPOauthToken{
+			ID: "admin-" + client.ID, AuthMode: "admin", MCPClientID: client.ID, OauthConfigID: *client.OauthConfigID,
+			AccessToken: "dead", TokenType: "Bearer", Status: "needs_reauth",
+		}))
+		// Every client has a caller's sign-in; all but one are recorded as the stand-in.
+		status := "active"
+		if client == deadSignIn {
+			status = "needs_reauth"
+		}
+		require.NoError(t, store.CreateOauthToken(ctx, &configtables.TableMCPOauthToken{
+			ID: "vk-" + client.ID, AuthMode: "vk", VirtualKeyID: schemas.Ptr("vk-1"), MCPClientID: client.ID, OauthConfigID: *client.OauthConfigID,
+			AccessToken: "caller", TokenType: "Bearer", Status: status,
+		}))
+		if client != unrecorded {
+			require.NoError(t, store.SetOauthStandInToken(ctx, client.ID, "vk-"+client.ID, usedAt))
+		}
+	}
+
+	list := func() map[string]MCPClientResponse {
+		status, body := doMCPRequest(t, h.getMCPClients, fasthttp.MethodGet, "", "", false)
+		require.Equal(t, fasthttp.StatusOK, status, body)
+		var parsed struct {
+			Clients []MCPClientResponse `json:"clients"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(body), &parsed), body)
+		listed := map[string]MCPClientResponse{}
+		for _, client := range parsed.Clients {
+			listed[client.Config.ID] = client
+		}
+		require.Len(t, listed, len(clients), body)
+		return listed
+	}
+
+	h.store.ClientConfig = &configstore.ClientConfig{MCPLastUserCredential: false}
+	listed := list()
+	// The fixture has no upstream to check, so the runtime state passes through as it is.
+	assert.NotEqual(t, schemas.MCPConnectionStateNeedsReauth, listed[standIn.ID].State, "a caller's sign-in stands in")
+	inUse := listed[standIn.ID].LastUserCredentialInUse
+	require.NotNil(t, inUse)
+	assert.Equal(t, "vk", inUse.AuthMode)
+	require.NotNil(t, inUse.VirtualKey)
+	assert.Equal(t, "vk-1", inUse.VirtualKey.ID)
+	assert.Equal(t, usedAt.Format(time.RFC3339), inUse.UsedAt)
+	assert.NotNil(t, inUse.SignedInAt)
+	assert.Equal(t, enabled, listed[standIn.ID].Config.LastUserCredential)
+	for _, tc := range []struct {
+		client *schemas.MCPClientConfig
+		why    string
+	}{
+		{unrecorded, "a sign-in that was never used to refresh is not a stand-in"},
+		{deadSignIn, "the recorded sign-in is no longer active"},
+		{off, "the setting is disabled for the client"},
+		{inheriting, "the client inherits a global setting that is off"},
+	} {
+		assert.Equal(t, schemas.MCPConnectionStateNeedsReauth, listed[tc.client.ID].State, tc.why)
+		assert.Nil(t, listed[tc.client.ID].LastUserCredentialInUse, tc.why)
+	}
+
+	// The global setting turns it on for the client that inherits, and only for it.
+	h.store.ClientConfig = &configstore.ClientConfig{MCPLastUserCredential: true}
+	listed = list()
+	assert.NotEqual(t, schemas.MCPConnectionStateNeedsReauth, listed[inheriting.ID].State)
+	assert.NotNil(t, listed[inheriting.ID].LastUserCredentialInUse)
+	assert.Equal(t, schemas.MCPConnectionStateNeedsReauth, listed[off.ID].State, "disabled overrides the global setting")
+	assert.Nil(t, listed[off.ID].LastUserCredentialInUse)
+}
+
+// TestUpdateMCPClient_LastUserCredential: an update sets the override and
+// clears it with "inherit", one that leaves it out keeps the stored value, an
+// unknown value is refused, and so is enabling it off per_user_oauth.
+func TestUpdateMCPClient_LastUserCredential(t *testing.T) {
+	ctx := context.Background()
+	oauthClient := lastUserCredentialClient("client-notes", "notes", schemas.MCPLastUserCredentialInherit)
+	headersClient := headersNotesClient()
+	headersClient.ID, headersClient.Name = "client-wiki", "wiki"
+	h, _ := newVerificationHandler(t, newVerificationRuntime(t, oauthClient, headersClient))
+	createLastUserCredentialClient(t, h.store.ConfigStore, oauthClient)
+	require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, headersClient))
+	h.store.MCPConfig = &schemas.MCPConfig{ClientConfigs: []*schemas.MCPClientConfig{oauthClient, headersClient}}
+	stored := func(id string) schemas.MCPLastUserCredential {
+		config, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, id)
+		require.NoError(t, err)
+		return config.LastUserCredential
+	}
+	put := func(id, body string) (int, string) {
+		status, resp := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, body, id, false)
+		// The fixture's manager is a stub: mirror the write into the management copy, as the server's does.
+		for _, client := range h.store.MCPConfig.ClientConfigs {
+			client.LastUserCredential = stored(client.ID)
+		}
+		return status, resp
+	}
+
+	status, body := put(oauthClient.ID, `{"last_user_credential":"enabled"}`)
+	require.Equal(t, fasthttp.StatusOK, status, body)
+	assert.Equal(t, schemas.MCPLastUserCredentialEnabled, stored(oauthClient.ID))
+
+	status, body = put(oauthClient.ID, `{"description":"team notes"}`)
+	require.Equal(t, fasthttp.StatusOK, status, body)
+	assert.Equal(t, schemas.MCPLastUserCredentialEnabled, stored(oauthClient.ID), "an update that leaves it out keeps it")
+
+	status, body = put(oauthClient.ID, `{"last_user_credential":"disabled"}`)
+	require.Equal(t, fasthttp.StatusOK, status, body)
+	assert.Equal(t, schemas.MCPLastUserCredentialDisabled, stored(oauthClient.ID))
+
+	status, body = put(oauthClient.ID, `{"last_user_credential":"inherit"}`)
+	require.Equal(t, fasthttp.StatusOK, status, body)
+	assert.Equal(t, schemas.MCPLastUserCredentialInherit, stored(oauthClient.ID), "inherit clears the override")
+
+	status, body = put(oauthClient.ID, `{"last_user_credential":"on"}`)
+	require.Equal(t, fasthttp.StatusBadRequest, status, body)
+	assert.Contains(t, body, "invalid last_user_credential")
+
+	status, body = put(headersClient.ID, `{"last_user_credential":"enabled"}`)
+	require.Equal(t, fasthttp.StatusBadRequest, status, body)
+	assert.Contains(t, body, "last_user_credential can only be enabled for the per_user_oauth auth type")
+	assert.Equal(t, schemas.MCPLastUserCredentialInherit, stored(headersClient.ID))
+
+	status, body = put(headersClient.ID, `{"last_user_credential":"disabled"}`)
+	require.Equal(t, fasthttp.StatusOK, status, body)
+	assert.Equal(t, schemas.MCPLastUserCredentialDisabled, stored(headersClient.ID), "disabling it is accepted on any auth type")
+}
+
+// TestAddMCPClient_RefusesLastUserCredentialOffPerUserOAuth: create applies the same rule, before anything is dialed.
+func TestAddMCPClient_RefusesLastUserCredentialOffPerUserOAuth(t *testing.T) {
+	h, _ := newVerificationHandler(t, newVerificationRuntime(t))
+	for _, authType := range []string{"headers", "oauth"} {
+		status, body := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost,
+			`{"name":"wiki","connection_type":"http","connection_string":"http://upstream.invalid/mcp","auth_type":"`+authType+`","tools_to_execute":["*"],"last_user_credential":"enabled"}`, "", false)
+		require.Equal(t, fasthttp.StatusBadRequest, status, authType+": "+body)
+		assert.Contains(t, body, "last_user_credential can only be enabled for the per_user_oauth auth type", authType)
+	}
+}

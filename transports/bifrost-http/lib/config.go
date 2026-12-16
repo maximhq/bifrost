@@ -898,6 +898,7 @@ var DefaultClientConfig = configstore.ClientConfig{
 	MCPToolExecutionTimeout:         30,
 	MCPCodeModeBindingLevel:         string(schemas.CodeModeBindingLevelServer),
 	MCPEnableTempTokenAuth:          false,
+	MCPLastUserCredential:           false,
 	HideDeletedVirtualKeysInFilters: false,
 	DeleteExpiredVirtualKeys:        false,
 	EnforceVKObjectOwnership:        true,
@@ -2800,8 +2801,18 @@ func loadMCPConfig(ctx context.Context, config *Config, configData *ConfigData) 
 			}
 			// Refused before anything is written: storing the flag on a client it
 			// cannot apply to would also apply what turning it on deletes.
-			if err := mcp.ValidatePerUserDiscovery(c); err != nil {
-				logger.Error("skipping MCP client config %q from config file: %v; an existing client keeps its stored configuration", c.Name, err)
+			flagErr := c.ServerTypeOnSlug.Validate()
+			if flagErr == nil {
+				flagErr = c.LastUserCredential.Validate()
+			}
+			if flagErr == nil {
+				flagErr = mcp.ValidatePerUserDiscovery(c)
+			}
+			if flagErr == nil {
+				flagErr = mcp.ValidateLastUserCredential(c)
+			}
+			if flagErr != nil {
+				logger.Error("skipping MCP client config %q from config file: %v; an existing client keeps its stored configuration", c.Name, flagErr)
 				configData.rejectMCPClient(c)
 				continue
 			}
@@ -2917,12 +2928,17 @@ func unresolvedClientCredential(cc *schemas.MCPClientCredentialsConfig) string {
 // the flag on a client it cannot apply to, which then fails to load at every
 // boot. An unset flag stays valid: it keeps or clears the stored value.
 func pinnedPerUserDiscoveryError(fileClient, existing *schemas.MCPClientConfig) error {
-	return mcp.ValidatePerUserDiscovery(&schemas.MCPClientConfig{
-		Name:             fileClient.Name,
-		AuthType:         existing.AuthType,
-		ConnectionType:   existing.ConnectionType,
-		PerUserDiscovery: fileClient.PerUserDiscovery,
-	})
+	pinned := &schemas.MCPClientConfig{
+		Name:               fileClient.Name,
+		AuthType:           existing.AuthType,
+		ConnectionType:     existing.ConnectionType,
+		PerUserDiscovery:   fileClient.PerUserDiscovery,
+		LastUserCredential: fileClient.LastUserCredential,
+	}
+	if err := mcp.ValidatePerUserDiscovery(pinned); err != nil {
+		return err
+	}
+	return mcp.ValidateLastUserCredential(pinned)
 }
 
 // pinMCPClientImmutableFields rewrites a file-declared client so that fields
@@ -3327,6 +3343,7 @@ func applyMCPClientPinnedStateToRow(row *configstoreTables.TableMCPClient, clien
 	row.PromptsToExpose = clientConfig.PromptsToExpose
 	row.ResourcesToExpose = clientConfig.ResourcesToExpose
 	row.PerUserDiscovery = clientConfig.PerUserDiscovery
+	row.LastUserCredential = clientConfig.LastUserCredential
 }
 
 // mcpClientPerUserDiscoveryOn reports whether c has per_user_discovery on.
@@ -3679,6 +3696,7 @@ func mcpClientConfigToTable(clientConfig *schemas.MCPClientConfig) (configstoreT
 		EndpointSlug:           clientConfig.EndpointSlug,
 		IsCodeModeClient:       clientConfig.IsCodeModeClient,
 		ServerTypeOnSlug:       clientConfig.ServerTypeOnSlug,
+		LastUserCredential:     clientConfig.LastUserCredential,
 		ConnectionType:         string(clientConfig.ConnectionType),
 		ConnectionString:       clientConfig.ConnectionString,
 		StdioConfig:            clientConfig.StdioConfig,
@@ -10766,6 +10784,7 @@ func (c *Config) UpdateMCPClient(ctx context.Context, id string, updatedConfig *
 	if updatedConfig.PerUserDiscovery != nil {
 		c.MCPConfig.ClientConfigs[configIndex].PerUserDiscovery = updatedConfig.PerUserDiscovery
 	}
+	c.MCPConfig.ClientConfigs[configIndex].LastUserCredential = updatedConfig.LastUserCredential
 	c.MCPConfig.ClientConfigs[configIndex].ToolSyncInterval = updatedConfig.ToolSyncInterval
 	c.MCPConfig.ClientConfigs[configIndex].MaxProtocolVersion = updatedConfig.MaxProtocolVersion
 	c.MCPConfig.ClientConfigs[configIndex].ToolExecutionTimeout = updatedConfig.ToolExecutionTimeout

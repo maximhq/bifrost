@@ -1952,6 +1952,28 @@ func TestUpdateClient_OpenAPI_RejectsInvalidReplacementConfig(t *testing.T) {
 	m.mu.RUnlock()
 }
 
+// TestUpdateClient_RejectsUnknownInheritableSetting: an unknown server_type_on_slug or
+// last_user_credential from a Go SDK caller is refused and the stored config is kept.
+func TestUpdateClient_RejectsUnknownInheritableSetting(t *testing.T) {
+	stub := &stubOpenAPIFactory{}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, nil, &MockLogger{}, nil)
+	config := newOpenAPITestConfig("petstore", "listPets")
+	require.NoError(t, m.AddClient(context.Background(), config))
+	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+
+	slug := newOpenAPITestConfig("petstore", "listPets")
+	slug.ServerTypeOnSlug = "on"
+	require.ErrorContains(t, m.UpdateClient(config.ID, slug), `invalid server_type_on_slug "on"`)
+	credential := newOpenAPITestConfig("petstore", "listPets")
+	credential.LastUserCredential = "on"
+	require.ErrorContains(t, m.UpdateClient(config.ID, credential), `invalid last_user_credential "on"`)
+
+	m.mu.RLock()
+	assert.Equal(t, schemas.MCPServerTypeOnSlugInherit, m.clientMap[config.ID].ExecutionConfig.ServerTypeOnSlug)
+	assert.Equal(t, schemas.MCPLastUserCredentialInherit, m.clientMap[config.ID].ExecutionConfig.LastUserCredential)
+	m.mu.RUnlock()
+}
+
 // TestUpdateClient_OpenAPI_ConfigMutatedInPlaceStillRebuilds: the manager keeps
 // its own copy of openapi_config, so a caller that edits the struct it passed
 // earlier and sends it again still triggers a rebuild.
@@ -3028,4 +3050,47 @@ func TestPerCallConnection_SendsParamHeadersAtModernProtocol(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestUpdateClient_LastUserCredential: an edit replaces the running client's
+// setting, inherit included, and enabling it is refused off per_user_oauth.
+func TestUpdateClient_LastUserCredential(t *testing.T) {
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+	defer m.checkerManager.StopAll()
+
+	config := newVerifiedClientConfig("client", schemas.MCPAuthTypePerUserOauth, map[string]schemas.ChatTool{})
+	config.LastUserCredential = schemas.MCPLastUserCredentialEnabled
+	m.mu.Lock()
+	m.clientMap[config.ID] = &schemas.MCPClientState{
+		Name:            config.Name,
+		ExecutionConfig: config,
+		State:           schemas.MCPConnectionStateHealthy,
+		ConnectionInfo:  &schemas.MCPClientConnectionInfo{Type: config.ConnectionType},
+	}
+	m.mu.Unlock()
+	lastUserCredential := func() schemas.MCPLastUserCredential {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		return m.clientMap[config.ID].ExecutionConfig.LastUserCredential
+	}
+
+	for _, mode := range []schemas.MCPLastUserCredential{schemas.MCPLastUserCredentialDisabled, schemas.MCPLastUserCredentialInherit, schemas.MCPLastUserCredentialEnabled} {
+		edit := *config
+		edit.LastUserCredential = mode
+		require.NoError(t, m.UpdateClient(config.ID, &edit))
+		assert.Equal(t, mode, lastUserCredential())
+	}
+
+	headers := newVerifiedClientConfig("headersclient", schemas.MCPAuthTypeHeaders, map[string]schemas.ChatTool{})
+	m.mu.Lock()
+	m.clientMap[headers.ID] = &schemas.MCPClientState{Name: headers.Name, ExecutionConfig: headers, State: schemas.MCPConnectionStateHealthy}
+	m.mu.Unlock()
+	on := *headers
+	on.LastUserCredential = schemas.MCPLastUserCredentialEnabled
+	err := m.UpdateClient(headers.ID, &on)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "last_user_credential can only be enabled for the per_user_oauth auth type")
+	off := *headers
+	off.LastUserCredential = schemas.MCPLastUserCredentialDisabled
+	require.NoError(t, m.UpdateClient(headers.ID, &off), "disabling it is accepted on any auth type")
 }

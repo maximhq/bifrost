@@ -42,6 +42,7 @@ const emptyForm: CreateMCPClientRequest = {
 	endpoint_slug: "",
 	is_code_mode_client: false,
 	server_type_on_slug: "inherit",
+	last_user_credential: "inherit",
 	is_ping_available: true,
 	connection_type: "http",
 	connection_string: emptySecretVar,

@@ -7609,6 +7609,50 @@ func TestUpdateMCPClientConfig_KeepsPerUserDiscoveryWhenUnset(t *testing.T) {
 	assert.Equal(t, schemas.Ptr(false), stored(), "an update can turn the flag off")
 }
 
+// TestUpdateMCPClientConfig_LastUserCredential: the setting is stored on create
+// and replaced by an update, inherit included; the global one round-trips too.
+func TestUpdateMCPClientConfig_LastUserCredential(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
+		ID:                 "luc-client",
+		Name:               "luc_client",
+		ConnectionType:     schemas.MCPConnectionTypeHTTP,
+		ConnectionString:   schemas.NewSecretVar("https://example.invalid/mcp"),
+		AuthType:           schemas.MCPAuthTypePerUserOauth,
+		LastUserCredential: schemas.MCPLastUserCredentialEnabled,
+	}))
+	stored := func() schemas.MCPLastUserCredential {
+		row, err := store.GetMCPClientByID(ctx, "luc-client")
+		require.NoError(t, err)
+		return row.LastUserCredential
+	}
+	require.Equal(t, schemas.MCPLastUserCredentialEnabled, stored(), "fixture check: created enabled")
+	config, err := store.GetMCPClientConfigByID(ctx, "luc-client")
+	require.NoError(t, err)
+	assert.Equal(t, schemas.MCPLastUserCredentialEnabled, config.LastUserCredential, "the setting reads back on the client config")
+
+	row, err := store.GetMCPClientByID(ctx, "luc-client")
+	require.NoError(t, err)
+	for _, mode := range []schemas.MCPLastUserCredential{schemas.MCPLastUserCredentialDisabled, schemas.MCPLastUserCredentialInherit, schemas.MCPLastUserCredentialEnabled} {
+		row.LastUserCredential = mode
+		require.NoError(t, store.UpdateMCPClientConfig(ctx, "luc-client", row))
+		assert.Equal(t, mode, stored())
+	}
+
+	clientConfig, err := store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	if clientConfig == nil {
+		clientConfig = &ClientConfig{}
+	}
+	require.False(t, clientConfig.MCPLastUserCredential, "fixture check: the global setting starts off")
+	clientConfig.MCPLastUserCredential = true
+	require.NoError(t, store.UpdateClientConfig(ctx, clientConfig))
+	clientConfig, err = store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	assert.True(t, clientConfig.MCPLastUserCredential)
+}
+
 // TestMCPClientConfig_PerUserHeaderKeysAreLowercased: per-user header keys are
 // lowercased on create and update, and a row stored with mixed case reads back
 // lowercase, so a submitted credential always matches the key it was asked for.

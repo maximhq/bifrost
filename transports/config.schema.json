@@ -479,6 +479,11 @@
           },
           "description": "Origins (scheme://host[:port], no path) an MCP OAuth callback may send the browser back to. A request that starts an MCP OAuth sign-in may carry a return_url; when its origin is listed here, the callback redirects there with status and error appended instead of showing a Bifrost page. Entries must use https unless the host is localhost. Empty refuses every absolute return_url; a return_url that is a dashboard path under /workspace/ needs no entry."
         },
+        "mcp_last_user_credential": {
+          "type": "boolean",
+          "description": "Default for the last_user_credential setting of MCP clients that inherit it. When true, a per_user_oauth client whose admin credential needs re-authorization keeps refreshing its tool list with the token of the caller who signed in most recently. A client's own last_user_credential overrides it.",
+          "default": false
+        },
         "mcp_enable_temp_token_auth": {
           "type": "boolean",
           "description": "When true, Bifrost mints and accepts scoped temp tokens for MCP per-user OAuth and per-user-headers auth pages so anonymous browser visitors can complete the flow without a dashboard session. User-mode flows are never minted regardless of this setting \u2014 they always require SSO login.",
@@ -11722,6 +11727,16 @@
           "description": "Only valid for per-user auth types (per_user_oauth, per_user_headers, token_exchange), and not for openapi clients: when true, each caller's discovery (its tools, prompts, resources and the server's instructions) is made with its own credential and kept per (auth mode, identity, client), and the client stores no admin credential and does no admin discovery. When false, every caller is served the discovery made with the admin credential. Turning it on deletes the stored admin credential and discovery; turning it off deletes every caller's discovery, and the client goes back to pending verification until an admin verifies it again.",
           "default": false
         },
+        "last_user_credential": {
+          "type": "string",
+          "enum": [
+            "inherit",
+            "enabled",
+            "disabled"
+          ],
+          "default": "inherit",
+          "description": "Whether the tool list of a per_user_oauth client is refreshed with the token of the caller who signed in most recently while the admin credential needs re-authorization. 'inherit' follows client.mcp_last_user_credential; 'enabled' or 'disabled' overrides it for this client. 'enabled' is only valid for the per_user_oauth auth type. It has no effect with per_user_discovery on, which keeps no admin credential."
+        },
         "tool_pricing": {
           "type": "object",
           "description": "Tool pricing map (tool name to cost per execution)",
@@ -12008,6 +12023,29 @@
                 "not": {
                   "const": "openapi"
                 }
+              }
+            }
+          }
+        },
+        {
+          "$comment": "last_user_credential stands a caller's sign-in in for the admin discovery credential, which only per_user_oauth keeps.",
+          "if": {
+            "properties": {
+              "last_user_credential": {
+                "const": "enabled"
+              }
+            },
+            "required": [
+              "last_user_credential"
+            ]
+          },
+          "then": {
+            "required": [
+              "auth_type"
+            ],
+            "properties": {
+              "auth_type": {
+                "const": "per_user_oauth"
               }
             }
           }

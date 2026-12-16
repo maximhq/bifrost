@@ -1129,6 +1129,11 @@
               "description": "When true, Bifrost mints and accepts scoped temp tokens for MCP per-user OAuth auth pages.",
               "default": false
             },
+            "mcpLastUserCredential": {
+              "type": "boolean",
+              "description": "Default for MCP clients whose lastUserCredential is 'inherit'. When true, a per_user_oauth client whose admin credential needs re-authorization keeps refreshing its tool list with the token of the caller who signed in most recently.",
+              "default": false
+            },
             "routingChainMaxDepth": {
               "type": "integer",
               "minimum": 1,
@@ -10170,6 +10175,12 @@
           "enum": ["inherit", "enabled", "disabled"],
           "description": "Code mode for this client on its own /mcp/<slug> endpoint. 'inherit' follows isCodeModeClient; 'enabled' or 'disabled' overrides it there only. /mcp, Virtual MCPs and LLM requests always follow isCodeModeClient. Renders into server_type_on_slug."
         },
+        "lastUserCredential": {
+          "type": "string",
+          "enum": ["inherit", "enabled", "disabled"],
+          "default": "inherit",
+          "description": "Whether a per_user_oauth client's tool list is refreshed with the token of the caller who signed in most recently while the admin credential needs re-authorization. 'inherit' follows bifrost.client.mcpLastUserCredential; 'enabled' or 'disabled' overrides it for this client. 'enabled' is only valid for authType per_user_oauth."
+        },
         "connectionType": {
           "type": "string",
           "enum": ["stdio", "websocket", "http", "sse", "openapi"],
@@ -10919,6 +10930,37 @@
           }
         },
         {
+          "$comment": "lastUserCredential stands a caller's sign-in in for the admin discovery credential, which only per_user_oauth keeps.",
+          "if": {
+            "properties": {
+              "lastUserCredential": {
+                "const": "enabled"
+              }
+            },
+            "required": ["lastUserCredential"]
+          },
+          "then": {
+            "anyOf": [
+              {
+                "required": ["authType"],
+                "properties": {
+                  "authType": {
+                    "const": "per_user_oauth"
+                  }
+                }
+              },
+              {
+                "required": ["auth_type"],
+                "properties": {
+                  "auth_type": {
+                    "const": "per_user_oauth"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
           "$comment": "perUserDiscovery needs a per-user auth type, and openapi clients take their tools from the document.",
           "if": {
             "properties": {
@@ -10929,17 +10971,31 @@
             "required": ["perUserDiscovery"]
           },
           "then": {
-            "required": ["authType"],
             "properties": {
-              "authType": {
-                "enum": ["per_user_oauth", "per_user_headers", "token_exchange"]
-              },
               "connectionType": {
                 "not": {
                   "const": "openapi"
                 }
               }
-            }
+            },
+            "anyOf": [
+              {
+                "required": ["authType"],
+                "properties": {
+                  "authType": {
+                    "enum": ["per_user_oauth", "per_user_headers", "token_exchange"]
+                  }
+                }
+              },
+              {
+                "required": ["auth_type"],
+                "properties": {
+                  "auth_type": {
+                    "enum": ["per_user_oauth", "per_user_headers", "token_exchange"]
+                  }
+                }
+              }
+            ]
           }
         }
       ]
