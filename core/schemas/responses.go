@@ -289,6 +289,7 @@ type BifrostResponsesResponse struct {
 	ProviderExtraFields  map[string]interface{}              `json:"provider_extra_fields,omitempty"`
 	InputTransformations *[]InputTransformation              `json:"input_transformations,omitempty"`
 	ProviderJob          *BifrostPassthroughJob              `json:"-"` // a stored run (Gemini Interaction) this response reports on, settled once by job accounting
+	ToolContext          *ResponsesToolContext               `json:"-"` // a background response's request tool context, kept for its run's settlement
 
 	// Perplexity-specific fields
 	SearchResults []SearchResult `json:"search_results,omitempty"`

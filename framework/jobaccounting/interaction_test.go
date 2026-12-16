@@ -388,3 +388,43 @@ func TestInteractionSettler_SettlesOpenAIBackgroundRuns(t *testing.T) {
 	assert.True(t, settlement.Priced)
 	assert.InDelta(t, runCost(1000, 50), settlement.Cost, 1e-12)
 }
+
+// A background run's container sessions and image tool model are decided by its request, which the create
+// saved on the job row, and its output, which the final read carries. Settlement combines the two so the
+// run is priced the way a synchronous response is. The read's own usage is left as it was.
+func TestInteractionSettle_PricesServerToolsFromTheCreatesContext(t *testing.T) {
+	params, err := MarshalInteractionParams(InteractionJobParams{ToolContext: &schemas.ResponsesToolContext{
+		CodeAuto: true, CodeTier: "4g", ImageGenModel: "gpt-image-1-mini",
+	}})
+	require.NoError(t, err)
+	job := &cstables.TableProviderJob{Kind: cstables.ProviderJobKindInteraction, Provider: string(schemas.OpenAI), JobID: "resp_bg", Model: deepResearch, Endpoint: "/v1/responses/resp_bg", Params: params}
+
+	run := finishedRun("resp_bg", "completed", 1000, 50)
+	run.Usage.LLMUsage.ToolUsage = &schemas.ToolUsage{ImageGen: &schemas.ImageGenToolUsage{OutputTokens: 5000, TotalTokens: 5000}}
+	run.CreatedAt = 1
+	run.ToolCalls = []schemas.ResponsesMessage{{
+		Type: schemas.Ptr(schemas.ResponsesMessageTypeCodeInterpreterCall),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{
+			ResponsesCodeInterpreterToolCall: &schemas.ResponsesCodeInterpreterToolCall{ContainerID: "cntr_new"},
+		},
+	}}
+
+	s, err := NewInteractionSettler(nil).Settle(context.Background(), fakePricing{}, JobRequest{
+		Provider: schemas.OpenAI, ProviderJobID: run.ID, FallbackModel: deepResearch, Job: job,
+		Payload: InteractionPayload{Run: run, Model: deepResearch},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, s.Usage.ToolUsage)
+	assert.Equal(t, map[string]int{"4g": 1}, s.Usage.ToolUsage.ContainerSessions)
+	assert.Equal(t, "gpt-image-1-mini", s.Usage.ToolUsage.ImageGenModel)
+	assert.Nil(t, run.Usage.LLMUsage.ToolUsage.ContainerSessions, "the read's usage is not modified")
+	assert.Empty(t, run.Usage.LLMUsage.ToolUsage.ImageGenModel, "the read's usage is not modified")
+
+	// A run created before the context was kept settles as it did before.
+	old, err := NewInteractionSettler(nil).Settle(context.Background(), fakePricing{}, JobRequest{
+		Provider: schemas.OpenAI, ProviderJobID: run.ID, FallbackModel: deepResearch, Job: &cstables.TableProviderJob{Provider: string(schemas.OpenAI), JobID: "resp_bg"},
+		Payload: InteractionPayload{Run: run, Model: deepResearch},
+	})
+	require.NoError(t, err)
+	assert.Nil(t, old.Usage.ToolUsage.ContainerSessions)
+}
