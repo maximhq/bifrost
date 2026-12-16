@@ -3779,7 +3779,7 @@
                   },
                   "matview_refresh_timeout": {
                     "type": "string",
-                    "description": "Maximum time for a single materialized view refresh pass. Go duration string, min 30s, max 30m. Unset derives a budget from matview_refresh_interval (5x the interval, at least 5m). A refresh holds a pooled connection and a session advisory lock across every view, so without a bound one stuck refresh leaves the views permanently stale across all replicas.",
+                    "description": "Maximum time for a single materialized view refresh pass. Go duration string, min 30s, max 4h. Unset derives a budget from matview_refresh_interval (5x the interval, at least 5m). A refresh holds a pooled connection and a session advisory lock across every view, so without a bound one stuck refresh leaves the views permanently stale across all replicas.",
                     "pattern": "^[1-9][0-9]*(ns|us|\u00b5s|ms|s|m|h)$"
                   },
                   "matview_refresh_temp_file_limit": {
