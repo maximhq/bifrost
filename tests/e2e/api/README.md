@@ -659,7 +659,7 @@ newman run tests/e2e/api/collections/provider-harness.json \
   --environment "$free_only_dir/harness-environment.json"
 ```
 
-The policy starts at the next UTC midnight, so a fresh ledger admits nothing yet. A request that
+The fixture pins the policy start to 2099-01-01, so the ledger admits nothing on any run date. A request that
 passes every policy check is refused by the ledger with `free_only_allowance`, the same terminal
 refusal an exhausted allowance returns, and Responses consults the input-token counter first. Every
 case expects a `403` with a `free_only_*` code and checks the fixture received no inference request:

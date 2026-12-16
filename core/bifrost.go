@@ -5633,6 +5633,8 @@ func (bifrost *Bifrost) RunStreamPreHooks(ctx *schemas.BifrostContext, req *sche
 		// whatever they return: no hook may turn it into a served response.
 		refusal.PopulateExtraFields(preReq.RequestType, wsProvider, wsModel, wsModel)
 		_, _ = pipeline.RunPostLLMHooks(ctx, nil, refusal, preCount)
+		// No final chunk follows, so end the post-hook spans with their timing before the flush.
+		pipeline.FinalizeStreamingPostHookSpans(ctx)
 		drainAndAttachPluginLogs(ctx)
 		if traceID, ok := ctx.Value(schemas.BifrostContextKeyTraceID).(string); ok && strings.TrimSpace(traceID) != "" {
 			tracer.CompleteAndFlushTrace(strings.TrimSpace(traceID))

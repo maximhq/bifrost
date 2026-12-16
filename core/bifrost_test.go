@@ -13049,7 +13049,8 @@ func TestFreeOnlyLateRefusalRunsPostHooks(t *testing.T) {
 				account.SetKeysForProvider(provider, []schemas.Key{{ID: "test-key", Value: *schemas.NewSecretVar("test-key"), Models: schemas.WhiteList{"*"}, Weight: 1}})
 			}
 			plugin := &freeOnlyPostHookCounter{freeOnlyDispatchPlugin: freeOnlyDispatchPlugin{guard: &freeOnlyDispatchGuard{}, mutateProvider: schemas.OpenAI}}
-			client, err := Init(t.Context(), schemas.BifrostConfig{Account: account, Logger: NewDefaultLogger(schemas.LogLevelError), LLMPlugins: []schemas.LLMPlugin{plugin}})
+			tracer := &endedSpanTracer{spans: map[string]*endedSpan{}}
+			client, err := Init(t.Context(), schemas.BifrostConfig{Account: account, Logger: NewDefaultLogger(schemas.LogLevelError), Tracer: tracer, LLMPlugins: []schemas.LLMPlugin{plugin}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -13074,8 +13075,71 @@ func TestFreeOnlyLateRefusalRunsPostHooks(t *testing.T) {
 			if got := plugin.post.Load(); got != 1 {
 				t.Fatalf("post-hooks ran %d times after executed pre-hooks, want 1", got)
 			}
+			// A WebSocket stream's post-hook span must be finalized with its timing
+			// before the trace is flushed, not ended later by the pipeline release.
+			if name == "websocket" {
+				s := tracer.posthook(t)
+				if s.ends != 1 || s.status != schemas.SpanStatusOk || s.msg != "" || s.attrs[schemas.AttrPluginInvocations] != 1 {
+					t.Fatalf("post-hook span ended %d times with status %q %q and attributes %v, want one ok end with one invocation", s.ends, s.status, s.msg, s.attrs)
+				}
+			}
 		})
 	}
+}
+
+// endedSpanTracer records how each span ends.
+type endedSpanTracer struct {
+	schemas.NoOpTracer
+	mu    sync.Mutex
+	spans map[string]*endedSpan
+}
+
+type endedSpan struct {
+	name   string
+	ends   int
+	status schemas.SpanStatus
+	msg    string
+	attrs  map[string]any
+}
+
+func (t *endedSpanTracer) StartSpanID(_ context.Context, name string, _ schemas.SpanKind) (string, schemas.SpanHandle) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	id := fmt.Sprintf("span-%d", len(t.spans)+1)
+	t.spans[id] = &endedSpan{name: name, attrs: map[string]any{}}
+	return id, id
+}
+
+func (t *endedSpanTracer) StartSpan(ctx context.Context, name string, kind schemas.SpanKind) (context.Context, schemas.SpanHandle) {
+	id, h := t.StartSpanID(ctx, name, kind)
+	return context.WithValue(ctx, schemas.BifrostContextKeySpanID, id), h
+}
+
+func (t *endedSpanTracer) SetAttribute(h schemas.SpanHandle, key string, value any) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.spans[h.(string)].attrs[key] = value
+}
+
+func (t *endedSpanTracer) EndSpan(h schemas.SpanHandle, status schemas.SpanStatus, msg string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s := t.spans[h.(string)]
+	s.ends++
+	s.status, s.msg = status, msg
+}
+
+func (t *endedSpanTracer) posthook(tb testing.TB) endedSpan {
+	tb.Helper()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, s := range t.spans {
+		if strings.HasSuffix(s.name, ".posthook") {
+			return *s
+		}
+	}
+	tb.Fatal("no post-hook span recorded")
+	return endedSpan{}
 }
 
 // The policy is off by default: the route check must then cost no allocation

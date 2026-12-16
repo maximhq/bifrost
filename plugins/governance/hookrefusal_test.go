@@ -159,18 +159,26 @@ func TestTheAccessChecksAllowACredentialThatResolvedToNothing(t *testing.T) {
 	assertDecision(t, DecisionAllow, allowed)
 }
 
-// An explicitly requested spending guard must never be silently ignored.
+// An explicitly requested spending guard must never be silently ignored. Each
+// case sets every other attestation, so each refusal comes from its own check.
 func TestOpenAIFreeOnlyRequiresVerifiedEnrollment(t *testing.T) {
-	var config Config
-	require.NoError(t, json.Unmarshal([]byte(`{"openai_free_only":{"enrollment_verified":false}}`), &config))
-	base := refusalTestPlugin(t, nil)
-	// The live store lets InitFromStore get past its own preconditions, so the
-	// refusal below can only come from the enrollment check.
-	plugin, err := InitFromStore(t.Context(), &config, base.logger, base.store, nil, nil, nil, base.live)
-	if plugin != nil {
-		t.Cleanup(func() { _ = plugin.Cleanup() })
+	for _, tc := range []struct{ config, want string }{
+		{`{"enrollment_verified":false,"exclusive_organization_traffic":true}`, "free-only requires verified enrollment"},
+		{`{"enrollment_verified":true,"exclusive_organization_traffic":false}`, "free-only requires exclusive organization traffic"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			var config Config
+			require.NoError(t, json.Unmarshal([]byte(`{"openai_free_only":`+tc.config+`}`), &config))
+			base := refusalTestPlugin(t, nil)
+			// The live store lets InitFromStore get past its own preconditions, so the
+			// refusal below can only come from the attestation check.
+			plugin, err := InitFromStore(t.Context(), &config, base.logger, base.store, nil, nil, nil, base.live)
+			if plugin != nil {
+				t.Cleanup(func() { _ = plugin.Cleanup() })
+			}
+			require.ErrorContains(t, err, tc.want, "enabling free-only without the attestation must fail closed")
+		})
 	}
-	require.ErrorContains(t, err, "free-only requires verified enrollment", "enabling free-only without verified enrollment must fail closed")
 }
 
 // Free-only is enforced at dispatch, so the hook must hand the guard to every

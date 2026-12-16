@@ -35,8 +35,11 @@ type Config struct {
 }
 
 func (c Config) validate() error {
-	if !c.EnrollmentVerified || !c.ExclusiveTraffic {
-		return fmt.Errorf("free-only requires verified enrollment and exclusive organization traffic")
+	if !c.EnrollmentVerified {
+		return fmt.Errorf("free-only requires verified enrollment")
+	}
+	if !c.ExclusiveTraffic {
+		return fmt.Errorf("free-only requires exclusive organization traffic")
 	}
 	if strings.TrimSpace(c.OrganizationID) == "" || !filepath.IsAbs(c.DatabasePath) {
 		return fmt.Errorf("free-only requires organization_id and an absolute database_path")

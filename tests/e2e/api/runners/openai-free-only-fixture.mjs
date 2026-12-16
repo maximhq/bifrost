@@ -77,12 +77,12 @@ const proxy = createInterceptProxy({
 	},
 });
 
-// A ledger is created only before its start day, so a fresh gateway's policy starts at the next UTC
-// midnight and admits nothing yet: a request that passes every policy check is refused with
-// free_only_allowance, which is also what an exhausted allowance returns. Cases pin a key with
-// x-bf-api-key-id, because the identity check runs before the request checks.
-const start = new Date();
-start.setUTCHours(24, 0, 0, 0);
+// A ledger is created only before its start day. The fixture pins the start to a fixed far-future UTC
+// midnight, so the policy admits nothing yet however long the run takes or when it crosses midnight:
+// a request that passes every policy check is refused with free_only_allowance, which is also what
+// an exhausted allowance returns. Cases pin a key with x-bf-api-key-id, because the identity check
+// runs before the request checks.
+const start = "2099-01-01T00:00:00Z";
 const proxyConfig = { type: "http", url: `http://127.0.0.1:${port}`, ca_cert_pem: proxy.caPem };
 const config = {
 	// The harness runner unlocks /api with this token (its default) before a run.
@@ -116,7 +116,7 @@ const config = {
 				organization_id: "org-fixture",
 				allowed_key_ids: ["free-only-fixture-key"],
 				database_path: path.resolve(appDir, "openai-free-only.db"),
-				start_at_utc: start.toISOString().replace(".000Z", "Z"),
+				start_at_utc: start,
 				large_daily_tokens: 250000,
 				small_daily_tokens: 2500000,
 				max_output_tokens: 64,
