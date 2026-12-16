@@ -98,12 +98,12 @@ func TestListModelsWithoutAccessResolver(t *testing.T) {
 // Guards the wiring the fix depends on: a grant that names providers is what the server turns
 // into the published list, so this pins the shape the router's resolver must produce.
 func TestGrantedProvidersShapeMatchesWhatTheRouterPublishes(t *testing.T) {
-	permit := grant.NewPermit(grant.PermitVirtualKey, "vk-test", "Test VK", true, false, []schemas.ProviderPermit{
+	permit := grant.NewPermit(grant.PermitVirtualKey, "vk-test", "Test VK", true, false, grant.WithProviderPermits([]schemas.ProviderPermit{
 		{Provider: "openai", AllowedModels: []string{"gpt-4o"}},
 		// A provider granted no model at all is still asked: the fan-out decides who can
 		// serve the request, and the response is filtered per model afterwards.
 		{Provider: "anthropic"},
-	}, nil)
+	}))
 	access := grant.NewAccess([]schemas.Permit{permit}, "", nil, "", nil)
 
 	granted := access.GrantedProvidersForModel("")

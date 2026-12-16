@@ -1134,7 +1134,7 @@ func (p *GovernancePlugin) defaultAgentPermit(identity schemas.Identity, agentNa
 	if a, ok := p.live.Collections.Agents.Get(agentName); ok && a.Enabled && a.AllowByDefault {
 		allowedByDefault = append(allowedByDefault, agentName)
 	}
-	return grant.NewPermit("agent_default", "agent_default", "default agent access", true, false, nil, nil, grant.WithAgentPermits(allowedByDefault))
+	return grant.NewPermit("agent_default", "agent_default", "default agent access", true, false, grant.WithAgentPermits(allowedByDefault))
 }
 
 // responseSucceeded reports whether result counts as a successful request. A passthrough call

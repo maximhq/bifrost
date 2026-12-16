@@ -317,10 +317,10 @@ func TestElevenlabsProviderListingDoesNotSynthesizeCatalog(t *testing.T) {
 // Management catalog queries use the same catalog-backed model matcher as governance.
 func scribeCatalogAccess(catalog *modelcatalog.ModelCatalog, vk configtables.TableVirtualKey) schemas.Access {
 	config := vk.ProviderConfigs[0]
-	permit := grant.NewPermit(grant.PermitVirtualKey, vk.ID, vk.Name, true, false, []schemas.ProviderPermit{{
+	permit := grant.NewPermit(grant.PermitVirtualKey, vk.ID, vk.Name, true, false, grant.WithProviderPermits([]schemas.ProviderPermit{{
 		Provider: config.Provider, AllowedModels: config.AllowedModels,
 		BlacklistedModels: config.BlacklistedModels, KeyIDs: config.KeyIDs(),
-	}}, nil)
+	}}))
 	return grant.NewAccess([]schemas.Permit{permit}, "", nil, "", func(provider, model string, allowed []string) bool {
 		return catalog.IsModelAllowedForProvider(schemas.ModelProvider(provider), model, nil, nil, schemas.WhiteList(allowed))
 	})
@@ -505,12 +505,12 @@ func BenchmarkElevenlabsScribeDiscovery(b *testing.B) {
 // The listing hands the narrowing to whoever can answer what the request may reach, so the
 // providers it publishes are the ones that answer grants.
 func TestApplyListModelsProviderFilterDelegatesToTheModelsManager(t *testing.T) {
-	permit := grant.NewPermit(grant.PermitVirtualKey, "vk-test", "Test VK", true, false, []schemas.ProviderPermit{
+	permit := grant.NewPermit(grant.PermitVirtualKey, "vk-test", "Test VK", true, false, grant.WithProviderPermits([]schemas.ProviderPermit{
 		{Provider: "openai", AllowedModels: []string{"gpt-4o"}},
 		// A provider granted no model at all is still asked: the fan-out decides who can
 		// serve the request, and the response is filtered per model afterwards.
 		{Provider: "anthropic"},
-	}, nil)
+	}))
 	manager := &mockProviderManager{access: grant.NewAccess([]schemas.Permit{permit}, "", nil, "", nil)}
 	h := &CompletionHandler{accessResolver: manager}
 
