@@ -188,6 +188,35 @@ func BenchmarkGetModelsForProvider(b *testing.B) {
 	}
 }
 
+// Measure the recomputation on a cache miss with several vLLM deployments
+// among other providers' live entries.
+func BenchmarkComputeModelsForProvider_VLLM(b *testing.B) {
+	mc, _ := benchCatalog(b, 15, 50)
+	for i := range 15 {
+		provider := schemas.ModelProvider(fmt.Sprintf("provider%02d", i))
+		mc.UpsertLive(provider, "k1", false, []string{fmt.Sprintf("model-%02d-000-2024-08-06", i)})
+	}
+	keys := make([]schemas.Key, 8)
+	for i := range keys {
+		servedName := fmt.Sprintf("served-%d", i)
+		alias := fmt.Sprintf("alias-%d", i)
+		keys[i] = schemas.Key{
+			ID:            fmt.Sprintf("vllm-key-%d", i),
+			Models:        schemas.WhiteList{"*"},
+			Aliases:       schemas.KeyAliases{alias: {ModelID: servedName}},
+			VLLMKeyConfig: &schemas.VLLMKeyConfig{ModelName: servedName},
+		}
+		mc.UpsertLive(schemas.VLLM, keys[i].ID, false, []string{servedName, alias})
+		mc.UpsertLive(schemas.VLLM, keys[i].ID, true, []string{servedName, "other"})
+	}
+	mc.SetKeyConfigForProvider(schemas.VLLM, keys)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		_ = mc.computeModelsForProvider(schemas.VLLM)
+	}
+}
+
 // Explicit-list IsModelAllowedForProvider: allowedModels holds a specific set,
 // not ["*"]. bare-name direct match: option 1 resolves this without touching the
 // catalog at all.

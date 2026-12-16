@@ -443,9 +443,7 @@ func extractChatText(content *schemas.ChatMessageContent) string {
 // non-text blocks (images, files, audio) so mixed-modality prompts still feed
 // their text into complexity routing. It succeeds whenever at least one non-empty
 // text block is present; it returns false only when there is no usable text at
-// all. The analyzer self-gates on lexical signal, so a text-light turn with no
-// signal (e.g. "what's this?" beside an image) still yields no tier and falls
-// through to default routing.
+// all.
 func extractChatTextOnly(content *schemas.ChatMessageContent) (string, bool) {
 	if content == nil {
 		return "", false

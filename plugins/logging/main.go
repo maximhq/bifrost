@@ -844,8 +844,8 @@ func (p *LoggerPlugin) emitSettlementSpan(ctx context.Context, entry *logstore.L
 	setStr(schemas.AttrBifrostSelectedKeyName, entry.SelectedKeyName)
 	setStrPtr(schemas.AttrBifrostVirtualKeyID, entry.VirtualKeyID)
 	setStrPtr(schemas.AttrBifrostVirtualKeyName, entry.VirtualKeyName)
-	setStrPtr(schemas.AttrBifrostRoutingRuleID, entry.RoutingRuleID)
-	setStrPtr(schemas.AttrBifrostRoutingRuleName, entry.RoutingRuleName)
+	setStrPtr(schemas.AttrBifrostModelRouterID, entry.ModelRouterID)
+	setStrPtr(schemas.AttrBifrostModelRouterName, entry.ModelRouterName)
 	setStrPtr(schemas.AttrBifrostTeamID, entry.TeamID)
 	setStrPtr(schemas.AttrBifrostTeamName, entry.TeamName)
 	setStrPtr(schemas.AttrBifrostCustomerID, entry.CustomerID)
@@ -1277,8 +1277,6 @@ type LogMessage struct {
 	VirtualKeyID       string                             // Virtual key ID
 	VirtualKeyName     string                             // Virtual key name
 	RoutingEnginesUsed []string                           // List of routing engines used
-	RoutingRuleID      string                             // Routing rule ID
-	RoutingRuleName    string                             // Routing rule name
 	Timestamp          time.Time                          // Of the preHook/postHook call
 	Latency            int64                              // For latency updates
 	InitialData        *InitialLogData                    // For create operations
@@ -1428,6 +1426,7 @@ type LoggerPlugin struct {
 	writerConfig              logstore.WriterConfig          // Resolved async writer queue and batch settings
 	writeQueue                chan *writeQueueEntry          // Buffered channel for batch write queue
 	closed                    atomic.Bool                    // Set during cleanup to prevent sends on closed writeQueue
+	queuedLogBytes            atomic.Int64                   // Serialized bytes of log rows in writeQueue, capped at writer max_batch_bytes (see sendLogToQueue)
 	deferredUsageSem          chan struct{}                  // Limits concurrent deferred usage DB updates
 	deferredUsageWatchSem     chan struct{}                  // Caps goroutines parked on a deferred-usage channel (see scheduleDeferredUsageUpdate)
 	heldGuardrailRows         sync.Map                       // Maps log ID -> *writeQueueEntry held until its output-monitor guardrail result or safeguard verdicts land
@@ -2531,8 +2530,6 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 	selectedKeyName := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeySelectedKeyName)
 	virtualKeyID := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceVirtualKeyID)
 	virtualKeyName := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceVirtualKeyName)
-	routingRuleID := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceRoutingRuleID)
-	routingRuleName := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceRoutingRuleName)
 	complexityTier := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceComplexityTier)
 	complexityMechanism := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceComplexityMechanism)
 	sessionID := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeySessionID)
@@ -2605,7 +2602,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			entry.ServerSideFallbackModel = &m
 		}
 	}
-	applyOutputFieldsToEntry(entry, selectedKeyID, selectedKeyName, virtualKeyID, virtualKeyName, routingRuleID, routingRuleName, selectedPromptID, selectedPromptName, selectedPromptVersion, teamID, teamName, customerID, customerName, userID, userName, businessUnitID, businessUnitName, projectID, projectName, numberOfRetries, latency, upstreamLatency, overheadLatency, attemptTrail)
+	applyOutputFieldsToEntry(entry, selectedKeyID, selectedKeyName, virtualKeyID, virtualKeyName, selectedPromptID, selectedPromptName, selectedPromptVersion, teamID, teamName, customerID, customerName, userID, userName, businessUnitID, businessUnitName, projectID, projectName, numberOfRetries, latency, upstreamLatency, overheadLatency, attemptTrail)
 	applyUserEmail(ctx, entry)
 	if complexityTier != "" {
 		entry.ComplexityTier = &complexityTier
@@ -2950,12 +2947,6 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			Name: *entry.VirtualKeyName,
 		}
 	}
-	if entry.RoutingRuleID != nil && entry.RoutingRuleName != nil && *entry.RoutingRuleID != "" && *entry.RoutingRuleName != "" {
-		entry.RoutingRule = &tables.TableRoutingRule{
-			ID:   *entry.RoutingRuleID,
-			Name: *entry.RoutingRuleName,
-		}
-	}
 	p.persistCompletedEntry(ctx, entry, pending.EvictedPartial)
 	p.scheduleDeferredUsageUpdate(ctx, requestID, entry.TokenUsageParsed != nil)
 	return result, bifrostErr, nil
@@ -3097,6 +3088,7 @@ drainQueue:
 	for {
 		select {
 		case entry := <-p.writeQueue:
+			p.queuedLogBytes.Add(-entry.queuedBytes)
 			batch = append(batch, entry)
 		default:
 			break drainQueue
