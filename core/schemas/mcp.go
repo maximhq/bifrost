@@ -54,6 +54,9 @@ var (
 	// each user manages their own auth and there is no shared upstream
 	// connection to "reconnect". Distinct from "not implemented".
 	ErrMCPReconnectNotApplicable = errors.New("reconnect is not applicable for this client type")
+	// ErrMCPStdioCommandUnavailable signals that a stdio client's configured command is not found,
+	// so its process cannot be started.
+	ErrMCPStdioCommandUnavailable = errors.New("the stdio command cannot be started")
 	// ErrMCPClientNotFound signals that no MCP client is registered under the
 	// given ID. Callers that surface this to an operator should map it to a
 	// 404 rather than a generic failure.
