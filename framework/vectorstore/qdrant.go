@@ -78,12 +78,9 @@ func (s *QdrantStore) CreateNamespace(ctx context.Context, namespace string, dim
 		}
 	}
 
-	// Avoid indexing payload-only values such as cached responses. Legacy
-	// callers omit Filterable even on query fields, so selective indexing
-	// must be opt-in to avoid breaking their filters.
 	selectiveIndexing := hasFilterableProperties(properties)
 	for fieldName, prop := range properties {
-		if selectiveIndexing && !prop.Filterable {
+		if !isIndexedField(prop, selectiveIndexing) {
 			continue
 		}
 		var fieldType qdrant.FieldType

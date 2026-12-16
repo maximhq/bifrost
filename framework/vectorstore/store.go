@@ -87,6 +87,13 @@ func hasFilterableProperties(properties map[string]VectorStoreProperties) bool {
 	return false
 }
 
+// isIndexedField reports whether a store indexes a property: every property
+// of an unannotated schema, only the Filterable ones of an annotated schema
+// (selectiveIndexing, from hasFilterableProperties).
+func isIndexedField(prop VectorStoreProperties, selectiveIndexing bool) bool {
+	return !selectiveIndexing || prop.Filterable
+}
+
 type VectorStorePropertyType string
 
 const (
