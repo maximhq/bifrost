@@ -22998,6 +22998,22 @@
             },
             {
               "name": "OpenAI: list models",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('OpenAI model listing returns a list envelope', function () {",
+                      "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                      "  var body = pm.response.json();",
+                      "  pm.expect(body.object).to.equal('list');",
+                      "  pm.expect(body.data).to.be.an('array');",
+                      "});"
+                    ]
+                  }
+                }
+              ],
               "request": {
                 "method": "GET",
                 "header": [
