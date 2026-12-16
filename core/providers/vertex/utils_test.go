@@ -3269,6 +3269,77 @@ func TestVertexListModelsMultiRegionUsesRepHost(t *testing.T) {
 	}
 }
 
+// Credentials with no project of their own, such as a gcloud user login, are refused on the
+// project-less Model Garden list until the request names a quota project. The key's project is
+// sent only after that 403, so a key that lists today sends exactly what it did.
+func TestVertexListModelsQuotaProjectHeader(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		needsQuota   bool // the server refuses requests without X-Goog-User-Project
+		projectID    string
+		wantErr      bool
+		wantRequests []string // publisher=X-Goog-User-Project of each request, in order
+	}{
+		{
+			name:         "listing works without it",
+			projectID:    "project-123",
+			wantRequests: []string{"google=", "anthropic=", "mistralai="},
+		},
+		{
+			name:         "retried with it after a 403",
+			needsQuota:   true,
+			projectID:    "project-123",
+			wantRequests: []string{"google=", "google=project-123", "anthropic=project-123", "mistralai=project-123"},
+		},
+		{
+			name:         "no project to retry with",
+			needsQuota:   true,
+			wantErr:      true,
+			wantRequests: []string{"google="},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var requests []string
+			var hits atomic.Int32
+			garden := vertexModelGarden(&hits, "gemini-2.5-flash")
+			provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				quotaProject := r.Header.Get("X-Goog-User-Project")
+				mu.Lock()
+				requests = append(requests, strings.Split(r.URL.Path, "/")[3]+"="+quotaProject)
+				mu.Unlock()
+				if tc.needsQuota && quotaProject == "" {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = io.WriteString(w, `{"error":{"code":403,"message":"The aiplatform.googleapis.com API requires a quota project, which is not set by default.","status":"PERMISSION_DENIED"}}`)
+					return
+				}
+				garden.ServeHTTP(w, r)
+			}))
+			key.VertexKeyConfig.ProjectID = *schemas.NewSecretVar(tc.projectID)
+			key.Models = schemas.WhiteList{"*"}
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			resp, bifrostErr := provider.listModelsByKey(ctx, key, &schemas.BifrostListModelsRequest{Provider: schemas.Vertex})
+			switch {
+			case tc.wantErr:
+				if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusForbidden {
+					t.Fatalf("want a 403 error, got %+v", bifrostErr)
+				}
+			case bifrostErr != nil:
+				t.Fatalf("listModelsByKey: %s", bifrostErr.GetErrorString())
+			case len(resp.Data) != 1:
+				t.Errorf("listed %d models, want 1", len(resp.Data))
+			}
+			mu.Lock()
+			if !reflect.DeepEqual(requests, tc.wantRequests) {
+				t.Errorf("requests %q, want %q", requests, tc.wantRequests)
+			}
+			mu.Unlock()
+		})
+	}
+}
+
 // erroringTokenSource is a token source whose every Token call fails with err.
 type erroringTokenSource struct{ err error }
 
