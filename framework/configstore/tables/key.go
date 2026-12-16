@@ -108,6 +108,9 @@ type TableKey struct {
 	// Cloudflare config fields (embedded)
 	CloudflareAccountID *schemas.SecretVar `gorm:"type:text" json:"cloudflare_account_id,omitempty"`
 
+	// CoreWeave Forge config fields (embedded)
+	CoreWeaveForgeProject *string `gorm:"column:coreweave_forge_project;type:text" json:"coreweave_forge_project,omitempty"`
+
 	// Anthropic config fields (embedded)
 	AnthropicWorkloadIdentityJSON *string `gorm:"type:text" json:"-"` // JSON serialized schemas.AnthropicWorkloadIdentityConfig
 
@@ -154,23 +157,24 @@ type TableKey struct {
 	OAuthSettingsJSON *schemas.SecretVar `gorm:"column:oauth_settings_json;type:text" json:"-"` // Non-credential settings; still encrypted, since extra_params is free-form
 
 	// Virtual fields for runtime use (not stored in DB)
-	Models                 schemas.WhiteList               `gorm:"-" json:"models"` // ["*"] allows all models; empty denies all (deny-by-default)
-	BlacklistedModels      schemas.BlackList               `gorm:"-" json:"blacklisted_models"`
-	Aliases                schemas.KeyAliases              `gorm:"-" json:"aliases,omitempty"`
-	AzureKeyConfig         *schemas.AzureKeyConfig         `gorm:"-" json:"azure_key_config,omitempty"`
-	VertexKeyConfig        *schemas.VertexKeyConfig        `gorm:"-" json:"vertex_key_config,omitempty"`
-	BedrockKeyConfig       *schemas.BedrockKeyConfig       `gorm:"-" json:"bedrock_key_config,omitempty"`
-	BedrockMantleKeyConfig *schemas.BedrockMantleKeyConfig `gorm:"-" json:"bedrock_mantle_key_config,omitempty"`
-	SageMakerKeyConfig     *schemas.SageMakerKeyConfig     `gorm:"-" json:"sagemaker_key_config,omitempty"`
-	VLLMKeyConfig          *schemas.VLLMKeyConfig          `gorm:"-" json:"vllm_key_config,omitempty"`
-	ReplicateKeyConfig     *schemas.ReplicateKeyConfig     `gorm:"-" json:"replicate_key_config,omitempty"`
-	OllamaKeyConfig        *schemas.OllamaKeyConfig        `gorm:"-" json:"ollama_key_config,omitempty"`
-	RapidMLXKeyConfig      *schemas.RapidMLXKeyConfig      `gorm:"-" json:"rapidmlx_key_config,omitempty"`
-	SGLKeyConfig           *schemas.SGLKeyConfig           `gorm:"-" json:"sgl_key_config,omitempty"`
-	DatabricksKeyConfig    *schemas.DatabricksKeyConfig    `gorm:"-" json:"databricks_key_config,omitempty"`
-	CloudflareKeyConfig    *schemas.CloudflareKeyConfig    `gorm:"-" json:"cloudflare_key_config,omitempty"`
-	AnthropicKeyConfig     *schemas.AnthropicKeyConfig     `gorm:"-" json:"anthropic_key_config,omitempty"`
-	OAuthKeyConfig         *schemas.OAuthKeyConfig         `gorm:"-" json:"oauth_key_config,omitempty"`
+	Models                  schemas.WhiteList                `gorm:"-" json:"models"` // ["*"] allows all models; empty denies all (deny-by-default)
+	BlacklistedModels       schemas.BlackList                `gorm:"-" json:"blacklisted_models"`
+	Aliases                 schemas.KeyAliases               `gorm:"-" json:"aliases,omitempty"`
+	AzureKeyConfig          *schemas.AzureKeyConfig          `gorm:"-" json:"azure_key_config,omitempty"`
+	VertexKeyConfig         *schemas.VertexKeyConfig         `gorm:"-" json:"vertex_key_config,omitempty"`
+	BedrockKeyConfig        *schemas.BedrockKeyConfig        `gorm:"-" json:"bedrock_key_config,omitempty"`
+	BedrockMantleKeyConfig  *schemas.BedrockMantleKeyConfig  `gorm:"-" json:"bedrock_mantle_key_config,omitempty"`
+	SageMakerKeyConfig      *schemas.SageMakerKeyConfig      `gorm:"-" json:"sagemaker_key_config,omitempty"`
+	VLLMKeyConfig           *schemas.VLLMKeyConfig           `gorm:"-" json:"vllm_key_config,omitempty"`
+	ReplicateKeyConfig      *schemas.ReplicateKeyConfig      `gorm:"-" json:"replicate_key_config,omitempty"`
+	OllamaKeyConfig         *schemas.OllamaKeyConfig         `gorm:"-" json:"ollama_key_config,omitempty"`
+	RapidMLXKeyConfig       *schemas.RapidMLXKeyConfig       `gorm:"-" json:"rapidmlx_key_config,omitempty"`
+	SGLKeyConfig            *schemas.SGLKeyConfig            `gorm:"-" json:"sgl_key_config,omitempty"`
+	DatabricksKeyConfig     *schemas.DatabricksKeyConfig     `gorm:"-" json:"databricks_key_config,omitempty"`
+	CloudflareKeyConfig     *schemas.CloudflareKeyConfig     `gorm:"-" json:"cloudflare_key_config,omitempty"`
+	CoreWeaveForgeKeyConfig *schemas.CoreWeaveForgeKeyConfig `gorm:"-" json:"coreweave_forge_key_config,omitempty"`
+	AnthropicKeyConfig      *schemas.AnthropicKeyConfig      `gorm:"-" json:"anthropic_key_config,omitempty"`
+	OAuthKeyConfig          *schemas.OAuthKeyConfig          `gorm:"-" json:"oauth_key_config,omitempty"`
 }
 
 // TableName sets the table name for each model
@@ -614,6 +618,13 @@ func (k *TableKey) BeforeSave(tx *gorm.DB) error {
 		k.CloudflareAccountID = &a
 	} else {
 		k.CloudflareAccountID = nil
+	}
+
+	if k.CoreWeaveForgeKeyConfig != nil && k.CoreWeaveForgeKeyConfig.Project != "" {
+		p := k.CoreWeaveForgeKeyConfig.Project
+		k.CoreWeaveForgeProject = &p
+	} else {
+		k.CoreWeaveForgeProject = nil
 	}
 
 	if k.AnthropicKeyConfig.HasWorkloadIdentity() {
@@ -1332,6 +1343,14 @@ func (k *TableKey) AfterFind(tx *gorm.DB) error {
 		}
 	} else {
 		k.CloudflareKeyConfig = nil
+	}
+	// Reconstruct CoreWeave Forge config if fields are present
+	if k.CoreWeaveForgeProject != nil && *k.CoreWeaveForgeProject != "" {
+		k.CoreWeaveForgeKeyConfig = &schemas.CoreWeaveForgeKeyConfig{
+			Project: *k.CoreWeaveForgeProject,
+		}
+	} else {
+		k.CoreWeaveForgeKeyConfig = nil
 	}
 	// Reconstruct Anthropic config if the workload identity block is present
 	if k.AnthropicWorkloadIdentityJSON != nil && *k.AnthropicWorkloadIdentityJSON != "" {

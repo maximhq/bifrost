@@ -45,6 +45,7 @@ ModelProvider:
     - baseten
     - kimchi
     - soniox
+    - coreweave_forge
 
 Fallback:
   type: object

@@ -237,13 +237,14 @@ Each row corresponds to one completed trace, including LLM requests and Agent Ga
 
 </Accordion>
 
-<Accordion title="Governance attribution (19 columns)">
+<Accordion title="Governance attribution (21 columns)">
 
 | Column | Type | Description |
 |--------|------|-------------|
 | `selected_key_id` / `selected_key_name` | `STRING` | Selected API key. |
 | `virtual_key_id` / `virtual_key_name` | `STRING` | Virtual key. |
-| `routing_rule_id` / `routing_rule_name` | `STRING` | Routing rule. |
+| `model_router_id` / `model_router_name` | `STRING` | [Router](/features/routers) that took the request. Empty when no router did. |
+| `routing_rule_id` / `routing_rule_name` | `STRING` | Set only on rows written before v3.0.0, which replaced routing rules with routers; empty since. See [Migrating to v3.0.0](/migration-guides/v3.0.0). |
 | `team_id` / `team_name` | `STRING` | Team. |
 | `customer_id` / `customer_name` | `STRING` | Customer. |
 | `business_unit_id` / `business_unit_name` | `STRING` | Business unit. |

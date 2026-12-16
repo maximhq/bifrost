@@ -26,6 +26,8 @@
 ## ✨ Features
 
 - **Rapid-MLX** - Key configuration for local Apple Silicon inference
+- **CoreWeave Forge provider** - Added `coreweave_forge` provider config, key schema (`coreweave_forge_key_config.project`), and per-key API/config.json persistence
+
 - **Bedrock S3 locations for virtual keys** - Bedrock reads and writes S3 with the key's own AWS credentials, so a request made with a virtual key may now name only the S3 locations a key allows: file operations, batch input, output and inline records, batch results and job counts, and `s3://` media in Converse, Nova embeddings, rerank and passthrough bodies. Maps keyed by names the caller picks (request metadata, prompt variables, agent session attributes) are not read as locations. Bifrost picks only among the keys that allow the request's locations. A key that lists buckets in `batch_s3_config.buckets` accepts only those buckets (inside their prefix). A key that lists none refuses them with a 403 unless it sets the new `batch_s3_config.allow_any_bucket`, and Bifrost logs one warning per provider at startup, naming such keys. Requests without a virtual key are unchanged
   <Warning>
   Breaking for Bedrock keys that list no buckets and serve virtual-key file, batch or `s3://` media requests. To keep the old behavior on a key, set:
@@ -80,6 +82,9 @@
 - **FIPS-Approved Key Derivation** - In FIPS 140-3 mode, the encryption data key is derived with PBKDF2-HMAC-SHA-256 and passwords are hashed with PBKDF2-HMAC-SHA-256. Standard builds keep writing the earlier formats, and both formats stay readable, so a rolling deploy is safe
 
 ## 🐞 Fixed
+
+- **vLLM model discovery** - Model listings now respect each key’s configured served name on both native and OpenAI-compatible routes.
+- **vLLM model listings by key** - Both management endpoints now report only models each selected key can serve, including shared aliases.
 
 - **A2A push callback secrets stay the caller's values** - The notification token and callback credentials a client registers for an Agent Gateway push callback are stored exactly as given and sent back as the caller's values (HTTP drops leading whitespace from a token header), even when they start with `env.` or `vault.`; the gateway no longer reads them as references to its own environment or vault, and never writes them to a vault. With an encryption key they are encrypted. On a deployment with vault writes and no encryption key, a registration that carries a token or credentials is refused (JSON-RPC invalid params, REST `400`, naming the encryption key); registrations without them still work. Configure the same encryption key on every node before sending push traffic: a node that cannot decrypt a registration's secrets dead-letters its deliveries with `encryption key unavailable or wrong`.
   <Warning>
@@ -152,6 +157,7 @@
 ## 🗄️ Database Migrations
 
 - **add_agent_push_config_secret_storage_column** - Adds a nullable `secret_storage` column to `config_agent_push_configs`. It is a catalog change only: no row is read, rewritten or backfilled, and the lock wait is bounded. Older binaries ignore the column. Non-reversible: dropping it would lose how each push registration's callback secrets are stored.
+- **add_coreweave_forge_key_config_column** - Adds a nullable `coreweave_forge_project` column to `config_keys` for the optional per-key CoreWeave Forge billing project. No existing row is rewritten. Reversible: rolls back by dropping the column.
 - `normalize_virtual_key_is_active` sets legacy NULL active states to `true` during startup. The migration is irreversible because repaired keys and previously active keys have the same stored value.
 <Warning>
 This release adds columns to the `logs` table (`logs_add_model_routing_columns`) and the `agent_logs` table (`agent_logs_add_caller_correlation_id_column`). Bifrost handles concurrent access on the application side, but on large log tables the change still takes locks and adds load. Deploy during a low-traffic window.

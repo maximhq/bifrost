@@ -1136,6 +1136,12 @@ func RedactedKey(key schemas.Key) schemas.Key {
 		redacted.CloudflareKeyConfig = cloudflareConfig
 	}
 
+	if key.CoreWeaveForgeKeyConfig != nil {
+		redacted.CoreWeaveForgeKeyConfig = &schemas.CoreWeaveForgeKeyConfig{
+			Project: key.CoreWeaveForgeKeyConfig.Project,
+		}
+	}
+
 	if key.AnthropicKeyConfig != nil {
 		// Identifiers readable unless secret-backed; the identity token always masked.
 		redacted.AnthropicKeyConfig = key.AnthropicKeyConfig.Redacted()
@@ -1694,6 +1700,14 @@ func generateKeyHash(key schemas.Key, aliases []byte) (string, error) {
 	// Hash CloudflareKeyConfig
 	if key.CloudflareKeyConfig != nil {
 		data, err := sonic.Marshal(key.CloudflareKeyConfig)
+		if err != nil {
+			return "", err
+		}
+		hash.Write(data)
+	}
+	// Hash CoreWeaveForgeKeyConfig
+	if key.CoreWeaveForgeKeyConfig != nil && key.CoreWeaveForgeKeyConfig.Project != "" {
+		data, err := sonic.Marshal(key.CoreWeaveForgeKeyConfig)
 		if err != nil {
 			return "", err
 		}

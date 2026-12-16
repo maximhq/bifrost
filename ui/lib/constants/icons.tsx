@@ -2,6 +2,7 @@ import { Database, Landmark, Link2, Network, Shuffle, Split, Workflow } from "lu
 import { useTheme } from "next-themes";
 import { cn } from "../utils";
 import { withBasePath } from "@/lib/utils/basePath";
+import { ProviderLabels } from "./logs";
 
 type IconSize = "xs" | "sm" | "md" | "lg" | "xl" | number;
 type IconProps = {
@@ -1118,6 +1119,19 @@ export const ProviderIcons = {
 				alt="soniox"
 				width={resolvedSize}
 				height={resolvedSize}
+				loading="lazy"
+				decoding="async"
+				className={cn("object-contain", className)}
+			/>
+		);
+	},
+	coreweave_forge: ({ className = "" }: IconProps) => {
+		return (
+			<img
+				src={withBasePath("/images/coreweave-forge.webp")}
+				alt={ProviderLabels.coreweave_forge}
+				width={14}
+				height={14}
 				loading="lazy"
 				decoding="async"
 				className={cn("object-contain", className)}
