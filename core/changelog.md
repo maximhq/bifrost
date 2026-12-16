@@ -1,4 +1,5 @@
 - fix: Preserve the caller's question, choice, and structured input order in decision requests to TypeSafe System One, OpenAI, Gemini, Databricks `ai_decide`, and decision emulation. Structured JSON is compacted once at decode time. The Go field `DatabricksDecisionRequest.Questions` now uses `typesafe.TypesafeQuestions`, a named map with ordered JSON marshaling. Go callers reading JSON-decoded `DecisionInput.Structured` or TypeSafe state should handle `schemas.OrderedDecisionJSON` for objects (and arrays in TypeSafe state) instead of assuming a decoded map or slice.
+- fix: vLLM - filter discovered models by the served name configured on each key
 - fix: vLLM - share the configured model and alias check between routing and model listing
 - [fix]: bedrock - PartiallyCompleted batch jobs report completed, unreached records count as failed [@kasyap1234](https://github.com/kasyap1234)
 - fix: agent - the A2A get-push-config operation reads push configuration metadata only, without callback secrets
