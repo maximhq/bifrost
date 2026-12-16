@@ -1340,3 +1340,191 @@ func TestListModelsClientRawStripLeavesRetainedErrorIntact(t *testing.T) {
 		t.Fatal("stripping the client error removed the raw bytes from the error the post-hook kept")
 	}
 }
+
+// extraParamsWriter gives the first-page Cohere poll an ExtraParams map in its PreRequestHook,
+// keeping that map, and writes a key into the map the last-known pass's PreLLMHook receives (the
+// pass is the list call that names a parent request), as the LLMPlugin contract allows.
+type extraParamsWriter struct {
+	mu         sync.Mutex
+	pollParams map[string]interface{}
+}
+
+func (p *extraParamsWriter) GetName() string { return "extra-params-writer" }
+func (p *extraParamsWriter) Cleanup() error  { return nil }
+func (p *extraParamsWriter) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	if parent, _ := ctx.Value(schemas.BifrostContextKeyParentRequestID).(string); parent == "" && req.ListModelsRequest != nil && req.ListModelsRequest.Provider == schemas.Cohere {
+		params := map[string]interface{}{"endpoint": "chat"}
+		p.mu.Lock()
+		p.pollParams = params
+		p.mu.Unlock()
+		req.ListModelsRequest.ExtraParams = params
+	}
+	return nil
+}
+func (p *extraParamsWriter) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	if parent, _ := ctx.Value(schemas.BifrostContextKeyParentRequestID).(string); parent != "" && req.ListModelsRequest != nil && req.ListModelsRequest.ExtraParams != nil {
+		req.ListModelsRequest.ExtraParams["endpoint"] = "embed"
+	}
+	return req, nil, nil
+}
+func (p *extraParamsWriter) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, bifrostErr, nil
+}
+
+// The abandoned Cohere poll's provider reads its request's ExtraParams, so a pre-hook writing a
+// key into the last-known pass's ExtraParams must write a map of the pass's own, not the poll's.
+func TestListAllModelsLastKnownPassDoesNotShareThePollExtraParams(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	hangingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+	}))
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		hangingSrv.Close()
+	})
+
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.Cohere, 1, 10, hangingSrv.URL)
+	account.SetKeysForProvider(schemas.Cohere, wildcardKey(schemas.Cohere))
+	tuneProviderForTest(t, account, schemas.Cohere)
+
+	oldTimeout := listAllModelsProviderTimeout
+	listAllModelsProviderTimeout = 400 * time.Millisecond
+	t.Cleanup(func() { listAllModelsProviderTimeout = oldTimeout })
+
+	writer := &extraParamsWriter{}
+	client, initErr := Init(context.Background(), schemas.BifrostConfig{
+		Account:      account,
+		Logger:       NewNoOpLogger(),
+		ModelCatalog: &staticListerCatalog{modelsByProvider: map[schemas.ModelProvider][]string{schemas.Cohere: {"command-r"}}},
+		LLMPlugins:   []schemas.LLMPlugin{writer},
+	})
+	if initErr != nil {
+		t.Fatalf("Init failed: %v", initErr)
+	}
+	var shutdownOnce sync.Once
+	shutdown := func() {
+		shutdownOnce.Do(func() {
+			releaseOnce.Do(func() { close(release) })
+			client.Shutdown()
+		})
+	}
+	t.Cleanup(shutdown)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	resp, bfErr := client.ListAllModels(ctx, &schemas.BifrostListModelsRequest{})
+	if bfErr != nil {
+		t.Fatalf("ListAllModels returned error: %s", bfErr.GetErrorString())
+	}
+	if !containsModelID(resp, "cohere/command-r") {
+		t.Fatalf("last-known models for the timed-out provider missing from aggregate; got %v", modelIDs(resp))
+	}
+	// The abandoned worker is done with the poll's request once the client has shut down.
+	shutdown()
+	writer.mu.Lock()
+	pollParams := writer.pollParams
+	writer.mu.Unlock()
+	if pollParams == nil {
+		t.Fatal("the cohere poll never reached the PreRequestHook")
+	}
+	if got := pollParams["endpoint"]; got != "chat" {
+		t.Fatalf("the last-known pass's pre-hook wrote the timed-out poll's ExtraParams: endpoint = %v, want chat", got)
+	}
+}
+
+// llmProviderRouter is a PreLLMHook that hands the pipeline a fresh list request naming to for a
+// list call naming from: the last-known pass (the call naming a parent request) when pass is set,
+// the live poll otherwise. Its post-hook records the provider each pass response names.
+type llmProviderRouter struct {
+	from, to schemas.ModelProvider
+	pass     bool
+
+	mu            sync.Mutex
+	passProviders []schemas.ModelProvider
+}
+
+func (p *llmProviderRouter) GetName() string { return "llm-provider-router" }
+func (p *llmProviderRouter) Cleanup() error  { return nil }
+func (p *llmProviderRouter) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	return nil
+}
+func (p *llmProviderRouter) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	parent, _ := ctx.Value(schemas.BifrostContextKeyParentRequestID).(string)
+	if (parent != "") != p.pass || req.ListModelsRequest == nil || req.ListModelsRequest.Provider != p.from {
+		return req, nil, nil
+	}
+	routedList := *req.ListModelsRequest
+	routedList.Provider = p.to
+	routed := *req
+	routed.ListModelsRequest = &routedList
+	return &routed, nil, nil
+}
+func (p *llmProviderRouter) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	if parent, _ := ctx.Value(schemas.BifrostContextKeyParentRequestID).(string); parent != "" && resp != nil && resp.ListModelsResponse != nil {
+		p.mu.Lock()
+		p.passProviders = append(p.passProviders, resp.ListModelsResponse.ExtraFields.Provider)
+		p.mu.Unlock()
+	}
+	return resp, bifrostErr, nil
+}
+
+// When a PreLLMHook routes the last-known pass to another provider, the pass answers with that
+// provider's catalog listing, so the response the post-hooks see names that provider.
+func TestListAllModelsLLMRoutedLastKnownPassNamesTheSelectedProvider(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	hangingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+	}))
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		hangingSrv.Close()
+	})
+
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.Groq, 1, 10, hangingSrv.URL)
+	account.SetKeysForProvider(schemas.Groq, wildcardKey(schemas.Groq))
+	tuneProviderForTest(t, account, schemas.Groq)
+
+	oldTimeout := listAllModelsProviderTimeout
+	listAllModelsProviderTimeout = 400 * time.Millisecond
+	t.Cleanup(func() { listAllModelsProviderTimeout = oldTimeout })
+
+	router := &llmProviderRouter{from: schemas.Groq, to: schemas.OpenAI, pass: true}
+	client, initErr := Init(context.Background(), schemas.BifrostConfig{
+		Account:      account,
+		Logger:       NewNoOpLogger(),
+		ModelCatalog: &staticListerCatalog{modelsByProvider: map[schemas.ModelProvider][]string{schemas.OpenAI: {"gpt-4o-catalog"}}},
+		LLMPlugins:   []schemas.LLMPlugin{router},
+	})
+	if initErr != nil {
+		t.Fatalf("Init failed: %v", initErr)
+	}
+	var shutdownOnce sync.Once
+	shutdown := func() {
+		shutdownOnce.Do(func() {
+			releaseOnce.Do(func() { close(release) })
+			client.Shutdown()
+		})
+	}
+	t.Cleanup(shutdown)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	resp, bfErr := client.ListAllModels(ctx, &schemas.BifrostListModelsRequest{})
+	if bfErr != nil {
+		t.Fatalf("ListAllModels returned error: %s", bfErr.GetErrorString())
+	}
+	if !containsModelID(resp, "openai/gpt-4o-catalog") {
+		t.Fatalf("the pass the hook routed to openai is missing openai's catalog listing; got %v", modelIDs(resp))
+	}
+	router.mu.Lock()
+	passProviders := slices.Clone(router.passProviders)
+	router.mu.Unlock()
+	if len(passProviders) != 1 || passProviders[0] != schemas.OpenAI {
+		t.Fatalf("want the pass response the post-hook sees to name openai, whose catalog it lists; got %v", passProviders)
+	}
+	shutdown()
+}

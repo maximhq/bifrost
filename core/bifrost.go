@@ -818,7 +818,10 @@ func stripClientRawFields(ctx *schemas.BifrostContext, resp *schemas.BifrostResp
 func (bifrost *Bifrost) listLastKnownModels(ctx *schemas.BifrostContext, pollRequestID string, req *schemas.BifrostListModelsRequest, pollErr *schemas.BifrostError) *schemas.BifrostListModelsResponse {
 	// The abandoned poll's worker may still read req, and the pass's pre-hooks may write the
 	// request they get, so the pass runs on its own copy, taken after the poll's pre-hooks routed it.
+	// ExtraParams is copied too: a hook writing a key into it would otherwise write the map the
+	// poll's provider reads.
 	passReq := *req
+	passReq.ExtraParams = maps.Clone(req.ExtraParams)
 	req = &passReq
 	// The catalog is read for the provider the pass's pre-hooks select, so only its presence is
 	// checked here: the short-circuit answers with the poll's error when that listing is empty.
@@ -6865,7 +6868,11 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 	// A plugin's own short-circuit wins; past the pre-hooks, a ListAllModels last-known pass is
 	// answered here without a provider call.
 	if shortCircuit == nil && preReq != nil {
-		shortCircuit = bifrost.lastKnownListModelsShortCircuit(ctx, preReq)
+		if shortCircuit = bifrost.lastKnownListModelsShortCircuit(ctx, preReq); shortCircuit != nil {
+			// The listing is the catalog's for the provider the pre-hooks selected, so the
+			// response names that provider.
+			provider, model, _ = preReq.GetRequestFields()
+		}
 	}
 	if shortCircuit != nil {
 		// Handle short-circuit with response (success case)
