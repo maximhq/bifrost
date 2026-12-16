@@ -1831,6 +1831,7 @@ export const coreConfigSchema = z.object({
 		})
 		.optional(),
 	mcp_enable_temp_token_auth: z.boolean().default(false),
+	mcp_last_user_credential: z.boolean().default(false),
 	mcp_oauth_private_allowlist: z.array(z.string()).optional(),
 	mcp_oauth_return_url_allowlist: z.array(z.string()).optional(),
 	a2a_private_allowlist: z.array(z.string()).optional(),
@@ -2235,6 +2236,7 @@ export const mcpClientUpdateSchema = z
 		is_ping_available: z.boolean().optional(),
 		needs_session_stickiness: z.boolean().optional(),
 		per_user_discovery: z.boolean().optional(),
+		last_user_credential: z.enum(["inherit", "enabled", "disabled"]).optional(),
 		allow_by_default: z.boolean().optional(),
 		disabled: z.boolean().optional(),
 		// openapi clients only; undefined = leave the stored document alone.

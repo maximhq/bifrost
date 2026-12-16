@@ -716,6 +716,15 @@ type ConfigStore interface {
 	// of the given MCP client IDs in one query, keyed by MCPClientID. Not
 	// filtered by status; clients with no admin row are absent from the map.
 	GetAdminOauthTokensByMCPClientIDs(ctx context.Context, mcpClientIDs []string) (map[string]*tables.TableMCPOauthToken, error)
+	// GetLastSignedInOauthUserTokens returns up to limit active per-identity
+	// (user, vk, session) token rows of an MCP client, most recent sign-in first.
+	GetLastSignedInOauthUserTokens(ctx context.Context, mcpClientID string, limit int) ([]tables.TableMCPOauthToken, error)
+	// SetOauthStandInToken records which caller token row stands in for an MCP
+	// client's dead admin credential; an empty tokenID clears the record.
+	SetOauthStandInToken(ctx context.Context, mcpClientID, tokenID string, at time.Time) error
+	// GetOauthStandInTokensByMCPClientIDs returns the active recorded stand-in
+	// row of each given MCP client that has one, keyed by MCPClientID.
+	GetOauthStandInTokensByMCPClientIDs(ctx context.Context, mcpClientIDs []string) (map[string]*tables.TableMCPOauthToken, error)
 	// GetSharedOauthTokensByConfigIDs is GetSharedOauthTokenByConfigID's batch
 	// counterpart: resolves the shared-mode token row for each of the given
 	// oauth config IDs in one query, keyed by OauthConfigID. Same

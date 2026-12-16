@@ -204,6 +204,10 @@ func (c *toggleCredStore) AdminConnectionHeaders(_ context.Context, _ *schemas.M
 	return nil, fmt.Errorf("not implemented")
 }
 
+func (c *toggleCredStore) TryAdminConnectionHeaders(ctx context.Context, config *schemas.MCPClientConfig, try func(http.Header) (bool, error)) error {
+	return tryAdminOnce(ctx, config, c.AdminConnectionHeaders, try)
+}
+
 // TestEnableClient_UpstreamBackAfterFailedEnable_RecoversWithoutAdmin pins that
 // a sticky client enabled while its upstream is down comes up on its own once
 // the upstream is back: its checker reconnects it with no admin action, and it
@@ -283,6 +287,10 @@ func (c *countingFailureCredStore) ForceRefresh(_ *schemas.BifrostContext, _ *sc
 
 func (c *countingFailureCredStore) AdminConnectionHeaders(_ context.Context, _ *schemas.MCPClientConfig) (http.Header, error) {
 	return nil, fmt.Errorf("not implemented")
+}
+
+func (c *countingFailureCredStore) TryAdminConnectionHeaders(ctx context.Context, config *schemas.MCPClientConfig, try func(http.Header) (bool, error)) error {
+	return tryAdminOnce(ctx, config, c.AdminConnectionHeaders, try)
 }
 
 // TestEnableClient_ConnectFailure_PreservesNeedsReauth covers the one state

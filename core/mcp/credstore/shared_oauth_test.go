@@ -14,6 +14,10 @@ type fakeSharedOAuthProvider struct {
 	accessToken string
 }
 
+func (f *fakeSharedOAuthProvider) GetLastUserAccessToken(_ context.Context, _ string, _ schemas.MCPLastUserCredential, _ int) (string, error) {
+	return "", schemas.ErrOAuth2TokenNotFound
+}
+
 func (f *fakeSharedOAuthProvider) GetAccessToken(_ context.Context, _ string) (string, error) {
 	return f.accessToken, nil
 }
