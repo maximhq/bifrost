@@ -183708,7 +183708,7 @@
                   "  var response = pm.response.json();",
                   "  pm.expect(response.status, 'producer did not complete: ' + body).to.equal('completed');",
                   "  pm.expect(response.output, 'missing producer output: ' + body).to.be.an('array').that.is.not.empty;",
-                  "  // Gemini mints its thought signature alongside the function call and Bifrost carries it inside call_id (..._ts_<signature>).",
+                  "  // Gemini mints its thought signature alongside the function call; Bifrost carries it in a reasoning item (bfts_<call_id>:<signature>), older builds inside call_id (..._ts_<signature>).",
                   "  var reasoning = response.output.filter(function (item) {",
                   "    if (item.type === 'reasoning' && typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0) { return true; }",
                   "    return item.type === 'function_call' && typeof item.call_id === 'string' && item.call_id.indexOf('_ts_') !== -1;",
@@ -183904,7 +183904,7 @@
                   "  var response = pm.response.json();",
                   "  pm.expect(response.status, 'producer did not complete: ' + body).to.equal('completed');",
                   "  pm.expect(response.output, 'missing producer output: ' + body).to.be.an('array').that.is.not.empty;",
-                  "  // Gemini mints its thought signature alongside the function call and Bifrost carries it inside call_id (..._ts_<signature>).",
+                  "  // Gemini mints its thought signature alongside the function call; Bifrost carries it in a reasoning item (bfts_<call_id>:<signature>), older builds inside call_id (..._ts_<signature>).",
                   "  var reasoning = response.output.filter(function (item) {",
                   "    if (item.type === 'reasoning' && typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0) { return true; }",
                   "    return item.type === 'function_call' && typeof item.call_id === 'string' && item.call_id.indexOf('_ts_') !== -1;",
@@ -286615,10 +286615,11 @@
                   "  // A bare id makes the whole pair vacuous: the replay row below skips on its",
                   "  // unresolved-variable guard, so without this assertion the feature run reports",
                   "  // green having never sent a joined id anywhere near the provider.",
-                  "  var signedIds = j.output.filter(function (o) { return o.type === 'function_call' && o.call_id; })",
-                  "    .map(function (o) { return o.call_id; })",
-                  "    .filter(function (id) { return id.indexOf('_ts_') !== -1; });",
-                  "  pm.expect(signedIds, 'no returned call_id carried a thought signature (_ts_), so the replay row would skip and this feature would pass having tested nothing').to.be.an('array').that.is.not.empty;",
+                  "  // The signature travels in a reasoning item whose encrypted_content names the call (bfts_<call_id>:<sig>), not in the call_id.",
+                  "  var callIds = j.output.filter(function (o) { return o.type === 'function_call' && o.call_id; }).map(function (o) { return o.call_id; });",
+                  "  callIds.forEach(function (id) { pm.expect(id, 'call_id carries the thought signature').to.not.include('_ts_'); });",
+                  "  var signedIds = callIds.filter(function (id) { return j.output.some(function (o) { return o.type === 'reasoning' && typeof o.encrypted_content === 'string' && o.encrypted_content.indexOf('bfts_' + id + ':') === 0; }); });",
+                  "  pm.expect(signedIds, 'no reasoning item carried a call thought signature (bfts_), so the replay row would skip and this feature would pass having tested nothing').to.be.an('array').that.is.not.empty;",
                   "});",
                   "// Stash the replay input and the base id. The capture test above has already",
                   "// failed the row if no signature came back, so reaching here with nothing",
@@ -286627,7 +286628,7 @@
                   "try {",
                   "  var body = pm.response.json();",
                   "  var calls = (body.output || []).filter(function (o) { return o.type === 'function_call' && o.call_id; });",
-                  "  var signed = calls.filter(function (c) { return c.call_id.indexOf('_ts_') !== -1; });",
+                  "  var signed = calls.filter(function (c) { return (body.output || []).some(function (o) { return o.type === 'reasoning' && typeof o.encrypted_content === 'string' && o.encrypted_content.indexOf('bfts_' + c.call_id + ':') === 0; }); });",
                   "  pm.collectionVariables.unset('geminiCallIdStripBase8546');",
                   "  if (signed.length) {",
                   "    var input = [{ type: 'message', role: 'user', content: \"What time is it in Tokyo? Use the get_time tool, thinking it through first.\" }]",
@@ -286635,7 +286636,7 @@
                   "      .concat(calls.map(function (c) { return { type: 'function_call_output', call_id: c.call_id, output: '{\"time\": \"21:00 JST\"}' }; }))",
                   "      .concat([{ type: 'message', role: 'user', content: \"Repeat the id of the tool call you just made, exactly as it was given to you, and output nothing else.\" }]);",
                   "    pm.collectionVariables.set('geminiCallIdStripInput8546', JSON.stringify(input));",
-                  "    pm.collectionVariables.set('geminiCallIdStripBase8546', signed[0].call_id.split('_ts_')[0]);",
+                  "    pm.collectionVariables.set('geminiCallIdStripBase8546', signed[0].call_id);",
                   "  }",
                   "} catch (e) {}"
                 ]
@@ -286692,7 +286693,7 @@
                   "  var signed = 0;",
                   "  (raw.contents || []).forEach(function (content) {",
                   "    (content.parts || []).forEach(function (part) {",
-                  "      if (part.functionCall) { ids.push(part.functionCall.id || ''); if (part.thoughtSignature) { signed++; } }",
+                  "      if (part.functionCall) { ids.push(part.functionCall.id || ''); if (part.thoughtSignature && part.thoughtSignature !== 'c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=') { signed++; } }",
                   "      if (part.functionResponse) { ids.push(part.functionResponse.id || ''); }",
                   "    });",
                   "  });",
@@ -286828,7 +286829,7 @@
                   "  var signed = 0;",
                   "  (raw.contents || []).forEach(function (content) {",
                   "    (content.parts || []).forEach(function (part) {",
-                  "      if (part.functionCall) { ids.push(part.functionCall.id || ''); if (part.thoughtSignature) { signed++; } }",
+                  "      if (part.functionCall) { ids.push(part.functionCall.id || ''); if (part.thoughtSignature && part.thoughtSignature !== 'c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=') { signed++; } }",
                   "      if (part.functionResponse) { ids.push(part.functionResponse.id || ''); }",
                   "    });",
                   "  });",
@@ -286889,15 +286890,15 @@
                   "  // A bare id makes the whole pair vacuous: the replay row below skips on its",
                   "  // unresolved-variable guard, so without this assertion the feature run reports",
                   "  // green having never sent a joined id anywhere near the provider.",
-                  "  var signedIds = uses.filter(function (b) { return b.id; })",
-                  "    .map(function (b) { return b.id; })",
-                  "    .filter(function (id) { return id.indexOf('_ts_') !== -1; });",
-                  "  pm.expect(signedIds, 'no returned tool_use id carried a thought signature (_ts_), so the replay row would skip and this feature would pass having tested nothing').to.be.an('array').that.is.not.empty;",
+                  "  // The signature travels in a redacted_thinking block whose data names the tool_use id (bfts_<id>:<sig>), not in the id.",
+                  "  uses.forEach(function (b) { pm.expect(b.id, 'tool_use id carries the thought signature').to.not.include('_ts_'); });",
+                  "  var signedIds = uses.filter(function (b) { return b.id && j.content.some(function (r) { return r.type === 'redacted_thinking' && typeof r.data === 'string' && r.data.indexOf('bfts_' + b.id + ':') === 0; }); });",
+                  "  pm.expect(signedIds, 'no redacted_thinking block carried a tool_use thought signature (bfts_), so the replay row would skip and this feature would pass having tested nothing').to.be.an('array').that.is.not.empty;",
                   "});",
                   "try {",
                   "  var j = pm.response.json();",
                   "  var uses = (j.content || []).filter(function (b) { return b.type === 'tool_use' && b.id; });",
-                  "  var signed = uses.filter(function (b) { return b.id.indexOf('_ts_') !== -1; });",
+                  "  var signed = uses.filter(function (b) { return (j.content || []).some(function (r) { return r.type === 'redacted_thinking' && typeof r.data === 'string' && r.data.indexOf('bfts_' + b.id + ':') === 0; }); });",
                   "  pm.collectionVariables.unset('geminiCallIdStripAnthropicBase8546');",
                   "  if (signed.length) {",
                   "    var input = [",
@@ -286907,7 +286908,7 @@
                   "      { role: 'user', content: \"Repeat the id of the tool call you just made, exactly as it was given to you, and output nothing else.\" }",
                   "    ];",
                   "    pm.collectionVariables.set('geminiCallIdStripAnthropicInput8546', JSON.stringify(input));",
-                  "    pm.collectionVariables.set('geminiCallIdStripAnthropicBase8546', signed[0].id.split('_ts_')[0]);",
+                  "    pm.collectionVariables.set('geminiCallIdStripAnthropicBase8546', signed[0].id);",
                   "  }",
                   "} catch (e) {}"
                 ]
@@ -286965,7 +286966,7 @@
                   "  var signed = 0;",
                   "  (raw.contents || []).forEach(function (content) {",
                   "    (content.parts || []).forEach(function (part) {",
-                  "      if (part.functionCall) { ids.push(part.functionCall.id || ''); if (part.thoughtSignature) { signed++; } }",
+                  "      if (part.functionCall) { ids.push(part.functionCall.id || ''); if (part.thoughtSignature && part.thoughtSignature !== 'c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=') { signed++; } }",
                   "      if (part.functionResponse) { ids.push(part.functionResponse.id || ''); }",
                   "    });",
                   "  });",
@@ -364245,7 +364246,12 @@
                   "  pm.expect(itemId.indexOf('fc_'), 'item id must be an fc_ id, got ' + itemId.slice(0, 80)).to.equal(0);",
                   "  pm.expect(itemId.length, 'item id is ' + itemId.length + ' chars: ' + itemId.slice(0, 80)).to.be.at.most(64);",
                   "  pm.expect(itemId.indexOf('_ts_'), 'item id carries the thought signature: ' + itemId.slice(0, 80)).to.equal(-1);",
-                  "  pm.expect(item.call_id, 'call_id must carry the thought signature (_ts_) so a replay can return it').to.include('_ts_');",
+                  "  pm.expect(item.call_id.indexOf('_ts_'), 'call_id carries the thought signature: ' + item.call_id.slice(0, 80)).to.equal(-1);",
+                  "  pm.expect(item.call_id.length, 'call_id is ' + item.call_id.length + ' chars').to.be.at.most(64);",
+                  "  // The signature travels in a reasoning item emitted before its call, paired by call_id, not in the call_id itself.",
+                  "  var signatureItems = events.filter(function (e) { return e.type === 'response.output_item.done' && e.item && e.item.type === 'reasoning' && typeof e.item.encrypted_content === 'string' && e.item.encrypted_content.indexOf('bfts_' + item.call_id + ':') === 0; });",
+                  "  pm.expect(signatureItems, 'no reasoning item carries the thought signature for ' + item.call_id).to.have.lengthOf(1);",
+                  "  pm.expect(signatureItems[0].output_index, 'the signature reasoning item comes before its call').to.be.below(added[0].output_index);",
                   "  var outputIndex = added[0].output_index;",
                   "  events.forEach(function (e) {",
                   "    if (e.output_index === outputIndex && e.item_id !== undefined) {",
@@ -364267,6 +364273,7 @@
                   "  pm.expect(itemDone[0].item.arguments, 'output_item.done arguments').to.equal(done[0].arguments);",
                   "  var history = [",
                   "    { type: 'message', role: 'user', content: 'Call write_file with path notes.md and content set to a markdown note of at least 120 words about how HTTP caching works.' },",
+                  "    signatureItems[0].item,",
                   "    { type: 'function_call', id: itemId, call_id: item.call_id, name: item.name, arguments: done[0].arguments },",
                   "    { type: 'function_call_output', call_id: item.call_id, output: '{\"ok\":true,\"bytes_written\":' + args.content.length + '}' }",
                   "  ];",
@@ -364329,7 +364336,12 @@
                   "  pm.expect(itemId.indexOf('fc_'), 'item id must be an fc_ id, got ' + itemId.slice(0, 80)).to.equal(0);",
                   "  pm.expect(itemId.length, 'item id is ' + itemId.length + ' chars: ' + itemId.slice(0, 80)).to.be.at.most(64);",
                   "  pm.expect(itemId.indexOf('_ts_'), 'item id carries the thought signature: ' + itemId.slice(0, 80)).to.equal(-1);",
-                  "  pm.expect(item.call_id, 'call_id must carry the thought signature (_ts_) so a replay can return it').to.include('_ts_');",
+                  "  pm.expect(item.call_id.indexOf('_ts_'), 'call_id carries the thought signature: ' + item.call_id.slice(0, 80)).to.equal(-1);",
+                  "  pm.expect(item.call_id.length, 'call_id is ' + item.call_id.length + ' chars').to.be.at.most(64);",
+                  "  // The signature travels in a reasoning item emitted before its call, paired by call_id, not in the call_id itself.",
+                  "  var signatureItems = events.filter(function (e) { return e.type === 'response.output_item.done' && e.item && e.item.type === 'reasoning' && typeof e.item.encrypted_content === 'string' && e.item.encrypted_content.indexOf('bfts_' + item.call_id + ':') === 0; });",
+                  "  pm.expect(signatureItems, 'no reasoning item carries the thought signature for ' + item.call_id).to.have.lengthOf(1);",
+                  "  pm.expect(signatureItems[0].output_index, 'the signature reasoning item comes before its call').to.be.below(added[0].output_index);",
                   "  var outputIndex = added[0].output_index;",
                   "  events.forEach(function (e) {",
                   "    if (e.output_index === outputIndex && e.item_id !== undefined) {",
@@ -364408,7 +364420,12 @@
                   "  pm.expect(itemId.indexOf('fc_'), 'item id must be an fc_ id, got ' + itemId.slice(0, 80)).to.equal(0);",
                   "  pm.expect(itemId.length, 'item id is ' + itemId.length + ' chars: ' + itemId.slice(0, 80)).to.be.at.most(64);",
                   "  pm.expect(itemId.indexOf('_ts_'), 'item id carries the thought signature: ' + itemId.slice(0, 80)).to.equal(-1);",
-                  "  pm.expect(item.call_id, 'call_id must carry the thought signature (_ts_) so a replay can return it').to.include('_ts_');",
+                  "  pm.expect(item.call_id.indexOf('_ts_'), 'call_id carries the thought signature: ' + item.call_id.slice(0, 80)).to.equal(-1);",
+                  "  pm.expect(item.call_id.length, 'call_id is ' + item.call_id.length + ' chars').to.be.at.most(64);",
+                  "  // The signature travels in a reasoning item emitted before its call, paired by call_id, not in the call_id itself.",
+                  "  var signatureItems = events.filter(function (e) { return e.type === 'response.output_item.done' && e.item && e.item.type === 'reasoning' && typeof e.item.encrypted_content === 'string' && e.item.encrypted_content.indexOf('bfts_' + item.call_id + ':') === 0; });",
+                  "  pm.expect(signatureItems, 'no reasoning item carries the thought signature for ' + item.call_id).to.have.lengthOf(1);",
+                  "  pm.expect(signatureItems[0].output_index, 'the signature reasoning item comes before its call').to.be.below(added[0].output_index);",
                   "  var outputIndex = added[0].output_index;",
                   "  events.forEach(function (e) {",
                   "    if (e.output_index === outputIndex && e.item_id !== undefined) {",
@@ -371442,7 +371459,12 @@
                   "  var item = added[0].item;",
                   "  var outputIndex = added[0].output_index;",
                   "  pm.expect(item.id.indexOf('fc_'), 'item id must be an fc_ id, got ' + item.id.slice(0, 80)).to.equal(0);",
-                  "  pm.expect(item.call_id, 'call_id must carry the thought signature (_ts_)').to.include('_ts_');",
+                  "  pm.expect(item.call_id.indexOf('_ts_'), 'call_id carries the thought signature: ' + item.call_id.slice(0, 80)).to.equal(-1);",
+                  "  pm.expect(item.call_id.length, 'call_id is ' + item.call_id.length + ' chars').to.be.at.most(64);",
+                  "  // The signature travels in a reasoning item emitted before its call, paired by call_id, not in the call_id itself.",
+                  "  var signatureItems = events.filter(function (e) { return e.type === 'response.output_item.done' && e.item && e.item.type === 'reasoning' && typeof e.item.encrypted_content === 'string' && e.item.encrypted_content.indexOf('bfts_' + item.call_id + ':') === 0; });",
+                  "  pm.expect(signatureItems, 'no reasoning item carries the thought signature for ' + item.call_id).to.have.lengthOf(1);",
+                  "  pm.expect(signatureItems[0].output_index, 'the signature reasoning item comes before its call').to.be.below(added[0].output_index);",
                   "  var deltas = events.filter(function (e) { return e.type === 'response.function_call_arguments.delta' && e.output_index === outputIndex; });",
                   "  pm.expect(deltas.length, 'Vertex streams the arguments; want several deltas, got ' + deltas.length).to.be.at.least(2);",
                   "  deltas.forEach(function (e) {",
@@ -388818,6 +388840,581 @@
               "path": [
                 "v1",
                 "completions"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "468. Azure count tokens for Claude deployments (azure count tokens)",
+      "description": "Azure supports token counting for Claude deployments only. All three routes must return positive counts for Claude and reject GPT with HTTP 400 in the requested API format.",
+      "item": [
+        {
+          "name": "468.1 azure/gpt-4o-mini /v1/responses/input_tokens rejects GPT [EXPECT-400] (azure count tokens)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/gpt-4o-mini\",\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": \"What is the capital of France?\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_weather\",\n      \"description\": \"Get the weather for a city\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/input_tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "input_tokens"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('468.1 rejects Azure GPT token counting as unsupported', function () {",
+                  "  var j = pm.response.json() || {};",
+                  "  pm.expect(j.error && j.error.code, pm.response.text()).to.equal('unsupported_operation');",
+                  "  pm.expect(j).not.to.have.property('input_tokens');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "468.2 azure/gpt-4o-mini /openai/v1/responses/input_tokens rejects GPT [EXPECT-400] (azure count tokens)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/gpt-4o-mini\",\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": \"What is the capital of France?\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses/input_tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses",
+                "input_tokens"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('468.2 rejects Azure GPT token counting as unsupported', function () {",
+                  "  var j = pm.response.json() || {};",
+                  "  pm.expect(j.error && j.error.code, pm.response.text()).to.equal('unsupported_operation');",
+                  "  pm.expect(j).not.to.have.property('input_tokens');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "468.3 azure/claude-haiku-4-5 /v1/responses/input_tokens reaches /anthropic/v1/messages/count_tokens (azure count tokens)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/claude-haiku-4-5\",\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": \"What is the capital of France?\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_weather\",\n      \"description\": \"Get the weather for a city\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/input_tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "input_tokens"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('468.3 exact success status', function () {",
+                  "  // Red before the change: Azure CountTokens returned an unsupported-operation error.",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "pm.test('468.3 returns a positive input token count', function () {",
+                  "  var j = pm.response.json() || {};",
+                  "  pm.expect(j.input_tokens, 'input_tokens missing: ' + pm.response.text()).to.be.a('number').and.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "468.4 azure/claude-haiku-4-5 /anthropic/v1/messages/count_tokens native route (azure count tokens)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/claude-haiku-4-5\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the capital of France?\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages/count_tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages",
+                "count_tokens"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('468.4 exact success status', function () {",
+                  "  // Red before the change: Azure CountTokens returned an unsupported-operation error.",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "pm.test('468.4 returns a positive input token count', function () {",
+                  "  var j = pm.response.json() || {};",
+                  "  pm.expect(j.input_tokens, 'input_tokens missing: ' + pm.response.text()).to.be.a('number').and.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "468.5 azure/claude-haiku-4-5 /openai/v1/responses/input_tokens drop-in route (azure count tokens)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/claude-haiku-4-5\",\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": \"What is the capital of France?\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses/input_tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses",
+                "input_tokens"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('468.5 exact success status', function () {",
+                  "  // Red before the change: Azure CountTokens returned an unsupported-operation error.",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "pm.test('468.5 returns a positive input token count', function () {",
+                  "  var j = pm.response.json() || {};",
+                  "  pm.expect(j.input_tokens, 'input_tokens missing: ' + pm.response.text()).to.be.a('number').and.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "468.6 azure/gpt-4o-mini /anthropic/v1/messages/count_tokens rejects GPT [EXPECT-400] (azure count tokens)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the capital of France?\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages/count_tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages",
+                "count_tokens"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('468.6 Anthropic reports unsupported Azure GPT counting', function () {",
+                  "  var j = pm.response.json() || {};",
+                  "  pm.expect(j.error && j.error.type, pm.response.text()).to.equal('invalid_request_error');",
+                  "  pm.expect(j.error.message).to.include('count_tokens is not supported');",
+                  "  pm.expect(j).not.to.have.property('input_tokens');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "469. Gemini text answer on /anthropic ends on its text block (gemini text turn last block)",
+      "description": "Gemini signs a text answer on a trailing empty part. The Anthropic surface used to turn that signature into a redacted_thinking block after the text, so the message ended on an invisible block and Claude Code headless (claude -p, the Agent SDK) returned an empty result. A redacted-only reasoning block that follows text is now held until the next event: it still goes out ahead of a later block such as a tool_use, and is dropped when the turn ends on it. Gemini does not validate signatures on text turns, which 469.4 pins by replaying an answer without one. 469.1-469.2 are the streams Claude Code reads; 469.3 is the non-streaming shape, which already ended on text and stays a guard.",
+      "item": [
+        {
+          "name": "469.1 gemini/gemini-3.7-flash /anthropic/v1/messages streaming text answer ends on text (gemini text turn last block)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.7-flash\",\n  \"max_tokens\": 1024,\n  \"stream\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in Korean.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('469.1 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var text = pm.response.text() || '';",
+                  "var events = text.split(/\\r?\\n/).filter(function (l) { return l.indexOf('data:') === 0; }).map(function (l) { return l.slice(5).trim(); })",
+                  "  .filter(function (d) { return d && d !== '[DONE]'; }).map(function (d) { return JSON.parse(d); });",
+                  "pm.test('469.1 the turn ends on its text block, not a trailing redacted_thinking' , function () {",
+                  "  var errors = events.filter(function (e) { return e.type === 'error'; });",
+                  "  pm.expect(errors, 'SSE errors: ' + JSON.stringify(errors).slice(0, 1000)).to.be.empty;",
+                  "  var blocks = [];",
+                  "  events.forEach(function (e) {",
+                  "    if (e.type === 'content_block_start') { blocks[e.index] = { type: e.content_block.type, text: e.content_block.text || '' }; }",
+                  "    if (e.type === 'content_block_delta' && e.delta && e.delta.type === 'text_delta' && blocks[e.index]) { blocks[e.index].text += e.delta.text; }",
+                  "  });",
+                  "  var types = blocks.map(function (b) { return b && b.type; });",
+                  "  pm.expect(blocks, 'no content blocks: ' + text.slice(0, 800)).to.not.be.empty;",
+                  "  // Red before the change: Gemini's trailing thought signature closed the turn as redacted_thinking,",
+                  "  // and Claude Code headless read that empty block as the answer.",
+                  "  var last = blocks[blocks.length - 1];",
+                  "  pm.expect(last && last.type, 'last block; all blocks ' + JSON.stringify(types)).to.equal('text');",
+                  "  pm.expect(last.text.trim(), 'the last text block is empty').to.not.equal('');",
+                  "  pm.expect(events.some(function (e) { return e.type === 'message_stop'; }), 'no message_stop: ' + text.slice(-800)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "469.2 vertex/gemini-3.7-flash /anthropic/v1/messages streaming text answer ends on text (gemini text turn last block)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-3.7-flash\",\n  \"max_tokens\": 1024,\n  \"stream\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in Korean.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('469.2 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var text = pm.response.text() || '';",
+                  "var events = text.split(/\\r?\\n/).filter(function (l) { return l.indexOf('data:') === 0; }).map(function (l) { return l.slice(5).trim(); })",
+                  "  .filter(function (d) { return d && d !== '[DONE]'; }).map(function (d) { return JSON.parse(d); });",
+                  "pm.test('469.2 the turn ends on its text block, not a trailing redacted_thinking' , function () {",
+                  "  var errors = events.filter(function (e) { return e.type === 'error'; });",
+                  "  pm.expect(errors, 'SSE errors: ' + JSON.stringify(errors).slice(0, 1000)).to.be.empty;",
+                  "  var blocks = [];",
+                  "  events.forEach(function (e) {",
+                  "    if (e.type === 'content_block_start') { blocks[e.index] = { type: e.content_block.type, text: e.content_block.text || '' }; }",
+                  "    if (e.type === 'content_block_delta' && e.delta && e.delta.type === 'text_delta' && blocks[e.index]) { blocks[e.index].text += e.delta.text; }",
+                  "  });",
+                  "  var types = blocks.map(function (b) { return b && b.type; });",
+                  "  pm.expect(blocks, 'no content blocks: ' + text.slice(0, 800)).to.not.be.empty;",
+                  "  // Red before the change: Gemini's trailing thought signature closed the turn as redacted_thinking,",
+                  "  // and Claude Code headless read that empty block as the answer.",
+                  "  var last = blocks[blocks.length - 1];",
+                  "  pm.expect(last && last.type, 'last block; all blocks ' + JSON.stringify(types)).to.equal('text');",
+                  "  pm.expect(last.text.trim(), 'the last text block is empty').to.not.equal('');",
+                  "  pm.expect(events.some(function (e) { return e.type === 'message_stop'; }), 'no message_stop: ' + text.slice(-800)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "469.3 gemini/gemini-3.7-flash /anthropic/v1/messages text answer ends on text (gemini text turn last block)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.7-flash\",\n  \"max_tokens\": 1024,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in Korean.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('469.3 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.test('469.3 the turn ends on its text block', function () {",
+                  "  var j = pm.response.json() || {};",
+                  "  var blocks = j.content || [];",
+                  "  var types = blocks.map(function (b) { return b.type; });",
+                  "  pm.expect(blocks, 'no content: ' + pm.response.text().slice(0, 800)).to.not.be.empty;",
+                  "  var last = blocks[blocks.length - 1];",
+                  "  pm.expect(last.type, 'last block; all blocks ' + JSON.stringify(types)).to.equal('text');",
+                  "  pm.expect((last.text || '').trim(), 'the last text block is empty').to.not.equal('');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "469.4 gemini/gemini-3.7-flash /anthropic/v1/messages replay of a text answer without its signature is accepted (gemini text turn last block)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.7-flash\",\n  \"max_tokens\": 1024,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in Korean.\"\n    },\n    {\n      \"role\": \"assistant\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"\\uc548\\ub155\\ud558\\uc138\\uc694! (Annyeonghaseyo!)\"\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"Now say goodbye in Korean, and repeat what you said before.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('469.4 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.test('469.4 the follow-up is answered', function () {",
+                  "  var j = pm.response.json() || {};",
+                  "  var blocks = j.content || [];",
+                  "  var types = blocks.map(function (b) { return b.type; });",
+                  "  pm.expect(blocks, 'no content: ' + pm.response.text().slice(0, 800)).to.not.be.empty;",
+                  "  var last = blocks[blocks.length - 1];",
+                  "  pm.expect(last.type, 'last block; all blocks ' + JSON.stringify(types)).to.equal('text');",
+                  "  pm.expect((last.text || '').trim(), 'the last text block is empty').to.not.equal('');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "470. Provider on_client_disconnect setting is validated (on client disconnect)",
+      "description": "on_client_disconnect (unary/stream: cancel | complete | complete_if_billed) decides whether an upstream call keeps running after the client disconnects. The behaviour itself is only visible in provider billing and the request log once the client is gone, so this folder pins the API contract: an unknown mode is refused with a 400 and nothing is saved.",
+      "item": [
+        {
+          "name": "[EXPECT-400] PUT /api/providers/openai with an unknown on_client_disconnect mode - rejected before save (on client disconnect)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// on_client_disconnect accepts cancel, complete and complete_if_billed. Anything else is a 400",
+                  "// naming the field, and nothing is written, so this case leaves the openai provider untouched.",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "pm.test('unknown on_client_disconnect mode is rejected', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.equal(400);",
+                  "  pm.expect(txt, 'failed: ' + txt.slice(0, 400)).to.include('on_client_disconnect');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"concurrency_and_buffer_size\": { \"concurrency\": 1, \"buffer_size\": 10 },\n  \"on_client_disconnect\": { \"unary\": \"complete_if_billed\", \"stream\": \"finish\" }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/openai",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "openai"
               ]
             }
           }
