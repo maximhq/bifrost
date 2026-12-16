@@ -1075,7 +1075,6 @@ func TestModelRouterConfigLoadConfigEndToEnd(t *testing.T) {
 	tempDir := createTempDir(t)
 	keywords := func(prefix string) configstore.ComplexityAnalyzerConfig {
 		return configstore.ComplexityAnalyzerConfig{
-			TierBoundaries: configstore.DefaultComplexityTierBoundaries(),
 			Keywords: configstore.ComplexityEditableKeywordConfig{
 				SimpleKeywords:  []string{prefix + "-simple"},
 				MediumKeywords:  []string{prefix + "-medium"},

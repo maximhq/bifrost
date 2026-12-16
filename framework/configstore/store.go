@@ -348,7 +348,7 @@ type ConfigStore interface {
 	UpdateMCPClientConfigHash(ctx context.Context, clientID, oldHash, newHash string) (bool, error)
 	// UpdateMCPClientDiscovery writes only the discovery columns; safe from a background refresh.
 	UpdateMCPClientDiscovery(ctx context.Context, clientID string, discovery *schemas.MCPDiscovery) error
-	DeleteMCPClientConfig(ctx context.Context, id string) error
+	DeleteMCPClientConfig(ctx context.Context, id string, tx ...*gorm.DB) error
 
 	// MCP library catalog (synced + org-custom)
 	GetMCPLibraryPaginated(ctx context.Context, params MCPLibraryQueryParams) ([]tables.TableMCPLibrary, int64, error)
@@ -428,6 +428,10 @@ type ConfigStore interface {
 	GetVirtualKeyQuotaByValue(ctx context.Context, value string) (*tables.TableVirtualKey, error)
 	CreateVirtualKey(ctx context.Context, virtualKey *tables.TableVirtualKey, tx ...*gorm.DB) error
 	UpdateVirtualKey(ctx context.Context, virtualKey *tables.TableVirtualKey, tx ...*gorm.DB) error
+	// RotateVirtualKeyValue replaces the key's value under the row lock and writes only the
+	// columns rotation owns (the value, the previous-value grace fields and rotated_at), so
+	// an update committed since the caller read the key is kept. It returns the row as stored.
+	RotateVirtualKeyValue(ctx context.Context, id string, newValue string, cooldown time.Duration, tx ...*gorm.DB) (*tables.TableVirtualKey, error)
 	DeleteVirtualKey(ctx context.Context, id string, tx ...*gorm.DB) error
 	ReplaceVirtualKeyAgentGrants(ctx context.Context, virtualKeyID string, agentNames []string, tx ...*gorm.DB) error
 	ReplaceVirtualKeyRelayGrants(ctx context.Context, virtualKeyID string, grants []tables.TableVirtualKeyRelayGrant, tx ...*gorm.DB) error
@@ -441,18 +445,17 @@ type ConfigStore interface {
 	UpdateRelay(ctx context.Context, cfg *schemas.RelayConfig, configHash string) error
 	DeleteRelay(ctx context.Context, name string) error
 	GetRelayConfigHashes(ctx context.Context) (map[string]string, error)
-	GetRelayGrantedVirtualKeyIDs(ctx context.Context, name string) ([]string, error)
 
 	// Agent Gateway registration CRUD. Declared on the interface (not just the
-	// RDB implementation) so wrappers that embed ConfigStore — like the
-	// enterprise config store — forward them and still satisfy agent.Store.
+	// RDB implementation) so wrappers that embed ConfigStore forward them; the
+	// agent handler writes and reads registrations through any ConfigStore.
 	CreateAgentRegistration(ctx context.Context, registration *schemas.AgentRegistration) error
 	UpdateAgentRegistration(ctx context.Context, registration *schemas.AgentRegistration) error
 	ListAgentRegistrations(ctx context.Context) ([]schemas.AgentRegistration, error)
 	GetAgentRegistration(ctx context.Context, name string) (*schemas.AgentRegistration, error)
 	DeleteAgentRegistration(ctx context.Context, name string) error
 
-	// Agent Gateway push relay persistence, mirroring agent.PushStore for the
+	// Agent Gateway push relay persistence, mirroring schemas.AgentPushStore for the
 	// same wrapper-forwarding reason as the registration CRUD above.
 	SaveAgentPushConfig(ctx context.Context, config *schemas.AgentPushConfig) error
 	PrepareAgentPushConfig(config *schemas.AgentPushConfig) (func(ctx context.Context) error, error)

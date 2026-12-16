@@ -66,6 +66,26 @@ func (a inferenceSetupAccount) GetConfigForMCPClientByName(string) (*schemas.MCP
 	return nil, nil
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a inferenceSetupAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a inferenceSetupAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a inferenceSetupAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a inferenceSetupAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // TestUpdateConfig_InferenceAuthBlocksUpstream checks that once setup turns on inference auth, an
 // anonymous chat, files or responses request is refused before it reaches the provider, while one
 // presenting a configured virtual key goes through.

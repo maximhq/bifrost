@@ -81,7 +81,7 @@
 		"toastMaxVsResponse": "最大載荷大小必須大於或等於響應閾值。",
 		"toastSaveClientFailed": "儲存客戶端配置失敗：{{error}}",
 		"toastSaveLargePayloadFailed": "儲存大載荷配置失敗：{{error}}",
-		"toastSavedWithRestart": "設定已更新。大載荷相關更改需重啟後生效。",
+		"toastSavedWithRestart": "設定已更新。開啟或關閉大載荷最佳化需重啟後生效。",
 		"toastSaved": "客戶端設定已成功更新。",
 		"droppedRequests_one": "自上次重啟以來已丟棄 {{count}} 個請求。",
 		"droppedRequests_other": "自上次重啟以來已丟棄 {{count}} 個請求。",

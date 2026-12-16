@@ -35,8 +35,8 @@ type Options struct {
 const usage = `Usage: bifrost-migration-cli routers (--config <config.json> | --values <values.yaml>) [flags]
 
 Moves governance.routing_rules and governance.complexity_analyzer_config (Helm:
-bifrost.governance.routingRules and complexityAnalyzerConfig) into model routers, and writes the
-result to a new file. The input file is never changed.
+bifrost.governance.routingRules and complexityAnalyzerConfig) into model routers, updates custom role
+permissions and data scopes, and writes the result to a new file. The input file is never changed.
 
 Flags:
 `
@@ -99,8 +99,10 @@ func Run(ctx context.Context, opts Options, stdout, stderr io.Writer) error {
 		return fmt.Errorf("read %s: %w", input, err)
 	}
 	decl := doc.declared()
-	if !decl.hasRoutingRules && !decl.hasComplexity {
-		fmt.Fprintf(out, "nothing to migrate: %s declares no routing rules and no Complexity Router settings\n", input)
+	roles := planRoles(decl.roles)
+	noRuleConversion := !decl.hasRoutingRules && !decl.hasComplexity
+	if noRuleConversion && len(roles) == 0 && !decl.setsTierBoundaries() {
+		fmt.Fprintf(out, "nothing to migrate: %s declares no removed routing settings or role references\n", input)
 		return nil
 	}
 
@@ -108,9 +110,17 @@ func Run(ctx context.Context, opts Options, stdout, stderr io.Writer) error {
 	if outPath == "" {
 		outPath = migratedPath(input)
 	}
-	source, fromStore, err := findStore(opts, decl, input)
-	if err != nil {
-		return err
+	// Only rule conversion needs to read the store. Still locate it for role
+	// and tier boundary edits so --out cannot overwrite its files.
+	var source storeSource
+	fromStore := false
+	if noRuleConversion {
+		source, _, _ = findStore(opts, decl, input)
+	} else {
+		var err error
+		if source, fromStore, err = findStore(opts, decl, input); err != nil {
+			return err
+		}
 	}
 	if !opts.Print && !opts.DryRun {
 		if err := checkOutPath(outPath, input, source); err != nil {
@@ -119,7 +129,10 @@ func Run(ctx context.Context, opts Options, stdout, stderr io.Writer) error {
 	}
 
 	var p *plan
-	if fromStore {
+	switch {
+	case noRuleConversion:
+		p = &plan{}
+	case fromStore:
 		fmt.Fprintf(out, "config store: %s, read-only\n", source.label)
 		stored, err := readStore(ctx, source)
 		if err != nil {
@@ -129,7 +142,7 @@ func Run(ctx context.Context, opts Options, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-	} else {
+	default:
 		if decl.storeDisabled {
 			fmt.Fprintln(out, "WARN this gateway runs without a config store (config_store.enabled is false); model routers load only with one, so the routers below route nothing until a config store is enabled")
 		}
@@ -138,6 +151,16 @@ func Run(ctx context.Context, opts Options, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
+	}
+	p.removeTierBoundaries(decl)
+	p.roles = roles
+	for _, edit := range roles {
+		scope := "keep the current Routers scope"
+		if edit.scope != "" {
+			scope = "set entity_dac.Routers to " + edit.scope
+		}
+		p.add("PLAN role %q (governance.roles[%d]): merge RoutingRules permissions into Routers, remove entity_dac.RoutingRules and %s",
+			decl.roles[edit.index].Name, edit.index, scope)
 	}
 	for _, line := range p.lines {
 		fmt.Fprintln(out, line)
@@ -194,7 +217,12 @@ func printSteps(p *plan, decl *declared, input string) string {
 	if len(p.moved) > 0 {
 		b.WriteString("  - give each router a MOVE line names the priority it gives, which the routers added need free\n")
 	}
-	b.WriteString("  - remove the keys the REMOVE lines name\n")
+	if len(p.roles) > 0 {
+		b.WriteString("  - apply the PLAN role lines to the roles in governance\n")
+	}
+	if decl.hasRoutingRules || decl.hasComplexity || len(p.tierBoundaries) > 0 {
+		b.WriteString("  - remove the keys the REMOVE lines name\n")
+	}
 	return b.String()
 }
 
@@ -205,7 +233,7 @@ func checkOutPath(outPath, input string, source storeSource) error {
 	protected := []struct{ path, what string }{{input, "the input file, which is kept as it is for a rollback"}}
 	if source.sqlite != "" {
 		for _, suffix := range []string{"", "-wal", "-shm"} {
-			protected = append(protected, struct{ path, what string }{source.sqlite + suffix, "a file of the config store being read"})
+			protected = append(protected, struct{ path, what string }{source.sqlite + suffix, "a file of the config store"})
 		}
 	}
 	for _, p := range protected {

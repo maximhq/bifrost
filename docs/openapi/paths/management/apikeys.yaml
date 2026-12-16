@@ -220,7 +220,7 @@ api-keys-by-id:
       '404':
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
@@ -271,7 +271,7 @@ api-keys-by-id:
       '404':
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []

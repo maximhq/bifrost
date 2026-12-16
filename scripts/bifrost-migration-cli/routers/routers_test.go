@@ -434,8 +434,51 @@ func TestRunReportsAndWritesNothingWhenItShouldNot(t *testing.T) {
 	assert.Equal(t, testConfigJSON, string(written))
 }
 
-// TestRunRefusesToWriteOverTheStore pins that --out cannot name the SQLite store being read, its
-// write-ahead log, or a link to either, while any other path is written.
+// TestRunRemovesTierBoundaries pins that a file whose only removed key is a model router's
+// tier_boundaries is written without it, with a REMOVE line, and without reading a config store,
+// since it has no rules to match; with rules as well, the key goes with them.
+func TestRunRemovesTierBoundaries(t *testing.T) {
+	dir, dbPath := newUpgradeFixture(t)
+	input := filepath.Join(dir, "tiers.json")
+	writeFile(t, input, `{
+  "config_store": {"enabled": true, "type": "sqlite", "config": {"path": "`+filepath.Join(dir, "missing.db")+`"}},
+  "model_routers": [
+    {"id": "support", "name": "Support", "tier_boundaries": {"simple_medium": 0.2, "medium_complex": 0.4},
+     "keywords": {"simple_keywords": ["hi"], "medium_keywords": ["build"], "complex_keywords": ["design a system"]}}
+  ]
+}`)
+	report := runRouters(t, Options{ConfigPath: input})
+	assert.Contains(t, report, `REMOVE model_routers[0].tier_boundaries (model router "support")`)
+	assert.NotContains(t, report, "config store:", "no rule needs the store")
+	written, err := os.ReadFile(filepath.Join(dir, "tiers.migrated.json"))
+	require.NoError(t, err)
+	routers := fileRouters(t, written)
+	require.Len(t, routers, 1)
+	assert.NotContains(t, routers[0], "tier_boundaries")
+	assert.Equal(t, "support", routers[0]["id"])
+
+	withRules := filepath.Join(dir, "config.json")
+	var file map[string]any
+	require.NoError(t, json.Unmarshal([]byte(testConfigJSON), &file))
+	declared, _ := file["model_routers"].([]any)
+	require.NotEmpty(t, declared, "the fixture declares a router")
+	first, _ := declared[0].(map[string]any)
+	first["tier_boundaries"] = map[string]any{"simple_medium": 0.2, "medium_complex": 0.4}
+	data, err := json.MarshalIndent(file, "", "  ")
+	require.NoError(t, err)
+	writeFile(t, withRules, string(data))
+	report = runRouters(t, Options{ConfigPath: withRules, ConfigDB: dbPath})
+	assert.Contains(t, report, "REMOVE model_routers[0].tier_boundaries")
+	assert.Contains(t, report, "PLAN rule")
+	written, err = os.ReadFile(filepath.Join(dir, "config.migrated.json"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(written), "tier_boundaries")
+	assert.NotContains(t, string(written), "routing_rules")
+}
+
+// TestRunRefusesToWriteOverTheStore pins that --out cannot name the SQLite store, its write-ahead
+// log or shared-memory file, or a link to either, also on a run that reads no store, while any
+// other path is written.
 func TestRunRefusesToWriteOverTheStore(t *testing.T) {
 	dir, dbPath := newUpgradeFixture(t)
 	input := filepath.Join(dir, "config.json")
@@ -448,7 +491,22 @@ func TestRunRefusesToWriteOverTheStore(t *testing.T) {
 	for _, out := range []string{dbPath, link, dbPath + "-wal"} {
 		var report bytes.Buffer
 		err := Run(context.Background(), Options{ConfigPath: input, OutPath: out}, &report, &report)
-		require.ErrorContains(t, err, "a file of the config store being read", out)
+		require.ErrorContains(t, err, "a file of the config store", out)
+	}
+
+	// A file whose only removed key is a router's tier_boundaries reads no store, but --out still
+	// cannot name the store's files, whether --config-db names the store or it is found next to
+	// the file.
+	tiers := filepath.Join(dir, "tiers.json")
+	writeFile(t, tiers, `{"model_routers":[{"id":"support","name":"Support","tier_boundaries":{"simple_medium":0.2,"medium_complex":0.4},`+
+		`"keywords":{"simple_keywords":["hi"],"medium_keywords":["build"],"complex_keywords":["design"]}}]}`)
+	for _, opts := range []Options{{ConfigPath: tiers, ConfigDB: dbPath}, {ConfigPath: tiers}} {
+		for _, out := range []string{dbPath, link, dbPath + "-wal", dbPath + "-shm"} {
+			opts.OutPath = out
+			var report bytes.Buffer
+			err := Run(context.Background(), opts, &report, &report)
+			require.ErrorContains(t, err, "a file of the config store", out)
+		}
 	}
 	after, err := os.ReadFile(dbPath)
 	require.NoError(t, err)
@@ -668,4 +726,79 @@ func TestParseOptions(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, Options{ValuesPath: "v.yaml", ConfigDB: "postgres://u@h/db", DryRun: true}, opts)
 	assert.Equal(t, "dir/values.migrated.yaml", migratedPath("dir/values.yaml"))
+}
+
+func TestRunMigratesRoutingRoles(t *testing.T) {
+	const roles = `[{"name":"editor","dac":"all-data","entity_dac":{"RoutingRules":"team-data","Logs":"own-data"},"permissions":[{"resource":"RoutingRules","operation":"Update"},{"resource":"Routers","operation":"View"},{"resource":"RoutingRules","operation":"View"},{"resource":"Logs","operation":"View"}]}]`
+	const want = `[{"name":"editor","dac":"all-data","entity_dac":{"Routers":"team-data","Logs":"own-data"},"permissions":[{"resource":"Routers","operation":"Update"},{"resource":"Routers","operation":"View"},{"resource":"Logs","operation":"View"}]}]`
+	for _, helm := range []bool{false, true} {
+		dir := t.TempDir()
+		input := filepath.Join(dir, "config.json")
+		opts := Options{ConfigPath: input}
+		content := `{"governance":{"roles":` + roles + `}}`
+		if helm {
+			input = filepath.Join(dir, "values.yaml")
+			opts = Options{ValuesPath: input}
+			content = "bifrost:\n  governance:\n    roles: " + roles + "\n  # keep this\n  sourceOfTruth: config.json\n"
+		}
+		writeFile(t, input, content)
+		opts.DryRun = true
+		require.Contains(t, runRouters(t, opts), "editor")
+		require.NoFileExists(t, migratedPath(input))
+		opts.DryRun = false
+		opts.Print = true
+		var stdout, stderr bytes.Buffer
+		require.NoError(t, Run(context.Background(), opts, &stdout, &stderr))
+		require.Empty(t, stdout.String())
+		require.Contains(t, stderr.String(), "team-data")
+		opts.Print = false
+		runRouters(t, opts)
+		written, err := os.ReadFile(migratedPath(input))
+		require.NoError(t, err)
+		if helm {
+			require.YAMLEq(t, strings.Replace(content, roles, want, 1), string(written))
+			require.Contains(t, string(written), "# keep this")
+			opts.ValuesPath = migratedPath(input)
+		} else {
+			require.JSONEq(t, strings.Replace(content, roles, want, 1), string(written))
+			opts.ConfigPath = migratedPath(input)
+		}
+		require.Contains(t, runRouters(t, opts), "nothing to migrate")
+	}
+}
+
+// The CLI and the Enterprise database migration choose scopes using the
+// grants held before the merge, including inherited role defaults.
+func TestRunRoleScopesWithStoredRules(t *testing.T) {
+	dir, dbPath := newUpgradeFixture(t)
+	input := filepath.Join(dir, "roles.json")
+	const roles = `"roles": [
+  {"name":"rules only","dac":"team-data","entity_dac":{"Routers":"all-data"},
+   "permissions":[{"resource":"RoutingRules","operation":"View"}]},
+  {"name":"both","entity_dac":{"RoutingRules":"team-data","Routers":"business-unit-data"},
+   "permissions":[{"resource":"RoutingRules","operation":"View"},{"resource":"Routers","operation":"View"}]},
+  {"name":"routers only","entity_dac":{"RoutingRules":"own-data","Routers":"customer-data"},
+   "permissions":[{"resource":"Routers","operation":"View"}]},
+  {"name":"inherited","dac":"own-data","entity_dac":{"RoutingRules":"all-data"},
+   "permissions":[{"resource":"RoutingRules","operation":"View"},{"resource":"Routers","operation":"View"}]}
+ ],`
+	writeFile(t, input, strings.Replace(testConfigJSON, `"budgets":`, roles+`"budgets":`, 1))
+	report := runRouters(t, Options{ConfigPath: input, ConfigDB: dbPath})
+	require.Contains(t, report, "PLAN rule")
+	migrated, err := os.ReadFile(migratedPath(input))
+	require.NoError(t, err)
+	require.NotContains(t, string(migrated), "RoutingRules")
+	doc, err := parseJSONDocument(migrated)
+	require.NoError(t, err)
+	require.Len(t, doc.decl.roles, 4)
+	for i, want := range []string{"team-data", "own-data", "customer-data", "own-data"} {
+		role := doc.decl.roles[i]
+		require.Len(t, role.Permissions, 1)
+		require.Equal(t, "Routers", role.Permissions[0].Resource)
+		got, ok := role.EntityDAC["Routers"]
+		if !ok {
+			got = role.DAC
+		}
+		require.Equal(t, want, got, role.Name)
+	}
 }

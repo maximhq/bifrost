@@ -200,7 +200,7 @@ func TestModelRouterStoreCRUD(t *testing.T) {
 
 	t.Run("create, get and list", func(t *testing.T) {
 		store := setupRDBTestStore(t)
-		// Created in id order, so a created_at tie (falling back to id) cannot reorder them.
+		// Each new router goes after the last in its scope, so billing holds priority 0 and support 1.
 		require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("billing", "Billing")))
 		require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("support", " Support ")))
 
@@ -215,7 +215,7 @@ func TestModelRouterStoreCRUD(t *testing.T) {
 		for _, r := range routers {
 			ids = append(ids, r.ID)
 		}
-		assert.Equal(t, []string{"billing", "support"}, ids, "oldest first")
+		assert.Equal(t, []string{"billing", "support"}, ids, "lowest priority first")
 	})
 
 	t.Run("taken id", func(t *testing.T) {
@@ -695,10 +695,12 @@ func TestModelRouterModeIsSetOnCreate(t *testing.T) {
 	})
 }
 
-// TestGetModelRoutersListsOldestFirstWithRoutingAndTargets pins what the list
-// returns: routers in the order they were created, not by id or name, and each
-// one whole, with its own routing and its own targets, as a single read gives.
-func TestGetModelRoutersListsOldestFirstWithRoutingAndTargets(t *testing.T) {
+// TestGetModelRoutersListsByPriorityWithRoutingAndTargets pins what the lists
+// return: routers by priority, lowest first, as routing rules were listed; the
+// newer first when routers of different scopes share a priority; and each one
+// whole, with its own routing and its own targets, as a single read gives. The
+// paginated list pages the same order.
+func TestGetModelRoutersListsByPriorityWithRoutingAndTargets(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
 
@@ -707,33 +709,51 @@ func TestGetModelRoutersListsOldestFirstWithRoutingAndTargets(t *testing.T) {
 	require.NoError(t, store.CreateModelRouter(ctx, zeta))
 	require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("alpha", "Alpha")))
 	require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("middle", "Middle")))
+	beta := testModelRouter("beta", "Beta")
+	beta.Routing = &ModelRouterRouting{Scope: "team", ScopeID: bifrost.Ptr("team-1"), Priority: 0}
+	require.NoError(t, store.CreateModelRouter(ctx, beta))
 	require.NoError(t, store.SetModelRouterTargets(ctx, "zeta", testModelRouterTargets()))
 	require.NoError(t, store.SetModelRouterTargets(ctx, "alpha", []tables.TableModelRouterTarget{
 		{Tier: tables.ModelRouterTierMedium, Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-4o"), Weight: 1},
 	}))
-	// Creation times set apart by hand, in an order no sort by id or name gives.
+	// Creation times set apart by hand: oldest first would list zeta, alpha, middle, beta, and
+	// neither the ids nor the names sort into the order asserted below.
 	created := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	for i, id := range []string{"zeta", "alpha", "middle"} {
+	for i, id := range []string{"zeta", "alpha", "middle", "beta"} {
 		require.NoError(t, store.DB().Model(&tables.TableModelRouter{}).Where("id = ?", id).
 			UpdateColumn("created_at", created.Add(time.Duration(i)*time.Hour)).Error)
 	}
+	// beta (team) and alpha (global) share priority 0, and beta is the newer.
+	want := []string{"beta", "alpha", "middle", "zeta"}
 
 	listed, err := store.GetModelRouters(ctx)
 	require.NoError(t, err)
-	require.Len(t, listed, 3)
-	for i, id := range []string{"zeta", "alpha", "middle"} {
-		assert.Equal(t, id, listed[i].ID, "oldest first")
-		single, err := store.GetModelRouter(ctx, id)
+	ids := make([]string, 0, len(listed))
+	byID := make(map[string]ModelRouter, len(listed))
+	for _, router := range listed {
+		ids = append(ids, router.ID)
+		byID[router.ID] = router
+		single, err := store.GetModelRouter(ctx, router.ID)
 		require.NoError(t, err)
-		assert.Equal(t, *single, listed[i], "the list gives the router a single read gives")
+		assert.Equal(t, *single, router, "the list gives the router a single read gives")
 	}
-	assert.Equal(t, zeta.Routing, listed[0].Routing)
-	assert.Len(t, listed[0].Targets, 3)
-	assert.Equal(t, &ModelRouterRouting{Scope: "global", Priority: 0}, listed[1].Routing)
-	require.Len(t, listed[1].Targets, 1)
-	assert.Equal(t, "gpt-4o", derefStr(listed[1].Targets[0].Model))
-	assert.Equal(t, &ModelRouterRouting{Scope: "global", Priority: 1}, listed[2].Routing)
-	assert.Empty(t, listed[2].Targets, "a router without targets lists with none")
+	assert.Equal(t, want, ids, "lowest priority first, the newer first on a tie")
+	assert.Equal(t, zeta.Routing, byID["zeta"].Routing)
+	assert.Len(t, byID["zeta"].Targets, 3)
+	assert.Equal(t, &ModelRouterRouting{Scope: "global", Priority: 0}, byID["alpha"].Routing)
+	require.Len(t, byID["alpha"].Targets, 1)
+	assert.Equal(t, "gpt-4o", derefStr(byID["alpha"].Targets[0].Model))
+	assert.Equal(t, &ModelRouterRouting{Scope: "global", Priority: 1}, byID["middle"].Routing)
+	assert.Empty(t, byID["middle"].Targets, "a router without targets lists with none")
+
+	page, total, err := store.GetModelRoutersPaginated(ctx, ModelRoutersQueryParams{Limit: 2, Offset: 1})
+	require.NoError(t, err)
+	assert.Equal(t, int64(len(want)), total)
+	paged := make([]string, 0, len(page))
+	for _, router := range page {
+		paged = append(paged, router.ID)
+	}
+	assert.Equal(t, want[1:3], paged, "a page holds the routers at its place in the same order")
 }
 
 // TestDeleteModelRouterFreesNameAndPriority pins that deleting a router gives

@@ -2449,6 +2449,10 @@
 			"noDescription": "Keine Beschreibung",
 			"migrated": "Migriert",
 			"migratedHint": "Beim Upgrade auf v3.0 aus Ihren Routing-Regeln erstellt.",
+			"migrationNotice": {
+				"title": "Ihre Routing-Regeln wurden in Router überführt",
+				"description": "Routing-Regeln sind jetzt bedingte Router. Routing-Regeln mit einer Bedingung auf die Komplexitätsstufe sind jetzt Klassifikator-Router. Jeder migrierte Router behält die Priorität seiner Regel."
+			},
 			"deleted": "Router gelöscht",
 			"deleteTitle": "{{name}} löschen?",
 			"deleteDescription": "Der Router nimmt keine Anfragen mehr an und wird mit seinen Modellen und seinem Routing gelöscht. Dies kann nicht rückgängig gemacht werden.",
@@ -2530,16 +2534,14 @@
 					"scopeEntity": "{{scope}}: {{name}}"
 				},
 				"status": {
-					"offTitle": "Dieser Router ist ausgeschaltet",
-					"offDetail": "Schalten Sie ihn ein, damit er die Anfragen übernimmt, auf die sein Routing passt.",
-					"onTitle": "Dieser Router ist eingeschaltet",
+					"offTitle": "Dieser Router ist deaktiviert",
+					"offDetail": "Solange er deaktiviert ist, übernimmt er keine Anfragen.",
+					"onTitle": "Dieser Router ist aktiviert",
 					"noTrafficTitle": "Hierher wird kein Traffic geleitet",
 					"noTrafficDetail": "In diesem Zeitraum passte keine Anfrage auf das Routing dieses Routers.",
 					"servingTitle": "Übernimmt Anfragen",
 					"servingDetail": "Anfragen, auf die sein Routing passt, werden eingestuft und an das Modell ihrer Stufe gesendet.",
-					"conditionalServingDetail": "Anfragen, auf die sein Routing passt, werden gewichtet an seine Ziele gesendet.",
-					"viewRequests": "Anfragen ansehen",
-					"turnOn": "Einschalten"
+					"conditionalServingDetail": "Anfragen, auf die sein Routing passt, werden gewichtet an seine Ziele gesendet."
 				}
 			},
 			"models": {
