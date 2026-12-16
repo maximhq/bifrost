@@ -32430,7 +32430,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test(\"20. read the saved client config and its original compat flag [decisions-emulation-config-responses-only-candidate]\", function () { pm.expect(pm.response.code, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.equal(200); });",
+                  "pm.test(\"20. read the saved client config and its original compat flag [decisions-emulation-config-responses-only-candidate]\", function () { pm.expect(pm.response.code, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.equal(200); pm.expect((pm.response.json() || {}).client_config, 'client_config in the saved config').to.be.an('object'); });",
                   "var cc = pm.response.code === 200 ? (pm.response.json() || {}).client_config : null;",
                   "if (cc) {",
                   "  pm.collectionVariables.set('cccur_decisions-emulation-config-responses-only-candidate', JSON.stringify(cc));",
@@ -33062,7 +33062,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test(\"32. read the saved client config [decisions-emulation-config-responses-only-candidate]\", function () { pm.expect(pm.response.code, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.equal(200); });",
+                  "pm.test(\"32. read the saved client config [decisions-emulation-config-responses-only-candidate]\", function () { pm.expect(pm.response.code, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.equal(200); pm.expect((pm.response.json() || {}).client_config, 'client_config in the saved config').to.be.an('object'); });",
                   "var cc = pm.response.code === 200 ? (pm.response.json() || {}).client_config : null;",
                   "if (cc) {",
                   "  pm.collectionVariables.set('cccur_decisions-emulation-config-responses-only-candidate', JSON.stringify(cc));",
@@ -33724,7 +33724,7 @@
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "pm.test(\"cleanup: read the saved client config [decisions-emulation-config-responses-only-candidate]\", function () { pm.expect(pm.response.code, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.equal(200); });",
+                      "pm.test(\"cleanup: read the saved client config [decisions-emulation-config-responses-only-candidate]\", function () { pm.expect(pm.response.code, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.equal(200); pm.expect((pm.response.json() || {}).client_config, 'client_config in the saved config').to.be.an('object'); });",
                       "var cc = pm.response.code === 200 ? (pm.response.json() || {}).client_config : null;",
                       "if (cc) {",
                       "  pm.collectionVariables.set('cccur_decisions-emulation-config-responses-only-candidate', JSON.stringify(cc));",

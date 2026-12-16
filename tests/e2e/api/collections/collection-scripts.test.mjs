@@ -1273,6 +1273,31 @@ test("routing-wiring: a compat config change sends the config saved just before 
   }
 });
 
+// A read of the saved config fails its test on a 200 without a client_config object, so a scenario
+// whose emulation phase is skipped for lack of a saved config cannot pass.
+test("routing-wiring: a saved config read fails on a 200 without client_config", () => {
+  const reads = routingWiringRequests().filter((item) => item.request.method === "GET" && item.request.url.raw.endsWith("/api/config?from_db=true"));
+  assert.ok(reads.length > 0, "no saved config read found");
+  for (const read of reads) {
+    const src = listenScript(read, "test");
+    for (const [body, ok] of [[{ client_config: { compat: {} } }, true], [{}, false], [{ client_config: null }, false]]) {
+      const results = [];
+      const store = {};
+      new Function("pm", src)({
+        response: { code: 200, text: () => JSON.stringify(body), json: () => body },
+        collectionVariables: { get: (k) => store[k], set: (k, v) => { store[k] = v; }, unset: (k) => { delete store[k]; } },
+        execution: { setNextRequest: () => {} },
+        test: (name, fn) => { try { fn(); results.push(true); } catch { results.push(false); } },
+        expect: (actual) => ({ to: {
+          equal: (expected) => { if (actual !== expected) throw new Error(`${actual} !== ${expected}`); },
+          be: { an: (type) => { if (type !== "object" || actual === null || typeof actual !== "object") throw new Error(`${actual} is not an ${type}`); } },
+        } }),
+      });
+      assert.ok(results.length > 0 && results.every((r) => r === ok), `${read.name} with body ${JSON.stringify(body)}: tests passed ${JSON.stringify(results)}, want ${ok}`);
+    }
+  }
+});
+
 // runRouteCheck runs a routing-wiring route step's test script against a response and reports
 // whether its one named test passed. run_id is "run7".
 function runRouteCheck(item, { code, body, headers = {} }) {

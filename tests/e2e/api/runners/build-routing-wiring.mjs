@@ -483,13 +483,14 @@ function compatConfigPrerequest(sid, compat) {
 
 // A GET /api/config?from_db=true that stores the saved client_config for the PUT right after it
 // (cccur_<sid>); the scenario's first one also keeps the original convert_decision_to_responses
-// (ccflag_<sid>) for the cleanup. A failed read leaves no stored config, so the PUT after it is
-// skipped; outside the cleanup it also jumps to the cleanup.
+// (ccflag_<sid>) for the cleanup. A failed read, or a 200 without a client_config object (no saved
+// row), fails the step and leaves no stored config, so the PUT after it is skipped; outside the
+// cleanup it also jumps to the cleanup.
 function readSavedConfigItem(id, name, sid, { first, cleanupName }) {
   return item(id, name,
     request("GET", url(["api", "config"], [{ key: "from_db", value: "true" }]), null),
     events(null, [
-      `pm.test(${JSON.stringify(name)}, function () { pm.expect(pm.response.code, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.equal(200); });`,
+      `pm.test(${JSON.stringify(name)}, function () { pm.expect(pm.response.code, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.equal(200); pm.expect((pm.response.json() || {}).client_config, 'client_config in the saved config').to.be.an('object'); });`,
       "var cc = pm.response.code === 200 ? (pm.response.json() || {}).client_config : null;",
       "if (cc) {",
       `  pm.collectionVariables.set('cccur_${sid}', JSON.stringify(cc));`,
