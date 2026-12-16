@@ -704,3 +704,55 @@ func TestPostgresSetBudgetOwnerKeepsSpend(t *testing.T) {
 	require.EqualValues(t, 7, got.CurrentUsage)
 	require.ErrorIs(t, store.SetBudgetOwner(ctx, "missing", nil), ErrNotFound)
 }
+
+// TestPostgresDetachLimitsBeforeOwnerDelete: limits detached from an owner survive its delete with their
+// usage, and a limit detached from the owners being deleted stays linked to the others: another team, a
+// model config that stays, a provider.
+func TestPostgresDetachLimitsBeforeOwnerDelete(t *testing.T) {
+	store := setupPostgresDeadlockStore(t)
+	ctx := context.Background()
+	requestMax, requestDur := int64(5), "1m"
+	require.NoError(t, store.CreateRateLimit(ctx, &tables.TableRateLimit{ID: "shared-rl", RequestMaxLimit: &requestMax, RequestResetDuration: &requestDur, RequestCurrentUsage: 3}))
+	require.NoError(t, store.CreateTeam(ctx, &tables.TableTeam{ID: "doomed", Name: "doomed", RateLimitID: bifrost.Ptr("shared-rl")}))
+	require.NoError(t, store.CreateTeam(ctx, &tables.TableTeam{ID: "kept", Name: "kept", RateLimitID: bifrost.Ptr("shared-rl")}))
+	require.NoError(t, store.CreateRateLimit(ctx, &tables.TableRateLimit{ID: "other-rl", RequestMaxLimit: &requestMax, RequestResetDuration: &requestDur}))
+	require.NoError(t, store.CreateTeam(ctx, &tables.TableTeam{ID: "also-listed", Name: "also-listed", RateLimitID: bifrost.Ptr("other-rl")}))
+	require.NoError(t, store.CreateBudget(ctx, &tables.TableBudget{ID: "rescued", MaxLimit: 10, ResetDuration: "1d", CurrentUsage: 7, TeamID: bifrost.Ptr("doomed")}))
+	require.NoError(t, store.DB().Create(&tables.TableModelConfig{ID: "mc-doomed", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeGlobal, BudgetID: bifrost.Ptr("rescued")}).Error)
+	require.NoError(t, store.DB().Create(&tables.TableModelConfig{ID: "mc-kept", ModelName: "gpt-4o-mini", Scope: tables.ModelConfigScopeGlobal, BudgetID: bifrost.Ptr("rescued")}).Error)
+	require.NoError(t, store.DB().Create(&tables.TableProvider{Name: "provider-kept", BudgetID: bifrost.Ptr("rescued")}).Error)
+
+	require.NoError(t, store.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		if err := store.DetachBudgets(ctx, []string{"rescued"}, []string{"mc-doomed"}, tx); err != nil {
+			return err
+		}
+		// also-listed is an owner being cleared, but its rate limit is not one being detached.
+		if err := store.DetachRateLimits(ctx, []string{"shared-rl"}, &tables.TableTeam{}, []string{"doomed", "also-listed"}, tx); err != nil {
+			return err
+		}
+		return store.DeleteTeam(ctx, "doomed", tx)
+	}))
+	for id, want := range map[string]*string{"mc-doomed": nil, "mc-kept": bifrost.Ptr("rescued")} {
+		var mc tables.TableModelConfig
+		require.NoError(t, store.DB().First(&mc, "id = ?", id).Error)
+		require.Equal(t, want, mc.BudgetID, "model config %s", id)
+	}
+	var provider tables.TableProvider
+	require.NoError(t, store.DB().First(&provider, "name = ?", "provider-kept").Error)
+	require.NotNil(t, provider.BudgetID, "the provider that stays lost its budget link")
+	alsoListed, err := store.GetTeam(ctx, "also-listed")
+	require.NoError(t, err)
+	require.NotNil(t, alsoListed.RateLimitID)
+	require.Equal(t, "other-rl", *alsoListed.RateLimitID)
+	budget, err := store.GetBudget(ctx, "rescued")
+	require.NoError(t, err)
+	require.Nil(t, budget.TeamID)
+	require.EqualValues(t, 7, budget.CurrentUsage)
+	rl, err := store.GetRateLimit(ctx, "shared-rl")
+	require.NoError(t, err)
+	require.EqualValues(t, 3, rl.RequestCurrentUsage)
+	kept, err := store.GetTeam(ctx, "kept")
+	require.NoError(t, err)
+	require.NotNil(t, kept.RateLimitID)
+	require.Equal(t, "shared-rl", *kept.RateLimitID)
+}

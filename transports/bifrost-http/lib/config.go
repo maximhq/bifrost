@@ -4559,6 +4559,13 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 	protected := protectedVirtualKeysForSync(ctx, config.ConfigStore, governanceConfig, configData)
 	plan := prepareGovernanceFile(configData, governanceConfig, protected, config.ConfigStore != nil, logger.Warn)
 	warnUnlinkedLimits(ctx, config.ConfigStore, plan.unlinkedBudgets, plan.unlinkedRateLimits, logger.Warn)
+	deleteGovernanceOwners, cascadedModelConfigs := planGovernanceOwnerDeletes(configData, governanceConfig, plan, protected)
+	if len(cascadedModelConfigs) > 0 {
+		// These go with their deleted key, so a file entry with one of their ids is written as new.
+		governanceConfig.ModelConfigs = slices.DeleteFunc(slices.Clone(governanceConfig.ModelConfigs), func(mc configstoreTables.TableModelConfig) bool {
+			return cascadedModelConfigs[mc.ID]
+		})
+	}
 	// When config.json is the source of truth, file-present entities must be
 	// re-synced even when the stored ConfigHash still matches the file. The stored
 	// hash is not updated on UI/API edits, so a hash match cannot prove the DB row
@@ -4813,7 +4820,11 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 						configData.Governance.VirtualKeys[i].Metadata = existingVirtualKey.Metadata
 					}
 					virtualKeysToUpdate = append(virtualKeysToUpdate, configData.Governance.VirtualKeys[i])
-					governanceConfig.VirtualKeys[j] = configData.Governance.VirtualKeys[i]
+					// With a store the snapshot keeps the stored row: the writer orders renames by it, and
+					// memory is read back after the commit.
+					if config.ConfigStore == nil {
+						governanceConfig.VirtualKeys[j] = configData.Governance.VirtualKeys[i]
+					}
 				} else {
 					logger.Debug("config hash matches for virtual key %s, keeping DB config", newVirtualKey.ID)
 				}
@@ -5111,6 +5122,16 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 	if config.ConfigStore == nil && complexityAnalyzerConfigToUpdate != nil {
 		config.GovernanceConfig.ComplexityAnalyzerConfig = complexityAnalyzerConfigToUpdate
 	}
+	if tx != nil {
+		// Every limit the sync may touch is locked first, then the owners the file dropped are deleted
+		// before any write, so a replacement can reuse a name, value or id they held.
+		if err := lockGovernanceLimits(ctx, config.ConfigStore, tx, config.GovernanceConfig, configData.Governance); err != nil {
+			return nil, err
+		}
+		if err := deleteGovernanceOwners(ctx, config.ConfigStore, tx); err != nil {
+			return nil, err
+		}
+	}
 	var fileSync *GovernanceFileSync
 	if config.ConfigStore != nil && hasChanges {
 		// Taken before the write, which strips the customers' inline budgets in place.
@@ -5133,8 +5154,14 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 			declaredBudgetIDs(configData.Governance.Budgets),
 			configData.Governance,
 			plan.clearedBudgetOwners,
-			plan.budgetListsDeclared)
+			plan.budgetListsDeclared,
+			plan.refusedBudgetLinks)
 		if err != nil {
+			return nil, err
+		}
+	}
+	if configData.isConfigJSONSourceOfTruth() && tx != nil {
+		if err := applyFileBudgetOwners(ctx, config.ConfigStore, tx, configData.Governance, plan); err != nil {
 			return nil, err
 		}
 	}
@@ -5183,6 +5210,9 @@ type governanceFilePlan struct {
 	// Owners prepareGovernanceFile cleared from a budget, by budget id. The governed-entity check reads
 	// them, so a budget of a key an access profile governs is still held back.
 	clearedBudgetOwners map[string]configstoreTables.TableBudget
+	// Budget links the writer refused on v2.9.2's ownership checks, so the final owner pass leaves them
+	// out: "model config\x00<id>\x00<budget>" and "customer\x00<id>\x00<budget>".
+	refusedBudgetLinks map[string]bool
 	// Declared limits nothing links, under source of truth; warned about unless something else owns them.
 	unlinkedBudgets    []string
 	unlinkedRateLimits []string
@@ -5197,6 +5227,9 @@ type governanceFilePlan struct {
 	survivingTeams        map[string]bool
 	survivingCustomers    map[string]bool
 	survivingModelConfigs map[string]bool
+	// storedOwnerKept holds budgets whose stored owner is a skipped key (on its tier) or a skipped model
+	// config: that owner stays as stored, so its budgets keep it.
+	storedOwnerKept map[string]bool
 }
 
 // protectedVirtualKeysForSync asks the virtual key prune guard, once per sync attempt, about every stored
@@ -5572,8 +5605,9 @@ func prepareGovernanceFile(configData *ConfigData, stored *configstore.Governanc
 	plan := governanceFilePlan{
 		skippedVirtualKeys: map[string]bool{}, skippedModelConfigs: map[string]bool{},
 		skippedTeams: map[string]bool{}, skippedCustomers: map[string]bool{},
-		keepBudgets: map[string]bool{}, keepRateLimits: map[string]bool{},
+		keepBudgets: map[string]bool{}, keepRateLimits: map[string]bool{}, storedOwnerKept: map[string]bool{},
 		clearedBudgetOwners: map[string]configstoreTables.TableBudget{}, budgetListsDeclared: map[string]bool{}, linkAfterPrune: map[string]uint{},
+		refusedBudgetLinks:   map[string]bool{},
 		survivingVirtualKeys: map[string]bool{}, survivingTeams: map[string]bool{},
 		survivingCustomers: map[string]bool{}, survivingModelConfigs: map[string]bool{},
 	}
@@ -6070,7 +6104,18 @@ func prepareGovernanceFile(configData *ConfigData, stored *configstore.Governanc
 		if (b.ModelConfigID != nil && (skippedKeyTier[*b.ModelConfigID] || plan.skippedModelConfigs[*b.ModelConfigID])) ||
 			(b.VirtualKeyID != nil && plan.skippedVirtualKeys[*b.VirtualKeyID]) {
 			plan.keepBudgets[b.ID] = true
+			plan.storedOwnerKept[b.ID] = true
 		}
+	}
+	// A budget a model config names in its legacy budget_id keeps its stored owner: v2.9.2's update keeps the
+	// stored model_config_id, which upgrades set from that column.
+	for _, mc := range gov.ModelConfigs {
+		if mc.BudgetID != nil {
+			plan.storedOwnerKept[*mc.BudgetID] = true
+		}
+	}
+	for id := range plan.storedOwnerKept {
+		plan.refusedBudgetLinks["keep owner\x00"+id] = true
 	}
 	gov.ModelConfigs = slices.DeleteFunc(gov.ModelConfigs, func(mc configstoreTables.TableModelConfig) bool { return plan.skippedModelConfigs[mc.ID] })
 	mcSectionPruned := sourceOfTruth && configData.governanceSectionPresent("model_configs")
@@ -6624,6 +6669,382 @@ func prepareGovernanceFile(configData *ConfigData, stored *configstore.Governanc
 func virtualKeyTierKeyOK(mc configstoreTables.TableModelConfig) bool {
 	_, ok := virtualKeyTierKey(mc)
 	return ok
+}
+
+// declaredGovernanceLimits lists the budgets and rate limits config.json declares, top level or inline on
+// an owner: the ones that survive a source-of-truth boot.
+func declaredGovernanceLimits(gov *configstore.GovernanceConfig) (budgets, rateLimits map[string]bool) {
+	budgets, rateLimits = map[string]bool{}, map[string]bool{}
+	if gov == nil {
+		return budgets, rateLimits
+	}
+	for _, b := range gov.Budgets {
+		budgets[b.ID] = true
+	}
+	for _, rl := range gov.RateLimits {
+		rateLimits[rl.ID] = true
+	}
+	markInlineGovernanceLimits(gov, budgets, rateLimits)
+	for _, mc := range gov.ModelConfigs {
+		for _, b := range mc.Budgets {
+			budgets[b.ID] = true
+		}
+		if mc.RateLimit != nil && mc.RateLimit.ID != "" {
+			rateLimits[mc.RateLimit.ID] = true
+		}
+	}
+	return budgets, rateLimits
+}
+
+// planGovernanceOwnerDeletes decides, under source of truth, which stored keys, model configs, teams,
+// customers, pricing overrides and provider links the file dropped, and returns the step that deletes
+// them at the start of the sync's transaction, before any write, so a replacement can take a name, value
+// or id they held. Each owner's surviving budgets and rate limits are detached first, so the delete's
+// cascade does not take their spend. It also returns the stored model configs that go with a deleted
+// key, which the diff must treat as new.
+func planGovernanceOwnerDeletes(configData *ConfigData, stored *configstore.GovernanceConfig, plan governanceFilePlan, protected map[string]bool) (func(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB) error, map[string]bool) {
+	cascaded := map[string]bool{}
+	if !configData.isConfigJSONSourceOfTruth() || stored == nil || configData.Governance == nil {
+		return func(context.Context, configstore.ConfigStore, *gorm.DB) error { return nil }, cascaded
+	}
+	gov := configData.Governance
+	keepBudgets, keepRateLimits := declaredGovernanceLimits(gov)
+	maps.Copy(keepBudgets, plan.keepBudgets)
+	maps.Copy(keepRateLimits, plan.keepRateLimits)
+
+	var deleteKeys, deleteModelConfigs, deleteTeams, deleteCustomers, deletePricing, clearProviders []string
+	held := map[string]bool{} // owner ("key:<id>", "mc:<id>", "team:<id>", "customer:<id>") being deleted
+	if configData.governanceSectionPresent("virtual_keys") {
+		for _, vkID := range virtualKeyPruneCandidates(stored.VirtualKeys, configData) {
+			if protected[vkID] || plan.skippedVirtualKeys[vkID] {
+				continue
+			}
+			deleteKeys = append(deleteKeys, vkID)
+			held["key:"+vkID] = true
+		}
+	}
+	for _, mc := range stored.ModelConfigs {
+		if mc.Scope == configstoreTables.ModelConfigScopeVirtualKey && mc.ScopeID != nil && held["key:"+*mc.ScopeID] {
+			cascaded[mc.ID] = true
+			held["mc:"+mc.ID] = true
+		}
+	}
+	if configData.governanceSectionPresent("model_configs") {
+		keep := maps.Clone(plan.skippedModelConfigs)
+		// The rows the merge compares against: a model config deleted with its key is not among them.
+		storedModelConfigIDs := map[string]bool{}
+		for _, mc := range stored.ModelConfigs {
+			if !cascaded[mc.ID] {
+				storedModelConfigIDs[mc.ID] = true
+			}
+		}
+		for _, row := range gov.ModelConfigs {
+			keep[row.ID] = true
+			// A declared tier updates the stored tier of its shape, as the merge does: only when no stored
+			// row it compares against has the declared id, since the merge matches by id first.
+			if j, adopted := virtualKeyTierIndex(stored.ModelConfigs, row); adopted && !storedModelConfigIDs[row.ID] {
+				keep[stored.ModelConfigs[j].ID] = true
+			}
+		}
+		tierOfProviderConfig := map[uint]string{}
+		for _, vk := range stored.VirtualKeys {
+			for _, pc := range vk.ProviderConfigs {
+				tierOfProviderConfig[pc.ID] = vk.ID + "\x00" + pc.Provider
+			}
+		}
+		allProtected := maps.Clone(protected)
+		maps.Copy(allProtected, plan.skippedVirtualKeys)
+		keyLimits := virtualKeyLimitModelConfigs(stored, configData, allProtected, tierOfProviderConfig, true)
+		for _, mc := range stored.ModelConfigs {
+			if mc.ID == "" || keep[mc.ID] || cascaded[mc.ID] || !fileManagedModelConfigScope(mc.Scope) || keyLimits[mc.ID] {
+				continue
+			}
+			deleteModelConfigs = append(deleteModelConfigs, mc.ID)
+			held["mc:"+mc.ID] = true
+		}
+	}
+	if configData.governanceSectionPresent("teams") {
+		for _, t := range stored.Teams {
+			if !plan.survivingTeams[t.ID] {
+				deleteTeams = append(deleteTeams, t.ID)
+				held["team:"+t.ID] = true
+			}
+		}
+	}
+	if configData.governanceSectionPresent("customers") {
+		for _, c := range stored.Customers {
+			if !plan.survivingCustomers[c.ID] {
+				deleteCustomers = append(deleteCustomers, c.ID)
+				held["customer:"+c.ID] = true
+			}
+		}
+	}
+	if configData.governanceSectionPresent("pricing_overrides") {
+		keep := map[string]bool{}
+		for _, row := range gov.PricingOverrides {
+			keep[row.ID] = true
+		}
+		for _, existing := range stored.PricingOverrides {
+			if existing.ID != "" && !keep[existing.ID] {
+				deletePricing = append(deletePricing, existing.ID)
+			}
+		}
+	}
+	if configData.governanceSectionPresent("providers") {
+		keep := map[string]bool{}
+		for _, row := range gov.Providers {
+			keep[row.Name] = true
+		}
+		for _, existing := range stored.Providers {
+			if existing.Name != "" && !keep[existing.Name] {
+				clearProviders = append(clearProviders, existing.Name)
+			}
+		}
+	}
+
+	// A rate limit an owner that stays still links survives too, declared or not.
+	survivingLink := func(id *string) {
+		if id != nil {
+			keepRateLimits[*id] = true
+		}
+	}
+	for _, vk := range stored.VirtualKeys {
+		if held["key:"+vk.ID] {
+			continue
+		}
+		survivingLink(vk.RateLimitID)
+		for _, pc := range vk.ProviderConfigs {
+			survivingLink(pc.RateLimitID)
+		}
+	}
+	for _, mc := range stored.ModelConfigs {
+		if !held["mc:"+mc.ID] {
+			survivingLink(mc.RateLimitID)
+		}
+	}
+	for _, t := range stored.Teams {
+		if !held["team:"+t.ID] {
+			survivingLink(t.RateLimitID)
+		}
+	}
+	for _, c := range stored.Customers {
+		if !held["customer:"+c.ID] {
+			survivingLink(c.RateLimitID)
+		}
+	}
+	for _, p := range stored.Providers {
+		survivingLink(p.RateLimitID)
+	}
+	// A budget a provider that stays still names survives too, so deleting another owner of it does not
+	// take it: the provider's link would otherwise block the delete.
+	clearedProvider := map[string]bool{}
+	for _, name := range clearProviders {
+		clearedProvider[name] = true
+	}
+	for _, p := range stored.Providers {
+		if !clearedProvider[p.Name] && p.BudgetID != nil {
+			keepBudgets[*p.BudgetID] = true
+		}
+	}
+	for _, p := range gov.Providers {
+		if p.BudgetID != nil {
+			keepBudgets[*p.BudgetID] = true
+		}
+	}
+
+	// The limits those owners hold that survive the boot: detached before the deletes.
+	providerConfigKey := map[uint]string{}
+	for _, vk := range stored.VirtualKeys {
+		for _, pc := range vk.ProviderConfigs {
+			providerConfigKey[pc.ID] = vk.ID
+		}
+		if held["key:"+vk.ID] {
+			if vk.RateLimitID != nil && keepRateLimits[*vk.RateLimitID] {
+				held["rl:"+*vk.RateLimitID] = true
+			}
+			for _, pc := range vk.ProviderConfigs {
+				if pc.RateLimitID != nil && keepRateLimits[*pc.RateLimitID] {
+					held["rl:"+*pc.RateLimitID] = true
+				}
+			}
+		}
+	}
+	for _, mc := range stored.ModelConfigs {
+		if !held["mc:"+mc.ID] {
+			continue
+		}
+		if mc.RateLimitID != nil && keepRateLimits[*mc.RateLimitID] {
+			held["rl:"+*mc.RateLimitID] = true
+		}
+		if mc.BudgetID != nil && keepBudgets[*mc.BudgetID] {
+			held["b:"+*mc.BudgetID] = true
+		}
+	}
+	for _, t := range stored.Teams {
+		if held["team:"+t.ID] && t.RateLimitID != nil && keepRateLimits[*t.RateLimitID] {
+			held["rl:"+*t.RateLimitID] = true
+		}
+	}
+	for _, c := range stored.Customers {
+		if held["customer:"+c.ID] && c.RateLimitID != nil && keepRateLimits[*c.RateLimitID] {
+			held["rl:"+*c.RateLimitID] = true
+		}
+	}
+	for _, b := range stored.Budgets {
+		if !keepBudgets[b.ID] {
+			continue
+		}
+		onDeleted := (b.VirtualKeyID != nil && held["key:"+*b.VirtualKeyID]) ||
+			(b.ProviderConfigID != nil && held["key:"+providerConfigKey[*b.ProviderConfigID]]) ||
+			(b.ModelConfigID != nil && held["mc:"+*b.ModelConfigID]) ||
+			(b.TeamID != nil && held["team:"+*b.TeamID]) ||
+			(b.CustomerID != nil && held["customer:"+*b.CustomerID])
+		if onDeleted {
+			held["b:"+b.ID] = true
+		}
+	}
+	var heldModelConfigs, heldTeams, heldCustomers []string
+	for k := range held {
+		switch {
+		case strings.HasPrefix(k, "mc:"):
+			heldModelConfigs = append(heldModelConfigs, strings.TrimPrefix(k, "mc:"))
+		case strings.HasPrefix(k, "team:"):
+			heldTeams = append(heldTeams, strings.TrimPrefix(k, "team:"))
+		case strings.HasPrefix(k, "customer:"):
+			heldCustomers = append(heldCustomers, strings.TrimPrefix(k, "customer:"))
+		}
+	}
+	var rescueBudgets, rescueRateLimits []string
+	for k := range held {
+		switch {
+		case strings.HasPrefix(k, "b:"):
+			rescueBudgets = append(rescueBudgets, strings.TrimPrefix(k, "b:"))
+		case strings.HasPrefix(k, "rl:"):
+			rescueRateLimits = append(rescueRateLimits, strings.TrimPrefix(k, "rl:"))
+		}
+	}
+	slices.Sort(rescueBudgets)
+	slices.Sort(rescueRateLimits)
+
+	return func(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB) error {
+		if err := store.DetachBudgets(ctx, rescueBudgets, heldModelConfigs, tx); err != nil {
+			return fmt.Errorf("failed to detach budgets from owners config.json dropped: %w", err)
+		}
+		for _, owner := range []struct {
+			model any
+			ids   []string
+		}{
+			{&configstoreTables.TableVirtualKey{}, deleteKeys},
+			{&configstoreTables.TableVirtualKeyProviderConfig{}, deleteKeys},
+			{&configstoreTables.TableModelConfig{}, heldModelConfigs},
+			{&configstoreTables.TableTeam{}, heldTeams},
+			{&configstoreTables.TableCustomer{}, heldCustomers},
+		} {
+			if err := store.DetachRateLimits(ctx, rescueRateLimits, owner.model, owner.ids, tx); err != nil {
+				return fmt.Errorf("failed to detach rate limits from owners config.json dropped: %w", err)
+			}
+		}
+		for _, vkID := range deleteKeys {
+			if err := store.DeleteVirtualKey(ctx, vkID, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
+				return fmt.Errorf("failed to delete virtual key %s: %w", vkID, err)
+			}
+		}
+		for _, id := range deleteModelConfigs {
+			if err := store.DeleteModelConfig(ctx, id, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
+				return fmt.Errorf("failed to delete model config %s: %w", id, err)
+			}
+		}
+		for _, id := range deleteTeams {
+			if err := store.DeleteTeam(ctx, id, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
+				return fmt.Errorf("failed to delete team %s: %w", id, err)
+			}
+		}
+		for _, id := range deleteCustomers {
+			if err := store.DeleteCustomer(ctx, id, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
+				return fmt.Errorf("failed to delete customer %s: %w", id, err)
+			}
+		}
+		for _, id := range deletePricing {
+			if err := store.DeletePricingOverride(ctx, id, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
+				return fmt.Errorf("failed to delete pricing override %s: %w", id, err)
+			}
+		}
+		for _, name := range clearProviders {
+			if err := store.ClearProviderGovernance(ctx, name, tx); err != nil {
+				return fmt.Errorf("failed to clear provider governance mapping for %s: %w", name, err)
+			}
+		}
+		return nil
+	}, cascaded
+}
+
+// applyFileBudgetOwners gives every budget declared at the top level of a source-of-truth file exactly the
+// owner the file states, or none: the writes only add owners, and UpdateBudget keeps a stored model
+// config, so a budget moved or unlinked in the file would otherwise keep its old owner. Budgets a key or
+// provider config holds are on its tier, which the tier writer sets.
+func applyFileBudgetOwners(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, gov *configstore.GovernanceConfig, plan governanceFilePlan) error {
+	onTier := map[string]bool{}
+	for _, vk := range gov.VirtualKeys {
+		if plan.skippedVirtualKeys[vk.ID] {
+			continue
+		}
+		for _, b := range vk.Budgets {
+			onTier[b.ID] = true
+		}
+		for _, pc := range vk.ProviderConfigs {
+			for _, b := range pc.Budgets {
+				onTier[b.ID] = true
+			}
+		}
+	}
+	// A model config's budget_ids owns the row, the last one listing it as in v2.9.2's write order.
+	linkedBy := map[string]*configstoreTables.TableBudget{}
+	// Budgets listed by a model config edit the writer skipped stay as stored, and so do budgets whose
+	// stored owner is skipped. A budget a model config names in its legacy budget_id keeps its stored
+	// owner too: v2.9.2's update keeps the stored model_config_id, which upgrades set from that column.
+	leaveAlone := maps.Clone(plan.storedOwnerKept)
+	for _, mc := range gov.ModelConfigs {
+		mcID := mc.ID
+		skipped := plan.refusedBudgetLinks["skipped model config\x00"+mcID]
+		for _, id := range mc.BudgetIDs {
+			if skipped {
+				leaveAlone[id] = true
+				continue
+			}
+			if !plan.refusedBudgetLinks["model config\x00"+mcID+"\x00"+id] {
+				linkedBy[id] = &configstoreTables.TableBudget{ModelConfigID: &mcID}
+			}
+		}
+	}
+	for _, c := range gov.Customers {
+		if c.BudgetID != nil && linkedBy[*c.BudgetID] == nil && !plan.skippedCustomers[c.ID] && !plan.refusedBudgetLinks["customer\x00"+c.ID+"\x00"+*c.BudgetID] {
+			cID := c.ID
+			linkedBy[*c.BudgetID] = &configstoreTables.TableBudget{CustomerID: &cID}
+		}
+	}
+	for _, b := range gov.Budgets {
+		if onTier[b.ID] || b.VirtualKeyID != nil || b.ProviderConfigID != nil {
+			continue
+		}
+		var owner *configstoreTables.TableBudget
+		switch {
+		case b.TeamID != nil:
+			owner = &configstoreTables.TableBudget{TeamID: b.TeamID}
+		case b.CustomerID != nil:
+			owner = &configstoreTables.TableBudget{CustomerID: b.CustomerID}
+		case b.ModelConfigID != nil:
+			owner = &configstoreTables.TableBudget{ModelConfigID: b.ModelConfigID}
+		default:
+			owner = linkedBy[b.ID]
+			if owner == nil && leaveAlone[b.ID] {
+				continue
+			}
+		}
+		if err := store.SetBudgetOwner(ctx, b.ID, owner, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
+			return fmt.Errorf("failed to set the owner of budget %s: %w", b.ID, err)
+		}
+	}
+	return nil
 }
 
 // planComplexityAnalyzerConfigUpdate applies config.json complexity analyzer
@@ -7446,6 +7867,7 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 	prunedFileModelConfigIDs := pruneDeclarations.modelConfigIDs
 	prunedFileRateLimitIDs := pruneDeclarations.rateLimitIDs
 	prunedFileTiers := pruneDeclarations.tiers
+	fileBudgetIDs, _ := declaredGovernanceLimits(configData.Governance)
 	err = func() error {
 		if err := lockGovernanceLimits(ctx, config.ConfigStore, tx, config.GovernanceConfig, configData.Governance); err != nil {
 			return err
@@ -7466,96 +7888,13 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 				vk.MCPConfigs = resolveMCPConfigClientIDs(ctx, config.ConfigStore, vk.MCPConfigs, vk.ID)
 				if err := reconcileVirtualKeyAssociations(ctx, config.ConfigStore, tx, vk.ID, vk.Budgets, vk.RateLimitID, vk.CalendarAligned, func(pending virtualKeyTierState) error {
 					return writeVirtualKeyTierLimits(ctx, config.ConfigStore, tx, pending, prunedFileRateLimitIDs)
-				}, prunedFileModelConfigIDs, prunedFileTiers, prunedFileRateLimitIDs, true, vk.ProviderConfigs, vk.MCPConfigs, budgetIDsInConfigJSON); err != nil {
+				}, prunedFileModelConfigIDs, prunedFileTiers, prunedFileRateLimitIDs, true, vk.ProviderConfigs, vk.MCPConfigs, budgetIDsInConfigJSON, fileBudgetIDs); err != nil {
 					return fmt.Errorf("failed to reconcile associations for virtual key %s: %w", vk.ID, err)
 				}
 			}
-			for _, vkID := range virtualKeyPruneCandidates(config.GovernanceConfig.VirtualKeys, configData) {
-				if protected[vkID] {
-					logger.Debug("keeping virtual key %s absent from config.json: protected by prune guard", vkID)
-					continue
-				}
-				if err := config.ConfigStore.DeleteVirtualKey(ctx, vkID, tx); err != nil {
-					return fmt.Errorf("failed to delete virtual key %s: %w", vkID, err)
-				}
-			}
 		}
-		// Routing rules are pruned in mergeGovernanceConfig instead, where the deletes can run
-		// in the same transaction as the inserts and before them.
-		if configData.governanceSectionPresent("pricing_overrides") {
-			keep := make(map[string]bool, len(configData.Governance.PricingOverrides))
-			for _, row := range configData.Governance.PricingOverrides {
-				keep[row.ID] = true
-			}
-			for _, existing := range config.GovernanceConfig.PricingOverrides {
-				if existing.ID != "" && !keep[existing.ID] {
-					if err := config.ConfigStore.DeletePricingOverride(ctx, existing.ID, tx); err != nil {
-						return fmt.Errorf("failed to delete pricing override %s: %w", existing.ID, err)
-					}
-				}
-			}
-		}
-		if configData.governanceSectionPresent("model_configs") {
-			keep := maps.Clone(plan.skippedModelConfigs)
-			for _, row := range configData.Governance.ModelConfigs {
-				keep[row.ID] = true
-			}
-			keyLimits := virtualKeyLimitModelConfigs(config.GovernanceConfig, configData, protected, tierOfProviderConfig, tiersKnown)
-			for _, existing := range config.GovernanceConfig.ModelConfigs {
-				if existing.ID == "" || keep[existing.ID] {
-					continue
-				}
-				if !fileManagedModelConfigScope(existing.Scope) || keyLimits[existing.ID] {
-					continue
-				}
-				if err := config.ConfigStore.DeleteModelConfig(ctx, existing.ID, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
-					return fmt.Errorf("failed to delete model config %s: %w", existing.ID, err)
-				}
-			}
-		}
-		if configData.governanceSectionPresent("teams") {
-			keep := make(map[string]bool, len(configData.Governance.Teams))
-			for _, row := range configData.Governance.Teams {
-				keep[row.ID] = true
-			}
-			for _, existing := range config.GovernanceConfig.Teams {
-				if existing.ID != "" && !keep[existing.ID] {
-					if err := config.ConfigStore.DeleteTeam(ctx, existing.ID, tx); err != nil {
-						return fmt.Errorf("failed to delete team %s: %w", existing.ID, err)
-					}
-				}
-			}
-		}
-		if configData.governanceSectionPresent("customers") {
-			keep := make(map[string]bool, len(configData.Governance.Customers))
-			for _, row := range configData.Governance.Customers {
-				keep[row.ID] = true
-			}
-			for _, existing := range config.GovernanceConfig.Customers {
-				if existing.ID != "" && !keep[existing.ID] {
-					if err := config.ConfigStore.DeleteCustomer(ctx, existing.ID, tx); err != nil {
-						return fmt.Errorf("failed to delete customer %s: %w", existing.ID, err)
-					}
-				}
-			}
-		}
-		if configData.governanceSectionPresent("providers") {
-			keep := make(map[string]configstoreTables.TableProvider, len(configData.Governance.Providers))
-			for _, row := range configData.Governance.Providers {
-				keep[row.Name] = row
-			}
-			for _, existing := range config.GovernanceConfig.Providers {
-				if existing.Name == "" || keep[existing.Name].Name != "" {
-					continue
-				}
-				if err := tx.Model(&configstoreTables.TableProvider{}).
-					Where("name = ?", existing.Name).
-					Select("budget_id", "rate_limit_id").
-					Updates(map[string]interface{}{"budget_id": nil, "rate_limit_id": nil}).Error; err != nil {
-					return fmt.Errorf("failed to clear provider governance mapping for %s: %w", existing.Name, err)
-				}
-			}
-		}
+		// Keys, model configs, teams, customers, pricing overrides and provider links the file dropped
+		// were deleted before the writes, by deleteGovernanceOwners; only undeclared limits go here.
 		if configData.governanceSectionPresent("budgets") {
 			keep := make(map[string]bool, len(configData.Governance.Budgets))
 			for _, row := range configData.Governance.Budgets {
@@ -7638,6 +7977,8 @@ func updateGovernanceConfigInStore(
 	// budgetListsDeclared are the model configs whose file budget_ids replace their stored links even when
 	// no id survives.
 	budgetListsDeclared map[string]bool,
+	// refusedBudgetLinks collects the budget links an ownership check refused; nil records nothing.
+	refusedBudgetLinks map[string]bool,
 ) error {
 	logger.Debug("updating governance config in store with merged items")
 	err := func() error {
@@ -7663,6 +8004,7 @@ func updateGovernanceConfigInStore(
 		fileModelConfigIDs := declarations.modelConfigIDs
 		fileRateLimitIDs := declarations.rateLimitIDs
 		fileTiers := declarations.tiers
+		fileBudgetIDs, _ := declaredGovernanceLimits(governanceInConfigJSON)
 
 		// Which teams, customers and virtual keys an access profile governs, settled before the first
 		// limit is written: the rate-limit rows below are shared by id, so a governed entity's row has
@@ -7932,6 +8274,29 @@ func updateGovernanceConfigInStore(
 			budgetWrites = append(budgetWrites, budgetWrite{budget: budget, holderKind: governance.LegacyLimitHolderCustomer, holderID: budget.CustomerID})
 		}
 		slices.SortStableFunc(budgetWrites, func(a, b budgetWrite) int { return strings.Compare(a.budget.ID, b.budget.ID) })
+		// An inline budget declared on a new owner may still exist: the owner it replaced was deleted, and
+		// its budgets detached, before any write. That row is updated in place, so it keeps its spend.
+		var createIDs []string
+		for _, write := range budgetWrites {
+			if write.create {
+				createIDs = append(createIDs, write.budget.ID)
+			}
+		}
+		if len(createIDs) > 0 {
+			existing, err := config.ConfigStore.BudgetIDsThatExist(ctx, createIDs, tx)
+			if err != nil {
+				return fmt.Errorf("failed to check budgets before creating them: %w", err)
+			}
+			exists := map[string]bool{}
+			for _, id := range existing {
+				exists[id] = true
+			}
+			for i := range budgetWrites {
+				if budgetWrites[i].create && exists[budgetWrites[i].budget.ID] {
+					budgetWrites[i].create = false
+				}
+			}
+		}
 		// The customer links below must not unlink what this pass just wrote for the customer, nor a
 		// governance.budgets entry naming the customer, which is not rewritten when its hash is unchanged.
 		writtenCustomerBudgets := map[string][]string{}
@@ -7956,10 +8321,12 @@ func updateGovernanceConfigInStore(
 				}
 				continue
 			}
-			// An edited budget takes the owner the file names, or none when the one it named was rejected;
-			// UpdateBudget alone keeps the stored owner.
+			// An edited budget takes the owner the file names, or none when it names none under source of truth
+			// or the one it named was rejected; UpdateBudget alone keeps the stored owner.
 			named := budget.TeamID != nil || budget.CustomerID != nil || budget.ModelConfigID != nil
-			if _, rejected := clearedBudgetOwners[budget.ID]; named || rejected {
+			_, rejected := clearedBudgetOwners[budget.ID]
+			keepStored := !named && !rejected && refusedBudgetLinks["keep owner\x00"+budget.ID]
+			if named || rejected || (isConfigJSONSourceOfTruth && !keepStored) {
 				var owner *configstoreTables.TableBudget
 				if named {
 					owner = &configstoreTables.TableBudget{TeamID: budget.TeamID, CustomerID: budget.CustomerID, ModelConfigID: budget.ModelConfigID}
@@ -7982,6 +8349,9 @@ func updateGovernanceConfigInStore(
 			}
 			if err := linkCustomerBudgetID(ctx, config.ConfigStore, tx, customer.ID, *customer.BudgetID, false, nil); ownershipRefused(err) {
 				logger.Warn("customer %q in config.json links budget %q: %v; the link is dropped", customer.ID, *customer.BudgetID, err)
+				if refusedBudgetLinks != nil {
+					refusedBudgetLinks["customer\x00"+customer.ID+"\x00"+*customer.BudgetID] = true
+				}
 			} else if err != nil {
 				return fmt.Errorf("failed to link budget %s to customer %s: %w", *customer.BudgetID, customer.ID, err)
 			}
@@ -8008,6 +8378,9 @@ func updateGovernanceConfigInStore(
 			}
 			if err := linkCustomerBudgetID(ctx, config.ConfigStore, tx, customer.ID, *customer.BudgetID, true, writtenCustomerBudgets[customer.ID]); ownershipRefused(err) {
 				logger.Warn("customer %q in config.json links budget %q: %v; the link is dropped", customer.ID, *customer.BudgetID, err)
+				if refusedBudgetLinks != nil {
+					refusedBudgetLinks["customer\x00"+customer.ID+"\x00"+*customer.BudgetID] = true
+				}
 				// The budget the file replaced still goes, as when the link succeeds.
 				if err := unlinkStale(); err != nil {
 					return err
@@ -8040,9 +8413,115 @@ func updateGovernanceConfigInStore(
 			return storedRelayNames, nil
 		}
 
+		// Update virtual keys (config.json changed), before the creates and in an order where a key that
+		// gives up a name or value is saved before the one that takes it, so a replacement never meets the
+		// row it replaces.
+		var storedKeys []configstoreTables.TableVirtualKey
+		if config.GovernanceConfig != nil {
+			storedKeys = config.GovernanceConfig.VirtualKeys
+		}
+		// Provider configs the file drops go before any key is written, so an id one of them held is free
+		// for whichever key now declares it.
+		for _, vk := range virtualKeysToUpdate {
+			if governed.keys[vk.ID] == governorUnknown || governed.skipKeyLimits(vk.ID) {
+				continue
+			}
+			if err := dropUndeclaredProviderConfigs(ctx, config.ConfigStore, tx, vk.ID, vk.Budgets, vk.ProviderConfigs, fileModelConfigIDs, fileRateLimitIDs, budgetIDsInConfigJSON, fileBudgetIDs); err != nil {
+				return fmt.Errorf("failed to drop provider configs of virtual key %s: %w", vk.ID, err)
+			}
+		}
+		// Keys whose access-profile check failed are left as stored, so they are known before any key is
+		// parked: a held-back key must never be left under a stand-in name or value.
+		heldBackKeys := map[string]bool{}
+		for _, vk := range virtualKeysToUpdate {
+			if governed.keys[vk.ID] == governorUnknown {
+				heldBackKeys[vk.ID] = true
+			}
+		}
+		orderedKeyUpdates, parkedNames, parkedValues := orderVirtualKeyUpdates(virtualKeysToUpdate, storedKeys, heldBackKeys)
+		for _, id := range slices.Sorted(maps.Keys(parkedNames)) {
+			if err := config.ConfigStore.ParkRowName(ctx, &configstoreTables.TableVirtualKey{}, id, parkedNames[id], tx); err != nil {
+				return fmt.Errorf("failed to free the name of virtual key %s: %w", id, err)
+			}
+		}
+		for _, id := range slices.Sorted(maps.Keys(parkedValues)) {
+			logger.Warn("virtual key %q from config.json takes the value of another key in config.json that takes its value; the two keys swap values", id)
+			if err := config.ConfigStore.ParkVirtualKeyValue(ctx, id, parkedValues[id], tx); err != nil {
+				return fmt.Errorf("failed to free the value of virtual key %s: %w", id, err)
+			}
+		}
+		for _, id := range slices.Sorted(maps.Keys(heldBackKeys)) {
+			governed.skipKeyUpdate(id)
+		}
+		for _, virtualKey := range orderedKeyUpdates {
+			if governed.skipKeyLimits(virtualKey.ID) {
+				// The associations are left as they stand - the profile's adopt has already cleared them,
+				// or will - and the save keeps the links the row has, like a governed team's.
+				virtualKey.RateLimitID = governed.rateLimitOfKey[virtualKey.ID]
+				virtualKey.AllowAllProviders = false
+			} else if err := reconcileVirtualKeyAssociations(ctx, config.ConfigStore, tx, virtualKey.ID, virtualKey.Budgets, virtualKey.RateLimitID, virtualKey.CalendarAligned, func(pending virtualKeyTierState) error {
+				pendingVKLimits = append(pendingVKLimits, pending)
+				return nil
+			}, fileModelConfigIDs, fileTiers, fileRateLimitIDs, isConfigJSONSourceOfTruth, virtualKey.ProviderConfigs, virtualKey.MCPConfigs, budgetIDsInConfigJSON, fileBudgetIDs); err != nil {
+				return fmt.Errorf("failed to reconcile associations for virtual key %s: %w", virtualKey.ID, err)
+			}
+			if err := config.ConfigStore.UpdateVirtualKey(ctx, &virtualKey, tx); err != nil {
+				return fmt.Errorf("failed to update virtual key %s: %w", virtualKey.ID, err)
+			}
+			// UpdateVirtualKey writes scalar columns only. A key synced from the file takes the file's
+			// declaration as a whole, as its provider and MCP configs do: the grants it lists replace the
+			// stored ones, and a key that lists none is left with none.
+			if !governed.skipKeyLimits(virtualKey.ID) {
+				grants := []configstoreTables.TableVirtualKeyRelayGrant{}
+				if len(virtualKey.RelayConfigs) > 0 {
+					stored, err := relayNamesForGrants()
+					if err != nil {
+						return fmt.Errorf("failed to list relays for virtual key relay grants: %w", err)
+					}
+					grants = grantableRelayGrants(virtualKey.RelayConfigs, stored, virtualKey.ID, virtualKey.Name)
+				}
+				if err := config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, virtualKey.ID, grants, tx); err != nil {
+					return fmt.Errorf("failed to update relay grants for virtual key %s: %w", virtualKey.ID, err)
+				}
+			}
+		}
+
+		// A new key wanting a name or value a held-back key keeps, or one an update fell back to, is skipped
+		// with a warning: creating it would collide. Its limits and scoped model configs are skipped with it.
+		keptNames, keptValues := map[string]string{}, map[string]string{}
+		for _, vk := range storedKeys {
+			if heldBackKeys[vk.ID] {
+				keptNames[vk.Name], keptValues[vk.Value.GetValue()] = vk.ID, vk.ID
+			}
+		}
+		for _, vk := range orderedKeyUpdates {
+			keptNames[vk.Name], keptValues[vk.Value.GetValue()] = vk.ID, vk.ID
+		}
+		skippedCreates := map[string]bool{}
+		providerConfigOfSkippedCreate := map[uint]bool{}
+		for _, vk := range virtualKeysToAdd {
+			holder, taken := keptNames[vk.Name]
+			if !taken {
+				holder, taken = keptValues[vk.Value.GetValue()]
+			}
+			if !taken || holder == vk.ID {
+				continue
+			}
+			logger.Warn("virtual key %q from config.json: its name or value is still held by virtual key %q this boot; skipping this key", vk.ID, holder)
+			skippedCreates[vk.ID] = true
+			for _, pc := range vk.ProviderConfigs {
+				if pc.ID != 0 {
+					providerConfigOfSkippedCreate[pc.ID] = true
+				}
+			}
+		}
+
 		// Create virtual keys with explicit association handling
 		for i := range virtualKeysToAdd {
 			virtualKey := &virtualKeysToAdd[i]
+			if skippedCreates[virtualKey.ID] {
+				continue
+			}
 			if governed.skipKeyLimits(virtualKey.ID) {
 				// Created as the profile's: nothing of its own, the state an adopt leaves a key in.
 				virtualKey.Budgets = nil
@@ -8135,46 +8614,9 @@ func updateGovernanceConfigInStore(
 			virtualKey.MCPConfigs = mcpConfigs
 		}
 
-		// Update virtual keys (config.json changed)
-		for _, virtualKey := range virtualKeysToUpdate {
-			if governed.skipKeyUpdate(virtualKey.ID) {
-				continue
-			}
-			if governed.skipKeyLimits(virtualKey.ID) {
-				// The associations are left as they stand - the profile's adopt has already cleared them,
-				// or will - and the save keeps the links the row has, like a governed team's.
-				virtualKey.RateLimitID = governed.rateLimitOfKey[virtualKey.ID]
-				virtualKey.AllowAllProviders = false
-			} else if err := reconcileVirtualKeyAssociations(ctx, config.ConfigStore, tx, virtualKey.ID, virtualKey.Budgets, virtualKey.RateLimitID, virtualKey.CalendarAligned, func(pending virtualKeyTierState) error {
-				pendingVKLimits = append(pendingVKLimits, pending)
-				return nil
-			}, fileModelConfigIDs, fileTiers, fileRateLimitIDs, isConfigJSONSourceOfTruth, virtualKey.ProviderConfigs, virtualKey.MCPConfigs, budgetIDsInConfigJSON); err != nil {
-				return fmt.Errorf("failed to reconcile associations for virtual key %s: %w", virtualKey.ID, err)
-			}
-			if err := config.ConfigStore.UpdateVirtualKey(ctx, &virtualKey, tx); err != nil {
-				return fmt.Errorf("failed to update virtual key %s: %w", virtualKey.ID, err)
-			}
-			// UpdateVirtualKey writes scalar columns only. A key synced from the file takes the file's
-			// declaration as a whole, as its provider and MCP configs do: the grants it lists replace the
-			// stored ones, and a key that lists none is left with none.
-			if !governed.skipKeyLimits(virtualKey.ID) {
-				grants := []configstoreTables.TableVirtualKeyRelayGrant{}
-				if len(virtualKey.RelayConfigs) > 0 {
-					stored, err := relayNamesForGrants()
-					if err != nil {
-						return fmt.Errorf("failed to list relays for virtual key relay grants: %w", err)
-					}
-					grants = grantableRelayGrants(virtualKey.RelayConfigs, stored, virtualKey.ID, virtualKey.Name)
-				}
-				if err := config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, virtualKey.ID, grants, tx); err != nil {
-					return fmt.Errorf("failed to update relay grants for virtual key %s: %w", virtualKey.ID, err)
-				}
-			}
-		}
-
 		// virtual_key_id names the key a budget funds; the key's tier owns the row.
 		for _, budget := range pendingVirtualKeyBudgetsToAdd {
-			if governed.skipKeyLimits(*budget.VirtualKeyID) {
+			if governed.skipKeyLimits(*budget.VirtualKeyID) || skippedCreates[*budget.VirtualKeyID] {
 				continue
 			}
 			pendingVKLimits = append(pendingVKLimits, virtualKeyTierState{
@@ -8185,7 +8627,7 @@ func updateGovernanceConfigInStore(
 
 		// Existing rows take the same path, which moves a directly owned one onto the tier.
 		for _, budget := range pendingVirtualKeyBudgetsToUpdate {
-			if governed.skipKeyLimits(*budget.VirtualKeyID) {
+			if governed.skipKeyLimits(*budget.VirtualKeyID) || skippedCreates[*budget.VirtualKeyID] {
 				continue
 			}
 			pendingVKLimits = append(pendingVKLimits, virtualKeyTierState{
@@ -8196,7 +8638,7 @@ func updateGovernanceConfigInStore(
 
 		// As above, keyed by provider_config_id.
 		for _, budget := range pendingProviderConfigBudgetsToAdd {
-			if governed.skipProviderConfigBudget(*budget.ProviderConfigID) {
+			if governed.skipProviderConfigBudget(*budget.ProviderConfigID) || providerConfigOfSkippedCreate[*budget.ProviderConfigID] {
 				continue
 			}
 			vkID, provider, err := providerConfigLimitOwner(ctx, tx, *budget.ProviderConfigID)
@@ -8211,7 +8653,7 @@ func updateGovernanceConfigInStore(
 
 		// As above.
 		for _, budget := range pendingProviderConfigBudgetsToUpdate {
-			if governed.skipProviderConfigBudget(*budget.ProviderConfigID) {
+			if governed.skipProviderConfigBudget(*budget.ProviderConfigID) || providerConfigOfSkippedCreate[*budget.ProviderConfigID] {
 				continue
 			}
 			vkID, provider, err := providerConfigLimitOwner(ctx, tx, *budget.ProviderConfigID)
@@ -8256,14 +8698,24 @@ func updateGovernanceConfigInStore(
 				return fmt.Errorf("failed to update pricing override %s: %w", override.ID, err)
 			}
 		}
+		// A governance.budgets entry naming a model config stays on it when the model config's budget_ids
+		// are rewritten: the entry is not written again while its hash is unchanged.
+		budgetsNamingModelConfig := map[string][]string{}
+		if governanceInConfigJSON != nil {
+			for _, budget := range governanceInConfigJSON.Budgets {
+				if budget.ModelConfigID != nil && *budget.ModelConfigID != "" {
+					budgetsNamingModelConfig[*budget.ModelConfigID] = append(budgetsNamingModelConfig[*budget.ModelConfigID], budget.ID)
+				}
+			}
+		}
 		// Create model configs (new from config.json)
 		modelConfigsCreated := map[string]bool{}
 		for _, modelConfig := range modelConfigsToAdd {
-			if governed.skipModelConfig(&modelConfig) {
+			if governed.skipModelConfig(&modelConfig) || (modelConfig.Scope == configstoreTables.ModelConfigScopeVirtualKey && modelConfig.ScopeID != nil && skippedCreates[*modelConfig.ScopeID]) {
 				continue
 			}
 			declaredRateLimit := modelConfig.RateLimitID
-			if err := dropRefusedModelConfigLinks(tx, &modelConfig); err != nil {
+			if err := dropRefusedModelConfigLinks(tx, &modelConfig, refusedBudgetLinks); err != nil {
 				return err
 			}
 			if declaredRateLimit != nil && modelConfig.RateLimitID == nil {
@@ -8274,7 +8726,7 @@ func updateGovernanceConfigInStore(
 			}
 			modelConfigsCreated[modelConfig.ID] = true
 			if len(modelConfig.BudgetIDs) > 0 {
-				if err := linkModelConfigBudgets(tx, modelConfig.ID, modelConfig.BudgetIDs); err != nil {
+				if err := linkModelConfigBudgets(tx, modelConfig.ID, modelConfig.BudgetIDs, budgetsNamingModelConfig[modelConfig.ID]); err != nil {
 					return err
 				}
 			}
@@ -8282,7 +8734,17 @@ func updateGovernanceConfigInStore(
 
 		// Update model configs (config.json changed)
 		for _, modelConfig := range modelConfigsToUpdate {
-			if governed.skipModelConfig(&modelConfig) {
+			if governed.skipModelConfig(&modelConfig) || (modelConfig.Scope == configstoreTables.ModelConfigScopeVirtualKey && modelConfig.ScopeID != nil && skippedCreates[*modelConfig.ScopeID]) {
+				continue
+			}
+			if holder, err := config.ConfigStore.ModelConfigIDWithShape(ctx, &modelConfig, tx); err != nil {
+				return fmt.Errorf("failed to check the scope of model config %s: %w", modelConfig.ID, err)
+			} else if holder != "" {
+				logger.Warn("model config %q from config.json: model config %q already has its scope, model and provider; skipping this model config. Remove one of them", modelConfig.ID, holder)
+				// The owner pass leaves the budgets this edit lists alone, as the edit is not applied.
+				if refusedBudgetLinks != nil {
+					refusedBudgetLinks["skipped model config\x00"+modelConfig.ID] = true
+				}
 				continue
 			}
 			declaredRateLimit := modelConfig.RateLimitID
@@ -8290,7 +8752,7 @@ func updateGovernanceConfigInStore(
 			// still unlinks the stored ones, as the file says, and the warning names what was unlinked.
 			declaresBudgetIDs := len(modelConfig.BudgetIDs) > 0 || budgetListsDeclared[modelConfig.ID]
 			listedBeforeChecks := len(modelConfig.BudgetIDs) > 0
-			if err := dropRefusedModelConfigLinks(tx, &modelConfig); err != nil {
+			if err := dropRefusedModelConfigLinks(tx, &modelConfig, refusedBudgetLinks); err != nil {
 				return err
 			}
 			if declaredRateLimit != nil && modelConfig.RateLimitID == nil {
@@ -8306,7 +8768,7 @@ func updateGovernanceConfigInStore(
 				}
 			}
 			if declaresBudgetIDs {
-				if err := linkModelConfigBudgets(tx, modelConfig.ID, modelConfig.BudgetIDs); err != nil {
+				if err := linkModelConfigBudgets(tx, modelConfig.ID, modelConfig.BudgetIDs, budgetsNamingModelConfig[modelConfig.ID]); err != nil {
 					return err
 				}
 			}
@@ -8512,7 +8974,7 @@ func forgetRefusedRateLimit(gov *configstore.GovernanceConfig, tiers map[string]
 
 // dropRefusedModelConfigLinks runs v2.9.2's ownership checks on a model config's links and drops each one
 // they refuse with a warning, where v2.9.2 failed the sync.
-func dropRefusedModelConfigLinks(tx *gorm.DB, modelConfig *configstoreTables.TableModelConfig) error {
+func dropRefusedModelConfigLinks(tx *gorm.DB, modelConfig *configstoreTables.TableModelConfig, refusedLinks map[string]bool) error {
 	refused := func(err error) (bool, error) {
 		if ownershipRefused(err) {
 			logger.Warn("model config %q in config.json: %v; the link is dropped", modelConfig.ID, err)
@@ -8539,6 +9001,8 @@ func dropRefusedModelConfigLinks(tx *gorm.DB, modelConfig *configstoreTables.Tab
 		}
 		if !drop {
 			kept = append(kept, budgetID)
+		} else if refusedLinks != nil {
+			refusedLinks["model config\x00"+modelConfig.ID+"\x00"+budgetID] = true
 		}
 	}
 	modelConfig.BudgetIDs = kept
@@ -8624,8 +9088,8 @@ func warnBudgetListEmptied(ctx context.Context, store configstore.ConfigStore, t
 }
 
 // linkModelConfigBudgets sets model_config_id on each budget in budgetIDs, and clears it from
-// any budgets previously owned by mcID that are no longer in the list.
-func linkModelConfigBudgets(tx *gorm.DB, mcID string, budgetIDs []string) error {
+// any budgets previously owned by mcID that are no longer in the list, except those in keep.
+func linkModelConfigBudgets(tx *gorm.DB, mcID string, budgetIDs, keep []string) error {
 	// Normalize: trim whitespace and deduplicate.
 	seen := make(map[string]struct{}, len(budgetIDs))
 	normalized := make([]string, 0, len(budgetIDs))
@@ -8644,8 +9108,8 @@ func linkModelConfigBudgets(tx *gorm.DB, mcID string, budgetIDs []string) error 
 	// Clear ownership from budgets that are no longer referenced.
 	unlinkQ := tx.Model(&configstoreTables.TableBudget{}).
 		Where("model_config_id = ?", mcID)
-	if len(normalized) > 0 {
-		unlinkQ = unlinkQ.Where("id NOT IN ?", normalized)
+	if unlinkKeeps := append(slices.Clone(normalized), keep...); len(unlinkKeeps) > 0 {
+		unlinkQ = unlinkQ.Where("id NOT IN ?", unlinkKeeps)
 	}
 	if err := unlinkQ.UpdateColumn("model_config_id", nil).Error; err != nil {
 		return fmt.Errorf("failed to unlink stale budgets from model config %q: %w", mcID, err)
@@ -9892,6 +10356,121 @@ func resolveMCPConfigClientIDs(
 	return resolvedConfigs
 }
 
+// orderVirtualKeyUpdates orders key updates so one that releases a stored name or active value comes
+// before the one that takes it. A cycle (two keys swapping names or values) is broken by parking one key
+// under a stand-in name or value first (parkedNames, parkedValues), which its own update then replaces.
+// heldBack keys are not written this boot and keep their stored name and value. A key that wants a name
+// or value such a key keeps, or one another key fell back to, keeps its own stored one with a warning and
+// gets the rest of its update; that is settled before anything is parked, so no key keeps a stand-in.
+func orderVirtualKeyUpdates(updates []configstoreTables.TableVirtualKey, stored []configstoreTables.TableVirtualKey, heldBack map[string]bool) (ordered []configstoreTables.TableVirtualKey, parkedNames, parkedValues map[string]string) {
+	parkedNames, parkedValues = map[string]string{}, map[string]string{}
+	storedByID := make(map[string]*configstoreTables.TableVirtualKey, len(stored))
+	// currentName and currentValue track the rows as the writes so far leave them, parking included.
+	currentName, currentValue := map[string]string{}, map[string]string{}
+	for i := range stored {
+		storedByID[stored[i].ID] = &stored[i]
+		currentName[stored[i].ID] = stored[i].Name
+		currentValue[stored[i].ID] = stored[i].Value.GetValue()
+	}
+	ordered = make([]configstoreTables.TableVirtualKey, 0, len(updates))
+	var pending []configstoreTables.TableVirtualKey
+	for _, vk := range updates {
+		if !heldBack[vk.ID] {
+			pending = append(pending, vk)
+		}
+	}
+	// settled holds the keys whose final name and value are known: held back, or already ordered.
+	// keepsName and keepsValue hold pending keys that fell back on that field: it is theirs to keep, so it
+	// is never parked and nobody else can take it.
+	settled := map[string]bool{}
+	keepsName, keepsValue := map[string]bool{}, map[string]bool{}
+	for id := range heldBack {
+		settled[id] = true
+	}
+	// Each pass orders, falls back or parks one key, so this bounds the loop; past it the rest go in file
+	// order and the write reports what still collides.
+	for passes := 0; len(pending) > 0; passes++ {
+		if passes > 4*len(updates)+4 {
+			return append(ordered, pending...), parkedNames, parkedValues
+		}
+		// holders maps a name or value to the key that holds it: a settled key its final one, a pending key
+		// its current row's.
+		holders := map[string]string{}
+		for id := range heldBack {
+			if _, ok := currentName[id]; ok {
+				holders["name:"+currentName[id]] = id
+				holders["value:"+currentValue[id]] = id
+			}
+		}
+		for _, vk := range ordered {
+			holders["name:"+vk.Name] = vk.ID
+			holders["value:"+vk.Value.GetValue()] = vk.ID
+		}
+		for _, vk := range pending {
+			if name, ok := currentName[vk.ID]; ok {
+				holders["name:"+name] = vk.ID
+				holders["value:"+currentValue[vk.ID]] = vk.ID
+			}
+		}
+		blockedBy := func(vk configstoreTables.TableVirtualKey) (byName, byValue string) {
+			if h := holders["name:"+vk.Name]; h != vk.ID {
+				byName = h
+			}
+			if h := holders["value:"+vk.Value.GetValue()]; h != vk.ID {
+				byValue = h
+			}
+			return byName, byValue
+		}
+		next := -1
+		for i, vk := range pending {
+			if byName, byValue := blockedBy(vk); byName == "" && byValue == "" {
+				next = i
+				break
+			}
+		}
+		if next >= 0 {
+			settled[pending[next].ID] = true
+			ordered = append(ordered, pending[next])
+			pending = slices.Delete(pending, next, next+1)
+			continue
+		}
+		// A key waiting on a settled key can never get what it wants this boot: it keeps its own.
+		fellBack := false
+		for i := range pending {
+			vk := &pending[i]
+			s := storedByID[vk.ID]
+			byName, byValue := blockedBy(*vk)
+			if byName != "" && (settled[byName] || keepsName[byName]) && s != nil {
+				logger.Warn("virtual key %q from config.json: name %q is still held by virtual key %q, which keeps it this boot; %q keeps its name %q this boot", vk.ID, vk.Name, byName, vk.ID, s.Name)
+				vk.Name, vk.ConfigHash, fellBack = s.Name, "", true
+				keepsName[vk.ID] = true
+				break
+			}
+			if byValue != "" && (settled[byValue] || keepsValue[byValue]) && s != nil {
+				logger.Warn("virtual key %q from config.json: its value is still held by virtual key %q, which keeps it this boot; %q keeps its value this boot", vk.ID, byValue, vk.ID)
+				vk.Value, vk.PreviousValue, vk.PreviousValueHash = s.Value, s.PreviousValue, s.PreviousValueHash
+				vk.PreviousValueExpiresAt, vk.RotatedAt = s.PreviousValueExpiresAt, s.RotatedAt
+				vk.ConfigHash, fellBack = "", true
+				keepsValue[vk.ID] = true
+				break
+			}
+		}
+		if fellBack {
+			continue
+		}
+		// Only pending keys are in each other's way: a cycle, broken by parking the key in the way.
+		byName, byValue := blockedBy(pending[0])
+		if byName != "" {
+			parkedNames[byName] = "parked-" + byName
+			currentName[byName] = parkedNames[byName]
+		} else {
+			parkedValues[byValue] = "parked-" + byValue
+			currentValue[byValue] = parkedValues[byValue]
+		}
+	}
+	return ordered, parkedNames, parkedValues
+}
+
 // virtualKeyLimitModelConfigID find-or-creates a key's all-models tier, for a provider or the key itself.
 func virtualKeyLimitModelConfigID(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, vkID string, provider *string, calendarAligned *bool) (string, error) {
 	q := tx.WithContext(ctx).Model(&configstoreTables.TableModelConfig{}).
@@ -10036,26 +10615,19 @@ func writeVirtualKeyTierLimits(ctx context.Context, store configstore.ConfigStor
 		if err != nil {
 			return fmt.Errorf("failed to get budget %s: %w", budget.ID, err)
 		}
-		// A team or customer holds the row outright; otherwise the declaration names its tier.
-		ownedElsewhere := existing.TeamID != nil || existing.CustomerID != nil
-		if ownedElsewhere {
-			budget.ModelConfigID = nil
-			budget.TeamID, budget.CustomerID = existing.TeamID, existing.CustomerID
-		}
 		budget.CreatedAt = existing.CreatedAt
 		if err := store.UpdateBudget(ctx, &budget, tx); err != nil {
 			return fmt.Errorf("failed to update budget %s: %w", budget.ID, err)
 		}
-		if ownedElsewhere {
-			continue
-		}
-		// UpdateBudget keeps the stored model_config_id so config.json cannot revert the migration,
-		// so the tier this declaration names is written here instead.
+		// UpdateBudget keeps the stored owner, so the tier this declaration names is written here,
+		// taking the budget from a team or customer with its spend.
 		if err := tx.WithContext(ctx).Model(&configstoreTables.TableBudget{}).
 			Where("id = ?", budget.ID).UpdateColumns(map[string]any{
 			"model_config_id":    mcID,
 			"virtual_key_id":     nil,
 			"provider_config_id": nil,
+			"team_id":            nil,
+			"customer_id":        nil,
 		}).Error; err != nil {
 			return fmt.Errorf("failed to set the tier of budget %s: %w", budget.ID, err)
 		}
@@ -10063,9 +10635,109 @@ func writeVirtualKeyTierLimits(ctx context.Context, store configstore.ConfigStor
 	return nil
 }
 
+// dropUndeclaredProviderConfigs deletes a key's provider configs the file no longer lists, with the tier
+// holding their limits; a budget the file still declares anywhere is kept for its new owner. The sync runs
+// it for every key before any key is written, so an id a dropped provider config held is free for another
+// key that declares it.
+func dropUndeclaredProviderConfigs(
+	ctx context.Context,
+	store configstore.ConfigStore,
+	tx *gorm.DB,
+	vkID string,
+	newBudgets []configstoreTables.TableBudget,
+	newProviderConfigs []configstoreTables.TableVirtualKeyProviderConfig,
+	fileModelConfigIDs, declaredRateLimitIDs, budgetIDsInConfigJSON, fileBudgetIDs map[string]bool,
+) error {
+	existingProviderConfigs, err := store.GetVirtualKeyProviderConfigs(ctx, vkID, tx)
+	if err != nil {
+		return fmt.Errorf("failed to get existing provider configs: %w", err)
+	}
+	existingByProvider := make(map[string]configstoreTables.TableVirtualKeyProviderConfig, len(existingProviderConfigs))
+	for _, pc := range existingProviderConfigs {
+		existingByProvider[pc.Provider] = pc
+	}
+	declaredByProvider := make(map[string][]configstoreTables.TableBudget, len(newProviderConfigs))
+	declaredProvider := make(map[string]bool, len(newProviderConfigs))
+	for _, newPC := range newProviderConfigs {
+		declaredByProvider[newPC.Provider] = newPC.Budgets
+		declaredProvider[newPC.Provider] = true
+	}
+	for _, provider := range slices.Sorted(maps.Keys(existingByProvider)) {
+		existing := existingByProvider[provider]
+		if declaredProvider[provider] {
+			continue
+		}
+		// DeleteModelConfig takes the tier's budgets and its rate-limit row with it, so anything
+		// the file still declares is detached first.
+		stillDeclared := map[string]bool{}
+		for _, budget := range newBudgets {
+			stillDeclared[budget.ID] = true
+		}
+		for _, budgets := range declaredByProvider {
+			for _, budget := range budgets {
+				stillDeclared[budget.ID] = true
+			}
+		}
+		for id := range budgetIDsInConfigJSON {
+			stillDeclared[id] = true
+		}
+		maps.Copy(stillDeclared, fileBudgetIDs)
+		// A budget the file still declares anywhere is kept with its spend for the owner that lists it;
+		// any other goes with the provider config, as in v2.9.2.
+		pcBudgets, err := store.GetVirtualKeyProviderConfigBudgets(ctx, existing.ID, tx)
+		if err != nil {
+			return fmt.Errorf("failed to get budgets of provider config for %s: %w", provider, err)
+		}
+		tierBudgets, err := virtualKeyTierBudgets(ctx, tx, vkID, &provider)
+		if err != nil {
+			return err
+		}
+		for _, budget := range slices.Concat(pcBudgets, tierBudgets) {
+			switch {
+			case stillDeclared[budget.ID]:
+				err = store.SetBudgetOwner(ctx, budget.ID, nil, tx)
+			default:
+				err = store.DeleteBudget(ctx, budget.ID, tx)
+			}
+			if err != nil && !errors.Is(err, configstore.ErrNotFound) {
+				return fmt.Errorf("failed to keep budget %s of dropped provider %s: %w", budget.ID, provider, err)
+			}
+		}
+		if err := detachDeclaredTierLimits(ctx, store, tx, vkID, &provider, stillDeclared, declaredRateLimitIDs); err != nil {
+			return err
+		}
+		if err := deleteVirtualKeyTier(ctx, store, tx, vkID, &provider, fileModelConfigIDs); err != nil {
+			return err
+		}
+		// DeleteVirtualKeyProviderConfig deletes a rate limit the row links directly; one the file declares
+		// or another owner still links stays.
+		keepRateLimit := false
+		if existing.RateLimitID != nil {
+			keepRateLimit = declaredRateLimitIDs[*existing.RateLimitID]
+			if !keepRateLimit {
+				shared, err := rateLimitLinkedElsewhere(ctx, tx, *existing.RateLimitID, "", existing.ID)
+				if err != nil {
+					return err
+				}
+				keepRateLimit = shared
+			}
+		}
+		if keepRateLimit {
+			if err := store.DetachProviderConfigRateLimit(ctx, existing.ID, tx); err != nil {
+				return fmt.Errorf("failed to detach rate limit %s from provider config for %s: %w", *existing.RateLimitID, provider, err)
+			}
+		}
+		if err := store.DeleteVirtualKeyProviderConfig(ctx, existing.ID, tx); err != nil {
+			return fmt.Errorf("failed to delete provider config for %s: %w", provider, err)
+		}
+	}
+
+	return nil
+}
+
 // detachDeclaredTierLimits clears from a tier the budgets and rate limit the file still declares, so
 // deleting that tier removes only what nothing declares any more.
-func detachDeclaredTierLimits(ctx context.Context, tx *gorm.DB, vkID string, provider *string, stillDeclared, declaredRateLimits map[string]bool) error {
+func detachDeclaredTierLimits(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, vkID string, provider *string, stillDeclared, declaredRateLimits map[string]bool) error {
 	held, err := virtualKeyTierBudgets(ctx, tx, vkID, provider)
 	if err != nil {
 		return err
@@ -10092,6 +10764,12 @@ func detachDeclaredTierLimits(ctx context.Context, tx *gorm.DB, vkID string, pro
 		return fmt.Errorf("failed to read the tier of virtual key %s: %w", vkID, err)
 	}
 	for _, mc := range rows {
+		// DeleteModelConfig also deletes the budget in the legacy budget_id column.
+		if mc.BudgetID != nil && stillDeclared[*mc.BudgetID] {
+			if err := store.DetachModelConfigBudgetID(ctx, mc.ID, tx); err != nil {
+				return fmt.Errorf("failed to detach budget %s from the tier being dropped: %w", *mc.BudgetID, err)
+			}
+		}
 		if mc.RateLimitID == nil {
 			continue
 		}
@@ -10116,6 +10794,12 @@ func detachDeclaredTierLimits(ctx context.Context, tx *gorm.DB, vkID string, pro
 
 // rateLimitSharedBeyondTier reports whether anything other than this tier links the rate limit.
 func rateLimitSharedBeyondTier(ctx context.Context, tx *gorm.DB, rateLimitID, mcID string) (bool, error) {
+	return rateLimitLinkedElsewhere(ctx, tx, rateLimitID, mcID, 0)
+}
+
+// rateLimitLinkedElsewhere reports whether any owner links the rate limit besides the given model config
+// and provider config (empty or zero for none).
+func rateLimitLinkedElsewhere(ctx context.Context, tx *gorm.DB, rateLimitID, mcID string, providerConfigID uint) (bool, error) {
 	owners := []struct {
 		model any
 		where string
@@ -10123,7 +10807,7 @@ func rateLimitSharedBeyondTier(ctx context.Context, tx *gorm.DB, rateLimitID, mc
 	}{
 		{&configstoreTables.TableModelConfig{}, "rate_limit_id = ? AND id <> ?", []any{rateLimitID, mcID}},
 		{&configstoreTables.TableVirtualKey{}, "rate_limit_id = ?", []any{rateLimitID}},
-		{&configstoreTables.TableVirtualKeyProviderConfig{}, "rate_limit_id = ?", []any{rateLimitID}},
+		{&configstoreTables.TableVirtualKeyProviderConfig{}, "rate_limit_id = ? AND id <> ?", []any{rateLimitID, providerConfigID}},
 		{&configstoreTables.TableTeam{}, "rate_limit_id = ?", []any{rateLimitID}},
 		{&configstoreTables.TableCustomer{}, "rate_limit_id = ?", []any{rateLimitID}},
 		{&configstoreTables.TableProvider{}, "rate_limit_id = ?", []any{rateLimitID}},
@@ -10321,9 +11005,11 @@ func providerConfigLimitOwner(ctx context.Context, tx *gorm.DB, providerConfigID
 // when hashes match (in that case, DB config is kept as-is).
 //
 // Reconciliation strategy (file is source of truth when hash changes):
-// - Configs in both file and DB → update from file
-// - Configs only in file → create new
-// - Configs only in DB → DELETE (file is source of truth, extra configs are removed)
+//   - Configs in both file and DB → update from file
+//   - Configs only in file → create new
+//   - Configs only in DB → DELETE (file is source of truth, extra configs are removed), before any new
+//     one is created; a budget of theirs the file still declares anywhere is kept for its new owner, and
+//     any other goes with them
 //
 // The budgets the file declares inline on the key and on each provider config it already has are
 // reconciled too (deleteUndeclaredBudgets, upsertInlineBudgets): the saves below write neither, so
@@ -10354,6 +11040,9 @@ func reconcileVirtualKeyAssociations(
 	newProviderConfigs []configstoreTables.TableVirtualKeyProviderConfig,
 	newMCPConfigs []configstoreTables.TableVirtualKeyMCPConfig,
 	budgetIDsInConfigJSON map[string]bool,
+	// fileBudgetIDs are every budget config.json declares, top level or inline on any owner: one on a
+	// dropped provider config is kept for the owner that now lists it.
+	fileBudgetIDs map[string]bool,
 ) error {
 	// Reconcile ProviderConfigs
 	existingProviderConfigs, err := store.GetVirtualKeyProviderConfigs(ctx, vkID, tx)
@@ -10397,6 +11086,10 @@ func reconcileVirtualKeyAssociations(
 	// A provider config the file drops is covered too: deleting it later would take the budgets it
 	// holds with it, after the key had written one of them.
 	for _, existing := range existingProviderConfigs {
+		// A dropped provider is handled below, where its budgets are kept rather than deleted.
+		if !declaredProvider[existing.Provider] {
+			continue
+		}
 		heldBudgets, err := store.GetVirtualKeyProviderConfigBudgets(ctx, existing.ID, tx)
 		if err != nil {
 			return fmt.Errorf("failed to get budgets of provider config for %s: %w", existing.Provider, err)
@@ -10423,6 +11116,11 @@ func reconcileVirtualKeyAssociations(
 		declared:           declaredTier(fileTiers, vkID, nil),
 	}); err != nil {
 		return fmt.Errorf("failed to write limits of virtual key %s: %w", vkID, err)
+	}
+
+	// Provider configs the file drops, usually already deleted before any key was written.
+	if err := dropUndeclaredProviderConfigs(ctx, store, tx, vkID, newBudgets, newProviderConfigs, fileModelConfigIDs, declaredRateLimitIDs, budgetIDsInConfigJSON, fileBudgetIDs); err != nil {
+		return err
 	}
 
 	// Process provider configs from config.json
@@ -10468,35 +11166,6 @@ func reconcileVirtualKeyAssociations(
 				declared:           declaredTier(fileTiers, vkID, &provider),
 			}); err != nil {
 				return fmt.Errorf("failed to write limits of provider config for %s: %w", newPC.Provider, err)
-			}
-		}
-	}
-
-	// Delete provider configs absent from the file, with the tier holding their limits.
-	for provider, existing := range existingByProvider {
-		if !newProviderSet[provider] {
-			// DeleteModelConfig takes the tier's budgets and its rate-limit row with it, so anything
-			// the file still declares is detached first.
-			stillDeclared := map[string]bool{}
-			for _, budget := range newBudgets {
-				stillDeclared[budget.ID] = true
-			}
-			for _, budgets := range declaredByProvider {
-				for _, budget := range budgets {
-					stillDeclared[budget.ID] = true
-				}
-			}
-			for id := range budgetIDsInConfigJSON {
-				stillDeclared[id] = true
-			}
-			if err := detachDeclaredTierLimits(ctx, tx, vkID, &provider, stillDeclared, declaredRateLimitIDs); err != nil {
-				return err
-			}
-			if err := deleteVirtualKeyTier(ctx, store, tx, vkID, &provider, fileModelConfigIDs); err != nil {
-				return err
-			}
-			if err := store.DeleteVirtualKeyProviderConfig(ctx, existing.ID, tx); err != nil {
-				return fmt.Errorf("failed to delete provider config for %s: %w", provider, err)
 			}
 		}
 	}

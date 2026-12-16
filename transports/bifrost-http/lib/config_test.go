@@ -1827,6 +1827,16 @@ func (m *MockConfigStore) UpdateRateLimitUsage(ctx context.Context, id string, t
 	return nil
 }
 
+// DetachBudgets is a no-op: the mock keeps no budget rows.
+func (m *MockConfigStore) DetachBudgets(ctx context.Context, ids []string, modelConfigIDs []string, tx *gorm.DB) error {
+	return nil
+}
+
+// DetachRateLimits is a no-op: the mock keeps no rate limit rows.
+func (m *MockConfigStore) DetachRateLimits(ctx context.Context, ids []string, owner any, ownerIDs []string, tx *gorm.DB) error {
+	return nil
+}
+
 // SetBudgetOwner is a no-op: the mock keeps no budget rows.
 func (m *MockConfigStore) SetBudgetOwner(ctx context.Context, budgetID string, owner *tables.TableBudget, tx ...*gorm.DB) error {
 	return nil
@@ -1859,6 +1869,36 @@ func (m *MockConfigStore) RowNames(ctx context.Context, model any, ids []string,
 
 // ParkRowName is a no-op in the mock.
 func (m *MockConfigStore) ParkRowName(ctx context.Context, model any, id, standIn string, tx *gorm.DB) error {
+	return nil
+}
+
+// BudgetIDsThatExist returns none in the mock.
+func (m *MockConfigStore) BudgetIDsThatExist(ctx context.Context, ids []string, tx *gorm.DB) ([]string, error) {
+	return nil, nil
+}
+
+// ModelConfigIDWithShape finds no other model config in the mock.
+func (m *MockConfigStore) ModelConfigIDWithShape(ctx context.Context, mc *tables.TableModelConfig, tx *gorm.DB) (string, error) {
+	return "", nil
+}
+
+// DetachModelConfigBudgetID is a no-op in the mock.
+func (m *MockConfigStore) DetachModelConfigBudgetID(ctx context.Context, modelConfigID string, tx *gorm.DB) error {
+	return nil
+}
+
+// DetachProviderConfigRateLimit is a no-op in the mock.
+func (m *MockConfigStore) DetachProviderConfigRateLimit(ctx context.Context, providerConfigID uint, tx *gorm.DB) error {
+	return nil
+}
+
+// ClearProviderGovernance is a no-op in the mock.
+func (m *MockConfigStore) ClearProviderGovernance(ctx context.Context, name string, tx *gorm.DB) error {
+	return nil
+}
+
+// ParkVirtualKeyValue is a no-op in the mock.
+func (m *MockConfigStore) ParkVirtualKeyValue(ctx context.Context, id, standIn string, tx *gorm.DB) error {
 	return nil
 }
 
@@ -17741,7 +17781,7 @@ func TestSQLite_GovernanceFileMistakesAreSkipped(t *testing.T) {
 		// twoBoots: the entry skipped on the first boot is applied on the next, once its name is free.
 		twoBoots bool
 		// afterSecondBoot checks what the second boot applied, before it becomes the settled baseline.
-		afterSecondBoot func(t *testing.T, config *Config)
+		afterSecondBoot func(t *testing.T, mode string, config *Config, log *testLogger)
 	}{
 		{
 			name:  "empty-string ids are unset",
@@ -17917,6 +17957,15 @@ func TestSQLite_GovernanceFileMistakesAreSkipped(t *testing.T) {
 				require.NotNil(t, provider.BudgetID)
 				assert.Equal(t, "b-mc", *provider.BudgetID)
 			},
+			afterSecondBoot: func(t *testing.T, mode string, config *Config, log *testLogger) {
+				if mode != SourceOfTruthConfigJSON {
+					assert.Equal(t, "model_config=mc-2", budgetOwnerColumns(t, config, "b-mc"), "default mode rewrote nothing")
+					return
+				}
+				requireWarned(t, log, `model config "mc-2" in config.json: budget_id "b-mc" is already linked to provider "openai"`, "the link is dropped")
+				assert.Empty(t, budgetOwnerColumns(t, config, "b-mc"))
+				assert.Equal(t, "team=t", budgetOwnerColumns(t, config, "b-team"))
+			},
 		},
 		{
 			// v2.9.2 keeps these links side by side, each in its own column, so they all stay.
@@ -17958,6 +18007,16 @@ func TestSQLite_GovernanceFileMistakesAreSkipped(t *testing.T) {
 						assert.Equal(t, want, *provider.BudgetID, name)
 					}
 				}
+			},
+			afterSecondBoot: func(t *testing.T, mode string, config *Config, log *testLogger) {
+				if mode != SourceOfTruthConfigJSON {
+					assert.Equal(t, "model_config=mc-list", budgetOwnerColumns(t, config, "b3"), "default mode rewrote nothing")
+					return
+				}
+				requireWarned(t, log, `model config "mc-list" in config.json: budget_id "b3" is already linked to provider "anthropic"`, "the link is dropped")
+				assert.Empty(t, budgetOwnerColumns(t, config, "b3"))
+				assert.Equal(t, "customer=c1", budgetOwnerColumns(t, config, "b1"))
+				assert.Equal(t, "customer=c2", budgetOwnerColumns(t, config, "b2"))
 			},
 		},
 		{
@@ -18187,7 +18246,7 @@ func TestSQLite_GovernanceFileMistakesAreSkipped(t *testing.T) {
 				{ID: "t-1", Name: "Platform old"}, {ID: "t-2", Name: "Platform"},
 				{ID: "t-a", Name: "B"}, {ID: "t-b", Name: "A"},
 			}},
-			afterSecondBoot: func(t *testing.T, config *Config) {
+			afterSecondBoot: func(t *testing.T, mode string, config *Config, log *testLogger) {
 				var teams []tables.TableTeam
 				require.NoError(t, config.ConfigStore.DB().Order("id").Find(&teams).Error)
 				names := map[string]string{}
@@ -18273,7 +18332,7 @@ func TestSQLite_GovernanceFileMistakesAreSkipped(t *testing.T) {
 				requireWarned(t, log, `name "dup" is already held by virtual key`)
 				requireOnlyKeyValue(t, config, "dup", "sk-bf-first")
 			},
-			afterSecondBoot: func(t *testing.T, config *Config) {
+			afterSecondBoot: func(t *testing.T, mode string, config *Config, log *testLogger) {
 				requireOnlyKeyValue(t, config, "dup", "sk-bf-first")
 			},
 		},
@@ -18481,6 +18540,54 @@ func TestSQLite_GovernanceFileMistakesAreSkipped(t *testing.T) {
 				requireWarned(t, log, `customer "c" in config.json links budget "new"`, "the link is dropped")
 				assert.Empty(t, budgetOwnerColumns(t, config, "old"), "the replaced budget still limits the customer")
 				assert.Equal(t, "team=t", budgetOwnerColumns(t, config, "new"))
+			},
+		},
+		{
+			// v2.9.2 failed the sync on mc-list's link; the warning says it is dropped, and the final owner
+			// pass under source of truth must not set it anyway.
+			name:  "a budget link the ownership check refuses stays dropped",
+			modes: both,
+			file: configstore.GovernanceConfig{
+				Budgets: []tables.TableBudget{budget("b")},
+				ModelConfigs: []tables.TableModelConfig{
+					func() tables.TableModelConfig {
+						mc := modelConfig("mc-legacy")
+						mc.BudgetID = schemas.Ptr("b")
+						return mc
+					}(),
+					func() tables.TableModelConfig { mc := modelConfig("mc-list"); mc.BudgetIDs = []string{"b"}; return mc }(),
+				},
+			},
+			check: func(t *testing.T, mode string, config *Config, log *testLogger) {
+				requireWarned(t, log, `model config "mc-list" in config.json: budget_id "b" is already linked to model config "mc-legacy"`, "the link is dropped")
+				assert.NotEqual(t, "model_config=mc-list", budgetOwnerColumns(t, config, "b"))
+				// The link the check accepted is still there.
+				var legacy tables.TableModelConfig
+				require.NoError(t, config.ConfigStore.DB().First(&legacy, "id = ?", "mc-legacy").Error)
+				if assert.NotNil(t, legacy.BudgetID) {
+					assert.Equal(t, "b", *legacy.BudgetID)
+				}
+			},
+		},
+		{
+			// vk-1 is written first and takes the id vk-2 gives up; v2.9.2 failed the sync on the
+			// primary key, since vk-2's provider config was deleted only when vk-2 was written.
+			name:  "a provider config id moves to a key written earlier",
+			modes: both,
+			before: &configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-1"), func() tables.TableVirtualKey {
+				vk := key("vk-2")
+				vk.ProviderConfigs = []tables.TableVirtualKeyProviderConfig{{ID: 987010, Provider: "openai", Weight: ptrFloat64(1), AllowedModels: []string{"*"}}}
+				return vk
+			}()}},
+			file: configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{func() tables.TableVirtualKey {
+				vk := key("vk-1")
+				vk.ProviderConfigs = []tables.TableVirtualKeyProviderConfig{{ID: 987010, Provider: "openai", Weight: ptrFloat64(1), AllowedModels: []string{"*"}}}
+				return vk
+			}(), func() tables.TableVirtualKey { vk := key("vk-2"); vk.Description = "dropped openai"; return vk }()}},
+			check: func(t *testing.T, mode string, config *Config, log *testLogger) {
+				var pc tables.TableVirtualKeyProviderConfig
+				require.NoError(t, config.ConfigStore.DB().First(&pc, "id = ?", 987010).Error)
+				assert.Equal(t, "vk-1", pc.VirtualKeyID)
 			},
 		},
 		{
@@ -18740,7 +18847,7 @@ func TestSQLite_GovernanceFileMistakesAreSkipped(t *testing.T) {
 					config, log = bootGovernance(t, tempDir, mode, tc.file, nil, tc.rewrite...)
 					require.Empty(t, log.Fatals(), "second boot")
 					if tc.afterSecondBoot != nil {
-						tc.afterSecondBoot(t, config)
+						tc.afterSecondBoot(t, mode, config, log)
 					}
 				}
 				requireSettled(t, tempDir, mode, tc.file, config, nil, tc.rewrite...)
@@ -18799,6 +18906,1537 @@ func TestSQLite_BudgetsSectionEmptiedWhileAModelConfigStillListsOne(t *testing.T
 			})
 		}
 	}
+}
+
+// virtualKeyLimitLevels says where each virtual key budget and rate limit attaches: "key", "provider
+// <name>" or "model <name>", whether through the key's row, a provider config or a model config tier.
+func virtualKeyLimitLevels(t *testing.T, config *Config) (budgets, rateLimits map[string]string) {
+	t.Helper()
+	db := config.ConfigStore.DB()
+	budgets, rateLimits = map[string]string{}, map[string]string{}
+	levelOf := func(mc tables.TableModelConfig) string {
+		switch {
+		case mc.ModelName != tables.ModelConfigAllModels:
+			return "model " + mc.ModelName
+		case mc.Provider != nil:
+			return "provider " + *mc.Provider
+		}
+		return "key"
+	}
+	var keys []tables.TableVirtualKey
+	require.NoError(t, db.Preload("ProviderConfigs").Find(&keys).Error)
+	providerOf := map[uint]string{}
+	for _, vk := range keys {
+		if vk.RateLimitID != nil {
+			attachLimit(rateLimits, *vk.RateLimitID, "key")
+		}
+		for _, pc := range vk.ProviderConfigs {
+			providerOf[pc.ID] = pc.Provider
+			if pc.RateLimitID != nil {
+				attachLimit(rateLimits, *pc.RateLimitID, "provider "+pc.Provider)
+			}
+		}
+	}
+	var modelConfigs []tables.TableModelConfig
+	require.NoError(t, db.Where("scope = ?", tables.ModelConfigScopeVirtualKey).Find(&modelConfigs).Error)
+	levelOfModelConfig := map[string]string{}
+	for _, mc := range modelConfigs {
+		levelOfModelConfig[mc.ID] = levelOf(mc)
+		if mc.RateLimitID != nil {
+			attachLimit(rateLimits, *mc.RateLimitID, levelOf(mc))
+		}
+		if mc.BudgetID != nil {
+			attachLimit(budgets, *mc.BudgetID, levelOf(mc))
+		}
+	}
+	var rows []tables.TableBudget
+	require.NoError(t, db.Find(&rows).Error)
+	for _, budget := range rows {
+		switch {
+		case budget.ModelConfigID != nil && levelOfModelConfig[*budget.ModelConfigID] != "":
+			attachLimit(budgets, budget.ID, levelOfModelConfig[*budget.ModelConfigID])
+		case budget.VirtualKeyID != nil:
+			attachLimit(budgets, budget.ID, "key")
+		case budget.ProviderConfigID != nil && providerOf[*budget.ProviderConfigID] != "":
+			attachLimit(budgets, budget.ID, "provider "+providerOf[*budget.ProviderConfigID])
+		}
+	}
+	return budgets, rateLimits
+}
+
+// memoryLimitAttachments says, for each budget and rate limit in a governance config held in memory,
+// which key it belongs to and at what level ("<key> key", "<key> provider <name>" or "<key> model
+// <name>"), whether it is attached inline or through a model config tier.
+func memoryLimitAttachments(governance *configstore.GovernanceConfig) (budgets, rateLimits map[string]string) {
+	budgets, rateLimits = map[string]string{}, map[string]string{}
+	modelConfigs := map[string]tables.TableModelConfig{}
+	at := func(mc tables.TableModelConfig) string {
+		if mc.Scope != tables.ModelConfigScopeVirtualKey || mc.ScopeID == nil {
+			return ""
+		}
+		switch {
+		case mc.ModelName != tables.ModelConfigAllModels:
+			return *mc.ScopeID + " model " + mc.ModelName
+		case mc.Provider != nil:
+			return *mc.ScopeID + " provider " + *mc.Provider
+		}
+		return *mc.ScopeID + " key"
+	}
+	for _, mc := range governance.ModelConfigs {
+		modelConfigs[mc.ID] = mc
+		if mc.RateLimitID != nil {
+			attachLimit(rateLimits, *mc.RateLimitID, at(mc))
+		}
+		if mc.BudgetID != nil {
+			attachLimit(budgets, *mc.BudgetID, at(mc))
+		}
+		for _, id := range mc.BudgetIDs {
+			attachLimit(budgets, id, at(mc))
+		}
+	}
+	for _, vk := range governance.VirtualKeys {
+		if vk.RateLimitID != nil {
+			attachLimit(rateLimits, *vk.RateLimitID, vk.ID+" key")
+		}
+		for _, b := range vk.Budgets {
+			attachLimit(budgets, b.ID, vk.ID+" key")
+		}
+		for _, pc := range vk.ProviderConfigs {
+			if pc.RateLimitID != nil {
+				attachLimit(rateLimits, *pc.RateLimitID, vk.ID+" provider "+pc.Provider)
+			}
+			for _, b := range pc.Budgets {
+				attachLimit(budgets, b.ID, vk.ID+" provider "+pc.Provider)
+			}
+		}
+	}
+	providerConfigs := map[uint]string{}
+	for _, vk := range governance.VirtualKeys {
+		for _, pc := range vk.ProviderConfigs {
+			providerConfigs[pc.ID] = vk.ID + " provider " + pc.Provider
+		}
+	}
+	for _, b := range governance.Budgets {
+		switch {
+		case b.ModelConfigID != nil && modelConfigs[*b.ModelConfigID].ID != "":
+			attachLimit(budgets, b.ID, at(modelConfigs[*b.ModelConfigID]))
+		case b.VirtualKeyID != nil:
+			attachLimit(budgets, b.ID, *b.VirtualKeyID+" key")
+		case b.ProviderConfigID != nil:
+			attachLimit(budgets, b.ID, providerConfigs[*b.ProviderConfigID])
+		}
+	}
+	return budgets, rateLimits
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_VirtualKeyRemoved: a key the file drops is deleted with its limits,
+// and the keys the file keeps - by id or, without one, by name - are not recreated along the way. Ported
+// from an earlier attempt.
+func TestSQLite_SourceOfTruthConfigJSON_VirtualKeyRemoved(t *testing.T) {
+	requestMax := int64(5)
+	requestDur := "1m"
+	rateLimit := func(id string) tables.TableRateLimit {
+		return tables.TableRateLimit{ID: id, RequestMaxLimit: &requestMax, RequestResetDuration: &requestDur}
+	}
+	key := func(id, name string, budgetID string) tables.TableVirtualKey {
+		return tables.TableVirtualKey{ID: id, Name: name, Value: *schemas.NewSecretVar("sk-bf-" + name), IsActive: schemas.Ptr(true),
+			Budgets: []tables.TableBudget{{ID: budgetID, MaxLimit: 10, ResetDuration: "1M"}}}
+	}
+	removedModelConfig := tables.TableModelConfig{ID: "a-mc", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeVirtualKey,
+		ScopeID: schemas.Ptr("vk-a"), RateLimitID: schemas.Ptr("a-mc-rl")}
+	kept := func() configstore.GovernanceConfig {
+		keptKey := key("vk-b", "b", "b-budget")
+		keptKey.RateLimitID = schemas.Ptr("b-rl")
+		return configstore.GovernanceConfig{
+			RateLimits:  []tables.TableRateLimit{rateLimit("b-rl")},
+			VirtualKeys: []tables.TableVirtualKey{keptKey, key("", "by-name", "name-budget")},
+		}
+	}
+	withRemovedKey := func() configstore.GovernanceConfig {
+		governance := kept()
+		removed := key("vk-a", "a", "a-budget")
+		removed.RateLimitID = schemas.Ptr("a-rl")
+		governance.VirtualKeys = append(governance.VirtualKeys, removed)
+		governance.RateLimits = append(governance.RateLimits, rateLimit("a-rl"), rateLimit("a-mc-rl"))
+		governance.ModelConfigs = []tables.TableModelConfig{removedModelConfig}
+		return governance
+	}
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	// The kept keys as they are before the removal: every later boot must still have these rows.
+	keysBefore := map[string]tables.TableVirtualKey{}
+	for boot := 1; boot <= 2; boot++ {
+		config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, withRemovedKey(), nil)
+		require.Empty(t, log.Fatals(), "boot %d", boot)
+		if boot == 2 {
+			// Usage the file does not declare, which only a recreated row would lose.
+			require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).
+				Where("id IN ?", []string{"b-budget", "name-budget"}).UpdateColumn("current_usage", 3).Error)
+			require.NoError(t, config.ConfigStore.DB().Exec("UPDATE governance_rate_limits SET request_current_usage = 2, token_current_usage = 20 WHERE id = 'b-rl'").Error)
+			var stored []tables.TableVirtualKey
+			require.NoError(t, config.ConfigStore.DB().Where("name IN ?", []string{"b", "by-name"}).Find(&stored).Error)
+			require.Len(t, stored, 2)
+			for _, vk := range stored {
+				keysBefore[vk.Name] = vk
+			}
+			// What the removal deletes is stored first, so its absence after the edit is a delete.
+			db := config.ConfigStore.DB()
+			for _, row := range []struct {
+				model any
+				id    string
+			}{
+				{&tables.TableVirtualKey{}, "vk-a"}, {&tables.TableBudget{}, "a-budget"}, {&tables.TableRateLimit{}, "a-rl"},
+				{&tables.TableRateLimit{}, "a-mc-rl"}, {&tables.TableModelConfig{}, "a-mc"},
+			} {
+				var count int64
+				require.NoError(t, db.Model(row.model).Where("id = ?", row.id).Count(&count).Error)
+				require.EqualValues(t, 1, count, "%s is not stored before the removal", row.id)
+			}
+		}
+		config.Close(ctx)
+	}
+	for boot := 1; boot <= 2; boot++ {
+		config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, kept(), nil)
+		require.Empty(t, log.Fatals(), "boot %d without the key", boot)
+		db := config.ConfigStore.DB()
+
+		var stored []tables.TableVirtualKey
+		require.NoError(t, db.Order("name").Find(&stored).Error)
+		require.Len(t, stored, 2, "boot %d", boot)
+		assert.Equal(t, []string{"b", "by-name"}, []string{stored[0].Name, stored[1].Name})
+		for _, vk := range stored {
+			before := keysBefore[vk.Name]
+			assert.Equal(t, before.ID, vk.ID, "boot %d: key %s got a new id", boot, vk.Name)
+			assert.True(t, before.CreatedAt.Equal(vk.CreatedAt), "boot %d: key %s was recreated", boot, vk.Name)
+		}
+		assert.ElementsMatch(t, []string{stored[0].ID, stored[1].ID}, governanceRowIDs(config.GovernanceConfig)["virtual keys"])
+
+		budgetOwners, rateLimitOwners := virtualKeyLimitOwners(t, config)
+		assert.Equal(t, map[string]string{"b-budget": "vk-b", "name-budget": stored[1].ID}, budgetOwners, "boot %d", boot)
+		var budgetIDs []string
+		require.NoError(t, db.Model(&tables.TableBudget{}).Order("id").Pluck("id", &budgetIDs).Error)
+		assert.Equal(t, []string{"b-budget", "name-budget"}, budgetIDs, "boot %d: a budget of the removed key is left without an owner", boot)
+		assert.Equal(t, "vk-b", rateLimitOwners["b-rl"], "boot %d", boot)
+		var kept tables.TableRateLimit
+		require.NoError(t, db.First(&kept, "id = ?", "b-rl").Error)
+		assert.Equal(t, int64(2), kept.RequestCurrentUsage, "boot %d: the kept key's rate limit lost its request usage", boot)
+		assert.Equal(t, int64(20), kept.TokenCurrentUsage, "boot %d: the kept key's rate limit lost its token usage", boot)
+		var usages []float64
+		require.NoError(t, db.Model(&tables.TableBudget{}).Where("id IN ?", []string{"b-budget", "name-budget"}).Pluck("current_usage", &usages).Error)
+		assert.Equal(t, []float64{3, 3}, usages, "boot %d: budgets of the kept keys lost their usage", boot)
+		var rateLimits []string
+		require.NoError(t, db.Model(&tables.TableRateLimit{}).Order("id").Pluck("id", &rateLimits).Error)
+		assert.Equal(t, []string{"b-rl"}, rateLimits, "boot %d", boot)
+		// By id, so a row detached from vk-a instead of deleted is caught too.
+		var removedModelConfigs int64
+		require.NoError(t, db.Model(&tables.TableModelConfig{}).Where("id = ?", "a-mc").Count(&removedModelConfigs).Error)
+		assert.Zero(t, removedModelConfigs, "boot %d: the removed key's model config remains", boot)
+		assert.NotContains(t, governanceRowIDs(config.GovernanceConfig)["model configs"], "a-mc", "boot %d: the removed key's model config is in memory", boot)
+		inMemory := governanceRowIDs(config.GovernanceConfig)
+		assert.NotContains(t, inMemory["budgets"], "a-budget", "boot %d: the removed key's budget is in memory", boot)
+		// Inline on a key or provider config too, not only the top-level list.
+		memBudgets, memRateLimits := memoryLimitAttachments(config.GovernanceConfig)
+		// By key, so an attachment recorded with no owner still counts.
+		assert.NotContains(t, memBudgets, "a-budget", "boot %d: something in memory still links the removed key's budget", boot)
+		assert.Equal(t, "vk-b key", memBudgets["b-budget"], "boot %d: b-budget in memory", boot)
+		assert.Equal(t, stored[1].ID+" key", memBudgets["name-budget"], "boot %d: name-budget in memory", boot)
+		assert.Equal(t, "vk-b key", memRateLimits["b-rl"], "boot %d: b-rl in memory", boot)
+		for _, id := range []string{"a-rl", "a-mc-rl"} {
+			assert.NotContains(t, inMemory["rate limits"], id, "boot %d: the removed key's rate limit is in memory", boot)
+			assert.NotContains(t, memRateLimits, id, "boot %d: something in memory still links the removed key's rate limit %s", boot, id)
+		}
+		config.Close(ctx)
+	}
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_VirtualKeyReplaced: under source_of_truth config.json, a key whose id
+// changes while its name or value stays is the old key deleted before the new one is written, in one
+// transaction. The old row used to hold the unique value and name while the new one was inserted, which
+// stopped startup. Every way a budget or rate limit attaches to a key comes back on the new key with its
+// spend: an earlier attempt recreated the limits from zero.
+func TestSQLite_SourceOfTruthConfigJSON_VirtualKeyReplaced(t *testing.T) {
+	requestMax := int64(5)
+	requestDur := "1m"
+	rateLimit := func(id string) tables.TableRateLimit {
+		return tables.TableRateLimit{ID: id, RequestMaxLimit: &requestMax, RequestResetDuration: &requestDur}
+	}
+	budget := func(id string) tables.TableBudget {
+		return tables.TableBudget{ID: id, MaxLimit: 10, ResetDuration: "1M"}
+	}
+	key := func(id, name, value string) tables.TableVirtualKey {
+		return tables.TableVirtualKey{ID: id, Name: name, Value: *schemas.NewSecretVar(value), IsActive: schemas.Ptr(true),
+			ProviderConfigs: []tables.TableVirtualKeyProviderConfig{{Provider: "openai", Weight: ptrFloat64(1), AllowedModels: []string{"*"}}}}
+	}
+	keyOnly := func(value string) func(id, name string) configstore.GovernanceConfig {
+		return func(id, name string) configstore.GovernanceConfig {
+			return configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key(id, name, value)}}
+		}
+	}
+	modelConfig := func(id, model, keyID string) tables.TableModelConfig {
+		return tables.TableModelConfig{ID: id, ModelName: model, Scope: tables.ModelConfigScopeVirtualKey, ScopeID: schemas.Ptr(keyID)}
+	}
+	for _, tc := range []struct {
+		name                      string
+		declare                   func(id, name string) configstore.GovernanceConfig
+		oldID, oldName            string
+		newID, newName            string
+		byName, encrypted, envRef bool
+		budgets, rateLimits       map[string]string
+	}{
+		{name: "new id, same value and name", declare: keyOnly("sk-bf-same"), oldID: "vk-old", oldName: "team-a", newID: "vk-new", newName: "team-a"},
+		{name: "new id and name, same value", declare: keyOnly("sk-bf-same"), oldID: "vk-old", oldName: "team-a", newID: "vk-new", newName: "team-a-renamed"},
+		{name: "new id and value, same name", declare: func(id, name string) configstore.GovernanceConfig {
+			return keyOnly("sk-bf-"+id)(id, name)
+		}, oldID: "vk-old", oldName: "team-a", newID: "vk-new", newName: "team-a"},
+		{name: "no id, new name, same value", declare: keyOnly("sk-bf-same"), oldName: "team-a", newName: "team-a-renamed", byName: true},
+		{name: "encrypted value", declare: keyOnly("sk-bf-same"), oldID: "vk-old", oldName: "team-a", newID: "vk-new", newName: "team-a", encrypted: true},
+		{name: "env value", declare: keyOnly("env.TEST_REPLACED_VK"), envRef: true, oldID: "vk-old", oldName: "team-a", newID: "vk-new", newName: "team-a"},
+		{
+			name: "budgets inline on the key",
+			declare: func(id, name string) configstore.GovernanceConfig {
+				vk := key(id, name, "sk-bf-same")
+				vk.Budgets = []tables.TableBudget{budget("vk-budget"), {ID: "vk-budget-daily", MaxLimit: 1, ResetDuration: "1d"}}
+				return configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{vk}}
+			},
+			oldID: "vk-old", oldName: "team-a", newID: "vk-new", newName: "team-a",
+			budgets: map[string]string{"vk-budget": "key", "vk-budget-daily": "key"},
+		},
+		{
+			name: "budgets inline on a provider config",
+			declare: func(id, name string) configstore.GovernanceConfig {
+				vk := key(id, name, "sk-bf-same")
+				vk.ProviderConfigs[0].Budgets = []tables.TableBudget{budget("pc-budget")}
+				return configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{vk}}
+			},
+			oldID: "vk-old", oldName: "team-a", newID: "vk-new", newName: "team-a",
+			budgets: map[string]string{"pc-budget": "provider openai"},
+		},
+		{
+			name: "key and provider config rate_limit_id",
+			declare: func(id, name string) configstore.GovernanceConfig {
+				vk := key(id, name, "sk-bf-same")
+				vk.RateLimitID = schemas.Ptr("team-a-rl")
+				vk.ProviderConfigs[0].RateLimitID = schemas.Ptr("openai-rl")
+				return configstore.GovernanceConfig{
+					RateLimits:  []tables.TableRateLimit{rateLimit("team-a-rl"), rateLimit("openai-rl")},
+					VirtualKeys: []tables.TableVirtualKey{vk},
+				}
+			},
+			oldID: "vk-old", oldName: "team-a", newID: "vk-new", newName: "team-a",
+			rateLimits: map[string]string{"team-a-rl": "key", "openai-rl": "provider openai"},
+		},
+		{
+			name: "governance.budgets entry naming the key",
+			declare: func(id, name string) configstore.GovernanceConfig {
+				owned := budget("key-budget")
+				owned.VirtualKeyID = schemas.Ptr(id)
+				return configstore.GovernanceConfig{Budgets: []tables.TableBudget{owned}, VirtualKeys: []tables.TableVirtualKey{key(id, name, "sk-bf-same")}}
+			},
+			oldID: "vk-old", oldName: "team-a", newID: "vk-new", newName: "team-a",
+			budgets: map[string]string{"key-budget": "key"},
+		},
+		{
+			name: "per-model config with a rate limit and budget_ids, same ids",
+			declare: func(id, name string) configstore.GovernanceConfig {
+				mc := modelConfig("mc-gpt", "gpt-4o", id)
+				mc.RateLimitID = schemas.Ptr("mc-rl")
+				mc.BudgetIDs = []string{"mc-budget"}
+				return configstore.GovernanceConfig{
+					Budgets:      []tables.TableBudget{budget("mc-budget")},
+					RateLimits:   []tables.TableRateLimit{rateLimit("mc-rl")},
+					VirtualKeys:  []tables.TableVirtualKey{key(id, name, "sk-bf-same")},
+					ModelConfigs: []tables.TableModelConfig{mc},
+				}
+			},
+			oldID: "vk-old", oldName: "team-a", newID: "vk-new", newName: "team-a",
+			budgets: map[string]string{"mc-budget": "model gpt-4o"}, rateLimits: map[string]string{"mc-rl": "model gpt-4o"},
+		},
+		{
+			name: "all-models tier declared in governance.model_configs",
+			declare: func(id, name string) configstore.GovernanceConfig {
+				tier := modelConfig("tier-all", tables.ModelConfigAllModels, id)
+				tier.RateLimitID = schemas.Ptr("tier-rl")
+				tier.BudgetIDs = []string{"tier-budget"}
+				return configstore.GovernanceConfig{
+					Budgets:      []tables.TableBudget{budget("tier-budget")},
+					RateLimits:   []tables.TableRateLimit{rateLimit("tier-rl")},
+					VirtualKeys:  []tables.TableVirtualKey{key(id, name, "sk-bf-same")},
+					ModelConfigs: []tables.TableModelConfig{tier},
+				}
+			},
+			oldID: "vk-old", oldName: "team-a", newID: "vk-new", newName: "team-a",
+			budgets: map[string]string{"tier-budget": "key"}, rateLimits: map[string]string{"tier-rl": "key"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initTestLogger()
+			t.Setenv("TEST_REPLACED_VK", "sk-bf-from-env")
+			if tc.encrypted {
+				defer encrypt.Init("", &testLogger{})
+			}
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			var rewrite []func([]byte) []byte
+			if tc.envRef {
+				rewrite = append(rewrite, func(raw []byte) []byte {
+					return bytes.ReplaceAll(raw, []byte(`"sk-bf-from-env"`), []byte(`"env.TEST_REPLACED_VK"`))
+				})
+			}
+			edit := func(configData *ConfigData) {
+				if tc.encrypted {
+					configData.EncryptionKey = schemas.NewSecretVar("replaced-vk-test-encryption-key")
+				}
+			}
+			boot := func(step, id, name string) *Config {
+				config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, tc.declare(id, name), edit, rewrite...)
+				require.Empty(t, log.Fatals(), step)
+				return config
+			}
+			boot("first boot", tc.oldID, tc.oldName).Close(ctx)
+			second := boot("second boot", tc.oldID, tc.oldName)
+			var old tables.TableVirtualKey
+			require.NoError(t, second.ConfigStore.DB().First(&old).Error)
+			// Spend on the old key's limits, which the replacement keeps.
+			require.NoError(t, second.ConfigStore.DB().Exec("UPDATE governance_budgets SET current_usage = 7").Error)
+			require.NoError(t, second.ConfigStore.DB().Exec("UPDATE governance_rate_limits SET token_current_usage = 70, request_current_usage = 7").Error)
+			second.Close(ctx)
+
+			config := boot("replaced", tc.newID, tc.newName)
+			var stored []tables.TableVirtualKey
+			require.NoError(t, config.ConfigStore.DB().Find(&stored).Error)
+			require.Len(t, stored, 1)
+			newID := stored[0].ID
+			assert.Equal(t, tc.newName, stored[0].Name)
+			if !tc.byName {
+				assert.Equal(t, tc.newID, newID)
+			}
+			assert.NotEqual(t, old.ID, newID, "the old row was reused")
+			declared := tc.declare(tc.newID, tc.newName).VirtualKeys[0].Value.GetValue()
+			assert.Equal(t, declared, stored[0].Value.GetValue(), "the stored value is not the one config.json declares")
+			if tc.envRef {
+				assert.Equal(t, "env.TEST_REPLACED_VK", stored[0].Value.GetRawRef())
+			}
+			if tc.encrypted {
+				assert.Equal(t, tables.EncryptionStatusEncrypted, stored[0].EncryptionStatus)
+			}
+			requireMemoryMatchesStore(t, config)
+			budgetOwners, rateLimitOwners := virtualKeyLimitOwners(t, config)
+			budgetLevels, rateLimitLevels := virtualKeyLimitLevels(t, config)
+			for id, level := range tc.budgets {
+				assert.Equal(t, newID, budgetOwners[id], "budget %s is not on the new key", id)
+				assert.Equal(t, level, budgetLevels[id], "budget %s attaches to the wrong level", id)
+			}
+			for id, level := range tc.rateLimits {
+				assert.Equal(t, newID, rateLimitOwners[id], "rate limit %s is not on the new key", id)
+				assert.Equal(t, level, rateLimitLevels[id], "rate limit %s attaches to the wrong level", id)
+			}
+			var budgetCount, rateLimitCount, spent, rateLimitsUsed, strayModelConfigs int64
+			db := config.ConfigStore.DB()
+			require.NoError(t, db.Model(&tables.TableBudget{}).Count(&budgetCount).Error)
+			require.NoError(t, db.Model(&tables.TableRateLimit{}).Count(&rateLimitCount).Error)
+			require.NoError(t, db.Model(&tables.TableBudget{}).Where("current_usage = 7").Count(&spent).Error)
+			require.NoError(t, db.Model(&tables.TableRateLimit{}).Where("request_current_usage = 7 AND token_current_usage = 70").Count(&rateLimitsUsed).Error)
+			require.NoError(t, db.Model(&tables.TableModelConfig{}).Where("scope = ? AND scope_id <> ?", tables.ModelConfigScopeVirtualKey, newID).Count(&strayModelConfigs).Error)
+			assert.EqualValues(t, len(tc.budgets), budgetCount, "budgets in the store")
+			assert.EqualValues(t, len(tc.rateLimits), rateLimitCount, "rate limits in the store")
+			assert.EqualValues(t, len(tc.budgets), spent, "a budget lost the spend it had on the old key")
+			assert.EqualValues(t, len(tc.rateLimits), rateLimitsUsed, "a rate limit lost the usage it had on the old key")
+			assert.Zero(t, strayModelConfigs, "model configs of the old key remain")
+			for _, mc := range tc.declare(tc.newID, tc.newName).ModelConfigs {
+				var row tables.TableModelConfig
+				require.NoError(t, db.First(&row, "id = ?", mc.ID).Error, "model config %s", mc.ID)
+				if assert.NotNil(t, row.ScopeID) {
+					assert.Equal(t, newID, *row.ScopeID, "model config %s", mc.ID)
+				}
+			}
+			requireSettled(t, tempDir, SourceOfTruthConfigJSON, tc.declare(tc.newID, tc.newName), config, edit, rewrite...)
+		})
+	}
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_OwnersChangeAndSpendStays covers the source-of-truth moves: model
+// configs moved to another key under the same ids, a key removed while its model configs and limits
+// stay, a provider config replaced under the same id, and budgets moved between owners of each kind. The
+// spend on each budget and rate limit survives, and the same file again changes nothing.
+func TestSQLite_SourceOfTruthConfigJSON_OwnersChangeAndSpendStays(t *testing.T) {
+	requestMax, requestDur := int64(5), "1m"
+	rateLimit := func(id string) tables.TableRateLimit {
+		return tables.TableRateLimit{ID: id, RequestMaxLimit: &requestMax, RequestResetDuration: &requestDur}
+	}
+	budget := func(id string, edit ...func(*tables.TableBudget)) tables.TableBudget {
+		b := tables.TableBudget{ID: id, MaxLimit: 10, ResetDuration: "1M"}
+		for _, e := range edit {
+			e(&b)
+		}
+		return b
+	}
+	key := func(id string) tables.TableVirtualKey {
+		return tables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: schemas.Ptr(true)}
+	}
+	scoped := func(id, model, keyID string, budgets []string, rl *string) tables.TableModelConfig {
+		return tables.TableModelConfig{ID: id, ModelName: model, Scope: tables.ModelConfigScopeVirtualKey, ScopeID: schemas.Ptr(keyID), BudgetIDs: budgets, RateLimitID: rl}
+	}
+	global := func(id string, budgets []string) tables.TableModelConfig {
+		return tables.TableModelConfig{ID: id, ModelName: "gpt-" + id, Scope: tables.ModelConfigScopeGlobal, BudgetIDs: budgets}
+	}
+	for _, tc := range []struct {
+		name          string
+		before, after configstore.GovernanceConfig
+		// owners: budget id -> owner columns after the move ("" for none).
+		owners map[string]string
+		warned []string
+		check  func(t *testing.T, config *Config)
+	}{
+		{
+			name: "model configs move to another key under the same ids",
+			before: configstore.GovernanceConfig{
+				Budgets: []tables.TableBudget{budget("mc-budget")}, RateLimits: []tables.TableRateLimit{rateLimit("mc-rl")},
+				VirtualKeys:  []tables.TableVirtualKey{key("vk-a")},
+				ModelConfigs: []tables.TableModelConfig{scoped("mc-1", "gpt-4o", "vk-a", []string{"mc-budget"}, schemas.Ptr("mc-rl"))},
+			},
+			after: configstore.GovernanceConfig{
+				Budgets: []tables.TableBudget{budget("mc-budget")}, RateLimits: []tables.TableRateLimit{rateLimit("mc-rl")},
+				VirtualKeys:  []tables.TableVirtualKey{key("vk-b")},
+				ModelConfigs: []tables.TableModelConfig{scoped("mc-1", "gpt-4o", "vk-b", []string{"mc-budget"}, schemas.Ptr("mc-rl"))},
+			},
+			owners: map[string]string{"mc-budget": "model_config=mc-1"},
+			check: func(t *testing.T, config *Config) {
+				var mc tables.TableModelConfig
+				require.NoError(t, config.ConfigStore.DB().First(&mc, "id = ?", "mc-1").Error)
+				assert.Equal(t, "vk-b", *mc.ScopeID)
+				require.NotNil(t, mc.RateLimitID)
+				assert.Equal(t, "mc-rl", *mc.RateLimitID)
+			},
+		},
+		{
+			name: "a key is removed while its model configs and limits stay",
+			before: configstore.GovernanceConfig{
+				Budgets: []tables.TableBudget{budget("mc-budget")}, RateLimits: []tables.TableRateLimit{rateLimit("mc-rl")},
+				VirtualKeys:  []tables.TableVirtualKey{key("vk-a"), key("vk-keep")},
+				ModelConfigs: []tables.TableModelConfig{scoped("mc-1", "gpt-4o", "vk-a", []string{"mc-budget"}, schemas.Ptr("mc-rl"))},
+			},
+			after: configstore.GovernanceConfig{
+				Budgets: []tables.TableBudget{budget("mc-budget")}, RateLimits: []tables.TableRateLimit{rateLimit("mc-rl")},
+				VirtualKeys:  []tables.TableVirtualKey{key("vk-keep")},
+				ModelConfigs: []tables.TableModelConfig{scoped("mc-1", "gpt-4o", "vk-a", []string{"mc-budget"}, schemas.Ptr("mc-rl"))},
+			},
+			owners: map[string]string{"mc-budget": ""},
+			warned: []string{`model config "mc-1"`, `virtual key "vk-a", which does not exist`},
+			check: func(t *testing.T, config *Config) {
+				var count int64
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableModelConfig{}).Where("id = ?", "mc-1").Count(&count).Error)
+				assert.Zero(t, count, "the model config of the removed key remains")
+				assert.True(t, rateLimitExists(t, config, "mc-rl"), "the declared rate limit went with the key")
+			},
+		},
+		{
+			name: "budgets move inline to another key and keep their spend",
+			before: configstore.GovernanceConfig{
+				Teams: []tables.TableTeam{{ID: "t", Name: "t", Budgets: []tables.TableBudget{budget("team-budget")}}},
+				VirtualKeys: []tables.TableVirtualKey{func() tables.TableVirtualKey {
+					vk := key("vk-a")
+					vk.Budgets = []tables.TableBudget{budget("key-budget")}
+					vk.ProviderConfigs = []tables.TableVirtualKeyProviderConfig{
+						{Provider: "openai", Weight: ptrFloat64(1), AllowedModels: []string{"*"}, Budgets: []tables.TableBudget{budget("pc-budget")}},
+						{Provider: "anthropic", Weight: ptrFloat64(1), AllowedModels: []string{"*"}}}
+					return vk
+				}(), key("vk-c")},
+			},
+			after: configstore.GovernanceConfig{
+				Teams: []tables.TableTeam{{ID: "t", Name: "t"}},
+				VirtualKeys: []tables.TableVirtualKey{func() tables.TableVirtualKey {
+					vk := key("vk-a")
+					vk.ProviderConfigs = []tables.TableVirtualKeyProviderConfig{{Provider: "anthropic", Weight: ptrFloat64(1), AllowedModels: []string{"*"}}}
+					return vk
+				}(), func() tables.TableVirtualKey {
+					vk := key("vk-c")
+					vk.Budgets = []tables.TableBudget{budget("key-budget"), budget("pc-budget"), budget("team-budget")}
+					return vk
+				}()},
+			},
+			check: func(t *testing.T, config *Config) {
+				owners, _ := virtualKeyLimitOwners(t, config)
+				for _, id := range []string{"key-budget", "pc-budget", "team-budget"} {
+					assert.Equal(t, "vk-c", owners[id], "owner of budget %s", id)
+					var b tables.TableBudget
+					require.NoError(t, config.ConfigStore.DB().First(&b, "id = ?", id).Error)
+					assert.EqualValues(t, 7, b.CurrentUsage, "budget %s lost its spend", id)
+					assert.Nil(t, b.TeamID, "budget %s kept the team", id)
+				}
+			},
+		},
+		{
+			name: "a provider config is replaced under the same id",
+			before: configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{func() tables.TableVirtualKey {
+				vk := key("vk-a")
+				vk.ProviderConfigs = []tables.TableVirtualKeyProviderConfig{{ID: 777, Provider: "openai", Weight: ptrFloat64(1), AllowedModels: []string{"*"},
+					Budgets: []tables.TableBudget{budget("openai-budget")}}}
+				return vk
+			}()}},
+			after: configstore.GovernanceConfig{
+				Budgets: []tables.TableBudget{budget("openai-budget")},
+				VirtualKeys: []tables.TableVirtualKey{func() tables.TableVirtualKey {
+					vk := key("vk-a")
+					vk.ProviderConfigs = []tables.TableVirtualKeyProviderConfig{{ID: 777, Provider: "anthropic", Weight: ptrFloat64(1), AllowedModels: []string{"*"},
+						Budgets: []tables.TableBudget{budget("anthropic-budget")}}}
+					return vk
+				}()},
+			},
+			owners: map[string]string{"openai-budget": ""},
+			check: func(t *testing.T, config *Config) {
+				var pcs []tables.TableVirtualKeyProviderConfig
+				require.NoError(t, config.ConfigStore.DB().Where("virtual_key_id = ?", "vk-a").Find(&pcs).Error)
+				require.Len(t, pcs, 1)
+				assert.Equal(t, "anthropic", pcs[0].Provider)
+				assert.EqualValues(t, 777, pcs[0].ID)
+				owners, _ := virtualKeyLimitOwners(t, config)
+				assert.Equal(t, "vk-a", owners["anthropic-budget"])
+			},
+		},
+		{
+			name: "a provider config's budget the file no longer declares goes with it",
+			before: configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{func() tables.TableVirtualKey {
+				vk := key("vk-a")
+				vk.ProviderConfigs = []tables.TableVirtualKeyProviderConfig{
+					{Provider: "openai", Weight: ptrFloat64(1), AllowedModels: []string{"*"}, Budgets: []tables.TableBudget{budget("openai-budget")}},
+					{Provider: "anthropic", Weight: ptrFloat64(1), AllowedModels: []string{"*"}}}
+				return vk
+			}()}},
+			after: configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{func() tables.TableVirtualKey {
+				vk := key("vk-a")
+				vk.ProviderConfigs = []tables.TableVirtualKeyProviderConfig{{Provider: "anthropic", Weight: ptrFloat64(1), AllowedModels: []string{"*"}}}
+				return vk
+			}()}},
+			check: func(t *testing.T, config *Config) {
+				exists, _ := countBudget(t, config, "openai-budget")
+				assert.False(t, exists, "an undeclared budget of a dropped provider config was kept under source of truth")
+			},
+		},
+		{
+			name: "budgets move between owners of every kind",
+			before: configstore.GovernanceConfig{
+				Teams:        []tables.TableTeam{{ID: "t1", Name: "t1"}, {ID: "t2", Name: "t2"}},
+				Customers:    []tables.TableCustomer{{ID: "c1", Name: "c1"}},
+				VirtualKeys:  []tables.TableVirtualKey{key("vk-a")},
+				ModelConfigs: []tables.TableModelConfig{global("m1", nil)},
+				Budgets: []tables.TableBudget{
+					budget("team-to-team", func(b *tables.TableBudget) { b.TeamID = schemas.Ptr("t1") }),
+					budget("team-to-customer", func(b *tables.TableBudget) { b.TeamID = schemas.Ptr("t1") }),
+					budget("customer-to-model", func(b *tables.TableBudget) { b.CustomerID = schemas.Ptr("c1") }),
+					budget("model-to-team", func(b *tables.TableBudget) { b.ModelConfigID = schemas.Ptr("m1") }),
+					budget("key-to-team", func(b *tables.TableBudget) { b.VirtualKeyID = schemas.Ptr("vk-a") }),
+					budget("team-to-none", func(b *tables.TableBudget) { b.TeamID = schemas.Ptr("t2") }),
+				},
+			},
+			after: configstore.GovernanceConfig{
+				Teams:        []tables.TableTeam{{ID: "t1", Name: "t1"}, {ID: "t2", Name: "t2"}},
+				Customers:    []tables.TableCustomer{{ID: "c1", Name: "c1"}},
+				VirtualKeys:  []tables.TableVirtualKey{key("vk-a")},
+				ModelConfigs: []tables.TableModelConfig{global("m1", []string{"customer-to-model"})},
+				Budgets: []tables.TableBudget{
+					budget("team-to-team", func(b *tables.TableBudget) { b.TeamID = schemas.Ptr("t2") }),
+					budget("team-to-customer", func(b *tables.TableBudget) { b.CustomerID = schemas.Ptr("c1") }),
+					budget("customer-to-model"),
+					budget("model-to-team", func(b *tables.TableBudget) { b.TeamID = schemas.Ptr("t1") }),
+					budget("key-to-team", func(b *tables.TableBudget) { b.TeamID = schemas.Ptr("t2") }),
+					budget("team-to-none"),
+				},
+			},
+			owners: map[string]string{
+				"team-to-team": "team=t2", "team-to-customer": "customer=c1", "customer-to-model": "model_config=m1",
+				"model-to-team": "team=t1", "key-to-team": "team=t2", "team-to-none": "",
+			},
+			warned: []string{`budget "team-to-none"`, "has no effect"},
+		},
+		{
+			name: "a team and a customer are replaced under the same names",
+			before: configstore.GovernanceConfig{
+				Teams:     []tables.TableTeam{{ID: "t-old", Name: "Team"}},
+				Customers: []tables.TableCustomer{{ID: "c-old", Name: "Cust"}},
+				Budgets: []tables.TableBudget{
+					budget("team-b", func(b *tables.TableBudget) { b.TeamID = schemas.Ptr("t-old") }),
+					budget("cust-b", func(b *tables.TableBudget) { b.CustomerID = schemas.Ptr("c-old") }),
+				},
+			},
+			after: configstore.GovernanceConfig{
+				Teams:     []tables.TableTeam{{ID: "t-new", Name: "Team"}},
+				Customers: []tables.TableCustomer{{ID: "c-new", Name: "Cust"}},
+				Budgets: []tables.TableBudget{
+					budget("team-b", func(b *tables.TableBudget) { b.TeamID = schemas.Ptr("t-new") }),
+					budget("cust-b", func(b *tables.TableBudget) { b.CustomerID = schemas.Ptr("c-new") }),
+				},
+			},
+			owners: map[string]string{"team-b": "team=t-new", "cust-b": "customer=c-new"},
+		},
+		{
+			name: "a removed team leaves its declared budget standalone",
+			before: configstore.GovernanceConfig{
+				Teams:   []tables.TableTeam{{ID: "t1", Name: "t1"}},
+				Budgets: []tables.TableBudget{budget("team-budget", func(b *tables.TableBudget) { b.TeamID = schemas.Ptr("t1") })},
+			},
+			after: configstore.GovernanceConfig{
+				Teams:   []tables.TableTeam{},
+				Budgets: []tables.TableBudget{budget("team-budget", func(b *tables.TableBudget) { b.TeamID = schemas.Ptr("t1") })},
+			},
+			owners: map[string]string{"team-budget": ""},
+			warned: []string{`budget "team-budget"`, `team "t1", which does not exist`},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initTestLogger()
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, tc.before, nil)
+			require.Empty(t, log.Fatals())
+			require.NoError(t, config.ConfigStore.DB().Exec("UPDATE governance_budgets SET current_usage = 7").Error)
+			require.NoError(t, config.ConfigStore.DB().Exec("UPDATE governance_rate_limits SET request_current_usage = 3").Error)
+			config.Close(ctx)
+
+			config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, tc.after, nil)
+			require.Empty(t, log.Fatals(), "the sync failed, which stops startup")
+			if len(tc.warned) > 0 {
+				requireWarned(t, log, tc.warned...)
+			}
+			requireMemoryMatchesStore(t, config)
+			for id, owner := range tc.owners {
+				assert.Equal(t, owner, budgetOwnerColumns(t, config, id), "owner of budget %s", id)
+				var b tables.TableBudget
+				require.NoError(t, config.ConfigStore.DB().First(&b, "id = ?", id).Error)
+				assert.EqualValues(t, 7, b.CurrentUsage, "budget %s lost its spend", id)
+			}
+			var rateLimits []tables.TableRateLimit
+			require.NoError(t, config.ConfigStore.DB().Find(&rateLimits).Error)
+			for _, rl := range rateLimits {
+				assert.EqualValues(t, 3, rl.RequestCurrentUsage, "rate limit %s lost its usage", rl.ID)
+			}
+			if tc.check != nil {
+				tc.check(t, config)
+			}
+			requireSettled(t, tempDir, SourceOfTruthConfigJSON, tc.after, config, nil)
+		})
+	}
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_DeclaredTierAdoptsTheStoredOne: a key's all-models tier declared under
+// model_configs with its own id updates the stored tier of that shape, which the delete step must keep.
+func TestSQLite_SourceOfTruthConfigJSON_DeclaredTierAdoptsTheStoredOne(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	key := tables.TableVirtualKey{ID: "vk", Name: "vk", Value: *schemas.NewSecretVar("sk-bf-vk"), IsActive: schemas.Ptr(true)}
+	withInline := key
+	withInline.Budgets = []tables.TableBudget{{ID: "vk-budget", MaxLimit: 10, ResetDuration: "1M"}}
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		Budgets:     []tables.TableBudget{{ID: "other", MaxLimit: 10, ResetDuration: "1M"}},
+		VirtualKeys: []tables.TableVirtualKey{withInline},
+	}, nil)
+	require.Empty(t, log.Fatals())
+	var stored []tables.TableModelConfig
+	require.NoError(t, config.ConfigStore.DB().Where("scope = ? AND scope_id = ?", tables.ModelConfigScopeVirtualKey, "vk").Find(&stored).Error)
+	require.Len(t, stored, 1)
+	config.Close(ctx)
+
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		Budgets:     []tables.TableBudget{{ID: "tier-budget", MaxLimit: 20, ResetDuration: "1M"}},
+		VirtualKeys: []tables.TableVirtualKey{key},
+		ModelConfigs: []tables.TableModelConfig{{ID: "declared-tier", ModelName: tables.ModelConfigAllModels, Scope: tables.ModelConfigScopeVirtualKey,
+			ScopeID: schemas.Ptr("vk"), BudgetIDs: []string{"tier-budget"}}},
+	}, nil)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals(), "the sync failed, which stops startup")
+	var after []tables.TableModelConfig
+	require.NoError(t, config.ConfigStore.DB().Where("scope = ? AND scope_id = ?", tables.ModelConfigScopeVirtualKey, "vk").Find(&after).Error)
+	require.Len(t, after, 1)
+	assert.Equal(t, stored[0].ID, after[0].ID, "the declared tier replaced the stored one instead of adopting it")
+	assert.Equal(t, "model_config="+after[0].ID, budgetOwnerColumns(t, config, "tier-budget"))
+}
+
+// TestSQLite_ModelConfigEditKeepsBudgetsNamingIt: a budget naming a model config by model_config_id stays
+// linked when that model config, which also lists budget_ids, is edited. Rewriting it used to unlink every
+// budget missing from its budget_ids, and the unchanged budget was never written again to restore it.
+func TestSQLite_ModelConfigEditKeepsBudgetsNamingIt(t *testing.T) {
+	for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+mode, func(t *testing.T) {
+			initTestLogger()
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			declare := func(model string) configstore.GovernanceConfig {
+				return configstore.GovernanceConfig{
+					Budgets: []tables.TableBudget{{ID: "b1", MaxLimit: 10, ResetDuration: "1M", ModelConfigID: schemas.Ptr("mc")},
+						{ID: "b2", MaxLimit: 10, ResetDuration: "1M"}},
+					ModelConfigs: []tables.TableModelConfig{{ID: "mc", ModelName: model, Scope: tables.ModelConfigScopeGlobal, BudgetIDs: []string{"b2"}}},
+				}
+			}
+			config, log := bootGovernance(t, tempDir, mode, declare("gpt-4o"), nil)
+			require.Empty(t, log.Fatals())
+			config.Close(ctx)
+			for boot := 2; boot <= 3; boot++ {
+				config, log = bootGovernance(t, tempDir, mode, declare("gpt-4o-mini"), nil)
+				require.Empty(t, log.Fatals())
+				var mc tables.TableModelConfig
+				require.NoError(t, config.ConfigStore.DB().First(&mc, "id = ?", "mc").Error)
+				require.Equal(t, "gpt-4o-mini", mc.ModelName, "boot %d: the model config edit was not applied", boot)
+				assert.Equal(t, "model_config=mc", budgetOwnerColumns(t, config, "b1"), "boot %d", boot)
+				assert.Equal(t, "model_config=mc", budgetOwnerColumns(t, config, "b2"), "boot %d", boot)
+				config.Close(ctx)
+			}
+		})
+	}
+}
+
+// TestSQLite_DroppedProviderConfigBudgetFollowsTheFile: a budget on a provider config a key no longer has
+// is deleted with it, as in v2.9.2, unless config.json still declares it somewhere, in which case it is kept
+// with its spend for the owner that now lists it. Both modes.
+func TestSQLite_DroppedProviderConfigBudgetFollowsTheFile(t *testing.T) {
+	for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+mode, func(t *testing.T) {
+			initTestLogger()
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			declare := func(providers ...string) configstore.GovernanceConfig {
+				vk := tables.TableVirtualKey{ID: "vk-a", Name: "vk-a", Value: *schemas.NewSecretVar("sk-bf-vk-a"), IsActive: schemas.Ptr(true), Description: strings.Join(providers, ",")}
+				for _, p := range providers {
+					vk.ProviderConfigs = append(vk.ProviderConfigs, tables.TableVirtualKeyProviderConfig{Provider: p, Weight: ptrFloat64(1), AllowedModels: []string{"*"},
+						Budgets: []tables.TableBudget{{ID: p + "-budget", MaxLimit: 10, ResetDuration: "1M"}}})
+				}
+				other := tables.TableVirtualKey{ID: "vk-b", Name: "vk-b", Value: *schemas.NewSecretVar("sk-bf-vk-b"), IsActive: schemas.Ptr(true)}
+				if len(providers) == 1 {
+					// The dropped anthropic provider's budget moves inline to vk-b; gemini's is declared nowhere.
+					other.Budgets = []tables.TableBudget{{ID: "anthropic-budget", MaxLimit: 10, ResetDuration: "1M"}}
+					other.Description = "takes anthropic-budget"
+				}
+				return configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{vk, other}}
+			}
+			config, log := bootGovernance(t, tempDir, mode, declare("openai", "anthropic", "gemini"), nil)
+			require.Empty(t, log.Fatals())
+			require.NoError(t, config.ConfigStore.DB().Exec("UPDATE governance_budgets SET current_usage = 7").Error)
+			config.Close(ctx)
+
+			config, log = bootGovernance(t, tempDir, mode, declare("openai"), nil)
+			require.Empty(t, log.Fatals())
+			requireMemoryMatchesStore(t, config)
+			exists, _ := countBudget(t, config, "gemini-budget")
+			assert.False(t, exists, "a budget the file declares nowhere outlived its provider config")
+			owners, _ := virtualKeyLimitOwners(t, config)
+			assert.Equal(t, "vk-b", owners["anthropic-budget"])
+			var b tables.TableBudget
+			require.NoError(t, config.ConfigStore.DB().First(&b, "id = ?", "anthropic-budget").Error)
+			assert.EqualValues(t, 7, b.CurrentUsage, "the moved budget lost its spend")
+			requireSettled(t, tempDir, mode, declare("openai"), config, nil)
+		})
+	}
+}
+
+// TestSQLite_ModelConfigMovedOffADeletedKeyOntoAStoredTier: under source of truth, a model config whose key
+// the file drops is declared as another key's tier, which a stored tier already has the shape of. The
+// stored tier is kept and takes the declaration, as the merge adopts it; it used to be deleted first.
+func TestSQLite_ModelConfigMovedOffADeletedKeyOntoAStoredTier(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	keyA := tables.TableVirtualKey{ID: "A", Name: "A", Value: *schemas.NewSecretVar("sk-bf-a"), IsActive: schemas.Ptr(true)}
+	keyK := tables.TableVirtualKey{ID: "K", Name: "K", Value: *schemas.NewSecretVar("sk-bf-k"), IsActive: schemas.Ptr(true)}
+	requestMax, requestDur := int64(5), "1m"
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		VirtualKeys: []tables.TableVirtualKey{keyA, keyK},
+		ModelConfigs: []tables.TableModelConfig{
+			{ID: "N", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: schemas.Ptr("A")},
+			{ID: "T", ModelName: tables.ModelConfigAllModels, Provider: schemas.Ptr("openai"), Scope: tables.ModelConfigScopeVirtualKey, ScopeID: schemas.Ptr("K")},
+		},
+	}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		VirtualKeys: []tables.TableVirtualKey{keyK},
+		RateLimits:  []tables.TableRateLimit{{ID: "rl", RequestMaxLimit: &requestMax, RequestResetDuration: &requestDur}},
+		ModelConfigs: []tables.TableModelConfig{{ID: "N", ModelName: tables.ModelConfigAllModels, Provider: schemas.Ptr("openai"),
+			Scope: tables.ModelConfigScopeVirtualKey, ScopeID: schemas.Ptr("K"), RateLimitID: schemas.Ptr("rl")}},
+	}, nil)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals(), "the sync failed, which stops startup")
+	var tiers []tables.TableModelConfig
+	require.NoError(t, config.ConfigStore.DB().Where("scope = ? AND scope_id = ? AND provider = ? AND model_name = ?",
+		tables.ModelConfigScopeVirtualKey, "K", "openai", tables.ModelConfigAllModels).Find(&tiers).Error)
+	require.Len(t, tiers, 1, "key K lost its openai tier")
+	assert.Equal(t, "T", tiers[0].ID, "the stored tier was replaced instead of updated")
+	if assert.NotNil(t, tiers[0].RateLimitID, "the tier did not take the file's declaration") {
+		assert.Equal(t, "rl", *tiers[0].RateLimitID)
+	}
+}
+
+// TestSQLite_SkippedModelConfigEditLinksNoBudgets: a model config edit skipped because another row has its
+// scope, model and provider applies nothing, its budget_ids included; the owner pass used to attach them.
+func TestSQLite_SkippedModelConfigEditLinksNoBudgets(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	key := tables.TableVirtualKey{ID: "K", Name: "K", Value: *schemas.NewSecretVar("sk-bf-k"), IsActive: schemas.Ptr(true)}
+	mc := func(id, model string) tables.TableModelConfig {
+		return tables.TableModelConfig{ID: id, ModelName: model, Provider: schemas.Ptr("openai"), Scope: tables.ModelConfigScopeVirtualKey, ScopeID: schemas.Ptr("K")}
+	}
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key},
+		ModelConfigs: []tables.TableModelConfig{mc("T", tables.ModelConfigAllModels), mc("N", "gpt-4o")}}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	edited := mc("N", tables.ModelConfigAllModels)
+	edited.BudgetIDs = []string{"B"}
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		VirtualKeys:  []tables.TableVirtualKey{key},
+		Budgets:      []tables.TableBudget{{ID: "B", MaxLimit: 10, ResetDuration: "1M"}},
+		ModelConfigs: []tables.TableModelConfig{mc("T", tables.ModelConfigAllModels), edited},
+	}, nil)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals(), "the sync failed, which stops startup")
+	requireWarned(t, log, `model config "N" from config.json: model config "T" already has its scope`)
+	var stored tables.TableModelConfig
+	require.NoError(t, config.ConfigStore.DB().First(&stored, "id = ?", "N").Error)
+	assert.Equal(t, "gpt-4o", stored.ModelName, "the skipped edit was applied")
+	assert.Empty(t, budgetOwnerColumns(t, config, "B"), "the skipped edit's budget was attached")
+}
+
+// TestSQLite_ModelConfigTakingAStoredTierShapeByID: a stored model config the file turns into a key's
+// tier, while another stored row holds that tier, replaces it under source of truth and is skipped with
+// a warning in default mode. v2.9.2 failed the sync on the unique index in both.
+func TestSQLite_ModelConfigTakingAStoredTierShapeByID(t *testing.T) {
+	for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+mode, func(t *testing.T) {
+			initTestLogger()
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			key := tables.TableVirtualKey{ID: "K", Name: "K", Value: *schemas.NewSecretVar("sk-bf-k"), IsActive: schemas.Ptr(true)}
+			mc := func(id, model string) tables.TableModelConfig {
+				return tables.TableModelConfig{ID: id, ModelName: model, Provider: schemas.Ptr("openai"), Scope: tables.ModelConfigScopeVirtualKey, ScopeID: schemas.Ptr("K")}
+			}
+			config, log := bootGovernance(t, tempDir, mode, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key},
+				ModelConfigs: []tables.TableModelConfig{mc("T", tables.ModelConfigAllModels), mc("N", "gpt-4o")}}, nil)
+			require.Empty(t, log.Fatals())
+			config.Close(ctx)
+
+			config, log = bootGovernance(t, tempDir, mode, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key},
+				ModelConfigs: []tables.TableModelConfig{mc("N", tables.ModelConfigAllModels)}}, nil)
+			defer config.Close(ctx)
+			require.Empty(t, log.Fatals(), "the sync failed, which stops startup")
+			var rows []tables.TableModelConfig
+			require.NoError(t, config.ConfigStore.DB().Order("id").Find(&rows).Error)
+			got := map[string]string{}
+			for _, row := range rows {
+				got[row.ID] = row.ModelName
+			}
+			if mode == SourceOfTruthConfigJSON {
+				assert.Equal(t, map[string]string{"N": tables.ModelConfigAllModels}, got)
+				return
+			}
+			requireWarned(t, log, `model config "N" from config.json: model config "T" already has its scope`)
+			assert.Equal(t, map[string]string{"N": "gpt-4o", "T": tables.ModelConfigAllModels}, got)
+		})
+	}
+}
+
+// TestSQLite_ReplacementOwnerDeclaresTheOldBudgetInline: a new customer or team declaring inline the
+// budget of the one it replaces takes that budget with its spend. v2.9.2 failed the sync inserting it again.
+func TestSQLite_ReplacementOwnerDeclaresTheOldBudgetInline(t *testing.T) {
+	budget := func() []tables.TableBudget { return []tables.TableBudget{{ID: "b", MaxLimit: 10, ResetDuration: "1M"}} }
+	for _, owner := range []string{"customer", "team"} {
+		for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+			t.Run(owner+"/source_of_truth="+mode, func(t *testing.T) {
+				initTestLogger()
+				tempDir := createTempDir(t)
+				ctx := context.Background()
+				declare := func(id string) configstore.GovernanceConfig {
+					if owner == "customer" {
+						return configstore.GovernanceConfig{Customers: []tables.TableCustomer{{ID: id, Name: id, Budgets: budget()}}}
+					}
+					return configstore.GovernanceConfig{Teams: []tables.TableTeam{{ID: id, Name: id, Budgets: budget()}}}
+				}
+				config, log := bootGovernance(t, tempDir, mode, declare("old"), nil)
+				require.Empty(t, log.Fatals())
+				require.NoError(t, config.ConfigStore.DB().Exec("UPDATE governance_budgets SET current_usage = 7 WHERE id = 'b'").Error)
+				config.Close(ctx)
+
+				config, log = bootGovernance(t, tempDir, mode, declare("new"), nil)
+				defer config.Close(ctx)
+				require.Empty(t, log.Fatals(), "the sync failed, which stops startup")
+				assert.Equal(t, owner+"=new", budgetOwnerColumns(t, config, "b"))
+				var row tables.TableBudget
+				require.NoError(t, config.ConfigStore.DB().First(&row, "id = ?", "b").Error)
+				assert.EqualValues(t, 7, row.CurrentUsage, "the budget lost its spend")
+			})
+		}
+	}
+}
+
+// TestSQLite_RemovedModelConfigKeepsABudgetAProviderStillUses: removing a model config does not delete
+// a budget it lists that a provider the file keeps still names; the budget stays with its spend.
+func TestSQLite_RemovedModelConfigKeepsABudgetAProviderStillUses(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	providers := []tables.TableProvider{{Name: "openai", BudgetID: schemas.Ptr("b-mc")}}
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		Budgets:      []tables.TableBudget{{ID: "b-mc", MaxLimit: 10, ResetDuration: "1M"}},
+		ModelConfigs: []tables.TableModelConfig{{ID: "mc-2", ModelName: "gpt-4o", BudgetIDs: []string{"b-mc"}}},
+		Providers:    providers,
+	}, nil)
+	require.Empty(t, log.Fatals())
+	require.NoError(t, config.ConfigStore.DB().Exec("UPDATE governance_budgets SET current_usage = 7 WHERE id = 'b-mc'").Error)
+	config.Close(ctx)
+
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{Providers: providers}, nil,
+		dropNullSections("budgets"))
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals(), "the sync failed, which stops startup")
+	var budget tables.TableBudget
+	require.NoError(t, config.ConfigStore.DB().First(&budget, "id = ?", "b-mc").Error, "the provider's budget was deleted with the model config")
+	assert.EqualValues(t, 7, budget.CurrentUsage)
+	var provider tables.TableProvider
+	require.NoError(t, config.ConfigStore.DB().First(&provider, "name = ?", "openai").Error)
+	if assert.NotNil(t, provider.BudgetID) {
+		assert.Equal(t, "b-mc", *provider.BudgetID)
+	}
+}
+
+// TestSQLite_DroppedProviderConfigKeepsARateLimitATeamStillUses: dropping a provider config that links a
+// rate limit directly does not delete it while a team still links it, even when the file does not declare it.
+func TestSQLite_DroppedProviderConfigKeepsARateLimitATeamStillUses(t *testing.T) {
+	for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+mode, func(t *testing.T) {
+			initTestLogger()
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			requestMax, requestDur := int64(5), "1m"
+			rateLimits := []tables.TableRateLimit{{ID: "R", RequestMaxLimit: &requestMax, RequestResetDuration: &requestDur}}
+			teams := []tables.TableTeam{{ID: "team-1", Name: "team-1", RateLimitID: schemas.Ptr("R")}}
+			key := func(providers ...string) tables.TableVirtualKey {
+				vk := tables.TableVirtualKey{ID: "K", Name: "K", Value: *schemas.NewSecretVar("sk-bf-k"), IsActive: schemas.Ptr(true), Description: strings.Join(providers, ",")}
+				for _, p := range providers {
+					vk.ProviderConfigs = append(vk.ProviderConfigs, tables.TableVirtualKeyProviderConfig{Provider: p, Weight: ptrFloat64(1), AllowedModels: []string{"*"}})
+				}
+				return vk
+			}
+			config, log := bootGovernance(t, tempDir, mode, configstore.GovernanceConfig{RateLimits: rateLimits, Teams: teams,
+				VirtualKeys: []tables.TableVirtualKey{key("openai", "anthropic")}}, nil)
+			require.Empty(t, log.Fatals())
+			db := config.ConfigStore.DB()
+			// Linked the old way: the provider config's own rate_limit_id.
+			require.NoError(t, db.Exec("UPDATE governance_virtual_key_provider_configs SET rate_limit_id = 'R' WHERE virtual_key_id = 'K' AND provider = 'openai'").Error)
+			require.NoError(t, db.Exec("UPDATE governance_rate_limits SET request_current_usage = 3 WHERE id = 'R'").Error)
+			config.Close(ctx)
+
+			config, log = bootGovernance(t, tempDir, mode, configstore.GovernanceConfig{Teams: teams,
+				VirtualKeys: []tables.TableVirtualKey{key("anthropic")}}, nil, dropNullSections("rate_limits"))
+			defer config.Close(ctx)
+			require.Empty(t, log.Fatals(), "the sync failed, which stops startup")
+			var rl tables.TableRateLimit
+			require.NoError(t, config.ConfigStore.DB().First(&rl, "id = ?", "R").Error, "the team's rate limit went with the provider config")
+			assert.EqualValues(t, 3, rl.RequestCurrentUsage)
+			var team tables.TableTeam
+			require.NoError(t, config.ConfigStore.DB().First(&team, "id = ?", "team-1").Error)
+			if assert.NotNil(t, team.RateLimitID) {
+				assert.Equal(t, "R", *team.RateLimitID)
+			}
+		})
+	}
+}
+
+// TestSQLite_DroppedProviderConfigKeepsDeclaredLimitsLinkedTheOldWay: a dropped provider config's
+// declared budget held in its tier's legacy budget_id column, and a declared rate limit the provider
+// config links directly, both survive with their usage; deleting those rows used to take them along.
+func TestSQLite_DroppedProviderConfigKeepsDeclaredLimitsLinkedTheOldWay(t *testing.T) {
+	for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+mode, func(t *testing.T) {
+			initTestLogger()
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			requestMax, requestDur := int64(5), "1m"
+			declare := func(providers ...string) configstore.GovernanceConfig {
+				vk := tables.TableVirtualKey{ID: "vk", Name: "vk", Value: *schemas.NewSecretVar("sk-bf-vk"), IsActive: schemas.Ptr(true), Description: strings.Join(providers, ",")}
+				for _, p := range providers {
+					vk.ProviderConfigs = append(vk.ProviderConfigs, tables.TableVirtualKeyProviderConfig{Provider: p, Weight: ptrFloat64(1), AllowedModels: []string{"*"},
+						Budgets: []tables.TableBudget{{ID: p + "-budget", MaxLimit: 10, ResetDuration: "1M"}}})
+				}
+				return configstore.GovernanceConfig{
+					Budgets:     []tables.TableBudget{{ID: "legacy-b", MaxLimit: 10, ResetDuration: "1M"}},
+					RateLimits:  []tables.TableRateLimit{{ID: "direct-rl", RequestMaxLimit: &requestMax, RequestResetDuration: &requestDur}},
+					VirtualKeys: []tables.TableVirtualKey{vk},
+				}
+			}
+			config, log := bootGovernance(t, tempDir, mode, declare("openai", "anthropic"), nil)
+			require.Empty(t, log.Fatals())
+			db := config.ConfigStore.DB()
+			// Links left the old way: the tier's legacy budget_id, and the provider config's own rate_limit_id.
+			require.NoError(t, db.Exec("UPDATE governance_model_configs SET budget_id = 'legacy-b' WHERE scope_id = 'vk' AND provider = 'openai'").Error)
+			require.NoError(t, db.Exec("UPDATE governance_virtual_key_provider_configs SET rate_limit_id = 'direct-rl' WHERE virtual_key_id = 'vk' AND provider = 'openai'").Error)
+			require.NoError(t, db.Exec("UPDATE governance_budgets SET current_usage = 7 WHERE id = 'legacy-b'").Error)
+			require.NoError(t, db.Exec("UPDATE governance_rate_limits SET request_current_usage = 3 WHERE id = 'direct-rl'").Error)
+			config.Close(ctx)
+
+			config, log = bootGovernance(t, tempDir, mode, declare("anthropic"), nil)
+			defer config.Close(ctx)
+			require.Empty(t, log.Fatals())
+			var budget tables.TableBudget
+			require.NoError(t, config.ConfigStore.DB().First(&budget, "id = ?", "legacy-b").Error, "the declared budget went with the tier")
+			assert.EqualValues(t, 7, budget.CurrentUsage)
+			var rl tables.TableRateLimit
+			require.NoError(t, config.ConfigStore.DB().First(&rl, "id = ?", "direct-rl").Error, "the declared rate limit went with the provider config")
+			assert.EqualValues(t, 3, rl.RequestCurrentUsage)
+		})
+	}
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_VirtualKeyDeleteRollsBackWithTheSync: the old key is deleted in the
+// transaction that writes its replacement, so a sync that fails further on leaves it in place with its
+// spend. Ported from an earlier attempt, which failed the sync with a broken link; that is now skipped
+// with a warning, so the failure is injected.
+func TestSQLite_SourceOfTruthConfigJSON_VirtualKeyDeleteRollsBackWithTheSync(t *testing.T) {
+	key := func(id, value string) tables.TableVirtualKey {
+		return tables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar(value), IsActive: schemas.Ptr(true),
+			Budgets: []tables.TableBudget{{ID: "budget-of-" + id, MaxLimit: 10, ResetDuration: "1M"}}}
+	}
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	for boot := 1; boot <= 2; boot++ {
+		config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON,
+			configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-old", "sk-bf-same")}}, nil)
+		require.Empty(t, log.Fatals(), "boot %d", boot)
+		require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Where("id = ?", "budget-of-vk-old").
+			UpdateColumn("current_usage", 7).Error)
+		config.Close(ctx)
+	}
+
+	// A write late in the sync, after vk-new took vk-old's value, fails. replacedFirst records that the
+	// new key was already written in the transaction when the failure hit.
+	replacedFirst := false
+	RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
+		require.NoError(t, store.DB().Callback().Update().Before("gorm:update").Register("test:fail_provider_link", func(tx *gorm.DB) {
+			if tx.Statement.Table != "config_providers" {
+				return
+			}
+			// Only a provider write after vk-new exists in the transaction: the delete step's earlier
+			// provider writes run before any key is written.
+			var n int64
+			row := tx.Statement.ConnPool.QueryRowContext(tx.Statement.Context, "SELECT COUNT(*) FROM governance_virtual_keys WHERE id = ?", "vk-new")
+			if row.Scan(&n) == nil && n == 1 {
+				replacedFirst = true
+				_ = tx.AddError(errors.New("injected late failure"))
+			}
+		}))
+	})
+	defer RegisterConfigStoreReadyHook(nil)
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		VirtualKeys: []tables.TableVirtualKey{key("vk-new", "sk-bf-same")},
+		Budgets:     []tables.TableBudget{{ID: "provider-budget", MaxLimit: 10, ResetDuration: "1M"}},
+		Providers:   []tables.TableProvider{{Name: "openai", BudgetID: schemas.Ptr("provider-budget")}},
+	}, nil)
+	defer config.Close(ctx)
+	require.NotEmpty(t, log.Fatals())
+	assert.Contains(t, log.Fatals()[0], "injected late failure")
+	require.True(t, replacedFirst, "the failure hit before the replacement key was written")
+
+	var stored []tables.TableVirtualKey
+	require.NoError(t, config.ConfigStore.DB().Find(&stored).Error)
+	require.Len(t, stored, 1)
+	assert.Equal(t, "vk-old", stored[0].ID)
+	budgetOwners, _ := virtualKeyLimitOwners(t, config)
+	assert.Equal(t, map[string]string{"budget-of-vk-old": "vk-old"}, budgetOwners)
+	var budgetIDs []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Order("id").Pluck("id", &budgetIDs).Error)
+	assert.Equal(t, []string{"budget-of-vk-old"}, budgetIDs, "stored budgets after the rollback")
+	var usage float64
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Where("id = ?", "budget-of-vk-old").Pluck("current_usage", &usage).Error)
+	assert.EqualValues(t, 7, usage, "the rollback lost the old key's budget usage")
+}
+
+// TestSQLite_VirtualKeyNamesAndValuesMoveInOneBoot: a key that gives up a name or value in the same file
+// that gives it to another key is saved first, so the move takes one boot in both modes. Updates run
+// before creates, and an update that releases a name or value before the one that takes it. Ported from
+// an earlier attempt's collision cases.
+func TestSQLite_VirtualKeyNamesAndValuesMoveInOneBoot(t *testing.T) {
+	key := func(id, name, value string) tables.TableVirtualKey {
+		return tables.TableVirtualKey{ID: id, Name: name, Value: *schemas.NewSecretVar(value), IsActive: schemas.Ptr(true)}
+	}
+	edited := func(vk tables.TableVirtualKey) tables.TableVirtualKey {
+		vk.Description = "edited"
+		return vk
+	}
+	cooldown := func(configData *ConfigData) { configData.Client.VKRotationCooldown = schemas.Duration(time.Hour) }
+	for _, tc := range []struct {
+		name    string
+		edit    func(*ConfigData)
+		before  configstore.GovernanceConfig
+		between *configstore.GovernanceConfig
+		after   configstore.GovernanceConfig
+		want    map[string]string
+		warned  string
+		check   func(t *testing.T, config *Config)
+		// encrypted turns on value encryption through the edit.
+		encrypted bool
+	}{
+		{
+			name:   "two keys swap names",
+			before: configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-a", "a", "sk-bf-a"), key("vk-b", "b", "sk-bf-b")}},
+			after:  configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-a", "b", "sk-bf-a"), key("vk-b", "a", "sk-bf-b")}},
+			want:   map[string]string{"vk-a": "b|sk-bf-a", "vk-b": "a|sk-bf-b"},
+		},
+		{
+			// One value is parked under a stand-in first, as names are; each row keeps its own limits.
+			name:   "two keys swap values",
+			before: configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-a", "a", "sk-bf-a"), key("vk-b", "b", "sk-bf-b")}},
+			after:  configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-a", "a", "sk-bf-b"), key("vk-b", "b", "sk-bf-a")}},
+			want:   map[string]string{"vk-a": "a|sk-bf-b", "vk-b": "b|sk-bf-a"},
+			warned: "swap values",
+		},
+		{
+			// The parked stand-in is stored encrypted like any value, so the rows read back on the way.
+			name: "two keys swap values with encryption on",
+			edit: func(configData *ConfigData) {
+				configData.EncryptionKey = schemas.NewSecretVar("swap-test-encryption-key")
+			},
+			encrypted: true,
+			before:    configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-a", "a", "sk-bf-a"), key("vk-b", "b", "sk-bf-b")}},
+			after:     configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-a", "a", "sk-bf-b"), key("vk-b", "b", "sk-bf-a")}},
+			want:      map[string]string{"vk-a": "a|sk-bf-b", "vk-b": "b|sk-bf-a"},
+			warned:    "swap values",
+		},
+		{
+			name:   "a rename frees a name for a new key",
+			before: configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-a", "x", "sk-bf-a")}},
+			after:  configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-c", "x", "sk-bf-c"), key("vk-a", "z", "sk-bf-a")}},
+			want:   map[string]string{"vk-a": "z|sk-bf-a", "vk-c": "x|sk-bf-c"},
+		},
+		{
+			name:   "a rename listed after the key that takes its name",
+			before: configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-a", "a", "sk-bf-a"), key("vk-b", "b", "sk-bf-b")}},
+			after:  configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{edited(key("vk-a", "b", "sk-bf-a")), key("vk-b", "b2", "sk-bf-b")}},
+			want:   map[string]string{"vk-a": "b|sk-bf-a", "vk-b": "b2|sk-bf-b"},
+		},
+		{
+			name:   "a rotation listed after the key that takes the value",
+			before: configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-a", "a", "sk-bf-a"), key("vk-b", "b", "sk-bf-b")}},
+			after:  configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{edited(key("vk-a", "a", "sk-bf-b")), key("vk-b", "b", "sk-bf-b2")}},
+			want:   map[string]string{"vk-a": "a|sk-bf-b", "vk-b": "b|sk-bf-b2"},
+		},
+		{
+			name:   "a rotated-out value with no grace period goes to a new key",
+			before: configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-a", "a", "sk-bf-a")}},
+			after:  configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-c", "c", "sk-bf-a"), key("vk-a", "a", "sk-bf-a2")}},
+			want:   map[string]string{"vk-a": "a|sk-bf-a2", "vk-c": "c|sk-bf-a"},
+		},
+		{
+			// Live values are matched before grace values, so the new key owns the value at once.
+			name:   "a rotated-out value in its grace period goes to a new key",
+			edit:   cooldown,
+			before: configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-a", "a", "sk-bf-a")}},
+			after:  configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-a", "a", "sk-bf-a2"), key("vk-c", "c", "sk-bf-a")}},
+			want:   map[string]string{"vk-a": "a|sk-bf-a2", "vk-c": "c|sk-bf-a"},
+			check: func(t *testing.T, config *Config) {
+				var stored tables.TableVirtualKey
+				require.NoError(t, config.ConfigStore.DB().First(&stored, "id = ?", "vk-a").Error)
+				require.True(t, stored.HasActivePreviousValue(time.Now()), "vk-a's rotated-out value is not in its grace period")
+				owner, err := config.ConfigStore.GetVirtualKeyByValue(context.Background(), "sk-bf-a")
+				require.NoError(t, err)
+				assert.Equal(t, "vk-c", owner.ID, "sk-bf-a does not resolve to the key that holds it live")
+			},
+		},
+		{
+			name:    "a value rotated out twice goes to a new key",
+			edit:    cooldown,
+			before:  configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-a", "a", "sk-bf-a")}},
+			between: &configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-a", "a", "sk-bf-a1")}},
+			after:   configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-c", "c", "sk-bf-a"), key("vk-a", "a", "sk-bf-a2")}},
+			want:    map[string]string{"vk-a": "a|sk-bf-a2", "vk-c": "c|sk-bf-a"},
+			check: func(t *testing.T, config *Config) {
+				var stored tables.TableVirtualKey
+				require.NoError(t, config.ConfigStore.DB().First(&stored, "id = ?", "vk-a").Error)
+				assert.Equal(t, "sk-bf-a1", stored.PreviousValue.GetValue(), "the grace value in the store")
+				found, err := config.ConfigStore.GetVirtualKeyByValue(context.Background(), "sk-bf-a1")
+				if assert.NoError(t, err, "the grace value does not authenticate") {
+					assert.Equal(t, "vk-a", found.ID)
+				}
+			},
+		},
+	} {
+		for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+			t.Run(tc.name+"/source_of_truth="+mode, func(t *testing.T) {
+				initTestLogger()
+				if tc.encrypted {
+					defer encrypt.Init("", &testLogger{})
+				}
+				tempDir := createTempDir(t)
+				ctx := context.Background()
+				config, log := bootGovernance(t, tempDir, mode, tc.before, tc.edit)
+				require.Empty(t, log.Fatals())
+				config.Close(ctx)
+				if tc.between != nil {
+					config, log = bootGovernance(t, tempDir, mode, *tc.between, tc.edit)
+					require.Empty(t, log.Fatals(), "between")
+					config.Close(ctx)
+				}
+				config, log = bootGovernance(t, tempDir, mode, tc.after, tc.edit)
+				require.Empty(t, log.Fatals(), "the sync failed, which stops startup")
+				var stored []tables.TableVirtualKey
+				require.NoError(t, config.ConfigStore.DB().Find(&stored).Error)
+				assert.Equal(t, tc.want, virtualKeyNamesAndValues(stored), "stored keys")
+				requireMemoryMatchesStore(t, config)
+				if tc.check != nil {
+					tc.check(t, config)
+				}
+				if tc.warned != "" {
+					requireWarned(t, log, tc.warned)
+				}
+				requireSettled(t, tempDir, mode, tc.after, config, tc.edit)
+			})
+		}
+	}
+}
+
+// TestSQLite_VirtualKeySwapWaitsForAHeldBackKey: a name swap with a key whose access-profile check fails
+// is not half done. The held-back key keeps its row, the other keeps its name with a warning, no key is
+// left under a stand-in name, and the next boot with the check answering does the whole swap.
+func TestSQLite_VirtualKeySwapWaitsForAHeldBackKey(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	declare := func(nameA, nameB string) configstore.GovernanceConfig {
+		return configstore.GovernanceConfig{
+			Teams: []tables.TableTeam{{ID: "team-1", Name: "team-1"}},
+			VirtualKeys: []tables.TableVirtualKey{
+				{ID: "vk-a", Name: nameA, Value: *schemas.NewSecretVar("sk-bf-a"), IsActive: schemas.Ptr(true), TeamID: schemas.Ptr("team-1")},
+				{ID: "vk-b", Name: nameB, Value: *schemas.NewSecretVar("sk-bf-b"), IsActive: schemas.Ptr(true)},
+			},
+		}
+	}
+	names := func(config *Config) map[string]string {
+		var stored []tables.TableVirtualKey
+		require.NoError(t, config.ConfigStore.DB().Find(&stored).Error)
+		out := map[string]string{}
+		for _, vk := range stored {
+			out[vk.ID] = vk.Name
+		}
+		return out
+	}
+	config, log := bootGovernance(t, tempDir, "", declare("alpha", "beta"), nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	governance.RegisterLegacyLimitGuard(func(ctx context.Context, holderKind, holderID string) (string, error) {
+		if holderKind == governance.LegacyLimitHolderTeam {
+			return "", errors.New("connection reset")
+		}
+		return "", nil
+	})
+	defer governance.RegisterLegacyLimitGuard(nil)
+	config, log = bootGovernance(t, tempDir, "", declare("beta", "alpha"), nil)
+	require.Empty(t, log.Fatals())
+	assert.Equal(t, map[string]string{"vk-a": "alpha", "vk-b": "beta"}, names(config))
+	requireWarned(t, log, `virtual key "vk-b"`, `still held by virtual key "vk-a"`)
+	config.Close(ctx)
+
+	governance.RegisterLegacyLimitGuard(nil)
+	config, log = bootGovernance(t, tempDir, "", declare("beta", "alpha"), nil)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	assert.Equal(t, map[string]string{"vk-a": "beta", "vk-b": "alpha"}, names(config))
+}
+
+// TestSQLite_NewVirtualKeyWaitsForANameAHeldBackKeyKeeps: a new key wanting the name a held-back key's
+// rename would free is skipped with a warning instead of colliding, and is created on the next boot.
+func TestSQLite_NewVirtualKeyWaitsForANameAHeldBackKeyKeeps(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	teams := []tables.TableTeam{{ID: "team-1", Name: "team-1"}}
+	vkA := func(name string) tables.TableVirtualKey {
+		return tables.TableVirtualKey{ID: "vk-a", Name: name, Value: *schemas.NewSecretVar("sk-bf-a"), IsActive: schemas.Ptr(true), TeamID: schemas.Ptr("team-1")}
+	}
+	vkC := tables.TableVirtualKey{ID: "vk-c", Name: "alpha", Value: *schemas.NewSecretVar("sk-bf-c"), IsActive: schemas.Ptr(true),
+		Budgets: []tables.TableBudget{{ID: "c-budget", MaxLimit: 10, ResetDuration: "1M"}}}
+	config, log := bootGovernance(t, tempDir, "", configstore.GovernanceConfig{Teams: teams, VirtualKeys: []tables.TableVirtualKey{vkA("alpha")}}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	file := configstore.GovernanceConfig{Teams: teams, VirtualKeys: []tables.TableVirtualKey{vkA("beta"), vkC}}
+	governance.RegisterLegacyLimitGuard(func(ctx context.Context, holderKind, holderID string) (string, error) {
+		if holderKind == governance.LegacyLimitHolderTeam {
+			return "", errors.New("connection reset")
+		}
+		return "", nil
+	})
+	defer governance.RegisterLegacyLimitGuard(nil)
+	config, log = bootGovernance(t, tempDir, "", file, nil)
+	require.Empty(t, log.Fatals(), "the sync failed, which stops startup")
+	requireWarned(t, log, `virtual key "vk-c" from config.json`, `still held by virtual key "vk-a"`)
+	var count int64
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Where("id = ?", "vk-c").Count(&count).Error)
+	assert.Zero(t, count, "the new key was created")
+	config.Close(ctx)
+
+	governance.RegisterLegacyLimitGuard(nil)
+	config, log = bootGovernance(t, tempDir, "", file, nil)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	var stored []tables.TableVirtualKey
+	require.NoError(t, config.ConfigStore.DB().Order("id").Find(&stored).Error)
+	names := map[string]string{}
+	for _, vk := range stored {
+		names[vk.ID] = vk.Name
+	}
+	assert.Equal(t, map[string]string{"vk-a": "beta", "vk-c": "alpha"}, names)
+	owners, _ := virtualKeyLimitOwners(t, config)
+	assert.Equal(t, "vk-c", owners["c-budget"])
+}
+
+// TestSQLite_VirtualKeySwapKeepsAFallenBackName: a key that keeps its name because a held-back key holds
+// the one it wants, while it swaps values with another key, never has that name parked and given away.
+func TestSQLite_VirtualKeySwapKeepsAFallenBackName(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	teams := []tables.TableTeam{{ID: "team-1", Name: "team-1"}}
+	key := func(id, name, value string, held bool) tables.TableVirtualKey {
+		vk := tables.TableVirtualKey{ID: id, Name: name, Value: *schemas.NewSecretVar(value), IsActive: schemas.Ptr(true)}
+		if held {
+			vk.TeamID = schemas.Ptr("team-1")
+		}
+		return vk
+	}
+	before := []tables.TableVirtualKey{key("vk-a", "a", "sk-bf-a", false), key("vk-b", "b", "sk-bf-b", false), key("vk-c", "c", "sk-bf-c", false), key("vk-h", "h", "sk-bf-h", true)}
+	// vk-a wants vk-h's name and vk-b's value, vk-b wants vk-a's value, vk-c wants vk-a's name.
+	after := []tables.TableVirtualKey{key("vk-c", "a", "sk-bf-c", false), key("vk-a", "h", "sk-bf-b", false), key("vk-b", "b", "sk-bf-a", false), key("vk-h", "h2", "sk-bf-h", true)}
+	config, log := bootGovernance(t, tempDir, "", configstore.GovernanceConfig{Teams: teams, VirtualKeys: before}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	governance.RegisterLegacyLimitGuard(func(ctx context.Context, holderKind, holderID string) (string, error) {
+		if holderKind == governance.LegacyLimitHolderTeam {
+			return "", errors.New("connection reset")
+		}
+		return "", nil
+	})
+	defer governance.RegisterLegacyLimitGuard(nil)
+	config, log = bootGovernance(t, tempDir, "", configstore.GovernanceConfig{Teams: teams, VirtualKeys: after}, nil)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals(), "the sync failed, which stops startup")
+	var stored []tables.TableVirtualKey
+	require.NoError(t, config.ConfigStore.DB().Find(&stored).Error)
+	assert.Equal(t, map[string]string{"vk-a": "a|sk-bf-b", "vk-b": "b|sk-bf-a", "vk-c": "c|sk-bf-c", "vk-h": "h|sk-bf-h"}, virtualKeyNamesAndValues(stored))
+}
+
+// TestSQLite_VirtualKeyRenameChainStopsAtAHeldBackKey: renames chained through a key held back this
+// boot keep their names instead of colliding or keeping a stand-in name, in either file order.
+func TestSQLite_VirtualKeyRenameChainStopsAtAHeldBackKey(t *testing.T) {
+	key := func(id, name string, team bool) tables.TableVirtualKey {
+		vk := tables.TableVirtualKey{ID: id, Name: name, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: schemas.Ptr(true)}
+		if team {
+			vk.TeamID = schemas.Ptr("team-1")
+		}
+		return vk
+	}
+	for _, tc := range []struct {
+		name          string
+		before, after []tables.TableVirtualKey
+	}{
+		{
+			name:   "the key wanting the held-back name is listed first",
+			before: []tables.TableVirtualKey{key("vk-a", "a", false), key("vk-b", "b", false), key("vk-c", "c", true)},
+			after:  []tables.TableVirtualKey{key("vk-b", "c", false), key("vk-a", "b", false), key("vk-c", "c", true)},
+		},
+		{
+			name:   "a chain of three ending at the held-back key",
+			before: []tables.TableVirtualKey{key("vk-a", "a", false), key("vk-b", "b", false), key("vk-c", "c", true)},
+			after:  []tables.TableVirtualKey{key("vk-a", "b", false), key("vk-b", "c", false), key("vk-c", "d", true)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initTestLogger()
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			teams := []tables.TableTeam{{ID: "team-1", Name: "team-1"}}
+			config, log := bootGovernance(t, tempDir, "", configstore.GovernanceConfig{Teams: teams, VirtualKeys: tc.before}, nil)
+			require.Empty(t, log.Fatals())
+			config.Close(ctx)
+
+			governance.RegisterLegacyLimitGuard(func(ctx context.Context, holderKind, holderID string) (string, error) {
+				if holderKind == governance.LegacyLimitHolderTeam {
+					return "", errors.New("connection reset")
+				}
+				return "", nil
+			})
+			defer governance.RegisterLegacyLimitGuard(nil)
+			config, log = bootGovernance(t, tempDir, "", configstore.GovernanceConfig{Teams: teams, VirtualKeys: tc.after}, nil)
+			defer config.Close(ctx)
+			require.Empty(t, log.Fatals(), "the sync failed, which stops startup")
+			var stored []tables.TableVirtualKey
+			require.NoError(t, config.ConfigStore.DB().Find(&stored).Error)
+			names := map[string]string{}
+			for _, vk := range stored {
+				names[vk.ID] = vk.Name
+			}
+			assert.Equal(t, map[string]string{"vk-a": "a", "vk-b": "b", "vk-c": "c"}, names)
+		})
+	}
+}
+
+// TestSQLite_PruneGuardAnswersOncePerBoot: the virtual key prune guard is asked once per key per boot, and
+// the collision check and the prune follow that one answer. Ported from an earlier attempt; a budget whose
+// key the guard then lets go is now kept without an owner instead of deleted with the key.
+func TestSQLite_PruneGuardAnswersOncePerBoot(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	key := func(id string) tables.TableVirtualKey {
+		return tables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: schemas.Ptr(true)}
+	}
+	for boot := 1; boot <= 2; boot++ {
+		config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON,
+			configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-old"), key("vk-keep")}}, nil)
+		require.Empty(t, log.Fatals(), "boot %d", boot)
+		config.Close(ctx)
+	}
+	calls := 0 // lookups that ask about vk-old
+	RegisterVirtualKeyPruneGuard(func(_ context.Context, _ configstore.ConfigStore, candidates []string) (map[string]bool, error) {
+		if !slices.Contains(candidates, "vk-old") {
+			return map[string]bool{}, nil
+		}
+		calls++
+		if calls == 1 {
+			return nil, errors.New("connection reset")
+		}
+		return map[string]bool{}, nil
+	})
+	defer RegisterVirtualKeyPruneGuard(nil)
+	after := configstore.GovernanceConfig{
+		VirtualKeys: []tables.TableVirtualKey{key("vk-keep")},
+		Budgets:     []tables.TableBudget{{ID: "b-old", MaxLimit: 10, ResetDuration: "1M", VirtualKeyID: schemas.Ptr("vk-old")}},
+	}
+	rows := func(config *Config) (keys, budgets int64) {
+		require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Where("id = ?", "vk-old").Count(&keys).Error)
+		require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Where("id = ?", "b-old").Count(&budgets).Error)
+		return keys, budgets
+	}
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, after, nil)
+	require.Empty(t, log.Fatals())
+	assert.Equal(t, 1, calls, "the guard was asked again about a key it already answered for")
+	keys, budgets := rows(config)
+	assert.EqualValues(t, 1, keys, "the protected key was deleted by the prune")
+	assert.EqualValues(t, 1, budgets, "the budget written for the protected key was deleted by the prune")
+	budgetOwners, _ := virtualKeyLimitOwners(t, config)
+	assert.Equal(t, "vk-old", budgetOwners["b-old"], "the budget written for the protected key is not on it")
+	config.Close(ctx)
+
+	// The answer lasts one boot: the next one asks again, the key goes, and its declared budget stays.
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, after, nil)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	assert.Equal(t, 2, calls, "the next boot must ask about vk-old exactly once")
+	keys, budgets = rows(config)
+	assert.Zero(t, keys, "the key the guard now lets go was kept")
+	assert.EqualValues(t, 1, budgets, "the declared budget went with its key")
+	assert.Empty(t, budgetOwnerColumns(t, config, "b-old"))
+	requireWarned(t, log, `budget "b-old"`, `virtual key "vk-old", which does not exist`)
 }
 
 // TestSQLite_GovernanceSyncRetriesTransactionConflicts: a deadlock or serialization failure aborts the
@@ -18863,6 +20501,14 @@ func TestSQLite_GovernanceSyncRetriesTransactionConflicts(t *testing.T) {
 				ctx := context.Background()
 				config, err := LoadConfig(ctx, tempDir)
 				require.NoError(t, err)
+				// A failed assertion before the explicit close below would leave the store open. Close is not
+				// safe to repeat, so only a store that still answers is closed.
+				first := config
+				t.Cleanup(func() {
+					if sqlDB, err := first.ConfigStore.DB().DB(); err == nil && sqlDB.Ping() == nil {
+						first.Close(ctx)
+					}
+				})
 				if tc.wantFatal {
 					config.Close(ctx)
 					require.Len(t, recorder.fatals, 1)
@@ -19723,6 +21369,7 @@ func TestUpdateGovernanceConfigInStore_DropsLinksToSharedGovernanceIDs(t *testin
 				providerAdds, providerUpdates,
 				nil,
 				false,
+				nil,
 				nil,
 				nil,
 				nil,
@@ -31359,4 +33006,68 @@ func TestGovernanceWithoutConfigStoreLoadsDuplicateNames(t *testing.T) {
 		values[vk.ID] = vk.Value.GetValue()
 	}
 	assert.Equal(t, map[string]string{"vk-1": "sk-bf-one", "vk-2": "sk-bf-two"}, values)
+}
+
+// TestSQLite_LegacyBudgetIDKeepsTheStoredOwner: under source of truth, a budget a model config names in
+// its legacy budget_id keeps the model_config_id an upgrade gave it, as v2.9.2's update keeps it.
+func TestSQLite_LegacyBudgetIDKeepsTheStoredOwner(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	file := configstore.GovernanceConfig{
+		Budgets:      []tables.TableBudget{{ID: "b1", MaxLimit: 10, ResetDuration: "1M"}},
+		ModelConfigs: []tables.TableModelConfig{{ID: "mc", ModelName: "gpt-4o", BudgetID: schemas.Ptr("b1")}},
+	}
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, file, nil)
+	require.Empty(t, log.Fatals())
+	// As an upgraded store has it: the migration copied the legacy column onto the budget.
+	require.NoError(t, config.ConfigStore.DB().Exec("UPDATE governance_budgets SET model_config_id = 'mc', current_usage = 4 WHERE id = 'b1'").Error)
+	config.Close(ctx)
+
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, file, nil)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	for _, w := range log.Warnings() {
+		assert.NotContains(t, w, `"b1"`)
+	}
+	assert.Equal(t, "model_config=mc", budgetOwnerColumns(t, config, "b1"))
+	var row tables.TableBudget
+	require.NoError(t, config.ConfigStore.DB().First(&row, "id = ?", "b1").Error)
+	assert.EqualValues(t, 4, row.CurrentUsage)
+}
+
+// TestSQLite_SkippedNewKeyHoldsBackOnlyItsOwnModelConfigs: a model config of another scope whose scope_id
+// equals a new key the writer skips is still written; only the key's own model configs wait.
+func TestSQLite_SkippedNewKeyHoldsBackOnlyItsOwnModelConfigs(t *testing.T) {
+	initTestLogger()
+	tables.RegisterModelConfigScope("project")
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	teams := []tables.TableTeam{{ID: "team-1", Name: "team-1"}}
+	vkA := func(name string) tables.TableVirtualKey {
+		return tables.TableVirtualKey{ID: "vk-a", Name: name, Value: *schemas.NewSecretVar("sk-bf-a"), IsActive: schemas.Ptr(true), TeamID: schemas.Ptr("team-1")}
+	}
+	vkC := tables.TableVirtualKey{ID: "vk-c", Name: "alpha", Value: *schemas.NewSecretVar("sk-bf-c"), IsActive: schemas.Ptr(true)}
+	config, log := bootGovernance(t, tempDir, "", configstore.GovernanceConfig{Teams: teams, VirtualKeys: []tables.TableVirtualKey{vkA("alpha")}}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	governance.RegisterLegacyLimitGuard(func(ctx context.Context, holderKind, holderID string) (string, error) {
+		if holderKind == governance.LegacyLimitHolderTeam {
+			return "", errors.New("connection reset")
+		}
+		return "", nil
+	})
+	defer governance.RegisterLegacyLimitGuard(nil)
+	config, log = bootGovernance(t, tempDir, "", configstore.GovernanceConfig{Teams: teams, VirtualKeys: []tables.TableVirtualKey{vkA("beta"), vkC},
+		ModelConfigs: []tables.TableModelConfig{
+			{ID: "mc-project", ModelName: "gpt-4o", Scope: "project", ScopeID: schemas.Ptr("vk-c")},
+			{ID: "mc-key", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: schemas.Ptr("vk-c")},
+		}}, nil)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	requireWarned(t, log, `virtual key "vk-c" from config.json`, `still held by virtual key "vk-a"`)
+	var ids []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableModelConfig{}).Where("id IN ?", []string{"mc-project", "mc-key"}).Order("id").Pluck("id", &ids).Error)
+	assert.Equal(t, []string{"mc-project"}, ids, "only the skipped key's own model config waits")
 }
