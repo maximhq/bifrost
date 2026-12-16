@@ -159,69 +159,6 @@ bifrost:
       - name: "anthropic"
         budget_id: "budget-vk-premium"
 
-    # Dynamic request routing rules (CEL + weighted targets + scope).
-    routingRules:
-      - id: "route-openai-mini-to-anthropic"
-        name: "Route GPT-4o-mini to Anthropic Sonnet"
-        description: "Example routing rule to test provider/model remapping."
-        enabled: true
-        cel_expression: "model == 'gpt-4o-mini'"
-        chain_rule: false
-        targets:
-          - provider: "anthropic"
-            model: "claude-3-5-sonnet-latest"
-            weight: 1
-        # Fallbacks are tried in order; use "provider" or "provider/model" (e.g. openai/gpt-4o-mini).
-        fallbacks:
-          - "openai/gpt-4o-mini"
-          - "anthropic/claude-3-5-sonnet"
-        scope: "global"
-        priority: 10
-        # Optional dashboard rule-builder state (react-querybuilder). Runtime uses cel_expression only.
-        # Shape must include combinator and rules[]; each rule uses field / operator / value from the CEL builder.
-        query:
-          combinator: and
-          rules:
-            - id: route-mini-model
-              field: model
-              operator: "="
-              value: "gpt-4o-mini"
-      - id: "route-vk-team-specific"
-        name: "VK specific fallback route"
-        description: "UI-friendly chained rule: remap OpenAI mini traffic, then re-evaluate."
-        enabled: true
-        chain_rule: true
-        # UI-supported CEL fields example (model/provider are available in Query Builder).
-        cel_expression: "model == 'gpt-4o-mini' && provider == 'openai'"
-        targets:
-          - provider: "openai"
-            model: "gpt-4o-mini"
-            # provider_key_name is resolved to internal key_id at config load time.
-            # This matches "bifrost.providers.openai.keys[].name" below.
-            provider_key_name: "openai-limited-key"
-            weight: 0.7
-          - provider: "anthropic"
-            model: "claude-3-5-sonnet-latest"
-            weight: 0.3
-        fallbacks:
-          - "openai/gpt-4o-mini"
-          - "anthropic/claude-3-5-sonnet-latest"
-        scope: "virtual_key"
-        scope_id: "vk-routing-demo"
-        priority: 1
-        # Optional dashboard rule-builder state (react-querybuilder). Runtime uses cel_expression only.
-        query:
-          combinator: and
-          rules:
-            - id: route-mini-model-openai
-              field: model
-              operator: "="
-              value: "gpt-4o-mini"
-            - id: route-mini-provider-openai
-              field: provider
-              operator: "="
-              value: "openai"
-
     # Runtime pricing patches used by the model catalog.
     pricingOverrides:
       - id: "override-openai-mini-chat"
@@ -274,6 +211,69 @@ bifrost:
           allowed_models:
             - "gpt-4o-mini"
             - "gpt-4o"
+  # Model routers (CEL condition + weighted targets + scope). They need a Bifrost image that reads
+  # model_routers: the shared image.tag in values.yaml predates it, so set image.tag to a release
+  # with conditional model routers, or the chart renders them and the gateway creates no router.
+  modelRouters:
+    - id: route-openai-mini-to-anthropic
+      name: Route GPT-4o-mini to Anthropic Sonnet
+      description: Example router to test provider/model remapping.
+      mode: conditional
+      targets:
+        - provider: anthropic
+          model: claude-3-5-sonnet-latest
+          weight: 1
+          fallbacks:
+            - openai/gpt-4o-mini
+            - anthropic/claude-3-5-sonnet
+      routing:
+        enabled: true
+        scope: global
+        cel_expression: model == 'gpt-4o-mini'
+        query:
+          combinator: and
+          rules:
+            - field: model
+              id: route-mini-model
+              operator: =
+              value: gpt-4o-mini
+        priority: 10
+    - id: route-vk-team-specific
+      name: VK specific fallback route
+      description: 'UI-friendly chained router: remap OpenAI mini traffic, then re-evaluate.'
+      mode: conditional
+      targets:
+        - provider: openai
+          model: gpt-4o-mini
+          provider_key_name: openai-limited-key
+          weight: 0.7
+          fallbacks:
+            - openai/gpt-4o-mini
+            - anthropic/claude-3-5-sonnet-latest
+        - provider: anthropic
+          model: claude-3-5-sonnet-latest
+          weight: 0.3
+          fallbacks:
+            - openai/gpt-4o-mini
+            - anthropic/claude-3-5-sonnet-latest
+      routing:
+        enabled: true
+        scope: virtual_key
+        scope_id: vk-routing-demo
+        cel_expression: model == 'gpt-4o-mini' && provider == 'openai'
+        query:
+          combinator: and
+          rules:
+            - field: model
+              id: route-mini-model-openai
+              operator: =
+              value: gpt-4o-mini
+            - field: provider
+              id: route-mini-provider-openai
+              operator: =
+              value: openai
+        priority: 1
+        chain: true
 
 # Keep pod-label delta to exercise StatefulSet template upgrades.
 podLabels:

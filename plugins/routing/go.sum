@@ -101,8 +101,6 @@ github.com/aws/aws-sdk-go-v2/service/sts v1.41.10 h1:p8ogvvLugcR/zLBXTXrTkj0RYBU
 github.com/aws/aws-sdk-go-v2/service/sts v1.41.10/go.mod h1:60dv0eZJfeVXfbT1tFJinbHrDfSJ2GZl4Q//OSSNAVw=
 github.com/aws/smithy-go v1.27.1 h1:4T340VFndXtADGF52gYa1POyL7s9E4Z1OeZ1hCscIw8=
 github.com/aws/smithy-go v1.27.1/go.mod h1:YE2RhdIuDbA5E5bTdciG9KrW3+TiEONeUWCqxX9i1Fc=
-github.com/blevesearch/go-porterstemmer v1.0.3 h1:GtmsqID0aZdCSNiY8SkuPJ12pD4jI+DdXTAn4YRcHCo=
-github.com/blevesearch/go-porterstemmer v1.0.3/go.mod h1:angGc5Ht+k2xhJdZi511LtmxuEf0OVpvUUNrwmM1P7M=
 github.com/bmatcuk/doublestar v1.1.1/go.mod h1:UD6OnuiIn0yFxxA2le/rnRU1G4RaI4UvFv1sNto9p6w=
 github.com/bsm/ginkgo/v2 v2.12.0 h1:Ny8MWAHyOepLGlLKYmXG4IEkioBysk6GpaRTLC8zwWs=
 github.com/bsm/ginkgo/v2 v2.12.0/go.mod h1:SwYbGRRDovPVboqFv0tPTcG1sN61LM1Z4ARdbAV9g4c=
@@ -271,12 +269,12 @@ github.com/mattn/go-isatty v0.0.24 h1:tGZZoVgT/KiqK1c8ocVLeDS8BSWMRd47J3Lbz7vsRe
 github.com/mattn/go-isatty v0.0.24/go.mod h1:nMCL3Zebbrt45jsMDgnfIwz6ydEQApk5oEI3HqDio6A=
 github.com/mattn/go-sqlite3 v1.14.32 h1:JD12Ag3oLy1zQA+BNn74xRgaBbdhbNIDYvQUEuuErjs=
 github.com/mattn/go-sqlite3 v1.14.32/go.mod h1:Uh1q+B4BYcTPb+yiD3kU8Ct7aC0hY9fxUwlHK0RXw+Y=
-github.com/maximhq/bifrost/core v1.19.0 h1:Q1TnYoWU1NHSjHtyVXzhsObN11rKyrd3fnecptI/Xzg=
-github.com/maximhq/bifrost/core v1.19.0/go.mod h1:IkN4Fm8IQn59RxZnnEPUwXONSECKxK/HWT3NbKIUXNs=
-github.com/maximhq/bifrost/framework v1.16.0 h1:WgamD15VyAnw5HwEmwHsY6Ko5JXbunxG4dIOC39a+MU=
-github.com/maximhq/bifrost/framework v1.16.0/go.mod h1:gnH1IHazt8tzC/a9tUMrEz+bnLvcNZokESmKp/OJApg=
-github.com/maximhq/bifrost/plugins/governance v1.12.6 h1:OVOhB4w6mL63fge5kprxQHBEMCZcyM6SgtTyiHm1cJY=
-github.com/maximhq/bifrost/plugins/governance v1.12.6/go.mod h1:+0K+SpGaLuu+6NEvz4i3QCLBl1BhHqIDklB3x7m0hjs=
+github.com/maximhq/bifrost/core v1.20.0 h1:7YlHMfhEQ85Isx6ibrBG92s4KuNkG8boJJNBnmOUnvE=
+github.com/maximhq/bifrost/core v1.20.0/go.mod h1:IkN4Fm8IQn59RxZnnEPUwXONSECKxK/HWT3NbKIUXNs=
+github.com/maximhq/bifrost/framework v1.17.0 h1:Cvh6UV68ZSHm9OoywOsAAcVJmN35OEMjcOt3FwY2gaw=
+github.com/maximhq/bifrost/framework v1.17.0/go.mod h1:yY5O5R15tjH7OWssiikpPEmYTd5Rm2A0sAlR0zGZv+A=
+github.com/maximhq/bifrost/plugins/governance v1.12.7 h1:U6H5+vOobrkRiSSxpa5Pg0t5/BM5Gp3z2i4SW7r5Grs=
+github.com/maximhq/bifrost/plugins/governance v1.12.7/go.mod h1:M64xEOZh7YzxlkLVzAg2T0gD+b+SGlG+9firKxBCKS4=
 github.com/maximhq/mcp-go v0.0.0-20261201222051-03f9d89f8289 h1:AB3XpkJpksJYqT5Ebc+WfFFM3xhMBPvM4wPnybjKsPc=
 github.com/maximhq/mcp-go v0.0.0-20261201222051-03f9d89f8289/go.mod h1:6L8eBboqlAMnYrvl8rpbUeV2qE/SJh52aVGrXIomVb0=
 github.com/molecule-man/go-brrr v1.0.1 h1:cEjgx8hgNw6UGdhQ94SPDbPkKuRbkUcxBO3IzbGpA/o=
