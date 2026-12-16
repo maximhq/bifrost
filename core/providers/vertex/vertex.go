@@ -377,6 +377,12 @@ func (provider *VertexProvider) listModelsByKey(ctx *schemas.BifrostContext, key
 	// No deployments configured - fetch from Model Garden API
 	host := getVertexAPIHost(region)
 
+	// Credentials without a project of their own (gcloud user login, direct workload identity) get a
+	// 403 on this project-less endpoint, so the key's project is sent as quota project only after one.
+	// Sending it up front would require serviceusage.services.use from service accounts that list today.
+	projectID := strings.TrimSpace(resolveVertexProjectID(ctx, key))
+	useQuotaProject := false
+
 	// Accumulate all publisher models from paginated requests
 	var allPublisherModels []VertexPublisherModel
 	var rawRequests []interface{}
@@ -420,6 +426,9 @@ func (provider *VertexProvider) listModelsByKey(ctx *schemas.BifrostContext, key
 			req.Header.SetContentType("application/json")
 			providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, nil)
 			req.Header.Set("Authorization", "Bearer "+token.AccessToken)
+			if useQuotaProject {
+				req.Header.Set("X-Goog-User-Project", projectID)
+			}
 
 			latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.client, req, resp)
 			if bifrostErr != nil {
@@ -437,6 +446,15 @@ func (provider *VertexProvider) listModelsByKey(ctx *schemas.BifrostContext, key
 
 			// Handle error response
 			if resp.StatusCode() != fasthttp.StatusOK {
+				// Retry the same page once with the quota project; google is listed first, so this
+				// settles it for the other publishers too.
+				if resp.StatusCode() == fasthttp.StatusForbidden && publisher == "google" && !useQuotaProject && projectID != "" {
+					wait()
+					fasthttp.ReleaseRequest(req)
+					fasthttp.ReleaseResponse(resp)
+					useQuotaProject = true
+					continue
+				}
 				if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
 					provider.removeVertexClient(key)
 				}
