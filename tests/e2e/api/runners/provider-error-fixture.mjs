@@ -65,6 +65,21 @@ behaviours["upstream-usage-truncated"] = () => ({ ...behaviours["upstream-ok"]()
 // upstream-cut starts answering as upstream-ok does and drops the connection partway: a stream gets its first
 // content chunk and then a closed socket, a non-streamed request a closed socket.
 behaviours["upstream-cut"] = () => ({ ...behaviours["upstream-ok"](), cut: true });
+// upstream-stall starts answering as upstream-ok does and then goes silent with the connection open: a
+// stream gets its first content chunk and nothing after it, a non-streamed request no answer at all.
+// The connection closes when the caller gives up, or after STALL_MS so a lost caller leaks nothing.
+behaviours["upstream-stall"] = () => ({ ...behaviours["upstream-ok"](), stall: true });
+const STALL_MS = 30000;
+// upstream-responses-tool-stall answers a streamed /v1/responses request with one complete function call
+// (list, arguments {}) and then goes silent with the connection open, before the response completes: a
+// turn whose tool call a safeguard review holds back, still waiting for its final message_delta.
+// upstream-image-error answers a streamed /v1/images/generations request with one partial image and then an
+// upstream error event; upstream-image-stall sends the partial image and then goes silent.
+const sse = (event, data) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+const partialImage = (model) => sse("image_generation.partial_image", {
+	type: "image_generation.partial_image", sequence_number: 0, partial_image_index: 0, b64_json: "iVBORw0KGgo=",
+	created_at: 1, size: "1024x1024", quality: "low", background: "opaque", output_format: "png",
+});
 
 // A streamed chat request (stream: true) that a behaviour answers with a completion gets the same
 // answer as server-sent chunks: the role, the content, the finish reason, the usage when
@@ -190,7 +205,7 @@ const server = http.createServer((req, res) => {
 		});
 		return;
 	}
-	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions" && path !== "/v1/messages" && path !== "/v1/embeddings" && path !== "/v1/decisions")) {
+	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions" && path !== "/v1/messages" && path !== "/v1/embeddings" && path !== "/v1/decisions" && path !== "/v1/images/generations")) {
 		return send(404, {}, errorBody("not found", "invalid_request_error", "not_found"));
 	}
 	const chunks = [];
@@ -328,6 +343,18 @@ const server = http.createServer((req, res) => {
 		if (path === "/v1/responses") {
 			// A Responses request whose model names an error behaviour gets that error; any other model gets the
 			// fixed reasoning response below.
+			if (name === "upstream-responses-tool-stall" && parsed.stream === true) {
+				const item = { id: "fc_fixture_1", type: "function_call", call_id: "call_fixture_1", name: "list" };
+				res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+				res.write([
+					sse("response.created", { type: "response.created", sequence_number: 0, response: { id: "resp_fixture_stall", object: "response", created_at: 1, status: "in_progress", model, output: [] } }),
+					sse("response.output_item.added", { type: "response.output_item.added", sequence_number: 1, output_index: 0, item: { ...item, status: "in_progress", arguments: "" } }),
+					sse("response.function_call_arguments.delta", { type: "response.function_call_arguments.delta", sequence_number: 2, item_id: item.id, output_index: 0, delta: "{}" }),
+					sse("response.function_call_arguments.done", { type: "response.function_call_arguments.done", sequence_number: 3, item_id: item.id, output_index: 0, arguments: "{}" }),
+					sse("response.output_item.done", { type: "response.output_item.done", sequence_number: 4, output_index: 0, item: { ...item, status: "completed", arguments: "{}" } }),
+				].join(""));
+				return setTimeout(() => req.socket.destroy(), STALL_MS);
+			}
 			const failing = Object.hasOwn(behaviours, name) ? behaviours[name]() : undefined;
 			if (failing && failing.status !== 200) {
 				return send(failing.status, failing.headers, failing.body);
@@ -339,20 +366,31 @@ const server = http.createServer((req, res) => {
 			const r = responsesFor(body, (k) => { hits[k] = (hits[k] || 0) + 1; });
 			return send(r.status, r.headers, r.body);
 		}
+		if (path === "/v1/images/generations") {
+			if (parsed.stream !== true || (name !== "upstream-image-error" && name !== "upstream-image-stall")) {
+				return send(404, {}, errorBody(`unknown fixture image model ${model}`, "invalid_request_error", "model_not_found"));
+			}
+			res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+			res.write(partialImage(model));
+			if (name === "upstream-image-stall") {
+				return setTimeout(() => req.socket.destroy(), STALL_MS);
+			}
+			return res.end(sse("error", { type: "error", error: { type: "server_error", code: "image_generation_failed", message: "image generation failed upstream" } }));
+		}
 		const behaviour = name === "azure-filtered" ? azureFiltered : Object.hasOwn(behaviours, name) ? behaviours[name] : undefined;
 		if (!behaviour) {
 			return send(404, {}, errorBody(`unknown fixture model ${model}`, "invalid_request_error", "model_not_found"));
 		}
 		const r = behaviour();
 		const answer = () => {
-			if (r.cut) {
+			if (r.cut || r.stall) {
 				if (parsed.stream !== true) {
-					return req.socket.destroy();
+					return r.cut ? req.socket.destroy() : setTimeout(() => req.socket.destroy(), STALL_MS);
 				}
 				const first = streamChunks(JSON.parse(r.body), false).split("\n\n").slice(0, 2).join("\n\n") + "\n\n";
 				res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
 				res.write(first);
-				return setTimeout(() => req.socket.destroy(), 100);
+				return setTimeout(() => req.socket.destroy(), r.cut ? 100 : STALL_MS);
 			}
 			if (r.truncateAfterUsage && parsed.stream === true) {
 				const completion = JSON.parse(r.body);

@@ -47,26 +47,64 @@ func serveStreamingResponseWithConfig(t *testing.T, config *lib.Config, chunks [
 // runs on the request context before the handler, e.g. to install a trace completer.
 func serveStreamingResponseWithSetup(t *testing.T, config *lib.Config, setup func(*fasthttp.RequestCtx), chunks []*schemas.BifrostStreamChunk) string {
 	t.Helper()
+	return serveStreamingResponseWithOptions(t, config, streamServeOptions{setup: setup, requestType: schemas.ChatCompletionStreamRequest}, chunks)
+}
+
+// streamServeOptions configures serveStreamingResponseWithOptions.
+type streamServeOptions struct {
+	// setup runs on the request context before the handler.
+	setup       func(*fasthttp.RequestCtx)
+	requestType schemas.RequestType
+	// deadline is the request context's deadline, as x-bf-request-timeout sets; zero for none.
+	deadline time.Time
+	// cutAtDeadline keeps the channel open after the chunks and closes it once the context
+	// is done, without a timeout chunk, as core's forwarding does when the deadline passes
+	// mid-stream. Otherwise the channel closes after the chunks: a completed stream.
+	cutAtDeadline bool
+	// postHook is published as the transport post-hook completer once the handler returns,
+	// as TransportInterceptorMiddleware does.
+	postHook func() ([]schemas.PluginLogEntry, error)
+}
+
+// serveStreamingResponseWithDeadline is serveStreamingResponseWithSetup for requestType with a
+// deadline on the request context that cuts the stream short when it passes.
+func serveStreamingResponseWithDeadline(t *testing.T, config *lib.Config, setup func(*fasthttp.RequestCtx), requestType schemas.RequestType, deadline time.Time, chunks []*schemas.BifrostStreamChunk) string {
+	t.Helper()
+	return serveStreamingResponseWithOptions(t, config, streamServeOptions{setup: setup, requestType: requestType, deadline: deadline, cutAtDeadline: true}, chunks)
+}
+
+func serveStreamingResponseWithOptions(t *testing.T, config *lib.Config, opts streamServeOptions, chunks []*schemas.BifrostStreamChunk) string {
+	t.Helper()
 
 	handler := func(reqCtx *fasthttp.RequestCtx) {
-		if setup != nil {
-			setup(reqCtx)
+		if opts.setup != nil {
+			opts.setup(reqCtx)
 		}
 		h := &CompletionHandler{config: config}
 
 		base, cancel := context.WithCancel(context.Background())
-		bifrostCtx := schemas.NewBifrostContext(base, schemas.NoDeadline)
+		bifrostCtx := schemas.NewBifrostContext(base, opts.deadline)
 
 		getStream := func() (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 			stream := make(chan *schemas.BifrostStreamChunk, len(chunks))
 			for _, chunk := range chunks {
 				stream <- chunk
 			}
-			close(stream)
+			if !opts.cutAtDeadline {
+				close(stream)
+				return stream, nil
+			}
+			go func() {
+				<-bifrostCtx.Done()
+				close(stream)
+			}()
 			return stream, nil
 		}
 
-		h.handleStreamingResponse(reqCtx, bifrostCtx, schemas.ChatCompletionStreamRequest, getStream, cancel)
+		h.handleStreamingResponse(reqCtx, bifrostCtx, opts.requestType, getStream, cancel)
+		if opts.postHook != nil {
+			reqCtx.UserValue(schemas.BifrostContextKeyTransportPostHookCompleter).(*atomic.Value).Store(opts.postHook)
+		}
 	}
 
 	serverConn, clientConn := net.Pipe()
@@ -176,6 +214,71 @@ func TestStreamingResponseSendsDoneOnCleanStream(t *testing.T) {
 
 	if !strings.Contains(body, "data: [DONE]") {
 		t.Errorf("expected [DONE] to terminate a clean stream, got:\n%s", body)
+	}
+}
+
+// x-bf-request-timeout passing after the first chunk: core's forwarding stops on the done
+// context and closes the channel without the provider's timeout chunk. The client must get a
+// request_timed_out error frame, not [DONE], so partial output does not look complete.
+func TestStreamingResponseDeadlineAfterFirstChunkEndsWithTimeoutError(t *testing.T) {
+	body := serveStreamingResponseWithDeadline(t, &lib.Config{}, nil, schemas.ChatCompletionStreamRequest, time.Now().Add(100*time.Millisecond), []*schemas.BifrostStreamChunk{
+		contentChunk("partial answer"),
+	})
+
+	if !strings.Contains(body, "partial answer") {
+		t.Errorf("expected the chunk sent before the deadline to reach the client, got:\n%s", body)
+	}
+	if !strings.Contains(body, string(schemas.RequestTimedOut)) || !strings.Contains(body, lib.StreamDeadlineMessage) {
+		t.Errorf("expected a request_timed_out error frame after the deadline, got:\n%s", body)
+	}
+	if strings.Contains(body, "data: [DONE]") {
+		t.Errorf("[DONE] must not end a stream cut short by the deadline, got:\n%s", body)
+	}
+	if strings.Contains(body, "event: ") {
+		t.Errorf("a chat completion timeout frame must stay an untyped data frame, got:\n%s", body)
+	}
+}
+
+// An image stream whose deadline passes before its first chunk still ends with a typed
+// `event: error` frame, as every other image stream error does: includeEventType is only set
+// by a chunk, so the request type decides here.
+func TestStreamingResponseImageDeadlineBeforeFirstChunkEndsWithTypedTimeoutError(t *testing.T) {
+	for _, requestType := range []schemas.RequestType{schemas.ImageGenerationStreamRequest, schemas.ImageEditStreamRequest} {
+		t.Run(string(requestType), func(t *testing.T) {
+			body := serveStreamingResponseWithDeadline(t, &lib.Config{}, nil, requestType, time.Now().Add(100*time.Millisecond), nil)
+
+			if !strings.Contains(body, "event: error\ndata: ") || !strings.Contains(body, lib.StreamDeadlineMessage) {
+				t.Errorf("expected a typed event: error frame carrying request_timed_out, got:\n%s", body)
+			}
+			if strings.Contains(body, "data: [DONE]") {
+				t.Errorf("[DONE] must not end an image stream cut by the deadline, got:\n%s", body)
+			}
+		})
+	}
+}
+
+// A stream that completed before the deadline must not gain a timeout frame because the
+// deadline then passed while the transport post-hook ran: the client already has the whole
+// output, so the stream ends on [DONE] with nothing after it.
+func TestStreamingResponseDeadlineDuringPostHookAfterCompletedStreamEndsWithDone(t *testing.T) {
+	deadline := time.Now().Add(300 * time.Millisecond)
+	body := serveStreamingResponseWithOptions(t, &lib.Config{}, streamServeOptions{
+		requestType: schemas.ChatCompletionStreamRequest,
+		deadline:    deadline,
+		postHook: func() ([]schemas.PluginLogEntry, error) {
+			time.Sleep(time.Until(deadline) + 50*time.Millisecond)
+			return nil, nil
+		},
+	}, []*schemas.BifrostStreamChunk{contentChunk("whole answer")})
+
+	if !strings.Contains(body, "whole answer") {
+		t.Errorf("expected the streamed chunk to reach the client, got:\n%s", body)
+	}
+	if strings.Contains(body, string(schemas.RequestTimedOut)) {
+		t.Errorf("a stream that completed before the deadline must not end with a timeout frame, got:\n%s", body)
+	}
+	if !strings.HasSuffix(strings.TrimRight(body, "\n"), "data: [DONE]") {
+		t.Errorf("expected [DONE] to end the completed stream, got:\n%s", body)
 	}
 }
 
