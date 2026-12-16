@@ -28804,17 +28804,24 @@ func TestIgnoreBudgetBusinessUnitIDs(t *testing.T) {
 	ignoreBudgetBusinessUnitIDs(&ConfigData{}, func(string, ...any) { t.Fatal("no warning without governance") })
 }
 
-// TestRefuseRemovedRoutingConfig pins the error for a config.json that declares what v3.0.0
+func routingConfigFile(t *testing.T, file string) map[string]any {
+	t.Helper()
+	var raw map[string]any
+	require.NoError(t, json.Unmarshal([]byte(file), &raw))
+	return raw
+}
+
+// TestValidateRoutingConfig pins the error for a config.json that declares what v3.0.0
 // removed: one sentence naming every removed key the file declares and every model router that sets
 // tier_boundaries, that routing rules are now model routers (with the config store they need when
 // the file turns it off), and the migration command for the file, quoted when the shell would split
 // the path. An empty routing_rules list and a null tier_boundaries declare nothing.
-func TestRefuseRemovedRoutingConfig(t *testing.T) {
+func TestValidateRoutingConfig(t *testing.T) {
 	rules := []configstoreTables.TableRoutingRule{{ID: "rr-1", Name: "alias", CelExpression: "true"}}
 	budgets := []configstoreTables.TableBudget{{ID: "b-1", MaxLimit: 10, ResetDuration: "1M"}}
 	refuse := func(file string, data *ConfigData, path string) string {
 		t.Helper()
-		err := refuseRemovedRoutingConfig([]byte(file), data, path)
+		err := validateRoutingConfig(routingConfigFile(t, file), data, path)
 		require.Error(t, err)
 		return err.Error()
 	}
@@ -28851,11 +28858,11 @@ func TestRefuseRemovedRoutingConfig(t *testing.T) {
 		`declares governance.routing_rules, governance.complexity_analyzer_config and tier_boundaries on model router "support", which`)
 
 	data = &ConfigData{Governance: &configstore.GovernanceConfig{RoutingRules: []configstoreTables.TableRoutingRule{}}}
-	require.NoError(t, refuseRemovedRoutingConfig([]byte(`{"model_routers":[{"id":"kept","tier_boundaries":null}]}`), data, "/srv/bifrost/config.json"), "an empty list and a null declare nothing")
+	require.NoError(t, validateRoutingConfig(routingConfigFile(t, `{"model_routers":[{"id":"kept","tier_boundaries":null}]}`), data, "/srv/bifrost/config.json"), "an empty list and a null declare nothing")
 	assert.Nil(t, data.Governance.RoutingRules)
 
-	require.NoError(t, refuseRemovedRoutingConfig([]byte(`{}`), nil, "/srv/bifrost/config.json"))
-	require.NoError(t, refuseRemovedRoutingConfig([]byte(`{}`), &ConfigData{}, "/srv/bifrost/config.json"))
+	require.NoError(t, validateRoutingConfig(nil, nil, "/srv/bifrost/config.json"))
+	require.NoError(t, validateRoutingConfig(nil, &ConfigData{}, "/srv/bifrost/config.json"))
 
 	// A path the shell would split is quoted, so the printed command runs as copied.
 	assert.Contains(t, refuse(`{}`, &ConfigData{Governance: &configstore.GovernanceConfig{RoutingRules: rules}}, "/srv/bifrost data/it's/config.json"),
@@ -29114,5 +29121,16 @@ func BenchmarkSafeguardNativeScoreEligibility(b *testing.B) {
 				cfg.SupportsClassifierScore(tc.provider, tc.model)
 			}
 		})
+	}
+}
+
+func TestValidateRoutingRoles(t *testing.T) {
+	for _, role := range []string{`{"entity_dac":{"RoutingRules":"team-data"}}`, `{"permissions":[{"resource":"RoutingRules","operation":"View"}]}`} {
+		file := `{"governance":{"roles":[` + role + `]}}`
+		err := validateRoutingConfig(routingConfigFile(t, file), &ConfigData{}, "config.json")
+		require.ErrorContains(t, err, "RoutingRules")
+		require.ErrorContains(t, err, "routers --config")
+		migrated := strings.ReplaceAll(file, "RoutingRules", "Routers")
+		require.NoError(t, validateRoutingConfig(routingConfigFile(t, migrated), &ConfigData{}, "config.json"))
 	}
 }

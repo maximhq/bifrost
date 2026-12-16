@@ -789,6 +789,8 @@
 			"sessionRouting": "会话路由",
 			"sessionRoutingHelp": "将每个请求的 prompt_cache_key 作为 session_id 发送给 Gemini 模型。Vertex 会将具有相同会话 ID 的请求路由到同一副本，以复用其隐式缓存。仅当 Google 已为此密钥所属项目启用会话路由时才开启。",
 			"cloudflareAccountIdHelp": "运行 Workers AI 的 Cloudflare 账户。",
+			"coreweaveForgeProject": "项目",
+			"coreweaveForgeProjectHelp": "<team>/<project> 格式的 CoreWeave 计费项目（作为 OpenAI-Project 请求头发送）。留空则计费到默认团队的 \"inference\" 项目。",
 			"oauthTab": "OAuth（签发令牌）",
 			"oauthHelp": "Bifrost 从令牌端点请求访问令牌，将其作为 bearer 令牌发送，按凭据缓存，并在令牌过期前刷新。适用于上游签发短期令牌而非静态密钥的情况。",
 			"oauthGrantType": "授权类型",

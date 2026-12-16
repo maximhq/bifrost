@@ -212,3 +212,30 @@ func TestYAMLDocumentKeepsTheRestOfAnInlineGovernance(t *testing.T) {
 	assert.Equal(t, map[string]any{"budgets": []any{map[string]any{"id": "b", "max_limit": 10, "reset_duration": "1M"}}}, values.Bifrost.Governance)
 	assert.Contains(t, out, "  client: {}\n")
 }
+
+func TestHelmRoleScopeAndComments(t *testing.T) {
+	in := `bifrost:
+  governance:
+    # Role for support
+    roles:
+      - name: support
+        entity_dac:
+          Routers: all-data
+          RoutingRules: team-data
+        permissions:
+          - resource: RoutingRules # Keep support access
+            operation: View
+          - resource: Routers
+            operation: View
+    routingRules: []
+`
+	doc, err := parseYAMLDocument([]byte(in))
+	require.NoError(t, err)
+	out, err := doc.apply(&plan{roles: planRoles(doc.decl.roles)})
+	require.NoError(t, err)
+	require.Equal(t, 1, strings.Count(string(out), "# Role for support"))
+	require.Contains(t, string(out), "Routers: team-data")
+	require.Contains(t, string(out), "resource: Routers # Keep support access")
+	require.Equal(t, 1, strings.Count(string(out), "operation: View"))
+	require.NotContains(t, string(out), "RoutingRules")
+}

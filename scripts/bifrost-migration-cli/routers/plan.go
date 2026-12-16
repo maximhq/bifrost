@@ -22,6 +22,7 @@ type document interface {
 
 // declared is what a file declares that the migration reads.
 type declared struct {
+	roles           []declaredRole
 	rulesKey        string // where the file keeps its routing rules, for the report
 	complexityKey   string // where it keeps the Complexity Router settings
 	routersKey      string // where it keeps model routers
@@ -65,6 +66,7 @@ type storedKey struct {
 
 // plan is what the migration does to a file.
 type plan struct {
+	roles          []roleEdit
 	routers        []configstore.ModelRouter // to add under the model routers, in order
 	moved          map[int]int               // index of a declared router -> the priority its routing moves to
 	tierBoundaries []int                     // indexes of the declared routers whose tier_boundaries is removed

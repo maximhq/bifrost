@@ -7430,7 +7430,7 @@
           "type": "string",
           "enum": ["global", "team", "customer", "virtual_key"],
           "default": "global",
-          "description": "Scope level. User-scoped routing can be set through the API only. Routing whose scope_id does not resolve is skipped at load with a warning."
+          "description": "Scope level. User-scoped routing can be set through the API only. If scope_id cannot be resolved when applying routing, the entire router entry is skipped with a warning. Any stored version stays in effect."
         },
         "scope_id": {
           "type": ["string", "null"],
@@ -9303,6 +9303,17 @@
             }
           },
           "required": ["account_id"],
+          "additionalProperties": false
+        },
+        "coreweave_forge_key_config": {
+          "type": "object",
+          "description": "Optional CoreWeave Forge key configuration.",
+          "properties": {
+            "project": {
+              "type": "string",
+              "description": "CoreWeave Forge billing project in <team>/<project> format sent as the OpenAI-Project header (optional)"
+            }
+          },
           "additionalProperties": false
         },
         "oauth_key_config": {
