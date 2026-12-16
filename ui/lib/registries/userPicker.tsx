@@ -1,7 +1,7 @@
 // Runtime registry for the governance user picker.
 //
 // OSS has no user directory, so the base build registers nothing and
-// consumers (pricing overrides, routing rules) hide their "User" scope
+// consumers (pricing overrides, model routers) hide their "User" scope
 // options. Downstream builds (enterprise) register a picker by importing
 // their registration module via the @enterprise alias; see
 // ui/app/_fallbacks/enterprise/lib/registrations/userPicker.ts for the
