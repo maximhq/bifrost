@@ -874,6 +874,7 @@ test.describe("Providers", () => {
       await providersPage.selectProvider("alchemy");
 
       const keyName = `Alchemy-Key-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const apiKey = "e2e-alchemy-api-key";
       createdKeys.push({ provider: "alchemy", keyName });
 
       await providersPage.dismissToasts();
@@ -881,7 +882,7 @@ test.describe("Providers", () => {
       await expect(providersPage.keyForm).toBeVisible();
 
       await page.getByLabel("Name").fill(keyName);
-      await page.getByLabel("API Key").fill("e2e-alchemy-api-key");
+      await page.getByLabel("API Key").fill(apiKey);
       await expect(page.getByTestId("api-keys-models-multiselect")).toBeVisible();
 
       // Model discovery runs on save and fails against a fake key; the key must still save.
@@ -893,11 +894,13 @@ test.describe("Providers", () => {
       const keysResponse = await page.request.get("/api/providers/alchemy/keys");
       expect(keysResponse.ok()).toBe(true);
       const provider = (await keysResponse.json()) as {
-        keys: { name: string; models?: string[] }[];
+        keys: { name: string; models?: string[]; value?: { value?: string } }[];
       };
       const saved = provider.keys.find((k) => k.name === keyName);
       expect(saved, "saved key must be listed").toBeTruthy();
       expect(saved?.models).toEqual(["*"]);
+      // The API masks key values: first four characters, 24 asterisks, last four.
+      expect(saved?.value?.value).toBe(`${apiKey.slice(0, 4)}${"*".repeat(24)}${apiKey.slice(-4)}`);
 
       await page.reload();
       await expect(providersPage.getProviderItem("alchemy")).toBeVisible({
