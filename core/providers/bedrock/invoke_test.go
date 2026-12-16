@@ -4824,6 +4824,7 @@ func TestInvokeDocumentCitations(t *testing.T) {
 		{name: "enabled", citations: `,"citations":{"enabled":true}`, want: "true"},
 		{name: "disabled", citations: `,"citations":{"enabled":false}`, want: "false"},
 		{name: "omitted"},
+		{name: "null", citations: `,"citations":null`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := `{"anthropic_version":"bedrock-2023-05-31","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"summarize"},{"type":"document","source":{"type":"text","media_type":"text/plain","data":"The report."}` + tc.citations + `}]}]}`

@@ -6172,7 +6172,12 @@ func bedrockDocumentToFileBlock(doc *BedrockDocumentSource) schemas.ResponsesMes
 			if doc.Format != "" {
 				textMediaType = fileType
 			}
-			textDataURL := fmt.Sprintf("data:%s;base64,%s", textMediaType, base64.StdEncoding.EncodeToString([]byte(*doc.Source.Text)))
+			// Encoded into one buffer: the text can be large.
+			prefix := "data:" + textMediaType + ";base64,"
+			buf := make([]byte, len(prefix)+base64.StdEncoding.EncodedLen(len(*doc.Source.Text)))
+			copy(buf, prefix)
+			base64.StdEncoding.Encode(buf[len(prefix):], []byte(*doc.Source.Text))
+			textDataURL := string(buf)
 			fileBlock.ResponsesInputMessageContentBlockFile.FileData = &textDataURL
 		} else if doc.Source.Bytes != nil {
 			// Base64 encoded bytes (PDF)

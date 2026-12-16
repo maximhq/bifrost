@@ -230,7 +230,7 @@ func (b *BedrockContentBlock) UnmarshalJSON(data []byte) error {
 		if err != nil {
 			return err
 		}
-		if len(aux.Citations) > 0 {
+		if len(aux.Citations) > 0 && string(aux.Citations) != "null" {
 			var citations BedrockCitationsConfig
 			if err := sonic.Unmarshal(aux.Citations, &citations); err != nil {
 				return err
