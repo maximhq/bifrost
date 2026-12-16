@@ -265,10 +265,12 @@ func TestNewUIHandler_DevModeUsesConfiguredUIPort(t *testing.T) {
 // (with ?mode=silent it is read and never answered, with ?mode=close the
 // connection is closed right after the 101), and any other request gets a 200
 // "page" on a keep-alive connection. It
-// returns the address and a counter of the upgrades it received.
-func startFakeUIDevServer(t *testing.T) (string, *atomic.Int32) {
+// returns the address, a counter of the upgrades it received and the Host
+// header of each upgrade.
+func startFakeUIDevServer(t *testing.T) (string, *atomic.Int32, chan string) {
 	t.Helper()
 	upgrades := &atomic.Int32{}
+	upgradeHosts := make(chan string, 16)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { ln.Close() })
@@ -288,6 +290,7 @@ func startFakeUIDevServer(t *testing.T) (string, *atomic.Int32) {
 					}
 					if strings.EqualFold(req.Header.Get("Upgrade"), "websocket") {
 						upgrades.Add(1)
+						upgradeHosts <- req.Host
 						io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
 						switch req.URL.Query().Get("mode") {
 						case "silent":
@@ -304,16 +307,23 @@ func startFakeUIDevServer(t *testing.T) (string, *atomic.Int32) {
 			}()
 		}
 	}()
-	return ln.Addr().String(), upgrades
+	return ln.Addr().String(), upgrades, upgradeHosts
 }
 
 // startDevDashboardProxy serves the UI handler's dev proxy on a loopback port,
 // in front of a fake dev server, and returns its address and the fake server's
 // upgrade counter. idle is the tunnel idle timeout.
 func startDevDashboardProxy(t *testing.T, idle time.Duration) (string, *atomic.Int32) {
+	addr, upgrades, _, _ := startDevDashboardProxyWithHosts(t, idle)
+	return addr, upgrades
+}
+
+// startDevDashboardProxyWithHosts is startDevDashboardProxy that also returns
+// the fake dev server's address and the Host header of each upgrade it got.
+func startDevDashboardProxyWithHosts(t *testing.T, idle time.Duration) (string, *atomic.Int32, string, chan string) {
 	t.Helper()
 	h := newUIHandler(t, nil, "")
-	devAddr, upgrades := startFakeUIDevServer(t)
+	devAddr, upgrades, upgradeHosts := startFakeUIDevServer(t)
 	h.uiDevAddr = devAddr
 	h.uiDevClient = &fasthttp.HostClient{Addr: devAddr, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
 	h.devTunnelIdleTimeout = idle
@@ -327,7 +337,7 @@ func startDevDashboardProxy(t *testing.T, idle time.Duration) (string, *atomic.I
 	}}
 	go server.Serve(ln)
 	t.Cleanup(func() { server.Shutdown() })
-	return ln.Addr().String(), upgrades
+	return ln.Addr().String(), upgrades, devAddr, upgradeHosts
 }
 
 // sendWebSocketUpgrade opens a connection to addr, sends a WebSocket upgrade
@@ -450,4 +460,19 @@ func TestServeDevDashboardClosesTheCallerWhenTheDevServerCloses(t *testing.T) {
 	_, err := br.ReadByte()
 	assert.ErrorIs(t, err, io.EOF)
 	assert.Less(t, time.Since(start), 2*time.Second)
+}
+
+// TestServeDevDashboardSendsTheDevServerHostOnUpgrades pins that a tunnelled
+// upgrade reaches the dev server with the dev server's own address as its Host,
+// as proxied page requests do, whatever Host the caller sent.
+func TestServeDevDashboardSendsTheDevServerHostOnUpgrades(t *testing.T) {
+	addr, _, devAddr, upgradeHosts := startDevDashboardProxyWithHosts(t, time.Minute)
+	_, _, resp := sendWebSocketUpgrade(t, addr, "/?token=abc", "vite-hmr")
+	require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+	select {
+	case host := <-upgradeHosts:
+		assert.Equal(t, devAddr, host)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the dev server received no upgrade")
+	}
 }

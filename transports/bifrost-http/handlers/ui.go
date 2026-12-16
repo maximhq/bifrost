@@ -360,6 +360,8 @@ func (h *UIHandler) tunnelDevWebSocket(ctx *fasthttp.RequestCtx) {
 	}
 	var req fasthttp.Request
 	ctx.Request.CopyTo(&req)
+	// WriteTo takes the Host from the parsed URI, so both have to name the dev server.
+	req.URI().SetHost(h.uiDevAddr)
 	req.Header.SetHost(h.uiDevAddr)
 	if err = upstream.SetWriteDeadline(time.Now().Add(5 * time.Second)); err == nil {
 		_, err = req.WriteTo(upstream)
