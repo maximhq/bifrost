@@ -1077,6 +1077,53 @@ func ignoreBudgetBusinessUnitIDs(configData *ConfigData, warn func(string, ...an
 	}
 }
 
+// lockNeverBudgetOverrides makes, with a warning, every cycles override on a config.json budget
+// that never resets last until removed.
+func lockNeverBudgetOverrides(configData *ConfigData, warn func(string, ...any)) {
+	if configData == nil || configData.Governance == nil {
+		return
+	}
+	drop := func(budget *configstoreTables.TableBudget) {
+		if budget.LockNeverOverride() {
+			warn("config.json sets a cycles override on budget %q, which never resets, so the override lasts until removed instead", budget.ID)
+		}
+	}
+	dropAll := func(budgets []configstoreTables.TableBudget) {
+		for i := range budgets {
+			drop(&budgets[i])
+		}
+	}
+	governance := configData.Governance
+	dropAll(governance.Budgets)
+	for i := range governance.VirtualKeys {
+		vk := &governance.VirtualKeys[i]
+		dropAll(vk.Budgets)
+		for j := range vk.ProviderConfigs {
+			dropAll(vk.ProviderConfigs[j].Budgets)
+			for k := range vk.ProviderConfigs[j].ModelBudgets {
+				dropAll(vk.ProviderConfigs[j].ModelBudgets[k].Budgets)
+			}
+		}
+	}
+	for i := range governance.Teams {
+		dropAll(governance.Teams[i].Budgets)
+	}
+	for i := range governance.Customers {
+		dropAll(governance.Customers[i].Budgets)
+	}
+	for i := range governance.ModelConfigs {
+		dropAll(governance.ModelConfigs[i].Budgets)
+		if governance.ModelConfigs[i].Budget != nil {
+			drop(governance.ModelConfigs[i].Budget)
+		}
+	}
+	for i := range governance.Providers {
+		if governance.Providers[i].Budget != nil {
+			drop(governance.Providers[i].Budget)
+		}
+	}
+}
+
 // promoteCalendarAligned ORs each child's legacy calendar_aligned input into
 // the owner's flag and clears the child field. Treats a nil child pointer as
 // "not set" — only explicit true contributes.
@@ -1245,6 +1292,7 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 		// predates the v1/v2 allow-list split.
 		promoteDeprecatedCalendarAligned(&configData)
 		ignoreBudgetBusinessUnitIDs(&configData, logger.Warn)
+		lockNeverBudgetOverrides(&configData, logger.Warn)
 		// If version is 1, apply v1.4.x compatibility: empty allow-list arrays mean "allow all"
 		if configData.Version == 1 {
 			logger.Info("config version 1 detected, applying v1.4.x compatibility semantics (empty arrays = allow all)")

@@ -646,6 +646,7 @@
 	},
 	"duration": {
 		"unknown": "알 수 없음",
+		"never": "없음",
 		"second_one": "{{count}}초",
 		"second_other": "{{count}}초",
 		"minute_one": "{{count}}분",

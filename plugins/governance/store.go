@@ -2441,7 +2441,7 @@ func (gs *LocalGovernanceStore) CheckRateLimit(ctx context.Context, entityWiseRa
 			// Check if rate limit needs reset (in-memory check)
 			// Track which limits are expired so we can skip only those specific checks
 			tokenLimitExpired := false
-			if rateLimit.TokenResetDuration != nil {
+			if rateLimit.TokenResetDuration != nil && !configstoreTables.IsNeverResetDuration(*rateLimit.TokenResetDuration) {
 				if duration, err := configstoreTables.ParseDuration(*rateLimit.TokenResetDuration); err == nil {
 					if time.Since(rateLimit.TokenLastReset) >= duration {
 						// Token rate limit expired but hasn't been reset yet - skip token check only
@@ -2450,7 +2450,7 @@ func (gs *LocalGovernanceStore) CheckRateLimit(ctx context.Context, entityWiseRa
 				}
 			}
 			requestLimitExpired := false
-			if rateLimit.RequestResetDuration != nil {
+			if rateLimit.RequestResetDuration != nil && !configstoreTables.IsNeverResetDuration(*rateLimit.RequestResetDuration) {
 				if duration, err := configstoreTables.ParseDuration(*rateLimit.RequestResetDuration); err == nil {
 					if time.Since(rateLimit.RequestLastReset) >= duration {
 						// Request rate limit expired but hasn't been reset yet - skip request check only
@@ -2471,23 +2471,15 @@ func (gs *LocalGovernanceStore) CheckRateLimit(ctx context.Context, entityWiseRa
 			// Token limits - check if total usage (local + remote baseline) exceeds limit
 			// Skip this check if token limit has expired
 			if !tokenLimitExpired && rateLimit.TokenMaxLimit != nil && rateLimit.TokenCurrentUsage+tokensBaseline >= *rateLimit.TokenMaxLimit {
-				duration := "unknown"
-				if rateLimit.TokenResetDuration != nil {
-					duration = *rateLimit.TokenResetDuration
-				}
-				violations = append(violations, fmt.Sprintf("token limit exceeded (%d/%d, resets every %s)",
-					rateLimit.TokenCurrentUsage+tokensBaseline, *rateLimit.TokenMaxLimit, duration))
+				violations = append(violations, fmt.Sprintf("token limit exceeded (%d/%d, %s)",
+					rateLimit.TokenCurrentUsage+tokensBaseline, *rateLimit.TokenMaxLimit, rateLimitResetCadence(rateLimit.TokenResetDuration)))
 			}
 
 			// Request limits - check if total usage (local + remote baseline) exceeds limit
 			// Skip this check if request limit has expired
 			if !sessionContinuation && !requestLimitExpired && rateLimit.RequestMaxLimit != nil && rateLimit.RequestCurrentUsage+requestsBaseline >= *rateLimit.RequestMaxLimit {
-				duration := "unknown"
-				if rateLimit.RequestResetDuration != nil {
-					duration = *rateLimit.RequestResetDuration
-				}
-				violations = append(violations, fmt.Sprintf("request limit exceeded (%d/%d, resets every %s)",
-					rateLimit.RequestCurrentUsage+requestsBaseline, *rateLimit.RequestMaxLimit, duration))
+				violations = append(violations, fmt.Sprintf("request limit exceeded (%d/%d, %s)",
+					rateLimit.RequestCurrentUsage+requestsBaseline, *rateLimit.RequestMaxLimit, rateLimitResetCadence(rateLimit.RequestResetDuration)))
 			}
 
 			if len(violations) > 0 {
@@ -2968,7 +2960,7 @@ func (gs *LocalGovernanceStore) GetCustomerName(ctx context.Context, customerID 
 // target makes an immediate re-evaluation return nil, so a target can never be
 // perpetually due (issue #4851 class).
 func (gs *LocalGovernanceStore) budgetResetTarget(budget *configstoreTables.TableBudget, now time.Time) *time.Time {
-	if budget == nil || budget.ResetDuration == "" {
+	if budget == nil || budget.ResetDuration == "" || configstoreTables.IsNeverResetDuration(budget.ResetDuration) {
 		return nil
 	}
 	// Sub-day durations have no calendar boundary; see rateLimitResetTarget.
@@ -3157,7 +3149,7 @@ func (gs *LocalGovernanceStore) ResetExpiredBudgetsInMemory(ctx context.Context,
 // matters; the two must stay in step because a rate limit and a budget on the
 // same owner are expected to roll over together.
 func (gs *LocalGovernanceStore) rateLimitResetTarget(resetDuration *string, calendarAligned bool, anchor, lastReset time.Time, now time.Time) *time.Time {
-	if resetDuration == nil {
+	if resetDuration == nil || configstoreTables.IsNeverResetDuration(*resetDuration) {
 		return nil
 	}
 	if calendarAligned && configstoreTables.IsCalendarAlignableDuration(*resetDuration) {
@@ -3186,6 +3178,17 @@ func (gs *LocalGovernanceStore) rateLimitResetTarget(resetDuration *string, cale
 		return &target
 	}
 	return nil
+}
+
+// rateLimitResetCadence describes when a rate-limit counter resets, for violation messages.
+func rateLimitResetCadence(duration *string) string {
+	if duration == nil {
+		return "resets every unknown"
+	}
+	if configstoreTables.IsNeverResetDuration(*duration) {
+		return "never resets"
+	}
+	return "resets every " + *duration
 }
 
 // rateLimitResetTargets returns reset targets for the token and request counters.
