@@ -254,8 +254,6 @@ func prepareGenAIInteractionsCreate(handlerStore lib.HandlerStore) PreRequestCal
 			bifrostCtx.SetValue(genAIInteractionsClientSearchNameKey, name)
 		}
 
-		headers := extractHeadersFromRequest(ctx)
-		schemas.ExtractAndSetUserAgentFromHeaders(headers, bifrostCtx)
 		forwardGenAIInteractionsHeaders(ctx, bifrostCtx)
 
 		if isGoogleInteractionsProvider(handlerStore, provider) {

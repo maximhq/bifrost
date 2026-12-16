@@ -3451,3 +3451,28 @@ func BenchmarkBuildBaseURL(b *testing.B) {
 		})
 	}
 }
+
+// Every route sets the caller's User-Agent under BifrostContextKeyUserAgent, so a plain /v1 request
+// carries it as an integration route does; a request without one leaves the key unset.
+func TestConvertToBifrostContext_SetsTheUserAgentOnEveryRoute(t *testing.T) {
+	for _, path := range []string{"/v1/chat/completions", "/v1/responses", "/openai/v1/chat/completions"} {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.SetRequestURI(path)
+		ctx.Request.Header.Set("User-Agent", "claude-cli/2.0.14 (external, cli)")
+
+		converted, cancel := ConvertToBifrostContext(ctx, testHandlerStore{})
+		if got, _ := converted.Value(schemas.BifrostContextKeyUserAgent).(string); got != "claude-cli/2.0.14 (external, cli)" {
+			t.Fatalf("%s: user agent = %q, want the request's", path, got)
+		}
+		cancel()
+	}
+
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetRequestURI("/v1/chat/completions")
+	ctx.Request.Header.Del("User-Agent")
+	converted, cancel := ConvertToBifrostContext(ctx, testHandlerStore{})
+	defer cancel()
+	if got, ok := converted.Value(schemas.BifrostContextKeyUserAgent).(string); ok {
+		t.Fatalf("a request without a User-Agent set the key to %q", got)
+	}
+}

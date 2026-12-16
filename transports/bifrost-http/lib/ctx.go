@@ -895,6 +895,7 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 		return true
 	})
 	bifrostCtx.SetValue(schemas.BifrostContextKeyRequestHeaders, allHeaders)
+	SetRequestUserAgent(bifrostCtx, allHeaders)
 
 	// Same order as enterprise audit logs: the forwarding headers first, then the TCP peer.
 	if store != nil && store.ShouldCaptureClientIP() {
@@ -1065,4 +1066,15 @@ func BuildHTTPResponseFromFastHTTP(ctx *fasthttp.RequestCtx) *schemas.HTTPRespon
 		resp.Headers[string(key)] = string(value)
 	}
 	return resp
+}
+
+// SetRequestUserAgent sets BifrostContextKeyUserAgent from a request's lowercased header map, so
+// every route carries the caller's User-Agent under the one key plugins and providers read to tell
+// client apps apart. A handler that builds its own context from the request calls it with the same
+// map it stores as BifrostContextKeyRequestHeaders. A route that knows its client better (Cursor's)
+// overwrites the key afterwards.
+func SetRequestUserAgent(bifrostCtx *schemas.BifrostContext, headers map[string]string) {
+	if userAgent := headers["user-agent"]; userAgent != "" {
+		bifrostCtx.SetValue(schemas.BifrostContextKeyUserAgent, userAgent)
+	}
 }

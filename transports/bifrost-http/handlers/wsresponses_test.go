@@ -263,6 +263,14 @@ func BenchmarkCreateBifrostContextFromHeaders(b *testing.B) {
 	}
 }
 
+func TestCreateBifrostContextFromHeaders_SetsTheUserAgent(t *testing.T) {
+	requestCtx := &fasthttp.RequestCtx{}
+	requestCtx.Request.Header.Set("User-Agent", "codex_cli_rs/0.50.0")
+	ctx, cancel := createBifrostContextFromHeaders(testWSHandlerStore{}, captureSessionHeaders(requestCtx))
+	defer cancel()
+	assert.Equal(t, "codex_cli_rs/0.50.0", ctx.Value(schemas.BifrostContextKeyUserAgent))
+}
+
 func TestCreateBifrostContextFromHeaders_EmptyBaggageSessionIDIgnored(t *testing.T) {
 	ctx, cancel := createBifrostContextFromHeaders(testWSHandlerStore{}, &sessionHeaders{
 		baggage: "session-id=   ",

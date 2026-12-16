@@ -277,6 +277,13 @@ func TestAgentGatewayGRPCAuthenticate(t *testing.T) {
 		require.Equal(t, codes.Unauthenticated, status.Code(err))
 	})
 
+	t.Run("the caller's user agent is set on the context", func(t *testing.T) {
+		authedCtx, cancel, err := newServer(false).authenticate(grpcTestContext(metadata.Pairs("user-agent", "claude-cli/2.0.14 (external, cli)")))
+		require.NoError(t, err)
+		defer cancel()
+		require.Equal(t, "claude-cli/2.0.14 (external, cli)", authedCtx.Value(schemas.BifrostContextKeyUserAgent))
+	})
+
 	t.Run("anonymous allowed while enforcement is off", func(t *testing.T) {
 		authedCtx, cancel, err := newServer(false).authenticate(grpcTestContext(metadata.MD{}))
 		require.NoError(t, err)

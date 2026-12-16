@@ -635,6 +635,7 @@ func TestAgentGatewaySelectedIdentityRemovalPreservesUnselectedHeaders(t *testin
 func TestBifrostIdentityContextIncludesRequestHeaders(t *testing.T) {
 	fastCtx := &fasthttp.RequestCtx{}
 	fastCtx.Request.Header.Set(schemas.HeaderGovernanceProjectID, "project-1")
+	fastCtx.Request.Header.Set("User-Agent", "claude-cli/2.0.14 (external, cli)")
 
 	bifrostCtx := bifrostIdentityContext(fastCtx, context.Background(), agentAuthenticationResult{})
 	defer bifrostCtx.Cancel()
@@ -642,6 +643,7 @@ func TestBifrostIdentityContextIncludesRequestHeaders(t *testing.T) {
 	headers, ok := bifrostCtx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string)
 	require.True(t, ok)
 	require.Equal(t, "project-1", headers[schemas.HeaderGovernanceProjectID])
+	require.Equal(t, "claude-cli/2.0.14 (external, cli)", bifrostCtx.Value(schemas.BifrostContextKeyUserAgent))
 }
 
 // grantPlugin is a stand-in for the governance plugin: an A2A plugin the test

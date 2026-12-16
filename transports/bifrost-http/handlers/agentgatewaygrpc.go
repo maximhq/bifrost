@@ -350,6 +350,7 @@ func (s *AgentGatewayGRPCServer) authenticate(ctx context.Context) (context.Cont
 		}
 	}
 	bifrostCtx.SetValue(schemas.BifrostContextKeyRequestHeaders, requestHeaders)
+	lib.SetRequestUserAgent(bifrostCtx, requestHeaders)
 	if acceptedCredential != nil {
 		bifrostCtx.SetValue(schemas.BifrostContextKeyAcceptedCredential, *acceptedCredential)
 	}
