@@ -789,6 +789,8 @@
 			"sessionRouting": "Session routing",
 			"sessionRoutingHelp": "Send each request's prompt_cache_key to Gemini models as session_id. Vertex routes requests with the same session ID to one replica, so they reuse its implicit cache. Enable only if Google has turned on session routing for this key's project.",
 			"cloudflareAccountIdHelp": "The Cloudflare account that runs Workers AI.",
+			"coreweaveForgeProject": "Project",
+			"coreweaveForgeProjectHelp": "CoreWeave billing project in <team>/<project> format (sent as the OpenAI-Project header). Leave blank to bill to your default team's \"inference\" project.",
 			"oauthTab": "OAuth (minted token)",
 			"oauthHelp": "Bifrost requests an access token from the token endpoint, sends it as the bearer, caches it per credential and refreshes it before it expires. Use this for upstreams that issue short-lived tokens instead of a static key.",
 			"oauthGrantType": "Grant Type",

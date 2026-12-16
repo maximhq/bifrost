@@ -618,7 +618,9 @@ function hasOtelCounterPoint(metrics, metricName, expectedValue, expectedProfile
 	return points.some(
 		(point) =>
 			point.asInt === expectedValue &&
-			point.attributes.get("bifrost.otel.profile_index") === expectedProfileIndex,
+			point.attributes.get("otel_profile_index") === expectedProfileIndex &&
+			typeof point.attributes.get("bifrost_instance_id") === "string" &&
+			point.attributes.get("bifrost_instance_id").length > 0,
 	);
 }
 

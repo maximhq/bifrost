@@ -61,13 +61,21 @@ func (r traceExportResult) diagnostic() string {
 	if strings.ContainsAny(r.endpoint, "?@") {
 		if endpoint, err := url.Parse(r.endpoint); err == nil {
 			if endpoint.User != nil {
+				username := endpoint.User.Username()
 				password, _ := endpoint.User.Password()
+				if password == "" {
+					recordSecret(username)
+					recordSecret(url.QueryEscape(username))
+					if encodedUsername, _, _ := strings.Cut(endpoint.User.String(), ":"); encodedUsername != "" {
+						recordSecret(encodedUsername)
+					}
+				}
 				recordSecret(password)
 				recordSecret(url.QueryEscape(password))
 				if _, encodedPassword, ok := strings.Cut(endpoint.User.String(), ":"); ok {
 					recordSecret(encodedPassword)
 				}
-				recordSecret(base64.StdEncoding.EncodeToString([]byte(endpoint.User.Username() + ":" + password)))
+				recordSecret(base64.StdEncoding.EncodeToString([]byte(username + ":" + password)))
 			}
 			for _, pair := range strings.Split(endpoint.RawQuery, "&") {
 				if _, value, ok := strings.Cut(pair, "="); ok {

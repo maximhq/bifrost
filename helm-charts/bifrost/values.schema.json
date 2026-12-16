@@ -7216,6 +7216,24 @@
           "type": "string",
           "description": "What the router is for."
         },
+        "migration": {
+          "type": "object",
+          "description": "Written by the v3 migration CLI. Keep these values when copying the generated router.",
+          "additionalProperties": false,
+          "properties": {
+            "previous_priority": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Original file priority used to recognize an automatic priority move and preserve dashboard edits."
+            },
+            "chain_group": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "description": "The first router ID of a split chained rule. All pieces fire at most once together per request."
+            }
+          }
+        },
         "mode": {
           "type": "string",
           "enum": ["classifier", "conditional"],
@@ -7430,7 +7448,7 @@
           "type": "string",
           "enum": ["global", "team", "customer", "virtual_key"],
           "default": "global",
-          "description": "Scope level. User-scoped routing can be set through the API only. Routing whose scope_id does not resolve is skipped at load with a warning."
+          "description": "Scope level. User-scoped routing can be set through the API only. If scope_id cannot be resolved when applying routing, the entire router entry is skipped with a warning. Any stored version stays in effect."
         },
         "scope_id": {
           "type": ["string", "null"],
@@ -9303,6 +9321,17 @@
             }
           },
           "required": ["account_id"],
+          "additionalProperties": false
+        },
+        "coreweave_forge_key_config": {
+          "type": "object",
+          "description": "Optional CoreWeave Forge key configuration.",
+          "properties": {
+            "project": {
+              "type": "string",
+              "description": "CoreWeave Forge billing project in <team>/<project> format sent as the OpenAI-Project header (optional)"
+            }
+          },
           "additionalProperties": false
         },
         "oauth_key_config": {

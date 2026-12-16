@@ -3,6 +3,7 @@ package otel
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"slices"
@@ -36,6 +37,8 @@ type MetricsConfig struct {
 	TLSCACert    string
 	Insecure     bool // Skip TLS when true; ignored if TLSCACert is set
 	PushInterval int  // in seconds
+	// ExportTimeout bounds an HTTP metrics export including retries; zero uses the default.
+	ExportTimeout time.Duration
 
 	VirtualKeyLabels bool // keep virtual_key_id and virtual_key_name on the metrics
 	UserLabels       bool // keep user_id and user_name on the metrics
@@ -256,10 +259,12 @@ func NewMetricsExporter(ctx context.Context, config *MetricsConfig) (*MetricsExp
 
 	// Create exporter based on protocol
 	var exporter sdkmetric.Exporter
+	readerOpts := []sdkmetric.PeriodicReaderOption{sdkmetric.WithInterval(time.Duration(config.PushInterval) * time.Second)}
 	if config.Protocol == ProtocolGRPC {
 		exporter, err = createGRPCExporter(ctx, config)
 	} else {
 		exporter, err = createHTTPExporter(ctx, config)
+		readerOpts = append(readerOpts, sdkmetric.WithTimeout(httpMetricsExportTimeout(config)))
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to create exporter: %w", err)
@@ -268,12 +273,7 @@ func NewMetricsExporter(ctx context.Context, config *MetricsConfig) (*MetricsExp
 	// Create meter provider with periodic reader
 	provider := sdkmetric.NewMeterProvider(
 		sdkmetric.WithResource(res),
-		sdkmetric.WithReader(
-			sdkmetric.NewPeriodicReader(
-				&overflowWarner{Exporter: exporter, serviceName: config.ServiceName},
-				sdkmetric.WithInterval(time.Duration(config.PushInterval)*time.Second),
-			),
-		),
+		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(&overflowWarner{Exporter: exporter, serviceName: config.ServiceName}, readerOpts...)),
 	)
 
 	// Set as global provider
@@ -296,6 +296,33 @@ func NewMetricsExporter(ctx context.Context, config *MetricsConfig) (*MetricsExp
 	m.initMetrics()
 
 	return m, nil
+}
+
+// defaultMetricsExportTimeout bounds an HTTP metrics export when export_timeout is unset.
+// It matches the OTLP SDK default, which stops applying once WithHTTPClient supplies the client.
+const defaultMetricsExportTimeout = 10 * time.Second
+
+func httpMetricsExportTimeout(config *MetricsConfig) time.Duration {
+	if config.ExportTimeout > 0 {
+		return config.ExportTimeout
+	}
+	return defaultMetricsExportTimeout
+}
+
+// boundedHTTPMetricsExporter caps direct exports and shutdown flushes even when
+// the reader is not supplying the export deadline. Client.Timeout only caps an attempt.
+type boundedHTTPMetricsExporter struct {
+	sdkmetric.Exporter
+	timeout time.Duration
+}
+
+func (e boundedHTTPMetricsExporter) Export(ctx context.Context, data *metricdata.ResourceMetrics) error {
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= e.timeout {
+		return e.Exporter.Export(ctx, data)
+	}
+	ctx, cancel := context.WithTimeout(ctx, e.timeout)
+	defer cancel()
+	return e.Exporter.Export(ctx, data)
 }
 
 // registerTraceExportMetrics observes the existing per-target totals without adding
@@ -331,27 +358,42 @@ func (m *MetricsExporter) registerTraceExportMetrics(target *otelTarget, profile
 }
 
 func createHTTPExporter(ctx context.Context, config *MetricsConfig) (sdkmetric.Exporter, error) {
-	opts := []otlpmetrichttp.Option{
-		otlpmetrichttp.WithEndpointURL(config.Endpoint),
-		// The global proxy when it is enabled for API traffic, else the environment.
-		otlpmetrichttp.WithProxy(network.DefaultProxyFunc(network.ClientPurposeAPI)),
+	client, err := newMetricsHTTPClient(config)
+	if err != nil {
+		return nil, err
 	}
 
+	opts := []otlpmetrichttp.Option{
+		otlpmetrichttp.WithEndpointURL(config.Endpoint),
+		otlpmetrichttp.WithHTTPClient(client),
+	}
 	if len(config.Headers) > 0 {
 		opts = append(opts, otlpmetrichttp.WithHeaders(config.Headers))
 	}
 
+	exporter, err := otlpmetrichttp.New(ctx, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return boundedHTTPMetricsExporter{Exporter: exporter, timeout: client.Timeout}, nil
+}
+
+func newMetricsHTTPClient(config *MetricsConfig) (*http.Client, error) {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// The global proxy when it is enabled for API traffic, else the environment.
+	transport.Proxy = network.DefaultProxyFunc(network.ClientPurposeAPI)
+
 	// The endpoint scheme decides the transport, so Insecure only relaxes certificate
-	// verification. The SDK rejects a TLS config on a plaintext endpoint.
+	// verification.
 	if u, err := url.Parse(config.Endpoint); err == nil && u.Scheme == "https" {
 		tlsConfig, err := buildTLSConfig(config.TLSCACert, config.Insecure)
 		if err != nil {
 			return nil, err
 		}
-		opts = append(opts, otlpmetrichttp.WithTLSClientConfig(tlsConfig))
+		transport.TLSClientConfig = tlsConfig
 	}
 
-	return otlpmetrichttp.New(ctx, opts...)
+	return newExportClient(transport, httpMetricsExportTimeout(config)), nil
 }
 
 func createGRPCExporter(ctx context.Context, config *MetricsConfig) (sdkmetric.Exporter, error) {
@@ -614,7 +656,10 @@ func (m *MetricsExporter) Shutdown(ctx context.Context) error {
 }
 
 func (m *MetricsExporter) recordTraceRejection(ctx context.Context, rejected int64, profileIndex int) {
-	profile := metric.WithAttributes(attribute.Int("bifrost.otel.profile_index", profileIndex))
+	profile := metric.WithAttributes(
+		attribute.Int("otel_profile_index", profileIndex),
+		attribute.String("bifrost_instance_id", serviceInstanceID),
+	)
 	m.traceRejectedSpansTotal.Add(ctx, rejected, profile)
 	m.tracePartialExportsTotal.Add(ctx, 1, profile)
 }

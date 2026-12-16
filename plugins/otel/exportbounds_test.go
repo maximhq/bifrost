@@ -541,8 +541,11 @@ func TestInjectObservesPartialSuccess(t *testing.T) {
 				for _, instrument := range scope.Metrics {
 					if sum, ok := instrument.Data.(metricdata.Sum[int64]); ok {
 						for _, point := range sum.DataPoints {
-							if index, ok := point.Attributes.Value(attribute.Key("bifrost.otel.profile_index")); ok {
+							if index, ok := point.Attributes.Value(attribute.Key("otel_profile_index")); ok {
 								require.EqualValues(t, 3, index.AsInt64())
+								instanceID, hasInstance := point.Attributes.Value(attribute.Key("bifrost_instance_id"))
+								require.True(t, hasInstance)
+								require.Equal(t, serviceInstanceID, instanceID.AsString())
 								counters[instrument.Name] = point.Value
 							}
 						}
@@ -800,17 +803,24 @@ func TestHTTPPartialSuccessDiagnosticRedactsEndpointCredentials(t *testing.T) {
 }
 
 func TestHTTPDiagnosticRedactsRawQueryAndUsernameOnlyCredentials(t *testing.T) {
+	oldLogger := logger
 	logger = bifrost.NewDefaultLogger(schemas.LogLevelInfo)
-	for _, tc := range []struct{ name, suffix, echo string }{
-		{"username_only", "", base64.StdEncoding.EncodeToString([]byte("fixture-token:"))},
-		{"raw_query", "?credential=fixture%20query%2fvalue", "fixture%20query%2fvalue"},
+	t.Cleanup(func() { logger = oldLogger })
+	const rawToken = "fixture/token+secret"
+	for _, tc := range []struct {
+		name, username, suffix, echo string
+	}{
+		{"username_only_basic", "fixture-token", "", base64.StdEncoding.EncodeToString([]byte("fixture-token:"))},
+		{"username_only_raw", "fixture-token", "", "fixture-token"},
+		{"username_only_escaped", rawToken, "", strings.Join([]string{rawToken, url.QueryEscape(rawToken), url.User(rawToken).String()}, " ")},
+		{"raw_query", "", "?credential=fixture%20query%2fvalue", "fixture%20query%2fvalue"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-				if tc.name == "username_only" {
+				if tc.username != "" {
 					username, password, ok := req.BasicAuth()
 					require.True(t, ok)
-					require.Equal(t, "fixture-token", username)
+					require.Equal(t, tc.username, username)
 					require.Empty(t, password)
 				}
 				body, err := proto.Marshal(&collectorpb.ExportTraceServiceResponse{PartialSuccess: &collectorpb.ExportTracePartialSuccess{RejectedSpans: 1, ErrorMessage: "collector echoed " + tc.echo}})
@@ -819,10 +829,10 @@ func TestHTTPDiagnosticRedactsRawQueryAndUsernameOnlyCredentials(t *testing.T) {
 			}))
 			defer collector.Close()
 			endpoint := collector.URL + tc.suffix
-			if tc.name == "username_only" {
+			if tc.username != "" {
 				u, err := url.Parse(endpoint)
 				require.NoError(t, err)
-				u.User = url.User("fixture-token")
+				u.User = url.User(tc.username)
 				endpoint = u.String()
 			}
 			client, err := NewOtelClientHTTP(endpoint, nil, "", false, time.Second)
@@ -830,7 +840,12 @@ func TestHTTPDiagnosticRedactsRawQueryAndUsernameOnlyCredentials(t *testing.T) {
 			defer client.Close()
 			result, err := client.emit(context.Background(), nil)
 			require.NoError(t, err)
-			require.Equal(t, "collector echoed [redacted]", result.diagnostic())
+			got := result.diagnostic()
+			if tc.name == "username_only_escaped" {
+				require.Equal(t, "collector echoed [redacted] [redacted] [redacted]", got)
+			} else {
+				require.Equal(t, "collector echoed [redacted]", got)
+			}
 		})
 	}
 }
