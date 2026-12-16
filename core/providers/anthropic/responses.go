@@ -9,6 +9,7 @@ import (
 	"hash"
 	"maps"
 	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -219,8 +220,11 @@ type anthropicToResponsesStreamState struct {
 	// converter-built, so consuming the index would skip a number.
 	passthrough bool
 
-	pendingHostedToolSearches []hostedToolSearchCall // hosted tool_search_calls awaiting their outputs, oldest first
-	emittedToolUse            bool                   // a tool_use block went out, so an unspecified stop reason is tool_use
+	pendingHostedToolSearches []hostedToolSearchCall                    // hosted tool_search_calls awaiting their outputs, oldest first
+	heldSignature             []*schemas.BifrostResponsesStreamResponse // current redacted item's added/done pair
+	signatureRunID            *byte                                     // unique per converter, allocated only for consecutive signatures
+	emittedText               bool                                      // a text delta reached the client
+	emittedToolUse            bool                                      // a tool_use block went out, so an unspecified stop reason is tool_use
 
 	// codeExecToolNameByItem remembers each code_interpreter_call's Anthropic
 	// sub-tool name (captured at output_item.added) so the code block's input can be
@@ -295,6 +299,63 @@ func (s *anthropicToResponsesStreamState) recordEmittedText(blockIndex int, text
 	progress.emittedBytes += len(text)
 }
 
+// Keep longer runs outside the request context. Each converter owns its entry
+// until the next content or terminal event. Cleanup also covers abandoned streams.
+var signatureRuns sync.Map // *byte -> []*schemas.BifrostResponsesStreamResponse
+
+func (s *anthropicToResponsesStreamState) holdPreviousSignature() {
+	if s.signatureRunID == nil {
+		s.signatureRunID = new(byte)
+		runtime.AddCleanup(s, func(id *byte) { signatureRuns.Delete(id) }, s.signatureRunID)
+	}
+	previous, _ := signatureRuns.Load(s.signatureRunID)
+	run, _ := previous.([]*schemas.BifrostResponsesStreamResponse)
+	signatureRuns.Store(s.signatureRunID, append(run, s.heldSignature...))
+}
+
+// Keep consecutive redacted items following text until more content confirms
+// they belong in the answer. A terminal event drops the entire suffix (#5820).
+func (s *anthropicToResponsesStreamState) holdTrailingSignature(resp *schemas.BifrostResponsesStreamResponse) ([]*schemas.BifrostResponsesStreamResponse, bool) {
+	if s.passthrough {
+		return nil, false
+	}
+	switch resp.Type {
+	case schemas.ResponsesStreamResponseTypePing, "message_delta", schemas.ResponsesStreamResponseTypeSafeguardsUpdate,
+		schemas.ResponsesStreamResponseTypeCreated, schemas.ResponsesStreamResponseTypeInProgress, schemas.ResponsesStreamResponseTypeQueued:
+		return nil, false
+	case schemas.ResponsesStreamResponseTypeOutputItemAdded:
+		if encrypted, hasSummary := reasoningPayloadAndSummary(resp.Item); s.emittedText &&
+			isReasoningItem(resp.Item) && encrypted != "" && !hasSummary {
+			if len(s.heldSignature) > 0 {
+				s.holdPreviousSignature()
+			}
+			s.heldSignature = make([]*schemas.BifrostResponsesStreamResponse, 1, 2)
+			s.heldSignature[0] = resp
+			return nil, true
+		}
+	case schemas.ResponsesStreamResponseTypeOutputItemDone:
+		if len(s.heldSignature) == 1 && reverseStreamItemKey(resp) == reverseStreamItemKey(s.heldSignature[0]) {
+			s.heldSignature = append(s.heldSignature, resp)
+			return nil, true
+		}
+	case schemas.ResponsesStreamResponseTypeCompleted, schemas.ResponsesStreamResponseTypeIncomplete,
+		schemas.ResponsesStreamResponseTypeFailed, schemas.ResponsesStreamResponseTypeError:
+		if s.signatureRunID != nil {
+			signatureRuns.Delete(s.signatureRunID)
+		}
+		s.heldSignature = nil
+		return nil, false
+	}
+	released := s.heldSignature
+	if len(released) > 0 && s.signatureRunID != nil {
+		if previous, ok := signatureRuns.LoadAndDelete(s.signatureRunID); ok {
+			released = append(previous.([]*schemas.BifrostResponsesStreamResponse), released...)
+		}
+	}
+	s.heldSignature = nil
+	return released, false
+}
+
 // recordEmittedTextEvents tracks only text deltas that survived protocol
 // validation and will reach the normalized client. Raw passthrough frames remain
 // authoritative, so the converter must neither track nor later supplement them.
@@ -308,6 +369,7 @@ func (s *anthropicToResponsesStreamState) recordEmittedTextEvents(events []*Anth
 			continue
 		}
 		s.recordEmittedText(*event.Index, *event.Delta.Text)
+		s.emittedText = s.emittedText || *event.Delta.Text != ""
 	}
 }
 
@@ -3521,6 +3583,24 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 // what the others opened, which is how a reasoning block opened as redacted_thinking
 // and a tool call opened as thinking both reached clients and aborted their turns.
 func ToAnthropicResponsesStreamResponse(ctx *schemas.BifrostContext, bifrostResp *schemas.BifrostResponsesStreamResponse) []*AnthropicStreamEvent {
+	var state *anthropicToResponsesStreamState
+	var released []*schemas.BifrostResponsesStreamResponse
+	if ctx != nil {
+		state = getOrCreateAnthropicToResponsesStreamState(ctx)
+	}
+	if state != nil && bifrostResp != nil {
+		var held bool
+		if released, held = state.holdTrailingSignature(bifrostResp); held {
+			return nil
+		}
+	}
+	// Record each released block before converting the next event. A late summary
+	// needs the redacted block's type to reopen it as thinking.
+	var prior []*AnthropicStreamEvent
+	for _, resp := range released {
+		frames := toAnthropicResponsesStreamEvents(ctx, resp)
+		prior = append(prior, enforceStreamBlockTypes(state, frames)...)
+	}
 	events := toAnthropicResponsesStreamEvents(ctx, bifrostResp)
 	// Restore safeguard_results (Claude Code auto-mode classifier) captured from
 	// the upstream event onto the first re-rendered frame, so re-rendering does
@@ -3528,11 +3608,16 @@ func ToAnthropicResponsesStreamResponse(ctx *schemas.BifrostContext, bifrostResp
 	if len(events) > 0 && events[0] != nil && bifrostResp != nil && len(bifrostResp.SafeguardResults) > 0 {
 		events[0].SafeguardResults = bifrostResp.SafeguardResults
 	}
-	if len(events) == 0 || ctx == nil {
+	if state == nil {
 		return events
 	}
-	state := getOrCreateAnthropicToResponsesStreamState(ctx)
 	events = enforceStreamBlockTypes(state, events)
+	if len(prior) > 0 {
+		events = append(prior, events...)
+	}
+	if len(events) == 0 {
+		return events
+	}
 	state.recordEmittedTextEvents(events)
 	// The terminal frame is the last one that can carry usage worth reshaping, so
 	// the prompt-usage readings are released once it has been rendered -- here,
