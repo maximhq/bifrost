@@ -45,7 +45,7 @@ const geminiNullPartStream = [
 ];
 // A Gemini request sent with the Priority PayGo header is answered as served on Priority, so a case can
 // read the served tier back. THROTTLED_MODEL stands for a model whose Standard pool is exhausted: it
-// answers 429 RESOURCE_EXHAUSTED unless the request asks for Priority, which is what a routing-rule
+// answers 429 RESOURCE_EXHAUSTED unless the request asks for Priority, which is what a model router's
 // fallback to a priority alias has to produce.
 const THROTTLED_MODEL = "gemini-4-carbon";
 const geminiPriorityBody = JSON.stringify({
@@ -146,7 +146,7 @@ const regions = {
 	"vertex-us-central1-pinned": { region: "us-central1", force_single_region: true },
 };
 // Keys scoped to gemini-4 models, which no other case uses: one carries a key-level tier, and a
-// standard/priority pair backs the routing rule below, whose fallback moves a throttled
+// standard/priority pair backs the model router below, whose fallback moves a throttled
 // gemini-4-carbon request to the priority alias.
 const tierKeys = {
 	"vertex-us-tiered": { models: ["gemini-4-argon"], service_tier: "priority" },
@@ -179,23 +179,21 @@ const config = {
 				vertex_key_config: { project_id: "fixture-project", region: "us", auth_credentials: serviceAccount },
 			}))),
 			// The customer's retry budget: a throttled Standard request is retried this many times before
-			// its routing-rule fallback runs. Backoff stays short so a run is quick; only THROTTLED_MODEL is retried.
+			// its model router fallback runs. Backoff stays short so a run is quick; only THROTTLED_MODEL is retried.
 			network_config: { max_retries: 10, retry_backoff_initial: 10, retry_backoff_max: 50, default_request_timeout_in_seconds: 15 },
 			proxy_config: { type: "http", url: `http://127.0.0.1:${port}`, ca_cert_pem: proxy.caPem },
 		},
 	},
-	// The routing rule needs the governance section, which would otherwise require a virtual key on every request.
+	// The fixture's requests carry no virtual key.
 	client: { enforce_auth_on_inference: false },
-	governance: {
-		routing_rules: [{
-			name: "carbon-priority-overflow",
-			cel_expression: `model == "${THROTTLED_MODEL}"`,
-			targets: [{ provider: "vertex", model: THROTTLED_MODEL, provider_key_name: "vertex-us-carbon-standard", weight: 1 }],
-			fallbacks: [{ provider: "vertex", model: `${THROTTLED_MODEL}-priority`, provider_key_name: "vertex-us-carbon-priority" }],
-			scope: "global",
-			priority: 0,
-		}],
-	},
+	model_routers: [{
+		id: "carbon-priority-overflow",
+		name: "carbon-priority-overflow",
+		mode: "conditional",
+		targets: [{ provider: "vertex", model: THROTTLED_MODEL, provider_key_name: "vertex-us-carbon-standard", weight: 1 }],
+		fallbacks: [{ provider: "vertex", model: `${THROTTLED_MODEL}-priority`, provider_key_name: "vertex-us-carbon-priority" }],
+		routing: { enabled: true, scope: "global", priority: 0, cel_expression: `model == "${THROTTLED_MODEL}"` },
+	}],
 };
 fs.mkdirSync(appDir, { recursive: true });
 fs.writeFileSync(path.join(appDir, "config.json"), JSON.stringify(config, null, 2));
