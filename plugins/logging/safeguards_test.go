@@ -17,6 +17,11 @@ func TestSafeguardNativeVerdictCategories(t *testing.T) {
 	if !ok || !reflect.DeepEqual(out, map[string]string{"a": "flagged", "b": "not_flagged", "c": "unavailable", "d": "unavailable"}) {
 		t.Fatalf("unexpected logged verdicts: %v", out)
 	}
+	// An empty event-level list must not hide the completed response's verdicts.
+	completed := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{SafeguardResults: json.RawMessage(`[]`), Response: &schemas.BifrostResponsesResponse{SafeguardResults: raw}}}
+	if out, _ := nativeSafeguardOutcomes(completed); len(out) != 4 {
+		t.Fatalf("verdicts hidden by an empty event-level list: %v", out)
+	}
 }
 
 // TestSafeguardHeldRowSurvivesCleanup verifies a generation row waiting on gateway
@@ -108,6 +113,28 @@ func TestSafeguardPresenceIsLogged(t *testing.T) {
 		},
 		{name: "stream results on the completed event", req: responsesReq(schemas.ResponsesStreamRequest), sentUpstream: true, final: completed(results), rcvd: true},
 		{name: "stream without results", req: responsesReq(schemas.ResponsesStreamRequest), sentUpstream: true, chunks: []*schemas.BifrostResponse{streamEvent(schemas.ResponsesStreamResponseTypeOutputTextDelta, nil)}, final: completed(nil)},
+		// With the dangerous-tool-use beta header but no safeguards upstream, Anthropic answers a tool call with [].
+		{name: "unary empty results list without safeguards upstream leaves the column empty", req: responsesReq(schemas.ResponsesRequest), final: unary(json.RawMessage(`[]`)), wantNoColumn: true},
+		{
+			name:         "stream empty results list without safeguards upstream leaves the column empty",
+			req:          responsesReq(schemas.ResponsesStreamRequest),
+			chunks:       []*schemas.BifrostResponse{streamEvent(schemas.ResponsesStreamResponseTypeSafeguardsUpdate, json.RawMessage(`[]`))},
+			final:        completed(json.RawMessage(`[]`)),
+			wantNoColumn: true,
+		},
+		{name: "unary empty results list with safeguards upstream is not counted as received", req: responsesReq(schemas.ResponsesRequest), sentUpstream: true, final: unary(json.RawMessage(`[ ]`))},
+		{
+			name:         "stream completed event with an empty event-level list still counts the nested results",
+			req:          responsesReq(schemas.ResponsesStreamRequest),
+			sentUpstream: true,
+			final: &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Type:             schemas.ResponsesStreamResponseTypeCompleted,
+				SafeguardResults: json.RawMessage(`[]`),
+				Response:         &schemas.BifrostResponsesResponse{Model: model, SafeguardResults: results},
+				ExtraFields:      extra(schemas.ResponsesStreamRequest),
+			}},
+			rcvd: true,
+		},
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -203,6 +230,10 @@ func BenchmarkSafeguardPresence(b *testing.B) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "bench")
 	chunk := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputTextDelta}}
+	withResults := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+		Type:             schemas.ResponsesStreamResponseTypeSafeguardsUpdate,
+		SafeguardResults: json.RawMessage(`[{"type":"dangerous_tool_use","status":{"type":"available","tool_uses":{"toolu_1":{"type":"not_flagged"}}}}]`),
+	}}
 	b.Run("row", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
@@ -213,6 +244,12 @@ func BenchmarkSafeguardPresence(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			_ = len(safeguardResultsOf(chunk)) > 0
+		}
+	})
+	b.Run("stream chunk with results", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = len(safeguardResultsOf(withResults)) > 0
 		}
 	})
 }

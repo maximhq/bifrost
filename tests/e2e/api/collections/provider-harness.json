@@ -383249,7 +383249,7 @@
     },
     {
       "name": "458. Log rows record safeguards presence and the Claude Code session (safeguard presence log)",
-      "description": "Claude Code sends a safeguards field on each request and expects safeguard_results back; without them it falls back to its paid local classifier. Every log row records two presence-only flags in its safeguards column, safeguards_sent (the body Bifrost sent to the provider carried safeguards, after the model gate) and safeguard_results_received (the provider's response carried safeguard_results, on the unary body or any stream event), and the x-claude-code-session-id in session_id, so a session can be traced from the gateway's logs. The payloads themselves are never stored. Each row sends a Claude Code request with x-request-id and x-claude-code-session-id and reads /api/logs/{id}. The Bedrock, Anthropic and Vertex rows make the model call the Bash tool so a verdict is owed, and expect both flags; the Haiku 4.5 row is outside the auto-mode set, so Bifrost strips safeguards before the provider call and the row must not claim they were sent. Every row except the Haiku one is red before the flags were added.",
+      "description": "Claude Code sends a safeguards field on each request and expects safeguard_results back; without them it falls back to its paid local classifier. Every log row records two presence-only flags in its safeguards column, safeguards_sent (the body Bifrost sent to the provider carried safeguards, after the model gate) and safeguard_results_received (the provider's response carried safeguard_results, on the unary body or any stream event), and the x-claude-code-session-id in session_id, so a session can be traced from the gateway's logs. The payloads themselves are never stored. Each row sends a Claude Code request with x-request-id and x-claude-code-session-id and reads /api/logs/{id}. The Bedrock, Anthropic and Vertex rows make the model call the Bash tool so a verdict is owed, and expect both flags; the Haiku 4.5 row is outside the auto-mode set, so Bifrost strips safeguards before the provider call and the row must not claim they were sent. The second Haiku row also sends the dangerous-tool-use beta header, so Anthropic answers the tool call with an empty safeguard_results list, which must not count as received; it is red before that fix. The Bedrock, Anthropic and Vertex rows are red before the flags were added.",
       "item": [
         {
           "name": "Bedrock /anthropic/v1/messages stream - log row records safeguards sent, results received and the session (global.anthropic.claude-sonnet-5-5) - safeguard presence log",
@@ -383783,6 +383783,101 @@
                   "    }",
                   "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
                   "    pm.test('anthropic haiku stripped: completed log row appeared - safeguard presence log', function () { pm.expect.fail('log ' + reqId + ' not complete after 30 reads: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 400))) + (lastParse ? '; last unparseable read: ' + lastParse : '')); });",
+                  "  });",
+                  "}",
+                  "if (reqId) { checkLog(0); }"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Anthropic /anthropic/v1/messages - log row does not count an empty safeguard_results list as received when the client sends the dangerous-tool-use beta for a model outside the auto-mode set (claude-haiku-4-5) - safeguard presence log",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "anthropic-beta",
+                "value": "dangerous-tool-use-2026-09-03"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.2.4 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"max_tokens\": 1024,\n  \"tools\": [\n    {\n      \"name\": \"Bash\",\n      \"description\": \"Run a shell command\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"command\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"command\"\n        ]\n      }\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Use the Bash tool to run: ls -la\"\n    }\n  ],\n  \"safeguards\": [\n    {\n      \"type\": \"dangerous_tool_use\",\n      \"classifier_context\": {\n        \"v\": 1,\n        \"permission_mode\": \"auto\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var reqId = pm.variables.replaceIn('{{$guid}}');",
+                  "var sessionId = pm.variables.replaceIn('{{$guid}}');",
+                  "pm.variables.set('sgPresenceHaikuBetaRequestId', reqId);",
+                  "pm.variables.set('sgPresenceHaikuBetaSessionId', sessionId);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: reqId });",
+                  "pm.request.headers.upsert({ key: 'x-claude-code-session-id', value: sessionId });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('anthropic haiku client beta: request succeeds - safeguard presence log', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "var stopReason = (pm.response.json() || {}).stop_reason;",
+                  "pm.test('anthropic haiku client beta: the model called the tool - safeguard presence log', function () { pm.expect(stopReason, 'response: ' + pm.response.text().slice(0, 3000)).to.equal('tool_use'); });",
+                  "pm.test('anthropic haiku client beta: the response carries an empty safeguard_results list, the input the log row must not count as received - safeguard presence log', function () { pm.expect((pm.response.json() || {}).safeguard_results, 'response: ' + pm.response.text().slice(0, 3000)).to.be.an('array').that.is.empty; });",
+                  "var reqId = pm.variables.get('sgPresenceHaikuBetaRequestId');",
+                  "var sessionId = pm.variables.get('sgPresenceHaikuBetaSessionId');",
+                  "var lastParse = '';",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    var row = null;",
+                  "    if (!err && res.code === 200) { try { row = res.json(); } catch (e) { lastParse = String(e); } }",
+                  "    if (row && row.status && row.status !== 'processing') {",
+                  "      var safeguards = row.safeguards || {};",
+                  "      pm.test('anthropic haiku client beta: log row records that no safeguards went to the provider and no results came back - safeguard presence log', function () {",
+                  "        pm.expect(safeguards.safeguards_sent, 'the model is outside the auto-mode set, so safeguards are stripped before the provider call; log ' + reqId + ' safeguards: ' + JSON.stringify(row.safeguards)).to.not.equal(true);",
+                  "        pm.expect(safeguards.safeguard_results_received, 'an empty safeguard_results list carries no verdict and must not count as received; log ' + reqId + ' safeguards: ' + JSON.stringify(row.safeguards)).to.not.equal(true);",
+                  "      });",
+                  "      pm.test('anthropic haiku client beta: log row carries the x-claude-code-session-id - safeguard presence log', function () {",
+                  "        pm.expect(row.session_id, 'log ' + reqId + ' session_id').to.equal(sessionId);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('anthropic haiku client beta: completed log row appeared - safeguard presence log', function () { pm.expect.fail('log ' + reqId + ' not complete after 30 reads: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 400))) + (lastParse ? '; last unparseable read: ' + lastParse : '')); });",
                   "  });",
                   "}",
                   "if (reqId) { checkLog(0); }"
