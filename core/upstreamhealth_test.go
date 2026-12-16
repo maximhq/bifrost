@@ -440,6 +440,32 @@ func TestUpstreamHealthRecordsOnlySharedPoolChains(t *testing.T) {
 	})
 }
 
+// A keyless provider has no key pool, so a governance key restriction (a virtual key reaching it
+// with key_ids []) narrows nothing: its chain is the one every request to the pair runs, and its
+// refusal is recorded. A keyed provider under the same restriction stays unrecorded.
+func TestUpstreamHealthKeylessProviderIgnoresGovernanceKeyRestriction(t *testing.T) {
+	const keyless = schemas.ModelProvider("keyless-openai")
+	server := httptest.NewServer(http.HandlerFunc(rateLimitedHandler))
+	t.Cleanup(server.Close)
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(keyless, 1, 4, server.URL)
+	account.configs[keyless].NetworkConfig.MaxRetries = 0
+	account.SetCustomProviderConfig(keyless, &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: true})
+	account.SetKeysForProvider(keyless, nil)
+	client := newStreamTestClient(t, account, &allowedKeysPlugin{allowed: map[schemas.ModelProvider][]string{keyless: {}}})
+
+	request := upstreamHealthChatRequest()
+	request.Provider = keyless
+	_, err := client.ChatCompletionRequest(schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second)), request)
+	if err == nil || err.StatusCode == nil || *err.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected the keyless upstream's 429, got %+v", err)
+	}
+	h := findUpstreamHealth(t, client.UpstreamHealthSnapshot(time.Now(), nil), keyless, "gpt-4o-mini")
+	if h.Available || h.Status != schemas.UpstreamHealthCoolingDown || h.FailureClass != schemas.FailureClassRateLimit {
+		t.Fatalf("expected the keyless pair to cool down despite the empty key restriction, got %+v", h)
+	}
+}
+
 // A pool whose every key was refused is free again when its soonest key is, whether the chain
 // ended on the last key's own 429 or on the synthetic credentials-exhausted error: key A's 20s
 // hint ends the cooldown even though the chain ended on key B's 30s one.
@@ -736,11 +762,11 @@ func TestUpstreamHealthHintlessKeyUsesDefaultCooldown(t *testing.T) {
 func TestUpstreamPoolSharedExcludesBatchAndFilePools(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second))
 	for _, rt := range []schemas.RequestType{schemas.BatchCreateRequest, schemas.FileUploadRequest} {
-		if upstreamPoolShared(ctx, schemas.OpenAI, rt) {
+		if upstreamPoolShared(ctx, schemas.OpenAI, rt, true) {
 			t.Fatalf("expected a %s pool to be request-scoped", rt)
 		}
 	}
-	if !upstreamPoolShared(ctx, schemas.OpenAI, schemas.ChatCompletionRequest) {
+	if !upstreamPoolShared(ctx, schemas.OpenAI, schemas.ChatCompletionRequest, true) {
 		t.Fatal("expected a chat request on the shared pool to be recorded")
 	}
 }
@@ -750,10 +776,10 @@ func TestUpstreamPoolSharedExcludesBatchAndFilePools(t *testing.T) {
 func TestUpstreamPoolSharedExcludesVertexLocationPools(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second))
 	ctx.SetValue(schemas.BifrostContextKeyInteractionsLocation, "europe-west4")
-	if upstreamPoolShared(ctx, schemas.Vertex, schemas.ResponsesRequest) {
+	if upstreamPoolShared(ctx, schemas.Vertex, schemas.ResponsesRequest, true) {
 		t.Fatal("expected a location-scoped Vertex pool to be request-scoped")
 	}
-	if !upstreamPoolShared(ctx, schemas.OpenAI, schemas.ResponsesRequest) {
+	if !upstreamPoolShared(ctx, schemas.OpenAI, schemas.ResponsesRequest, true) {
 		t.Fatal("expected the location to scope only Vertex pools")
 	}
 }

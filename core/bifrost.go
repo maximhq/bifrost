@@ -8764,7 +8764,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		// Whether this provider's attempt chain speaks for the provider/model pair every reader
 		// of the upstream health tracker sees: only one on the shared key pool does.
 		recordHealth := model != "" && req.RequestType != schemas.ListModelsRequest && !poolNarrowed &&
-			upstreamPoolShared(req.Context, baseProvider, req.RequestType)
+			upstreamPoolShared(req.Context, baseProvider, req.RequestType, providerRequiresKey(config.CustomProviderConfig))
 		// The provider's generation while this worker serves it: a stream outlives the worker, so
 		// it records its end only if the provider was not removed meanwhile.
 		var healthGen uint64

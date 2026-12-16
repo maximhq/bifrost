@@ -190,6 +190,20 @@ const server = http.createServer((req, res) => {
 		});
 		return;
 	}
+	// upstream-gemini-eof answers a Gemini streamGenerateContent request with one content chunk and then ends the body
+	// with no finish reason: a stream cut short upstream after it reached its client. Any other model is unknown.
+	const geminiStream = /^\/v1beta\/models\/([^/:]+):streamGenerateContent$/.exec(path);
+	if (req.method === "POST" && geminiStream) {
+		const model = decodeURIComponent(geminiStream[1]);
+		hits[model] = (hits[model] || 0) + 1;
+		req.resume();
+		if (model.split("~")[0] !== "upstream-gemini-eof") {
+			return send(404, {}, errorBody(`unknown fixture model ${model}`, "invalid_request_error", "model_not_found"));
+		}
+		const chunk = { responseId: "r1", modelVersion: model, candidates: [{ index: 0, content: { role: "model", parts: [{ text: "he" }] } }] };
+		res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+		return res.end(`data: ${JSON.stringify(chunk)}\n\n`);
+	}
 	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions" && path !== "/v1/messages" && path !== "/v1/embeddings" && path !== "/v1/decisions")) {
 		return send(404, {}, errorBody("not found", "invalid_request_error", "not_found"));
 	}

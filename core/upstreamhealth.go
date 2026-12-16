@@ -570,8 +570,10 @@ func (bifrost *Bifrost) UpstreamHealthSnapshot(now time.Time, include func(schem
 // keys enabled for the batch APIs, or is a Vertex request whose path names a location, whose
 // pool prefers that location's keys (see narrowVertexInteractionsKeys). Every reader sees the
 // same tracker, so only a chain on the shared pool is recorded: a request-scoped pool being
-// refused says nothing about the keys other requests are served from.
-func upstreamPoolShared(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, requestType schemas.RequestType) bool {
+// refused says nothing about the keys other requests are served from. A keyless provider
+// (keyed false) has no pool to narrow, so a key pin or a governance key restriction (a virtual
+// key reaching it with no key ids) leaves its chain the one every request runs.
+func upstreamPoolShared(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, requestType schemas.RequestType, keyed bool) bool {
 	if isBatchRequestType(requestType) || isFileRequestType(requestType) {
 		return false
 	}
@@ -586,6 +588,9 @@ func upstreamPoolShared(ctx *schemas.BifrostContext, baseProvider schemas.ModelP
 	}
 	if skip, _ := ctx.Value(schemas.BifrostContextKeySkipKeySelection).(bool); skip && isKeySkippingAllowed(baseProvider, requestType) {
 		return false
+	}
+	if !keyed {
+		return true
 	}
 	if id, _ := ctx.Value(schemas.BifrostContextKeyAPIKeyID).(string); strings.TrimSpace(id) != "" {
 		return false
