@@ -154,11 +154,17 @@ test("upstream-stall streams its first content chunk and then keeps the connecti
   await reader.cancel();
 });
 
-// readUntil reads a streamed fixture answer until marker arrives, failing if the body ends first.
+// readUntil reads a streamed fixture answer through the end of the event marker starts (its
+// terminating blank line), failing if the body ends first, so a silence check after it sees only
+// what the fixture sends after that whole event, however the transport splits it.
 async function readUntil(reader, marker) {
   const decoder = new TextDecoder();
   let text = "";
-  while (!text.includes(marker)) {
+  const complete = () => {
+    const at = text.indexOf(marker);
+    return at !== -1 && text.indexOf("\n\n", at) !== -1;
+  };
+  while (!complete()) {
     const { value, done } = await reader.read();
     assert.equal(done, false, `the stream ended before ${marker}: ${text}`);
     text += decoder.decode(value, { stream: true });

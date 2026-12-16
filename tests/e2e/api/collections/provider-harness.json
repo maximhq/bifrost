@@ -380105,7 +380105,7 @@
           ]
         },
         {
-          "name": "fixture: Anthropic /v1/messages stream held by a safeguard review under a 3s x-bf-request-timeout ends with a request_timed_out error event, never message_stop - request timeout - #10267",
+          "name": "fixture: Anthropic /v1/messages upstream-responses-tool-stall stream held by a safeguard review under a 3s x-bf-request-timeout ends with a request_timed_out error event, never message_stop - request timeout - #10267",
           "event": [
             {
               "listen": "prerequest",
@@ -380237,7 +380237,7 @@
           }
         },
         {
-          "name": "fixture: OpenAI /v1/images/generations stream whose upstream fails mid-stream ends with a typed error event, never a completed image - request timeout - #10267",
+          "name": "fixture: OpenAI /v1/images/generations upstream-image-error stream whose upstream fails mid-stream ends with a typed error event, never a completed image - request timeout - #10267",
           "event": [
             {
               "listen": "prerequest",
@@ -380347,7 +380347,7 @@
           }
         },
         {
-          "name": "fixture: OpenAI /v1/images/generations stream under a 3s x-bf-request-timeout ends with a typed request_timed_out error event, never a completed image - request timeout - #10267",
+          "name": "fixture: OpenAI /v1/images/generations upstream-image-stall stream under a 3s x-bf-request-timeout ends with a typed request_timed_out error event, never a completed image - request timeout - #10267",
           "event": [
             {
               "listen": "prerequest",
