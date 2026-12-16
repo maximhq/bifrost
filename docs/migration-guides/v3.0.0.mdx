@@ -43,7 +43,7 @@ v3.0.0 replaces routing rules and the Complexity Router with [routers](/features
 
 The first time v3.0.0 starts, it turns every routing rule in the config store into a router:
 
-- A rule that converts to one router normally keeps its ID, name, scope, condition, and targets. The migration preserves evaluation order and keeps the priority when available. A router you already had moves back only when a rule's router takes its priority.
+- A rule that converts to one router normally keeps its ID, name, scope, condition, and targets. The migration preserves evaluation order and keeps the priority when available. Existing routers in the same scope follow the converted rules and keep their order.
 - A rule that reads `complexity_tier` becomes a classifier router set to **Try the next router**, so a request on another tier goes on to the next router, as it went on to the next rule. Neighbouring tier rules can share one classifier router, and a rule with a more involved tier condition can become up to four routers chained as one.
 - The routing rule rows stay in the store, unused, for a [rollback](#rolling-back-to-v29x). Routers made from rules carry a **Migrated** tag.
 
@@ -60,6 +60,8 @@ failed to load config: config.json declares governance.routing_rules, governance
 ```bash
 npx @maximhq/bifrost-migration-cli routers --config ./config.json
 ```
+
+Keep any `migration` fields the CLI writes. In split mode, `previous_priority` preserves dashboard edits when the CLI moves an existing router. For a chained rule split across routers, `chain_group` lets the pieces fire only once per request even when the gateway starts with an empty config store.
 
 The CLI (0.2.0 or later) reads the config store read-only, so each router gets the same ID and priority the upgrade gives it, and writes `config.migrated.json` next to the input. It prints a line for each change: `PLAN` (a rule conversion or custom role change), `MOVE` (a router whose priority moves), `REMOVE` (a key taken out), and `WARN` (something to check by hand).
 </Step>
