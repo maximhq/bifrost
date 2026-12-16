@@ -153,3 +153,46 @@ test("upstream-stall streams its first content chunk and then keeps the connecti
   assert.equal(next, "silent");
   await reader.cancel();
 });
+
+// readUntil reads a streamed fixture answer until marker arrives, failing if the body ends first.
+async function readUntil(reader, marker) {
+  const decoder = new TextDecoder();
+  let text = "";
+  while (!text.includes(marker)) {
+    const { value, done } = await reader.read();
+    assert.equal(done, false, `the stream ended before ${marker}: ${text}`);
+    text += decoder.decode(value, { stream: true });
+  }
+  return text;
+}
+
+test("upstream-responses-tool-stall streams one complete function call and then stays open before the response completes", async (t) => {
+  const post = await startFixture(t);
+  const res = await post({ model: "upstream-responses-tool-stall~t1", input: "hi", stream: true }, "/v1/responses");
+  assert.equal(res.status, 200);
+  const reader = res.body.getReader();
+  const text = await readUntil(reader, "event: response.output_item.done\n");
+  assert.ok(text.includes('"arguments":"{}"') && text.includes('"name":"list"'), text);
+  assert.ok(!text.includes("response.completed"), text);
+  const next = await Promise.race([reader.read().then(() => "data"), new Promise((r) => setTimeout(() => r("silent"), 1500))]);
+  assert.equal(next, "silent");
+  await reader.cancel();
+});
+
+test("upstream-image-error streams a partial image and then an error event; upstream-image-stall stays open after the partial image", async (t) => {
+  const post = await startFixture(t);
+  const failed = await post({ model: "upstream-image-error~t1", prompt: "a red square", stream: true }, "/v1/images/generations");
+  assert.equal(failed.status, 200);
+  const body = await failed.text();
+  const events = body.split("\n\n").filter(Boolean).map((e) => e.split("\n")[0]);
+  assert.deepEqual(events, ["event: image_generation.partial_image", "event: error"], body);
+  assert.ok(body.includes('"code":"image_generation_failed"'), body);
+  const stalled = await post({ model: "upstream-image-stall~t1", prompt: "a red square", stream: true }, "/v1/images/generations");
+  const reader = stalled.body.getReader();
+  await readUntil(reader, "event: image_generation.partial_image\n");
+  const next = await Promise.race([reader.read().then(() => "data"), new Promise((r) => setTimeout(() => r("silent"), 1500))]);
+  assert.equal(next, "silent");
+  await reader.cancel();
+  const unknown = await post({ model: "upstream-ok", prompt: "a red square", stream: true }, "/v1/images/generations");
+  assert.equal(unknown.status, 404);
+});

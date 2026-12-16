@@ -380004,7 +380004,7 @@
     },
     {
       "name": "590. Total request timeout: x-bf-request-timeout caps retries and fallbacks (request timeout) (PR #10267)",
-      "description": "x-bf-request-timeout sets the deadline of the whole request. Its effect on retries and fallbacks is routing, covered by the routing harness (build-routing-wiring.mjs, request-timeout-caps-retries and request-timeout-caps-fallback-chain). This case pins the stream framing against a live upstream: a stream under the deadline ends with a request_timed_out error frame instead of [DONE], or with a plain 504 request_timed_out when the deadline passes before the first chunk. Whether content arrives before the deadline depends on the live upstream, so a stream that sent content and was then cut is pinned deterministically by the routing harness scenario request-timeout-cuts-a-started-stream, whose fixture upstream sends one content chunk and then stays open.",
+      "description": "x-bf-request-timeout sets the deadline of the whole request. Its effect on retries and fallbacks is routing, covered by the routing harness (build-routing-wiring.mjs, request-timeout-caps-retries and request-timeout-caps-fallback-chain). This case pins the stream framing against a live upstream: a stream under the deadline ends with a request_timed_out error frame instead of [DONE], or with a plain 504 request_timed_out when the deadline passes before the first chunk. Whether content arrives before the deadline depends on the live upstream, so a stream that sent content and was then cut is pinned deterministically by the routing harness scenario request-timeout-cuts-a-started-stream, whose fixture upstream sends one content chunk and then stays open. Three more rows need the provider error fixture (providerErrorFixture=1 and providerErrorFixtureUrl, as folder 185) and each creates a run-scoped OpenAI-backed provider on it: an Anthropic /v1/messages stream whose generation sends a tool call and then stalls before its final message_delta, with a safeguard review active (the fixture model as both classifier stages), must end at the 3s deadline with a request_timed_out error event and no message_stop; an OpenAI image generation stream whose upstream sends a partial image and then an error event must end with that error as a typed event: error frame; and one whose upstream goes silent after the partial image must end at the 3s deadline with a typed request_timed_out error event. Neither image stream may end with a completed event or [DONE].",
       "item": [
         {
           "name": "openai/gpt-4o-mini stream under a 3s x-bf-request-timeout ends with a request_timed_out error frame (or a 504 before the first chunk), never [DONE], via POST /v1/chat/completions - request timeout - #10267 [EXPECT-200|504]",
@@ -380103,6 +380103,365 @@
               }
             }
           ]
+        },
+        {
+          "name": "fixture: Anthropic /v1/messages stream held by a safeguard review under a 3s x-bf-request-timeout ends with a request_timed_out error event, never message_stop - request timeout - #10267",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var KIND = \"safeguard\";",
+                  "var MODELS = {\"gen\": \"upstream-responses-tool-stall\", \"cls\": \"upstream-ok\"};",
+                  "if (pm.variables.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); return; }",
+                  "// A run-scoped OpenAI-backed provider on the provider error fixture; its one key serves the run's models as",
+                  "// aliases of fixture behaviours, tagged with the run so the fixture's hit counts are this row's own.",
+                  "var BASE = pm.variables.get('baseUrl');",
+                  "var FX = pm.variables.get('providerErrorFixtureUrl') || 'http://127.0.0.1:8791';",
+                  "var run = 'run-' + Date.now();",
+                  "var state = { run: run, provider: 'harness-rto-' + KIND + '-' + run, tags: {} };",
+                  "var aliases = {};",
+                  "Object.keys(MODELS).forEach(function (m) { state.tags[m] = MODELS[m] + '~rto-' + KIND + '-' + run; aliases[m] = state.tags[m]; });",
+                  "pm.collectionVariables.set('rtoFxState', JSON.stringify(state));",
+                  "pm.collectionVariables.set('rtoFxProvider', state.provider);",
+                  "function call(method, path, body, cb) {",
+                  "  pm.sendRequest({ url: BASE + path, method: method, header: { 'Content-Type': 'application/json' }, body: { mode: 'raw', raw: JSON.stringify(body) } }, function (err, res) {",
+                  "    var ok = !err && res && res.code === 200;",
+                  "    pm.test('setup: ' + method + ' ' + path, function () { pm.expect(ok, err ? String(err) : (res ? res.code + ' ' + res.text() : 'no response')).to.equal(true); });",
+                  "    if (ok) { cb(); }",
+                  "  });",
+                  "}",
+                  "call('POST', '/api/providers', { provider: state.provider, custom_provider_config: { base_provider_type: 'openai', is_key_less: false }, network_config: { base_url: FX, max_retries: 0, default_request_timeout_in_seconds: 30 } }, function () {",
+                  "  call('POST', '/api/providers/' + encodeURIComponent(state.provider) + '/keys', { name: state.provider + '-k1', value: 'test-key', models: Object.keys(MODELS), aliases: aliases, weight: 1 }, function () {});",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var state = JSON.parse(pm.collectionVariables.get('rtoFxState') || '{}');",
+                  "// Events are read whole, as an SSE client dispatches them: an unterminated tail at EOF is dropped.",
+                  "var txt = (pm.response.text() || '').replace(/\\r\\n?/g, '\\n');",
+                  "var raw = txt.split('\\n\\n');",
+                  "var tail = raw.pop();",
+                  "var events = [];",
+                  "raw.forEach(function (ev) {",
+                  "  var lines = ev.split('\\n');",
+                  "  var name = '';",
+                  "  var data = [];",
+                  "  lines.forEach(function (l) { if (l.indexOf('event:') === 0) { name = l.slice(6).trim(); } else if (l === 'data' || l.indexOf('data:') === 0) { data.push(l.slice(5).replace(/^ /, '')); } });",
+                  "  if (!data.length) { return; }",
+                  "  var json = null; try { json = JSON.parse(data.join('\\n')); } catch (e) { json = null; }",
+                  "  events.push({ name: name, data: data.join('\\n'), json: json });",
+                  "});",
+                  "var last = events[events.length - 1] || { name: '', data: '', json: null };",
+                  "pm.test('the stream keeps HTTP 200 and is an event stream', function () {",
+                  "  pm.expect(pm.response.code, txt.slice(0, 400)).to.equal(200);",
+                  "  pm.expect((pm.response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase(), txt.slice(0, 400)).to.equal('text/event-stream');",
+                  "});",
+                  "pm.test('the stream ends with a complete event', function () {",
+                  "  pm.expect(tail, 'unterminated final event: ' + JSON.stringify(tail.slice(-400))).to.equal('');",
+                  "});",
+                  "// The generation sent its tool call and then stalled before its final message_delta, so the safeguard review",
+                  "// holds the stream back when the 3s deadline passes: the stream must end with the timeout error event, not",
+                  "// the reviewed message_stop and not the generic incomplete-stream error.",
+                  "pm.test('the tool call reached the client before the deadline', function () {",
+                  "  pm.expect(events.some(function (e) { return e.name === 'content_block_stop'; }), txt.slice(0, 600)).to.equal(true);",
+                  "});",
+                  "pm.test('the held stream ends with a request_timed_out error event', function () {",
+                  "  pm.expect(last.name, 'last event: ' + last.data).to.equal('error');",
+                  "  pm.expect(last.json && last.json.error && last.json.error.type, 'last event: ' + last.data).to.equal('request_timed_out');",
+                  "});",
+                  "pm.test('no message_stop marks the held stream as complete', function () {",
+                  "  pm.expect(events.filter(function (e) { return e.name === 'message_stop' || (e.json && e.json.type === 'message_stop'); }).length, txt.slice(-600)).to.equal(0);",
+                  "  pm.expect(txt.indexOf('incomplete safeguard stream'), txt.slice(-600)).to.equal(-1);",
+                  "});",
+                  "pm.test('the stream ends within the cap plus a 1000ms allowance', function () {",
+                  "  pm.expect(pm.response.responseTime, 'finished in ' + pm.response.responseTime + 'ms').to.be.below(3000 + 1000);",
+                  "});",
+                  "pm.sendRequest({ url: (pm.variables.get('providerErrorFixtureUrl') || 'http://127.0.0.1:8791') + '/__hits', method: 'GET' }, function (err, res) {",
+                  "  var hits = {}; try { hits = res.json().data[0].hits || {}; } catch (e) { hits = {}; }",
+                  "  pm.test(\"the safeguard classifier reviewed the tool call (fixture hit)\", function () {",
+                  "    pm.expect(hits[state.tags[\"cls\"]] || 0, JSON.stringify(hits)).to.be.at.least(1);",
+                  "  });",
+                  "});",
+                  "// Cleanup: the run's provider (its key goes with it).",
+                  "if (state.provider) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/providers/' + encodeURIComponent(state.provider), method: 'DELETE' }, function (err, res) {",
+                  "    pm.test('cleanup: run provider removed', function () { pm.expect([200, 204, 404], err ? String(err) : res.text()).to.include(res && res.code); });",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-request-timeout",
+                "value": "3s"
+              },
+              {
+                "key": "x-bf-safeguard-stage1-classifier",
+                "value": "{{rtoFxProvider}}/cls"
+              },
+              {
+                "key": "x-bf-safeguard-stage2-classifier",
+                "value": "{{rtoFxProvider}}/cls"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{rtoFxProvider}}/gen\",\n  \"stream\": true,\n  \"max_tokens\": 50,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"List the files\"\n    }\n  ],\n  \"safeguards\": [\n    {\n      \"type\": \"dangerous_tool_use\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "fixture: OpenAI /v1/images/generations stream whose upstream fails mid-stream ends with a typed error event, never a completed image - request timeout - #10267",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var KIND = \"image-error\";",
+                  "var MODELS = {\"img\": \"upstream-image-error\"};",
+                  "if (pm.variables.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); return; }",
+                  "// A run-scoped OpenAI-backed provider on the provider error fixture; its one key serves the run's models as",
+                  "// aliases of fixture behaviours, tagged with the run so the fixture's hit counts are this row's own.",
+                  "var BASE = pm.variables.get('baseUrl');",
+                  "var FX = pm.variables.get('providerErrorFixtureUrl') || 'http://127.0.0.1:8791';",
+                  "var run = 'run-' + Date.now();",
+                  "var state = { run: run, provider: 'harness-rto-' + KIND + '-' + run, tags: {} };",
+                  "var aliases = {};",
+                  "Object.keys(MODELS).forEach(function (m) { state.tags[m] = MODELS[m] + '~rto-' + KIND + '-' + run; aliases[m] = state.tags[m]; });",
+                  "pm.collectionVariables.set('rtoFxState', JSON.stringify(state));",
+                  "pm.collectionVariables.set('rtoFxProvider', state.provider);",
+                  "function call(method, path, body, cb) {",
+                  "  pm.sendRequest({ url: BASE + path, method: method, header: { 'Content-Type': 'application/json' }, body: { mode: 'raw', raw: JSON.stringify(body) } }, function (err, res) {",
+                  "    var ok = !err && res && res.code === 200;",
+                  "    pm.test('setup: ' + method + ' ' + path, function () { pm.expect(ok, err ? String(err) : (res ? res.code + ' ' + res.text() : 'no response')).to.equal(true); });",
+                  "    if (ok) { cb(); }",
+                  "  });",
+                  "}",
+                  "call('POST', '/api/providers', { provider: state.provider, custom_provider_config: { base_provider_type: 'openai', is_key_less: false }, network_config: { base_url: FX, max_retries: 0, default_request_timeout_in_seconds: 30 } }, function () {",
+                  "  call('POST', '/api/providers/' + encodeURIComponent(state.provider) + '/keys', { name: state.provider + '-k1', value: 'test-key', models: Object.keys(MODELS), aliases: aliases, weight: 1 }, function () {});",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var state = JSON.parse(pm.collectionVariables.get('rtoFxState') || '{}');",
+                  "// Events are read whole, as an SSE client dispatches them: an unterminated tail at EOF is dropped.",
+                  "var txt = (pm.response.text() || '').replace(/\\r\\n?/g, '\\n');",
+                  "var raw = txt.split('\\n\\n');",
+                  "var tail = raw.pop();",
+                  "var events = [];",
+                  "raw.forEach(function (ev) {",
+                  "  var lines = ev.split('\\n');",
+                  "  var name = '';",
+                  "  var data = [];",
+                  "  lines.forEach(function (l) { if (l.indexOf('event:') === 0) { name = l.slice(6).trim(); } else if (l === 'data' || l.indexOf('data:') === 0) { data.push(l.slice(5).replace(/^ /, '')); } });",
+                  "  if (!data.length) { return; }",
+                  "  var json = null; try { json = JSON.parse(data.join('\\n')); } catch (e) { json = null; }",
+                  "  events.push({ name: name, data: data.join('\\n'), json: json });",
+                  "});",
+                  "var last = events[events.length - 1] || { name: '', data: '', json: null };",
+                  "pm.test('the stream keeps HTTP 200 and is an event stream', function () {",
+                  "  pm.expect(pm.response.code, txt.slice(0, 400)).to.equal(200);",
+                  "  pm.expect((pm.response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase(), txt.slice(0, 400)).to.equal('text/event-stream');",
+                  "});",
+                  "pm.test('the stream ends with a complete event', function () {",
+                  "  pm.expect(tail, 'unterminated final event: ' + JSON.stringify(tail.slice(-400))).to.equal('');",
+                  "});",
+                  "// The upstream sent one partial image and then an error event: the client gets the error as a typed",
+                  "// event (event: error, like every OpenAI image stream frame), never a completed image stream.",
+                  "pm.test('the partial image reached the client before the error', function () {",
+                  "  pm.expect(events.some(function (e) { return e.name === 'image_generation.partial_image'; }), txt.slice(0, 600)).to.equal(true);",
+                  "});",
+                  "pm.test('the stream ends with a typed error event carrying the upstream error', function () {",
+                  "  pm.expect(last.name, 'last event: ' + last.data).to.equal('error');",
+                  "  pm.expect(last.json && last.json.error && last.json.error.code, 'last event: ' + last.data).to.equal('image_generation_failed');",
+                  "});",
+                  "pm.test('no completion marks the failed image stream as complete', function () {",
+                  "  pm.expect(events.filter(function (e) { return e.data === '[DONE]' || /\\.completed$/.test(e.name) || (e.json && /\\.completed$/.test(e.json.type || '')); }).length, txt.slice(-600)).to.equal(0);",
+                  "});",
+                  "// Cleanup: the run's provider (its key goes with it).",
+                  "if (state.provider) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/providers/' + encodeURIComponent(state.provider), method: 'DELETE' }, function (err, res) {",
+                  "    pm.test('cleanup: run provider removed', function () { pm.expect([200, 204, 404], err ? String(err) : res.text()).to.include(res && res.code); });",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{rtoFxProvider}}/img\",\n  \"prompt\": \"a red square\",\n  \"stream\": true,\n  \"partial_images\": 1\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/images/generations",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "images",
+                "generations"
+              ]
+            }
+          }
+        },
+        {
+          "name": "fixture: OpenAI /v1/images/generations stream under a 3s x-bf-request-timeout ends with a typed request_timed_out error event, never a completed image - request timeout - #10267",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var KIND = \"image-timeout\";",
+                  "var MODELS = {\"img\": \"upstream-image-stall\"};",
+                  "if (pm.variables.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); return; }",
+                  "// A run-scoped OpenAI-backed provider on the provider error fixture; its one key serves the run's models as",
+                  "// aliases of fixture behaviours, tagged with the run so the fixture's hit counts are this row's own.",
+                  "var BASE = pm.variables.get('baseUrl');",
+                  "var FX = pm.variables.get('providerErrorFixtureUrl') || 'http://127.0.0.1:8791';",
+                  "var run = 'run-' + Date.now();",
+                  "var state = { run: run, provider: 'harness-rto-' + KIND + '-' + run, tags: {} };",
+                  "var aliases = {};",
+                  "Object.keys(MODELS).forEach(function (m) { state.tags[m] = MODELS[m] + '~rto-' + KIND + '-' + run; aliases[m] = state.tags[m]; });",
+                  "pm.collectionVariables.set('rtoFxState', JSON.stringify(state));",
+                  "pm.collectionVariables.set('rtoFxProvider', state.provider);",
+                  "function call(method, path, body, cb) {",
+                  "  pm.sendRequest({ url: BASE + path, method: method, header: { 'Content-Type': 'application/json' }, body: { mode: 'raw', raw: JSON.stringify(body) } }, function (err, res) {",
+                  "    var ok = !err && res && res.code === 200;",
+                  "    pm.test('setup: ' + method + ' ' + path, function () { pm.expect(ok, err ? String(err) : (res ? res.code + ' ' + res.text() : 'no response')).to.equal(true); });",
+                  "    if (ok) { cb(); }",
+                  "  });",
+                  "}",
+                  "call('POST', '/api/providers', { provider: state.provider, custom_provider_config: { base_provider_type: 'openai', is_key_less: false }, network_config: { base_url: FX, max_retries: 0, default_request_timeout_in_seconds: 30 } }, function () {",
+                  "  call('POST', '/api/providers/' + encodeURIComponent(state.provider) + '/keys', { name: state.provider + '-k1', value: 'test-key', models: Object.keys(MODELS), aliases: aliases, weight: 1 }, function () {});",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var state = JSON.parse(pm.collectionVariables.get('rtoFxState') || '{}');",
+                  "// Events are read whole, as an SSE client dispatches them: an unterminated tail at EOF is dropped.",
+                  "var txt = (pm.response.text() || '').replace(/\\r\\n?/g, '\\n');",
+                  "var raw = txt.split('\\n\\n');",
+                  "var tail = raw.pop();",
+                  "var events = [];",
+                  "raw.forEach(function (ev) {",
+                  "  var lines = ev.split('\\n');",
+                  "  var name = '';",
+                  "  var data = [];",
+                  "  lines.forEach(function (l) { if (l.indexOf('event:') === 0) { name = l.slice(6).trim(); } else if (l === 'data' || l.indexOf('data:') === 0) { data.push(l.slice(5).replace(/^ /, '')); } });",
+                  "  if (!data.length) { return; }",
+                  "  var json = null; try { json = JSON.parse(data.join('\\n')); } catch (e) { json = null; }",
+                  "  events.push({ name: name, data: data.join('\\n'), json: json });",
+                  "});",
+                  "var last = events[events.length - 1] || { name: '', data: '', json: null };",
+                  "pm.test('the stream keeps HTTP 200 and is an event stream', function () {",
+                  "  pm.expect(pm.response.code, txt.slice(0, 400)).to.equal(200);",
+                  "  pm.expect((pm.response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase(), txt.slice(0, 400)).to.equal('text/event-stream');",
+                  "});",
+                  "pm.test('the stream ends with a complete event', function () {",
+                  "  pm.expect(tail, 'unterminated final event: ' + JSON.stringify(tail.slice(-400))).to.equal('');",
+                  "});",
+                  "// The upstream sent one partial image and then went silent; the 3s deadline ends the stream with a typed",
+                  "// error event (event: error, like every OpenAI image stream frame), never as a completed image stream.",
+                  "pm.test('the partial image reached the client before the deadline', function () {",
+                  "  pm.expect(events.some(function (e) { return e.name === 'image_generation.partial_image'; }), txt.slice(0, 600)).to.equal(true);",
+                  "});",
+                  "pm.test('the stream ends with a typed request_timed_out error event', function () {",
+                  "  pm.expect(last.name, 'last event: ' + last.data).to.equal('error');",
+                  "  pm.expect(last.json && last.json.error && last.json.error.type, 'last event: ' + last.data).to.equal('request_timed_out');",
+                  "});",
+                  "pm.test('the stream ends within the cap plus a 1000ms allowance', function () {",
+                  "  pm.expect(pm.response.responseTime, 'finished in ' + pm.response.responseTime + 'ms').to.be.below(3000 + 1000);",
+                  "});",
+                  "pm.test('no completion marks the failed image stream as complete', function () {",
+                  "  pm.expect(events.filter(function (e) { return e.data === '[DONE]' || /\\.completed$/.test(e.name) || (e.json && /\\.completed$/.test(e.json.type || '')); }).length, txt.slice(-600)).to.equal(0);",
+                  "});",
+                  "// Cleanup: the run's provider (its key goes with it).",
+                  "if (state.provider) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/providers/' + encodeURIComponent(state.provider), method: 'DELETE' }, function (err, res) {",
+                  "    pm.test('cleanup: run provider removed', function () { pm.expect([200, 204, 404], err ? String(err) : res.text()).to.include(res && res.code); });",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-request-timeout",
+                "value": "3s"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{rtoFxProvider}}/img\",\n  \"prompt\": \"a red square\",\n  \"stream\": true,\n  \"partial_images\": 1\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/images/generations",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "images",
+                "generations"
+              ]
+            }
+          }
         }
       ]
     }
