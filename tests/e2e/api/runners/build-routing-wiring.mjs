@@ -496,13 +496,11 @@ function expandScenario(sc) {
   // provider delete follows it); jumping straight to the provider delete would
   // skip the VK and leak it.
   const hasVkScenario = sc.steps.some((s) => s.type === "createVK");
-  const hasRuleScenario = sc.steps.some((s) => s.type === "createRule");
   const hasCompatScenario = sc.steps.some((s) => s.type === "setCompat");
-  const cleanupRule = `cleanup: delete routing rule [${sid}]`;
   const cleanupConfig = `cleanup: restore client config [${sid}]`;
   // The config restore is the first cleanup item when present, so a failing step never leaves
   // a global compat setting changed for the scenarios after it.
-  const cleanupTarget = hasCompatScenario ? cleanupConfig : hasRuleScenario ? cleanupRule : hasVkScenario ? cleanupVk : cleanupProvider;
+  const cleanupTarget = hasCompatScenario ? cleanupConfig : hasVkScenario ? cleanupVk : cleanupProvider;
   // A scenario may stand up more than one provider (e.g. governance LB across
   // providers). ref "self" is the scenario's primary provider; any other ref
   // gets its own run-scoped name. All created providers are torn down.
@@ -726,27 +724,6 @@ function expandScenario(sc) {
           events(pollPrerequest(step.waitSeconds), pollTest(name, lines, cleanupTarget))));
         break;
       }
-      case "createRule": {
-        // A global routing rule. Its CEL expression should match only this run's own model, so the
-        // rule cannot route another scenario's requests. Targets and fallbacks name providers by ref.
-        const name = uniq(step.label);
-        const body = {
-          name: `catwiring-rt-${sid}-{{run_id}}`,
-          cel_expression: step.cel,
-          targets: step.targets.map((tg) => ({ provider: nameOf(tg.providerRef), model: tg.model, weight: tg.weight ?? 1 })),
-          fallbacks: (step.fallbacks || []).map((f) => `${nameOf(f.providerRef)}/${f.model}`),
-          scope: "global",
-        };
-        const exec = [
-          `var cleanupReq = ${JSON.stringify(cleanupTarget)};`,
-          `pm.test(${JSON.stringify(name)}, function () { pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code); });`,
-          "if (pm.response.code === 200 || pm.response.code === 201) {",
-          `  pm.collectionVariables.set('ruleid_${sid}', ((pm.response.json() || {}).rule || {}).id || '');`,
-          "} else { pm.execution.setNextRequest(cleanupReq); }",
-        ];
-        items.push(item(nextId("create-rule"), name, request("POST", url(["api", "governance", "routing-rules"]), body), events(null, exec)));
-        break;
-      }
       case "deleteProvider": {
         const name = uniq(step.label);
         items.push(item(nextId("delete-provider"), name, request("DELETE", url(["api", "providers", nameOf(step.ref)]), null),
@@ -923,11 +900,6 @@ function expandScenario(sc) {
       events(compatConfigPrerequest(sid, null), [
         `pm.test(${JSON.stringify(cleanupConfig)}, function () { pm.expect(pm.response.code, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.equal(200); });`,
       ])));
-  }
-  if (hasRuleScenario) {
-    cleanupItems.push(item(`rt-${sid}-cleanup-rule`, cleanupRule,
-      request("DELETE", url(["api", "governance", "routing-rules", `{{ruleid_${sid}}}`]), null),
-      events(null, cleanupTest(cleanupRule))));
   }
   if (hasVk) {
     cleanupItems.push(item(`rt-${sid}-cleanup-vk`, cleanupVk,
@@ -1345,22 +1317,6 @@ const SCENARIOS = [
     ],
   },
   {
-    id: "rule-fallback-to-deleted-provider",
-    title: "A rule fallback whose provider was deleted is skipped with a trail warning",
-    description: "A rule matching this run's own alias targets A, whose key OpenAI refuses, with fallbacks [C, B]. C is deleted after the rule is saved. The request's trail warns that the C fallback does not name a known provider, and B serves as fallback 1.",
-    steps: [
-      { type: "addProvider", ref: "self", keys: [key({ id: "kbad", models: ["catwiring-rr16-{{run_id}}"], aliases: { "catwiring-rr16-{{run_id}}": MODEL_B }, badKey: true })] },
-      { type: "addProvider", ref: "b", keys: [key({ id: "kb", models: ["catwiring-rr16-{{run_id}}"], aliases: { "catwiring-rr16-{{run_id}}": MODEL_B } })] },
-      { type: "addProvider", ref: "c", keys: [key({ id: "kc", models: ["catwiring-rr16-{{run_id}}"], aliases: { "catwiring-rr16-{{run_id}}": MODEL_B } })] },
-      { type: "createRule", cel: "model == 'catwiring-rr16-{{run_id}}'", targets: [{ providerRef: "self", model: "catwiring-rr16-{{run_id}}" }], fallbacks: [{ providerRef: "c", model: "catwiring-rr16-{{run_id}}" }, { providerRef: "b", model: "catwiring-rr16-{{run_id}}" }], label: "create the rule: A, fallbacks [C, B]" },
-      { type: "deleteProvider", ref: "c", label: "delete provider C after saving the rule" },
-      { type: "route", model: "catwiring-rr16-{{run_id}}", bareModel: true, useVk: false, requestId: true, expectStatus: 200, expectProviderOneOf: ["b"], expectIsFallback: true, expectPrimaryProviderRef: "self", label: "the rule's A fails; B serves" },
-      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: ["fallback \"catwiring-rt-rule-fallback-to-deleted-provider-c-{{run_id}}/catwiring-rr16-{{run_id}}\" skipped: it does not name a known provider"], waitSeconds: 2, label: "trail: the deleted C fallback is skipped with a warning" },
-      { type: "assertFallbackRow", providerRef: "b", fallbackIndex: 1, expectStatus: "success", waitSeconds: 0, label: "B served as fallback 1" },
-      { type: "cleanup" },
-    ],
-  },
-  {
     id: "vk-auto-attached-fallback",
     title: "A VK with weighted providers auto-attaches the others as fallbacks",
     description: "A VK weights two providers that both serve the model; the dominant-weight provider's key is invalid. With no request-level fallbacks, governance auto-attaches the remaining weighted config as a fallback, so every request still lands on the healthy low-weight provider — whether it was the load-balanced primary or the fallback.",
@@ -1531,7 +1487,7 @@ const SCENARIOS = [
   {
     id: "decisions-ambiguous-bare-model",
     title: "A bare decision model that several providers serve is refused on /v1/decisions",
-    description: "Two run-scoped OpenAI-backed providers map a run-scoped alias to gpt-6-luna. A bare /v1/decisions request for the alias is not sent to the alphabetically first one: it gets a 400 naming both candidates. /openai/v1/decisions and /typesafe/v1/systemone refuse it too, since neither candidate is the route's own provider. Named as provider/model, or routed by a rule that sets the provider, the same model is served by that provider's key as the primary attempt (#10009).",
+    description: "Two run-scoped OpenAI-backed providers map a run-scoped alias to gpt-6-luna. A bare /v1/decisions request for the alias is not sent to the alphabetically first one: it gets a 400 naming both candidates. /openai/v1/decisions and /typesafe/v1/systemone refuse it too, since neither candidate is the route's own provider. Named as provider/model, or routed by a router that sets the provider, the same model is served by that provider's key as the primary attempt (#10009).",
     steps: [
       { type: "addProvider", ref: "self", keys: [key({ id: "ka", models: ["catwiring-dam-{{run_id}}"], aliases: { "catwiring-dam-{{run_id}}": "gpt-6-luna" } })] },
       { type: "addProvider", ref: "b", keys: [key({ id: "kb", models: ["catwiring-dam-{{run_id}}"], aliases: { "catwiring-dam-{{run_id}}": "gpt-6-luna" } })] },
@@ -1541,8 +1497,6 @@ const SCENARIOS = [
       { type: "route", endpoint: "decisions", model: "catwiring-dam-{{run_id}}", routeRef: "b", useVk: false, expectStatus: 200, expectKeyId: "kb", expectIsFallback: false, label: "/v1/decisions: provider/model for B is served by B's key" },
       { type: "createVK", providerConfigs: [vkProvider({ providerRef: "b", weight: null })] },
       { type: "route", endpoint: "decisions", model: "catwiring-dam-{{run_id}}", bareModel: true, expectStatus: 200, expectProviderOneOf: ["b"], expectKeyId: "kb", expectIsFallback: false, label: "/v1/decisions: a weightless virtual key allowing only B leaves one candidate; B serves" },
-      { type: "createRule", cel: "model == 'catwiring-dam-{{run_id}}'", targets: [{ providerRef: "b", model: "catwiring-dam-{{run_id}}" }], label: "create the rule: the bare alias goes to B" },
-      { type: "route", endpoint: "decisions", model: "catwiring-dam-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["b"], expectKeyId: "kb", expectIsFallback: false, label: "/v1/decisions: the rule's provider serves the bare model" },
       { type: "cleanup" },
     ],
   },

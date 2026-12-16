@@ -320,7 +320,7 @@ func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 			name:       "two candidates after the allowlist are refused with both named",
 			model:      "shared-model",
 			allowed:    []schemas.ModelProvider{schemas.OpenAI, schemas.Azure},
-			wantReason: "decision model shared-model is served by more than one provider (azure, openai); send it as provider/model, for example azure/shared-model, or add a routing rule that sets the provider",
+			wantReason: "decision model shared-model is served by more than one provider (azure, openai); send it as provider/model, for example azure/shared-model, or add a router that sets the provider",
 		},
 		{
 			name:         "an allowlist that leaves one candidate resolves to it",
@@ -357,7 +357,7 @@ func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 			name:       "a gated custom provider is left out of the named candidates",
 			model:      "shared-model",
 			custom:     map[schemas.ModelProvider]bool{"aaa_gated": false, "openai_custom": true},
-			wantReason: "decision model shared-model is served by more than one provider (azure, openai, openai_custom); send it as provider/model, for example azure/shared-model, or add a routing rule that sets the provider",
+			wantReason: "decision model shared-model is served by more than one provider (azure, openai, openai_custom); send it as provider/model, for example azure/shared-model, or add a router that sets the provider",
 		},
 		{
 			name:         "a responses-only custom provider is not a candidate without decision emulation",
@@ -374,7 +374,7 @@ func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 			responses:  []schemas.ModelProvider{"aaa_gated"},
 			emulated:   true,
 			allowed:    []schemas.ModelProvider{schemas.Azure, "aaa_gated"},
-			wantReason: "decision model shared-model is served by more than one provider (aaa_gated, azure); send it as provider/model, for example aaa_gated/shared-model, or add a routing rule that sets the provider",
+			wantReason: "decision model shared-model is served by more than one provider (aaa_gated, azure); send it as provider/model, for example aaa_gated/shared-model, or add a router that sets the provider",
 		},
 		{
 			name:         "under decision emulation a responses-only custom provider is no candidate for a model compat treats as native",
@@ -411,7 +411,7 @@ func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 			model:      "shared-model",
 			emulated:   true,
 			allowed:    []schemas.ModelProvider{schemas.OpenAI, schemas.Anthropic},
-			wantReason: "decision model shared-model is served by more than one provider (anthropic, openai); send it as provider/model, for example anthropic/shared-model, or add a routing rule that sets the provider",
+			wantReason: "decision model shared-model is served by more than one provider (anthropic, openai); send it as provider/model, for example anthropic/shared-model, or add a router that sets the provider",
 		},
 		{
 			name:         "under decision emulation a custom provider that allows decisions but not responses is no candidate for a model compat emulates",
@@ -497,7 +497,7 @@ func TestPreRequestHookDecisionEmulationOnReusedContext(t *testing.T) {
 	}
 	ctx := newTestContext()
 	ctx.SetValue(schemas.BifrostContextKeyRoutingAllowedProviders, []schemas.ModelProvider{schemas.Azure, "aaa_gated"})
-	const ambiguous = "decision model shared-model is served by more than one provider (aaa_gated, azure); send it as provider/model, for example aaa_gated/shared-model, or add a routing rule that sets the provider"
+	const ambiguous = "decision model shared-model is served by more than one provider (aaa_gated, azure); send it as provider/model, for example aaa_gated/shared-model, or add a router that sets the provider"
 
 	for _, step := range []struct {
 		name         string

@@ -85,13 +85,32 @@ For example:
 - **Vertex AI**: Enter the Vertex model ID (e.g., `claude-opus-4@20250514`)
 - **Bedrock**: Enter the Bedrock model ID (e.g., `anthropic.claude-opus-4-0-20250514-v1:0`)
 
-### Option 2: Use Routing Rules
+### Option 2: Use Routers
 
-If you prefer to keep the default model names in Claude for Office and control routing server-side, create a [routing rule](/providers/routing-rules) in Bifrost. This lets you route requests to any provider - with fallbacks - without changing anything in the add-in.
+If you prefer to keep the default model names in Claude for Office and control routing server-side, create a [conditional router](/features/routers#conditional-routers) in Bifrost, in **Models > Routers** (**New router**, type **Conditional**) or through the API. This lets you route requests to any provider - with fallbacks - without changing anything in the add-in.
 
-For example, you can create a rule that matches requests from Claude for Office (based on the `origin` header) and routes them to Azure with a Vertex AI fallback:
+For example, this router matches requests from Claude for Office (based on the `origin` header) and routes them to Azure with a Vertex AI fallback:
 
-![Claude for Office routing rule](/media/cli/calude-for-office-rule.png)
+```bash
+curl -X POST http://localhost:8080/api/routing/model-routers \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Claude for Office routing",
+    "mode": "conditional",
+    "targets": [
+      {
+        "provider": "azure",
+        "model": "claude-opus-4-5",
+        "weight": 1,
+        "fallbacks": ["vertex/claude-opus-4@20250514"]
+      }
+    ],
+    "routing": {
+      "scope": "global",
+      "cel_expression": "headers[\"origin\"] == \"https://pivot.claude.ai\""
+    }
+  }'
+```
 
 This approach is ideal for organization-wide deployments where you want centralized control over which provider handles Claude for Office traffic.
 

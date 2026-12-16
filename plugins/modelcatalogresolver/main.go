@@ -134,11 +134,11 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 	// The same decision model id can name a different model on each provider that serves it, and a
 	// caller-fault error on the alphabetical pick never reaches the inferred fallbacks. Unless the route the request came in on names its provider, a decision
 	// request is left unresolved with a reason core returns as the 400, rather than sent to one of
-	// the candidates the caller did not choose. A routing rule that sets the provider runs before
+	// the candidates the caller did not choose. A router that sets the provider runs before
 	// this resolver, so it still serves as an alias for the bare id.
 	if req.RequestType == schemas.DecisionRequest && len(candidates) > 1 && integrationPreferredProvider(ctx, candidates) == "" {
 		reason := fmt.Sprintf(
-			"decision model %s is served by more than one provider (%s); send it as provider/model, for example %s/%s, or add a routing rule that sets the provider",
+			"decision model %s is served by more than one provider (%s); send it as provider/model, for example %s/%s, or add a router that sets the provider",
 			model, strings.Join(candidateStrs, ", "), candidates[0], model,
 		)
 		req.ProviderResolutionError = reason
