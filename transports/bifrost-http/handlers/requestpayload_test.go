@@ -4,17 +4,23 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/bytedance/sonic"
+	"github.com/fasthttp/router"
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -862,6 +868,91 @@ func TestPrepareDecisionRequestMultipartFile(t *testing.T) {
 		_, _, err := prepareDecisionRequest(ctx, nil)
 		assert.ErrorContains(t, err, name)
 	}
+}
+
+// TestUnifiedGeminiDecisionMedia exercises the registered route through the provider HTTP client.
+func TestUnifiedGeminiDecisionMedia(t *testing.T) {
+	captured := make(chan string, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "/v1beta/decisions", r.URL.Path)
+		raw, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		select {
+		case captured <- string(raw):
+		default:
+			t.Error("unexpected extra provider request")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if gjson.GetBytes(raw, "input").String() == "blocked" {
+			io.WriteString(w, `{"answers":{},"prompt_feedback":{"block_reason":"safety","block_reason_message":"Input blocked."}}`)
+			return
+		}
+		io.WriteString(w, `{"answers":{"q":{"type":"noul","noul":0.9,"confidence":0.9}}}`)
+	}))
+	defer upstream.Close()
+	client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{
+		Account: geminiLiveAccount{baseURL: upstream.URL + "/v1beta"}, Logger: bifrost.NewNoOpLogger(),
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	r := router.New()
+	NewInferenceHandler(nil, client, &lib.Config{ClientConfig: &configstore.ClientConfig{}}).RegisterRoutes(r)
+	send := func(t *testing.T, ctx *fasthttp.RequestCtx) string {
+		t.Helper()
+		ctx.Request.Header.SetMethod(http.MethodPost)
+		ctx.Request.SetRequestURI("/v1/decisions")
+		r.Handler(ctx)
+		require.Len(t, captured, 1, "%s", ctx.Response.Body())
+		req := <-captured
+		assert.Equal(t, "gemini-decision-2", gjson.Get(req, "model").String())
+		return gjson.Get(req, "input").Raw
+	}
+	request := func(input string) string {
+		return `{"model":"gemini/gemini-decision-2","input":` + input + `,"questions":[{"type":"predicate","name":"q","instructions":"Is this an invoice?"}]}`
+	}
+	for _, tc := range []struct{ name, parts, want string }{
+		{"inline PDF", `{"type":"input_file","mime_type":"application/pdf","data":"JVBERg==","detail":"high","processing":{"page_options":{"start_page":2,"end_page":4,"content_layers":["page_text"]}}}`,
+			`[{"type":"document","mime_type":"application/pdf","data":"JVBERg==","resolution":"high","processing":{"type":"static","page_options":{"start_page":2,"end_page":4,"content_layers":["page_text"]}}}]`},
+		{"PDF URL", `{"type":"input_file","url":"https://example.org/invoice.pdf","mime_type":"application/pdf","processing":{"page_options":{"start_page":1}}}`,
+			`[{"type":"document","mime_type":"application/pdf","uri":"https://example.org/invoice.pdf","processing":{"type":"static","page_options":{"start_page":1}}}]`},
+		{"multipart PDF", `{"type":"input_file","name":"doc","mime_type":"application/pdf","processing":{"page_options":{"end_page":3,"content_layers":["page_image"]}}}`,
+			`[{"type":"document","mime_type":"application/pdf","data":"JVBERg==","processing":{"type":"static","page_options":{"end_page":3,"content_layers":["page_image"]}}}]`},
+		{"multipart video", `{"type":"input_file","name":"clip","mime_type":"video/mp4","video_name":"demo","processing":{"type":"static","start_offset":"1.5s","end_offset":"4s","fps":2,"content_layers":["frames"]}}`,
+			`[{"type":"video","name":"demo","mime_type":"video/mp4","data":"YWJj","processing":{"type":"static","start_offset":"1.5s","end_offset":"4s","fps":2,"content_layers":["frames"]}}]`},
+		{"L16 audio URL", `{"type":"input_file","url":"https://example.org/a.l16","mime_type":"audio/L16","channels":2,"sample_rate":16000,"processing":{"start_offset":"1s","end_offset":"2s"}}`,
+			`[{"type":"audio","uri":"https://example.org/a.l16","mime_type":"audio/L16","channels":2,"sample_rate":16000,"processing":{"type":"static","start_offset":"1s","end_offset":"2s"}}]`},
+		{"spreadsheet", `{"type":"input_file","url":"https://example.org/a.xls","mime_type":"application/vnd.ms-excel","processing":{"spreadsheet_options":{"sheet_index":1,"visible_cells":"A1:B3","content_layers":["data","formulas"]}}}`,
+			`[{"type":"document","uri":"https://example.org/a.xls","mime_type":"application/vnd.ms-excel","processing":{"type":"static","spreadsheet_options":{"sheet_index":1,"visible_cells":"A1:B3","content_layers":["data","formulas"]}}}]`},
+		{"citations", `{"type":"input_text","text":"See "},{"type":"input_text","text":"invoice","annotations":[{"type":"file_citation","file_id":"files/1","start_index":0,"end_index":7}]},{"type":"input_image","image_url":"https://example.org/asset","mime_type":"image/png","annotations":[{"type":"url_citation","url":"https://example.org"}]}`,
+			`[{"type":"text","text":"See "},{"type":"text","text":"invoice","annotations":[{"type":"file_citation","document_uri":"files/1","start_index":0,"end_index":7}]},{"type":"image","mime_type":"image/png","uri":"https://example.org/asset","annotations":[{"type":"url_citation","url":"https://example.org"}]}]`},
+		{"annotated output text", `{"type":"output_text","text":"invoice","annotations":[{"type":"url_citation","url":"https://example.org","start_index":0,"end_index":7}]}`,
+			`[{"type":"text","text":"invoice","annotations":[{"type":"url_citation","url":"https://example.org","start_index":0,"end_index":7}]}]`},
+		{"defaults", `{"type":"input_file","mime_type":"application/pdf","data":"JVBERg=="}`,
+			`[{"type":"document","mime_type":"application/pdf","data":"JVBERg=="}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := request(`[{"role":"user","content":[` + tc.parts + `]}]`)
+			ctx := jsonDecisionCtx(body)
+			ctx.Request.Header.SetContentType("application/json")
+			switch tc.name {
+			case "multipart PDF":
+				ctx = decisionMultipart(t, body, "doc", "%PDF")
+			case "multipart video":
+				ctx = decisionMultipart(t, body, "clip", "abc")
+			}
+			got := send(t, ctx)
+			require.Equal(t, http.StatusOK, ctx.Response.StatusCode(), "%s", ctx.Response.Body())
+			assert.JSONEq(t, tc.want, got)
+			assert.Equal(t, 0.9, gjson.GetBytes(ctx.Response.Body(), "answers.0.probability").Float())
+		})
+	}
+	ctx := jsonDecisionCtx(request(`"blocked"`))
+	ctx.Request.Header.SetContentType("application/json")
+	send(t, ctx)
+	assert.Equal(t, http.StatusBadRequest, ctx.Response.StatusCode())
+	assert.Equal(t, "safety", gjson.GetBytes(ctx.Response.Body(), "error.code").String())
+	assert.Equal(t, "Input blocked.", gjson.GetBytes(ctx.Response.Body(), "error.message").String())
 }
 
 func jsonDecisionCtx(body string) *fasthttp.RequestCtx {
