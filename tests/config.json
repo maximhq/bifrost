@@ -188,6 +188,19 @@
         "default_request_timeout_in_seconds": 300
       }
     },
+    "cloudwise": {
+      "keys": [
+        {
+          "name": "CloudWise API Key",
+          "value": "env.CLOUDWISE_API_KEY",
+          "weight": 1,
+          "models": ["*"]
+        }
+      ],
+      "network_config": {
+        "default_request_timeout_in_seconds": 300
+      }
+    },
     "groq": {
       "keys": [
         {
