@@ -100,6 +100,39 @@ func TestRouterTarget_PinnedKeyReachesContext(t *testing.T) {
 		"a router target's pinned key_id must reach BifrostContextKeyRoutingPinnedAPIKeyID that selectKeyFromProviderForModelWithPool reads")
 }
 
+// TestRouterTarget_SetsProviderOfABareDecisionModel pins that a conditional router sets the
+// provider, model and key of a bare decision request, as it does for chat: the model-catalog
+// resolver runs after the routers and leaves a request with a provider alone, so this is what lets
+// a router settle a bare decision model several providers serve.
+func TestRouterTarget_SetsProviderOfABareDecisionModel(t *testing.T) {
+	const keyID = "kb"
+	plugin, _ := pinRouterPlugin(t, NewMockGovernance(), "Decision Router", "model == 'shared-decider'", configstoreTables.TableModelRouterTarget{
+		Provider: bifrost.Ptr("bbb_custom"), Model: bifrost.Ptr("shared-decider"), KeyID: bifrost.Ptr(keyID), Weight: 1,
+	})
+
+	req := &schemas.BifrostRequest{
+		RequestType:     schemas.DecisionRequest,
+		DecisionRequest: &schemas.BifrostDecisionRequest{Model: "shared-decider"},
+	}
+	root, scoped := restrictedContext()
+	require.NoError(t, plugin.PreRequestHook(scoped, req))
+
+	provider, model, _ := req.GetRequestFields()
+	assert.Equal(t, schemas.ModelProvider("bbb_custom"), provider)
+	assert.Equal(t, "shared-decider", model)
+	ctxKeyID, _ := root.Value(schemas.BifrostContextKeyRoutingPinnedAPIKeyID).(string)
+	assert.Equal(t, keyID, ctxKeyID)
+
+	other := &schemas.BifrostRequest{
+		RequestType:     schemas.DecisionRequest,
+		DecisionRequest: &schemas.BifrostDecisionRequest{Model: "other-decider"},
+	}
+	_, otherScoped := restrictedContext()
+	require.NoError(t, plugin.PreRequestHook(otherScoped, other))
+	otherProvider, _, _ := other.GetRequestFields()
+	assert.Empty(t, otherProvider, "a decision request the condition does not take keeps no provider, for the catalog resolver")
+}
+
 // TestRouterTarget_FallbackKeyPinReachesRequest covers the fallback pin, which travels on the request's fallback list because core clears the context per attempt.
 func TestRouterTarget_FallbackKeyPinReachesRequest(t *testing.T) {
 	const fallbackKeyID = "fallback-key-xyz-789"

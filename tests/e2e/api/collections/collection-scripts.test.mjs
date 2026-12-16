@@ -1258,6 +1258,161 @@ test("routing-wiring: a compat config change keeps the stored client config and 
   }
 });
 
+// runRouteCheck runs a routing-wiring route step's test script against a response and reports
+// whether its one named test passed. run_id is "run7".
+function runRouteCheck(item, { code, body, headers = {} }) {
+  const results = [];
+  const vars = { run_id: "run7" };
+  const pm = {
+    response: {
+      code,
+      text: () => JSON.stringify(body),
+      json: () => body,
+      headers: { get: (name) => headers[name.toLowerCase()] ?? null, each: (fn) => Object.entries(headers).forEach(([key, value]) => fn({ key, value })) },
+    },
+    variables: { get: (key) => vars[key], replaceIn: (v) => v.split("{{run_id}}").join("run7") },
+    test: (name, fn) => { try { fn(); results.push(true); } catch { results.push(false); } },
+    execution: { setNextRequest: () => {} },
+  };
+  new Function("pm", listenScript(item, "test"))(pm);
+  assert.strictEqual(results.length, 1, `${item.name} ran ${results.length} tests`);
+  return results[0];
+}
+
+const decisionStep = (title, label) => {
+  const item = requestsIn(title).find((i) => i.name.includes(label));
+  assert.ok(item, `no step "${label}" in "${title}"`);
+  return item;
+};
+// The resolver's two refusals (plugins/modelcatalogresolver/main.go), for run7's resources.
+const allIneligibleMessage = (model, list) => `decision model ${model} is served only by providers that cannot serve decisions (${list}): their allowed_requests forbid decisions or they have no decisions endpoint; allow decisions on one of them or send the model as provider/model for a provider that serves decisions`;
+const ambiguousMessage = (model, list) => `decision model ${model} is served by more than one provider (${list}); send it as provider/model, for example ${list.split(", ")[0]}/${model}, or add a router that sets the provider`;
+
+// The all-ineligible refusal is accepted as the resolver writes it (its list ends with ':', not
+// ';'), and a message that leaves a candidate out still fails.
+test("routing-wiring: the all-ineligible decision refusal is checked against the resolver's message", () => {
+  const step = decisionStep("A provider whose allowed_requests forbid decisions", "every candidate gated off decisions is refused");
+  const c = "catwiring-rt-decisions-gated-candidates-c-run7";
+  const d = "catwiring-rt-decisions-gated-candidates-d-run7";
+  const model = "catwiring-dgc2-run7";
+  assert.ok(runRouteCheck(step, { code: 400, body: { error: { message: allIneligibleMessage(model, `${c}, ${d}`) } } }), "the resolver's all-ineligible message fails the check");
+  assert.ok(!runRouteCheck(step, { code: 400, body: { error: { message: allIneligibleMessage(model, c) } } }), "a message naming only C passes the check");
+  assert.ok(!runRouteCheck(step, { code: 400, body: { error: { message: ambiguousMessage(model, `${c}, ${d}`) } } }), "the ambiguity message passes the all-ineligible check");
+});
+
+// A TypeSafe refusal carries Typesafe's native error_type; a body without it fails.
+test("routing-wiring: a /typesafe/v1/systemone refusal checks detail.error_type", () => {
+  const step = decisionStep("A bare decision model that several providers serve", "/typesafe/v1/systemone: refused too");
+  const a = "catwiring-rt-decisions-ambiguous-bare-model-run7";
+  const b = "catwiring-rt-decisions-ambiguous-bare-model-b-run7";
+  const message = ambiguousMessage("catwiring-dam-run7", [a, b].sort().join(", "));
+  assert.ok(runRouteCheck(step, { code: 400, body: { detail: { error_type: "api_error", message } } }), "the native refusal fails the check");
+  assert.ok(!runRouteCheck(step, { code: 400, body: { detail: { message } } }), "a refusal with no error_type passes the check");
+});
+
+// A predicate answer on the OpenAI-format and unified routes carries a probability in [0, 1].
+test("routing-wiring: a served decision needs a predicate probability in [0, 1]", () => {
+  const step = decisionStep("A bare decision model that several providers serve", "/v1/decisions: provider/model for B is served by B's key");
+  const b = "catwiring-rt-decisions-ambiguous-bare-model-b-run7";
+  const headers = { "x-bifrost-routing-info-provider": b, "x-bifrost-routing-info-key": "catwiring-rt-decisions-ambiguous-bare-model-kb-run7" };
+  const answer = (extra) => ({ answers: [{ type: "predicate", name: "is_frustrated", ...extra }] });
+  for (const probability of [0, 0.42, 1]) {
+    assert.ok(runRouteCheck(step, { code: 200, body: answer({ probability }), headers }), `probability ${probability} fails the check`);
+  }
+  for (const extra of [{}, { probability: null }, { probability: "0.5" }, { probability: -0.1 }, { probability: 1.5 }]) {
+    assert.ok(!runRouteCheck(step, { code: 200, body: answer(extra), headers }), `${JSON.stringify(extra)} passes the check`);
+  }
+});
+
+// A router that sets the provider settles the ambiguous bare model: the scenario creates a router
+// whose condition takes the bare model and whose target is B's key, expects B's key on every
+// decision route, turns the router off and expects the 400 again, and deletes the router first in
+// its cleanup, which is where a failing step jumps.
+test("routing-wiring: a model router settles the ambiguous bare decision model and is cleaned up", () => {
+  const title = "A bare decision model that several providers serve";
+  const requests = requestsIn(title);
+  const create = requests.find((i) => i.request.method === "POST" && i.request.url.path.join("/") === "api/routing/model-routers");
+  assert.ok(create, "no router is created");
+  const body = JSON.parse(create.request.body.raw);
+  assert.deepStrictEqual(body.targets, [{ provider: "catwiring-rt-decisions-ambiguous-bare-model-b-{{run_id}}", model: "catwiring-dam-{{run_id}}", key_id: "kb-{{run_id}}", weight: 1 }]);
+  assert.deepStrictEqual(body.routing, { enabled: true, scope: "global", cel_expression: 'model == "catwiring-dam-{{run_id}}"' });
+  const routerId = body.id;
+  const after = requests.slice(requests.indexOf(create) + 1);
+  const routed = after.filter((i) => i.name.includes("the router sets B"));
+  assert.deepStrictEqual(routed.map((i) => i.request.url.path.join("/")), ["v1/decisions", "openai/v1/decisions", "typesafe/v1/systemone"]);
+  const b = "catwiring-rt-decisions-ambiguous-bare-model-b-run7";
+  const kb = "catwiring-rt-decisions-ambiguous-bare-model-kb-run7";
+  const okBody = (item) => item.request.url.path[0] === "typesafe"
+    ? { answers: { is_frustrated: { type: "noul", noul: 0.7 } } }
+    : { answers: [{ type: "predicate", name: "is_frustrated", probability: 0.7 }] };
+  for (const item of routed) {
+    assert.ok(runRouteCheck(item, { code: 200, body: okBody(item), headers: { "x-bifrost-routing-info-provider": b, "x-bifrost-routing-info-key": kb } }), `${item.name}: B's key fails the check`);
+    assert.ok(!runRouteCheck(item, { code: 200, body: okBody(item), headers: { "x-bifrost-routing-info-provider": b, "x-bifrost-routing-info-key": "catwiring-rt-decisions-ambiguous-bare-model-ka-run7" } }), `${item.name}: another key passes the check`);
+    assert.ok(!runRouteCheck(item, { code: 400, body: { error: { message: "refused" }, detail: { message: "refused", error_type: "api_error" } } }), `${item.name}: the ambiguity 400 passes the check`);
+  }
+  const off = after.find((i) => i.request.method === "PUT" && i.request.url.path.join("/") === `api/routing/model-routers/${routerId}/routing`);
+  assert.ok(off && after.indexOf(off) > after.indexOf(routed[routed.length - 1]), "the router is not turned off after the routed requests");
+  assert.deepStrictEqual(JSON.parse(off.request.body.raw), { enabled: false });
+  const again = after.slice(after.indexOf(off) + 1).find((i) => i.name.includes("with the router off"));
+  assert.ok(again, "no request after the router is turned off");
+  const a = "catwiring-rt-decisions-ambiguous-bare-model-run7";
+  assert.ok(runRouteCheck(again, { code: 400, body: { error: { message: ambiguousMessage("catwiring-dam-run7", [a, b].sort().join(", ")) } } }), "the 400 after the router is off fails the check");
+  assert.ok(!runRouteCheck(again, { code: 200, body: okBody(again), headers: { "x-bifrost-routing-info-provider": b, "x-bifrost-routing-info-key": kb } }), "a router left on passes the check");
+  const folder = routingWiring.item.find((item) => item.name.startsWith(title));
+  const cleanup = folder.item.find((i) => i.name === "Cleanup").item;
+  assert.strictEqual(cleanup[0].request.method, "DELETE");
+  assert.strictEqual(cleanup[0].request.url.path.join("/"), `api/routing/model-routers/${routerId}`);
+  assert.ok(listenScript(create, "test").includes(JSON.stringify(cleanup[0].name)), "a failing router create does not jump to the router cleanup");
+});
+
+// Every OpenAI-format Decisions path the gateway registers (transports/bifrost-http/integrations/
+// openai.go: /v1/decisions and /decisions under /openai, /langchain, /litellm and /pydanticai)
+// sends a bare model the route's provider serves to openai.
+test("routing-wiring: every OpenAI-format Decisions path routes a bare model", () => {
+  const paths = requestsIn("/openai/v1/decisions serves a bare decision model by openai")
+    .filter((i) => i.name.includes("serves the bare model"))
+    .map((i) => "/" + i.request.url.path.join("/"));
+  const want = ["/openai", "/langchain", "/litellm", "/pydanticai"].flatMap((prefix) => [`${prefix}/v1/decisions`, `${prefix}/decisions`]);
+  assert.deepStrictEqual([...paths].sort(), [...want].sort());
+});
+
+// The read of the client config and every compat change and restore share one keyed variable, so
+// a restore right after the enable sends back the config the read saved.
+test("routing-wiring: a compat restore sends the config the read saved under the same key", () => {
+  const requests = routingWiringRequests();
+  const reads = requests.filter((i) => i.request.method === "GET" && i.request.url.path.join("/") === "api/config");
+  assert.ok(reads.length > 0, "no client config read found");
+  for (const read of reads) {
+    const sid = read.id.replace(/^rt-/, "").replace(/-\d+-read-config$/, "");
+    const enable = requests.find((i) => i.id.startsWith(`rt-${sid}-`) && i.name.includes("turn convert_decision_to_responses on"));
+    const restore = requests.find((i) => i.id === `rt-${sid}-cleanup-config`);
+    assert.ok(enable && restore, `${sid}: no enable and restore`);
+    const original = { compat: { convert_decision_to_responses: false, convert_text_to_chat: true }, max_request_body_size_mb: 100 };
+    const store = {};
+    const keyed = { get: (k) => store[k], set: (k, v) => { store[k] = v; } };
+    new Function("pm", listenScript(read, "test"))({
+      response: { code: 200, text: () => "", json: () => ({ client_config: original }) },
+      collectionVariables: keyed,
+      test: () => {},
+      expect: () => ({ to: { equal: () => {} } }),
+      execution: { setNextRequest: () => {} },
+    });
+    for (const [item, want] of [[enable, true], [restore, false]]) {
+      let sent = null;
+      let skipped = false;
+      new Function("pm", listenScript(item, "prerequest"))({
+        collectionVariables: keyed,
+        request: { body: { update: (raw) => { sent = raw; } } },
+        execution: { skipRequest: () => { skipped = true; } },
+      });
+      assert.ok(!skipped && sent, `${item.name} skipped after the read saved the config`);
+      const cc = JSON.parse(sent).client_config;
+      assert.strictEqual(cc.compat.convert_decision_to_responses, want, `${item.name} sends ${sent}`);
+      if (item === restore) assert.deepStrictEqual(cc, original, `${item.name} does not send the saved config back`);
+    }
+  }
+});
+
 // Every entry of a trail check's expectAbsent is resolved like its expectSubstrings, so an entry
 // naming the run's resources ({{run_id}}) is checked against what the trail really says.
 test("routing-wiring: a trail check resolves run variables in the lines it expects absent", () => {

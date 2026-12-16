@@ -27463,7 +27463,7 @@
     },
     {
       "name": "A bare decision model that several providers serve is refused on /v1/decisions",
-      "description": "Two run-scoped OpenAI-backed providers map a run-scoped alias to gpt-6-luna. A bare /v1/decisions request for the alias is not sent to the alphabetically first one: it gets a 400 naming both candidates. /openai/v1/decisions and /typesafe/v1/systemone refuse it too, since neither candidate is the route's own provider. Named as provider/model, or routed by a router that sets the provider, the same model is served by that provider's key as the primary attempt (#10009).",
+      "description": "Two run-scoped OpenAI-backed providers map a run-scoped alias to gpt-6-luna. A bare /v1/decisions request for the alias is not sent to the alphabetically first one: it gets a 400 naming both candidates. /openai/v1/decisions and /typesafe/v1/systemone refuse it too, since neither candidate is the route's own provider. Named as provider/model, or allowed by a weightless virtual key to B only, the same model is served by B's key as the primary attempt. A global conditional router whose condition takes the bare model and whose target is B's key kb settles it on every decision route; turned off, the bare model is refused again (#10009).",
       "item": [
         {
           "id": "rt-decisions-ambiguous-bare-model-01-add-provider",
@@ -27475,7 +27475,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var acceptable = [200,201];",
-                  "var cleanupReq = \"cleanup: delete vk [decisions-ambiguous-bare-model]\";",
+                  "var cleanupReq = \"cleanup: delete router r [decisions-ambiguous-bare-model]\";",
                   "pm.test(\"01. add provider [decisions-ambiguous-bare-model]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
@@ -27518,7 +27518,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var acceptable = [200,201];",
-                  "var cleanupReq = \"cleanup: delete vk [decisions-ambiguous-bare-model]\";",
+                  "var cleanupReq = \"cleanup: delete router r [decisions-ambiguous-bare-model]\";",
                   "pm.test(\"02. add key ka [decisions-ambiguous-bare-model]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
@@ -27563,7 +27563,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var acceptable = [200,201];",
-                  "var cleanupReq = \"cleanup: delete vk [decisions-ambiguous-bare-model]\";",
+                  "var cleanupReq = \"cleanup: delete router r [decisions-ambiguous-bare-model]\";",
                   "pm.test(\"03. add provider (b) [decisions-ambiguous-bare-model]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
@@ -27606,7 +27606,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var acceptable = [200,201];",
-                  "var cleanupReq = \"cleanup: delete vk [decisions-ambiguous-bare-model]\";",
+                  "var cleanupReq = \"cleanup: delete router r [decisions-ambiguous-bare-model]\";",
                   "pm.test(\"04. add key kb (b) [decisions-ambiguous-bare-model]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
@@ -27665,7 +27665,7 @@
                   "var maxAttempts = 8;",
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
-                  "var cleanupReq = \"cleanup: delete vk [decisions-ambiguous-bare-model]\";",
+                  "var cleanupReq = \"cleanup: delete router r [decisions-ambiguous-bare-model]\";",
                   "function assertNow() {",
                   "  var providerName = 'catwiring-rt-decisions-ambiguous-bare-model-' + pm.variables.get('run_id');",
                   "  var expected = [\"catwiring-dam-{{run_id}}\"].map(function (m) { return pm.variables.replaceIn(m); });",
@@ -27745,7 +27745,7 @@
                   "var maxAttempts = 8;",
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
-                  "var cleanupReq = \"cleanup: delete vk [decisions-ambiguous-bare-model]\";",
+                  "var cleanupReq = \"cleanup: delete router r [decisions-ambiguous-bare-model]\";",
                   "function assertNow() {",
                   "  var providerName = 'catwiring-rt-decisions-ambiguous-bare-model-b-' + pm.variables.get('run_id');",
                   "  var expected = [\"catwiring-dam-{{run_id}}\"].map(function (m) { return pm.variables.replaceIn(m); });",
@@ -27810,7 +27810,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var cleanupReq = \"cleanup: delete vk [decisions-ambiguous-bare-model]\";",
+                  "var cleanupReq = \"cleanup: delete router r [decisions-ambiguous-bare-model]\";",
                   "function assertNow() {",
                   "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
@@ -27820,7 +27820,7 @@
                   "    if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
                   "  });",
                   "  var candidates = ['catwiring-rt-decisions-ambiguous-bare-model-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-ambiguous-bare-model-b-' + pm.variables.get('run_id')].sort();",
-                  "  var expectedList = '(' + candidates.join(', ') + ');';",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
                   "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -27864,7 +27864,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var cleanupReq = \"cleanup: delete vk [decisions-ambiguous-bare-model]\";",
+                  "var cleanupReq = \"cleanup: delete router r [decisions-ambiguous-bare-model]\";",
                   "function assertNow() {",
                   "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
@@ -27872,7 +27872,7 @@
                   "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dam-{{run_id}} is served by more than one provider (\");",
                   "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
                   "  var candidates = ['catwiring-rt-decisions-ambiguous-bare-model-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-ambiguous-bare-model-b-' + pm.variables.get('run_id')].sort();",
-                  "  var expectedList = '(' + candidates.join(', ') + ');';",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
                   "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -27917,7 +27917,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var cleanupReq = \"cleanup: delete vk [decisions-ambiguous-bare-model]\";",
+                  "var cleanupReq = \"cleanup: delete router r [decisions-ambiguous-bare-model]\";",
                   "function assertNow() {",
                   "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
@@ -27925,8 +27925,10 @@
                   "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dam-{{run_id}} is served by more than one provider (\");",
                   "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
                   "  var candidates = ['catwiring-rt-decisions-ambiguous-bare-model-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-ambiguous-bare-model-b-' + pm.variables.get('run_id')].sort();",
-                  "  var expectedList = '(' + candidates.join(', ') + ');';",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
                   "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "  var errorType = body.detail && body.detail.error_type;",
+                  "  if (errorType !== \"api_error\") { throw new Error('detail.error_type=' + errorType + ' expected api_error'); }",
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
@@ -27970,11 +27972,11 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var cleanupReq = \"cleanup: delete vk [decisions-ambiguous-bare-model]\";",
+                  "var cleanupReq = \"cleanup: delete router r [decisions-ambiguous-bare-model]\";",
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate') { throw new Error('not one predicate answer: ' + pm.response.text()); }",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer with a probability in [0, 1]: ' + pm.response.text()); }",
                   "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
                   "  var allowedProviders = ['catwiring-rt-decisions-ambiguous-bare-model-b-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
@@ -28025,7 +28027,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var cleanupReq = \"cleanup: delete vk [decisions-ambiguous-bare-model]\";",
+                  "var cleanupReq = \"cleanup: delete router r [decisions-ambiguous-bare-model]\";",
                   "var ok = pm.response.code === 200 || pm.response.code === 201;",
                   "pm.test(\"11. create vk [decisions-ambiguous-bare-model]\", function () {",
                   "  pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
@@ -28076,11 +28078,11 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var cleanupReq = \"cleanup: delete vk [decisions-ambiguous-bare-model]\";",
+                  "var cleanupReq = \"cleanup: delete router r [decisions-ambiguous-bare-model]\";",
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate') { throw new Error('not one predicate answer: ' + pm.response.text()); }",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer with a probability in [0, 1]: ' + pm.response.text()); }",
                   "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
                   "  var allowedProviders = ['catwiring-rt-decisions-ambiguous-bare-model-b-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
@@ -28127,8 +28129,350 @@
           }
         },
         {
+          "id": "rt-decisions-ambiguous-bare-model-13-create-router",
+          "name": "13. create a global conditional router that sends the bare model to B's key kb [decisions-ambiguous-bare-model]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete router r [decisions-ambiguous-bare-model]\";",
+                  "pm.test(\"13. create a global conditional router that sends the bare model to B's key kb [decisions-ambiguous-bare-model]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/routing/model-routers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "routing",
+                "model-routers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"catwiring-rt-decisions-ambiguous-bare-model-router-r-{{run_id}}\",\"name\":\"catwiring-rt-decisions-ambiguous-bare-model-router-r-{{run_id}}\",\"mode\":\"conditional\",\"targets\":[{\"provider\":\"catwiring-rt-decisions-ambiguous-bare-model-b-{{run_id}}\",\"model\":\"catwiring-dam-{{run_id}}\",\"key_id\":\"kb-{{run_id}}\",\"weight\":1}],\"routing\":{\"enabled\":true,\"scope\":\"global\",\"cel_expression\":\"model == \\\"catwiring-dam-{{run_id}}\\\"\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-ambiguous-bare-model-14-route",
+          "name": "14. /v1/decisions: the router sets B, so the bare model is served by B's key kb [decisions-ambiguous-bare-model]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete router r [decisions-ambiguous-bare-model]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-ambiguous-bare-model-b-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-ambiguous-bare-model-kb-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"14. /v1/decisions: the router sets B, so the bare model is served by B's key kb [decisions-ambiguous-bare-model]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dam-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-ambiguous-bare-model-15-route",
+          "name": "15. /openai/v1/decisions: the router sets B, so the bare model is served by B's key kb [decisions-ambiguous-bare-model]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete router r [decisions-ambiguous-bare-model]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-ambiguous-bare-model-b-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-ambiguous-bare-model-kb-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"15. /openai/v1/decisions: the router sets B, so the bare model is served by B's key kb [decisions-ambiguous-bare-model]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/openai/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dam-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-ambiguous-bare-model-16-route",
+          "name": "16. /typesafe/v1/systemone: the router sets B, so the bare model is served by B's key kb [decisions-ambiguous-bare-model]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete router r [decisions-ambiguous-bare-model]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!body.answers || Object.keys(body.answers).length !== 1 || !body.answers.is_frustrated || body.answers.is_frustrated.type !== 'noul' || typeof body.answers.is_frustrated.noul !== 'number' || body.answers.is_frustrated.noul < 0 || body.answers.is_frustrated.noul > 1) { throw new Error('not one noul answer with a noul in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-ambiguous-bare-model-b-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-ambiguous-bare-model-kb-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"16. /typesafe/v1/systemone: the router sets B, so the bare model is served by B's key kb [decisions-ambiguous-bare-model]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/typesafe/v1/systemone",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "typesafe",
+                "v1",
+                "systemone"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dam-{{run_id}}\",\"state\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":{\"is_frustrated\":{\"type\":\"noul\",\"instructions\":\"Is the customer frustrated?\"}}}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-ambiguous-bare-model-17-router-enabled",
+          "name": "17. turn the router off [decisions-ambiguous-bare-model]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete router r [decisions-ambiguous-bare-model]\";",
+                  "pm.test(\"17. turn the router off [decisions-ambiguous-bare-model]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/routing/model-routers/catwiring-rt-decisions-ambiguous-bare-model-router-r-{{run_id}}/routing",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "routing",
+                "model-routers",
+                "catwiring-rt-decisions-ambiguous-bare-model-router-r-{{run_id}}",
+                "routing"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"enabled\":false}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-ambiguous-bare-model-18-route",
+          "name": "18. /v1/decisions with the router off: the bare model is refused with 400 naming both again [decisions-ambiguous-bare-model]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete router r [decisions-ambiguous-bare-model]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dam-{{run_id}} is served by more than one provider (\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var candidates = ['catwiring-rt-decisions-ambiguous-bare-model-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-ambiguous-bare-model-b-' + pm.variables.get('run_id')].sort();",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
+                  "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"18. /v1/decisions with the router off: the bare model is refused with 400 naming both again [decisions-ambiguous-bare-model]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dam-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
           "name": "Cleanup",
           "item": [
+            {
+              "id": "rt-decisions-ambiguous-bare-model-cleanup-router-r",
+              "name": "cleanup: delete router r [decisions-ambiguous-bare-model]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete router r [decisions-ambiguous-bare-model]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/routing/model-routers/catwiring-rt-decisions-ambiguous-bare-model-router-r-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "routing",
+                    "model-routers",
+                    "catwiring-rt-decisions-ambiguous-bare-model-router-r-{{run_id}}"
+                  ]
+                }
+              }
+            },
             {
               "id": "rt-decisions-ambiguous-bare-model-cleanup-vk",
               "name": "cleanup: delete vk [decisions-ambiguous-bare-model]",
@@ -28602,7 +28946,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate') { throw new Error('not one predicate answer: ' + pm.response.text()); }",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer with a probability in [0, 1]: ' + pm.response.text()); }",
                   "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
                   "  var allowedProviders = ['catwiring-rt-decisions-gated-candidates-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
@@ -28994,10 +29338,12 @@
                   "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
-                  "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dgc2-{{run_id}} is served only by providers whose allowed_requests forbid decisions (\");",
-                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  [\"decision model catwiring-dgc2-{{run_id}} is served only by providers that cannot serve decisions (\",\"): their allowed_requests forbid decisions or they have no decisions endpoint\"].forEach(function (part) {",
+                  "    var expectedSubstr = pm.variables.replaceIn(part);",
+                  "    if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  });",
                   "  var candidates = ['catwiring-rt-decisions-gated-candidates-c-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-gated-candidates-d-' + pm.variables.get('run_id')].sort();",
-                  "  var expectedList = '(' + candidates.join(', ') + ');';",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
                   "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -29539,7 +29885,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate') { throw new Error('not one predicate answer: ' + pm.response.text()); }",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer with a probability in [0, 1]: ' + pm.response.text()); }",
                   "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
                   "  var allowedProviders = ['catwiring-rt-decisions-emulation-responses-only-candidate-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
@@ -29598,7 +29944,7 @@
                   "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dem-{{run_id}} is served by more than one provider (\");",
                   "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
                   "  var candidates = ['catwiring-rt-decisions-emulation-responses-only-candidate-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-emulation-responses-only-candidate-b-' + pm.variables.get('run_id')].sort();",
-                  "  var expectedList = '(' + candidates.join(', ') + ');';",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
                   "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -29650,7 +29996,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate') { throw new Error('not one predicate answer: ' + pm.response.text()); }",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer with a probability in [0, 1]: ' + pm.response.text()); }",
                   "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
                   "  var allowedProviders = ['catwiring-rt-decisions-emulation-responses-only-candidate-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
@@ -30135,7 +30481,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate') { throw new Error('not one predicate answer: ' + pm.response.text()); }",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer with a probability in [0, 1]: ' + pm.response.text()); }",
                   "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
                   "  var allowedProviders = ['catwiring-rt-decisions-emulation-config-responses-only-candidate-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
@@ -30190,7 +30536,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate') { throw new Error('not one predicate answer: ' + pm.response.text()); }",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer with a probability in [0, 1]: ' + pm.response.text()); }",
                   "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
                   "  var allowedProviders = ['catwiring-rt-decisions-emulation-config-responses-only-candidate-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
@@ -30395,7 +30741,7 @@
                   "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-demc-{{run_id}} is served by more than one provider (\");",
                   "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
                   "  var candidates = ['catwiring-rt-decisions-emulation-config-responses-only-candidate-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-emulation-config-responses-only-candidate-b-' + pm.variables.get('run_id')].sort();",
-                  "  var expectedList = '(' + candidates.join(', ') + ');';",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
                   "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -30447,7 +30793,7 @@
                   "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-demc-{{run_id}} is served by more than one provider (\");",
                   "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
                   "  var candidates = ['catwiring-rt-decisions-emulation-config-responses-only-candidate-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-emulation-config-responses-only-candidate-b-' + pm.variables.get('run_id')].sort();",
-                  "  var expectedList = '(' + candidates.join(', ') + ');';",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
                   "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -30500,8 +30846,10 @@
                   "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-demc-{{run_id}} is served by more than one provider (\");",
                   "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
                   "  var candidates = ['catwiring-rt-decisions-emulation-config-responses-only-candidate-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-emulation-config-responses-only-candidate-b-' + pm.variables.get('run_id')].sort();",
-                  "  var expectedList = '(' + candidates.join(', ') + ');';",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
                   "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "  var errorType = body.detail && body.detail.error_type;",
+                  "  if (errorType !== \"api_error\") { throw new Error('detail.error_type=' + errorType + ' expected api_error'); }",
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
@@ -30608,7 +30956,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate') { throw new Error('not one predicate answer: ' + pm.response.text()); }",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer with a probability in [0, 1]: ' + pm.response.text()); }",
                   "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
                   "  var allowedProviders = ['catwiring-rt-decisions-emulation-config-responses-only-candidate-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
@@ -30663,7 +31011,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate') { throw new Error('not one predicate answer: ' + pm.response.text()); }",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer with a probability in [0, 1]: ' + pm.response.text()); }",
                   "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
                   "  var allowedProviders = ['catwiring-rt-decisions-emulation-config-responses-only-candidate-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
@@ -31259,7 +31607,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate') { throw new Error('not one predicate answer: ' + pm.response.text()); }",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer with a probability in [0, 1]: ' + pm.response.text()); }",
                   "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
                   "  var allowedProviders = ['catwiring-rt-decisions-no-endpoint-candidate-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
@@ -31318,7 +31666,7 @@
                   "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dne-{{run_id}} is served by more than one provider (\");",
                   "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
                   "  var candidates = ['catwiring-rt-decisions-no-endpoint-candidate-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-no-endpoint-candidate-b-' + pm.variables.get('run_id')].sort();",
-                  "  var expectedList = '(' + candidates.join(', ') + ');';",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
                   "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -31800,7 +32148,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate') { throw new Error('not one predicate answer: ' + pm.response.text()); }",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer with a probability in [0, 1]: ' + pm.response.text()); }",
                   "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
                   "  var allowedProviders = [\"openai\"];",
                   "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
@@ -31845,7 +32193,395 @@
         },
         {
           "id": "rt-decisions-integration-route-provider-08-route",
-          "name": "08. /v1/decisions: the same bare model is refused with 400 naming both [decisions-integration-route-provider]",
+          "name": "08. /openai/decisions: the same OpenAI route, so openai serves the bare model [decisions-integration-route-provider]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-integration-route-provider]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = [\"openai\"];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-integration-route-provider-ko-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"08. /openai/decisions: the same OpenAI route, so openai serves the bare model [decisions-integration-route-provider]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/openai/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "openai",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dir-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-integration-route-provider-09-route",
+          "name": "09. /langchain/v1/decisions: the same OpenAI route, so openai serves the bare model [decisions-integration-route-provider]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-integration-route-provider]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = [\"openai\"];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-integration-route-provider-ko-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"09. /langchain/v1/decisions: the same OpenAI route, so openai serves the bare model [decisions-integration-route-provider]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/langchain/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "langchain",
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dir-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-integration-route-provider-10-route",
+          "name": "10. /langchain/decisions: the same OpenAI route, so openai serves the bare model [decisions-integration-route-provider]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-integration-route-provider]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = [\"openai\"];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-integration-route-provider-ko-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"10. /langchain/decisions: the same OpenAI route, so openai serves the bare model [decisions-integration-route-provider]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/langchain/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "langchain",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dir-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-integration-route-provider-11-route",
+          "name": "11. /litellm/v1/decisions: the same OpenAI route, so openai serves the bare model [decisions-integration-route-provider]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-integration-route-provider]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = [\"openai\"];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-integration-route-provider-ko-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"11. /litellm/v1/decisions: the same OpenAI route, so openai serves the bare model [decisions-integration-route-provider]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/litellm/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "litellm",
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dir-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-integration-route-provider-12-route",
+          "name": "12. /litellm/decisions: the same OpenAI route, so openai serves the bare model [decisions-integration-route-provider]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-integration-route-provider]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = [\"openai\"];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-integration-route-provider-ko-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"12. /litellm/decisions: the same OpenAI route, so openai serves the bare model [decisions-integration-route-provider]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/litellm/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "litellm",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dir-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-integration-route-provider-13-route",
+          "name": "13. /pydanticai/v1/decisions: the same OpenAI route, so openai serves the bare model [decisions-integration-route-provider]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-integration-route-provider]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = [\"openai\"];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-integration-route-provider-ko-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"13. /pydanticai/v1/decisions: the same OpenAI route, so openai serves the bare model [decisions-integration-route-provider]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/pydanticai/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "pydanticai",
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dir-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-integration-route-provider-14-route",
+          "name": "14. /pydanticai/decisions: the same OpenAI route, so openai serves the bare model [decisions-integration-route-provider]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-integration-route-provider]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = [\"openai\"];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-integration-route-provider-ko-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"14. /pydanticai/decisions: the same OpenAI route, so openai serves the bare model [decisions-integration-route-provider]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/pydanticai/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "pydanticai",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dir-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-integration-route-provider-15-route",
+          "name": "15. /v1/decisions: the same bare model is refused with 400 naming both [decisions-integration-route-provider]",
           "event": [
             {
               "listen": "test",
@@ -31860,12 +32596,12 @@
                   "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dir-{{run_id}} is served by more than one provider (\");",
                   "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
                   "  var candidates = [\"openai\", 'catwiring-rt-decisions-integration-route-provider-b-' + pm.variables.get('run_id')].sort();",
-                  "  var expectedList = '(' + candidates.join(', ') + ');';",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
                   "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "pm.test(\"08. /v1/decisions: the same bare model is refused with 400 naming both [decisions-integration-route-provider]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "pm.test(\"15. /v1/decisions: the same bare model is refused with 400 naming both [decisions-integration-route-provider]\", function () { if (!ok) { throw new Error(errMsg); } });",
                   "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
                 ]
               }
@@ -32398,7 +33134,7 @@
                   "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dts-{{run_id}} is served by more than one provider (\");",
                   "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
                   "  var candidates = [\"typesafe\", 'catwiring-rt-decisions-typesafe-route-provider-b-' + pm.variables.get('run_id')].sort();",
-                  "  var expectedList = '(' + candidates.join(', ') + ');';",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
                   "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
                   "}",
                   "var ok = true, errMsg = '';",

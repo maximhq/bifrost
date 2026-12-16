@@ -1112,7 +1112,10 @@ judged once, so a route that only shows up on a retry fails.
 Some scenarios create the global standard providers (openai, anthropic, gemini,
 azure, bedrock, vertex), so run it against a server nothing else has configured. `--binary` boots
 one (no providers, sqlite stores in a throwaway app dir) and stops it afterwards;
-CI runs it this way from `.github/workflows/scripts/test-api-integrations.sh`.
+CI runs it this way from `.github/workflows/scripts/test-api-integrations.sh`. An existing
+server must also start with the compat setting `convert_decision_to_responses` off: the decision
+scenarios expect it off, turn it on and back off themselves, and without `--binary` the runner puts
+the value it read back on exit (it needs `curl` and `jq`).
 
 ```bash
 ./runners/individual/run-newman-routing-wiring-tests.sh --binary /path/to/bifrost-http  # --port, default 8094

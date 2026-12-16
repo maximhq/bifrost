@@ -173,6 +173,20 @@ func ProviderServesDecisions(provider ModelProvider) bool {
 	return ok
 }
 
+// noResponsesProviders are the built-in providers whose Responses call returns unsupported_operation
+// for every model, so decision emulation cannot answer through them. Keep it in step with the
+// providers' Responses methods (TestProviderServesResponsesMatchesProviders).
+var noResponsesProviders = map[ModelProvider]struct{}{
+	Elevenlabs: {}, MachGen: {}, Runway: {}, Soniox: {}, Typesafe: {},
+}
+
+// ProviderServesResponses reports whether the built-in provider (or custom provider base type)
+// can serve a Responses request for at least some model.
+func ProviderServesResponses(provider ModelProvider) bool {
+	_, ok := noResponsesProviders[provider]
+	return !ok
+}
+
 // DecisionEmulated reports whether compat's decision emulation (convert_decision_to_responses)
 // answers a decision for model on provider through the Responses API, that is whether the
 // provider does not serve the model natively. Native is the model's supports_decisions row, or

@@ -179,13 +179,13 @@ func (p *CompatPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 	// Decision → responses emulation. The setting PreRequestHook recorded for this request is the
 	// one the model-catalog resolver chose the provider under, so a config update between the two
 	// hooks cannot convert the request for a provider picked under the other setting; the live
-	// config applies only when nothing was recorded.
-	decisionEmulation := config.ConvertDecisionToResponses
-	if configured, ok := ctx.Value(schemas.BifrostContextKeyCompatConfiguredDecisionEmulation).(bool); ok {
-		decisionEmulation = configured
-	}
-	if (decisionToResponsesOverrideEnabled && decisionToResponsesOverride) || decisionEmulation {
-		if modifiedReq.RequestType == schemas.DecisionRequest && modifiedReq.DecisionRequest != nil {
+	// config applies only when nothing was recorded. Only a decision request reads it.
+	if modifiedReq.RequestType == schemas.DecisionRequest && modifiedReq.DecisionRequest != nil {
+		decisionEmulation := config.ConvertDecisionToResponses
+		if configured, ok := ctx.Value(schemas.BifrostContextKeyCompatConfiguredDecisionEmulation).(bool); ok {
+			decisionEmulation = configured
+		}
+		if (decisionToResponsesOverrideEnabled && decisionToResponsesOverride) || decisionEmulation {
 			p.markDecisionForEmulation(ctx, modifiedReq.DecisionRequest.Provider, modifiedReq.DecisionRequest.Model)
 		}
 	}

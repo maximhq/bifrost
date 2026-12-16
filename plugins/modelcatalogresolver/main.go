@@ -36,13 +36,15 @@ var integrationTypeToDefaultProvider = map[string]schemas.ModelProvider{
 // Plugin resolves the default provider for unprefixed model strings using the model catalog.
 type Plugin struct {
 	catalog *modelcatalog.ModelCatalog
-	live    *livestore.Store // provider configs for allowed_requests; nil allows every provider
+	live    *livestore.Store // provider configs for allowed_requests and custom base types; nil knows no custom provider
 	logger  schemas.Logger
 }
 
 // Init returns a new resolver plugin. The catalog is required; if nil, the plugin returns
 // an error rather than silently no-op'ing — a nil catalog at boot is a misconfiguration.
-// live supplies the provider configurations; nil treats every provider as allowed.
+// live supplies the provider configurations. With nil, no provider has allowed_requests, and every
+// provider is judged by its own name as a built-in one, so a custom provider cannot count as able to
+// serve a decision; the server always passes its live store.
 func Init(catalog *modelcatalog.ModelCatalog, live *livestore.Store, logger schemas.Logger) (*Plugin, error) {
 	if catalog == nil {
 		return nil, fmt.Errorf("model-catalog-resolver: catalog is required")
@@ -243,8 +245,9 @@ func ResolveProviderFromCatalog(ctx *schemas.BifrostContext, catalog *modelcatal
 // compat plugin's convert_decision_to_responses setting, which it writes for each decision request
 // to BifrostContextKeyCompatConfiguredDecisionEmulation), compat sends a Responses request for a
 // model it does not treat as native on that provider, so that provider is checked for responses
-// instead; a model compat treats as native stays a decision request and is checked as above.
-// providers is not changed.
+// instead: its base must serve Responses (schemas.ProviderServesResponses) and a custom provider's
+// allowed_requests must allow them. A model compat treats as native stays a decision request and is
+// checked as above. providers is not changed.
 func (p *Plugin) allowedForDecision(ctx *schemas.BifrostContext, providers []schemas.ModelProvider, model string) []schemas.ModelProvider {
 	override, _ := ctx.Value(schemas.BifrostContextKeyCompatConvertDecisionToResponses).(bool)
 	configured, _ := ctx.Value(schemas.BifrostContextKeyCompatConfiguredDecisionEmulation).(bool)
@@ -263,7 +266,7 @@ func (p *Plugin) allowedForDecision(ctx *schemas.BifrostContext, providers []sch
 		}
 		var servable bool
 		if emulated && schemas.DecisionEmulated(prov, model) {
-			servable = custom.IsOperationAllowed(schemas.ResponsesRequest)
+			servable = schemas.ProviderServesResponses(base) && custom.IsOperationAllowed(schemas.ResponsesRequest)
 		} else {
 			servable = schemas.ProviderServesDecisions(base) && custom.IsOperationAllowed(schemas.DecisionRequest)
 		}

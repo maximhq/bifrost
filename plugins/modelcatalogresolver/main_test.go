@@ -394,6 +394,14 @@ func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 			wantProvider: schemas.Azure,
 		},
 		{
+			name:         "under decision emulation a built-in provider whose Responses is unsupported is no candidate",
+			model:        "shared-model",
+			alsoServedBy: schemas.Soniox,
+			emulated:     true,
+			allowed:      []schemas.ModelProvider{schemas.Azure, schemas.Soniox},
+			wantProvider: schemas.Azure,
+		},
+		{
 			name:       "every candidate gated off decisions recommends none",
 			model:      "shared-model",
 			custom:     map[schemas.ModelProvider]bool{"aaa_gated": false, "bbb_gated": false},

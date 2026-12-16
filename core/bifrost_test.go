@@ -740,6 +740,36 @@ func TestProviderServesDecisionsMatchesProviders(t *testing.T) {
 	}
 }
 
+// TestProviderServesResponsesMatchesProviders pins schemas.ProviderServesResponses, which the
+// model-catalog resolver uses to count a provider as able to answer an emulated decision, to the
+// providers' Responses methods: a provider it reports as not serving Responses returns
+// unsupported_operation, and every other provider does not.
+func TestProviderServesResponsesMatchesProviders(t *testing.T) {
+	bifrost := &Bifrost{logger: NewDefaultLogger(schemas.LogLevelError)}
+	for _, prov := range schemas.StandardProviders {
+		t.Run(string(prov), func(t *testing.T) {
+			provider, err := bifrost.createBaseProvider(prov, &schemas.ProviderConfig{
+				NetworkConfig: schemas.NetworkConfig{BaseURL: "http://127.0.0.1:1", DefaultRequestTimeoutInSeconds: 1},
+			})
+			if err != nil {
+				t.Fatalf("createBaseProvider: %v", err)
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(2*time.Second))
+			defer ctx.Cancel()
+			_, bifrostErr := provider.Responses(ctx, schemas.Key{ID: "k", Value: *schemas.NewSecretVar("sk-test")}, &schemas.BifrostResponsesRequest{
+				Provider: prov,
+				Model:    "any-model",
+				Params:   &schemas.ResponsesParameters{},
+				Input:    []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")}}},
+			})
+			unsupported := bifrostErr != nil && bifrostErr.Error != nil && bifrostErr.Error.Code != nil && *bifrostErr.Error.Code == "unsupported_operation"
+			if schemas.ProviderServesResponses(prov) == unsupported {
+				t.Fatalf("ProviderServesResponses(%s) = %v, but Responses unsupported_operation = %v", prov, schemas.ProviderServesResponses(prov), unsupported)
+			}
+		})
+	}
+}
+
 func TestHandleProviderRequest_OCROperationNotAllowed(t *testing.T) {
 	providerConfig := &schemas.ProviderConfig{
 		NetworkConfig: schemas.NetworkConfig{
@@ -4273,13 +4303,19 @@ func TestProviderResolutionErrorReplacesAutoResolveMessage(t *testing.T) {
 }
 
 // TestProviderResolutionErrorIsPerRequest pins that a provider resolution reason does not outlive
-// its request. Nil-ctx calls share the instance context, so a reason one request's plugin wrote
-// must not become the error of a later request whose provider stays unset with no reason given.
+// its request: a reason one request's plugin wrote must not become the error of a later request
+// whose provider stays unset with no reason given. Each nil-ctx call gets its own request context,
+// so the shared case passes one explicit context to both requests: the reason lives on the request,
+// not on a context the requests share.
 func TestProviderResolutionErrorIsPerRequest(t *testing.T) {
 	const reason = "model shared-model is served by more than one provider (azure, openai)"
 	input := []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}}
-	for _, stream := range []bool{false, true} {
-		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+	for _, tc := range []struct {
+		stream    bool
+		sharedCtx bool
+	}{{false, false}, {true, false}, {false, true}, {true, true}} {
+		t.Run(fmt.Sprintf("stream=%t/sharedCtx=%t", tc.stream, tc.sharedCtx), func(t *testing.T) {
+			stream := tc.stream
 			account := NewMockAccount()
 			account.AddProvider(schemas.OpenAI, 1, 1)
 			plugin := &fakeRoutingPlugin{name: "resolver", resolutionError: reason}
@@ -4293,13 +4329,18 @@ func TestProviderResolutionErrorIsPerRequest(t *testing.T) {
 			}
 			t.Cleanup(client.Shutdown)
 
+			var ctx *schemas.BifrostContext
+			if tc.sharedCtx {
+				ctx = schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				t.Cleanup(ctx.Cancel)
+			}
 			send := func() string {
 				req := &schemas.BifrostChatRequest{Model: "shared-model", Input: input}
 				var bifrostErr *schemas.BifrostError
 				if stream {
-					_, bifrostErr = client.ChatCompletionStreamRequest(nil, req)
+					_, bifrostErr = client.ChatCompletionStreamRequest(ctx, req)
 				} else {
-					_, bifrostErr = client.ChatCompletionRequest(nil, req)
+					_, bifrostErr = client.ChatCompletionRequest(ctx, req)
 				}
 				if bifrostErr == nil || bifrostErr.Error == nil {
 					t.Fatalf("got %v, want an error", bifrostErr)
@@ -4346,10 +4387,10 @@ func (p *interleavedResolverPlugin) PostLLMHook(ctx *schemas.BifrostContext, res
 	return resp, bifrostErr, nil
 }
 
-// TestProviderResolutionErrorConcurrentNilCtx pins that two concurrent nil-ctx requests, which
-// share the instance context, each get their own provider resolution error: request b runs its
-// whole pre-request phase while request a, whose plugin gave a reason, waits between its hook and
-// its validation. a must still get its reason and b the generic message.
+// TestProviderResolutionErrorConcurrentNilCtx pins that two concurrent nil-ctx requests each get
+// their own provider resolution error: request b runs its whole pre-request phase while request a,
+// whose plugin gave a reason, waits between its hook and its validation. a must still get its
+// reason and b the generic message.
 func TestProviderResolutionErrorConcurrentNilCtx(t *testing.T) {
 	const reason = "model a is served by more than one provider (azure, openai)"
 	input := []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}}
@@ -4384,7 +4425,7 @@ func TestProviderResolutionErrorConcurrentNilCtx(t *testing.T) {
 	}
 }
 
-// modelRewritingPlugin rewrites the model in PreRequestHook the way a routing rule does, and
+// modelRewritingPlugin rewrites the model in PreRequestHook the way a model router does, and
 // records what its PreLLMHook then reads for the caller's original route.
 type modelRewritingPlugin struct {
 	routedModel string
