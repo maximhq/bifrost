@@ -2966,6 +2966,7 @@ func (s *RDBLogStore) getDimensionRankingsFromMatView(ctx context.Context, filte
 		prevMap[r.ID] = i
 	}
 
+	groups := routerGroupsFor(ctx, dimension)
 	rankings := make([]DimensionRankingWithTrend, 0, len(results))
 	for _, r := range results {
 		entry := DimensionRankingEntry{
@@ -2976,7 +2977,7 @@ func (s *RDBLogStore) getDimensionRankingsFromMatView(ctx context.Context, filte
 			TotalCost:     r.TotalCost,
 		}
 		drt := DimensionRankingWithTrend{DimensionRankingEntry: entry}
-		if idx, exists := prevMap[r.ID]; exists {
+		if idx, exists := prevMap[r.ID]; exists && groups[r.ID].ids == nil {
 			prev := prevResults[idx]
 			drt.Trend = DimensionRankingTrend{
 				HasPreviousPeriod: true,
@@ -2986,6 +2987,16 @@ func (s *RDBLogStore) getDimensionRankingsFromMatView(ctx context.Context, filte
 			}
 		}
 		rankings = append(rankings, drt)
+	}
+	if len(groups) > 0 {
+		rankings = groups.merge(rankings, func(id string) DimensionRankingEntry {
+			idx, ok := prevMap[id]
+			if !ok {
+				return DimensionRankingEntry{}
+			}
+			prev := prevResults[idx]
+			return DimensionRankingEntry{TotalRequests: prev.Total, TotalTokens: prev.TotalTkns, TotalCost: prev.TotalCost}
+		})
 	}
 	return &DimensionRankingResult{Rankings: rankings, Dimension: dimension}, nil
 }

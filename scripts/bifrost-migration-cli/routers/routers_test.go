@@ -727,3 +727,78 @@ func TestParseOptions(t *testing.T) {
 	assert.Equal(t, Options{ValuesPath: "v.yaml", ConfigDB: "postgres://u@h/db", DryRun: true}, opts)
 	assert.Equal(t, "dir/values.migrated.yaml", migratedPath("dir/values.yaml"))
 }
+
+func TestRunMigratesRoutingRoles(t *testing.T) {
+	const roles = `[{"name":"editor","dac":"all-data","entity_dac":{"RoutingRules":"team-data","Logs":"own-data"},"permissions":[{"resource":"RoutingRules","operation":"Update"},{"resource":"Routers","operation":"View"},{"resource":"RoutingRules","operation":"View"},{"resource":"Logs","operation":"View"}]}]`
+	const want = `[{"name":"editor","dac":"all-data","entity_dac":{"Routers":"team-data","Logs":"own-data"},"permissions":[{"resource":"Routers","operation":"Update"},{"resource":"Routers","operation":"View"},{"resource":"Logs","operation":"View"}]}]`
+	for _, helm := range []bool{false, true} {
+		dir := t.TempDir()
+		input := filepath.Join(dir, "config.json")
+		opts := Options{ConfigPath: input}
+		content := `{"governance":{"roles":` + roles + `}}`
+		if helm {
+			input = filepath.Join(dir, "values.yaml")
+			opts = Options{ValuesPath: input}
+			content = "bifrost:\n  governance:\n    roles: " + roles + "\n  # keep this\n  sourceOfTruth: config.json\n"
+		}
+		writeFile(t, input, content)
+		opts.DryRun = true
+		require.Contains(t, runRouters(t, opts), "editor")
+		require.NoFileExists(t, migratedPath(input))
+		opts.DryRun = false
+		opts.Print = true
+		var stdout, stderr bytes.Buffer
+		require.NoError(t, Run(context.Background(), opts, &stdout, &stderr))
+		require.Empty(t, stdout.String())
+		require.Contains(t, stderr.String(), "team-data")
+		opts.Print = false
+		runRouters(t, opts)
+		written, err := os.ReadFile(migratedPath(input))
+		require.NoError(t, err)
+		if helm {
+			require.YAMLEq(t, strings.Replace(content, roles, want, 1), string(written))
+			require.Contains(t, string(written), "# keep this")
+			opts.ValuesPath = migratedPath(input)
+		} else {
+			require.JSONEq(t, strings.Replace(content, roles, want, 1), string(written))
+			opts.ConfigPath = migratedPath(input)
+		}
+		require.Contains(t, runRouters(t, opts), "nothing to migrate")
+	}
+}
+
+// The CLI and the Enterprise database migration choose scopes using the
+// grants held before the merge, including inherited role defaults.
+func TestRunRoleScopesWithStoredRules(t *testing.T) {
+	dir, dbPath := newUpgradeFixture(t)
+	input := filepath.Join(dir, "roles.json")
+	const roles = `"roles": [
+  {"name":"rules only","dac":"team-data","entity_dac":{"Routers":"all-data"},
+   "permissions":[{"resource":"RoutingRules","operation":"View"}]},
+  {"name":"both","entity_dac":{"RoutingRules":"team-data","Routers":"business-unit-data"},
+   "permissions":[{"resource":"RoutingRules","operation":"View"},{"resource":"Routers","operation":"View"}]},
+  {"name":"routers only","entity_dac":{"RoutingRules":"own-data","Routers":"customer-data"},
+   "permissions":[{"resource":"Routers","operation":"View"}]},
+  {"name":"inherited","dac":"own-data","entity_dac":{"RoutingRules":"all-data"},
+   "permissions":[{"resource":"RoutingRules","operation":"View"},{"resource":"Routers","operation":"View"}]}
+ ],`
+	writeFile(t, input, strings.Replace(testConfigJSON, `"budgets":`, roles+`"budgets":`, 1))
+	report := runRouters(t, Options{ConfigPath: input, ConfigDB: dbPath})
+	require.Contains(t, report, "PLAN rule")
+	migrated, err := os.ReadFile(migratedPath(input))
+	require.NoError(t, err)
+	require.NotContains(t, string(migrated), "RoutingRules")
+	doc, err := parseJSONDocument(migrated)
+	require.NoError(t, err)
+	require.Len(t, doc.decl.roles, 4)
+	for i, want := range []string{"team-data", "own-data", "customer-data", "own-data"} {
+		role := doc.decl.roles[i]
+		require.Len(t, role.Permissions, 1)
+		require.Equal(t, "Routers", role.Permissions[0].Resource)
+		got, ok := role.EntityDAC["Routers"]
+		if !ok {
+			got = role.DAC
+		}
+		require.Equal(t, want, got, role.Name)
+	}
+}
