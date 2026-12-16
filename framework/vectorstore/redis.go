@@ -67,8 +67,7 @@ type RedisStore struct {
 	namespaceSchemasMu sync.RWMutex
 	namespaceSchemas   map[string]redisNamespaceSchema
 
-	recreateIndexMu    sync.Mutex // serializes index recreation against itself and DeleteNamespace
-	recreateRetryAfter time.Time  // guarded by recreateIndexMu
+	recreateIndexMu sync.Mutex // serializes index recreation against itself and DeleteNamespace
 }
 
 // redisNamespaceSchema is what CreateNamespace recorded for a namespace: the
@@ -77,6 +76,7 @@ type RedisStore struct {
 type redisNamespaceSchema struct {
 	dimension  int
 	properties map[string]VectorStoreProperties
+	retryAfter time.Time // set when recreating the lost index failed
 }
 
 // recreateIndexBackoff is how long searches stop trying to recreate an index
@@ -100,22 +100,10 @@ func (s *RedisStore) CreateNamespace(ctx context.Context, namespace string, dime
 	// Check if index already exists
 	infoResult := s.client.Do(ctx, "FT.INFO", namespace)
 	if infoResult.Err() == nil {
-		// Read the dimension out of the raw reply rather than the typed FTInfo
-		// helper. That helper refuses to decode while the client speaks RESP3
-		// without UnstableResp3 — which is exactly how this store configures it
-		// — so it always failed and the check below silently never ran.
-		if existing, ok := vectorDimensionFromFTInfo(infoResult.Val()); ok && existing != dimension {
-			return dimensionMismatchError(namespace, existing, dimension, "index")
-		}
-		if missing := missingIndexedFields(infoResult.Val(), properties); len(missing) > 0 {
-			s.logger.Warn(fmt.Sprintf("redis index %s does not index %s; filters on these fields match nothing until the index is recreated (FT.DROPINDEX %s, without DD, then restart)", namespace, strings.Join(missing, ", "), namespace))
-		}
-		s.recordNamespaceSchema(namespace, dimension, properties)
-		return nil // Index already exists with matching dimension
+		return s.useExistingIndex(namespace, dimension, properties, infoResult.Val())
 	}
-	infoErr := infoResult.Err()
-	if strings.Contains(strings.ToLower(infoErr.Error()), "unknown command") {
-		return fmt.Errorf("search module not available: please use Redis Stack or a Valkey bundle with search support (FT.* commands required). original error: %w", infoErr)
+	if err := infoResult.Err(); strings.Contains(strings.ToLower(err.Error()), "unknown command") {
+		return fmt.Errorf("search module not available: please use Redis Stack or a Valkey bundle with search support (FT.* commands required). original error: %w", err)
 	}
 
 	// Payload-only fields are left out of the schema rather than declared
@@ -155,18 +143,36 @@ func (s *RedisStore) CreateNamespace(ctx context.Context, namespace string, dime
 		}
 	}
 
-	// Create the index. Another process (a second Bifrost replica starting at
-	// the same time) may have created it after FT.INFO reported it missing;
-	// after any other FT.INFO failure the existing index was never checked.
 	if err := s.client.Do(ctx, args...).Err(); err != nil {
 		if !isIndexExistsError(err) {
 			return fmt.Errorf("failed to create semantic vector index %s: %w", namespace, err)
 		}
-		if !isUnknownIndexError(infoErr) {
-			return fmt.Errorf("failed to inspect semantic vector index %s: %w", namespace, infoErr)
+		// Another process (a second Bifrost replica starting at the same time)
+		// created the index after FT.INFO; check it like any existing index.
+		reply, err := s.client.Do(ctx, "FT.INFO", namespace).Result()
+		if err != nil {
+			return fmt.Errorf("failed to inspect semantic vector index %s: %w", namespace, err)
 		}
+		return s.useExistingIndex(namespace, dimension, properties, reply)
 	}
 
+	s.recordNamespaceSchema(namespace, dimension, properties)
+	return nil
+}
+
+// useExistingIndex checks an existing index against the requested dimension,
+// logs filter fields it does not index, and records the schema.
+func (s *RedisStore) useExistingIndex(namespace string, dimension int, properties map[string]VectorStoreProperties, info interface{}) error {
+	// Read the dimension out of the raw reply rather than the typed FTInfo
+	// helper. That helper refuses to decode while the client speaks RESP3
+	// without UnstableResp3 — which is exactly how this store configures it
+	// — so it always failed and the check below silently never ran.
+	if existing, ok := vectorDimensionFromFTInfo(info); ok && existing != dimension {
+		return dimensionMismatchError(namespace, existing, dimension, "index")
+	}
+	if missing := missingIndexedFields(info, properties); len(missing) > 0 {
+		s.logger.Warn(fmt.Sprintf("redis index %s does not index %s; filters on these fields match nothing until the index is recreated (FT.DROPINDEX %s, without DD, then restart)", namespace, strings.Join(missing, ", "), namespace))
+	}
 	s.recordNamespaceSchema(namespace, dimension, properties)
 	return nil
 }
@@ -197,11 +203,16 @@ func (s *RedisStore) recreateIndex(ctx context.Context, namespace string) bool {
 	// Read under the lock, so a namespace DeleteNamespace just forgot is not
 	// brought back.
 	schema, ok := s.namespaceSchema(namespace)
-	if !ok || !hasFilterableProperties(schema.properties) || time.Now().Before(s.recreateRetryAfter) {
+	if !ok || !hasFilterableProperties(schema.properties) || time.Now().Before(schema.retryAfter) {
 		return false
 	}
 	if err := s.CreateNamespace(ctx, namespace, schema.dimension, schema.properties); err != nil {
-		s.recreateRetryAfter = time.Now().Add(recreateIndexBackoff)
+		s.namespaceSchemasMu.Lock()
+		if current, ok := s.namespaceSchemas[namespace]; ok {
+			current.retryAfter = time.Now().Add(recreateIndexBackoff)
+			s.namespaceSchemas[namespace] = current
+		}
+		s.namespaceSchemasMu.Unlock()
 		s.logger.Warn(fmt.Sprintf("redis index %s is missing and could not be recreated: %v", namespace, err))
 		return false
 	}
@@ -454,7 +465,7 @@ func (s *RedisStore) getAllByKeyWalk(ctx context.Context, namespace string, quer
 		return nil, nil, err
 	}
 	wanted := int(boundedPageLimit(limit, BatchLimit))
-	pattern := buildKey(namespace, "*")
+	pattern := buildKey(escapeSearchValue(namespace), "*") // escaped, so "a[1]" matches only "a[1]:" keys, not "a1:"
 	results := make([]SearchResult, 0, wanted)
 	for node < len(nodes) {
 		keys, next, err := nodes[node].Scan(ctx, scanCursor, pattern, int64(wanted-len(results))).Result()
@@ -704,7 +715,7 @@ func (s *RedisStore) scanAllMatchingResults(ctx context.Context, namespace strin
 }
 
 func (s *RedisStore) scanAllMatchingResultsSingle(ctx context.Context, client redis.Cmdable, namespace string, queries []Query, selectFields []string) ([]SearchResult, error) {
-	pattern := buildKey(namespace, "*")
+	pattern := buildKey(escapeSearchValue(namespace), "*") // escaped, so "a[1]" matches only "a[1]:" keys, not "a1:"
 	var (
 		scanCursor uint64
 		all        []SearchResult
@@ -1913,7 +1924,7 @@ func (s *RedisStore) DeleteNamespace(ctx context.Context, namespace string) erro
 	defer cancel()
 
 	// Held across the drop so a concurrent search cannot recreate the index
-	// mid-delete; the schema is forgotten once the namespace is gone.
+	// mid-delete.
 	s.recreateIndexMu.Lock()
 	defer s.recreateIndexMu.Unlock()
 
@@ -1929,13 +1940,18 @@ func (s *RedisStore) DeleteNamespace(ctx context.Context, namespace string) erro
 		err = s.client.Do(ctx, "FT.DROPINDEX", namespace).Err()
 		sweep = err == nil || isUnknownIndexError(err)
 	}
-	if sweep {
-		err = s.deleteNamespaceKeys(ctx, namespace)
-	}
-	if err != nil {
+	if err != nil && !sweep {
 		return fmt.Errorf("failed to drop semantic index %s: %w", namespace, err)
 	}
+	// The index is gone. Forget the schema before the sweep, so a search cannot
+	// recreate the index over hashes a failed sweep leaves; a retried delete
+	// finishes the sweep.
 	s.forgetNamespaceSchema(namespace)
+	if sweep {
+		if err := s.deleteNamespaceKeys(ctx, namespace); err != nil {
+			return fmt.Errorf("failed to drop semantic index %s: %w", namespace, err)
+		}
+	}
 	return nil
 }
 
@@ -1961,7 +1977,7 @@ func (s *RedisStore) deleteNamespaceKeys(ctx context.Context, namespace string) 
 // cursor wraps to 0. It operates on one node only; callers handle cluster
 // fan-out. A missing key set is not an error - the loop simply deletes nothing.
 func (s *RedisStore) deleteNamespaceKeysSingle(ctx context.Context, client redis.Cmdable, namespace string) error {
-	pattern := buildKey(namespace, "*")
+	pattern := buildKey(escapeSearchValue(namespace), "*") // escaped, so "a[1]" matches only "a[1]:" keys, not "a1:"
 	var scanCursor uint64
 	for {
 		keys, nextCursor, err := client.Scan(ctx, scanCursor, pattern, BatchLimit).Result()

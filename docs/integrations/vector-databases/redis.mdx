@@ -264,7 +264,8 @@ without persistence, `FLUSHALL`, `FT.DROPINDEX`, or a failover that lost it),
 the next search recreates it from the namespace's schema and retries once. The
 recreated index picks up the hashes still stored under the namespace prefix.
 Several Bifrost replicas creating the same index at startup do not fail each
-other.
+other; a replica that loses the race checks the index the winner created, as it
+would any existing index, and refuses one with another dimension.
 
 On RediSearch 2.6 (Redis Stack 6.2), `FT.INFO` does not report vector
 dimensions, so a dimension change on an existing index is not detected.

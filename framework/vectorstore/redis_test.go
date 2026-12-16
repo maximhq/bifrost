@@ -27,7 +27,8 @@ import (
 type redisNamespaceHook struct {
 	existing  bool
 	infoErr   error // FT.INFO reply when the index is not existing
-	createErr error // FT.CREATE reply, e.g. another replica won the race
+	createErr error // FT.CREATE reply
+	winnerDim int   // FT.CREATE finds a winnerDim index another replica just created
 	creates   [][]interface{}
 }
 
@@ -46,9 +47,17 @@ func (h *redisNamespaceHook) ProcessHook(_ redis.ProcessHook) redis.ProcessHook 
 				}
 				return fmt.Errorf("unknown index name")
 			}
-			cmd.SetVal([]interface{}{"attributes", []interface{}{[]interface{}{"type", "VECTOR", "dim", int64(3)}}})
+			dim := int64(3)
+			if h.winnerDim > 0 {
+				dim = int64(h.winnerDim)
+			}
+			cmd.SetVal([]interface{}{"attributes", []interface{}{[]interface{}{"type", "VECTOR", "dim", dim}}})
 		case "ft.create":
 			h.creates = append(h.creates, append([]interface{}(nil), cmd.Args()...))
+			if h.winnerDim > 0 {
+				h.existing = true
+				return fmt.Errorf("Index already exists")
+			}
 			if h.createErr != nil {
 				return h.createErr
 			}
@@ -135,6 +144,7 @@ type memoryDBSearchHook struct {
 	missing   bool
 	noDD      bool  // FT.DROPINDEX rejects DD, as valkey-search does
 	dropErr   error // FT.DROPINDEX reply
+	delErr    error // DEL reply
 	createErr error // FT.CREATE reply
 	searches  [][]interface{}
 	creates   int
@@ -157,6 +167,9 @@ func (h *memoryDBSearchHook) ProcessHook(_ redis.ProcessHook) redis.ProcessHook 
 			typed.SetVal(keys, 0)
 			return nil
 		case *redis.IntCmd:
+			if h.delErr != nil {
+				return h.delErr
+			}
 			for _, key := range typed.Args()[1:] {
 				delete(h.hashes, key.(string))
 			}
@@ -380,6 +393,12 @@ func TestRedisStore_SearchRecreatesLostIndex(t *testing.T) {
 			require.True(t, isUnknownIndexError(err), err)
 		}
 		assert.Equal(t, 1, hook.creates)
+		// The backoff is the failed namespace's own.
+		store.recordNamespaceSchema("other", 3, semanticCacheLikeProperties)
+		hook.createErr = nil
+		_, err := store.GetNearest(context.Background(), "other", []float32{1, 0, 0}, queries, []string{"response"}, 0.5, 1)
+		require.NoError(t, err)
+		assert.Equal(t, 2, hook.creates)
 	})
 	t.Run("a deleted namespace is not recreated", func(t *testing.T) {
 		hook := newHook()
@@ -431,6 +450,21 @@ func TestRedisStore_DeleteNamespace(t *testing.T) {
 		assert.NotContains(t, hook.hashes, "ns:doc-1")
 		_, ok := store.namespaceSchema("ns")
 		assert.False(t, ok)
+	})
+	// Once the index is gone, hashes a failed sweep leaves must not become
+	// searchable again through a recreated index.
+	t.Run("a failed sweep does not recreate the index", func(t *testing.T) {
+		hook := newHook()
+		hook.missing = true
+		hook.delErr = fmt.Errorf("i/o timeout")
+		store := newMemoryDBSearchStore(t, hook, semanticCacheLikeProperties)
+		require.ErrorContains(t, store.DeleteNamespace(context.Background(), "ns"), "i/o timeout")
+		_, err := store.GetNearest(context.Background(), "ns", []float32{1, 0, 0}, nil, []string{"response"}, 0.5, 1)
+		require.True(t, isUnknownIndexError(err), err)
+		assert.Zero(t, hook.creates)
+		hook.delErr = nil
+		require.NoError(t, store.DeleteNamespace(context.Background(), "ns"))
+		assert.NotContains(t, hook.hashes, "ns:doc-1")
 	})
 	// The namespace still exists, so its schema must keep encoding TAG values.
 	t.Run("a failed drop keeps the schema", func(t *testing.T) {
@@ -496,14 +530,20 @@ func TestRedisStore_CreateNamespaceErrors(t *testing.T) {
 		return &RedisStore{client: client, logger: bifrost.NewDefaultLogger(schemas.LogLevelError)}
 	}
 	// Two Bifrost replicas starting together can both miss FT.INFO and race
-	// to FT.CREATE; the loser must not fail plugin startup.
+	// to FT.CREATE; the loser checks the winner's index like any existing one.
 	t.Run("concurrent create", func(t *testing.T) {
-		store := newStore(t, &redisNamespaceHook{infoErr: fmt.Errorf("No such index ns"), createErr: fmt.Errorf("Index already exists")})
+		store := newStore(t, &redisNamespaceHook{winnerDim: 3})
 		require.NoError(t, store.CreateNamespace(context.Background(), "ns", 3, semanticCacheLikeProperties))
 		schema, ok := store.namespaceSchema("ns")
 		require.True(t, ok)
 		assert.Equal(t, 3, schema.dimension)
 		assert.Equal(t, semanticCacheLikeProperties, schema.properties)
+	})
+	t.Run("concurrent create with another dimension", func(t *testing.T) {
+		store := newStore(t, &redisNamespaceHook{winnerDim: 4})
+		require.ErrorContains(t, store.CreateNamespace(context.Background(), "ns", 3, semanticCacheLikeProperties), "dimension")
+		_, ok := store.namespaceSchema("ns")
+		assert.False(t, ok)
 	})
 	// An FT.INFO failure in unfamiliar wording still lets a missing index be
 	// created, but an existing index it could not check is not trusted.
@@ -566,6 +606,25 @@ func TestRedisStore_RecoversLostIndexLive(t *testing.T) {
 // The scan fallback serves filters on engines that answer only KNN searches
 // (valkey-search 1.0). Filterable TAG values are stored hex-encoded, so the
 // scan must decode them before matching and return them decoded.
+// A namespace's glob characters must not let the hash sweep reach another
+// namespace's keys or miss its own.
+func TestRedisStore_DeleteNamespaceKeysEscapesGlob(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping search-server integration test in short mode")
+	}
+	setup := NewRedisTestSetup(t)
+	t.Cleanup(func() { setup.Cleanup(t) })
+	prefix := "glob-" + generateUUID()
+	own, other := buildKey(prefix+"[1]", "doc"), buildKey(prefix+"1", "doc")
+	require.NoError(t, setup.Store.client.HSet(setup.ctx, own, "response", "r").Err())
+	require.NoError(t, setup.Store.client.HSet(setup.ctx, other, "response", "r").Err())
+	t.Cleanup(func() { setup.Store.client.Del(context.Background(), own, other) })
+
+	require.NoError(t, setup.Store.deleteNamespaceKeys(setup.ctx, prefix+"[1]"))
+	assert.Zero(t, setup.Store.client.Exists(setup.ctx, own).Val())
+	assert.Equal(t, int64(1), setup.Store.client.Exists(setup.ctx, other).Val())
+}
+
 func TestRedisStore_ScanFallbackMatchesFilterableTags(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping search-server integration test in short mode")
