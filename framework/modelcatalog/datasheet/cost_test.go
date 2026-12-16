@@ -8276,6 +8276,27 @@ func BenchmarkCalculateCost_ImageModelFallback(b *testing.B) {
 	})
 }
 
+// BenchmarkCalculateCost_ImageGenerationPerPixel prices an image-generation response on a per-pixel row
+// for the canonical size, the spellings OpenRouter accepts, and a resolution tier. Run with:
+//
+//	go test ./modelcatalog/datasheet/ -run '^$' -bench ImageGenerationPerPixel -benchmem
+func BenchmarkCalculateCost_ImageGenerationPerPixel(b *testing.B) {
+	store := testStoreWithPricing(b, map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized("flux", "openrouter", "image_generation"): {
+			Model: "flux", Provider: "openrouter", Mode: "image_generation", OutputCostPerPixel: bifrost.Ptr(0.00000004),
+		},
+	})
+	for _, size := range []string{"1024x1024", "1024X1024", " 1024x1024 ", "1K"} {
+		resp := makeSizedImageResponse("openrouter", "flux", size, "", 1)
+		b.Run(size, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = store.CalculateCost(resp, nil)
+			}
+		})
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Container sessions started through a server tool
 // ---------------------------------------------------------------------------

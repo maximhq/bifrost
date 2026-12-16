@@ -312,7 +312,7 @@ OpenRouter serves image-only models (for example `black-forest-labs/flux-3-1-ima
 | `params.response_format` | `response_format` | `b64_json` (default) or `url` |
 | `params.seed` | `seed` | |
 | `params.user` | `user` | |
-| `params.input_images` | `input_references` | Each entry becomes an `image_url` content part; blank entries are ignored, bare base64 is turned into a data URL, and any other nonblank entry that is not an http(s) or data URL is a 400 |
+| `params.input_images` | `input_references` | Each entry becomes an `image_url` content part; blank entries are ignored, bare base64 (without carriage returns; line feeds and spaces are removed) is turned into a data URL, and any other nonblank entry that is not an http(s) or data URL is a 400 |
 | `params.extra_params` | merged into the body | Only with extra-param passthrough enabled, for fields such as `provider` |
 
 <Note>
