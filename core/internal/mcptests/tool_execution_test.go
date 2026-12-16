@@ -14,6 +14,7 @@ import (
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -34,7 +35,7 @@ func TestDirectToolExecution_ChatFormat(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	// Execute echo tool in Chat format
 	ctx := createTestContext()
@@ -63,7 +64,7 @@ func TestDirectToolExecution_ResponsesFormat(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	// Execute echo tool in Responses format
 	ctx := createTestContext()
@@ -93,7 +94,7 @@ func TestToolExecutionWithArguments(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -136,7 +137,7 @@ func TestToolExecutionInvalidArguments(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -217,7 +218,7 @@ func TestToolExecutionTimeout(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	// Create context with short timeout (100ms)
 	ctx, cancel := createTestContextWithTimeout(100 * time.Millisecond)
@@ -262,7 +263,7 @@ func TestToolExecutionReturnsError(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -310,7 +311,7 @@ func TestToolExecutionLargeResponse(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -339,7 +340,7 @@ func TestToolExecutionEmptyResponse(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -362,7 +363,7 @@ func TestToolExecutionStructuredResponse(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -388,7 +389,7 @@ func TestToolExecutionLatencyMeasurement(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -414,7 +415,7 @@ func TestToolExecutionParallel(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -461,7 +462,7 @@ func TestToolExecutionExtraFields(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -484,7 +485,7 @@ func TestToolExecutionPreservesCallID(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -526,7 +527,7 @@ func TestToolExecutionMultipleTools(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -578,7 +579,7 @@ func TestToolExecutionMultipleClients(t *testing.T) {
 	require.Nil(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -1407,7 +1408,7 @@ func TestToolExecutionClientNotFound(t *testing.T) {
 	manager := setupMCPManager(t)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	toolCall := GetSampleEchoToolCall("call-noclient", "test")
 	result, bifrostErr := bifrost.ExecuteChatMCPTool(createTestContext(), &toolCall)
@@ -1425,7 +1426,7 @@ func TestToolExecutionMalformedRequest(t *testing.T) {
 	require.NoError(t, RegisterEchoTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	t.Run("missing_function_name", func(t *testing.T) {
 		toolCall := schemas.ChatAssistantMessageToolCall{

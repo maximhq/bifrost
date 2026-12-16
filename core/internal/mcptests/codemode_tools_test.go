@@ -11,6 +11,7 @@ import (
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,7 +33,7 @@ func TestCodeMode_NoToolsAvailable(t *testing.T) {
 	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
 	manager := setupMCPManager(t, codeModeClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -83,7 +84,7 @@ func TestCodeMode_SomeToolsAvailable(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -148,7 +149,7 @@ func TestCodeMode_CallingMCPTool(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{"*"}))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -206,7 +207,7 @@ func TestCodeMode_CallingMultipleServers(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{"*"}))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -262,7 +263,7 @@ func TestCodeMode_CallingCodeModeClient(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient1, codeModeClient2)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -319,7 +320,7 @@ func TestCodeMode_NestedToolCalls(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{"*"}))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -393,7 +394,7 @@ func TestCodeMode_ToolNotInExecuteList(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{"calculator"}))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -452,7 +453,7 @@ func TestCodeMode_NonAllowedToolExecution(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{}))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -505,7 +506,7 @@ func TestCodeMode_ToolExecutionTimeout(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{"*"}))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -568,7 +569,7 @@ func TestCodeMode_ToolCallWithAwait(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{"*"}))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -617,7 +618,7 @@ func TestCodeMode_ToolCallWithoutAwait(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{"*"}))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -665,7 +666,7 @@ func TestCodeMode_MultipleSequentialToolCalls(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{"*"}))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -725,7 +726,7 @@ func TestCodeMode_MultipleParallelToolCalls(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{"*"}))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -789,7 +790,7 @@ func TestCodeMode_ToolReturnsError(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{"*"}))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	run := func(t *testing.T, code string) *schemas.ChatMessage {
 		t.Helper()
@@ -853,7 +854,7 @@ func TestCodeMode_ToolNotFound(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{})) // Empty list, no tools accessible
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -910,7 +911,7 @@ func TestCodeMode_ChatFormat(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{"*"}))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -959,7 +960,7 @@ func TestCodeMode_ResponsesFormat(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, httpClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -1049,7 +1050,7 @@ func runResultShapesCall(t *testing.T, code string) *schemas.ChatMessage {
 		ToolsToExecute:   []string{"*"},
 	}))
 	bf := setupBifrost(t)
-	bf.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bf, manager))
 
 	argsJSON, err := json.Marshal(map[string]interface{}{"code": code})
 	require.NoError(t, err)
@@ -1246,7 +1247,7 @@ func TestCodeMode_UpstreamNeedsUserInput_ExplainsWhy(t *testing.T) {
 		ToolsToExecute:         []string{"*"},
 	})
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	argsJSON, _ := json.Marshal(map[string]interface{}{"code": "result = needsInput.elicit()"})
 	result, bifrostErr := bifrost.ExecuteChatMCPTool(createTestContext(), &schemas.ChatAssistantMessageToolCall{

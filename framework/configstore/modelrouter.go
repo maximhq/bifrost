@@ -148,20 +148,25 @@ func unmarshalModelRouterPhrases(raw string) ([]string, error) {
 // modelRouterToTable lays a router out as its row, one column per setting.
 // It does not normalize: what it is given is what the row holds. A router
 // without routing gets a global scope and nothing else; targets are not part
-// of the row.
+// of the row. No setting fills the tier boundary columns, which v3.0.0 removed
+// from a router's settings: a classifier router's row keeps the default
+// boundaries, which a rolled-back release reads and validates, and a
+// conditional router's keeps none.
 func modelRouterToTable(r *ModelRouter) (*tables.TableModelRouter, error) {
 	cfg := &r.ComplexityAnalyzerConfig
 	row := &tables.TableModelRouter{
-		ID:                    r.ID,
-		Name:                  r.Name,
-		Description:           r.Description,
-		Mode:                  tables.NormalizeModelRouterMode(r.Mode),
-		Meta:                  r.Meta,
-		Classifier:            cfg.Classifier,
-		SimpleMediumBoundary:  cfg.TierBoundaries.SimpleMedium,
-		MediumComplexBoundary: cfg.TierBoundaries.MediumComplex,
-		ConfigHash:            r.ConfigHash,
-		Scope:                 "global",
+		ID:          r.ID,
+		Name:        r.Name,
+		Description: r.Description,
+		Mode:        tables.NormalizeModelRouterMode(r.Mode),
+		Meta:        r.Meta,
+		Classifier:  cfg.Classifier,
+		ConfigHash:  r.ConfigHash,
+		Scope:       "global",
+	}
+	if row.Mode == tables.ModelRouterModeClassifier {
+		boundaries := DefaultComplexityTierBoundaries()
+		row.SimpleMediumBoundary, row.MediumComplexBoundary = boundaries.SimpleMedium, boundaries.MediumComplex
 	}
 	if r.Routing != nil {
 		if err := setModelRouterRoutingColumns(row, *r.Routing); err != nil {
@@ -277,7 +282,6 @@ func modelRouterFromTable(row *tables.TableModelRouter) (*ModelRouter, error) {
 	r.MigratedFromRoutingRules = migratedFromRoutingRules(row.Meta)
 	cfg := &r.ComplexityAnalyzerConfig
 	cfg.Classifier = row.Classifier
-	cfg.TierBoundaries = ComplexityTierBoundaries{SimpleMedium: row.SimpleMediumBoundary, MediumComplex: row.MediumComplexBoundary}
 	var err error
 	if cfg.Keywords.SimpleKeywords, err = unmarshalModelRouterPhrases(row.SimplePhrasesJSON); err != nil {
 		return nil, fmt.Errorf("%w: model router %q simple phrases: %w", ErrConfigUnreadable, row.ID, err)
@@ -404,14 +408,19 @@ func decodeModelRouterRow(row *tables.TableModelRouter) (*ModelRouter, error) {
 	return r, nil
 }
 
-// GetModelRouters returns every stored router, oldest first. A row this
-// version cannot read is logged and left out rather than failing the list.
-// The rows are read on ScopedDB, so a request-driven read honors the
+// modelRouterListOrder lists routers by priority, lowest first, as routing
+// rules were listed. A priority is unique within a scope, so a tie is between
+// routers of different scopes: the newer comes first, then the id decides.
+const modelRouterListOrder = "priority ASC, created_at DESC, id ASC"
+
+// GetModelRouters returns every stored router in modelRouterListOrder. A row
+// this version cannot read is logged and left out rather than failing the
+// list. The rows are read on ScopedDB, so a request-driven read honors the
 // row-visibility scope the enterprise DAC wrapper puts on ctx; startup and
 // background reads carry none and see every router.
 func (s *RDBConfigStore) GetModelRouters(ctx context.Context) ([]ModelRouter, error) {
 	var rows []tables.TableModelRouter
-	if err := s.ScopedDB(ctx).Order("created_at ASC, id ASC").Find(&rows).Error; err != nil {
+	if err := s.ScopedDB(ctx).Order(modelRouterListOrder).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	return s.modelRoutersFromRows(ctx, rows)
@@ -444,7 +453,7 @@ func (s *RDBConfigStore) GetModelRoutersPaginated(ctx context.Context, params Mo
 		limit = 100
 	}
 	var rows []tables.TableModelRouter
-	if err := query.Order("created_at ASC, id ASC").Offset(max(params.Offset, 0)).Limit(limit).Find(&rows).Error; err != nil {
+	if err := query.Order(modelRouterListOrder).Offset(max(params.Offset, 0)).Limit(limit).Find(&rows).Error; err != nil {
 		return nil, 0, err
 	}
 	routers, err := s.modelRoutersFromRows(ctx, rows)
@@ -813,7 +822,6 @@ func (s *RDBConfigStore) ResetModelRouter(ctx context.Context, id string, defaul
 		}
 		if existing != nil {
 			restored = *existing
-			restored.TierBoundaries = defaults.TierBoundaries
 			restored.Keywords = defaults.Keywords
 		}
 		restored.ComplexityAnalyzerConfig = restored.ComplexityAnalyzerConfig.Normalized()

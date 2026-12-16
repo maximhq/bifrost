@@ -119,6 +119,7 @@
             "group": "Migration Guides",
             "icon": "arrow-up-right-dots",
             "pages": [
+              "migration-guides/v3.0.0",
               "migration-guides/v2.0.0",
               "migration-guides/v1.5.0"
             ]
@@ -190,7 +191,6 @@
                   "providers/supported-providers/xai"
                 ]
               },
-              "providers/routing-rules",
               "providers/provider-routing",
               "providers/session-affinity",
               "providers/aliasing-models",
@@ -298,7 +298,7 @@
               "features/drop-in-replacement",
               "features/retries-and-fallbacks",
               "features/routers",
-              "features/complexity-router",
+              "features/router-conditions",
               "features/warp",
               "features/bifrost-mcp-server",
               "features/compat-plugin",
@@ -423,6 +423,8 @@
                       "integrations/guardrails/singulr-ai",
                       "integrations/guardrails/noma-security",
                       "integrations/guardrails/dash-security",
+                      "integrations/guardrails/nvidia-content-safety",
+                      "integrations/guardrails/mistral-shieldstral",
                       "integrations/guardrails/a10"
                     ]
                   }
@@ -717,6 +719,8 @@
               "integrations/guardrails/singulr-ai",
               "integrations/guardrails/noma-security",
               "integrations/guardrails/dash-security",
+              "integrations/guardrails/nvidia-content-safety",
+              "integrations/guardrails/mistral-shieldstral",
               "integrations/guardrails/a10"
             ]
           },
@@ -2729,11 +2733,15 @@
     },
     {
       "source": "/features/routing-rules",
-      "destination": "/providers/routing-rules"
+      "destination": "/features/routers"
     },
     {
       "source": "/features/governance/routing-rules",
-      "destination": "/providers/routing-rules"
+      "destination": "/features/routers"
+    },
+    {
+      "source": "/providers/routing-rules",
+      "destination": "/features/routers"
     },
     {
       "source": "/migrations/litellm",
@@ -2789,7 +2797,11 @@
     },
     {
       "source": "/features/governance/complexity-router",
-      "destination": "/features/complexity-router"
+      "destination": "/features/routers"
+    },
+    {
+      "source": "/features/complexity-router",
+      "destination": "/features/routers"
     },
     {
       "source": "/integrations/guardrails/lakera",

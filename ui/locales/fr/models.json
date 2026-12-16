@@ -2449,6 +2449,10 @@
 			"noDescription": "Aucune description",
 			"migrated": "Migré",
 			"migratedHint": "Créé à partir de vos règles de routage lors de la mise à niveau vers la v3.0.",
+			"migrationNotice": {
+				"title": "Vos règles de routage ont été transférées vers les routeurs",
+				"description": "Les règles de routage sont désormais des routeurs conditionnels. Les règles de routage avec une condition sur le niveau de complexité sont désormais des routeurs classificateurs. Chaque routeur migré conserve la priorité de sa règle."
+			},
 			"deleted": "Routeur supprimé",
 			"deleteTitle": "Supprimer {{name}} ?",
 			"deleteDescription": "Le routeur cesse de prendre des requêtes et est supprimé avec ses modèles et son routage. Cette action est irréversible.",
@@ -2531,15 +2535,13 @@
 				},
 				"status": {
 					"offTitle": "Ce routeur est désactivé",
-					"offDetail": "Activez-le pour qu’il commence à prendre en charge les requêtes correspondant à son routage.",
+					"offDetail": "Il ne prend en charge aucune requête tant qu’il est désactivé.",
 					"onTitle": "Ce routeur est activé",
 					"noTrafficTitle": "Aucun trafic routé ici",
 					"noTrafficDetail": "Aucune requête n'a correspondu au routage de ce routeur sur cette période.",
 					"servingTitle": "Prend des requêtes",
 					"servingDetail": "Les requêtes qui correspondent à son routage sont classées et envoyées vers le modèle de leur niveau.",
-					"conditionalServingDetail": "Les requêtes qui correspondent à son routage sont envoyées vers ses cibles selon leur poids.",
-					"viewRequests": "Voir les requêtes",
-					"turnOn": "Activer"
+					"conditionalServingDetail": "Les requêtes qui correspondent à son routage sont envoyées vers ses cibles selon leur poids."
 				}
 			},
 			"models": {

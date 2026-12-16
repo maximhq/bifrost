@@ -6,12 +6,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { FEATURE_FLAGS } from "@/lib/constants/featureFlags";
 import { getErrorMessage } from "@/lib/store";
-import {
-	useDeleteModelRouterMutation,
-	useGetModelRouterQuery,
-	useSetModelRouterRoutingMutation,
-	useUpdateModelRouterMutation,
-} from "@/lib/store/apis/governanceApi";
+import { useDeleteModelRouterMutation, useGetModelRouterQuery, useUpdateModelRouterMutation } from "@/lib/store/apis/governanceApi";
 import { isConditionalRouter, MAX_SEMANTIC_PHRASES } from "@/lib/types/modelRouters";
 import SuggestionsDraftBar from "./suggestionsDraftBar";
 import SuggestionsTab, { suggestionsViewParser } from "./suggestionsTab";
@@ -68,7 +63,6 @@ export default function RouterDetailView({ routerId, onBack }: RouterDetailViewP
 	const suggestionsFlagOn = useFeatureFlag(FEATURE_FLAGS.phraseSuggestions);
 	const { data, isLoading, error, refetch } = useGetModelRouterQuery(routerId, { refetchOnMountOrArgChange: true });
 	const [updateRouter] = useUpdateModelRouterMutation();
-	const [setRouting] = useSetModelRouterRoutingMutation();
 	const [deleteRouter, { isLoading: isDeleting }] = useDeleteModelRouterMutation();
 	// Whether the router sheet is open.
 	const [sheetOpen, setSheetOpen] = useState(false);
@@ -128,13 +122,6 @@ export default function RouterDetailView({ routerId, onBack }: RouterDetailViewP
 	// Suggestions only serve the semantic classifier, and only show with their
 	// flag on, so a link to a tab the router does not have lands on its overview.
 	const currentTab: RouterTab = (tab === "suggestions" && !showSuggestions) || (tab === "configuration" && conditional) ? "overview" : tab;
-	const turnOn = () => {
-		setRouting({ id: routerId, routing: { enabled: true } })
-			.unwrap()
-			.then(() => toast.success(tmr("turnedOn", { name: data.name }), { position: "top-right" }))
-			.catch((err) => toast.error(tmr("toggleFailed", { name: data.name, error: getErrorMessage(err) })));
-	};
-
 	const confirmDelete = () => {
 		deleteRouter(routerId)
 			.unwrap()
@@ -242,8 +229,6 @@ export default function RouterDetailView({ routerId, onBack }: RouterDetailViewP
 						trafficFilter={trafficFilter}
 						onNavigate={(next) => void setTab(next)}
 						onEdit={() => setSheetOpen(true)}
-						canUpdate={canUpdate}
-						onTurnOn={turnOn}
 					/>
 				</TabsContent>
 				<TabsContent value="configuration" className="flex min-h-0 flex-col overflow-hidden">

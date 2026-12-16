@@ -1929,22 +1929,6 @@
             "$ref": "#/$defs/provider_pricing_override"
           }
         },
-        "routing_rules": {
-          "type": "array",
-          "items": {
-            "type": "object"
-          },
-          "deprecated": true,
-          "description": "Deprecated and ignored: routing rules became model routers (top-level model_routers). The gateway drops this key with a warning; rules an earlier release saved in the config store become model routers when it starts. Run `npx @maximhq/bifrost-migration-cli routers --config <path to config.json>` to write the file with its rules as model routers."
-        },
-        "complexity_analyzer_config": {
-          "type": [
-            "object",
-            "null"
-          ],
-          "deprecated": true,
-          "description": "Deprecated and ignored: the Complexity Router's settings are carried by each classifier model router (top-level model_routers). The gateway drops this key with a warning. Run `npx @maximhq/bifrost-migration-cli routers --config <path to config.json>` to copy them into the routers made from routing rules that read complexity_tier."
-        },
         "auth_config": {
           "$ref": "#/$defs/auth_config"
         },
@@ -7878,7 +7862,7 @@
             "virtual_key"
           ],
           "default": "global",
-          "description": "Scope level. User-scoped routing can be set through the API only. Routing whose scope_id does not resolve is skipped at load with a warning."
+          "description": "Scope level. User-scoped routing can be set through the API only. If scope_id cannot be resolved when applying routing, the entire router entry is skipped with a warning. Any stored version stays in effect."
         },
         "scope_id": {
           "type": [
@@ -16945,7 +16929,7 @@
               },
               "primary_key_ids": {
                 "type": "array",
-                "description": "Optional list of key UUIDs to monitor individually. Each key gets its own sub-circuit; the main circuit opens only when all listed keys are exhausted. Leave empty to use a single shared circuit for all keys serving this provider+model.",
+                "description": "Keys the policy covers. [\"*\"] covers every key serving this provider+model with a single shared circuit. A list of key UUIDs monitors each key individually: each gets its own sub-circuit, and the main circuit opens only when all listed keys are exhausted. Empty or missing covers no key, so the policy never opens.",
                 "items": {
                   "type": "string"
                 }

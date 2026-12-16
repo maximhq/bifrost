@@ -81,7 +81,7 @@
 		"toastMaxVsResponse": "El tamaño máximo de la carga útil debe ser mayor o igual al umbral de respuesta.",
 		"toastSaveClientFailed": "Failed to save client config:{{error}}",
 		"toastSaveLargePayloadFailed": "Failed to save large payload config:{{error}}",
-		"toastSavedWithRestart": "Ajustes actualizados. Grandes cambios de carga útil requieren un reinicio para aplicar.",
+		"toastSavedWithRestart": "Ajustes actualizados. Activar o desactivar la optimización de cargas útiles grandes se aplica tras un reinicio.",
 		"toastSaved": "Configuración del cliente actualizada con éxito.",
 		"droppedRequests_one": "Se ha retirado la solicitud{{count}}desde el último reinicio.",
 		"droppedRequests_other": "Han dejado las solicitudes{{count}}desde el último reinicio.",

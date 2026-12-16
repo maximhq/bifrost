@@ -14,7 +14,6 @@ import (
 	"os/signal"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -57,7 +56,6 @@ import (
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	bfws "github.com/maximhq/bifrost/transports/v2/bifrost-http/websocket"
 	"github.com/valyala/fasthttp"
-	"gorm.io/gorm"
 )
 
 // Constants
@@ -275,17 +273,6 @@ func GovernanceLogTimestampPrecision(config *lib.Config) time.Duration {
 	return 0
 }
 
-// AddMCPClient adds a new MCP client to the in-memory store
-func (s *BifrostHTTPServer) AddMCPClient(ctx context.Context, clientConfig *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
-	if err := s.Config.AddMCPClient(ctx, clientConfig.ID, opts...); err != nil {
-		return err
-	}
-	if err := s.MCPServerHandler.SyncMCPServer(ctx); err != nil {
-		logger.Warn("failed to sync MCP servers after adding client: %v", err)
-	}
-	return nil
-}
-
 // ReconnectMCPClient reconnects an MCP client to the in-memory store
 func (s *BifrostHTTPServer) ReconnectMCPClient(ctx context.Context, id string) error {
 	// Check if client is registered in Bifrost (can be not registered if client initialization failed)
@@ -304,7 +291,7 @@ func (s *BifrostHTTPServer) ReconnectMCPClient(ctx context.Context, id string) e
 	if _, ok := s.Config.LiveStore.Collections.MCPClients.Get(id); !ok {
 		return fmt.Errorf("MCP client '%s' not found", id)
 	}
-	if err := s.Client.AddMCPClient(ctx, id); err != nil {
+	if err := s.Client.ReloadMCPClient(ctx, id); err != nil {
 		return err
 	}
 	if err := s.MCPServerHandler.SyncMCPServer(ctx); err != nil {
@@ -326,17 +313,6 @@ func (s *BifrostHTTPServer) RefreshMCPClientTools(ctx context.Context, id string
 	return s.Client.RefreshMCPClientTools(ctx, id)
 }
 
-// UpdateMCPClient updates an MCP client in the in-memory store
-func (s *BifrostHTTPServer) UpdateMCPClient(ctx context.Context, id string, updatedConfig *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
-	if err := s.Config.UpdateMCPClient(ctx, id, opts...); err != nil {
-		return err
-	}
-	if err := s.MCPServerHandler.SyncMCPServer(ctx); err != nil {
-		logger.Warn("failed to sync MCP servers after editing client: %v", err)
-	}
-	return nil
-}
-
 // SyncMCPServersAfterToolsChange re-syncs the hosted /mcp server after a discovery change, so
 // checker refreshes and reconnects show up there like handler-driven updates. Writing the
 // discovery to the client's row is the shared discovery store's job. Best-effort: a failure is
@@ -350,15 +326,16 @@ func (s *BifrostHTTPServer) SyncMCPServersAfterToolsChange(ctx context.Context, 
 	}
 }
 
-// UpdateMCPClientCredentials saves credentials and refreshes the MCP server configuration.
-func (s *BifrostHTTPServer) UpdateMCPClientCredentials(ctx context.Context, id string, newConfig *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
-	if err := s.Config.UpdateMCPClientCredentials(ctx, id, opts...); err != nil {
-		return err
+// UpdateMCPClientCredentials reconnects an MCP client with the credentials the handler wrote (see
+// lib.Config.UpdateMCPClientCredentials): a failed re-read is a *lib.SavedNotAppliedError and a
+// reconnect that fails a *lib.NotAppliedError, the previous connection serving meanwhile. The hosted
+// MCP server is synced whatever that returned.
+func (s *BifrostHTTPServer) UpdateMCPClientCredentials(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	err := s.Config.UpdateMCPClientCredentials(ctx, id, opts...)
+	if syncErr := s.MCPServerHandler.SyncMCPServer(ctx); syncErr != nil {
+		logger.Warn("failed to sync MCP servers after updating client connection: %v", syncErr)
 	}
-	if err := s.MCPServerHandler.SyncMCPServer(ctx); err != nil {
-		logger.Warn("failed to sync MCP servers after updating client connection: %v", err)
-	}
-	return nil
+	return err
 }
 
 // RemoveMCPClient makes memory and the runtime follow an MCP client delete the caller committed: the
@@ -386,26 +363,25 @@ func (s *BifrostHTTPServer) CloseAndMarkNeedsReauth(_ context.Context, id string
 	return s.Client.CloseAndMarkNeedsReauth(id)
 }
 
-// DisableMCPClient shuts down an MCP client's connection and workers without removing it.
-func (s *BifrostHTTPServer) DisableMCPClient(ctx context.Context, id string) error {
-	if err := s.Config.DisableMCPClient(ctx, id); err != nil {
-		return err
+// ReloadMCPClient makes memory and the runtime follow an MCP client row a handler wrote (see
+// lib.Config.ReloadMCPClient): the record is re-read with RefreshRetry unless opts are given, then
+// the runtime connects, edits, enables or disables the client from it. A failed re-read is a
+// *lib.SavedNotAppliedError, and memory and the runtime stay as they were; a runtime that does not
+// take the record is a *lib.NotAppliedError, and memory holds the change. The hosted MCP server is
+// synced whatever that returned, so it lists what the runtime serves.
+func (s *BifrostHTTPServer) ReloadMCPClient(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	err := s.Config.ReloadMCPClient(ctx, id, opts...)
+	if syncErr := s.MCPServerHandler.SyncMCPServer(ctx); syncErr != nil {
+		logger.Warn("failed to sync MCP servers after reloading client: %v", syncErr)
 	}
-	if err := s.MCPServerHandler.SyncMCPServer(ctx); err != nil {
-		logger.Warn("failed to sync MCP servers after disabling client: %v", err)
-	}
-	return nil
+	return err
 }
 
-// EnableMCPClient reconnects a disabled MCP client and restarts its health monitor and tool syncer.
-func (s *BifrostHTTPServer) EnableMCPClient(ctx context.Context, id string) error {
-	if err := s.Config.EnableMCPClient(ctx, id); err != nil {
-		return err
-	}
-	if err := s.MCPServerHandler.SyncMCPServer(ctx); err != nil {
-		logger.Warn("failed to sync MCP servers after enabling client: %v", err)
-	}
-	return nil
+// VerifyMCPClient checks that an MCP client configuration connects, as a build of it would, without
+// keeping the client or a connection (see bifrost.VerifyMCPClient); it answers nil for a client it
+// cannot check without building it (a stdio client) or that a build would not dial.
+func (s *BifrostHTTPServer) VerifyMCPClient(ctx context.Context, config *schemas.MCPClientConfig) (*schemas.MCPDiscovery, error) {
+	return s.Client.VerifyMCPClient(ctx, config)
 }
 
 // VerifyHeadersConnection delegates to the Bifrost client to verify an MCP
@@ -699,11 +675,11 @@ func (s *BifrostHTTPServer) refreshRows(ctx context.Context, refs []livestore.Re
 	return lib.RefreshLiveStore(ctx, live, refs, opts...)
 }
 
-// ReloadVirtualKey brings a written virtual key into memory and returns its row as the database
-// holds it; a response shows live usage on it through the governance store's OverlayLiveUsage. The
-// row is read first through lib.ReadDBRowWithRetries with opts (lib.RefreshRetry when none are
-// given), which waits while the row is not visible yet, since the read can run before the write it
-// follows is visible to it. With the governance plugin so are the key's
+// ReloadVirtualKey brings a written virtual key into memory. A handler that answers with the key
+// reads its row itself after the reload. The row is read first, for the calendar adoption below,
+// through lib.ReadDBRowWithRetries with opts (lib.RefreshRetry when none are given), which waits
+// while the row is not visible yet, since the read can run before the write it follows is visible
+// to it. With the governance plugin so are the key's
 // tiers, its key-scoped model configs; the key is then refreshed in the live store, which re-reads
 // its budgets, rate limit and key-scoped model configs with it, so a model config the write
 // removed stops enforcing too. The caches bound to the key are dropped on every exit, a failed
@@ -712,17 +688,17 @@ func (s *BifrostHTTPServer) refreshRows(ctx context.Context, refs []livestore.Re
 // refreshed even without the governance plugin, whose absence is still the error returned.
 // A write switching calendar alignment on, for the key or for any of its tiers, has their limits'
 // open windows moved first; see adoptCalendarBeforeRefresh.
-func (s *BifrostHTTPServer) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*tables.TableVirtualKey, error) {
+func (s *BifrostHTTPServer) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	defer s.dropCallerCaches(schemas.MCPAuthModeVK, id)
 	if s.Config == nil || s.Config.ConfigStore == nil {
-		return nil, fmt.Errorf("config store not found")
+		return fmt.Errorf("config store not found")
 	}
 	virtualKey, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableVirtualKey, error) {
 		return s.Config.ConfigStore.GetVirtualKey(ctx, id)
 	}, opts...)
 	if err != nil {
 		logger.Error("failed to load virtual key: %v", err)
-		return nil, err
+		return err
 	}
 	governancePlugin, pluginErr := s.getGovernancePlugin()
 	if pluginErr == nil {
@@ -731,7 +707,7 @@ func (s *BifrostHTTPServer) ReloadVirtualKey(ctx context.Context, id string, opt
 		}, opts...)
 		if err != nil {
 			logger.Error("failed to load the model configs of virtual key %s: %v", id, err)
-			return nil, err
+			return err
 		}
 		store := governancePlugin.GetGovernanceStore()
 		switchedOn := virtualKey.CalendarAligned && s.heldUnaligned(livestore.KindVirtualKey, id)
@@ -751,12 +727,12 @@ func (s *BifrostHTTPServer) ReloadVirtualKey(ctx context.Context, id string, opt
 		s.Config.MCPPerUserDiscoveryStore.EvictDiscoveriesByVirtualKey(id)
 	}
 	if pluginErr != nil {
-		return nil, pluginErr
+		return pluginErr
 	}
 	if refreshErr != nil {
-		return virtualKey, fmt.Errorf("failed to reload VK-scoped model configs for VK %s: %w", id, refreshErr)
+		return fmt.Errorf("failed to reload VK-scoped model configs for VK %s: %w", id, refreshErr)
 	}
-	return virtualKey, nil
+	return nil
 }
 
 // ReloadVirtualKeys reloads many virtual keys the way ReloadVirtualKey reloads one, in a single
@@ -899,38 +875,38 @@ func (s *BifrostHTTPServer) RemoveVirtualKey(ctx context.Context, id string) err
 	return s.removeGoverned(ctx, livestore.KindVirtualKey, id)
 }
 
-// ReloadTeam brings a written team into memory and returns its row as the database holds it, as
-// ReloadVirtualKey returns a key's. The row is read first through lib.ReadDBRowWithRetries with
-// opts, so a caller whose refresh waits for a row not readable yet waits for it there too. The team
-// is then refreshed in the live store, which re-reads its budgets, rate limit and the keys under it
-// with it. The live store is refreshed even without the governance plugin, whose absence is still
-// the error returned.
+// ReloadTeam brings a written team into memory, as ReloadVirtualKey brings a key; a handler that
+// answers with the team reads its row itself after the reload. The row is read first, for the
+// calendar adoption below, through lib.ReadDBRowWithRetries with opts, so a caller whose refresh
+// waits for a row not readable yet waits for it there too. The team is then refreshed in the live
+// store, which re-reads its budgets, rate limit and the keys under it with it. The live store is
+// refreshed even without the governance plugin, whose absence is still the error returned.
 // A write switching calendar alignment on has its limits' open windows moved first; see
 // adoptCalendarBeforeRefresh.
-func (s *BifrostHTTPServer) ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) (*tables.TableTeam, error) {
+func (s *BifrostHTTPServer) ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	if s.Config == nil || s.Config.ConfigStore == nil {
-		return nil, fmt.Errorf("config store not found")
+		return fmt.Errorf("config store not found")
 	}
-	preloadedTeam, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableTeam, error) {
+	team, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableTeam, error) {
 		return s.Config.ConfigStore.GetTeam(ctx, id)
 	}, opts...)
 	if err != nil {
-		logger.Error("failed to load relationships for created team: %v", err)
-		return nil, err
+		logger.Error("failed to load team %s: %v", id, err)
+		return err
 	}
 	governancePlugin, pluginErr := s.getGovernancePlugin()
-	if pluginErr == nil && preloadedTeam != nil {
-		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), preloadedTeam.CalendarAligned && s.heldUnaligned(livestore.KindTeam, id), preloadedTeam.Budgets, preloadedTeam.RateLimitID)
+	if pluginErr == nil && team != nil {
+		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), team.CalendarAligned && s.heldUnaligned(livestore.KindTeam, id), team.Budgets, team.RateLimitID)
 	}
 	refreshErr := s.refreshRow(ctx, livestore.KindTeam, id, opts...)
 	if pluginErr != nil {
-		return nil, pluginErr
+		return pluginErr
 	}
 	if refreshErr != nil {
 		logger.Error("failed to reload team %s: %v", id, refreshErr)
-		return nil, refreshErr
+		return refreshErr
 	}
-	return preloadedTeam, nil
+	return nil
 }
 
 // RemoveTeam drops a deleted team from memory, without reading its row, with its budgets and rate
@@ -939,36 +915,37 @@ func (s *BifrostHTTPServer) RemoveTeam(ctx context.Context, id string) error {
 	return s.removeGoverned(ctx, livestore.KindTeam, id)
 }
 
-// ReloadCustomer brings a written customer into memory and returns its row as the database holds
-// it, as ReloadVirtualKey returns a key's. The row is read first through lib.ReadDBRowWithRetries
-// with opts, as ReloadTeam reads its own. The customer is then refreshed in the live store, which
-// re-reads its budgets and rate limit with it. The live store is refreshed even without the
-// governance plugin, whose absence is still the error returned.
+// ReloadCustomer brings a written customer into memory, as ReloadTeam brings a team; a handler that
+// answers with the customer reads its row itself after the reload. The row is read first, for the
+// calendar adoption below, through lib.ReadDBRowWithRetries with opts, as ReloadTeam reads its own.
+// The customer is then refreshed in the live store, which re-reads its budgets and rate limit with
+// it. The live store is refreshed even without the governance plugin, whose absence is still the
+// error returned.
 // A write switching calendar alignment on has its limits' open windows moved first; see
 // adoptCalendarBeforeRefresh.
-func (s *BifrostHTTPServer) ReloadCustomer(ctx context.Context, id string, opts ...livestore.RefreshOption) (*tables.TableCustomer, error) {
+func (s *BifrostHTTPServer) ReloadCustomer(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	if s.Config == nil || s.Config.ConfigStore == nil {
-		return nil, fmt.Errorf("config store not found")
+		return fmt.Errorf("config store not found")
 	}
-	preloadedCustomer, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableCustomer, error) {
+	customer, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableCustomer, error) {
 		return s.Config.ConfigStore.GetCustomer(ctx, id)
 	}, opts...)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	governancePlugin, pluginErr := s.getGovernancePlugin()
-	if pluginErr == nil && preloadedCustomer != nil {
-		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), preloadedCustomer.CalendarAligned && s.heldUnaligned(livestore.KindCustomer, id), preloadedCustomer.Budgets, preloadedCustomer.RateLimitID)
+	if pluginErr == nil && customer != nil {
+		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), customer.CalendarAligned && s.heldUnaligned(livestore.KindCustomer, id), customer.Budgets, customer.RateLimitID)
 	}
 	refreshErr := s.refreshRow(ctx, livestore.KindCustomer, id, opts...)
 	if pluginErr != nil {
-		return nil, pluginErr
+		return pluginErr
 	}
 	if refreshErr != nil {
 		logger.Error("failed to reload customer %s: %v", id, refreshErr)
-		return nil, refreshErr
+		return refreshErr
 	}
-	return preloadedCustomer, nil
+	return nil
 }
 
 // RemoveCustomer drops a deleted customer from memory, without reading its row, with its budgets
@@ -992,16 +969,16 @@ func (s *BifrostHTTPServer) ModelConfigIndexKey(model string, provider *string) 
 // own context, since it does not inherit the caller's context.
 const modelConfigReloadReadTimeout = 30 * time.Second
 
-// ReloadModelConfig brings a written model config into memory, with its budgets and rate limit,
-// and returns its row as the database holds it, as ReloadVirtualKey returns a key's. The row is
-// read first through lib.ReadDBRowWithRetries with opts, as ReloadTeam reads its own.
-// The live store is refreshed even without the governance plugin, whose absence is still the
-// error returned.
+// ReloadModelConfig brings a written model config into memory, with its budgets and rate limit, as
+// ReloadTeam brings a team; a handler that answers with the config reads its row itself after the
+// reload. The row is read first, for the calendar adoption below, through lib.ReadDBRowWithRetries
+// with opts, as ReloadTeam reads its own. The live store is refreshed even without the governance
+// plugin, whose absence is still the error returned.
 // A write switching calendar alignment on has its limits' open windows moved first; see
 // adoptCalendarBeforeRefresh.
-func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string, opts ...livestore.RefreshOption) (*tables.TableModelConfig, error) {
+func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	if s.Config == nil || s.Config.ConfigStore == nil {
-		return nil, fmt.Errorf("config store not found")
+		return fmt.Errorf("config store not found")
 	}
 	// The reload loads the row it was told to load, whoever triggered it, so it reads on the
 	// server's own context: the caller's row-visibility scope must not stop a config the caller
@@ -1013,7 +990,7 @@ func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string, op
 		readCtx, cancel = context.WithDeadline(readCtx, deadline)
 		defer cancel()
 	}
-	preloadedMC, err := lib.ReadDBRowWithRetries(readCtx, func(ctx context.Context) (*tables.TableModelConfig, error) {
+	modelConfig, err := lib.ReadDBRowWithRetries(readCtx, func(ctx context.Context) (*tables.TableModelConfig, error) {
 		// Each read is bounded on its own, so one that stalls ends even without a caller deadline.
 		ctx, cancel := context.WithTimeout(ctx, modelConfigReloadReadTimeout)
 		defer cancel()
@@ -1021,21 +998,21 @@ func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string, op
 	}, opts...)
 	if err != nil {
 		logger.Error("failed to load model config: %v", err)
-		return nil, err
+		return err
 	}
 	governancePlugin, pluginErr := s.getGovernancePlugin()
-	if pluginErr == nil && preloadedMC != nil {
-		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), preloadedMC.CalendarAligned && s.heldUnaligned(livestore.KindModelConfig, id), preloadedMC.Budgets, preloadedMC.RateLimitID)
+	if pluginErr == nil && modelConfig != nil {
+		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), modelConfig.CalendarAligned && s.heldUnaligned(livestore.KindModelConfig, id), modelConfig.Budgets, modelConfig.RateLimitID)
 	}
 	refreshErr := s.refreshRow(readCtx, livestore.KindModelConfig, id, opts...)
 	if pluginErr != nil {
-		return nil, pluginErr
+		return pluginErr
 	}
 	if refreshErr != nil {
 		logger.Error("failed to reload model config %s: %v", id, refreshErr)
-		return nil, refreshErr
+		return refreshErr
 	}
-	return preloadedMC, nil
+	return nil
 }
 
 // RemoveModelConfig drops a deleted model config from memory, without reading its row, with its
@@ -1044,47 +1021,46 @@ func (s *BifrostHTTPServer) RemoveModelConfig(ctx context.Context, id string) er
 	return s.removeGoverned(ctx, livestore.KindModelConfig, id)
 }
 
-// ReloadProvider reloads persisted provider settings into the live client. The row is read first
-// through lib.ReadDBRowWithRetries with opts, as ReloadTeam reads its own. isNew says whether the
-// write that called it added the provider rather than edited one; the reload is the same either
-// way, and a server that wraps this one can tell an operator's edit apart by it.
-func (s *BifrostHTTPServer) ReloadProvider(ctx context.Context, provider schemas.ModelProvider, isNew bool, opts ...livestore.RefreshOption) (*tables.TableProvider, error) {
-	s.syncIgnoreProviderCost(provider)
-	if s.Config == nil || s.Config.ConfigStore == nil {
-		return nil, fmt.Errorf("config store not found")
+// ReloadProvider makes memory and the runtime follow a provider write the caller committed, an add
+// as an edit. The provider's record, with its keys, budget and rate limit, is re-read through
+// lib.RefreshLiveStore (RefreshRetry unless opts are given), keeping the usage and last resets
+// counted in memory; a read that still fails keeps the previous record and returns a
+// *lib.SavedNotAppliedError. Then the provider's instance is built from the record: an instance that cannot be built is a *lib.NotAppliedError, with the instance
+// built before, if any, still serving. A provider whose row the refresh found gone leaves memory, its
+// instance is stopped with it, and lib.ErrNotFound is returned. Once memory and the instance follow, the
+// complexity router's semantic classifier is re-armed for the provider and the catalog's key configs
+// and live models follow the record, whether the build succeeded or not; the provider's cost
+// setting is pushed into the catalog on every exit. A server that wraps this one can tell an
+// operator's edit apart from an add by isNew.
+func (s *BifrostHTTPServer) ReloadProvider(ctx context.Context, provider schemas.ModelProvider, isNew bool, opts ...livestore.RefreshOption) error {
+	if s.Config == nil {
+		return fmt.Errorf("config store not found")
 	}
-	if s.Config.ModelCatalog == nil {
-		return nil, fmt.Errorf("pricing manager not found")
-	}
-	if s.Client == nil {
-		return nil, fmt.Errorf("bifrost client not found")
-	}
-
-	// Load provider from DB
-	providerInfo, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableProvider, error) {
-		return s.Config.ConfigStore.GetProvider(ctx, provider)
-	}, opts...)
-	if err != nil {
-		logger.Error("failed to load provider: %v", err)
-		return nil, err
-	}
-
-	// Refresh the provider, which re-reads its budget and rate limit with it while keeping the
-	// usage and last resets counted in memory. A failed refresh fails the reload with or without
-	// governance, as every reload does: memory did not follow the write.
+	defer s.syncIgnoreProviderCost(provider)
 	if err := s.refreshRow(ctx, livestore.KindProvider, string(provider), opts...); err != nil {
 		logger.Error("failed to reload provider %s: %v", provider, err)
-		return nil, err
+		return err
 	}
-	updatedProvider := providerInfo
-
-	// The live store holds the provider's keys as of the latest write: read them there rather than
-	// re-fetching and re-converting them from the database.
-	if _, ok := s.Config.LiveStore.Collections.Providers.Get(string(provider)); !ok {
-		return nil, fmt.Errorf("failed to read provider keys for %s: %w", provider, lib.ErrNotFound)
+	stored, ok := s.Config.LiveStore.Collections.Providers.Get(string(provider))
+	if s.Client == nil {
+		if !ok {
+			return fmt.Errorf("failed to read provider keys for %s: %w", provider, lib.ErrNotFound)
+		}
+		return fmt.Errorf("bifrost client not found")
+	}
+	buildErr := lib.NotApplied(livestore.KindProvider, string(provider), s.Client.ReloadProvider(provider))
+	if !ok {
+		// The refresh dropped a provider whose row is gone, and the build stopped its instance.
+		return errors.Join(fmt.Errorf("failed to read provider keys for %s: %w", provider, lib.ErrNotFound), buildErr)
+	}
+	// A base URL, proxy, or credential fixed here is just as likely to be what broke the
+	// complexity classifier's warmup as a disabled key was.
+	defer s.rearmComplexitySemanticClassifier(provider)
+	if s.Config.ModelCatalog == nil {
+		return errors.Join(buildErr, fmt.Errorf("pricing manager not found"))
 	}
 	inMemoryKeys := s.Config.GetProviderKeys(provider)
-	isKeylessProvider := providerInfo.CustomProviderConfig != nil && providerInfo.CustomProviderConfig.IsKeyLess
+	isKeylessProvider := stored.Config.CustomProviderConfig != nil && stored.Config.CustomProviderConfig.IsKeyLess
 	hasNoKeys := len(inMemoryKeys) == 0 && !isKeylessProvider
 
 	// Refresh keyconfig from the current key list, then reconcile the live
@@ -1128,7 +1104,7 @@ func (s *BifrostHTTPServer) ReloadProvider(ctx context.Context, provider schemas
 		s.Config.ModelCatalog.RetainLiveKeys(provider, keep)
 		s.RefreshLiveModelsForProvider(ctx, provider, inMemoryKeys)
 	}
-	return updatedProvider, nil
+	return buildErr
 }
 
 // syncIgnoreProviderCost pushes the provider's ignore_provider_cost setting into the model catalog.
@@ -1143,11 +1119,11 @@ func (s *BifrostHTTPServer) syncIgnoreProviderCost(provider schemas.ModelProvide
 // RemoveProvider makes memory and the runtime follow a provider delete the caller committed. The
 // provider's record is dropped without reading the database, and the live store follows its links
 // in the same refresh: its keys, limits and the model configs naming it go with it, and the virtual
-// keys granted it are re-read (see removeRecord). The runtime then stops serving the provider
-// whatever the refresh returned; a failure there is returned as a *lib.SavedNotAppliedError,
-// joined with the refresh's. The catalog's live models, key configs and cost setting for the
-// provider are evicted on every exit. Without the governance plugin the removal stands and its
-// absence is returned.
+// keys granted it are re-read (see removeRecord). Then the runtime stops serving the provider
+// whatever the refresh returned; a failure there is returned as a
+// *lib.SavedNotAppliedError, joined with the refresh's. The catalog's live models, key configs and cost
+// setting for the provider are evicted on every exit. Without the governance plugin the removal
+// stands and its absence is returned.
 func (s *BifrostHTTPServer) RemoveProvider(ctx context.Context, provider schemas.ModelProvider) error {
 	defer func() {
 		if s.Config.ModelCatalog == nil {
@@ -1158,7 +1134,7 @@ func (s *BifrostHTTPServer) RemoveProvider(ctx context.Context, provider schemas
 		s.Config.ModelCatalog.SetIgnoreProviderCost(provider, false)
 	}()
 	err := s.removeRecord(ctx, livestore.KindProvider, string(provider))
-	if stopErr := s.Client.RemoveProvider(provider); stopErr != nil && !strings.Contains(stopErr.Error(), "not found") {
+	if stopErr := s.Client.RemoveProvider(provider); stopErr != nil {
 		err = errors.Join(err, &lib.SavedNotAppliedError{Err: fmt.Errorf("failed to remove provider %s from client: %w", provider, stopErr)})
 	}
 	if err != nil {
@@ -1173,15 +1149,73 @@ func (s *BifrostHTTPServer) RemoveProvider(ctx context.Context, provider schemas
 	return nil
 }
 
-// OnKeyAdded refreshes the keyconfig snapshot and fetches list-models for the
-// new key only — 2 calls instead of ReloadProvider's 2×N. Called by the key
-// handler after a successful AddProviderKey write.
-func (s *BifrostHTTPServer) OnKeyAdded(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error {
-	if s.Config == nil || s.Config.ModelCatalog == nil {
-		return fmt.Errorf("model catalog not found")
+// complexitySemanticRearmer is the hook the complexity router's plugin exposes for a provider whose
+// configuration changed.
+type complexitySemanticRearmer interface {
+	RearmComplexitySemanticClassifier(provider schemas.ModelProvider)
+}
+
+// rearmComplexitySemanticClassifier tells the complexity router that this provider's configuration
+// changed. Its semantic classifier only ever starts warmup on a write to the complexity
+// configuration, so without this a classifier that failed because the provider could not serve
+// (every key disabled, say) stays failed after the provider is fixed, and the operator has no way
+// to restart it that does not involve editing a configuration that was already correct.
+//
+// Deliberately unconditional and cheap on this side: the classifier ignores providers it does not
+// embed through, and ignores changes while it is healthy.
+func (s *BifrostHTTPServer) rearmComplexitySemanticClassifier(provider schemas.ModelProvider) {
+	if s.Config == nil {
+		return
+	}
+	basePlugins := s.Config.BasePlugins.Load()
+	if basePlugins == nil {
+		return
+	}
+	for _, plugin := range *basePlugins {
+		if rearmer, ok := plugin.(complexitySemanticRearmer); ok {
+			rearmer.RearmComplexitySemanticClassifier(provider)
+			return
+		}
+	}
+}
+
+// refreshProviderKey re-reads one key a write committed into the live store through
+// lib.RefreshLiveStore (RefreshRetry unless opts are given), then rebuilds the provider's instance
+// from the account. A read that still fails keeps the previous record and is a
+// *lib.SavedNotAppliedError; a rebuild that fails is a *lib.NotAppliedError, with the instance built
+// before still serving. The record is taken as
+// stored, so a vault deployment holds the vault reference rather than the plaintext the write was
+// given.
+func (s *BifrostHTTPServer) refreshProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string, opts ...livestore.RefreshOption) error {
+	if s.Config == nil {
+		return fmt.Errorf("config store not found")
+	}
+	if err := s.refreshRow(ctx, livestore.KindProviderKey, keyID, opts...); err != nil {
+		return fmt.Errorf("failed to refresh provider key %s: %w", keyID, err)
+	}
+	if s.Client == nil {
+		return fmt.Errorf("bifrost client not found")
+	}
+	return lib.NotApplied(livestore.KindProvider, string(provider), s.Client.ReloadProvider(provider))
+}
+
+// OnKeyAdded makes memory and the runtime follow a key the caller added: the key is re-read and
+// the provider's instance rebuilt (see refreshProviderKey). A failed re-read stops the call; a
+// rebuild that fails does not, since memory holds the key, and its *lib.NotAppliedError is
+// returned with the catalog's. Then the keyconfig snapshot is refreshed and list-models fetched for
+// the new key only (2 calls instead of ReloadProvider's 2xN), and the complexity router's semantic
+// classifier re-armed; a catalog failure is returned as is.
+func (s *BifrostHTTPServer) OnKeyAdded(ctx context.Context, provider schemas.ModelProvider, key schemas.Key, opts ...livestore.RefreshOption) error {
+	buildErr := s.refreshProviderKey(ctx, provider, key.ID, opts...)
+	if buildErr != nil && !lib.IsNotApplied(buildErr) {
+		return buildErr
+	}
+	defer s.rearmComplexitySemanticClassifier(provider)
+	if s.Config.ModelCatalog == nil {
+		return errors.Join(buildErr, fmt.Errorf("model catalog not found"))
 	}
 	if _, ok := s.Config.LiveStore.Collections.Providers.Get(string(provider)); !ok {
-		return fmt.Errorf("failed to read provider keys for %s: %w", provider, lib.ErrNotFound)
+		return errors.Join(buildErr, fmt.Errorf("failed to read provider keys for %s: %w", provider, lib.ErrNotFound))
 	}
 	keys := s.Config.GetProviderKeys(provider)
 	keyless := isKeylessProvider(provider, s.Config)
@@ -1195,21 +1229,30 @@ func (s *BifrostHTTPServer) OnKeyAdded(ctx context.Context, provider schemas.Mod
 	// scoped to a disabled key's ID, so it would just fail and fall back
 	// onto the (usually empty, for custom providers) static datasheet.
 	if !keyEnabled(key) {
-		return nil
+		return buildErr
 	}
 	s.FetchAndStoreLiveForKey(ctx, provider, keyID)
-	return nil
+	return buildErr
 }
 
-// OnKeyUpdated invalidates the affected key's live entries (the gate may have
-// changed even when Value didn't), refreshes the keyconfig, then refetches
-// for just that key. 2 calls regardless of N keys on the provider.
-func (s *BifrostHTTPServer) OnKeyUpdated(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error {
-	if s.Config == nil || s.Config.ModelCatalog == nil {
-		return fmt.Errorf("model catalog not found")
+// OnKeyUpdated makes memory and the runtime follow a key the caller updated: the key is re-read
+// and the provider's instance rebuilt (see refreshProviderKey), with a failed re-read stopping the
+// call and a failed rebuild returned with the catalog's errors, as for OnKeyAdded. Then the
+// affected key's live entries are invalidated (the gate may have changed even when Value didn't),
+// the keyconfig refreshed and list-models refetched for just that key, 2 calls regardless of N
+// keys on the provider, and the complexity router's semantic classifier re-armed; a catalog
+// failure is returned as is.
+func (s *BifrostHTTPServer) OnKeyUpdated(ctx context.Context, provider schemas.ModelProvider, key schemas.Key, opts ...livestore.RefreshOption) error {
+	buildErr := s.refreshProviderKey(ctx, provider, key.ID, opts...)
+	if buildErr != nil && !lib.IsNotApplied(buildErr) {
+		return buildErr
+	}
+	defer s.rearmComplexitySemanticClassifier(provider)
+	if s.Config.ModelCatalog == nil {
+		return errors.Join(buildErr, fmt.Errorf("model catalog not found"))
 	}
 	if _, ok := s.Config.LiveStore.Collections.Providers.Get(string(provider)); !ok {
-		return fmt.Errorf("failed to read provider keys for %s: %w", provider, lib.ErrNotFound)
+		return errors.Join(buildErr, fmt.Errorf("failed to read provider keys for %s: %w", provider, lib.ErrNotFound))
 	}
 	keys := s.Config.GetProviderKeys(provider)
 	keyless := isKeylessProvider(provider, s.Config)
@@ -1222,26 +1265,43 @@ func (s *BifrostHTTPServer) OnKeyUpdated(ctx context.Context, provider schemas.M
 	// Skip the fetch for a disabled key — the invalidate above still clears
 	// its stale cached entries, but re-fetching would just fail against core.
 	if !keyEnabled(key) {
-		return nil
+		return buildErr
 	}
 	s.FetchAndStoreLiveForKey(ctx, provider, keyID)
-	return nil
+	return buildErr
 }
 
-// OnKeyDeleted invalidates the deleted key's live entries and refreshes the
-// keyconfig. No list-models calls — the provider's remaining keys' cached
-// entries stay valid.
+// OnKeyDeleted makes memory and the runtime follow a key delete the caller committed: the key's
+// record is dropped without reading the database, and the live store follows its links, re-reading
+// the virtual keys that granted it, so the removal stands whatever the re-read returns (see
+// removeRecord). The provider's instance is then rebuilt without the key, when memory still holds
+// the provider. A failed re-read is a *lib.SavedNotAppliedError, and a failed rebuild a
+// *lib.NotAppliedError. The deleted key's live
+// entries are invalidated and the keyconfig refreshed whatever those returned, with no list-models
+// call (the remaining keys' entries stay valid), and the complexity router's semantic classifier
+// re-armed; a catalog failure is joined to the error.
 func (s *BifrostHTTPServer) OnKeyDeleted(ctx context.Context, provider schemas.ModelProvider, keyID string) error {
-	if s.Config == nil || s.Config.ModelCatalog == nil {
-		return fmt.Errorf("model catalog not found")
+	if s.Config == nil {
+		return fmt.Errorf("config store not found")
+	}
+	var followErr error
+	if err := s.removeRecord(ctx, livestore.KindProviderKey, keyID); err != nil {
+		followErr = fmt.Errorf("failed to refresh provider key %s: %w", keyID, err)
+	}
+	if _, held := s.Config.LiveStore.Collections.Providers.Get(string(provider)); held && s.Client != nil {
+		followErr = errors.Join(followErr, lib.NotApplied(livestore.KindProvider, string(provider), s.Client.ReloadProvider(provider)))
+	}
+	defer s.rearmComplexitySemanticClassifier(provider)
+	if s.Config.ModelCatalog == nil {
+		return errors.Join(followErr, fmt.Errorf("model catalog not found"))
 	}
 	if _, ok := s.Config.LiveStore.Collections.Providers.Get(string(provider)); !ok {
-		return fmt.Errorf("failed to read provider keys for %s: %w", provider, lib.ErrNotFound)
+		return errors.Join(followErr, fmt.Errorf("failed to read provider keys for %s: %w", provider, lib.ErrNotFound))
 	}
 	keys := s.Config.GetProviderKeys(provider)
 	setKeyConfig(s.Config.ModelCatalog, provider, keys, isKeylessProvider(provider, s.Config))
 	s.Config.ModelCatalog.InvalidateLive(provider, keyID)
-	return nil
+	return followErr
 }
 
 // keyEnabled reports whether a key should be treated as active for
@@ -2223,49 +2283,26 @@ func (s *BifrostHTTPServer) DeletePricingOverride(ctx context.Context, id string
 	return s.removeRecord(ctx, livestore.KindPricingOverride, id)
 }
 
-// UpsertModelPricingAttributes writes the additional_attributes JSON for the
-// pricing rows keyed by (model, provider) for every entry in the batch. The
-// whole batch is wrapped in a single transaction so a missing pricing row
-// rolls back the lot. After a successful commit the in-memory pricing cache
-// is reloaded once. Enterprise overrides this method to broadcast a peer
-// reload after commit.
-func (s *BifrostHTTPServer) UpsertModelPricingAttributes(ctx context.Context, entries []handlers.ModelPricingAttributesEntry) error {
+// ReloadPricing re-reads the pricing rows into the model catalog after a handler wrote them, so
+// the attributes it wrote are served at once.
+func (s *BifrostHTTPServer) ReloadPricing(ctx context.Context) error {
 	if s.Config == nil || s.Config.ModelCatalog == nil {
 		return fmt.Errorf("model catalog not initialized")
 	}
-	if s.Config.ConfigStore == nil {
-		return fmt.Errorf("model catalog requires a config store")
-	}
-	var missing []string
-	err := s.Config.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-		for _, e := range entries {
-			rows, err := s.Config.ConfigStore.UpsertModelPricingAttributes(ctx, e.Model, e.Provider, e.AdditionalAttributes, tx)
-			if err != nil {
-				return err
-			}
-			if rows == 0 {
-				missing = append(missing, fmt.Sprintf("%s/%s", e.Provider, e.Model))
-			}
-		}
-		if len(missing) > 0 {
-			return fmt.Errorf("no pricing row for one or more (model, provider) entries: %s", strings.Join(missing, ", "))
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
 	if err := s.Config.ModelCatalog.ReloadPricing(ctx); err != nil {
-		return &lib.SavedNotAppliedError{Err: fmt.Errorf("failed to reload pricing cache after attribute write: %w", err)}
+		return fmt.Errorf("failed to reload pricing cache after attribute write: %w", err)
 	}
 	return nil
 }
 
 // ReloadProxyConfig re-reads the global proxy settings record after its row was written, through
-// lib.RefreshLiveStore (RefreshRetry unless opts are given), points
-// every outbound client factory at the record, and rebuilds the providers and relays that inherit
-// the proxy, the relays after reading their rows again (rebuildRelays). A read that still fails keeps the previous record, changes nothing and returns a
-// *lib.SavedNotAppliedError.
+// lib.RefreshLiveStore (RefreshRetry unless opts are given), points every outbound client factory
+// at the record, and rebuilds the providers and relays that inherit the proxy, the relays after
+// reading their rows again (rebuildRelays). A read that still fails keeps the previous record,
+// changes nothing and returns a *lib.SavedNotAppliedError. A provider or relay that cannot be built
+// with the new proxy keeps the one built before, and its failure is returned once every other one is
+// rebuilt as a *lib.NotAppliedError, as is a failed read of the relays' rows, since memory holds the
+// proxy by then.
 func (s *BifrostHTTPServer) ReloadProxyConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
 	if s.Config == nil {
 		return fmt.Errorf("config not found")
@@ -2284,16 +2321,13 @@ func (s *BifrostHTTPServer) ReloadProxyConfig(ctx context.Context, opts ...lives
 	if s.HTTPClientFactory != nil && s.HTTPClientFactory != s.Config.HTTPClientFactory {
 		s.HTTPClientFactory.UpdateProxyConfig(config.ToNetwork())
 	}
-	if err := s.Config.RebuildProxyInheritingProviders(); err != nil {
-		return err
-	}
-	s.rebuildRelays(ctx)
+	rebuildErr := errors.Join(s.rebuildProxyInheritingProviders(), s.rebuildRelays(ctx))
 	if config == nil {
 		logger.Info("proxy configuration removed")
-		return nil
+		return rebuildErr
 	}
 	logger.Info("proxy configuration reloaded: enabled=%t, type=%s", config.Enabled, config.Type)
-	return nil
+	return rebuildErr
 }
 
 // GetModelsForProvider returns all models for a specific provider from the model catalog
@@ -2405,29 +2439,62 @@ func (s *BifrostHTTPServer) PluginInitContext() context.Context {
 	return s.Ctx
 }
 
-// ReloadPlugin reloads a plugin with new instance and updates Bifrost core.
-// The plugin is checked for LLM and MCP interfaces independently and registered
-// to the appropriate arrays based on which interfaces it implements.
-func (s *BifrostHTTPServer) ReloadPlugin(ctx context.Context, name string, path *string, pluginConfig any, placement *schemas.PluginPlacement, order *int) error {
-	logger.Debug("reloading plugin %s", name)
-	// 0. A semantic_cache config gets the same validation config.json does, here rather than when
-	// it is saved: the plugins API loads a plugin only when it is enabled, so a cache that no
-	// longer passes can still be disabled. A refused config changes nothing, status included.
-	if name == semanticcache.PluginName {
-		if err := s.Config.ValidateSemanticCacheConfig(&schemas.PluginConfig{Name: name, Config: pluginConfig}); err != nil {
-			return fmt.Errorf("%w: %w", lib.ErrInvalidPluginConfig, err)
-		}
+// ReloadPlugin brings the saved plugin called name into memory, then makes this node's plugins
+// match its record (see buildPlugin): an enabled plugin is loaded with the
+// record's config and swapped in for the instance it replaces, a disabled one is stopped, and one
+// whose row is gone is stopped and forgotten. A failed re-read keeps the previous record and the
+// plugins as they were, and is a *lib.SavedNotAppliedError; a plugin that fails to load leaves the
+// instance that was running serving, and is a *lib.NotAppliedError. opts, when given, replace
+// lib.RefreshRetry for the read.
+func (s *BifrostHTTPServer) ReloadPlugin(ctx context.Context, name string, opts ...livestore.RefreshOption) error {
+	if err := s.refreshRows(ctx, []livestore.Ref{{Kind: livestore.KindPlugin, ID: name}}, opts...); err != nil {
+		return err
 	}
-	// 1. Instantiate new version. When it fails, the running instance (if any)
-	// is left in place, so the status keeps describing that instance; only a
-	// plugin with nothing running is marked as errored.
-	plugin, err := InstantiatePlugin(s.PluginInitContext(), name, path, pluginConfig, s.Config)
+	return lib.NotApplied(livestore.KindPlugin, name, s.buildPlugin(ctx, name))
+}
+
+// RemovePlugin drops a deleted plugin's record from memory, then stops the plugin and forgets its
+// status and config marshaller (see buildPlugin). A stop that fails is a
+// *lib.NotAppliedError, joined with a failed re-read's *lib.SavedNotAppliedError.
+func (s *BifrostHTTPServer) RemovePlugin(ctx context.Context, name string) error {
+	err := s.removeRecord(ctx, livestore.KindPlugin, name)
+	return errors.Join(err, lib.NotApplied(livestore.KindPlugin, name, s.buildPlugin(ctx, name)))
+}
+
+// buildPlugin makes the plugin called name match the record memory holds for it: loaded when the
+// record is enabled (see loadPlugin), stopped when it is disabled or memory holds none (see
+// StopPlugin).
+func (s *BifrostHTTPServer) buildPlugin(ctx context.Context, name string) error {
+	live, err := s.liveStore()
 	if err != nil {
-		if s.Config.IsPluginLoaded(name) {
-			logger.Warn("plugin %s failed to load with its new config, the running instance stays in place: %v", name, err)
+		return err
+	}
+	record, held := live.Collections.Plugins.Get(name)
+	if !held || !record.Enabled {
+		return s.stopPlugin(ctx, name, held)
+	}
+	return s.loadPlugin(ctx, record)
+}
+
+// loadPlugin builds the plugin record describes and swaps it in for the instance it replaces. A
+// semantic_cache config gets the same validation config.json does (see semanticCacheConfig); a
+// refused one changes nothing, plugin status included. When the
+// build fails the running instance, if any, is left in place, so the status keeps describing that
+// instance; only a plugin with nothing running is marked as errored.
+func (s *BifrostHTTPServer) loadPlugin(ctx context.Context, record *registry.Plugin) error {
+	name := record.Name
+	logger.Debug("loading plugin %s", name)
+	config := record.Config
+	if name == semanticcache.PluginName {
+		normalized, err := s.semanticCacheConfig(config)
+		if err != nil {
 			return err
 		}
-		return s.updatePluginErrorStatus(name, "loading", err)
+		config = normalized
+	}
+	plugin, err := InstantiatePlugin(s.PluginInitContext(), name, record.Path, config, s.Config)
+	if err != nil {
+		return s.pluginLoadFailed(name, err)
 	}
 	// Wire the embedding executor on the new instance before syncing.
 	if semanticCachePlugin, ok := plugin.(*semanticcache.Plugin); ok {
@@ -2456,7 +2523,7 @@ func (s *BifrostHTTPServer) ReloadPlugin(ctx context.Context, name string, path 
 	if routingPlugin, ok := plugin.(*routing.RoutingPlugin); ok {
 		s.wireRoutingSuggestions(routingPlugin)
 	}
-	if err := s.SyncLoadedPlugin(ctx, name, plugin, placement, order); err != nil {
+	if err := s.SyncLoadedPlugin(ctx, name, plugin, record.Placement, record.Order); err != nil {
 		return err
 	}
 	// Rebind Warp's reader onto the live service rather than rebuilding the
@@ -2565,66 +2632,74 @@ func (s *BifrostHTTPServer) dropCapturesOfDisabledRouting(ctx context.Context) {
 	}
 }
 
-// RemovePlugin removes a plugin from the server.
-// The plugin is removed from both LLM and MCP arrays independently if it exists in them.
-func (s *BifrostHTTPServer) RemovePlugin(ctx context.Context, displayName string) error {
-	// Get the actual plugin name from the display name
-	name, ok := s.Config.GetPluginNameByDisplayName(displayName)
-	if !ok {
-		return dynamicPlugins.ErrPluginNotFound
-	}
-
-	// Check if plugin implements ObservabilityPlugin before removal
-	var isObservability bool
-	var err error
-	var plugin schemas.BasePlugin
-	if plugin, err = s.Config.FindPluginByName(name); err == nil {
-		_, isObservability = plugin.(schemas.ObservabilityPlugin)
-	}
-
-	// 1. Unregister from config
-	if err := s.Config.UnregisterPlugin(name); err != nil {
+// pluginLoadFailed returns err, first marking the plugin called name as errored when no instance of
+// it runs; a running instance keeps serving and keeps its status.
+func (s *BifrostHTTPServer) pluginLoadFailed(name string, err error) error {
+	if s.Config.IsPluginLoaded(name) {
+		logger.Warn("plugin %s failed to load with its new config, the running instance stays in place: %v", name, err)
 		return err
 	}
+	return s.updatePluginErrorStatus(name, "loading", err)
+}
 
-	// 2. Update Bifrost client
-	if err := s.Client.RemovePlugin(name, InferPluginTypes(plugin)); err != nil {
-		logger.Warn("failed to reload bifrost config after plugin removal: %v", err)
+// StopPlugin stops the plugin saved as name, as a reload of a disabled or deleted record does (see
+// buildPlugin), for a server that wraps this one and builds some plugins itself: a plugin memory
+// holds a record of keeps its status, marked disabled, and one it holds none of loses it.
+func (s *BifrostHTTPServer) StopPlugin(ctx context.Context, name string) error {
+	live, err := s.liveStore()
+	if err != nil {
+		return err
 	}
-	// The relay sweeper holds the governance reporter, so it restarts without the removed plugin.
-	if s.Ctx != nil && name == s.getGovernancePluginName() {
-		s.startEndpointJobSweeper(s.endpointUsageReporter())
-	}
+	_, held := live.Collections.Plugins.Get(name)
+	return s.stopPlugin(ctx, name, held)
+}
 
-	// 2a. Routing's captured request vectors have no owner without it. After
-	// the client removal, whose Cleanup has drained the capture writer, so no
-	// queued write recreates a namespace once it is dropped.
-	if name == routing.PluginName {
-		s.dropCapturedRequests(ctx)
+// stopPlugin stops the plugin saved as displayName, removing it from both LLM and MCP arrays
+// independently if it is in them. A disabled plugin (held) keeps its status, marked disabled; a
+// deleted one loses its status and config marshaller. A plugin that is not running has nothing to
+// stop.
+func (s *BifrostHTTPServer) stopPlugin(ctx context.Context, displayName string, held bool) error {
+	name, ok := s.Config.GetPluginNameByDisplayName(displayName)
+	if !ok {
+		return nil
 	}
-
-	// 3. Reload observability plugins if necessary
-	if isObservability {
-		s.reloadObservabilityPlugins()
+	plugin, findErr := s.Config.FindPluginByName(name)
+	if findErr == nil {
+		_, isObservability := plugin.(schemas.ObservabilityPlugin)
+		if err := s.Config.UnregisterPlugin(name); err != nil && !errors.Is(err, dynamicPlugins.ErrPluginNotFound) {
+			return err
+		}
+		if err := s.Client.RemovePlugin(name, InferPluginTypes(plugin)); err != nil {
+			logger.Warn("failed to reload bifrost config after plugin removal: %v", err)
+		}
+		// The relay sweeper holds the governance reporter, so it restarts without the removed plugin.
+		if s.Ctx != nil && name == s.getGovernancePluginName() {
+			s.startEndpointJobSweeper(s.endpointUsageReporter())
+		}
+		// Routing's captured request vectors have no owner without it. After the client removal,
+		// whose Cleanup has drained the capture writer, so no queued write recreates a namespace once
+		// it is dropped.
+		if name == routing.PluginName {
+			s.dropCapturedRequests(ctx)
+		}
+		if isObservability {
+			s.reloadObservabilityPlugins()
+		}
+		// Warp's reader belongs to the plugin that was just removed. loadPlugin rebinds it on the way
+		// in, and without the matching clear on the way out Warp kept researching through a log
+		// manager nobody owns any more - and CanChat stayed true, because it only asks whether logs
+		// is non-nil.
+		if _, ok := plugin.(*logging.LoggerPlugin); ok && s.WarpHandler != nil {
+			s.WarpHandler.Service().SetLogReader(nil)
+		}
 	}
-
-	// 3a. Warp's reader belongs to the plugin that was just removed. AddPlugin
-	// rebinds it on the way in, and without the matching clear on the way out
-	// Warp kept researching through a log manager nobody owns any more - and
-	// CanChat stayed true, because it only asks whether logs is non-nil.
-	if _, ok := plugin.(*logging.LoggerPlugin); ok && s.WarpHandler != nil {
-		s.WarpHandler.Service().SetLogReader(nil)
-	}
-
-	// 4. Update status and marshaller
-	if isDisabled, _ := ctx.Value(handlers.PluginDisabledKey).(bool); isDisabled {
+	if held {
 		s.markPluginDisabled(name)
 	} else {
 		s.Config.DeletePluginOverallStatus(name)
-		// Plugin is being permanently deleted: remove its config marshaller too.
+		// The plugin is deleted: its config marshaller goes too.
 		s.Config.RemoveConfigMarshaller(name)
 	}
-
 	return nil
 }
 
@@ -2709,22 +2784,37 @@ func (s *BifrostHTTPServer) startEndpointJobSweeper(reporter jobaccounting.Relay
 // rebuildRelays recompiles every endpoint after the global proxy changes, since an endpoint without
 // its own proxy resolved the inherited one when it was built. Every relay's row is read into the live
 // store again first, so each secret a relay reads from the environment or a vault is resolved again,
-// and the endpoints are then rebuilt from the account. A failed read is logged and leaves every
-// endpoint as it was.
-func (s *BifrostHTTPServer) rebuildRelays(ctx context.Context) {
+// and the endpoints are then rebuilt from the account: a relay that does not compile keeps the
+// endpoint built before and is returned in a *lib.NotAppliedError. A failed read leaves every
+// endpoint as it was and is a *lib.NotAppliedError too: the proxy's own record was read, so memory
+// holds the change and only the relays did not follow it.
+func (s *BifrostHTTPServer) rebuildRelays(ctx context.Context) error {
 	if !s.hasClientAndConfigStore() {
-		return
+		return nil
 	}
 	live, err := s.liveStore()
 	if err == nil {
 		err = live.RefreshKind(ctx, livestore.KindRelay)
 	}
-	if err == nil {
-		err = s.Client.ReloadRelays()
-	}
 	if err != nil {
-		logger.Warn("failed to reload relays after a proxy change: %v", err)
+		return lib.NotApplied(livestore.KindRelay, "", fmt.Errorf("failed to reload relays after a proxy change: %w", err))
 	}
+	return lib.NotApplied(livestore.KindRelay, "", s.Client.ReloadRelays())
+}
+
+// rebuildProxyInheritingProviders rebuilds every provider with no proxy of its own after the global
+// proxy changes, since its instance resolved the inherited proxy when it was built. A provider that
+// cannot be built keeps the instance built before, and its failure is returned, with the others', as
+// a *lib.NotAppliedError.
+func (s *BifrostHTTPServer) rebuildProxyInheritingProviders() error {
+	if s.Client == nil || s.Config == nil {
+		return nil
+	}
+	var errs []error
+	for _, provider := range s.Config.ProxyInheritingProviders() {
+		errs = append(errs, lib.NotApplied(livestore.KindProvider, string(provider), s.Client.ReloadProvider(provider)))
+	}
+	return errors.Join(errs...)
 }
 
 // endpointUsageReporter returns the live governance plugin as the job settlement reporter, nil when
@@ -2761,14 +2851,15 @@ func (s *BifrostHTTPServer) ServeRelay(ctx *schemas.BifrostContext, in relay.Req
 }
 
 // ReloadRelay is the handlers.RelayManager this server passes to its relays handler: it brings a
-// relay the handler wrote into memory. It re-reads the relay's row into the live store through
-// lib.RefreshLiveStore, retried with lib.RefreshRetry unless opts are given, then the runtime rebuilds
-// the relay's endpoint from the account. A row gone by the time it is read was deleted meanwhile,
-// so its record and endpoint are dropped. A failed re-read, or an endpoint that does not compile, is
-// a *lib.SavedNotAppliedError, and the endpoint built before stays live; one that does not compile
-// also wraps relay.ErrInvalidConfig. Without a relay runtime (before the client is built) the record
-// still follows the row, since the runtime is built from the account, and errRelaysNotInitialized
-// says no endpoint was rebuilt.
+// relay the handler wrote into memory, then has this node's runtime build it. It re-reads the relay's
+// row into the live store through lib.RefreshLiveStore, retried with lib.RefreshRetry unless opts are
+// given, then the runtime rebuilds the relay's endpoint from the account.
+// A row gone by the time it is read was deleted meanwhile, so its record and endpoint are dropped. A
+// failed re-read is a *lib.SavedNotAppliedError, with memory and the endpoint as they were. An
+// endpoint that does not compile is a *lib.NotAppliedError wrapping relay.ErrInvalidConfig: the write
+// is in memory and the endpoint built before keeps serving. Without a relay runtime (before the
+// client is built) the record still follows the row, since the runtime is built from the account, and
+// errRelaysNotInitialized says no endpoint was rebuilt.
 func (s *BifrostHTTPServer) ReloadRelay(ctx context.Context, name string, opts ...livestore.RefreshOption) error {
 	if err := s.refreshRow(ctx, livestore.KindRelay, name, opts...); err != nil {
 		return err
@@ -2776,19 +2867,16 @@ func (s *BifrostHTTPServer) ReloadRelay(ctx context.Context, name string, opts .
 	if !s.hasClientAndConfigStore() {
 		return errRelaysNotInitialized
 	}
-	if err := s.Client.ReloadRelay(name); err != nil {
-		return &lib.SavedNotAppliedError{Err: err}
-	}
-	return nil
+	return lib.NotApplied(livestore.KindRelay, name, s.Client.ReloadRelay(name))
 }
 
 // RemoveRelay makes memory follow a relay delete the handler committed: the relay's record is
 // dropped by name, reading nothing, and the keys that held a grant of it are re-read in the same
-// refresh (see removeRecord); then the runtime follows the record, which stops serving the relay.
-// The record goes first, so an endpoint a rebuild built from it before it went is removed too. Once
-// the record is gone, a failed re-read is returned as a *lib.SavedNotAppliedError. Without a relay
-// runtime (before the client is built) the record is dropped all the same, and
-// errRelaysNotInitialized, joined to any re-read failure, says no endpoint followed.
+// refresh (see removeRecord); then the runtime follows the record, which stops serving the relay. The record goes first, so an endpoint a rebuild built from it before it
+// went is removed too. Once the record is gone, a failed re-read is returned as a
+// *lib.SavedNotAppliedError. Without a relay runtime (before the client is built) the record is
+// dropped all the same, and errRelaysNotInitialized, joined to any re-read failure, says no endpoint
+// followed.
 func (s *BifrostHTTPServer) RemoveRelay(ctx context.Context, name string) error {
 	err := s.removeRecord(ctx, livestore.KindRelay, name)
 	if !s.hasClientAndConfigStore() {
@@ -2827,14 +2915,13 @@ var errAgentGatewayNotInitialized = errors.New("agent gateway is not initialized
 // ReloadAgentRegistration is the handlers.AgentManager this server passes to its agent gateway
 // handler: it re-reads a registration's row, just written, into the live store, retried with
 // lib.RefreshRetry unless opts are given, on the node that took the write and on a peer, then
-// rebuilds the agent's runtime from the account. A row gone by the time it is read was deleted
-// meanwhile, so its record is dropped and its runtime retired. A registration the runtime's
-// validator refuses keeps the previous runtime serving, and its error is returned. When the re-read
-// fails, or there is
-// no live store, the record and the runtime keep their previous state and the error is a
-// *lib.SavedNotAppliedError. Before the client is built the record still follows the row, since
-// the runtime the client builds reads the account, and errAgentGatewayNotInitialized says no
-// runtime was rebuilt.
+// rebuilds the agent's runtime from the account. A row gone by the time it
+// is read was deleted meanwhile, so its record is dropped and its runtime retired. A registration the
+// runtime's validator refuses is a *lib.NotAppliedError: the write is in memory and the previous
+// runtime keeps serving. When the re-read fails, or there is no live store, the record and the
+// runtime keep their previous state and the error is a *lib.SavedNotAppliedError. Before the client
+// is built the record still follows the row, since the runtime the client builds reads the account,
+// and errAgentGatewayNotInitialized says no runtime was rebuilt.
 func (s *BifrostHTTPServer) ReloadAgentRegistration(ctx context.Context, name string, opts ...livestore.RefreshOption) error {
 	if err := s.refreshRow(ctx, livestore.KindAgent, name, opts...); err != nil {
 		return err
@@ -2842,15 +2929,16 @@ func (s *BifrostHTTPServer) ReloadAgentRegistration(ctx context.Context, name st
 	if !s.hasClientAndConfigStore() {
 		return errAgentGatewayNotInitialized
 	}
-	return s.Client.ReloadAgentRegistration(name)
+	return lib.NotApplied(livestore.KindAgent, name, s.Client.ReloadAgentRegistration(name))
 }
 
 // RemoveAgentRegistration drops a deleted registration's record by name, reading nothing, and the
-// records that held a grant of the agent are re-read in the same refresh (see removeRecord); then the
-// runtime follows the record, which retires it. The record goes first, so a rebuild that read it
-// before it went is retired too. The removal stands whatever the re-read returns; a failed re-read is
-// a *lib.SavedNotAppliedError. Before the client is built the record is dropped all the same, and
-// errAgentGatewayNotInitialized, joined to any re-read failure, says no runtime followed.
+// records that held a grant of the agent are re-read in the same refresh (see removeRecord); then
+// the runtime follows the record, which retires it. The record goes
+// first, so a rebuild that read it before it went is retired too. The removal stands whatever the
+// re-read returns; a failed re-read is a *lib.SavedNotAppliedError. Before the client is built the
+// record is dropped all the same, and errAgentGatewayNotInitialized, joined to any re-read failure,
+// says no runtime followed.
 func (s *BifrostHTTPServer) RemoveAgentRegistration(ctx context.Context, name string) error {
 	err := s.removeRecord(ctx, livestore.KindAgent, name)
 	if !s.hasClientAndConfigStore() {
@@ -3756,7 +3844,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	// Initialize high-performance configuration store with dedicated database
 	s.Config, err = lib.LoadConfig(ctx, configDir)
 	if err != nil {
-		return fmt.Errorf("failed to load config %v", err)
+		return fmt.Errorf("failed to load config: %w", err)
 	}
 	// Set once, before bifrost.Init builds the provider clients: fasthttp clients read the
 	// User-Agent when they are built. Changing disable_bifrost_user_agent takes a restart.

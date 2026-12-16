@@ -758,7 +758,12 @@ assert_field_value 'plugins: logging name' '.plugins.[1].name' '"logging"'
 
 # Governance plugin
 assert_field_value 'plugins: governance name' '.plugins.[2].name' '"governance"'
-assert_field_value 'plugins: governance is_vk_mandatory' '.plugins.[2].config.is_vk_mandatory' 'true'
+if python3 -c "import json, sys; sys.exit(0 if 'is_vk_mandatory' not in json.load(open('$TMPDIR/config.json'))['plugins'][2]['config'] else 1)"; then
+  report_result 'plugins: governance is_vk_mandatory not rendered (deprecated)' 0
+else
+  report_result 'plugins: governance is_vk_mandatory not rendered (deprecated)' 1
+  echo -e "${YELLOW}    the governance plugin config carries is_vk_mandatory, which the plugin ignores${NC}"
+fi
 assert_field 'plugins: governance required_headers' '.plugins.[2].config.required_headers'
 assert_field_value 'plugins: governance is_enterprise' '.plugins.[2].config.is_enterprise' 'true'
 

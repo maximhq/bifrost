@@ -81,7 +81,7 @@
 		"toastMaxVsResponse": "최대 페이로드 크기는 응답 임계값보다 크거나 같아야 해요.",
 		"toastSaveClientFailed": "클라이언트 구성 저장 실패: {{error}}",
 		"toastSaveLargePayloadFailed": "대용량 페이로드 구성 저장 실패: {{error}}",
-		"toastSavedWithRestart": "설정이 업데이트되었어요. 대규모 페이로드 변경 사항을 적용하려면 다시 시작해야 해요.",
+		"toastSavedWithRestart": "설정이 업데이트되었어요. 대규모 페이로드 최적화를 켜거나 끄는 변경은 다시 시작한 후에 적용돼요.",
 		"toastSaved": "클라이언트 설정이 업데이트되었어요.",
 		"droppedRequests_one": "마지막 재시작 이후 {{count}} 요청이 삭제되었어요.",
 		"droppedRequests_other": "마지막 재시작 이후 {{count}} 요청이 삭제되었어요.",

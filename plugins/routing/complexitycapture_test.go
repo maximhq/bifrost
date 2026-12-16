@@ -31,7 +31,6 @@ func captureTestEmbedding(_ context.Context, _ *complexity.SemanticConfig, text 
 
 func captureTestConfig(suggestions *configstore.ComplexitySuggestionsConfig) *complexity.AnalyzerConfig {
 	return &complexity.AnalyzerConfig{
-		TierBoundaries: complexity.DefaultTierBoundaries(),
 		Keywords: complexity.EditableKeywordConfig{
 			SimpleKeywords:  []string{"simple exemplar"},
 			MediumKeywords:  []string{"medium exemplar"},

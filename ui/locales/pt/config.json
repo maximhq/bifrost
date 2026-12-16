@@ -81,7 +81,7 @@
 		"toastMaxVsResponse": "O tamanho máximo do payload tem de ser maior ou igual ao limiar da resposta.",
 		"toastSaveClientFailed": "Falha ao guardar a configuração do cliente: {{error}}",
 		"toastSaveLargePayloadFailed": "Falha ao guardar a configuração de payload grande: {{error}}",
-		"toastSavedWithRestart": "Definições atualizadas. As alterações de payload grande exigem um reinício para serem aplicadas.",
+		"toastSavedWithRestart": "Definições atualizadas. Ativar ou desativar a otimização de payloads grandes aplica-se após um reinício.",
 		"toastSaved": "Definições do cliente atualizadas com sucesso.",
 		"droppedRequests_one": "Foi descartado {{count}} pedido desde o último reinício.",
 		"droppedRequests_other": "Foram descartados {{count}} pedidos desde o último reinício.",
