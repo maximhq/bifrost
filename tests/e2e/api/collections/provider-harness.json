@@ -379235,6 +379235,152 @@
           }
         }
       ]
+    },
+    {
+      "name": "496. OpenRouter /v1/images/generations through the dedicated images endpoint (openrouter image generation)",
+      "description": "OpenRouter serves image-only models such as FLUX only through POST /api/v1/images, whose body is not OpenAI's: usage is prompt/completion tokens plus a billed cost, images carry a media_type, the generation id is the x-generation-id response header and reference images go in input_references. Bifrost converts /v1/images/generations to that endpoint. These cases pin the b64_json and url responses (image data, generation id, output format from media_type, token usage and the billed cost, the size tier \"1K\" accepted as sent) and that an unusable input image is a 400 before any upstream call. Streaming and /v1/images/edits are not supported on OpenRouter. The tier-size pricing path (a \"1K\" response with no billed cost priced from a per-pixel catalog row) cannot be forced against the live API and is pinned by TestCalculateCost_ImageGeneration_OpenRouterTierSize_PixelOnlyRow_NoBilledCost in framework/modelcatalog/datasheet.",
+      "item": [
+        {
+          "name": "/v1/images/generations - b64_json image, generation id, usage and billed cost - openrouter/black-forest-labs/flux-3-1-image",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('image generated through the images endpoint', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.data, 'no images: ' + pm.response.text().slice(0, 500)).to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(j.data[0].b64_json, 'no inline image data').to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.data[0].index).to.eql(0);",
+                  "  pm.expect(j.id, 'generation id (x-generation-id) missing: ' + pm.response.text().slice(0, 500)).to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.extra_fields.provider).to.eql('openrouter');",
+                  "  pm.expect(j.output_format, 'output format from media_type').to.be.a('string').and.not.empty;",
+                  "});",
+                  "pm.test('usage and the OpenRouter billed cost are carried', function () {",
+                  "  var u = pm.response.json().usage;",
+                  "  pm.expect(u, 'usage missing').to.be.an('object');",
+                  "  pm.expect(u.output_tokens, 'usage: ' + JSON.stringify(u)).to.be.above(0);",
+                  "  pm.expect(u.cost && u.cost.total_cost, 'cost: ' + JSON.stringify(u)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openrouter/black-forest-labs/flux-3-1-image\",\n  \"prompt\": \"a red panda astronaut, flat illustration\",\n  \"size\": \"1K\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/images/generations",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "images",
+                "generations"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/images/generations - response_format url returns a signed URL - openrouter/black-forest-labs/flux-3-1-image",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('image returned as a URL', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.data, 'no images: ' + pm.response.text().slice(0, 500)).to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(j.data[0].url, 'no url: ' + pm.response.text().slice(0, 500)).to.match(/^https:\\/\\//);",
+                  "  pm.expect(j.id, 'generation id missing').to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.extra_fields.provider).to.eql('openrouter');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openrouter/black-forest-labs/flux-3-1-image\",\n  \"prompt\": \"a red panda astronaut, flat illustration\",\n  \"size\": \"1K\",\n  \"response_format\": \"url\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/images/generations",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "images",
+                "generations"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] /v1/images/generations - an input image that is not a URL or base64 is rejected before OpenRouter is called - openrouter/black-forest-labs/flux-3-1-image",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('unusable input image is a 400 naming the input image', function () {",
+                  "  pm.expect(pm.response.code, 'expected 400: ' + pm.response.text()).to.eql(400);",
+                  "  var msg = JSON.stringify(pm.response.json());",
+                  "  pm.expect(msg, 'error does not name the input image: ' + msg).to.include('invalid input image');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openrouter/black-forest-labs/flux-3-1-image\",\n  \"prompt\": \"make it a watercolor\",\n  \"size\": \"1K\",\n  \"input_images\": [\n    \"not an image reference\"\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/images/generations",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "images",
+                "generations"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

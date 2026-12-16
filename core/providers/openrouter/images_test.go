@@ -617,3 +617,57 @@ func TestImageGeneration_StreamAndEditStayUnsupported(t *testing.T) {
 		t.Errorf("unsupported operations must not call OpenRouter, got %d calls", len(calls))
 	}
 }
+
+// The image-generation request path is new (the operation was unsupported before), so there is no
+// earlier measurement to compare against; these record the cost of the conversion and of a full
+// call against a local server. Run with:
+//
+//	go test ./providers/openrouter/ -run '^$' -bench ImageGeneration -benchmem
+func BenchmarkToOpenRouterImageGenerationRequest(b *testing.B) {
+	request := newImageRequest(fluxModel, &schemas.ImageGenerationParameters{
+		N:              schemas.Ptr(2),
+		Size:           schemas.Ptr("1k"),
+		AspectRatio:    schemas.Ptr("16:9"),
+		Quality:        schemas.Ptr("high"),
+		OutputFormat:   schemas.Ptr("webp"),
+		ResponseFormat: schemas.Ptr("url"),
+		Seed:           schemas.Ptr(42),
+		InputImages:    []string{"https://example.com/ref.png", "data:image/png;base64,AAAA"},
+	})
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := openrouter.ToOpenRouterImageGenerationRequest(request); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkToBifrostImageGenerationResponse(b *testing.B) {
+	var response openrouter.OpenRouterImageGenerationResponse
+	if err := json.Unmarshal([]byte(imageB64ResponseBody), &response); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if response.ToBifrostImageGenerationResponse() == nil {
+			b.Fatal("nil response")
+		}
+	}
+}
+
+func BenchmarkImageGeneration(b *testing.B) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, imageB64ResponseBody)
+	}))
+	defer server.Close()
+	provider := newImageTestProvider(server.URL)
+	request := newImageRequest(fluxModel, &schemas.ImageGenerationParameters{Size: schemas.Ptr("1K")})
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, bifrostErr := provider.ImageGeneration(imageTestContext(), imageTestKey, request); bifrostErr != nil {
+			b.Fatalf("unexpected error: %v", bifrostErr.Error.Message)
+		}
+	}
+}
