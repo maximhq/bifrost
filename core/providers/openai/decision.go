@@ -53,6 +53,7 @@ func ToOpenAIDecisionRequest(request *schemas.BifrostDecisionRequest) (*OpenAIDe
 		}
 		input = schemas.DecisionInput{Text: schemas.Ptr(string(text))}
 	}
+	input.Messages = providerUtils.DecisionMessagesWithoutMediaOptions(input.Messages)
 	input.Messages = openAIMessageItems(openAITextParts(input.Messages))
 
 	questions := make([]OpenAIDecisionQuestion, len(request.Questions))

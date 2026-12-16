@@ -1,11 +1,65 @@
 package utils
 
 import (
+	"slices"
 	"sort"
 	"strconv"
 
 	schemas "github.com/maximhq/bifrost/core/schemas"
 )
+
+// DecisionMessagesWithoutMediaOptions strips optional media fields for providers
+// that forward normalized parts verbatim. Clone only the changed slices so a
+// fallback to Gemini still sees the original annotations and image MIME type.
+func DecisionMessagesWithoutMediaOptions(messages []schemas.DecisionInputMessage) []schemas.DecisionInputMessage {
+	var out []schemas.DecisionInputMessage
+	for i := range messages {
+		msg := &messages[i]
+		parts := withoutDecisionMediaOptions(msg.Content.Parts)
+		var output []schemas.DecisionInputPart
+		if msg.Output != nil {
+			output = withoutDecisionMediaOptions(msg.Output.Parts)
+		}
+		if parts == nil && output == nil {
+			continue
+		}
+		if out == nil {
+			out = slices.Clone(messages)
+		}
+		if parts != nil {
+			out[i].Content.Parts = parts
+		}
+		if output != nil {
+			out[i].Output = new(*msg.Output)
+			out[i].Output.Parts = output
+		}
+	}
+	if out == nil {
+		return messages
+	}
+	return out
+}
+
+// A nil result means the original parts can be used unchanged.
+func withoutDecisionMediaOptions(parts []schemas.DecisionInputPart) []schemas.DecisionInputPart {
+	var out []schemas.DecisionInputPart
+	for i := range parts {
+		p := &parts[i]
+		if len(p.Annotations) == 0 && (p.MimeType == nil || p.Type == schemas.DecisionInputPartTypeFile) &&
+			p.Channels == nil && p.SampleRate == nil && p.Processing == nil && p.VideoName == nil {
+			continue
+		}
+		if out == nil {
+			out = slices.Clone(parts)
+		}
+		if p.Type != schemas.DecisionInputPartTypeFile {
+			out[i].MimeType = nil
+		}
+		out[i].Annotations, out[i].Processing = nil, nil
+		out[i].Channels, out[i].SampleRate, out[i].VideoName = nil, nil, nil
+	}
+	return out
+}
 
 // Some decision providers key choices by option name and score levels by index
 // instead of listing them (Typesafe's System One shape, and the emulation tool

@@ -318116,6 +318116,169 @@
           }
         },
         {
+          "name": "/v1/decisions - decision media options - multipart PDF pages - gemini/gemini-decision-2",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Gemini receives the multipart PDF pages options', function () {",
+                  "  var msg = pm.response.text().slice(0, 400);",
+                  "  pm.expect(pm.response.code, msg).to.eql(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.answers[0].probability, msg).to.be.within(0, 1);",
+                  "  var raw = (body.extra_fields || {}).raw_request;",
+                  "  if (typeof raw === 'string') raw = JSON.parse(raw);",
+                  "  pm.expect(raw, msg).to.be.an('object');",
+                  "  pm.expect(raw.input[0].type, msg).to.eql('document');",
+                  "  pm.expect(raw.input[0].processing, msg).to.eql({\"type\": \"static\", \"page_options\": {\"start_page\": 1, \"end_page\": 1, \"content_layers\": [\"page_text\"]}});",
+                  "  pm.expect(raw.input[0].data, msg).to.match(/^JVBER/);",
+                  "  pm.expect(raw.input[0].resolution, msg).to.eql('high');",
+                  "  pm.expect(raw.input[0], msg).not.to.have.property('name');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "request",
+                  "value": "{\"model\":\"gemini/gemini-decision-2\",\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_file\",\"name\":\"doc\",\"mime_type\":\"application/pdf\",\"detail\":\"high\",\"processing\":{\"page_options\":{\"start_page\":1,\"end_page\":1,\"content_layers\":[\"page_text\"]}}}]}],\"questions\":[{\"type\":\"predicate\",\"name\":\"is_sample\",\"instructions\":\"Does the document call itself a Bifrost harness sample document?\"}]}",
+                  "type": "text"
+                },
+                {
+                  "key": "doc",
+                  "src": "tests/e2e/api/fixtures/sample.pdf",
+                  "type": "file"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/decisions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/decisions - decision media options - audio clip - gemini/gemini-decision-2",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Gemini receives the audio clip options', function () {",
+                  "  var msg = pm.response.text().slice(0, 400);",
+                  "  pm.expect(pm.response.code, msg).to.eql(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.answers[0].probability, msg).to.be.within(0, 1);",
+                  "  var raw = (body.extra_fields || {}).raw_request;",
+                  "  if (typeof raw === 'string') raw = JSON.parse(raw);",
+                  "  pm.expect(raw, msg).to.be.an('object');",
+                  "  pm.expect(raw.input[0].type, msg).to.eql('audio');",
+                  "  pm.expect(raw.input[0].processing, msg).to.eql({\"type\": \"static\", \"start_offset\": \"0s\", \"end_offset\": \"4s\"});",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-decision-2\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_file\",\n          \"url\": \"https://storage.googleapis.com/generativeai-downloads/data/Apollo-11_Day-01-Highlights-10s.mp3\",\n          \"mime_type\": \"audio/mp3\",\n          \"processing\": {\n            \"start_offset\": \"0s\",\n            \"end_offset\": \"4s\"\n          }\n        }\n      ]\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"mentions_launch\",\n      \"instructions\": \"Is the speaker talking about spaceflight or a rocket launch?\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/decisions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/decisions - decision media options - video sampling - gemini/gemini-decision-2",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Gemini receives the video sampling options', function () {",
+                  "  var msg = pm.response.text().slice(0, 400);",
+                  "  pm.expect(pm.response.code, msg).to.eql(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.answers[0].probability, msg).to.be.within(0, 1);",
+                  "  var raw = (body.extra_fields || {}).raw_request;",
+                  "  if (typeof raw === 'string') raw = JSON.parse(raw);",
+                  "  pm.expect(raw, msg).to.be.an('object');",
+                  "  pm.expect(raw.input[0].type, msg).to.eql('video');",
+                  "  pm.expect(raw.input[0].processing, msg).to.eql({\"type\": \"static\", \"start_offset\": \"0s\", \"end_offset\": \"4s\", \"fps\": 1, \"content_layers\": [\"frames\"]});",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-decision-2\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_file\",\n          \"url\": \"https://storage.googleapis.com/generativeai-downloads/videos/ForBiggerBlazes.mp4\",\n          \"mime_type\": \"video/mp4\",\n          \"detail\": \"low\",\n          \"processing\": {\n            \"start_offset\": \"0s\",\n            \"end_offset\": \"4s\",\n            \"fps\": 1,\n            \"content_layers\": [\n              \"frames\"\n            ]\n          }\n        }\n      ]\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"shows_fire\",\n      \"instructions\": \"Does the video show fire or flames?\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/decisions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            }
+          }
+        },
+        {
           "name": "/v1/decisions - question names Gemini keys do not allow keep their names - gemini/gemini-decision-1",
           "event": [
             {

@@ -85,6 +85,24 @@ func answerValue(answer schemas.DecisionAnswer) interface{} {
 	return nil
 }
 
+func TestTypesafeDecisionOmitsAnnotations(t *testing.T) {
+	req := decisionRequest(t, "ok", map[string]TypesafeQuestion{"q": {Type: TypesafeQuestionTypeNoul, Instructions: "Is this an invoice?"}})
+	if err := schemas.Unmarshal([]byte(`[{"role":"user","content":[{"type":"input_text","text":"ok","annotations":[{"type":"url_citation","url":"https://example.org"}]}]}]`), &req.Input); err != nil {
+		t.Fatal(err)
+	}
+	native, err := ToTypesafeDecisionRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := schemas.Marshal(native.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "annotations") || !strings.Contains(string(raw), `"text":"ok"`) {
+		t.Fatalf("unexpected state: %s", raw)
+	}
+}
+
 func TestToTypesafeDecisionRequestMixedKinds(t *testing.T) {
 	req := decisionRequest(t, "the user asked for a refund", map[string]TypesafeQuestion{
 		"is_angry": {

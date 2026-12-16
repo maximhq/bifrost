@@ -87,6 +87,21 @@ func TestToOpenAIDecisionRequestKeepsMessages(t *testing.T) {
 	assert.Contains(t, string(body), `{"type":"message","role":"user"`)
 }
 
+func TestOpenAIDecisionOmitsMediaMetadata(t *testing.T) {
+	req := &schemas.BifrostDecisionRequest{Questions: []schemas.DecisionQuestion{{Type: schemas.DecisionTypePredicate, Instructions: schemas.NewDecisionText("Is this an invoice?")}}}
+	require.NoError(t, schemas.Unmarshal([]byte(`[{"role":"user","content":[{"type":"input_image","image_url":"https://example.org/file","mime_type":"image/png","annotations":[{"type":"url_citation","url":"https://example.org"}]}]},{"type":"function_call_output","call_id":"a","output":[{"type":"input_text","text":"ok","annotations":[{"type":"file_citation","file_id":"abc"}]}]}]`), &req.Input))
+	before, err := schemas.Marshal(req.Input)
+	require.NoError(t, err)
+	native, err := ToOpenAIDecisionRequest(req)
+	require.NoError(t, err)
+	raw, err := schemas.Marshal(native.Input)
+	require.NoError(t, err)
+	assert.JSONEq(t, `[{"role":"user","content":[{"type":"input_image","image_url":"https://example.org/file"}]},{"type":"function_call_output","call_id":"a","output":[{"type":"input_text","text":"ok"}]}]`, string(raw))
+	after, err := schemas.Marshal(req.Input)
+	require.NoError(t, err)
+	assert.Equal(t, before, after)
+}
+
 // TestToOpenAIDecisionRequestStructuredTextPart pins that a structured text part
 // reaches OpenAI as JSON text, since its input_text carries a string, without
 // changing the caller's request.

@@ -193,7 +193,7 @@ func typesafeState(input schemas.DecisionInput) interface{} {
 	case input.Text != nil:
 		return *input.Text
 	case input.Messages != nil:
-		return input.Messages
+		return providerUtils.DecisionMessagesWithoutMediaOptions(input.Messages)
 	}
 	return input.Structured
 }
