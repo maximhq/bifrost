@@ -132,6 +132,7 @@
 		"conversationThresholdHelp": "Ignorez la mise en cache pour les conversations dépassant ce nombre de messages. Les historiques longs correspondent rarement exactement et gonflent le cache sans bénéfice.",
 		"cacheByModelHelp": "Inclure le nom du modèle dans la clé de cache. Les modèles différents ne partageront pas les réponses mises en cache.",
 		"cacheByProviderHelp": "Inclure le nom du fournisseur dans la clé de cache. Les fournisseurs différents ne partageront pas les réponses mises en cache.",
+		"cacheByAgentHelp": "Inclure l'application cliente, détectée à partir du User-Agent (Claude Code, Cursor, Codex…), dans la clé de cache. Les applications différentes ne partageront pas les réponses mises en cache.",
 		"overrides": {
 			"key": "<b0>x-bf-cache-key</b0> : limite cette requête à une partition de cache spécifique.",
 			"ttl": "<b0>x-bf-cache-ttl</b0> : remplace le TTL pour cette requête uniquement.",
@@ -158,6 +159,7 @@
 		"cacheKeyComposition": "Composition de la clé de cache",
 		"cacheByModel": "Mettre en cache par modèle",
 		"cacheByProvider": "Mettre en cache par fournisseur",
+		"cacheByAgent": "Mettre en cache par agent",
 		"perRequestOverrides": "Remplacements par requête",
 		"semanticProviderRequired": "Configurez un fournisseur capable d’embeddings pour activer le mode sémantique.",
 		"searchEmbeddingModel": "Rechercher ou saisir un modèle d’embedding…",
@@ -178,6 +180,7 @@
 			"excludeSystemPrompt": "Exclure le prompt système",
 			"cacheByModel": "Mettre en cache par modèle",
 			"cacheByProvider": "Mettre en cache par fournisseur",
+			"cacheByAgent": "Mettre en cache par agent",
 			"scopeByIdentity": "Limiter le cache à l’identité"
 		}
 	},

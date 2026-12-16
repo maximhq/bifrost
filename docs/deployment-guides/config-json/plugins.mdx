@@ -68,6 +68,7 @@ Requires a [vector store](/deployment-guides/config-json/storage#vector_store) t
 | `config.ttl` | No | `300` | Cache entry TTL in seconds (or a duration string like `"1h"`) |
 | `config.cache_by_model` | No | `true` | Include model in cache key |
 | `config.cache_by_provider` | No | `true` | Include provider in cache key |
+| `config.cache_by_agent` | No | `false` | Include the client app detected from the `User-Agent` (Claude Code, Cursor, Codex...) in cache key |
 | `config.exclude_system_prompt` | No | `false` | Exclude system prompt from cache key |
 | `config.conversation_history_threshold` | No | `3` | Skip caching for requests with more messages than this |
 | `config.default_cache_key` | No | - | Default cache key when no `x-bf-cache-key` header is sent |

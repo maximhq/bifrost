@@ -132,6 +132,7 @@
 		"conversationThresholdHelp": "메시지 수가 이보다 많은 대화는 캐싱을 건너뜁니다. 긴 기록은 정확하게 일치하는 경우가 거의 없으며 보상 없이 캐시를 부풀립니다.",
 		"cacheByModelHelp": "캐시 키에 모델 이름을 포함해요. 다양한 모델은 캐시된 응답을 공유하지 않어요.",
 		"cacheByProviderHelp": "캐시 키에 공급자 이름을 포함해요. 다른 공급자는 캐시된 응답을 공유하지 않어요.",
+		"cacheByAgentHelp": "User-Agent에서 감지한 클라이언트 앱(Claude Code, Cursor, Codex 등)을 캐시 키에 포함해요. 다른 앱은 캐시된 응답을 공유하지 않아요.",
 		"overrides": {
 			"key": "<b0>x-bf-cache-key</b0>: 이 요청의 범위를 특정 캐시 파티션으로 지정해요.",
 			"ttl": "<b0>x-bf-cache-ttl</b0>: 이 요청에 대해서만 TTL을 재정의해요.",
@@ -158,6 +159,7 @@
 		"cacheKeyComposition": "캐시 키 구성",
 		"cacheByModel": "모델별 캐시",
 		"cacheByProvider": "공급자별 캐시",
+		"cacheByAgent": "에이전트별 캐시",
 		"perRequestOverrides": "요청별 재정의",
 		"semanticProviderRequired": "의미 체계 모드를 활성화하려면 임베딩 가능 공급자를 구성하세요.",
 		"searchEmbeddingModel": "임베딩 모델을 검색하거나 입력하세요...",
@@ -178,6 +180,7 @@
 			"excludeSystemPrompt": "시스템 프롬프트 제외",
 			"cacheByModel": "모델별 캐시",
 			"cacheByProvider": "공급자별 캐시",
+			"cacheByAgent": "에이전트별 캐시",
 			"scopeByIdentity": "ID별 범위 캐시"
 		}
 	},

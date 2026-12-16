@@ -132,6 +132,7 @@
 		"conversationThresholdHelp": "消息数量超过此阈值的对话将跳过缓存。较长的历史记录很难完全匹配，往往只会增加缓存占用，收益有限。",
 		"cacheByModelHelp": "将模型名称纳入缓存键，不同模型不会共享缓存响应。",
 		"cacheByProviderHelp": "将供应商名称纳入缓存键，不同供应商不会共享缓存响应。",
+		"cacheByAgentHelp": "将根据 User-Agent 识别出的客户端应用（Claude Code、Cursor、Codex 等）纳入缓存键，不同应用不会共享缓存响应。",
 		"overrides": {
 			"key": "<b0>x-bf-cache-key</b0>：将此请求限定在指定的缓存分区。",
 			"ttl": "<b0>x-bf-cache-ttl</b0>：仅为此请求覆盖 TTL。",
@@ -158,6 +159,7 @@
 		"cacheKeyComposition": "缓存键组成",
 		"cacheByModel": "按模型缓存",
 		"cacheByProvider": "按供应商缓存",
+		"cacheByAgent": "按智能体缓存",
 		"perRequestOverrides": "按请求覆盖设置",
 		"semanticProviderRequired": "请配置支持嵌入向量的供应商，以启用语义缓存模式。",
 		"searchEmbeddingModel": "搜索或输入嵌入模型…",
@@ -178,6 +180,7 @@
 			"excludeSystemPrompt": "排除系统提示词",
 			"cacheByModel": "按模型缓存",
 			"cacheByProvider": "按提供商缓存",
+			"cacheByAgent": "按智能体缓存",
 			"scopeByIdentity": "按身份限定缓存范围"
 		}
 	},

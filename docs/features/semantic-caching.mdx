@@ -350,6 +350,7 @@ bifrostConfig := schemas.BifrostConfig{
 | `exclude_system_prompt` | boolean | `false` | Exclude system messages from cache-key generation. |
 | `cache_by_model` | boolean | `true` | Include the model name in the cache key (different models won't share entries). |
 | `cache_by_provider` | boolean | `true` | Include the provider name in the cache key (different providers won't share entries). |
+| `cache_by_agent` | boolean | `false` | Include the client app, detected from the request's `User-Agent`, in the cache key (different apps won't share entries). See [Agent scoping](#agent-scoping). |
 | `vector_store_namespace` | string | `BifrostSemanticCachePlugin` | Bucket/index where entries live. Changing it points the plugin at a different (possibly empty) bucket; old entries aren't deleted, just no longer queried. |
 | `default_cache_key` | string | `""` (empty) | Fallback cache key used when a request doesn't send `x-bf-cache-key`. **Left empty, caching is disabled for any request without the header.** Entries are also partitioned by identity on top of this, unless `disable_identity_scoping` is set (see [Triggering the cache](#triggering-the-cache)). |
 | `cache_tool_call_responses` | boolean | `false` | Persist responses that carry tool calls. Off by default, since a replayed tool call runs in a later caller's agent loop with arguments chosen for someone else's prompt. |
@@ -520,6 +521,18 @@ response, err := client.ChatCompletionRequest(schemas.NewBifrostContext(context.
 
 </Tabs>
 
+### Agent scoping
+
+With `cache_by_agent: true`, each entry stays with the client app that wrote it. The app is detected from the request's `User-Agent`, the same way the logs detect it: Claude Code, Cursor, Codex CLI, Codex Desktop, Cline, Gemini CLI and the other apps the logs recognise. It adds to the cache key rather than replacing it, so one deployment-wide `default_cache_key`, or a tenant key in `x-bf-cache-key`, can still hold a separate cache per app:
+
+- Requests from different apps never share an entry, on the direct or the semantic path, even with the same cache key and prompt.
+- One app keeps one cache across its versions and the machines it runs on: `claude-cli/2.0.14` on macOS and `claude-cli/2.1.3` on Linux are both Claude Code.
+- A `User-Agent` naming no known app, or no `User-Agent` at all, scopes nothing: those requests share the unscoped entries, and never an app's.
+- The app combines with every other scope: identity scoping, `cache_by_provider` and `cache_by_model`. To let an app reuse its answers across models, set `cache_by_model: false`; different apps still stay apart.
+- Off by default. With it off, the `User-Agent` changes nothing, and entries written before it was turned on keep being served to requests that scope to no app.
+
+The app's key (`claude-code`, `cursor`, `codex-cli`) is stored on each entry, so `DELETE /api/cache/clear-by-agent/{agent}` removes that app's entries under every cache key (see [Invalidation](#invalidation)).
+
 ---
 
 ## Per-request overrides
@@ -686,7 +699,7 @@ Cache outcomes also surface in **Logs** without inspecting the raw response:
 
 ### Invalidation
 
-Use the `cache_id` from `cache_debug` to invalidate a single entry, or clear a whole cache key. Clearing a key removes the entries of every identity that wrote under it; to remove one identity's entry, clear it by its `cache_id`. Clearing a `cache_id` that does not exist, or has already expired, succeeds on every vector store.
+Use the `cache_id` from `cache_debug` to invalidate a single entry, clear a whole cache key, or clear an app. Clearing a key removes the entries of every identity and app that wrote under it; clearing an app removes that app's entries under every cache key; to remove one identity's entry, clear it by its `cache_id`. Clearing a `cache_id` that does not exist, or has already expired, succeeds on every vector store.
 
 <Tabs group="cache-clear">
 
@@ -701,7 +714,12 @@ curl -X DELETE http://localhost:8080/api/cache/clear-by-key/support-session-456
 
 # URL-encode a key that contains spaces, colons or slashes ("tenant a:session/42")
 curl -X DELETE http://localhost:8080/api/cache/clear-by-key/tenant%20a%3Asession%2F42
+
+# Clear every entry written by an app (cache_by_agent), under every cache key
+curl -X DELETE http://localhost:8080/api/cache/clear-by-agent/claude-code
 ```
+
+Behind a proxy that serves Bifrost under a path prefix (`server.base_path`), call the same routes under the prefix, for example `https://host/<prefix>/api/cache/clear-by-agent/claude-code`.
 
 </Tab>
 
@@ -713,6 +731,9 @@ err := plugin.ClearCacheForCacheID("550e8500-e29b-41d4-a725-446655440001")
 
 // Clear all entries for a cache key
 err := plugin.ClearCacheForKey("support-session-456")
+
+// Clear every entry written by an app (cache_by_agent), under every cache key
+err := plugin.ClearCacheForAgent("claude-code")
 ```
 
 </Tab>

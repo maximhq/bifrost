@@ -2,6 +2,8 @@ package semanticcache
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -159,6 +161,115 @@ func TestClearCacheForKey_FiltersByCacheKeyAndPluginMarker(t *testing.T) {
 	}
 	if !gotMarker {
 		t.Errorf("expected from_bifrost_semantic_cache_plugin=true filter, got %+v", queries)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// ClearCacheForAgent
+// -----------------------------------------------------------------------------
+
+// TestClearCacheForAgent_FiltersByAgentAndPluginMarker pins that clear-by-agent names the app by
+// its key, so the app's key and its display name clear the same entries.
+func TestClearCacheForAgent_FiltersByAgentAndPluginMarker(t *testing.T) {
+	for _, agent := range []string{"claude-code", "Claude Code", " claude-code "} {
+		t.Run(agent, func(t *testing.T) {
+			store := newObservableStore()
+			plugin := newTestPlugin(t, store)
+
+			if err := plugin.ClearCacheForAgent(agent); err != nil {
+				t.Fatalf("ClearCacheForAgent failed: %v", err)
+			}
+
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			if len(store.deleteAllQueries) != 1 {
+				t.Fatalf("expected one DeleteAll call, got %d", len(store.deleteAllQueries))
+			}
+			queries := store.deleteAllQueries[0]
+			gotAgent, gotMarker := false, false
+			for _, q := range queries {
+				switch {
+				case q.Field == "agent" && q.Value == "claude-code" && q.Operator == vectorstore.QueryOperatorEqual:
+					gotAgent = true
+				case q.Field == "from_bifrost_semantic_cache_plugin" && q.Value == true:
+					gotMarker = true
+				case q.Field == "cache_key":
+					t.Errorf("clear-by-agent must reach every cache key, got a cache_key filter %+v", q)
+				}
+			}
+			if !gotAgent {
+				t.Errorf("expected agent=claude-code filter, got %+v", queries)
+			}
+			if !gotMarker {
+				t.Errorf("expected from_bifrost_semantic_cache_plugin=true filter, got %+v", queries)
+			}
+		})
+	}
+}
+
+func TestClearCacheForAgent_BlankAgentRejected(t *testing.T) {
+	store := newObservableStore()
+	plugin := newTestPlugin(t, store)
+	for _, agent := range []string{"", "   ", schemas.UserAgentAppOther} {
+		if err := plugin.ClearCacheForAgent(agent); err == nil {
+			t.Fatalf("expected an error for agent %q", agent)
+		}
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.deleteAllQueries) != 0 {
+		t.Fatalf("a blank agent must delete nothing, got %d DeleteAll calls", len(store.deleteAllQueries))
+	}
+}
+
+func TestClearCacheForAgent_StoreErrorReturned(t *testing.T) {
+	store := newObservableStore()
+	store.deleteAllErr = errors.New("store down")
+	plugin := newTestPlugin(t, store)
+	if err := plugin.ClearCacheForAgent("cursor"); err == nil {
+		t.Fatal("expected the store error to be returned")
+	}
+}
+
+// TestClearCacheFor_PerEntryFailuresReturned covers both bulk clears: the store
+// can report entries it failed to delete without a top-level error, and a clear
+// must then fail rather than report success while entries remain.
+func TestClearCacheFor_PerEntryFailuresReturned(t *testing.T) {
+	clears := map[string]func(*Plugin) error{
+		"key":   func(p *Plugin) error { return p.ClearCacheForKey("session-42") },
+		"agent": func(p *Plugin) error { return p.ClearCacheForAgent("cursor") },
+	}
+	for name, clear := range clears {
+		t.Run(name+" partial failure", func(t *testing.T) {
+			store := newObservableStore()
+			store.deleteAllResults = []vectorstore.DeleteResult{
+				{ID: "a", Status: vectorstore.DeleteStatusSuccess},
+				{ID: "b", Status: vectorstore.DeleteStatusError, Error: "pipeline failed"},
+				{ID: "c", Status: vectorstore.DeleteStatusError, Error: "pipeline failed"},
+			}
+			err := clear(newTestPlugin(t, store))
+			if err == nil {
+				t.Fatal("expected an error when entries failed to delete")
+			}
+			if !strings.Contains(err.Error(), "2 of 3") || !strings.Contains(err.Error(), "pipeline failed") {
+				t.Fatalf("error should count the failures and carry the first one, got %q", err)
+			}
+		})
+		t.Run(name+" all deleted", func(t *testing.T) {
+			store := newObservableStore()
+			store.deleteAllResults = []vectorstore.DeleteResult{
+				{ID: "a", Status: vectorstore.DeleteStatusSuccess},
+				{ID: "b", Status: vectorstore.DeleteStatusSuccess},
+			}
+			if err := clear(newTestPlugin(t, store)); err != nil {
+				t.Fatalf("a fully successful clear must succeed, got %v", err)
+			}
+		})
+		t.Run(name+" nothing matched", func(t *testing.T) {
+			if err := clear(newTestPlugin(t, newObservableStore())); err != nil {
+				t.Fatalf("a clear that matches nothing must succeed, got %v", err)
+			}
+		})
 	}
 }
 

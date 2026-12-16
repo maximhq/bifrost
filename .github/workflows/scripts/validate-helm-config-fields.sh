@@ -696,6 +696,7 @@ bifrost:
         conversation_history_threshold: 5
         cache_by_model: true
         cache_by_provider: false
+        cache_by_agent: true
         exclude_system_prompt: true
         vector_store_namespace: "bifrost-cache"
     otel:
@@ -782,6 +783,7 @@ assert_field_value 'plugins: semantic_cache ttl' '.plugins.[4].config.ttl' '"10m
 assert_field_value 'plugins: semantic_cache conversation_history_threshold' '.plugins.[4].config.conversation_history_threshold' '5'
 assert_field_value 'plugins: semantic_cache cache_by_model' '.plugins.[4].config.cache_by_model' 'true'
 assert_field_value 'plugins: semantic_cache cache_by_provider' '.plugins.[4].config.cache_by_provider' 'false'
+assert_field_value 'plugins: semantic_cache cache_by_agent' '.plugins.[4].config.cache_by_agent' 'true'
 assert_field_value 'plugins: semantic_cache exclude_system_prompt' '.plugins.[4].config.exclude_system_prompt' 'true'
 assert_field_value 'plugins: semantic_cache vector_store_namespace' '.plugins.[4].config.vector_store_namespace' '"bifrost-cache"'
 

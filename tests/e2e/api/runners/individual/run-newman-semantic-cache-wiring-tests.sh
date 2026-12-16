@@ -12,8 +12,8 @@
 # Live and paid: the collection calls OpenAI (chat, responses, embeddings, speech, whisper,
 # gpt-image-2), Anthropic, Gemini, Cohere, OpenRouter and Bedrock. Keys are never written into the
 # collection: every provider key is env.<NAME>, resolved from this process's environment by the
-# server it boots. The collection is generated - edit runners/build-semantic-cache-wiring.mjs,
-# not the JSON.
+# server it boots. The collection is generated from runners/build-semantic-cache-wiring.mjs at the
+# start of each run and is not committed.
 #
 # Requires: a built bifrost-http binary, newman, and reachable Redis Stack, Weaviate and/or
 # Postgres with the pgvector extension available (tests/docker-compose.yml provides all three),
@@ -133,8 +133,8 @@ if uses_pgvector && ! command -v psql &>/dev/null; then
     echo -e "${RED}Error: --store $STORE needs psql, to create and drop the pgvector run's database${NC}"
     exit 1
 fi
-if [ ! -f "$COLLECTION" ]; then
-    echo -e "${RED}Error: Collection file not found: $COLLECTION${NC}"
+if ! node runners/build-semantic-cache-wiring.mjs --out "$COLLECTION" > /dev/null; then
+    echo -e "${RED}Error: could not generate $COLLECTION from runners/build-semantic-cache-wiring.mjs${NC}"
     exit 1
 fi
 missing=()

@@ -5107,6 +5107,10 @@
                       "type": "boolean",
                       "description": "Include provider in cache key (default: true)"
                     },
+                    "cache_by_agent": {
+                      "type": "boolean",
+                      "description": "Keep entries with the client app that wrote them, detected from the request's User-Agent (Claude Code, Cursor, Codex and the other apps the logs recognise), so one app is never served another's entry. A User-Agent naming no known app scopes nothing (default: false)"
+                    },
                     "exclude_system_prompt": {
                       "type": "boolean",
                       "description": "Exclude system prompt in cache key (default: false)"

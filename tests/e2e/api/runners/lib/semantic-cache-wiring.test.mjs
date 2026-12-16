@@ -2,8 +2,28 @@
 // `node semantic-cache-wiring.test.mjs`. No test framework needed (the tests/e2e/api dir has no
 // test runner configured).
 import assert from "node:assert";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { scwLib, scwLibSource, scwNamespaceSuffix } from "./semantic-cache-wiring.mjs";
+
+// The collection is not committed: generate it into a temporary directory, as the runner does.
+function generatedCollection() {
+  const dir = mkdtempSync(join(tmpdir(), "scw-collection-"));
+  try {
+    const out = join(dir, "collection.json");
+    execFileSync(process.execPath, [fileURLToPath(new URL("../build-semantic-cache-wiring.mjs", import.meta.url)), "--out", out], { stdio: "ignore" });
+    return JSON.parse(readFileSync(out, "utf8"));
+  } finally {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch (err) {
+      console.error(`could not remove ${dir}: ${err.message}`);
+    }
+  }
+}
 
 let passed = 0;
 function test(name, fn) {
@@ -77,6 +97,17 @@ function chatStream(cd, deltas = ["One", ", two"]) {
   frames.push("data: [DONE]");
   return frames.join("\n\n") + "\n\n";
 }
+
+test("messageEq passes only on the exact error message", () => {
+  const body = JSON.stringify({ error: { message: "Invalid plugin configuration: bad value" } });
+  const exact = fakePm({ code: 400, body, headers: JSON_CT });
+  scwLib(exact.pm).run({ name: "M21", status: 400, messageEq: "Invalid plugin configuration: bad value" });
+  assert.deepStrictEqual(exact.tests.map((t) => t.ok), [true]);
+  const partial = fakePm({ code: 400, body, headers: JSON_CT });
+  scwLib(partial.pm).run({ name: "M21", status: 400, messageEq: "bad value" });
+  assert.strictEqual(partial.tests[0].ok, false);
+  assert.match(partial.tests[0].error, /expected exactly bad value$/);
+});
 
 test("namespace suffix keeps only alphanumerics", () => {
   assert.strictEqual(scwNamespaceSuffix("ci-redis-lz3k9-4f2a"), "ciredislz3k94f2a");
@@ -317,7 +348,7 @@ test("headersMatch catches a missing or wrong semantic header", () => {
 // The generated semantic hits must compare every cache header with the body, not only hit and
 // id: run the real S2 and S11 specs against a semantic hit whose similarity header is missing.
 test("the generated semantic hits compare every cache header", () => {
-  const collection = JSON.parse(readFileSync(new URL("../../collections/bifrost-semantic-cache-wiring.postman_collection.json", import.meta.url), "utf8"));
+  const collection = generatedCollection();
   const specOf = (name) => {
     const walk = (items) => {
       for (const it of items) {

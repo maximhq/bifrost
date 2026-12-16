@@ -1060,6 +1060,7 @@ bifrost:
         conversation_history_threshold: 3
         cache_by_model: true
         cache_by_provider: true
+        # cache_by_agent: false  # Keep entries with the client app that wrote them, detected from the User-Agent (Claude Code, Cursor, Codex...)
         exclude_system_prompt: false
         # cache_tool_call_responses: false  # Cache responses that carry tool calls (off: a replayed tool call runs in another caller's agent loop)
         # disable_identity_scoping: false  # Share entries across virtual keys and users (off: an entry is only served to the identity that wrote it)

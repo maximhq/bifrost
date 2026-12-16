@@ -77,3 +77,46 @@ clear-by-cache-key:
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+
+clear-by-agent:
+  delete:
+    operationId: clearCacheByAgent
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Settings:Delete` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Clear cache by agent
+    description: |
+      Deletes every cache entry written by requests scoped to a client app
+      (`cache_by_agent`, which detects the app from the request's User-Agent),
+      under every cache key. Entries written without an app are never matched.
+      Name the app by its key (`claude-code`, `cursor`, `codex-cli`) or by its
+      name (`Claude Code`, URL-encoded).
+    tags:
+      - Cache
+    parameters:
+      - name: agent
+        in: path
+        required: true
+        description: Client app whose entries to delete, by its key or its name
+        schema:
+          type: string
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Cache cleared successfully
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/cache.yaml#/ClearCacheResponse'
+      '400':
+        $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'

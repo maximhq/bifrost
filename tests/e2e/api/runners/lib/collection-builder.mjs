@@ -5,7 +5,8 @@
 // routing generators rely on. Everything here produces plain Postman v2.1 JSON;
 // the generators add their scenario-specific request bodies and assertions.
 
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 
 export const MAX_POLL_ATTEMPTS = 8;
 
@@ -295,6 +296,7 @@ export function resolveOutPath(defaultPath) {
 }
 
 export function writeCollection(outPath, collection, scenarioIds) {
+  mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, JSON.stringify(collection, null, 2) + "\n", "utf8");
   console.log("wrote " + outPath);
   console.log("scenarios: " + scenarioIds.length);

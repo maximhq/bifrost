@@ -181,6 +181,7 @@ Two modes:
 | `bifrost.plugins.semanticCache.config.conversation_history_threshold` | Number of past messages to include in cache key | `3` |
 | `bifrost.plugins.semanticCache.config.cache_by_model` | Include model name in cache key | `true` |
 | `bifrost.plugins.semanticCache.config.cache_by_provider` | Include provider name in cache key | `true` |
+| `bifrost.plugins.semanticCache.config.cache_by_agent` | Include the client app detected from the `User-Agent` (Claude Code, Cursor, Codex...) in cache key | `false` |
 | `bifrost.plugins.semanticCache.config.exclude_system_prompt` | Exclude system prompt from cache key | `false` |
 | `bifrost.plugins.semanticCache.config.cache_tool_call_responses` | Cache responses that carry tool calls. Off by default, since a replayed tool call runs in a later caller's agent loop with arguments chosen for someone else's prompt | `false` |
 

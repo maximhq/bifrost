@@ -132,6 +132,7 @@
 		"conversationThresholdHelp": "訊息數量超過此閾值的對話將跳過快取。較長的歷史記錄很難完全匹配，往往只會增加快取佔用，收益有限。",
 		"cacheByModelHelp": "將模型名稱納入快取鍵，不同模型不會共享快取響應。",
 		"cacheByProviderHelp": "將供應商名稱納入快取鍵，不同供應商不會共享快取響應。",
+		"cacheByAgentHelp": "將根據 User-Agent 識別出的用戶端應用程式（Claude Code、Cursor、Codex 等）納入快取鍵，不同應用程式不會共享快取響應。",
 		"overrides": {
 			"key": "<b0>x-bf-cache-key</b0>：將此請求限定在指定的快取分割槽。",
 			"ttl": "<b0>x-bf-cache-ttl</b0>：僅為此請求覆蓋 TTL。",
@@ -158,6 +159,7 @@
 		"cacheKeyComposition": "快取鍵組成",
 		"cacheByModel": "按模型快取",
 		"cacheByProvider": "按供應商快取",
+		"cacheByAgent": "按代理快取",
 		"perRequestOverrides": "按請求覆蓋設定",
 		"semanticProviderRequired": "請配置支援嵌入向量的供應商，以啟用語義快取模式。",
 		"searchEmbeddingModel": "搜尋或輸入嵌入模型…",
@@ -178,6 +180,7 @@
 			"excludeSystemPrompt": "排除系統提示",
 			"cacheByModel": "按模型緩存",
 			"cacheByProvider": "按提供者緩存",
+			"cacheByAgent": "按代理快取",
 			"scopeByIdentity": "按身份範圍緩存"
 		}
 	},

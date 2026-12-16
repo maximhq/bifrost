@@ -593,7 +593,7 @@ the `x-bf-cache-*` request headers, identity scoping, the cache clear endpoints 
 vector stores. Plan the cases from `.claude/skills/semantic-cache-wiring/SKILL.md`
 section 3 for the kind of change (both cache modes, and every request type, route and
 stream it reaches, not only the one the issue names), add them to
-`tests/e2e/api/runners/build-semantic-cache-wiring.mjs`, regenerate the collection, and
+`tests/e2e/api/runners/build-semantic-cache-wiring.mjs` (the collection is not committed), and
 run the offline checks from skill section 5 (unit tests on the plugin's fake stores, the
 transport tests, `node tests/e2e/api/runners/lib/semantic-cache-wiring.test.mjs`). Most of
 the plugin package's existing tests need `OPENAI_API_KEY` and a running Weaviate and skip

@@ -2538,6 +2538,7 @@ func TestSemanticCacheConfigIsValidatedBeforeSaveAndLoad(t *testing.T) {
 		{"provider not configured", map[string]any{"provider": "missing", "embedding_model": "text-embedding-3-small", "dimension": 1536}, "failed to get provider config"},
 		{"ttl abc", map[string]any{"dimension": 1, "ttl": "abc"}, "failed to parse TTL duration string 'abc'"},
 		{"negative ttl", map[string]any{"dimension": 1, "ttl": "-5s"}, "TTL must be non-negative"},
+		{"cache_by_agent not a bool", map[string]any{"dimension": 1, "cache_by_agent": "yes"}, "cache_by_agent of type bool"},
 	}
 	for _, tc := range rejected {
 		t.Run(tc.name, func(t *testing.T) {

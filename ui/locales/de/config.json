@@ -132,6 +132,7 @@
 		"conversationThresholdHelp": "Deaktiviere das Caching für Konversationen mit mehr als dieser Anzahl Nachrichten. Lange Historien treffen selten exakt zu und füllen den Cache.",
 		"cacheByModelHelp": "Füge den Modellnamen in den Cache-Schlüssel ein. Unterschiedliche Modelle teilen sich keine gespeicherten Antworten.",
 		"cacheByProviderHelp": "Füge den Anbieternamen in den Cache-Schlüssel ein. Unterschiedliche Anbieter teilen sich keine gespeicherten Antworten.",
+		"cacheByAgentHelp": "Füge die Client-App, erkannt am User-Agent (Claude Code, Cursor, Codex…), in den Cache-Schlüssel ein. Unterschiedliche Apps teilen sich keine gespeicherten Antworten.",
 		"overrides": {
 			"key": "<b0>x-bf-cache-key</b0>: Ordne diese Anfrage einem bestimmten Cache-Pool zu.",
 			"ttl": "<b0>x-bf-cache-ttl</b0>: Überschreibe die TTL nur für diese Anfrage.",
@@ -158,6 +159,7 @@
 		"cacheKeyComposition": "Zusammensetzung des Cache-Schlüssels",
 		"cacheByModel": "Nach Modell cachen",
 		"cacheByProvider": "Cache by Anbieter",
+		"cacheByAgent": "Nach Agent cachen",
 		"perRequestOverrides": "Überschreibungen pro Anfrage",
 		"semanticProviderRequired": "Konfiguriere einen embedding-fähigen Anbieter, um den semantischen Modus zu aktivieren.",
 		"searchEmbeddingModel": "Embedding-Modell suchen oder eingeben...",
@@ -178,6 +180,7 @@
 			"excludeSystemPrompt": "System-Prompt ausschließen",
 			"cacheByModel": "Nach Modell cachen",
 			"cacheByProvider": "Nach Anbieter cachen",
+			"cacheByAgent": "Nach Agent cachen",
 			"scopeByIdentity": "Cache nach Identität eingrenzen"
 		}
 	},
