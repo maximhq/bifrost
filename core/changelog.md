@@ -1,3 +1,4 @@
+- fix: mcp - removing a client stops its in-flight dial (discovery, retries and listening streams included), an add whose client was removed before its dial started no longer recreates it or takes over a re-added client, and a boot add refused because the client already exists leaves that client untouched (thanks [@Xytronix](https://github.com/Xytronix)!)
 - fix: vLLM - filter discovered models by the served name configured on each key
 - fix: vLLM - share the configured model and alias check between routing and model listing
 - [fix]: bedrock - PartiallyCompleted batch jobs report completed, unreached records count as failed [@kasyap1234](https://github.com/kasyap1234)

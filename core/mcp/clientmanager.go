@@ -768,7 +768,7 @@ func (m *MCPManager) reconnect(id string, dialCtx context.Context) error {
 	// Retry logic is handled internally by connectToMCPClient
 	// Returned as is: every caller says what failed and names the client. The
 	// connect plugin hooks run within dialCtx too, so a cancel reaches them.
-	return m.connectToMCPClientWithin(dialCtx, dialCtx, config)
+	return m.connectToMCPClientWithin(dialCtx, dialCtx, config, nil)
 }
 
 // writeBackDiscovery installs a discovery found over an existing connection or a per-call dial
@@ -1242,8 +1242,9 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 		return false, nil
 	}
 
-	// Connect using the copied config
-	if err := m.connectToMCPClient(requestCtx, configCopy); err != nil {
+	// Connect using the copied config, bound to the placeholder published
+	// above: a client removed before the dial starts stays removed.
+	if err := m.connectToMCPClientWithin(m.ctx, requestCtx, configCopy, placeholder); err != nil {
 		m.keepAfterFailedDial(configCopy, placeholder)
 		// Returned as is: the caller says the connect failed, and repeating it
 		// here is how create errors came to read "failed to connect" three times.
@@ -3064,7 +3065,7 @@ func (m *MCPManager) RegisterTool(name, description string, toolFunction MCPTool
 // registers its available tools with the manager. Uses exponential backoff
 // retry logic (5 retries, 1-30 seconds) for connection establishment.
 func (m *MCPManager) connectToMCPClient(requestCtx context.Context, config *schemas.MCPClientConfig) error {
-	return m.connectToMCPClientWithin(m.ctx, requestCtx, config)
+	return m.connectToMCPClientWithin(m.ctx, requestCtx, config, nil)
 }
 
 // connectToMCPClientWithin is connectToMCPClient with the dial bounded by
@@ -3075,7 +3076,16 @@ func (m *MCPManager) connectToMCPClient(requestCtx context.Context, config *sche
 // stopped while it is still being dialled, since its own context then lives on
 // as the connection's. A dial stopped that way is not recorded as the client's
 // failure, which keeps the last real one.
-func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Context, config *schemas.MCPClientConfig) error {
+//
+// Removing the client, disabling it, or anything else that cancels the
+// entry's CancelFunc stops the dial as well: the entry owns the in-flight dial
+// from the first lock on, not only once its connection is installed.
+//
+// expected, when not nil, is the entry the caller published for this dial (an
+// add's placeholder). If the client's entry is no longer that one when the
+// dial starts, the client was removed (and maybe added again) in between, and
+// the dial neither recreates the client nor takes over the new entry.
+func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Context, config *schemas.MCPClientConfig, expected *clientConn) error {
 	if requestCtx == nil {
 		requestCtx = m.ctx
 	}
@@ -3116,6 +3126,10 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 	var entry *clientConn
 
 	m.mu.Lock()
+	if expected != nil && m.clientMap[config.ID] != expected {
+		m.mu.Unlock()
+		return fmt.Errorf("client %s was removed during connection setup", config.Name)
+	}
 	if existingClient, exists := m.clientMap[config.ID]; exists {
 		// A disabled client is dialed only by an enable, which moves the entry off
 		// Disabled first while it holds the client's exclusive operation. Every
@@ -3178,6 +3192,23 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 			pendingVerification: config.PendingVerification,
 		}
 		m.clientMap[config.ID] = entry
+	}
+	// Publish the dial's cancellation on the entry before unlocking, so
+	// removeClientUnsafe (and every other path that cancels CancelFunc) stops
+	// this dial too. On the make-before-break path the entry still serves on
+	// its old connection, so cancelling also stops that one, as it did before
+	// this dial started. failConnectAttempt and the success path below put the
+	// connection's own CancelFunc back.
+	dialCtx, cancelDial := context.WithCancel(dialCtx)
+	defer cancelDial()
+	if makeBeforeBreak && oldCancel != nil {
+		serving := oldCancel
+		entry.CancelFunc = func() {
+			cancelDial()
+			serving()
+		}
+	} else {
+		entry.CancelFunc = cancelDial
 	}
 	m.mu.Unlock()
 
@@ -3529,7 +3560,10 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 	}
 	markClientHealthy(client)
 
-	// Store cancel function for SSE and STDIO connections to enable proper cleanup
+	// Store cancel function for SSE and STDIO connections to enable proper
+	// cleanup. Any other connection has none; the dial's own cancellation,
+	// published above, ends with the dial.
+	client.CancelFunc = nil
 	if config.ConnectionType == schemas.MCPConnectionTypeSSE || config.ConnectionType == schemas.MCPConnectionTypeSTDIO {
 		client.CancelFunc = cancel
 	}
@@ -3677,8 +3711,8 @@ func (m *MCPManager) closeConnHandles(cancel context.CancelFunc, conn *client.Cl
 //   - Make-before-break, survivable failure (oldConn != nil and the failure
 //     was not classified as a dead credential): the replacement never
 //     arrived, so the entry keeps the connection it already had. Conn and
-//     CancelFunc are put back (connectToMCPClient detaches CancelFunc at the
-//     top of every attempt) and ConnGeneration is left alone, since nothing
+//     CancelFunc are put back (connectToMCPClient points CancelFunc at the
+//     dial for its duration) and ConnGeneration is left alone, since nothing
 //     was swapped: a late writer bound to this connection is still writing
 //     about the connection the entry actually holds, so its generation guard
 //     must keep matching rather than start dropping valid writes. Only the

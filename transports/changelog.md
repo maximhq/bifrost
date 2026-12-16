@@ -82,6 +82,7 @@
 
 ## 🐞 Fixed
 
+- **MCP client removal during a connect** - Removing an MCP client while it is still connecting or reconnecting now stops that connection attempt, including its tool discovery and notification streams, instead of letting it run on in the background. A client removed right after it was added is no longer brought back by the add that was still starting (thanks [@Xytronix](https://github.com/Xytronix)!)
 - **vLLM model discovery** - Model listings now respect each key’s configured served name on both native and OpenAI-compatible routes.
 - **vLLM model listings by key** - Both management endpoints now report only models each selected key can serve, including shared aliases.
 
