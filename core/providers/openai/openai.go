@@ -2057,7 +2057,7 @@ func (provider *OpenAIProvider) Responses(ctx *schemas.BifrostContext, key schem
 		ctx.SetValue(schemas.BifrostContextKeyDisableStore, true)
 	}
 
-	return HandleOpenAIResponsesRequest(
+	response, bifrostErr := HandleOpenAIResponsesRequest(
 		ctx,
 		provider.client,
 		provider.buildRequestURL(ctx, "/v1/responses", schemas.ResponsesRequest),
@@ -2072,6 +2072,11 @@ func (provider *OpenAIProvider) Responses(ctx *schemas.BifrostContext, key schem
 		nil,
 		provider.logger,
 	)
+	if bifrostErr != nil {
+		return nil, bifrostErr
+	}
+	reportBackgroundCreate(ctx, response)
+	return response, nil
 }
 
 // HandleOpenAIResponsesRequest handles a responses request to OpenAI's API.
@@ -2279,7 +2284,7 @@ func (provider *OpenAIProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 		nil,
 		nil,
 		nil,
-		nil,
+		backgroundStreamReporter(ctx),
 		nil,
 		provider.logger,
 		postHookSpanFinalizer,

@@ -186,6 +186,9 @@ func (f *bifrostInteractionPoller) PollInteraction(ctx context.Context, job *cst
 	if job == nil || job.Endpoint == "" {
 		return nil, fmt.Errorf("interaction job has no poll path")
 	}
+	if schemas.ModelProvider(job.Provider) == schemas.OpenAI {
+		return f.pollBackgroundResponse(ctx, job)
+	}
 	params := jobaccounting.InteractionParamsFromJob(job)
 	resp, bifrostErr := f.client.Passthrough(internalJobContext(ctx, job.SelectedKeyID), schemas.ModelProvider(job.Provider), &schemas.BifrostPassthroughRequest{
 		Model:      job.Model,
@@ -203,6 +206,21 @@ func (f *bifrostInteractionPoller) PollInteraction(ctx context.Context, job *cst
 		}
 	}
 	return resp, nil
+}
+
+// pollBackgroundResponse reads an OpenAI background response through the typed retrieve, pinned to the
+// key that created it, and reports the run as a passthrough read would.
+func (f *bifrostInteractionPoller) pollBackgroundResponse(ctx context.Context, job *cstables.TableProviderJob) (*schemas.BifrostPassthroughResponse, error) {
+	pollCtx := internalJobContext(ctx, job.SelectedKeyID)
+	pollCtx.SetValue(schemas.BifrostContextKeyJobAccounting, true) // this poll is the settlement
+	resp, bifrostErr := f.client.ResponsesRetrieveRequest(pollCtx, &schemas.BifrostResponsesRetrieveRequest{
+		Provider:   schemas.ModelProvider(job.Provider),
+		ResponseID: job.JobID,
+	})
+	if bifrostErr != nil {
+		return nil, jobaccounting.NewProviderCallError(bifrostErr)
+	}
+	return &schemas.BifrostPassthroughResponse{StatusCode: http.StatusOK, ProviderJob: resp.ProviderJob, ServedModel: resp.Model}, nil
 }
 
 // truncateForError keeps a provider error body short enough for a job row's last_error.

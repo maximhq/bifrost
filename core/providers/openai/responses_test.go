@@ -4028,6 +4028,80 @@ func TestOpenAIResponsesRetrieveAndDelete(t *testing.T) {
 	require.Contains(t, bifrostErr.Error.Message, "not found")
 }
 
+// A background response is a stored run that job accounting bills once when it ends: the create
+// reports the run it started, and every retrieve and cancel reports the run as it stands. A response
+// that is not a background run reports none, so its own usage is billed as before.
+func TestOpenAIResponsesBackgroundRunReportsProviderJob(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	go fasthttp.Serve(ln, func(ctx *fasthttp.RequestCtx) { //nolint:errcheck
+		ctx.SetContentType("application/json")
+		path := string(ctx.Path())
+		switch {
+		case string(ctx.Method()) == fasthttp.MethodPost && path == "/v1/responses":
+			ctx.SetBodyString(`{"id":"resp_bg","object":"response","created_at":1,"status":"queued","background":true,"model":"gpt-5","output":[],"usage":{"input_tokens":4,"output_tokens":0,"total_tokens":4}}`)
+		case strings.HasSuffix(path, "/cancel"):
+			ctx.SetBodyString(`{"id":"resp_bg","object":"response","created_at":1,"status":"cancelled","background":true,"model":"gpt-5","output":[]}`)
+		case strings.HasSuffix(path, "/resp_fg"):
+			ctx.SetBodyString(`{"id":"resp_fg","object":"response","created_at":1,"status":"completed","background":false,"model":"gpt-5","output":[],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}`)
+		default:
+			ctx.SetBodyString(`{"id":"resp_bg","object":"response","created_at":1,"status":"completed","background":true,"model":"gpt-5","service_tier":"flex","output":[],"usage":{"input_tokens":30,"output_tokens":20,"total_tokens":50}}`)
+		}
+	})
+	provider := &OpenAIProvider{client: &fasthttp.Client{}, networkConfig: schemas.NetworkConfig{BaseURL: "http://" + ln.Addr().String()}, logger: &testLogger{}}
+	key := schemas.Key{Value: *schemas.NewSecretVar("sk-test")}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyJobAccounting, true)
+
+	created, bifrostErr := provider.Responses(ctx, key, &schemas.BifrostResponsesRequest{
+		Provider: schemas.OpenAI, Model: "gpt-5",
+		Input:  []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")}}},
+		Params: &schemas.ResponsesParameters{Background: schemas.Ptr(true)},
+	})
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, created.ProviderJob, "a queued background create reports the run it started")
+	require.Equal(t, "resp_bg", created.ProviderJob.ID)
+	require.True(t, created.ProviderJob.Created)
+	require.False(t, created.ProviderJob.Terminal)
+	require.Equal(t, "/v1/responses/resp_bg", created.ProviderJob.PollPath)
+	require.Nil(t, created.Usage, "the create's usage is not billed; the run's settlement is")
+	require.Equal(t, 4, created.ProviderJob.Usage.LLMUsage.TotalTokens)
+
+	unsettled, bifrostErr := provider.Responses(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), key, &schemas.BifrostResponsesRequest{
+		Provider: schemas.OpenAI, Model: "gpt-5",
+		Input:  []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")}}},
+		Params: &schemas.ResponsesParameters{Background: schemas.Ptr(true)},
+	})
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, unsettled.Usage, "without job accounting the create keeps its usage")
+	require.Equal(t, 4, unsettled.Usage.TotalTokens)
+
+	retrieved, bifrostErr := provider.ResponsesRetrieve(ctx, key, &schemas.BifrostResponsesRetrieveRequest{ResponseID: "resp_bg"})
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, retrieved.ProviderJob, "a retrieve reports the run so it is not billed again")
+	require.False(t, retrieved.ProviderJob.Created)
+	require.True(t, retrieved.ProviderJob.Terminal)
+	require.NotNil(t, retrieved.ProviderJob.Usage)
+	require.Equal(t, 50, retrieved.ProviderJob.Usage.LLMUsage.TotalTokens)
+	require.NotNil(t, retrieved.ProviderJob.Usage.ServiceTier)
+	require.Equal(t, schemas.BifrostServiceTierFlex, *retrieved.ProviderJob.Usage.ServiceTier)
+	require.Equal(t, 50, retrieved.Usage.TotalTokens, "the caller still sees the run's usage")
+
+	cancelled, bifrostErr := provider.ResponsesCancel(ctx, key, &schemas.BifrostResponsesCancelRequest{ResponseID: "resp_bg"})
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, cancelled.ProviderJob)
+	require.True(t, cancelled.ProviderJob.Terminal)
+
+	unsettledRead, bifrostErr := provider.ResponsesRetrieve(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), key, &schemas.BifrostResponsesRetrieveRequest{ResponseID: "resp_bg"})
+	require.Nil(t, bifrostErr)
+	require.Nil(t, unsettledRead.ProviderJob, "without job accounting nothing settles the run, so the read stays billable")
+
+	foreground, bifrostErr := provider.ResponsesRetrieve(ctx, key, &schemas.BifrostResponsesRetrieveRequest{ResponseID: "resp_fg"})
+	require.Nil(t, bifrostErr)
+	require.Nil(t, foreground.ProviderJob, "a response that is not a background run reports none")
+}
+
 func TestBuildResponsesRetrieveQuery_Stream(t *testing.T) {
 	t.Run("emits stream=true and other params when set", func(t *testing.T) {
 		req := &schemas.BifrostResponsesRetrieveRequest{
