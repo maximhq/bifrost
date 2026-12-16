@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -2082,6 +2083,174 @@ func TestWrapConvertedStreamPostHookRunnerCommentaryKeepsLogProbs(t *testing.T) 
 				assert.Equal(t, "Hello world", strings.Join(pieces, ""), "chat stream content")
 				assert.Equal(t, tt.wantPieces, pieces, "final text is written once, then live")
 				assert.Equal(t, tt.wantTokens, tokens, "commentary logprobs are dropped")
+			})
+		}
+	})
+}
+
+// pooledHoldStream builds a Responses stream with one phase message per text,
+// each text in deltas of up to size bytes with one logprob per delta.
+func pooledHoldStream(size int, items ...struct{ phase, text string }) []*schemas.BifrostResponsesStreamResponse {
+	var events []*schemas.BifrostResponsesStreamResponse
+	for i, item := range items {
+		id := "msg_" + strconv.Itoa(i)
+		msg := &schemas.ResponsesMessage{
+			ID:    schemas.Ptr(id),
+			Type:  schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+			Role:  schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+			Phase: schemas.Ptr(item.phase),
+		}
+		events = append(events, &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: schemas.Ptr(i), Item: msg})
+		for rest := item.text; rest != ""; {
+			n := min(size, len(rest))
+			piece := rest[:n]
+			rest = rest[n:]
+			events = append(events, &schemas.BifrostResponsesStreamResponse{
+				Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, OutputIndex: schemas.Ptr(i), ItemID: schemas.Ptr(id), Delta: schemas.Ptr(piece),
+				LogProbs: []schemas.ResponsesOutputMessageContentTextLogProb{{Token: piece, LogProb: -0.5, Bytes: []int{int(piece[0])}}},
+			})
+		}
+		events = append(events, &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputItemDone, OutputIndex: schemas.Ptr(i), Item: msg})
+	}
+	return append(events, &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCompleted})
+}
+
+// runPooledHoldStream runs events through one converted stream and returns the
+// chat chunks the post-hook saw.
+func runPooledHoldStream(events []*schemas.BifrostResponsesStreamResponse) []*schemas.BifrostChatResponse {
+	var chunks []*schemas.BifrostChatResponse
+	runner := wrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		if result != nil && result.ChatResponse != nil {
+			chunks = append(chunks, result.ChatResponse)
+		}
+		return result, bifrostErr
+	}, schemas.ResponsesRequest)
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	for _, event := range events {
+		runner(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: event}, nil)
+	}
+	return chunks
+}
+
+// pooledHoldOutput joins the content and the logprob tokens of chunks.
+func pooledHoldOutput(chunks []*schemas.BifrostChatResponse) (string, string) {
+	var text, tokens strings.Builder
+	for _, chunk := range chunks {
+		for _, choice := range chunk.Choices {
+			if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && choice.Delta.Content != nil {
+				text.WriteString(*choice.Delta.Content)
+			}
+			if choice.LogProbs != nil {
+				for _, lp := range choice.LogProbs.Content {
+					tokens.WriteString(lp.Token)
+				}
+			}
+		}
+	}
+	return text.String(), tokens.String()
+}
+
+// Commentary holds come from a pool. A chunk must never share memory with a
+// hold that went back to it, so text and logprobs written by a settled hold stay
+// as they were while later streams reuse pooled holds, and streams running at
+// the same time never see each other's text.
+func TestCommentaryHoldPoolReuse(t *testing.T) {
+	type item = struct{ phase, text string }
+	scenarios := func(a, b string) map[string][]*schemas.BifrostResponsesStreamResponse {
+		size := max(3, len(a)/64) // a few dozen deltas per text
+		return map[string][]*schemas.BifrostResponsesStreamResponse{
+			"repeat":   pooledHoldStream(size, item{"commentary", a}, item{"final_answer", a}),
+			"continue": pooledHoldStream(size, item{"commentary", a}, item{"final_answer", a + b}),
+			"diverge":  pooledHoldStream(size, item{"commentary", a}, item{"final_answer", b}),
+			"prefix":   pooledHoldStream(size, item{"commentary", a + b}, item{"final_answer", a}),
+			"end":      pooledHoldStream(size, item{"commentary", a}),
+		}
+	}
+	want := func(name, a, b string) string {
+		switch name {
+		case "continue":
+			return a + b
+		case "diverge":
+			return a + b
+		case "prefix":
+			return a + b
+		default:
+			return a
+		}
+	}
+
+	t.Run("settled chunks keep their text and logprobs", func(t *testing.T) {
+		// A text past the pooling cap is handed to the chunk instead of copied.
+		long := strings.Repeat("long commentary ", maxPooledCommentaryTextBytes/8)
+		for _, a := range []string{"Hello there", long} {
+			first := map[string][]*schemas.BifrostChatResponse{}
+			for name, events := range scenarios(a, " friend") {
+				first[name] = runPooledHoldStream(events)
+			}
+			// Reuse pooled holds many times with other text of the same length, so
+			// a buffer shared with an earlier chunk would be overwritten.
+			for i := 0; i < 50; i++ {
+				for _, events := range scenarios(strings.Repeat("X", len(a)), "YYYYYYY") {
+					runPooledHoldStream(events)
+				}
+			}
+			for name, chunks := range first {
+				text, tokens := pooledHoldOutput(chunks)
+				assert.Equal(t, want(name, a, " friend"), text, name)
+				assert.Equal(t, text, tokens, name+": logprob tokens follow the text")
+			}
+		}
+	})
+
+	t.Run("concurrent streams do not share holds", func(t *testing.T) {
+		var wg sync.WaitGroup
+		for g := 0; g < 16; g++ {
+			wg.Add(1)
+			go func(g int) {
+				defer wg.Done()
+				a := strings.Repeat(string(rune('a'+g)), 40+g)
+				b := strings.Repeat(string(rune('A'+g)), 7+g)
+				for i := 0; i < 20; i++ {
+					for name, events := range scenarios(a, b) {
+						text, tokens := pooledHoldOutput(runPooledHoldStream(events))
+						assert.Equal(t, want(name, a, b), text, name)
+						assert.Equal(t, text, tokens, name)
+					}
+				}
+			}(g)
+		}
+		wg.Wait()
+	})
+
+	// A stream that ends without settling the hold (an error, a cancel, a
+	// timeout, or a last chunk that is not response.completed) releases it, so
+	// a later delta of the same item is not held anymore.
+	t.Run("a stream end that does not settle the hold releases it", func(t *testing.T) {
+		events := pooledHoldStream(5, item{"commentary", "Hello"})
+		added, delta := events[0], events[1]
+		for _, end := range []string{"error", "final chunk"} {
+			t.Run(end, func(t *testing.T) {
+				var pieces []string
+				runner := wrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+					if result != nil && result.ChatResponse != nil {
+						text, _ := pooledHoldOutput([]*schemas.BifrostChatResponse{result.ChatResponse})
+						pieces = append(pieces, text)
+					}
+					return result, bifrostErr
+				}, schemas.ResponsesRequest)
+				ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+				runner(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: added}, nil)
+				runner(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: delta}, nil)
+				if end == "error" {
+					runner(ctx, nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "Request cancelled: client disconnected"}})
+				} else {
+					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+					runner(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeContentPartDone, OutputIndex: schemas.Ptr(0), ItemID: schemas.Ptr("msg_0")}}, nil)
+					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, false)
+				}
+				runner(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: delta}, nil)
+				assert.Equal(t, "Hello", pieces[len(pieces)-1], "the delta after the release streams live")
+				assert.NotContains(t, pieces[:len(pieces)-1], "Hello", "the held text was not written before the end")
 			})
 		}
 	})

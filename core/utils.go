@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/network"
@@ -1014,6 +1015,13 @@ func wrapConvertedStreamPostHookRunner(postHookRunner schemas.PostHookRunner, ta
 				}
 			}
 		}
+		if commentary != nil && (bifrostErr != nil || IsFinalChunk(ctx)) {
+			// The stream ends here without settling the hold (an error, a cancel,
+			// a timeout, or a last chunk that is not response.completed), so give
+			// it back to the pool. Its text was never written, as before.
+			releaseCommentaryHold(commentary)
+			commentary = nil
+		}
 		return postHookRunner(ctx, result, bifrostErr)
 	}
 }
@@ -1052,19 +1060,100 @@ func setChatToolCallIndex(chunk *schemas.BifrostChatResponse, event *schemas.Bif
 // kept back while they are still a prefix. That is what lets a later divergence
 // emit the commentary before any of the final text, including when a delta
 // boundary falls in the middle of the shared prefix.
+//
+// Holds come from commentaryHoldPool and are released once the hold settles or
+// the stream ends, so the struct and its buffers are reused across streams. A
+// stream owns its hold alone and drops its reference on release. Text written
+// to a chunk is copied out of a buffer the pool keeps, or takes over a buffer
+// too large to keep, and logprobs written to a chunk are handed over with the
+// hold letting go of that slice, so a chunk never shares memory with a hold that
+// goes back to the pool.
 type commentaryHold struct {
 	itemID      string
-	outputIndex int // -1 when the added event carried none
-	text        strings.Builder
+	outputIndex int    // -1 when the added event carried none
+	text        []byte // commentary text; read-only once the comparison starts
 	logprobs    []schemas.ContentLogProb
 
 	comparing        bool
 	finalItemID      string
 	finalOutputIndex int // -1 until the final_answer event carries one
-	matched          int // bytes of held matched by final_answer deltas
-	held             string
-	finalText        strings.Builder
+	matched          int // bytes of text matched by final_answer deltas
+	finalText        []byte
 	finalLogprobs    []schemas.ContentLogProb
+}
+
+// Buffers that grew past these caps are not kept when a hold is released, so one
+// long commentary does not pin its memory in the pool.
+const (
+	maxPooledCommentaryTextBytes = 64 * 1024
+	maxPooledCommentaryLogprobs  = 1024
+)
+
+// commentaryHoldPool provides a pool for commentary holds of converted chat streams.
+var commentaryHoldPool = sync.Pool{
+	New: func() interface{} {
+		return &commentaryHold{outputIndex: -1, finalOutputIndex: -1}
+	},
+}
+
+// acquireCommentaryHold gets a reset commentary hold from the pool.
+func acquireCommentaryHold() *commentaryHold {
+	hold := commentaryHoldPool.Get().(*commentaryHold)
+	hold.reset()
+	return hold
+}
+
+// releaseCommentaryHold resets hold and returns it to the pool. The caller must
+// drop its reference: the hold may be handed to another stream right away.
+func releaseCommentaryHold(hold *commentaryHold) {
+	if hold == nil {
+		return
+	}
+	hold.reset()
+	commentaryHoldPool.Put(hold)
+}
+
+// reset clears every field, keeping buffers within the pooling caps for reuse.
+func (hold *commentaryHold) reset() {
+	hold.itemID = ""
+	hold.outputIndex = -1
+	hold.text = reusableCommentaryText(hold.text)
+	hold.logprobs = reusableCommentaryLogprobs(hold.logprobs)
+	hold.comparing = false
+	hold.finalItemID = ""
+	hold.finalOutputIndex = -1
+	hold.matched = 0
+	hold.finalText = reusableCommentaryText(hold.finalText)
+	hold.finalLogprobs = reusableCommentaryLogprobs(hold.finalLogprobs)
+}
+
+func reusableCommentaryText(buf []byte) []byte {
+	if cap(buf) > maxPooledCommentaryTextBytes {
+		return nil
+	}
+	return buf[:0]
+}
+
+// takeCommentaryText returns a hold's text buffer as a chunk's text. A buffer
+// within the pooling cap stays with the hold for the next stream, so its bytes
+// are copied. A larger one would be dropped on release anyway, so the chunk
+// takes it over without a copy and the hold lets go of it. Every caller releases
+// the hold right after writing the chunk, so nothing appends to it afterwards.
+func takeCommentaryText(buf *[]byte) string {
+	if cap(*buf) <= maxPooledCommentaryTextBytes {
+		return string(*buf)
+	}
+	text := unsafe.String(unsafe.SliceData(*buf), len(*buf))
+	*buf = nil
+	return text
+}
+
+func reusableCommentaryLogprobs(lp []schemas.ContentLogProb) []schemas.ContentLogProb {
+	if cap(lp) > maxPooledCommentaryLogprobs {
+		return nil
+	}
+	clear(lp) // drop references to the previous stream's tokens
+	return lp[:0]
 }
 
 // holdCommentaryText applies the commentary hold to one converted chunk.
@@ -1079,7 +1168,8 @@ type commentaryHold struct {
 // is written and the shorter final text is not, because every byte of it is the
 // start of the commentary and the rest never arrived. Any other next item, or
 // the end of the stream on the commentary, writes the held commentary on that
-// chunk. A message without a phase is left untouched.
+// chunk. A message without a phase is left untouched. Whenever the hold
+// settles it goes back to the pool and nil is returned.
 func holdCommentaryText(chunk *schemas.BifrostChatResponse, event *schemas.BifrostResponsesStreamResponse, hold *commentaryHold, heldOutputMark *map[string]interface{}) *commentaryHold {
 	switch event.Type {
 	case schemas.ResponsesStreamResponseTypeOutputItemAdded:
@@ -1091,11 +1181,12 @@ func holdCommentaryText(chunk *schemas.BifrostChatResponse, event *schemas.Bifro
 				beginFinalComparison(hold, event)
 			} else {
 				flushCommentaryText(chunk, hold)
+				releaseCommentaryHold(hold)
 				hold = nil
 			}
 		}
-		if messageHasPhase(event.Item, "commentary") {
-			hold = &commentaryHold{outputIndex: -1, finalOutputIndex: -1}
+		if hold == nil && messageHasPhase(event.Item, "commentary") {
+			hold = acquireCommentaryHold()
 			if event.Item.ID != nil {
 				hold.itemID = *event.Item.ID
 			}
@@ -1115,7 +1206,7 @@ func holdCommentaryText(chunk *schemas.BifrostChatResponse, event *schemas.Bifro
 		}
 		if commentaryOwnsDelta(hold, event) {
 			if event.Delta != nil {
-				hold.text.WriteString(*event.Delta)
+				hold.text = append(hold.text, *event.Delta...)
 			}
 			if lp := takeChatDeltaText(chunk, heldOutputMark); len(lp) > 0 {
 				hold.logprobs = append(hold.logprobs, lp...)
@@ -1131,6 +1222,7 @@ func holdCommentaryText(chunk *schemas.BifrostChatResponse, event *schemas.Bifro
 				hold = finishCommentaryComparison(chunk, hold)
 			} else {
 				flushCommentaryText(chunk, hold)
+				releaseCommentaryHold(hold)
 				hold = nil
 			}
 		}
@@ -1143,7 +1235,6 @@ func holdCommentaryText(chunk *schemas.BifrostChatResponse, event *schemas.Bifro
 func beginFinalComparison(hold *commentaryHold, event *schemas.BifrostResponsesStreamResponse) {
 	hold.comparing = true
 	hold.finalOutputIndex = -1
-	hold.held = hold.text.String()
 	if event.Item != nil && event.Item.ID != nil {
 		hold.finalItemID = *event.Item.ID
 	}
@@ -1159,7 +1250,8 @@ func beginFinalComparison(hold *commentaryHold, event *schemas.BifrostResponsesS
 // and its logprobs are dropped and the final text gathered so far is written
 // once on this chunk, with the final text's own logprobs. Later final deltas
 // stream live. A delta that diverges before the commentary is consumed releases
-// the commentary and then the final text on this chunk.
+// the commentary and then the final text on this chunk. Both settle the hold,
+// which goes back to the pool.
 func compareFinalDelta(chunk *schemas.BifrostChatResponse, hold *commentaryHold, event *schemas.BifrostResponsesStreamResponse, heldOutputMark *map[string]interface{}) *commentaryHold {
 	delta := ""
 	if event.Delta != nil {
@@ -1168,21 +1260,20 @@ func compareFinalDelta(chunk *schemas.BifrostChatResponse, hold *commentaryHold,
 	if lp := takeChatDeltaText(chunk, heldOutputMark); len(lp) > 0 {
 		hold.finalLogprobs = append(hold.finalLogprobs, lp...)
 	}
-	hold.finalText.WriteString(delta)
-	remaining := ""
-	if hold.matched < len(hold.held) {
-		remaining = hold.held[hold.matched:]
-	}
-	if strings.HasPrefix(remaining, delta) {
+	hold.finalText = append(hold.finalText, delta...)
+	remaining := hold.text[hold.matched:]
+	// The string conversions below are comparison operands and do not allocate.
+	if len(delta) <= len(remaining) && string(remaining[:len(delta)]) == delta {
 		hold.matched += len(delta)
 		return hold
 	}
-	if strings.HasPrefix(delta, remaining) {
-		hold.matched = len(hold.held)
+	if len(delta) >= len(remaining) && delta[:len(remaining)] == string(remaining) {
+		hold.matched = len(hold.text)
 		writeFinalText(chunk, hold)
-		return nil
+	} else {
+		deliverCommentaryThenFinal(chunk, hold)
 	}
-	deliverCommentaryThenFinal(chunk, hold)
+	releaseCommentaryHold(hold)
 	return nil
 }
 
@@ -1197,17 +1288,17 @@ func compareFinalDelta(chunk *schemas.BifrostChatResponse, hold *commentaryHold,
 // held commentary is nonempty its text and logprobs are kept and the final
 // logprobs are written right after them on the same chunk. An empty held
 // commentary keeps the exact-repeat path above, which writes only the final
-// logprobs.
+// logprobs. The hold always settles here and goes back to the pool.
 func finishCommentaryComparison(chunk *schemas.BifrostChatResponse, hold *commentaryHold) *commentaryHold {
-	if hold.matched == len(hold.held) && hold.finalText.Len() == len(hold.held) {
+	switch {
+	case hold.matched == len(hold.text) && len(hold.finalText) == len(hold.text):
 		writeFinalText(chunk, hold)
-		return nil
-	}
-	if len(hold.held) > 0 && hold.finalText.Len() == 0 && len(hold.finalLogprobs) > 0 {
+	case len(hold.text) > 0 && len(hold.finalText) == 0 && len(hold.finalLogprobs) > 0:
 		deliverCommentaryThenFinal(chunk, hold)
-		return nil
+	default:
+		flushCommentaryText(chunk, hold)
 	}
-	flushCommentaryText(chunk, hold)
+	releaseCommentaryHold(hold)
 	return nil
 }
 
@@ -1273,6 +1364,9 @@ func noteHeldStreamOutput(chunk *schemas.BifrostChatResponse, heldOutputMark *ma
 	chunk.ExtraParams = *heldOutputMark
 }
 
+// deliverCommentaryThenFinal writes the held commentary followed by the final
+// text gathered so far. The text is copied into one new string, and the merged
+// logprobs slice is handed to the chunk, so the hold lets go of it.
 func deliverCommentaryThenFinal(chunk *schemas.BifrostChatResponse, hold *commentaryHold) {
 	if len(chunk.Choices) == 0 {
 		return
@@ -1281,17 +1375,22 @@ func deliverCommentaryThenFinal(chunk *schemas.BifrostChatResponse, hold *commen
 	if choice == nil || choice.Delta == nil {
 		return
 	}
-	text := hold.held + hold.finalText.String()
+	var sb strings.Builder
+	sb.Grow(len(hold.text) + len(hold.finalText))
+	sb.Write(hold.text)
+	sb.Write(hold.finalText)
+	text := sb.String()
 	choice.Delta.Content = &text
 	if len(hold.logprobs) == 0 && len(hold.finalLogprobs) == 0 {
 		return
 	}
-	merged := make([]schemas.ContentLogProb, 0, len(hold.logprobs)+len(hold.finalLogprobs))
-	merged = append(merged, hold.logprobs...)
-	merged = append(merged, hold.finalLogprobs...)
+	merged := append(hold.logprobs, hold.finalLogprobs...)
+	hold.logprobs = nil
 	chunk.Choices[0].LogProbs = &schemas.BifrostLogProbs{Content: merged}
 }
 
+// writeFinalText writes the final text gathered so far (see takeCommentaryText)
+// and hands the final logprobs slice to the chunk.
 func writeFinalText(chunk *schemas.BifrostChatResponse, hold *commentaryHold) {
 	if len(chunk.Choices) == 0 {
 		return
@@ -1300,12 +1399,13 @@ func writeFinalText(chunk *schemas.BifrostChatResponse, hold *commentaryHold) {
 	if choice == nil || choice.Delta == nil {
 		return
 	}
-	if hold.finalText.Len() > 0 {
-		text := hold.finalText.String()
+	if len(hold.finalText) > 0 {
+		text := takeCommentaryText(&hold.finalText)
 		choice.Delta.Content = &text
 	}
 	if len(hold.finalLogprobs) > 0 {
 		chunk.Choices[0].LogProbs = &schemas.BifrostLogProbs{Content: hold.finalLogprobs}
+		hold.finalLogprobs = nil
 	}
 }
 
@@ -1327,6 +1427,8 @@ func commentaryOwnsDelta(hold *commentaryHold, event *schemas.BifrostResponsesSt
 	return true
 }
 
+// flushCommentaryText writes the held commentary (see takeCommentaryText) and
+// hands its logprobs slice to the chunk.
 func flushCommentaryText(chunk *schemas.BifrostChatResponse, hold *commentaryHold) {
 	if len(chunk.Choices) == 0 {
 		return
@@ -1335,12 +1437,13 @@ func flushCommentaryText(chunk *schemas.BifrostChatResponse, hold *commentaryHol
 	if choice == nil || choice.Delta == nil {
 		return
 	}
-	if hold.text.Len() > 0 {
-		text := hold.text.String()
+	if len(hold.text) > 0 {
+		text := takeCommentaryText(&hold.text)
 		choice.Delta.Content = &text
 	}
 	if len(hold.logprobs) > 0 {
 		chunk.Choices[0].LogProbs = &schemas.BifrostLogProbs{Content: hold.logprobs}
+		hold.logprobs = nil
 	}
 }
 
