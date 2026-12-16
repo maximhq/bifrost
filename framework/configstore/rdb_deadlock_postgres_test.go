@@ -756,3 +756,54 @@ func TestPostgresDetachLimitsBeforeOwnerDelete(t *testing.T) {
 	require.NotNil(t, kept.RateLimitID)
 	require.Equal(t, "shared-rl", *kept.RateLimitID)
 }
+
+// TestPostgresAdoptCalendarAlignmentIsForwardOnly: adoption moves an open window onto the calendar
+// boundary with its usage, never moves a boundary back, and judges each rate limit counter on its own.
+func TestPostgresAdoptCalendarAlignmentIsForwardOnly(t *testing.T) {
+	store := setupPostgresDeadlockStore(t)
+	ctx := context.Background()
+	// A fixed mid-month instant, so the result never depends on when the test runs.
+	now := time.Date(2026, time.June, 15, 12, 0, 0, 0, time.UTC)
+	boundary := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	before, after := boundary.AddDate(0, 0, -10), boundary.Add(now.Sub(boundary)/2)
+	month, rolling := "1M", "60d"
+	tokenMax, requestMax := int64(1000), int64(1000)
+	require.NoError(t, store.CreateBudget(ctx, &tables.TableBudget{ID: "stale", MaxLimit: 10, ResetDuration: month, CurrentUsage: 7, LastReset: before}))
+	require.NoError(t, store.CreateBudget(ctx, &tables.TableBudget{ID: "current", MaxLimit: 10, ResetDuration: month, CurrentUsage: 7, LastReset: after}))
+	require.NoError(t, store.CreateRateLimit(ctx, &tables.TableRateLimit{ID: "mixed", TokenMaxLimit: &tokenMax, TokenResetDuration: &month,
+		TokenLastReset: before, TokenCurrentUsage: 50, RequestMaxLimit: &requestMax, RequestResetDuration: &rolling, RequestLastReset: before, RequestCurrentUsage: 9}))
+
+	moved, err := store.AdoptBudgetCalendarAlignment(ctx, "stale", now)
+	require.NoError(t, err)
+	require.True(t, moved)
+	moved, err = store.AdoptBudgetCalendarAlignment(ctx, "current", now)
+	require.NoError(t, err)
+	require.False(t, moved, "a boundary moved back")
+	moved, err = store.AdoptRateLimitCalendarAlignment(ctx, "mixed", now)
+	require.NoError(t, err)
+	require.True(t, moved)
+
+	stale, err := store.GetBudget(ctx, "stale")
+	require.NoError(t, err)
+	require.True(t, stale.LastReset.Equal(boundary), "last_reset %s, want %s", stale.LastReset, boundary)
+	require.EqualValues(t, 7, stale.CurrentUsage)
+	current, err := store.GetBudget(ctx, "current")
+	require.NoError(t, err)
+	require.True(t, current.LastReset.Equal(after))
+	rl, err := store.GetRateLimit(ctx, "mixed")
+	require.NoError(t, err)
+	require.True(t, rl.TokenLastReset.Equal(boundary))
+	require.True(t, rl.RequestLastReset.Equal(before), "a rolling counter was moved")
+	require.EqualValues(t, 50, rl.TokenCurrentUsage)
+	require.EqualValues(t, 9, rl.RequestCurrentUsage)
+
+	// A boundary another writer already moved past is left alone.
+	later := boundary.Add(time.Minute)
+	require.NoError(t, store.DB().Model(&tables.TableBudget{}).Where("id = ?", "stale").UpdateColumn("last_reset", later).Error)
+	moved, err = store.AdoptBudgetCalendarAlignment(ctx, "stale", now)
+	require.NoError(t, err)
+	require.False(t, moved)
+	stale, err = store.GetBudget(ctx, "stale")
+	require.NoError(t, err)
+	require.True(t, stale.LastReset.Equal(later))
+}

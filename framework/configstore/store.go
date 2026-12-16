@@ -553,6 +553,13 @@ type ConfigStore interface {
 	UpdateRateLimitUsage(ctx context.Context, id string, tokenCurrentUsage int64, requestCurrentUsage int64, tx ...*gorm.DB) error
 	// LockBudgetsForUpdate and LockRateLimitsForUpdate lock the given rows in id order for the rest of
 	// tx, the order the usage dump writes them in. No-ops where the database has no row locks.
+	// AdoptBudgetCalendarAlignment and AdoptRateLimitCalendarAlignment move an open window's boundary
+	// forward onto the calendar grid when its owner switches calendar alignment on, keeping its usage.
+	// Boundaries only move forward. They report whether the row moved.
+	AdoptBudgetCalendarAlignment(ctx context.Context, budgetID string, now time.Time, tx ...*gorm.DB) (bool, error)
+	AdoptRateLimitCalendarAlignment(ctx context.Context, rateLimitID string, now time.Time, tx ...*gorm.DB) (bool, error)
+	// GetModelConfigsByIDs loads model configs by id with their budgets and rate limit.
+	GetModelConfigsByIDs(ctx context.Context, ids []string, tx ...*gorm.DB) ([]tables.TableModelConfig, error)
 	// DetachBudgets takes budgets off their owners, and off the budget_id of the listed model configs,
 	// keeping their usage, so deleting those owners leaves them.
 	DetachBudgets(ctx context.Context, ids []string, modelConfigIDs []string, tx *gorm.DB) error
@@ -589,6 +596,18 @@ type ConfigStore interface {
 	DetachProviderConfigRateLimit(ctx context.Context, providerConfigID uint, tx *gorm.DB) error
 	// ClearProviderGovernance clears a provider's budget_id and rate_limit_id.
 	ClearProviderGovernance(ctx context.Context, name string, tx *gorm.DB) error
+	// CalendarAlignedForUpdate reads calendar_aligned of the given rows of model (a team, customer, virtual
+	// key or model config table), locking them in id order for the rest of tx where the database has row
+	// locks. Rows that do not exist are left out.
+	CalendarAlignedForUpdate(ctx context.Context, model any, ids []string, tx *gorm.DB) (map[string]bool, error)
+	// CalendarAligned reads calendar_aligned of the given rows of model without locking them.
+	CalendarAligned(ctx context.Context, model any, ids []string, tx *gorm.DB) (map[string]bool, error)
+	// GetBudgetsByIDs reads the given budgets; ids with no row are left out.
+	GetBudgetsByIDs(ctx context.Context, ids []string, tx *gorm.DB) ([]tables.TableBudget, error)
+	// CalendarAlignedModelConfigIDs lists the model configs that are calendar-aligned.
+	CalendarAlignedModelConfigIDs(ctx context.Context, tx *gorm.DB) ([]string, error)
+	// VirtualKeyRateLimitID returns a key's own rate_limit_id, or nil when it has none or does not exist.
+	VirtualKeyRateLimitID(ctx context.Context, id string, tx *gorm.DB) (*string, error)
 	// ParkVirtualKeyValue writes a stand-in value on a key inside tx, so another key can take its value
 	// before the key's own update replaces the stand-in. It is stored as the row's save stores a value:
 	// encrypted when the row is, with its hash.
