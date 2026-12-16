@@ -3,14 +3,17 @@ package server
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
+	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/maximhq/bifrost/plugins/compat"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/plugins/logging"
@@ -275,16 +278,51 @@ func (s *BifrostHTTPServer) SavedPlugins() []*registry.Plugin {
 	return out
 }
 
-// ValidatePlugin implements handlers.PluginManager: it checks a plugin's config before it is saved,
-// as config.json's plugins are checked. An enabled semantic_cache plugin's config is validated (see
-// semanticCacheConfig); a disabled plugin is never loaded, so its config is not checked. A refused
-// config wraps lib.ErrInvalidPluginConfig.
+// ValidatePlugin implements handlers.PluginManager: it checks a plugin's config before it is saved.
+// An enabled semantic_cache plugin's config is validated as config.json's is (see
+// semanticCacheConfig), and its dimension is checked against the one its namespace already holds (see
+// checkSemanticCacheNamespace), so a config the plugin's build would refuse is refused before it is
+// saved; a disabled plugin is never loaded, so its config is not checked. A refused config wraps
+// lib.ErrInvalidPluginConfig.
 func (s *BifrostHTTPServer) ValidatePlugin(name string, enabled bool, config map[string]any) error {
 	if !enabled || name != semanticcache.PluginName {
 		return nil
 	}
-	_, err := s.semanticCacheConfig(config)
-	return err
+	normalized, err := s.semanticCacheConfig(config)
+	if err != nil {
+		return err
+	}
+	return s.checkSemanticCacheNamespace(normalized)
+}
+
+// semanticCacheNamespaceCheckTimeout bounds the vector store read ValidatePlugin makes.
+const semanticCacheNamespaceCheckTimeout = 10 * time.Second
+
+// checkSemanticCacheNamespace refuses a semantic_cache config whose dimension differs from the one
+// its namespace already holds, which the plugin's build would refuse once the config is saved. It
+// only reads the store: a namespace that does not exist yet passes, and a store it cannot read is
+// logged and left to the build, so only a mismatch refuses the config.
+func (s *BifrostHTTPServer) checkSemanticCacheNamespace(config any) error {
+	if s.Config == nil || s.Config.VectorStore == nil {
+		return nil
+	}
+	parsed, err := MarshalPluginConfig[semanticcache.Config](config)
+	if err != nil || parsed == nil {
+		return nil
+	}
+	namespace := parsed.VectorStoreNamespace
+	if namespace == "" {
+		namespace = semanticcache.DefaultVectorStoreNamespace
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), semanticCacheNamespaceCheckTimeout)
+	defer cancel()
+	if err := s.Config.VectorStore.CheckNamespaceDimension(ctx, namespace, parsed.Dimension); err != nil {
+		if errors.Is(err, vectorstore.ErrDimensionMismatch) {
+			return fmt.Errorf("%w: %w", lib.ErrInvalidPluginConfig, err)
+		}
+		logger.Warn("could not check the dimension of semantic cache namespace %s before saving: %v", namespace, err)
+	}
+	return nil
 }
 
 // semanticCacheConfig returns a copy of a semantic_cache plugin's config, validated and normalized

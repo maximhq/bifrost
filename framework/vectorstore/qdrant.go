@@ -40,6 +40,31 @@ func (s *QdrantStore) Ping(ctx context.Context) error {
 	return err
 }
 
+// CheckNamespaceDimension runs the check CreateNamespace runs on
+// an existing collection, skipped as it skips it for a collection it cannot inspect or that uses
+// named vectors.
+func (s *QdrantStore) CheckNamespaceDimension(ctx context.Context, namespace string, dimension int) error {
+	exists, err := s.client.CollectionExists(ctx, namespace)
+	if err != nil {
+		return fmt.Errorf("failed to check collection existence: %w", err)
+	}
+	if !exists {
+		return nil
+	}
+	info, err := s.client.GetCollectionInfo(ctx, namespace)
+	if err != nil {
+		return nil
+	}
+	params := info.GetConfig().GetParams().GetVectorsConfig().GetParams()
+	if params == nil {
+		return nil
+	}
+	if existingDim := int(params.GetSize()); existingDim != dimension {
+		return dimensionMismatchError(namespace, existingDim, dimension, "collection")
+	}
+	return nil
+}
+
 // CreateNamespace creates a new collection in the Qdrant vector store.
 func (s *QdrantStore) CreateNamespace(ctx context.Context, namespace string, dimension int, properties map[string]VectorStoreProperties) error {
 	exists, err := s.client.CollectionExists(ctx, namespace)

@@ -648,6 +648,21 @@ func (s *WeaviateStore) checkStoredVectorDimension(ctx context.Context, classNam
 	return nil
 }
 
+// CheckNamespaceDimension runs the check CreateNamespace runs on
+// an existing class.
+func (s *WeaviateStore) CheckNamespaceDimension(ctx context.Context, className string, dimension int) error {
+	exists, err := s.client.Schema().ClassExistenceChecker().
+		WithClassName(className).
+		Do(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to check class existence: %w", err)
+	}
+	if !exists {
+		return nil
+	}
+	return s.checkStoredVectorDimension(ctx, className, dimension)
+}
+
 func (s *WeaviateStore) CreateNamespace(ctx context.Context, className string, dimension int, properties map[string]VectorStoreProperties) error {
 	// Reject names Weaviate would silently auto-capitalize: writes via REST
 	// route fine, but the GraphQL read path is case-strict and breaks.

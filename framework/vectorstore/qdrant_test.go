@@ -527,6 +527,17 @@ func TestQdrantStore_CreateNamespaceRejectsDimensionChange(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrDimensionMismatch)
 	assert.Contains(t, err.Error(), "already exists with dimension 512 but config requires 1024")
+
+	// CheckNamespaceDimension answers what CreateNamespace would, without creating anything.
+	err = setup.Store.CheckNamespaceDimension(setup.ctx, collection, 1024)
+	assert.ErrorIs(t, err, ErrDimensionMismatch)
+	assert.Contains(t, err.Error(), "already exists with dimension 512 but config requires 1024")
+	assert.NoError(t, setup.Store.CheckNamespaceDimension(setup.ctx, collection, 512))
+	absent := collection + "Absent"
+	assert.NoError(t, setup.Store.CheckNamespaceDimension(setup.ctx, absent, 1024))
+	listed, err := setup.Store.ListNamespaces(setup.ctx, absent)
+	require.NoError(t, err)
+	assert.Empty(t, listed, "checking a namespace that does not exist must not create it")
 }
 
 // TestQdrantStore_GetNearestScoresCosineSimilarity pins GetNearest's threshold and score to cosine

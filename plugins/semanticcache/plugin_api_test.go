@@ -66,6 +66,8 @@ func (s *observableStore) GetAll(ctx context.Context, ns string, q []vectorstore
 func (s *observableStore) GetNearest(ctx context.Context, ns string, v []float32, q []vectorstore.Query, sf []string, th float64, lim int64) ([]vectorstore.SearchResult, error) {
 	return nil, vectorstore.ErrNotSupported
 }
+func (s *observableStore) CheckNamespaceDimension(context.Context, string, int) error { return nil }
+
 func (s *observableStore) RequiresVectors() bool { return false }
 func (s *observableStore) Add(ctx context.Context, ns string, id string, e []float32, m map[string]interface{}) error {
 	s.mu.Lock()

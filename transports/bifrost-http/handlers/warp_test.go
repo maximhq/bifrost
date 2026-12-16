@@ -73,6 +73,8 @@ func (handlerVectorStore) GetAll(context.Context, string, []vectorstore.Query, [
 func (handlerVectorStore) GetNearest(context.Context, string, []float32, []vectorstore.Query, []string, float64, int64) ([]vectorstore.SearchResult, error) {
 	return nil, nil
 }
+func (handlerVectorStore) CheckNamespaceDimension(context.Context, string, int) error { return nil }
+
 func (handlerVectorStore) RequiresVectors() bool { return true }
 func (handlerVectorStore) Add(context.Context, string, string, []float32, map[string]interface{}) error {
 	return nil

@@ -764,6 +764,17 @@ func TestRedisStore_CreateNamespaceRejectsDimensionChange(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "already exists with dimension")
 	assert.ErrorIs(t, err, ErrDimensionMismatch, "callers tell a config mistake apart from a store failure by this sentinel")
+
+	// CheckNamespaceDimension answers what CreateNamespace would, without creating anything.
+	err = setup.Store.CheckNamespaceDimension(setup.ctx, namespace, RedisTestDimension/2)
+	assert.ErrorIs(t, err, ErrDimensionMismatch)
+	assert.Contains(t, err.Error(), "already exists with dimension")
+	assert.NoError(t, setup.Store.CheckNamespaceDimension(setup.ctx, namespace, RedisTestDimension))
+	absent := namespace + "_absent"
+	assert.NoError(t, setup.Store.CheckNamespaceDimension(setup.ctx, absent, RedisTestDimension/2))
+	listed, err := setup.Store.ListNamespaces(setup.ctx, absent)
+	require.NoError(t, err)
+	assert.Empty(t, listed, "checking a namespace that does not exist must not create it")
 }
 
 // TestRedisStore_CreateNamespaceAddsMissingProperties pins that reopening an existing index with a

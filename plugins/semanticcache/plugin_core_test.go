@@ -507,6 +507,10 @@ func (m *MockUnsupportedStore) GetNearest(ctx context.Context, namespace string,
 	return nil, vectorstore.ErrNotSupported
 }
 
+func (m *MockUnsupportedStore) CheckNamespaceDimension(ctx context.Context, namespace string, dimension int) error {
+	return nil
+}
+
 func (m *MockUnsupportedStore) RequiresVectors() bool {
 	return false
 }

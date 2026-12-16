@@ -539,6 +539,22 @@ func TestChromemStore_CreateNamespaceRejectsDimensionChange(t *testing.T) {
 	err := ts.Store.CreateNamespace(ts.ctx, namespace, 384, nil)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrDimensionMismatch)
+
+	// CheckNamespaceDimension answers what CreateNamespace would, without creating anything.
+	err = ts.Store.CheckNamespaceDimension(ts.ctx, namespace, 384)
+	assert.ErrorIs(t, err, ErrDimensionMismatch)
+	assert.NoError(t, ts.Store.CheckNamespaceDimension(ts.ctx, namespace, 512))
+	absent := namespace + "_absent"
+	assert.NoError(t, ts.Store.CheckNamespaceDimension(ts.ctx, absent, 384))
+	listed, err := ts.Store.ListNamespaces(ts.ctx, absent)
+	require.NoError(t, err)
+	assert.Empty(t, listed, "checking a namespace that does not exist must not create it")
+
+	// A dimension above the store's cap is refused before the probe that compares it is allocated.
+	err = ts.Store.CheckNamespaceDimension(ts.ctx, namespace, maxChromemDimension+1)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrDimensionMismatch)
+	assert.Contains(t, err.Error(), fmt.Sprintf("dimension must be at most %d", maxChromemDimension))
 }
 
 // TestChromemStore_DeleteMissingIDSucceeds pins deleting an id that was never written as a no-op,

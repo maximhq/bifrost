@@ -2462,11 +2462,14 @@ func TestLoadPluginGivesTheConstructorTheServerContext(t *testing.T) {
 	}
 }
 
-// mismatchVectorStore reports every namespace as already holding vectors of another size, which is
-// how a semantic cache config change that the store cannot serve fails to load.
+// mismatchVectorStore refuses every namespace when the plugin loads, which is how a semantic cache
+// config change that the store cannot serve fails to load. Its check before the save passes, as for a
+// namespace another process changed between the check and the load.
 type mismatchVectorStore struct {
 	vectorstore.VectorStore
 }
+
+func (mismatchVectorStore) CheckNamespaceDimension(context.Context, string, int) error { return nil }
 
 func (mismatchVectorStore) CreateNamespace(_ context.Context, namespace string, dimension int, _ map[string]vectorstore.VectorStoreProperties) error {
 	return fmt.Errorf("%w: namespace %q already exists with dimension 1536 but config requires %d", vectorstore.ErrDimensionMismatch, namespace, dimension)

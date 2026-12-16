@@ -355,6 +355,8 @@ func (s *directFastPathStore) GetNearest(ctx context.Context, namespace string, 
 	return nil, vectorstore.ErrNotSupported
 }
 
+func (s *directFastPathStore) CheckNamespaceDimension(context.Context, string, int) error { return nil }
+
 func (s *directFastPathStore) RequiresVectors() bool { return false }
 
 func (s *directFastPathStore) Add(ctx context.Context, namespace string, id string, embedding []float32, metadata map[string]interface{}) error {
