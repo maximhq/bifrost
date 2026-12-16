@@ -145,6 +145,7 @@ type Bifrost struct {
 	cancel                     context.CancelFunc
 	account                    schemas.Account                       // account interface
 	llmPlugins                 atomic.Pointer[[]schemas.LLMPlugin]   // list of llm plugins
+	openAIQuotaGuard           atomic.Pointer[quotaGuardCache]       // free-only guard found in llmPlugins
 	mcpPlugins                 atomic.Pointer[[]schemas.MCPPlugin]   // list of mcp plugins
 	a2aPlugins                 atomic.Pointer[[]schemas.A2APlugin]   // list of a2a (agent gateway) plugins
 	relayPlugins               atomic.Pointer[[]schemas.RelayPlugin] // list of Relays plugins
@@ -5500,7 +5501,7 @@ func (bifrost *Bifrost) RunPreRequestHooks(ctx *schemas.BifrostContext, req *sch
 		defer cancelCtx()
 	}
 	provider, _, _ := req.GetRequestFields()
-	bifrost.attachOpenAIQuotaGuard(ctx, provider)
+	bifrost.attachOpenAIQuotaGuard(ctx, provider, false)
 
 	if _, ok := ctx.Value(schemas.BifrostContextKeyRequestID).(string); !ok {
 		ctx.SetValue(schemas.BifrostContextKeyRequestID, uuid.New().String())
@@ -5628,6 +5629,14 @@ func (bifrost *Bifrost) RunStreamPreHooks(ctx *schemas.BifrostContext, req *sche
 
 	wsProvider, wsModel, _ := preReq.GetRequestFields()
 	if refusal := bifrost.CheckOpenAIQuotaRoute(ctx, wsProvider, preReq.RequestType); refusal != nil {
+		// Pre-hooks have run, so their post-hooks must too. The policy refusal stands
+		// whatever they return: no hook may turn it into a served response.
+		refusal.PopulateExtraFields(preReq.RequestType, wsProvider, wsModel, wsModel)
+		_, _ = pipeline.RunPostLLMHooks(ctx, nil, refusal, preCount)
+		drainAndAttachPluginLogs(ctx)
+		if traceID, ok := ctx.Value(schemas.BifrostContextKeyTraceID).(string); ok && strings.TrimSpace(traceID) != "" {
+			tracer.CompleteAndFlushTrace(strings.TrimSpace(traceID))
+		}
 		cleanup()
 		return nil, refusal
 	}
@@ -5771,6 +5780,13 @@ func (bifrost *Bifrost) RunRealtimeTurnPreHooks(ctx *schemas.BifrostContext, req
 	drainAndAttachPluginLogs(ctx)
 	provider, model, _ = preReq.GetRequestFields()
 	if refusal := bifrost.CheckOpenAIQuotaRoute(ctx, provider, schemas.RealtimeRequest); refusal != nil {
+		// Same as the WebSocket path: post-hooks run, the policy refusal stands.
+		refusal.PopulateExtraFields(requestType, provider, model, model)
+		_, _ = pipeline.RunPostLLMHooks(ctx, nil, refusal, preCount)
+		drainAndAttachPluginLogs(ctx)
+		if traceID, ok := ctx.Value(schemas.BifrostContextKeyTraceID).(string); ok && strings.TrimSpace(traceID) != "" {
+			tracer.CompleteAndFlushTrace(strings.TrimSpace(traceID))
+		}
 		cleanup()
 		return nil, refusal
 	}
@@ -6146,34 +6162,54 @@ func (b *liveContentCancelBody) endContext() {
 	}
 }
 
+// quotaGuardCache caches the guard found in one LLM plugin snapshot, so the
+// default-off request path costs two atomic loads and a pointer comparison.
+type quotaGuardCache struct {
+	plugins *[]schemas.LLMPlugin
+	guard   schemas.OpenAIQuotaGuard
+}
+
 func (bifrost *Bifrost) configuredOpenAIQuotaGuard() schemas.OpenAIQuotaGuard {
-	if plugins := bifrost.llmPlugins.Load(); plugins != nil {
+	plugins := bifrost.llmPlugins.Load()
+	if cached := bifrost.openAIQuotaGuard.Load(); cached != nil && cached.plugins == plugins {
+		return cached.guard
+	}
+	snapshot := &quotaGuardCache{plugins: plugins}
+	if plugins != nil {
 		for _, plugin := range *plugins {
 			if source, ok := plugin.(interface {
 				OpenAIQuotaGuard() schemas.OpenAIQuotaGuard
 			}); ok {
 				if guard := source.OpenAIQuotaGuard(); guard != nil {
-					return guard
+					snapshot.guard = guard
+					break
 				}
 			}
 		}
 	}
-	return nil
+	bifrost.openAIQuotaGuard.Store(snapshot)
+	return snapshot.guard
 }
 
 // attachOpenAIQuotaGuard also covers internal requests that skip plugin hooks.
 // Read the instance's current plugin snapshot; never use process-global policy.
-func (bifrost *Bifrost) attachOpenAIQuotaGuard(ctx *schemas.BifrostContext, provider schemas.ModelProvider) {
-	if ctx.Value(schemas.OpenAIQuotaGuardContextKey) == nil {
-		if guard := bifrost.configuredOpenAIQuotaGuard(); guard != nil {
-			ctx.SetValue(schemas.OpenAIQuotaGuardContextKey, guard)
-		}
+// newRequest starts a new logical request: a caller may reuse one context for
+// independent requests, and an earlier OpenAI call must not protect a later one.
+func (bifrost *Bifrost) attachOpenAIQuotaGuard(ctx *schemas.BifrostContext, provider schemas.ModelProvider, newRequest bool) {
+	guard := bifrost.configuredOpenAIQuotaGuard()
+	if guard == nil {
+		return
 	}
-	if ctx.Value(schemas.OpenAIQuotaGuardContextKey) != nil {
+	if ctx.Value(schemas.OpenAIQuotaGuardContextKey) == nil {
+		ctx.SetValue(schemas.OpenAIQuotaGuardContextKey, guard)
+	}
+	if newRequest {
+		schemas.ResetOpenAIQuotaProtection(ctx)
+	} else {
 		schemas.InitOpenAIQuotaProtection(ctx)
-		if provider == schemas.OpenAI {
-			schemas.ProtectOpenAIQuota(ctx)
-		}
+	}
+	if provider == schemas.OpenAI {
+		schemas.ProtectOpenAIQuota(ctx)
 	}
 }
 
@@ -6181,21 +6217,29 @@ func (bifrost *Bifrost) attachOpenAIQuotaGuard(ctx *schemas.BifrostContext, prov
 // contact. Transports must pass the actual destination, before dialing or copying
 // request context values. The same check also runs at worker dispatch.
 func (bifrost *Bifrost) CheckOpenAIQuotaRoute(ctx *schemas.BifrostContext, actualProvider schemas.ModelProvider, requestType schemas.RequestType) *schemas.BifrostError {
+	if bifrost.configuredOpenAIQuotaGuard() == nil && (ctx == nil || ctx.Value(schemas.OpenAIQuotaGuardContextKey) == nil) {
+		return nil
+	}
 	ctx, cancelCtx := bifrost.newRequestContext(ctx)
 	if cancelCtx != nil {
 		defer cancelCtx()
 	}
-	bifrost.attachOpenAIQuotaGuard(ctx, actualProvider)
+	bifrost.attachOpenAIQuotaGuard(ctx, actualProvider, false)
 	return enforceOpenAIQuotaDispatch(ctx, actualProvider, requestType)
 }
 
 // enforceOpenAIQuotaDispatch uses the actual queue destination, not the provider
 // field that a late plugin may have changed after the queue was selected.
+// A request is only ever protected after a guard was attached, so a context
+// without a guard returns after one lookup.
 func enforceOpenAIQuotaDispatch(ctx *schemas.BifrostContext, provider schemas.ModelProvider, operation schemas.RequestType) *schemas.BifrostError {
-	if schemas.IsOpenAIQuotaProtected(ctx) && provider != schemas.OpenAI {
-		return schemas.NewFreeOnlyError("free_only_route", "paid fallback from free-only OpenAI is forbidden")
+	if ctx.Value(schemas.OpenAIQuotaGuardContextKey) == nil {
+		return nil
 	}
-	if provider != schemas.OpenAI || ctx.Value(schemas.OpenAIQuotaGuardContextKey) == nil {
+	if provider != schemas.OpenAI {
+		if schemas.IsOpenAIQuotaProtected(ctx) {
+			return schemas.NewFreeOnlyError("free_only_route", "paid fallback from free-only OpenAI is forbidden")
+		}
 		return nil
 	}
 	schemas.ProtectOpenAIQuota(ctx)
@@ -6232,7 +6276,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 			cancelCtx()
 		}()
 	}
-	bifrost.attachOpenAIQuotaGuard(ctx, provider)
+	bifrost.attachOpenAIQuotaGuard(ctx, provider, agentContinuationRoute(ctx) == nil)
 
 	// What the caller asked for, before any hook rewrites it: the name under which a session
 	// remembers where these requests were served. Reported back with how the request ended.
@@ -6300,7 +6344,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	preReqPipeline.RunPreRequestHooks(ctx, req)
 	bifrost.releasePluginPipeline(preReqPipeline)
 	provider, _, _ = req.GetRequestFields()
-	bifrost.attachOpenAIQuotaGuard(ctx, provider)
+	bifrost.attachOpenAIQuotaGuard(ctx, provider, false)
 	// The session has the last word on the chain the hooks produced.
 	bifrost.resolveSessionRoute(ctx, requested, req)
 	bifrost.endCoreSpan(setupSpan)
@@ -6534,7 +6578,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 			}()
 		}()
 	}
-	bifrost.attachOpenAIQuotaGuard(ctx, provider)
+	bifrost.attachOpenAIQuotaGuard(ctx, provider, true)
 
 	// What the caller asked for, before any hook rewrites it: the name under which a session
 	// remembers where these requests were served. Reported back with how the request ended.
@@ -6570,7 +6614,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	preReqPipeline.RunPreRequestHooks(ctx, req)
 	bifrost.releasePluginPipeline(preReqPipeline)
 	provider, _, _ = req.GetRequestFields()
-	bifrost.attachOpenAIQuotaGuard(ctx, provider)
+	bifrost.attachOpenAIQuotaGuard(ctx, provider, false)
 	// The session has the last word on the chain the hooks produced.
 	bifrost.resolveSessionRoute(ctx, requested, req)
 	// "miscellaneous" phase: pre-dispatch glue (field re-read + validation) on no other

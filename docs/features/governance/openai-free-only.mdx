@@ -146,14 +146,16 @@ another provider are refused. The error is `403` with a `free_only_*` code and n
 gateway fallback. Clients must also treat it as terminal, not switch to another
 paid credential/provider.
 
-Only standard-tier text inference and locally executed function tools are admitted.
-Omitted or `auto` service tiers are explicitly normalized to `default`, so project
-settings cannot silently select a paid tier. Self-contained reasoning history,
-including encrypted reasoning and local function calls/results, is allowed when
-the complete input reaches the authoritative Responses counter unchanged.
-Hosted tools, multimodal input, mutable server conversations, opaque compaction
-items, batch jobs, non-inference endpoints and large-body streaming passthrough are
-refused. Unknown request parameters are refused rather than silently billed.
+Only standard-tier text inference without tools is admitted: OpenAI's offer
+excludes tool use. Omitted or `auto` service tiers are explicitly normalized to
+`default`, so project settings cannot silently select a paid tier. Self-contained
+reasoning history, including encrypted reasoning, is allowed when the complete
+input reaches the authoritative Responses counter unchanged.
+Tool definitions (hosted or function), a `tool_choice` other than `none` or `auto`,
+tool calls and tool results in the history, multimodal input, mutable server
+conversations, opaque compaction items, batch jobs, non-inference endpoints and
+large-body streaming passthrough are refused. Unknown request parameters are
+refused rather than silently billed.
 Native Responses WebSockets, realtime/transcription WebSockets, WebRTC and realtime
 session setup are also refused before opening an upstream connection.
 

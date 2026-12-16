@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"fmt"
+	"io"
 	"slices"
 	"sync"
 	"time"
@@ -73,14 +74,42 @@ func countFreeOnlyInput(parent context.Context, client *fasthttp.Client, source 
 	if bErr != nil || resp.StatusCode() != 200 {
 		return 0, fmt.Errorf("authoritative input counting failed")
 	}
-	if !gjson.ValidBytes(resp.Body()) {
+	payload, err := readCountResponse(ctx, resp)
+	if err != nil {
+		return 0, err
+	}
+	if !gjson.ValidBytes(payload) {
 		return 0, fmt.Errorf("invalid token count response")
 	}
-	n := gjson.GetBytes(resp.Body(), "input_tokens")
-	if gjson.GetBytes(resp.Body(), "object").String() != "response.input_tokens" || n.Type != gjson.Number || n.Float() != float64(n.Int()) || n.Int() <= 0 {
+	n := gjson.GetBytes(payload, "input_tokens")
+	if gjson.GetBytes(payload, "object").String() != "response.input_tokens" || n.Type != gjson.Number || n.Float() != float64(n.Int()) || n.Int() <= 0 {
 		return 0, fmt.Errorf("invalid authoritative input token count")
 	}
 	return n.Int(), nil
+}
+
+// maxCountResponseBytes bounds the counter's reply, a single small JSON object.
+const maxCountResponseBytes = 64 << 10
+
+// readCountResponse keeps the counter's body read inside ctx. Protected Responses
+// streams hand the streaming client to the counter, and a streamed body has no
+// socket deadline once headers arrive, so a stalled reply is closed on ctx end.
+func readCountResponse(ctx context.Context, resp *fasthttp.Response) ([]byte, error) {
+	stream := resp.BodyStream()
+	if stream == nil {
+		return resp.Body(), nil
+	}
+	closer, ok := stream.(interface{ CloseWithError(error) error })
+	if !ok {
+		return nil, fmt.Errorf("token count response cannot be bounded")
+	}
+	stop := context.AfterFunc(ctx, func() { _ = closer.CloseWithError(context.Cause(ctx)) })
+	payload, err := io.ReadAll(io.LimitReader(stream, maxCountResponseBytes+1))
+	stop()
+	if err != nil || ctx.Err() != nil || len(payload) > maxCountResponseBytes {
+		return nil, fmt.Errorf("authoritative input counting failed")
+	}
+	return payload, nil
 }
 
 // Missing, partial and zero-count usage keeps the full reservation. In

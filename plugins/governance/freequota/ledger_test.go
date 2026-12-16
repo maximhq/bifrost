@@ -150,3 +150,54 @@ func TestLedgerSettlementPreservesDayAcrossClockRollback(t *testing.T) {
 	_, err = l.reserve(context.Background(), "large", 1)
 	require.Error(t, err)
 }
+
+// Settlement must charge through the latest UTC day the ledger has observed even
+// when the clock has moved back: the pending reservation held that day too.
+func TestLedgerSettlementBehindPersistedDayKeepsLaterDayCharged(t *testing.T) {
+	c := ledgerConfig(t)
+	now := c.StartAtUTC.Add(-time.Hour)
+	l, err := openLedger(c, func() time.Time { return now })
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = l.Close() })
+
+	now = c.StartAtUTC
+	a, err := l.reserve(context.Background(), "large", 80)
+	require.NoError(t, err)
+	now = now.Add(24 * time.Hour)
+	_, err = l.reserve(context.Background(), "large", 10)
+	require.NoError(t, err, "the pending reservation carries into the next day")
+
+	now = c.StartAtUTC
+	require.NoError(t, a.Settle(5, 5))
+	now = now.Add(24 * time.Hour)
+	_, err = l.reserve(context.Background(), "large", 81)
+	require.Error(t, err, "settling behind the persisted day must still charge that day")
+	_, err = l.reserve(context.Background(), "large", 80)
+	require.NoError(t, err)
+}
+
+// A first initialization that rolled back leaves an empty file behind; before
+// activation it must be initialized again rather than block every restart.
+func TestLedgerRecoversFromRolledBackFirstInitialization(t *testing.T) {
+	c := ledgerConfig(t)
+	require.NoError(t, os.WriteFile(c.DatabasePath, nil, 0600))
+	now := c.StartAtUTC
+	_, err := openLedger(c, func() time.Time { return now })
+	require.Error(t, err, "an uninitialized ledger found after activation must not start a fresh pool")
+	_, statErr := os.Stat(c.DatabasePath)
+	require.NoError(t, statErr, "the file is kept for reconciliation")
+
+	now = c.StartAtUTC.Add(-time.Hour)
+	l, err := openLedger(c, func() time.Time { return now })
+	require.NoError(t, err)
+	now = c.StartAtUTC
+	_, err = l.reserve(context.Background(), "large", 10)
+	require.NoError(t, err)
+	require.NoError(t, l.Close())
+
+	// Reopening an initialized ledger keeps its state.
+	now = c.StartAtUTC.Add(-time.Hour)
+	l, err = openLedger(c, func() time.Time { return now })
+	require.NoError(t, err)
+	require.NoError(t, l.Close())
+}

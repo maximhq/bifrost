@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -220,5 +221,41 @@ func TestFreeOnlyChatStreamRetainsReservationForPreliminaryUsage(t *testing.T) {
 			}
 			require.Zero(t, lease.calls.Load(), "a synthetic terminal frame cannot turn preliminary usage into authoritative totals")
 		})
+	}
+}
+
+// A protected Responses stream hands the streaming client to the counter. Once
+// headers arrive that client has no socket deadline, so a counter that sends
+// part of its JSON and stalls must still be cut off by the request context.
+func TestFreeOnlyCounterBodyReadHonorsDeadline(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"object":"response.input_tokens",`)
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+	client := providerUtils.BuildStreamingClient(&fasthttp.Client{TLSConfig: &tls.Config{InsecureSkipVerify: true}, Dial: func(addr string) (net.Conn, error) { return net.Dial("tcp", server.Listener.Addr().String()) }})
+	source := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(source)
+	source.SetRequestURI("https://api.openai.com/v1/responses")
+	parent, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := countFreeOnlyInput(parent, client, source, []byte(`{"model":"gpt-4o-mini-2024-07-18","input":"hello"}`))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("counter body read outlived its deadline")
 	}
 }

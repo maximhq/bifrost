@@ -17,6 +17,12 @@ func InitOpenAIQuotaProtection(ctx *BifrostContext) {
 	}
 }
 
+// ResetOpenAIQuotaProtection starts a new logical request on a reused context.
+// Retries, fallbacks and agent turns of that request share the fresh marker.
+func ResetOpenAIQuotaProtection(ctx *BifrostContext) {
+	ctx.SetValue(OpenAIQuotaProtectedContextKey, &atomic.Bool{})
+}
+
 // ProtectOpenAIQuota permanently marks this logical request as free-only OpenAI.
 func ProtectOpenAIQuota(ctx *BifrostContext) {
 	InitOpenAIQuotaProtection(ctx)

@@ -86,17 +86,15 @@ func (g *Guard) Reserve(ctx context.Context, r schemas.OpenAIQuotaRequest, count
 			}
 		}
 	}
+	// The complimentary-token offer excludes tool use, so no tool definition,
+	// tool call or tool result may reach a free-only route.
 	if tools, present := root["tools"]; present && tools != nil {
-		a, ok := tools.([]any)
-		if !ok {
-			return refuse("free_only_feature", "invalid tool list")
+		if a, ok := tools.([]any); !ok || len(a) > 0 {
+			return refuse("free_only_feature", "tool use is not covered by complimentary tokens")
 		}
-		for _, tool := range a {
-			obj, ok := tool.(map[string]any)
-			if !ok || obj["type"] != "function" {
-				return refuse("free_only_feature", "hosted or unverified tools are not free-only")
-			}
-		}
+	}
+	if choice, present := root["tool_choice"]; present && choice != nil && choice != "none" && choice != "auto" {
+		return refuse("free_only_feature", "tool use is not covered by complimentary tokens")
 	}
 	inputField := "input"
 	if chat {
@@ -224,17 +222,22 @@ func validateTextInput(v any, allowReasoning bool) error {
 			if kind == "reasoning" && allowReasoning {
 				return validateReasoningInput(x)
 			}
-			if !isString || !slices.Contains([]string{"message", "input_text", "output_text", "text", "function_call", "function_call_output"}, kind) {
-				return fmt.Errorf("unverified or non-text input item")
+			if !isString || !slices.Contains([]string{"message", "input_text", "output_text", "text"}, kind) {
+				return fmt.Errorf("tool calls, tool results and non-text input items are not covered by complimentary tokens")
 			}
-		} else if _, isMessage := x["role"].(string); !isMessage {
+		} else if role, isMessage := x["role"].(string); !isMessage {
 			// Responses treats an untyped {"id": ...} as an item_reference to stored,
 			// possibly multimodal, server-side state. Only role-bearing messages may omit type.
 			return fmt.Errorf("untyped input item must be an explicit message")
+		} else if role == "tool" || role == "function" {
+			return fmt.Errorf("tool results are not covered by complimentary tokens")
 		}
 		for k, item := range x {
 			if slices.Contains([]string{"image_url", "image", "file", "file_id", "file_data", "audio", "input_audio", "video"}, k) {
 				return fmt.Errorf("multimodal input is not supported by free-only")
+			}
+			if k == "tool_calls" || k == "function_call" {
+				return fmt.Errorf("tool calls are not covered by complimentary tokens")
 			}
 			if k == "content" || k == "output" {
 				if item == nil {

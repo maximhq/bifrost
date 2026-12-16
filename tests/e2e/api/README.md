@@ -633,6 +633,41 @@ node runners/build-relay-harness.mjs --out /tmp/relay-harness.json   # generate 
 node runners/lib/relay-harness.test.mjs
 ```
 
+## OpenAI free-only policy refusals
+
+Folder `590. OpenAI free-only policy refusals (openai free-only fixture)` pins the governance
+`openai_free_only` policy end to end with no OpenAI account and no outbound traffic. The fixture is
+the gateway's TLS-intercepting proxy for `api.openai.com` and `api.anthropic.com`: it records each
+decrypted request and answers the Responses input-token counter, Chat Completions and Responses.
+It writes the gateway config (an OpenAI key on the free-only allowlist, one that is not, an
+Anthropic key, and the governance plugin with its ledger inside the app dir):
+
+```bash
+free_only_dir=${TMPDIR:-/tmp}/bifrost-free-only-fixture
+mkdir -p "$free_only_dir"
+node tests/e2e/api/runners/openai-free-only-fixture.mjs --app-dir "$free_only_dir" --port 8810
+```
+
+Start an isolated gateway on that directory in another terminal, then run the folder:
+
+```bash
+free_only_dir=${TMPDIR:-/tmp}/bifrost-free-only-fixture
+go run ./transports/bifrost-http -app-dir "$free_only_dir" -host 127.0.0.1 -port 8811
+newman run tests/e2e/api/collections/provider-harness.json \
+  --folder "590. OpenAI free-only policy refusals (openai free-only fixture)" \
+  --env-var baseUrl=http://127.0.0.1:8811 \
+  --environment "$free_only_dir/harness-environment.json"
+```
+
+The policy starts at the next UTC midnight, so a fresh ledger admits nothing yet. A request that
+passes every policy check is refused by the ledger with `free_only_allowance`, the same terminal
+refusal an exhausted allowance returns, and Responses consults the input-token counter first. Every
+case expects a `403` with a `free_only_*` code and checks the fixture received no inference request:
+Chat Completions and Responses (unary and streamed), a function tool and a replayed tool result
+(the offer excludes tool use), a model outside the allowlist, a key outside `allowed_key_ids`, a paid
+Anthropic fallback, an embedding and realtime client secrets. A control checks that an Anthropic
+request is still served. Start each run from a fresh app dir.
+
 ## Relay and log-store matrix
 
 `runners/run-log-store-matrix.mjs` checks that relays behave as documented and that relay rows

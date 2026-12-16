@@ -74,6 +74,23 @@ func openLedger(c Config, now func() time.Time) (*ledger, error) {
 	identity := fmt.Sprintf("%x", sha256.Sum256(b))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if !created {
+		// A first initialization that rolled back leaves a schema-less file. SQLite
+		// commits the schema and meta row atomically, so an empty schema proves no
+		// ledger state was ever committed and the file can be initialized again.
+		var objects int
+		if err = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master").Scan(&objects); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		if objects == 0 {
+			if !now().Before(c.StartAtUTC) {
+				_ = db.Close()
+				return nil, fmt.Errorf("free-only ledger uninitialized after activation; reconcile usage before reinitializing")
+			}
+			created = true
+		}
+	}
 	if created {
 		tx, e := db.BeginTx(ctx, nil)
 		if e != nil {
@@ -219,10 +236,17 @@ func (a *lease) Settle(input, output int64) error {
 		}
 		return poison()
 	}
+	var lastDay int64
+	if err = tx.QueryRowContext(ctx, "SELECT last_day FROM meta WHERE id=1").Scan(&lastDay); err != nil {
+		return err
+	}
 	today := utcDay(l.now())
 	if today < day {
 		return poison()
 	}
+	// A clock behind the persisted day must not shorten the charged span: the
+	// request may have been processed on any day the ledger has already observed.
+	today = max(today, lastDay)
 	if _, err = tx.ExecContext(ctx, "UPDATE days SET charged=charged-?+? WHERE day=? AND pool=?", reserved, total, day, pool); err != nil {
 		return err
 	}

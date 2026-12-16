@@ -111,17 +111,42 @@ func TestGuardNormalizesAutomaticTierWithoutChangingInput(t *testing.T) {
 	require.NotNil(t, a)
 }
 
-func TestGuardCountsStatelessReasoningAndLocalFunctionHistory(t *testing.T) {
+func TestGuardCountsStatelessReasoningHistory(t *testing.T) {
 	g, _ := testGuard(t)
-	r := quotaRequest("responses", `{"model":"gpt-5.6-luna","input":[{"type":"reasoning","id":"rs_test","summary":[],"encrypted_content":"opaque"},{"type":"function_call","call_id":"call1","name":"local","arguments":"{}"},{"type":"function_call_output","call_id":"call1","output":"ok"}],"include":["reasoning.encrypted_content"],"tools":[{"type":"function","name":"local","parameters":{"type":"object"}}]}`)
+	r := quotaRequest("responses", `{"model":"gpt-5.6-luna","input":[{"role":"user","content":"hi"},{"type":"reasoning","id":"rs_test","summary":[],"encrypted_content":"opaque"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}],"include":["reasoning.encrypted_content"],"tools":[],"tool_choice":"none"}`)
 	called := false
 	_, a, e := g.Reserve(t.Context(), r, func(_ context.Context, body []byte) (int64, error) {
 		called = true
 		require.Contains(t, string(body), `"encrypted_content":"opaque"`)
-		require.Contains(t, string(body), `"function_call_output"`)
 		return 20, nil
 	})
 	require.Nil(t, e)
 	require.True(t, called)
 	require.NotNil(t, a)
+}
+
+// OpenAI's complimentary-token offer excludes tool use: a tool definition, a
+// forced tool choice, or a tool call or result replayed in history would bill
+// the paid balance while the ledger counted it as free.
+func TestGuardRefusesToolUseBeforeCounting(t *testing.T) {
+	for _, tc := range []struct{ path, body string }{
+		{"responses", `{"model":"gpt-5.6-luna","input":"hi","tools":[{"type":"function","name":"local","parameters":{"type":"object"}}]}`},
+		{"responses", `{"model":"gpt-5.6-luna","input":"hi","tool_choice":"required"}`},
+		{"responses", `{"model":"gpt-5.6-luna","input":[{"type":"function_call","call_id":"call1","name":"local","arguments":"{}"}]}`},
+		{"responses", `{"model":"gpt-5.6-luna","input":[{"type":"function_call_output","call_id":"call1","output":"ok"}]}`},
+		{"chat/completions", `{"model":"gpt-5.6-luna","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"local"}}]}`},
+		{"chat/completions", `{"model":"gpt-5.6-luna","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"call1","type":"function","function":{"name":"local","arguments":"{}"}}]}]}`},
+		{"chat/completions", `{"model":"gpt-5.6-luna","messages":[{"role":"tool","tool_call_id":"call1","content":"ok"}]}`},
+		{"chat/completions", `{"model":"gpt-5.6-luna","messages":[{"role":"assistant","content":null,"function_call":{"name":"local","arguments":"{}"}}]}`},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			g, _ := testGuard(t)
+			_, a, e := g.Reserve(t.Context(), quotaRequest(tc.path, tc.body), func(context.Context, []byte) (int64, error) {
+				t.Fatal("tool use reached the counter")
+				return 0, nil
+			})
+			require.NotNil(t, e)
+			require.Nil(t, a)
+		})
+	}
 }

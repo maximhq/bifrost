@@ -12909,7 +12909,7 @@ func TestFreeOnlyLateProtectionSurvivesPrecreatedFallbackContext(t *testing.T) {
 	client := &Bifrost{}
 	plugins := []schemas.LLMPlugin{&freeOnlyDispatchPlugin{guard: &freeOnlyDispatchGuard{}}}
 	client.llmPlugins.Store(&plugins)
-	client.attachOpenAIQuotaGuard(root, schemas.Anthropic)
+	client.attachOpenAIQuotaGuard(root, schemas.Anthropic, true)
 	// Realtime and fallback paths may snapshot user values rather than retain a parent.
 	attempt := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
 	fallback := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
@@ -12972,6 +12972,133 @@ func TestFreeOnlyDispatchRefusesLateRoutingAndPaidFallback(t *testing.T) {
 			}
 			if e.AllowFallbacks == nil || *e.AllowFallbacks {
 				t.Fatal("policy refusal allowed paid fallback")
+			}
+		})
+	}
+}
+
+// An SDK caller may reuse one context for independent requests. An earlier
+// OpenAI call must not turn a later, unrelated request into a paid fallback.
+func TestFreeOnlyReusedContextStartsEachRequestUnprotected(t *testing.T) {
+	for _, streaming := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", streaming), func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if streaming {
+					anthropicMessagesHandler()(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"id":"msg_test","type":"message","role":"assistant","model":"claude","content":[{"type":"text","text":"allowed"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
+			}))
+			defer upstream.Close()
+			account := NewMockAccount()
+			for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Anthropic} {
+				account.AddProviderWithBaseURL(provider, 1, 1, upstream.URL)
+				account.configs[provider].NetworkConfig.MaxRetries = 0
+				account.SetKeysForProvider(provider, []schemas.Key{{ID: "test-key", Value: *schemas.NewSecretVar("test-key"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+			}
+			client, err := Init(t.Context(), schemas.BifrostConfig{Account: account, Logger: NewDefaultLogger(schemas.LogLevelError), LLMPlugins: []schemas.LLMPlugin{&freeOnlyDispatchPlugin{guard: &freeOnlyDispatchGuard{}}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(client.Shutdown)
+			request := func(provider schemas.ModelProvider) *schemas.BifrostChatRequest {
+				return &schemas.BifrostChatRequest{Provider: provider, Model: "gpt-4o-mini", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}}}
+			}
+			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+			var refusal *schemas.BifrostError
+			if streaming {
+				_, refusal = client.ChatCompletionStreamRequest(ctx, request(schemas.OpenAI))
+			} else {
+				_, refusal = client.ChatCompletionRequest(ctx, request(schemas.OpenAI))
+			}
+			requireFreeOnlyRefusal(t, refusal, "free_only_test")
+			if streaming {
+				stream, e := client.ChatCompletionStreamRequest(ctx, request(schemas.Anthropic))
+				if e != nil {
+					t.Fatalf("independent request on a reused context was refused: %#v", e)
+				}
+				if text, errs := drainChatStream(stream); text != "hello" || len(errs) != 0 {
+					t.Fatalf("stream ended before completion: text=%q errors=%v", text, errs)
+				}
+			} else if resp, e := client.ChatCompletionRequest(ctx, request(schemas.Anthropic)); e != nil || resp == nil {
+				t.Fatalf("independent request on a reused context was refused: %#v", e)
+			}
+		})
+	}
+}
+
+type freeOnlyPostHookCounter struct {
+	freeOnlyDispatchPlugin
+	post atomic.Int32
+}
+
+func (p *freeOnlyPostHookCounter) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	p.post.Add(1)
+	return resp, bifrostErr, nil
+}
+
+// A pre-hook that moves a WebSocket or realtime request onto protected OpenAI is
+// refused after the pre-hooks ran, so their post-hooks must run as well.
+func TestFreeOnlyLateRefusalRunsPostHooks(t *testing.T) {
+	for _, name := range []string{"websocket", "realtime"} {
+		t.Run(name, func(t *testing.T) {
+			account := NewMockAccount()
+			for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Anthropic} {
+				account.AddProviderWithBaseURL(provider, 1, 1, "http://127.0.0.1:1")
+				account.SetKeysForProvider(provider, []schemas.Key{{ID: "test-key", Value: *schemas.NewSecretVar("test-key"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+			}
+			plugin := &freeOnlyPostHookCounter{freeOnlyDispatchPlugin: freeOnlyDispatchPlugin{guard: &freeOnlyDispatchGuard{}, mutateProvider: schemas.OpenAI}}
+			client, err := Init(t.Context(), schemas.BifrostConfig{Account: account, Logger: NewDefaultLogger(schemas.LogLevelError), LLMPlugins: []schemas.LLMPlugin{plugin}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(client.Shutdown)
+			responses := &schemas.BifrostResponsesRequest{Provider: schemas.Anthropic, Model: "claude", Input: []schemas.ResponsesMessage{{Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")}}}}
+			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+			var refusal *schemas.BifrostError
+			if name == "websocket" {
+				hooks, e := client.RunStreamPreHooks(ctx, &schemas.BifrostRequest{RequestType: schemas.WebSocketResponsesRequest, ResponsesRequest: responses})
+				if hooks != nil {
+					hooks.Cleanup()
+				}
+				refusal = e
+			} else {
+				hooks, e := client.RunRealtimeTurnPreHooks(ctx, &schemas.BifrostRequest{RequestType: schemas.RealtimeRequest, ResponsesRequest: responses})
+				if hooks != nil {
+					hooks.Cleanup()
+				}
+				refusal = e
+			}
+			requireFreeOnlyRefusal(t, refusal, "free_only_route")
+			if got := plugin.post.Load(); got != 1 {
+				t.Fatalf("post-hooks ran %d times after executed pre-hooks, want 1", got)
+			}
+		})
+	}
+}
+
+// The policy is off by default: the route check must then cost no allocation
+// and no plugin discovery. Run with -benchmem to compare off and on.
+func BenchmarkFreeOnlyRouteCheck(b *testing.B) {
+	for _, enabled := range []bool{false, true} {
+		b.Run(map[bool]string{false: "off", true: "on"}[enabled], func(b *testing.B) {
+			plugins := make([]schemas.LLMPlugin, 0, 8)
+			for i := 0; i < 7; i++ {
+				plugins = append(plugins, &fakeRoutingPlugin{name: fmt.Sprintf("plugin-%d", i)})
+			}
+			if enabled {
+				plugins = append(plugins, &freeOnlyDispatchPlugin{guard: &freeOnlyDispatchGuard{}})
+			}
+			client := &Bifrost{}
+			client.llmPlugins.Store(&plugins)
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if refusal := client.CheckOpenAIQuotaRoute(ctx, schemas.Anthropic, schemas.ChatCompletionRequest); refusal != nil {
+					b.Fatal(refusal)
+				}
 			}
 		})
 	}
