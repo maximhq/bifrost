@@ -148,12 +148,17 @@ func TestSemanticCache_FilterableFieldContract(t *testing.T) {
 				AssertCacheHit(t, hit.Response, string(cacheType))
 				assert.Equal(t, content, *hit.Response.ChatResponse.Choices[0].Message.Content.ContentStr)
 			}
+			// A write may reach reads by ID (Pinecone is eventually consistent)
+			// and searches only after Add returns.
+			waitForHit := func(cacheType CacheType) {
+				require.Eventually(t, func() bool {
+					_, hit, err := plugin.PreLLMHook(newContext("tenant-a", cacheType), request)
+					return err == nil && hit != nil
+				}, 5*time.Second, 20*time.Millisecond)
+			}
+			waitForHit(CacheTypeDirect)
 			assertHit(CacheTypeDirect)
-			// Backend indexing may be asynchronous even after Add returns.
-			require.Eventually(t, func() bool {
-				_, hit, err := plugin.PreLLMHook(newContext("tenant-a", CacheTypeSemantic), request)
-				return err == nil && hit != nil
-			}, 5*time.Second, 20*time.Millisecond)
+			waitForHit(CacheTypeSemantic)
 			assertHit(CacheTypeSemantic)
 			_, hit, err = plugin.PreLLMHook(newContext("tenant-b", CacheTypeSemantic), request)
 			require.NoError(t, err)
