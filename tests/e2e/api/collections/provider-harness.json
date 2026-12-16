@@ -380000,6 +380000,836 @@
           }
         }
       ]
+    },
+    {
+      "name": "590. OpenAI free-only policy refusals (openai free-only fixture)",
+      "description": "Local fixture regression, no network traffic leaves the machine and no OpenAI account is used. Run tests/e2e/api/runners/openai-free-only-fixture.mjs --app-dir <dir>, start an isolated gateway with -app-dir <dir> (the fixture writes its config.json: an OpenAI key on the free-only allowlist, one that is not, an Anthropic key, and governance openai_free_only with its ledger in <dir>), and pass ENV_FILE=<dir>/harness-environment.json. The fixture is the gateway's TLS-intercepting proxy for api.openai.com and api.anthropic.com. The fixture pins the policy start to 2099-01-01, so the ledger admits nothing on any run date: a request that passes every policy check is refused by the ledger with free_only_allowance (the same terminal refusal as an exhausted allowance) after Responses consulted the input-token counter. Cases: Chat Completions and Responses, unary and streamed; a function tool and a replayed tool result (the offer excludes tool use); a model outside the allowlist; a key outside allowed_key_ids; a paid Anthropic fallback that must not be tried; an embedding; realtime client secrets; and a control that an Anthropic request is served. Every refusal is a 403 with a free_only_* code, and the fixture must have received no inference request.",
+      "item": [
+        {
+          "name": "590.1 Chat Completions within policy is held by the ledger before activation (free_only_allowance) [EXPECT-403]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key-id",
+                "value": "free-only-fixture-key"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"openai/gpt-5.6-luna\", \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('openaiFreeOnlyFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "} else {",
+                  "  pm.sendRequest({ url: 'http://127.0.0.1:8810/__reset', method: 'POST' }, function () {});",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('terminal 403 free_only_allowance', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, body).to.equal(403);",
+                  "  var e = pm.response.json().error || {};",
+                  "  pm.expect(e.code, body).to.equal('free_only_allowance');",
+                  "});",
+                  "pm.sendRequest({ url: 'http://127.0.0.1:8810/__connects', method: 'GET' }, function (err, res) {",
+                  "  pm.test('fixture reachable', function () { pm.expect(err, String(err)).to.equal(null); });",
+                  "  var reqs = res.json().data[0].requests;",
+                  "  var paths = reqs.map(function (q) { return q.host + ' ' + q.path; });",
+                  "  pm.test('no inference reached OpenAI or the paid fallback', function () {",
+                  "    pm.expect(reqs.filter(function (q) { return q.path !== '/v1/responses/input_tokens'; }).length, JSON.stringify(paths)).to.equal(0);",
+                  "  });",
+                  "  pm.test('refused before the input counter', function () {",
+                  "    pm.expect(reqs.filter(function (q) { return q.path === '/v1/responses/input_tokens'; }).length, JSON.stringify(paths)).to.equal(0);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "590.2 streamed Chat Completions within policy is held by the ledger (free_only_allowance) [EXPECT-403]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key-id",
+                "value": "free-only-fixture-key"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"openai/gpt-5.6-luna\", \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"stream\": true}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('openaiFreeOnlyFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "} else {",
+                  "  pm.sendRequest({ url: 'http://127.0.0.1:8810/__reset', method: 'POST' }, function () {});",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('terminal 403 free_only_allowance', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, body).to.equal(403);",
+                  "  var e = pm.response.json().error || {};",
+                  "  pm.expect(e.code, body).to.equal('free_only_allowance');",
+                  "});",
+                  "pm.sendRequest({ url: 'http://127.0.0.1:8810/__connects', method: 'GET' }, function (err, res) {",
+                  "  pm.test('fixture reachable', function () { pm.expect(err, String(err)).to.equal(null); });",
+                  "  var reqs = res.json().data[0].requests;",
+                  "  var paths = reqs.map(function (q) { return q.host + ' ' + q.path; });",
+                  "  pm.test('no inference reached OpenAI or the paid fallback', function () {",
+                  "    pm.expect(reqs.filter(function (q) { return q.path !== '/v1/responses/input_tokens'; }).length, JSON.stringify(paths)).to.equal(0);",
+                  "  });",
+                  "  pm.test('refused before the input counter', function () {",
+                  "    pm.expect(reqs.filter(function (q) { return q.path === '/v1/responses/input_tokens'; }).length, JSON.stringify(paths)).to.equal(0);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "590.3 Responses within policy is counted, then held by the ledger (free_only_allowance) [EXPECT-403]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key-id",
+                "value": "free-only-fixture-key"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"openai/gpt-5.6-luna\", \"input\": \"hi\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('openaiFreeOnlyFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "} else {",
+                  "  pm.sendRequest({ url: 'http://127.0.0.1:8810/__reset', method: 'POST' }, function () {});",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('terminal 403 free_only_allowance', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, body).to.equal(403);",
+                  "  var e = pm.response.json().error || {};",
+                  "  pm.expect(e.code, body).to.equal('free_only_allowance');",
+                  "});",
+                  "pm.sendRequest({ url: 'http://127.0.0.1:8810/__connects', method: 'GET' }, function (err, res) {",
+                  "  pm.test('fixture reachable', function () { pm.expect(err, String(err)).to.equal(null); });",
+                  "  var reqs = res.json().data[0].requests;",
+                  "  var paths = reqs.map(function (q) { return q.host + ' ' + q.path; });",
+                  "  pm.test('no inference reached OpenAI or the paid fallback', function () {",
+                  "    pm.expect(reqs.filter(function (q) { return q.path !== '/v1/responses/input_tokens'; }).length, JSON.stringify(paths)).to.equal(0);",
+                  "  });",
+                  "  pm.test('the input counter was consulted once', function () {",
+                  "    pm.expect(reqs.filter(function (q) { return q.path === '/v1/responses/input_tokens'; }).length, JSON.stringify(paths)).to.equal(1);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "590.4 streamed Responses within policy is counted, then held by the ledger (free_only_allowance) [EXPECT-403]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key-id",
+                "value": "free-only-fixture-key"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"openai/gpt-5.6-luna\", \"input\": \"hi\", \"stream\": true}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('openaiFreeOnlyFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "} else {",
+                  "  pm.sendRequest({ url: 'http://127.0.0.1:8810/__reset', method: 'POST' }, function () {});",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('terminal 403 free_only_allowance', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, body).to.equal(403);",
+                  "  var e = pm.response.json().error || {};",
+                  "  pm.expect(e.code, body).to.equal('free_only_allowance');",
+                  "});",
+                  "pm.sendRequest({ url: 'http://127.0.0.1:8810/__connects', method: 'GET' }, function (err, res) {",
+                  "  pm.test('fixture reachable', function () { pm.expect(err, String(err)).to.equal(null); });",
+                  "  var reqs = res.json().data[0].requests;",
+                  "  var paths = reqs.map(function (q) { return q.host + ' ' + q.path; });",
+                  "  pm.test('no inference reached OpenAI or the paid fallback', function () {",
+                  "    pm.expect(reqs.filter(function (q) { return q.path !== '/v1/responses/input_tokens'; }).length, JSON.stringify(paths)).to.equal(0);",
+                  "  });",
+                  "  pm.test('the input counter was consulted once', function () {",
+                  "    pm.expect(reqs.filter(function (q) { return q.path === '/v1/responses/input_tokens'; }).length, JSON.stringify(paths)).to.equal(1);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "590.5 a function tool is refused: the offer excludes tool use (free_only_feature) [EXPECT-403]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key-id",
+                "value": "free-only-fixture-key"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"openai/gpt-5.6-luna\", \"input\": \"hi\", \"tools\": [{\"type\": \"function\", \"name\": \"local\", \"parameters\": {\"type\": \"object\"}}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('openaiFreeOnlyFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "} else {",
+                  "  pm.sendRequest({ url: 'http://127.0.0.1:8810/__reset', method: 'POST' }, function () {});",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('terminal 403 free_only_feature', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, body).to.equal(403);",
+                  "  var e = pm.response.json().error || {};",
+                  "  pm.expect(e.code, body).to.equal('free_only_feature');",
+                  "});",
+                  "pm.sendRequest({ url: 'http://127.0.0.1:8810/__connects', method: 'GET' }, function (err, res) {",
+                  "  pm.test('fixture reachable', function () { pm.expect(err, String(err)).to.equal(null); });",
+                  "  var reqs = res.json().data[0].requests;",
+                  "  var paths = reqs.map(function (q) { return q.host + ' ' + q.path; });",
+                  "  pm.test('no inference reached OpenAI or the paid fallback', function () {",
+                  "    pm.expect(reqs.filter(function (q) { return q.path !== '/v1/responses/input_tokens'; }).length, JSON.stringify(paths)).to.equal(0);",
+                  "  });",
+                  "  pm.test('refused before the input counter', function () {",
+                  "    pm.expect(reqs.filter(function (q) { return q.path === '/v1/responses/input_tokens'; }).length, JSON.stringify(paths)).to.equal(0);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "590.6 a replayed tool result is refused (free_only_input) [EXPECT-403]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key-id",
+                "value": "free-only-fixture-key"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"openai/gpt-5.6-luna\", \"messages\": [{\"role\": \"tool\", \"tool_call_id\": \"call1\", \"content\": \"ok\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('openaiFreeOnlyFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "} else {",
+                  "  pm.sendRequest({ url: 'http://127.0.0.1:8810/__reset', method: 'POST' }, function () {});",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('terminal 403 free_only_input', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, body).to.equal(403);",
+                  "  var e = pm.response.json().error || {};",
+                  "  pm.expect(e.code, body).to.equal('free_only_input');",
+                  "});",
+                  "pm.sendRequest({ url: 'http://127.0.0.1:8810/__connects', method: 'GET' }, function (err, res) {",
+                  "  pm.test('fixture reachable', function () { pm.expect(err, String(err)).to.equal(null); });",
+                  "  var reqs = res.json().data[0].requests;",
+                  "  var paths = reqs.map(function (q) { return q.host + ' ' + q.path; });",
+                  "  pm.test('no inference reached OpenAI or the paid fallback', function () {",
+                  "    pm.expect(reqs.filter(function (q) { return q.path !== '/v1/responses/input_tokens'; }).length, JSON.stringify(paths)).to.equal(0);",
+                  "  });",
+                  "  pm.test('refused before the input counter', function () {",
+                  "    pm.expect(reqs.filter(function (q) { return q.path === '/v1/responses/input_tokens'; }).length, JSON.stringify(paths)).to.equal(0);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "590.7 a model outside the allowlist is refused (free_only_model) [EXPECT-403]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key-id",
+                "value": "free-only-fixture-key"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"openai/gpt-4o-mini\", \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('openaiFreeOnlyFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "} else {",
+                  "  pm.sendRequest({ url: 'http://127.0.0.1:8810/__reset', method: 'POST' }, function () {});",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('terminal 403 free_only_model', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, body).to.equal(403);",
+                  "  var e = pm.response.json().error || {};",
+                  "  pm.expect(e.code, body).to.equal('free_only_model');",
+                  "});",
+                  "pm.sendRequest({ url: 'http://127.0.0.1:8810/__connects', method: 'GET' }, function (err, res) {",
+                  "  pm.test('fixture reachable', function () { pm.expect(err, String(err)).to.equal(null); });",
+                  "  var reqs = res.json().data[0].requests;",
+                  "  var paths = reqs.map(function (q) { return q.host + ' ' + q.path; });",
+                  "  pm.test('no inference reached OpenAI or the paid fallback', function () {",
+                  "    pm.expect(reqs.filter(function (q) { return q.path !== '/v1/responses/input_tokens'; }).length, JSON.stringify(paths)).to.equal(0);",
+                  "  });",
+                  "  pm.test('refused before the input counter', function () {",
+                  "    pm.expect(reqs.filter(function (q) { return q.path === '/v1/responses/input_tokens'; }).length, JSON.stringify(paths)).to.equal(0);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "590.8 a key outside allowed_key_ids is refused (free_only_identity) [EXPECT-403]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key-id",
+                "value": "unlisted-fixture-key"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"openai/gpt-5.6-luna\", \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('openaiFreeOnlyFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "} else {",
+                  "  pm.sendRequest({ url: 'http://127.0.0.1:8810/__reset', method: 'POST' }, function () {});",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('terminal 403 free_only_identity', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, body).to.equal(403);",
+                  "  var e = pm.response.json().error || {};",
+                  "  pm.expect(e.code, body).to.equal('free_only_identity');",
+                  "});",
+                  "pm.sendRequest({ url: 'http://127.0.0.1:8810/__connects', method: 'GET' }, function (err, res) {",
+                  "  pm.test('fixture reachable', function () { pm.expect(err, String(err)).to.equal(null); });",
+                  "  var reqs = res.json().data[0].requests;",
+                  "  var paths = reqs.map(function (q) { return q.host + ' ' + q.path; });",
+                  "  pm.test('no inference reached OpenAI or the paid fallback', function () {",
+                  "    pm.expect(reqs.filter(function (q) { return q.path !== '/v1/responses/input_tokens'; }).length, JSON.stringify(paths)).to.equal(0);",
+                  "  });",
+                  "  pm.test('refused before the input counter', function () {",
+                  "    pm.expect(reqs.filter(function (q) { return q.path === '/v1/responses/input_tokens'; }).length, JSON.stringify(paths)).to.equal(0);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "590.9 a paid fallback after a protected OpenAI attempt is never tried [EXPECT-403]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key-id",
+                "value": "free-only-fixture-key"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"openai/gpt-5.6-luna\", \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"fallbacks\": [\"anthropic/claude-fixture\"]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('openaiFreeOnlyFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "} else {",
+                  "  pm.sendRequest({ url: 'http://127.0.0.1:8810/__reset', method: 'POST' }, function () {});",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('terminal 403 free_only_allowance', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, body).to.equal(403);",
+                  "  var e = pm.response.json().error || {};",
+                  "  pm.expect(e.code, body).to.equal('free_only_allowance');",
+                  "});",
+                  "pm.sendRequest({ url: 'http://127.0.0.1:8810/__connects', method: 'GET' }, function (err, res) {",
+                  "  pm.test('fixture reachable', function () { pm.expect(err, String(err)).to.equal(null); });",
+                  "  var reqs = res.json().data[0].requests;",
+                  "  var paths = reqs.map(function (q) { return q.host + ' ' + q.path; });",
+                  "  pm.test('no inference reached OpenAI or the paid fallback', function () {",
+                  "    pm.expect(reqs.filter(function (q) { return q.path !== '/v1/responses/input_tokens'; }).length, JSON.stringify(paths)).to.equal(0);",
+                  "  });",
+                  "  pm.test('refused before the input counter', function () {",
+                  "    pm.expect(reqs.filter(function (q) { return q.path === '/v1/responses/input_tokens'; }).length, JSON.stringify(paths)).to.equal(0);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "590.10 an OpenAI operation outside inference is refused (free_only_route) [EXPECT-403]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"openai/text-embedding-3-small\", \"input\": \"hi\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/embeddings",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "embeddings"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('openaiFreeOnlyFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "} else {",
+                  "  pm.sendRequest({ url: 'http://127.0.0.1:8810/__reset', method: 'POST' }, function () {});",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('terminal 403 free_only_route', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, body).to.equal(403);",
+                  "  var e = pm.response.json().error || {};",
+                  "  pm.expect(e.code, body).to.equal('free_only_route');",
+                  "});",
+                  "pm.sendRequest({ url: 'http://127.0.0.1:8810/__connects', method: 'GET' }, function (err, res) {",
+                  "  pm.test('fixture reachable', function () { pm.expect(err, String(err)).to.equal(null); });",
+                  "  var reqs = res.json().data[0].requests;",
+                  "  var paths = reqs.map(function (q) { return q.host + ' ' + q.path; });",
+                  "  pm.test('no inference reached OpenAI or the paid fallback', function () {",
+                  "    pm.expect(reqs.filter(function (q) { return q.path !== '/v1/responses/input_tokens'; }).length, JSON.stringify(paths)).to.equal(0);",
+                  "  });",
+                  "  pm.test('refused before the input counter', function () {",
+                  "    pm.expect(reqs.filter(function (q) { return q.path === '/v1/responses/input_tokens'; }).length, JSON.stringify(paths)).to.equal(0);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "590.11 realtime client secrets for OpenAI are refused before upstream (free_only_route) [EXPECT-403]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"session\": {\"type\": \"realtime\", \"model\": \"openai/gpt-realtime\"}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/realtime/client_secrets",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "realtime",
+                "client_secrets"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('openaiFreeOnlyFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "} else {",
+                  "  pm.sendRequest({ url: 'http://127.0.0.1:8810/__reset', method: 'POST' }, function () {});",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('terminal 403 free_only_route', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, body).to.equal(403);",
+                  "  var e = pm.response.json().error || {};",
+                  "  pm.expect(e.code, body).to.equal('free_only_route');",
+                  "});",
+                  "pm.sendRequest({ url: 'http://127.0.0.1:8810/__connects', method: 'GET' }, function (err, res) {",
+                  "  pm.test('fixture reachable', function () { pm.expect(err, String(err)).to.equal(null); });",
+                  "  var reqs = res.json().data[0].requests;",
+                  "  var paths = reqs.map(function (q) { return q.host + ' ' + q.path; });",
+                  "  pm.test('no inference reached OpenAI or the paid fallback', function () {",
+                  "    pm.expect(reqs.filter(function (q) { return q.path !== '/v1/responses/input_tokens'; }).length, JSON.stringify(paths)).to.equal(0);",
+                  "  });",
+                  "  pm.test('refused before the input counter', function () {",
+                  "    pm.expect(reqs.filter(function (q) { return q.path === '/v1/responses/input_tokens'; }).length, JSON.stringify(paths)).to.equal(0);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "590.12 control: an Anthropic request is served while the policy is on",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"anthropic/claude-fixture\", \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"max_tokens\": 8}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('openaiFreeOnlyFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "} else {",
+                  "  pm.sendRequest({ url: 'http://127.0.0.1:8810/__reset', method: 'POST' }, function () {});",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a request that never targets OpenAI is untouched by the policy', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, body).to.equal(200);",
+                  "  pm.expect(body).to.include('paid fallback');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

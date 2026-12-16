@@ -247,6 +247,12 @@ func (h *WSRealtimeHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 		SendBifrostError(ctx, modelErr)
 		return
 	}
+	// The OpenAI free-only policy refuses an unaccounted realtime route before the upgrade.
+	if policyErr := h.client.CheckOpenAIQuotaRoute(preReqCtx, providerKey, schemas.RealtimeRequest); policyErr != nil {
+		preReqCancel()
+		SendBifrostError(ctx, policyErr)
+		return
+	}
 	// Capture governance/routing values for the session: those the transport middleware copied to
 	// fasthttp UserValue slots, and those the pre-request hooks set on preReqCtx, the selected
 	// model router among them, as the bootstrapped path takes them. We snapshot them now because
@@ -394,6 +400,12 @@ func (h *WSRealtimeHandler) runBootstrappedRealtimeSession(
 	// upstream connection: a key not granted this provider or model spends nothing beyond the socket.
 	if modelErr := refuseUngrantedRealtimeModel(preReqCtx, providerKey, model); modelErr != nil {
 		clientConn.writeRealtimeError(modelErr)
+		preReqCancel()
+		return
+	}
+	// The OpenAI free-only policy refuses an unaccounted realtime route before the session slot.
+	if policyErr := h.client.CheckOpenAIQuotaRoute(preReqCtx, providerKey, schemas.RealtimeRequest); policyErr != nil {
+		clientConn.writeRealtimeError(policyErr)
 		preReqCancel()
 		return
 	}

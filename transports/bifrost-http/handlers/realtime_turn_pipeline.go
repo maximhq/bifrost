@@ -634,6 +634,16 @@ func mapRealtimeWireErrorFields(bifrostErr *schemas.BifrostError) (string, strin
 		return errorType, errorCode, errorMessage, errorParam
 	}
 
+	// An OpenAI free-only policy refusal keeps its free_only_* code, so a client can tell it
+	// apart from a retryable server error and does not switch to a paid route.
+	if bifrostErr.Type != nil && *bifrostErr.Type == "free_only_policy" && bifrostErr.Error != nil && bifrostErr.Error.Code != nil {
+		param := ""
+		if bifrostErr.Error.Param != nil {
+			param = strings.TrimSpace(fmt.Sprint(bifrostErr.Error.Param))
+		}
+		return "invalid_request_error", *bifrostErr.Error.Code, strings.TrimSpace(bifrostErr.Error.Message), param
+	}
+
 	var values []string
 	if bifrostErr.Type != nil {
 		values = append(values, strings.TrimSpace(*bifrostErr.Type))

@@ -1,0 +1,184 @@
+---
+title: OpenAI free-only allowance guard
+description: Reserve complimentary token capacity before all four OpenAI inference paths.
+---
+
+# OpenAI free-only allowance guard
+
+This opt-in governance policy covers Chat Completions, streaming Chat Completions,
+Responses, and streaming Responses. It uses one durable ledger per OpenAI
+organization, shared by every client virtual key. The ordinary token-rate limiter
+is not a substitute: this policy reserves the next request before dispatch.
+
+## Preconditions and scope
+
+Verify enrollment and the exact model groups in the organization's current
+[data-sharing offer](https://help.openai.com/en/articles/10306912-sharing-feedback-evals-and-api-data-with-openai).
+The operator must attest that **all** inference billed to that organization uses
+this canonical `openai` provider and this ledger. Separate gateways, custom provider
+aliases, direct scripts, and services reached through MCP do not acquire an
+independent allowance. Route them through the protected inference endpoint too.
+Pin the enrolled provider key in virtual-key provider configurations; disable direct
+client keys. A key's display name does not establish enrollment.
+
+The guard cannot verify enrollment remotely, cancel existing stored-resource fees,
+or guarantee that OpenAI never changes its program. Keep the host clock synchronized
+to UTC; the gateway cannot verify OpenAI's accounting clock. Wrong operator
+attestations, restoring a stale database snapshot, or bypassing the gateway
+invalidate its accounting. No private account settings are changed by installing
+this code.
+
+## Configuration
+
+The complete 33-model example below is **deliberately unarmed**: both attestations
+are false, so copying it into `plugins` refuses startup rather than granting
+unverified free access. Before enabling it, verify enrollment and exclusive traffic,
+replace the organization and provider key ID, and choose a **future UTC midnight**
+for `start_at_utc`. The date and identities are examples, not account discovery.
+Enable sharing only for data the organization is entitled to share.
+
+```json
+{
+  "name": "governance",
+  "enabled": true,
+  "config": {
+    "openai_free_only": {
+      "usage_tier": "build",
+      "enrollment_verified": false,
+      "exclusive_organization_traffic": false,
+      "organization_id": "org-REPLACE",
+      "allowed_key_ids": ["REPLACE-WITH-BIFROST-PROVIDER-KEY-ID"],
+      "database_path": "/app/data/openai-free-only.db",
+      "start_at_utc": "2099-01-01T00:00:00Z",
+      "large_daily_tokens": 250000,
+      "small_daily_tokens": 2500000,
+      "max_output_tokens": 8192,
+      "safety_tokens": 1024,
+      "models": {
+        "gpt-6.1-sol": { "pool": "large" },
+        "gpt-6-astra": { "pool": "large" },
+        "gpt-6-sol": { "pool": "large" },
+        "gpt-6-luna": { "pool": "large" },
+        "gpt-5.6-sol": { "pool": "large" },
+        "gpt-5.5-2026-04-23": { "pool": "large" },
+        "gpt-5.4-2026-03-05": { "pool": "large" },
+        "gpt-5.2-2025-12-11": { "pool": "large" },
+        "gpt-5.1-2025-11-13": { "pool": "large" },
+        "gpt-5.1-codex": { "pool": "large" },
+        "gpt-5-codex": { "pool": "large" },
+        "gpt-5-2025-08-07": { "pool": "large" },
+        "gpt-5-chat-latest": { "pool": "large" },
+        "gpt-4.1-2025-04-14": { "pool": "large" },
+        "gpt-4o-2024-05-13": { "pool": "large" },
+        "gpt-4o-2024-08-06": { "pool": "large" },
+        "gpt-4o-2024-11-20": { "pool": "large" },
+        "o3-2025-04-16": { "pool": "large" },
+        "o1-preview-2024-09-12": { "pool": "large" },
+        "o1-2024-12-17": { "pool": "large" },
+        "gpt-5.6-terra": { "pool": "small" },
+        "gpt-5.6-luna": { "pool": "small" },
+        "gpt-5.4-mini-2026-03-17": { "pool": "small" },
+        "gpt-5.4-nano-2026-03-17": { "pool": "small" },
+        "gpt-5.1-codex-mini": { "pool": "small" },
+        "gpt-5-mini-2025-08-07": { "pool": "small" },
+        "gpt-5-nano-2025-08-07": { "pool": "small" },
+        "gpt-4.1-mini-2025-04-14": { "pool": "small" },
+        "gpt-4.1-nano-2025-04-14": { "pool": "small" },
+        "gpt-4o-mini-2024-07-18": { "pool": "small" },
+        "o4-mini-2025-04-16": { "pool": "small" },
+        "o1-mini-2024-09-12": { "pool": "small" },
+        "codex-mini-latest": { "pool": "small" }
+      }
+    }
+  }
+}
+```
+
+These are the 20 larger-group and 13 smaller-group exact IDs that OpenAI lists for
+the offer (checked 2026-12-16). Eligibility is not discovered automatically: check
+the list again before enabling the policy. Unknown IDs, wrong group assignments,
+fine-tuned IDs, and the retired `gpt-4.5-preview-2025-02-27` are refused. Omitted or
+`build` usage tiers are capped at **250,000 / 2,500,000** daily tokens. Only an
+explicitly verified `usage_tier` of `launch` or `grow` permits ceilings up to
+**1,000,000 / 10,000,000** ([usage tiers](https://developers.openai.com/api/docs/guides/rate-limits#usage-tiers));
+configured limits can always be lower.
+
+No Chat input ceilings are asserted by this example. For each model you want to
+use through Chat, add `verified_chat_input_ceiling_tokens` only after verifying
+its entire accepted input-context bound; otherwise use Responses. Set
+`project_id` when callers may specify that project header; a differing header is
+refused. Models, key IDs and pool assignments are explicit; no wildcard or automatic
+addition of new aliases is supported. Configure both caps even when using one group.
+
+The policy is retained when built-in governance is constructed at startup. A
+configured policy that cannot initialize its ledger aborts startup, rather than
+silently disabling protection. The built-in implementation refuses an explicitly
+disabled or enterprise-only governance configuration containing this policy.
+
+## Admission and accounting
+
+Admission checks `charged + pending + input bound + enforced output maximum + safety`
+against the pool cap in a single SQLite immediate transaction. The reservation is
+committed with WAL/FULL durability before a physical upstream attempt. Each retry
+needs another reservation. Only positive, terminal input/output usage settles it;
+cached and reasoning subcounts are already included in their parent totals.
+
+Responses uses OpenAI's exact
+[input-token counter](https://developers.openai.com/api/docs/guides/token-counting)
+with the final input-affecting request fields and the same credentials. Counting
+failure prevents generation. `max_output_tokens` includes non-visible output.
+
+**Chat is conservative:** no equivalent exact Chat preflight interface is assumed.
+It reserves an administrator-verified bound for the model's entire accepted input
+context, plus `max_completion_tokens`. This is NOT a desired prompt limit or a local
+token estimate. Omit the ceiling to refuse Chat for that model. A ceiling larger
+than the remaining allowance rejects even a small prompt; prefer Responses for
+more efficient allowance utilization. Successful calls release unused reservations.
+
+Missing or zero usage, timeouts, cancellation, and lost responses retain capacity.
+Unsettled reservations survive restarts and remain held across UTC days. Reloading
+governance while requests are in flight can also leave reservations unsettled.
+Requests crossing midnight are conservatively charged on every possible processing
+day. Inconsistent usage or usage exceeding a reservation blocks subsequent admissions.
+The actual destination is checked again at final dispatch, after routing plugins.
+Once an attempt targets protected OpenAI, unsupported operations and fallback to
+another provider are refused. The error is `403` with a `free_only_*` code and no
+gateway fallback. Clients must also treat it as terminal, not switch to another
+paid credential/provider.
+
+Only standard-tier text inference without tools is admitted: OpenAI's offer
+excludes tool use. Omitted or `auto` service tiers are explicitly normalized to
+`default`, so project settings cannot silently select a paid tier. Self-contained
+reasoning history, including encrypted reasoning, is allowed when the complete
+input reaches the authoritative Responses counter unchanged.
+Tool definitions (hosted or function), a `tool_choice` other than `none` or `auto`,
+tool calls and tool results in the history, multimodal input, mutable server
+conversations, opaque compaction items, batch jobs, non-inference endpoints and
+large-body streaming passthrough are refused. Unknown request parameters are
+refused rather than silently billed.
+Native Responses WebSockets, realtime/transcription WebSockets, WebRTC and realtime
+session setup are also refused before opening an upstream connection.
+
+## Activation and recovery
+
+Stop unguarded callers and drain any in-flight requests or batch jobs before first
+activation. Create the empty ledger ahead of the chosen midnight and verify
+enrollment/allowlists. The guard refuses inference until that boundary. Do not
+initialize an empty counter partway through an already used day. A missing ledger
+after activation fails closed.
+
+Back up the database **with its WAL consistently**. Do not delete reservations,
+restore stale counters, or create separate ledgers to restore availability. Reconcile
+uncertain usage against OpenAI before an explicit migration. Policy identity is
+stored with the ledger; changes to limits, group mappings, or key identities require
+an explicit, reconciled migration rather than silently resetting the allowance.
+
+## Verification
+
+The Go tests use mock counters and local HTTP/TLS servers, never paid inference.
+They cover the four outbound paths, durable/concurrent admission, restart and UTC
+rollover, failed enrollment validation, unknown models/features, settlement, and
+late-routing and paid-fallback refusal.
+
+Installing or upgrading Bifrost does not enable the policy: a deployment without an
+`openai_free_only` block behaves exactly as before.
