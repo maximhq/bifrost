@@ -389515,6 +389515,658 @@
           }
         }
       ]
+    },
+    {
+      "name": "471. Gemini tool call IDs and signature replay (gemini call ids)",
+      "description": "Local fixture only. See the Gemini call ID section in tests/e2e/api/README.md.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.variables.get('geminiCallIDFixture') !== '1') pm.execution.skipRequest();"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "471.1 gemini/gemini-3.7-flash whole streamed calls keep distinct IDs (gemini call ids)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.7-flash\",\n  \"input\": \"whole\",\n  \"stream\": true\n}"
+            },
+            "url": "{{baseUrl}}/v1/responses"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(pm.info.requestName, function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var events = pm.response.text().split(/\\r?\\n/).filter(function (x) { return x.indexOf('data: {') === 0; }).map(function (x) { return JSON.parse(x.slice(6)); });",
+                  "  var items = events.filter(function (e) { return e.type === 'response.output_item.done'; }).map(function (e) { return e.item; });",
+                  "  var calls = items.filter(function (i) { return i.type === 'function_call'; });",
+                  "  pm.expect(calls.map(function (c) { return c.call_id; })).to.eql(['lookup', 'lookup_2']);",
+                  "  pm.expect(calls.map(function (c) { return JSON.parse(c.arguments).city; })).to.eql(['Paris', 'Rome']);",
+                  "  pm.expect(items.filter(function (i) { return i.type === 'reasoning'; }).map(function (i) { return i.encrypted_content; })).to.eql(['bfts_lookup:c2ln']);",
+                  "  var final = events.filter(function (e) { return e.type === 'response.completed'; })[0].response.output;",
+                  "  pm.expect(final.filter(function (i) { return i.type === 'function_call'; }).map(function (i) { return i.call_id; })).to.eql(['lookup', 'lookup_2']);",
+                  "  var input = [{role:'user',content:'whole'}].concat(items);",
+                  "  calls.reverse().forEach(function (c) { input.push({type:'function_call_output',call_id:c.call_id,output:JSON.parse(c.arguments).city}); });",
+                  "  pm.collectionVariables.set('geminiCollisionInput471', JSON.stringify(input));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "471.2 gemini/gemini-3.7-flash whole replays the correct signatures and reversed results (gemini call ids)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.7-flash\",\n  \"input\": {{geminiCollisionInput471}}\n}"
+            },
+            "url": "{{baseUrl}}/v1/responses"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(pm.info.requestName, function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var text = pm.response.json().output.filter(function (i) { return i.type === 'message'; })[0].content[0].text;",
+                  "  pm.expect(text).to.equal('paired');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "471.3 gemini/gemini-3.7-flash partial streamed calls keep distinct IDs (gemini call ids)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.7-flash\",\n  \"input\": \"partial\",\n  \"stream\": true\n}"
+            },
+            "url": "{{baseUrl}}/v1/responses"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(pm.info.requestName, function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var events = pm.response.text().split(/\\r?\\n/).filter(function (x) { return x.indexOf('data: {') === 0; }).map(function (x) { return JSON.parse(x.slice(6)); });",
+                  "  var items = events.filter(function (e) { return e.type === 'response.output_item.done'; }).map(function (e) { return e.item; });",
+                  "  var calls = items.filter(function (i) { return i.type === 'function_call'; });",
+                  "  pm.expect(calls.map(function (c) { return c.call_id; })).to.eql(['lookup', 'lookup_2']);",
+                  "  pm.expect(calls.map(function (c) { return JSON.parse(c.arguments).city; })).to.eql(['Paris', 'Rome']);",
+                  "  pm.expect(items.filter(function (i) { return i.type === 'reasoning'; }).map(function (i) { return i.encrypted_content; })).to.eql(['bfts_lookup:c2ln', 'bfts_lookup_2:dHdv']);",
+                  "  var final = events.filter(function (e) { return e.type === 'response.completed'; })[0].response.output;",
+                  "  pm.expect(final.filter(function (i) { return i.type === 'function_call'; }).map(function (i) { return i.call_id; })).to.eql(['lookup', 'lookup_2']);",
+                  "  var input = [{role:'user',content:'partial'}].concat(items);",
+                  "  calls.reverse().forEach(function (c) { input.push({type:'function_call_output',call_id:c.call_id,output:JSON.parse(c.arguments).city}); });",
+                  "  pm.collectionVariables.set('geminiCollisionInput471', JSON.stringify(input));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "471.4 gemini/gemini-3.7-flash partial replays the correct signatures and reversed results (gemini call ids)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.7-flash\",\n  \"input\": {{geminiCollisionInput471}}\n}"
+            },
+            "url": "{{baseUrl}}/v1/responses"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(pm.info.requestName, function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var text = pm.response.json().output.filter(function (i) { return i.type === 'message'; })[0].content[0].text;",
+                  "  pm.expect(text).to.equal('paired');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "471.5 gemini/gemini-3.7-flash chat streams one role and distinct base IDs (gemini call ids)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.7-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"whole\"\n    }\n  ],\n  \"stream\": true\n}"
+            },
+            "url": "{{baseUrl}}/v1/chat/completions"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(pm.info.requestName, function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var events = pm.response.text().split(/\\r?\\n/).filter(function (x) { return x.indexOf('data: {') === 0; }).map(function (x) { return JSON.parse(x.slice(6)); });",
+                  "  var deltas = events.reduce(function (all, e) { return all.concat(e.choices || []); }, []).map(function (c) { return c.delta; });",
+                  "  pm.expect(deltas.map(function (d) { return d.role; }).filter(Boolean)).to.eql(['assistant']);",
+                  "  var calls = deltas.reduce(function (all, d) { return all.concat(d.tool_calls || []); }, []).filter(function (c) { return c.id; });",
+                  "  pm.expect(calls.map(function (c) { return c.id.split('_ts_')[0]; })).to.eql(['lookup', 'lookup_2']);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "471.6 gemini/gemini-3.7-flash unary Messages sanitizes the tool ID (gemini call ids)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.7-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"unsafe\"\n    }\n  ],\n  \"max_tokens\": 80,\n  \"stream\": false\n}"
+            },
+            "url": "{{baseUrl}}/anthropic/v1/messages"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(pm.info.requestName, function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var blocks = pm.response.json().content;",
+                  "  pm.expect(blocks.map(function (b) { return b.type; })).to.eql(['redacted_thinking', 'tool_use']);",
+                  "  pm.expect(blocks[0].data).to.equal('bfts_lookup:Paris.1:c2ln');",
+                  "  pm.expect(blocks[1].id).to.match(/^[a-zA-Z0-9_-]+$/);",
+                  "  pm.expect(blocks[1].input.city).to.equal('Paris');",
+                  "  pm.collectionVariables.set('geminiReplayBlocks471', JSON.stringify(blocks));",
+                  "  pm.collectionVariables.set('geminiReplayID471', blocks[1].id);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "471.7 gemini/gemini-3.7-flash unary Messages replays the signed call (gemini call ids)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.7-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"unsafe\"\n    },\n    {\n      \"role\": \"assistant\",\n      \"content\": {{geminiReplayBlocks471}}\n    },\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"tool_result\",\n          \"tool_use_id\": \"{{geminiReplayID471}}\",\n          \"content\": \"OK\"\n        }\n      ]\n    }\n  ],\n  \"max_tokens\": 80\n}"
+            },
+            "url": "{{baseUrl}}/anthropic/v1/messages"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(pm.info.requestName, function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.json().content[0].text).to.equal('paired');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "471.8 gemini/gemini-3.7-flash streaming Messages sanitizes the tool ID (gemini call ids)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.7-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"separator\"\n    }\n  ],\n  \"max_tokens\": 80,\n  \"stream\": true\n}"
+            },
+            "url": "{{baseUrl}}/anthropic/v1/messages"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(pm.info.requestName, function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var events = pm.response.text().split(/\\r?\\n/).filter(function (x) { return x.indexOf('data: {') === 0; }).map(function (x) { return JSON.parse(x.slice(6)); });",
+                  "  var blocks = events.filter(function (e) { return e.type === 'content_block_start'; }).map(function (e) { return e.content_block; });",
+                  "  blocks.filter(function (b) { return b.type === 'tool_use'; })[0].input = JSON.parse(events.filter(function (e) { return e.delta && e.delta.type === 'input_json_delta'; }).map(function (e) { return e.delta.partial_json; }).join(''));",
+                  "  pm.expect(blocks.map(function (b) { return b.type; })).to.eql(['redacted_thinking', 'tool_use']);",
+                  "  pm.expect(blocks[0].data).to.equal('bfts_lookup:Paris.ts.1:c2ln');",
+                  "  pm.expect(blocks[1].id).to.match(/^[a-zA-Z0-9_-]+$/);",
+                  "  pm.expect(blocks[1].input.city).to.equal('Paris');",
+                  "  pm.collectionVariables.set('geminiReplayBlocks471', JSON.stringify(blocks));",
+                  "  pm.collectionVariables.set('geminiReplayID471', blocks[1].id);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "471.9 gemini/gemini-3.7-flash streaming Messages replays the signed call (gemini call ids)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.7-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"separator\"\n    },\n    {\n      \"role\": \"assistant\",\n      \"content\": {{geminiReplayBlocks471}}\n    },\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"tool_result\",\n          \"tool_use_id\": \"{{geminiReplayID471}}\",\n          \"content\": \"OK\"\n        }\n      ]\n    }\n  ],\n  \"max_tokens\": 80\n}"
+            },
+            "url": "{{baseUrl}}/anthropic/v1/messages"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(pm.info.requestName, function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.json().content[0].text).to.equal('paired');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "471.10 gemini/gemini-3.7-flash /v1/responses unary pairs ID-less results in call order (gemini call ids)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.7-flash\",\n  \"stream\": false,\n  \"input\": \"mixed\"\n}"
+            },
+            "url": "{{baseUrl}}/v1/responses"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(pm.info.requestName, function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var items = pm.response.json().output;",
+                  "  var ids = items.filter(function (i) { return i.type === 'function_call'; }).map(function (i) { return i.call_id; });",
+                  "  var results = items.filter(function (i) { return i.type === 'function_call_output'; }).map(function (i) { return [i.call_id, i.output]; });",
+                  "  pm.expect(ids).to.eql(['lookup', 'lookup_2']);",
+                  "  pm.expect(results).to.eql([[ids[0], 'Paris'], [ids[1], 'Rome']]);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "471.11 gemini/gemini-3.7-flash /v1/responses streaming pairs ID-less results in call order (gemini call ids)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.7-flash\",\n  \"stream\": true,\n  \"input\": \"mixed\"\n}"
+            },
+            "url": "{{baseUrl}}/v1/responses"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(pm.info.requestName, function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var events = pm.response.text().split(/\\r?\\n/).filter(function (x) { return x.indexOf('data: {') === 0; }).map(function (x) { return JSON.parse(x.slice(6)); });",
+                  "  var items = events.filter(function (e) { return e.type === 'response.output_item.done'; }).map(function (e) { return e.item; });",
+                  "  var ids = items.filter(function (i) { return i.type === 'function_call'; }).map(function (i) { return i.call_id; });",
+                  "  var results = items.filter(function (i) { return i.type === 'function_call_output'; }).map(function (i) { return [i.call_id, i.output]; });",
+                  "  pm.expect(ids).to.eql(['lookup', 'lookup_2']);",
+                  "  pm.expect(results).to.eql([[ids[0], 'Paris'], [ids[1], 'Rome']]);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "471.12 gemini/gemini-3.7-flash /v1/responses unary bounds generated IDs on collision (gemini call ids)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.7-flash\",\n  \"stream\": false,\n  \"input\": \"long\"\n}"
+            },
+            "url": "{{baseUrl}}/v1/responses"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(pm.info.requestName, function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var items = pm.response.json().output;",
+                  "  var ids = items.filter(function (i) { return i.type === 'function_call'; }).map(function (i) { return i.call_id; });",
+                  "  var name = new Array(65).join('X');",
+                  "  pm.expect(ids).to.eql([name.slice(0, 62) + '_2', name]);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "471.13 gemini/gemini-3.7-flash /v1/responses streaming bounds generated IDs on collision (gemini call ids)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.7-flash\",\n  \"stream\": true,\n  \"input\": \"long\"\n}"
+            },
+            "url": "{{baseUrl}}/v1/responses"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(pm.info.requestName, function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var events = pm.response.text().split(/\\r?\\n/).filter(function (x) { return x.indexOf('data: {') === 0; }).map(function (x) { return JSON.parse(x.slice(6)); });",
+                  "  var items = events.filter(function (e) { return e.type === 'response.output_item.done'; }).map(function (e) { return e.item; });",
+                  "  var ids = items.filter(function (i) { return i.type === 'function_call'; }).map(function (i) { return i.call_id; });",
+                  "  var name = new Array(65).join('X');",
+                  "  pm.expect(ids).to.eql([name, name.slice(0, 62) + '_2']);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "471.14 gemini/gemini-3.7-flash /anthropic/v1/messages unary pairs ID-less results in call order (gemini call ids)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.7-flash\",\n  \"stream\": false,\n  \"max_tokens\": 512,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"mixed\"\n    }\n  ]\n}"
+            },
+            "url": "{{baseUrl}}/anthropic/v1/messages"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(pm.info.requestName, function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var items = pm.response.json().content;",
+                  "  var ids = items.filter(function (i) { return i.type === 'tool_use'; }).map(function (i) { return i.id; });",
+                  "  var results = items.filter(function (i) { return i.type === 'tool_result'; }).map(function (i) { return [i.tool_use_id, i.content]; });",
+                  "  pm.expect(ids).to.eql(['lookup', 'lookup_2']);",
+                  "  pm.expect(results).to.eql([[ids[0], 'Paris'], [ids[1], 'Rome']]);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "471.15 gemini/gemini-3.7-flash /anthropic/v1/messages unary bounds generated IDs on collision (gemini call ids)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.7-flash\",\n  \"stream\": false,\n  \"max_tokens\": 512,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"long\"\n    }\n  ]\n}"
+            },
+            "url": "{{baseUrl}}/anthropic/v1/messages"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(pm.info.requestName, function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var items = pm.response.json().content;",
+                  "  var ids = items.filter(function (i) { return i.type === 'tool_use'; }).map(function (i) { return i.id; });",
+                  "  var name = new Array(65).join('X');",
+                  "  pm.expect(ids).to.eql([name.slice(0, 62) + '_2', name]);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "471.16 gemini/gemini-3.7-flash /anthropic/v1/messages streaming bounds generated IDs on collision (gemini call ids)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.7-flash\",\n  \"stream\": true,\n  \"max_tokens\": 512,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"long\"\n    }\n  ]\n}"
+            },
+            "url": "{{baseUrl}}/anthropic/v1/messages"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(pm.info.requestName, function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var events = pm.response.text().split(/\\r?\\n/).filter(function (x) { return x.indexOf('data: {') === 0; }).map(function (x) { return JSON.parse(x.slice(6)); });",
+                  "  var items = events.filter(function (e) { return e.type === 'content_block_start'; }).map(function (e) { return e.content_block; });",
+                  "  var ids = items.filter(function (i) { return i.type === 'tool_use'; }).map(function (i) { return i.id; });",
+                  "  var name = new Array(65).join('X');",
+                  "  pm.expect(ids).to.eql([name, name.slice(0, 62) + '_2']);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "471.17 gemini/gemini-3.7-flash /v1/chat/completions unary bounds generated IDs on collision (gemini call ids)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.7-flash\",\n  \"stream\": false,\n  \"max_tokens\": 512,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"long\"\n    }\n  ]\n}"
+            },
+            "url": "{{baseUrl}}/v1/chat/completions"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(pm.info.requestName, function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var ids = pm.response.json().choices[0].message.tool_calls.map(function (c) { return c.id; });",
+                  "  var name = new Array(65).join('X');",
+                  "  pm.expect(ids).to.eql([name.slice(0, 62) + '_2', name]);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "471.18 gemini/gemini-3.7-flash /v1/chat/completions streaming bounds generated IDs on collision (gemini call ids)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.7-flash\",\n  \"stream\": true,\n  \"max_tokens\": 512,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"long\"\n    }\n  ]\n}"
+            },
+            "url": "{{baseUrl}}/v1/chat/completions"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(pm.info.requestName, function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var events = pm.response.text().split(/\\r?\\n/).filter(function (x) { return x.indexOf('data: {') === 0; }).map(function (x) { return JSON.parse(x.slice(6)); });",
+                  "  var ids = [];",
+                  "  events.forEach(function (e) {",
+                  "    e.choices.forEach(function (c) {",
+                  "      (c.delta.tool_calls || []).forEach(function (call) { if (call.id) ids.push(call.id); });",
+                  "    });",
+                  "  });",
+                  "  var name = new Array(65).join('X');",
+                  "  pm.expect(ids).to.eql([name, name.slice(0, 62) + '_2']);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

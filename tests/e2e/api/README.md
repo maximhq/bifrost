@@ -36,6 +36,45 @@ created by a case are deleted afterward. Missing fields, missing references, uns
 mismatched canaries, unexpected HTTP statuses, and failed cleanup fail the test.
 Use only the documented synthetic canary, never a real credential.
 
+## Gemini call IDs and signature replay
+
+Folder 471 uses a local Gemini fixture to force IDs that a live model rarely
+returns. The first call has no ID. A later chunk supplies an explicit ID equal
+to the first call's fallback. The tests replay results in reverse order and
+check which call receives each signature. They also check the Chat stream role
+and replay tool IDs containing punctuation through Anthropic Messages.
+
+Run the following commands from the repository root in three terminals.
+Start the fixture first.
+
+```sh
+node tests/e2e/api/runners/gemini-call-id-fixture.mjs
+```
+
+Start an isolated gateway using the dummy key and loopback endpoint.
+On a fresh checkout, the gateway needs at least one file in its embedded UI
+directory. The placeholder below lets it compile without building the UI.
+
+```sh
+fixture_dir=$(mktemp -d)
+cp tests/e2e/api/provider_config/gemini-call-id.config.json "$fixture_dir/config.json"
+mkdir -p transports/bifrost-http/ui
+touch transports/bifrost-http/ui/.tmp
+go run ./transports/bifrost-http -app-dir "$fixture_dir" -host 127.0.0.1 -port 18082
+```
+
+Run the entire folder in order so each replay uses its preceding response.
+The collection skips these requests unless the fixture flag is set.
+
+```sh
+newman run tests/e2e/api/collections/provider-harness.json \
+  --folder "471. Gemini tool call IDs and signature replay (gemini call ids)" \
+  --env-var baseUrl=http://127.0.0.1:18082 \
+  --env-var geminiCallIDFixture=1
+```
+
+Stop the fixture and gateway with Ctrl+C when finished.
+
 ## Azure streaming preamble fallback
 
 These two deterministic cases use a local SSE fixture and an isolated gateway.
