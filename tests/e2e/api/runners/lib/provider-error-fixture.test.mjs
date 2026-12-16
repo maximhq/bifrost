@@ -155,21 +155,24 @@ test("upstream-stall streams its first content chunk and then keeps the connecti
 });
 
 // readUntil reads a streamed fixture answer through the end of the event marker starts (its
-// terminating blank line), failing if the body ends first, so a silence check after it sees only
-// what the fixture sends after that whole event, however the transport splits it.
+// terminating blank line), failing if the body ends first. It returns that text and, separately,
+// whatever arrived after that blank line in the same reads (rest), so a caller can require the
+// fixture to send nothing more, however the transport splits it.
 async function readUntil(reader, marker) {
   const decoder = new TextDecoder();
   let text = "";
-  const complete = () => {
+  const end = () => {
     const at = text.indexOf(marker);
-    return at !== -1 && text.indexOf("\n\n", at) !== -1;
+    const blank = at === -1 ? -1 : text.indexOf("\n\n", at);
+    return blank === -1 ? -1 : blank + 2;
   };
-  while (!complete()) {
+  while (end() === -1) {
     const { value, done } = await reader.read();
     assert.equal(done, false, `the stream ended before ${marker}: ${text}`);
     text += decoder.decode(value, { stream: true });
   }
-  return text;
+  const at = end();
+  return { text: text.slice(0, at), rest: text.slice(at) };
 }
 
 test("upstream-responses-tool-stall streams one complete function call and then stays open before the response completes", async (t) => {
@@ -177,9 +180,10 @@ test("upstream-responses-tool-stall streams one complete function call and then 
   const res = await post({ model: "upstream-responses-tool-stall~t1", input: "hi", stream: true }, "/v1/responses");
   assert.equal(res.status, 200);
   const reader = res.body.getReader();
-  const text = await readUntil(reader, "event: response.output_item.done\n");
+  const { text, rest } = await readUntil(reader, "event: response.output_item.done\n");
   assert.ok(text.includes('"arguments":"{}"') && text.includes('"name":"list"'), text);
   assert.ok(!text.includes("response.completed"), text);
+  assert.equal(rest, "", "the fixture sent more after the function call");
   const next = await Promise.race([reader.read().then(() => "data"), new Promise((r) => setTimeout(() => r("silent"), 1500))]);
   assert.equal(next, "silent");
   await reader.cancel();
@@ -195,7 +199,8 @@ test("upstream-image-error streams a partial image and then an error event; upst
   assert.ok(body.includes('"code":"image_generation_failed"'), body);
   const stalled = await post({ model: "upstream-image-stall~t1", prompt: "a red square", stream: true }, "/v1/images/generations");
   const reader = stalled.body.getReader();
-  await readUntil(reader, "event: image_generation.partial_image\n");
+  const { rest } = await readUntil(reader, "event: image_generation.partial_image\n");
+  assert.equal(rest, "", "the fixture sent more after the partial image");
   const next = await Promise.race([reader.read().then(() => "data"), new Promise((r) => setTimeout(() => r("silent"), 1500))]);
   assert.equal(next, "silent");
   await reader.cancel();
