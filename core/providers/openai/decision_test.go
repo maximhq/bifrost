@@ -16,8 +16,8 @@ import (
 )
 
 // TestToOpenAIDecisionRequestSendsOnlyText pins how the Typesafe-only parts of
-// a normalized request reach OpenAI: a structured input, instruction, or
-// description becomes sorted JSON text, a predicate's criteria are folded into
+// a normalized request reach OpenAI: Go maps in the input, instructions, or
+// descriptions become sorted JSON text, a predicate's criteria are folded into
 // its instructions, and an unlabelled level is labelled by its index. Names,
 // boolean choices, and the safety identifier pass through.
 func TestToOpenAIDecisionRequestSendsOnlyText(t *testing.T) {

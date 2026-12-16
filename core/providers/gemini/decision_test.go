@@ -49,7 +49,7 @@ func geminiDecisionBody(t *testing.T, request *schemas.BifrostDecisionRequest) s
 }
 
 // TestToGeminiDecisionInput pins how each input becomes Gemini's input, which
-// has no messages: text as it is, structured input as sorted JSON text, one
+// has no messages: text as it is, Go maps as sorted JSON text, one
 // speaker's messages as their content alone (a string when there is no
 // media), and several speakers' messages with a role label each, media as
 // blocks in place, and tool items as JSON text.
@@ -63,7 +63,7 @@ func TestToGeminiDecisionInput(t *testing.T) {
 			input: schemas.DecisionInput{Text: schemas.Ptr("The mug arrived cracked.")},
 			want:  `"The mug arrived cracked."`,
 		},
-		"structured as sorted JSON text": {
+		"Go map as sorted JSON text": {
 			input: schemas.DecisionInput{Structured: map[string]any{"tier": "Gold", "order": map[string]any{"id": "8821"}}},
 			want:  `"{\"order\":{\"id\":\"8821\"},\"tier\":\"Gold\"}"`,
 		},

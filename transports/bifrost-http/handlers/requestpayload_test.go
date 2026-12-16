@@ -1208,7 +1208,10 @@ func TestDecisionMapFormStateRetainsOrderedCompactJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if openAIRequest.Input.Text == nil || *openAIRequest.Input.Text != `{"a":[1,2],"z":9007199254740992}` {
-		t.Fatalf("OpenAI prompt = %v, want the previous decoded and sorted JSON", openAIRequest.Input.Text)
+	if openAIRequest.Input.Text == nil {
+		t.Fatal("missing OpenAI prompt")
+	}
+	if got := *openAIRequest.Input.Text; got != want {
+		t.Fatalf("OpenAI prompt = %s, want %s", got, want)
 	}
 }
