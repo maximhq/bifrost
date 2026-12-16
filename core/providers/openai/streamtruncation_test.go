@@ -3253,3 +3253,61 @@ func TestChatStreamWaitForUsageWaitsForEveryChoiceBeforeTrailingUsage(t *testing
 		t.Errorf("total_tokens = %d, want the trailing 1100 (usage after only one choice finished ended the wait)", got)
 	}
 }
+
+func TestHandleOpenAIChatCompletion_PreservesTopLevelProvider(t *testing.T) {
+	const wantProvider = "Claude Platform on AWS"
+
+	t.Run("non-streamed", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"gen-1","object":"chat.completion","created":1700000000,"model":"anthropic/claude-haiku-5.5","provider":"Claude Platform on AWS","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}`)
+		}))
+		defer srv.Close()
+
+		ctx := newStreamTestContext()
+		client := &fasthttp.Client{}
+		resp, bifrostErr := HandleOpenAIChatCompletionRequest(
+			ctx, client, srv.URL, basicChatRequest(), BearerAuthHeader(testKey()), nil,
+			false, false, schemas.OpenRouter, nil, nil, nil, testNoopLogger{},
+		)
+		if bifrostErr != nil {
+			t.Fatalf("HandleOpenAIChatCompletionRequest failed: %v", bifrostErr)
+		}
+		if resp.Provider == nil || *resp.Provider != wantProvider {
+			t.Fatalf("resp.Provider = %v, want %q", resp.Provider, wantProvider)
+		}
+	})
+
+	t.Run("streamed", func(t *testing.T) {
+		server := completeSSEServer(t,
+			`data: {"id":"gen-2","object":"chat.completion.chunk","created":1700000000,"model":"anthropic/claude-haiku-5.5","provider":"Claude Platform on AWS","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]}`+"\n\n"+
+				`data: {"id":"gen-2","object":"chat.completion.chunk","created":1700000000,"model":"anthropic/claude-haiku-5.5","provider":"Claude Platform on AWS","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}`+"\n\n"+
+				"data: [DONE]\n\n",
+		)
+		defer server.Close()
+
+		ctx := newStreamTestContext()
+		client, _ := newOpenAITestStreamingClient(8)
+		stream, bifrostErr := HandleOpenAIChatCompletionStreaming(
+			ctx, client, server.URL, basicChatRequest(), BearerAuthHeader(testKey()), nil, 30,
+			false, false, schemas.OpenRouter, passthroughPostHook,
+			nil, nil, nil, nil, nil, nil, testNoopLogger{}, nil,
+		)
+		if bifrostErr != nil {
+			t.Fatalf("HandleOpenAIChatCompletionStreaming failed: %v", bifrostErr)
+		}
+		chunks := collectChunks(t, stream)
+		if len(chunks) < 2 {
+			t.Fatalf("expected at least 2 chunks, got %d", len(chunks))
+		}
+		for i, c := range chunks {
+			if c.BifrostChatResponse == nil || c.BifrostChatResponse.Provider == nil || *c.BifrostChatResponse.Provider != wantProvider {
+				var got any
+				if c.BifrostChatResponse != nil && c.BifrostChatResponse.Provider != nil {
+					got = *c.BifrostChatResponse.Provider
+				}
+				t.Fatalf("chunk %d Provider = %v, want %q", i, got, wantProvider)
+			}
+		}
+	})
+}
