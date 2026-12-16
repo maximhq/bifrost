@@ -4400,21 +4400,21 @@ const ADM25 = folder("ADM-25 Callback plus complete activates a shared OAuth cli
   restoreConfig("ADM-25"),
 ]);
 
-const ADM91 = folder("ADM-91 A shared OAuth completion the MCP server refuses saves nothing", `Setup: dashboard auth on, admin credentials; ${OAUTH_SERVER_TEXT} (adm91); as ADM-25: create the OAuth client and consent; then adm91 refuses connections on its MCP endpoint, its authorization server still answering; later it accepts them again.`, [
-  ...allowlistOn("ADM-91"),
-  ...asServer("ADM-91", "adm91"),
-  createOAuth("ADM-91", "setup: create the OAuth client", oauthBody("adm91-c", "adm91", "adm91"), "adm91"),
-  consentAs("ADM-91", "follow authorize_url", "adm91", null),
-  followCallback("ADM-91", "the callback", "adm91", callbackSuccess()),
-  mockPost("ADM-91", "adm91", "faults", "setup: adm91 refuses connections", { faults: { refuse: true } }),
-  completeOAuth("ADM-91", "complete while adm91 refuses", "adm91", [A.status(422), A.msgStartsWith("The MCP server refused the connection with the new OAuth credentials, so nothing was saved: ")]),
-  notListed("ADM-91", "adm91-c"),
-  oauthStatus("ADM-91", "the sign-in is still authorized, for another attempt", "adm91", "", [statusIs("authorized")]),
-  mockPost("ADM-91", "adm91", "faults/clear", "adm91 accepts connections again"),
-  completeOAuth("ADM-91", "complete again", "adm91", [A.status(200), A.jsonMessage("MCP client connected successfully with OAuth")]),
-  getClient("ADM-91", "adm91-c", "the client is healthy", [clientState("healthy")]),
-  deleteClient("ADM-91", "adm91-c"),
-  restoreConfig("ADM-91"),
+const ADM95 = folder("ADM-95 A shared OAuth completion the MCP server refuses saves nothing", `Setup: dashboard auth on, admin credentials; ${OAUTH_SERVER_TEXT} (adm95); as ADM-25: create the OAuth client and consent; then adm95 refuses connections on its MCP endpoint, its authorization server still answering; later it accepts them again.`, [
+  ...allowlistOn("ADM-95"),
+  ...asServer("ADM-95", "adm95"),
+  createOAuth("ADM-95", "setup: create the OAuth client", oauthBody("adm95-c", "adm95", "adm95"), "adm95"),
+  consentAs("ADM-95", "follow authorize_url", "adm95", null),
+  followCallback("ADM-95", "the callback", "adm95", callbackSuccess()),
+  mockPost("ADM-95", "adm95", "faults", "setup: adm95 refuses connections", { faults: { refuse: true } }),
+  completeOAuth("ADM-95", "complete while adm95 refuses", "adm95", [A.status(422), A.msgStartsWith("The MCP server refused the connection with the new OAuth credentials, so nothing was saved: ")]),
+  notListed("ADM-95", "adm95-c"),
+  oauthStatus("ADM-95", "the sign-in is still authorized, for another attempt", "adm95", "", [statusIs("authorized")]),
+  mockPost("ADM-95", "adm95", "faults/clear", "adm95 accepts connections again"),
+  completeOAuth("ADM-95", "complete again", "adm95", [A.status(200), A.jsonMessage("MCP client connected successfully with OAuth")]),
+  getClient("ADM-95", "adm95-c", "the client is healthy", [clientState("healthy")]),
+  deleteClient("ADM-95", "adm95-c"),
+  restoreConfig("ADM-95"),
 ]);
 
 const ADM29 = folder("ADM-29 OAuth name and slug conflicts appear at create", `Setup: dashboard auth on, admin credentials; a client named taken_name (HTTP, auth none, on fleet server alpha); ${OAUTH_SERVER_TEXT} (adm29); OAuth creates on it named taken_name, then named adm29_o with endpoint_slug taken-name, then named adm29_o with endpoint_slug adm29-custom, which is consented and completed.`, [
@@ -5671,6 +5671,27 @@ const INF12 = folder("INF-12 Claude Code and Codex dedupe", `Setup: ${ALPHA_GREE
     toolsAre(1, ["mcp__bifrost__alpha_get_time", "alpha-add", "alpha-echo", "alpha-greet"]),
   ]),
   deleteClient("INF-12", "inf-12-alpha"),
+]);
+
+// INF-86 is INF-12 on the native routes: the transport sets the caller's User-Agent on /v1 as on the
+// integration routes, so the duplicate check knows Claude Code and Codex there too.
+const INF86_CLAUDE_UA = [{ key: "User-Agent", value: "claude-cli/2.0.14 (external, cli)" }];
+const INF86_CODEX_UA = [{ key: "User-Agent", value: "codex-tui/0.5.0" }];
+const INF86 = folder("INF-86 Claude Code and Codex dedupe on the /v1 routes", `Setup: ${ALPHA_GREET_LLM}; alpha also serves get-time; on /v1/chat/completions, user agent "claude-cli/2.0.14 (external, cli)" sending mcp__bifrost__alpha-echo, then user agent "codex-tui/0.5.0" sending mcp__bifrost__alpha_get_time; on /v1/responses, the Claude Code request again; then user agent "bifrost-harness/1.0" sending mcp__bifrost__alpha-echo on /v1/chat/completions.`, [
+  ...freshServer("INF-86", "alpha", ["echo", "add", "greet", "get-time"]),
+  alphaClient("INF-86"),
+  llmScript("INF-86", "inf86", TEXT_OK),
+  infChat("INF-86", "Claude Code chat request", "inf86", [A.status(200)], { headers: INF86_CLAUDE_UA, body: { tools: [ccTool("mcp__bifrost__alpha-echo")] } }),
+  infChat("INF-86", "Codex chat request", "inf86", [A.status(200)], { headers: INF86_CODEX_UA, body: { tools: [ccTool("mcp__bifrost__alpha_get_time")] } }),
+  infResponses("INF-86", "Claude Code Responses request", "inf86", [A.status(200)], { headers: INF86_CLAUDE_UA, body: { tools: [{ type: "function", name: "mcp__bifrost__alpha-echo", parameters: { type: "object", properties: {} } }] } }),
+  infChat("INF-86", "chat request from another client", "inf86", [A.status(200)], { headers: [{ key: "User-Agent", value: "bifrost-harness/1.0" }], body: { tools: [ccTool("mcp__bifrost__alpha-echo")] } }),
+  llmCaptured("INF-86", "Claude Code and Codex get no duplicate; another client gets every alpha tool", "inf86", [reqCount(4),
+    toolsAre(0, ["mcp__bifrost__alpha-echo", "alpha-add", "alpha-get-time", "alpha-greet"]),
+    toolsAre(1, ["mcp__bifrost__alpha_get_time", "alpha-add", "alpha-echo", "alpha-greet"]),
+    toolsAre(2, ["mcp__bifrost__alpha-echo", "alpha-add", "alpha-get-time", "alpha-greet"]),
+    toolsAre(3, ["mcp__bifrost__alpha-echo", "alpha-add", "alpha-echo", "alpha-get-time", "alpha-greet"]),
+  ]),
+  deleteClient("INF-86", "inf-86-alpha"),
 ]);
 
 const INF14 = folder("INF-14 Auto-inject off", `Setup: ${ALPHA_GREET_LLM}; alpha has instructions; mcp_disable_auto_tool_inject true.`, [
@@ -15330,14 +15351,14 @@ const collection = {
     { key: "admin_auth_header", value: "" },
   ],
   item: [
-    section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91, ADM92, ADM93, ADM94]),
+    section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91, ADM92, ADM93, ADM94, ADM95]),
     section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76, AUTH77]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, EP87, EP88, EP89, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET36, SET37, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39, GOV40]),
-    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85]),
+    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85, INF86]),
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37, LIB38]),
     section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49, LOG50]),
     section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),
