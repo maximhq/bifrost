@@ -324,6 +324,11 @@ export const DefaultCloudflareKeyConfig: CloudflareKeyConfig = {
 	account_id: { value: "", ref: "" },
 } as const satisfies Required<CloudflareKeyConfig>;
 
+// CoreWeaveForgeKeyConfig matching Go's schemas.CoreWeaveForgeKeyConfig
+export interface CoreWeaveForgeKeyConfig {
+	project?: string;
+}
+
 // DatabricksKeyConfig matching Go's schemas.DatabricksKeyConfig
 export interface DatabricksKeyConfig {
 	workspace_url: SecretVar;
@@ -484,6 +489,7 @@ export interface ModelProviderKey {
 	sgl_key_config?: SGLKeyConfig;
 	databricks_key_config?: DatabricksKeyConfig;
 	cloudflare_key_config?: CloudflareKeyConfig;
+	coreweave_forge_key_config?: CoreWeaveForgeKeyConfig;
 	oauth_key_config?: OAuthKeyConfig;
 	anthropic_key_config?: AnthropicKeyConfig;
 	config_hash?: string; // Present when config is synced from config.json

@@ -3,7 +3,6 @@
 package lib
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -1212,13 +1211,10 @@ func (c *Config) ConfigDir() string {
 	return filepath.Dir(c.configPath)
 }
 
-// refuseRemovedRoutingConfig refuses a config.json (data, read from configPath) that still
-// declares what v3.0.0 removed: governance.routing_rules and governance.complexity_analyzer_config,
-// which became model routers, and tier_boundaries on a model_routers entry, which no classifier
-// read. The error names what the file declares and the migration command that updates it; it adds
-// that model routers need a config store when the file turns its store off. An empty routing_rules
-// list and a null complexity_analyzer_config or tier_boundaries declare nothing and are cleared.
-func refuseRemovedRoutingConfig(data []byte, configData *ConfigData, configPath string) error {
+// validateRoutingConfig checks for settings removed in v3 before any store
+// is opened. The decoded file also retains fields absent from ConfigData,
+// including Enterprise roles and the removed router tier boundaries.
+func validateRoutingConfig(file map[string]any, configData *ConfigData, configPath string) error {
 	if configData == nil {
 		return nil
 	}
@@ -1235,9 +1231,37 @@ func refuseRemovedRoutingConfig(data []byte, configData *ConfigData, configPath 
 		configData.Governance.RoutingRules = nil
 		configData.Governance.ComplexityAnalyzerConfig = nil
 	}
-	tierRouters, err := modelRoutersSettingTierBoundaries(data)
-	if err != nil {
-		return err
+	// A file sync would otherwise discard a role's legacy access scope.
+	governance, _ := file["governance"].(map[string]any)
+	roles, _ := governance["roles"].([]any)
+	for i, value := range roles {
+		role, _ := value.(map[string]any)
+		scopes, _ := role["entity_dac"].(map[string]any)
+		_, legacy := scopes["RoutingRules"]
+		permissions, _ := role["permissions"].([]any)
+		for _, entry := range permissions {
+			permission, _ := entry.(map[string]any)
+			if permission["resource"] == "RoutingRules" {
+				legacy = true
+				break
+			}
+		}
+		if legacy {
+			removed = append(removed, fmt.Sprintf("RoutingRules in governance.roles[%d]", i))
+		}
+	}
+	routers, _ := file["model_routers"].([]any)
+	var tierRouters []string
+	for i, value := range routers {
+		router, _ := value.(map[string]any)
+		if router["tier_boundaries"] == nil {
+			continue
+		}
+		if id, _ := router["id"].(string); id != "" {
+			tierRouters = append(tierRouters, strconv.Quote(id))
+		} else {
+			tierRouters = append(tierRouters, fmt.Sprintf("model_routers[%d]", i))
+		}
 	}
 	switch len(tierRouters) {
 	case 0:
@@ -1262,32 +1286,6 @@ func refuseRemovedRoutingConfig(data []byte, configData *ConfigData, configPath 
 	}
 	return fmt.Errorf("config.json declares %s, which v3.0.0 removed%s. To update config.json, run: npx @maximhq/bifrost-migration-cli routers --config %s",
 		declared, moved, shellArg(configPath))
-}
-
-// modelRoutersSettingTierBoundaries lists the model_routers entries in config.json (data) that set
-// tier_boundaries to anything but null, each named by its quoted id, or by its position when it has
-// none.
-func modelRoutersSettingTierBoundaries(data []byte) ([]string, error) {
-	var file struct {
-		ModelRouters []map[string]json.RawMessage `json:"model_routers"`
-	}
-	if err := json.Unmarshal(data, &file); err != nil {
-		return nil, fmt.Errorf("failed to read model_routers: %w", err)
-	}
-	var named []string
-	for i, entry := range file.ModelRouters {
-		value, ok := entry["tier_boundaries"]
-		if !ok || string(bytes.TrimSpace(value)) == "null" {
-			continue
-		}
-		var id string
-		if raw, ok := entry["id"]; ok && json.Unmarshal(raw, &id) == nil && id != "" {
-			named = append(named, strconv.Quote(id))
-		} else {
-			named = append(named, fmt.Sprintf("model_routers[%d]", i))
-		}
-	}
-	return named, nil
 }
 
 // shellArg is s as one POSIX shell argument: as it is when the shell would read it unchanged, and
@@ -1331,11 +1329,11 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 		logger.Info("config file not found at path: %s, initializing with default values", absConfigFilePath)
 	} else {
 		// Schema warning check
-		var schema map[string]any
-		if err := json.Unmarshal(data, &schema); err != nil {
+		var rawConfig map[string]any
+		if err := json.Unmarshal(data, &rawConfig); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal schema: %w", err)
 		}
-		if schemaURL, ok := schema["$schema"].(string); !ok || strings.TrimSpace(schemaURL) == "" {
+		if schemaURL, ok := rawConfig["$schema"].(string); !ok || strings.TrimSpace(schemaURL) == "" {
 			yellowColor := "\033[33m"
 			resetColor := "\033[0m"
 			message := fmt.Sprintf("config file %s does not include a \"$schema\" location. Set it to %q or your mirrored schema location to enable IDE validation.", absConfigFilePath, DefaultConfigSchemaURL)
@@ -1385,7 +1383,7 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 			logger.Info("config version 1 detected, applying v1.4.x compatibility semantics (empty arrays = allow all)")
 			applyV1Compat(&configData)
 		}
-		if err := refuseRemovedRoutingConfig(data, &configData, absConfigFilePath); err != nil {
+		if err := validateRoutingConfig(rawConfig, &configData, absConfigFilePath); err != nil {
 			return nil, err
 		}
 	}
@@ -2578,30 +2576,31 @@ func mergeProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbKeys 
 			} else {
 				// No stored hash (legacy) - fall back to generating fresh hash
 				dbKeyHash, err := configstore.GenerateKeyHash(schemas.Key{
-					Name:                   dbKey.Name,
-					Value:                  dbKey.Value,
-					Models:                 dbKey.Models,
-					BlacklistedModels:      dbKey.BlacklistedModels,
-					Weight:                 dbKey.Weight,
-					AzureKeyConfig:         dbKey.AzureKeyConfig,
-					VertexKeyConfig:        dbKey.VertexKeyConfig,
-					BedrockKeyConfig:       dbKey.BedrockKeyConfig,
-					BedrockMantleKeyConfig: dbKey.BedrockMantleKeyConfig,
-					SageMakerKeyConfig:     dbKey.SageMakerKeyConfig,
-					ReplicateKeyConfig:     dbKey.ReplicateKeyConfig,
-					Aliases:                dbKey.Aliases,
-					VLLMKeyConfig:          dbKey.VLLMKeyConfig,
-					OllamaKeyConfig:        dbKey.OllamaKeyConfig,
-					SGLKeyConfig:           dbKey.SGLKeyConfig,
-					DatabricksKeyConfig:    dbKey.DatabricksKeyConfig,
-					CloudflareKeyConfig:    dbKey.CloudflareKeyConfig,
-					AnthropicKeyConfig:     dbKey.AnthropicKeyConfig,
-					OAuthKeyConfig:         dbKey.OAuthKeyConfig,
-					Enabled:                dbKey.Enabled,
-					UseForBatchAPI:         dbKey.UseForBatchAPI,
-					UseAnthropicEndpoints:  dbKey.UseAnthropicEndpoints,
-					DisableContentLogging:  dbKey.DisableContentLogging,
-					ServiceTier:            dbKey.ServiceTier,
+					Name:                    dbKey.Name,
+					Value:                   dbKey.Value,
+					Models:                  dbKey.Models,
+					BlacklistedModels:       dbKey.BlacklistedModels,
+					Weight:                  dbKey.Weight,
+					AzureKeyConfig:          dbKey.AzureKeyConfig,
+					VertexKeyConfig:         dbKey.VertexKeyConfig,
+					BedrockKeyConfig:        dbKey.BedrockKeyConfig,
+					BedrockMantleKeyConfig:  dbKey.BedrockMantleKeyConfig,
+					SageMakerKeyConfig:      dbKey.SageMakerKeyConfig,
+					ReplicateKeyConfig:      dbKey.ReplicateKeyConfig,
+					Aliases:                 dbKey.Aliases,
+					VLLMKeyConfig:           dbKey.VLLMKeyConfig,
+					OllamaKeyConfig:         dbKey.OllamaKeyConfig,
+					SGLKeyConfig:            dbKey.SGLKeyConfig,
+					DatabricksKeyConfig:     dbKey.DatabricksKeyConfig,
+					CloudflareKeyConfig:     dbKey.CloudflareKeyConfig,
+					CoreWeaveForgeKeyConfig: dbKey.CoreWeaveForgeKeyConfig,
+					AnthropicKeyConfig:      dbKey.AnthropicKeyConfig,
+					OAuthKeyConfig:          dbKey.OAuthKeyConfig,
+					Enabled:                 dbKey.Enabled,
+					UseForBatchAPI:          dbKey.UseForBatchAPI,
+					UseAnthropicEndpoints:   dbKey.UseAnthropicEndpoints,
+					DisableContentLogging:   dbKey.DisableContentLogging,
+					ServiceTier:             dbKey.ServiceTier,
 				})
 				if err != nil {
 					logger.Warn("failed to generate key hash for db key %s (%s): %v, falling back to name comparison", dbKey.Name, provider, err)
@@ -2674,30 +2673,31 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 			} else {
 				// No stored hash (legacy) - fall back to generating fresh hash for comparison
 				dbKeyHash, err := configstore.GenerateKeyHash(schemas.Key{
-					Name:                   dbKey.Name,
-					Value:                  dbKey.Value,
-					Models:                 dbKey.Models,
-					BlacklistedModels:      dbKey.BlacklistedModels,
-					Weight:                 dbKey.Weight,
-					AzureKeyConfig:         dbKey.AzureKeyConfig,
-					VertexKeyConfig:        dbKey.VertexKeyConfig,
-					BedrockKeyConfig:       dbKey.BedrockKeyConfig,
-					BedrockMantleKeyConfig: dbKey.BedrockMantleKeyConfig,
-					SageMakerKeyConfig:     dbKey.SageMakerKeyConfig,
-					ReplicateKeyConfig:     dbKey.ReplicateKeyConfig,
-					Aliases:                dbKey.Aliases,
-					VLLMKeyConfig:          dbKey.VLLMKeyConfig,
-					OllamaKeyConfig:        dbKey.OllamaKeyConfig,
-					SGLKeyConfig:           dbKey.SGLKeyConfig,
-					DatabricksKeyConfig:    dbKey.DatabricksKeyConfig,
-					CloudflareKeyConfig:    dbKey.CloudflareKeyConfig,
-					AnthropicKeyConfig:     dbKey.AnthropicKeyConfig,
-					OAuthKeyConfig:         dbKey.OAuthKeyConfig,
-					Enabled:                dbKey.Enabled,
-					UseForBatchAPI:         dbKey.UseForBatchAPI,
-					UseAnthropicEndpoints:  dbKey.UseAnthropicEndpoints,
-					DisableContentLogging:  dbKey.DisableContentLogging,
-					ServiceTier:            dbKey.ServiceTier,
+					Name:                    dbKey.Name,
+					Value:                   dbKey.Value,
+					Models:                  dbKey.Models,
+					BlacklistedModels:       dbKey.BlacklistedModels,
+					Weight:                  dbKey.Weight,
+					AzureKeyConfig:          dbKey.AzureKeyConfig,
+					VertexKeyConfig:         dbKey.VertexKeyConfig,
+					BedrockKeyConfig:        dbKey.BedrockKeyConfig,
+					BedrockMantleKeyConfig:  dbKey.BedrockMantleKeyConfig,
+					SageMakerKeyConfig:      dbKey.SageMakerKeyConfig,
+					ReplicateKeyConfig:      dbKey.ReplicateKeyConfig,
+					Aliases:                 dbKey.Aliases,
+					VLLMKeyConfig:           dbKey.VLLMKeyConfig,
+					OllamaKeyConfig:         dbKey.OllamaKeyConfig,
+					SGLKeyConfig:            dbKey.SGLKeyConfig,
+					DatabricksKeyConfig:     dbKey.DatabricksKeyConfig,
+					CloudflareKeyConfig:     dbKey.CloudflareKeyConfig,
+					CoreWeaveForgeKeyConfig: dbKey.CoreWeaveForgeKeyConfig,
+					AnthropicKeyConfig:      dbKey.AnthropicKeyConfig,
+					OAuthKeyConfig:          dbKey.OAuthKeyConfig,
+					Enabled:                 dbKey.Enabled,
+					UseForBatchAPI:          dbKey.UseForBatchAPI,
+					UseAnthropicEndpoints:   dbKey.UseAnthropicEndpoints,
+					DisableContentLogging:   dbKey.DisableContentLogging,
+					ServiceTier:             dbKey.ServiceTier,
 				})
 				if err != nil {
 					logger.Warn("failed to generate key hash for db key %s (%s): %v", dbKey.Name, provider, err)
@@ -7366,32 +7366,32 @@ func ResolveFrameworkPricingConfig(
 	}
 
 	return &configstoreTables.TableFrameworkConfig{
-			ID:                     configID,
-			PricingURL:             resolvedPricingURL,
-			PricingSyncInterval:    resolvedSyncSeconds,
-			ModelParametersURL:     resolvedModelParametersURL,
-			MCPLibraryURL:          resolvedMCPLibraryURL,
-			MCPLibrarySyncInterval: resolvedMCPLibrarySyncInterval,
-			LiveModelsSyncInterval: resolvedLiveModelsSyncInterval,
-			OpenAPIURL:             resolvedOpenAPIURL,
-			ConfigHash:             persistedHash,
+		ID:                     configID,
+		PricingURL:             resolvedPricingURL,
+		PricingSyncInterval:    resolvedSyncSeconds,
+		ModelParametersURL:     resolvedModelParametersURL,
+		MCPLibraryURL:          resolvedMCPLibraryURL,
+		MCPLibrarySyncInterval: resolvedMCPLibrarySyncInterval,
+		LiveModelsSyncInterval: resolvedLiveModelsSyncInterval,
+		OpenAPIURL:             resolvedOpenAPIURL,
+		ConfigHash:             persistedHash,
 
-			PricingURLPublicOnly:         pricingURLPublicOnly,
-			ModelParametersURLPublicOnly: modelParametersURLPublicOnly,
-			MCPLibraryURLPublicOnly:      mcpLibraryURLPublicOnly,
-		}, &modelcatalog.Config{
-			PricingURL:             resolvedPricingURL,
-			PricingSyncInterval:    resolvedSyncSeconds,
-			ModelParametersURL:     resolvedModelParametersURL,
-			MCPLibraryURL:          resolvedMCPLibraryURL,
-			MCPLibrarySyncInterval: resolvedMCPLibrarySyncInterval,
-			LiveModelsSyncInterval: resolvedLiveModelsSyncInterval,
-			OpenAPIURL:             resolvedOpenAPIURL,
+		PricingURLPublicOnly:         pricingURLPublicOnly,
+		ModelParametersURLPublicOnly: modelParametersURLPublicOnly,
+		MCPLibraryURLPublicOnly:      mcpLibraryURLPublicOnly,
+	}, &modelcatalog.Config{
+		PricingURL:             resolvedPricingURL,
+		PricingSyncInterval:    resolvedSyncSeconds,
+		ModelParametersURL:     resolvedModelParametersURL,
+		MCPLibraryURL:          resolvedMCPLibraryURL,
+		MCPLibrarySyncInterval: resolvedMCPLibrarySyncInterval,
+		LiveModelsSyncInterval: resolvedLiveModelsSyncInterval,
+		OpenAPIURL:             resolvedOpenAPIURL,
 
-			PricingURLPublicOnly:         pricingURLPublicOnly,
-			ModelParametersURLPublicOnly: modelParametersURLPublicOnly,
-			MCPLibraryURLPublicOnly:      mcpLibraryURLPublicOnly,
-		}, needsDBUpdate
+		PricingURLPublicOnly:         pricingURLPublicOnly,
+		ModelParametersURLPublicOnly: modelParametersURLPublicOnly,
+		MCPLibraryURLPublicOnly:      mcpLibraryURLPublicOnly,
+	}, needsDBUpdate
 }
 
 // nonEmptyOpenAPIURL is the stored form of an openapi_url: nil for the build's

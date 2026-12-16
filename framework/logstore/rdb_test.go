@@ -20,7 +20,7 @@ import (
 // took it, that a list row names it, and that a router filter keeps the hourly
 // view's aggregates, which carry the router.
 func TestModelRoutingColumnsFilter(t *testing.T) {
-	store, _ := newFanoutTestStore(t)
+	store, db := newFanoutTestStore(t)
 	ctx := context.Background()
 	base := time.Date(2026, 9, 20, 12, 0, 0, 0, time.UTC)
 	row := func(id, router, routerName, tier string) {
@@ -93,6 +93,33 @@ func TestModelRoutingColumnsFilter(t *testing.T) {
 		tierCounts[entry.ID] = entry.TotalRequests
 	}
 	assert.Equal(t, map[string]int64{"SIMPLE": 1, "COMPLEX": 1}, tierCounts, "another router's tiers are not counted")
+
+	// The same logged IDs can appear in another dimension. Neither its SQL
+	// nor its rows change, even with the router mapping on the context.
+	groups := make(RouterRankingGroups)
+	groups.Add("support", []string{"support", "general"})
+	groups.Add("SIMPLE", []string{"SIMPLE", "COMPLEX"})
+	grouped := WithRouterRankingGroups(ctx, groups)
+	capture := hfCaptureQueries(t, db)
+	for _, dim := range []RankingDimension{RankingDimensionModelRouter, RankingDimensionComplexityTier} {
+		offset := len(capture.snapshot())
+		plain, err := store.GetDimensionRankings(ctx, filters, dim)
+		require.NoError(t, err)
+		baseline := capture.snapshot()[offset:]
+		require.Len(t, baseline, 2, "one grouped read per period")
+		got, err := store.GetDimensionRankings(grouped, filters, dim)
+		require.NoError(t, err)
+		queries := capture.snapshot()[offset+len(baseline):]
+		require.Len(t, queries, len(baseline))
+		if dim == RankingDimensionModelRouter {
+			require.Len(t, got.Rankings, 1)
+			require.EqualValues(t, 3, got.Rankings[0].TotalRequests)
+			require.False(t, got.Rankings[0].Trend.HasPreviousPeriod)
+		} else {
+			require.Equal(t, plain, got)
+			require.Equal(t, baseline, queries)
+		}
+	}
 }
 
 // TestModelRouterReadsLogsFromBeforeRouters pins how a log written before model routers replaced
@@ -282,6 +309,8 @@ func TestModelRouterRankingReadsTheHourlyView(t *testing.T) {
 	insert("req-1003", "eu-azure", "EU to Azure", "support", "Support desk")
 	insert("req-2001", "", "", "tier-simple", "Simple tier")
 	insert("req-2002", "", "", "tier-simple", "Simple tier")
+	at = now.Add(-72 * time.Hour)
+	insert("previous-only", "tier-medium", "Medium tier", "", "")
 	refreshTestMatViews(t, db)
 	store.matViewsReady.Store(true)
 	require.NoError(t, db.Exec("DELETE FROM logs").Error)
@@ -297,6 +326,26 @@ func TestModelRouterRankingReadsTheHourlyView(t *testing.T) {
 	}
 	assert.Equal(t, map[string]int64{"tier-simple": 2, "eu-azure": 1, "support": 1}, counts)
 	assert.Equal(t, map[string]string{"tier-simple": "Simple tier", "eu-azure": "EU to Azure", "support": "Support desk"}, names)
+
+	filters.ModelRouterIDs = []string{"tier-simple"}
+	filters.RoutingRuleIDs = []string{"tier-simple", "tier-medium"}
+	capture := hfCaptureQueries(t, db)
+	baseline, err := store.GetDimensionRankings(ctx, filters, RankingDimensionModelRouter)
+	require.NoError(t, err)
+	require.Len(t, baseline.Rankings, 1)
+	require.False(t, baseline.Rankings[0].Trend.HasPreviousPeriod)
+	queries := capture.snapshot()
+	require.Len(t, queries, 3, "two hourly aggregates and one name lookup")
+	groups := make(RouterRankingGroups)
+	groups.Add("tier-simple", filters.RoutingRuleIDs)
+	ranked, err := store.GetDimensionRankings(WithRouterRankingGroups(ctx, groups), filters, RankingDimensionModelRouter)
+	require.NoError(t, err)
+	require.Len(t, ranked.Rankings, 1)
+	require.Equal(t, 100.0, ranked.Rankings[0].Trend.RequestsTrend, "two now, one on a different rule before")
+	require.Equal(t, queries, capture.snapshot()[len(queries):], "merging uses exactly the same queries")
+	for _, q := range queries {
+		require.Contains(t, q.sql, "mv_", "the ranking and name lookup must stay on views")
+	}
 }
 
 // seedExpiredLogs inserts total rows where every keepEvery-th is fresh and the

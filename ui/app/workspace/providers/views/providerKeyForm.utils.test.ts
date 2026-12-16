@@ -144,6 +144,23 @@ describe("applyAuthMethod", () => {
 		const out = applyAuthMethod({ name: "k", value: { value: "sk" } }, true);
 		expect(out).toEqual({ name: "k", value: { value: "sk" } });
 	});
+
+	it("sends the trimmed CoreWeave Forge project", () => {
+		const out = applyAuthMethod({ name: "k", value: { value: "sk" }, coreweave_forge_key_config: { project: " team/proj " } }, true);
+		expect(out.coreweave_forge_key_config).toEqual({ project: "team/proj" });
+	});
+
+	it("clears a CoreWeave Forge project with an explicit null when editing", () => {
+		const blank = applyAuthMethod({ name: "k", value: { value: "sk" }, coreweave_forge_key_config: { project: "  " } }, true);
+		expect(blank.coreweave_forge_key_config).toBeNull();
+		const unset = applyAuthMethod({ name: "k", value: { value: "sk" }, coreweave_forge_key_config: undefined }, true);
+		expect(unset.coreweave_forge_key_config).toBeNull();
+	});
+
+	it("omits an empty CoreWeave Forge project on create", () => {
+		const out = applyAuthMethod({ name: "k", value: { value: "sk" }, coreweave_forge_key_config: undefined }, false);
+		expect("coreweave_forge_key_config" in out).toBe(false);
+	});
 });
 // Every auth tab that does not use the static key has the same problem the OAuth tab solves
 // above: the update API keeps an omitted value, so the tab switch has to send an explicit empty

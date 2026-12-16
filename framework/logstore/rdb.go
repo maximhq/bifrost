@@ -4086,6 +4086,7 @@ func (s *RDBLogStore) GetDimensionRankings(ctx context.Context, filters SearchFi
 		}
 	}
 
+	groups := routerGroupsFor(ctx, dimension)
 	prevMap := make(map[string]DimensionRankingEntry)
 	if filters.StartTime != nil && filters.EndTime != nil {
 		duration := filters.EndTime.Sub(*filters.StartTime)
@@ -4110,6 +4111,11 @@ func (s *RDBLogStore) GetDimensionRankings(ctx context.Context, filters SearchFi
 			ids := make([]string, len(currentResults))
 			for i, r := range currentResults {
 				ids[i] = r.ID
+			}
+			if len(groups) > 0 {
+				ids = groups.previousIDs(ids)
+				// The additional rule IDs must obey the same visibility ceiling.
+				prevQuery = applyDimensionCeiling(ctx, prevQuery, src, idCol)
 			}
 			// One bind for the whole list: in export mode (no ranking limit)
 			// the list can exceed the per-statement parameter limit.
@@ -4201,7 +4207,7 @@ func (s *RDBLogStore) GetDimensionRankings(ctx context.Context, filters SearchFi
 		}
 
 		var trend DimensionRankingTrend
-		if prev, exists := prevMap[r.ID]; exists && prev.TotalRequests > 0 {
+		if prev, exists := prevMap[r.ID]; exists && prev.TotalRequests > 0 && groups[r.ID].ids == nil {
 			trend.HasPreviousPeriod = true
 			trend.RequestsTrend = pctChange(float64(prev.TotalRequests), float64(r.TotalRequests))
 			trend.TokensTrend = metricTrend(float64(prev.TotalTokens), float64(r.TotalTokens.Int64))
@@ -4214,6 +4220,9 @@ func (s *RDBLogStore) GetDimensionRankings(ctx context.Context, filters SearchFi
 		}
 	}
 
+	if len(groups) > 0 {
+		rankings = groups.merge(rankings, func(id string) DimensionRankingEntry { return prevMap[id] })
+	}
 	return &DimensionRankingResult{
 		Rankings:                rankings,
 		Dimension:               dimension,
