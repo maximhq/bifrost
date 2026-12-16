@@ -1195,50 +1195,65 @@ test("routing-wiring: a virtual key update builds its provider configs as litera
   }
 });
 
-// A compat config change sends the client_config read at the scenario's start with only its compat
-// fields changed, the cleanup sends that original back as it was, and both are skipped when no
-// original was read, so a failed read never replaces the global config. Each change is checked
-// against an original holding the opposite convert_decision_to_responses value, so a request that
-// sends the original unchanged fails; the restore must answer 200, since a 204 or 404 would leave
-// the change in place for later scenarios.
-test("routing-wiring: a compat config change keeps the stored client config and skips without one", () => {
-  const puts = routingWiringRequests().filter((item) => item.request.method === "PUT" && listenScript(item, "prerequest").includes("ccorig_"));
+// A compat config change sends the saved client_config the read right before it stored, with only
+// its compat field changed; the cleanup reads the saved config again and changes only
+// convert_decision_to_responses back to the value the scenario's first read saw, so a setting
+// saved during the scenario is sent back as saved, not replaced by the first read's copy. Every PUT
+// is skipped without a config read for it (the stored copy is used once), and the cleanup also
+// without the original flag, so a failed read never replaces the global config. The restore must
+// answer 200, since a 204 or 404 would leave the change in place for later scenarios.
+test("routing-wiring: a compat config change sends the config saved just before it with only its flag changed", () => {
+  const requests = routingWiringRequests();
+  const puts = requests.filter((item) => item.request.method === "PUT" && item.request.url.path.join("/") === "api/config");
   const restores = puts.filter((item) => item.name.startsWith("cleanup: restore client config"));
-  assert.ok(restores.length > 0, "no client config restore found");
   const enables = puts.filter((item) => item.name.includes("turn convert_decision_to_responses on"));
   const disables = puts.filter((item) => item.name.includes("turn convert_decision_to_responses off"));
-  assert.ok(enables.length > 0 && disables.length > 0, "no compat config change in each direction found");
+  assert.ok(restores.length > 0 && enables.length > 0 && disables.length > 0, "no compat config change in each direction and restore found");
   assert.strictEqual(enables.length + disables.length + restores.length, puts.length, "a compat config change sets neither direction");
-  const originalWith = (flag) => ({ compat: { convert_text_to_chat: true, convert_decision_to_responses: flag }, max_request_body_size_mb: 100 });
-  const cases = [
-    ...enables.map((item) => ({ item, original: originalWith(false), want: true })),
-    ...disables.map((item) => ({ item, original: originalWith(true), want: false })),
-    ...restores.flatMap((item) => [false, true].map((flag) => ({ item, original: originalWith(flag), want: flag }))),
-  ];
-  for (const { item, original, want } of cases) {
-    const src = listenScript(item, "prerequest");
-    for (const stored of [JSON.stringify(original), undefined]) {
-      let body = null;
+  for (const put of puts) {
+    const read = requests[requests.indexOf(put) - 1];
+    assert.ok(read.request.method === "GET" && read.request.url.raw.endsWith("/api/config?from_db=true"), `${put.name} does not follow a read of the saved config`);
+  }
+  for (const enable of enables) {
+    const sid = enable.id.replace(/^rt-/, "").replace(/-\d+-set-compat$/, "");
+    const ids = requests.filter((i) => i.id.startsWith(`rt-${sid}-`));
+    const steps = ids.filter((i) => i.request.method === "PUT" && i.request.url.path.join("/") === "api/config");
+    assert.strictEqual(steps.length, 3, `${sid}: expected on, off and restore`);
+    const store = {};
+    const vars = { get: (k) => store[k], set: (k, v) => { store[k] = v; }, unset: (k) => { delete store[k]; } };
+    const runRead = (read, cc, code = 200) => new Function("pm", listenScript(read, "test"))({
+      response: { code, text: () => "", json: () => ({ client_config: cc }) },
+      collectionVariables: vars, test: () => {}, expect: () => ({ to: { equal: () => {} } }), execution: { setNextRequest: () => {} },
+    });
+    const runPut = (put) => {
+      let sent = null;
       let skipped = false;
-      const pm = {
-        collectionVariables: { get: () => stored },
-        request: { body: { update: (raw) => { body = raw; } } },
-        execution: { skipRequest: () => { skipped = true; } },
-      };
-      new Function("pm", src)(pm);
-      if (stored === undefined) {
-        assert.ok(skipped && body === null, `${item.name} sent a body without a stored config: ${body}`);
-        continue;
-      }
-      assert.ok(!skipped, `${item.name} skipped with a stored config`);
-      const cc = JSON.parse(body).client_config;
-      assert.strictEqual(cc.max_request_body_size_mb, 100, `${item.name} dropped a stored field: ${body}`);
-      assert.strictEqual(cc.compat.convert_text_to_chat, true, `${item.name} dropped a stored compat field: ${body}`);
-      assert.strictEqual(cc.compat.convert_decision_to_responses, want, `${item.name} sends convert_decision_to_responses=${cc.compat.convert_decision_to_responses}, want ${want}: ${body}`);
-      if (item.name.startsWith("cleanup:")) {
-        assert.deepStrictEqual(cc, original, `${item.name} does not restore the original: ${body}`);
-      }
-    }
+      new Function("pm", listenScript(put, "prerequest"))({ collectionVariables: vars, request: { body: { update: (raw) => { sent = raw; } } }, execution: { skipRequest: () => { skipped = true; } } });
+      return skipped ? null : JSON.parse(sent).client_config;
+    };
+    const saved = (flag, retention) => ({ compat: { convert_decision_to_responses: flag, convert_text_to_chat: true }, log_retention_days: retention, max_request_body_size_mb: 100 });
+    // The scenario starts with emulation off and retention 90; each later read sees retention changed meanwhile.
+    const timeline = [[saved(false, 90), true], [saved(true, 45), false], [saved(true, 12), false]];
+    steps.forEach((put, i) => {
+      const [cc, wantFlag] = timeline[i];
+      runRead(ids[ids.indexOf(put) - 1], cc);
+      const sent = runPut(put);
+      assert.ok(sent, `${put.name} skipped after its read`);
+      assert.deepStrictEqual(sent, { ...cc, compat: { ...cc.compat, convert_decision_to_responses: wantFlag } }, `${put.name} does not send the config read just before it with only the flag changed`);
+      assert.strictEqual(runPut(put), null, `${put.name} reused a stored config a second time`);
+    });
+    // A failed read leaves nothing for the PUT after it, and the cleanup needs the original flag too.
+    const restore = steps[2];
+    const cleanupRead = ids[ids.indexOf(restore) - 1];
+    runRead(cleanupRead, saved(true, 7));
+    runRead(cleanupRead, null, 500);
+    assert.strictEqual(runPut(restore), null, "the restore sent a config after its read failed");
+    delete store[`ccflag_${sid}`];
+    runRead(cleanupRead, saved(true, 7));
+    assert.strictEqual(runPut(restore), null, "the restore sent a config without the original flag");
+    // A saved retention that PUT refuses goes out as 30.
+    runRead(ids[ids.indexOf(steps[0]) - 1], saved(false, 0));
+    assert.strictEqual(runPut(steps[0]).log_retention_days, 30);
   }
   for (const item of restores) {
     const src = listenScript(item, "test");
@@ -1279,6 +1294,27 @@ function runRouteCheck(item, { code, body, headers = {} }) {
   return results[0];
 }
 
+// runStepJump runs a routing-wiring step's test script against a response and reports whether
+// every named test passed and the request a failure jumps to (null when none). run_id is "run7".
+function runStepJump(item, { code, body = {}, headers = {} }) {
+  const results = [];
+  let jump = null;
+  const pm = {
+    response: {
+      code,
+      text: () => JSON.stringify(body),
+      json: () => body,
+      headers: { get: (name) => headers[name.toLowerCase()] ?? null, each: (fn) => Object.entries(headers).forEach(([key, value]) => fn({ key, value })) },
+    },
+    variables: { get: (key) => ({ run_id: "run7" })[key], replaceIn: (v) => v.split("{{run_id}}").join("run7") },
+    test: (name, fn) => { try { fn(); results.push(true); } catch { results.push(false); } },
+    expect: (actual, message) => ({ to: { include: (member) => { if (!actual.includes(member)) throw new Error(message || `${member} not in ${actual}`); } } }),
+    execution: { setNextRequest: (name) => { jump = name; } },
+  };
+  new Function("pm", listenScript(item, "test"))(pm);
+  return { ok: results.length > 0 && results.every(Boolean), jump };
+}
+
 const decisionStep = (title, label) => {
   const item = requestsIn(title).find((i) => i.name.includes(label));
   assert.ok(item, `no step "${label}" in "${title}"`);
@@ -1310,8 +1346,9 @@ test("routing-wiring: a /typesafe/v1/systemone refusal checks detail.error_type"
   assert.ok(!runRouteCheck(step, { code: 400, body: { detail: { message } } }), "a refusal with no error_type passes the check");
 });
 
-// A predicate answer on the OpenAI-format and unified routes carries a probability in [0, 1].
-test("routing-wiring: a served decision needs a predicate probability in [0, 1]", () => {
+// A predicate answer on the OpenAI-format and unified routes is the one asked for (is_frustrated)
+// and carries a probability in [0, 1].
+test("routing-wiring: a served decision needs the predicate answer named is_frustrated with a probability in [0, 1]", () => {
   const step = decisionStep("A bare decision model that several providers serve", "/v1/decisions: provider/model for B is served by B's key");
   const b = "catwiring-rt-decisions-ambiguous-bare-model-b-run7";
   const headers = { "x-bifrost-routing-info-provider": b, "x-bifrost-routing-info-key": "catwiring-rt-decisions-ambiguous-bare-model-kb-run7" };
@@ -1319,97 +1356,84 @@ test("routing-wiring: a served decision needs a predicate probability in [0, 1]"
   for (const probability of [0, 0.42, 1]) {
     assert.ok(runRouteCheck(step, { code: 200, body: answer({ probability }), headers }), `probability ${probability} fails the check`);
   }
-  for (const extra of [{}, { probability: null }, { probability: "0.5" }, { probability: -0.1 }, { probability: 1.5 }]) {
+  for (const extra of [{}, { probability: null }, { probability: "0.5" }, { probability: -0.1 }, { probability: 1.5 }, { name: "other", probability: 0.5 }, { name: undefined, probability: 0.5 }]) {
     assert.ok(!runRouteCheck(step, { code: 200, body: answer(extra), headers }), `${JSON.stringify(extra)} passes the check`);
   }
 });
 
 // A router that sets the provider settles the ambiguous bare model: the scenario creates a router
-// whose condition takes the bare model and whose target is B's key, expects B's key on every
-// decision route, turns the router off and expects the 400 again, and deletes the router first in
-// its cleanup, which is where a failing step jumps.
+// whose condition takes the bare model and whose target is B's key, expects B's key as the primary
+// attempt on every decision route, turns the router off and expects the 400 again on every route,
+// and deletes the router first in its cleanup, which is where a failing step jumps.
 test("routing-wiring: a model router settles the ambiguous bare decision model and is cleaned up", () => {
   const title = "A bare decision model that several providers serve";
   const requests = requestsIn(title);
   const create = requests.find((i) => i.request.method === "POST" && i.request.url.path.join("/") === "api/routing/model-routers");
   assert.ok(create, "no router is created");
   const body = JSON.parse(create.request.body.raw);
-  assert.deepStrictEqual(body.targets, [{ provider: "catwiring-rt-decisions-ambiguous-bare-model-b-{{run_id}}", model: "catwiring-dam-{{run_id}}", key_id: "kb-{{run_id}}", weight: 1 }]);
-  assert.deepStrictEqual(body.routing, { enabled: true, scope: "global", cel_expression: 'model == "catwiring-dam-{{run_id}}"' });
+  const alias = "catwiring-dam-{{run_id}}";
+  assert.deepStrictEqual(body.targets, [{ provider: "catwiring-rt-decisions-ambiguous-bare-model-b-{{run_id}}", model: alias, key_id: "kb-{{run_id}}", weight: 1 }]);
+  assert.deepStrictEqual(body.routing, { enabled: true, scope: "global", cel_expression: `model == "${alias}"` });
   const routerId = body.id;
   const after = requests.slice(requests.indexOf(create) + 1);
   const routed = after.filter((i) => i.name.includes("the router sets B"));
-  assert.deepStrictEqual(routed.map((i) => i.request.url.path.join("/")), ["v1/decisions", "openai/v1/decisions", "typesafe/v1/systemone"]);
+  const off = after.find((i) => i.request.method === "PUT" && i.request.url.path.join("/") === `api/routing/model-routers/${routerId}/routing`);
+  const again = after.filter((i) => i.name.includes("with the router off"));
+  const allPaths = ["v1/decisions", "openai/v1/decisions", "typesafe/v1/systemone", ...["openai", "langchain", "litellm", "pydanticai"].flatMap((p) => [`${p}/decisions`, `${p}/v1/decisions`])].filter((p, i, all) => all.indexOf(p) === i).sort();
+  assert.deepStrictEqual(routed.map((i) => i.request.url.path.join("/")).sort(), allPaths);
+  assert.deepStrictEqual(again.map((i) => i.request.url.path.join("/")).sort(), allPaths);
+  // Each on/off request sends the bare alias the condition takes, so the router is what decides it.
+  for (const item of [...routed, ...again]) {
+    assert.strictEqual(item.request.method, "POST", `${item.name} is not a POST`);
+    assert.strictEqual(JSON.parse(item.request.body.raw).model, alias, `${item.name} does not send the bare alias`);
+  }
+  assert.ok(off && after.indexOf(off) > Math.max(...routed.map((i) => after.indexOf(i))) && after.indexOf(off) < Math.min(...again.map((i) => after.indexOf(i))), "the router is not turned off between the routed and the refused requests");
+  assert.deepStrictEqual(JSON.parse(off.request.body.raw), { enabled: false });
+  const a = "catwiring-rt-decisions-ambiguous-bare-model-run7";
   const b = "catwiring-rt-decisions-ambiguous-bare-model-b-run7";
   const kb = "catwiring-rt-decisions-ambiguous-bare-model-kb-run7";
   const okBody = (item) => item.request.url.path[0] === "typesafe"
     ? { answers: { is_frustrated: { type: "noul", noul: 0.7 } } }
     : { answers: [{ type: "predicate", name: "is_frustrated", probability: 0.7 }] };
-  for (const item of routed) {
-    assert.ok(runRouteCheck(item, { code: 200, body: okBody(item), headers: { "x-bifrost-routing-info-provider": b, "x-bifrost-routing-info-key": kb } }), `${item.name}: B's key fails the check`);
-    assert.ok(!runRouteCheck(item, { code: 200, body: okBody(item), headers: { "x-bifrost-routing-info-provider": b, "x-bifrost-routing-info-key": "catwiring-rt-decisions-ambiguous-bare-model-ka-run7" } }), `${item.name}: another key passes the check`);
-    assert.ok(!runRouteCheck(item, { code: 400, body: { error: { message: "refused" }, detail: { message: "refused", error_type: "api_error" } } }), `${item.name}: the ambiguity 400 passes the check`);
-  }
-  const off = after.find((i) => i.request.method === "PUT" && i.request.url.path.join("/") === `api/routing/model-routers/${routerId}/routing`);
-  assert.ok(off && after.indexOf(off) > after.indexOf(routed[routed.length - 1]), "the router is not turned off after the routed requests");
-  assert.deepStrictEqual(JSON.parse(off.request.body.raw), { enabled: false });
-  const again = after.slice(after.indexOf(off) + 1).find((i) => i.name.includes("with the router off"));
-  assert.ok(again, "no request after the router is turned off");
-  const a = "catwiring-rt-decisions-ambiguous-bare-model-run7";
-  assert.ok(runRouteCheck(again, { code: 400, body: { error: { message: ambiguousMessage("catwiring-dam-run7", [a, b].sort().join(", ")) } } }), "the 400 after the router is off fails the check");
-  assert.ok(!runRouteCheck(again, { code: 200, body: okBody(again), headers: { "x-bifrost-routing-info-provider": b, "x-bifrost-routing-info-key": kb } }), "a router left on passes the check");
   const folder = routingWiring.item.find((item) => item.name.startsWith(title));
   const cleanup = folder.item.find((i) => i.name === "Cleanup").item;
   assert.strictEqual(cleanup[0].request.method, "DELETE");
   assert.strictEqual(cleanup[0].request.url.path.join("/"), `api/routing/model-routers/${routerId}`);
-  assert.ok(listenScript(create, "test").includes(JSON.stringify(cleanup[0].name)), "a failing router create does not jump to the router cleanup");
+  const served = { "x-bifrost-routing-info-provider": b, "x-bifrost-routing-info-key": kb };
+  for (const item of routed) {
+    assert.deepStrictEqual(runStepJump(item, { code: 200, body: okBody(item), headers: served }), { ok: true, jump: null }, `${item.name}: B's key as the primary fails the check`);
+    for (const [what, response] of [
+      ["another key", { code: 200, body: okBody(item), headers: { ...served, "x-bifrost-routing-info-key": "catwiring-rt-decisions-ambiguous-bare-model-ka-run7" } }],
+      ["another provider", { code: 200, body: okBody(item), headers: { ...served, "x-bifrost-routing-info-provider": a } }],
+      ["a fallback answer", { code: 200, body: okBody(item), headers: { ...served, "x-bifrost-routing-info-is-fallback": "true" } }],
+      ["the ambiguity 400", { code: 400, body: { error: { message: "refused" }, detail: { message: "refused", error_type: "api_error" } } }],
+    ]) {
+      assert.deepStrictEqual(runStepJump(item, response), { ok: false, jump: cleanup[0].name }, `${item.name}: ${what} passes the check or does not start the cleanup at the router delete`);
+    }
+  }
+  for (const item of again) {
+    const refusal = item.request.url.path[0] === "typesafe"
+      ? { detail: { error_type: "api_error", message: ambiguousMessage("catwiring-dam-run7", [a, b].sort().join(", ")) } }
+      : { error: { message: ambiguousMessage("catwiring-dam-run7", [a, b].sort().join(", ")) } };
+    assert.ok(runRouteCheck(item, { code: 400, body: refusal }), `${item.name}: the 400 after the router is off fails the check`);
+    assert.deepStrictEqual(runStepJump(item, { code: 200, body: okBody(item), headers: served }), { ok: false, jump: cleanup[0].name }, `${item.name}: a router left on passes the check`);
+  }
+  for (const mutation of [create, off]) {
+    assert.deepStrictEqual(runStepJump(mutation, { code: 500, body: { error: { message: "failed" } } }), { ok: false, jump: cleanup[0].name }, `${mutation.name}: a failure does not start the cleanup at the router delete`);
+  }
 });
 
 // Every OpenAI-format Decisions path the gateway registers (transports/bifrost-http/integrations/
 // openai.go: /v1/decisions and /decisions under /openai, /langchain, /litellm and /pydanticai)
-// sends a bare model the route's provider serves to openai.
+// sends a bare model the route's provider serves to openai: each is a POST whose body names the
+// alias alone, never provider/alias.
 test("routing-wiring: every OpenAI-format Decisions path routes a bare model", () => {
-  const paths = requestsIn("/openai/v1/decisions serves a bare decision model by openai")
-    .filter((i) => i.name.includes("serves the bare model"))
-    .map((i) => "/" + i.request.url.path.join("/"));
+  const items = requestsIn("/openai/v1/decisions serves a bare decision model by openai").filter((i) => i.name.includes("serves the bare model"));
   const want = ["/openai", "/langchain", "/litellm", "/pydanticai"].flatMap((prefix) => [`${prefix}/v1/decisions`, `${prefix}/decisions`]);
-  assert.deepStrictEqual([...paths].sort(), [...want].sort());
-});
-
-// The read of the client config and every compat change and restore share one keyed variable, so
-// a restore right after the enable sends back the config the read saved.
-test("routing-wiring: a compat restore sends the config the read saved under the same key", () => {
-  const requests = routingWiringRequests();
-  const reads = requests.filter((i) => i.request.method === "GET" && i.request.url.path.join("/") === "api/config");
-  assert.ok(reads.length > 0, "no client config read found");
-  for (const read of reads) {
-    const sid = read.id.replace(/^rt-/, "").replace(/-\d+-read-config$/, "");
-    const enable = requests.find((i) => i.id.startsWith(`rt-${sid}-`) && i.name.includes("turn convert_decision_to_responses on"));
-    const restore = requests.find((i) => i.id === `rt-${sid}-cleanup-config`);
-    assert.ok(enable && restore, `${sid}: no enable and restore`);
-    const original = { compat: { convert_decision_to_responses: false, convert_text_to_chat: true }, max_request_body_size_mb: 100 };
-    const store = {};
-    const keyed = { get: (k) => store[k], set: (k, v) => { store[k] = v; } };
-    new Function("pm", listenScript(read, "test"))({
-      response: { code: 200, text: () => "", json: () => ({ client_config: original }) },
-      collectionVariables: keyed,
-      test: () => {},
-      expect: () => ({ to: { equal: () => {} } }),
-      execution: { setNextRequest: () => {} },
-    });
-    for (const [item, want] of [[enable, true], [restore, false]]) {
-      let sent = null;
-      let skipped = false;
-      new Function("pm", listenScript(item, "prerequest"))({
-        collectionVariables: keyed,
-        request: { body: { update: (raw) => { sent = raw; } } },
-        execution: { skipRequest: () => { skipped = true; } },
-      });
-      assert.ok(!skipped && sent, `${item.name} skipped after the read saved the config`);
-      const cc = JSON.parse(sent).client_config;
-      assert.strictEqual(cc.compat.convert_decision_to_responses, want, `${item.name} sends ${sent}`);
-      if (item === restore) assert.deepStrictEqual(cc, original, `${item.name} does not send the saved config back`);
-    }
+  assert.deepStrictEqual(items.map((i) => "/" + i.request.url.path.join("/")).sort(), [...want].sort());
+  for (const item of items) {
+    assert.strictEqual(item.request.method, "POST", `${item.name} is not a POST`);
+    assert.strictEqual(JSON.parse(item.request.body.raw).model, "catwiring-dir-{{run_id}}", `${item.name} does not send the bare alias`);
   }
 });
 

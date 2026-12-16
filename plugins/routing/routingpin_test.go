@@ -103,11 +103,12 @@ func TestRouterTarget_PinnedKeyReachesContext(t *testing.T) {
 // TestRouterTarget_SetsProviderOfABareDecisionModel pins that a conditional router sets the
 // provider, model and key of a bare decision request, as it does for chat: the model-catalog
 // resolver runs after the routers and leaves a request with a provider alone, so this is what lets
-// a router settle a bare decision model several providers serve.
+// a router settle a bare decision model several providers serve. The target names another model
+// than the condition takes, so a hook that stops writing the target model fails.
 func TestRouterTarget_SetsProviderOfABareDecisionModel(t *testing.T) {
 	const keyID = "kb"
 	plugin, _ := pinRouterPlugin(t, NewMockGovernance(), "Decision Router", "model == 'shared-decider'", configstoreTables.TableModelRouterTarget{
-		Provider: bifrost.Ptr("bbb_custom"), Model: bifrost.Ptr("shared-decider"), KeyID: bifrost.Ptr(keyID), Weight: 1,
+		Provider: bifrost.Ptr("bbb_custom"), Model: bifrost.Ptr("routed-decider"), KeyID: bifrost.Ptr(keyID), Weight: 1,
 	})
 
 	req := &schemas.BifrostRequest{
@@ -119,7 +120,7 @@ func TestRouterTarget_SetsProviderOfABareDecisionModel(t *testing.T) {
 
 	provider, model, _ := req.GetRequestFields()
 	assert.Equal(t, schemas.ModelProvider("bbb_custom"), provider)
-	assert.Equal(t, "shared-decider", model)
+	assert.Equal(t, "routed-decider", model)
 	ctxKeyID, _ := root.Value(schemas.BifrostContextKeyRoutingPinnedAPIKeyID).(string)
 	assert.Equal(t, keyID, ctxKeyID)
 

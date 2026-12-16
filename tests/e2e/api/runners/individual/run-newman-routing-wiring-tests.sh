@@ -164,9 +164,12 @@ else
     # convert_decision_to_responses and put it back in their cleanup, which newman skips when it
     # stops early (its --timeout, Ctrl-C). This trap repeats that restore on every exit, with the
     # value read before newman starts, so a stopped run never leaves decision emulation changed.
-    # PUT /api/config replaces the whole client config, so it sends the stored one back with only
-    # that field set (jq keeps the key order). A server started with emulation on answers the
-    # decision scenarios' first bare requests with a 400, so start it with emulation off.
+    # Without that value the run does not start. The restore is skipped only when both the saved
+    # setting (from_db) and the applied one agree with it: a change saved but not applied still
+    # needs the PUT. PUT /api/config replaces the whole client config, so it sends the stored one
+    # back with only that field set (jq keeps the key order). Every config call has a connect and a
+    # total timeout, so an unresponsive server cannot hold the trap. A server started with emulation
+    # on answers the decision scenarios' first bare requests with a 400, so start it with emulation off.
     for tool in curl jq; do
         if ! command -v "$tool" &> /dev/null; then
             echo -e "${RED}Error: $tool is required to restore the compat config of an existing server${NC}"
@@ -174,22 +177,38 @@ else
         fi
     done
     if [ -n "${BIFROST_BASE_URL:-}" ]; then
-        cmd+=(--env-var "base_url=$BIFROST_BASE_URL")
         base_url="$BIFROST_BASE_URL"
-    else
-        base_url="$(jq -r '(.values // [])[] | select(.key == "base_url") | .value' "$ENVIRONMENT" 2>/dev/null)"
-        base_url="${base_url:-http://localhost:8080}"
+    elif [ -f "$ENVIRONMENT" ]; then
+        base_url="$(jq -r '(.values // [])[] | select(.key == "base_url") | .value' "$ENVIRONMENT")"
     fi
-    ORIG_DECISION_EMULATION="$(curl -sf -H "X-Bifrost-Setup-Token: $SETUP_TOKEN" "$base_url/api/config?from_db=true" | jq -r '.client_config.compat.convert_decision_to_responses // false')" || ORIG_DECISION_EMULATION=""
+    base_url="${base_url:-http://localhost:8080}"
+    cmd+=(--env-var "base_url=$base_url")
+    CURL_LIMITS=(--connect-timeout 5 --max-time 30)
+    # decision_emulation_of <query>: the convert_decision_to_responses value GET /api/config<query>
+    # reports (true or false); fails when the read fails or answers anything else.
+    decision_emulation_of() {
+        local v
+        v="$(curl -sf "${CURL_LIMITS[@]}" -H "X-Bifrost-Setup-Token: $SETUP_TOKEN" "$base_url/api/config$1" | jq -r '.client_config.compat.convert_decision_to_responses // false')" || return 1
+        [ "$v" = true ] || [ "$v" = false ] || return 1
+        printf '%s' "$v"
+    }
+    if ! ORIG_DECISION_EMULATION="$(decision_emulation_of '?from_db=true')"; then
+        echo -e "${RED}Error: could not read convert_decision_to_responses from $base_url/api/config?from_db=true; not starting a run it could not restore${NC}"
+        exit 1
+    fi
     restore_decision_emulation() {
-        [ -n "$ORIG_DECISION_EMULATION" ] || return 0
-        local cfg
-        cfg=$(curl -sf -H "X-Bifrost-Setup-Token: $SETUP_TOKEN" "$base_url/api/config?from_db=true") || return 0
-        [ "$(jq -r '.client_config.compat.convert_decision_to_responses // false' <<<"$cfg")" = "$ORIG_DECISION_EMULATION" ] && return 0
-        echo -e "${YELLOW}Restoring convert_decision_to_responses to $ORIG_DECISION_EMULATION (newman stopped before a scenario cleanup)${NC}"
-        jq --argjson v "$ORIG_DECISION_EMULATION" '{client_config: (.client_config | .compat = ((.compat // {}) | .convert_decision_to_responses = $v) | if (.log_retention_days // 0) < 1 then .log_retention_days = 30 else . end)}' <<<"$cfg" |
-            curl -sf -X PUT -H "X-Bifrost-Setup-Token: $SETUP_TOKEN" -H "Content-Type: application/json" --data-binary @- "$base_url/api/config" >/dev/null ||
+        local saved applied cfg
+        if ! saved="$(decision_emulation_of '?from_db=true')" || ! applied="$(decision_emulation_of '')"; then
+            echo -e "${RED}Could not read the client config to verify convert_decision_to_responses; it may still need setting back to $ORIG_DECISION_EMULATION by hand${NC}"
+            return 0
+        fi
+        [ "$saved" = "$ORIG_DECISION_EMULATION" ] && [ "$applied" = "$ORIG_DECISION_EMULATION" ] && return 0
+        echo -e "${YELLOW}Restoring convert_decision_to_responses to $ORIG_DECISION_EMULATION (saved $saved, applied $applied; newman stopped before a scenario cleanup)${NC}"
+        if ! cfg="$(curl -sf "${CURL_LIMITS[@]}" -H "X-Bifrost-Setup-Token: $SETUP_TOKEN" "$base_url/api/config?from_db=true")" ||
+            ! jq --argjson v "$ORIG_DECISION_EMULATION" '{client_config: (.client_config | .compat = ((.compat // {}) | .convert_decision_to_responses = $v) | if (.log_retention_days // 0) < 1 then .log_retention_days = 30 else . end)}' <<<"$cfg" |
+            curl -sf "${CURL_LIMITS[@]}" -X PUT -H "X-Bifrost-Setup-Token: $SETUP_TOKEN" -H "Content-Type: application/json" --data-binary @- "$base_url/api/config" >/dev/null; then
             echo -e "${RED}Could not restore convert_decision_to_responses; set it back to $ORIG_DECISION_EMULATION by hand${NC}"
+        fi
     }
     trap restore_decision_emulation EXIT
     trap 'exit 130' INT TERM

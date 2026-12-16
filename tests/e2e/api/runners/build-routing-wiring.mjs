@@ -240,7 +240,7 @@ function routeAssertLines(sid, step, jsNameOf) {
       "var body = pm.response.json();",
       step.endpoint === "typesafe-systemone"
         ? "if (!body.answers || Object.keys(body.answers).length !== 1 || !body.answers.is_frustrated || body.answers.is_frustrated.type !== 'noul' || typeof body.answers.is_frustrated.noul !== 'number' || body.answers.is_frustrated.noul < 0 || body.answers.is_frustrated.noul > 1) { throw new Error('not one noul answer with a noul in [0, 1]: ' + pm.response.text()); }"
-        : "if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer with a probability in [0, 1]: ' + pm.response.text()); }",
+        : "if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
       "var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
     ];
     const refs = step.expectProviderOneOf || [step.routeRef];
@@ -457,21 +457,48 @@ function captureVkTest(testname, sid, cleanupName) {
   ];
 }
 
-// The body of a PUT /api/config: the client_config the scenario read first, with compat's fields
-// from compat (snake_case, e.g. { convert_decision_to_responses: true }) set over it; compat null
-// sends the original back unchanged. Without a stored original (its read failed or never ran) the
-// request is skipped, so a cleanup never replaces the config with a guess.
+// The body of a PUT /api/config: the saved client_config the read right before it stored, with
+// compat's fields from compat (snake_case, e.g. { convert_decision_to_responses: true }) set over
+// it; compat null (the cleanup) sets convert_decision_to_responses back to the value the
+// scenario's first read saw. Only that flag changes, so a setting saved meanwhile is sent back as
+// saved. The stored config is used once: without it (its read failed or never ran), or for the
+// cleanup without the original flag, the request is skipped, so the config is never replaced
+// with a guess or a stale copy. A saved log_retention_days below 1, which PUT refuses, goes out as
+// 30, as the runner's own restore does.
 function compatConfigPrerequest(sid, compat) {
   return [
-    `var stored = pm.collectionVariables.get('ccorig_${sid}');`,
-    "if (!stored) {",
+    `var stored = pm.collectionVariables.get('cccur_${sid}');`,
+    `var flag = ${compat ? "'unused'" : `pm.collectionVariables.get('ccflag_${sid}')`};`,
+    `pm.collectionVariables.unset('cccur_${sid}');`,
+    "if (!stored || !flag) {",
     "  pm.execution.skipRequest();",
     "} else {",
     "  var cc = JSON.parse(stored);",
-    `  cc.compat = Object.assign({}, cc.compat || {}, ${JSON.stringify(compat || {})});`,
+    `  cc.compat = Object.assign({}, cc.compat || {}, ${compat ? JSON.stringify(compat) : "{ convert_decision_to_responses: JSON.parse(flag) }"});`,
+    "  if (!(cc.log_retention_days >= 1)) { cc.log_retention_days = 30; }",
     "  pm.request.body.update(JSON.stringify({ client_config: cc }));",
     "}",
   ];
+}
+
+// A GET /api/config?from_db=true that stores the saved client_config for the PUT right after it
+// (cccur_<sid>); the scenario's first one also keeps the original convert_decision_to_responses
+// (ccflag_<sid>) for the cleanup. A failed read leaves no stored config, so the PUT after it is
+// skipped; outside the cleanup it also jumps to the cleanup.
+function readSavedConfigItem(id, name, sid, { first, cleanupName }) {
+  return item(id, name,
+    request("GET", url(["api", "config"], [{ key: "from_db", value: "true" }]), null),
+    events(null, [
+      `pm.test(${JSON.stringify(name)}, function () { pm.expect(pm.response.code, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.equal(200); });`,
+      "var cc = pm.response.code === 200 ? (pm.response.json() || {}).client_config : null;",
+      "if (cc) {",
+      `  pm.collectionVariables.set('cccur_${sid}', JSON.stringify(cc));`,
+      ...(first ? [`  pm.collectionVariables.set('ccflag_${sid}', JSON.stringify(!!(cc.compat && cc.compat.convert_decision_to_responses)));`] : []),
+      "} else {",
+      `  pm.collectionVariables.unset('cccur_${sid}');`,
+      ...(cleanupName ? [`  pm.execution.setNextRequest(${JSON.stringify(cleanupName)});`] : []),
+      "}",
+    ]));
 }
 
 // The provider configs of a VK update, built at request time so each carries the id of the config it
@@ -521,12 +548,13 @@ function expandScenario(sc) {
   const hasVkScenario = sc.steps.some((s) => s.type === "createVK");
   const hasCompatScenario = sc.steps.some((s) => s.type === "setCompat");
   const routerRefs = sc.steps.filter((s) => s.type === "createRouter").map((s) => s.ref);
+  const cleanupConfigRead = `cleanup: read the saved client config [${sid}]`;
   const cleanupConfig = `cleanup: restore client config [${sid}]`;
   const cleanupRouter = (ref) => `cleanup: delete router ${ref} [${sid}]`;
-  // The config restore is the first cleanup item when present, so a failing step never leaves
-  // a global compat setting changed for the scenarios after it; then the routers, which are global
-  // and would take the next scenarios' requests.
-  const cleanupTarget = hasCompatScenario ? cleanupConfig : routerRefs.length ? cleanupRouter(routerRefs[0]) : hasVkScenario ? cleanupVk : cleanupProvider;
+  // The config restore (its read, then the PUT) comes first in the cleanup when present, so a
+  // failing step never leaves a global compat setting changed for the scenarios after it; then the
+  // routers, which are global and would take the next scenarios' requests.
+  const cleanupTarget = hasCompatScenario ? cleanupConfigRead : routerRefs.length ? cleanupRouter(routerRefs[0]) : hasVkScenario ? cleanupVk : cleanupProvider;
   // A scenario may stand up more than one provider (e.g. governance LB across
   // providers). ref "self" is the scenario's primary provider; any other ref
   // gets its own run-scoped name. All created providers are torn down.
@@ -890,19 +918,12 @@ function expandScenario(sc) {
       }
       case "setCompat": {
         // A global compat plugin setting, changed through PUT /api/config (a full client_config
-        // replace) so it takes effect without a header. The first setCompat reads the current
-        // client_config once; every setCompat sends that original with its own compat change,
-        // and the cleanup puts the original back.
-        if (!compatRead) {
-          compatRead = true;
-          const rname = uniq("read the client config");
-          items.push(item(nextId("read-config"), rname,
-            request("GET", url(["api", "config"]), null),
-            events(null, [
-              `pm.test(${JSON.stringify(rname)}, function () { pm.expect(pm.response.code, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.equal(200); });`,
-              `if (pm.response.code === 200) { pm.collectionVariables.set('ccorig_${sid}', JSON.stringify(pm.response.json().client_config)); } else { pm.execution.setNextRequest(${JSON.stringify(cleanupTarget)}); }`,
-            ])));
-        }
+        // replace) so it takes effect without a header. Each setCompat first reads the saved
+        // client_config and sends it back with only its own compat change; the first read also
+        // keeps the original flag, which the cleanup puts back the same way.
+        const rname = uniq(compatRead ? "read the saved client config" : "read the saved client config and its original compat flag");
+        items.push(readSavedConfigItem(nextId("read-config"), rname, sid, { first: !compatRead, cleanupName: cleanupTarget }));
+        compatRead = true;
         const name = uniq(step.label);
         items.push(item(nextId("set-compat"), name,
           request("PUT", url(["api", "config"]), {}),
@@ -944,6 +965,7 @@ function expandScenario(sc) {
   if (hasCompatScenario) {
     // The restore must apply the saved config: unlike a resource delete, a 204 or 404 here would
     // leave the scenario's compat change in place for the scenarios after it.
+    cleanupItems.push(readSavedConfigItem(`rt-${sid}-cleanup-read-config`, cleanupConfigRead, sid, { first: false, cleanupName: null }));
     cleanupItems.push(item(`rt-${sid}-cleanup-config`, cleanupConfig,
       request("PUT", url(["api", "config"]), {}),
       events(compatConfigPrerequest(sid, null), [
@@ -1548,14 +1570,17 @@ const SCENARIOS = [
       { type: "route", endpoint: "decisions", model: "catwiring-dam-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: ["decision model catwiring-dam-{{run_id}} is served by more than one provider (", "send it as provider/model"], expectCandidateRefs: ["self", "b"], label: "/v1/decisions: the bare model is refused with 400 naming both candidates" },
       { type: "route", endpoint: "openai-decisions", model: "catwiring-dam-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: "decision model catwiring-dam-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: "/openai/v1/decisions: refused too, openai is not a candidate" },
       { type: "route", endpoint: "typesafe-systemone", model: "catwiring-dam-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: "decision model catwiring-dam-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: "/typesafe/v1/systemone: refused too in Typesafe's error shape, typesafe is not a candidate" },
+      ...OPENAI_DECISION_ALIAS_ENDPOINTS.map((endpoint) => (
+        { type: "route", endpoint, model: "catwiring-dam-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: "decision model catwiring-dam-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: `${DECISION_ROUTE_PATHS[endpoint]}: refused too, the same OpenAI route` })),
       { type: "route", endpoint: "decisions", model: "catwiring-dam-{{run_id}}", routeRef: "b", useVk: false, expectStatus: 200, expectKeyId: "kb", expectIsFallback: false, label: "/v1/decisions: provider/model for B is served by B's key" },
       { type: "createVK", providerConfigs: [vkProvider({ providerRef: "b", weight: null })] },
       { type: "route", endpoint: "decisions", model: "catwiring-dam-{{run_id}}", bareModel: true, expectStatus: 200, expectProviderOneOf: ["b"], expectKeyId: "kb", expectIsFallback: false, label: "/v1/decisions: a weightless virtual key allowing only B leaves one candidate; B serves" },
       { type: "createRouter", ref: "r", model: "catwiring-dam-{{run_id}}", targetRef: "b", targetKey: "kb", label: "create a global conditional router that sends the bare model to B's key kb" },
-      ...["decisions", "openai-decisions", "typesafe-systemone"].map((endpoint) => (
+      ...Object.keys(DECISION_ROUTE_PATHS).map((endpoint) => (
         { type: "route", endpoint, model: "catwiring-dam-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["b"], expectKeyId: "kb", expectIsFallback: false, label: `${DECISION_ROUTE_PATHS[endpoint]}: the router sets B, so the bare model is served by B's key kb` })),
       { type: "setRouterEnabled", ref: "r", enabled: false, label: "turn the router off" },
-      { type: "route", endpoint: "decisions", model: "catwiring-dam-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: "decision model catwiring-dam-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: "/v1/decisions with the router off: the bare model is refused with 400 naming both again" },
+      ...Object.keys(DECISION_ROUTE_PATHS).map((endpoint) => (
+        { type: "route", endpoint, model: "catwiring-dam-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: "decision model catwiring-dam-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: `${DECISION_ROUTE_PATHS[endpoint]} with the router off: the bare model is refused with 400 naming both again` })),
       { type: "cleanup" },
     ],
   },
@@ -1589,17 +1614,18 @@ const SCENARIOS = [
   {
     id: "decisions-emulation-config-responses-only-candidate",
     title: "With decision emulation configured a responses-only provider counts as a bare decision model's candidate",
-    description: "A serves a run-scoped alias as gpt-6-luna and may serve decisions; B maps it to gpt-4o-mini and its allowed_requests allow responses but not decisions. With the compat setting convert_decision_to_responses off, A serves the bare alias on /v1/decisions, /openai/v1/decisions and /typesafe/v1/systemone. Turned on through PUT /api/config, with no x-bf-compat header, B can answer through Responses, so the bare alias is refused with a 400 naming both on every decision route. Turned off again, the next request leaves B out and A serves on each route. The cleanup puts the original client config back (#10009).",
+    description: "A serves a run-scoped alias as gpt-6-luna and may serve decisions; B maps it to gpt-4o-mini and its allowed_requests allow responses but not decisions; C maps it too but its allowed_requests allow neither decisions nor responses. With the compat setting convert_decision_to_responses off, A serves the bare alias on every decision route. Turned on through PUT /api/config, with no x-bf-compat header, B can answer through Responses, so the bare alias is refused with a 400 naming A and B, and not C, on every decision route. Turned off again, the next request leaves B out and A serves on each route. Each change sends the saved client config back with only that flag changed, and the cleanup puts the original flag back the same way (#10009).",
     steps: [
       { type: "addProvider", ref: "self", keys: [key({ id: "ka", models: ["catwiring-demc-{{run_id}}"], aliases: { "catwiring-demc-{{run_id}}": "gpt-6-luna" } })] },
       { type: "addProvider", ref: "b", allowedRequests: { list_models: true, decisions: false, responses: true }, keys: [key({ id: "kb", models: ["catwiring-demc-{{run_id}}"], aliases: { "catwiring-demc-{{run_id}}": "gpt-4o-mini" } })] },
-      ...["decisions", "openai-decisions", "typesafe-systemone"].map((endpoint) => (
+      { type: "addProvider", ref: "c", allowedRequests: { list_models: true, decisions: false, responses: false }, keys: [key({ id: "kc", models: ["catwiring-demc-{{run_id}}"], aliases: { "catwiring-demc-{{run_id}}": "gpt-4o-mini" } })] },
+      ...Object.keys(DECISION_ROUTE_PATHS).map((endpoint) => (
         { type: "route", endpoint, model: "catwiring-demc-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: `${DECISION_ROUTE_PATHS[endpoint]} with emulation off in config: B cannot answer, A serves` })),
       { type: "setCompat", compat: { convert_decision_to_responses: true }, label: "turn convert_decision_to_responses on through PUT /api/config" },
-      ...["decisions", "openai-decisions", "typesafe-systemone"].map((endpoint) => (
-        { type: "route", endpoint, model: "catwiring-demc-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: "decision model catwiring-demc-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: `${DECISION_ROUTE_PATHS[endpoint]} with emulation on in config and no header: B can answer through Responses, so the bare alias is ambiguous` })),
+      ...Object.keys(DECISION_ROUTE_PATHS).map((endpoint) => (
+        { type: "route", endpoint, model: "catwiring-demc-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: "decision model catwiring-demc-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: `${DECISION_ROUTE_PATHS[endpoint]} with emulation on in config and no header: B can answer through Responses, so the bare alias is ambiguous; C, which forbids Responses, is not a candidate` })),
       { type: "setCompat", compat: { convert_decision_to_responses: false }, label: "turn convert_decision_to_responses off through PUT /api/config" },
-      ...["decisions", "openai-decisions", "typesafe-systemone"].map((endpoint) => (
+      ...Object.keys(DECISION_ROUTE_PATHS).map((endpoint) => (
         { type: "route", endpoint, model: "catwiring-demc-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: `${DECISION_ROUTE_PATHS[endpoint]} with emulation off in config again: B is left out, A serves` })),
       { type: "cleanup" },
     ],
