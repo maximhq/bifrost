@@ -1166,7 +1166,9 @@ VirtualKeyQuotaResponse:
         to it failed upstream with a failure that says something about the provider: a rate limit,
         quota, credential, model access, region block, retired model, transient upstream error or
         timeout. A caller fault (a 4xx the request itself caused), a cancellation by the client and a
-        failure Bifrost cannot classify are not recorded and leave the pair as it was. A pair that
+        failure Bifrost cannot classify are not recorded and leave the pair as it was. Only the
+        cancellation error is unrecorded: a non-streamed answer the upstream returned before the
+        client cancelled is recorded like any other, so a success can still clear a cooldown. A pair that
         has only succeeded is absent and available. Only requests served from the provider's shared
         key pool, or by a keyless provider, are recorded: one pinned to a key by ID or name, one
         bringing its own credential, or one whose access names the provider keys it may use (even
@@ -1176,7 +1178,7 @@ VirtualKeyQuotaResponse:
         key pin by ID or name nor a key restriction on it (an empty `key_ids`) stops its requests
         being recorded. A streamed request that fails before its stream starts (a 429 on the first
         answer) is recorded when the request fails, like a non-streamed one, and a passthrough answer
-        with a non-2xx status is recorded as the failure it relays; a stream that started
+        or stream with a non-2xx status is recorded as the failure it relays; a stream that started
         is recorded when it ends, unless the client cancelled it: a cancelled stream that ends
         without an upstream error neither counts as a failure nor clears an existing cooldown, while
         an upstream error in its final chunk is recorded as a failure. A refusal saying the model does not

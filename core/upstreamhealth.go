@@ -712,7 +712,8 @@ func (bifrost *Bifrost) recordUpstreamStreamEnd(provider schemas.ModelProvider, 
 // passthroughUpstreamFailure is the failure a passthrough answer relays, nil for a success. A
 // passthrough request returns the upstream's answer whatever its status, with no error, so a
 // non-2xx answer is turned into the error a typed route would have returned for it: the status,
-// the OpenAI-style error object when the body has one, and the Retry-After hint.
+// the error object when the body has one (OpenAI's type and code, or Google's status when it
+// names no type, as the Gemini converter reads it), and the Retry-After hint.
 func passthroughUpstreamFailure(resp *schemas.BifrostPassthroughResponse) *schemas.BifrostError {
 	if resp == nil || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
 		return nil
@@ -724,12 +725,15 @@ func passthroughUpstreamFailure(resp *schemas.BifrostPassthroughResponse) *schem
 			Message string `json:"message"`
 			Type    string `json:"type"`
 			Code    any    `json:"code"`
+			Status  string `json:"status"`
 		} `json:"error"`
 	}
 	if json.Unmarshal(resp.Body, &body) == nil && body.Error != nil {
 		failure.Error.Message = body.Error.Message
 		if body.Error.Type != "" {
 			failure.Error.Type = schemas.Ptr(body.Error.Type)
+		} else if body.Error.Status != "" {
+			failure.Error.Type = schemas.Ptr(body.Error.Status)
 		}
 		if code, ok := body.Error.Code.(string); ok && code != "" {
 			failure.Error.Code = schemas.Ptr(code)

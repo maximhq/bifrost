@@ -1415,3 +1415,70 @@ func TestUpstreamHealthPassthroughRecordsRelayedRefusal(t *testing.T) {
 		t.Fatalf("expected the 2xx passthrough answer to clear the pair, got %+v", h)
 	}
 }
+
+// A passthrough stream relays the upstream status with no error: a stream that relays a 429
+// ends as the failure it carries, never as a success that would clear the pair.
+func TestUpstreamHealthPassthroughStreamRecordsRelayedRefusal(t *testing.T) {
+	var refuse atomic.Bool
+	account := newUpstreamHealthTestAccount(t, 0, func(w http.ResponseWriter, r *http.Request) {
+		if refuse.Load() {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Retry-After", "20")
+			w.WriteHeader(http.StatusTooManyRequests)
+			fmt.Fprint(w, `{"error":{"message":"Rate limit reached","type":"rate_limit_error","code":"rate_limit_exceeded"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[]}\n\ndata: [DONE]\n\n")
+	})
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 100}})
+	client := newStreamTestClient(t, account)
+	send := func() int {
+		t.Helper()
+		ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second))
+		ch, bifrostErr := client.PassthroughStream(ctx, schemas.OpenAI, &schemas.BifrostPassthroughRequest{
+			Model: "gpt-4o-mini", Method: http.MethodPost, Path: "/v1/chat/completions",
+			Body: []byte(`{"model":"gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"hi"}]}`), SafeHeaders: map[string]string{},
+		})
+		if bifrostErr != nil {
+			t.Fatalf("expected the upstream stream relayed, got %+v", bifrostErr)
+		}
+		status := 0
+		for chunk := range ch {
+			if chunk != nil && chunk.BifrostPassthroughResponse != nil {
+				status = chunk.BifrostPassthroughResponse.StatusCode
+			}
+		}
+		return status
+	}
+	refuse.Store(true)
+	if status := send(); status != http.StatusTooManyRequests {
+		t.Fatalf("expected the caller to get the upstream 429, got %d", status)
+	}
+	h := findUpstreamHealth(t, client.UpstreamHealthSnapshot(time.Now(), nil), schemas.OpenAI, "gpt-4o-mini")
+	if h.FailureClass != schemas.FailureClassRateLimit || h.ConsecutiveFailures != 1 || h.LastSuccessAt != nil || h.StatusCode == nil || *h.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected the relayed 429 stream recorded as a rate-limit failure, got %+v", h)
+	}
+	refuse.Store(false)
+	if status := send(); status != http.StatusOK {
+		t.Fatalf("expected a 200 stream, got %d", status)
+	}
+	if h := findUpstreamHealth(t, client.UpstreamHealthSnapshot(time.Now(), nil), schemas.OpenAI, "gpt-4o-mini"); !h.Available || h.LastSuccessAt == nil || h.ConsecutiveFailures != 0 {
+		t.Fatalf("expected the 2xx stream recorded as a success, got %+v", h)
+	}
+}
+
+// Google error bodies name their class in error.status, not error.type: a relayed Gemini key
+// rejection classifies as a credential failure, as the typed Gemini route does.
+func TestPassthroughUpstreamFailureReadsGoogleErrorStatus(t *testing.T) {
+	failure := passthroughUpstreamFailure(&schemas.BifrostPassthroughResponse{
+		StatusCode: http.StatusBadRequest,
+		Body:       []byte(`{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}`),
+	})
+	if class := ClassifyFailure(failure); class != schemas.FailureClassCredential {
+		t.Fatalf("expected a relayed Gemini key rejection to classify as credential, got %q (%+v)", class, failure.Error)
+	}
+	if passthroughUpstreamFailure(&schemas.BifrostPassthroughResponse{StatusCode: http.StatusOK, Body: []byte(`{}`)}) != nil {
+		t.Fatal("expected a 2xx passthrough answer to carry no failure")
+	}
+}

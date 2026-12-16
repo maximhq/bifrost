@@ -8884,12 +8884,18 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					// The stream the client received ends here, on its provider goroutine: record
 					// how, before plugins can rewrite it. A startup error is the retry loop's, and
 					// the worker records the chain it ends. A final chunk that arrives after the
-					// client cancelled is no success: it must not clear a cooldown. Reads only values
-					// fixed for this request, never the pooled req.
+					// client cancelled is no success: it must not clear a cooldown. A passthrough
+					// stream relays the upstream's status with no error, so its final chunk's
+					// non-2xx status is the failure it ended with. Reads only values fixed for this
+					// request, never the pooled req.
 					if IsFinalChunk(ctx) {
 						healthEnded.Store(true)
 						if recordHealth && !startup.IsStartupError(err) && (err != nil || ctx.Err() == nil) {
-							bifrost.recordUpstreamStreamEnd(provider.GetProviderKey(), originalModelRequested, attemptResolvedModel, healthGen, err)
+							outcome := err
+							if outcome == nil && result != nil {
+								outcome = passthroughUpstreamFailure(result.PassthroughResponse)
+							}
+							bifrost.recordUpstreamStreamEnd(provider.GetProviderKey(), originalModelRequested, attemptResolvedModel, healthGen, outcome)
 						}
 					}
 					if err != nil {
