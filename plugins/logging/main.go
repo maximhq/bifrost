@@ -3133,10 +3133,14 @@ func (p *LoggerPlugin) drainPending() {
 			p.dropEntries(batch)
 			return
 		}
-		// A chunk ends at max_batch_size entries or the batch byte target.
+		// A chunk ends at max_batch_size entries or before the row that would carry it past the batch byte target.
 		chunkSize, chunkBytes, target := 0, 0, p.batchByteTarget()
-		for chunkSize < len(batch) && chunkSize < p.writerConfig.MaxBatchSize && (chunkSize == 0 || chunkBytes < target) {
-			chunkBytes += estimateWriteQueueEntrySize(batch[chunkSize])
+		for chunkSize < len(batch) && chunkSize < p.writerConfig.MaxBatchSize {
+			size := estimateWriteQueueEntrySize(batch[chunkSize])
+			if chunkSize > 0 && chunkBytes+size > target {
+				break // the row starts the next chunk; a row alone larger than the target gets its own
+			}
+			chunkBytes += size
 			chunkSize++
 		}
 		left := p.safeProcessBatch(drainCtx, batch[:chunkSize])

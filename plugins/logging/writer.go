@@ -197,6 +197,29 @@ func (p *LoggerPlugin) batchWriter() {
 		close(p.batchWriterDone)
 	}
 
+	// add puts entry in the batch. A non-empty batch the entry would carry
+	// past the byte target is flushed first, so a batch stays under the target
+	// unless one row alone is larger; a batch the entry fills is flushed after.
+	// It reports whether a flush ran, and false in ok when batchCtx ended,
+	// with the entry kept for the handoff.
+	add := func(entry *writeQueueEntry) (flushed, ok bool) {
+		size := estimateWriteQueueEntrySize(entry)
+		if len(batch) > 0 && batchBytes+size > batchByteTarget {
+			flush()
+			flushed = true
+		}
+		batch = append(batch, entry)
+		batchBytes += size
+		if p.batchCtx.Err() != nil {
+			return flushed, false
+		}
+		if len(batch) >= writerConfig.MaxBatchSize || batchBytes >= batchByteTarget {
+			flush()
+			return true, p.batchCtx.Err() == nil
+		}
+		return flushed, true
+	}
+
 	for {
 		select {
 		case entry, ok := <-p.writeQueue:
@@ -206,17 +229,13 @@ func (p *LoggerPlugin) batchWriter() {
 				p.dropEntries(p.safeProcessBatch(p.batchCtx, batch))
 				return
 			}
-			batch = append(batch, entry)
-			batchBytes += estimateWriteQueueEntrySize(entry)
-			if len(batch) >= writerConfig.MaxBatchSize || batchBytes >= batchByteTarget {
-				flush()
-				if p.batchCtx.Err() != nil {
-					// Cancelled during the flush: do not race the Done case below
-					// against a still-busy queue, hand off now.
-					handoff()
-					return
-				}
-			} else if !timerRunning {
+			if _, ok := add(entry); !ok {
+				// Cancelled during the flush: do not race the Done case below
+				// against a still-busy queue, hand off now.
+				handoff()
+				return
+			}
+			if len(batch) > 0 && !timerRunning {
 				timer.Reset(batchInterval)
 				timerRunning = true
 			}
@@ -224,8 +243,40 @@ func (p *LoggerPlugin) batchWriter() {
 		case <-p.writerWake:
 			// A producer was refused at the byte limit: flush what is held now
 			// instead of waiting for the batch to fill or the timer to fire.
+			// What is already queued joins the batch first, without blocking,
+			// until a flush runs, so the flush writes a full batch rather than
+			// the few rows taken before the wake. A flush the fill ran leaves the
+			// row that closed it (by bytes) to start the next batch, which waits
+			// for the timer or more rows instead of being written alone.
 			p.takeWake()
-			if len(batch) > 0 {
+			filled := false
+		fill:
+			for {
+				select {
+				case entry, ok := <-p.writeQueue:
+					if !ok {
+						p.dropEntries(p.safeProcessBatch(p.batchCtx, batch))
+						return
+					}
+					flushed, live := add(entry)
+					if !live {
+						handoff()
+						return
+					}
+					if flushed {
+						filled = true
+						break fill
+					}
+				default:
+					break fill
+				}
+			}
+			if filled {
+				if len(batch) > 0 && !timerRunning {
+					timer.Reset(batchInterval)
+					timerRunning = true
+				}
+			} else if len(batch) > 0 {
 				flush()
 				if p.batchCtx.Err() != nil {
 					handoff()

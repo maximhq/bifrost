@@ -4565,6 +4565,274 @@ func TestHeldRowsTakenByTheDrainAreRecharged(t *testing.T) {
 	}
 }
 
+// sizeRecordingStore records the number of rows of each insert call.
+type sizeRecordingStore struct {
+	logstore.LogStore
+	mu    sync.Mutex
+	sizes []int
+}
+
+// BatchCreateIfNotExists records the call's size and writes the rows.
+func (s *sizeRecordingStore) BatchCreateIfNotExists(ctx context.Context, entries []*logstore.Log) error {
+	s.mu.Lock()
+	s.sizes = append(s.sizes, len(entries))
+	s.mu.Unlock()
+	return s.LogStore.BatchCreateIfNotExists(ctx, entries)
+}
+
+// calls returns the sizes recorded so far.
+func (s *sizeRecordingStore) calls() []int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]int(nil), s.sizes...)
+}
+
+// runBatchWriter starts p's batch writer and returns a function that stops it.
+func runBatchWriter(p *LoggerPlugin) (stop func()) {
+	p.batchCtx, p.batchCancel = context.WithCancel(context.Background())
+	p.batchWriterDone = make(chan struct{})
+	p.wg.Add(1)
+	go p.batchWriter()
+	return func() {
+		p.batchCancel()
+		<-p.batchWriterDone
+	}
+}
+
+// waitForCalls waits until store recorded rows rows, or fails.
+func waitForCalls(t *testing.T, store *sizeRecordingStore, rows int) []int {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		sizes, sum := store.calls(), 0
+		for _, n := range sizes {
+			sum += n
+		}
+		if sum >= rows {
+			return sizes
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("store wrote %d of %d rows: %v", sum, rows, sizes)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestBatchWriterTakesQueuedRowsOnAWake: a wake flushes a full batch of the
+// rows already queued, not the few the writer took before it, so batches stay
+// full while producers are refused at the byte limit. The rows and the wake
+// are queued while the writer is held in a store call, so when it returns it
+// finds both waiting; the batch holds fewer rows than MaxBatchSize and the
+// timer is an hour away, so only the wake flushes it.
+func TestBatchWriterTakesQueuedRowsOnAWake(t *testing.T) {
+	const rows = 50
+	store := &gatedSizeStore{sizeRecordingStore: sizeRecordingStore{LogStore: newTestStore(t)}, gate: make(chan struct{}), entered: make(chan struct{})}
+	p := limitedPlugin(t, store, 256<<20, rows+1)
+	p.writerConfig.MaxBatchSize = rows + 10
+	p.writerConfig.BatchInterval = "1h"
+	p.writerWake = make(chan struct{}, 1)
+	p.enqueueLogEntry(makeTestLog("wake-first"), nil)
+	p.wake()
+	openGate := sync.OnceFunc(func() { close(store.gate) })
+	stop := runBatchWriter(p)
+	t.Cleanup(func() { openGate(); stop() })
+	waitForSignal(t, store.entered, "the writer's first store call")
+	for i := 0; i < rows; i++ {
+		p.enqueueLogEntry(makeTestLog(fmt.Sprintf("wake-%d", i)), nil)
+	}
+	p.wake()
+	openGate()
+	sizes := waitForCalls(t, &store.sizeRecordingStore, 1+rows)
+	if len(sizes) != 2 || sizes[1] != rows {
+		t.Fatalf("store calls %v, want the first row alone and then one batch of the %d queued rows", sizes, rows)
+	}
+}
+
+// waitForSignal waits until ch is closed, or fails after a few seconds.
+func waitForSignal(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// gatedSizeStore records each call's size like sizeRecordingStore, and holds
+// the first call until gate is closed.
+type gatedSizeStore struct {
+	sizeRecordingStore
+	gate    chan struct{}
+	entered chan struct{}
+	once    sync.Once
+}
+
+// BatchCreateIfNotExists holds the first call until the gate opens.
+func (s *gatedSizeStore) BatchCreateIfNotExists(ctx context.Context, entries []*logstore.Log) error {
+	first := false
+	s.once.Do(func() { first = true })
+	if first {
+		close(s.entered)
+		<-s.gate
+	}
+	return s.sizeRecordingStore.BatchCreateIfNotExists(ctx, entries)
+}
+
+// TestWakeKeepsTheRowThatClosedABatchByBytes: when a wake's fill closes a
+// batch because the next row would cross the byte target, that row starts the
+// next batch and waits for it to fill; it is not written alone.
+func TestWakeKeepsTheRowThatClosedABatchByBytes(t *testing.T) {
+	_, charge := rowCharging(t, "wake-bytes-probe", 16<<10)
+	store := &gatedSizeStore{sizeRecordingStore: sizeRecordingStore{LogStore: newTestStore(t)}, gate: make(chan struct{}), entered: make(chan struct{})}
+	p := limitedPlugin(t, store, 256<<20, 64)
+	p.writerConfig.MaxBatchSize = 1000
+	p.writerConfig.MaxBatchBytes = int(charge * 7 / 2) // three rows fit, the fourth crosses
+	p.writerConfig.BatchInterval = "1h"
+	p.writerWake = make(chan struct{}, 1)
+	enqueue := func(prefix string, n int) {
+		for i := 0; i < n; i++ {
+			row, _ := rowCharging(t, fmt.Sprintf("%s-%d", prefix, i), 16<<10)
+			p.enqueueLogEntry(row, nil)
+		}
+	}
+	enqueue("wake-bytes-first", 3)
+	p.wake()
+	openGate := sync.OnceFunc(func() { close(store.gate) })
+	stop := runBatchWriter(p)
+	t.Cleanup(func() { openGate(); stop() })
+	waitForSignal(t, store.entered, "the writer's first store call") // the writer is busy with the first batch
+	const backlog = 30
+	enqueue("wake-bytes", backlog)
+	p.wake()
+	openGate()
+	waitForCalls(t, &store.sizeRecordingStore, backlog)
+	// Another wake flushes what is left, the row that closed the last batch
+	// included, so every one of the 3+backlog rows must arrive in batches of
+	// three; a lost crossing row leaves the total short.
+	p.wake()
+	sizes := waitForCalls(t, &store.sizeRecordingStore, 3+backlog)
+	total := 0
+	for i, n := range sizes {
+		if n != 3 {
+			t.Fatalf("flush %d wrote %d rows, want every batch closed at three rows by bytes: %v", i, n, sizes)
+		}
+		total += n
+	}
+	if total != 3+backlog {
+		t.Fatalf("wrote %d rows, want %d: %v", total, 3+backlog, sizes)
+	}
+}
+
+// TestWakeArmsTheTimerForTheRetainedRow: the row that crossed the byte target
+// of a wake's fill starts the next batch, and the writer arms the batch timer
+// for it, so it is written when the interval ends without another wake.
+//
+// When the gate opens, the queued rows and the pending wake are both ready
+// and the writer's select picks one at random; the retained row reaches the
+// wake's fill, where only the timer can write it, in about half of the
+// schedules. The scenario is repeated, so a missing timer arm fails it with
+// near certainty.
+func TestWakeArmsTheTimerForTheRetainedRow(t *testing.T) {
+	for round := 0; round < 20; round++ {
+		t.Run(fmt.Sprintf("round %d", round), func(t *testing.T) { wakeTimerRound(t) })
+	}
+}
+
+// wakeTimerRound runs one schedule of TestWakeArmsTheTimerForTheRetainedRow.
+func wakeTimerRound(t *testing.T) {
+	_, charge := rowCharging(t, "wake-timer-probe", 16<<10)
+	store := &gatedSizeStore{sizeRecordingStore: sizeRecordingStore{LogStore: newTestStore(t)}, gate: make(chan struct{}), entered: make(chan struct{})}
+	p := limitedPlugin(t, store, 256<<20, 64)
+	p.writerConfig.MaxBatchSize = 1000
+	p.writerConfig.MaxBatchBytes = int(charge * 7 / 2) // three rows fit, the fourth crosses
+	p.writerConfig.BatchInterval = "50ms"
+	p.writerWake = make(chan struct{}, 1)
+	enqueue := func(prefix string, n int) {
+		for i := 0; i < n; i++ {
+			row, _ := rowCharging(t, fmt.Sprintf("%s-%d", prefix, i), 16<<10)
+			p.enqueueLogEntry(row, nil)
+		}
+	}
+	enqueue("wake-timer-first", 3)
+	p.wake()
+	openGate := sync.OnceFunc(func() { close(store.gate) })
+	stop := runBatchWriter(p)
+	t.Cleanup(func() { openGate(); stop() })
+	waitForSignal(t, store.entered, "the writer's first store call")
+	enqueue("wake-timer", 4) // a full batch of three and the row that crosses
+	p.wake()
+	openGate()
+	// Every row arrives with no second wake, the retained one by the timer;
+	// the timer may fire before or after the wake's fill, so the order of the
+	// batches is not fixed, only that none passes three rows.
+	sizes := waitForCalls(t, &store.sizeRecordingStore, 3+4)
+	total := 0
+	for _, n := range sizes {
+		if n > 3 {
+			t.Fatalf("batches %v: a batch passed the byte target of three rows", sizes)
+		}
+		total += n
+	}
+	if total != 7 {
+		t.Fatalf("batches %v, want all 7 rows written", sizes)
+	}
+}
+
+// TestWakeIsSentAgainAfterTheWriterTakesIt: refusals coalesce into one waiting
+// wake, and once the writer takes it the next refusal sends a new one.
+func TestWakeIsSentAgainAfterTheWriterTakesIt(t *testing.T) {
+	p := limitedPlugin(t, newTestStore(t), 256<<20, 4)
+	p.writerWake = make(chan struct{}, 1)
+	p.wake()
+	p.wake()
+	if len(p.writerWake) != 1 {
+		t.Fatalf("%d wakes waiting, want one", len(p.writerWake))
+	}
+	<-p.writerWake
+	p.takeWake()
+	p.wake()
+	if len(p.writerWake) != 1 {
+		t.Fatal("a refusal after the writer took the wake must send a new one")
+	}
+}
+
+// TestBatchesStopBeforeTheByteTarget: a row that would carry a non-empty
+// batch past the byte target starts the next batch, in the live writer and in
+// the drain; a row larger than the target alone gets a batch of its own.
+func TestBatchesStopBeforeTheByteTarget(t *testing.T) {
+	row, charge := rowCharging(t, "target-probe", 64<<10)
+	_ = row
+	limit := 4 * (charge * 10 / 6) // the byte target is a quarter of the limit: each row is 0.6 of it
+	t.Run("live", func(t *testing.T) {
+		store := &sizeRecordingStore{LogStore: newTestStore(t)}
+		p := limitedPlugin(t, store, limit, 16)
+		p.writerConfig.BatchInterval = "5ms"
+		for i := 0; i < 2; i++ {
+			r, _ := rowCharging(t, fmt.Sprintf("target-live-%d", i), 64<<10)
+			p.enqueueLogEntry(r, nil)
+		}
+		stop := runBatchWriter(p)
+		t.Cleanup(stop)
+		sizes := waitForCalls(t, store, 2)
+		stop()
+		if len(sizes) != 2 {
+			t.Fatalf("store calls %v, want one row each", sizes)
+		}
+	})
+	t.Run("drain", func(t *testing.T) {
+		store := &sizeRecordingStore{LogStore: newTestStore(t)}
+		p := limitedPlugin(t, store, limit, 16)
+		for i := 0; i < 2; i++ {
+			r, _ := rowCharging(t, fmt.Sprintf("target-drain-%d", i), 64<<10)
+			p.enqueueLogEntry(r, nil)
+		}
+		p.drainPending()
+		if sizes := store.calls(); len(sizes) != 2 {
+			t.Fatalf("store calls %v, want one row each", sizes)
+		}
+	})
+}
+
 // TestHeldRowIsRechargedAfterItsFirstVerdict: a row waiting on safeguard
 // verdicts and then on its guardrail result is charged for the outcomes its
 // first verdict added while it waits for the second.
