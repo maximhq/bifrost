@@ -130787,6 +130787,14 @@
             "type": "number",
             "minimum": 0
           },
+          "input_cost_per_token_deferred": {
+            "type": "number",
+            "minimum": 0
+          },
+          "output_cost_per_token_deferred": {
+            "type": "number",
+            "minimum": 0
+          },
           "input_cost_per_token_decisions": {
             "type": "number",
             "minimum": 0,
@@ -130855,6 +130863,14 @@
             "type": "number",
             "minimum": 0
           },
+          "input_cost_per_token_above_200k_tokens_deferred": {
+            "type": "number",
+            "minimum": 0
+          },
+          "output_cost_per_token_above_200k_tokens_deferred": {
+            "type": "number",
+            "minimum": 0
+          },
           "input_cost_per_token_above_272k_tokens": {
             "type": "number",
             "minimum": 0
@@ -130907,6 +130923,10 @@
             "type": "number",
             "minimum": 0
           },
+          "cache_read_input_token_cost_above_200k_tokens_deferred": {
+            "type": "number",
+            "minimum": 0
+          },
           "cache_creation_input_token_cost_above_1hr": {
             "type": "number",
             "minimum": 0
@@ -130940,6 +130960,10 @@
             "minimum": 0
           },
           "cache_read_input_token_cost_flex": {
+            "type": "number",
+            "minimum": 0
+          },
+          "cache_read_input_token_cost_deferred": {
             "type": "number",
             "minimum": 0
           },

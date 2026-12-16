@@ -4471,6 +4471,35 @@ func TestUpsertModelPricesBatch_WebSearchCostPerRequest_SurvivesResync(t *testin
 	assert.InDelta(t, 0.02, *got[0].WebSearchCostPerRequest, 1e-9)
 }
 
+func TestUpsertModelPricesBatch_DeferredTierColumns_SurviveResync(t *testing.T) {
+	s := setupRDBTestStore(t)
+	require.NoError(t, s.DB().AutoMigrate(&tables.TableModelPricing{}))
+	ctx := context.Background()
+	cost := func(f float64) *float64 { return &f }
+
+	pricing := []tables.TableModelPricing{{Model: "gemini-3.1-pro-preview", Provider: "vertex", Mode: "chat", InputCostPerToken: cost(0.000002)}}
+	require.NoError(t, s.UpsertModelPricesBatch(ctx, pricing))
+	pricing[0].InputCostPerTokenDeferred = cost(0.000001)
+	pricing[0].OutputCostPerTokenDeferred = cost(0.000006)
+	pricing[0].InputCostPerTokenAbove200kTokensDeferred = cost(0.000002)
+	pricing[0].OutputCostPerTokenAbove200kTokensDeferred = cost(0.000009)
+	pricing[0].CacheReadInputTokenCostDeferred = cost(0.0000001)
+	pricing[0].CacheReadInputTokenCostAbove200kTokensDeferred = cost(0.0000002)
+	require.NoError(t, s.UpsertModelPricesBatch(ctx, pricing))
+
+	got, err := s.GetModelPrices(ctx)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	for name, v := range map[string]*float64{
+		"input": got[0].InputCostPerTokenDeferred, "output": got[0].OutputCostPerTokenDeferred,
+		"input_above_200k": got[0].InputCostPerTokenAbove200kTokensDeferred, "output_above_200k": got[0].OutputCostPerTokenAbove200kTokensDeferred,
+		"cache_read": got[0].CacheReadInputTokenCostDeferred, "cache_read_above_200k": got[0].CacheReadInputTokenCostAbove200kTokensDeferred,
+	} {
+		require.NotNil(t, v, name)
+	}
+	assert.InDelta(t, 0.000009, *got[0].OutputCostPerTokenAbove200kTokensDeferred, 1e-12)
+}
+
 func TestUpsertModelPricesBatch_MegapixelImageTierColumns_SurviveResync(t *testing.T) {
 	// Regression test for pricingSyncUpdateColumns: a column present on
 	// TableModelPricing but missing from that explicit update-column list
