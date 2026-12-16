@@ -50,6 +50,19 @@ function buildPatternRegex(patterns) {
   return new RegExp(patterns.map(escapeRegExp).join("|"), "g");
 }
 
+const isHighSurrogate = (code) => code >= 0xd800 && code <= 0xdbff;
+
+// removeTempFile deletes a temp file and logs, rather than throws, on failure.
+async function removeTempFile(unlinkFile, tmpPath) {
+  try {
+    await unlinkFile(tmpPath);
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      console.error(`[scrub-secrets] could not remove temp file ${tmpPath}: ${err.message}`);
+    }
+  }
+}
+
 async function writeChunk(stream, data) {
   if (!data) return;
   if (!stream.write(data)) {
@@ -105,7 +118,10 @@ export async function scrubFile(filePath, patterns, options = {}) {
       // Every index before safeEnd has at least maxLen characters available in
       // pending, so any pattern starting before safeEnd is fully visible and
       // longest-first matching is guaranteed across chunk boundaries.
-      const safeEnd = pending.length - (maxLen - 1);
+      let safeEnd = pending.length - (maxLen - 1);
+      // Never cut between the two halves of a surrogate pair: a lone half is
+      // written as U+FFFD. Keeping one more code unit only widens the lookahead.
+      if (isHighSurrogate(pending.charCodeAt(safeEnd - 1))) safeEnd--;
       regex.lastIndex = 0;
       let cursor = 0;
       let out = "";
@@ -154,18 +170,14 @@ export async function scrubFile(filePath, patterns, options = {}) {
       await renameFile(tmpPath, filePath);
       return { replacements, modified: true };
     }
-    await unlinkFile(tmpPath);
+    // The temp file is a plain copy of a file with no secret in it, so failing
+    // to remove it must not stop the scrub of the remaining files.
+    await removeTempFile(unlinkFile, tmpPath);
     return { replacements: 0, modified: false };
   } catch (err) {
     readStream.destroy();
     writeStream.destroy();
-    try {
-      await unlinkFile(tmpPath);
-    } catch (cleanupErr) {
-      if (cleanupErr?.code !== "ENOENT") {
-        console.error(`[scrub-secrets] could not remove temp file ${tmpPath}: ${cleanupErr.message}`);
-      }
-    }
+    await removeTempFile(unlinkFile, tmpPath);
     throw err;
   }
 }

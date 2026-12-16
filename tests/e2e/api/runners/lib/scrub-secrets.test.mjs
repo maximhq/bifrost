@@ -258,3 +258,44 @@ test("a failed temp cleanup is logged and the original error is kept", async () 
     assert.match(logged[0], /could not remove temp file .*unlink failed/);
   });
 });
+
+test("a character outside the BMP at a chunk boundary is written intact", async () => {
+  await withTempDir(async (dir) => {
+    const file = join(dir, "report.json");
+    const secret = "secret-value-123";
+    const text = `${secret} ${"\u{1F600}x".repeat(40)} ${secret}`;
+    writeFileSync(file, text);
+    for (const chunkSize of [1, 2, 3, 5, 7]) {
+      writeFileSync(file, text);
+      const res = await scrubFile(file, [secret], { chunkSize });
+      assert.equal(res.replacements, 2);
+      const out = readFileSync(file, "utf8");
+      assert.ok(!out.includes("\uFFFD"), `chunkSize ${chunkSize} produced U+FFFD`);
+      assert.equal(out, text.replaceAll(secret, REDACTED));
+    }
+  });
+});
+
+test("a failed temp cleanup on a file with no secret does not stop the scrub", async () => {
+  await withTempDir(async (dir) => {
+    const file = join(dir, "clean.json");
+    writeFileSync(file, "nothing to hide here");
+    const logged = [];
+    const origError = console.error;
+    console.error = (msg) => logged.push(String(msg));
+    let res;
+    try {
+      res = await scrubFile(file, ["secret-value-123"], {
+        _unlink: async () => {
+          throw Object.assign(new Error("unlink failed"), { code: "EACCES" });
+        },
+      });
+    } finally {
+      console.error = origError;
+    }
+    assert.deepEqual(res, { replacements: 0, modified: false });
+    assert.equal(readFileSync(file, "utf8"), "nothing to hide here");
+    assert.equal(logged.length, 1);
+    assert.match(logged[0], /could not remove temp file .*unlink failed/);
+  });
+});
