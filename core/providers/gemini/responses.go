@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bytedance/sonic"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -1519,6 +1520,7 @@ type GeminiResponsesStreamState struct {
 	ToolCallNames       map[int]string // Maps output_index to tool name
 	ToolArgumentBuffers map[int]string // Accumulates tool arguments as JSON
 	streamedCall        geminiStreamedCall
+	callAliases         geminiCallAliases
 
 	// ClientToolSearchName is the function a client tool_search went upstream as; the model's
 	// call to it streams as a client tool_search_call.
@@ -1631,6 +1633,13 @@ func ReleaseGeminiResponsesStreamState(state *GeminiResponsesStreamState) {
 func (state *GeminiResponsesStreamState) flush() {
 	state.ClientToolSearchName = ""
 	state.streamedCall.reset()
+	// Reuse small pending-call buffers without retaining IDs across streams.
+	if cap(state.callAliases) > 8 {
+		state.callAliases = nil
+	} else {
+		clear(state.callAliases)
+		state.callAliases = state.callAliases[:0]
+	}
 	// Clear maps
 	if state.ItemIDs == nil {
 		state.ItemIDs = make(map[int]string)
@@ -1703,11 +1712,29 @@ func (state *GeminiResponsesStreamState) nextOutputIndex() int {
 // uniqueFallbackCallID names an ID-less call after its function, suffixed _2, _3, ... while taken
 // reports the id in use, so same-name calls stay distinct once /genai strips their signatures.
 func uniqueFallbackCallID(name string, taken func(string) bool) string {
-	id := noSignatureSeparator(name)
+	id := boundedCallID(name, "")
 	for n := 2; taken(id); n++ {
-		id = noSignatureSeparator(name + "_" + strconv.Itoa(n))
+		id = boundedCallID(name, "_"+strconv.Itoa(n))
 	}
 	return id
+}
+
+const maxGeneratedCallIDLen = 64
+
+// Reserve space for the suffix before truncating a generated Responses call_id.
+// Check the separator after truncation since the cut can expose a trailing "_ts".
+func boundedCallID(base, suffix string) string {
+	if end := maxGeneratedCallIDLen - len(suffix); len(base) > end {
+		for end > 0 && !utf8.RuneStart(base[end]) {
+			end--
+		}
+		base = base[:end]
+	}
+	// noSignatureSeparator normally appends a dash to a trailing "_ts".
+	if len(base) == maxGeneratedCallIDLen && strings.HasSuffix(base, "_ts") {
+		base = base[:len(base)-3] + "-ts"
+	}
+	return noSignatureSeparator(base + suffix)
 }
 
 // noSignatureSeparator rewrites "_ts_" in an id, and a trailing "_ts" that a joined signature would
@@ -1734,6 +1761,61 @@ func upstreamCallID(id, name string, taken func(string) bool) string {
 		return id
 	}
 	return uniqueFallbackCallID(id, taken)
+}
+
+// Whitespace-only IDs are missing. Preserve all other IDs verbatim.
+func geminiCallID(id string) string {
+	if strings.TrimSpace(id) == "" {
+		return ""
+	}
+	return id
+}
+
+// A stream cannot reserve IDs from future chunks. Once a fallback has been
+// emitted, any later call claiming that ID must take the next free suffix.
+func streamCallID(fc *FunctionCall, taken func(string) bool) string {
+	id := geminiCallID(fc.ID)
+	if id == "" {
+		id = fc.Name
+	} else if len(id) > maxGeneratedCallIDLen && !hasSignatureSeparator(id) && !taken(id) {
+		return id // The limit applies to generated IDs, not verbatim provider IDs.
+	}
+	return uniqueFallbackCallID(id, taken)
+}
+
+func (state *GeminiResponsesStreamState) assignCallID(fc *FunctionCall) string {
+	id := streamCallID(fc, state.callIDTaken)
+	state.callAliases = state.callAliases.record(fc, id)
+	return id
+}
+
+// Keep every call in order, including unchanged explicit IDs. Gemini can
+// omit the ID on a result even when it supplied one on the call.
+type geminiCallAlias struct {
+	id, name, assigned string
+}
+
+type geminiCallAliases []geminiCallAlias
+
+func (a geminiCallAliases) record(fc *FunctionCall, assigned string) geminiCallAliases {
+	return append(a, geminiCallAlias{id: geminiCallID(fc.ID), name: fc.Name, assigned: assigned})
+}
+
+func (a geminiCallAliases) resultID(fr *FunctionResponse) string {
+	id := geminiCallID(fr.ID)
+	for i, call := range a {
+		if call.assigned == "" || (id != "" && call.id != id) || (id == "" && call.name != fr.Name) {
+			continue
+		}
+		if !geminiWillContinue(fr.WillContinue) {
+			a[i].assigned = ""
+		}
+		return call.assigned
+	}
+	if id == "" {
+		return fr.Name
+	}
+	return id
 }
 
 // candidateCallIDs returns the explicit call IDs in a candidate, which a rewritten or fallback ID must skip.
@@ -1813,10 +1895,40 @@ func callSignatures(messages []schemas.ResponsesMessage, signatures map[string][
 			if signatures == nil {
 				signatures = make(map[string][]byte)
 			}
-			signatures[callID] = signature
+			signatures[replaySignatureID(messages, i, callID)] = signature
 		}
 	}
 	return signatures
+}
+
+// Prefer the original ID anywhere in the turn. Only fall back to the Anthropic
+// spelling when the turn actually contains that call. Sanitization can itself
+// produce "_ts_", which both the call and its result strip on replay.
+func replaySignatureID(messages []schemas.ResponsesMessage, marker int, id string) string {
+	// Gemini places the marker immediately before its call in the usual case.
+	if marker+1 < len(messages) {
+		if next := messages[marker+1].ResponsesToolMessage; next != nil && next.CallID != nil && *next.CallID == id {
+			return id
+		}
+	}
+	safe := providerUtils.SanitizeAnthropicToolUseID(id)
+	if safe == id {
+		return id
+	}
+	key := id
+	for i := range messages {
+		tm := messages[i].ResponsesToolMessage
+		if tm == nil || tm.CallID == nil {
+			continue
+		}
+		switch *tm.CallID {
+		case id:
+			return id
+		case safe:
+			key = providerUtils.StripThoughtSignature(safe)
+		}
+	}
+	return key
 }
 
 // callSignatureReasoning builds the reasoning item that carries callID's signature, placed before the call.
@@ -2386,8 +2498,8 @@ func processGeminiFunctionCallPart(part *Part, state *GeminiResponsesStreamState
 		responses = append(responses, closeResponses...)
 	}
 
-	toolUseID := upstreamCallID(part.FunctionCall.ID, part.FunctionCall.Name, state.callIDTaken)
-	// The signature goes out in a reasoning item ahead of the call, so call_id stays the upstream ID.
+	toolUseID := state.assignCallID(part.FunctionCall)
+	// The signature goes out in a reasoning item ahead of the call, using the same allocated ID.
 	if len(part.ThoughtSignature) > 0 {
 		responses = append(responses, signatureReasoningEvents(state, sequenceNumber+len(responses), callSignatureContent(toolUseID, part.ThoughtSignature), nil)...)
 	}
@@ -2622,10 +2734,7 @@ func processGeminiFunctionResponsePart(part *Part, state *GeminiResponsesStreamS
 	// Create new output item for the function response
 	outputIndex := state.nextOutputIndex()
 
-	responseID := part.FunctionResponse.ID
-	if responseID == "" {
-		responseID = part.FunctionResponse.Name // Fallback to name
-	}
+	responseID := state.callAliases.resultID(part.FunctionResponse)
 
 	itemID := fmt.Sprintf("func_resp_%s", responseID)
 	state.ItemIDs[outputIndex] = itemID
@@ -4541,6 +4650,7 @@ func convertGeminiCandidatesToResponsesOutput(candidates []*Candidate, messageID
 		if candidate.Content == nil || len(candidate.Content.Parts) == 0 {
 			continue
 		}
+		aliases := make(geminiCallAliases, 0, 2)
 		var fallbackCallIDs map[string]struct{} // ids taken in this candidate, built at its first ID-less call
 
 		// Index into messages of this candidate's first text message; grounding
@@ -4646,11 +4756,7 @@ func convertGeminiCandidatesToResponsesOutput(candidates []*Candidate, messageID
 					argumentsStr = string(part.FunctionCall.Args)
 				}
 
-				callID := part.FunctionCall.ID
-				if strings.TrimSpace(callID) == "" {
-					callID = "" // blank counts as missing; any other ID stays verbatim
-				}
-				callID = upstreamCallID(callID, part.FunctionCall.Name, func(id string) bool {
+				callID := upstreamCallID(geminiCallID(part.FunctionCall.ID), part.FunctionCall.Name, func(id string) bool {
 					if fallbackCallIDs == nil {
 						fallbackCallIDs = candidateCallIDs(candidate)
 					}
@@ -4660,6 +4766,7 @@ func convertGeminiCandidatesToResponsesOutput(candidates []*Candidate, messageID
 				if fallbackCallIDs != nil {
 					fallbackCallIDs[callID] = struct{}{}
 				}
+				aliases = aliases.record(part.FunctionCall, callID)
 				// The signature goes out in a reasoning item ahead of the call: call_id stays the
 				// upstream ID, since clients cap it (Codex code mode refuses one over 256 bytes).
 				if len(part.ThoughtSignature) > 0 {
@@ -4689,7 +4796,7 @@ func convertGeminiCandidatesToResponsesOutput(candidates []*Candidate, messageID
 					Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
 					Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput),
 					ResponsesToolMessage: &schemas.ResponsesToolMessage{
-						CallID: schemas.Ptr(part.FunctionResponse.ID),
+						CallID: schemas.Ptr(aliases.resultID(part.FunctionResponse)),
 						Output: &schemas.ResponsesToolMessageOutputStruct{
 							ResponsesToolCallOutputStr: &output,
 						},

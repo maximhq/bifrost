@@ -547,8 +547,8 @@ func processGeminiStreamedFunctionCallPart(part *Part, state *GeminiResponsesStr
 		if closeResponses := state.closeTextItemIfOpen(sequenceNumber); closeResponses != nil {
 			responses = append(responses, closeResponses...)
 		}
-		toolUseID := upstreamCallID(fc.ID, fc.Name, state.callIDTaken)
-		// The signature goes out in a reasoning item ahead of the call, so call_id stays the upstream ID.
+		toolUseID := state.assignCallID(fc)
+		// The signature goes out in a reasoning item ahead of the call, using the same allocated ID.
 		if len(part.ThoughtSignature) > 0 {
 			responses = append(responses, signatureReasoningEvents(state, sequenceNumber+len(responses), callSignatureContent(toolUseID, part.ThoughtSignature), nil)...)
 		}
