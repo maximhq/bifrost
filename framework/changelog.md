@@ -1,0 +1,1 @@
+- chore: increase default matview sync limit to 4 hours
