@@ -119,6 +119,7 @@
             "group": "Migration Guides",
             "icon": "arrow-up-right-dots",
             "pages": [
+              "migration-guides/v3.0.0",
               "migration-guides/v2.0.0",
               "migration-guides/v1.5.0"
             ]
@@ -156,6 +157,7 @@
                   "providers/supported-providers/cerebras",
                   "providers/supported-providers/cloudflare",
                   "providers/supported-providers/cohere",
+                  "providers/supported-providers/coreweave-forge",
                   "providers/supported-providers/databricks",
                   "providers/supported-providers/deepseek",
                   "providers/supported-providers/elevenlabs",
@@ -189,7 +191,6 @@
                   "providers/supported-providers/xai"
                 ]
               },
-              "providers/routing-rules",
               "providers/provider-routing",
               "providers/session-affinity",
               "providers/aliasing-models",
@@ -297,7 +298,7 @@
               "features/drop-in-replacement",
               "features/retries-and-fallbacks",
               "features/routers",
-              "features/complexity-router",
+              "features/router-conditions",
               "features/warp",
               "features/bifrost-mcp-server",
               "features/compat-plugin",
@@ -422,6 +423,8 @@
                       "integrations/guardrails/singulr-ai",
                       "integrations/guardrails/noma-security",
                       "integrations/guardrails/dash-security",
+                      "integrations/guardrails/nvidia-content-safety",
+                      "integrations/guardrails/mistral-shieldstral",
                       "integrations/guardrails/a10"
                     ]
                   }
@@ -716,6 +719,8 @@
               "integrations/guardrails/singulr-ai",
               "integrations/guardrails/noma-security",
               "integrations/guardrails/dash-security",
+              "integrations/guardrails/nvidia-content-safety",
+              "integrations/guardrails/mistral-shieldstral",
               "integrations/guardrails/a10"
             ]
           },
@@ -1879,17 +1884,6 @@
             "group": "Routing",
             "pages": [
               {
-                "group": "Routing Rules",
-                "expanded": false,
-                "pages": [
-                  "GET /api/routing/rules",
-                  "POST /api/routing/rules",
-                  "GET /api/routing/rules/{rule_id}",
-                  "PUT /api/routing/rules/{rule_id}",
-                  "DELETE /api/routing/rules/{rule_id}"
-                ]
-              },
-              {
                 "group": "Routers",
                 "expanded": false,
                 "pages": [
@@ -1921,17 +1915,6 @@
                   "POST /api/routing/model-routers/{router_id}/suggestions/test",
                   "POST /api/routing/model-routers/{router_id}/suggestions/impact",
                   "POST /api/routing/model-routers/{router_id}/phrases"
-                ]
-              },
-              {
-                "group": "Complexity Analyzer (deprecated)",
-                "expanded": false,
-                "pages": [
-                  "GET /api/routing/complexity-analyzer-config",
-                  "PUT /api/routing/complexity-analyzer-config",
-                  "POST /api/routing/complexity-analyzer-config/reset",
-                  "GET /api/routing/complexity-analyzer-status",
-                  "POST /api/routing/complexity-analyzer-status/retry"
                 ]
               },
               {
@@ -2750,11 +2733,15 @@
     },
     {
       "source": "/features/routing-rules",
-      "destination": "/providers/routing-rules"
+      "destination": "/features/routers"
     },
     {
       "source": "/features/governance/routing-rules",
-      "destination": "/providers/routing-rules"
+      "destination": "/features/routers"
+    },
+    {
+      "source": "/providers/routing-rules",
+      "destination": "/features/routers"
     },
     {
       "source": "/migrations/litellm",
@@ -2810,7 +2797,11 @@
     },
     {
       "source": "/features/governance/complexity-router",
-      "destination": "/features/complexity-router"
+      "destination": "/features/routers"
+    },
+    {
+      "source": "/features/complexity-router",
+      "destination": "/features/routers"
     },
     {
       "source": "/integrations/guardrails/lakera",
@@ -3018,35 +3009,35 @@
     },
     {
       "source": "/api-reference/governance/list-routing-rules",
-      "destination": "/api-reference/routing/list-routing-rules"
+      "destination": "/features/routers"
     },
     {
       "source": "/api-reference/governance/create-routing-rule",
-      "destination": "/api-reference/routing/create-routing-rule"
+      "destination": "/features/routers"
     },
     {
       "source": "/api-reference/governance/get-routing-rule",
-      "destination": "/api-reference/routing/get-routing-rule"
+      "destination": "/features/routers"
     },
     {
       "source": "/api-reference/governance/update-routing-rule",
-      "destination": "/api-reference/routing/update-routing-rule"
+      "destination": "/features/routers"
     },
     {
       "source": "/api-reference/governance/delete-routing-rule",
-      "destination": "/api-reference/routing/delete-routing-rule"
+      "destination": "/features/routers"
     },
     {
       "source": "/api-reference/governance/get-complexity-analyzer-config",
-      "destination": "/api-reference/routing/get-complexity-analyzer-config"
+      "destination": "/features/routers"
     },
     {
       "source": "/api-reference/governance/update-complexity-analyzer-config",
-      "destination": "/api-reference/routing/update-complexity-analyzer-config"
+      "destination": "/features/routers"
     },
     {
       "source": "/api-reference/governance/reset-complexity-analyzer-config",
-      "destination": "/api-reference/routing/reset-complexity-analyzer-config"
+      "destination": "/features/routers"
     }
   ],
   "footer": {

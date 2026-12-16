@@ -45,18 +45,18 @@ Bifrost clustering uses a **peer-to-peer (P2P) network** where all nodes are equ
 
 ### Cluster Communication
 
-Bifrost uses two transports for different responsibilities. Membership and node-liveness signals run over a memberlist gossip layer; everything else (configuration changes, governance counters, routing rules, all replicated entity types) travels over a dedicated gRPC channel.
+Bifrost uses two transports for different responsibilities. Membership and node-liveness signals run over a memberlist gossip layer; everything else (configuration changes, governance counters, routers, all replicated entity types) travels over a dedicated gRPC channel.
 
 | Transport | Default port | Carries |
 |-----------|--------------|---------|
 | **Memberlist gossip** | `10101` (TCP + UDP) | Cluster membership, node join/leave, liveness probes, region metadata |
-| **gRPC counter sync** | `10102` (TCP) | Application messages: governance usage counters, config sync, routing rules, virtual keys, providers, RBAC, MCP tools, pricing, auth config, and 25+ other replicated entity types |
+| **gRPC counter sync** | `10102` (TCP) | Application messages: governance usage counters, config sync, routers, virtual keys, providers, RBAC, MCP tools, pricing, auth config, and 25+ other replicated entity types |
 
 This split lets membership churn (joins, leaves, failure detection) stay isolated from the higher-volume application message stream, and lets each transport be tuned, scaled, and observed independently. The gRPC layer was introduced in v1.4.0; before then, all traffic ran over gossip.
 
 #### Application messages and entity types
 
-Each replicated message carries an `EntityType` identifying the kind of state being broadcast. Bifrost replicates 30+ entity types across the cluster, including: model catalog, virtual keys, providers, governance counters, routing rules, RBAC, MCP tools and Virtual MCPs, pricing and pricing overrides, access profiles, prompt deployments, auth configuration, and cluster diagnostics. See the [Replicated Entity Types](#replicated-entity-types) reference for the complete list.
+Each replicated message carries an `EntityType` identifying the kind of state being broadcast. Bifrost replicates 30+ entity types across the cluster, including: model catalog, virtual keys, providers, governance counters, routers, RBAC, MCP tools and Virtual MCPs, pricing and pricing overrides, access profiles, prompt deployments, auth configuration, and cluster diagnostics. See the [Replicated Entity Types](#replicated-entity-types) reference for the complete list.
 
 #### Message dedup and invalidation
 
@@ -1784,7 +1784,7 @@ Every replicated message carries an `EntityType` identifying the kind of state b
 | **Catalog & Providers** | `model_catalog`, `provider`, `model_config`, `pricing`, `pricing_override` |
 | **Governance** | `governance`, `virtual_key`, `team`, `customer`, `business_unit_governance`, `user_governance`, `access_profile`, `api_key` |
 | **Security & Auth** | `auth_config`, `rbac`, `proxy_config`, `client_config` |
-| **Routing & Load Balancing** | `routing_rule`, `load_balancing`, `load_balancing_log` |
+| **Routing & Load Balancing** | `model_router`, `model_router_targets`, `model_router_routing`, `load_balancing`, `load_balancing_log` |
 | **MCP** | `mcp_tool`, `virtual_mcp` (legacy: `mcp_tool_group`) |
 | **Guardrails** | `guardrail`, `guardrail_config`, `guardrail_sampling` |
 | **Plugins & Connectors** | `plugin`, `observability_connector` |
