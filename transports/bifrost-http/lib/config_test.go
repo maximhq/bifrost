@@ -18107,7 +18107,8 @@ func TestPostgres_SourceOfTruthConfigJSON_PruneGuardsRunInsideTheSync(t *testing
 }
 
 // TestPostgres_SourceOfTruthConfigJSON_SyncLocksEachLimitOnce: the write pass and the prune run in one
-// transaction, so each budget and rate limit is locked by the first of them and not again.
+// transaction, so each budget and rate limit is locked by the first of them and not again. Default mode
+// locks only the rows it writes.
 func TestPostgres_SourceOfTruthConfigJSON_SyncLocksEachLimitOnce(t *testing.T) {
 	rateLimit := func(id string) tables.TableRateLimit {
 		return tables.TableRateLimit{ID: id, RequestMaxLimit: schemas.Ptr(int64(5)), RequestResetDuration: schemas.Ptr("1m")}
@@ -18152,10 +18153,15 @@ func TestPostgres_SourceOfTruthConfigJSON_SyncLocksEachLimitOnce(t *testing.T) {
 			config, log = bootGovernance(t, tempDir, sourceOfTruth, governanceFile(11), usePostgres)
 			defer config.Close(ctx)
 			require.Empty(t, log.Fatals())
-			assert.Equal(t, map[string]int{
+			want := map[string]int{
 				"governance_budgets/budget-1": 1, "governance_budgets/budget-2": 1,
 				"governance_rate_limits/rl-1": 1, "governance_rate_limits/rl-2": 1,
-			}, locks)
+			}
+			if sourceOfTruth == "" {
+				// Default mode locks only the rows it writes.
+				want = map[string]int{"governance_budgets/budget-1": 1}
+			}
+			assert.Equal(t, want, locks)
 		})
 	}
 }
@@ -18528,6 +18534,528 @@ func TestGovernanceSyncRetryDelayIsJittered(t *testing.T) {
 		}
 		assert.Greater(t, len(seen), 1, "attempt %d: every delay was the same, so there is no jitter", attempt)
 	}
+}
+
+// TestGovernanceSyncLockSet: in default mode the sync locks only the limits it writes and those its
+// changed owners held, so running nodes' usage dumps don't wait on untouched rows. Under source of
+// truth it still locks everything, since it rewrites and prunes everything.
+func TestGovernanceSyncLockSet(t *testing.T) {
+	str := func(s string) *string { return &s }
+	pc := uint(7)
+	// A fresh snapshot per case, since the diff below overwrites entries in place.
+	storedFixture := func() *configstore.GovernanceConfig {
+		budgets := []tables.TableBudget{
+			{ID: "b-team", TeamID: str("t")}, {ID: "b-other-team", TeamID: str("t-other")}, {ID: "b-cust", CustomerID: str("c")},
+			{ID: "b-pc", ProviderConfigID: &pc}, {ID: "b-tier", ModelConfigID: str("tier")}, {ID: "b-standalone"},
+			{ID: "b-prov"}, {ID: "b-k2-tier", ModelConfigID: str("tier-k2")},
+		}
+		rateLimits := []tables.TableRateLimit{}
+		for _, id := range []string{"rl-team", "rl-other", "rl-cust", "rl-key", "rl-pc", "rl-tier", "rl-free", "rl-new", "rl-prov", "rl-k2"} {
+			rateLimits = append(rateLimits, tables.TableRateLimit{ID: id})
+		}
+		return &configstore.GovernanceConfig{
+			Budgets:    budgets,
+			RateLimits: rateLimits,
+			Teams:      []tables.TableTeam{{ID: "t", RateLimitID: str("rl-team")}, {ID: "t-other", RateLimitID: str("rl-other")}},
+			Customers:  []tables.TableCustomer{{ID: "c", RateLimitID: str("rl-cust")}},
+			VirtualKeys: []tables.TableVirtualKey{
+				{ID: "k", RateLimitID: str("rl-key"), ProviderConfigs: []tables.TableVirtualKeyProviderConfig{{ID: pc, VirtualKeyID: "k", Provider: "openai", RateLimitID: str("rl-pc")}}},
+				{ID: "k2", RateLimitID: str("rl-k2")},
+			},
+			ModelConfigs: []tables.TableModelConfig{
+				{ID: "tier", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: str("k"), RateLimitID: str("rl-tier")},
+				{ID: "tier-k2", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: str("k2")},
+			},
+			Providers: []tables.TableProvider{{Name: "openai", BudgetID: str("b-prov"), RateLimitID: str("rl-prov")}},
+		}
+	}
+	file := &configstore.GovernanceConfig{Budgets: []tables.TableBudget{{ID: "b-file-only"}}}
+
+	// diff mirrors syncGovernanceConfig: a changed owner's snapshot entry becomes the file's row, and its
+	// stored row goes to before.
+	diff := func(changed *configstore.GovernanceConfig) (stored, before *configstore.GovernanceConfig) {
+		stored, before = storedFixture(), &configstore.GovernanceConfig{}
+		for _, row := range changed.Teams {
+			if j := slices.IndexFunc(stored.Teams, func(s tables.TableTeam) bool { return s.ID == row.ID }); j >= 0 {
+				before.Teams = append(before.Teams, stored.Teams[j])
+				stored.Teams[j] = row
+			}
+		}
+		for _, row := range changed.Customers {
+			if j := slices.IndexFunc(stored.Customers, func(s tables.TableCustomer) bool { return s.ID == row.ID }); j >= 0 {
+				before.Customers = append(before.Customers, stored.Customers[j])
+				stored.Customers[j] = row
+			}
+		}
+		for _, row := range changed.VirtualKeys {
+			if j := slices.IndexFunc(stored.VirtualKeys, func(s tables.TableVirtualKey) bool { return s.ID == row.ID }); j >= 0 {
+				before.VirtualKeys = append(before.VirtualKeys, stored.VirtualKeys[j])
+				stored.VirtualKeys[j] = row
+			}
+		}
+		for _, row := range changed.ModelConfigs {
+			if j := slices.IndexFunc(stored.ModelConfigs, func(s tables.TableModelConfig) bool { return s.ID == row.ID }); j >= 0 {
+				before.ModelConfigs = append(before.ModelConfigs, stored.ModelConfigs[j])
+				stored.ModelConfigs[j] = row
+			}
+		}
+		for _, row := range changed.Providers {
+			if j := slices.IndexFunc(stored.Providers, func(s tables.TableProvider) bool { return s.Name == row.Name }); j >= 0 {
+				before.Providers = append(before.Providers, stored.Providers[j])
+				stored.Providers[j] = row
+			}
+		}
+		for _, row := range changed.Budgets {
+			if j := slices.IndexFunc(stored.Budgets, func(s tables.TableBudget) bool { return s.ID == row.ID }); j >= 0 {
+				stored.Budgets[j] = row
+			}
+		}
+		return stored, before
+	}
+	lockedIDs := func(sot bool, changed *configstore.GovernanceConfig, preserved []string) ([]string, []string) {
+		stored, before := diff(changed)
+		return governanceSyncLockSet(sot, stored, file, changed, before, preserved)
+	}
+
+	cases := []struct {
+		name                string
+		changed             *configstore.GovernanceConfig
+		preserved           []string
+		budgets, rateLimits []string
+	}{
+		{name: "nothing changed", changed: &configstore.GovernanceConfig{}},
+		{name: "one rate limit", changed: &configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{{ID: "rl-free"}}},
+			rateLimits: []string{"rl-free"}},
+		{name: "standalone budget", changed: &configstore.GovernanceConfig{Budgets: []tables.TableBudget{{ID: "b-standalone", MaxLimit: 5}}},
+			budgets: []string{"b-standalone"}},
+		// The rate limit it linked before the diff and the one it links now.
+		{name: "team relinked", changed: &configstore.GovernanceConfig{Teams: []tables.TableTeam{{ID: "t", RateLimitID: str("rl-new")}}},
+			budgets: []string{"b-team"}, rateLimits: []string{"rl-new", "rl-team"}},
+		{name: "customer", changed: &configstore.GovernanceConfig{Customers: []tables.TableCustomer{{ID: "c"}}},
+			budgets: []string{"b-cust"}, rateLimits: []string{"rl-cust"}},
+		// The file's row names no provider config id; the stored one does, with its budget and rate limit.
+		{name: "virtual key with provider config and tier", changed: &configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+			{ID: "k", ProviderConfigs: []tables.TableVirtualKeyProviderConfig{{Provider: "openai"}}}}},
+			budgets: []string{"b-pc", "b-tier"}, rateLimits: []string{"rl-key", "rl-pc", "rl-tier"}},
+		// The budget write rewrites the key's tier, so the unchanged key's limits come along.
+		{name: "changed budget naming an unchanged key", changed: &configstore.GovernanceConfig{Budgets: []tables.TableBudget{{ID: "b-new", VirtualKeyID: str("k")}}},
+			budgets: []string{"b-new", "b-pc", "b-tier"}, rateLimits: []string{"rl-key", "rl-pc", "rl-tier"}},
+		{name: "changed budget naming an unchanged key's provider config", changed: &configstore.GovernanceConfig{Budgets: []tables.TableBudget{{ID: "b-new", ProviderConfigID: &pc}}},
+			budgets: []string{"b-new", "b-pc", "b-tier"}, rateLimits: []string{"rl-key", "rl-pc", "rl-tier"}},
+		{name: "provider", changed: &configstore.GovernanceConfig{Providers: []tables.TableProvider{{Name: "openai", BudgetID: str("b-standalone")}}},
+			budgets: []string{"b-prov", "b-standalone"}, rateLimits: []string{"rl-prov"}},
+		// A governed team keeps the rate limit it links in the store, whatever the file says.
+		{name: "access-profile-governed owner keeps its rate limit", changed: &configstore.GovernanceConfig{Teams: []tables.TableTeam{{ID: "t-other"}}},
+			preserved: []string{"rl-preserved"}, budgets: []string{"b-other-team"}, rateLimits: []string{"rl-other", "rl-preserved"}},
+		// A link is locked as written and trimmed: validators trim it, but a writer may use it raw.
+		{name: "padded link ids lock both forms", changed: &configstore.GovernanceConfig{ModelConfigs: []tables.TableModelConfig{{ID: "mc-new",
+			BudgetIDs: []string{" b-standalone "}, RateLimitID: str(" rl-free ")}}},
+			budgets: []string{" b-standalone ", "b-standalone"}, rateLimits: []string{" rl-free ", "rl-free"}},
+		// linkCustomerBudgetID checks and writes the raw budget_id.
+		{name: "padded customer budget_id locks both forms", changed: &configstore.GovernanceConfig{Customers: []tables.TableCustomer{{ID: "c", BudgetID: str(" b ")}}},
+			budgets: []string{"b-cust", " b ", "b"}, rateLimits: []string{"rl-cust"}},
+		// A row declared padded is stored padded, so its lock must name it as written.
+		{name: "padded row ids are not trimmed", changed: &configstore.GovernanceConfig{Budgets: []tables.TableBudget{{ID: " b-padded "}},
+			RateLimits: []tables.TableRateLimit{{ID: " rl-padded "}}},
+			budgets: []string{" b-padded "}, rateLimits: []string{" rl-padded "}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			budgets, rateLimits := lockedIDs(false, tc.changed, tc.preserved)
+			assert.ElementsMatch(t, tc.budgets, budgets)
+			assert.ElementsMatch(t, tc.rateLimits, rateLimits)
+		})
+	}
+	t.Run("source of truth locks everything", func(t *testing.T) {
+		budgets, rateLimits := lockedIDs(true, &configstore.GovernanceConfig{}, nil)
+		assert.ElementsMatch(t, []string{"b-team", "b-other-team", "b-cust", "b-pc", "b-tier", "b-standalone", "b-prov", "b-k2-tier", "b-file-only"}, budgets)
+		assert.ElementsMatch(t, []string{"rl-team", "rl-other", "rl-cust", "rl-key", "rl-pc", "rl-tier", "rl-free", "rl-new", "rl-prov", "rl-k2"}, rateLimits)
+	})
+}
+
+// TestPostgres_GovernanceSyncLocksEveryLimitRowItWrites boots a Postgres store twice and checks, from the
+// rows' xmin, that every existing budget and rate limit the second sync updated or deleted (cascades
+// included) was taken by the ordered lock before the first limit write. A row written without it is a lock
+// taken out of order, which can deadlock with the usage dump. In default mode untouched rows stay unlocked;
+// under source of truth every row is locked.
+func TestPostgres_GovernanceSyncLocksEveryLimitRowItWrites(t *testing.T) {
+	initTestLogger()
+	str := func(s string) *string { return &s }
+	month := "1M"
+	tokens := int64(1000)
+	rl := func(id string) tables.TableRateLimit {
+		return tables.TableRateLimit{ID: id, TokenMaxLimit: &tokens, TokenResetDuration: &month}
+	}
+	budget := func(id string) tables.TableBudget {
+		return tables.TableBudget{ID: id, MaxLimit: 100, ResetDuration: month}
+	}
+	key := func(id string) tables.TableVirtualKey {
+		return tables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: schemas.Ptr(true),
+			RateLimitID: str("rl-" + id), Budgets: []tables.TableBudget{budget("b-" + id)},
+			ProviderConfigs: []tables.TableVirtualKeyProviderConfig{
+				{Provider: "openai", Weight: ptrFloat64(1), AllowedModels: []string{"*"}, RateLimitID: str("rl-pc-" + id), Budgets: []tables.TableBudget{budget("b-pc-" + id)}},
+				{Provider: "anthropic", Weight: ptrFloat64(1), AllowedModels: []string{"*"}, Budgets: []tables.TableBudget{budget("b-pc2-" + id)}},
+			}}
+	}
+	v1 := func() configstore.GovernanceConfig {
+		return configstore.GovernanceConfig{
+			RateLimits: []tables.TableRateLimit{rl("rl-a"), rl("rl-b"), rl("rl-c"), rl("rl-d"), rl("rl-t1"), rl("rl-t2"), rl("rl-t3"),
+				rl("rl-k1"), rl("rl-pc-k1"), rl("rl-k2"), rl("rl-pc-k2")},
+			Budgets: []tables.TableBudget{budget("b-free"), budget("b-free2"), budget("b-mc"), budget("b-link"), budget("b-link2"), budget("b-named")},
+			Teams: []tables.TableTeam{
+				{ID: "t1", Name: "t1", RateLimitID: str("rl-t1"), Budgets: []tables.TableBudget{budget("b-t1")}},
+				{ID: "t2", Name: "t2", RateLimitID: str("rl-t2"), Budgets: []tables.TableBudget{budget("b-t2")}},
+				{ID: "t3", Name: "t3", RateLimitID: str("rl-t3"), Budgets: []tables.TableBudget{budget("b-t3")}},
+			},
+			Customers:    []tables.TableCustomer{{ID: "c1", Name: "c1", BudgetID: str("b-link"), Budgets: []tables.TableBudget{budget("b-c1")}}},
+			VirtualKeys:  []tables.TableVirtualKey{key("k1"), key("k2")},
+			ModelConfigs: []tables.TableModelConfig{{ID: "mc1", ModelName: "gpt-4o", BudgetIDs: []string{"b-mc"}, RateLimitID: str("rl-b")}},
+		}
+	}
+	edits := map[string]func(g *configstore.GovernanceConfig){
+		"rate limit edited": func(g *configstore.GovernanceConfig) { g.RateLimits[0].TokenMaxLimit = schemas.Ptr(int64(2000)) },
+		"team relinked and a budget dropped": func(g *configstore.GovernanceConfig) {
+			g.Teams[0].Name, g.Teams[0].RateLimitID, g.Teams[0].Budgets = "t1-edited", str("rl-a"), []tables.TableBudget{budget("b-t1-new")}
+		},
+		"key edited and its provider config budget dropped": func(g *configstore.GovernanceConfig) {
+			g.VirtualKeys[0].Description = "edited"
+			g.VirtualKeys[0].Budgets[0].MaxLimit = 200
+			g.VirtualKeys[0].ProviderConfigs[0].Budgets = []tables.TableBudget{budget("b-pc-k1-new")}
+		},
+		// Removing a provider config deletes its budget by cascade, a row only the stored provider configs name.
+		"key's provider config removed": func(g *configstore.GovernanceConfig) {
+			g.VirtualKeys[0].Description = "edited"
+			g.VirtualKeys[0].ProviderConfigs = g.VirtualKeys[0].ProviderConfigs[:1]
+		},
+		// Dropping openai deletes the budget and rate limit seeded directly on its provider config
+		// (deleteUndeclaredBudgets, DeleteVirtualKeyProviderConfig): rows only the stored provider config names.
+		"key's openai provider config removed": func(g *configstore.GovernanceConfig) {
+			g.VirtualKeys[0].Description = "edited"
+			g.VirtualKeys[0].ProviderConfigs = g.VirtualKeys[0].ProviderConfigs[1:]
+		},
+		"customer relinked": func(g *configstore.GovernanceConfig) {
+			g.Customers[0].Name, g.Customers[0].BudgetID = "c1-edited", str("b-link2")
+		},
+		"model config budgets moved": func(g *configstore.GovernanceConfig) {
+			g.ModelConfigs[0].BudgetIDs, g.ModelConfigs[0].RateLimitID = []string{"b-free2"}, str("rl-c")
+		},
+		"calendar alignment switched on": func(g *configstore.GovernanceConfig) { g.Teams[1].Name, g.Teams[1].CalendarAligned = "t2-edited", true },
+		// A changed budget moves onto k1's tier while k1 itself is unchanged.
+		"budget names an unchanged key": func(g *configstore.GovernanceConfig) {
+			g.Budgets[5].VirtualKeyID, g.Budgets[5].MaxLimit = str("k1"), 300
+		},
+		// t3 is governed by an access profile on the second boot, so its stored rate limit is kept.
+		"governed team relinked": func(g *configstore.GovernanceConfig) {
+			g.Teams[2].Name, g.Teams[2].RateLimitID = "t3-edited", str("rl-d")
+		},
+	}
+	names := make([]string, 0, len(edits))
+	for name := range edits {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	edits["everything at once"] = func(g *configstore.GovernanceConfig) {
+		for _, name := range names {
+			edits[name](g)
+		}
+		// The two single removals keep anthropic when chained, so both provider configs are dropped here.
+		g.VirtualKeys[0].ProviderConfigs = nil
+	}
+	// Nothing edits k2 or b-free, so default mode must leave them unlocked.
+	untouched := map[string][]string{"governance_budgets": {"b-k2", "b-pc-k2", "b-pc2-k2", "b-free"}, "governance_rate_limits": {"rl-k2", "rl-pc-k2"}}
+
+	for name, edit := range edits {
+		for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+			t.Run(fmt.Sprintf("%s/source_of_truth=%s", name, mode), func(t *testing.T) {
+				usePostgres := usePostgresConfigStore(t)
+				dir := createTempDir(t)
+				boot := func(gov configstore.GovernanceConfig) *Config {
+					log := initTestLogger()
+					configData := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+						"openai":    {Keys: []schemas.Key{{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Weight: 1}}},
+						"anthropic": {Keys: []schemas.Key{{ID: "key-2", Name: "key-2", Value: *schemas.NewSecretVar("sk-test-2"), Weight: 1}}},
+					}, dir)
+					usePostgres(configData)
+					configData.SourceOfTruth = mode
+					configData.Governance = &gov
+					createConfigFile(t, dir, configData)
+					config, err := LoadConfig(context.Background(), dir)
+					require.NoError(t, err)
+					require.Empty(t, log.Fatals(), "the governance sync failed")
+					return config
+				}
+				xmins := func(db *gorm.DB, table string) map[string]string {
+					var rows []struct{ ID, Xmin string }
+					require.NoError(t, db.Raw("SELECT id, xmin::text AS xmin FROM "+table).Scan(&rows).Error)
+					out := make(map[string]string, len(rows))
+					for _, r := range rows {
+						out[r.ID] = r.Xmin
+					}
+					return out
+				}
+				tablesOfLimits := []string{"governance_budgets", "governance_rate_limits"}
+
+				config := boot(v1())
+				// Limits held directly by k1's openai provider config, as rows from before the tier migration are.
+				db := config.ConfigStore.DB()
+				var pcIDs []uint
+				require.NoError(t, db.Model(&tables.TableVirtualKeyProviderConfig{}).
+					Where("virtual_key_id = ? AND provider = ?", "k1", "openai").Pluck("id", &pcIDs).Error)
+				require.Len(t, pcIDs, 1)
+				legacyRL := rl("rl-pc-legacy")
+				require.NoError(t, db.Create(&legacyRL).Error)
+				require.NoError(t, db.Model(&tables.TableVirtualKeyProviderConfig{}).Where("id = ?", pcIDs[0]).
+					UpdateColumn("rate_limit_id", "rl-pc-legacy").Error)
+				legacyBudget := budget("b-pc-legacy")
+				legacyBudget.ProviderConfigID = &pcIDs[0]
+				require.NoError(t, db.Create(&legacyBudget).Error)
+				before := map[string]map[string]string{}
+				for _, table := range tablesOfLimits {
+					before[table] = xmins(db, table)
+				}
+				config.Close(context.Background())
+
+				// Ids the ordered lock takes before the first budget or rate limit write, and ids any row lock
+				// takes at any point, which the untouched rows must stay out of.
+				var mu sync.Mutex
+				locked := map[string]map[string]bool{"governance_budgets": {}, "governance_rate_limits": {}}
+				everLocked := map[string]map[string]bool{"governance_budgets": {}, "governance_rate_limits": {}}
+				writing := false
+				RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
+					db := store.DB()
+					record := func(tx *gorm.DB) {
+						sql := tx.Statement.SQL.String()
+						mu.Lock()
+						defer mu.Unlock()
+						// The ordered lock is raw SQL ("… FROM <table> AS t … FOR UPDATE OF t"), so the table comes
+						// from the statement text rather than Statement.Table.
+						table := tx.Statement.Table
+						if parts := strings.SplitN(sql, " FROM ", 2); table == "" && len(parts) == 2 {
+							if fields := strings.Fields(parts[1]); len(fields) > 0 {
+								table = fields[0]
+							}
+						}
+						if locked[table] == nil || !strings.Contains(sql, " FOR ") {
+							return
+						}
+						early := strings.Contains(sql, "FOR UPDATE") && strings.Contains(sql, `COLLATE "C"`) && !writing
+						for _, v := range tx.Statement.Vars {
+							ids, _ := v.([]string)
+							if id, ok := v.(string); ok {
+								ids = []string{id}
+							}
+							for _, id := range ids {
+								everLocked[table][id] = true
+								if early {
+									locked[table][id] = true
+								}
+							}
+						}
+					}
+					markWrite := func(tx *gorm.DB) {
+						sql := strings.ToUpper(strings.TrimSpace(tx.Statement.SQL.String()))
+						touchesLimits := slices.Contains(tablesOfLimits, tx.Statement.Table) ||
+							strings.Contains(sql, "GOVERNANCE_BUDGETS") || strings.Contains(sql, "GOVERNANCE_RATE_LIMITS")
+						isWrite := strings.HasPrefix(sql, "UPDATE") || strings.HasPrefix(sql, "DELETE") || strings.HasPrefix(sql, "INSERT")
+						if touchesLimits && isWrite {
+							mu.Lock()
+							writing = true
+							mu.Unlock()
+						}
+					}
+					require.NoError(t, db.Callback().Query().After("gorm:query").Register("test:lock_scope", record))
+					require.NoError(t, db.Callback().Row().Before("gorm:row").Register("test:lock_scope", record))
+					require.NoError(t, db.Callback().Create().After("gorm:create").Register("test:lock_scope", markWrite))
+					require.NoError(t, db.Callback().Update().After("gorm:update").Register("test:lock_scope", markWrite))
+					require.NoError(t, db.Callback().Delete().After("gorm:delete").Register("test:lock_scope", markWrite))
+					require.NoError(t, db.Callback().Raw().After("gorm:raw").Register("test:lock_scope", markWrite))
+				})
+				t.Cleanup(func() { RegisterConfigStoreReadyHook(nil) })
+				if name == "governed team relinked" {
+					governance.RegisterLegacyLimitGuard(func(_ context.Context, _ *gorm.DB, holderKind, holderID string) (string, error) {
+						if holderKind == governance.LegacyLimitHolderTeam && holderID == "t3" {
+							return "Finance Cap", nil
+						}
+						return "", nil
+					})
+					t.Cleanup(func() { governance.RegisterLegacyLimitGuard(nil) })
+				}
+
+				gov := v1()
+				edit(&gov)
+				config = boot(gov)
+				defer config.Close(context.Background())
+				RegisterConfigStoreReadyHook(nil)
+
+				for _, table := range tablesOfLimits {
+					after := xmins(config.ConfigStore.DB(), table)
+					for id, xmin := range before[table] {
+						newXmin, kept := after[id]
+						if kept && newXmin == xmin {
+							continue
+						}
+						assert.True(t, locked[table][id], "%s %s was %s without the ordered lock", table, id,
+							map[bool]string{true: "updated", false: "deleted"}[kept])
+					}
+					for _, id := range untouched[table] {
+						if mode == SourceOfTruthConfigJSON {
+							assert.True(t, locked[table][id], "source of truth left %s %s unlocked", table, id)
+						} else {
+							assert.False(t, everLocked[table][id], "default mode locked untouched %s %s", table, id)
+						}
+					}
+				}
+				if name == "governed team relinked" && mode == "" {
+					// xmin cannot see a change to t3.rate_limit_id, so the link itself is checked.
+					var team tables.TableTeam
+					require.NoError(t, config.ConfigStore.DB().First(&team, "id = ?", "t3").Error)
+					require.NotNil(t, team.RateLimitID, "the governed team lost its rate limit")
+					assert.Equal(t, "rl-t3", *team.RateLimitID, "the governed team was relinked")
+				}
+				if name == "everything at once" {
+					var left int64
+					require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKeyProviderConfig{}).
+						Where("virtual_key_id = ?", "k1").Count(&left).Error)
+					assert.Zero(t, left, "k1 kept a provider config the file removed")
+				}
+				if name == "key's openai provider config removed" && mode == "" {
+					// The scenario must actually delete the provider config's own rows, or it proves nothing.
+					after := xmins(config.ConfigStore.DB(), "governance_budgets")
+					assert.NotContains(t, after, "b-pc-legacy")
+					assert.NotContains(t, xmins(config.ConfigStore.DB(), "governance_rate_limits"), "rl-pc-legacy")
+				}
+			})
+		}
+	}
+}
+
+// TestPostgres_GovernedOwnerRelinkedDuringTheSyncIsKept: a governed team keeps the rate-limit link it has,
+// and its row is locked before that link is read. A relink committed by another writer just after the read
+// then waits for the sync and lands after it, instead of being overwritten with the link the sync read.
+func TestPostgres_GovernedOwnerRelinkedDuringTheSyncIsKept(t *testing.T) {
+	initTestLogger()
+	usePostgres := usePostgresConfigStore(t)
+	dir := createTempDir(t)
+	ctx := context.Background()
+	rateLimit := func(id string) tables.TableRateLimit {
+		return tables.TableRateLimit{ID: id, TokenMaxLimit: schemas.Ptr(int64(1000)), TokenResetDuration: schemas.Ptr("1M")}
+	}
+	file := func(teamName string) configstore.GovernanceConfig {
+		return configstore.GovernanceConfig{
+			RateLimits: []tables.TableRateLimit{rateLimit("r1"), rateLimit("r2")},
+			Teams:      []tables.TableTeam{{ID: "t1", Name: teamName, RateLimitID: schemas.Ptr("r1")}},
+		}
+	}
+	config, log := bootGovernance(t, dir, "", file("t1"), usePostgres)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	governance.RegisterLegacyLimitGuard(func(_ context.Context, _ *gorm.DB, holderKind, holderID string) (string, error) {
+		if holderKind == governance.LegacyLimitHolderTeam && holderID == "t1" {
+			return "Finance Cap", nil
+		}
+		return "", nil
+	})
+	t.Cleanup(func() { governance.RegisterLegacyLimitGuard(nil) })
+	// Right after the sync reads t1's link, another connection relinks t1 to r2. Unlocked, the relink commits
+	// at once and the sync then writes r1 back; locked, it waits for the sync.
+	relinked := make(chan error, 1)
+	var once sync.Once
+	RegisterConfigStoreReadyHook(func(_ context.Context, store configstore.ConfigStore) {
+		require.NoError(t, store.DB().Callback().Query().After("gorm:query").Register("test:relink", func(tx *gorm.DB) {
+			if !strings.Contains(tx.Statement.SQL.String(), "governance_teams.id =") {
+				return
+			}
+			once.Do(func() {
+				go func() {
+					relinked <- store.DB().Exec("UPDATE governance_teams SET rate_limit_id = 'r2' WHERE id = 't1'").Error
+				}()
+				select {
+				case err := <-relinked:
+					relinked <- err
+				case <-time.After(500 * time.Millisecond):
+				}
+			})
+		}))
+	})
+	t.Cleanup(func() { RegisterConfigStoreReadyHook(nil) })
+
+	config, log = bootGovernance(t, dir, "", file("t1-edited"), usePostgres)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	select {
+	case err := <-relinked:
+		require.NoError(t, err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the relink never ran or never finished")
+	}
+	var team tables.TableTeam
+	require.NoError(t, config.ConfigStore.DB().First(&team, "id = ?", "t1").Error)
+	assert.Equal(t, "t1-edited", team.Name, "the sync did not write the team")
+	require.NotNil(t, team.RateLimitID)
+	assert.Equal(t, "r2", *team.RateLimitID, "the sync wrote back the link it read before the relink")
+}
+
+// TestPostgres_GovernedOwnerLinkChangedAfterTheSnapshotIsReAnchored: a governed team keeps the rate limit it
+// links, read once the team is locked. When another writer relinks it after the sync's snapshot and the same
+// deploy turns calendar alignment on, the kept rate limit is the one compared after the writes, so its open
+// window moves onto the boundary and keeps its usage.
+func TestPostgres_GovernedOwnerLinkChangedAfterTheSnapshotIsReAnchored(t *testing.T) {
+	initTestLogger()
+	usePostgres := usePostgresConfigStore(t)
+	dir := createTempDir(t)
+	ctx := context.Background()
+	rateLimit := func(id string) tables.TableRateLimit {
+		return tables.TableRateLimit{ID: id, TokenMaxLimit: schemas.Ptr(int64(1000)), TokenResetDuration: schemas.Ptr("1Y")}
+	}
+	file := func(teamName string, aligned bool) configstore.GovernanceConfig {
+		return configstore.GovernanceConfig{
+			RateLimits: []tables.TableRateLimit{rateLimit("r1"), rateLimit("r2")},
+			Teams:      []tables.TableTeam{{ID: "t1", Name: teamName, RateLimitID: schemas.Ptr("r1"), CalendarAligned: aligned}},
+		}
+	}
+	config, log := bootGovernance(t, dir, "", file("t1", false), usePostgres)
+	require.Empty(t, log.Fatals())
+	yearStart := tables.GetCalendarPeriodStart("1Y", time.Now().UTC(), time.January)
+	opened := yearStart.Add(-time.Hour)
+	require.NoError(t, config.ConfigStore.DB().Exec(
+		"UPDATE governance_rate_limits SET token_current_usage = 40, token_last_reset = ?, created_at = ? WHERE id = ?", opened, opened, "r2").Error)
+	config.Close(ctx)
+
+	governance.RegisterLegacyLimitGuard(func(_ context.Context, _ *gorm.DB, holderKind, holderID string) (string, error) {
+		if holderKind == governance.LegacyLimitHolderTeam && holderID == "t1" {
+			return "Finance Cap", nil
+		}
+		return "", nil
+	})
+	t.Cleanup(func() { governance.RegisterLegacyLimitGuard(nil) })
+	// The sync's snapshot (its first read of teams inside the transaction) still sees r1; the relink commits
+	// right after it, before anything locks t1.
+	var once sync.Once
+	RegisterConfigStoreReadyHook(func(_ context.Context, store configstore.ConfigStore) {
+		require.NoError(t, store.DB().Callback().Query().After("gorm:query").Register("test:relink_after_snapshot", func(tx *gorm.DB) {
+			if _, inTx := tx.Statement.ConnPool.(gorm.TxCommitter); !inTx || tx.Statement.Table != "governance_teams" {
+				return
+			}
+			once.Do(func() {
+				require.NoError(t, store.DB().Exec("UPDATE governance_teams SET rate_limit_id = 'r2' WHERE id = 't1'").Error)
+			})
+		}))
+	})
+	t.Cleanup(func() { RegisterConfigStoreReadyHook(nil) })
+
+	config, log = bootGovernance(t, dir, "", file("t1-edited", true), usePostgres)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	var team tables.TableTeam
+	require.NoError(t, config.ConfigStore.DB().First(&team, "id = ?", "t1").Error)
+	require.NotNil(t, team.RateLimitID)
+	require.Equal(t, "r2", *team.RateLimitID, "the relink must land after the snapshot for the test to mean anything")
+	require.True(t, team.CalendarAligned)
+	r2, err := config.ConfigStore.GetRateLimit(ctx, "r2")
+	require.NoError(t, err)
+	assert.EqualValues(t, 40, r2.TokenCurrentUsage)
+	assert.True(t, r2.TokenLastReset.Equal(yearStart), "r2 was not re-anchored on the year boundary, got %s", r2.TokenLastReset)
 }
 
 // TestSQLite_SourceOfTruthConfigJSON_KeepsInlineLimitsAcrossRestarts: budgets and rate limits declared
@@ -19142,6 +19670,10 @@ func TestUpdateGovernanceConfigInStore_RejectsSharedGovernanceIDs(t *testing.T) 
 				cfg,
 				tx,
 				nil,
+				&configstore.GovernanceConfig{
+					ModelConfigs: slices.Concat(modelAdds, modelUpdates),
+					Providers:    slices.Concat(providerAdds, providerUpdates),
+				}, nil, // changed, before
 				nil, nil, // budgets
 				nil, nil, // rate limits
 				nil, nil, // customers
@@ -19155,6 +19687,7 @@ func TestUpdateGovernanceConfigInStore_RejectsSharedGovernanceIDs(t *testing.T) 
 				false,
 				nil,
 				nil,
+				nil, // alignment before
 			)
 		})
 	}
