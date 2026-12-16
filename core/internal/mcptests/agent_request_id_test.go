@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
@@ -557,7 +558,7 @@ func TestCodeMode_NestedCallsGetTheirOwnMCPLogID(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(bf.Shutdown)
-	bf.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bf, manager))
 
 	// What agent mode puts on the context of the executeToolCode call it runs.
 	ctx := createTestContext()

@@ -1,7 +1,8 @@
-import { Database, Landmark, Link2, Network, Shuffle, Workflow } from "lucide-react";
+import { Database, Landmark, Link2, Network, Shuffle, Split, Workflow } from "lucide-react";
 import { useTheme } from "next-themes";
 import { cn } from "../utils";
 import { withBasePath } from "@/lib/utils/basePath";
+import { ProviderLabels } from "./logs";
 
 type IconSize = "xs" | "sm" | "md" | "lg" | "xl" | number;
 type IconProps = {
@@ -1112,11 +1113,25 @@ export const ProviderIcons = {
 			/>
 		);
 	},
+	coreweave_forge: ({ className = "" }: IconProps) => {
+		return (
+			<img
+				src={withBasePath("/images/coreweave-forge.webp")}
+				alt={ProviderLabels.coreweave_forge}
+				width={14}
+				height={14}
+				loading="lazy"
+				decoding="async"
+				className={cn("object-contain", className)}
+			/>
+		);
+	},
 } as const;
 
 // Routing Engine Icons
 export const RoutingEngineUsedIcons = {
 	"routing-rule": ({ className = "h-5 w-5 text-blue-800" }: { className?: string } = {}) => <Network className={className} />,
+	"model-router": ({ className = "h-5 w-5 text-indigo-800" }: { className?: string } = {}) => <Split className={className} />,
 	governance: ({ className = "h-5 w-5 text-green-800" }: { className?: string } = {}) => <Landmark className={className} />,
 	loadbalancing: ({ className = "h-5 w-5 text-orange-800" }: { className?: string } = {}) => <Shuffle className={className} />,
 	"model-catalog": ({ className = "h-5 w-5 text-purple-800" }: { className?: string } = {}) => <Database className={className} />,

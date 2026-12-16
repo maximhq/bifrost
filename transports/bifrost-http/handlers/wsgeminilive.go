@@ -37,7 +37,7 @@ func (h *WSRealtimeHandler) handleGeminiLiveUpgrade(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	populateRealtimeRequestContext(ctx, preReqCtx)
-	// The query feeds routing rules, which have no use for the credential.
+	// The query feeds model router conditions, which have no use for the credential.
 	if query, ok := preReqCtx.Value(schemas.BifrostContextKeyRequestQuery).(map[string]string); ok {
 		delete(query, "key")
 	}

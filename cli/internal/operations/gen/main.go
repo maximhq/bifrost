@@ -52,21 +52,19 @@ var exposedSDKBridgeMounts = map[string]struct{}{
 // classified automatically. Keeping the exceptional operation IDs here makes
 // the policy reviewable instead of relying on names or HTTP verbs at runtime.
 var destructiveOperationIDs = map[string]struct{}{
-	"anthropicCancelBatch":                {},
-	"bedrockCancelBatchJob":               {},
-	"bulkRotateVirtualKeys":               {},
-	"cancelBatch":                         {},
-	"cancelRecalculateCost":               {},
-	"cancelResponse":                      {},
-	"cancelSidekiqJob":                    {},
-	"cancelWarpLogEmbeddingBackfill":      {},
-	"geminiCancelBatch":                   {},
-	"openaiCancelBatch":                   {},
-	"openaiCancelResponse":                {},
-	"resetComplexityAnalyzerConfig":       {},
-	"resetComplexityAnalyzerConfigLegacy": {},
-	"rotateVirtualKey":                    {},
-	"rotateWebhookEndpointSecret":         {},
+	"anthropicCancelBatch":           {},
+	"bedrockCancelBatchJob":          {},
+	"bulkRotateVirtualKeys":          {},
+	"cancelBatch":                    {},
+	"cancelRecalculateCost":          {},
+	"cancelResponse":                 {},
+	"cancelSidekiqJob":               {},
+	"cancelWarpLogEmbeddingBackfill": {},
+	"geminiCancelBatch":              {},
+	"openaiCancelBatch":              {},
+	"openaiCancelResponse":           {},
+	"rotateVirtualKey":               {},
+	"rotateWebhookEndpointSecret":    {},
 }
 
 // main parses the source document and writes deterministic generated Go code.
