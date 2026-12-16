@@ -1,10 +1,13 @@
 package logging
 
 import (
+	"reflect"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/logstore"
 )
 
@@ -34,18 +37,24 @@ type admissionStats struct {
 	droppedByAge, shedCallbacks             atomic.Int64
 	chargedHighWater                        atomic.Int64
 	lastWarn                                [admitUnsizable + 1]atomic.Int64 // unix nanos of the last warning per outcome
+	lastStripWarn                           atomic.Int64                     // unix nanos of the last stripped-row warning
+	strippedForCapacity                     atomic.Int64                     // parked rows stored without their content because their growth did not fit
+	lastCapacityStripWarn                   atomic.Int64                     // unix nanos of the last stripped-for-capacity warning
 }
 
 // WriterCounters is a snapshot of the writer's admission counters. The
 // Refused* counters count rows lost at admission (each also counted once in
-// dropped_requests), except RefusedUnsizable, which also counts LLM rows
-// admitted through the scalar-only salvage. ChargedBytes is what the writer
-// owns now and ChargedBytesHighWater the most it has owned.
+// dropped_requests), except RefusedUnsizable, which also counts rows admitted
+// without the values that could not be sized. StrippedForCapacity counts
+// parked rows stored without their content because their verdicts' growth did
+// not fit under the limit. ChargedBytes is what the writer owns now and
+// ChargedBytesHighWater the most it has owned.
 type WriterCounters struct {
 	RefusedCapacity, RefusedCapacityBytes   int64
 	RefusedOversize, RefusedOversizeBytes   int64
 	RefusedUnsizable, RefusedUnsizableBytes int64
 	DroppedByAge, ShedCallbacks             int64
+	StrippedForCapacity                     int64
 	ChargedBytes, ChargedBytesHighWater     int64
 }
 
@@ -57,7 +66,8 @@ func (p *LoggerPlugin) writerCounters() WriterCounters {
 		RefusedOversize: s.refusedOversize.Load(), RefusedOversizeBytes: s.refusedOversizeBytes.Load(),
 		RefusedUnsizable: s.refusedUnsizable.Load(), RefusedUnsizableBytes: s.refusedUnsizableBytes.Load(),
 		DroppedByAge: s.droppedByAge.Load(), ShedCallbacks: s.shedCallbacks.Load(),
-		ChargedBytes: p.chargedBytes.Load(), ChargedBytesHighWater: s.chargedHighWater.Load(),
+		StrippedForCapacity: s.strippedForCapacity.Load(),
+		ChargedBytes:        p.chargedBytes.Load(), ChargedBytesHighWater: s.chargedHighWater.Load(),
 	}
 }
 
@@ -76,9 +86,10 @@ const (
 // charge reserved under the byte limit before the send (see reserve); a send
 // that fails releases that reservation, so the charge of a refused new entry
 // is never held. An entry with a value that cannot be sized is admitted only
-// when it is an LLM row, charged for what could be sized and counted as
-// unsizable: such a value cannot be serialized either, so the writer's
-// scalar-only salvage (insertLogIndividually) stores the row without it. A held or requeued entry already owns
+// when it is an LLM row, a log update or an MCP row, stripped of that value
+// and charged for the rest (see chargeOwnedRow), and counted as unsizable once it is queued: such a value
+// cannot be serialized either, so the row could not be stored with it. A held
+// or requeued entry already owns
 // its charge and keeps it whatever the outcome; its caller settles it on a
 // refusal. The send never blocks: a full queue is a refusal (drop newest). It
 // adds no lock: loads, a compare-and-swap for the reservation, and the
@@ -96,22 +107,19 @@ func (p *LoggerPlugin) admit(entry *writeQueueEntry, mode admitMode) admitOutcom
 		if len(p.writeQueue) == cap(p.writeQueue) {
 			return admitFull
 		}
-		charge, sizable := chargeWriteQueueEntry(entry)
-		entry.charge = charge
-		if !sizable {
-			if entry.log == nil {
-				return admitUnsizable
-			}
-			p.admissionStats.refusedUnsizable.Add(1)
-			p.admissionStats.refusedUnsizableBytes.Add(int64(charge))
+		if !chargeOwnedRow(entry) {
+			return admitUnsizable
 		}
-		if outcome := p.reserve(int64(charge)); outcome != admitQueued {
+		if outcome := p.reserve(int64(entry.charge)); outcome != admitQueued {
 			return outcome
 		}
 	}
 	outcome := p.publish(entry)
 	if outcome != admitQueued && mode == admitNew {
 		p.release(int64(entry.charge))
+	}
+	if outcome == admitQueued && mode == admitNew {
+		p.admitStripped(entry)
 	}
 	return outcome
 }
@@ -130,6 +138,255 @@ func (p *LoggerPlugin) publish(entry *writeQueueEntry) admitOutcome {
 	outcome := p.send(entry)
 	p.admitting.Add(-1)
 	return outcome
+}
+
+// chargeOwnedRow charges entry and stores the charge on it. An LLM row, a log
+// update or an MCP row holding a value that cannot be sized has every such
+// top-level field cleared (the dynamic ones: parameters, metadata, tool
+// arguments and results) and is charged again, so it never keeps memory it is
+// not charged for and its scalar columns are still stored; the entry records
+// the cleared fields' names. It reports whether the entry is sizable now.
+func chargeOwnedRow(entry *writeQueueEntry) (sizable bool) {
+	entry.charge, sizable = chargeWriteQueueEntry(entry)
+	if sizable {
+		return true
+	}
+	if !clearRowFields(entry, func(_ reflect.StructField, _ reflect.Value, w *chargeWalk) bool { return !w.sizable }, &entry.stripped) {
+		return false
+	}
+	entry.charge, sizable = chargeWriteQueueEntry(entry)
+	return sizable
+}
+
+// clearLogContent clears capacityClearedLogFields from row, keeps only the
+// judge calls' pricing fields, and appends cleared names to a non-nil names.
+func clearLogContent(row reflect.Value, names *[]string) {
+	if !row.IsValid() {
+		return
+	}
+	for _, i := range capacityClearedLogIndexes {
+		field := row.Field(i)
+		if field.IsZero() {
+			continue
+		}
+		if names != nil {
+			*names = append(*names, row.Type().Field(i).Name)
+		}
+		field.SetZero()
+	}
+	log := row.Addr().Interface().(*logstore.Log)
+	log.GuardrailDebugParsed = guardrailPricingOnly(log.GuardrailDebugParsed)
+}
+
+// guardrailPricingOnly returns g's judge calls with only what repricing reads
+// (provider, model, request type, tokens), or nil: no judge or detection text.
+func guardrailPricingOnly(g *schemas.BifrostGuardrailMetadata) *schemas.BifrostGuardrailMetadata {
+	if g == nil || len(g.JudgeCalls) == 0 {
+		return nil
+	}
+	calls := make([]schemas.BifrostGuardrailJudgeCall, len(g.JudgeCalls))
+	for i, c := range g.JudgeCalls {
+		calls[i] = schemas.BifrostGuardrailJudgeCall{JudgeProvider: c.JudgeProvider, JudgeModel: c.JudgeModel, JudgeRequestType: c.JudgeRequestType, PromptTokens: c.PromptTokens, PromptTokensDetails: c.PromptTokensDetails, CompletionTokens: c.CompletionTokens, CompletionTokensDetails: c.CompletionTokensDetails, TotalTokens: c.TotalTokens}
+	}
+	return &schemas.BifrostGuardrailMetadata{JudgeCalls: calls}
+}
+
+// capacityKeptLogFields are the Log columns a row stripped for capacity
+// keeps: identity, governance (the multi-value ID and name lists included,
+// which SerializeFields turns into their filter columns), status, routing,
+// usage, cost and times, and the small sources of derived columns charged at
+// admission (token usage for cached tokens and the cost split, batch and video
+// debug), and the unexported read-path flags. Every other column is in
+// capacityClearedLogFields;
+// TestCapacityStripClassifiesEveryLogField fails on a column in neither.
+var capacityKeptLogFields = []string{
+	"ID", "IncNumber", "ParentRequestID", "Timestamp", "CreatedAt", "Object", "IsPassthrough",
+	"Provider", "Model", "Alias", "CanonicalModelName", "AliasModelFamily", "ServerSideFallbackModel",
+	"ServedModel", "NumberOfRetries", "FallbackIndex", "SessionID", "AgentCorrelationID",
+	"ClusterNodeID", "SelectedKeyID", "SelectedKeyName", "VirtualKeyID", "VirtualKeyName",
+	"SelectedPromptName", "SelectedPromptVersion", "SelectedPromptID", "UserID", "UserName",
+	"UserEmail", "TeamID", "TeamName", "CustomerID", "CustomerName", "BusinessUnitID",
+	"BusinessUnitName", "ProjectID", "ProjectName", "TeamIDs", "TeamNames", "CustomerIDs",
+	"CustomerNames", "BusinessUnitIDs", "BusinessUnitNames", "TeamIDsParsed", "TeamNamesParsed",
+	"CustomerIDsParsed", "CustomerNamesParsed", "BusinessUnitIDsParsed", "BusinessUnitNamesParsed",
+	"BudgetIDs", "RateLimitIDs", "BudgetIDsParsed", "RateLimitIDsParsed", "UserAgent", "App",
+	"ClientIP", "Status", "StopReason", "Stream", "IsLargePayloadRequest", "IsLargePayloadResponse",
+	"HasObject", "ObjectStoreID", "ContentHidden", "ServiceTier", "Speed", "InferenceGeo",
+	"RawResponseFormat", "PassthroughParseFormat", "PassthroughStreamFormat",
+	"PassthroughParseMaxBytes", "RoutingRuleID", "RoutingRuleName", "ModelRouterID",
+	"ModelRouterName", "ComplexityTier", "ComplexityMechanism", "ComplexityScore", "AttemptTrail",
+	"AttemptTrailParsed", "RoutingEnginesUsed", "RoutingEnginesUsedStr", "ToolCallNames",
+	"ToolCallNamesStr", "RoutingMetadata", "RoutingMetadataParsed", "BatchDebug", "BatchDebugParsed",
+	"VideoDebug", "VideoDebugParsed", "PromptTokens", "CompletionTokens", "TotalTokens",
+	"CachedReadTokens", "TokenUsage", "TokenUsageParsed", "Latency", "UpstreamLatency",
+	"OverheadLatency", "OverheadBreakdown", "OverheadBreakdownParsed", "InputCost", "OutputCost",
+	"AdditionalCost", "Cost", "CostBreakdown", "ChildCount", "ChildrenCost", "ChildrenTokens",
+	"SessionChildCount", "SessionTotalCost", "SessionTotalTokens",
+	"usageRebuiltFromColumns", "billingPayloadsHydrated", // unexported read-path flags
+	"CacheDebug", "CacheDebugParsed", // pricing inputs: flags, IDs, model names and numbers
+	"GuardrailDebugParsed", // reduced to the judge calls' pricing fields (guardrailPricingOnly)
+}
+
+// capacityClearedLogFields are the Log columns a row stripped for capacity
+// loses whatever their size: content (bodies, messages, summaries, errors),
+// what verdicts add (guardrail output, plugin log lines, safeguard outcomes),
+// metadata, the redaction data of the content it no longer holds, and
+// transient relations.
+var capacityClearedLogFields = []string{
+	"InputHistory", "ResponsesInputHistory", "OutputMessage", "ResponsesOutput", "EmbeddingInput",
+	"EmbeddingOutput", "RerankOutput", "OCROutput", "Params", "Tools", "ToolCalls", "SpeechInput",
+	"TranscriptionInput", "OCRInput", "ImageGenerationInput", "ImageEditInput", "ImageVariationInput",
+	"VideoGenerationInput", "VideoEditInput", "SpeechOutput", "TranscriptionOutput",
+	"ImageGenerationOutput", "ListModelsOutput", "VideoGenerationOutput", "VideoRetrieveOutput",
+	"VideoDownloadOutput", "VideoListOutput", "VideoDeleteOutput", "LiveSession", "ErrorDetails",
+	"ContentSummary", "RawRequest", "RawResponse", "PassthroughRequestBody",
+	"PassthroughResponseBody", "InputHistoryParsed", "ResponsesInputHistoryParsed",
+	"OutputMessageParsed", "ResponsesOutputParsed", "EmbeddingInputParsed", "EmbeddingOutputParsed",
+	"RerankOutputParsed", "OCROutputParsed", "ParamsParsed", "ToolsParsed", "ToolCallsParsed",
+	"ErrorDetailsParsed", "SpeechInputParsed", "TranscriptionInputParsed", "OCRInputParsed",
+	"ImageGenerationInputParsed", "ImageEditInputParsed", "ImageVariationInputParsed",
+	"SpeechOutputParsed", "TranscriptionOutputParsed", "ImageGenerationOutputParsed",
+	"ListModelsOutputParsed", "VideoGenerationInputParsed", "VideoEditInputParsed",
+	"VideoGenerationOutputParsed", "VideoRetrieveOutputParsed", "VideoDownloadOutputParsed",
+	"VideoListOutputParsed", "VideoDeleteOutputParsed", "LiveSessionParsed", "GuardrailDebug",
+	"PluginLogs", "RoutingEngineLogs", "Safeguards", "SafeguardsParsed",
+	"Metadata", "MetadataParsed", "RedactionData",
+	"RedactionMapping", "RevealRedactionMapping", "DeferredGuardrail", "RealtimeInputCorrection",
+	"VirtualKey", "SelectedKey", "RoutingRule",
+}
+
+// capacityClearedLogIndexes are the indexes in logstore.Log of
+// capacityClearedLogFields, resolved once; a listed name that is not a field
+// stops the process at start.
+var capacityClearedLogIndexes = logFieldIndexes(capacityClearedLogFields)
+
+// logFieldIndexes returns the index in logstore.Log of each named field.
+func logFieldIndexes(names []string) []int {
+	t := reflect.TypeOf(logstore.Log{})
+	indexes := make([]int, len(names))
+	for i, name := range names {
+		field, ok := t.FieldByName(name)
+		if !ok || len(field.Index) != 1 {
+			panic("logging: capacity strip lists unknown Log field " + name)
+		}
+		indexes[i] = field.Index[0]
+	}
+	return indexes
+}
+
+// clearRowFields clears every settable, non-zero top-level field of entry's
+// LLM row, log update or MCP row for which drop reports true, given the field,
+// its value and the walk of that field alone, and appends the cleared fields'
+// names to names. It reports false when the entry holds none of those rows.
+// O(fields and the values they reach).
+func clearRowFields(entry *writeQueueEntry, drop func(field reflect.StructField, v reflect.Value, w *chargeWalk) bool, names *string) bool {
+	var row reflect.Value
+	switch {
+	case entry.log != nil:
+		row = reflect.ValueOf(entry.log).Elem()
+	case entry.logUpdate != nil:
+		row = reflect.ValueOf(entry.logUpdate).Elem()
+	case entry.mcpLog != nil:
+		row = reflect.ValueOf(entry.mcpLog).Elem()
+	default:
+		return false
+	}
+	for i := 0; i < row.NumField(); i++ {
+		field := row.Field(i)
+		if !field.CanSet() || field.IsZero() {
+			continue
+		}
+		w := chargeWalk{sizable: true}
+		w.typed(field, 1)
+		if drop(row.Type().Field(i), field, &w) {
+			field.SetZero()
+			if *names != "" {
+				*names += ", "
+			}
+			*names += row.Type().Field(i).Name
+		}
+	}
+	return true
+}
+
+// stripForCapacity clears every column of capacityClearedLogFields from a
+// parked row whose growth does not fit under the byte limit, so the row is
+// written with its identity, governance, status, routing, usage and cost
+// columns, and whatever its verdicts added, of any size, goes with its
+// content. It decides by the list alone (no walk), recharges the row and
+// counts it once in stripped_for_capacity, warning at most once per
+// refusalWarnInterval; the names of the cleared columns are gathered only for
+// the warning it emits.
+func (p *LoggerPlugin) stripForCapacity(row *writeQueueEntry) {
+	first := !row.capacityStripped
+	warn := first && p.claimCapacityStripWarn()
+	var fields []string
+	names := &fields
+	if !warn {
+		names = nil
+	}
+	clearLogContent(reflect.ValueOf(row.log).Elem(), names)
+	row.charge, _ = chargeWriteQueueEntry(row)
+	if !first {
+		return
+	}
+	row.capacityStripped = true
+	p.admissionStats.strippedForCapacity.Add(1)
+	if warn {
+		p.logger.Warn("log %s grew past the log writer byte limit (%d) while held for its verdicts; it is stored without %s; further rows are counted in stripped_for_capacity", row.log.ID, p.writerConfig.WriteQueueMaxBytes, strings.Join(fields, ", "))
+	}
+}
+
+// claimCapacityStripWarn reports whether a capacity strip may warn now, at
+// most once per refusalWarnInterval.
+func (p *LoggerPlugin) claimCapacityStripWarn() bool {
+	s := &p.admissionStats
+	now := time.Now().UnixNano()
+	last := s.lastCapacityStripWarn.Load()
+	return now-last >= int64(refusalWarnInterval) && s.lastCapacityStripWarn.CompareAndSwap(last, now)
+}
+
+// countStripped counts a row queued or parked without the values that could
+// not be sized, with the charge it was admitted with. A row is counted once,
+// however many times it was offered or stripped.
+func (p *LoggerPlugin) countStripped(entry *writeQueueEntry) {
+	if entry.stripped == "" {
+		return
+	}
+	entry.stripped = ""
+	if entry.strippedCounted {
+		return
+	}
+	entry.strippedCounted = true
+	p.admissionStats.refusedUnsizable.Add(1)
+	p.admissionStats.refusedUnsizableBytes.Add(int64(entry.charge))
+}
+
+// admitStripped counts a row accepted without the values that could not be
+// sized (countStripped) and warns, at most once per refusalWarnInterval,
+// naming the row and the fields it is stored without.
+func (p *LoggerPlugin) admitStripped(entry *writeQueueEntry) {
+	fields := entry.stripped
+	if fields == "" {
+		return
+	}
+	p.countStripped(entry)
+	s := &p.admissionStats
+	now := time.Now().UnixNano()
+	last := s.lastStripWarn.Load()
+	if now-last < int64(refusalWarnInterval) || !s.lastStripWarn.CompareAndSwap(last, now) {
+		return
+	}
+	kind, id := "log", ""
+	switch {
+	case entry.log != nil:
+		id = entry.log.ID
+	case entry.logUpdate != nil:
+		kind, id = "log update", entry.logUpdate.ID
+	case entry.mcpLog != nil:
+		kind, id = "MCP tool log", entry.mcpLog.ID
+	}
+	p.logger.Warn("%s %s holds a value that cannot be sized or stored; it is stored without %s; further stripped rows are counted in refused_unsizable", kind, id, fields)
 }
 
 // send pushes entry to the write queue without blocking. A send on a channel
@@ -174,8 +431,28 @@ func (p *LoggerPlugin) reserve(n int64) admitOutcome {
 	}
 }
 
-// forceReserve adds n charged bytes without a limit check: the growth of a
-// parked row whose verdicts added content, which is charged with the row.
+// reserveGrowth adds n charged bytes to what the writer owns if they fit under
+// write_queue_max_bytes (always without a limit), and reports whether they did.
+func (p *LoggerPlugin) reserveGrowth(n int64) bool {
+	limit := p.writerConfig.WriteQueueMaxBytes
+	if limit <= 0 {
+		p.forceReserve(n)
+		return true
+	}
+	for {
+		used := p.chargedBytes.Load()
+		if used+n > limit {
+			return false
+		}
+		if p.chargedBytes.CompareAndSwap(used, used+n) {
+			p.noteHighWater(used + n)
+			return true
+		}
+	}
+}
+
+// forceReserve adds n charged bytes without a limit check: a release (n < 0),
+// or the scalar row left of a parked row stripped for capacity.
 func (p *LoggerPlugin) forceReserve(n int64) {
 	p.noteHighWater(p.chargedBytes.Add(n))
 }
@@ -229,7 +506,8 @@ func (p *LoggerPlugin) batchByteTarget() int {
 // that is its last owner: every refusal but a closed plugin is one lost row in
 // dropped_requests. A full queue or a capacity refusal is attributed to a
 // migration pause when the writer is paused; capacity, oversize and unsizable
-// refusals also count in their class with the entry's charge. A warning is
+// refusals also count in their class with the entry's charge, and a row
+// stripped of an unsizable value counts once as unsizable too. A warning is
 // logged at most once per reason per refusalWarnInterval.
 func (p *LoggerPlugin) countRefusal(outcome admitOutcome, entry *writeQueueEntry, kind, id string) {
 	s := &p.admissionStats
@@ -253,6 +531,13 @@ func (p *LoggerPlugin) countRefusal(outcome admitOutcome, entry *writeQueueEntry
 		p.droppedRequests.Add(1)
 	default:
 		return
+	}
+	// A row stripped of a value that could not be sized and then lost is
+	// still counted once as unsizable, besides its single dropped_requests.
+	if outcome == admitUnsizable {
+		entry.stripped = ""
+	} else {
+		p.countStripped(entry)
 	}
 	if outcome == admitSendFailed {
 		return
@@ -312,25 +597,45 @@ func (p *LoggerPlugin) dropEntries(entries []*writeQueueEntry) {
 // refused row is returned with its outcome for the caller to count.
 func (p *LoggerPlugin) parkRow(entry *logstore.Log, callback func(entry *logstore.Log)) (*writeQueueEntry, admitOutcome) {
 	row := &writeQueueEntry{log: entry, callback: callback}
-	charge, sizable := chargeWriteQueueEntry(row)
-	row.charge = charge
-	if !sizable {
-		p.admissionStats.refusedUnsizable.Add(1)
-		p.admissionStats.refusedUnsizableBytes.Add(int64(charge))
+	if !chargeOwnedRow(row) {
+		return row, admitUnsizable
 	}
-	return row, p.reserve(int64(charge))
+	outcome := p.reserve(int64(row.charge))
+	if outcome == admitQueued {
+		p.admitStripped(row)
+	}
+	return row, outcome
 }
 
 // regrowHeldRow recharges a parked row whose verdicts may have added content
-// (metadata, redaction data, plugin log lines) and reserves the growth without
-// a limit check: the row was accepted before, and its growth is a function of
-// its own content. The new charge is released with the row.
-func (p *LoggerPlugin) regrowHeldRow(row *writeQueueEntry) {
-	charge, _ := chargeWriteQueueEntry(row)
-	if delta := int64(charge - row.charge); delta != 0 {
-		row.charge = charge
+// (metadata, redaction data, plugin log lines) and reserves the growth under
+// the byte limit. Growth that fits is reserved and the row is unchanged.
+// Growth that does not fit strips the row (stripForCapacity): the row was
+// accepted before, so it is kept and written without its content and what its
+// verdicts added, and any growth left after the strip must win a reservation
+// too, so charged bytes never pass the limit for it. A value its verdicts added that cannot be
+// sized is stripped as at admission (chargeOwnedRow) and counted once as
+// unsizable. The new charge is released with the row. It reports whether the
+// row is sizable now; one that is not must not be queued with a partial charge.
+func (p *LoggerPlugin) regrowHeldRow(row *writeQueueEntry) bool {
+	before := row.charge
+	sizable := chargeOwnedRow(row)
+	delta := int64(row.charge - before)
+	if delta > 0 && sizable && !p.reserveGrowth(delta) {
+		p.stripForCapacity(row)
+		delta = int64(row.charge - before)
+		// Growth left is of kept columns only: reserved when it fits, else charged
+		// anyway (the one case past the limit), so the charge equals the row.
+		if delta <= 0 || !p.reserveGrowth(delta) {
+			p.forceReserve(delta)
+		}
+	} else if delta < 0 || (delta > 0 && !sizable) {
 		p.forceReserve(delta)
 	}
+	if sizable {
+		p.admitStripped(row)
+	}
+	return sizable
 }
 
 // requeue sends an entry the writer took back to the queue, keeping its

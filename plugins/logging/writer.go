@@ -139,6 +139,9 @@ type writeQueueEntry struct {
 	callback          func(entry *logstore.Log)
 	mcpCallback       func(entry *logstore.MCPToolLog)
 	charge            int         // bytes the entry keeps alive, computed once when it is admitted (chargeWriteQueueEntry)
+	stripped          string      // names of the fields cleared at admission because they could not be sized; counted once it is queued
+	strippedCounted   bool        // the row is already counted as unsizable (countStripped)
+	capacityStripped  bool        // a parked row already stripped and counted for capacity (stripForCapacity)
 	settled           atomic.Bool // set once the entry ended (written, dropped, swept); its charge is released then
 }
 
@@ -1033,7 +1036,6 @@ func (p *LoggerPlugin) persistEvictedPartial(key any, pending *PendingLogData) {
 			return
 		}
 		p.countRefusal(outcome, row, "evicted log entry", id)
-		p.logger.Warn("log write queue full, dropping evicted request %s after %d attempts to persist its partial row", id, pending.EvictionAttempts)
 		return
 	}
 	// Queued before the marker is visible, so a finish that sees the marker
@@ -1090,7 +1092,10 @@ func (p *LoggerPlugin) enqueueLogEntry(entry *logstore.Log, callback func(entry 
 			// Claimed above, so it is written here even if shutdown starts meanwhile.
 			if deferred := entry.DeferredGuardrail; deferred != nil {
 				entry.DeferredGuardrail = nil
-				p.regrowHeldRow(row) // charged for the outcomes before it waits again
+				if !p.regrowHeldRow(row) { // charged for the outcomes before it waits again
+					p.dropUnsizableHeldRow(row)
+					return
+				}
 				p.holdForDeferredGuardrail(deferred, row)
 				return
 			}
@@ -1185,12 +1190,23 @@ func (p *LoggerPlugin) takeHeldRows() []*writeQueueEntry {
 	p.heldGuardrailRows.Range(func(key, _ any) bool {
 		if value, held := p.heldGuardrailRows.LoadAndDelete(key); held {
 			row := value.(*writeQueueEntry)
-			p.regrowHeldRow(row) // charged for what its verdicts added
+			if !p.regrowHeldRow(row) { // charged for what its verdicts added
+				p.dropUnsizableHeldRow(row)
+				return true
+			}
 			rows = append(rows, row)
 		}
 		return true
 	})
 	return rows
+}
+
+// dropUnsizableHeldRow settles a parked row still unsizable after its
+// regrowth stripped what it could, and counts it as an unsizable refusal.
+func (p *LoggerPlugin) dropUnsizableHeldRow(row *writeQueueEntry) {
+	if p.settle(row) {
+		p.countRefusal(admitUnsizable, row, "log entry", row.log.ID)
+	}
 }
 
 // writeHeldRow queues a parked row, keeping its reservation. It skips the
@@ -1199,7 +1215,10 @@ func (p *LoggerPlugin) takeHeldRows() []*writeQueueEntry {
 // full queue, sealing, or a send racing the final channel close) is settled
 // and counted as dropped.
 func (p *LoggerPlugin) writeHeldRow(row *writeQueueEntry) {
-	p.regrowHeldRow(row)
+	if !p.regrowHeldRow(row) {
+		p.dropUnsizableHeldRow(row)
+		return
+	}
 	outcome := p.admit(row, admitHeld)
 	if outcome == admitQueued {
 		return
