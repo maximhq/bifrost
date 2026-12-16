@@ -21,6 +21,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
@@ -115,13 +116,16 @@ func TestSafeguardGateway(t *testing.T) {
 	store, err := logstore.NewLogStore(context.Background(), &logstore.Config{Enabled: true, Type: logstore.LogStoreTypeSQLite, Config: &logstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "logs.db")}}, logger)
 	require.NoError(t, err)
 	defer store.Close(context.Background())
-	ds := datasheet.New(nil, logger, datasheet.Config{})
+	live := livestoretest.Loaded(t)
+	ds, dsErr := datasheet.New(nil, live, logger, datasheet.Config{})
+	require.NoError(t, dsErr)
 	ds.SetPricingRowsForTest([]tables.TableModelPricing{
 		{Model: "default-reviewer", Provider: "openai", Mode: "chat", InputCostPerToken: schemas.Ptr(.01), OutputCostPerToken: schemas.Ptr(.02)},
 		{Model: "other-reviewer", Provider: "openai", Mode: "chat", InputCostPerToken: schemas.Ptr(.01), OutputCostPerToken: schemas.Ptr(.02)},
 	})
-	catalog := modelcatalog.NewTestCatalogWithDatasheet(ds)
-	plugin, err := logging.Init(context.Background(), &logging.Config{}, logger, store, nil, catalog, nil)
+	catalog, err := modelcatalog.NewTestCatalogWithDatasheet(ds)
+	require.NoError(t, err)
+	plugin, err := logging.Init(context.Background(), &logging.Config{}, logger, store, nil, live, catalog, nil)
 	require.NoError(t, err)
 	defer plugin.Cleanup() // Idempotent; stops the writers before the store closes on an early failure.
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{LLMPlugins: []schemas.LLMPlugin{plugin}, ModelCatalog: catalog, Account: reviewAccount{directKeyTestAccount{upstream.URL, upstream.URL}}, Logger: bifrost.NewNoOpLogger()})

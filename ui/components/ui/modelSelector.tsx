@@ -45,6 +45,8 @@ interface ModelSelectorBaseProps {
 	vks?: string[];
 	/** Bypasses the provider-level model pool, matching the /api/models `unfiltered` flag. */
 	unfiltered?: boolean;
+	/** Adds key alias names to an `unfiltered` listing, for fields whose value is a requested model name. */
+	includeAliases?: boolean;
 	/** Lists only models that serve decisions natively, matching the /api/models `decisions` flag. */
 	decisions?: boolean;
 	classifierText?: boolean;
@@ -145,6 +147,7 @@ export function ModelSelector(props: ModelSelectorProps) {
 		keys,
 		vks,
 		unfiltered = false,
+		includeAliases = false,
 		decisions = false,
 		classifierText = false,
 		classifierScore = false,
@@ -201,7 +204,7 @@ export function ModelSelector(props: ModelSelectorProps) {
 	const effectiveSearch = serverSearch ? (search === seededSearch ? search : (debouncedSearch as string)).trim() : "";
 	useEffect(() => {
 		setPages(1);
-	}, [effectiveSearch, provider, unfiltered, decisions, classifierText, classifierScore]);
+	}, [effectiveSearch, provider, unfiltered, includeAliases, decisions, classifierText, classifierScore]);
 
 	// Base models are the same catalog with the provider dimension collapsed, so only one of
 	// the two ever runs; the rest of the component works off whichever answered.
@@ -216,6 +219,7 @@ export function ModelSelector(props: ModelSelectorProps) {
 			vks: vks && vks.length > 0 ? vks : undefined,
 			limit: pageSize * pages,
 			unfiltered,
+			includeAliases,
 			classifierText,
 			classifierScore,
 			decisions,

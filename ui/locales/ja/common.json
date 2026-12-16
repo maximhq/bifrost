@@ -191,8 +191,7 @@
 		"toggle": "サイドバーを切り替え"
 	},
 	"sheet": {
-		"collapse": "折りたたむ",
-		"expand": "展開"
+		"resizeHandle": "パネルのサイズを変更"
 	},
 	"tabs": {
 		"showMore_one": "さらに {{count}} 個のタブを表示",
@@ -328,6 +327,11 @@
 	},
 	"configSyncAlert": {
 		"message": "この設定は <code0>config.json</code0> から同期されています。今後 config.json が更新されると、UI での変更は上書きされます。config.json を初期設定のブートストラップにのみ使用している場合は、このアラートを無視して問題ありません。"
+	},
+	"configIssuesAlert": {
+		"title": "config.json の宣言の一部が適用されませんでした",
+		"badge": "設定の問題",
+		"hint": "宣言の残りは適用済みです。上の各項目は、参照先が存在するようになると自動的に消えます（例: 不足している MCP クライアントを登録したとき）。"
 	},
 	"breadcrumb": {
 		"label": "パンくずリスト",
@@ -509,13 +513,7 @@
 		"authorizationServerUrlMustStartWithHttpOrHttps": "認可サーバー URL は http:// または https:// で始まる必要があります",
 		"declareAtLeastOneHeaderNameUsersMustSupply": "ユーザーが指定する必要があるヘッダー名を少なくとも 1 つ宣言してください。",
 		"proxyUrlIsRequiredWhenProxyIsEnabled": "プロキシを有効にする場合はプロキシ URL が必要です",
-		"ruleNameIsRequired": "ルール名は必須です",
-		"ruleNameMustBeLessThan255Characters": "ルール名は 255 文字未満にしてください",
-		"descriptionMustBeLessThan1000Characters": "説明は 1000 文字未満にしてください",
 		"providerIsRequired": "プロバイダーは必須です",
-		"priorityMustBe0OrGreater": "優先度は 0 以上にしてください",
-		"priorityMustBe1000OrLess": "優先度は 1000 以下にしてください",
-		"scopeIdIsRequiredWhenScopeIsNotGlobal": "スコープがグローバルでない場合はスコープ ID が必要です",
 		"additionalBudgetMustBeGreaterThan0": "追加予算は 0 より大きくしてください。",
 		"resetCyclesMustBeAPositiveWholeNumber": "リセットサイクルは正の整数にしてください。",
 		"enterTheSetupTokenConfiguredForThisBifrostInstance": "この Bifrost インスタンスに設定されたセットアップトークンを入力してください",
@@ -691,6 +689,7 @@
 	},
 	"apiErrors": {
 		"networkUnreachable": "ネットワークエラー: サーバーに接続できません",
+		"savedNotApplied": "変更は保存されましたが、このサーバーにはまだ読み込まれていません。サーバーが読み込んだとき、またはサーバーが再起動したときに反映されます。",
 		"unexpected": "予期しないエラーが発生しました",
 		"requestTimeout": "リクエストがタイムアウトしました",
 		"network": "ネットワークエラー"

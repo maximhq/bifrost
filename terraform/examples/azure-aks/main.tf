@@ -39,6 +39,7 @@ module "bifrost" {
   create_cluster       = var.create_cluster
   node_count           = var.node_count
   create_load_balancer = var.create_load_balancer
+  network_policy       = var.network_policy
 
   # Autoscaling
   enable_autoscaling = var.enable_autoscaling

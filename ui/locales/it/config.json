@@ -35,6 +35,8 @@
 		"disableDbPingsHelp": "Se abilitato, l'endpoint /health salterà i controlli di connettività al database e restituirà immediatamente OK.",
 		"dumpErrors": "Esegui il dump degli errori nei log della console",
 		"dumpErrorsHelp": "Se abilitato, i dettagli completi degli errori vengono scritti nei log della console del server. Utile per il debug, ma può risultare rumoroso in produzione.",
+		"bifrostUserAgent": "Invia lo User-Agent di Bifrost ai provider",
+		"bifrostUserAgentHelp": "Se abilitato, le richieste alle API dei provider portano lo User-Agent <code>bifrost/&lt;version&gt;</code>, così un provider sa che il traffico proviene da Bifrost. Se disabilitato, viene inviato il valore predefinito della libreria HTTP. Un provider che imposta il proprio User-Agent lo mantiene. Richiede un riavvio.",
 		"asyncJobTtl": "TTL dei risultati dei job asincroni (secondi)",
 		"asyncJobTtlHelp": "Time-to-live predefinito per i risultati dei job asincroni in secondi. I risultati vengono rimossi automaticamente dopo la scadenza.",
 		"bifrostUrl": "URL di Bifrost",
@@ -79,7 +81,7 @@
 		"toastMaxVsResponse": "La dimensione massima del payload deve essere maggiore o uguale alla soglia di risposta.",
 		"toastSaveClientFailed": "Impossibile salvare la configurazione del client: {{error}}",
 		"toastSaveLargePayloadFailed": "Impossibile salvare la configurazione per payload di grandi dimensioni: {{error}}",
-		"toastSavedWithRestart": "Impostazioni aggiornate. Le modifiche ai payload di grandi dimensioni richiedono un riavvio per essere applicate.",
+		"toastSavedWithRestart": "Impostazioni aggiornate. L’attivazione o la disattivazione dell’ottimizzazione dei payload di grandi dimensioni si applica dopo un riavvio.",
 		"toastSaved": "Impostazioni del client aggiornate con successo.",
 		"droppedRequests_one": "È stata scartata {{count}} richiesta dall'ultimo riavvio.",
 		"droppedRequests_other": "Sono state scartate {{count}} richieste dall'ultimo riavvio.",
@@ -264,7 +266,7 @@
 		"deleteExpiredVirtualKeys": "Elimina chiavi virtuali scadute",
 		"deleteExpiredVirtualKeysHelp": "Se abilitato, un job di pulizia giornaliero elimina ogni chiave virtuale la cui scadenza è trascorsa e invia una notifica con l'elenco delle chiavi rimosse. Ogni chiave può ignorare questa impostazione con l'interruttore <b0>Elimina dopo la scadenza</b0>: una chiave impostata su off viene conservata, una impostata su on viene eliminata anche se questa opzione è disabilitata.",
 		"enforceVkObjectOwnership": "Limita gli oggetti del provider alla chiave virtuale che li ha creati",
-		"enforceVkObjectOwnershipHelp": "Se abilitato, file, batch, video, container, contenuti in cache e sessioni live creati con una chiave virtuale possono essere letti, elencati o eliminati solo con quella stessa chiave. Le altre chiavi virtuali ricevono un errore not-found e non li vedono negli elenchi. Le richieste senza chiave virtuale non sono interessate. La chiave creatrice viene registrata anche quando l'opzione è disabilitata, quindi riabilitarla copre anche gli oggetti creati nel frattempo, tranne quelli la cui chiave creatrice non è stato possibile registrare.",
+		"enforceVkObjectOwnershipHelp": "Se abilitato, file, batch, video, container, contenuti in cache, risposte memorizzate e sessioni live creati con una chiave virtuale possono essere letti, elencati o eliminati solo con quella stessa chiave. Le altre chiavi virtuali ricevono un errore not-found e non li vedono negli elenchi. Le richieste senza chiave virtuale non sono interessate. La chiave creatrice viene registrata anche quando l'opzione è disabilitata, quindi riabilitarla copre anche gli oggetti creati nel frattempo, tranne quelli la cui chiave creatrice non è stato possibile registrare.",
 		"bifrostMcpAllowWrites": "Consenti modifiche alla configurazione tramite l'MCP di Bifrost",
 		"bifrostMcpAllowWritesHelp": "Espone come strumenti su <code0>/v1/mcp</code0> le operazioni /api del gateway diverse da GET. Le route di inferenza, batch e file vengono esposte in ogni caso. Gli strumenti distruttivi chiedono conferma ai client MCP.",
 		"proofRequired": "Inserisci la password admin attuale per confermare questa modifica. La protezione della dashboard è disattivata, quindi questa sessione non è autenticata. Se non conosci la password, usa invece il token di configurazione.",
@@ -531,7 +533,7 @@
 		"modelDiscoveryIntervalHelp": "Frequenza con cui l'elenco dei modelli di ciascun provider viene recuperato in background, in modo che i modelli che un provider inizia a servire diventino disponibili senza riavvio. Imposta su 0 per disattivarlo e aggiornare solo dalla pagina Providers.",
 		"modelDiscoveryOffHelp": "Il rilevamento in background è disattivato. Gli elenchi dei modelli si aggiornano solo all'avvio, alla modifica delle chiavi e quando aggiornati manualmente.",
 		"routingChainMaxDepth": "Profondità massima della catena di routing",
-		"routingChainMaxDepthHelp": "Numero massimo di valutazioni di regole di routing concatenate per richiesta. Previene loop infiniti causati da definizioni circolari delle regole.",
+		"routingChainMaxDepthHelp": "Numero massimo di volte in cui la scelta di un router di modelli concatenato viene instradata di nuovo per richiesta. Previene i loop tra router che si concatenano tra loro.",
 		"urlScheme": "L'URL deve iniziare con http://, https:// o file://",
 		"pricingSyncRequired": "L'intervallo di sincronizzazione dei prezzi è obbligatorio",
 		"pricingSyncMin": "L'intervallo di sincronizzazione deve essere di almeno 1 ora",
@@ -1112,12 +1114,41 @@
 		"quickStartGuide": "Guida introduttiva",
 		"readMore": "Leggi di più",
 		"items": {
-			"quickStart": ["Configurazione HTTP Transport", "Utilizzo del pacchetto Go", "Guida Docker"],
-			"architecture": ["Panoramica del sistema", "Flusso delle richieste", "Modello di concorrenza", "Scelte progettuali"],
-			"usageGuides": ["Configurazione provider", "Gestione delle chiavi", "Gestione degli errori", "Memoria e rete"],
-			"contributing": ["Guida ai contributi", "Aggiungere provider", "Sviluppo plugin", "Convenzioni del codice"],
-			"integrationExamples": ["Integrazione OpenAI", "Integrazione Anthropic", "Integrazione GenAI", "Guide alla migrazione"],
-			"benchmarks": ["Risultati test 5K RPS", "Metriche di prestazione", "Ottimizzazione della configurazione", "Confronti hardware"]
+			"quickStart": [
+				"Configurazione HTTP Transport",
+				"Utilizzo del pacchetto Go",
+				"Guida Docker"
+			],
+			"architecture": [
+				"Panoramica del sistema",
+				"Flusso delle richieste",
+				"Modello di concorrenza",
+				"Scelte progettuali"
+			],
+			"usageGuides": [
+				"Configurazione provider",
+				"Gestione delle chiavi",
+				"Gestione degli errori",
+				"Memoria e rete"
+			],
+			"contributing": [
+				"Guida ai contributi",
+				"Aggiungere provider",
+				"Sviluppo plugin",
+				"Convenzioni del codice"
+			],
+			"integrationExamples": [
+				"Integrazione OpenAI",
+				"Integrazione Anthropic",
+				"Integrazione GenAI",
+				"Guide alla migrazione"
+			],
+			"benchmarks": [
+				"Risultati test 5K RPS",
+				"Metriche di prestazione",
+				"Ottimizzazione della configurazione",
+				"Confronti hardware"
+			]
 		}
 	},
 	"warp": {
@@ -1125,14 +1156,14 @@
 			"title": "Strumenti di configurazione",
 			"description": "Warp può leggere come è configurato Bifrost. Scegli quali tipi di modifica può anche effettuare; ciascuno attende comunque la conferma dell'utente.",
 			"reads": "Leggere la configurazione",
-			"readsHelp": "Provider, chiavi virtuali, team, budget, regole di routing e il resto.",
+			"readsHelp": "Provider, chiavi virtuali, team, budget, router di modelli e il resto.",
 			"alwaysOn": "Sempre attivo",
 			"size_one": "{{count}} strumento · ~{{tokens}} token",
 			"size_other": "{{count}} strumenti · ~{{tokens}} token",
 			"kinds": {
 				"create": {
 					"label": "Creare",
-					"help": "Aggiungere chiavi virtuali, team, regole di routing e altro."
+					"help": "Aggiungere chiavi virtuali, team, router di modelli e altro."
 				},
 				"update": {
 					"label": "Aggiornare",
@@ -1155,7 +1186,7 @@
 		"mcpNotice": {
 			"title": "Warp ora funziona tramite il Bifrost MCP",
 			"intro": "Ecco cosa cambia e le impostazioni che lo regolano.",
-			"changeReads": "Legge la tua configurazione: provider, chiavi virtuali, team, budget, regole di routing e altro.",
+			"changeReads": "Legge la tua configurazione: provider, chiavi virtuali, team, budget, router di modelli e altro.",
 			"changeWrites": "Effettua solo le modifiche che un amministratore consente nelle impostazioni di Warp, ciascuna dopo la conferma dell'utente. Per impostazione predefinita legge soltanto.",
 			"changeAccess": "Usa i permessi di ciascun utente e invia ciò che legge al provider di modelli di Warp, senza i valori delle chiavi virtuali.",
 			"settingsHeading": "Le tue impostazioni",

@@ -8,6 +8,15 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 
 ## Changelog
 
+### Upcoming
+
+- Added `bifrost.client.disableBifrostUserAgent` (`client.disable_bifrost_user_agent`) to stop sending the `bifrost/<version>` User-Agent on provider API calls and relay requests. Takes effect on restart.
+- Deprecated `bifrost.plugins.governance.config.is_vk_mandatory`: the chart no longer renders it, since the governance plugin never read it. To require a virtual key or another credential on inference requests, use `bifrost.client.enforceAuthOnInference`.
+- **Breaking:** `bifrost.circuitBreakerConfig.policies[].primary_key_ids` covers no key when it is empty or missing, so the policy never opens. Set `["*"]` for every key, which is what an empty list meant before.
+- Removed `bifrost.governance.routingRules` and `bifrost.governance.complexityAnalyzerConfig` (`governance.routing_rules`, `governance.complexity_analyzer_config`): routing rules and the Complexity Router are replaced by model routers (`bifrost.modelRouters`, `model_routers`). `helm upgrade` fails while a values file sets either key, as the gateway refuses them in config.json. Rules an earlier release saved in the config store become model routers when the gateway starts. To move the rules in a values file, run `npx @maximhq/bifrost-migration-cli routers --values <values.yaml> --config-db <config store>`, which also removes `tier_boundaries` from the routers the file declares.
+- `bifrost.modelRouters[]` (`model_routers`) now matches config.json: `mode` (`classifier`, the default, or `conditional`), target `provider_key_name` and `ttft_timeout_ms`, target `tier` for classifier routers only, and routing `chain` and `empty_target`. `keywords` takes only `simple_keywords`, `medium_keywords` and `complex_keywords`, and `tier_boundaries` is no longer accepted.
+- Added `model_router_id` and `model_router_name` to the fields `bifrost.client.objectStorageTags` (`client.object_storage_tags`) can tag log objects with.
+
 ### 2.1.53
 
 - Added `relay_configs` (`relay_configs`) to `bifrost.governance.virtualKeys[]`, `bifrost.governance.projects[]` and `bifrost.accessProfiles[]` to grant relays per route.
@@ -33,9 +42,9 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 
 ### 2.1.50
 
-- Added `bifrost.relays[].body_overrides` and `bifrost.relays[].routes[].body_overrides` (`relays[].body_overrides`, `relays[].routes[].body_overrides`) to force JSON fields into relay request bodies.
-- Added `bifrost.relays[].routes[].inherit_body_overrides` (`relays[].routes[].inherit_body_overrides`) to leave the relay's `body_overrides` out of a route.
-- Added `bifrost.relays[].routes[].job` (`relays[].routes[].job`) for routes that start an upstream async job.
+- Added `bifrost.relays[].body_overrides` and `bifrost.relays[].routes[].body_overrides` (`relays[].body_overrides`, `relays[].routes[].body_overrides`): JSON fields forced into every request body, whatever the caller sent. A route's value replaces the relay's for the same path.
+- Added `bifrost.relays[].routes[].inherit_body_overrides` (`relays[].routes[].inherit_body_overrides`): `false` leaves the relay's `body_overrides` out of that route.
+- Added `bifrost.relays[].routes[].job` (`relays[].routes[].job`): the route starts an upstream async job, such as AWS Textract's StartDocumentAnalysis, which Bifrost polls and charges once when it finishes instead of on every status check.
 - Added `client_credentials` to `bifrost.mcp.clientConfigs[].authType`, with a `clientCredentials` block that renders into `client_credentials`: Bifrost requests one token with credentials registered at the server's authorization server.
 - Added `aws_sigv4` to `bifrost.mcp.clientConfigs[].authType`, with an `awsSigV4` block (`region`, `service`, `roleArn`, `externalId`, `sessionName`) that renders into `aws_sigv4`: Bifrost signs requests with its own AWS identity, for Amazon Bedrock AgentCore Gateway and other IAM-protected servers.
 - `aws_sigv4` is accepted for `http`, `sse` and `openapi` clients, and `client_credentials` for `http` and `sse`. The chart refuses both on `stdio`.
@@ -1276,6 +1285,7 @@ bifrost:
 | --------------------------------------------- | ------------------------------------------- | ------- |
 | `bifrost.client.disableDbPingsInHealth`       | Disable DB pings in health check            | `false` |
 | `bifrost.client.dumpErrorsInConsoleLogs`      | Dump full error details to server console   | `false` |
+| `bifrost.client.disableBifrostUserAgent`      | Stop sending the Bifrost User-Agent         | `false` |
 | `bifrost.client.headerFilterConfig.allowlist` | Headers allowed to forward to LLM providers | `[]`    |
 | `bifrost.client.headerFilterConfig.denylist`  | Headers blocked from forwarding             | `[]`    |
 

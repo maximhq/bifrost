@@ -16,6 +16,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/network"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -37,6 +38,7 @@ var dynamicallyConfigurableProviders = []schemas.ModelProvider{
 	schemas.BytePlus,
 	schemas.Cerebras,
 	schemas.Cohere,
+	schemas.CoreWeaveForge,
 	schemas.Databricks,
 	schemas.DeepSeek,
 	schemas.Elevenlabs,
@@ -397,7 +399,7 @@ func newBifrostMessageChan(message *schemas.BifrostResponse) chan *schemas.Bifro
 }
 
 // stampRequestedRoute records the provider/model the caller sent, before any
-// PreRequestHook (routing rules, load balancing, session routing) rewrites them,
+// PreRequestHook (model routers, load balancing, session routing) rewrites them,
 // so plugins can read the original and RoutingInfo can report it. Always written,
 // even when empty, so a reused context never reports a previous request's route.
 // A large-payload request carries its model in LargePayloadMetadata rather than
@@ -459,11 +461,8 @@ func clearCtxForFallback(ctx *schemas.BifrostContext) {
 	ctx.ClearValue(schemas.BifrostContextKeyChangeRequestType)
 	ctx.ClearValue(schemas.BifrostContextKeyAttemptTrail)
 	ctx.ClearValue(schemas.BifrostContextKeyLoadBalancerAttempt)
-	ctx.ClearValue(schemas.BifrostContextKeyStreamEndIndicator)
+	providerUtils.ResetStreamAttemptState(ctx)
 	ctx.ClearValue(schemas.BifrostContextKeyConnectionClosed)
-	ctx.ClearValue(schemas.BifrostContextKeyStreamBodyExhausted)
-	ctx.ClearValue(schemas.BifrostContextKeyStreamParkedAfterFinish)
-	ctx.ClearValue(schemas.BifrostContextKeyStreamProviderJob)
 	ctx.ClearValue(schemas.BifrostContextKeyStreamAttemptAbort)
 	ctx.ClearValue(schemas.BifrostContextKeySupportsAssistantPrefill)
 	ctx.ClearValue(schemas.BifrostContextKeyDisableStore)
@@ -664,6 +663,18 @@ func isBatchRequestType(reqType schemas.RequestType) bool {
 // isFileRequestType returns true if the given request type is a file API operation.
 func isFileRequestType(reqType schemas.RequestType) bool {
 	return reqType == schemas.FileUploadRequest || reqType == schemas.FileListRequest || reqType == schemas.FileRetrieveRequest || reqType == schemas.FileDeleteRequest || reqType == schemas.FileContentRequest
+}
+
+// passesKeyListToProvider reports whether the request type hands the whole key list to the provider,
+// which walks it itself: every batch, file, container and cached content operation except the ones
+// that create, which pick one key.
+func passesKeyListToProvider(reqType schemas.RequestType) bool {
+	switch reqType {
+	case schemas.BatchCreateRequest, schemas.FileUploadRequest, schemas.ContainerCreateRequest,
+		schemas.ContainerFileCreateRequest, schemas.CachedContentCreateRequest:
+		return false
+	}
+	return isBatchRequestType(reqType) || isFileRequestType(reqType) || isContainerRequestType(reqType) || isCachedContentRequestType(reqType)
 }
 
 // isKeyScopedLookupRequest reports whether the request addresses one stored object by id through a single-key provider call;

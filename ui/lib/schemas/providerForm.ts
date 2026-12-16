@@ -102,6 +102,16 @@ const VertexAWSWorkloadIdentitySchema = z.object({
 	aws_role_arn: z.string().optional(),
 });
 
+// Cloud Storage bucket configuration for Vertex file and batch operations
+const GCSBucketConfigSchema = z.object({
+	bucket_name: z.string().min(1, msg("validation.bucketNameIsRequired")),
+	prefix: z.string().optional(),
+});
+
+const BatchGCSConfigSchema = z.object({
+	buckets: z.array(GCSBucketConfigSchema).optional(),
+});
+
 const VertexKeyConfigSchema = z.object({
 	project_id: z.string().min(1, msg("validation.projectIdIsRequiredForVertexKeys")),
 	project_number: z.string().optional(),
@@ -115,6 +125,7 @@ const VertexKeyConfigSchema = z.object({
 	force_single_region: z.boolean().optional(),
 	use_session_routing: z.boolean().optional(),
 	aws_workload_identity: VertexAWSWorkloadIdentitySchema.optional(),
+	batch_gcs_config: BatchGCSConfigSchema.optional(),
 });
 
 // S3 bucket configuration for Bedrock batch operations
@@ -126,6 +137,7 @@ const S3BucketConfigSchema = z.object({
 
 const BatchS3ConfigSchema = z.object({
 	buckets: z.array(S3BucketConfigSchema).optional(),
+	allow_any_bucket: z.boolean().optional(),
 });
 
 // A VPC endpoint value must be a DNS name, so it always contains a dot. The check exists to
@@ -274,6 +286,8 @@ const KeySchema = z.object({
 	oauth_key_config: oauthKeyConfigSchema.optional(),
 	anthropic_key_config: anthropicKeyConfigSchema.optional(),
 	use_for_batch_api: z.boolean().optional(),
+	// Tri-state: null/absent inherits, true forces content off, false forces it on.
+	disable_content_logging: z.boolean().nullable().optional(),
 });
 
 // Main provider form schema

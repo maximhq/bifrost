@@ -5348,3 +5348,20 @@ func TestToGeminiResponsesRequestLeavesContextAlone(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, geminiClientToolSearchFrom(ctx))
 }
+
+// TestBuildGeminiInteractionsBodyRawAppliesEnforcedServiceTier pins that the raw path applies an
+// account-enforced service_tier into the caller's body, matching generateContent raw behaviour.
+// Without this fix, a key-level tier is silently ignored for raw Interactions requests.
+func TestBuildGeminiInteractionsBodyRawAppliesEnforcedServiceTier(t *testing.T) {
+	flex := schemas.BifrostServiceTierFlex
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+	req := &schemas.BifrostResponsesRequest{
+		Model:          "gemini-3.8-flash",
+		RawRequestBody: []byte(`{"model":"gemini/gemini-3.8-flash","input":"hi"}`),
+		Params:         &schemas.ResponsesParameters{ServiceTier: &flex},
+	}
+	body, bErr := buildGeminiInteractionsBody(ctx, req, false)
+	require.Nil(t, bErr)
+	assert.Equal(t, "flex", gjson.GetBytes(body, "service_tier").String(), "flex tier must be injected into the raw body")
+}

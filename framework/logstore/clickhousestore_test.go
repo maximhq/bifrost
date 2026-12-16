@@ -966,6 +966,48 @@ func TestClickHouseBulkUpdateCost(t *testing.T) {
 	}
 }
 
+// TestClickHouseUpdatesKeepAnOldRowAsStored pins that updating a log written before model routers
+// replaced routing rules (a rule and no router) writes the row back as it was stored: ClickHouse
+// updates by reading the row and inserting it again, so the read must not add a router and the
+// insert must carry the rule over.
+func TestClickHouseUpdatesKeepAnOldRowAsStored(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	ts := time.Now().UTC().Truncate(time.Millisecond)
+	type routing struct {
+		ModelRouterID   *string `gorm:"column:model_router_id"`
+		RoutingRuleID   *string `gorm:"column:routing_rule_id"`
+		RoutingRuleName *string `gorm:"column:routing_rule_name"`
+	}
+	stored := func(id string) routing {
+		t.Helper()
+		var row routing
+		require.NoError(t, store.db.Raw("SELECT model_router_id, routing_rule_id, routing_rule_name FROM `logs` FINAL WHERE id = ?", id).Scan(&row).Error)
+		return row
+	}
+	for i, id := range []string{"ch-old-update", "ch-old-cost"} {
+		entry := chTestLog(id, ts.Add(time.Duration(i)*time.Millisecond))
+		rule, name := "tier-medium", "Medium tier"
+		entry.RoutingRuleID, entry.RoutingRuleName = &rule, &name
+		require.NoError(t, store.CreateIfNotExists(ctx, entry))
+	}
+
+	require.NoError(t, store.Update(ctx, "ch-old-update", map[string]interface{}{"status": "success"}))
+	require.NoError(t, store.BulkUpdateCost(ctx, map[string]CostUpdate{"ch-old-cost": {Total: 0.5, Input: 0.5}}))
+	for _, id := range []string{"ch-old-update", "ch-old-cost"} {
+		row := stored(id)
+		assert.Nil(t, row.ModelRouterID, "%s: no router is written", id)
+		require.NotNil(t, row.RoutingRuleID, id)
+		assert.Equal(t, "tier-medium", *row.RoutingRuleID, "%s keeps its rule", id)
+		assert.Equal(t, "Medium tier", *row.RoutingRuleName, id)
+		found, err := store.FindByID(ctx, id)
+		require.NoError(t, err)
+		assert.Nil(t, found.ModelRouterID, "%s reads as stored", id)
+		require.NotNil(t, found.RoutingRuleID, id)
+		assert.Equal(t, "tier-medium", *found.RoutingRuleID, id)
+	}
+}
+
 func TestClickHouseSearchAndStats(t *testing.T) {
 	store := trySetupClickHouseStore(t)
 	ctx := context.Background()
@@ -1630,7 +1672,7 @@ func TestClickHouseNodeUsageCursorDoesNotRewind(t *testing.T) {
 	require.NoError(t, store.CreateIfNotExists(ctx, mk("ch-usage-1", base, 1.0)))
 	require.NoError(t, store.CreateIfNotExists(ctx, mk("ch-usage-2", base.Add(200*time.Millisecond), 2.0)))
 
-	first, err := store.GetNodeUsageAfter(ctx, nodeID, NodeUsageCursor{Timestamp: base.Add(-time.Hour)})
+	first, err := store.GetNodeUsageAfter(ctx, nodeID, NodeUsageCursor{Timestamp: base.Add(-time.Hour)}, NodeUsageWindows{})
 	require.NoError(t, err)
 	assert.Equal(t, 2, first.RowCount)
 	assert.InDelta(t, 3.0, first.BudgetCosts["b1"], 1e-9)
@@ -1638,7 +1680,7 @@ func TestClickHouseNodeUsageCursorDoesNotRewind(t *testing.T) {
 	// Re-scan from the advanced cursor: nothing new, so nothing may be
 	// re-aggregated - a rewound (seconds-truncated) cursor would return both
 	// rows again and double-count the budget spend.
-	second, err := store.GetNodeUsageAfter(ctx, nodeID, first.NextCursor)
+	second, err := store.GetNodeUsageAfter(ctx, nodeID, first.NextCursor, NodeUsageWindows{})
 	require.NoError(t, err)
 	assert.Equal(t, 0, second.RowCount, "cursor must not rewind into already-counted rows")
 	assert.Empty(t, second.BudgetCosts)

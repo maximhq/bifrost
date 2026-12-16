@@ -46,6 +46,11 @@ func (a *MyAccount) GetKeysForProvider(ctx context.Context, provider schemas.Mod
 func (a *MyAccount) GetConfigForProvider(provider schemas.ModelProvider) (*schemas.ProviderConfig, error) {
 	return &schemas.ProviderConfig{}, nil
 }
+
+// An Account also serves its MCP clients (GetConfiguredMCPClients, GetConfigForMCPClient and
+// GetConfigForMCPClientByName), its relays (GetConfiguredRelays and GetConfigForRelay) and its
+// agent registrations (GetConfiguredAgents and GetConfigForAgent), as in the setup guide (an app
+// with none returns none).
 ```
 
 ```go

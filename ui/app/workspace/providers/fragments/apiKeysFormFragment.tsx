@@ -1,4 +1,6 @@
 import { ModelAccessSelector } from "@/components/modelAccess";
+import { ContentLoggingSelect } from "@/components/contentLoggingSelect";
+import { contentLoggingChoice, contentLoggingValue } from "@/components/contentLoggingSelect.utils";
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion";
 import { FormControl, FormDescription, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
 import {
@@ -223,6 +225,7 @@ export function ApiKeyFormFragment({ control, providerName, baseProviderType, fo
 	const isDatabricks = effectiveProvider === "databricks";
 	const isGithubCopilot = effectiveProvider === "github-copilot";
 	const isCloudflare = effectiveProvider === "cloudflare";
+	const isCoreWeaveForge = effectiveProvider === "coreweave_forge";
 	// openai, and every custom provider built on the openai base, may mint its bearer from
 	// oauth_key_config instead of carrying a static API key.
 	const isOpenAICompatible = effectiveProvider === "openai";
@@ -576,6 +579,29 @@ export function ApiKeyFormFragment({ control, providerName, baseProviderType, fo
 									}
 								/>
 							</FormControl>
+							<FormMessage />
+						</FormItem>
+					)}
+				/>
+				<FormField
+					control={control}
+					name={`key.disable_content_logging`}
+					render={({ field }) => (
+						<FormItem className="px-0.5">
+							<FormLabel>{t("providers.keys.contentLogging")}</FormLabel>
+							<FormControl>
+								<ContentLoggingSelect
+									value={contentLoggingChoice(field.value)}
+									onValueChange={(choice) => field.onChange(contentLoggingValue(choice))}
+									labels={{
+										inherit: t("providers.keys.contentLoggingInherit"),
+										off: t("providers.keys.contentLoggingOff"),
+										on: t("providers.keys.contentLoggingOn"),
+									}}
+									testIdPrefix="apikey-content-logging"
+								/>
+							</FormControl>
+							<FormDescription>{t("providers.keys.contentLoggingHelp")}</FormDescription>
 							<FormMessage />
 						</FormItem>
 					)}
@@ -1389,6 +1415,32 @@ export function ApiKeyFormFragment({ control, providerName, baseProviderType, fo
 								<FormDescription>{t("providers.keys.cloudflareAccountIdHelp")}</FormDescription>
 								<FormControl>
 									<SecretVarInput data-testid="key-input-cloudflare-account-id" placeholder="env.CLOUDFLARE_ACCOUNT_ID" {...field} />
+								</FormControl>
+								<FormMessage />
+							</FormItem>
+						)}
+					/>
+				</div>
+			)}
+			{isCoreWeaveForge && (
+				<div className="space-y-4">
+					<FormField
+						control={control}
+						name="key.coreweave_forge_key_config.project"
+						render={({ field }) => (
+							<FormItem>
+								<FormLabel>
+									{t("providers.keys.coreweaveForgeProject")} {t("providers.optionalParen")}
+								</FormLabel>
+								<FormDescription>{t("providers.keys.coreweaveForgeProjectHelp")}</FormDescription>
+								<FormControl>
+									<Input
+										data-testid="key-input-coreweave-forge-project"
+										// i18n-ignore: example <team>/<project> identifier format
+										placeholder="my-team/my-project"
+										{...field}
+										value={field.value ?? ""}
+									/>
 								</FormControl>
 								<FormMessage />
 							</FormItem>

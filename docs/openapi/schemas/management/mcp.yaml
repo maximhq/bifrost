@@ -1291,10 +1291,22 @@ MCPClientUpdateRequest:
         Sending an `env.` or `vault.` reference requires an authenticated admin
         (403 when dashboard authentication is off); to change other settings,
         omit `client_credentials` and the stored block is kept.
-        If the token request succeeds but reconnecting the live client fails,
-        the change is saved and the response is 200 with status
-        `partial_success`; the client retries with the new credentials, so do
-        not resend them.
+        A failed discovery or token request answers 400 with nothing changed.
+        On an enabled client the change is then tried against the server, and
+        a refusal answers 422 with nothing changed. If applying it to the live
+        client then fails, the change is saved and the answer is 500 with code
+        `saved_not_applied`: a client with a persistent connection keeps
+        serving on it with the previous credentials and uses the saved ones
+        from its next reconnect, and POST /api/mcp/client/{id}/reconnect
+        applies them now; a per-call client uses the saved ones from its next
+        call, and POST /api/mcp/client/{id}/refresh-tools retries the tool
+        discovery that failed. The same answer follows when the gateway cannot
+        read the saved change back. When that read fails before the client
+        takes the change, the client keeps its previous credentials until it
+        is saved again or Bifrost restarts: a per-call client calls with them,
+        and a client with a persistent connection reconnects with them. When
+        it fails once the client has taken it, the client is left as when
+        applying the change fails.
     aws_sigv4:
       $ref: '#/MCPAWSSigV4Config'
       description: |
@@ -1306,11 +1318,23 @@ MCPClientUpdateRequest:
         disabled client stores the change and uses it when it is enabled
         again. A masked plain-text value round-tripped from a prior GET keeps
         the stored value; an `env.` or `vault.` reference is stored as sent.
-        If applying it fails, the change is still stored and the response is
-        200 with status `partial_success`. An HTTP or SSE persistent connection
-        keeps its current settings until it reconnects; an `openapi` client is
-        rebuilt from scratch, so its tool calls fail until a rebuild succeeds.
-        POST /api/mcp/client/{id}/reconnect retries.
+        On an enabled HTTP or SSE client a change is first tried against the
+        server, and a failure answers 422 with nothing changed. If applying it
+        to the live client then fails, the change is still stored and the
+        answer is 500 with code `saved_not_applied`. An HTTP or SSE persistent
+        connection keeps its current settings until it reconnects, and an
+        `openapi` client is rebuilt from scratch, so its tool calls fail until
+        a rebuild succeeds; POST /api/mcp/client/{id}/reconnect retries either.
+        A per-call client signs its next call with the change, and POST
+        /api/mcp/client/{id}/refresh-tools retries the tool discovery that
+        failed. The same answer follows when the gateway cannot read the saved
+        change back. When that read fails before the client takes the change,
+        the client keeps its previous settings until it is saved again or
+        Bifrost restarts: a per-call client signs its calls with them, and a
+        persistent connection or an `openapi` client reconnects with them.
+        When it fails once the client has taken it, an `openapi` client
+        already serves with the change, and any other client is left as when
+        applying the change fails.
     disabled:
       type: boolean
       default: false
@@ -1328,15 +1352,27 @@ MCPClientUpdateRequest:
         an OpenAPI client rebuilds the HTTP client that calls the API.
         A per-call client with none, headers or oauth auth also refreshes its tool list
         with it; a per-user client's tool list picks it up at its next periodic check.
-        For headers and none auth the change is first tried against the server, and a
-        failure answers 422 with nothing changed. If applying it to the live client then
-        fails, the change is still stored and the answer is 200 with status
-        partial_success. A client with a persistent connection then keeps serving on its
-        current connection and uses the stored change from its next reconnect; call
-        POST /api/mcp/client/{id}/reconnect to apply it now. The exception is a redial
-        that finds the client's OAuth credential needs re-authorization: the connection
-        is closed and the client moves to needs_reauth until it is reauthorized. A
-        disabled client stores the change and connects with it when it is enabled again.
+        On an enabled HTTP or SSE client, other than a per-user one or one awaiting its
+        admin's verification, the change is first tried against the server with the
+        client's own credential, and a failure answers 422 with nothing changed. If
+        applying it to the live client then fails, the change is still stored and the
+        answer is 500 with code saved_not_applied. An HTTP or SSE client with a persistent
+        connection then keeps serving on its current connection and uses the stored change
+        from its next reconnect; call POST /api/mcp/client/{id}/reconnect to apply it now.
+        The exception is a redial that finds the client's OAuth credential needs
+        re-authorization: the connection is closed and the client moves to needs_reauth
+        until it is reauthorized. An OpenAPI client is rebuilt from scratch, so its tool
+        calls fail until a rebuild succeeds; its connection checker retries, and the
+        reconnect route retries now. A per-call client uses the stored change from its next
+        call, and POST /api/mcp/client/{id}/refresh-tools retries the tool discovery that
+        failed. The same 500 follows when the gateway cannot read the saved change back.
+        When that read fails before the client takes the change, the client keeps its
+        previous settings until it is saved again or Bifrost restarts: a per-call client
+        calls with them, and a client with a persistent connection or an OpenAPI client
+        reconnects with them. When it fails once the client has taken it, an OpenAPI
+        client already serves with the change, and any other client is left as when
+        applying the change fails. A disabled client stores the change and connects
+        with it when it is enabled again.
       properties:
         insecure_skip_verify:
           type: boolean
@@ -2223,7 +2259,7 @@ MCPSessionConnectResponse:
       description: ID of the pending flow row
     authorize_url:
       type: string
-      description: "`oauth` only: the provider's authorize URL for the browser to open"
+      description: "`oauth` only: Bifrost's authentication page for the flow. The browser that opens it is sent on to the provider and is the one the callback accepts."
     required_header_keys:
       type: array
       items:

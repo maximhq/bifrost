@@ -27,6 +27,8 @@ providers:
               $ref: '../../schemas/management/providers.yaml#/ListProvidersResponse'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   post:
     operationId: addProvider
@@ -51,6 +53,12 @@ providers:
       proxy_config.url, proxy_config.ca_cert_pem, network_config.ca_cert_pem,
       network_config.insecure_skip_verify, and any absolute (scheme and host)
       custom_provider_config.request_path_overrides value.
+
+      The provider's instance is built once it is stored. A provider that is stored but whose instance
+      cannot be built, or that could not be loaded into memory, stays stored and answers 500 with error
+      code `saved_not_applied`. Each request to it tries to build the instance again and fails the same
+      way until the stored configuration builds; a provider that could not be loaded into memory is
+      served once it is saved again or Bifrost restarts.
     tags:
       - Providers
     requestBody:
@@ -84,7 +92,9 @@ providers:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 providers-by-name:
   get:
@@ -130,6 +140,8 @@ providers-by-name:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   put:
     operationId: updateProvider
@@ -196,7 +208,9 @@ providers-by-name:
           and dashboard authentication is disabled or unconfigured (the request was not
           genuinely authenticated)
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   delete:
     operationId: deleteProvider
@@ -240,7 +254,9 @@ providers-by-name:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 provider-keys:
   get:
@@ -286,6 +302,8 @@ provider-keys:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   post:
     operationId: createProviderKey
@@ -360,7 +378,9 @@ provider-keys:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 provider-key-by-id:
   get:
@@ -412,6 +432,8 @@ provider-key-by-id:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   put:
     operationId: updateProviderKey
@@ -487,7 +509,9 @@ provider-key-by-id:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   delete:
     operationId: deleteProviderKey
@@ -537,7 +561,9 @@ provider-key-by-id:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 provider-refresh-models:
   post:
@@ -681,6 +707,8 @@ keys:
                 $ref: '../../schemas/management/providers.yaml#/StoredProviderKey'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 models:
   get:
@@ -738,6 +766,12 @@ models:
         schema:
           type: boolean
           default: false
+      - name: include_aliases
+        in: query
+        description: If true together with `unfiltered`, also return the alias names on the provider's enabled keys, where each key's own allow and block lists admit them. Pattern aliases are left out. A listing without `unfiltered` already includes alias names.
+        schema:
+          type: boolean
+          default: false
       - name: include_deprecated
         in: query
         description: If true, include deprecated models when `query` is empty. Without a `query` they are hidden by default; with a `query` they are always included, listed after the live models.
@@ -762,6 +796,8 @@ models:
               $ref: '../../schemas/management/providers.yaml#/ListModelsResponse'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 models-details:
   get:
@@ -819,6 +855,12 @@ models-details:
         schema:
           type: boolean
           default: false
+      - name: include_aliases
+        in: query
+        description: If true together with `unfiltered`, also return the alias names on the provider's enabled keys, where each key's own allow and block lists admit them. Pattern aliases are left out. A listing without `unfiltered` already includes alias names.
+        schema:
+          type: boolean
+          default: false
       - name: decisions
         in: query
         description: If true, return only models that can serve decision requests (/v1/decisions)
@@ -837,6 +879,8 @@ models-details:
               $ref: '../../schemas/management/providers.yaml#/ListModelDetailsResponse'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 models-parameters:
   get:
@@ -881,6 +925,8 @@ models-parameters:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 models-datasheet:
   get:
@@ -944,6 +990,8 @@ models-datasheet:
               $ref: '../../schemas/management/providers.yaml#/ListDatasheetEntriesResponse'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 models-datasheet-entry:
   get:
@@ -995,6 +1043,8 @@ models-datasheet-entry:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 models-datasheet-overrides:
   put:
@@ -1045,6 +1095,8 @@ models-datasheet-overrides:
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 models-datasheet-override-by-id:
   delete:
@@ -1085,6 +1137,8 @@ models-datasheet-override-by-id:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 models-base:
   get:
@@ -1127,6 +1181,8 @@ models-base:
               additionalProperties: true
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 models-newest:
   get:
@@ -1204,6 +1260,8 @@ models-newest:
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 models-catalog:
   put:
@@ -1221,9 +1279,9 @@ models-catalog:
     description: |
       Batch-updates the additional attributes stored on model catalog (pricing) entries,
       keyed by model and provider. Every entry must name a model and provider that already
-      exist in the catalog; if any is missing, the whole batch is rejected and nothing is
-      written. An entry with an empty or omitted additional_attributes map clears that
-      entry's attributes.
+      exist in the catalog; if any is missing, the whole batch is rejected with a 500 that does
+      not carry `saved_not_applied`, and nothing is written. An entry with an empty or omitted
+      additional_attributes map clears that entry's attributes.
     tags:
       - Providers
     requestBody:
@@ -1243,4 +1301,6 @@ models-catalog:
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'

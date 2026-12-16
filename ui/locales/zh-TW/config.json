@@ -35,6 +35,8 @@
 		"disableDbPingsHelp": "啟用後，/health 端點將跳過資料庫連通性檢查並立即返回 OK。",
 		"dumpErrors": "在控制台日誌中輸出錯誤",
 		"dumpErrorsHelp": "啟用後，完整錯誤詳情會寫入伺服器控制台日誌。便於除錯，但在生產環境可能噪音較大。",
+		"bifrostUserAgent": "向供應商傳送 Bifrost User-Agent",
+		"bifrostUserAgentHelp": "啟用後，發往供應商 API 的請求會帶上 <code>bifrost/&lt;version&gt;</code> User-Agent，方便供應商識別來自 Bifrost 的流量。停用後，改為傳送 HTTP 函式庫的預設值。自行設定 User-Agent 的供應商會保留其值。需要重新啟動。",
 		"asyncJobTtl": "非同步任務結果 TTL（秒）",
 		"asyncJobTtlHelp": "非同步任務結果的預設存活時間（秒）。過期後結果會自動清理。",
 		"bifrostUrl": "Bifrost URL",
@@ -79,7 +81,7 @@
 		"toastMaxVsResponse": "最大載荷大小必須大於或等於響應閾值。",
 		"toastSaveClientFailed": "儲存客戶端配置失敗：{{error}}",
 		"toastSaveLargePayloadFailed": "儲存大載荷配置失敗：{{error}}",
-		"toastSavedWithRestart": "設定已更新。大載荷相關更改需重啟後生效。",
+		"toastSavedWithRestart": "設定已更新。開啟或關閉大載荷最佳化需重啟後生效。",
 		"toastSaved": "客戶端設定已成功更新。",
 		"droppedRequests_one": "自上次重啟以來已丟棄 {{count}} 個請求。",
 		"droppedRequests_other": "自上次重啟以來已丟棄 {{count}} 個請求。",
@@ -264,7 +266,7 @@
 		"deleteExpiredVirtualKeys": "刪除過期的虛擬金鑰",
 		"deleteExpiredVirtualKeysHelp": "啟用後，每日清理作業將刪除每個已過期的虛擬金鑰，並發布通知，列出已刪除的金鑰。每個按鍵都可以在 expire</b0> 開關後從其 <b0>Delete 中覆蓋此設定：保留設定為關閉的鍵，設定為開啟的鍵即使在停用時也會被刪除。",
 		"enforceVkObjectOwnership": "將提供者物件限制為建立虛擬金鑰",
-		"enforceVkObjectOwnershipHelp": "啟用後，使用虛擬金鑰建立的檔案、批次、影片、容器、快取內容和即時會話只能使用相同金鑰讀取、列出或刪除。其他虛擬鍵會出現未找到錯誤，並且在清單中看不到它們。沒有虛擬金鑰的請求不受影響。即使停用此功能，建立金鑰也會被記錄，因此再次啟用它也會覆蓋同時建立的對象，但無法記錄其建立金鑰的對象除外。",
+		"enforceVkObjectOwnershipHelp": "啟用後，使用虛擬金鑰建立的檔案、批次、影片、容器、快取內容、已儲存的回應和即時會話只能使用相同金鑰讀取、列出或刪除。其他虛擬鍵會出現未找到錯誤，並且在清單中看不到它們。沒有虛擬金鑰的請求不受影響。即使停用此功能，建立金鑰也會被記錄，因此再次啟用它也會覆蓋同時建立的對象，但無法記錄其建立金鑰的對象除外。",
 		"bifrostMcpAllowWrites": "允許透過 Bifrost MCP 變更設定",
 		"bifrostMcpAllowWritesHelp": "將閘道中非 GET 的 /api 操作作為 <code0>/v1/mcp</code0> 上的工具提供。推論、批次與檔案路由一律提供。破壞性工具會要求 MCP 用戶端確認。",
 		"proofRequired": "輸入目前的管理員密碼以確認此變更。儀表板保護已關閉，因此此會話未登入。如果您不知道密碼，請改用設定令牌。",
@@ -531,7 +533,7 @@
 		"modelDiscoveryIntervalHelp": "後臺重新拉取各供應商模型列表的頻率，以便供應商新開放的模型無需重啟即可使用。設為 0 可關閉後臺重新整理，僅在「模型供應商」頁面手動重新整理。",
 		"modelDiscoveryOffHelp": "後臺發現已關閉。模型列表僅在啟動、金鑰變更以及手動重新整理時更新。",
 		"routingChainMaxDepth": "路由鏈最大深度",
-		"routingChainMaxDepthHelp": "每個請求允許的鏈式路由規則評估次數上限，用於防止迴圈規則定義造成死迴圈。",
+		"routingChainMaxDepthHelp": "每個請求中，鏈式模型路由器的選擇結果被再次路由的次數上限，用於防止相互鏈式呼叫的路由器之間形成迴圈。",
 		"urlScheme": "URL 必須以 http://、https:// 或 file:// 開頭",
 		"pricingSyncRequired": "請填寫定價同步間隔",
 		"pricingSyncMin": "同步間隔不能少於 1 小時",
@@ -1153,14 +1155,14 @@
 			"title": "設定工具",
 			"description": "Warp 可以讀取 Bifrost 的設定。請選擇它還可以進行哪些類型的變更；每項變更仍需等待使用者確認。",
 			"reads": "讀取設定",
-			"readsHelp": "供應商、虛擬金鑰、團隊、預算、路由規則等。",
+			"readsHelp": "供應商、虛擬金鑰、團隊、預算、模型路由器等。",
 			"alwaysOn": "一律開啟",
 			"size_one": "{{count}} 個工具 · 約 {{tokens}} 個 token",
 			"size_other": "{{count}} 個工具 · 約 {{tokens}} 個 token",
 			"kinds": {
 				"create": {
 					"label": "建立",
-					"help": "新增虛擬金鑰、團隊、路由規則等。"
+					"help": "新增虛擬金鑰、團隊、模型路由器等。"
 				},
 				"update": {
 					"label": "更新",
@@ -1183,7 +1185,7 @@
 		"mcpNotice": {
 			"title": "Warp 現在透過 Bifrost MCP 運作",
 			"intro": "以下是變更內容及控制它的設定。",
-			"changeReads": "讀取你的設定：供應商、虛擬金鑰、團隊、預算、路由規則等。",
+			"changeReads": "讀取你的設定：供應商、虛擬金鑰、團隊、預算、模型路由器等。",
 			"changeWrites": "只進行管理員在 Warp 設定中允許的變更，每次都需使用者確認。預設只讀取。",
 			"changeAccess": "以每位使用者自己的權限執行，並將讀取的內容傳送給 Warp 的模型供應商，不包含虛擬金鑰的值。",
 			"settingsHeading": "你的設定",

@@ -191,8 +191,7 @@
 		"toggle": "Alternar barra lateral"
 	},
 	"sheet": {
-		"collapse": "Recolher",
-		"expand": "Expandir"
+		"resizeHandle": "Redimensionar painel"
 	},
 	"tabs": {
 		"showMore_one": "Mostrar mais {{count}} separador",
@@ -328,6 +327,11 @@
 	},
 	"configSyncAlert": {
 		"message": "Esta configuração é sincronizada a partir de <code0>config.json</code0>. Quaisquer atualizações futuras ao config.json substituirão as alterações feitas na IU. Se estiver a usar o config.json para inicializar a configuração, pode ignorar este alerta."
+	},
+	"configIssuesAlert": {
+		"title": "Parte da declaração do config.json não foi aplicada",
+		"badge": "Problemas de configuração",
+		"hint": "O restante da declaração está aplicado. Cada item acima desaparece sozinho quando o que ele nomeia passa a existir, por exemplo ao registrar o cliente MCP ausente."
 	},
 	"breadcrumb": {
 		"label": "caminho de navegação",
@@ -509,13 +513,7 @@
 		"authorizationServerUrlMustStartWithHttpOrHttps": "O URL do servidor de autorização tem de começar por http:// ou https://",
 		"declareAtLeastOneHeaderNameUsersMustSupply": "Declare pelo menos um nome de cabeçalho que os utilizadores têm de fornecer.",
 		"proxyUrlIsRequiredWhenProxyIsEnabled": "O URL do proxy é obrigatório quando o proxy está ativado",
-		"ruleNameIsRequired": "O nome da regra é obrigatório",
-		"ruleNameMustBeLessThan255Characters": "O nome da regra tem de ter menos de 255 carateres",
-		"descriptionMustBeLessThan1000Characters": "A descrição tem de ter menos de 1000 carateres",
 		"providerIsRequired": "O fornecedor é obrigatório",
-		"priorityMustBe0OrGreater": "A prioridade tem de ser 0 ou superior",
-		"priorityMustBe1000OrLess": "A prioridade tem de ser 1000 ou inferior",
-		"scopeIdIsRequiredWhenScopeIsNotGlobal": "O ID do âmbito é obrigatório quando o âmbito não é global",
 		"additionalBudgetMustBeGreaterThan0": "O orçamento adicional tem de ser superior a 0.",
 		"resetCyclesMustBeAPositiveWholeNumber": "Os ciclos de reposição têm de ser um número inteiro positivo.",
 		"enterTheSetupTokenConfiguredForThisBifrostInstance": "Introduza o token de configuração definido para esta instância do Bifrost",
@@ -691,6 +689,7 @@
 	},
 	"apiErrors": {
 		"networkUnreachable": "Erro de rede: não é possível ligar ao servidor",
+		"savedNotApplied": "A sua alteração foi guardada, mas este servidor ainda não a carregou. Entra em vigor quando o servidor a carregar, ou quando o servidor reiniciar.",
 		"unexpected": "Ocorreu um erro inesperado",
 		"requestTimeout": "Tempo limite do pedido excedido",
 		"network": "Erro de rede"

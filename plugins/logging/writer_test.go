@@ -17,6 +17,8 @@ import (
 
 	"github.com/mattn/go-sqlite3"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/postgresconn"
 )
@@ -94,7 +96,7 @@ func TestProcessBatchConnectionErrorDoesNotFanOutPerRow(t *testing.T) {
 		LogStore: newTestStore(t),
 		fail:     func(int) error { return fmt.Errorf("write logs: %w", connRefused) },
 	}
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -143,7 +145,7 @@ func TestProcessBatchSQLiteBusyRetriesWholeBatch(t *testing.T) {
 					return nil
 				},
 			}
-			plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+			plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 			if err != nil {
 				t.Fatalf("Init() error = %v", err)
 			}
@@ -193,7 +195,7 @@ func TestProcessBatchUnknownErrorStillFallsBackPerRow(t *testing.T) {
 			return nil
 		},
 	}
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -243,7 +245,7 @@ func TestProcessBatchStatementTimeoutSplitsBatch(t *testing.T) {
 			return nil
 		},
 	}
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -290,7 +292,7 @@ func TestProcessBatchStatementTimeoutSingleRowDropped(t *testing.T) {
 		LogStore: newTestStore(t),
 		fail:     func(int) error { return sqlStateErr("57014") },
 	}
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -323,7 +325,7 @@ func TestProcessBatchCancelledContextHandsBatchBack(t *testing.T) {
 		LogStore: newTestStore(t),
 		fail:     func(int) error { return connRefused },
 	}
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -367,7 +369,7 @@ func TestProcessBatchCancelledAgentContextHandsBatchBack(t *testing.T) {
 		LogStore:  newTestStore(t),
 		agentFail: func(int) error { return context.Canceled },
 	}
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -445,7 +447,7 @@ func TestCleanupInterruptsBlockedAgentFlushAndDrainsIt(t *testing.T) {
 	plugin, err := Init(context.Background(), &Config{Writer: &logstore.WriterConfig{
 		MaxBatchSize:  N,
 		BatchInterval: "10ms",
-	}}, testLogger{}, store, nil, nil, nil)
+	}}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -489,7 +491,7 @@ func TestCleanupInterruptsBlockedFlushAndDrainsIt(t *testing.T) {
 	plugin, err := Init(context.Background(), &Config{Writer: &logstore.WriterConfig{
 		MaxBatchSize:  N,
 		BatchInterval: "10ms",
-	}}, testLogger{}, store, nil, nil, nil)
+	}}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -591,7 +593,7 @@ func TestBatchWriterPausesWhileMigrationLockHeld(t *testing.T) {
 		MaxBatchSize:       batch,
 		BatchInterval:      "10ms",
 		WriteQueueCapacity: capacity,
-	}}, testLogger{}, store, nil, nil, nil)
+	}}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -641,7 +643,7 @@ func TestBatchWriterForcedFlushAfterMaxPause(t *testing.T) {
 	plugin, err := Init(context.Background(), &Config{Writer: &logstore.WriterConfig{
 		MaxBatchSize:  N,
 		BatchInterval: "10ms",
-	}}, testLogger{}, store, nil, nil, nil)
+	}}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -669,7 +671,7 @@ func TestCleanupDuringMigrationPauseStillDrains(t *testing.T) {
 		MaxBatchSize:       batch,
 		BatchInterval:      "10ms",
 		WriteQueueCapacity: queued,
-	}}, testLogger{}, store, nil, nil, nil)
+	}}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -711,7 +713,7 @@ func TestBatchWriterGateFalseWritesAsUsual(t *testing.T) {
 			plugin, err := Init(context.Background(), &Config{Writer: &logstore.WriterConfig{
 				MaxBatchSize:  N,
 				BatchInterval: "10ms",
-			}}, testLogger{}, mk(inner), nil, nil, nil)
+			}}, testLogger{}, mk(inner), nil, livestoretest.Loaded(t), nil, nil)
 			if err != nil {
 				t.Fatalf("Init() error = %v", err)
 			}
@@ -744,7 +746,7 @@ func TestBatchWriterKeepsWritingAfterPauseCapUntilLockClears(t *testing.T) {
 	plugin, err := Init(context.Background(), &Config{Writer: &logstore.WriterConfig{
 		MaxBatchSize:  batch,
 		BatchInterval: "10ms",
-	}}, testLogger{}, store, nil, nil, nil)
+	}}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -818,7 +820,7 @@ func newUsageGatedPlugin(t *testing.T) (*LoggerPlugin, *usageGatedStore) {
 	plugin, err := Init(context.Background(), &Config{Writer: &logstore.WriterConfig{
 		MaxBatchSize:  2,
 		BatchInterval: "10ms",
-	}}, testLogger{}, store, nil, nil, nil)
+	}}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1005,7 +1007,7 @@ func TestBatchWriterGateUnderSteadyLoadPostgres(t *testing.T) {
 	plugin, err := Init(ctx, &Config{Writer: &logstore.WriterConfig{
 		MaxBatchSize:  50,
 		BatchInterval: "500ms",
-	}}, testLogger{}, store, nil, nil, nil)
+	}}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1157,7 +1159,7 @@ func evictionRequestCtx(id string) *schemas.BifrostContext {
 // IfNotExists insert would no-op, leaving the row stuck in "processing".
 func TestPersistEvictedPartialSkipsEntryAlreadyTaken(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1184,7 +1186,7 @@ func TestPersistEvictedPartialSkipsEntryAlreadyTaken(t *testing.T) {
 // entry, every request must end as a single success row with its input.
 func TestConcurrentEvictionAndCompletionKeepsEveryLog(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1239,7 +1241,7 @@ func TestConcurrentEvictionAndCompletionKeepsEveryLog(t *testing.T) {
 // the insert or a completion still writes the full row; otherwise the input
 // would be gone with no copy anywhere.
 func TestEvictionWithoutQueuedPartialKeepsPendingEntry(t *testing.T) {
-	plugin := &LoggerPlugin{ctx: context.Background(), store: newTestStore(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 1)}
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), ctx: context.Background(), store: newTestStore(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 1)}
 	plugin.writeQueue <- &writeQueueEntry{}
 
 	pending := evictablePending("req-full", "input")
@@ -1276,7 +1278,7 @@ func TestEvictionWithoutQueuedPartialKeepsPendingEntry(t *testing.T) {
 // that stays full cannot pin evicted entries in memory forever; after the last
 // attempt the entry is dropped and counted.
 func TestEvictionGivesUpAfterRepeatedQueueFailures(t *testing.T) {
-	plugin := &LoggerPlugin{ctx: context.Background(), store: newTestStore(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 1)}
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), ctx: context.Background(), store: newTestStore(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 1)}
 	plugin.writeQueue <- &writeQueueEntry{}
 
 	pending := evictablePending("req-stuck", "input")
@@ -1302,12 +1304,10 @@ func TestEvictionGivesUpAfterRepeatedQueueFailures(t *testing.T) {
 // global, visible policy on the partial row.
 func TestEvictionKeepsVirtualKeyHiddenPolicy(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.WithClientSettings(t, configstore.ClientConfig{RetainContentInObjectStorage: true}), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
-	retain := true
-	plugin.retainContentInObjectStorage = &retain
 	plugin.objectStorageEnabled = true
 
 	ctx := evictionRequestCtx("req-vk-hidden")
@@ -1375,7 +1375,7 @@ func (c *chunkCountingTracer) GetSpanHandleByID(_ string, _ *string) schemas.Spa
 // (without probing the DB) so the final reconcile carries the resumed output.
 func TestResumedStreamChunksAccumulateAfterEviction(t *testing.T) {
 	spy := &fallbackSpyStore{LogStore: newTestStore(t)}
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, spy, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, spy, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1425,7 +1425,7 @@ func TestEvictedPartialProbeIsBounded(t *testing.T) {
 	evictedPartialProbeTimeout = 50 * time.Millisecond
 	t.Cleanup(func() { evictedPartialProbeTimeout = prev })
 
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, &blockingPresenceStore{LogStore: newTestStore(t)}, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, &blockingPresenceStore{LogStore: newTestStore(t)}, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1448,7 +1448,7 @@ func TestEvictedPartialProbeIsBounded(t *testing.T) {
 // speech/transcription/image/video request loses its input for good.
 func TestEvictionPersistsMediaInputs(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1507,7 +1507,7 @@ func seedProcessingRow(t *testing.T, store logstore.LogStore, id string, origTim
 // Timestamp kept) before it is dropped from memory.
 func TestCleanupStalePendingPersistsPartialRow(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1572,7 +1572,7 @@ func TestCleanupStalePendingPersistsPartialRow(t *testing.T) {
 // output onto the persisted partial row via UPDATE, preserving the input.
 func TestPostLLMHookReconcilesEvictedPartialRowSuccess(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1628,7 +1628,7 @@ func TestPostLLMHookReconcilesEvictedPartialRowSuccess(t *testing.T) {
 // persisted partial row to status=error with error details.
 func TestPostLLMHookReconcilesEvictedPartialRowError(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1693,7 +1693,7 @@ func (s *fallbackSpyStore) IsLogEntryPresent(ctx context.Context, id string) (bo
 // hammering that caused the original warning storm), while a terminal call does.
 func TestPostLLMHookNoDBProbeOnNonFinalChunk(t *testing.T) {
 	spy := &fallbackSpyStore{LogStore: newTestStore(t)}
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, spy, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, spy, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1757,7 +1757,7 @@ func (s *slowStore) BatchUpdate(ctx context.Context, entries []*logstore.Log) er
 func TestBulkEvictReconcileIntegritySQLite(t *testing.T) {
 	base := newTestStore(t)
 	slow := &slowStore{LogStore: base, delay: 3 * time.Millisecond}
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, slow, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, slow, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1878,7 +1878,7 @@ func TestProcessBatchAppliesInsertsBeforeUpdates(t *testing.T) {
 // context must not replace what the partial row recorded.
 func TestReconcileLeavesPartialMetadataIntact(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1916,7 +1916,7 @@ func TestReconcileLeavesPartialMetadataIntact(t *testing.T) {
 // update must not regenerate the row's summary from the output alone.
 func TestReconcileKeepsInputContentSummary(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1954,8 +1954,7 @@ func TestReconcileKeepsInputContentSummary(t *testing.T) {
 // partial row persisted at eviction carries no input and is marked hidden.
 func TestEvictionHonoursGlobalContentPolicy(t *testing.T) {
 	store := newTestStore(t)
-	disabled := true
-	plugin, err := Init(context.Background(), &Config{DisableContentLogging: &disabled}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.WithClientSettings(t, configstore.ClientConfig{DisableContentLogging: true}), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1986,7 +1985,7 @@ func TestEvictionHonoursGlobalContentPolicy(t *testing.T) {
 // global policy allows content.
 func TestEvictionDropsProvisionalInput(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -2015,7 +2014,7 @@ func TestEvictionDropsProvisionalInput(t *testing.T) {
 // output-only update entry.
 func TestReconcileCallbackReceivesFullRow(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -2056,7 +2055,7 @@ func TestReconcileCallbackReceivesFullRow(t *testing.T) {
 // that still reconciles through the DB probe while the row exists.
 func TestEvictedPartialMarkerExpires(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -2092,7 +2091,7 @@ func TestEvictedPartialMarkerExpires(t *testing.T) {
 // Inject re-enqueues as an insert that would no-op against the partial row.
 func TestPersistCompletedEntryBypassesInject(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -2141,7 +2140,7 @@ func TestEnqueueLogUpdateDropsWhenQueueFull(t *testing.T) {
 // reconcile deliberately writes none, so eviction is its only source.
 func TestEvictionPersistsRequestMetadata(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -2193,7 +2192,7 @@ func (s *staleReadStore) FindByID(ctx context.Context, id string) (*logstore.Log
 // response even when the re-read row's offloaded content lags behind the update.
 func TestReconcileCallbackCarriesWrittenOutput(t *testing.T) {
 	base := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, &staleReadStore{LogStore: base}, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, &staleReadStore{LogStore: base}, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -2235,8 +2234,7 @@ func TestReconcileCallbackCarriesWrittenOutput(t *testing.T) {
 // "visible" decision, not only flip a row to hidden.
 func TestReconcileAppliesFinalVisibility(t *testing.T) {
 	store := newTestStore(t)
-	disabled := true
-	plugin, err := Init(context.Background(), &Config{DisableContentLogging: &disabled}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.WithClientSettings(t, configstore.ClientConfig{DisableContentLogging: true}), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -2367,7 +2365,7 @@ func monitorGuardrailResult() (*schemas.BifrostGuardrailMetadata, schemas.Redact
 // the result's guardrail metadata and redaction data in place of what it was
 // built with.
 func TestDeferredGuardrailRowWaitsForResult(t *testing.T) {
-	plugin := &LoggerPlugin{logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
 	_, deferred := deferredGuardrailRow(t, plugin)
 	if len(plugin.writeQueue) != 0 {
 		t.Fatal("row was written before its guardrail result landed")
@@ -2406,7 +2404,7 @@ func TestDeferredGuardrailRowAppendsMonitorPluginLogs(t *testing.T) {
 		"without":           nil,
 	} {
 		t.Run(name, func(t *testing.T) {
-			plugin := &LoggerPlugin{logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
+			plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 			deferred := schemas.NewDeferredGuardrailResult()
 			ctx.SetValue(schemas.BifrostContextKeyDeferredGuardrail, deferred)
@@ -2432,7 +2430,7 @@ func TestDeferredGuardrailRowAppendsMonitorPluginLogs(t *testing.T) {
 // shutdown release writes a still-held row even though the writer is closing.
 func TestDeferredGuardrailRowWrittenDuringShutdown(t *testing.T) {
 	t.Run("result lands while closing", func(t *testing.T) {
-		plugin := &LoggerPlugin{logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
+		plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
 		_, deferred := deferredGuardrailRow(t, plugin)
 		plugin.closed.Store(true)
 		metadata, redaction := monitorGuardrailResult()
@@ -2442,7 +2440,7 @@ func TestDeferredGuardrailRowWrittenDuringShutdown(t *testing.T) {
 		}
 	})
 	t.Run("release while closing", func(t *testing.T) {
-		plugin := &LoggerPlugin{logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
+		plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
 		deferredGuardrailRow(t, plugin)
 		plugin.closed.Store(true)
 		plugin.releaseHeldGuardrailRows()
@@ -2455,8 +2453,7 @@ func TestDeferredGuardrailRowWrittenDuringShutdown(t *testing.T) {
 // TestDeferredGuardrailHiddenRowGetsNoRedactionData verifies the result follows
 // the row's content policy: a row whose content is hidden carries no mappings.
 func TestDeferredGuardrailHiddenRowGetsNoRedactionData(t *testing.T) {
-	disabled := true
-	plugin := &LoggerPlugin{logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2), disableContentLogging: &disabled}
+	plugin := &LoggerPlugin{logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2), live: livestoretest.WithClientSettings(t, configstore.ClientConfig{DisableContentLogging: true})}
 	_, deferred := deferredGuardrailRow(t, plugin)
 
 	metadata, redaction := monitorGuardrailResult()
@@ -2476,7 +2473,7 @@ func TestDeferredGuardrailHiddenRowGetsNoRedactionData(t *testing.T) {
 // TestReleaseHeldGuardrailRowsWritesRowOnce verifies shutdown writes a held row
 // as it was built and a result landing afterwards does not write it again.
 func TestReleaseHeldGuardrailRowsWritesRowOnce(t *testing.T) {
-	plugin := &LoggerPlugin{logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
 	entry, deferred := deferredGuardrailRow(t, plugin)
 
 	plugin.releaseHeldGuardrailRows()
@@ -2527,7 +2524,7 @@ func relayPendingForEviction(t *testing.T, plugin *LoggerPlugin, requestID strin
 // entry is, instead of being dropped.
 func TestCleanupStalePendingPersistsRelayPartialRow(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -2569,7 +2566,7 @@ func TestCleanupStalePendingPersistsRelayPartialRow(t *testing.T) {
 // reaped: core/relay refreshes the activity slot the sweep reads.
 func TestRelayStreamActivityKeepsPendingEntry(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -2587,7 +2584,7 @@ func TestRelayStreamActivityKeepsPendingEntry(t *testing.T) {
 // TestRelayEvictionWithoutQueuedPartialKeepsPendingEntry pins that a full write queue keeps the
 // entry for the next sweep instead of losing it, as the LLM eviction does.
 func TestRelayEvictionWithoutQueuedPartialKeepsPendingEntry(t *testing.T) {
-	plugin := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry)}
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), ctx: context.Background(), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry)}
 	pending := relayPendingForEviction(t, plugin, "relay-full", pendingLogTTL+time.Minute)
 	plugin.cleanupStalePendingLogs()
 	val, ok := plugin.pendingEndpointLogs.Load("relay-full")
@@ -2607,7 +2604,7 @@ func TestRelayEvictionWithoutQueuedPartialKeepsPendingEntry(t *testing.T) {
 // request side and the outcome end up on one row.
 func TestPostRelayHookReconcilesEvictedPartialRow(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -2657,7 +2654,7 @@ func TestPostRelayHookReconcilesEvictedPartialRow(t *testing.T) {
 // written as an update once the trace ends, with the backfilled latency, never as a second row.
 func TestInjectReconcilesEvictedRelayRow(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -2697,7 +2694,7 @@ func TestInjectReconcilesEvictedRelayRow(t *testing.T) {
 // route, relay name), as a one-shot row for the same call would carry them.
 func TestPostRelayHookReconcilesEvictedPartialRowError(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -2731,7 +2728,7 @@ func TestPostRelayHookReconcilesEvictedPartialRowError(t *testing.T) {
 // TestRelayEvictionRetryLeavesPendingEntryIntact pins that a sweep whose partial could not be
 // queued does not damage the entry it keeps: a later finish still writes the captured body.
 func TestRelayEvictionRetryLeavesPendingEntryIntact(t *testing.T) {
-	plugin := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry)}
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), ctx: context.Background(), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry)}
 	pending := relayPendingForEviction(t, plugin, "relay-intact", pendingLogTTL+time.Minute)
 	plugin.cleanupStalePendingLogs()
 	if pending.entry.RequestBody == nil || pending.entry.Status != "processing" && pending.entry.Status != logStatusProcessing {

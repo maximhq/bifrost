@@ -563,9 +563,31 @@ export function LogAppCell({
 	const icon = app ? customAppIcons[app] || clientApp.icon : clientApp.icon;
 	const label = logAppDisplayName(clientApp, userAgent ?? undefined);
 	return (
-		<div className="flex min-w-0 items-center gap-2" title={userAgent || undefined}>
-			{icon ? <img className="rounded-sm" src={icon} alt={label} width={20} height={20} loading="lazy" decoding="async" /> : null}
-			<span className="truncate text-[12px]">{label}</span>
+		<div className="flex min-w-0 items-center gap-2">
+			{icon ? (
+				<img
+					className="shrink-0 rounded-sm"
+					src={icon}
+					alt={label}
+					title={userAgent || undefined}
+					width={20}
+					height={20}
+					loading="lazy"
+					decoding="async"
+				/>
+			) : null}
+			<TruncatedLabel
+				className="text-[12px]"
+				tooltipSide="top"
+				tooltip={
+					<div className="flex max-w-xs flex-col gap-0.5">
+						<span>{label}</span>
+						{userAgent ? <span className="text-muted-foreground font-mono text-[11px] break-all">{userAgent}</span> : null}
+					</div>
+				}
+			>
+				{label}
+			</TruncatedLabel>
 		</div>
 	);
 }
@@ -985,10 +1007,10 @@ export const createColumns = (
 			cell: ({ row }) => <AttributionCell name={row.original.virtual_key_name} id={row.original.virtual_key_id} />,
 		},
 		{
-			id: "routing_rule",
-			header: t("labels.routingRule"),
+			id: "model_router",
+			header: t("labels.modelRouter"),
 			size: 170,
-			cell: ({ row }) => <AttributionCell name={row.original.routing_rule_name} id={row.original.routing_rule_id} />,
+			cell: ({ row }) => <AttributionCell name={row.original.model_router_name} id={row.original.model_router_id} />,
 		},
 		{
 			id: "team",

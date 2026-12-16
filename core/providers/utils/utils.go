@@ -580,6 +580,7 @@ func (b *upstreamTimingBody) Close() error { return b.inner.Close() }
 // runs on a child context that the abort cancels, so a missed deadline ends
 // both the header wait and the body read without cancelling the request.
 func DoHTTPRequest(client *http.Client, req *http.Request) (*http.Response, error) {
+	SetUserAgentHTTP(req)
 	if abort := AttemptAbortFromContext(req.Context()); abort != nil {
 		if abort.Fired() {
 			return nil, ErrStreamFirstTokenTimeout
@@ -615,6 +616,7 @@ func ConfigureRetry(client *fasthttp.Client) *fasthttp.Client {
 //  1. Sets up the stale-connection retry policy (see network.StaleConnectionRetryIfErr).
 //  2. Wraps the Dial function to enable TCP keepalive on all connections,
 //     proactively detecting dead connections before fasthttp tries to reuse them.
+//  3. Sets client.Name to the Bifrost User-Agent (see network.ApplyBifrostUserAgent).
 //
 // Must be called AFTER ConfigureProxy (which may set client.Dial to a proxy
 // dialer), so the keepalive wrapper composes on top of the proxy connection.
@@ -632,6 +634,9 @@ func ConfigureDialer(client *fasthttp.Client, allowPrivateNetwork bool) *fasthtt
 	if network.IsLiveFasthttpClient(client) {
 		return client
 	}
+	// Set once here rather than per request: fasthttp sends Name only when a request
+	// has no User-Agent of its own.
+	network.ApplyBifrostUserAgent(client)
 
 	return configureDialer(client, allowPrivateNetwork, func(ctx context.Context, network, host string) ([]net.IP, error) {
 		return net.DefaultResolver.LookupIP(ctx, network, host)
@@ -1786,6 +1791,33 @@ func SetExtraHeaders(ctx context.Context, req *fasthttp.Request, extraHeaders ma
 // gateway credentials and must never be forwarded to a provider.
 const internalHeaderPrefix = "x-bf-"
 
+// netHTTPDefaultUserAgent is what net/http sends when a request sets no User-Agent.
+const netHTTPDefaultUserAgent = "Go-http-client/1.1"
+
+// SetUserAgentHTTP sets the Bifrost User-Agent (network.BifrostUserAgent) on a net/http
+// request, the net/http counterpart of the Name ConfigureDialer gives fasthttp clients.
+// Only the library default is replaced: net/http omits the header when the value is
+// empty, so a present key other than the default is a deliberate choice and is kept.
+// When the Bifrost User-Agent is turned off, the request is left untouched.
+func SetUserAgentHTTP(req *http.Request) {
+	ua := network.BifrostUserAgent()
+	if ua == "" {
+		return
+	}
+	// A struct-literal request can carry a nil Header, which http.Client would
+	// initialize later. DoHTTPRequest is exported, so initialize it here before
+	// the write below.
+	if req.Header == nil {
+		req.Header = make(http.Header)
+	}
+	if values, ok := req.Header["User-Agent"]; ok {
+		if len(values) == 0 || values[0] != netHTTPDefaultUserAgent {
+			return
+		}
+	}
+	req.Header.Set("User-Agent", ua)
+}
+
 // supportedBufferedContentEncodings are the response codings handled by
 // CheckAndDecodeBody. Accept-Encoding passthrough is intersected with this set
 // so Bifrost never advertises an upstream response format it cannot parse.
@@ -2937,18 +2969,25 @@ func SetExtraHeadersHTTP(ctx context.Context, req *http.Request, extraHeaders ma
 	}
 }
 
-// rootErrorMessage returns a root-level "message" string from a parsed provider error
-// body, or "" when the body carries none. AWS uses this shape for every Bedrock error
-// (the exception name travels separately, in "__type" or the X-Amzn-Errortype header),
-// while providers whose errors nest the message under "error" simply have no root-level
-// "message" for this to find.
+// rootErrorMessage returns a root-level "message" or "detail" string from a parsed
+// provider error body, or "" when the body carries neither. AWS uses a flat "message"
+// for every Bedrock error (the exception name travels separately, in "__type" or the
+// X-Amzn-Errortype header) and FastAPI-based gateways use a flat string "detail", while
+// providers whose errors nest the message under "error" simply have neither root key.
 func rootErrorMessage(raw interface{}) string {
 	body, ok := raw.(map[string]interface{})
 	if !ok {
 		return ""
 	}
-	message, _ := body["message"].(string)
-	return strings.TrimSpace(message)
+	if message, ok := body["message"].(string); ok {
+		if trimmed := strings.TrimSpace(message); trimmed != "" {
+			return trimmed
+		}
+	}
+	if detail, ok := body["detail"].(string); ok {
+		return strings.TrimSpace(detail)
+	}
+	return ""
 }
 
 // HandleProviderAPIError processes error responses from provider APIs.
@@ -4165,6 +4204,17 @@ func markStreamTerminalHandled(ctx *schemas.BifrostContext) {
 	ctx.SetValue(streamTerminalHandledKey{}, true)
 }
 
+// ResetStreamAttemptState clears the stream state one attempt leaves on a context that the
+// next attempt reuses, so the new attempt's end markers and terminal are its own. Call it
+// only once the previous attempt's stream has drained.
+func ResetStreamAttemptState(ctx *schemas.BifrostContext) {
+	ctx.ClearValue(schemas.BifrostContextKeyStreamEndIndicator)
+	ctx.ClearValue(schemas.BifrostContextKeyStreamBodyExhausted)
+	ctx.ClearValue(schemas.BifrostContextKeyStreamParkedAfterFinish)
+	ctx.ClearValue(schemas.BifrostContextKeyStreamProviderJob)
+	ctx.ClearValue(streamTerminalHandledKey{})
+}
+
 func streamTerminalHandled(ctx *schemas.BifrostContext) bool {
 	handled, _ := ctx.Value(streamTerminalHandledKey{}).(bool)
 	return handled
@@ -4390,23 +4440,24 @@ func closeBodyStream(bodyStream io.Reader, err error) {
 }
 
 // idleTimeoutReader wraps an io.Reader and closes the underlying body stream
-// if no data arrives within the configured timeout. This unblocks any pending
-// Read() call on the wrapped reader.
+// if a Read blocks beyond the configured timeout, unblocking that Read.
+// The timer is disarmed while the consumer processes returned data.
 type idleTimeoutReader struct {
-	ctx           *schemas.BifrostContext
-	reader        io.Reader
-	bodyStream    io.Reader // closed via type assertion to io.Closer on timeout
-	timeout       time.Duration
-	timer         *time.Timer
-	once          sync.Once
-	cleanupOnce   sync.Once
-	timerDoneOnce sync.Once
-	timerDone     chan struct{}
-	fired         atomic.Bool // set true when the idle timer fires
+	ctx        *schemas.BifrostContext
+	reader     io.Reader
+	bodyStream io.Reader
+	timeout    time.Duration
+	mu         sync.Mutex // serializes timer state and body closure with cleanup
+	timer      *time.Timer
+	deadline   time.Time
+	reading    bool
+	stopped    bool
+	fired      atomic.Bool
 }
 
-// NewIdleTimeoutReader wraps reader with idle detection. If reader.Read() returns
-// no data for the given timeout duration, bodyStream is closed to unblock the read.
+// NewIdleTimeoutReader wraps reader with idle detection. Only time spent waiting
+// in Read counts toward the timeout; processing between reads does not. A blocked
+// Read exceeding timeout closes bodyStream to unblock it. Reads must be sequential.
 // Supports both io.Closer and fasthttp's CloseWithError interface — the latter
 // closes the underlying TCP connection when called with a non-nil error, which is
 // required to interrupt a blocked Read on fasthttp streaming responses.
@@ -4438,53 +4489,67 @@ func NewIdleTimeoutReader(reader io.Reader, bodyStream io.Reader, timeout time.D
 		reader:     reader,
 		bodyStream: bodyStream,
 		timeout:    timeout,
-		timerDone:  make(chan struct{}),
 	}
-	r.timer = time.AfterFunc(timeout, func() {
-		defer r.timerDoneOnce.Do(func() { close(r.timerDone) })
-		r.once.Do(func() {
-			// Atomically claim the close before tearing anything down. If a
-			// cancellation/release owner already closed the stream, do nothing:
-			// a second closeBodyStream re-runs releaseRequestStream and
-			// double-Puts the pooled requestStream, poisoning another request.
-			// Setting r.fired only on the winning path keeps the Read recover's
-			// idle-timeout vs closed error classification accurate.
-			if ctx != nil {
-				if prev, _ := ctx.GetAndSetValue(schemas.BifrostContextKeyConnectionClosed, true).(bool); prev {
-					return
-				}
-			}
-			r.fired.Store(true)
-			// closeBodyStream may panic: an orphaned timer can fire after the
-			// stream's connection has already been released to / reused from
-			// the fasthttp pool, so CloseWithError nil-derefs in
-			// (*HostClient).CloseConn. Because this runs in the timer goroutine,
-			// that panic is unrecoverable by callers and crashes the whole
-			// process. Recover here so a stale idle timer can never take the
-			// process down (companion to the Read() recover added in #3677).
-			// Unlike the Read() path we cannot re-panic an unexpected value
-			// (that would crash the process — the very thing we are guarding
-			// against), so log the recovered value to leave a forensic trace
-			// for any future, unrelated panic introduced into this path.
-			defer func() {
-				if rec := recover(); rec != nil {
-					getLogger().Debug("recovered panic in idle-timeout timer closeBodyStream: %v", rec)
-				}
-			}()
-			closeBodyStream(r.bodyStream, ErrStreamIdleTimeout)
-		})
-	})
 	return r, r.cleanup
 }
 
-func (r *idleTimeoutReader) cleanup() {
-	r.cleanupOnce.Do(func() {
-		if r.timer.Stop() {
-			r.timerDoneOnce.Do(func() { close(r.timerDone) })
+func (r *idleTimeoutReader) startRead() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped || r.connectionClosed() {
+		return false
+	}
+	r.reading = true
+	r.deadline = time.Now().Add(r.timeout)
+	if r.timer == nil {
+		r.timer = time.AfterFunc(r.timeout, r.onTimeout)
+	} else {
+		r.timer.Reset(r.timeout)
+	}
+	return true
+}
+
+func (r *idleTimeoutReader) finishRead() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reading = false
+	r.timer.Stop()
+}
+
+func (r *idleTimeoutReader) onTimeout() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// Stop cannot retract a callback that is already queued. Ignore callbacks
+	// between reads and callbacks from an earlier read whose timer was reset.
+	if r.stopped || !r.reading || time.Now().Before(r.deadline) {
+		return
+	}
+	r.stopped = true
+	// Cancellation and response release share this atomic ownership claim.
+	// Only the winner may close the body or classify the error as idle timeout.
+	if r.ctx != nil {
+		if prev, _ := r.ctx.GetAndSetValue(schemas.BifrostContextKeyConnectionClosed, true).(bool); prev {
 			return
 		}
-		<-r.timerDone
-	})
+	}
+	r.fired.Store(true)
+	defer func() {
+		if rec := recover(); rec != nil {
+			getLogger().Debug("recovered panic in idle-timeout timer closeBodyStream: %v", rec)
+		}
+	}()
+	// Hold mu through close: cleanup must wait for the callback to finish
+	// touching the body before the caller can release/reuse the response.
+	closeBodyStream(r.bodyStream, ErrStreamIdleTimeout)
+}
+
+func (r *idleTimeoutReader) cleanup() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stopped = true
+	if r.timer != nil {
+		r.timer.Stop()
+	}
 }
 
 func (r *idleTimeoutReader) connectionClosed() bool {
@@ -4503,32 +4568,30 @@ func (r *idleTimeoutReader) closedReadError() error {
 }
 
 func (r *idleTimeoutReader) Read(p []byte) (n int, err error) {
+	if !r.startRead() {
+		return 0, r.closedReadError()
+	}
+	readStart := time.Now()
 	defer func() {
+		elapsed := time.Since(readStart)
+		r.finishRead()
 		if recovered := recover(); recovered != nil {
 			if r.fired.Load() || r.connectionClosed() {
 				n = 0
 				err = r.closedReadError()
 				return
 			}
+			panic(recovered)
+		}
+		if r.ctx != nil {
+			schemas.AddUpstreamLatency(r.ctx, elapsed)
+		}
+		if err != nil && err != io.EOF && r.fired.Load() {
+			err = ErrStreamIdleTimeout
 		}
 	}()
 
-	// Checking if stream is already closed
-	if r.connectionClosed() {
-		return 0, r.closedReadError()
-	}
-	readStart := time.Now()
-	n, err = r.reader.Read(p)
-	if r.ctx != nil {
-		schemas.AddUpstreamLatency(r.ctx, time.Since(readStart))
-	}
-	if n > 0 {
-		r.timer.Reset(r.timeout)
-	}
-	if err != nil && err != io.EOF && r.fired.Load() {
-		return n, ErrStreamIdleTimeout
-	}
-	return n, err
+	return r.reader.Read(p)
 }
 
 // ErrStreamIdleTimeout is returned when no data is received within the configured

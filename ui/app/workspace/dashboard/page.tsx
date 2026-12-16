@@ -1,17 +1,21 @@
 import { LogsFilterSidebar } from "@/components/filters/logsFilterSidebar";
+import { Button } from "@/components/ui/button";
 import { DateTimePickerWithRange } from "@/components/ui/datePickerWithRange";
 import { ScrollArea } from "@/components/ui/scrollArea";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useTimezonePreference } from "@/lib/hooks/useTimezonePreference";
 import { parseAsSafeArrayOf, parseAsSafeString } from "@/lib/queryParamsParser";
-import { useGetMCPAvailableFilterDataQuery } from "@/lib/store";
+import { useAppDispatch, useAppSelector, useGetMCPAvailableFilterDataQuery } from "@/lib/store";
+import { baseApi } from "@/lib/store/apis/baseApi";
 import type { LogFilters, MCPToolLogFilters, ModelGroupBy } from "@/lib/types/logs";
 import { dateUtils } from "@/lib/types/logs";
 import { parseMetadataFiltersParam } from "@/lib/utils/metadataFilters";
 import { getRangeForPeriod, TIME_PERIODS } from "@/lib/utils/timeRange";
 import { useLocation } from "@tanstack/react-router";
+import { RefreshCw } from "lucide-react";
 import { parseAsBoolean, parseAsInteger, parseAsString, useQueryStates } from "nuqs";
-import { type RefObject, useCallback, useMemo, useRef, useState } from "react";
+import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { type ChartType } from "./components/charts/chartTypeToggle";
 import { ModelFilterSelect } from "./components/charts/modelFilterSelect";
@@ -57,6 +61,8 @@ export default function DashboardPage() {
 			selected_key_ids: parseAsSafeArrayOf.withDefault([]),
 			objects: parseAsSafeArrayOf.withDefault([]),
 			status: parseAsSafeArrayOf.withDefault([]),
+			// Older links filter by routing rule ID. The API reads a rule's ID as its router's, so the
+			// filters carry them as router IDs, and the next filter change drops this parameter.
 			routing_rule_ids: parseAsSafeArrayOf.withDefault([]),
 			model_router_ids: parseAsSafeArrayOf.withDefault([]),
 			routing_engine_used: parseAsSafeArrayOf.withDefault([]),
@@ -134,10 +140,9 @@ export default function DashboardPage() {
 			}),
 			...(urlState.objects.length > 0 && { objects: urlState.objects }),
 			...(urlState.status.length > 0 && { status: urlState.status }),
-			...(urlState.routing_rule_ids.length > 0 && {
-				routing_rule_ids: urlState.routing_rule_ids,
+			...(urlState.model_router_ids.length + urlState.routing_rule_ids.length > 0 && {
+				model_router_ids: [...new Set([...urlState.model_router_ids, ...urlState.routing_rule_ids])],
 			}),
-			...(urlState.model_router_ids.length > 0 && { model_router_ids: urlState.model_router_ids }),
 			...(urlState.routing_engine_used.length > 0 && {
 				routing_engine_used: urlState.routing_engine_used,
 			}),
@@ -294,6 +299,9 @@ export default function DashboardPage() {
 	// Which scope the in-flight export covers; null when not exporting.
 	// "all" force-mounts every tab, a single tab exports only what is open.
 	const [exportScope, setExportScope] = useState<ExportTab | null>(null);
+	// Set when the export menu starts, before exportScope: the PDF flow awaits a frame and a module import first.
+	const [exportBusy, setExportBusy] = useState(false);
+	const handleExportStart = useCallback(() => setExportBusy(true), []);
 	const exportingAll = exportScope === "all";
 	/** True while this tab is part of the running export, so rankings render their uncapped snapshot. */
 	const isExportingTab = (tab: DashboardTab) => exportingAll || exportScope === tab;
@@ -394,7 +402,7 @@ export default function DashboardPage() {
 				virtual_key_ids: newFilters.virtual_key_ids || [],
 				objects: newFilters.objects || [],
 				status: newFilters.status || [],
-				routing_rule_ids: newFilters.routing_rule_ids || [],
+				routing_rule_ids: [],
 				model_router_ids: newFilters.model_router_ids || [],
 				routing_engine_used: newFilters.routing_engine_used || [],
 				stop_reasons: newFilters.stop_reasons || [],
@@ -510,7 +518,23 @@ export default function DashboardPage() {
 		hiddenTabsRef.current = [];
 
 		setExportScope(null);
+		setExportBusy(false);
 	}, []);
+
+	const dispatch = useAppDispatch();
+	const queriesPending = useAppSelector((state) => Object.values(state[baseApi.reducerPath].queries).some((q) => q?.status === "pending"));
+	const [refreshing, setRefreshing] = useState(false);
+	// Spins from the click until the refetches settle, with a short floor so a fast reply still shows feedback.
+	useEffect(() => {
+		if (!refreshing || queriesPending) return;
+		const id = setTimeout(() => setRefreshing(false), 400);
+		return () => clearTimeout(id);
+	}, [refreshing, queriesPending]);
+
+	const handleRefresh = useCallback(() => {
+		setRefreshing(true);
+		dispatch(baseApi.util.invalidateTags(["Logs", "MCPLogs"]));
+	}, [dispatch]);
 
 	const activeTab = (urlState.tab || "overview") as DashboardTab;
 
@@ -571,11 +595,28 @@ export default function DashboardPage() {
 								</TabsList>
 							</div>
 							<div className="flex shrink-0 flex-wrap items-center gap-2 lg:ml-auto">
+								<Tooltip>
+									<TooltipTrigger asChild>
+										<Button
+											variant="outline"
+											size="icon"
+											className="size-7.5"
+											onClick={handleRefresh}
+											disabled={refreshing || exportBusy || exportScope !== null}
+											data-testid="dashboard-refresh-btn"
+											aria-label={t("labels.refresh")}
+										>
+											<RefreshCw className={refreshing ? "h-4 w-4 animate-spin" : "h-4 w-4"} />
+										</Button>
+									</TooltipTrigger>
+									<TooltipContent side="bottom">{t("labels.refresh")}</TooltipContent>
+								</Tooltip>
 								<ExportPopover
 									getData={getDashboardData}
 									activeTab={activeTab}
 									onPreloadData={handlePreloadData}
 									onPdfExport={handlePdfExport}
+									onExportStart={handleExportStart}
 									onExportDone={handleExportDone}
 								/>
 								{activeTab === "mcp" && mcpFilterData && (

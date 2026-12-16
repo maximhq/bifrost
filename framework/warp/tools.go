@@ -203,9 +203,8 @@ const FilterSchema = `{
     "min_cost": {"type": "number"},
     "max_cost": {"type": "number"},
     "cache_hit_types": {"type": "array", "items": {"type": "string", "enum": ["direct", "semantic"]}, "minItems": 1, "description": "Local-cache hit type: direct (exact match) or semantic (fuzzy match)."},
-    "routing_rule_ids": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 50, "description": "Routing rules that handled the request. Ids come from describe_filter_space or a query_usage_by routing_rule ranking - never guess one."},
-    "model_router_ids": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 50, "description": "Model routers that classified the request for its complexity tier, by router id. Only requests a router classified have one. Ids come from a query_usage_by model_router ranking - never guess one."},
-    "routing_engine_used": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 50, "description": "Routing engines the request passed through, e.g. routing-rule, governance, loadbalancing. A request can pass through several."},
+    "model_router_ids": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 50, "description": "Model routers that routed the request, by router id. Only requests a router took have one. Ids come from describe_filter_space or a query_usage_by model_router ranking - never guess one."},
+    "routing_engine_used": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 50, "description": "Routing engines the request passed through, e.g. model-router, governance, loadbalancing. A request can pass through several."},
     "selected_key_ids": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 50, "description": "Provider API keys Bifrost picked for the request - not virtual keys. Ids come from describe_filter_space (provider_keys)."},
     "aliases": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 50, "description": "Model aliases the request was addressed to before Bifrost resolved them to a model."},
     "complexity_tiers": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 50, "description": "Tier the complexity router assigned: SIMPLE, MEDIUM or COMPLEX. Only requests the complexity router saw have one."},
@@ -274,7 +273,7 @@ func parseFiltersWithLookback(raw map[string]any, now time.Time, lookback time.D
 		"cache_hit_types": true, "content_search": true, "scope": true,
 		"error_types": true, "error_codes": true, "status_codes": true, "guardrail_outcomes": true,
 		"guardrail_actions": true, "guardrail_rule_ids": true, "guardrail_profile_ids": true, "guardrail_phases": true,
-		"routing_rule_ids": true, "routing_engine_used": true, "selected_key_ids": true, "aliases": true,
+		"routing_engine_used": true, "selected_key_ids": true, "aliases": true,
 		"model_router_ids": true, "complexity_tiers": true, "complexity_mechanisms": true, "tool_call_names": true, "user_agents": true,
 		"metadata_filters": true, "session_id": true, "request_id": true, "parent_request_id": true,
 		"missing_cost_only": true, "safeguard_classifier_only": true, "agent_names": true, "agent_correlation_id": true,
@@ -340,8 +339,7 @@ func parseFiltersWithLookback(raw map[string]any, now time.Time, lookback time.D
 		"error_types": &filters.ErrorTypes, "error_codes": &filters.ErrorCodes, "guardrail_outcomes": &filters.GuardrailOutcomes,
 		"guardrail_actions": &filters.GuardrailActions, "guardrail_rule_ids": &filters.GuardrailRuleIDs,
 		"guardrail_profile_ids": &filters.GuardrailProfileIDs, "guardrail_phases": &filters.GuardrailPhases,
-		"routing_rule_ids": &filters.RoutingRuleIDs, "routing_engine_used": &filters.RoutingEngineUsed,
-		"model_router_ids": &filters.ModelRouterIDs,
+		"routing_engine_used": &filters.RoutingEngineUsed, "model_router_ids": &filters.ModelRouterIDs,
 		"selected_key_ids": &filters.SelectedKeyIDs, "aliases": &filters.Aliases,
 		"complexity_tiers": &filters.ComplexityTiers, "complexity_mechanisms": &filters.ComplexityMechanisms,
 		"tool_call_names": &filters.ToolCallNames, "user_agents": &filters.UserAgents,
@@ -990,6 +988,78 @@ func groupByProvider(args map[string]any) (bool, error) {
 	}
 }
 
+// toolError is the JSON object handed back to the model for a tool call that was refused or failed.
+type toolError struct {
+	Error     string `json:"error"`
+	Truncated bool   `json:"truncated,omitempty"` // the result was dropped for being over the byte budget
+}
+
+// toolErrorEncoder escapes every string the way encoding/json does (quotes,
+// control characters, bytes that are not UTF-8), so a tool error is valid JSON
+// whatever its message carries. HTML characters are left as they are.
+var toolErrorEncoder = sonic.Config{ValidateString: true}.Froze()
+
+// toolErrorResult returns the tool result {"error": message}: valid JSON whose
+// error field, once parsed, is message (with any bytes that are not UTF-8
+// replaced), cut when the result would be over the byte budget. It runs only
+// when a tool call is refused or fails, never on a call that succeeds.
+func toolErrorResult(message string) string {
+	return encodeToolError(toolError{Error: message})
+}
+
+// truncatedToolErrorResult returns the tool result {"error": message,
+// "truncated": true}, for a result dropped for being over the byte budget.
+func truncatedToolErrorResult(message string) string {
+	return encodeToolError(toolError{Error: message, Truncated: true})
+}
+
+// encodeToolError serializes a tool error within MaxToolResultBytes.
+//
+// The budget is on the encoded result, not on the message: escaping turns a
+// control character, a quote or a byte that is not UTF-8 into several bytes,
+// so a short message can encode to a long result. Over budget, the message is
+// cut in proportion to the overshoot, marked, flagged as truncated and encoded
+// again, until the result fits. Each pass keeps strictly less of the message,
+// and an escaped byte grows at most sixfold, so a few passes settle it:
+// O(len(message)) time, and one string of at most the budget kept.
+func encodeToolError(e toolError) string {
+	encoded, ok := marshalToolError(e)
+	message := e.Error
+	for ok && len(encoded) > MaxToolResultBytes && len(message) > 0 {
+		keep := len(message)*MaxToolResultBytes/len(encoded) - len(truncationMarker) - toolErrorEnvelopeBytes
+		message = cutBytes(message, max(min(keep, len(message)-1), 0))
+		e.Error, e.Truncated = message+truncationMarker, true
+		encoded, ok = marshalToolError(e)
+	}
+	if !ok {
+		return `{"error":"the tool error could not be encoded"}`
+	}
+	return encoded
+}
+
+// toolErrorEnvelopeBytes is the room an encoded tool error takes beside its
+// message: the braces, both keys and the truncated flag.
+const toolErrorEnvelopeBytes = len(`{"error":"","truncated":true}`)
+
+// marshalToolError encodes a tool error, and reports whether it could. A
+// struct with one string and one bool always encodes.
+func marshalToolError(e toolError) (string, bool) {
+	encoded, err := toolErrorEncoder.MarshalToString(e)
+	return encoded, err == nil
+}
+
+// cutBytes returns at most limit bytes of text, ending on a character boundary
+// so a multi-byte character is dropped whole rather than split.
+func cutBytes(text string, limit int) string {
+	if len(text) <= limit {
+		return text
+	}
+	for limit > 0 && !utf8.RuneStart(text[limit]) {
+		limit--
+	}
+	return text[:limit]
+}
+
 // boundToolResult serializes a result and enforces the byte budget.
 //
 // Over budget, the payload is discarded entirely and replaced with an
@@ -1000,15 +1070,15 @@ func groupByProvider(args map[string]any) (bool, error) {
 func boundToolResult(result any) string {
 	encoded, err := sonic.MarshalString(result)
 	if err != nil {
-		return fmt.Sprintf(`{"error":"could not serialize result: %s"}`, err.Error())
+		return toolErrorResult("could not serialize result: " + err.Error())
 	}
 	if len(encoded) <= MaxToolResultBytes {
 		return encoded
 	}
-	return fmt.Sprintf(
-		`{"error":"result too large (%d bytes, limit %d). Narrow the time range, add filters, or lower the limit, then try again.","truncated":true}`,
+	return truncatedToolErrorResult(fmt.Sprintf(
+		"result too large (%d bytes, limit %d). Narrow the time range, add filters, or lower the limit, then try again.",
 		len(encoded), MaxToolResultBytes,
-	)
+	))
 }
 
 // truncateText caps a string and marks it, so the model can tell it is reading
@@ -1071,11 +1141,11 @@ type logRow struct {
 	ErrorType  string `json:"error_type,omitempty"`
 	ErrorCode  string `json:"error_code,omitempty"`
 	StatusCode int    `json:"status_code,omitempty"`
-	// What routed the request: the rule that handled it, the provider key it was
+	// What routed the request: the model router that took it, the provider key it was
 	// sent with, the alias it was addressed to, the complexity tier it was given
 	// and the functions its response called. All absent on a request none of
 	// them touched, so a plain row costs nothing extra.
-	RoutingRule    string   `json:"routing_rule,omitempty"`
+	ModelRouter    string   `json:"model_router,omitempty"`
 	ProviderKey    string   `json:"provider_key,omitempty"`
 	Alias          string   `json:"alias,omitempty"`
 	ComplexityTier string   `json:"complexity_tier,omitempty"`
@@ -1105,7 +1175,7 @@ func projectLog(entry *logstore.Log, includeContent bool, contentLimit int) logR
 		Cost:           derefFloat(entry.Cost),
 		VirtualKeyName: derefString(entry.VirtualKeyName),
 		UserID:         derefString(entry.UserID),
-		RoutingRule:    cmp.Or(derefString(entry.RoutingRuleName), derefString(entry.RoutingRuleID)),
+		ModelRouter:    cmp.Or(derefString(entry.ModelRouterName), derefString(entry.ModelRouterID)),
 		ProviderKey:    cmp.Or(entry.SelectedKeyName, entry.SelectedKeyID),
 		Alias:          derefString(entry.Alias),
 		ComplexityTier: derefString(entry.ComplexityTier),

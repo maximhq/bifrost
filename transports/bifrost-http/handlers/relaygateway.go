@@ -45,18 +45,26 @@ func relayHeaderAllowed(matcher *lib.HeaderMatcher, name string) bool {
 }
 
 // RelayGatewayHandler serves the relay data plane, /relay/{endpoint}/{path}, for every configured
-// relay, beside the management API in RelaysHandler the way the Agent Gateway serves both. It authenticates the caller like any inference route, strips the caller's credentials,
-// filters the rest through the global header_filter_config, and hands the call to the manager, which runs the Relays hooks (governance and
-// logging) around the relay.
+// relay, beside the management API in RelaysHandler the way the Agent Gateway serves both. It
+// authenticates the caller like any inference route, strips the caller's credentials, filters the
+// rest through the global header_filter_config, and hands the call to its manager (ServeRelay),
+// which runs the Relays hooks (governance and logging) around the relay.
 type RelayGatewayHandler struct {
-	manager      *relay.Manager
+	manager      RelayManager
 	handlerStore lib.HandlerStore
 	logger       schemas.Logger
 }
 
-// NewRelayGatewayHandler builds the data-plane handler.
-func NewRelayGatewayHandler(manager *relay.Manager, handlerStore lib.HandlerStore, logger schemas.Logger) *RelayGatewayHandler {
-	return &RelayGatewayHandler{manager: manager, handlerStore: handlerStore, logger: logger}
+// NewRelayGatewayHandler builds the data-plane handler. manager and handlerStore are required; logger
+// may be nil, in which case a panic recovered from a relay stream is not logged.
+func NewRelayGatewayHandler(manager RelayManager, handlerStore lib.HandlerStore, logger schemas.Logger) (*RelayGatewayHandler, error) {
+	if manager == nil {
+		return nil, MissingDependency("relay gateway", "manager")
+	}
+	if handlerStore == nil {
+		return nil, MissingDependency("relay gateway", "handlerStore")
+	}
+	return &RelayGatewayHandler{manager: manager, handlerStore: handlerStore, logger: logger}, nil
 }
 
 // RegisterRoutes mounts the relay for every method an endpoint route may use.
@@ -149,7 +157,7 @@ func (r *RelayGatewayHandler) handle(ctx *fasthttp.RequestCtx) {
 		headers[name] = string(value)
 		return true
 	})
-	result, bifrostErr := r.manager.Serve(bifrostCtx, relay.Request{
+	result, bifrostErr := r.manager.ServeRelay(bifrostCtx, relay.Request{
 		Endpoint: name,
 		Method:   string(ctx.Method()),
 		Path:     path,

@@ -56,7 +56,7 @@ func (m *modelRouterClassifierFake) ClassifyWithModelRouter(_ context.Context, r
 func TestClassifyWithModelRouterScoresLabelledStatements(t *testing.T) {
 	SetLogger(&mockLogger{})
 	fake := &modelRouterClassifierFake{tiers: map[string]string{"hi": complexity.TierSimple, "refactor": complexity.TierMedium, "design": complexity.TierMedium}}
-	h := &RoutingHandler{routingManager: fake}
+	h := &RoutingHandler{manager: fake}
 
 	status, body := call(t, h.classifyWithModelRouter, `{"inputs":[
 		{"id":"a","text":"hi","expected_tier":"simple"},
@@ -105,7 +105,7 @@ func TestClassifyWithModelRouterScoresLabelledStatements(t *testing.T) {
 // confusion matrix out when no statement is labelled.
 func TestClassifyWithModelRouterUnlabelledHasNoAccuracy(t *testing.T) {
 	SetLogger(&mockLogger{})
-	h := &RoutingHandler{routingManager: &modelRouterClassifierFake{}}
+	h := &RoutingHandler{manager: &modelRouterClassifierFake{}}
 	status, body := call(t, h.classifyWithModelRouter, `{"inputs":[{"text":"anything"}]}`, map[string]string{"router_id": "default"})
 	require.Equal(t, fasthttp.StatusOK, status, "%v", body)
 	summary := body["summary"].(map[string]any)
@@ -121,7 +121,7 @@ func TestClassifyWithModelRouterUnlabelledHasNoAccuracy(t *testing.T) {
 func TestClassifyWithModelRouterErrors(t *testing.T) {
 	SetLogger(&mockLogger{})
 	saved := suggestionsConfigStore{routers: map[string]*configstore.ModelRouter{"unserved": {ID: "unserved", Name: "Unserved"}}}
-	h := &RoutingHandler{configStore: saved, routingManager: &modelRouterClassifierFake{}}
+	h := &RoutingHandler{configStore: saved, manager: &modelRouterClassifierFake{}}
 	for name, tc := range map[string]struct {
 		router string
 		body   string
@@ -140,7 +140,7 @@ func TestClassifyWithModelRouterErrors(t *testing.T) {
 		})
 	}
 
-	bare := &RoutingHandler{routingManager: &mockRoutingManager{}}
+	bare := &RoutingHandler{manager: &mockRoutingManager{}}
 	status, _ := call(t, bare.classifyWithModelRouter, `{"inputs":[{"text":"hi"}]}`, map[string]string{"router_id": "default"})
 	assert.Equal(t, fasthttp.StatusServiceUnavailable, status)
 }

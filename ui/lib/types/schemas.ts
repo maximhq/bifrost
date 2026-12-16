@@ -288,6 +288,16 @@ export const vertexAWSWorkloadIdentitySchema = z.object({
 	aws_role_arn: secretVarSchema.optional(),
 });
 
+// Cloud Storage bucket configuration for Vertex file and batch operations
+export const gcsBucketConfigSchema = z.object({
+	bucket_name: z.string().min(1, msg("validation.bucketNameIsRequired")),
+	prefix: z.string().optional(),
+});
+
+export const batchGCSConfigSchema = z.object({
+	buckets: z.array(gcsBucketConfigSchema).optional(),
+});
+
 // Vertex key config schema
 export const vertexKeyConfigSchema = z
 	.object({
@@ -299,6 +309,7 @@ export const vertexKeyConfigSchema = z
 		force_single_region: z.boolean().optional(),
 		use_session_routing: z.boolean().optional(),
 		aws_workload_identity: vertexAWSWorkloadIdentitySchema.optional(),
+		batch_gcs_config: batchGCSConfigSchema.optional(),
 	})
 	.refine((data) => isSecretVarSet(data.project_id), {
 		error: () => i18n.t("validation.projectIdIsRequired"),
@@ -358,6 +369,8 @@ export const s3BucketConfigSchema = z.object({
 
 export const batchS3ConfigSchema = z.object({
 	buckets: z.array(s3BucketConfigSchema).optional(),
+	// Set in config.json or the API; the form has no control yet, so it only carries the value.
+	allow_any_bucket: z.boolean().optional(),
 });
 
 // Interface VPC endpoint hosts, one per AWS endpoint service Bifrost dials for Bedrock.
@@ -878,6 +891,16 @@ export const cloudflareKeyConfigSchema = z
 		path: ["account_id"],
 	});
 
+// CoreWeave Forge key config schema
+export const coreweaveForgeKeyConfigSchema = z
+	.object({
+		project: z.string().optional(),
+	})
+	.transform((data) => {
+		const project = data.project?.trim();
+		return project ? { project } : undefined;
+	});
+
 // Databricks key config schema
 export const databricksKeyConfigSchema = z
 	.object({
@@ -1016,9 +1039,12 @@ export const modelProviderKeySchema = z
 		sgl_key_config: sglKeyConfigSchema.optional(),
 		databricks_key_config: databricksKeyConfigSchema.optional(),
 		cloudflare_key_config: cloudflareKeyConfigSchema.optional(),
+		coreweave_forge_key_config: coreweaveForgeKeyConfigSchema.optional(),
 		oauth_key_config: oauthKeyConfigSchema.optional(),
 		anthropic_key_config: anthropicKeyConfigSchema.optional(),
 		use_for_batch_api: z.boolean().optional(),
+		// Tri-state: null/absent inherits, true forces content off, false forces it on.
+		disable_content_logging: z.boolean().nullable().optional(),
 		use_anthropic_endpoints: z.boolean().optional(),
 		use_openai_endpoints: z.boolean().optional(),
 		// null clears a stored tier: the key update API keeps every field the payload omits.
@@ -1933,14 +1959,21 @@ export const otelConfigSchema = z
 		// TLS configuration
 		tls_ca_cert: z.string().optional(),
 		insecure: z.boolean().default(true),
-		// Bounds a single trace export. gRPC exports have no other timeout, so an
-		// endpoint that accepts the connection but never replies would otherwise block
-		// an export goroutine indefinitely.
-		export_timeout: z.number().int().min(1).max(60).default(5),
+		// A blank input is sent as omission so traces and HTTP metrics keep their own defaults.
+		export_timeout: z
+			.number()
+			.int()
+			.min(1)
+			.max(60)
+			.nullable()
+			.transform((value) => value ?? undefined)
+			.optional(),
 		// Metrics push configuration
 		metrics_enabled: z.boolean().default(false),
 		// Export per-component Bifrost overhead latency as a histogram.
 		overhead_breakdown_enabled: z.boolean().default(false),
+		virtual_key_labels_enabled: z.boolean().default(false),
+		user_labels_enabled: z.boolean().default(false),
 		metrics_endpoint: secretVarSchema.optional(),
 		metrics_push_interval: z.number().int().min(1).max(300).default(15),
 		// Extra metric labels, resolved per request from x-bf-dim-* or a plugin-set value.
@@ -2137,6 +2170,7 @@ export const prometheusFormSchema = z
 		metrics_enabled: z.boolean().default(true),
 		overhead_breakdown_enabled: z.boolean().default(false),
 		user_labels_enabled: z.boolean().default(false),
+		virtual_key_labels_enabled: z.boolean().default(false),
 		push_gateway_enabled: z.boolean().default(false),
 		prometheus_config: prometheusConfigSchema,
 	})
@@ -2552,26 +2586,6 @@ export const globalHeaderFilterFormSchema = z.object({
 	header_filter_config: globalHeaderFilterConfigSchema,
 });
 
-// Routing rule creation schema
-export const routingRuleSchema = z
-	.object({
-		name: z.string().min(1, msg("validation.ruleNameIsRequired")).max(255, msg("validation.ruleNameMustBeLessThan255Characters")),
-		description: z.string().max(1000, msg("validation.descriptionMustBeLessThan1000Characters")).optional(),
-		cel_expression: z.string().optional(),
-		provider: z.string().min(1, msg("validation.providerIsRequired")),
-		model: z.string().optional(),
-		fallbacks: z.array(z.string()).optional().default([]),
-		scope: z.enum(["global", "team", "customer", "virtual_key"]),
-		scope_id: z.string().optional(),
-		priority: z.number().min(0, msg("validation.priorityMustBe0OrGreater")).max(1000, msg("validation.priorityMustBe1000OrLess")),
-		enabled: z.boolean().default(true),
-		chain_rule: z.boolean().default(false),
-	})
-	.refine((data) => data.scope === "global" || (data.scope_id != null && data.scope_id.trim() !== ""), {
-		error: () => i18n.t("validation.scopeIdIsRequiredWhenScopeIsNotGlobal"),
-		path: ["scope_id"],
-	});
-
 // Budget override form schema (BudgetOverrideDialog)
 export const budgetOverrideFormSchema = z
 	.object({
@@ -2629,7 +2643,6 @@ export type GlobalProxyConfigSchema = z.infer<typeof globalProxyConfigSchema>;
 export type GlobalProxyFormSchema = z.infer<typeof globalProxyFormSchema>;
 export type GlobalHeaderFilterConfigSchema = z.infer<typeof globalHeaderFilterConfigSchema>;
 export type GlobalHeaderFilterFormSchema = z.infer<typeof globalHeaderFilterFormSchema>;
-export type RoutingRuleSchema = z.infer<typeof routingRuleSchema>;
 export type BudgetOverrideFormSchema = z.infer<typeof budgetOverrideFormSchema>;
 // OSS setup lock: the operator's setup token entered on the login setup view.
 export const setupTokenFormSchema = z.object({
@@ -3333,6 +3346,8 @@ function modelRouterScopeNoun(scope: string): string {
 export const modelRouterSheetSchema = modelRouterIdentitySchema
 	.extend({
 		enabled: z.boolean(),
+		chain: z.boolean(),
+		empty_target: z.enum(["original_model", "next_router"]),
 		scope: z.string(),
 		scope_id: z.string(),
 		priority: z.string(),
@@ -3346,7 +3361,7 @@ export const modelRouterSheetSchema = modelRouterIdentitySchema
 			});
 		}
 		const priority = Number(data.priority);
-		if (data.priority.trim() === "" || !Number.isInteger(priority) || priority < 0 || priority > 1000) {
+		if (data.priority.trim() === "" || !Number.isInteger(priority) || priority < 0) {
 			ctx.addIssue({
 				code: "custom",
 				path: ["priority"],

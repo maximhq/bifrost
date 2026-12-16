@@ -27,9 +27,7 @@ func oauth2RedirectAllowed(store *lib.Config, candidate string) bool {
 	if u.Scheme == "cursor" && u.Host == "anysphere.cursor-mcp" {
 		return true
 	}
-	store.Mu.RLock()
-	defer store.Mu.RUnlock()
-	cfg := store.ClientConfig.OAuth2ServerConfig
+	cfg := store.ClientSettings().OAuth2ServerConfig
 	return cfg != nil && (slices.Contains(cfg.AllowedRedirectURIs, candidate) ||
 		(u.Scheme == "https" && slices.Contains(cfg.AllowedRedirectURIs, configtables.AllowAnyRedirectURI)))
 }
@@ -47,10 +45,9 @@ func oauth2RedirectAllowed(store *lib.Config, candidate string) bool {
 // A configured value is returned without trailing slashes, since every endpoint,
 // claim and redirect is built by appending a path that starts with "/".
 func oauth2IssuerURL(ctx *fasthttp.RequestCtx, store *lib.Config) string {
-	store.Mu.RLock()
-	cfg := store.ClientConfig.OAuth2ServerConfig
-	oauthEnabled := store.ClientConfig.IsMCPOAuthDiscoveryEnabled()
-	store.Mu.RUnlock()
+	cc := store.ClientSettings()
+	cfg := cc.OAuth2ServerConfig
+	oauthEnabled := cc.IsMCPOAuthDiscoveryEnabled()
 	if cfg != nil && cfg.IssuerURL.IsSet() {
 		if issuer, ok := additionalIssuerForHost(cfg, ctx); ok {
 			return issuer
@@ -123,9 +120,7 @@ func lowerASCII(c byte) byte {
 // primary and every additional issuer, or the request's issuer when none is
 // configured (header mode).
 func oauth2AcceptedIssuers(ctx *fasthttp.RequestCtx, store *lib.Config) []string {
-	store.Mu.RLock()
-	cfg := store.ClientConfig.OAuth2ServerConfig
-	store.Mu.RUnlock()
+	cfg := store.ClientSettings().OAuth2ServerConfig
 	if cfg == nil || !cfg.IssuerURL.IsSet() || len(cfg.AdditionalIssuerURLs) == 0 {
 		return []string{oauth2IssuerURL(ctx, store)}
 	}
@@ -149,9 +144,7 @@ func oauth2IssuerAccepted(store *lib.Config, selected, iss string) bool {
 	if iss == selected {
 		return true
 	}
-	store.Mu.RLock()
-	cfg := store.ClientConfig.OAuth2ServerConfig
-	store.Mu.RUnlock()
+	cfg := store.ClientSettings().OAuth2ServerConfig
 	if cfg == nil || !cfg.IssuerURL.IsSet() {
 		return false
 	}
@@ -213,9 +206,7 @@ func secretVarValues(vars []*schemas.SecretVar) []string {
 // issuer. Only those URLs move; the issuer, server-to-server endpoints and token
 // claims stay on oauth2IssuerURL.
 func oauth2BrowserBaseURL(ctx *fasthttp.RequestCtx, store *lib.Config) string {
-	store.Mu.RLock()
-	cfg := store.ClientConfig.OAuth2ServerConfig
-	store.Mu.RUnlock()
+	cfg := store.ClientSettings().OAuth2ServerConfig
 	if cfg != nil && cfg.BrowserBaseURL.IsSet() {
 		if base := strings.TrimRight(cfg.BrowserBaseURL.GetValue(), "/"); base != "" {
 			return base
@@ -239,12 +230,10 @@ func oauth2GatewayAudience(ctx *fasthttp.RequestCtx, store *lib.Config) string {
 	return oauth2IssuerURL(ctx, store)
 }
 
-// oauth2ServerCfg returns the OAuth2 AS-specific config under the read lock,
+// oauth2ServerCfg returns the OAuth2 AS-specific config from the client settings,
 // falling back to sensible defaults when not yet configured.
 func oauth2ServerCfg(store *lib.Config) *configtables.OAuth2ServerConfig {
-	store.Mu.RLock()
-	cfg := store.ClientConfig.OAuth2ServerConfig
-	store.Mu.RUnlock()
+	cfg := store.ClientSettings().OAuth2ServerConfig
 	if cfg == nil {
 		return configtables.DefaultOAuth2ServerConfig()
 	}

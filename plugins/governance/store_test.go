@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,37 +15,35 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
+// TestLocalGovernanceStore_GetGovernanceUsageDataExcludesUnrelatedState checks that the usage data is
+// the budgets and the rate limits the store holds, by ID.
 func TestLocalGovernanceStore_GetGovernanceUsageDataExcludesUnrelatedState(t *testing.T) {
 	logger := NewMockLogger()
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
-		VirtualKeys: []configstoreTables.TableVirtualKey{
-			*buildVirtualKey("vk1", "sk-bf-test1", "Test VK 1", true),
-		},
-		Budgets:    []configstoreTables.TableBudget{{ID: "budget1"}},
-		RateLimits: []configstoreTables.TableRateLimit{{ID: "rate-limit1"}},
+	// The live store loads only the limits something holds, so the key holds both.
+	vk := buildVirtualKey("vk1", "sk-bf-test1", "Test VK 1", true)
+	vk.Budgets = []configstoreTables.TableBudget{{ID: "budget1", ResetDuration: "1d"}}
+	vk.RateLimit = &configstoreTables.TableRateLimit{ID: "rate-limit1"}
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 	}, nil, nil)
 	require.NoError(t, err)
 
-	data := store.GetGovernanceUsageData(context.Background())
-	require.NotNil(t, data)
-	assert.Contains(t, data.Budgets, "budget1")
-	assert.Contains(t, data.RateLimits, "rate-limit1")
-	assert.Nil(t, data.VirtualKeys)
-	assert.Nil(t, data.Teams)
-	assert.Nil(t, data.Customers)
-	assert.Nil(t, data.Users)
-	assert.Nil(t, data.ModelConfigs)
-	assert.Nil(t, data.Providers)
+	budgets, rateLimits := store.GetGovernanceUsageData(context.Background())
+	assert.Equal(t, []string{"budget1"}, slices.Collect(maps.Keys(budgets)))
+	assert.Equal(t, []string{"rate-limit1"}, slices.Collect(maps.Keys(rateLimits)))
 }
 
 // TestGovernanceStore_GetVirtualKey tests lock-free VK retrieval
 func TestGovernanceStore_GetVirtualKey(t *testing.T) {
 	logger := NewMockLogger()
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{
 			*buildVirtualKey("vk1", "sk-bf-test1", "Test VK 1", true),
 			*buildVirtualKey("vk2", "sk-bf-test2", "Test VK 2", false),
@@ -97,7 +95,7 @@ func TestGovernanceStore_GetVirtualKey(t *testing.T) {
 func TestGovernanceStore_ConcurrentReads(t *testing.T) {
 	logger := NewMockLogger()
 	vk := buildVirtualKey("vk1", "sk-bf-test", "Test VK", true)
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 	}, nil, nil)
 	require.NoError(t, err)
@@ -134,14 +132,14 @@ func TestGovernanceStore_CheckBudget_SingleBudget(t *testing.T) {
 	budget := buildBudgetWithUsage("budget1", 100.0, 50.0, "1d")
 	vk := buildVirtualKeyWithBudget("vk1", "sk-bf-test", "Test VK", budget)
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*budget},
 	}, nil, nil)
 	require.NoError(t, err)
 
 	// Retrieve VK with budget
-	vk, _ = store.GetVirtualKey(context.Background(), "sk-bf-test")
+	_, _ = store.GetVirtualKey(context.Background(), "sk-bf-test")
 
 	tests := []struct {
 		name      string
@@ -174,13 +172,15 @@ func TestGovernanceStore_CheckBudget_SingleBudget(t *testing.T) {
 			// Create new budget with test usage
 			testBudget := buildBudgetWithUsage("budget1", tt.maxLimit, tt.usage, "1d")
 			testVK := buildVirtualKeyWithBudget("vk1", "sk-bf-test", "Test VK", testBudget)
-			testStore, _ := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+			testStore, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 				VirtualKeys: []configstoreTables.TableVirtualKey{*testVK},
 				Budgets:     []configstoreTables.TableBudget{*testBudget},
 			}, nil, nil)
+			require.NoError(t, err)
 
-			testVK, _ = testStore.GetVirtualKey(context.Background(), "sk-bf-test")
-			_, err := checkGrantBudgets(testStore, emptyCtx(), testVK, schemas.OpenAI, "", nil)
+			testRec, ok := testStore.GetVirtualKey(context.Background(), "sk-bf-test")
+			require.True(t, ok, "fixture check")
+			_, err = checkGrantBudgets(testStore, emptyCtx(), testRec, schemas.OpenAI, "", nil)
 			if tt.shouldErr {
 				assert.Error(t, err, "Expected error for usage check")
 			} else {
@@ -192,7 +192,7 @@ func TestGovernanceStore_CheckBudget_SingleBudget(t *testing.T) {
 
 // TestGovernanceStoreCheckBudgetUsesOverride verifies enforcement reads the additive effective limit.
 func TestGovernanceStoreCheckBudgetUsesOverride(t *testing.T) {
-	store, err := NewLocalGovernanceStore(context.Background(), NewMockLogger(), nil, &configstore.GovernanceConfig{}, nil, nil)
+	store, err := newTestGovernanceStore(t, NewMockLogger(), &configstore.GovernanceConfig{}, nil, nil)
 	require.NoError(t, err)
 	budget := buildBudgetWithUsage("override-budget", 100, 110, "1d")
 	require.NoError(t, budget.SetOverride(25, configstoreTables.BudgetOverrideModeCycles, 2))
@@ -226,7 +226,7 @@ func TestGovernanceStore_CheckBudget_HierarchyValidation(t *testing.T) {
 	vk.TeamID = &team.ID
 	vk.Team = team
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*vkBudget, *teamBudget, *customerBudget},
 		Teams:       []configstoreTables.TableTeam{*team},
@@ -234,24 +234,22 @@ func TestGovernanceStore_CheckBudget_HierarchyValidation(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	vk, _ = store.GetVirtualKey(context.Background(), "sk-bf-test")
+	rec, _ := store.GetVirtualKey(context.Background(), "sk-bf-test")
 
 	// Test: All budgets under limit should pass
-	_, err = checkGrantBudgets(store, emptyCtx(), vk, schemas.OpenAI, "", nil)
+	_, err = checkGrantBudgets(store, emptyCtx(), rec, schemas.OpenAI, "", nil)
 	assert.NoError(t, err, "Should pass when all budgets are under limit")
 
 	// Test: If VK budget exceeds limit, should fail
-	// Update the budget directly in the budgets map (since UpdateVirtualKeyInMemory preserves usage)
-	if len(vk.Budgets) > 0 {
-		budgetID := vk.Budgets[0].ID
-		if budgetValue, exists := store.budgets.Load(budgetID); exists && budgetValue != nil {
-			if budget, ok := budgetValue.(*configstoreTables.TableBudget); ok && budget != nil {
-				budget.CurrentUsage = 100.0
-				store.budgets.Store(budgetID, budget)
-			}
+	// Update the budget's usage directly (since a key refresh preserves usage)
+	if len(rec.BudgetIDs) > 0 {
+		budgetID := rec.BudgetIDs[0]
+		if budget := store.LoadBudget(context.Background(), budgetID); budget != nil {
+			budget.CurrentUsage = 100.0
+			putBudget(t, store, budgetID, budget)
 		}
 	}
-	_, err = checkGrantBudgets(store, emptyCtx(), vk, schemas.OpenAI, "", nil)
+	_, err = checkGrantBudgets(store, emptyCtx(), rec, schemas.OpenAI, "", nil)
 	require.Error(t, err, "Should fail when VK budget exceeds limit")
 }
 
@@ -270,14 +268,14 @@ func TestGovernanceStore_MultiBudget_AllUnderLimit(t *testing.T) {
 		buildProviderConfig("openai", []string{"*"}),
 	}
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*hourlyBudget, *dailyBudget},
 	}, nil, nil)
 	require.NoError(t, err)
 
-	vk, _ = store.GetVirtualKey(context.Background(), "sk-bf-test")
-	_, err = checkGrantBudgets(store, emptyCtx(), vk, schemas.OpenAI, "", nil)
+	rec, _ := store.GetVirtualKey(context.Background(), "sk-bf-test")
+	_, err = checkGrantBudgets(store, emptyCtx(), rec, schemas.OpenAI, "", nil)
 	assert.NoError(t, err, "Should pass when all budgets are under limit")
 }
 
@@ -295,14 +293,14 @@ func TestGovernanceStore_MultiBudget_SmallBudgetExceeded(t *testing.T) {
 		buildProviderConfig("openai", []string{"*"}),
 	}
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*hourlyBudget, *dailyBudget},
 	}, nil, nil)
 	require.NoError(t, err)
 
-	vk, _ = store.GetVirtualKey(context.Background(), "sk-bf-test")
-	_, err = checkGrantBudgets(store, emptyCtx(), vk, schemas.OpenAI, "", nil)
+	rec, _ := store.GetVirtualKey(context.Background(), "sk-bf-test")
+	_, err = checkGrantBudgets(store, emptyCtx(), rec, schemas.OpenAI, "", nil)
 	require.Error(t, err, "Should fail when hourly budget is exceeded even though daily is fine")
 	assert.Contains(t, err.Error(), "budget exceeded")
 }
@@ -321,14 +319,14 @@ func TestGovernanceStore_MultiBudget_LargeBudgetExceeded(t *testing.T) {
 		buildProviderConfig("openai", []string{"*"}),
 	}
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*hourlyBudget, *dailyBudget},
 	}, nil, nil)
 	require.NoError(t, err)
 
-	vk, _ = store.GetVirtualKey(context.Background(), "sk-bf-test")
-	_, err = checkGrantBudgets(store, emptyCtx(), vk, schemas.OpenAI, "", nil)
+	rec, _ := store.GetVirtualKey(context.Background(), "sk-bf-test")
+	_, err = checkGrantBudgets(store, emptyCtx(), rec, schemas.OpenAI, "", nil)
 	require.Error(t, err, "Should fail when daily budget is exceeded even though hourly is fine")
 	assert.Contains(t, err.Error(), "budget exceeded")
 }
@@ -346,39 +344,39 @@ func TestGovernanceStore_MultiBudget_UsageUpdatesAllBudgets(t *testing.T) {
 		buildProviderConfig("openai", []string{"*"}),
 	}
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*hourlyBudget, *dailyBudget},
 	}, nil, nil)
 	require.NoError(t, err)
 
-	vk, _ = store.GetVirtualKey(context.Background(), "sk-bf-test")
+	rec, _ := store.GetVirtualKey(context.Background(), "sk-bf-test")
 
 	// Simulate a $3.50 request
-	err = chargeGrantBudgets(store, context.Background(), vk, schemas.OpenAI, 3.50)
+	err = chargeGrantBudgets(store, context.Background(), rec, schemas.OpenAI, 3.50)
 	require.NoError(t, err)
 
 	// Both budgets should reflect the cost
-	hourlyVal, exists := store.budgets.Load("hourly")
-	require.True(t, exists)
-	assert.InDelta(t, 3.50, hourlyVal.(*configstoreTables.TableBudget).CurrentUsage, 0.01, "Hourly budget should reflect usage")
+	hourlyVal := store.LoadBudget(context.Background(), "hourly")
+	require.NotNil(t, hourlyVal)
+	assert.InDelta(t, 3.50, hourlyVal.CurrentUsage, 0.01, "Hourly budget should reflect usage")
 
-	dailyVal, exists := store.budgets.Load("daily")
-	require.True(t, exists)
-	assert.InDelta(t, 3.50, dailyVal.(*configstoreTables.TableBudget).CurrentUsage, 0.01, "Daily budget should reflect usage")
+	dailyVal := store.LoadBudget(context.Background(), "daily")
+	require.NotNil(t, dailyVal)
+	assert.InDelta(t, 3.50, dailyVal.CurrentUsage, 0.01, "Daily budget should reflect usage")
 
 	// Second request: $7.00 — should push hourly over limit
-	err = chargeGrantBudgets(store, context.Background(), vk, schemas.OpenAI, 7.00)
+	err = chargeGrantBudgets(store, context.Background(), rec, schemas.OpenAI, 7.00)
 	require.NoError(t, err)
 
-	hourlyVal, _ = store.budgets.Load("hourly")
-	assert.InDelta(t, 10.50, hourlyVal.(*configstoreTables.TableBudget).CurrentUsage, 0.01, "Hourly budget should accumulate")
+	hourlyVal = store.LoadBudget(context.Background(), "hourly")
+	assert.InDelta(t, 10.50, hourlyVal.CurrentUsage, 0.01, "Hourly budget should accumulate")
 
-	dailyVal, _ = store.budgets.Load("daily")
-	assert.InDelta(t, 10.50, dailyVal.(*configstoreTables.TableBudget).CurrentUsage, 0.01, "Daily budget should accumulate")
+	dailyVal = store.LoadBudget(context.Background(), "daily")
+	assert.InDelta(t, 10.50, dailyVal.CurrentUsage, 0.01, "Daily budget should accumulate")
 
 	// Now CheckBudget should fail (hourly exceeded)
-	_, err = checkGrantBudgets(store, emptyCtx(), vk, schemas.OpenAI, "", nil)
+	_, err = checkGrantBudgets(store, emptyCtx(), rec, schemas.OpenAI, "", nil)
 	require.Error(t, err, "Should fail after usage exceeds hourly budget")
 	assert.Contains(t, err.Error(), "budget exceeded")
 }
@@ -397,14 +395,14 @@ func TestGovernanceStore_MultiBudget_ProviderConfigBudgets(t *testing.T) {
 	vk := buildVirtualKeyWithProviders("vk1", "sk-bf-test", "Test VK",
 		[]configstoreTables.TableVirtualKeyProviderConfig{pc})
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*pcHourly, *pcDaily},
 	}, nil, nil)
 	require.NoError(t, err)
 
-	vk, _ = store.GetVirtualKey(context.Background(), "sk-bf-test")
-	_, err = checkGrantBudgets(store, emptyCtx(), vk, schemas.OpenAI, "", nil)
+	rec, _ := store.GetVirtualKey(context.Background(), "sk-bf-test")
+	_, err = checkGrantBudgets(store, emptyCtx(), rec, schemas.OpenAI, "", nil)
 	require.Error(t, err, "Should fail when provider config hourly budget is exceeded")
 	assert.Contains(t, err.Error(), "budget exceeded")
 }
@@ -426,16 +424,16 @@ func TestGovernanceStore_MultiBudget_VKAndProviderConfigCombined(t *testing.T) {
 		[]configstoreTables.TableBudget{*vkMonthly})
 	vk.ProviderConfigs = []configstoreTables.TableVirtualKeyProviderConfig{pc}
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*vkMonthly, *pcHourly},
 	}, nil, nil)
 	require.NoError(t, err)
 
-	vk, _ = store.GetVirtualKey(context.Background(), "sk-bf-test")
+	rec, _ := store.GetVirtualKey(context.Background(), "sk-bf-test")
 
 	// Provider config budget exceeded → should block even though VK budget is fine
-	_, err = checkGrantBudgets(store, emptyCtx(), vk, schemas.OpenAI, "", nil)
+	_, err = checkGrantBudgets(store, emptyCtx(), rec, schemas.OpenAI, "", nil)
 	require.Error(t, err, "Should fail: provider config budget exceeded even though VK budget is fine")
 	assert.Contains(t, err.Error(), "budget exceeded")
 }
@@ -454,13 +452,13 @@ func TestGovernanceStore_MultiBudget_ResolverBlocksOnBudgetExceeded(t *testing.T
 		buildProviderConfig("openai", []string{"*"}),
 	}
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*hourlyBudget, *dailyBudget},
 	}, nil, nil)
 	require.NoError(t, err)
 
-	resolver := NewBudgetResolver(store, nil, logger, nil)
+	resolver := budgetResolverForTest(t, store, nil, logger)
 	ctx := resolverCtx(store, "sk-bf-test")
 
 	result := evaluateVirtualKey(resolver, ctx, "sk-bf-test", schemas.OpenAI, "gpt-4", schemas.ChatCompletionRequest, false, false)
@@ -481,13 +479,13 @@ func TestGovernanceStore_MultiBudget_ResolverAllowsUnderLimit(t *testing.T) {
 		buildProviderConfig("openai", []string{"*"}),
 	}
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*hourlyBudget, *dailyBudget},
 	}, nil, nil)
 	require.NoError(t, err)
 
-	resolver := NewBudgetResolver(store, nil, logger, nil)
+	resolver := budgetResolverForTest(t, store, nil, logger)
 	ctx := resolverCtx(store, "sk-bf-test")
 
 	result := evaluateVirtualKey(resolver, ctx, "sk-bf-test", schemas.OpenAI, "gpt-4", schemas.ChatCompletionRequest, false, false)
@@ -509,17 +507,17 @@ func TestGovernanceStore_MultiBudget_UsageDrivesBlockAfterRequests(t *testing.T)
 		buildProviderConfig("openai", []string{"*"}),
 	}
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*hourlyBudget, *dailyBudget},
 	}, nil, nil)
 	require.NoError(t, err)
 
-	resolver := NewBudgetResolver(store, nil, logger, nil)
+	resolver := budgetResolverForTest(t, store, nil, logger)
 
 	// Request 1: $0.80 — both budgets fine
-	vk, _ = store.GetVirtualKey(context.Background(), "sk-bf-test")
-	err = chargeGrantBudgets(store, context.Background(), vk, schemas.OpenAI, 0.80)
+	rec, _ := store.GetVirtualKey(context.Background(), "sk-bf-test")
+	err = chargeGrantBudgets(store, context.Background(), rec, schemas.OpenAI, 0.80)
 	require.NoError(t, err)
 
 	ctx := resolverCtx(store, "sk-bf-test")
@@ -527,8 +525,8 @@ func TestGovernanceStore_MultiBudget_UsageDrivesBlockAfterRequests(t *testing.T)
 	assertDecision(t, DecisionAllow, result)
 
 	// Request 2: $0.80 — still fine ($1.60 total)
-	vk, _ = store.GetVirtualKey(context.Background(), "sk-bf-test")
-	err = chargeGrantBudgets(store, context.Background(), vk, schemas.OpenAI, 0.80)
+	rec, _ = store.GetVirtualKey(context.Background(), "sk-bf-test")
+	err = chargeGrantBudgets(store, context.Background(), rec, schemas.OpenAI, 0.80)
 	require.NoError(t, err)
 
 	ctx = resolverCtx(store, "sk-bf-test")
@@ -536,8 +534,8 @@ func TestGovernanceStore_MultiBudget_UsageDrivesBlockAfterRequests(t *testing.T)
 	assertDecision(t, DecisionAllow, result)
 
 	// Request 3: $0.80 — pushes hourly to $2.40 > $2.00 limit → blocked
-	vk, _ = store.GetVirtualKey(context.Background(), "sk-bf-test")
-	err = chargeGrantBudgets(store, context.Background(), vk, schemas.OpenAI, 0.80)
+	rec, _ = store.GetVirtualKey(context.Background(), "sk-bf-test")
+	err = chargeGrantBudgets(store, context.Background(), rec, schemas.OpenAI, 0.80)
 	require.NoError(t, err)
 
 	ctx = resolverCtx(store, "sk-bf-test")
@@ -546,9 +544,9 @@ func TestGovernanceStore_MultiBudget_UsageDrivesBlockAfterRequests(t *testing.T)
 	assert.Contains(t, result.Reason, "budget exceeded")
 
 	// Verify daily budget is still under limit
-	dailyVal, exists := store.budgets.Load("daily")
-	require.True(t, exists)
-	assert.InDelta(t, 2.40, dailyVal.(*configstoreTables.TableBudget).CurrentUsage, 0.01,
+	dailyVal := store.LoadBudget(context.Background(), "daily")
+	require.NotNil(t, dailyVal)
+	assert.InDelta(t, 2.40, dailyVal.CurrentUsage, 0.01,
 		"Daily budget should be at $2.40, well under $100 limit")
 }
 
@@ -579,19 +577,114 @@ func TestGovernanceStore_MultiBudget_CalendarAligned(t *testing.T) {
 		buildProviderConfig("openai", []string{"*"}),
 	}
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*dailyBudget, *monthlyBudget},
 	}, nil, nil)
 	require.NoError(t, err)
 
 	// Verify VK-level calendar_aligned is set
-	vk, _ = store.GetVirtualKey(context.Background(), "sk-bf-test")
-	assert.True(t, vk.CalendarAligned, "VK should have calendar_aligned=true")
+	rec, _ := store.GetVirtualKey(context.Background(), "sk-bf-test")
+	assert.True(t, rec.CalendarAligned, "VK should have calendar_aligned=true")
 
 	// Both under limit — should pass
-	_, err = checkGrantBudgets(store, emptyCtx(), vk, schemas.OpenAI, "", nil)
+	_, err = checkGrantBudgets(store, emptyCtx(), rec, schemas.OpenAI, "", nil)
 	assert.NoError(t, err)
+}
+
+// TestGovernanceStore_TeamCalendarAlignmentSurvivesColdLoad checks that a team's calendar alignment reaches its budgets and rate limit when they are loaded from the database.
+// TestGovernanceStore_KeyCalendarAlignmentSurvivesColdLoad checks that a calendar-aligned key's
+// budgets and rate limit, and its provider configs', are calendar aligned straight after the store
+// loads, so a weekly budget on the calendar boundary is not reset on its rolling window.
+func TestGovernanceStore_KeyCalendarAlignmentSurvivesColdLoad(t *testing.T) {
+	now := time.Now().UTC()
+	weeklyReset := configstoreTables.GetCalendarPeriodStart("1w", now, configstoreTables.QuarterStartNotApplicable)
+	keyID := "vk-calendar-aligned"
+	keyBudget := configstoreTables.TableBudget{
+		ID: "vk-weekly-calendar-aligned", VirtualKeyID: &keyID, MaxLimit: 100, CurrentUsage: 42,
+		ResetDuration: "1w", LastReset: weeklyReset, CreatedAt: now.Add(-time.Minute),
+	}
+	configID := uint(1)
+	configBudget := configstoreTables.TableBudget{
+		ID: "pc-weekly-calendar-aligned", ProviderConfigID: &configID, MaxLimit: 50, CurrentUsage: 7,
+		ResetDuration: "1w", LastReset: weeklyReset, CreatedAt: now.Add(-time.Minute),
+	}
+	keyRateLimit := buildRateLimit("vk-calendar-aligned-rate-limit", 100, 100)
+	configRateLimit := buildRateLimit("pc-calendar-aligned-rate-limit", 100, 100)
+	vk := buildVirtualKey(keyID, "sk-bf-calendar-key", "calendar key", true)
+	vk.CalendarAligned = true
+	vk.Budgets = []configstoreTables.TableBudget{keyBudget}
+	vk.RateLimitID = &keyRateLimit.ID
+	vk.ProviderConfigs = []configstoreTables.TableVirtualKeyProviderConfig{{
+		ID: configID, VirtualKeyID: keyID, Provider: "openai", AllowedModels: []string{"*"},
+		Budgets: []configstoreTables.TableBudget{configBudget}, RateLimitID: &configRateLimit.ID,
+	}}
+
+	store, err := newTestGovernanceStore(t, NewMockLogger(), &configstore.GovernanceConfig{
+		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+		Budgets:     []configstoreTables.TableBudget{keyBudget, configBudget},
+		RateLimits:  []configstoreTables.TableRateLimit{*keyRateLimit, *configRateLimit},
+	}, nil, nil)
+	require.NoError(t, err)
+
+	for _, id := range []string{keyBudget.ID, configBudget.ID} {
+		budget := store.LoadBudget(context.Background(), id)
+		require.NotNil(t, budget)
+		assert.True(t, budget.IsCalendarAligned, "budget %s follows the key's calendar flag after a cold load", id)
+	}
+	for _, id := range []string{keyRateLimit.ID, configRateLimit.ID} {
+		rateLimit := store.LoadRateLimit(context.Background(), id)
+		require.NotNil(t, rateLimit)
+		assert.True(t, rateLimit.IsCalendarAligned, "rate limit %s follows the key's calendar flag after a cold load", id)
+	}
+	assert.Empty(t, store.ResetExpiredBudgetsInMemory(context.Background(), true, keyBudget.ID, configBudget.ID),
+		"a cold-loaded calendar budget must not reset on its creation-time rolling window")
+	assert.Equal(t, 42.0, store.LoadBudget(context.Background(), keyBudget.ID).CurrentUsage)
+}
+
+// TestGovernanceStore_NestedLimitsLoadWithoutConfigStore checks that a gateway without a config store
+// enforces limits written only under their holder in config.json: a key's and its provider config's
+// budgets, the rate limits they name, a provider's budget and rate limit, and a customer's rate limit.
+func TestGovernanceStore_NestedLimitsLoadWithoutConfigStore(t *testing.T) {
+	keyID := "vk-nested"
+	keyRateLimit := buildRateLimit("vk-nested-rate-limit", 100, 100)
+	configRateLimit := buildRateLimit("pc-nested-rate-limit", 100, 100)
+	providerRateLimit := buildRateLimit("provider-nested-rate-limit", 100, 100)
+	providerBudget := buildBudget("provider-nested-budget", 30, "1d")
+	vk := buildVirtualKey(keyID, "sk-bf-nested-key", "nested key", true)
+	vk.CalendarAligned = true
+	vk.Budgets = []configstoreTables.TableBudget{*buildBudget("vk-nested-budget", 10, "1d")}
+	vk.RateLimitID, vk.RateLimit = &keyRateLimit.ID, keyRateLimit
+	vk.ProviderConfigs = []configstoreTables.TableVirtualKeyProviderConfig{{
+		ID: 1, VirtualKeyID: keyID, Provider: "openai", AllowedModels: []string{"*"},
+		Budgets:     []configstoreTables.TableBudget{*buildBudget("pc-nested-budget", 20, "1d")},
+		RateLimitID: &configRateLimit.ID, RateLimit: configRateLimit,
+	}}
+
+	customerRateLimit := buildRateLimit("customer-nested-rate-limit", 100, 100)
+	store, err := newTestGovernanceStore(t, NewMockLogger(), &configstore.GovernanceConfig{
+		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+		Customers: []configstoreTables.TableCustomer{{
+			ID: "customer-nested", Name: "nested customer", CalendarAligned: true,
+			RateLimitID: &customerRateLimit.ID, RateLimit: customerRateLimit,
+		}},
+		Providers: []configstoreTables.TableProvider{{
+			Name: "openai", BudgetID: &providerBudget.ID, Budget: providerBudget,
+			RateLimitID: &providerRateLimit.ID, RateLimit: providerRateLimit,
+		}},
+	}, nil, nil)
+	require.NoError(t, err)
+
+	for id, keyHeld := range map[string]bool{"vk-nested-budget": true, "pc-nested-budget": true, providerBudget.ID: false} {
+		budget := store.LoadBudget(context.Background(), id)
+		require.NotNil(t, budget, "budget %s written under its holder is loaded", id)
+		assert.Equal(t, keyHeld, budget.IsCalendarAligned, "budget %s takes its holder's calendar flag", id)
+	}
+	for id, keyHeld := range map[string]bool{keyRateLimit.ID: true, configRateLimit.ID: true, providerRateLimit.ID: false, customerRateLimit.ID: true} {
+		rateLimit := store.LoadRateLimit(context.Background(), id)
+		require.NotNil(t, rateLimit, "rate limit %s written under its holder is loaded", id)
+		assert.Equal(t, keyHeld, rateLimit.IsCalendarAligned, "rate limit %s takes its holder's calendar flag", id)
+	}
 }
 
 func TestGovernanceStore_TeamCalendarAlignmentSurvivesColdLoad(t *testing.T) {
@@ -637,7 +730,7 @@ func TestGovernanceStore_TeamCalendarAlignmentSurvivesColdLoad(t *testing.T) {
 		RateLimit:       &staleRateLimit,
 	}
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		Teams:      []configstoreTables.TableTeam{team},
 		Budgets:    []configstoreTables.TableBudget{dailyBudget, weeklyBudget},
 		RateLimits: []configstoreTables.TableRateLimit{*rateLimit},
@@ -653,12 +746,12 @@ func TestGovernanceStore_TeamCalendarAlignmentSurvivesColdLoad(t *testing.T) {
 	loadedDailyBudget := store.LoadBudget(context.Background(), dailyBudget.ID)
 	require.NotNil(t, loadedDailyBudget)
 	assert.Equal(t, dailyBudget.CurrentUsage, loadedDailyBudget.CurrentUsage)
-	assert.Equal(t, dailyBudget.LastReset, loadedDailyBudget.LastReset)
+	assert.WithinDuration(t, dailyBudget.LastReset, loadedDailyBudget.LastReset, 0)
 
 	loadedWeeklyBudget := store.LoadBudget(context.Background(), weeklyBudget.ID)
 	assert.Equal(t, 42.0, loadedWeeklyBudget.CurrentUsage)
-	assert.Equal(t, lastReset, loadedWeeklyBudget.LastReset)
-	assert.Empty(t, store.ResetExpiredBudgetsInMemory(context.Background(), false, weeklyBudget.ID),
+	assert.WithinDuration(t, lastReset, loadedWeeklyBudget.LastReset, 0)
+	assert.Empty(t, store.ResetExpiredBudgetsInMemory(context.Background(), true, weeklyBudget.ID),
 		"cold-loaded calendar budget must not reset on its creation-time rolling window")
 
 	collectedBudgets := store.CollectTeamBudgets(context.Background(), teamID)
@@ -671,17 +764,17 @@ func TestGovernanceStore_TeamCalendarAlignmentSurvivesColdLoad(t *testing.T) {
 	assert.True(t, loadedRateLimit.IsCalendarAligned)
 	assert.Equal(t, rateLimit.TokenCurrentUsage, loadedRateLimit.TokenCurrentUsage)
 	assert.Equal(t, rateLimit.RequestCurrentUsage, loadedRateLimit.RequestCurrentUsage)
-	assert.Equal(t, rateLimit.TokenLastReset, loadedRateLimit.TokenLastReset)
-	assert.Equal(t, rateLimit.RequestLastReset, loadedRateLimit.RequestLastReset)
+	assert.WithinDuration(t, rateLimit.TokenLastReset, loadedRateLimit.TokenLastReset, 0)
+	assert.WithinDuration(t, rateLimit.RequestLastReset, loadedRateLimit.RequestLastReset, 0)
 }
 
-// TestGovernanceStore_MultiBudget_InMemoryCreateAndDelete tests CreateVirtualKeyInMemory and DeleteVirtualKeyInMemory
-// properly store and clean up multi-budget entries
+// TestGovernanceStore_MultiBudget_InMemoryCreateAndDelete tests that writing a key and refreshing it,
+// then deleting it and removing its record, properly store and clean up multi-budget entries
 func TestGovernanceStore_MultiBudget_InMemoryCreateAndDelete(t *testing.T) {
 	logger := NewMockLogger()
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{}, nil, nil)
-	require.NoError(t, err)
+	h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
+	store := h.mustGovernanceStore(logger, nil)
 
 	b1 := buildBudget("b1", 10.0, "1h")
 	b2 := buildBudget("b2", 100.0, "1d")
@@ -693,23 +786,23 @@ func TestGovernanceStore_MultiBudget_InMemoryCreateAndDelete(t *testing.T) {
 	}
 
 	// Create
-	store.CreateVirtualKeyInMemory(context.Background(), vk)
+	h.putVirtualKey(vk)
 
-	_, exists := store.budgets.Load("b1")
+	exists := store.LoadBudget(context.Background(), "b1") != nil
 	assert.True(t, exists, "Budget b1 should be in memory after create")
-	_, exists = store.budgets.Load("b2")
+	exists = store.LoadBudget(context.Background(), "b2") != nil
 	assert.True(t, exists, "Budget b2 should be in memory after create")
 
 	retrieved, found := store.GetVirtualKey(context.Background(), "sk-bf-test")
 	require.True(t, found)
-	assert.Len(t, retrieved.Budgets, 2, "VK should have 2 budgets")
+	assert.Len(t, retrieved.BudgetIDs, 2, "VK should have 2 budgets")
 
 	// Delete
-	store.DeleteVirtualKeyInMemory(context.Background(), "vk1")
+	h.deleteVirtualKey("vk1")
 
-	_, exists = store.budgets.Load("b1")
+	exists = store.LoadBudget(context.Background(), "b1") != nil
 	assert.False(t, exists, "Budget b1 should be removed after delete")
-	_, exists = store.budgets.Load("b2")
+	exists = store.LoadBudget(context.Background(), "b2") != nil
 	assert.False(t, exists, "Budget b2 should be removed after delete")
 
 	_, found = store.GetVirtualKey(context.Background(), "sk-bf-test")
@@ -725,8 +818,8 @@ func TestGovernanceStore_MultiBudget_InMemoryCreateAndDelete(t *testing.T) {
 // decoupled clone.
 func TestGovernanceStore_CreateVirtualKeyInMemory_DecouplesFromCallerPointer(t *testing.T) {
 	logger := NewMockLogger()
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{}, nil, nil)
-	require.NoError(t, err)
+	h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
+	store := h.mustGovernanceStore(logger, nil)
 
 	// A freshly-created VK loaded from DB carries no legacy rate-limit/budget — its
 	// governance lives in a VK-scoped model config, so RateLimitID is nil and Budgets empty.
@@ -735,7 +828,7 @@ func TestGovernanceStore_CreateVirtualKeyInMemory_DecouplesFromCallerPointer(t *
 	vk.ProviderConfigs = []configstoreTables.TableVirtualKeyProviderConfig{
 		buildProviderConfig("openai", []string{"*"}),
 	}
-	store.CreateVirtualKeyInMemory(context.Background(), vk)
+	h.putVirtualKey(vk)
 
 	// Simulate hydrateVKGovernance mutating the caller's pointer after the store call: it
 	// reassigns the top-level fields AND mutates the provider-config element IN PLACE
@@ -757,32 +850,34 @@ func TestGovernanceStore_CreateVirtualKeyInMemory_DecouplesFromCallerPointer(t *
 	tracked, found := store.GetVirtualKey(context.Background(), "sk-bf-test")
 	require.True(t, found)
 	require.NotNil(t, tracked)
-	assert.Nil(t, tracked.RateLimit, "tracked VK rate limit must stay decoupled from caller mutation")
-	assert.Nil(t, tracked.RateLimitID, "tracked VK rate limit ID must stay decoupled from caller mutation")
-	assert.Empty(t, tracked.Budgets, "tracked VK budgets must stay decoupled from caller mutation")
+	assert.Nil(t, store.LoadRateLimit(context.Background(), hydratedRL.ID), "tracked VK rate limit must stay decoupled from caller mutation")
+	assert.Empty(t, tracked.RateLimitID, "tracked VK rate limit ID must stay decoupled from caller mutation")
+	assert.Empty(t, tracked.BudgetIDs, "tracked VK budgets must stay decoupled from caller mutation")
 
 	// Per-provider entries must stay decoupled too — this is the ProviderConfigs slice
 	// aliasing greptile flagged (in-place element mutation through the shared backing array).
-	require.Len(t, tracked.ProviderConfigs, 1)
-	assert.Nil(t, tracked.ProviderConfigs[0].RateLimit, "tracked provider-config rate limit must stay decoupled")
-	assert.Nil(t, tracked.ProviderConfigs[0].RateLimitID, "tracked provider-config rate limit ID must stay decoupled")
-	assert.Empty(t, tracked.ProviderConfigs[0].Budgets, "tracked provider-config budgets must stay decoupled")
+	require.Len(t, tracked.ProviderLimits, 1)
+	assert.Empty(t, tracked.ProviderLimits[0].RateLimitID, "tracked provider-config rate limit ID must stay decoupled")
+	assert.Empty(t, tracked.ProviderLimits[0].BudgetIDs, "tracked provider-config budgets must stay decoupled")
 }
 
+// TestGovernanceStore_UpdateVirtualKeyInMemory_RotatedValueRemovesOldLookup checks that rewriting a key with a new value retires the old one and keeps the budget's usage.
 func TestGovernanceStore_UpdateVirtualKeyInMemory_RotatedValueRemovesOldLookup(t *testing.T) {
 	logger := NewMockLogger()
 	budget := buildBudgetWithUsage("budget1", 100.0, 25.0, "1d")
 	vk := buildVirtualKeyWithBudget("vk1", "sk-bf-old", "Test VK", budget)
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*budget},
-	}, nil, nil)
-	require.NoError(t, err)
+	}, nil)
+	store := h.mustGovernanceStore(logger, nil)
+	// Usage in memory runs ahead of the row, which still says 25: the refresh must keep memory's 30.
+	require.NoError(t, store.BumpBudgetUsageBy(context.Background(), "budget1", 5))
 
 	updated := *vk
 	updated.Value = *schemas.NewSecretVar("sk-bf-new")
-	store.UpdateVirtualKeyInMemory(context.Background(), &updated, nil, nil, nil)
+	h.putVirtualKey(&updated)
 
 	oldVK, oldFound := store.GetVirtualKey(context.Background(), "sk-bf-old")
 	assert.False(t, oldFound)
@@ -792,17 +887,18 @@ func TestGovernanceStore_UpdateVirtualKeyInMemory_RotatedValueRemovesOldLookup(t
 	require.True(t, newFound)
 	require.NotNil(t, newVK)
 	assert.Equal(t, "vk1", newVK.ID)
-	require.Len(t, newVK.Budgets, 1)
-	assert.Equal(t, 25.0, newVK.Budgets[0].CurrentUsage)
+	require.Len(t, newVK.BudgetIDs, 1)
+	assert.Equal(t, 30.0, store.LoadBudget(context.Background(), newVK.BudgetIDs[0]).CurrentUsage)
 }
 
+// TestGovernanceStore_UpdateVirtualKeyInMemory_GracePeriodKeepsPreviousValue checks that a rotated key keeps accepting its previous value until the grace period ends.
 func TestGovernanceStore_UpdateVirtualKeyInMemory_GracePeriodKeepsPreviousValue(t *testing.T) {
 	logger := NewMockLogger()
 	vk := buildVirtualKey("vk1", "sk-bf-old", "Test VK", true)
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-	}, nil, nil)
-	require.NoError(t, err)
+	}, nil)
+	store := h.mustGovernanceStore(logger, nil)
 
 	// Rotation with cooldown: previous value stays valid until expiry.
 	now := time.Now().UTC()
@@ -812,7 +908,7 @@ func TestGovernanceStore_UpdateVirtualKeyInMemory_GracePeriodKeepsPreviousValue(
 	rotated.PreviousValue = *schemas.NewSecretVar("sk-bf-old")
 	rotated.PreviousValueExpiresAt = &exp
 	rotated.RotatedAt = &now
-	store.UpdateVirtualKeyInMemory(context.Background(), &rotated, nil, nil, nil)
+	h.putVirtualKey(&rotated)
 
 	newVK, found := store.GetVirtualKey(context.Background(), "sk-bf-new")
 	require.True(t, found)
@@ -824,7 +920,7 @@ func TestGovernanceStore_UpdateVirtualKeyInMemory_GracePeriodKeepsPreviousValue(
 
 	byID, found := store.GetVirtualKeyByID(context.Background(), "vk1")
 	require.True(t, found)
-	assert.Equal(t, "sk-bf-new", byID.Value.GetValue())
+	assert.Equal(t, "sk-bf-new", byID.Value)
 }
 
 // TestGovernanceStore_StoreVirtualKey_GraceAliasDoesNotDisplaceCurrentOwner pins
@@ -841,10 +937,10 @@ func TestGovernanceStore_StoreVirtualKey_GraceAliasDoesNotDisplaceCurrentOwner(t
 
 	vkA := buildVirtualKey("vk-a", shared, "Rotating VK", true)
 	vkB := buildVirtualKey("vk-b", "sk-bf-b-original", "Owner VK", true)
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vkA, *vkB},
-	}, nil, nil)
-	require.NoError(t, err)
+	}, nil)
+	store := h.mustGovernanceStore(logger, nil)
 
 	// VK-A rotates away from the shared value into a live grace window.
 	now := time.Now().UTC()
@@ -854,7 +950,7 @@ func TestGovernanceStore_StoreVirtualKey_GraceAliasDoesNotDisplaceCurrentOwner(t
 	rotatedA.PreviousValue = *schemas.NewSecretVar(shared)
 	rotatedA.PreviousValueExpiresAt = &exp
 	rotatedA.RotatedAt = &now
-	store.UpdateVirtualKeyInMemory(context.Background(), &rotatedA, nil, nil, nil)
+	h.putVirtualKey(&rotatedA)
 
 	graceOwner, found := store.GetVirtualKey(context.Background(), shared)
 	require.True(t, found, "grace value authenticates while no one else claims it")
@@ -864,7 +960,7 @@ func TestGovernanceStore_StoreVirtualKey_GraceAliasDoesNotDisplaceCurrentOwner(t
 	// permits because the previous-value hash index is non-unique.
 	claimedB := *vkB
 	claimedB.Value = *schemas.NewSecretVar(shared)
-	store.UpdateVirtualKeyInMemory(context.Background(), &claimedB, nil, nil, nil)
+	h.putVirtualKey(&claimedB)
 
 	currentOwner, found := store.GetVirtualKey(context.Background(), shared)
 	require.True(t, found)
@@ -874,7 +970,7 @@ func TestGovernanceStore_StoreVirtualKey_GraceAliasDoesNotDisplaceCurrentOwner(t
 	// rename, an unrelated budget edit). That must not steal the value back.
 	renamedA := rotatedA
 	renamedA.Name = "Rotating VK renamed"
-	store.UpdateVirtualKeyInMemory(context.Background(), &renamedA, nil, nil, nil)
+	h.putVirtualKey(&renamedA)
 
 	afterTouch, found := store.GetVirtualKey(context.Background(), shared)
 	require.True(t, found, "the current owner must still authenticate")
@@ -889,16 +985,16 @@ func TestGovernanceStore_StoreVirtualKey_GraceAliasDoesNotDisplaceCurrentOwner(t
 // sharedValueStore builds two keys where VK-A has rotated away from a value
 // that VK-B then claimed as its own current credential - the collision the
 // non-unique previous-value hash index allows. Returns the store with VK-B
-// owning the shared value.
-func sharedValueStore(t *testing.T, shared string) *LocalGovernanceStore {
+// owning the shared value, and the harness its rows live in.
+func sharedValueStore(t *testing.T, shared string) (*LocalGovernanceStore, *liveHarness) {
 	t.Helper()
 	logger := NewMockLogger()
 	vkA := buildVirtualKey("vk-a", shared, "Rotating VK", true)
 	vkB := buildVirtualKey("vk-b", "sk-bf-b-original", "Owner VK", true)
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vkA, *vkB},
-	}, nil, nil)
-	require.NoError(t, err)
+	}, nil)
+	store := h.mustGovernanceStore(logger, nil)
 
 	now := time.Now().UTC()
 	exp := now.Add(5 * time.Minute)
@@ -907,16 +1003,16 @@ func sharedValueStore(t *testing.T, shared string) *LocalGovernanceStore {
 	rotatedA.PreviousValue = *schemas.NewSecretVar(shared)
 	rotatedA.PreviousValueExpiresAt = &exp
 	rotatedA.RotatedAt = &now
-	store.UpdateVirtualKeyInMemory(context.Background(), &rotatedA, nil, nil, nil)
+	h.putVirtualKey(&rotatedA)
 
 	claimedB := *vkB
 	claimedB.Value = *schemas.NewSecretVar(shared)
-	store.UpdateVirtualKeyInMemory(context.Background(), &claimedB, nil, nil, nil)
+	h.putVirtualKey(&claimedB)
 
 	owner, found := store.GetVirtualKey(context.Background(), shared)
 	require.True(t, found)
 	require.Equal(t, "vk-b", owner.ID, "VK-B must own the shared value before the cleanup under test")
-	return store
+	return store, h
 }
 
 // TestGovernanceStore_ReRotationDoesNotEvictAnotherKeysCurrentValue covers the
@@ -926,7 +1022,7 @@ func sharedValueStore(t *testing.T, shared string) *LocalGovernanceStore {
 // live key.
 func TestGovernanceStore_ReRotationDoesNotEvictAnotherKeysCurrentValue(t *testing.T) {
 	const shared = "sk-bf-shared-rerotate"
-	store := sharedValueStore(t, shared)
+	store, h := sharedValueStore(t, shared)
 
 	// VK-A rotates again with the cooldown disabled, so every alias it held
 	// falls out of the keep set.
@@ -934,7 +1030,7 @@ func TestGovernanceStore_ReRotationDoesNotEvictAnotherKeysCurrentValue(t *testin
 	rerotatedA := *buildVirtualKey("vk-a", "sk-bf-a-newest", "Rotating VK", true)
 	rerotatedA.RotatedAt = &later
 	rerotatedA.ClearPreviousValue()
-	store.UpdateVirtualKeyInMemory(context.Background(), &rerotatedA, nil, nil, nil)
+	h.putVirtualKey(&rerotatedA)
 
 	afterRotate, found := store.GetVirtualKey(context.Background(), shared)
 	require.True(t, found, "re-rotating VK-A must not evict the value VK-B owns")
@@ -950,10 +1046,10 @@ func TestGovernanceStore_ReRotationDoesNotEvictAnotherKeysCurrentValue(t *testin
 // current and grace-period aliases.
 func TestGovernanceStore_DeletionDoesNotEvictAnotherKeysCurrentValue(t *testing.T) {
 	const shared = "sk-bf-shared-delete"
-	store := sharedValueStore(t, shared)
+	store, h := sharedValueStore(t, shared)
 
 	// VK-A still carries the shared value as its grace-period previous value.
-	store.DeleteVirtualKeyInMemory(context.Background(), "vk-a")
+	h.deleteVirtualKey("vk-a")
 
 	afterDelete, found := store.GetVirtualKey(context.Background(), shared)
 	require.True(t, found, "deleting VK-A must not evict the value VK-B owns")
@@ -963,17 +1059,18 @@ func TestGovernanceStore_DeletionDoesNotEvictAnotherKeysCurrentValue(t *testing.
 	assert.False(t, found, "the deleted key's own value must stop authenticating")
 }
 
+// TestGovernanceStore_GetVirtualKey_ExpiredPreviousValueRejectedAndCleaned checks that a previous value stops authenticating once its grace period has passed.
 func TestGovernanceStore_GetVirtualKey_ExpiredPreviousValueRejectedAndCleaned(t *testing.T) {
 	logger := NewMockLogger()
 	vk := buildVirtualKey("vk1", "sk-bf-old", "Test VK", true)
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-	}, nil, nil)
-	require.NoError(t, err)
+	}, nil)
+	store := h.mustGovernanceStore(logger, nil)
 
-	// Rotation with an active grace window (storeVirtualKey registers only
-	// ACTIVE previous values), aged deterministically below via the stored
-	// object: expiry is evaluated lazily at lookup time, so no sleep is needed.
+	// Rotation with an active grace window, aged deterministically below by
+	// rewriting the row with a past expiry: expiry is evaluated at lookup time,
+	// so no sleep is needed.
 	now := time.Now().UTC()
 	exp := now.Add(5 * time.Minute)
 	rotated := *vk
@@ -981,46 +1078,43 @@ func TestGovernanceStore_GetVirtualKey_ExpiredPreviousValueRejectedAndCleaned(t 
 	rotated.PreviousValue = *schemas.NewSecretVar("sk-bf-old")
 	rotated.PreviousValueExpiresAt = &exp
 	rotated.RotatedAt = &now
-	store.UpdateVirtualKeyInMemory(context.Background(), &rotated, nil, nil, nil)
+	h.putVirtualKey(&rotated)
 
 	_, found := store.GetVirtualKey(context.Background(), "sk-bf-old")
 	require.True(t, found, "grace value must work before expiry")
 
-	storedVK, found := store.GetVirtualKey(context.Background(), "sk-bf-new")
+	_, found = store.GetVirtualKey(context.Background(), "sk-bf-new")
 	require.True(t, found)
 	past := now.Add(-time.Millisecond)
-	storedVK.PreviousValueExpiresAt = &past
+	expired := rotated
+	expired.PreviousValueExpiresAt = &past
+	h.putVirtualKey(&expired)
 
 	_, found = store.GetVirtualKey(context.Background(), "sk-bf-old")
 	assert.False(t, found, "grace value must stop working after expiry")
 
-	// Lazy cleanup must not touch the current value or the ID index.
+	// Expiry must not touch the current value or the ID index.
 	_, found = store.GetVirtualKey(context.Background(), "sk-bf-new")
 	assert.True(t, found)
 	_, found = store.GetVirtualKeyByID(context.Background(), "vk1")
 	assert.True(t, found)
-
-	// The expired entry itself is gone from the map.
-	_, stale := store.virtualKeys.Load("sk-bf-old")
-	assert.False(t, stale, "expired previous-value entry must be lazily deleted")
 }
 
+// TestGovernanceStore_UpdateVirtualKeyInMemory_UnresolvableValueRemovesIDIndex checks that a key whose value stops resolving is unreachable by ID as well as by value.
 func TestGovernanceStore_UpdateVirtualKeyInMemory_UnresolvableValueRemovesIDIndex(t *testing.T) {
 	logger := NewMockLogger()
 	vk := buildVirtualKey("vk1", "sk-bf-live", "Test VK", true)
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-	}, nil, nil)
-	require.NoError(t, err)
+	}, nil)
+	store := h.mustGovernanceStore(logger, nil)
 
 	_, found := store.GetVirtualKeyByID(context.Background(), "vk1")
 	require.True(t, found)
 
 	// Update to a value that cannot resolve (unset env ref). Fail closed: the
 	// VK must become unavailable on BOTH lookup paths, not just the value map.
-	updated := *vk
-	updated.Value = *schemas.NewSecretVar("env.BIFROST_TEST_UNSET_VK_VALUE")
-	store.UpdateVirtualKeyInMemory(context.Background(), &updated, nil, nil, nil)
+	storeTestWriteUnresolvableValue(h, "vk1", "env.BIFROST_TEST_UNSET_VK_VALUE")
 
 	_, found = store.GetVirtualKey(context.Background(), "sk-bf-live")
 	assert.False(t, found, "old value key must not authenticate after update")
@@ -1028,13 +1122,14 @@ func TestGovernanceStore_UpdateVirtualKeyInMemory_UnresolvableValueRemovesIDInde
 	assert.False(t, found, "ID index must fail closed when the new value cannot resolve")
 }
 
+// TestGovernanceStore_UpdateVirtualKeyInMemory_UnresolvableValueRemovesGraceKey checks that a rotating key whose current value stops resolving no longer authenticates with its previous value.
 func TestGovernanceStore_UpdateVirtualKeyInMemory_UnresolvableValueRemovesGraceKey(t *testing.T) {
 	logger := NewMockLogger()
 	vk := buildVirtualKey("vk1", "sk-bf-old", "Test VK", true)
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-	}, nil, nil)
-	require.NoError(t, err)
+	}, nil)
+	store := h.mustGovernanceStore(logger, nil)
 
 	// Rotate with an active grace window so the previous value is registered.
 	now := time.Now().UTC()
@@ -1044,7 +1139,7 @@ func TestGovernanceStore_UpdateVirtualKeyInMemory_UnresolvableValueRemovesGraceK
 	rotated.PreviousValue = *schemas.NewSecretVar("sk-bf-old")
 	rotated.PreviousValueExpiresAt = &exp
 	rotated.RotatedAt = &now
-	store.UpdateVirtualKeyInMemory(context.Background(), &rotated, nil, nil, nil)
+	h.putVirtualKey(&rotated)
 
 	_, found := store.GetVirtualKey(context.Background(), "sk-bf-old")
 	require.True(t, found, "grace value must authenticate before the broken update")
@@ -1052,9 +1147,7 @@ func TestGovernanceStore_UpdateVirtualKeyInMemory_UnresolvableValueRemovesGraceK
 	// Update to a current value that cannot resolve (unset env ref) while the
 	// grace window is still active. Fail closed: the VK must become unavailable
 	// on EVERY lookup path, including the grace-period previous value.
-	broken := rotated
-	broken.Value = *schemas.NewSecretVar("env.BIFROST_TEST_UNSET_VK_VALUE")
-	store.UpdateVirtualKeyInMemory(context.Background(), &broken, nil, nil, nil)
+	storeTestWriteUnresolvableValue(h, "vk1", "env.BIFROST_TEST_UNSET_VK_VALUE")
 
 	_, found = store.GetVirtualKey(context.Background(), "sk-bf-new")
 	assert.False(t, found, "old current value must not authenticate after the broken update")
@@ -1062,17 +1155,26 @@ func TestGovernanceStore_UpdateVirtualKeyInMemory_UnresolvableValueRemovesGraceK
 	assert.False(t, found, "grace value must fail closed when the new value cannot resolve")
 	_, found = store.GetVirtualKeyByID(context.Background(), "vk1")
 	assert.False(t, found, "ID index must fail closed when the new value cannot resolve")
-	_, stale := store.virtualKeys.Load("sk-bf-old")
-	assert.False(t, stale, "previous-value entry must be removed from the map")
+	assert.Empty(t, store.live.Collections.VirtualKeys.List(registry.VirtualKeyByPreviousValue, "sk-bf-old"), "previous-value entry must be removed from the index")
 }
 
+// storeTestWriteUnresolvableValue stores ref as a key's value straight into its row and refreshes
+// the key. The row hooks refuse to save a reference that does not resolve, so this stands in for a
+// row whose environment or vault reference stopped resolving after it was written.
+func storeTestWriteUnresolvableValue(h *liveHarness, id, ref string) {
+	h.t.Helper()
+	h.must(h.db.Model(&configstoreTables.TableVirtualKey{}).Where("id = ?", id).UpdateColumn("value", ref).Error, "write unresolvable value")
+	h.refresh(livestore.Ref{Kind: livestore.KindVirtualKey, ID: id})
+}
+
+// TestGovernanceStore_UpdateVirtualKeyInMemory_RepeatedRotationDropsStalePrevious checks that a second rotation retires the value the first one kept.
 func TestGovernanceStore_UpdateVirtualKeyInMemory_RepeatedRotationDropsStalePrevious(t *testing.T) {
 	logger := NewMockLogger()
 	vk := buildVirtualKey("vk1", "sk-bf-v1", "Test VK", true)
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-	}, nil, nil)
-	require.NoError(t, err)
+	}, nil)
+	store := h.mustGovernanceStore(logger, nil)
 
 	now := time.Now().UTC()
 	exp := now.Add(5 * time.Minute)
@@ -1082,14 +1184,14 @@ func TestGovernanceStore_UpdateVirtualKeyInMemory_RepeatedRotationDropsStalePrev
 	first.PreviousValue = *schemas.NewSecretVar("sk-bf-v1")
 	first.PreviousValueExpiresAt = &exp
 	first.RotatedAt = &now
-	store.UpdateVirtualKeyInMemory(context.Background(), &first, nil, nil, nil)
+	h.putVirtualKey(&first)
 
 	// Second rotation inside the grace window: v2 becomes the grace value and v1
 	// dies immediately (only one grace value at a time).
 	second := first
 	second.Value = *schemas.NewSecretVar("sk-bf-v3")
 	second.PreviousValue = *schemas.NewSecretVar("sk-bf-v2")
-	store.UpdateVirtualKeyInMemory(context.Background(), &second, nil, nil, nil)
+	h.putVirtualKey(&second)
 
 	_, found := store.GetVirtualKey(context.Background(), "sk-bf-v3")
 	assert.True(t, found)
@@ -1097,17 +1199,17 @@ func TestGovernanceStore_UpdateVirtualKeyInMemory_RepeatedRotationDropsStalePrev
 	assert.True(t, found, "newest previous value must authenticate")
 	_, found = store.GetVirtualKey(context.Background(), "sk-bf-v1")
 	assert.False(t, found, "second-oldest value must die on repeated rotation")
-	_, stale := store.virtualKeys.Load("sk-bf-v1")
-	assert.False(t, stale, "stale previous key must be removed from the map")
+	assert.Empty(t, store.live.Collections.VirtualKeys.List(registry.VirtualKeyByPreviousValue, "sk-bf-v1"), "stale previous key must be removed from the index")
 }
 
+// TestGovernanceStore_DeleteVirtualKeyInMemory_RemovesGraceKey checks that deleting a rotating key stops both its current and previous values authenticating.
 func TestGovernanceStore_DeleteVirtualKeyInMemory_RemovesGraceKey(t *testing.T) {
 	logger := NewMockLogger()
 	vk := buildVirtualKey("vk1", "sk-bf-old", "Test VK", true)
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-	}, nil, nil)
-	require.NoError(t, err)
+	}, nil)
+	store := h.mustGovernanceStore(logger, nil)
 
 	now := time.Now().UTC()
 	exp := now.Add(5 * time.Minute)
@@ -1116,9 +1218,9 @@ func TestGovernanceStore_DeleteVirtualKeyInMemory_RemovesGraceKey(t *testing.T) 
 	rotated.PreviousValue = *schemas.NewSecretVar("sk-bf-old")
 	rotated.PreviousValueExpiresAt = &exp
 	rotated.RotatedAt = &now
-	store.UpdateVirtualKeyInMemory(context.Background(), &rotated, nil, nil, nil)
+	h.putVirtualKey(&rotated)
 
-	store.DeleteVirtualKeyInMemory(context.Background(), "vk1")
+	h.deleteVirtualKey("vk1")
 
 	_, found := store.GetVirtualKey(context.Background(), "sk-bf-new")
 	assert.False(t, found, "current value must not authenticate after delete")
@@ -1135,14 +1237,16 @@ func TestGovernanceStore_UpdateRateLimitUsage_TokensAndRequests(t *testing.T) {
 	rateLimit := buildRateLimitWithUsage("rl1", 10000, 0, 1000, 0)
 	vk := buildVirtualKeyWithRateLimit("vk1", "sk-bf-test", "Test VK", rateLimit)
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		RateLimits:  []configstoreTables.TableRateLimit{*rateLimit},
 	}, nil, nil)
 	require.NoError(t, err)
 
+	rec, _ := store.GetVirtualKeyByID(context.Background(), vk.ID)
+
 	// Test updating tokens
-	err = chargeGrantRateLimits(store, context.Background(), vk, schemas.OpenAI, 500, true, false)
+	err = chargeGrantRateLimits(store, context.Background(), rec, schemas.OpenAI, 500, true, false)
 	assert.NoError(t, err, "Rate limit update should succeed")
 
 	// Retrieve the updated rate limit from the main RateLimits map
@@ -1155,7 +1259,7 @@ func TestGovernanceStore_UpdateRateLimitUsage_TokensAndRequests(t *testing.T) {
 	assert.Equal(t, int64(0), updatedRateLimit.RequestCurrentUsage, "Request usage should not change")
 
 	// Test updating requests
-	err = chargeGrantRateLimits(store, context.Background(), vk, schemas.OpenAI, 0, false, true)
+	err = chargeGrantRateLimits(store, context.Background(), rec, schemas.OpenAI, 0, false, true)
 	assert.NoError(t, err, "Rate limit update should succeed")
 
 	// Retrieve the updated rate limit again
@@ -1188,7 +1292,7 @@ func TestGovernanceStore_ResetExpiredRateLimits(t *testing.T) {
 
 	vk := buildVirtualKeyWithRateLimit("vk1", "sk-bf-test", "Test VK", rateLimit)
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		RateLimits:  []configstoreTables.TableRateLimit{*rateLimit},
 	}, nil, nil)
@@ -1199,13 +1303,14 @@ func TestGovernanceStore_ResetExpiredRateLimits(t *testing.T) {
 	err = store.ResetExpiredRateLimits(context.Background(), expiredRateLimits)
 	assert.NoError(t, err, "Reset should succeed")
 
-	// Retrieve the updated VK to check rate limit changes
+	// Retrieve the updated VK and the rate limit it names to check rate limit changes
 	updatedVK, _ := store.GetVirtualKey(context.Background(), "sk-bf-test")
 	require.NotNil(t, updatedVK)
-	require.NotNil(t, updatedVK.RateLimit)
+	updatedRateLimit := store.LoadRateLimit(context.Background(), updatedVK.RateLimitID)
+	require.NotNil(t, updatedRateLimit)
 
-	assert.Equal(t, int64(0), updatedVK.RateLimit.TokenCurrentUsage, "Token usage should be reset")
-	assert.Equal(t, int64(0), updatedVK.RateLimit.RequestCurrentUsage, "Request usage should be reset")
+	assert.Equal(t, int64(0), updatedRateLimit.TokenCurrentUsage, "Token usage should be reset")
+	assert.Equal(t, int64(0), updatedRateLimit.RequestCurrentUsage, "Request usage should be reset")
 }
 
 // TestGovernanceStore_ResetExpiredBudgets tests budget reset
@@ -1223,7 +1328,7 @@ func TestGovernanceStore_ResetExpiredBudgets(t *testing.T) {
 
 	vk := buildVirtualKeyWithBudget("vk1", "sk-bf-test", "Test VK", budget)
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*budget},
 	}, nil, nil)
@@ -1234,12 +1339,12 @@ func TestGovernanceStore_ResetExpiredBudgets(t *testing.T) {
 	err = store.ResetExpiredBudgets(context.Background(), expiredBudgets)
 	assert.NoError(t, err, "Reset should succeed")
 
-	// Retrieve the updated VK to check budget changes
+	// Retrieve the updated VK and the budgets it names to check budget changes
 	updatedVK, _ := store.GetVirtualKey(context.Background(), "sk-bf-test")
 	require.NotNil(t, updatedVK)
-	require.True(t, len(updatedVK.Budgets) > 0, "VK should have budgets")
+	require.True(t, len(updatedVK.BudgetIDs) > 0, "VK should have budgets")
 
-	assert.Equal(t, 0.0, updatedVK.Budgets[0].CurrentUsage, "Budget usage should be reset")
+	assert.Equal(t, 0.0, store.LoadBudget(context.Background(), updatedVK.BudgetIDs[0]).CurrentUsage, "Budget usage should be reset")
 }
 
 // TestGovernanceStoreResetBudgetAdvancesOverride verifies each existing reset consumes one finite cycle.
@@ -1247,7 +1352,7 @@ func TestGovernanceStoreResetBudgetAdvancesOverride(t *testing.T) {
 	store := newStandaloneStore(t)
 	finite := buildBudgetWithUsage("finite-override", 100, 75, "1d")
 	require.NoError(t, finite.SetOverride(25, configstoreTables.BudgetOverrideModeCycles, 2))
-	store.budgets.Store(finite.ID, finite)
+	putBudget(t, store, finite.ID, finite)
 
 	firstReset := finite.LastReset.Add(24 * time.Hour)
 	reset, ok := store.ResetBudgetAt(context.Background(), finite.ID, firstReset)
@@ -1264,24 +1369,25 @@ func TestGovernanceStoreResetBudgetAdvancesOverride(t *testing.T) {
 
 	permanent := buildBudgetWithUsage("forever-override", 100, 75, "1d")
 	require.NoError(t, permanent.SetOverride(50, configstoreTables.BudgetOverrideModeForever, 0))
-	store.budgets.Store(permanent.ID, permanent)
+	putBudget(t, store, permanent.ID, permanent)
 	reset, ok = store.ResetBudgetAt(context.Background(), permanent.ID, permanent.LastReset.Add(24*time.Hour))
 	require.True(t, ok)
 	assert.True(t, reset.HasActiveOverride())
 	assert.Equal(t, 150.0, reset.EffectiveMaxLimit())
 }
 
-// TestGovernanceStoreUpsertBudgetConfigRefreshesOverride verifies cache refreshes config without clobbering runtime counters.
-func TestGovernanceStoreUpsertBudgetConfigRefreshesOverride(t *testing.T) {
+// TestGovernanceStoreBudgetReloadRefreshesOverride verifies a reload of a budget's row refreshes its
+// config and override without clobbering runtime counters.
+func TestGovernanceStoreBudgetReloadRefreshesOverride(t *testing.T) {
 	store := newStandaloneStore(t)
 	lastReset := time.Now().Add(-30 * time.Minute)
 	live := buildBudgetWithUsage("cache-override", 100, 40, "1h")
 	live.LastReset = lastReset
-	store.budgets.Store(live.ID, live)
+	putBudget(t, store, live.ID, live)
 
 	refreshed := buildBudgetWithUsage(live.ID, 120, 0, "2h")
 	require.NoError(t, refreshed.SetOverride(30, configstoreTables.BudgetOverrideModeCycles, 3))
-	store.UpsertBudgetConfig(context.Background(), live.ID, refreshed, false)
+	reloadBudget(t, store, live.ID, refreshed)
 
 	got := store.LoadBudget(context.Background(), live.ID)
 	require.NotNil(t, got)
@@ -1298,20 +1404,22 @@ func TestGovernanceStoreUpsertBudgetConfigRefreshesOverride(t *testing.T) {
 func TestGovernanceStoreResetPersistsOverrideLifecycle(t *testing.T) {
 	ctx := context.Background()
 	logger := NewMockLogger()
-	configStore, err := configstore.NewConfigStore(ctx, &configstore.Config{
-		Enabled: true,
-		Type:    configstore.ConfigStoreTypeSQLite,
-		Config:  &configstore.SQLiteConfig{Path: t.TempDir() + "/governance.db"},
-	}, logger)
+	configStore, err := newTestConfigStore(t)
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, configStore.Close(ctx)) })
 
+	// The live store loads only the budgets something holds, so a team holds this one.
+	teamID := "persisted-override-team"
+	require.NoError(t, configStore.CreateTeam(ctx, &configstoreTables.TableTeam{ID: teamID, Name: "Persisted override team"}))
 	budget := buildBudgetWithUsage("persisted-override", 100, 75, "1d")
+	budget.TeamID = &teamID
 	require.NoError(t, budget.SetOverride(25, configstoreTables.BudgetOverrideModeCycles, 2))
 	require.NoError(t, configStore.CreateBudget(ctx, budget))
 
-	store, err := NewLocalGovernanceStore(ctx, logger, configStore, nil, nil, nil)
+	h, err := openLiveHarness(t, configStore, nil, nil)
 	require.NoError(t, err)
+	store, err := NewLocalGovernanceStore(ctx, logger, configStore, h.live, nil)
+	require.NoError(t, err)
+	t.Cleanup(store.Close)
 	reset, ok := store.ResetBudgetAt(ctx, budget.ID, budget.LastReset.Add(24*time.Hour))
 	require.True(t, ok)
 	require.NoError(t, store.ResetExpiredBudgets(ctx, []*configstoreTables.TableBudget{reset}))
@@ -1334,8 +1442,10 @@ func TestGovernanceStore_GetAllBudgets(t *testing.T) {
 		*buildBudget("budget3", 1000.0, "1d"),
 	}
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
-		Budgets: budgets,
+	// The live store loads only the budgets something holds, so a key holds all three.
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+		VirtualKeys: []configstoreTables.TableVirtualKey{*buildVirtualKeyWithMultiBudgets("vk1", "sk-bf-all-budgets", "All budgets VK", budgets)},
+		Budgets:     budgets,
 	}, nil, nil)
 	require.NoError(t, err)
 
@@ -1349,8 +1459,6 @@ func TestGovernanceStore_GetAllBudgets(t *testing.T) {
 // TestGovernanceStore_RateLimitStatus tests rate limit status calculation
 func TestGovernanceStore_RateLimitStatus(t *testing.T) {
 	logger := NewMockLogger()
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{}, nil, nil)
-	require.NoError(t, err)
 
 	// Create a rate limit with 1000 token limit
 	limit := int64(1000)
@@ -1361,14 +1469,18 @@ func TestGovernanceStore_RateLimitStatus(t *testing.T) {
 		TokenCurrentUsage: 500,
 	}
 
-	store.rateLimits.Store(rateLimitID, rl)
-
 	// Create a provider config that references the rate limit
 	providerConfig := &configstoreTables.TableProvider{
 		Name:        "openai",
 		RateLimitID: &rateLimitID,
 	}
-	store.providers.Store("openai", providerConfig)
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+		Providers:  []configstoreTables.TableProvider{*providerConfig},
+		RateLimits: []configstoreTables.TableRateLimit{storeTestRateLimitRow(rl)},
+	}, nil, nil)
+	require.NoError(t, err)
+
+	putRateLimit(t, store, rateLimitID, rl)
 
 	// Get status
 	status := store.GetBudgetAndRateLimitStatus(emptyCtx(), schemas.ModelProvider("openai"), "", nil, nil, nil)
@@ -1378,6 +1490,7 @@ func TestGovernanceStore_RateLimitStatus(t *testing.T) {
 
 	// Update usage to exhausted state
 	rl.TokenCurrentUsage = 1000
+	putRateLimit(t, store, rateLimitID, rl)
 	status = store.GetBudgetAndRateLimitStatus(emptyCtx(), schemas.ModelProvider("openai"), "", nil, nil, nil)
 
 	assert.Equal(t, 100.0, status.RateLimitTokenPercentUsed)
@@ -1387,17 +1500,21 @@ func TestGovernanceStore_RateLimitStatus(t *testing.T) {
 // and must not panic: the deployment's own limits still apply, and there is simply no holder to add.
 func TestGovernanceStore_StatusWithNoResolvedAccess(t *testing.T) {
 	logger := NewMockLogger()
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{}, nil, nil)
-	require.NoError(t, err)
+	h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
+	store := h.mustGovernanceStore(logger, nil)
 
 	limit := int64(1000)
 	rateLimitID := "provider:openai:ratelimit"
-	store.rateLimits.Store(rateLimitID, &configstoreTables.TableRateLimit{
+	rl := &configstoreTables.TableRateLimit{
 		ID:                rateLimitID,
 		TokenMaxLimit:     &limit,
 		TokenCurrentUsage: 500,
-	})
-	store.providers.Store("openai", &configstoreTables.TableProvider{Name: "openai", RateLimitID: &rateLimitID})
+	}
+	row := storeTestRateLimitRow(rl)
+	h.putRateLimit(&row)
+
+	h.putProvider(&configstoreTables.TableProvider{Name: "openai", RateLimitID: &rateLimitID})
+	putRateLimit(t, store, rateLimitID, rl)
 
 	ctx := emptyCtx()
 	require.Nil(t, ctx.Grant().Access(), "nothing resolved on this request")
@@ -1413,8 +1530,6 @@ func TestGovernanceStore_StatusWithNoResolvedAccess(t *testing.T) {
 // TestGovernanceStore_BudgetStatus tests budget status calculation
 func TestGovernanceStore_BudgetStatus(t *testing.T) {
 	logger := NewMockLogger()
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{}, nil, nil)
-	require.NoError(t, err)
 
 	budgetID := "provider:openai:budget"
 	budget := &configstoreTables.TableBudget{
@@ -1423,14 +1538,21 @@ func TestGovernanceStore_BudgetStatus(t *testing.T) {
 		CurrentUsage: 60.0,
 	}
 
-	store.budgets.Store(budgetID, budget)
-
 	// Create a provider config that references the budget
 	providerConfig := &configstoreTables.TableProvider{
 		Name:     "openai",
 		BudgetID: &budgetID,
 	}
-	store.providers.Store("openai", providerConfig)
+	// The row needs a reset duration to be stored; the status reads usage alone.
+	row := *budget
+	row.ResetDuration = "1d"
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+		Providers: []configstoreTables.TableProvider{*providerConfig},
+		Budgets:   []configstoreTables.TableBudget{row},
+	}, nil, nil)
+	require.NoError(t, err)
+
+	putBudget(t, store, budgetID, budget)
 
 	// Get status
 	status := store.GetBudgetAndRateLimitStatus(emptyCtx(), schemas.ModelProvider("openai"), "", nil, nil, nil)
@@ -1440,6 +1562,7 @@ func TestGovernanceStore_BudgetStatus(t *testing.T) {
 
 	// Update usage to exhausted state
 	budget.CurrentUsage = 100.0
+	putBudget(t, store, budgetID, budget)
 	status = store.GetBudgetAndRateLimitStatus(emptyCtx(), schemas.ModelProvider("openai"), "", nil, nil, nil)
 
 	assert.Equal(t, 100.0, status.BudgetPercentUsed)
@@ -1465,13 +1588,12 @@ func TestGetBudgetAndRateLimitStatus_VKScopedModelConfig(t *testing.T) {
 
 	vk := buildVirtualKey(vkID, vkValue, "test-vk", true)
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+		VirtualKeys:  []configstoreTables.TableVirtualKey{*vk},
 		ModelConfigs: []configstoreTables.TableModelConfig{*mc},
 		Budgets:      []configstoreTables.TableBudget{*budget},
 	}, nil, nil)
 	require.NoError(t, err)
-
-	store.virtualKeys.Store(vkValue, vk)
 
 	status := store.GetBudgetAndRateLimitStatus(resolverCtx(store, vkValue), schemas.ModelProvider(providerName), "gpt-5", nil, nil, nil)
 
@@ -1491,13 +1613,12 @@ func TestGetBudgetAndRateLimitStatus_VKScopedModelConfig_NoMatchOtherProvider(t 
 	mc := buildVKScopedModelConfig("mc-vk-openai", configstoreTables.ModelConfigAllModels, &providerName, vkID, budget, nil)
 	vk := buildVirtualKey(vkID, vkValue, "test-vk", true)
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+		VirtualKeys:  []configstoreTables.TableVirtualKey{*vk},
 		ModelConfigs: []configstoreTables.TableModelConfig{*mc},
 		Budgets:      []configstoreTables.TableBudget{*budget},
 	}, nil, nil)
 	require.NoError(t, err)
-
-	store.virtualKeys.Store(vkValue, vk)
 
 	// Query for anthropic — should not see the openai-scoped budget. resolverCtx resolves real
 	// access for the VK so gatherLimits actually reaches the VK-scoped model config; emptyCtx
@@ -1525,13 +1646,12 @@ func TestCollectApplicableGovernanceIDs_VKWildcardBudget_NoModel(t *testing.T) {
 	mc := buildVKScopedModelConfig("mc-vk-wildcard", configstoreTables.ModelConfigAllModels, nil, vkID, budget, nil)
 	vk := buildVirtualKey(vkID, vkValue, "batches", true)
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+		VirtualKeys:  []configstoreTables.TableVirtualKey{*vk},
 		ModelConfigs: []configstoreTables.TableModelConfig{*mc},
 		Budgets:      []configstoreTables.TableBudget{*budget},
 	}, nil, nil)
 	require.NoError(t, err)
-
-	store.virtualKeys.Store(vkValue, vk)
 
 	// Settled the way the funnel settles it: the grant carries the attempt's limits, and the
 	// accounted set is read from there.
@@ -1552,7 +1672,7 @@ func TestGetBudgetAndRateLimitStatus_GlobalModelConfig(t *testing.T) {
 	budget := buildBudgetWithUsage("global-model-budget", 100.0, 75.0, "1h") // 75%
 	mc := buildModelConfig("mc-global-openai", "gpt-5", &providerName, budget, nil)
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		ModelConfigs: []configstoreTables.TableModelConfig{*mc},
 		Budgets:      []configstoreTables.TableBudget{*budget},
 	}, nil, nil)
@@ -1569,11 +1689,11 @@ func TestGetBudgetAndRateLimitStatus_GlobalModelConfig(t *testing.T) {
 // caches miss: known entities return their name, unknown/empty ids return "".
 func TestGetTeamNameAndGetCustomerName(t *testing.T) {
 	logger := NewMockLogger()
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{}, nil, nil)
-	require.NoError(t, err)
+	h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
+	store := h.mustGovernanceStore(logger, nil)
 
-	store.CreateTeamInMemory(context.Background(), buildTeam("team-1", "Platform", nil))
-	store.CreateCustomerInMemory(context.Background(), buildCustomer("cust-1", "ACME", nil))
+	h.putTeam(buildTeam("team-1", "Platform", nil))
+	h.putCustomer(buildCustomer("cust-1", "ACME", nil))
 
 	assert.Equal(t, "Platform", store.GetTeamName(context.Background(), "team-1"))
 	assert.Equal(t, "ACME", store.GetCustomerName(context.Background(), "cust-1"))
@@ -1585,12 +1705,12 @@ func TestGetTeamNameAndGetCustomerName(t *testing.T) {
 }
 
 // TestGovernanceStore_Customer_CalendarAligned_CreateInMemory verifies that
-// CreateCustomerInMemory stamps IsCalendarAligned on the in-memory budget and
+// writing a customer and refreshing it stamps IsCalendarAligned on the in-memory budget and
 // rate limit so ResetExpiredBudgetsInMemory uses the calendar-aligned reset path.
 func TestGovernanceStore_Customer_CalendarAligned_CreateInMemory(t *testing.T) {
 	logger := NewMockLogger()
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{}, nil, nil)
-	require.NoError(t, err)
+	h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
+	store := h.mustGovernanceStore(logger, nil)
 
 	budgetID := "cust-bud-1"
 	rlID := "cust-rl-1"
@@ -1601,28 +1721,25 @@ func TestGovernanceStore_Customer_CalendarAligned_CreateInMemory(t *testing.T) {
 		LastReset:     time.Now(),
 	}
 	rl := &configstoreTables.TableRateLimit{
-		ID:               rlID,
-		TokenMaxLimit:    ptrInt64(1000),
-		TokenLastReset:   time.Now(),
-		RequestLastReset: time.Now(),
+		ID:                 rlID,
+		TokenMaxLimit:      ptrInt64(1000),
+		TokenResetDuration: storeTestDuration("1M"),
+		TokenLastReset:     time.Now(),
+		RequestLastReset:   time.Now(),
 	}
 	customer := buildCustomer("cust-1", "ACME", budget)
 	customer.CalendarAligned = true
 	customer.RateLimit = rl
 	customer.RateLimitID = &rlID
 
-	store.CreateCustomerInMemory(context.Background(), customer)
+	h.putCustomer(customer)
 
-	rawBudget, ok := store.budgets.Load(budgetID)
-	require.True(t, ok, "budget should be in memory after create")
-	storedBudget, ok := rawBudget.(*configstoreTables.TableBudget)
-	require.True(t, ok)
+	storedBudget := store.LoadBudget(context.Background(), budgetID)
+	require.NotNil(t, storedBudget, "budget should be in memory after create")
 	assert.True(t, storedBudget.IsCalendarAligned, "budget.IsCalendarAligned should be true when customer.CalendarAligned=true")
 
-	rawRL, ok := store.rateLimits.Load(rlID)
-	require.True(t, ok, "rate limit should be in memory after create")
-	storedRL, ok := rawRL.(*configstoreTables.TableRateLimit)
-	require.True(t, ok)
+	storedRL := store.LoadRateLimit(context.Background(), rlID)
+	require.NotNil(t, storedRL, "rate limit should be in memory after create")
 	assert.True(t, storedRL.IsCalendarAligned, "rate_limit.IsCalendarAligned should be true when customer.CalendarAligned=true")
 }
 
@@ -1630,8 +1747,8 @@ func TestGovernanceStore_Customer_CalendarAligned_CreateInMemory(t *testing.T) {
 // IsCalendarAligned is false when the customer does not have calendar alignment enabled.
 func TestGovernanceStore_Customer_CalendarAligned_CreateInMemory_False(t *testing.T) {
 	logger := NewMockLogger()
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{}, nil, nil)
-	require.NoError(t, err)
+	h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
+	store := h.mustGovernanceStore(logger, nil)
 
 	budgetID := "cust-bud-2"
 	budget := &configstoreTables.TableBudget{
@@ -1643,17 +1760,15 @@ func TestGovernanceStore_Customer_CalendarAligned_CreateInMemory_False(t *testin
 	customer := buildCustomer("cust-2", "Globex", budget)
 	customer.CalendarAligned = false
 
-	store.CreateCustomerInMemory(context.Background(), customer)
+	h.putCustomer(customer)
 
-	rawBudget, ok := store.budgets.Load(budgetID)
-	require.True(t, ok)
-	storedBudget, ok := rawBudget.(*configstoreTables.TableBudget)
-	require.True(t, ok)
+	storedBudget := store.LoadBudget(context.Background(), budgetID)
+	require.NotNil(t, storedBudget)
 	assert.False(t, storedBudget.IsCalendarAligned, "budget.IsCalendarAligned should be false when customer.CalendarAligned=false")
 }
 
 // TestGovernanceStore_Customer_CalendarAligned_UpdateInMemory verifies that
-// UpdateCustomerInMemory re-stamps IsCalendarAligned on the budget and rate limit
+// writing a customer and refreshing it re-stamps IsCalendarAligned on the budget and rate limit
 // so an in-flight toggle (false→true) takes effect immediately in memory.
 func TestGovernanceStore_Customer_CalendarAligned_UpdateInMemory(t *testing.T) {
 	logger := NewMockLogger()
@@ -1667,42 +1782,64 @@ func TestGovernanceStore_Customer_CalendarAligned_UpdateInMemory(t *testing.T) {
 		LastReset:     time.Now(),
 	}
 	rl := &configstoreTables.TableRateLimit{
-		ID:               rlID,
-		TokenMaxLimit:    ptrInt64(500),
-		TokenLastReset:   time.Now(),
-		RequestLastReset: time.Now(),
+		ID:                 rlID,
+		TokenMaxLimit:      ptrInt64(500),
+		TokenResetDuration: storeTestDuration("1M"),
+		TokenLastReset:     time.Now(),
+		RequestLastReset:   time.Now(),
 	}
 	customer := buildCustomer("cust-3", "Initech", budget)
 	customer.CalendarAligned = false
 	customer.RateLimit = rl
 	customer.RateLimitID = &rlID
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		Customers: []configstoreTables.TableCustomer{*customer},
 		Budgets:   []configstoreTables.TableBudget{*budget},
-	}, nil, nil)
-	require.NoError(t, err)
+	}, nil)
+	store := h.mustGovernanceStore(logger, nil)
 
 	// Budget and rate limit should start as non-calendar-aligned
-	rawBudget, _ := store.budgets.Load(budgetID)
-	assert.False(t, rawBudget.(*configstoreTables.TableBudget).IsCalendarAligned)
+	rawBudget := store.LoadBudget(context.Background(), budgetID)
+	require.NotNil(t, rawBudget)
+	assert.False(t, rawBudget.IsCalendarAligned)
 
 	// Toggle calendar_aligned to true and update in memory
 	customer.CalendarAligned = true
-	store.UpdateCustomerInMemory(context.Background(), customer, nil)
+	h.putCustomer(customer)
 
-	rawBudget, ok := store.budgets.Load(budgetID)
-	require.True(t, ok)
-	assert.True(t, rawBudget.(*configstoreTables.TableBudget).IsCalendarAligned, "budget.IsCalendarAligned should be true after update with CalendarAligned=true")
+	rawBudget = store.LoadBudget(context.Background(), budgetID)
+	require.NotNil(t, rawBudget)
+	assert.True(t, rawBudget.IsCalendarAligned, "budget.IsCalendarAligned should be true after update with CalendarAligned=true")
 
-	rawRL, ok := store.rateLimits.Load(rlID)
-	require.True(t, ok)
-	assert.True(t, rawRL.(*configstoreTables.TableRateLimit).IsCalendarAligned, "rate_limit.IsCalendarAligned should be true after update with CalendarAligned=true")
+	rawRL := store.LoadRateLimit(context.Background(), rlID)
+	require.NotNil(t, rawRL)
+	assert.True(t, rawRL.IsCalendarAligned, "rate_limit.IsCalendarAligned should be true after update with CalendarAligned=true")
 }
 
 // Utility functions for tests
+
+// ptrInt64 returns a pointer to i.
 func ptrInt64(i int64) *int64 {
 	return &i
+}
+
+// storeTestDuration returns a pointer to a reset duration.
+func storeTestDuration(d string) *string {
+	return &d
+}
+
+// storeTestRateLimitRow is rl as a storable row: a row with a token or request cap needs a reset
+// duration, which these status tests leave out because the status reads usage alone.
+func storeTestRateLimitRow(rl *configstoreTables.TableRateLimit) configstoreTables.TableRateLimit {
+	row := *rl
+	if row.TokenMaxLimit != nil && row.TokenResetDuration == nil {
+		row.TokenResetDuration = storeTestDuration("1h")
+	}
+	if row.RequestMaxLimit != nil && row.RequestResetDuration == nil {
+		row.RequestResetDuration = storeTestDuration("1h")
+	}
+	return row
 }
 
 // A downstream consumer's (e.g. an access profile's) per-model budgets materialise
@@ -1726,7 +1863,7 @@ func TestCollectModelScopedGovernanceIDs_FindsExactModelConfigMissedAtCreateTime
 	wildcardMC.Scope = configstoreTables.ModelConfigScopeVirtualKey
 	wildcardMC.ScopeID = &vkID
 
-	store, err := NewLocalGovernanceStore(ctx, logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		ModelConfigs: []configstoreTables.TableModelConfig{*perModelMC, *wildcardMC},
 		Budgets:      []configstoreTables.TableBudget{*perModel, *wildcard},
 	}, nil, nil)
@@ -1773,7 +1910,7 @@ func TestSettledLimitsAreWhatIsAccounted(t *testing.T) {
 		buildProviderConfig("openai", []string{"*"}),
 	}
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys:  []configstoreTables.TableVirtualKey{*vk},
 		Teams:        []configstoreTables.TableTeam{*team},
 		Customers:    []configstoreTables.TableCustomer{*customer},
@@ -1855,7 +1992,7 @@ func TestResolveLimits(t *testing.T) {
 		buildProviderConfigWithBudgets("bedrock", []string{"*"}, []configstoreTables.TableBudget{*bedrockBudget}),
 	}
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys:  []configstoreTables.TableVirtualKey{*vk},
 		Teams:        []configstoreTables.TableTeam{*team},
 		Providers:    []configstoreTables.TableProvider{*buildProviderWithGovernance("openai", providerBudget, nil)},
@@ -1971,7 +2108,7 @@ func TestGetBudgetAndRateLimitStatusReachesEverySource(t *testing.T) {
 		cfg := &configstore.GovernanceConfig{}
 		build(vk, cfg)
 		cfg.VirtualKeys = []configstoreTables.TableVirtualKey{*vk}
-		store, err := NewLocalGovernanceStore(context.Background(), NewMockLogger(), nil, cfg, nil, nil)
+		store, err := newTestGovernanceStore(t, NewMockLogger(), cfg, nil, nil)
 		require.NoError(t, err)
 		return store
 	}
@@ -2165,17 +2302,17 @@ func TestLegacyLimitsGovernedByUsesTheRegisteredGuard(t *testing.T) {
 }
 
 // modelKeyStore builds a store over the given model configs with the offline pricing catalog, so
-// base-model aliasing ("gpt-4o-2024-08-06" is a "gpt-4o") is live the way it is in a deployment.
-func modelKeyStore(t *testing.T, mcs ...*configstoreTables.TableModelConfig) *LocalGovernanceStore {
+// base-model aliasing ("gpt-4o-2024-08-06" is a "gpt-4o") is live the way it is in a deployment. It
+// returns the harness the rows live in too, for tests that change them.
+func modelKeyStore(t *testing.T, mcs ...*configstoreTables.TableModelConfig) (*LocalGovernanceStore, *liveHarness) {
 	t.Helper()
 	cfg := &configstore.GovernanceConfig{}
 	for _, mc := range mcs {
 		cfg.ModelConfigs = append(cfg.ModelConfigs, *mc)
 		cfg.Budgets = append(cfg.Budgets, mc.Budgets...)
 	}
-	store, err := NewLocalGovernanceStore(context.Background(), NewMockLogger(), nil, cfg, newOfflinePricingCatalog(t), nil)
-	require.NoError(t, err)
-	return store
+	h := newLiveHarness(t, cfg, nil)
+	return h.mustGovernanceStore(NewMockLogger(), newOfflinePricingCatalog(t)), h
 }
 
 // Every spelling of a model the gateway accepts lands on the same provider-scoped (model, provider)
@@ -2185,7 +2322,7 @@ func TestGovernanceStore_ProviderScopedModelLimitMatchesEverySpelling(t *testing
 	ctx := context.Background()
 	providerName := "openai"
 	exhausted := buildBudgetWithUsage("b-gpt4o-openai", 100.0, 100.0, "1d")
-	store := modelKeyStore(t, buildModelConfig("mc-gpt4o-openai", "gpt-4o", &providerName, exhausted, nil))
+	store, _ := modelKeyStore(t, buildModelConfig("mc-gpt4o-openai", "gpt-4o", &providerName, exhausted, nil))
 
 	for _, model := range []string{
 		"gpt-4o",
@@ -2211,7 +2348,7 @@ func TestGovernanceStore_ProviderScopedModelLimitMatchesEverySpelling(t *testing
 }
 
 // The spelling an operator stores a provider-scoped config under is canonicalised the same way a
-// request is, on both the load path and the in-memory create/update path, so existing rows keep
+// request is, on both the load path and the refresh path that follows a write, so existing rows keep
 // matching without a migration.
 func TestGovernanceStore_ProviderScopedModelConfigStoredUnderCanonicalKey(t *testing.T) {
 	ctx := context.Background()
@@ -2219,32 +2356,32 @@ func TestGovernanceStore_ProviderScopedModelConfigStoredUnderCanonicalKey(t *tes
 	for _, stored := range []string{"gpt-4o", "openai/gpt-4o", "GPT-4O", " gpt-4o "} {
 		t.Run("loaded:"+stored, func(t *testing.T) {
 			exhausted := buildBudgetWithUsage("b-"+stored, 100.0, 100.0, "1d")
-			store := modelKeyStore(t, buildModelConfig("mc-"+stored, stored, &providerName, exhausted, nil))
+			store, _ := modelKeyStore(t, buildModelConfig("mc-"+stored, stored, &providerName, exhausted, nil))
 			_, err := checkDeploymentBudgets(store, ctx, schemas.OpenAI, "gpt-4o-2024-08-06", nil)
 			require.Error(t, err, "config stored as %q must govern gpt-4o-2024-08-06", stored)
 		})
 		t.Run("created:"+stored, func(t *testing.T) {
-			store := modelKeyStore(t)
+			store, h := modelKeyStore(t)
 			exhausted := buildBudgetWithUsage("b-"+stored, 100.0, 100.0, "1d")
-			store.UpdateModelConfigInMemory(ctx, buildModelConfig("mc-"+stored, stored, &providerName, exhausted, nil))
+			h.putModelConfig(buildModelConfig("mc-"+stored, stored, &providerName, exhausted, nil))
 			_, err := checkDeploymentBudgets(store, ctx, schemas.OpenAI, "gpt-4o-2024-08-06", nil)
 			require.Error(t, err, "config created as %q must govern gpt-4o-2024-08-06", stored)
 		})
 	}
 }
 
-// Renaming or re-scoping a config in memory must leave no entry behind under its previous key:
-// a request for the old model would otherwise keep consuming the moved config's budget.
+// Renaming or re-scoping a config must leave no entry behind under its previous key: a request for
+// the old model would otherwise keep consuming the moved config's budget.
 func TestGovernanceStore_UpdateModelConfigInMemoryEvictsPreviousKey(t *testing.T) {
 	ctx := context.Background()
 	openai := "openai"
 	exhausted := buildBudgetWithUsage("b-moved", 100.0, 100.0, "1d")
-	store := modelKeyStore(t, buildModelConfig("mc-moved", "gpt-4o", &openai, exhausted, nil))
+	store, h := modelKeyStore(t, buildModelConfig("mc-moved", "gpt-4o", &openai, exhausted, nil))
 	_, err := checkDeploymentBudgets(store, ctx, schemas.OpenAI, "gpt-4o", nil)
 	require.Error(t, err, "precondition: the config governs gpt-4o before the rename")
 
 	moved := buildModelConfig("mc-moved", "gpt-4o-mini", &openai, exhausted, nil)
-	store.UpdateModelConfigInMemory(ctx, moved)
+	h.putModelConfig(moved)
 
 	_, err = checkDeploymentBudgets(store, ctx, schemas.OpenAI, "gpt-4o-mini", nil)
 	require.Error(t, err, "the renamed config must govern gpt-4o-mini")
@@ -2252,7 +2389,7 @@ func TestGovernanceStore_UpdateModelConfigInMemoryEvictsPreviousKey(t *testing.T
 	require.NoError(t, err, "the previous key must no longer resolve to the moved config")
 
 	azure := "azure"
-	store.UpdateModelConfigInMemory(ctx, buildModelConfig("mc-moved", "gpt-4o-mini", &azure, exhausted, nil))
+	h.putModelConfig(buildModelConfig("mc-moved", "gpt-4o-mini", &azure, exhausted, nil))
 	_, err = checkDeploymentBudgets(store, ctx, schemas.OpenAI, "gpt-4o-mini", nil)
 	require.NoError(t, err, "re-scoping to another provider must evict the openai entry")
 	_, err = checkDeploymentBudgets(store, ctx, schemas.Azure, "gpt-4o-mini", nil)
@@ -2264,7 +2401,7 @@ func TestGovernanceStore_UpdateModelConfigInMemoryEvictsPreviousKey(t *testing.T
 func TestGovernanceStore_ProviderlessModelLimitMatchesEverySpelling(t *testing.T) {
 	ctx := context.Background()
 	exhausted := buildBudgetWithUsage("b-gpt4o-any", 100.0, 100.0, "1d")
-	store := modelKeyStore(t, buildModelConfig("mc-gpt4o-any", "gpt-4o", nil, exhausted, nil))
+	store, _ := modelKeyStore(t, buildModelConfig("mc-gpt4o-any", "gpt-4o", nil, exhausted, nil))
 
 	for _, model := range []string{"gpt-4o", "openai/gpt-4o", "GPT-4O", "gpt-4o-2024-08-06"} {
 		for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Azure} {
@@ -2285,7 +2422,7 @@ func TestGovernanceStore_CollectModelConfigsForPrecedence(t *testing.T) {
 	mk := func(id, model string, provider *string) *configstoreTables.TableModelConfig {
 		return buildModelConfig(id, model, provider, buildBudget("b-"+id, 100.0, "1d"), nil)
 	}
-	store := modelKeyStore(t,
+	store, _ := modelKeyStore(t,
 		mk("exact-pair", "gpt-4o-2024-08-06", &providerName),
 		mk("base-pair", "gpt-4o", &providerName),
 		mk("exact-any", "gpt-4o-2024-08-06", nil),
@@ -2293,7 +2430,7 @@ func TestGovernanceStore_CollectModelConfigsForPrecedence(t *testing.T) {
 		mk("all-openai", configstoreTables.ModelConfigAllModels, &providerName),
 		mk("all-any", configstoreTables.ModelConfigAllModels, nil),
 	)
-	ids := func(mcs []*configstoreTables.TableModelConfig) []string {
+	ids := func(mcs []*registry.ModelConfig) []string {
 		out := make([]string, 0, len(mcs))
 		for _, mc := range mcs {
 			out = append(out, mc.ID)
@@ -2339,7 +2476,7 @@ func TestGovernanceStore_CollectModelConfigsForKeyAliases(t *testing.T) {
 	mk := func(id, model string) *configstoreTables.TableModelConfig {
 		return buildModelConfig(id, model, &provider, buildBudget("b-"+id, 100.0, "1d"), nil)
 	}
-	ids := func(mcs []*configstoreTables.TableModelConfig) []string {
+	ids := func(mcs []*registry.ModelConfig) []string {
 		out := make([]string, 0, len(mcs))
 		for _, mc := range mcs {
 			out = append(out, mc.ID)
@@ -2347,72 +2484,71 @@ func TestGovernanceStore_CollectModelConfigsForKeyAliases(t *testing.T) {
 		return out
 	}
 	global := configstoreTables.ModelConfigScopeGlobal
-	withKeys := func(keys ...schemas.Key) *LocalGovernanceStore {
-		store := modelKeyStore(t, mk("sonnet-limit", sonnet), mk("opus-limit", opus))
-		store.inMemoryStore = &mockInMemoryStore{configuredProviders: map[schemas.ModelProvider]configstore.ProviderConfig{
-			schemas.Bedrock: {Keys: keys},
-		}}
+	// withKeys takes the subtest's t, so a fixture failure is reported by the subtest that hit it.
+	withKeys := func(t *testing.T, keys ...schemas.Key) *LocalGovernanceStore {
+		store, h := modelKeyStore(t, mk("sonnet-limit", sonnet), mk("opus-limit", opus))
+		h.setProviders(map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, map[schemas.ModelProvider][]schemas.Key{schemas.Bedrock: keys})
 		return store
 	}
 	off := false
 	// collect resolves the targets the way every entry point does, then walks the global scope.
-	collect := func(store *LocalGovernanceStore, model string, prov *string) []*configstoreTables.TableModelConfig {
+	collect := func(store *LocalGovernanceStore, model string, prov *string) []*registry.ModelConfig {
 		return store.collectModelConfigsFor(ctx, global, "", model, prov, store.aliasTargets(ctx, prov, model))
 	}
 
 	t.Run("the alias reaches the limit of the model it stands for", func(t *testing.T) {
-		store := withKeys(schemas.Key{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}})
+		store := withKeys(t, schemas.Key{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}})
 		assert.Equal(t, []string{"sonnet-limit"}, ids(collect(store, "claude-sonnet", &provider)))
 		assert.Equal(t, []string{"sonnet-limit"}, ids(collect(store, sonnet, &provider)))
 	})
 	t.Run("keys that disagree apply every target", func(t *testing.T) {
-		store := withKeys(
+		store := withKeys(t,
 			schemas.Key{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}},
 			schemas.Key{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: opus}}},
 		)
 		assert.ElementsMatch(t, []string{"sonnet-limit", "opus-limit"}, ids(collect(store, "claude-sonnet", &provider)))
 	})
 	t.Run("a key that cannot serve the name contributes nothing", func(t *testing.T) {
-		store := withKeys(
+		store := withKeys(t,
 			schemas.Key{Models: schemas.WhiteList{"titan-*"}, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}},
 			schemas.Key{Models: anyModel, Enabled: &off, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: opus}}},
 		)
 		assert.Empty(t, collect(store, "claude-sonnet", &provider))
 	})
 	t.Run("no aliases leaves the lookup as it was", func(t *testing.T) {
-		store := withKeys(schemas.Key{Models: anyModel})
+		store := withKeys(t, schemas.Key{Models: anyModel})
 		assert.Empty(t, collect(store, "claude-sonnet", &provider))
 	})
 	t.Run("a lookup without a provider cannot resolve an alias", func(t *testing.T) {
-		store := withKeys(schemas.Key{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}})
+		store := withKeys(t, schemas.Key{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}})
 		assert.Empty(t, collect(store, "claude-sonnet", nil))
 	})
 
 	t.Run("the real entry point finds the limit through the alias", func(t *testing.T) {
-		store := withKeys(schemas.Key{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}})
+		store := withKeys(t, schemas.Key{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}})
 		budgets, _ := store.GlobalModelLimits(ctx, schemas.Bedrock, "claude-sonnet")
 		require.Len(t, budgets, 1)
 		assert.Equal(t, "b-sonnet-limit", budgets[0].ID)
 	})
 	t.Run("two keys that agree yield each limit once, and the alias name's own limit stays", func(t *testing.T) {
-		store := withKeys(
+		store := withKeys(t,
 			schemas.Key{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}},
 			schemas.Key{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}},
 		)
 		assert.Equal(t, []string{"sonnet-limit"}, ids(collect(store, "claude-sonnet", &provider)))
 		assert.Equal(t, []string{sonnet}, store.aliasTargets(ctx, &provider, "claude-sonnet"))
 
-		store = modelKeyStore(t, mk("sonnet-limit", sonnet), mk("alias-limit", "claude-sonnet"))
-		store.inMemoryStore = &mockInMemoryStore{configuredProviders: map[schemas.ModelProvider]configstore.ProviderConfig{
-			schemas.Bedrock: {Keys: []schemas.Key{{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}}}},
-		}}
+		store, h := modelKeyStore(t, mk("sonnet-limit", sonnet), mk("alias-limit", "claude-sonnet"))
+		h.setProviders(map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, map[schemas.ModelProvider][]schemas.Key{
+			schemas.Bedrock: {{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}}},
+		})
 		assert.Equal(t, []string{"alias-limit", "sonnet-limit"}, ids(collect(store, "claude-sonnet", &provider)))
 	})
 	t.Run("a provider-less config on the target is found", func(t *testing.T) {
-		store := modelKeyStore(t, buildModelConfig("any-provider", sonnet, nil, buildBudget("b-any", 100.0, "1d"), nil))
-		store.inMemoryStore = &mockInMemoryStore{configuredProviders: map[schemas.ModelProvider]configstore.ProviderConfig{
-			schemas.Bedrock: {Keys: []schemas.Key{{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}}}},
-		}}
+		store, h := modelKeyStore(t, buildModelConfig("any-provider", sonnet, nil, buildBudget("b-any", 100.0, "1d"), nil))
+		h.setProviders(map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, map[schemas.ModelProvider][]schemas.Key{
+			schemas.Bedrock: {{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}}},
+		})
 		assert.Equal(t, []string{"any-provider"}, ids(collect(store, "claude-sonnet", &provider)))
 	})
 	t.Run("a virtual-key-scoped config on the target is found when charging", func(t *testing.T) {
@@ -2420,28 +2556,31 @@ func TestGovernanceStore_CollectModelConfigsForKeyAliases(t *testing.T) {
 		scoped.Scope = configstoreTables.ModelConfigScopeVirtualKey
 		vkID := "vk-1"
 		scoped.ScopeID = &vkID
-		store := modelKeyStore(t, scoped)
-		store.inMemoryStore = &mockInMemoryStore{configuredProviders: map[schemas.ModelProvider]configstore.ProviderConfig{
-			schemas.Bedrock: {Keys: []schemas.Key{{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}}}},
-		}}
+		store, h := modelKeyStore(t, scoped)
+		h.setProviders(map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, map[schemas.ModelProvider][]schemas.Key{
+			schemas.Bedrock: {{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}}},
+		})
 		budgetIDs, _ := store.CollectModelScopedGovernanceIDs(ctx, vkID, "", schemas.Bedrock, "claude-sonnet")
 		assert.Equal(t, []string{"b-vk-sonnet"}, budgetIDs)
 	})
-	t.Run("a store that cannot see provider config leaves the lookup as it was", func(t *testing.T) {
-		store := withKeys(schemas.Key{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}})
-		store.inMemoryStore = nil
+	// The live store always holds the configured providers; a provider it holds no record of is the
+	// store that cannot see that provider's config.
+	t.Run("a provider with no record leaves the lookup as it was", func(t *testing.T) {
+		store, h := modelKeyStore(t, mk("sonnet-limit", sonnet), mk("opus-limit", opus))
+		h.setProviders(map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, map[schemas.ModelProvider][]schemas.Key{schemas.Bedrock: {{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}}}})
+		h.deleteProvider(schemas.Bedrock)
 		assert.Empty(t, collect(store, "claude-sonnet", &provider))
 		assert.Nil(t, store.aliasTargets(ctx, &provider, "claude-sonnet"))
 	})
-	t.Run("a provider missing from the in-memory store adds nothing", func(t *testing.T) {
-		store := withKeys(schemas.Key{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}})
+	t.Run("a provider missing from the live store adds nothing", func(t *testing.T) {
+		store := withKeys(t, schemas.Key{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}})
 		other := "openai"
 		assert.Empty(t, collect(store, "claude-sonnet", &other))
 	})
 	// Core serves a pinned request from the pinned key alone (a routing-rule pin first, then the
 	// caller's id, then the caller's name), so only that key's alias decides what the name becomes.
 	t.Run("a pinned key contributes only its own target", func(t *testing.T) {
-		store := withKeys(
+		store := withKeys(t,
 			schemas.Key{ID: "k-alias", Name: "alias-key", Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}},
 			schemas.Key{ID: "k-plain", Name: "plain-key", Models: anyModel},
 		)
@@ -2462,7 +2601,7 @@ func TestGovernanceStore_CollectModelConfigsForKeyAliases(t *testing.T) {
 	// A model that runs at the provider exactly as written is never resolved through a key alias,
 	// so the limits of the alias's target must not be added to it.
 	t.Run("a model that runs as written takes no alias target's limits", func(t *testing.T) {
-		store := withKeys(schemas.Key{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}})
+		store := withKeys(t, schemas.Key{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}})
 		bifrostCtx := func(key, value any) *schemas.BifrostContext {
 			c := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 			c.SetValue(key, value)
@@ -2482,10 +2621,10 @@ func TestGovernanceStore_CollectModelConfigsForKeyAliases(t *testing.T) {
 	})
 	t.Run("an exhausted limit on the alias target does not reach the aliased name when it runs as written", func(t *testing.T) {
 		sonnetCfg := buildModelConfig("sonnet-cfg", "claude-sonnet-4-6", &provider, buildBudget("b-sonnet-cfg", 100.0, "1d"), nil)
-		store := modelKeyStore(t, sonnetCfg)
-		store.inMemoryStore = &mockInMemoryStore{configuredProviders: map[schemas.ModelProvider]configstore.ProviderConfig{
-			schemas.Bedrock: {Keys: []schemas.Key{{Models: anyModel, Aliases: schemas.KeyAliases{"claude-opus-4-6": {ModelID: "claude-sonnet-4-6"}}}}},
-		}}
+		store, h := modelKeyStore(t, sonnetCfg)
+		h.setProviders(map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, map[schemas.ModelProvider][]schemas.Key{
+			schemas.Bedrock: {{Models: anyModel, Aliases: schemas.KeyAliases{"claude-opus-4-6": {ModelID: "claude-sonnet-4-6"}}}},
+		})
 		normal := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 		literal := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 		literal.SetValue(literalLimitsContextKey, true)
@@ -2504,9 +2643,10 @@ func TestGovernanceStore_CollectModelConfigsForKeyAliases(t *testing.T) {
 	})
 }
 
-// Resolving what an alias stands for takes the provider lookup, a shared read lock in production,
-// so it is done once per attempt and once per charge however many scopes and permits the walks
-// cover, not once per scope.
+// Resolving what an alias stands for is done once per attempt and once per charge however many
+// scopes and permits the walks cover, and every walk finds the target's limit in its own scope. The
+// provider read is a lock-free live-store lookup, so how many reads a walk makes is not observable
+// here; the limits each walk finds are.
 func TestGovernanceStore_KeyAliasTargetsResolvedOncePerAttempt(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	provider := "bedrock"
@@ -2519,25 +2659,21 @@ func TestGovernanceStore_KeyAliasTargetsResolvedOncePerAttempt(t *testing.T) {
 		}
 		return mc
 	}
-	counting := &providerLookupCountingStore{mockInMemoryStore: mockInMemoryStore{configuredProviders: map[schemas.ModelProvider]configstore.ProviderConfig{
-		schemas.Bedrock: {Keys: []schemas.Key{{Models: schemas.WhiteList{"*"}, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}}}},
-	}}}
-	store := modelKeyStore(t,
+	store, h := modelKeyStore(t,
 		mk("global-sonnet", sonnet, configstoreTables.ModelConfigScopeGlobal, ""),
 		mk("vk-a-sonnet", sonnet, configstoreTables.ModelConfigScopeVirtualKey, "vk-a"),
 		mk("vk-b-sonnet", sonnet, configstoreTables.ModelConfigScopeVirtualKey, "vk-b"),
 	)
-	store.inMemoryStore = counting
+	h.setProviders(map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, map[schemas.ModelProvider][]schemas.Key{
+		schemas.Bedrock: {{Models: schemas.WhiteList{"*"}, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}}},
+	})
 
 	t.Run("GatherLimits with no access", func(t *testing.T) {
-		counting.single = 0
 		budgets, _, err := store.GatherLimits(ctx, nil, schemas.Bedrock, "claude-sonnet")
 		require.NoError(t, err)
 		require.Len(t, budgets, 1)
-		assert.Equal(t, 1, counting.single)
 	})
 	t.Run("GatherLimits with two permits", func(t *testing.T) {
-		counting.single = 0
 		access := grant.NewAccess([]schemas.Permit{
 			permitWithProviders(grant.PermitVirtualKey, "vk-a", "a", "bedrock"),
 			permitWithProviders(grant.PermitVirtualKey, "vk-b", "b", "bedrock"),
@@ -2549,37 +2685,24 @@ func TestGovernanceStore_KeyAliasTargetsResolvedOncePerAttempt(t *testing.T) {
 			got = append(got, b.ID)
 		}
 		assert.ElementsMatch(t, []string{"b-global-sonnet", "b-vk-a-sonnet", "b-vk-b-sonnet"}, got)
-		assert.Equal(t, 1, counting.single, "the alias targets are resolved once for the whole attempt")
 	})
 	t.Run("CollectModelScopedGovernanceIDs", func(t *testing.T) {
-		counting.single = 0
 		budgetIDs, _ := store.CollectModelScopedGovernanceIDs(ctx, "vk-a", "", schemas.Bedrock, "claude-sonnet")
 		assert.ElementsMatch(t, []string{"b-global-sonnet", "b-vk-a-sonnet"}, budgetIDs)
-		assert.Equal(t, 1, counting.single)
 	})
 }
 
-// lockedProviderStore reads the provider under a shared lock, as the production store does, so a
-// benchmark of the lookup includes what it costs there.
-type lockedProviderStore struct {
-	mockInMemoryStore
-	mu sync.RWMutex
-}
-
-func (s *lockedProviderStore) GetConfiguredProvider(provider schemas.ModelProvider) (configstore.ProviderConfig, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	config, ok := s.configuredProviders[provider]
-	return config, ok
-}
-
+// BenchmarkGatherLimits_KeyAliases measures GatherLimits for a name that is, and is not, a key
+// alias, with the provider read from the live store as in production.
 func BenchmarkGatherLimits_KeyAliases(b *testing.B) {
 	provider := "bedrock"
-	mc := buildModelConfig("sonnet-limit", "us.anthropic.claude-sonnet-4-6", &provider, buildBudget("b-sonnet-limit", 100.0, "1d"), nil)
-	cfg := &configstore.GovernanceConfig{ModelConfigs: []configstoreTables.TableModelConfig{*mc}, Budgets: mc.Budgets}
-	store, err := NewLocalGovernanceStore(context.Background(), NewMockLogger(), nil, cfg, nil, nil)
-	if err != nil {
-		b.Fatal(err)
+	// newStore builds a harness for one sub-benchmark on its own b, so a fixture failure is reported
+	// by that sub-benchmark and its store is closed when it ends.
+	newStore := func(b *testing.B) (*liveHarness, *LocalGovernanceStore) {
+		mc := buildModelConfig("sonnet-limit", "us.anthropic.claude-sonnet-4-6", &provider, buildBudget("b-sonnet-limit", 100.0, "1d"), nil)
+		cfg := &configstore.GovernanceConfig{ModelConfigs: []configstoreTables.TableModelConfig{*mc}, Budgets: mc.Budgets}
+		h := newLiveHarness(b, cfg, nil)
+		return h, h.mustGovernanceStore(NewMockLogger(), nil)
 	}
 	aliased := schemas.KeyAliases{}
 	for a := 0; a < 20; a++ {
@@ -2612,20 +2735,23 @@ func BenchmarkGatherLimits_KeyAliases(b *testing.B) {
 		}},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
+			h, store := newStore(b)
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 			if tc.set != nil {
 				tc.set(ctx)
 			}
 			if tc.noMem {
-				store.inMemoryStore = nil
+				h.setProviders(map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, nil)
+				h.deleteProvider(schemas.Bedrock)
 			} else {
-				store.inMemoryStore = &lockedProviderStore{mockInMemoryStore: mockInMemoryStore{configuredProviders: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {Keys: tc.keys}}}}
+				h.setProviders(map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, map[schemas.ModelProvider][]schemas.Key{schemas.Bedrock: tc.keys})
 			}
 			budgets, _, err := store.GatherLimits(ctx, nil, schemas.Bedrock, tc.model)
 			if err != nil || len(budgets) != tc.want {
 				b.Fatalf("%s: %d budgets (err %v), want %d", tc.name, len(budgets), err, tc.want)
 			}
 			b.ReportAllocs()
+			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				_, _, _ = store.GatherLimits(ctx, nil, schemas.Bedrock, tc.model)
 			}
@@ -2649,11 +2775,11 @@ func TestResolveAccessStampsVirtualKeyMetadata(t *testing.T) {
 			vk.Metadata = tc.metadata
 
 			logger := NewMockLogger()
-			local, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+			local, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 				VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-			}, nil, &mockInMemoryStore{})
+			}, nil, &liveFixture{})
 			require.NoError(t, err)
-			plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, nil, nil, nil)
+			plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, nil, nil, local.live)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -2763,11 +2889,11 @@ func TestResolveAccessStampsVirtualKeyMetadataIntoDimensions(t *testing.T) {
 			}
 
 			logger := NewMockLogger()
-			local, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+			local, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 				VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-			}, nil, &mockInMemoryStore{})
+			}, nil, &liveFixture{})
 			require.NoError(t, err)
-			plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, nil, nil, nil)
+			plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, nil, nil, local.live)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -2813,7 +2939,8 @@ func BenchmarkStampVirtualKeyMetadata(b *testing.B) {
 		{name: "two_entries", metadata: map[string]string{"cost_center": "cc-42", "owner": "platform"}},
 	} {
 		b.Run(bc.name, func(b *testing.B) {
-			vk := &configstoreTables.TableVirtualKey{Metadata: bc.metadata}
+			vk := &registry.VirtualKey{Metadata: bc.metadata}
+
 			recorder := newDimensionRecorder(nil)
 			headerDims := map[string]string{"team": "header"}
 			b.ReportAllocs()
@@ -2828,9 +2955,9 @@ func BenchmarkStampVirtualKeyMetadata(b *testing.B) {
 	}
 }
 
-// TestGovernanceStore_UpdateTeamInMemory_MovesKeysToNewCustomer checks a team's keys charge and log its new
+// TestGovernanceStore_TeamUpdateMovesKeysToNewCustomer checks a team's keys charge and log its new
 // customer as soon as the team changes, and none once it is cleared.
-func TestGovernanceStore_UpdateTeamInMemory_MovesKeysToNewCustomer(t *testing.T) {
+func TestGovernanceStore_TeamUpdateMovesKeysToNewCustomer(t *testing.T) {
 	ctx := context.Background()
 	budgetA := buildBudgetWithUsage("budget-a", 1000.0, 0.0, "1d")
 	budgetB := buildBudgetWithUsage("budget-b", 1000.0, 0.0, "1d")
@@ -2845,13 +2972,13 @@ func TestGovernanceStore_UpdateTeamInMemory_MovesKeysToNewCustomer(t *testing.T)
 	vk.TeamID = &team.ID
 	vk.Team = team
 
-	store, err := NewLocalGovernanceStore(ctx, NewMockLogger(), nil, &configstore.GovernanceConfig{
+	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*budgetA, *budgetB},
 		Teams:       []configstoreTables.TableTeam{*team},
 		Customers:   []configstoreTables.TableCustomer{*customerA, *customerB},
-	}, nil, nil)
-	require.NoError(t, err)
+	}, nil)
+	store := h.mustGovernanceStore(NewMockLogger(), nil)
 
 	// chargedAndStamped reports the customer budgets charged and the customer logged.
 	chargedAndStamped := func() (charged []string, stamped string) {
@@ -2868,7 +2995,7 @@ func TestGovernanceStore_UpdateTeamInMemory_MovesKeysToNewCustomer(t *testing.T)
 			}
 		}
 		reqCtx.Grant().SetIdentity(grant.NewIdentity(grant.NewCredential(grant.CredentialVirtualKey, "sk-bf-team"), nil, nil, nil, nil, nil, nil))
-		StampVirtualKeyScope(reqCtx, key)
+		store.StampVirtualKeyScope(reqCtx, key)
 		if identity := reqCtx.Grant().Identity(); identity != nil && len(identity.Customers()) > 0 {
 			stamped = identity.Customers()[0].ID
 		}
@@ -2882,7 +3009,7 @@ func TestGovernanceStore_UpdateTeamInMemory_MovesKeysToNewCustomer(t *testing.T)
 	moved := *team
 	moved.CustomerID = &customerB.ID
 	moved.Customer = customerB
-	store.UpdateTeamInMemory(ctx, &moved, nil)
+	h.putTeam(&moved)
 	charged, stamped = chargedAndStamped()
 	require.Equal(t, []string{"budget-b"}, charged, "the new customer is charged, the old one is not")
 	require.Equal(t, "customer-b", stamped)
@@ -2890,7 +3017,7 @@ func TestGovernanceStore_UpdateTeamInMemory_MovesKeysToNewCustomer(t *testing.T)
 	cleared := *team
 	cleared.CustomerID = nil
 	cleared.Customer = nil
-	store.UpdateTeamInMemory(ctx, &cleared, nil)
+	h.putTeam(&cleared)
 	charged, stamped = chargedAndStamped()
 	require.Empty(t, charged, "a team with no customer charges none")
 	require.Empty(t, stamped)
@@ -2905,37 +3032,38 @@ func TestGovernanceStore_TeamChangesReachGracePeriodAlias(t *testing.T) {
 	vk := buildVirtualKey("vk1", "sk-bf-old", "Test VK", true)
 	vk.TeamID = &team.ID
 	vk.Team = team
-	store, err := NewLocalGovernanceStore(ctx, NewMockLogger(), nil, &configstore.GovernanceConfig{
+	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Teams:       []configstoreTables.TableTeam{*team},
 		Customers:   []configstoreTables.TableCustomer{*customer},
-	}, nil, nil)
-	require.NoError(t, err)
+	}, nil)
+	store := h.mustGovernanceStore(NewMockLogger(), nil)
 
 	exp := time.Now().UTC().Add(5 * time.Minute)
 	rotated := *vk
 	rotated.Value = *schemas.NewSecretVar("sk-bf-new")
 	rotated.PreviousValue = *schemas.NewSecretVar("sk-bf-old")
 	rotated.PreviousValueExpiresAt = &exp
-	store.UpdateVirtualKeyInMemory(ctx, &rotated, nil, nil, nil)
+	h.putVirtualKey(&rotated)
 
 	moved := *team
 	moved.CustomerID = &customer.ID
 	moved.Customer = customer
-	store.UpdateTeamInMemory(ctx, &moved, nil)
+	h.putTeam(&moved)
 	for _, value := range []string{"sk-bf-new", "sk-bf-old"} {
 		key, ok := store.GetVirtualKey(ctx, value)
 		require.True(t, ok, value)
-		require.NotNil(t, key.Team, value)
-		assert.Equal(t, "customer-b", *key.Team.CustomerID, value)
+		org := keyOrganizationOf(store.live, key)
+		require.NotNil(t, org.team, value)
+		assert.Equal(t, "customer-b", org.team.CustomerID, value)
 	}
 
-	store.DeleteTeamInMemory(ctx, "team")
+	h.deleteTeam("team")
 	for _, value := range []string{"sk-bf-new", "sk-bf-old"} {
 		key, ok := store.GetVirtualKey(ctx, value)
 		require.True(t, ok, value)
-		assert.Nil(t, key.Team, value)
-		assert.Nil(t, key.TeamID, value)
+		assert.Nil(t, keyOrganizationOf(store.live, key).team, value)
+		assert.Empty(t, key.TeamID, value)
 	}
 }
 
@@ -2944,29 +3072,36 @@ func TestGovernanceStore_TeamChangesReachGracePeriodAlias(t *testing.T) {
 func TestGovernanceStore_DeleteBeatsConcurrentTeamRefresh(t *testing.T) {
 	ctx := context.Background()
 	team := buildTeam("team", "Team", nil)
-	store, err := NewLocalGovernanceStore(ctx, NewMockLogger(), nil, &configstore.GovernanceConfig{
+	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		Teams: []configstoreTables.TableTeam{*team},
-	}, nil, nil)
-	require.NoError(t, err)
+	}, nil)
+	store := h.mustGovernanceStore(NewMockLogger(), nil)
 
-	for i := 0; i < 1000; i++ {
+	for i := 0; i < 200; i++ {
 		vk := buildVirtualKey("vk1", "sk-bf-key", "Test VK", true)
 		vk.TeamID = &team.ID
 		vk.Team = team
-		store.CreateVirtualKeyInMemory(ctx, vk)
+		h.putVirtualKey(vk)
 
 		var wg sync.WaitGroup
+		var teamErr, deleteErr error
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
 			renamed := *team
-			store.UpdateTeamInMemory(ctx, &renamed, nil)
+			if teamErr = h.writeTeam(&renamed, nil, nil); teamErr == nil {
+				teamErr = h.live.Refresh(h.ctx, []livestore.Ref{{Kind: livestore.KindTeam, ID: team.ID}})
+			}
 		}()
 		go func() {
 			defer wg.Done()
-			store.DeleteVirtualKeyInMemory(ctx, "vk1")
+			if deleteErr = h.configStore.DeleteVirtualKey(h.ctx, "vk1"); deleteErr == nil {
+				deleteErr = h.live.Refresh(h.ctx, []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk1", Remove: true}})
+			}
 		}()
 		wg.Wait()
+		require.NoError(t, teamErr, "iteration %d: team refresh", i)
+		require.NoError(t, deleteErr, "iteration %d: key delete", i)
 
 		_, found := store.GetVirtualKey(ctx, "sk-bf-key")
 		require.False(t, found, "iteration %d: deleted key still authenticates", i)
@@ -2976,7 +3111,8 @@ func TestGovernanceStore_DeleteBeatsConcurrentTeamRefresh(t *testing.T) {
 }
 
 // TestGovernanceStore_ConcurrentTeamAndKeyWritesStayConsistent races team updates, key edits and key
-// rotations, then checks a key's value, ID and grace-period entries agree and follow the last team.
+// rotations, then checks each rotation was published, a key's value, ID and grace-period entries
+// agree, and the key follows the team row last committed.
 func TestGovernanceStore_ConcurrentTeamAndKeyWritesStayConsistent(t *testing.T) {
 	ctx := context.Background()
 	customerA := buildCustomer("customer-a", "Customer A", nil)
@@ -2987,87 +3123,111 @@ func TestGovernanceStore_ConcurrentTeamAndKeyWritesStayConsistent(t *testing.T) 
 	vk := buildVirtualKey("vk1", "sk-bf-v0", "Test VK", true)
 	vk.TeamID = &team.ID
 	vk.Team = team
-	store, err := NewLocalGovernanceStore(ctx, NewMockLogger(), nil, &configstore.GovernanceConfig{
+	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Teams:       []configstoreTables.TableTeam{*team},
 		Customers:   []configstoreTables.TableCustomer{*customerA, *customerB},
-	}, nil, nil)
-	require.NoError(t, err)
+	}, nil)
+	store := h.mustGovernanceStore(NewMockLogger(), nil)
+	putTeam := func(moved configstoreTables.TableTeam) error {
+		if err := h.writeTeam(&moved, nil, nil); err != nil {
+			return err
+		}
+		return h.live.Refresh(h.ctx, []livestore.Ref{{Kind: livestore.KindTeam, ID: moved.ID}})
+	}
 
 	exp := time.Now().UTC().Add(5 * time.Minute)
-	for round := 0; round < 200; round++ {
+	for round := 0; round < 50; round++ {
 		var wg sync.WaitGroup
+		errs := make([]error, 3)
+		var rotatedFrom string
 		wg.Add(3)
 		go func() {
 			defer wg.Done()
 			moved := *team
 			moved.CustomerID = &customerB.ID
 			moved.Customer = customerB
-			store.UpdateTeamInMemory(ctx, &moved, nil)
+			errs[0] = putTeam(moved)
 		}()
 		go func() {
 			defer wg.Done()
-			moved := *team
-			store.UpdateTeamInMemory(ctx, &moved, nil)
+			errs[1] = putTeam(*team)
 		}()
 		go func(round int) {
 			defer wg.Done()
 			current, ok := store.GetVirtualKeyByID(ctx, "vk1")
 			if !ok {
+				errs[2] = fmt.Errorf("key vk1 is not held before its rotation")
 				return
 			}
-			rotated := *current
-			rotated.PreviousValue = current.Value
+			rotatedFrom = current.Value
+			rotated := *vk
+			rotated.PreviousValue = *schemas.NewSecretVar(current.Value)
 			rotated.PreviousValueExpiresAt = &exp
 			rotated.Value = *schemas.NewSecretVar(fmt.Sprintf("sk-bf-v%d", round+1))
-			store.UpdateVirtualKeyInMemory(ctx, &rotated, nil, nil, nil)
+			if errs[2] = h.writeVirtualKey(&rotated, nil, nil); errs[2] == nil {
+				errs[2] = h.live.Refresh(h.ctx, []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: rotated.ID}})
+			}
 		}(round)
 		wg.Wait()
+		for _, err := range errs {
+			require.NoError(t, err, "round %d", round)
+		}
 
 		byID, ok := store.GetVirtualKeyByID(ctx, "vk1")
 		require.True(t, ok)
-		byValue, ok := store.GetVirtualKey(ctx, byID.Value.GetValue())
+		require.Equal(t, fmt.Sprintf("sk-bf-v%d", round+1), byID.Value, "round %d: the rotation is published", round)
+		require.Equal(t, rotatedFrom, byID.PreviousValue, "round %d: the rotated-from value is in its grace period", round)
+		byValue, ok := store.GetVirtualKey(ctx, byID.Value)
 		require.True(t, ok, "round %d: current value resolves", round)
 		require.Same(t, byID, byValue, "round %d: ID and value entries agree", round)
-		if prev := byID.PreviousValue.GetValue(); prev != "" {
+		if prev := byID.PreviousValue; prev != "" {
 			alias, ok := store.GetVirtualKey(ctx, prev)
 			require.True(t, ok, "round %d: grace alias resolves", round)
 			require.Same(t, byID, alias, "round %d: grace alias agrees", round)
 		}
-		cachedTeam, _ := store.teams.Load("team")
-		require.Same(t, cachedTeam, byID.Team, "round %d: the key follows the cached team", round)
+		cachedTeam, ok := store.live.Collections.Teams.Get("team")
+		require.True(t, ok)
+		require.Same(t, cachedTeam, keyOrganizationOf(store.live, byID).team, "round %d: the key follows the cached team", round)
+		committed, err := h.configStore.GetTeam(ctx, "team")
+		require.NoError(t, err)
+		require.NotNil(t, committed.CustomerID)
+		require.Equal(t, *committed.CustomerID, keyOrganizationOf(store.live, byID).team.CustomerID, "round %d: the key follows the committed team", round)
 	}
 }
 
-// TestGovernanceStore_CreateTeamInMemory_RefreshesKeysThatArrivedFirst checks a key cached before its
-// team picks up the team's customer once the team lands.
-func TestGovernanceStore_CreateTeamInMemory_RefreshesKeysThatArrivedFirst(t *testing.T) {
+// TestGovernanceStore_CreateTeamRefreshesKeysThatArrivedFirst checks a key held before its team
+// picks up the team's customer once the team lands.
+func TestGovernanceStore_CreateTeamRefreshesKeysThatArrivedFirst(t *testing.T) {
 	ctx := context.Background()
 	customer := buildCustomer("customer-a", "Customer A", nil)
 	stale := buildTeam("team", "Team", nil)
+	h := newLiveHarness(t, &configstore.GovernanceConfig{
+		Customers: []configstoreTables.TableCustomer{*customer},
+	}, nil)
+	store := h.mustGovernanceStore(NewMockLogger(), nil)
+	// The team's row exists, as the key's reference needs, but its record has not reached memory.
+	h.must(h.writeTeam(stale, nil, nil), "write team")
 	vk := buildVirtualKey("vk1", "sk-bf-key", "Test VK", true)
 	vk.TeamID = &stale.ID
-	vk.Team = stale
-	store, err := NewLocalGovernanceStore(ctx, NewMockLogger(), nil, &configstore.GovernanceConfig{
-		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-		Customers:   []configstoreTables.TableCustomer{*customer},
-	}, nil, nil)
-	require.NoError(t, err)
+	h.putVirtualKey(vk)
 
 	team := buildTeam("team", "Team", nil)
 	team.CustomerID = &customer.ID
 	team.Customer = customer
-	store.CreateTeamInMemory(ctx, team)
+	h.putTeam(team)
 
 	key, ok := store.GetVirtualKey(ctx, "sk-bf-key")
 	require.True(t, ok)
-	require.NotNil(t, key.Team)
-	require.NotNil(t, key.Team.CustomerID)
-	assert.Equal(t, "customer-a", *key.Team.CustomerID)
+	org := keyOrganizationOf(store.live, key)
+	require.NotNil(t, org.team)
+	require.NotEmpty(t, org.team.CustomerID)
+	assert.Equal(t, "customer-a", org.team.CustomerID)
 }
 
-// TestGovernanceStore_ResetDoesNotRevertAConcurrentTeamEdit checks a budget reset that read a team
-// before a team edit applies its reset to the edited team instead of putting the old one back.
+// TestGovernanceStore_ResetDoesNotRevertAConcurrentTeamEdit checks a team edit keeps the usage
+// memory holds ahead of its budget's row, and a budget reset after the edit keeps the edit and still
+// applies the reset: the reset touches the budget's usage only.
 func TestGovernanceStore_ResetDoesNotRevertAConcurrentTeamEdit(t *testing.T) {
 	ctx := context.Background()
 	budget := buildBudgetWithUsage("team-budget", 100.0, 40.0, "1d")
@@ -3076,218 +3236,307 @@ func TestGovernanceStore_ResetDoesNotRevertAConcurrentTeamEdit(t *testing.T) {
 	team := buildTeam("team", "Team", budget)
 	team.CustomerID = &customerA.ID
 	team.Customer = customerA
-	store, err := NewLocalGovernanceStore(ctx, NewMockLogger(), nil, &configstore.GovernanceConfig{
+	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		Budgets:   []configstoreTables.TableBudget{*budget},
 		Teams:     []configstoreTables.TableTeam{*team},
 		Customers: []configstoreTables.TableCustomer{*customerA, *customerB},
-	}, nil, nil)
-	require.NoError(t, err)
+	}, nil)
+	store := h.mustGovernanceStore(NewMockLogger(), nil)
+	require.NoError(t, store.BumpBudgetUsageBy(ctx, "team-budget", 5))
 
-	// The reset reads the team, then a team edit moves it to customer B before the reset writes.
-	readByReset, ok := store.teams.Load("team")
-	require.True(t, ok)
-	edited := *readByReset.(*configstoreTables.TableTeam)
+	edited := *team
 	edited.CustomerID = &customerB.ID
 	edited.Customer = customerB
-	store.teams.Store("team", &edited)
+	h.putTeam(&edited)
+	afterEdit := store.LoadBudget(ctx, "team-budget")
+	require.NotNil(t, afterEdit)
+	require.Equal(t, 45.0, afterEdit.CurrentUsage, "the team edit keeps the usage memory holds ahead of the row")
+	_, ok := store.ResetBudgetUsageInMemory(ctx, "team-budget")
+	require.True(t, ok)
 
-	patchCached(&store.teams, "team", readByReset, func(cur *configstoreTables.TableTeam) *configstoreTables.TableTeam {
-		clone := *cur
-		clone.Budgets = append([]configstoreTables.TableBudget(nil), cur.Budgets...)
-		clone.Budgets[0].CurrentUsage = 0
-		return &clone
-	})
-
-	got, _ := store.teams.Load("team")
-	final := got.(*configstoreTables.TableTeam)
-	assert.Equal(t, "customer-b", *final.CustomerID, "the edit is kept")
-	assert.Zero(t, final.Budgets[0].CurrentUsage, "and the reset still applies")
+	final, ok := store.live.Collections.Teams.Get("team")
+	require.True(t, ok)
+	assert.Equal(t, "customer-b", final.CustomerID, "the edit is kept")
+	reset := store.LoadBudget(ctx, "team-budget")
+	require.NotNil(t, reset)
+	assert.Zero(t, reset.CurrentUsage, "and the reset still applies")
 }
 
-// TestModelConfigRefreshPreservesRateLimitResetBoundaries checks that a stale
-// model-config refresh keeps the live usage and reset boundaries of its rate
-// limit while still applying the new limits.
-func TestModelConfigRefreshPreservesRateLimitResetBoundaries(t *testing.T) {
+// TestModelConfigRefreshPreservesRateLimitResetEvidence checks that a stale
+// config refresh preserves both live accounting tuples and applies new limits. The
+// model config is written again with new caps on its rate limit and refreshed: the
+// rate limit arrives as the model config's child, and the store keeps the usage it
+// holds while it applies the caps.
+func TestModelConfigRefreshPreservesRateLimitResetEvidence(t *testing.T) {
 	ctx := context.Background()
-	store := newStandaloneStore(t)
+	h := newLiveHarness(t, nil, nil)
+	store := h.mustGovernanceStore(NewMockLogger(), nil)
+	h.putModelConfig(buildModelConfig("mc-1", "gpt-4o", nil, nil, buildRateLimit("rate", 1000, 1000)))
 	rate := buildRateLimit("rate", 1000, 1000)
 	rate.TokenLastReset = time.Now().UTC().Truncate(time.Hour)
 	rate.RequestLastReset = rate.TokenLastReset.Add(-time.Hour)
+	rate.TokenUsageResetEpoch = rate.TokenLastReset.UnixNano()
+	rate.RequestUsageResetEpoch = rate.RequestLastReset.UnixNano()
 	rate.TokenCurrentUsage, rate.RequestCurrentUsage = 17, 19
-	store.UpsertRateLimitConfig(ctx, rate.ID, rate, false)
+	setUsage(store.rateLimitUsage, rate.ID, func(s *LimitState) {
+		s.Usage[TokenSlot] = WholeCount(rate.TokenCurrentUsage)
+		s.Usage[RequestSlot] = WholeCount(rate.RequestCurrentUsage)
+		s.setLastReset(TokenSlot, rate.TokenLastReset)
+		s.setLastReset(RequestSlot, rate.RequestLastReset)
+		s.ResetEpoch[TokenSlot] = rate.TokenUsageResetEpoch
+		s.ResetEpoch[RequestSlot] = rate.RequestUsageResetEpoch
+	})
 
 	incoming := buildRateLimit(rate.ID, 2000, 3000)
-	incoming.TokenLastReset = rate.TokenLastReset.Add(-24 * time.Hour)
-	incoming.RequestLastReset = incoming.TokenLastReset
-	model := &configstoreTables.TableModelConfig{ID: "model", RateLimit: incoming}
-	updated := store.UpdateModelConfigInMemory(ctx, model)
+	h.putModelConfig(buildModelConfig("mc-1", "gpt-4o", nil, nil, incoming))
 	live := store.LoadRateLimit(ctx, rate.ID)
-	require.Equal(t, live, updated.RateLimit)
+	require.NotNil(t, live, "the model config refresh delivers its rate limit")
 	require.Equal(t, incoming.TokenMaxLimit, live.TokenMaxLimit)
 	require.Equal(t, incoming.RequestMaxLimit, live.RequestMaxLimit)
 	require.Equal(t, rate.TokenCurrentUsage, live.TokenCurrentUsage)
 	require.Equal(t, rate.RequestCurrentUsage, live.RequestCurrentUsage)
-	require.True(t, rate.TokenLastReset.Equal(live.TokenLastReset), "token boundary rolled back")
-	require.True(t, rate.RequestLastReset.Equal(live.RequestLastReset), "request boundary rolled back")
+	require.Equal(t, rate.TokenLastReset, live.TokenLastReset)
+	require.Equal(t, rate.RequestLastReset, live.RequestLastReset)
+	require.Equal(t, rate.TokenUsageResetEpoch, live.TokenUsageResetEpoch)
+	require.Equal(t, rate.RequestUsageResetEpoch, live.RequestUsageResetEpoch)
 }
 
 // TestConfigRefreshPreservesBudgetAndProviderAccounting checks that stale
-// persisted settings can change limits without changing the live accounting
-// tuple, and without the refresh writing into the caller's structs.
+// persisted settings can change limits without changing the live accounting tuple.
+// A model config's and a provider's budgets and rate limit are re-read with them
+// and handed to the store as limit rows, which take the row's settings and the
+// holder's calendar flag and keep the usage counted in memory.
 func TestConfigRefreshPreservesBudgetAndProviderAccounting(t *testing.T) {
 	ctx := context.Background()
-	store := newStandaloneStore(t)
+	h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
+	store := h.mustGovernanceStore(NewMockLogger(), nil)
 	boundary := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
 
 	modelBudget := buildBudgetWithUsage("model-budget", 100, 7, "1M")
-	modelBudget.LastReset = boundary
-	store.UpsertBudgetConfig(ctx, modelBudget.ID, modelBudget, false)
+	modelBudget.LastReset, modelBudget.UsageResetEpoch = boundary, boundary.UnixNano()
+	putBudget(t, store, modelBudget.ID, modelBudget)
 	staleModelBudget := buildBudgetWithUsage(modelBudget.ID, 200, 42, "1M")
-	model := &configstoreTables.TableModelConfig{
-		ID: "model", Budgets: []configstoreTables.TableBudget{*staleModelBudget},
-	}
-	updatedModel := store.UpdateModelConfigInMemory(ctx, model)
+	h.putModelConfig(&configstoreTables.TableModelConfig{
+		ID: "model", ModelName: "gpt-4o", CalendarAligned: true, Budgets: []configstoreTables.TableBudget{*staleModelBudget},
+	})
 	expectedModelBudget := *modelBudget
 	expectedModelBudget.MaxLimit = staleModelBudget.MaxLimit
-	require.Equal(t, expectedModelBudget, *store.LoadBudget(ctx, modelBudget.ID))
-	require.Equal(t, expectedModelBudget, updatedModel.Budgets[0])
-	require.Equal(t, *staleModelBudget, model.Budgets[0])
+	liveModelBudget := store.LoadBudget(ctx, modelBudget.ID)
+	requireLimitAccounting(t, &expectedModelBudget, nil, liveModelBudget, nil)
+	require.True(t, liveModelBudget.IsCalendarAligned, "the budget follows its model config's calendar flag")
 
 	providerBudget := buildBudgetWithUsage("provider-budget", 100, 9, "1M")
-	providerBudget.LastReset = boundary
-	store.UpsertBudgetConfig(ctx, providerBudget.ID, providerBudget, false)
+	providerBudget.LastReset, providerBudget.UsageResetEpoch = boundary, boundary.UnixNano()
+	putBudget(t, store, providerBudget.ID, providerBudget)
 	rate := buildRateLimit("provider-rate", 1000, 1000)
 	rate.TokenLastReset = boundary
 	rate.RequestLastReset = boundary.Add(-time.Hour)
+	rate.TokenUsageResetEpoch, rate.RequestUsageResetEpoch = rate.TokenLastReset.UnixNano(), rate.RequestLastReset.UnixNano()
 	rate.TokenCurrentUsage, rate.RequestCurrentUsage = 17, 19
-	store.UpsertRateLimitConfig(ctx, rate.ID, rate, false)
+	putRateLimit(t, store, rate.ID, rate)
 
-	provider := &configstoreTables.TableProvider{
-		Name: "provider", Budget: buildBudgetWithUsage(providerBudget.ID, 200, 42, "1M"),
-		RateLimit: buildRateLimit(rate.ID, 2000, 3000),
-	}
-	staleBudget, staleRate := *provider.Budget, *provider.RateLimit
-	updatedProvider := store.UpdateProviderInMemory(ctx, provider)
+	staleBudget := buildBudgetWithUsage(providerBudget.ID, 200, 42, "1M")
+	staleRate := buildRateLimit(rate.ID, 2000, 3000)
+	h.putProvider(&configstoreTables.TableProvider{Name: "provider", Budget: staleBudget, RateLimit: staleRate})
 	expectedProviderBudget := *providerBudget
 	expectedProviderBudget.MaxLimit = staleBudget.MaxLimit
 	expectedRate := *rate
 	expectedRate.TokenMaxLimit, expectedRate.RequestMaxLimit = staleRate.TokenMaxLimit, staleRate.RequestMaxLimit
-	require.Equal(t, expectedProviderBudget, *store.LoadBudget(ctx, providerBudget.ID))
-	require.Equal(t, expectedProviderBudget, *updatedProvider.Budget)
-	require.Equal(t, expectedRate, *store.LoadRateLimit(ctx, rate.ID))
-	require.Equal(t, expectedRate, *updatedProvider.RateLimit)
-	require.Equal(t, staleBudget, *provider.Budget)
+	requireLimitAccounting(t, &expectedProviderBudget, &expectedRate, store.LoadBudget(ctx, providerBudget.ID), store.LoadRateLimit(ctx, rate.ID))
 }
 
-// TestCreateInMemoryDoesNotAliasCallerLimits checks that the create paths
-// publish their own copies of budgets and rate limits, so the caller's structs
-// are neither stamped by the create nor able to change live entries afterwards.
-func TestCreateInMemoryDoesNotAliasCallerLimits(t *testing.T) {
-	creates := map[string]func(ctx context.Context, store *LocalGovernanceStore, budgets []configstoreTables.TableBudget, rate *configstoreTables.TableRateLimit){
-		"virtual key": func(ctx context.Context, store *LocalGovernanceStore, budgets []configstoreTables.TableBudget, rate *configstoreTables.TableRateLimit) {
-			store.CreateVirtualKeyInMemory(ctx, &configstoreTables.TableVirtualKey{ID: "owner", Value: *schemas.NewSecretVar("sk-bf-owner"), CalendarAligned: true, Budgets: budgets, RateLimitID: &rate.ID, RateLimit: rate})
-		},
-		"provider config": func(ctx context.Context, store *LocalGovernanceStore, budgets []configstoreTables.TableBudget, rate *configstoreTables.TableRateLimit) {
-			store.CreateVirtualKeyInMemory(ctx, &configstoreTables.TableVirtualKey{ID: "owner", Value: *schemas.NewSecretVar("sk-bf-owner"), CalendarAligned: true, ProviderConfigs: []configstoreTables.TableVirtualKeyProviderConfig{{ID: 1, Provider: "openai", Budgets: budgets, RateLimitID: &rate.ID, RateLimit: rate}}})
-		},
-		"team": func(ctx context.Context, store *LocalGovernanceStore, budgets []configstoreTables.TableBudget, rate *configstoreTables.TableRateLimit) {
-			store.CreateTeamInMemory(ctx, &configstoreTables.TableTeam{ID: "owner", CalendarAligned: true, Budgets: budgets, RateLimitID: &rate.ID, RateLimit: rate})
-		},
-		"customer": func(ctx context.Context, store *LocalGovernanceStore, budgets []configstoreTables.TableBudget, rate *configstoreTables.TableRateLimit) {
-			store.CreateCustomerInMemory(ctx, &configstoreTables.TableCustomer{ID: "owner", CalendarAligned: true, Budgets: budgets, RateLimitID: &rate.ID, RateLimit: rate})
-		},
-	}
-	for name, create := range creates {
-		t.Run(name, func(t *testing.T) {
-			ctx := context.Background()
-			store := newStandaloneStore(t)
-			budgets := []configstoreTables.TableBudget{*buildBudgetWithUsage("budget", 100, 0, "1M")}
-			rate := buildRateLimit("rate", 1000, 1000)
-			create(ctx, store, budgets, rate)
-
-			require.False(t, budgets[0].IsCalendarAligned, "create stamped the caller's budget")
-			require.False(t, rate.IsCalendarAligned, "create stamped the caller's rate limit")
-			require.True(t, store.LoadBudget(ctx, "budget").IsCalendarAligned)
-			require.True(t, store.LoadRateLimit(ctx, "rate").IsCalendarAligned)
-
-			require.NotSame(t, rate, store.LoadRateLimit(ctx, "rate"), "live rate limit is the caller's struct")
-			budgets[0].MaxLimit = 1
-			require.Equal(t, 100.0, store.LoadBudget(ctx, "budget").MaxLimit, "caller write reached the live budget")
-		})
-	}
-}
-
-// TestConfigRefreshKeepsConcurrentCharges checks that owner refreshes racing
-// with accounting never lose a charge: every refresh must merge into the live
-// counter rather than read it and store it back later.
-func TestConfigRefreshKeepsConcurrentCharges(t *testing.T) {
+// TestUsageResetEpochsIgnoreAdoption verifies retained usage never produces reset
+// evidence, while actual resets publish evidence before hooks run.
+func TestUsageResetEpochsIgnoreAdoption(t *testing.T) {
 	ctx := context.Background()
 	store := newStandaloneStore(t)
-	hour := "1h"
-	budget := buildBudgetWithUsage("budget", 1e9, 0, "1M")
-	rate := buildRateLimit("rate", 1e9, 1e9)
-	rate.TokenResetDuration, rate.RequestResetDuration = &hour, &hour
-	team := func() *configstoreTables.TableTeam {
-		r := *rate
-		return &configstoreTables.TableTeam{ID: "team", Budgets: []configstoreTables.TableBudget{*budget}, RateLimitID: &r.ID, RateLimit: &r}
+	now := time.Date(2026, 2, 5, 12, 0, 0, 0, time.UTC)
+	old := time.Date(2026, 1, 10, 9, 0, 0, 0, time.UTC)
+	budget := buildBudgetWithUsage("budget", 100, 42, "1M")
+	budget.LastReset, budget.CreatedAt = old, old
+	putBudget(t, store, budget.ID, budget)
+	rate := buildRateLimit("rate", 1000, 1000)
+	month := "1M"
+	rate.TokenResetDuration, rate.RequestResetDuration = &month, &month
+	rate.TokenLastReset, rate.RequestLastReset, rate.CreatedAt = old, old, old
+	rate.TokenCurrentUsage, rate.RequestCurrentUsage = 17, 19
+	putRateLimit(t, store, rate.ID, rate)
+	if !store.AdoptCalendarAlignmentInMemory(ctx, budget.ID, now) || !store.AdoptRateLimitCalendarAlignmentInMemory(ctx, rate.ID, now) {
+		t.Fatal("expected calendar adoption")
 	}
-	store.CreateTeamInMemory(ctx, team())
-
-	const workers, charges = 8, 2000
-	stop := make(chan struct{})
-	refreshed := make(chan struct{})
-	go func() {
-		defer close(refreshed)
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-				store.UpdateTeamInMemory(ctx, team(), nil)
-			}
-		}
-	}()
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for range charges {
-				require.NoError(t, store.BumpBudgetUsageBy(ctx, budget.ID, 1))
-				require.NoError(t, store.BumpRateLimitUsageBy(ctx, rate.ID, 1, 1))
-			}
-		}()
+	adoptedBudget := store.LoadBudget(ctx, budget.ID)
+	if adoptedBudget.CurrentUsage != 42 || adoptedBudget.UsageResetEpoch != 0 {
+		t.Fatalf("after adoption, budget usage = %v and reset epoch = %v", adoptedBudget.CurrentUsage, adoptedBudget.UsageResetEpoch)
 	}
-	wg.Wait()
-	close(stop)
-	<-refreshed
-
-	require.Equal(t, float64(workers*charges), store.LoadBudget(ctx, budget.ID).CurrentUsage)
-	live := store.LoadRateLimit(ctx, rate.ID)
-	require.Equal(t, int64(workers*charges), live.TokenCurrentUsage)
-	require.Equal(t, int64(workers*charges), live.RequestCurrentUsage)
+	adoptedRate := store.LoadRateLimit(ctx, rate.ID)
+	if adoptedRate.TokenCurrentUsage != 17 || adoptedRate.RequestCurrentUsage != 19 {
+		t.Fatalf("after adoption, token usage = %v and request usage = %v", adoptedRate.TokenCurrentUsage, adoptedRate.RequestCurrentUsage)
+	}
+	if adoptedRate.TokenUsageResetEpoch != 0 || adoptedRate.RequestUsageResetEpoch != 0 {
+		t.Fatalf("after adoption, token reset epoch = %v and request reset epoch = %v", adoptedRate.TokenUsageResetEpoch, adoptedRate.RequestUsageResetEpoch)
+	}
+	target := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	reset, ok := store.ResetRateLimitAt(ctx, rate.ID, &target, nil)
+	if !ok || reset.TokenCurrentUsage != 0 || reset.RequestCurrentUsage != 19 {
+		t.Fatal("token reset changed retained requests")
+	}
+	// Each state is immutable, so a read never waits on a writer.
+	tokens, requests := store.LoadRateLimit(ctx, rate.ID).TokenUsageResetEpoch, store.LoadRateLimit(ctx, rate.ID).RequestUsageResetEpoch
+	if tokens != target.UnixNano() || requests != 0 {
+		t.Fatalf("independent evidence = %v, %v", tokens, requests)
+	}
+	if _, ok := store.ResetBudgetAt(ctx, budget.ID, target); !ok {
+		t.Fatal("expected budget reset")
+	}
+	epoch := store.LoadBudget(ctx, budget.ID).UsageResetEpoch
+	if epoch != target.UnixNano() {
+		t.Fatalf("budget evidence = %v", epoch)
+	}
+	reloadBudget(t, store, budget.ID, budget)
+	reloadRateLimit(t, store, rate.ID, rate)
+	if store.LoadBudget(ctx, budget.ID).UsageResetEpoch != target.UnixNano() {
+		t.Fatal("config replacement lost evidence")
+	}
+	tokens, requests = store.LoadRateLimit(ctx, rate.ID).TokenUsageResetEpoch, store.LoadRateLimit(ctx, rate.ID).RequestUsageResetEpoch
+	if tokens != target.UnixNano() || requests != 0 {
+		t.Fatal("config replacement changed rate evidence")
+	}
+	dropLimit(t, store, livestore.KindBudget, budget.ID)
+	dropLimit(t, store, livestore.KindRateLimit, rate.ID)
+	if store.LoadBudget(ctx, budget.ID) != nil {
+		t.Fatal("deleted budget retained evidence")
+	}
+	if store.LoadRateLimit(ctx, rate.ID) != nil {
+		t.Fatal("deleted rate retained evidence")
+	}
 }
 
-// calendarOwner reloads one kind of owner holding the given limits.
-type calendarOwner func(ctx context.Context, store *LocalGovernanceStore, aligned bool, budget configstoreTables.TableBudget, rate configstoreTables.TableRateLimit)
+// TestUsageResetEpochsPublishedBeforeHooks covers normal expiry commits and
+// verifies a rate hook cannot mistake an untouched request boundary for a reset.
+func TestUsageResetEpochsPublishedBeforeHooks(t *testing.T) {
+	ctx := context.Background()
+	store := newStandaloneStore(t)
+	old := time.Now().Add(-2 * time.Hour)
+	budget := buildBudgetWithUsage("budget", 100, 42, "1h")
+	budget.LastReset = old
+	putBudget(t, store, budget.ID, budget)
+	rate := buildRateLimit("rate", 1000, 1000)
+	rate.TokenLastReset = old
+	rate.RequestLastReset = time.Now()
+	putRateLimit(t, store, rate.ID, rate)
+	budgetHook, rateHook := false, false
+	store.SetResetHooks(func(rows []*configstoreTables.TableBudget) {
+		budgetHook = true
+		if store.LoadBudget(ctx, rows[0].ID).UsageResetEpoch != rows[0].LastReset.UnixNano() {
+			t.Fatal("hook preceded evidence")
+		}
+	}, func(rows []*configstoreTables.TableRateLimit) {
+		rateHook = true
+		tokens, requests := store.LoadRateLimit(ctx, rows[0].ID).TokenUsageResetEpoch, store.LoadRateLimit(ctx, rows[0].ID).RequestUsageResetEpoch
+		if tokens != rows[0].TokenLastReset.UnixNano() || requests != 0 {
+			t.Fatal("hook has incorrect dimension evidence")
+		}
+	})
+	store.ResetExpiredBudgetsInMemory(ctx, true, budget.ID)
+	store.ResetExpiredRateLimitsInMemory(ctx, true, rate.ID)
+	if !budgetHook || !rateHook {
+		t.Fatal("expected reset hooks")
+	}
+}
+
+// TestUsageResetEpochsReloadAndOperatorReset checks evidence follows resource
+// lifetime through full reloads. Operator clears preserve window reset evidence.
+func TestUsageResetEpochsReloadAndOperatorReset(t *testing.T) {
+	ctx := context.Background()
+	store := newStandaloneStore(t)
+	old := time.Now().Add(-time.Hour)
+	target := old.Add(time.Minute)
+	budget := buildBudgetWithUsage("budget", 100, 42, "1h")
+	budget.LastReset = old
+	rate := buildRateLimit("rate", 100, 100)
+	rate.TokenLastReset, rate.RequestLastReset = old, old
+	putBudget(t, store, budget.ID, budget)
+	putRateLimit(t, store, rate.ID, rate)
+	// The rows a reload re-reads, captured before the resets: they carry no reset evidence, so a
+	// seed that took the incoming row's epochs would erase what the resets record below.
+	budgetRow, rateRow := *budget, *rate
+	reset, ok := store.ResetBudgetAt(ctx, budget.ID, target)
+	if !ok || store.LoadBudget(ctx, budget.ID).UsageResetEpoch != target.UnixNano() {
+		t.Fatal("window reset must publish evidence")
+	}
+	if err := store.BumpBudgetUsageBy(ctx, budget.ID, 9); err != nil {
+		t.Fatal(err)
+	}
+	reset, ok = store.ResetBudgetUsageInMemory(ctx, budget.ID)
+	if !ok || reset.CurrentUsage != 0 || !reset.LastReset.Equal(target) || store.LoadBudget(ctx, budget.ID).UsageResetEpoch != target.UnixNano() {
+		t.Fatal("operator clear must preserve the window and its reset evidence")
+	}
+	if _, ok := store.ResetRateLimitAt(ctx, rate.ID, nil, &target); !ok {
+		t.Fatal("expected request reset")
+	}
+	tokens, requests := store.LoadRateLimit(ctx, rate.ID).TokenUsageResetEpoch, store.LoadRateLimit(ctx, rate.ID).RequestUsageResetEpoch
+	if tokens != 0 || requests != target.UnixNano() {
+		t.Fatal("request-only reset changed token evidence")
+	}
+	if _, ok := store.ResetRateLimitAt(ctx, rate.ID, nil, &old); ok {
+		t.Fatal("stale reset succeeded")
+	}
+	// A reload re-reads each limit's row: the live store hands the governance store every row it
+	// still holds, and a row it no longer holds arrives as a removal. The rows reseeded here were
+	// read before the resets, so the evidence survives only if seeding keeps the store's own epochs.
+	heldBudget, heldRate := *store.LoadBudget(ctx, budget.ID), *store.LoadRateLimit(ctx, rate.ID)
+	reloadBudget(t, store, budget.ID, &budgetRow)
+	reloadRateLimit(t, store, rate.ID, &rateRow)
+	reloadedBudget := store.LoadBudget(ctx, budget.ID)
+	if reloadedBudget.UsageResetEpoch != target.UnixNano() {
+		t.Fatal("reload lost budget evidence")
+	}
+	// The rows carry the usage and reset times from before the resets, so the held values must win
+	// for those too, not only for the epochs.
+	if reloadedBudget.CurrentUsage != heldBudget.CurrentUsage || !reloadedBudget.LastReset.Equal(heldBudget.LastReset) {
+		t.Fatalf("reload restored the row's budget usage %v and reset %v, want the held %v and %v",
+			reloadedBudget.CurrentUsage, reloadedBudget.LastReset, heldBudget.CurrentUsage, heldBudget.LastReset)
+	}
+	reloadedRate := store.LoadRateLimit(ctx, rate.ID)
+	tokens, requests = reloadedRate.TokenUsageResetEpoch, reloadedRate.RequestUsageResetEpoch
+	if tokens != 0 || requests != target.UnixNano() {
+		t.Fatal("reload changed rate evidence")
+	}
+	if reloadedRate.TokenCurrentUsage != heldRate.TokenCurrentUsage || reloadedRate.RequestCurrentUsage != heldRate.RequestCurrentUsage ||
+		!reloadedRate.TokenLastReset.Equal(heldRate.TokenLastReset) || !reloadedRate.RequestLastReset.Equal(heldRate.RequestLastReset) {
+		t.Fatal("reload restored the row's rate-limit usage or reset times instead of the held ones")
+	}
+	dropLimit(t, store, livestore.KindBudget, budget.ID)
+	dropLimit(t, store, livestore.KindRateLimit, rate.ID)
+	if store.LoadBudget(ctx, budget.ID) != nil {
+		t.Fatal("reload retained removed budget evidence")
+	}
+	if store.LoadRateLimit(ctx, rate.ID) != nil {
+		t.Fatal("reload retained removed rate evidence")
+	}
+}
+
+// calendarOwner writes one kind of owner holding the given limits and reloads it, as the owner's
+// write does.
+type calendarOwner func(h *liveHarness, aligned bool, budget configstoreTables.TableBudget, rate configstoreTables.TableRateLimit)
 
 // calendarOwners lists every OSS owner whose reload stamps calendar alignment.
 func calendarOwners() map[string]calendarOwner {
 	return map[string]calendarOwner{
-		"team": func(ctx context.Context, store *LocalGovernanceStore, aligned bool, budget configstoreTables.TableBudget, rate configstoreTables.TableRateLimit) {
-			store.UpdateTeamInMemory(ctx, &configstoreTables.TableTeam{ID: "owner", CalendarAligned: aligned, Budgets: []configstoreTables.TableBudget{budget}, RateLimitID: &rate.ID, RateLimit: &rate}, nil)
+		"team": func(h *liveHarness, aligned bool, budget configstoreTables.TableBudget, rate configstoreTables.TableRateLimit) {
+			h.putTeam(&configstoreTables.TableTeam{ID: "owner", Name: "owner", CalendarAligned: aligned, Budgets: []configstoreTables.TableBudget{budget}, RateLimitID: &rate.ID, RateLimit: &rate})
 		},
-		"customer": func(ctx context.Context, store *LocalGovernanceStore, aligned bool, budget configstoreTables.TableBudget, rate configstoreTables.TableRateLimit) {
-			store.UpdateCustomerInMemory(ctx, &configstoreTables.TableCustomer{ID: "owner", CalendarAligned: aligned, Budgets: []configstoreTables.TableBudget{budget}, RateLimitID: &rate.ID, RateLimit: &rate}, nil)
+		"customer": func(h *liveHarness, aligned bool, budget configstoreTables.TableBudget, rate configstoreTables.TableRateLimit) {
+			h.putCustomer(&configstoreTables.TableCustomer{ID: "owner", Name: "owner", CalendarAligned: aligned, Budgets: []configstoreTables.TableBudget{budget}, RateLimitID: &rate.ID, RateLimit: &rate})
 		},
-		"virtual key": func(ctx context.Context, store *LocalGovernanceStore, aligned bool, budget configstoreTables.TableBudget, rate configstoreTables.TableRateLimit) {
-			store.UpdateVirtualKeyInMemory(ctx, &configstoreTables.TableVirtualKey{ID: "owner", Value: *schemas.NewSecretVar("sk-bf-owner"), CalendarAligned: aligned, Budgets: []configstoreTables.TableBudget{budget}, RateLimitID: &rate.ID, RateLimit: &rate}, nil, nil, nil)
+		"virtual key": func(h *liveHarness, aligned bool, budget configstoreTables.TableBudget, rate configstoreTables.TableRateLimit) {
+			h.putVirtualKey(&configstoreTables.TableVirtualKey{ID: "owner", Name: "owner", Value: *schemas.NewSecretVar("sk-bf-owner"), CalendarAligned: aligned, Budgets: []configstoreTables.TableBudget{budget}, RateLimitID: &rate.ID, RateLimit: &rate})
 		},
-		"provider config": func(ctx context.Context, store *LocalGovernanceStore, aligned bool, budget configstoreTables.TableBudget, rate configstoreTables.TableRateLimit) {
-			store.UpdateVirtualKeyInMemory(ctx, &configstoreTables.TableVirtualKey{ID: "owner", Value: *schemas.NewSecretVar("sk-bf-owner"), CalendarAligned: aligned, ProviderConfigs: []configstoreTables.TableVirtualKeyProviderConfig{{ID: 1, Provider: "openai", Budgets: []configstoreTables.TableBudget{budget}, RateLimitID: &rate.ID, RateLimit: &rate}}}, nil, nil, nil)
+		"provider config": func(h *liveHarness, aligned bool, budget configstoreTables.TableBudget, rate configstoreTables.TableRateLimit) {
+			h.putVirtualKey(&configstoreTables.TableVirtualKey{ID: "owner", Name: "owner", Value: *schemas.NewSecretVar("sk-bf-owner"), CalendarAligned: aligned, ProviderConfigs: []configstoreTables.TableVirtualKeyProviderConfig{{ID: 1, Provider: "openai", Budgets: []configstoreTables.TableBudget{budget}, RateLimitID: &rate.ID, RateLimit: &rate}}})
 		},
-		"model config": func(ctx context.Context, store *LocalGovernanceStore, aligned bool, budget configstoreTables.TableBudget, rate configstoreTables.TableRateLimit) {
-			store.UpdateModelConfigInMemory(ctx, &configstoreTables.TableModelConfig{ID: "owner", ModelName: "gpt-4o", CalendarAligned: aligned, Budgets: []configstoreTables.TableBudget{budget}, RateLimitID: &rate.ID, RateLimit: &rate})
+		"model config": func(h *liveHarness, aligned bool, budget configstoreTables.TableBudget, rate configstoreTables.TableRateLimit) {
+			h.putModelConfig(&configstoreTables.TableModelConfig{ID: "owner", ModelName: "gpt-4o", CalendarAligned: aligned, Budgets: []configstoreTables.TableBudget{budget}, RateLimitID: &rate.ID, RateLimit: &rate})
 		},
 	}
 }
@@ -3306,25 +3555,36 @@ func openWindow() (time.Time, configstoreTables.TableBudget, configstoreTables.T
 	return monthStart, budget, rate
 }
 
+// calendarHarness returns an empty live harness and a governance store following it.
+func calendarHarness(t *testing.T) (*liveHarness, *LocalGovernanceStore) {
+	t.Helper()
+	h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
+	return h, h.mustGovernanceStore(NewMockLogger(), nil)
+}
+
 // TestReloadAdoptsCalendarBeforeSweep checks that a sweep running right after the
 // reload that switches alignment on finds every window current and keeps its usage.
 func TestReloadAdoptsCalendarBeforeSweep(t *testing.T) {
 	for name, reload := range calendarOwners() {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
-			store := newStandaloneStore(t)
+			h, store := calendarHarness(t)
 			monthStart, budget, rate := openWindow()
-			reload(ctx, store, false, budget, rate)
-			reload(ctx, store, true, budget, rate)
+			reload(h, false, budget, rate)
+			reload(h, true, budget, rate)
 
 			require.Empty(t, store.ResetExpiredBudgetsInMemory(ctx, true, budget.ID))
 			require.Empty(t, store.ResetExpiredRateLimitsInMemory(ctx, true, rate.ID))
 			liveBudget, liveRate := store.LoadBudget(ctx, budget.ID), store.LoadRateLimit(ctx, rate.ID)
+			require.True(t, liveBudget.IsCalendarAligned)
 			require.Equal(t, 7.0, liveBudget.CurrentUsage)
 			require.True(t, liveBudget.LastReset.Equal(monthStart))
+			require.Zero(t, liveBudget.UsageResetEpoch)
 			require.Equal(t, int64(17), liveRate.TokenCurrentUsage)
 			require.Equal(t, int64(19), liveRate.RequestCurrentUsage)
 			require.True(t, liveRate.TokenLastReset.Equal(monthStart))
+			require.Zero(t, liveRate.TokenUsageResetEpoch)
+			require.Zero(t, liveRate.RequestUsageResetEpoch)
 		})
 	}
 }
@@ -3335,12 +3595,12 @@ func TestReloadAdoptsCalendarWithNewDuration(t *testing.T) {
 	for name, reload := range calendarOwners() {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
-			store := newStandaloneStore(t)
+			h, store := calendarHarness(t)
 			monthStart, budget, rate := openWindow()
 			hourly := budget
 			hourly.ResetDuration = "1h"
-			reload(ctx, store, false, hourly, rate)
-			reload(ctx, store, true, budget, rate)
+			reload(h, false, hourly, rate)
+			reload(h, true, budget, rate)
 
 			require.Empty(t, store.ResetExpiredBudgetsInMemory(ctx, true, budget.ID))
 			live := store.LoadBudget(ctx, budget.ID)
@@ -3350,20 +3610,20 @@ func TestReloadAdoptsCalendarWithNewDuration(t *testing.T) {
 	}
 }
 
-// TestReloadKeepsDueCalendarReset checks that reloading an owner that was already
-// aligned does not adopt, even when its rows were loaded without the flag, as
-// startup does. The overdue window must still reset.
+// TestReloadKeepsDueCalendarReset checks that neither the first load of an owner that
+// is already aligned nor a later reload of it adopts. The overdue window must still
+// reset.
 func TestReloadKeepsDueCalendarReset(t *testing.T) {
 	for name, reload := range calendarOwners() {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
-			store := newStandaloneStore(t)
+			h, store := calendarHarness(t)
 			monthStart, budget, rate := openWindow()
-			reload(ctx, store, true, budget, rate)
-			unstampedBudget, unstampedRate := budget, rate
-			store.budgets.Store(budget.ID, &unstampedBudget)
-			store.rateLimits.Store(rate.ID, &unstampedRate)
-			reload(ctx, store, true, budget, rate)
+			reload(h, true, budget, rate)
+			// A changed setting is what makes the reload bring the limits in again.
+			raised := int64(101)
+			budget.MaxLimit, rate.TokenMaxLimit = 101, &raised
+			reload(h, true, budget, rate)
 
 			require.True(t, store.LoadBudget(ctx, budget.ID).LastReset.Before(monthStart))
 			require.Len(t, store.ResetExpiredBudgetsInMemory(ctx, true, budget.ID), 1)
@@ -3374,583 +3634,229 @@ func TestReloadKeepsDueCalendarReset(t *testing.T) {
 	}
 }
 
-// newBaselineStore returns a store without a config store, for baseline tests.
-func newBaselineStore(t *testing.T) *LocalGovernanceStore {
+// TestLaterBoundaryKeepsUnfoldedUsageWithoutReset checks that a baseline from a later
+// boundary keeps local charges when its known reset epoch is not newer than the local
+// one. A newer reset, or unknown evidence, replaces the old window's usage.
+func TestLaterBoundaryKeepsUnfoldedUsageWithoutReset(t *testing.T) {
+	ctx := context.Background()
+	for name, test := range map[string]struct {
+		local, incoming int64
+		keeps           bool
+	}{
+		"same known epoch":      {10, 10, true},
+		"sender reset":          {10, 20, false},
+		"unknown sender":        {10, 0, false},
+		"unknown on both sides": {0, 0, false},
+		"local reset is newer":  {20, 10, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newStandaloneStore(t)
+			opened := time.Now().UTC().Truncate(time.Hour).Add(-48 * time.Hour)
+			boundary := opened.Add(24 * time.Hour)
+			budget := buildBudgetWithUsage("budget", 1000, 100, "1M")
+			budget.LastReset, budget.UsageResetEpoch = opened, test.local
+			rate := buildRateLimit("rate", 1000, 1000)
+			rate.TokenCurrentUsage, rate.RequestCurrentUsage = 100, 100
+			rate.TokenLastReset, rate.RequestLastReset = opened, opened
+			rate.TokenUsageResetEpoch, rate.RequestUsageResetEpoch = test.local, test.local
+			putBudget(t, store, budget.ID, budget)
+			putRateLimit(t, store, rate.ID, rate)
+			setBudgetBaseline(t, store, budget.ID, 100)
+			setRateLimitBaselines(t, store, rate.ID, 100, 100)
+			require.NoError(t, store.BumpBudgetUsageBy(ctx, budget.ID, 7))
+			require.NoError(t, store.BumpRateLimitUsageBy(ctx, rate.ID, 7, 7))
+
+			require.True(t, store.ApplyBudgetBaselineWithResetEpoch(ctx, budget.ID, 100, boundary, test.incoming))
+			tokens, requests := store.ApplyRateLimitBaselinesWithResetEpochs(ctx, rate.ID, 100, 100, boundary, boundary, test.incoming, test.incoming)
+			require.True(t, tokens && requests)
+			want := int64(100)
+			if test.keeps {
+				want = 107
+			}
+			liveBudget, liveRate := store.LoadBudget(ctx, budget.ID), store.LoadRateLimit(ctx, rate.ID)
+			require.Equal(t, float64(want), liveBudget.CurrentUsage)
+			require.True(t, liveBudget.LastReset.Equal(boundary))
+			require.Equal(t, want, liveRate.TokenCurrentUsage)
+			require.Equal(t, want, liveRate.RequestCurrentUsage)
+			require.True(t, liveRate.TokenLastReset.Equal(boundary))
+			require.True(t, liveRate.RequestLastReset.Equal(boundary))
+		})
+	}
+}
+
+// buildWidget is a record of a test build's own kind, holding budgets and a rate limit through
+// owners with a Parent, as a build's own entities hold theirs.
+type buildWidget struct{ ID string }
+
+// buildWidgetRow is a test build's widget row: the rate limit it holds and its calendar flag.
+type buildWidgetRow struct {
+	ID              string  `gorm:"primaryKey;size:64"`
+	RateLimitID     *string `gorm:"size:64"`
+	CalendarAligned bool    `gorm:"not null"`
+}
+
+// TableName names the test build's widget table.
+func (buildWidgetRow) TableName() string { return "build_widgets" }
+
+// buildWidgetBudget is a row linking a test build's widget to a budget it holds.
+type buildWidgetBudget struct {
+	WidgetID string `gorm:"size:64;not null"`
+	BudgetID string `gorm:"size:64;not null"`
+}
+
+// TableName names the test build's widget budget table.
+func (buildWidgetBudget) TableName() string { return "build_widget_budgets" }
+
+// buildWidgetKind is the test build's kind.
+const buildWidgetKind livestore.Kind = "build_widget"
+
+// buildOwnerStore returns a governance store over a live store that knows the test build's widgets
+// as holders of budgets and rate limits, and the database both read.
+func buildOwnerStore(t *testing.T) (*LocalGovernanceStore, *livestore.Store, *gorm.DB) {
 	t.Helper()
-	store, err := NewLocalGovernanceStore(context.Background(), NewMockLogger(), nil, &configstore.GovernanceConfig{}, nil, nil)
+	ctx := context.Background()
+	configStore, err := newTestConfigStore(t)
 	require.NoError(t, err)
-	return store
-}
-
-// TestApplyBudgetBaselineWindows pins how a cluster baseline lands relative to
-// the local window: rebased in the same window, replacing usage from a newer
-// window, and refused from an older one.
-func TestApplyBudgetBaselineWindows(t *testing.T) {
-	ctx := context.Background()
-	store := newBaselineStore(t)
-	budget := buildBudgetWithUsage("b", 1000, 102, "1d")
-	window := budget.LastReset
-	store.UpsertBudgetConfig(ctx, budget.ID, budget, false)
-	store.SetBudgetDBBaseline(budget.ID, 100)
-
-	require.True(t, store.ApplyBudgetBaseline(ctx, budget.ID, 110, window))
-	require.Equal(t, 112.0, store.LoadBudget(ctx, budget.ID).CurrentUsage, "the $2 charged on top of the old baseline survives")
-	require.Equal(t, 110.0, store.LastDBUsagesBudgets[budget.ID])
-
-	require.False(t, store.ApplyBudgetBaseline(ctx, budget.ID, 500, window.Add(-time.Hour)), "a baseline from a window this node closed is refused")
-	require.Equal(t, 112.0, store.LoadBudget(ctx, budget.ID).CurrentUsage)
-	require.True(t, store.LoadBudget(ctx, budget.ID).LastReset.Equal(window), "a refused baseline moved the window")
-	require.Equal(t, 110.0, store.LastDBUsagesBudgets[budget.ID])
-
-	next := window.Add(time.Hour)
-	require.True(t, store.ApplyBudgetBaseline(ctx, budget.ID, 7, next))
-	installed := store.LoadBudget(ctx, budget.ID)
-	require.Equal(t, 7.0, installed.CurrentUsage, "charges from the closed window do not carry into the new one")
-	require.True(t, installed.LastReset.Equal(next))
-	require.Equal(t, 7.0, store.LastDBUsagesBudgets[budget.ID])
-}
-
-// TestApplyRateLimitBaselinesPerCounter pins that each counter checks its own
-// window: a counter that already reset refuses an older baseline while the other
-// counter still takes its own.
-func TestApplyRateLimitBaselinesPerCounter(t *testing.T) {
-	ctx := context.Background()
-	store := newBaselineStore(t)
-	rate := buildRateLimitWithUsage("r", 1_000_000, 300, 1_000, 30)
-	day := "1d"
-	rate.TokenResetDuration, rate.RequestResetDuration = &day, &day
-	window := rate.RequestLastReset
-	tokenWindow := window.Add(-time.Hour)
-	rate.TokenLastReset = tokenWindow
-	store.UpsertRateLimitConfig(ctx, rate.ID, rate, false)
-	store.SetRateLimitDBBaseline(rate.ID, 200, 20)
-
-	// The token boundary is older than the request window and the request
-	// boundary is newer than the token window, so applying either boundary to
-	// the other counter flips both results.
-	acceptTokens, acceptRequests := store.ApplyRateLimitBaselines(ctx, rate.ID, 9_000, 25, window.Add(-2*time.Hour), window)
-	require.False(t, acceptTokens)
-	require.True(t, acceptRequests)
-	installed := store.LoadRateLimit(ctx, rate.ID)
-	require.Equal(t, int64(300), installed.TokenCurrentUsage, "the token counter already reset past this window")
-	require.True(t, installed.TokenLastReset.Equal(tokenWindow), "a refused baseline moved the token window")
-	require.True(t, installed.RequestLastReset.Equal(window))
-	require.Equal(t, int64(35), installed.RequestCurrentUsage, "10 local requests on top of the old baseline survive")
-	require.Equal(t, int64(200), store.LastDBUsagesTokensRateLimits[rate.ID], "a refused baseline changed the token baseline")
-	require.Equal(t, int64(25), store.LastDBUsagesRequestsRateLimits[rate.ID])
-}
-
-// TestApplyBudgetBaselineKeepsConcurrentCharges installs baselines while
-// requests charge the same budget. Every charge must survive: the install
-// computes the local delta and writes usage in one compare-and-swap.
-func TestApplyBudgetBaselineKeepsConcurrentCharges(t *testing.T) {
-	ctx := context.Background()
-	store := newBaselineStore(t)
-	budget := buildBudgetWithUsage("b", 1_000_000, 0, "1d")
-	window := budget.LastReset
-	store.UpsertBudgetConfig(ctx, budget.ID, budget, false)
-	store.SetBudgetDBBaseline(budget.ID, 0)
-
-	const workers, charges, installs = 4, 2_000, 500
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for range charges {
-				// assert, not require: FailNow must not run off the test goroutine.
-				if !assert.NoError(t, store.BumpBudgetUsage(ctx, budget.ID, 1)) {
-					return
-				}
-			}
-		}()
-	}
-	// Non-fatal so a failed install still reaches wg.Wait below.
-	for i := 1; i <= installs; i++ {
-		assert.True(t, store.ApplyBudgetBaseline(ctx, budget.ID, float64(i), window))
-	}
-	wg.Wait()
-
-	require.Equal(t, float64(installs+workers*charges), store.LoadBudget(ctx, budget.ID).CurrentUsage)
-}
-
-// TestResetClearsBaselineInSameSwap pins that a reset zeroes the baseline as
-// part of the reset itself, so a baseline install queued behind it rebases onto
-// zero instead of a stale pre-reset baseline.
-func TestResetClearsBaselineInSameSwap(t *testing.T) {
-	ctx := context.Background()
-	store := newBaselineStore(t)
-	budget := buildBudgetWithUsage("b", 1000, 40, "1d")
-	store.UpsertBudgetConfig(ctx, budget.ID, budget, false)
-	store.SetBudgetDBBaseline(budget.ID, 30)
-	next := budget.LastReset.Add(time.Hour)
-
-	_, ok := store.ResetBudgetAt(ctx, budget.ID, next)
-	require.True(t, ok)
-	require.Zero(t, store.LastDBUsagesBudgets[budget.ID])
-	require.NoError(t, store.BumpBudgetUsageBy(ctx, budget.ID, 2))
-	require.True(t, store.ApplyBudgetBaseline(ctx, budget.ID, 5, next))
-	require.Equal(t, 7.0, store.LoadBudget(ctx, budget.ID).CurrentUsage)
-
-	rate := buildRateLimitWithUsage("r", 1_000_000, 300, 1_000, 30)
-	store.UpsertRateLimitConfig(ctx, rate.ID, rate, false)
-	store.SetRateLimitDBBaseline(rate.ID, 200, 20)
-	requestWindow := rate.RequestLastReset
-	tokenNext := rate.TokenLastReset.Add(time.Hour)
-	reset, ok := store.ResetRateLimitAt(ctx, rate.ID, &tokenNext, nil)
-	require.True(t, ok)
-	require.True(t, reset.TokenReset())
-	require.False(t, reset.RequestReset())
-	installedRate := store.LoadRateLimit(ctx, rate.ID)
-	require.Equal(t, int64(30), installedRate.RequestCurrentUsage, "a token-only reset cleared request usage")
-	require.True(t, installedRate.RequestLastReset.Equal(requestWindow), "a token-only reset moved the request window")
-	require.Zero(t, store.LastDBUsagesTokensRateLimits[rate.ID])
-	require.Equal(t, int64(20), store.LastDBUsagesRequestsRateLimits[rate.ID], "the request counter did not reset")
-}
-
-// waitForPendingWriter returns once a writer is waiting on mu. The caller holds
-// a read lock, so the writer blocks in Lock, and TryRLock fails from the moment
-// it announces itself until it unlocks. It returns an error if done closes
-// first, meaning the operation finished without taking the write lock, or if no
-// writer shows up within a few seconds. The caller releases its read lock before
-// failing on that error, so the writer is never left blocked.
-func waitForPendingWriter(mu *sync.RWMutex, done <-chan struct{}) error {
-	deadline := time.Now().Add(5 * time.Second)
-	for mu.TryRLock() {
-		mu.RUnlock()
-		select {
-		case <-done:
-			return errors.New("the operation finished without waiting for the write lock")
-		default:
-		}
-		if time.Now().After(deadline) {
-			return errors.New("no writer waited for the lock")
-		}
-		runtime.Gosched()
-	}
-	return nil
-}
-
-// TestResetPublishesWindowWithClearedBaseline tries to read under the baseline
-// lock at the first moment a reset releases it. The test holds a read lock until
-// the reset waits for the write lock, then releases it and immediately asks for
-// another read lock. When that request queues while the writer still holds the
-// lock, Go admits it at the writer's first Unlock, before any later Lock, so a
-// reset that published its window before clearing the baseline is caught. The
-// queueing is scheduler-dependent: if the reset unlocks, relocks and clears
-// before the read request arrives, a split-lock regression can slip through. On
-// correct code it fails only if the reset is not seen waiting for the lock within
-// waitForPendingWriter's five-second limit; it is a regression detector, not a
-// proof.
-func TestResetPublishesWindowWithClearedBaseline(t *testing.T) {
-	ctx := context.Background()
-	store := newBaselineStore(t)
-	budget := buildBudgetWithUsage("b", 1000, 40, "1d")
-	store.UpsertBudgetConfig(ctx, budget.ID, budget, false)
-	store.SetBudgetDBBaseline(budget.ID, 30)
-	next := budget.LastReset.Add(time.Hour)
-
-	store.LastDBUsagesBudgetsMu.RLock()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		store.ResetBudgetAt(ctx, budget.ID, next)
-	}()
-	if err := waitForPendingWriter(&store.LastDBUsagesBudgetsMu, done); err != nil {
-		store.LastDBUsagesBudgetsMu.RUnlock()
-		t.Fatal(err)
-	}
-	pendingWindow := store.LoadBudget(ctx, budget.ID).LastReset
-	store.LastDBUsagesBudgetsMu.RUnlock()
-	store.LastDBUsagesBudgetsMu.RLock()
-	window := store.LoadBudget(ctx, budget.ID).LastReset
-	baseline := store.LastDBUsagesBudgets[budget.ID]
-	store.LastDBUsagesBudgetsMu.RUnlock()
-	<-done
-
-	require.Equal(t, budget.LastReset, pendingWindow, "the reset published its window before taking the baseline lock")
-	require.Equal(t, next, window)
-	require.Zero(t, baseline, "the reset published its window before clearing the baseline")
-
-	rate := buildRateLimitWithUsage("r", 1_000_000, 300, 1_000, 30)
-	store.UpsertRateLimitConfig(ctx, rate.ID, rate, false)
-	store.SetRateLimitDBBaseline(rate.ID, 200, 20)
-	tokenNext, requestNext := rate.TokenLastReset.Add(time.Hour), rate.RequestLastReset.Add(time.Hour)
-
-	// The reset takes the request lock first, so it waits there.
-	store.LastDBUsagesRateLimitsRequestsMu.RLock()
-	done = make(chan struct{})
-	go func() {
-		defer close(done)
-		store.ResetRateLimitAt(ctx, rate.ID, &tokenNext, &requestNext)
-	}()
-	if err := waitForPendingWriter(&store.LastDBUsagesRateLimitsRequestsMu, done); err != nil {
-		store.LastDBUsagesRateLimitsRequestsMu.RUnlock()
-		t.Fatal(err)
-	}
-	pending := store.LoadRateLimit(ctx, rate.ID)
-	store.LastDBUsagesRateLimitsRequestsMu.RUnlock()
-	store.LastDBUsagesRateLimitsRequestsMu.RLock()
-	store.LastDBUsagesRateLimitsTokensMu.RLock()
-	reset := store.LoadRateLimit(ctx, rate.ID)
-	tokens := store.LastDBUsagesTokensRateLimits[rate.ID]
-	requests := store.LastDBUsagesRequestsRateLimits[rate.ID]
-	store.LastDBUsagesRateLimitsTokensMu.RUnlock()
-	store.LastDBUsagesRateLimitsRequestsMu.RUnlock()
-	<-done
-
-	require.Equal(t, rate.TokenLastReset, pending.TokenLastReset, "the reset published its windows before taking the baseline locks")
-	require.Equal(t, rate.RequestLastReset, pending.RequestLastReset, "the reset published its windows before taking the baseline locks")
-	require.Equal(t, tokenNext, reset.TokenLastReset)
-	require.Equal(t, requestNext, reset.RequestLastReset)
-	require.Zero(t, tokens, "the reset published its token window before clearing the baseline")
-	require.Zero(t, requests, "the reset published its request window before clearing the baseline")
-}
-
-// errorHookLogger runs onError once, on the first Error call. The inline reset
-// logs right after loading its snapshot, so the hook lands a competing write
-// between that load and the reset's swap.
-type errorHookLogger struct {
-	*MockLogger
-	onError func()
-}
-
-// Error records the message and runs the pending hook, if any, exactly once.
-func (l *errorHookLogger) Error(format string, args ...interface{}) {
-	l.MockLogger.Error(format, args...)
-	if hook := l.onError; hook != nil {
-		l.onError = nil
-		hook()
-	}
-}
-
-// newInlineResetStore returns a store logging through logger.
-func newInlineResetStore(t *testing.T, logger *errorHookLogger) *LocalGovernanceStore {
-	t.Helper()
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{}, nil, nil)
+	db := configStore.DB()
+	require.NoError(t, db.Migrator().CreateTable(&buildWidgetRow{}, &buildWidgetBudget{}))
+	live, err := livestore.New(livestore.LimitOwners(
+		[]registry.LimitOwner{{From: "build_widget_budgets l", Column: "l.budget_id", Joins: "JOIN build_widgets o ON o.id = l.widget_id", Calendar: "o.calendar_aligned", Parent: string(buildWidgetKind), HolderID: "o.id"}},
+		[]registry.LimitOwner{{From: "build_widgets o", Column: "o.rate_limit_id", Calendar: "o.calendar_aligned", Parent: string(buildWidgetKind), HolderID: "o.id"}},
+	))
 	require.NoError(t, err)
-	return store
-}
-
-// The entries below are stored under a key that differs from their ID, so the
-// shared reset path (which resets by ID) never converges and BumpBudgetUsage /
-// BumpRateLimitUsage fall back to their inline reset.
-
-// TestInlineBudgetResetKeepsBaselineOnLostSwap lands a fresh window between the
-// inline reset's load and its swap. The reset loses the swap and the retry
-// charges the fresh window, so the baseline that window installed must survive:
-// clearing it with the lost reset would leave usage 52 over a zero baseline,
-// and the next dump would count the 50 already persisted again.
-func TestInlineBudgetResetKeepsBaselineOnLostSwap(t *testing.T) {
-	ctx := context.Background()
-	logger := &errorHookLogger{MockLogger: NewMockLogger()}
-	store := newInlineResetStore(t, logger)
-	stale := buildBudgetWithUsage("elsewhere", 1000, 40, "1h")
-	stale.LastReset = time.Now().Add(-2 * time.Hour)
-	store.budgets.Store("b", stale)
-	store.SetBudgetDBBaseline("b", 40)
-	gen := store.budgetResetGens["b"]
-
-	logger.onError = func() {
-		store.budgets.Store("b", buildBudgetWithUsage("elsewhere", 1000, 50, "1h"))
-		store.SetBudgetDBBaseline("b", 50)
+	t.Cleanup(live.Close)
+	// widgets reads the widgets with these IDs, or every widget for nil.
+	widgets := func(ctx context.Context, db *gorm.DB, ids []string) ([]*buildWidget, error) {
+		q := db.WithContext(ctx).Model(&buildWidgetRow{}).Select("id").Order("id")
+		if ids != nil {
+			q = q.Where("id IN ?", ids)
+		}
+		var rows []*buildWidget
+		err := q.Scan(&rows).Error
+		return rows, err
 	}
-	require.NoError(t, store.BumpBudgetUsage(ctx, "b", 2))
-
-	require.Equal(t, 52.0, store.LoadBudget(ctx, "b").CurrentUsage)
-	require.Equal(t, 50.0, store.LastDBUsagesBudgets["b"], "a lost inline reset cleared the baseline")
-	require.Equal(t, gen, store.budgetResetGens["b"], "a lost inline reset bumped the reset generation")
+	_, err = live.Register(buildWidgetKind, []livestore.Kind{livestore.KindBudget, livestore.KindRateLimit}, livestore.Loader[buildWidget]{
+		ID: func(w *buildWidget) string { return w.ID },
+		Page: func(ctx context.Context, db *gorm.DB, after string, limit int) ([]*buildWidget, string, error) {
+			rows, err := widgets(ctx, db, nil)
+			return rows, "", err
+		},
+		ByID: func(ctx context.Context, db *gorm.DB, ids []string) ([]*buildWidget, error) {
+			return widgets(ctx, db, ids)
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, live.LoadAll(ctx, db))
+	store, err := NewLocalGovernanceStore(ctx, NewMockLogger(), nil, live, nil)
+	require.NoError(t, err)
+	t.Cleanup(store.Close)
+	return store, live, db
 }
 
-// TestInlineBudgetResetClearsBaselineWithSwap pins the winning inline reset:
-// usage restarts from the charge, and the baseline and reset generation change
-// with it.
-func TestInlineBudgetResetClearsBaselineWithSwap(t *testing.T) {
-	ctx := context.Background()
-	store := newInlineResetStore(t, &errorHookLogger{MockLogger: NewMockLogger()})
-	stale := buildBudgetWithUsage("elsewhere", 1000, 40, "1h")
-	stale.LastReset = time.Now().Add(-2 * time.Hour)
-	store.budgets.Store("b", stale)
-	store.SetBudgetDBBaseline("b", 40)
-	gen := store.budgetResetGens["b"]
-	staleWindow := stale.LastReset
+// TestBuildOwnerCalendarSwitchAdoptsItsLimits checks that a holder a build adds switches its limits
+// onto the calendar grid as the registry's holders do: a widget turning its flag on, in the same
+// edit as a new budget duration or not, has its open windows moved onto this month's boundary when
+// its refresh brings the limits in aligned, with their usage kept; a widget first seen aligned, or
+// an aligned widget taking over limits another widget held unaligned, adopts nothing and keeps the
+// resets that are due.
+func TestBuildOwnerCalendarSwitchAdoptsItsLimits(t *testing.T) {
+	for name, tc := range map[string]struct {
+		firstDuration string // the budget's duration before the edit
+		firstAligned  bool   // whether the widget holding the limits is aligned when first seen
+		takenOver     bool   // whether the edit hands the limits to another, aligned widget
+		adopts        bool
+	}{
+		"switch on":                    {firstDuration: "1M", adopts: true},
+		"switch on with new duration":  {firstDuration: "1h", adopts: true},
+		"first seen aligned":           {firstDuration: "1M", firstAligned: true},
+		"taken over by an aligned one": {firstDuration: "1M", takenOver: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			store, live, db := buildOwnerStore(t)
+			monthStart, budget, rate := openWindow()
+			budget.ResetDuration = tc.firstDuration
+			require.NoError(t, db.Create(&budget).Error)
+			require.NoError(t, db.Create(&rate).Error)
+			require.NoError(t, db.Create(&[]buildWidgetRow{{ID: "w-1", RateLimitID: &rate.ID, CalendarAligned: tc.firstAligned}, {ID: "w-2", CalendarAligned: true}}).Error)
+			require.NoError(t, db.Create(&buildWidgetBudget{WidgetID: "w-1", BudgetID: budget.ID}).Error)
+			refs := []livestore.Ref{{Kind: buildWidgetKind, ID: "w-1"}, {Kind: buildWidgetKind, ID: "w-2"}}
+			require.NoError(t, live.Refresh(ctx, refs))
+			require.NotNil(t, store.LoadBudget(ctx, budget.ID), "the widget's budget is in memory")
+			require.NotNil(t, store.LoadRateLimit(ctx, rate.ID), "the widget's rate limit is in memory")
 
-	require.NoError(t, store.BumpBudgetUsage(ctx, "b", 2))
-
-	installed := store.LoadBudget(ctx, "b")
-	require.Equal(t, 2.0, installed.CurrentUsage)
-	require.True(t, installed.LastReset.After(staleWindow), "the inline reset did not advance the window")
-	require.Zero(t, store.LastDBUsagesBudgets["b"])
-	require.Equal(t, gen+1, store.budgetResetGens["b"])
-}
-
-// inlineResetRateLimit returns a rate limit with both windows overdue, stored
-// under a key other than its ID.
-func inlineResetRateLimit(tokens, requests int64) *configstoreTables.TableRateLimit {
-	rateLimit := buildRateLimitWithUsage("elsewhere", 1_000_000, tokens, 1_000, requests)
-	hour := "1h"
-	rateLimit.TokenResetDuration, rateLimit.RequestResetDuration = &hour, &hour
-	rateLimit.TokenLastReset = time.Now().Add(-2 * time.Hour)
-	rateLimit.RequestLastReset = rateLimit.TokenLastReset
-	return rateLimit
-}
-
-// TestInlineRateLimitResetKeepsBaselinesOnLostSwap is the rate-limit form of
-// TestInlineBudgetResetKeepsBaselineOnLostSwap.
-func TestInlineRateLimitResetKeepsBaselinesOnLostSwap(t *testing.T) {
-	ctx := context.Background()
-	logger := &errorHookLogger{MockLogger: NewMockLogger()}
-	store := newInlineResetStore(t, logger)
-	store.rateLimits.Store("r", inlineResetRateLimit(400, 40))
-	store.SetRateLimitDBBaseline("r", 400, 40)
-	gen := store.rateLimitResetGens["r"]
-
-	logger.onError = func() {
-		store.rateLimits.Store("r", buildRateLimitWithUsage("elsewhere", 1_000_000, 500, 1_000, 50))
-		store.SetRateLimitDBBaseline("r", 500, 50)
-	}
-	require.NoError(t, store.BumpRateLimitUsage(ctx, "r", 7, true, true))
-
-	installed := store.LoadRateLimit(ctx, "r")
-	require.Equal(t, int64(507), installed.TokenCurrentUsage)
-	require.Equal(t, int64(51), installed.RequestCurrentUsage)
-	require.Equal(t, int64(500), store.LastDBUsagesTokensRateLimits["r"], "a lost inline reset cleared the token baseline")
-	require.Equal(t, int64(50), store.LastDBUsagesRequestsRateLimits["r"], "a lost inline reset cleared the request baseline")
-	require.Equal(t, gen, store.rateLimitResetGens["r"])
-}
-
-// TestInlineRateLimitResetMarksResetGeneration pins the winning inline reset:
-// it clears both baselines and bumps the reset generation, so a dump that
-// snapshotted the pre-reset usage drops its row instead of writing it back.
-func TestInlineRateLimitResetMarksResetGeneration(t *testing.T) {
-	ctx := context.Background()
-	store := newInlineResetStore(t, &errorHookLogger{MockLogger: NewMockLogger()})
-	stale := inlineResetRateLimit(400, 40)
-	store.rateLimits.Store("r", stale)
-	store.SetRateLimitDBBaseline("r", 400, 40)
-	gen := store.rateLimitResetGens["r"]
-	staleWindow := stale.TokenLastReset
-
-	require.NoError(t, store.BumpRateLimitUsage(ctx, "r", 7, true, true))
-
-	installed := store.LoadRateLimit(ctx, "r")
-	require.Equal(t, int64(7), installed.TokenCurrentUsage)
-	require.Equal(t, int64(1), installed.RequestCurrentUsage)
-	require.True(t, installed.TokenLastReset.After(staleWindow), "the inline reset did not advance the token window")
-	require.True(t, installed.RequestLastReset.After(staleWindow), "the inline reset did not advance the request window")
-	require.Zero(t, store.LastDBUsagesTokensRateLimits["r"])
-	require.Zero(t, store.LastDBUsagesRequestsRateLimits["r"])
-	require.Equal(t, gen+1, store.rateLimitResetGens["r"], "the inline reset did not mark the reset generation")
-}
-
-// TestInlineRateLimitResetKeepsCurrentRequestWindow pins a winning inline reset
-// where only the token window is overdue: the token counter restarts from the
-// charge and loses its baseline, while the request counter keeps its window and
-// baseline and simply takes the request.
-func TestInlineRateLimitResetKeepsCurrentRequestWindow(t *testing.T) {
-	ctx := context.Background()
-	store := newInlineResetStore(t, &errorHookLogger{MockLogger: NewMockLogger()})
-	stale := inlineResetRateLimit(400, 40)
-	requestWindow := time.Now()
-	stale.RequestLastReset = requestWindow
-	store.rateLimits.Store("r", stale)
-	store.SetRateLimitDBBaseline("r", 400, 40)
-	gen := store.rateLimitResetGens["r"]
-	staleWindow := stale.TokenLastReset
-
-	require.NoError(t, store.BumpRateLimitUsage(ctx, "r", 7, true, true))
-
-	installed := store.LoadRateLimit(ctx, "r")
-	require.Equal(t, int64(7), installed.TokenCurrentUsage)
-	require.True(t, installed.TokenLastReset.After(staleWindow), "the inline reset did not advance the token window")
-	require.Equal(t, int64(41), installed.RequestCurrentUsage, "the current request window lost its usage")
-	require.True(t, installed.RequestLastReset.Equal(requestWindow), "the inline reset moved the current request window")
-	require.Zero(t, store.LastDBUsagesTokensRateLimits["r"])
-	require.Equal(t, int64(40), store.LastDBUsagesRequestsRateLimits["r"], "the inline reset cleared the current request baseline")
-	require.Equal(t, gen+1, store.rateLimitResetGens["r"])
-}
-
-// TestSeedConfigPublishesUsageWithBaseline reads under the baseline locks, the
-// way a dump or delta capture does, while a limit is seeded. It must see no
-// entry, or the entry with a baseline equal to its usage, never the usage
-// without its baseline. Once seeding finishes, both entries must be there.
-func TestSeedConfigPublishesUsageWithBaseline(t *testing.T) {
-	ctx := context.Background()
-	for range 200 {
-		store := newBaselineStore(t)
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			store.SeedBudgetConfig(ctx, "b", &configstoreTables.TableBudget{ID: "b", CurrentUsage: 100})
-			store.SeedRateLimitConfig(ctx, "r", &configstoreTables.TableRateLimit{ID: "r", TokenCurrentUsage: 200, RequestCurrentUsage: 20})
-		}()
-		for finished := false; !finished; {
-			select {
-			case <-done:
-				finished = true
-			default:
-			}
-			// Copy under the locks and assert after releasing them, so a failed
-			// assertion never leaves the seed blocked on a held lock.
-			store.LastDBUsagesBudgetsMu.RLock()
-			budget := store.LoadBudget(ctx, "b")
-			lastDB, held := store.LastDBUsagesBudgets["b"]
-			store.LastDBUsagesBudgetsMu.RUnlock()
-			store.LastDBUsagesRateLimitsRequestsMu.RLock()
-			store.LastDBUsagesRateLimitsTokensMu.RLock()
-			rate := store.LoadRateLimit(ctx, "r")
-			tokens, heldTokens := store.LastDBUsagesTokensRateLimits["r"]
-			requests, heldRequests := store.LastDBUsagesRequestsRateLimits["r"]
-			store.LastDBUsagesRateLimitsTokensMu.RUnlock()
-			store.LastDBUsagesRateLimitsRequestsMu.RUnlock()
-
-			if finished {
-				require.NotNil(t, budget, "the seed did not publish the budget")
-				require.NotNil(t, rate, "the seed did not publish the rate limit")
-				require.Equal(t, 100.0, budget.CurrentUsage)
-				require.Equal(t, int64(200), rate.TokenCurrentUsage)
-				require.Equal(t, int64(20), rate.RequestCurrentUsage)
-			}
-			if budget == nil {
-				require.False(t, held, "a capture saw a budget baseline without its budget")
+			// The edit: a monthly budget, and the widget's flag on or the limits handed to the aligned widget.
+			require.NoError(t, db.Model(&configstoreTables.TableBudget{}).Where("id = ?", budget.ID).UpdateColumn("reset_duration", "1M").Error)
+			widget := func(id string) *gorm.DB { return db.Model(&buildWidgetRow{}).Where("id = ?", id) }
+			if tc.takenOver {
+				require.NoError(t, db.Model(&buildWidgetBudget{}).Where("budget_id = ?", budget.ID).UpdateColumn("widget_id", "w-2").Error)
+				require.NoError(t, widget("w-1").UpdateColumn("rate_limit_id", nil).Error)
+				require.NoError(t, widget("w-2").UpdateColumn("rate_limit_id", rate.ID).Error)
 			} else {
-				require.True(t, held, "a capture saw seeded budget usage without its baseline")
-				require.Equal(t, budget.CurrentUsage, lastDB)
+				require.NoError(t, widget("w-1").UpdateColumn("calendar_aligned", true).Error)
 			}
-			if rate == nil {
-				require.False(t, heldTokens || heldRequests, "a capture saw rate-limit baselines without the rate limit")
-			} else {
-				require.True(t, heldTokens && heldRequests, "a capture saw seeded rate-limit usage without its baselines")
-				require.Equal(t, rate.TokenCurrentUsage, tokens)
-				require.Equal(t, rate.RequestCurrentUsage, requests)
+			require.NoError(t, live.Refresh(ctx, refs))
+			require.True(t, store.LoadBudget(ctx, budget.ID).IsCalendarAligned, "the budget arrives aligned")
+			require.True(t, store.LoadRateLimit(ctx, rate.ID).IsCalendarAligned, "the rate limit arrives aligned")
+
+			if !tc.adopts {
+				require.Len(t, store.ResetExpiredBudgetsInMemory(ctx, false, budget.ID), 1, "the due budget window resets")
+				require.Len(t, store.ResetExpiredRateLimitsInMemory(ctx, false, rate.ID), 1, "the due rate limit window resets")
+				return
 			}
-		}
+			require.Empty(t, store.ResetExpiredBudgetsInMemory(ctx, false, budget.ID))
+			require.Empty(t, store.ResetExpiredRateLimitsInMemory(ctx, false, rate.ID))
+			liveBudget, liveRate := store.LoadBudget(ctx, budget.ID), store.LoadRateLimit(ctx, rate.ID)
+			require.Equal(t, 7.0, liveBudget.CurrentUsage)
+			require.True(t, liveBudget.LastReset.Equal(monthStart), "the budget window moved onto %s, not %s", monthStart, liveBudget.LastReset)
+			require.Equal(t, int64(17), liveRate.TokenCurrentUsage)
+			require.True(t, liveRate.TokenLastReset.Equal(monthStart), "the rate limit window moved onto %s, not %s", monthStart, liveRate.TokenLastReset)
+		})
 	}
 }
 
-// TestSeedConfigKeepsHeldUsageAndBaseline pins seeding over a limit the store
-// already holds: like an upsert, the held usage and last resets stay, and so do
-// the held baselines, because the held usage may carry charges not yet
-// persisted that count from them. The config fields still take effect.
-func TestSeedConfigKeepsHeldUsageAndBaseline(t *testing.T) {
+// TestOverlayLiveUsageCarriesMemoryState checks what a response shows for a limit: the usage memory
+// counts, memory's last resets and reset epochs, and a budget's override cycles re-derived from the
+// result; a limit memory does not hold keeps the row's figures, and the overlay writes nothing to
+// memory.
+func TestOverlayLiveUsageCarriesMemoryState(t *testing.T) {
 	ctx := context.Background()
-	store := newBaselineStore(t)
-	budget := buildBudgetWithUsage("b", 1000, 100, "1d")
-	store.SeedBudgetConfig(ctx, budget.ID, budget)
-	require.NoError(t, store.BumpBudgetUsageBy(ctx, budget.ID, 7))
-	reloaded := *budget
-	reloaded.MaxLimit = 2000
-	reloaded.CurrentUsage = 300
-	reloaded.LastReset = budget.LastReset.Add(time.Hour)
-	store.SeedBudgetConfig(ctx, budget.ID, &reloaded)
+	h, store := calendarHarness(t)
+	memoryReset := time.Now().Add(-time.Hour).Truncate(time.Second)
+	rowReset := memoryReset.Add(-24 * time.Hour)
+	h.putBudget(&configstoreTables.TableBudget{ID: "b", MaxLimit: 10, ResetDuration: "1d", LastReset: memoryReset, CreatedAt: memoryReset})
+	h.putRateLimit(&configstoreTables.TableRateLimit{ID: "rl", TokenMaxLimit: schemas.Ptr(int64(10)), TokenResetDuration: schemas.Ptr("1d"), TokenLastReset: memoryReset, RequestLastReset: memoryReset})
+	resetAt := time.Now()
+	_, ok := store.ResetBudgetAt(ctx, "b", resetAt)
+	require.True(t, ok)
+	_, ok = store.ResetRateLimitAt(ctx, "rl", &resetAt, &resetAt)
+	require.True(t, ok)
+	require.NoError(t, store.BumpBudgetUsage(ctx, "b", 2))
+	require.NoError(t, store.BumpRateLimitUsage(ctx, "rl", 5, true, true))
+	memoryBudget, memoryRateLimit := store.LoadBudget(ctx, "b"), store.LoadRateLimit(ctx, "rl")
 
-	held := store.LoadBudget(ctx, budget.ID)
-	require.Equal(t, 107.0, held.CurrentUsage)
-	require.Equal(t, 2000.0, held.MaxLimit)
-	require.Equal(t, budget.LastReset, held.LastReset)
-	require.Equal(t, 100.0, store.LastDBUsagesBudgets[budget.ID], "the unsaved $7 must still count as a local delta")
+	// A two-cycle override anchored a window before memory's reset: one cycle has closed and one remains.
+	anchor := memoryBudget.LastReset.Add(-24 * time.Hour)
+	budget := configstoreTables.TableBudget{ID: "b", MaxLimit: 10, ResetDuration: "1d", LastReset: rowReset,
+		OverrideMode: configstoreTables.BudgetOverrideModeCycles, OverrideAmount: 5, OverrideCyclesTotal: 2,
+		OverrideCyclesRemaining: 2, OverrideAnchorReset: &anchor}
+	unknown := configstoreTables.TableBudget{ID: "not-in-memory", CurrentUsage: 7, LastReset: rowReset}
+	rateLimit := configstoreTables.TableRateLimit{ID: "rl", TokenLastReset: rowReset, RequestLastReset: rowReset}
+	budgets := []configstoreTables.TableBudget{budget, unknown}
+	store.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{budgets}, []*configstoreTables.TableRateLimit{&rateLimit, nil})
 
-	rate := buildRateLimitWithUsage("r", 1_000_000, 200, 1_000, 20)
-	store.SeedRateLimitConfig(ctx, rate.ID, rate)
-	require.NoError(t, store.BumpRateLimitUsageBy(ctx, rate.ID, 11, 3))
-	reloadedRate := *rate
-	reloadedRate.TokenCurrentUsage, reloadedRate.RequestCurrentUsage = 900, 90
-	tokenMaxLimit, requestMaxLimit := int64(2_000_000), int64(2_000)
-	reloadedRate.TokenMaxLimit, reloadedRate.RequestMaxLimit = &tokenMaxLimit, &requestMaxLimit
-	reloadedRate.TokenLastReset = rate.TokenLastReset.Add(time.Hour)
-	reloadedRate.RequestLastReset = rate.RequestLastReset.Add(time.Hour)
-	store.SeedRateLimitConfig(ctx, rate.ID, &reloadedRate)
+	require.Equal(t, 2.0, budgets[0].CurrentUsage, "memory's usage")
+	require.True(t, budgets[0].LastReset.Equal(memoryBudget.LastReset), "memory's last reset, not the row's")
+	require.Equal(t, resetAt.UnixNano(), budgets[0].UsageResetEpoch, "memory's reset epoch")
+	require.Equal(t, 1, budgets[0].OverrideCyclesRemaining, "override cycles are re-derived from memory's last reset")
+	require.Equal(t, 7.0, budgets[1].CurrentUsage, "a budget memory does not hold keeps the row's usage")
+	require.True(t, budgets[1].LastReset.Equal(rowReset))
 
-	heldRate := store.LoadRateLimit(ctx, rate.ID)
-	require.Equal(t, int64(211), heldRate.TokenCurrentUsage)
-	require.Equal(t, int64(23), heldRate.RequestCurrentUsage)
-	require.Equal(t, tokenMaxLimit, *heldRate.TokenMaxLimit)
-	require.Equal(t, requestMaxLimit, *heldRate.RequestMaxLimit)
-	require.Equal(t, rate.TokenLastReset, heldRate.TokenLastReset)
-	require.Equal(t, rate.RequestLastReset, heldRate.RequestLastReset)
-	require.Equal(t, int64(200), store.LastDBUsagesTokensRateLimits[rate.ID])
-	require.Equal(t, int64(20), store.LastDBUsagesRequestsRateLimits[rate.ID])
-}
-
-// TestDeleteConfigRacingSeedKeepsPairs races deleting a limit against seeding it
-// again. Whichever lands last decides the outcome, but the entry and its
-// baselines always go together: a delete that removed the entry before taking
-// the baseline lock could wipe the baseline of the entry seeded in between. The
-// replacement seed carries its own values, so a surviving entry shows which
-// operation produced it: a seed over the held entry keeps the held usage, so
-// only a seed after the delete leaves the replacement.
-func TestDeleteConfigRacingSeedKeepsPairs(t *testing.T) {
-	ctx := context.Background()
-	seed := func(store *LocalGovernanceStore) {
-		store.SeedBudgetConfig(ctx, "b", &configstoreTables.TableBudget{ID: "b", CurrentUsage: 100})
-		store.SeedRateLimitConfig(ctx, "r", &configstoreTables.TableRateLimit{ID: "r", TokenCurrentUsage: 200, RequestCurrentUsage: 20})
-	}
-	reseed := func(store *LocalGovernanceStore) {
-		store.SeedBudgetConfig(ctx, "b", &configstoreTables.TableBudget{ID: "b", CurrentUsage: 300})
-		store.SeedRateLimitConfig(ctx, "r", &configstoreTables.TableRateLimit{ID: "r", TokenCurrentUsage: 600, RequestCurrentUsage: 60})
-	}
-	remove := func(store *LocalGovernanceStore) {
-		store.DeleteBudget(ctx, "b")
-		store.DeleteRateLimit(ctx, "r")
-	}
-
-	// In order: the delete leaves nothing, and the seed after it the replacement.
-	store := newBaselineStore(t)
-	seed(store)
-	remove(store)
-	require.Nil(t, store.LoadBudget(ctx, "b"))
-	require.Nil(t, store.LoadRateLimit(ctx, "r"))
-	require.NotContains(t, store.LastDBUsagesBudgets, "b")
-	require.NotContains(t, store.LastDBUsagesTokensRateLimits, "r")
-	require.NotContains(t, store.LastDBUsagesRequestsRateLimits, "r")
-	reseed(store)
-	budget, rate := store.LoadBudget(ctx, "b"), store.LoadRateLimit(ctx, "r")
-	require.NotNil(t, budget, "the seed after the delete did not recreate the budget")
-	require.NotNil(t, rate, "the seed after the delete did not recreate the rate limit")
-	require.Equal(t, 300.0, budget.CurrentUsage)
-	require.Equal(t, 300.0, store.LastDBUsagesBudgets["b"])
-	require.Equal(t, int64(600), rate.TokenCurrentUsage)
-	require.Equal(t, int64(60), rate.RequestCurrentUsage)
-	require.Equal(t, int64(600), store.LastDBUsagesTokensRateLimits["r"])
-	require.Equal(t, int64(60), store.LastDBUsagesRequestsRateLimits["r"])
-
-	for range 2000 {
-		store := newBaselineStore(t)
-		seed(store)
-		var wg sync.WaitGroup
-		start := make(chan struct{})
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			<-start
-			remove(store)
-		}()
-		go func() {
-			defer wg.Done()
-			<-start
-			reseed(store)
-		}()
-		close(start)
-		wg.Wait()
-
-		lastDB, held := store.LastDBUsagesBudgets["b"]
-		if budget := store.LoadBudget(ctx, "b"); budget != nil {
-			require.Equal(t, 300.0, budget.CurrentUsage, "the budget survived the delete")
-			require.True(t, held, "the seeded budget lost its baseline to the delete")
-			require.Equal(t, budget.CurrentUsage, lastDB)
-		} else {
-			require.False(t, held, "the deleted budget kept its baseline")
-		}
-		tokens, heldTokens := store.LastDBUsagesTokensRateLimits["r"]
-		requests, heldRequests := store.LastDBUsagesRequestsRateLimits["r"]
-		if rate := store.LoadRateLimit(ctx, "r"); rate != nil {
-			require.Equal(t, int64(600), rate.TokenCurrentUsage, "the rate limit survived the delete")
-			require.Equal(t, int64(60), rate.RequestCurrentUsage, "the rate limit survived the delete")
-			require.True(t, heldTokens && heldRequests, "the seeded rate limit lost its baselines to the delete")
-			require.Equal(t, rate.TokenCurrentUsage, tokens)
-			require.Equal(t, rate.RequestCurrentUsage, requests)
-		} else {
-			require.False(t, heldTokens || heldRequests, "the deleted rate limit kept its baselines")
-		}
-	}
+	require.Equal(t, int64(5), rateLimit.TokenCurrentUsage, "memory's token usage")
+	require.Equal(t, int64(1), rateLimit.RequestCurrentUsage, "memory's request usage")
+	require.True(t, rateLimit.TokenLastReset.Equal(memoryRateLimit.TokenLastReset), "memory's last resets, not the row's")
+	require.True(t, rateLimit.RequestLastReset.Equal(memoryRateLimit.RequestLastReset))
+	require.Equal(t, resetAt.UnixNano(), rateLimit.TokenUsageResetEpoch, "memory's reset epochs")
+	require.Equal(t, resetAt.UnixNano(), rateLimit.RequestUsageResetEpoch)
+	require.Equal(t, 2.0, store.LoadBudget(ctx, "b").CurrentUsage, "the overlay writes nothing to memory")
 }

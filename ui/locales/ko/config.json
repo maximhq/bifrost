@@ -35,6 +35,8 @@
 		"disableDbPingsHelp": "활성화되면 /health 엔드포인트는 데이터베이스 연결 확인을 건너뛰고 즉시 OK를 반환해요.",
 		"dumpErrors": "콘솔 로그의 덤프 오류",
 		"dumpErrorsHelp": "활성화되면 전체 오류 세부 정보가 서버 콘솔 로그에 기록돼요. 디버깅에는 유용하지만 프로덕션 환경에서는 노이즈가 발생할 수 있어요.",
+		"bifrostUserAgent": "공급자에게 Bifrost User-Agent 보내기",
+		"bifrostUserAgentHelp": "활성화하면 공급자 API 요청에 <code>bifrost/&lt;version&gt;</code> User-Agent가 붙어 공급자가 Bifrost에서 온 트래픽임을 알 수 있어요. 비활성화하면 HTTP 라이브러리의 기본값이 대신 전송돼요. 자체 User-Agent를 설정하는 공급자는 그 값을 유지해요. 재시작이 필요해요.",
 		"asyncJobTtl": "비동기 작업 결과 TTL(초)",
 		"asyncJobTtlHelp": "비동기 작업의 기본 수명은 초 단위이에요. 결과는 만료 후 자동으로 정리돼요.",
 		"bifrostUrl": "Bifrost URL",
@@ -79,7 +81,7 @@
 		"toastMaxVsResponse": "최대 페이로드 크기는 응답 임계값보다 크거나 같아야 해요.",
 		"toastSaveClientFailed": "클라이언트 구성 저장 실패: {{error}}",
 		"toastSaveLargePayloadFailed": "대용량 페이로드 구성 저장 실패: {{error}}",
-		"toastSavedWithRestart": "설정이 업데이트되었어요. 대규모 페이로드 변경 사항을 적용하려면 다시 시작해야 해요.",
+		"toastSavedWithRestart": "설정이 업데이트되었어요. 대규모 페이로드 최적화를 켜거나 끄는 변경은 다시 시작한 후에 적용돼요.",
 		"toastSaved": "클라이언트 설정이 업데이트되었어요.",
 		"droppedRequests_one": "마지막 재시작 이후 {{count}} 요청이 삭제되었어요.",
 		"droppedRequests_other": "마지막 재시작 이후 {{count}} 요청이 삭제되었어요.",
@@ -264,7 +266,7 @@
 		"deleteExpiredVirtualKeys": "만료된 가상 키 삭제",
 		"deleteExpiredVirtualKeysHelp": "활성화되면 일일 정리 작업은 만료된 모든 가상 키를 삭제하고 제거된 키를 나열하는 알림을 게시합니다. 각 키는 만료 후 <b0>Delete</b0> 스위치에서 이를 재정의할 수 있습니다. 꺼짐으로 설정된 키는 유지되고 켜짐으로 설정된 키는 비활성화된 동안에도 삭제됩니다.",
 		"enforceVkObjectOwnership": "공급자 개체를 가상 키 생성으로 제한",
-		"enforceVkObjectOwnershipHelp": "활성화되면 가상 키로 생성된 파일, 배치, 비디오, 컨테이너, 캐시된 콘텐츠 및 라이브 세션은 동일한 키로만 읽거나 나열하거나 삭제할 수 있습니다. 다른 가상 키에는 찾을 수 없음 오류가 발생하며 목록에 표시되지 않습니다. 가상 키가 없는 요청은 영향을 받지 않습니다. 생성 키는 비활성화된 동안에도 기록되므로, 다시 활성화하면 생성 키를 기록할 수 없는 개체를 제외하고 그 동안 생성된 개체에도 적용됩니다.",
+		"enforceVkObjectOwnershipHelp": "활성화되면 가상 키로 생성된 파일, 배치, 비디오, 컨테이너, 캐시된 콘텐츠, 저장된 응답 및 라이브 세션은 동일한 키로만 읽거나 나열하거나 삭제할 수 있습니다. 다른 가상 키에는 찾을 수 없음 오류가 발생하며 목록에 표시되지 않습니다. 가상 키가 없는 요청은 영향을 받지 않습니다. 생성 키는 비활성화된 동안에도 기록되므로, 다시 활성화하면 생성 키를 기록할 수 없는 개체를 제외하고 그 동안 생성된 개체에도 적용됩니다.",
 		"bifrostMcpAllowWrites": "Bifrost MCP를 통한 구성 변경 허용",
 		"bifrostMcpAllowWritesHelp": "게이트웨이의 GET이 아닌 /api 작업을 <code0>/v1/mcp</code0>에서 도구로 제공합니다. 추론, 배치, 파일 경로는 항상 제공됩니다. 파괴적인 도구는 MCP 클라이언트에 확인을 요청합니다.",
 		"proofRequired": "이 변경 사항을 확인하려면 현재 관리자 비밀번호를 입력하세요. 대시보드 보호가 꺼져 있으므로 이 세션은 로그인되지 않습니다. 비밀번호를 모르는 경우 대신 설정 토큰을 사용하세요.",
@@ -531,7 +533,7 @@
 		"modelDiscoveryIntervalHelp": "공급자가 제공하기 시작한 모델을 다시 시작하지 않고도 사용할 수 있도록 각 공급자의 모델 목록을 백그라운드에서 다시 가져오는 빈도이에요. 이를 끄고 공급자 페이지에서만 새로 고치려면 0으로 설정하십시오.",
 		"modelDiscoveryOffHelp": "백그라운드 검색이 꺼져 있어요. 모델 목록은 시작 시, 주요 변경 시, 수동으로 새로 고칠 때만 업데이트돼요.",
 		"routingChainMaxDepth": "라우팅 체인 최대 깊이",
-		"routingChainMaxDepthHelp": "요청당 연결된 라우팅 규칙 평가의 최대 수이에요. 순환 규칙 정의에서 무한 루프를 방지해요.",
+		"routingChainMaxDepthHelp": "요청당 연결된 모델 라우터의 선택이 다시 라우팅되는 최대 횟수예요. 서로 연결되는 라우터 사이의 루프를 방지해요.",
 		"urlScheme": "URL는 http://, https:// 또는 file://로 시작해야 해요.",
 		"pricingSyncRequired": "가격 동기화 간격은 필수 항목이에요.",
 		"pricingSyncMin": "동기화 간격은 1시간 이상이어야 해요.",
@@ -1153,14 +1155,14 @@
 			"title": "구성 도구",
 			"description": "Warp는 Bifrost의 구성을 읽을 수 있습니다. 추가로 허용할 변경 종류를 선택하세요. 각 변경은 여전히 사용자의 확인을 기다립니다.",
 			"reads": "구성 읽기",
-			"readsHelp": "프로바이더, 가상 키, 팀, 예산, 라우팅 규칙 등.",
+			"readsHelp": "프로바이더, 가상 키, 팀, 예산, 모델 라우터 등.",
 			"alwaysOn": "항상 켜짐",
 			"size_one": "도구 {{count}}개 · 약 {{tokens}} 토큰",
 			"size_other": "도구 {{count}}개 · 약 {{tokens}} 토큰",
 			"kinds": {
 				"create": {
 					"label": "생성",
-					"help": "가상 키, 팀, 라우팅 규칙 등을 추가합니다."
+					"help": "가상 키, 팀, 모델 라우터 등을 추가합니다."
 				},
 				"update": {
 					"label": "업데이트",
@@ -1183,7 +1185,7 @@
 		"mcpNotice": {
 			"title": "이제 Warp는 Bifrost MCP를 통해 작동합니다",
 			"intro": "변경 사항과 이를 제어하는 설정은 다음과 같습니다.",
-			"changeReads": "구성을 읽습니다: 프로바이더, 가상 키, 팀, 예산, 라우팅 규칙 등.",
+			"changeReads": "구성을 읽습니다: 프로바이더, 가상 키, 팀, 예산, 모델 라우터 등.",
 			"changeWrites": "관리자가 Warp 설정에서 허용한 변경만, 매번 사용자가 확인한 후에 수행합니다. 기본적으로는 읽기만 합니다.",
 			"changeAccess": "각 사용자 본인의 권한으로 작동하며, 읽은 내용을 가상 키 값을 제외하고 Warp의 모델 프로바이더로 보냅니다.",
 			"settingsHeading": "현재 설정",

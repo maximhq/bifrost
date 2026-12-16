@@ -17,7 +17,7 @@ func callStats(t *testing.T, mgr *dashboardLogManager, query string) (map[string
 	t.Helper()
 	SetLogger(&mockLogger{})
 
-	h := &LoggingHandler{logManager: mgr}
+	h := &LoggingHandler{logManager: mgr, config: loggingTestConfig(t)}
 	var req fasthttp.Request
 	uri := "/api/logs/stats"
 	if query != "" {
@@ -256,7 +256,7 @@ func callMCPStats(t *testing.T, mgr *dashboardLogManager, query string) (map[str
 	t.Helper()
 	SetLogger(&mockLogger{})
 
-	h := &LoggingHandler{logManager: mgr}
+	h := &LoggingHandler{logManager: mgr, config: loggingTestConfig(t)}
 	var req fasthttp.Request
 	uri := "/api/mcp-logs/stats"
 	if query != "" {

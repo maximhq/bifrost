@@ -410,6 +410,137 @@ func TestToBedrockInvokeAnthropicResponse_IncludesCacheFields(t *testing.T) {
 	assert.Equal(t, 0, result.Usage.CacheReadInputTokens)
 }
 
+// Regression for #9198: Invoke egress must preserve the cache-write TTL breakdown.
+func TestInvokeCacheCreationTTLUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		details *schemas.ChatCachedWriteTokenDetails
+	}{
+		{"five minute", &schemas.ChatCachedWriteTokenDetails{CachedWriteTokens5m: 6016}},
+		{"one hour", &schemas.ChatCachedWriteTokenDetails{CachedWriteTokens1h: 6016}},
+		{"mixed", &schemas.ChatCachedWriteTokenDetails{CachedWriteTokens5m: 2048, CachedWriteTokens1h: 3968}},
+		{"explicit zero", &schemas.ChatCachedWriteTokenDetails{}},
+		{"flat counts only", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writes := 6016
+			if tc.details != nil {
+				writes = tc.details.CachedWriteTokens5m + tc.details.CachedWriteTokens1h
+			}
+			resp := &schemas.BifrostResponsesResponse{
+				Model: "us.anthropic.claude-opus-5-5",
+				Usage: &schemas.ResponsesResponseUsage{
+					InputTokens: writes + 111, OutputTokens: 6,
+					InputTokensDetails: &schemas.ResponsesResponseInputTokens{
+						CachedReadTokens: 100, CachedWriteTokens: writes, CachedWriteTokenDetails: tc.details,
+					},
+				},
+			}
+			checkUsage := func(t *testing.T, data []byte, path string) {
+				t.Helper()
+				usage := gjson.GetBytes(data, path)
+				assert.EqualValues(t, 11, usage.Get("input_tokens").Int())
+				assert.EqualValues(t, 6, usage.Get("output_tokens").Int())
+				assert.EqualValues(t, 100, usage.Get("cache_read_input_tokens").Int())
+				assert.EqualValues(t, writes, usage.Get("cache_creation_input_tokens").Int())
+				creation := usage.Get("cache_creation")
+				if tc.details == nil {
+					assert.False(t, creation.Exists(), "must not invent a TTL breakdown")
+					return
+				}
+				require.True(t, creation.IsObject(), "missing cache_creation in %s", data)
+				assert.True(t, creation.Get("ephemeral_5m_input_tokens").Exists())
+				assert.True(t, creation.Get("ephemeral_1h_input_tokens").Exists())
+				assert.EqualValues(t, tc.details.CachedWriteTokens5m, creation.Get("ephemeral_5m_input_tokens").Int())
+				assert.EqualValues(t, tc.details.CachedWriteTokens1h, creation.Get("ephemeral_1h_input_tokens").Int())
+			}
+			t.Run("invoke", func(t *testing.T) {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				result, err := ToBedrockInvokeMessagesResponse(ctx, resp)
+				require.NoError(t, err)
+				data, err := sonic.Marshal(result)
+				require.NoError(t, err)
+				checkUsage(t, data, "usage")
+			})
+			for _, eventType := range []schemas.ResponsesStreamResponseType{
+				schemas.ResponsesStreamResponseTypeCreated,
+				schemas.ResponsesStreamResponseTypeCompleted,
+				schemas.ResponsesStreamResponseTypeIncomplete,
+			} {
+				t.Run(string(eventType), func(t *testing.T) {
+					ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+					_, result, err := ToBedrockInvokeMessagesStreamResponse(ctx, &schemas.BifrostResponsesStreamResponse{Type: eventType, Response: resp})
+					require.NoError(t, err)
+					event, ok := result.(*BedrockStreamEvent)
+					require.True(t, ok)
+					frames := event.ToEncodedEvents()
+					require.NotEmpty(t, frames)
+					chunk, ok := frames[0].Payload.(BedrockInvokeStreamChunkEvent)
+					require.True(t, ok)
+					path := "usage"
+					if eventType == schemas.ResponsesStreamResponseTypeCreated {
+						path = "message.usage"
+					}
+					checkUsage(t, chunk.Bytes, path)
+				})
+			}
+		})
+	}
+}
+
+func TestInvokeCacheCreationTTLUsageAbsent(t *testing.T) {
+	for _, usage := range []*schemas.ResponsesResponseUsage{nil, {InputTokens: 11, OutputTokens: 6}} {
+		resp := &schemas.BifrostResponsesResponse{Usage: usage}
+		result := toBedrockInvokeAnthropicResponse(resp, "anthropic.claude-opus-5-5")
+		data, err := sonic.Marshal(result)
+		require.NoError(t, err)
+		assert.False(t, gjson.GetBytes(data, "usage.cache_creation").Exists())
+		for _, eventType := range []schemas.ResponsesStreamResponseType{schemas.ResponsesStreamResponseTypeCreated, schemas.ResponsesStreamResponseTypeCompleted} {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			frames, err := toAnthropicInvokeStreamBytes(ctx, &schemas.BifrostResponsesStreamResponse{Type: eventType, Response: resp})
+			require.NoError(t, err)
+			require.NotEmpty(t, frames)
+			assert.False(t, gjson.GetBytes(frames[0], "message.usage.cache_creation").Exists())
+			assert.False(t, gjson.GetBytes(frames[0], "usage.cache_creation").Exists())
+		}
+	}
+}
+
+func BenchmarkInvokeCacheCreationTTLUsage(b *testing.B) {
+	for _, withDetails := range []bool{false, true} {
+		name := "without details"
+		usage := &schemas.ResponsesResponseUsage{InputTokens: 6027, OutputTokens: 6}
+		if withDetails {
+			name = "with details"
+			usage.InputTokensDetails = &schemas.ResponsesResponseInputTokens{
+				CachedWriteTokens:       6016,
+				CachedWriteTokenDetails: &schemas.ChatCachedWriteTokenDetails{CachedWriteTokens1h: 6016},
+			}
+		}
+		resp := &schemas.BifrostResponsesResponse{Model: "us.anthropic.claude-opus-5-5", Usage: usage}
+		b.Run(name+"/invoke", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := sonic.Marshal(toBedrockInvokeAnthropicResponse(resp, resp.Model)); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		for _, eventType := range []schemas.ResponsesStreamResponseType{schemas.ResponsesStreamResponseTypeCreated, schemas.ResponsesStreamResponseTypeCompleted} {
+			b.Run(name+"/"+string(eventType), func(b *testing.B) {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				chunk := &schemas.BifrostResponsesStreamResponse{Type: eventType, Response: resp}
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := toAnthropicInvokeStreamBytes(ctx, chunk); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
 // --- Regression tests for #5638: /invoke egress dropped the reasoning signature (and,
 // for Bedrock-originated reasoning, the thinking text itself) because neither the
 // non-streaming response builder nor the streaming signature event carried it. ---
@@ -3806,9 +3937,306 @@ func TestInvokeAnthropicBody_MidConvSystemReminderStableAcrossTurns(t *testing.T
 	}
 }
 
-// invokeDocumentConverseBody pushes an InvokeModel body through the same chain the
-// /invoke and /invoke-with-response-stream routes use (decode, Converse shape, neutral
-// Responses request) and then the Converse egress, returning the body Bedrock receives.
+// InvokeModel non-streaming stop_reason follows the Anthropic enum and matches the streaming
+// route: StopReason wins over IncompleteDetails, so a guardrail block (end_turn) is not
+// reported as a model content filter (refusal). Issues #9379, #9495, #9497.
+func TestToBedrockInvokeAnthropicResponse_StopReason(t *testing.T) {
+	tests := []struct {
+		name       string
+		stopReason *string
+		incomplete *schemas.ResponsesResponseIncompleteDetails
+		expected   string
+	}{
+		{"max_tokens from length", schemas.Ptr("length"), nil, "max_tokens"},
+		{"max_tokens from incomplete max_output_tokens", nil, &schemas.ResponsesResponseIncompleteDetails{Reason: schemas.ResponsesResponseIncompleteReasonMaxOutputTokens}, "max_tokens"},
+		{"refusal from content_filter", schemas.Ptr("content_filter"), nil, "refusal"},
+		{"refusal from incomplete content_filter", nil, &schemas.ResponsesResponseIncompleteDetails{Reason: schemas.ResponsesResponseIncompleteReasonContentFilter}, "refusal"},
+		{"guardrail_intervened becomes end_turn", schemas.Ptr("guardrail_intervened"), &schemas.ResponsesResponseIncompleteDetails{Reason: schemas.ResponsesResponseIncompleteReasonContentFilter}, "end_turn"},
+		{"model_context_window_exceeded is kept", schemas.Ptr("model_context_window_exceeded"), nil, "model_context_window_exceeded"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := &schemas.BifrostResponsesResponse{StopReason: tt.stopReason, IncompleteDetails: tt.incomplete}
+			result := toBedrockInvokeAnthropicResponse(resp, "claude-sonnet-4-6")
+			assert.Equal(t, tt.expected, result.StopReason)
+		})
+	}
+}
+
+// A function_call output item upgrades end_turn to tool_use (Gemini reports a plain stop on
+// a tool turn), but never overrides a truncation, a refusal or a guardrail block.
+func TestToBedrockInvokeAnthropicResponse_StopReasonWithToolCall(t *testing.T) {
+	tests := []struct {
+		name       string
+		stopReason *string
+		expected   string
+	}{
+		{"stop with tool call is tool_use", schemas.Ptr("stop"), "tool_use"},
+		{"no stop reason with tool call is tool_use", nil, "tool_use"},
+		{"tool_calls is tool_use", schemas.Ptr("tool_calls"), "tool_use"},
+		{"length with tool call stays max_tokens", schemas.Ptr("length"), "max_tokens"},
+		{"content_filter with tool call stays refusal", schemas.Ptr("content_filter"), "refusal"},
+		{"guardrail_intervened with tool call stays end_turn", schemas.Ptr("guardrail_intervened"), "end_turn"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := &schemas.BifrostResponsesResponse{
+				StopReason: tt.stopReason,
+				Output:     []schemas.ResponsesMessage{invokeStopReasonToolCallItem()},
+			}
+			result := toBedrockInvokeAnthropicResponse(resp, "claude-sonnet-4-6")
+			assert.Equal(t, tt.expected, result.StopReason)
+		})
+	}
+}
+
+// The streaming route applies the same tool_use upgrade as the non-streaming one: a
+// provider that reports a plain stop on a function-call turn (Gemini) still ends the
+// stream with tool_use once a tool_use block was streamed. A server-side tool search is
+// not a client tool call and does not upgrade.
+func TestToAnthropicInvokeStreamBytes_StopReasonWithToolCall(t *testing.T) {
+	toolItem := invokeStopReasonToolCallItem()
+	searchItem := schemas.ResponsesMessage{
+		Type:                 schemas.Ptr(schemas.ResponsesMessageTypeToolSearchCall),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("srvtoolu_1"), Name: schemas.Ptr("tool_search")},
+	}
+	tests := []struct {
+		name       string
+		item       *schemas.ResponsesMessage
+		stopReason *string
+		expected   string
+	}{
+		{"stop with streamed tool call is tool_use", &toolItem, schemas.Ptr("stop"), "tool_use"},
+		{"no stop reason with streamed tool call is tool_use", &toolItem, nil, "tool_use"},
+		{"tool_calls is tool_use", &toolItem, schemas.Ptr("tool_calls"), "tool_use"},
+		{"length with streamed tool call stays max_tokens", &toolItem, schemas.Ptr("length"), "max_tokens"},
+		{"content_filter with streamed tool call stays refusal", &toolItem, schemas.Ptr("content_filter"), "refusal"},
+		{"guardrail_intervened with streamed tool call stays end_turn", &toolItem, schemas.Ptr("guardrail_intervened"), "end_turn"},
+		{"stop with only a server tool search stays end_turn", &searchItem, schemas.Ptr("stop"), "end_turn"},
+		{"stop without a tool call stays end_turn", nil, schemas.Ptr("stop"), "end_turn"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			if tt.item != nil {
+				_, err := toAnthropicInvokeStreamBytes(ctx, &schemas.BifrostResponsesStreamResponse{
+					Type:         schemas.ResponsesStreamResponseTypeOutputItemAdded,
+					OutputIndex:  schemas.Ptr(0),
+					ContentIndex: schemas.Ptr(0),
+					Item:         tt.item,
+				})
+				require.NoError(t, err)
+			}
+			frames, err := toAnthropicInvokeStreamBytes(ctx, &schemas.BifrostResponsesStreamResponse{
+				Type:     schemas.ResponsesStreamResponseTypeCompleted,
+				Response: &schemas.BifrostResponsesResponse{StopReason: tt.stopReason},
+			})
+			require.NoError(t, err)
+			require.NotEmpty(t, frames)
+			assert.Equal(t, tt.expected, gjson.GetBytes(frames[0], "delta.stop_reason").String())
+		})
+	}
+}
+
+func invokeStopReasonToolCallItem() schemas.ResponsesMessage {
+	return schemas.ResponsesMessage{
+		Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{
+			CallID:    schemas.Ptr("toolu_1"),
+			Name:      schemas.Ptr("get_weather"),
+			Arguments: schemas.Ptr(`{"city":"Paris"}`),
+		},
+	}
+}
+
+func BenchmarkToBedrockInvokeAnthropicResponse_StopReason(b *testing.B) {
+	resp := &schemas.BifrostResponsesResponse{
+		ID:                schemas.Ptr("msg_1"),
+		StopReason:        schemas.Ptr("length"),
+		IncompleteDetails: &schemas.ResponsesResponseIncompleteDetails{Reason: schemas.ResponsesResponseIncompleteReasonMaxOutputTokens},
+		Output: []schemas.ResponsesMessage{{
+			Type:    schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
+		}},
+	}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = toBedrockInvokeAnthropicResponse(resp, "claude-sonnet-4-6")
+	}
+}
+
+// invokeSafeguardsBody is the request shape Claude Code sends in Bedrock mode
+// (CLAUDE_CODE_USE_BEDROCK=1) to /bedrock/model/{id}/invoke[-with-response-stream].
+const invokeSafeguardsBody = `{"anthropic_version":"bedrock-2023-05-31","max_tokens":256,` +
+	`"anthropic_beta":["dangerous-tool-use-2026-09-03"],` +
+	`"safeguards":[{"type":"dangerous_tool_use","classifier_context":{}}],` +
+	`"messages":[{"role":"user","content":"Say hi."}]}`
+
+const invokeSafeguardResults = `[{"type":"dangerous_tool_use","status":{"type":"available","tool_uses":{"toolu_bdrk_01":{"type":"evaluated","outcome":"not_flagged"}}}}]`
+
+// A top-level safeguards array on the invoke body survives the ingress and reaches
+// the InvokeModel body for a model that supports it.
+func TestInvokeIngress_SafeguardsReachInvokeModelBody(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	var invokeReq BedrockInvokeRequest
+	require.NoError(t, sonic.Unmarshal([]byte(invokeSafeguardsBody), &invokeReq))
+	invokeReq.ModelID = "global.anthropic.claude-sonnet-5-5"
+
+	bifrostReq, err := invokeReq.ToBedrockConverseRequest().ToBifrostResponsesRequest(ctx)
+	require.NoError(t, err)
+	bifrostReq.Provider = schemas.Bedrock
+
+	require.NotNil(t, bifrostReq.Params)
+	require.Contains(t, bifrostReq.Params.ExtraParams, "safeguards", "safeguards must survive the invoke ingress")
+	require.True(t, responsesUsesAnthropicInvokePath(ctx, bifrostReq), "a supported safeguards request must use InvokeModel")
+
+	provider := &BedrockProvider{}
+	body, bifrostErr := anthropic.BuildAnthropicResponsesRequestBody(ctx, bifrostReq, provider.invokeBuildConfig(bifrostReq.Model, false, true, nil))
+	require.Nil(t, bifrostErr)
+	assert.JSONEq(t, `[{"type":"dangerous_tool_use","classifier_context":{}}]`, gjson.GetBytes(body, "safeguards").Raw, "body=%s", body)
+}
+
+// Non-streaming /invoke: Bedrock reports top-level safeguard_results, which the
+// provider stores on BifrostResponsesResponse.SafeguardResults.
+func TestToBedrockInvokeAnthropicResponse_CarriesSafeguardResults(t *testing.T) {
+	model := "global.anthropic.claude-sonnet-5-5"
+	resp := &schemas.BifrostResponsesResponse{
+		Model:            model,
+		SafeguardResults: json.RawMessage(invokeSafeguardResults),
+	}
+
+	out, err := ToBedrockInvokeMessagesResponse(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), resp)
+	require.NoError(t, err)
+	body, err := sonic.Marshal(out)
+	require.NoError(t, err)
+	got := gjson.GetBytes(body, "safeguard_results")
+	require.True(t, got.Exists(), "safeguard_results missing from /invoke response: %s", body)
+	assert.JSONEq(t, invokeSafeguardResults, got.Raw)
+}
+
+// Streaming: verdicts nested in message_start.message must be re-emitted there.
+func TestToAnthropicInvokeStreamBytes_MessageStartCarriesSafeguardResults(t *testing.T) {
+	resp := &schemas.BifrostResponsesStreamResponse{
+		Type: schemas.ResponsesStreamResponseTypeCreated,
+		Response: &schemas.BifrostResponsesResponse{
+			ID:               schemas.Ptr("msg_bdrk_sg_start"),
+			SafeguardResults: json.RawMessage(invokeSafeguardResults),
+		},
+	}
+
+	frames, err := toAnthropicInvokeStreamBytes(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), resp)
+	require.NoError(t, err)
+	require.Len(t, frames, 1)
+	got := gjson.GetBytes(frames[0], "message.safeguard_results")
+	require.True(t, got.Exists(), "message_start.message.safeguard_results missing: %s", frames[0])
+	assert.JSONEq(t, invokeSafeguardResults, got.Raw)
+}
+
+// Streaming: Bedrock puts the final verdicts on message_delta.delta, the same
+// slot the /anthropic egress restores them to.
+func TestToAnthropicInvokeStreamBytes_MessageDeltaCarriesSafeguardResults(t *testing.T) {
+	resp := &schemas.BifrostResponsesStreamResponse{
+		Type: schemas.ResponsesStreamResponseTypeCompleted,
+		Response: &schemas.BifrostResponsesResponse{
+			SafeguardResults: json.RawMessage(invokeSafeguardResults),
+		},
+	}
+
+	frames, err := toAnthropicInvokeStreamBytes(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), resp)
+	require.NoError(t, err)
+	require.Len(t, frames, 2, "expected message_delta + message_stop")
+	got := gjson.GetBytes(frames[0], "delta.safeguard_results")
+	require.True(t, got.Exists(), "message_delta.delta.safeguard_results missing: %s", frames[0])
+	assert.JSONEq(t, invokeSafeguardResults, got.Raw)
+}
+
+// Streaming: an intermediate safeguards_update event is forwarded as itself
+// rather than swallowed by the default branch.
+func TestToAnthropicInvokeStreamBytes_SafeguardsUpdateForwarded(t *testing.T) {
+	resp := &schemas.BifrostResponsesStreamResponse{
+		Type:             schemas.ResponsesStreamResponseTypeSafeguardsUpdate,
+		SafeguardResults: json.RawMessage(invokeSafeguardResults),
+	}
+
+	frames, err := toAnthropicInvokeStreamBytes(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), resp)
+	require.NoError(t, err)
+	require.Len(t, frames, 1, "safeguards_update must be emitted, not dropped")
+	assert.Equal(t, "safeguards_update", gjson.GetBytes(frames[0], "type").String(), "frame=%s", frames[0])
+	assert.JSONEq(t, invokeSafeguardResults, gjson.GetBytes(frames[0], "safeguard_results").Raw)
+}
+
+// A model outside the auto-mode set stays on Converse, which has no safeguards
+// slot. The field must not reach the Converse body through passthrough extra
+// params (Bedrock would 400), and the caller's map must keep it so a fallback to
+// a supporting provider still sends it.
+func TestInvokeIngress_UnsupportedModelDropsSafeguardsOnConverse(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+	var invokeReq BedrockInvokeRequest
+	require.NoError(t, sonic.Unmarshal([]byte(invokeSafeguardsBody), &invokeReq))
+	invokeReq.ModelID = "global.anthropic.claude-haiku-4-5-20251001-v1:0"
+
+	bifrostReq, err := invokeReq.ToBedrockConverseRequest().ToBifrostResponsesRequest(ctx)
+	require.NoError(t, err)
+	bifrostReq.Provider = schemas.Bedrock
+	require.Contains(t, bifrostReq.Params.ExtraParams, "safeguards")
+	require.False(t, responsesUsesAnthropicInvokePath(ctx, bifrostReq), "haiku is outside the auto-mode set and stays on Converse")
+
+	converseReq, err := ToBedrockResponsesRequest(ctx, bifrostReq)
+	require.NoError(t, err)
+	assert.NotContains(t, converseReq.ExtraParams, "safeguards", "safeguards must not leak into the Converse body")
+	assert.Contains(t, bifrostReq.Params.ExtraParams, "safeguards", "the caller's params must keep safeguards for fallbacks")
+}
+
+// The chat Converse builder drops safeguards the same way: a chat request for a model
+// gated off InvokeModel must not send the field to Converse through passthrough extra
+// params, and the caller's map keeps it for a fallback.
+func TestChatConverse_UnsupportedModelDropsSafeguards(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+	text := "Say hi."
+	req := &schemas.BifrostChatRequest{
+		Provider: schemas.Bedrock,
+		Model:    "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+		Input: []schemas.ChatMessage{{
+			Role:    schemas.ChatMessageRoleUser,
+			Content: &schemas.ChatMessageContent{ContentStr: &text},
+		}},
+		Params: &schemas.ChatParameters{ExtraParams: map[string]interface{}{
+			"safeguards":    json.RawMessage(`[{"type":"dangerous_tool_use","classifier_context":{}}]`),
+			"cache_control": map[string]interface{}{"type": "ephemeral"},
+		}},
+	}
+	require.False(t, chatUsesAnthropicInvokePath(ctx, req), "haiku is outside the auto-mode set and stays on Converse")
+
+	converseReq, err := ToBedrockChatCompletionRequest(ctx, req)
+	require.NoError(t, err)
+	assert.NotContains(t, converseReq.ExtraParams, "safeguards", "safeguards must not leak into the chat Converse body")
+	assert.NotContains(t, converseReq.ExtraParams, "cache_control")
+	assert.Contains(t, req.Params.ExtraParams, "safeguards", "the caller's params must keep safeguards for fallbacks")
+	assert.Contains(t, req.Params.ExtraParams, "cache_control", "the caller's params must keep cache_control for fallbacks")
+}
+
+// A JSON null safeguards is absent: it neither rides the ingress nor moves a request
+// onto InvokeModel.
+func TestInvokeIngress_NullSafeguardsIsAbsent(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	var invokeReq BedrockInvokeRequest
+	require.NoError(t, sonic.Unmarshal([]byte(`{"anthropic_version":"bedrock-2023-05-31","max_tokens":16,"safeguards":null,"messages":[{"role":"user","content":"hi"}]}`), &invokeReq))
+	invokeReq.ModelID = "global.anthropic.claude-sonnet-5-5"
+
+	bifrostReq, err := invokeReq.ToBedrockConverseRequest().ToBifrostResponsesRequest(ctx)
+	require.NoError(t, err)
+	bifrostReq.Provider = schemas.Bedrock
+	if bifrostReq.Params != nil {
+		assert.NotContains(t, bifrostReq.Params.ExtraParams, "safeguards")
+	}
+	assert.False(t, responsesUsesAnthropicInvokePath(ctx, bifrostReq), "a null safeguards must not route to InvokeModel")
+	assert.False(t, extraParamsHasSafeguards(map[string]interface{}{"safeguards": json.RawMessage("null")}))
+	assert.False(t, extraParamsHasSafeguards(map[string]interface{}{"safeguards": []byte(" null ")}))
+}
+
 func invokeDocumentConverseBody(t *testing.T, body string) []byte {
 	t.Helper()
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -4371,17 +4799,6 @@ func TestInvokeIngressSafeguards_StreamRoundTrip(t *testing.T) {
 			tt.check(t, events)
 		})
 	}
-}
-
-// Anthropic may also report verdicts on message_start; the egress keeps them there.
-func TestToAnthropicInvokeStreamBytes_MessageStartCarriesSafeguardResults(t *testing.T) {
-	frames, err := toAnthropicInvokeStreamBytes(testBedrockCtx(), &schemas.BifrostResponsesStreamResponse{
-		Type:     schemas.ResponsesStreamResponseTypeCreated,
-		Response: &schemas.BifrostResponsesResponse{SafeguardResults: json.RawMessage(testSafeguardResults)},
-	})
-	require.NoError(t, err)
-	require.Len(t, frames, 1)
-	assert.Equal(t, testSafeguardResults, gjson.GetBytes(frames[0], "message.safeguard_results").Raw, "message_start=%s", frames[0])
 }
 
 // BenchmarkToBedrockInvokeAnthropicResponse measures the /invoke response builder on a

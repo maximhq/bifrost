@@ -1,17 +1,19 @@
 package modelcatalog
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 	"unsafe"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
-	"github.com/maximhq/bifrost/framework/gencache"
+	"github.com/maximhq/bifrost/framework/livestore"
 )
 
 // providersWithPartialListModels enumerates providers whose /v1/models response
@@ -37,6 +39,13 @@ var providersWithListModelsOnly = map[schemas.ModelProvider]bool{
 	schemas.Cloudflare: true,
 }
 
+// The catalog's model index table names. A process has one catalog, so the names are fixed.
+const (
+	maxOutputTokensTable   = "model_catalog_max_output_tokens"
+	providersForModelTable = "model_catalog_providers_for_model"
+	modelsForProviderTable = "model_catalog_models_for_provider"
+)
+
 // GetModelCreatedTimes returns the creation time, in Unix seconds, that the
 // provider last reported for each of its listed models, taken from the cached
 // list-models responses in the given mode, so times line up with the listing
@@ -56,75 +65,137 @@ func (mc *ModelCatalog) GetModelCreatedTimes(provider schemas.ModelProvider, unf
 //
 // Memoized; returns a fresh clone the caller may mutate.
 func (mc *ModelCatalog) GetModelsForProvider(provider schemas.ModelProvider) []string {
-	return mc.modelsForProvider.GetOrCompute(string(provider), func() []string {
-		return mc.computeModelsForProvider(provider)
-	})
+	// Cloned: callers sort the result in place. An empty answer is kept only for catalogNegativeTTL:
+	// every lookup of a name no provider serves asks each known provider, and provider names can come
+	// from requests.
+	return slices.Clone(mc.modelsForProvider.GetOrCompute(string(provider), func() ([]string, time.Duration, bool) {
+		models := mc.computeModelsForProvider(provider)
+		if len(models) == 0 {
+			return models, catalogNegativeTTL, true
+		}
+		return models, 0, true
+	}))
 }
 
 func (mc *ModelCatalog) computeModelsForProvider(provider schemas.ModelProvider) []string {
-	blacklisted := mc.keyconf.BlacklistedFor(provider)
-	allowed := mc.keyconf.AllowedFor(provider)
+	perKeyDiscovery := provider == schemas.VLLM
+	out := []string{}
+	var allowed schemas.WhiteList
+	var blacklisted schemas.BlackList
+	if !perKeyDiscovery {
+		blacklisted = mc.keyconf.BlacklistedFor(provider)
+		allowed = mc.keyconf.AllowedFor(provider)
 
-	var out []string
-	if liveModels := mc.live.ModelsForProvider(provider); len(liveModels) > 0 {
-		out = liveModels
-		// Datasheet models to reconcile on top of the live list: normally just
-		// deprecated ones (dropped from list-models but still callable). For
-		// providers whose list-models is a partial subset, use the full
-		// datasheet so callable-but-unlisted models (e.g. Perplexity's Sonar
-		// chat family) aren't shadowed by the incomplete live list.
-		datasheetModelsToAppend := mc.datasheet.DeprecatedDatasheetModelsForProvider(provider)
-		if providersWithPartialListModels[provider] {
-			datasheetModelsToAppend = mc.datasheet.DatasheetModelsForProvider(provider)
-		}
-		out = mc.appendAllowedDatasheetModels(out, datasheetModelsToAppend, allowed, blacklisted)
-	} else if datasheetModels := mc.datasheet.DatasheetModelsForProvider(provider); len(datasheetModels) > 0 && allowed != nil {
-		out = make([]string, 0, len(datasheetModels))
-		for _, m := range datasheetModels {
-			if blacklisted.IsBlocked(m) {
-				continue
+		if liveModels := mc.live.ModelsForProvider(provider); len(liveModels) > 0 {
+			out = liveModels
+			// Datasheet models to reconcile on top of the live list: normally just
+			// deprecated ones (dropped from list-models but still callable). For
+			// providers whose list-models is a partial subset, use the full
+			// datasheet so callable-but-unlisted models (e.g. Perplexity's Sonar
+			// chat family) aren't shadowed by the incomplete live list.
+			datasheetModelsToAppend := mc.datasheet.DeprecatedDatasheetModelsForProvider(provider)
+			if providersWithPartialListModels[provider] {
+				datasheetModelsToAppend = mc.datasheet.DatasheetModelsForProvider(provider)
 			}
-			if allowed.IsAllowed(m) {
-				out = append(out, m)
+			out = mc.appendAllowedDatasheetModels(out, datasheetModelsToAppend, allowed, blacklisted)
+		} else if datasheetModels := mc.datasheet.DatasheetModelsForProvider(provider); len(datasheetModels) > 0 && allowed != nil {
+			out = make([]string, 0, len(datasheetModels))
+			for _, m := range datasheetModels {
+				if blacklisted.IsBlocked(m) {
+					continue
+				}
+				if allowed.IsAllowed(m) {
+					out = append(out, m)
+				}
 			}
 		}
-	} else {
-		out = []string{}
 	}
 
 	seen := make(map[string]struct{}, len(out))
-	for _, m := range out {
-		seen[m] = struct{}{}
+	for _, model := range out {
+		seen[model] = struct{}{}
 	}
+	addModel := func(model string) {
+		if _, exists := seen[model]; exists {
+			return
+		}
+		seen[model] = struct{}{}
+		out = append(out, model)
+	}
+
+	entries := mc.keyconf.EntriesFor(provider)
+	var perKeyDatasheetModels []string
+	if perKeyDiscovery && len(entries) > 0 {
+		// vLLM deployments can serve different names. Validate each discovered
+		// model against the key that discovered it before taking the union.
+		liveByKey := mc.live.ModelsByKey(provider)
+		for _, entry := range entries {
+			for _, model := range liveByKey[entry.KeyID] {
+				if entry.AllowsVLLMModel(model) {
+					addModel(model)
+				}
+			}
+		}
+		if len(out) == 0 {
+			perKeyDatasheetModels = mc.datasheet.DatasheetModelsForProvider(provider)
+		} else {
+			perKeyDatasheetModels = mc.datasheet.DeprecatedDatasheetModelsForProvider(provider)
+		}
+	}
+
+	for _, entry := range entries {
+		if !entry.Enabled || (perKeyDiscovery && entry.Blacklisted.IsBlockAll()) {
+			continue
+		}
+		allowsModel := func(model string) bool {
+			if perKeyDiscovery {
+				return entry.AllowsVLLMModel(model)
+			}
+			return !blacklisted.IsBlocked(model)
+		}
+		for _, model := range perKeyDatasheetModels {
+			if allowsModel(model) {
+				addModel(model)
+			}
+		}
+		for alias := range entry.Aliases {
+			if schemas.IsRegexEntry(alias) || !allowsModel(alias) {
+				continue
+			}
+			if !perKeyDiscovery && (allowed == nil || !allowed.IsAllowed(alias)) {
+				continue
+			}
+			addModel(alias)
+		}
+		for _, model := range entry.Allowed {
+			if model != "*" && !schemas.IsRegexEntry(model) && allowsModel(model) {
+				addModel(model)
+			}
+		}
+	}
+	if perKeyDiscovery {
+		slices.Sort(out)
+	}
+	return out
+}
+
+// AliasNamesForProvider returns the sorted alias names the provider's enabled keys can serve, pattern aliases left out.
+func (mc *ModelCatalog) AliasNamesForProvider(provider schemas.ModelProvider) []string {
+	var names []string
 	for _, e := range mc.keyconf.EntriesFor(provider) {
 		if !e.Enabled {
 			continue
 		}
 		for alias := range e.Aliases {
-			if schemas.IsRegexEntry(alias) || blacklisted.IsBlocked(alias) {
+			// Key selection checks a key's own lists, so a wider one on another key does not count.
+			if schemas.IsRegexEntry(alias) || e.Blacklisted.IsBlocked(alias) || !e.Allowed.IsAllowed(alias) {
 				continue
 			}
-			if allowed == nil || !allowed.IsAllowed(alias) {
-				continue
-			}
-			if _, ok := seen[alias]; ok {
-				continue
-			}
-			seen[alias] = struct{}{}
-			out = append(out, alias)
-		}
-		for _, m := range e.Allowed {
-			if m == "*" || schemas.IsRegexEntry(m) || blacklisted.IsBlocked(m) {
-				continue
-			}
-			if _, ok := seen[m]; ok {
-				continue
-			}
-			seen[m] = struct{}{}
-			out = append(out, m)
+			names = append(names, alias)
 		}
 	}
-	return out
+	slices.Sort(names)
+	return slices.Compact(names)
 }
 
 func (mc *ModelCatalog) appendAllowedDatasheetModels(out []string, models []string, allowed schemas.WhiteList, blacklisted schemas.BlackList) []string {
@@ -190,9 +261,19 @@ func (mc *ModelCatalog) GetDistinctBaseModelNames() []string {
 	return mc.datasheet.DistinctBaseModelNames()
 }
 
-// catalogMemoMaxEntries bounds each catalog memo: model/provider keys are
-// client-controlled, so an unbounded map is a memory-growth vector.
-const catalogMemoMaxEntries = 4096
+// catalogNegativeTTL is how long the catalog memos keep an answer for a model name the catalog does
+// not list: that it knows nothing of the model, or what it knows under another spelling. Model names
+// come from requests, so such answers are kept briefly rather than for the generation, and names
+// callers invent cannot grow the memos for long; names the catalog lists stay for the generation.
+const catalogNegativeTTL = 30 * time.Second
+
+// listedFor reports whether provider's model list names model exactly as written. Many spellings
+// resolve to one listed model (a version suffix strips to its base model), so a memo keeps an answer
+// for the generation only when this holds: the names kept that long are bounded by what the catalog
+// lists, not by what callers send.
+func (mc *ModelCatalog) listedFor(provider schemas.ModelProvider, model string) bool {
+	return slices.Contains(mc.GetModelsForProvider(provider), model)
+}
 
 // catalogGeneration sums the three stores' write counters. Each write bumps one
 // counter by one, so the sum strictly increases: no two catalog states collide.
@@ -200,41 +281,49 @@ func (mc *ModelCatalog) catalogGeneration() uint64 {
 	return mc.datasheet.WriteGen() + mc.keyconf.WriteGen() + mc.live.WriteGen()
 }
 
-// initCaches builds the memos. Every constructor must call it before use: the
-// cached getters deref the caches with no nil guard.
-func (mc *ModelCatalog) initCaches() {
-	mc.providersForModel = newProvidersForModelCache(mc)
-	mc.modelsForProvider = newModelsForProviderCache(mc)
-	mc.maxOutputTokens = gencache.New[int](mc.catalogGeneration, catalogMemoMaxEntries)
-}
-
-// Clone-on-return: the resolver sorts the result in place.
-func newProvidersForModelCache(mc *ModelCatalog) *gencache.Cache[[]schemas.ModelProvider] {
-	return gencache.New(
-		mc.catalogGeneration,
-		catalogMemoMaxEntries,
-		gencache.WithClone(func(v []schemas.ModelProvider) []schemas.ModelProvider { return slices.Clone(v) }),
-		gencache.WithSkipStore(func(v []schemas.ModelProvider) bool { return len(v) == 0 }),
-	)
-}
-
-// catalogGeneration is a valid stamp here too: the list derives from the same
-// three stores. Clone-on-return: callers sort the result in place.
-func newModelsForProviderCache(mc *ModelCatalog) *gencache.Cache[[]string] {
-	return gencache.New(
-		mc.catalogGeneration,
-		catalogMemoMaxEntries,
-		gencache.WithClone(func(v []string) []string { return slices.Clone(v) }),
-		gencache.WithSkipStore(func(v []string) bool { return len(v) == 0 }),
-	)
+// initCaches builds the capability cache and the catalog's generation tables in live. Every
+// catalog has them: Init and the test constructors both call it.
+func (mc *ModelCatalog) initCaches(live *livestore.Store) error {
+	ctx := context.Background()
+	var err error
+	// Concurrent lookups of one model share one load, as the cache this replaced did.
+	if mc.capabilities, err = live.NewCache[capabilityMemo](ctx, "model_catalog_capabilities",
+		livestore.WithCacheTTL(capabilityMemo.ttl),
+		livestore.WithSharedFills[capabilityMemo]()); err != nil {
+		return err
+	}
+	// catalogGeneration covers all three: each answer derives from the same three stores.
+	gen := livestore.WithGeneration(mc.catalogGeneration)
+	if mc.providersForModel, err = live.NewTable[string, []schemas.ModelProvider](ctx, providersForModelTable, gen); err != nil {
+		return err
+	}
+	if mc.modelsForProvider, err = live.NewTable[string, []string](ctx, modelsForProviderTable, gen); err != nil {
+		return err
+	}
+	mc.maxOutputTokens, err = live.NewTable[string, int](ctx, maxOutputTokensTable, gen)
+	return err
 }
 
 // GetProvidersForModel returns every provider that can serve the model.
 // Memoized; returns a fresh clone the caller may mutate.
 func (mc *ModelCatalog) GetProvidersForModel(model string) []schemas.ModelProvider {
-	return mc.providersForModel.GetOrCompute(model, func() []schemas.ModelProvider {
-		return mc.computeProvidersForModel(model)
-	})
+	// Cloned: the resolver sorts the result in place.
+	return slices.Clone(mc.providersForModel.GetOrCompute(model, func() ([]schemas.ModelProvider, time.Duration, bool) {
+		providers := mc.computeProvidersForModel(model)
+		// A name no provider serves is kept only for catalogNegativeTTL, like any name no provider
+		// lists, so requests repeating it do not ask every provider again.
+		if len(providers) == 0 {
+			return providers, catalogNegativeTTL, true
+		}
+		// An answer for a name no provider lists is kept only for catalogNegativeTTL. A provider
+		// that lists the name is in the answer, so only those are checked.
+		for _, p := range providers {
+			if mc.listedFor(p, model) {
+				return providers, 0, true
+			}
+		}
+		return providers, catalogNegativeTTL, true
+	}))
 }
 
 // computeProvidersForModel composes the uncached answer across stores,
@@ -300,6 +389,12 @@ func (mc *ModelCatalog) computeProvidersForModel(model string) []schemas.ModelPr
 		if _, ok := seen[p]; ok {
 			continue
 		}
+		if p == schemas.VLLM {
+			if mc.vllmAllowsUnlistedModel(model) {
+				providers = append(providers, p)
+			}
+			continue
+		}
 		if mc.keyconf.BlacklistedFor(p).IsBlocked(model) {
 			continue
 		}
@@ -323,6 +418,26 @@ func (mc *ModelCatalog) computeProvidersForModel(model string) []schemas.ModelPr
 	return providers
 }
 
+// vllmAllowsUnlistedModel resolves configured names and pattern matches
+// independently of discovery. Unpinned wildcards require an empty inventory.
+// The same key must grant the fallback and satisfy its served-name rule.
+func (mc *ModelCatalog) vllmAllowsUnlistedModel(model string) bool {
+	wildcard := false
+	for _, entry := range mc.keyconf.EntriesFor(schemas.VLLM) {
+		if !entry.AllowsVLLMModel(model) {
+			continue
+		}
+		// A sibling key can publish its inventory before this key finishes discovery.
+		if entry.HasVLLMServedName() || entry.Allowed.Contains(model) || entry.Aliases.ResolveConfig(model) != nil {
+			return true
+		}
+		wildcard = wildcard || entry.Allowed.IsUnrestricted()
+	}
+	return wildcard && len(mc.datasheet.DatasheetModelsForProvider(schemas.VLLM)) == 0 &&
+		len(mc.live.UnfilteredModelsForProvider(schemas.VLLM)) == 0 &&
+		len(mc.live.ModelsForProvider(schemas.VLLM)) == 0
+}
+
 // IsModelAllowedForProvider checks whether the model is allowed for the
 // provider given an explicit allowedModels list (used by VK governance
 // checks, not by the static keyconfig allow set).
@@ -332,7 +447,10 @@ func (mc *ModelCatalog) computeProvidersForModel(model string) []schemas.ModelPr
 //   - allowedModels=[]: deny-by-default.
 //   - explicit allowedModels: direct or provider-prefixed match against the
 //     provider's catalog.
-func (mc *ModelCatalog) IsModelAllowedForProvider(provider schemas.ModelProvider, model string, providerConfig *configstore.ProviderConfig, allowedModels schemas.WhiteList) bool {
+//
+// providerConfig is the provider's configuration, nil when it has none. keys is read only for key
+// aliases, which may widen an explicit list; a caller that wants no alias widening passes nil.
+func (mc *ModelCatalog) IsModelAllowedForProvider(provider schemas.ModelProvider, model string, providerConfig *configstore.ProviderConfig, keys []schemas.Key, allowedModels schemas.WhiteList) bool {
 	isCustomProvider := false
 	hasListModelsEndpointDisabled := false
 	if providerConfig != nil && providerConfig.CustomProviderConfig != nil {
@@ -357,8 +475,8 @@ func (mc *ModelCatalog) IsModelAllowedForProvider(provider schemas.ModelProvider
 	// A key alias is a client-facing name for a provider model, resolved only after governance has
 	// decided, so a request for "claude-sonnet" reaches this check under the alias, not under the
 	// model it stands for. An allowlist that names the model should permit it.
-	return providerConfig != nil && MayBeKeyAlias(provider, model, providerConfig.Keys) &&
-		mc.aliasesResolveToAllowed(provider, model, providerConfig.Keys, allKeyIDs, allowedModels)
+	return MayBeKeyAlias(provider, model, keys) &&
+		mc.aliasesResolveToAllowed(provider, model, keys, allKeyIDs, allowedModels)
 }
 
 // allKeyIDs is the key restriction that restricts nothing.
@@ -499,8 +617,8 @@ var aliasNameIndexes sync.Map // schemas.ModelProvider -> *aliasNameIndex
 // alias maps (by identity and length), so an edited key, a replaced alias map, or a name added to or
 // removed from a map in place rebuilds it. Renaming an alias in place, which keeps the map and its
 // length, is not detected: a configuration source must publish a new slice or map for every alias
-// change, never write into one it has handed out (the contract governance's InMemoryStore states,
-// and the one every store here keeps). Memory:
+// change, never write into one it has handed out (the contract the live store's records keep, and
+// the one every store here keeps). Memory:
 // one entry per provider, holding each distinct alias name once plus a map reference per key, freed
 // when the provider's next keys slice replaces it.
 func MayBeKeyAlias(provider schemas.ModelProvider, model string, keys []schemas.Key) bool {

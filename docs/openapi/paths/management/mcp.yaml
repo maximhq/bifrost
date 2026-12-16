@@ -193,6 +193,8 @@ clients:
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 client:
   post:
@@ -242,6 +244,18 @@ client:
       per_user_headers needs "http" or "openapi": each call opens its own
       connection, so all three return 400 on "sse" and "stdio". An omitted
       auth_type is "headers".
+
+      A shared "http" or "sse" client is connected with its own credential
+      before it is saved, and one the server refuses is not created (422). An
+      "aws_sigv4" client whose server names a message endpoint on another
+      origin, or answers the signed request with a redirect, is not created
+      either and answers 400, since the signer refuses both on every attempt. A
+      "stdio" client is not started before it is saved: one whose command is
+      not on the gateway's PATH is not created (400), and any other is saved
+      first and then started; a start that fails answers 500 with code
+      saved_not_applied, and the client is kept, with its connection checker
+      retrying. The same answer, with the client kept, follows any other
+      connect that fails once the client is saved.
     tags:
       - MCP
     requestBody:
@@ -268,7 +282,14 @@ client:
                 - $ref: '../../schemas/management/common.yaml#/SuccessResponse'
                 - $ref: '../../schemas/management/oauth.yaml#/OAuthFlowInitiation'
       '400':
-        $ref: '../../openapi.yaml#/components/responses/BadRequest'
+        description: >-
+          The request is invalid, or an "aws_sigv4" client's server named a
+          message endpoint on another origin or answered the signed request
+          with a redirect, which the signer refuses. Nothing is created.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '409':
         description: >-
           Another MCP client already has the name, or an MCP client or Virtual
@@ -286,17 +307,20 @@ client:
           "aws_sigv4".
       '422':
         description: |
-          A per-user client failed verification during create, and was not
-          created: per_user_headers sample values were rejected upstream, or
-          for token_exchange the admin credential exchange failed, the
-          admin's Bifrost sign-in has expired (sign in to Bifrost again and
-          retry), or the upstream verification connection failed.
+          The client failed verification during create, and was not created:
+          a shared "http" or "sse" client's server refused the connection,
+          per_user_headers sample values were rejected upstream, or for
+          token_exchange the admin credential exchange failed, the admin's
+          Bifrost sign-in has expired (sign in to Bifrost again and retry), or
+          the upstream verification connection failed.
         content:
           application/json:
             schema:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 client-by-id:
   put:
@@ -313,7 +337,8 @@ client-by-id:
     summary: Edit MCP client
     description: |
       Updates an existing MCP client's configuration. All fields are optional
-      (PATCH semantics); connection_type, auth_type, connection_string,
+      (PATCH semantics): a field the request omits keeps its saved value.
+      connection_type, auth_type, connection_string,
       stdio_config, and oauth_config_id are immutable after creation.
       Unlike client creation, tool_pricing can be included to set per-tool execution costs since tools are already fetched.
       For OAuth-based clients, providing oauth_config rotates the stored OAuth
@@ -321,6 +346,28 @@ client-by-id:
       a field actually changes (see MCPClientUpdateRequest.oauth_config).
       Optionally provide vk_configs to manage which virtual keys have access to this MCP server and with which tools. When provided, this fully replaces all existing VK assignments in a single atomic transaction.
       Set disabled: true to shut down the client's connection and workers without removing it. Set disabled: false to reconnect a previously disabled client.
+      An edit that enables an HTTP or SSE client, or changes how an enabled one
+      connects (its headers, TLS settings, credentials, session stickiness or
+      max_protocol_version), is first tried against the server with the edited
+      settings, and one the server refuses changes nothing (422). A client whose
+      callers each sign in (a per-user auth type), or one awaiting its admin's
+      verification, is not tried. Once the edit
+      is saved, a connect that fails answers 500 with code saved_not_applied
+      and the edit stays: a client being enabled, or given a persistent
+      connection, is kept with its connection checker retrying, and an HTTP
+      or SSE client that already holds a persistent connection keeps serving
+      on it and uses the edit from its next reconnect
+      (POST /api/mcp/client/{id}/reconnect applies it now). The exception is
+      a connect that finds the client's OAuth credential needs
+      re-authorization: the client is then left with no connection and moves
+      to needs_reauth until it is reauthorized. An OpenAPI client is rebuilt
+      from scratch, so its tool calls fail until a rebuild succeeds; its
+      connection checker retries, and the reconnect route retries now. A
+      per-call client uses the edit from its next call, and when the tool
+      discovery that follows the edit fails, POST
+      /api/mcp/client/{id}/refresh-tools retries it. Enabling a "stdio"
+      client whose command is not on the gateway's PATH changes nothing
+      (400).
     tags:
       - MCP
     parameters:
@@ -356,6 +403,8 @@ client-by-id:
           existing aws_sigv4 client, changes the TLS settings or the spec,
           spec_url or base_url of an OpenAPI client, whether or not aws_sigv4 is
           sent. That needs an admin session.
+      '404':
+        $ref: '../../openapi.yaml#/components/responses/NotFound'
       '409':
         description: >
           Nothing is applied. Either another MCP client already has the requested name, or the
@@ -364,8 +413,19 @@ client-by-id:
           application/json:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '422':
+        description: |
+          Nothing is changed: the edit enables the client or changes how it
+          connects, and the MCP server refused the connection with the edited
+          settings.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   delete:
     operationId: removeMCPClient
@@ -402,8 +462,12 @@ client-by-id:
               $ref: '../../schemas/management/common.yaml#/SuccessResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '404':
+        $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 client-reconnect:
   post:
@@ -450,6 +514,8 @@ client-reconnect:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 client-refresh-tools:
   post:
@@ -526,6 +592,8 @@ client-refresh-tools:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 client-complete-oauth:
   post:
@@ -604,8 +672,22 @@ client-complete-oauth:
           before redirecting back" (a shared "oauth" reauthorize whose flow
           never actually resolved via a callback).
         $ref: '../../openapi.yaml#/components/responses/Conflict'
+      '422':
+        description: |
+          The MCP server refused the connection with the new OAuth credentials,
+          so the client was not saved: a shared "oauth" client was not created
+          or changed, though the token its sign-in stored stays with its OAuth
+          config; for a per_user_oauth client, revoking the admin token is
+          attempted (a failure is logged, not answered) and the client is left
+          as it was.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 client-initiate-verification:
   post:
@@ -667,7 +749,9 @@ client-initiate-verification:
       '404':
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 client-reauthorize:
   post:
@@ -736,12 +820,6 @@ client-reauthorize:
       '404':
         description: MCP client not found
         $ref: '../../openapi.yaml#/components/responses/NotFound'
-      '503':
-        description: OAuth provider not configured
-        content:
-          application/json:
-            schema:
-              $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
 
@@ -814,12 +892,6 @@ client-reregister:
       '404':
         description: MCP client not found
         $ref: '../../openapi.yaml#/components/responses/NotFound'
-      '503':
-        description: OAuth provider not configured
-        content:
-          application/json:
-            schema:
-              $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
         description: |
           Internal failure. The message tells two cases apart, and they call
@@ -943,7 +1015,9 @@ client-verify-headers:
             schema:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 client-verify-exchange:
   post:
@@ -1035,7 +1109,9 @@ client-verify-exchange:
             schema:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 # ─── MCP Sessions (per-user credentials + pending flows) ─────────────────────
 
@@ -1144,6 +1220,8 @@ sessions:
         $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 session-connect:
   post:
@@ -1286,6 +1364,8 @@ session-by-id:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 session-reauth:
   post:
@@ -1342,6 +1422,8 @@ session-reauth:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 session-refresh:
   post:
@@ -1467,6 +1549,8 @@ per-user-headers-flow:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
   put:
     summary: Submit per-user-headers values
     description: |
@@ -1523,6 +1607,8 @@ per-user-headers-flow:
         description: Upstream verification failed with the supplied values
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 per-user-headers-credential:
   delete:
@@ -1575,6 +1661,8 @@ per-user-headers-credential:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 client-openapi-preview:
   post:
@@ -1628,6 +1716,8 @@ client-openapi-preview:
         description: The document exceeds 5 MiB.
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 client-openapi-spec:
   get:
@@ -1678,6 +1768,8 @@ client-openapi-spec:
         description: No openapi client with this ID, or the client stores no document.
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 library:
   get:
@@ -1695,8 +1787,7 @@ library:
     description: |
       Returns a paginated, searchable, filterable list of the MCP server library catalog,
       with whether an MCP client already installs each entry. Multi-value filters accept a
-      comma-separated list and use OR semantics within a field. Returns an empty page when
-      the config store is disabled.
+      comma-separated list and use OR semantics within a field.
     tags:
       - MCP
     parameters:
@@ -1768,6 +1859,8 @@ library:
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
   post:
     operationId: createMCPLibraryEntry
     x-mint:
@@ -1852,6 +1945,8 @@ library-filterdata:
               $ref: '../../schemas/management/mcp.yaml#/MCPLibraryFilterData'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 library-force-sync:
   post:

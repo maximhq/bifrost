@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -16,7 +17,7 @@ var _ jobaccounting.RelayUsageReporter = (*GovernancePlugin)(nil)
 
 // PreRelayHook governs a relay call the way a tool execution is
 // governed: the same evaluation (identity, then every budget and rate limit the caller's holders
-// carry), with no provider or model gate, since an endpoint has neither. Routing rules, provider
+// carry), with no provider or model gate, since an endpoint has neither. Model routers, provider
 // configs and model budgets therefore never apply. What evaluation cannot answer is the endpoint
 // itself, which the access decides: a key holding no grant for it is refused before any upstream
 // effect. A request carrying no access is unrestricted, as it is for MCP tools.
@@ -97,15 +98,17 @@ func (p *GovernancePlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *sche
 	if rateLimitIDs := limitIDsOf(rateLimits); len(rateLimitIDs) > 0 {
 		ctx.SetValue(schemas.BifrostContextKeyGovernanceRateLimitIDs, rateLimitIDs)
 	}
+	requestStartedAt, _ := ctx.Value(schemas.BifrostContextKeyRequestStartTime).(time.Time)
 	usageUpdate := &UsageUpdate{
-		Success:      true, // a reply was received; the error, if any, is how the stream ended
-		Cost:         cost,
-		RequestID:    bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyRequestID),
-		BillingNonce: bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyBillingNonce),
-		IsFinalChunk: true,
-		HasUsageData: cost > 0,
-		Budgets:      budgets,
-		RateLimits:   rateLimits,
+		RequestStartedAt: requestStartedAt,
+		Success:          true, // a reply was received; the error, if any, is how the stream ended
+		Cost:             cost,
+		RequestID:        bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyRequestID),
+		BillingNonce:     bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyBillingNonce),
+		IsFinalChunk:     true,
+		HasUsageData:     cost > 0,
+		Budgets:          budgets,
+		RateLimits:       rateLimits,
 	}
 	p.wg.Add(1)
 	go func() {

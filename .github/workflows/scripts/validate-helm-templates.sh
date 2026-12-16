@@ -1411,8 +1411,9 @@ check_config "model routers: a router's phrase suggestion settings render under 
   --set-json 'bifrost.modelRouters=[{"id":"support","name":"Support","suggestions":{"enabled":false,"lookback_days":7},"keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]}}]'
 expect_render_failure "model routers: schema rejects an unknown tier" "tier" \
   --set-json 'bifrost.modelRouters=[{"id":"support","name":"Support","keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]},"targets":[{"tier":"HARD","model":"m","weight":1}]}]'
-expect_render_failure "model routers: schema rejects a target that sets neither provider nor model" "provider" \
-  --set-json 'bifrost.modelRouters=[{"id":"support","name":"Support","keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]},"targets":[{"tier":"SIMPLE","weight":1}]}]'
+check_config "model routers: a target that names neither provider nor model renders, keeping the request's own" \
+  'assert cfg["model_routers"][0]["targets"] == [{"tier": "SIMPLE", "weight": 1, "ttft_timeout_ms": 5000}], "target changed: %r" % cfg["model_routers"][0].get("targets")' \
+  --set-json 'bifrost.modelRouters=[{"id":"support","name":"Support","keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]},"targets":[{"tier":"SIMPLE","weight":1,"ttft_timeout_ms":5000}]}]'
 expect_render_failure "model routers: schema rejects a target whose only value is a blank provider" "provider" \
   --set-json 'bifrost.modelRouters=[{"id":"support","name":"Support","keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]},"targets":[{"tier":"SIMPLE","provider":" ","weight":1}]}]'
 expect_render_failure "model routers: schema rejects a whitespace-only suggestion provider" "provider" \
@@ -1442,9 +1443,14 @@ expect_render_failure "model routers: schema requires semantic for enabled sugge
   --set-json 'bifrost.modelRouters=[{"id":"support","name":"Support","keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]},"suggestions":{"enabled":true,"provider":"openai","model":"gpt-4.1-mini"}}]'
 expect_render_failure "model routers: schema requires a model for enabled suggestions" "llm" \
   --set-json 'bifrost.modelRouters=[{"id":"support","name":"Support","keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]},"semantic":{"provider":"openai","embedding_model":"text-embedding-3-small"},"suggestions":{"enabled":true}}]'
-# Phrase suggestions are set per model router; the complexity config takes none.
-expect_render_failure "complexity analyzer: schema rejects suggestions, which only model routers make" "suggestions" \
-  --set-json 'bifrost.governance.complexityAnalyzerConfig={"keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]},"suggestions":{"enabled":true,"lookback_days":7}}'
+# Routing and classifier settings live on model routers: the chart refuses the governance keys
+# v3.0.0 removed, as config.json refuses them at boot, and a model router's tier_boundaries.
+expect_render_failure "governance: schema rejects complexityAnalyzerConfig, which model routers carry" "complexityAnalyzerConfig" \
+  --set-json 'bifrost.governance.complexityAnalyzerConfig={"keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]}}'
+expect_render_failure "governance: schema rejects routingRules, which model routers replace" "routingRules" \
+  --set-json 'bifrost.governance.routingRules=[{"name":"Route","cel_expression":"true","targets":[{"provider":"openai","weight":1}]}]'
+expect_render_failure "model routers: schema rejects tier_boundaries, which v3.0.0 removed" "tier_boundaries" \
+  --set-json 'bifrost.modelRouters=[{"id":"support","name":"Support","keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]},"tier_boundaries":{"simple_medium":0.2,"medium_complex":0.4}}]'
 
 # 10. ServiceMonitor
 echo ""
@@ -1723,12 +1729,15 @@ expect_render_failure "pgvector: refused when the external database has no host"
   --set vectorStore.pgvector.external.enabled=true --set vectorStore.pgvector.external.user=u \
   --set vectorStore.pgvector.external.database=d
 
-# License-check RBAC is the chart's only cluster-scoped output, so pin the switch and the exact grant.
+# License-check RBAC (rbac.licenseCheck.create). These are the chart's only
+# cluster-scoped objects, so the tests pin both the switch and the exact grant.
 echo ""
 echo -e "${CYAN}🪪 Validating License-check RBAC Rendering...${NC}"
 echo "----------------------------------------------"
 
-# Renders the chart and runs a Python assertion over the rendered `docs`.
+# check_docs renders the chart and runs a Python assertion against every rendered
+# document, available to the assertion as `docs`. `by_kind(kind)` returns the
+# documents of one kind.
 check_docs() {
   local test_name=$1
   local assertion=$2

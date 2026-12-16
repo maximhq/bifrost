@@ -191,8 +191,7 @@
 		"toggle": "Afficher/masquer la barre latérale"
 	},
 	"sheet": {
-		"collapse": "Réduire",
-		"expand": "Développer"
+		"resizeHandle": "Redimensionner le panneau"
 	},
 	"tabs": {
 		"showMore_one": "Afficher {{count}} onglet de plus",
@@ -328,6 +327,11 @@
 	},
 	"configSyncAlert": {
 		"message": "Cette configuration est synchronisée depuis <code0>config.json</code0>. Toute mise à jour future de config.json écrasera les modifications faites dans l’interface. Si vous utilisez config.json pour initialiser la configuration, vous pouvez ignorer cette alerte."
+	},
+	"configIssuesAlert": {
+		"title": "Une partie de la déclaration config.json n'a pas été appliquée",
+		"badge": "Problèmes de configuration",
+		"hint": "Le reste de la déclaration est appliqué. Chaque élément ci-dessus disparaît de lui-même dès que ce qu'il nomme existe, par exemple quand le client MCP manquant est enregistré."
 	},
 	"breadcrumb": {
 		"label": "fil d’Ariane",
@@ -509,13 +513,7 @@
 		"authorizationServerUrlMustStartWithHttpOrHttps": "L’URL du serveur d’autorisation doit commencer par http:// ou https://",
 		"declareAtLeastOneHeaderNameUsersMustSupply": "Déclarez au moins un nom d’en-tête que les utilisateurs doivent fournir.",
 		"proxyUrlIsRequiredWhenProxyIsEnabled": "L’URL du proxy est obligatoire lorsque le proxy est activé",
-		"ruleNameIsRequired": "Le nom de la règle est obligatoire",
-		"ruleNameMustBeLessThan255Characters": "Le nom de la règle doit comporter moins de 255 caractères",
-		"descriptionMustBeLessThan1000Characters": "La description doit comporter moins de 1000 caractères",
 		"providerIsRequired": "Le fournisseur est obligatoire",
-		"priorityMustBe0OrGreater": "La priorité doit être supérieure ou égale à 0",
-		"priorityMustBe1000OrLess": "La priorité doit être inférieure ou égale à 1000",
-		"scopeIdIsRequiredWhenScopeIsNotGlobal": "L’ID de portée est obligatoire lorsque la portée n’est pas globale",
 		"additionalBudgetMustBeGreaterThan0": "Le budget supplémentaire doit être supérieur à 0.",
 		"resetCyclesMustBeAPositiveWholeNumber": "Le nombre de cycles de réinitialisation doit être un entier positif.",
 		"enterTheSetupTokenConfiguredForThisBifrostInstance": "Saisissez le jeton de configuration défini pour cette instance Bifrost",
@@ -691,6 +689,7 @@
 	},
 	"apiErrors": {
 		"networkUnreachable": "Erreur réseau : impossible de se connecter au serveur",
+		"savedNotApplied": "Votre modification a été enregistrée, mais ce serveur ne l’a pas encore chargée. Elle prendra effet dès que le serveur la chargera, ou au redémarrage du serveur.",
 		"unexpected": "Une erreur inattendue s’est produite",
 		"requestTimeout": "Délai de la requête dépassé",
 		"network": "Erreur réseau"

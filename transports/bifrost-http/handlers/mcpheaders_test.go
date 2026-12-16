@@ -24,7 +24,7 @@ func TestHeadersCredentialRevoke_DropsItsDiscovery(t *testing.T) {
 	seedDiscovery(t, store, schemas.MCPAuthModeUser, "alice", client.ID)
 	log := &evictionLog{}
 
-	require.Equal(t, fasthttp.StatusNoContent, callRevoke(NewMCPPerUserHeadersHandler(&signInMCPManager{}, log, cfg, nil).revoke, cred.ID))
+	require.Equal(t, fasthttp.StatusNoContent, callRevoke(newSignInHeadersHandler(t, cfg, withEvictions(&signInMCPManager{}, log)).revoke, cred.ID))
 
 	assert.Nil(t, storedDiscovery(store, schemas.MCPAuthModeUser, "alice", client.ID))
 	assert.Contains(t, log.logged(), "discovery user/alice/"+client.ID, "every node drops its cached copy")
@@ -52,7 +52,7 @@ func TestHeadersCredentialRevoke_LeavesOthersCredentialsToCallersTheServerAllows
 			require.NoError(t, store.UpsertMCPPerUserHeaderCredential(context.Background(), cred))
 			policy := credentialsPolicy{others: tc.others}
 
-			status := callRevokeAs(NewMCPPerUserHeadersHandler(policy, &evictionLog{}, cfg, nil).revoke, cred.ID, tc.caller)
+			status := callRevokeAs(newSignInHeadersHandler(t, cfg, withEvictions(policy, &evictionLog{})).revoke, cred.ID, tc.caller)
 
 			require.Equal(t, tc.want, status)
 			kept, err := store.GetMCPPerUserHeaderCredentialByID(context.Background(), cred.ID)
@@ -67,7 +67,9 @@ func TestHeadersCredentialRevoke_LeavesOthersCredentialsToCallersTheServerAllows
 // under the lowercase key the resolver reads.
 func TestFlowSubmit_AcceptsAKeyStoredWithMixedCase(t *testing.T) {
 	h, mgr := newOpenAPITestHandler(t)
-	h.store.MCPHeadersProvider = mcp_headers.NewProvider(h.store.ConfigStore, &mockLogger{})
+	var err error
+	h.store.MCPHeadersProvider, err = mcp_headers.NewProvider(h.store.ConfigStore, h.store.LiveStore, &mockLogger{})
+	require.NoError(t, err)
 	client := createPerUserHeadersOpenAPIClient(t, h, mgr)
 	require.NoError(t, h.store.ConfigStore.DB().Table("config_mcp_clients").Where("client_id = ?", client.ID).Update("per_user_header_keys_json", `["Authorization"]`).Error)
 
@@ -78,7 +80,8 @@ func TestFlowSubmit_AcceptsAKeyStoredWithMixedCase(t *testing.T) {
 	}
 	require.NoError(t, h.store.ConfigStore.CreateMCPPerUserHeaderFlow(context.Background(), flow))
 
-	headersHandler := NewMCPPerUserHeadersHandler(mgr, nil, h.store, nil)
+	headersHandler, err := NewMCPPerUserHeadersHandler(mgr, h.store, nil)
+	require.NoError(t, err)
 	status, respBody := doMCPRequest(t, headersHandler.flowDetail, fasthttp.MethodGet, "", flow.ID, false)
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
 	assert.Contains(t, respBody, `"required_header_keys":["authorization"]`)

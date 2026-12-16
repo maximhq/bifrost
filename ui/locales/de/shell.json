@@ -17,12 +17,16 @@
 		"datasheet": "Datenblatt-Editor",
 		"modelProviders": "Modellanbieter",
 		"budgetsLimits": "Budgets und Limits",
-		"routingRules": "Routing-Regeln",
-		"complexityRouter": "Komplexitäts-Router",
 		"routers": "Router",
 		"circuitBreaker": "Schutzschalter",
 		"pricingOverrides": "Preisüberschreibungen",
 		"modelSettings": "Modelleinstellungen",
+		"finops": "FinOps",
+		"finopsOverview": "Übersicht",
+		"finopsConnections": "Verbindungen",
+		"finopsExplorer": "Kosten-Explorer",
+		"finopsForecast": "Prognose",
+		"finopsAnomalies": "Anomalien",
 		"mcpGateway": "MCP-Server",
 		"mcpCatalog": "MCP-Katalog",
 		"mcpLibrary": "MCP-Bibliothek",
@@ -81,9 +85,10 @@
 		"agentSettings": "Agent-Einstellungen",
 		"orgChart": "Organigramm",
 		"incidents": "Vorfälle",
-		"cluster": "Cluster",
+		"systemHealth": "Systemzustand",
 		"clusterNodes": "Knoten",
 		"clusterStorage": "Speicher",
+		"inMemoryData": "Daten im Arbeitsspeicher",
 		"skills": "Skills",
 		"skillsSettings": "Skills-Einstellungen"
 	},
@@ -102,11 +107,10 @@
 		"datasheet": "Modelllimits, Fähigkeiten und Preise bearbeiten",
 		"modelProviders": "Modelle konfigurieren",
 		"budgetsLimits": "Budgets und Ratenbegrenzungen",
-		"routingRules": "Intelligente Routing-Regeln",
-		"complexityRouter": "Routing nach Komplexitätsstufen",
 		"circuitBreaker": "Automatischer Fallback bei Ausfall primärer Endpunkte",
 		"pricingOverrides": "Gültigkeitsbereich-spezifische Preisüberschreibungen",
 		"modelSettings": "Modell- und Routing-Konfiguration",
+		"finops": "KI-Ausgaben über alle Anbieterkonten",
 		"mcpGateway": "MCP-Konfiguration",
 		"mcpCatalog": "MCP-Tool-Katalog",
 		"mcpLibrary": "Kuratierte MCP-Server installieren",
@@ -165,11 +169,12 @@
 		"agentSettings": "Konfiguration des Agent Gateway",
 		"orgChart": "Budgets und Nutzung über Geschäftsbereiche, Teams und Benutzer hinweg",
 		"guardrailIncidents": "Von Guardrails blockierte oder markierte Anfragen",
-		"cluster": "Bifrost-Cluster überwachen",
+		"systemHealth": "Knoten, Speicher und Daten im Arbeitsspeicher überwachen",
 		"clusterNodes": "Knotenzustand, CPU, Arbeitsspeicher und Anfragerate",
 		"clusterStorage": "Datenbanken, Pools und langsame Abfragen von Konfigurations- und Protokollspeicher",
+		"inMemoryData": "Einträge und geschätzte Größe dessen, was jeder Knoten im Arbeitsspeicher hält",
 		"clusterIncidents": "Vorfälle bei Arbeitsspeicher, Nachrichtenzustellung und Datenbank",
-		"clusterSettings": "Überwachung, Aufbewahrung von Stichproben und Speicherschwellenwert",
+		"clusterSettings": "Momentaufnahmen, Überwachung, Aufbewahrung von Stichproben und Speicherschwellenwert",
 		"adaptiveRoutingIncidents": "Vorfälle beim adaptiven Routing",
 		"skills": "Skills und Marketplace-Einstellungen verwalten",
 		"skillsSettings": "Konfiguration des Skills-Marketplace"
@@ -220,7 +225,6 @@
 			"team": "Team erstellen",
 			"customer": "Kunden erstellen",
 			"user": "Benutzer erstellen",
-			"routingRule": "Routing-Regel erstellen",
 			"mcpServer": "MCP-Server hinzufügen",
 			"modelLimit": "Modelllimit erstellen",
 			"webhook": "Webhook erstellen",
@@ -238,7 +242,8 @@
 			"prompt": "Prompt erstellen",
 			"promptFolder": "Prompt-Ordner erstellen",
 			"skill": "Skill erstellen",
-			"apiKey": "API-Schlüssel erstellen"
+			"apiKey": "API-Schlüssel erstellen",
+			"modelRouter": "Router erstellen"
 		},
 		"toast": {
 			"linkCopied": "Link kopiert",
@@ -324,6 +329,7 @@
 		"promptRepository": "Prompt-Repository",
 		"modelProviders": "Modellanbieter",
 		"routingTree": "Routing-Baum",
+		"systemHealthSettings": "Systemzustand-Einstellungen",
 		"userProvisioning": "Benutzer-Provisioning"
 	},
 	"error": {
@@ -561,7 +567,9 @@
 			"no_bifrost_mcp": {
 				"summary": "Warp ist auf dieser Bereitstellung nicht eingerichtet.",
 				"cause": "Warp benötigt den Bifrost MCP, um die Konfiguration dieser Bereitstellung zu lesen, und er ist nicht geladen.",
-				"suggestions": ["Bitte einen Administrator, die Bifrost-URL in den Client-Einstellungen festzulegen."]
+				"suggestions": [
+					"Bitte einen Administrator, die Bifrost-URL in den Client-Einstellungen festzulegen."
+				]
 			},
 			"not_configured": {
 				"summary": "Warp ist noch nicht konfiguriert.",

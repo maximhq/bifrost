@@ -404,6 +404,17 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 
 	performDirectSearch, performSemanticSearch := plugin.resolveCacheTypes(ctx)
 
+	// An agent turn's answer depends on the tools it may call and the results they returned, which an
+	// embedding of its text does not capture, so such a request is served only an exact repeat.
+	if performSemanticSearch && isAgentTurn(req) {
+		performSemanticSearch = false
+		if !performDirectSearch {
+			plugin.clearCacheState(requestID)
+			plugin.logger.Debug("skipping cache: semantic-only lookup requested for a request that uses tools")
+			return req, nil, nil
+		}
+	}
+
 	// If neither search path can produce a lookup in the current plugin
 	// configuration, skip caching entirely (no read, no write). Concretely:
 	//   - x-bf-cache-type=semantic against a direct-only plugin (Provider="",
@@ -472,8 +483,10 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 			if err != nil {
 				// Embedding failures (rate-limit, auth, timeout) are
 				// operationally important — surface at Warn and on the response.
+				// The embedding error is already bounded (category, status
+				// code, error type), so the same text goes to both logs.
 				msg := fmt.Sprintf("semantic search skipped: %v", err)
-				plugin.logger.Warn(msg)
+				plugin.logger.Warn("%s", msg)
 				ctx.Log(schemas.LogLevelWarn, msg)
 			} else if shortCircuit != nil {
 				return req, shortCircuit, nil

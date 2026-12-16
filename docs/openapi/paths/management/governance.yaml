@@ -38,9 +38,11 @@ virtual-keys:
       - name: from_memory
         in: query
         description: >-
-          If true, returns virtual keys from in-memory cache instead of database.
-          Filtering, sorting and pagination parameters are not applied in this mode;
-          combining it with user_id is rejected with a 400.
+          If true, lists every virtual key as the database holds it, with the budget and
+          rate-limit usage the gateway is tracking live rather than the last stored figures.
+          Answers 500 ("Governance data is not available") when governance data cannot be read.
+          Metadata filters still apply; other filtering, sorting and pagination parameters
+          are not applied in this mode, and combining it with user_id is rejected with a 400.
         schema:
           type: boolean
           default: false
@@ -169,6 +171,8 @@ virtual-keys:
         $ref: "../../openapi.yaml#/components/responses/BadRequest"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   post:
     operationId: createVirtualKey
@@ -205,7 +209,9 @@ virtual-keys:
       "400":
         $ref: "../../openapi.yaml#/components/responses/BadRequest"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 virtual-keys-quota:
   get:
@@ -270,6 +276,8 @@ virtual-keys-quota:
                   type: string
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 virtual-keys-by-id:
   get:
@@ -297,7 +305,10 @@ virtual-keys-by-id:
           type: string
       - name: from_memory
         in: query
-        description: If true, returns virtual key from in-memory cache instead of database
+        description: >-
+          If true, returns the virtual key as the database holds it, with the budget and
+          rate-limit usage the gateway is tracking live rather than the last stored figures.
+          Answers 500 ("Governance data is not available") when governance data cannot be read.
         schema:
           type: boolean
           default: false
@@ -333,6 +344,8 @@ virtual-keys-by-id:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   put:
     operationId: updateVirtualKey
@@ -382,7 +395,9 @@ virtual-keys-by-id:
             schema:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   delete:
     operationId: deleteVirtualKey
@@ -424,7 +439,9 @@ virtual-keys-by-id:
             schema:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 virtual-keys-rotate-by-id:
   post:
@@ -446,7 +463,7 @@ virtual-keys-rotate-by-id:
 
       When the client `vk_rotation_cooldown` setting is non-zero, the previous value keeps
       authenticating until `previous_value_expires_at`. Otherwise, on the node handling the
-      request, the previous value is invalidated before a successful response is returned.
+      request, the previous value is invalidated before a response with `loaded: true` is returned.
       If the cooldown setting cannot be read, rotation proceeds with a zero cooldown, so check
       `previous_value_expires_at` in the response before relying on a grace period. Only the
       most recently retired value is kept: rotating again during the cooldown replaces it, and
@@ -480,7 +497,18 @@ virtual-keys-rotate-by-id:
         content:
           application/json:
             schema:
-              $ref: "../../schemas/management/governance.yaml#/VirtualKeyResponse"
+              allOf:
+                - $ref: "../../schemas/management/governance.yaml#/VirtualKeyResponse"
+                - type: object
+                  required:
+                    - loaded
+                  properties:
+                    loaded:
+                      type: boolean
+                      description: >-
+                        Whether the gateway applied the new value. `false` when the new value was saved
+                        but the gateway could not apply it yet: the response still returns the new value,
+                        and the old value may keep working until the key is saved again or Bifrost restarts.
       "404":
         description: Virtual key not found
         content:
@@ -489,6 +517,8 @@ virtual-keys-rotate-by-id:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 virtual-keys-budget-override:
   put:
@@ -552,7 +582,9 @@ virtual-keys-budget-override:
             schema:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   delete:
     operationId: deleteVirtualKeyBudgetOverride
@@ -602,7 +634,9 @@ virtual-keys-budget-override:
             schema:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 virtual-keys-rotate:
   post:
@@ -661,6 +695,15 @@ virtual-keys-rotate:
                   description: Map of virtual key ID to failure reason for keys that could not be rotated
                   additionalProperties:
                     type: string
+                loaded:
+                  type: object
+                  description: >-
+                    Map of the ID of every rotated key to whether the gateway applied its new value.
+                    `false` marks a key whose new value was saved but could not be applied yet: its new
+                    value is still in `virtual_keys`, and its old value may keep working until the key
+                    is saved again or Bifrost restarts. Keys listed in `errors` are not in this map.
+                  additionalProperties:
+                    type: boolean
       "400":
         description: Invalid request (empty or missing IDs)
         content:
@@ -690,6 +733,8 @@ virtual-keys-rotate:
                   description: Map of virtual key ID to failure reason
                   additionalProperties:
                     type: string
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 # Teams CRUD
 
@@ -775,6 +820,8 @@ teams:
         $ref: "../../openapi.yaml#/components/responses/BadRequest"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   post:
     operationId: createTeam
@@ -811,7 +858,9 @@ teams:
       "400":
         $ref: "../../openapi.yaml#/components/responses/BadRequest"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 teams-by-id:
   get:
@@ -858,6 +907,8 @@ teams-by-id:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   put:
     operationId: updateTeam
@@ -907,7 +958,9 @@ teams-by-id:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   delete:
     operationId: deleteTeam
@@ -949,7 +1002,9 @@ teams-by-id:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 # Customers CRUD
 
@@ -1030,6 +1085,8 @@ customers:
         $ref: "../../openapi.yaml#/components/responses/BadRequest"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   post:
     operationId: createCustomer
@@ -1066,7 +1123,9 @@ customers:
       "400":
         $ref: "../../openapi.yaml#/components/responses/BadRequest"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 customers-by-id:
   get:
@@ -1113,6 +1172,8 @@ customers-by-id:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   put:
     operationId: updateCustomer
@@ -1162,7 +1223,9 @@ customers-by-id:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   delete:
     operationId: deleteCustomer
@@ -1204,7 +1267,9 @@ customers-by-id:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 # Budgets and Rate Limits GET operations
 
@@ -1237,6 +1302,8 @@ budgets:
               $ref: "../../schemas/management/governance.yaml#/ListBudgetsResponse"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 rate-limits:
   get:
@@ -1267,8 +1334,8 @@ rate-limits:
               $ref: "../../schemas/management/governance.yaml#/ListRateLimitsResponse"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
-
-# Routing Rules CRUD
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 model-configs:
   get:
@@ -1318,8 +1385,12 @@ model-configs:
       - name: scope
         in: query
         description: >-
-          Comma-separated scopes to filter by. `project`, `access_profile` and
-          the legacy `user` are Enterprise only.
+          Scope to filter by. Without `from_memory`, a comma-separated list is
+          accepted and returns model limits in any of the listed scopes (for
+          example `team,customer`). With `from_memory=true`, the value is one
+          scope matched exactly, so a comma-separated list matches no model
+          limit. `project`, `access_profile` and the legacy `user` are
+          Enterprise only.
         schema:
           type: string
       - name: scope_id
@@ -1336,7 +1407,10 @@ model-configs:
           type: string
       - name: from_memory
         in: query
-        description: If true, returns data from in-memory cache (faster, may lag DB by one poll cycle)
+        description: >-
+          If true, lists the model configs as the database holds them, with the budget and
+          rate-limit usage the gateway is tracking live rather than the last stored figures.
+          Answers 500 ("Governance data is not available") when governance data cannot be read.
         schema:
           type: boolean
           default: false
@@ -1349,6 +1423,8 @@ model-configs:
               $ref: "../../schemas/management/governance.yaml#/ListModelConfigsResponse"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   post:
     operationId: createModelConfig
@@ -1398,7 +1474,9 @@ model-configs:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 model-configs-by-id:
   get:
@@ -1445,6 +1523,8 @@ model-configs-by-id:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   put:
     operationId: updateModelConfig
@@ -1494,7 +1574,9 @@ model-configs-by-id:
             schema:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   delete:
     operationId: deleteModelConfig
@@ -1536,7 +1618,9 @@ model-configs-by-id:
             schema:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 # Provider Governance
 
@@ -1560,7 +1644,10 @@ provider-governance:
     parameters:
       - name: from_memory
         in: query
-        description: If true, returns provider governance from in-memory cache instead of database
+        description: >-
+          If true, lists provider governance as the database holds it, with the budget and
+          rate-limit usage the gateway is tracking live rather than the last stored figures.
+          Answers 500 ("Governance data is not available") when governance data cannot be read.
         schema:
           type: boolean
           default: false
@@ -1576,6 +1663,8 @@ provider-governance:
               $ref: "../../schemas/management/governance.yaml#/ListProviderGovernanceResponse"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 provider-governance-by-name:
   put:
@@ -1626,7 +1715,9 @@ provider-governance-by-name:
             schema:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   delete:
     operationId: deleteProviderGovernance
@@ -1642,6 +1733,7 @@ provider-governance-by-name:
     summary: Delete provider governance
     description: |
       Removes governance settings (budget and rate limits) for a specific provider.
+      A provider with no provider-level governance answers 404.
     tags:
       - Governance
     parameters:
@@ -1662,13 +1754,15 @@ provider-governance-by-name:
             schema:
               $ref: "../../schemas/management/common.yaml#/MessageResponse"
       "404":
-        description: Provider not found
+        description: The provider has no provider-level governance to delete
         content:
           application/json:
             schema:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 # Pricing Overrides CRUD
 
 pricing-overrides:
@@ -1748,6 +1842,8 @@ pricing-overrides:
               $ref: "../../schemas/management/governance.yaml#/ListPricingOverridesResponse"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   post:
     operationId: createPricingOverride
@@ -1784,7 +1880,9 @@ pricing-overrides:
       "400":
         $ref: "../../openapi.yaml#/components/responses/BadRequest"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 pricing-overrides-by-id:
   put:
@@ -1835,7 +1933,9 @@ pricing-overrides-by-id:
             schema:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   delete:
     operationId: deletePricingOverride
@@ -1870,7 +1970,13 @@ pricing-overrides-by-id:
           application/json:
             schema:
               $ref: "../../schemas/management/common.yaml#/MessageResponse"
+      "404":
+        description: Pricing override not found
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
-
-# Complexity Analyzer Config
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'

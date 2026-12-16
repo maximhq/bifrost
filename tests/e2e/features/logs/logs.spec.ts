@@ -430,6 +430,85 @@ test.describe("LLM Logs", () => {
       await expect(sheet.getByText(assistantText)).toBeVisible();
     });
 
+    test("should end a resize drag when the sheet closes in the middle of it", async ({ page, logsPage }) => {
+      const timestamp = new Date().toISOString();
+      const logId = `synthetic-sheet-drag-${Date.now()}`;
+      const log = {
+        id: logId,
+        object: "chat.completion",
+        timestamp,
+        created_at: timestamp,
+        provider: "openai",
+        model: "synthetic-model",
+        number_of_retries: 0,
+        fallback_index: 0,
+        status: "success",
+        stream: false,
+        latency: 120,
+        cost: 0,
+        input_history: [{ role: "user", content: "hello" }],
+        output_message: { role: "assistant", content: "hi" },
+        responses_input_history: [],
+      };
+      await page.route((url) => url.pathname === "/api/logs", async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        await route.fulfill({ json: {
+          logs: [log],
+          pagination: { limit: 50, offset: 0, sort_by: "timestamp", order: "desc" },
+          stats: {
+            total_requests: 1,
+            success_rate: 100,
+            user_facing_success_rate: 100,
+            user_facing_total_requests: 1,
+            average_latency: 120,
+            total_tokens: 0,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            total_cost: 0,
+          },
+          has_logs: true,
+        } });
+      });
+      await page.route((url) => url.pathname === `/api/logs/${logId}`, async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        await route.fulfill({ json: log });
+      });
+      await logsPage.goto();
+
+      // The log sheet stays mounted while closed, so drag state left behind would carry over.
+      const sheet = logsPage.logDetailSheet;
+      const openSheet = async () => {
+        await logsPage.viewLogDetails(0);
+        await sheet.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
+        const handle = sheet.getByTestId("sheet-resize-handle");
+        await expect(handle).toBeVisible();
+        const box = await handle.boundingBox();
+        expect(box, "resize handle has no bounding box").not.toBeNull();
+        return { handle, x: box!.x + box!.width / 2, y: box!.y + box!.height / 2 };
+      };
+      const sheetWidth = async () => Math.round((await sheet.boundingBox())!.width);
+
+      const first = await openSheet();
+      await page.mouse.move(first.x, first.y);
+      await page.mouse.down();
+      await page.mouse.move(first.x - 100, first.y, { steps: 4 });
+      await expect(first.handle).toHaveAttribute("data-dragging", "true");
+      const draggedWidth = await sheetWidth();
+      // Close the sheet mid-drag, then release the button with the handle gone.
+      await page.keyboard.press("Escape");
+      await expect(sheet).not.toBeVisible();
+      await page.mouse.up();
+
+      const second = await openSheet();
+      await expect(second.handle).not.toHaveAttribute("data-dragging");
+      // The width reached before the close is kept, and hovering with no button pressed does not resize.
+      await expect.poll(sheetWidth).toBe(draggedWidth);
+      expect(await page.evaluate(() => localStorage.getItem("bifrost.sheet.width.log-details"))).toBe(String(draggedWidth));
+      await page.mouse.move(second.x, second.y);
+      await page.mouse.move(second.x - 150, second.y, { steps: 4 });
+      expect(await sheetWidth()).toBe(draggedWidth);
+    });
+
     test.describe("Fallback chain", () => {
       // Serves `listed` as the only row of the logs page, the rows of each
       // parent_request_id lookup from `byParent`, and any row by id.
@@ -825,6 +904,47 @@ test.describe("LLM Logs", () => {
       // The chosen topic shows by name, and the sidebar counts it as a filter.
       await expect(logsPage.page.getByTestId("topics-filter-checkbox-topic-refunds")).toBeChecked();
       await expect(logsPage.page.getByText("Refund requests")).toBeVisible();
+    });
+
+    // The routers the logs name come from the server, so the list is mocked
+    // here: what the browser has to show is that a router is picked by name,
+    // that one deleted since is still offered, and that the choice lands in
+    // the URL and the request for the rows by id.
+    test("should filter by a model router and keep it in the URL", async ({ logsPage }) => {
+      await logsPage.page.route("**/api/logs/filterdata**", async (route) => {
+        const dimensions = new URL(route.request().url()).searchParams.get("dimensions");
+        if (dimensions !== "model_routers") return route.continue();
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            model_routers: [
+              { id: "router-premium", name: "premium-tier" },
+              { id: "router-retired", name: "retired-tier (deleted)" },
+            ],
+          }),
+        });
+      });
+      const logRequests: string[] = [];
+      logsPage.page.on("request", (request) => {
+        if (request.url().includes("/api/logs?")) logRequests.push(request.url());
+      });
+
+      await logsPage.dismissToasts();
+      const toggle = logsPage.page.getByTestId("model-routers-filter-toggle");
+      if (!(await toggle.isVisible().catch(() => false))) {
+        await logsPage.filtersButton.first().click();
+        await toggle.waitFor({ state: "visible", timeout: 5000 });
+      }
+      await toggle.click();
+      await expect(logsPage.page.getByText("retired-tier (deleted)")).toBeVisible();
+      await logsPage.page.getByTestId("model-routers-filter-checkbox-premium-tier").click();
+
+      await expect
+        .poll(() => logsPage.page.url(), { timeout: 8000, intervals: [300, 500, 500] })
+        .toContain("model_router_ids=router-premium");
+      await expect.poll(() => logRequests.some((url) => url.includes("model_router_ids=router-premium")), { timeout: 8000 }).toBe(true);
+      await expect(logsPage.page.getByTestId("model-routers-filter-checkbox-premium-tier")).toBeChecked();
     });
 
     test("should combine multiple filters", async ({ logsPage }) => {

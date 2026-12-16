@@ -847,7 +847,7 @@ func toGeminiInteractionsTools(tools []schemas.ResponsesTool) ([]GeminiInteracti
 		case schemas.ResponsesToolTypeFunction:
 			native := GeminiInteractionsTool{Type: "function", Name: tool.Name, Description: tool.Description, DeferLoading: tool.DeferLoading}
 			if tool.ResponsesToolFunction != nil {
-				params, err := boundGeminiInteractionsParameters(tool.ResponsesToolFunction.Parameters)
+				params, err := boundGeminiInteractionsParameters(withoutEmptyRootRequired(tool.ResponsesToolFunction.Parameters))
 				if err != nil {
 					return nil, err
 				}
