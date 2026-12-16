@@ -692,15 +692,17 @@ func upstreamPoolRefused(ctx *schemas.BifrostContext, poolSize int) bool {
 
 // recordUpstreamStreamEnd records how a stream that reached the client ended. A failure counts
 // toward the pair's failures but starts no cooldown: once the client had the stream no other
-// key could take over, and the upstream had served the pair. gen is the provider's generation
-// when the stream started: a stream that ends after its provider was removed records nothing.
-func (bifrost *Bifrost) recordUpstreamStreamEnd(provider schemas.ModelProvider, model string, gen uint64, err *schemas.BifrostError) {
+// key could take over, and the upstream had served the pair. served is the model the stream's
+// key sent upstream (model itself when no alias applied), so a refusal through a key alias is
+// admitted like the chain's. gen is the provider's generation when the stream started: a stream
+// that ends after its provider was removed records nothing.
+func (bifrost *Bifrost) recordUpstreamStreamEnd(provider schemas.ModelProvider, model, served string, gen uint64, err *schemas.BifrostError) {
 	now := time.Now()
 	if err == nil {
 		bifrost.upstreamHealth.recordSuccessIn(provider, model, &gen, now)
 		return
 	}
-	bifrost.upstreamHealth.recordFailureWith(provider, model, nil, ClassifyFailure(err), err.StatusCode, cooldownEnd, now, &gen, func(consecutive int) (time.Duration, bool) {
+	bifrost.upstreamHealth.recordFailureWith(provider, model, []string{served}, ClassifyFailure(err), err.StatusCode, cooldownEnd, now, &gen, func(consecutive int) (time.Duration, bool) {
 		return upstreamCooldown(ClassifyFailure(err), 0, consecutive)
 	})
 }

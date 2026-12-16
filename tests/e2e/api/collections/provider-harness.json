@@ -380003,7 +380003,7 @@
     },
     {
       "name": "595. Virtual key quota reports upstream health (vk-quota-upstream-health)",
-      "description": "GET /api/governance/virtual-keys/quota adds upstream_health (per provider/model pairs the key can reach that the gateway has recently seen fail upstream) and upstream_health_window_seconds (300). The first case is the control: on a gateway that has seen no failure the list may be empty, and each entry it does carry must agree with itself (available is false exactly while cooling down, and a cooling-down pair reports 0 remaining and a cooldown_until). The second case needs the provider error fixture (providerErrorFixture=1 and providerErrorFixtureUrl, as folder 185): it creates a run-scoped OpenAI-backed provider whose only key the fixture answers with a 429 (Retry-After: 7) and a virtual key on it, sends one chat through the key so its shared pool is refused, then requires that pair in the key's quota as cooling_down, unavailable, at 0 remaining, with a rate_limit class and a cooldown of at most 7 seconds, and removes what it created. The next case repeats it on a keyless provider with no provider keys and a virtual key whose key_ids is empty: a keyless provider has no keys to narrow, so the restriction must not stop the 429 being recorded, and the pair must again be reported cooling_down. The case after it, also fixture-backed, runs a Gemini-backed provider whose stream sends content and then ends with no finish reason (upstream-gemini-eof), and requires its pair degraded, still available, with one transient failure. The last gives a custom OpenAI-backed provider two models the fixture refuses with 404 model_not_found, one of them known only through a datasheet capability override on the custom provider itself, and requires only that one tracked (model_access, cooling down); a third model is a key alias whose target carries the override, and its refusal must be tracked under the alias name.",
+      "description": "GET /api/governance/virtual-keys/quota adds upstream_health (per provider/model pairs the key can reach that the gateway has recently seen fail upstream) and upstream_health_window_seconds (300). The first case is the control: on a gateway that has seen no failure the list may be empty, and each entry it does carry must agree with itself (available is false exactly while cooling down, and a cooling-down pair reports 0 remaining and a cooldown_until). The second case needs the provider error fixture (providerErrorFixture=1 and providerErrorFixtureUrl, as folder 185): it creates a run-scoped OpenAI-backed provider whose only key the fixture answers with a 429 (Retry-After: 7) and a virtual key on it, sends one chat through the key so its shared pool is refused, then requires that pair in the key's quota as cooling_down, unavailable, at 0 remaining, with a rate_limit class and a cooldown of at most 7 seconds, and removes what it created. The next case repeats it on a keyless provider with no provider keys and a virtual key whose key_ids is empty: a keyless provider has no keys to narrow, so the restriction must not stop the 429 being recorded, and the pair must again be reported cooling_down. The case after it, also fixture-backed, runs a Gemini-backed provider whose stream sends content and then ends with no finish reason (upstream-gemini-eof), and requires its pair degraded, still available, with one transient failure. The last gives a custom OpenAI-backed provider two models the fixture refuses with 404 model_not_found, one of them known only through a datasheet capability override on the custom provider itself, and requires only that one tracked (model_access, cooling down); a third model is a key alias whose target carries the override, and its refusal must be tracked under the alias name. A sixth case gives the provider two keys, only the first aliasing the model (weights 1 and 0, so the chain ends on the key without the alias); the refused pool must still be tracked under the alias name, cooling down.",
       "item": [
         {
           "name": "openai GET /api/governance/virtual-keys/quota x-bf-vk upstream_health fields - vk-quota-upstream-health",
@@ -380524,6 +380524,131 @@
               {
                 "key": "x-bf-vk",
                 "value": "{{vkqhCapVK}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/virtual-keys/quota",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys",
+                "quota"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai a model refusal from a pool where only one key aliases the model is tracked under the alias - vk-quota-upstream-health",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); return; }",
+                  "// A run-scoped OpenAI-backed provider on the provider error fixture with two keys. Key k1 aliases the requested",
+                  "// name to a target that has a datasheet override on the provider (the base openai catalog does not know it); key",
+                  "// k2 has no alias and sends the requested name itself. The fixture knows neither, so both answer 404",
+                  "// model_not_found. k1 has weight 1 and k2 weight 0, so k1 is tried first and the chain ends on k2: the refusal",
+                  "// must still be tracked under the alias name through k1's target, and the target must not get its own entry.",
+                  "var BASE = pm.variables.get('baseUrl');",
+                  "var FX = pm.variables.get('providerErrorFixtureUrl') || 'http://127.0.0.1:8791';",
+                  "var PREFIX = 'harness-vkqh-';",
+                  "function call(method, path, body, headers, cb) {",
+                  "  var h = { 'Content-Type': 'application/json' };",
+                  "  for (var k in (headers || {})) { h[k] = headers[k]; }",
+                  "  var req = { url: BASE + path, method: method, header: h };",
+                  "  if (body !== null) { req.body = { mode: 'raw', raw: JSON.stringify(body) }; }",
+                  "  pm.sendRequest(req, function (err, res) {",
+                  "    if (err) { pm.test(method + ' ' + path + ' reached the gateway', function () { pm.expect.fail(String(err)); }); return cb(null, null); }",
+                  "    var json = null; try { json = res.json(); } catch (e) { json = null; }",
+                  "    cb(res, json);",
+                  "  });",
+                  "}",
+                  "function expectOk(label, res) {",
+                  "  pm.test(label, function () { pm.expect(res && res.code, 'unexpected status: ' + (res ? res.text() : 'no response')).to.eql(200); });",
+                  "  return !!(res && res.code === 200);",
+                  "}",
+                  "var run = 'mix-' + Date.now();",
+                  "var state = { provider: PREFIX + 'openai-' + run, aliased: PREFIX + 'alias-' + run, target: 'upstream-missing-m~' + run, vk: null, targetOverride: null };",
+                  "pm.collectionVariables.set('vkqhMixState', JSON.stringify(state));",
+                  "pm.collectionVariables.set('vkqhMixVK', '');",
+                  "var aliases = {}; aliases[state.aliased] = state.target;",
+                  "function save() { pm.collectionVariables.set('vkqhMixState', JSON.stringify(state)); }",
+                  "var keysPath = '/api/providers/' + encodeURIComponent(state.provider) + '/keys';",
+                  "call('POST', '/api/providers', { provider: state.provider, custom_provider_config: { base_provider_type: 'openai', is_key_less: false }, network_config: { base_url: FX, max_retries: 1, default_request_timeout_in_seconds: 30 } }, null, function (r1) {",
+                  "  if (!expectOk('setup: created the fixture provider', r1)) { return; }",
+                  "  call('POST', keysPath, { name: state.provider + '-k1', value: 'test-key', models: [state.aliased], aliases: aliases, weight: 1 }, null, function (r2) {",
+                  "    if (!expectOk('setup: created the aliasing key', r2)) { return; }",
+                  "    call('POST', keysPath, { name: state.provider + '-k2', value: 'test-key', models: [state.aliased], weight: 0 }, null, function (r2b) {",
+                  "      if (!expectOk('setup: created the key without the alias', r2b)) { return; }",
+                  "      call('PUT', '/api/models/datasheet/overrides', { provider: state.provider, model: state.target, mode: 'chat', params_patch: { supports_function_calling: true } }, null, function (r3, j3) {",
+                  "        if (!expectOk('setup: saved a capability override for the alias target', r3)) { return; }",
+                  "        state.targetOverride = ((j3 || {}).override || {}).id || null;",
+                  "        save();",
+                  "        call('POST', '/api/governance/virtual-keys', { name: PREFIX + 'vk-' + run, provider_configs: [{ provider: state.provider, allowed_models: ['*'], key_ids: ['*'] }] }, null, function (r4, j4) {",
+                  "          if (!expectOk('setup: created the virtual key', r4)) { return; }",
+                  "          var vk = (j4 || {}).virtual_key || {};",
+                  "          state.vk = { id: vk.id, value: (vk.value && typeof vk.value === 'object') ? vk.value.value : vk.value };",
+                  "          save();",
+                  "          pm.collectionVariables.set('vkqhMixVK', state.vk.value || '');",
+                  "          call('POST', '/v1/chat/completions', { model: state.aliased, messages: [{ role: 'user', content: 'Reply with the single word: ok' }], max_tokens: 3 }, { 'x-bf-vk': state.vk.value }, function (r) {",
+                  "            pm.test('setup: both keys are refused as not serving the model', function () { pm.expect(r && r.code, r ? r.text() : 'no response').to.eql(404); });",
+                  "          });",
+                  "        });",
+                  "      });",
+                  "    });",
+                  "  });",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var state = JSON.parse(pm.collectionVariables.get('vkqhMixState') || '{}');",
+                  "var j = null; try { j = pm.response.json(); } catch (e) { j = null; }",
+                  "pm.test('vk quota upstream health: quota route answers for the virtual key', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.eql(200);",
+                  "});",
+                  "var health = ((j || {}).upstream_health) || [];",
+                  "var pick = function (model) { return health.filter(function (e) { return e.provider === state.provider && e.model === model; })[0]; };",
+                  "pm.test('vk quota upstream health: a refused pool where only the first key aliases the model is tracked under the alias, cooling down', function () {",
+                  "  var entry = pick(state.aliased);",
+                  "  pm.expect(entry, 'no entry for ' + state.provider + '/' + state.aliased + ': ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(entry.failure_class, JSON.stringify(entry)).to.eql('model_access');",
+                  "  pm.expect(entry.status, JSON.stringify(entry)).to.eql('cooling_down');",
+                  "  pm.expect(entry.available, JSON.stringify(entry)).to.eql(false);",
+                  "  pm.expect(pick(state.target), 'the alias target must not get its own entry: ' + pm.response.text()).to.eql(undefined);",
+                  "});",
+                  "// Cleanup: the override, the virtual key, then the provider.",
+                  "var paths = [];",
+                  "if (state.targetOverride) { paths.push('/api/models/datasheet/overrides/' + state.targetOverride); }",
+                  "if (state.vk && state.vk.id) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
+                  "if (state.provider) { paths.push('/api/providers/' + encodeURIComponent(state.provider)); }",
+                  "(function next() {",
+                  "  if (!paths.length) { return; }",
+                  "  var p = paths.shift();",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + p, method: 'DELETE' }, function (err, res) {",
+                  "    pm.test('cleanup: ' + p.split('/').slice(0, 4).join('/') + ' removed', function () { pm.expect([200, 204, 404], err ? String(err) : res.text()).to.include(res && res.code); });",
+                  "    next();",
+                  "  });",
+                  "})();"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkqhMixVK}}"
               }
             ],
             "url": {

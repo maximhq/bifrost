@@ -8889,7 +8889,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					if IsFinalChunk(ctx) {
 						healthEnded.Store(true)
 						if recordHealth && !startup.IsStartupError(err) && (err != nil || ctx.Err() == nil) {
-							bifrost.recordUpstreamStreamEnd(provider.GetProviderKey(), originalModelRequested, healthGen, err)
+							bifrost.recordUpstreamStreamEnd(provider.GetProviderKey(), originalModelRequested, attemptResolvedModel, healthGen, err)
 						}
 					}
 					if err != nil {
@@ -8926,7 +8926,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 						// early: record it as the truncated upstream stream it is. A cancelled or
 						// timed-out stream goes through postHookRunner, so it is never seen here.
 						if recordHealth && healthCommitted.Load() && !healthEnded.Load() && ctx.Err() == nil {
-							bifrost.recordUpstreamStreamEnd(provider.GetProviderKey(), originalModelRequested, healthGen,
+							bifrost.recordUpstreamStreamEnd(provider.GetProviderKey(), originalModelRequested, attemptResolvedModel, healthGen,
 								providerUtils.NewBifrostUpstreamConnectionError(schemas.ErrProviderStreamTruncated, io.ErrUnexpectedEOF))
 						}
 						pipeline.FinalizeStreamingPostHookSpans(ctx)

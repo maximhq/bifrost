@@ -1285,3 +1285,86 @@ func TestUpstreamHealthCancelledStreamKeepsCooldown(t *testing.T) {
 		t.Fatalf("expected the cancelled stream to leave the cooldown in place, got %+v", h)
 	}
 }
+
+// A stream through a key alias that fails after reaching the client with a model refusal is
+// tracked under the requested alias when the catalog knows the alias target, for chat and
+// Responses streams alike; a stream through an alias whose target the catalog does not know
+// still starts no entry.
+func TestUpstreamHealthStreamModelRefusalThroughKeyAliasUsesTargetCatalog(t *testing.T) {
+	schemas.SetCapabilityResolver(func(provider schemas.ModelProvider, model string) *schemas.ModelCapabilities {
+		if provider == schemas.OpenAI && model == "gpt-4o" {
+			return &schemas.ModelCapabilities{}
+		}
+		return nil
+	})
+	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+
+	refusal := `{"error":{"message":"The model does not exist or you do not have access to it.","type":"invalid_request_error","code":"model_not_found"}}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/responses") {
+			sseHandler(
+				`{"type":"response.created","response":{"id":"r1","status":"in_progress","output":[]}}`,
+				`{"type":"response.output_item.added","output_index":0,"item":{"id":"m1","type":"message","role":"assistant","status":"in_progress","content":[]}}`,
+				`{"type":"response.content_part.added","output_index":0,"content_index":0,"item_id":"m1","part":{"type":"output_text","text":"","annotations":[]}}`,
+				`{"type":"response.output_text.delta","output_index":0,"content_index":0,"item_id":"m1","delta":"he"}`,
+				`{"type":"error","error":{"type":"invalid_request_error","code":"model_not_found","message":"The model does not exist or you do not have access to it."}}`,
+			)(w, r)
+			return
+		}
+		sseHandler(`{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"he"}}]}`, refusal)(w, r)
+	}))
+	t.Cleanup(server.Close)
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 4, server.URL)
+	account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{
+		ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 100,
+		Aliases: schemas.KeyAliases{
+			"team-chat": {ModelID: "gpt-4o"}, "team-responses": {ModelID: "gpt-4o"}, "team-made-up": {ModelID: "made-up-model"},
+		},
+	}})
+	client := newStreamTestClient(t, account)
+
+	stream := func(model string, responses bool) {
+		t.Helper()
+		ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second))
+		var ch chan *schemas.BifrostStreamChunk
+		var bifrostErr *schemas.BifrostError
+		if responses {
+			request := responsesReqFor(model, "hi")
+			request.Provider = schemas.OpenAI
+			ch, bifrostErr = client.ResponsesStreamRequest(ctx, request)
+		} else {
+			request := upstreamHealthChatRequest()
+			request.Model = model
+			ch, bifrostErr = client.ChatCompletionStreamRequest(ctx, request)
+		}
+		if ch == nil {
+			t.Fatalf("%s: expected the stream to start, got %+v", model, bifrostErr)
+		}
+		sawError := false
+		for chunk := range ch {
+			if chunk != nil && chunk.BifrostError != nil {
+				sawError = true
+			}
+		}
+		if !sawError {
+			t.Fatalf("%s: expected the stream to end with the upstream refusal", model)
+		}
+	}
+	stream("team-chat", false)
+	stream("team-responses", true)
+	stream("team-made-up", false)
+
+	snap := client.UpstreamHealthSnapshot(time.Now(), nil)
+	for _, model := range []string{"team-chat", "team-responses"} {
+		if h := findUpstreamHealth(t, snap, schemas.OpenAI, model); h.FailureClass != schemas.FailureClassModelAccess || !h.Available || h.Status != schemas.UpstreamHealthDegraded {
+			t.Fatalf("expected openai/%s degraded by a model refusal through its alias target, got %+v", model, h)
+		}
+	}
+	for _, h := range snap {
+		if h.Model == "team-made-up" || h.Model == "made-up-model" || h.Model == "gpt-4o" {
+			t.Fatalf("only requested aliases with a known target may be tracked, got %+v", h)
+		}
+	}
+}
