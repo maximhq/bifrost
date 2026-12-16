@@ -404,7 +404,6 @@ test("a Responses stream replay must keep the terminal output", () => {
     ["an identical replay", responsesStream({ output: out }), true],
     ["a lost terminal output", responsesStream({}), false],
     ["another output text", responsesStream({ output: [outputItem("One, three")] }), false],
-    ["reordered output items", responsesStream({ output: [outputItem("b"), outputItem("a")] }), false],
     ["an extra output item", responsesStream({ output: [...out, outputItem("extra")] }), false],
     ["different cache_debug and latency only", responsesStream({ output: out, finalExtra: { cache_debug: { ...DIRECT, cache_hit_latency: 99 }, latency: 7 } }), true],
   ];
@@ -413,6 +412,13 @@ test("a Responses stream replay must keep the terminal output", () => {
     assert.strictEqual(t.ok, ok, `${what}: ${t.error}`);
   }
   assert.strictEqual(replayOf(responsesStream({ cd: MISS, output: out }), responsesStream({})).error.includes("output"), true);
+});
+
+test("a Responses stream replay must keep the order of the output items", () => {
+  const [a, b] = [outputItem("a"), outputItem("b")];
+  const original = responsesStream({ cd: MISS, output: [a, b] });
+  assert.strictEqual(replayOf(original, responsesStream({ output: [a, b] })).ok, true);
+  assert.strictEqual(replayOf(original, responsesStream({ output: [b, a] })).ok, false);
 });
 
 test("a Responses stream that never sent an output still compares", () => {

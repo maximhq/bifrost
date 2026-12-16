@@ -611,7 +611,7 @@ function folderD() {
     hit("D27 the same request hits", "openai", sdkChat("D27: reply with one word: ready.", { n: 1 }), [H.key("d27")], { same: "d27" }),
     miss("D27 n changed misses", "openai", sdkChat("D27: reply with one word: ready.", { n: 2 }), [H.key("d27")], { distinct: ["d27"] }),
     write("D27 OpenAI SDK route stream write", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 1 }), [H.key("d27s")], { save: "d27s", stream: { done: true, finalOnly: true, save: "d27s" } }),
-    hit("D27 the same stream hits", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 1 }), [H.key("d27s")], { same: "d27s", stream: { done: true, finalOnly: true, compare: "d27s" } }),
+    hit("D27 the same stream hits", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 1 }), [H.key("d27s")], { same: "d27s", headersMatch: "stream", stream: { done: true, finalOnly: true, compare: "d27s" } }),
     miss("D27 the stream with n changed misses", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 2 }), [H.key("d27s")], { distinct: ["d27s"], stream: { done: true, finalOnly: true } }),
     putPlugin("D cleanup: direct baseline", DIRECT()),
   ]);
@@ -1271,10 +1271,11 @@ function folderS() {
     }),
     hit("S33 the exact repeat stream is a direct hit", "responses", responses(p2.canonical, { stream: true, text: wordFormat("scw_word") }), [H.key("s33")], {
       same: "s33",
+      headersMatch: "stream",
       stream: { finalOnly: true, compare: "s33" },
     }),
     hit("S33 the paraphrase stream with the same format is a semantic hit", "responses", responses(p2.paraphrase, { stream: true, text: wordFormat("scw_word") }), [H.key("s33")], {
-      ...semanticHit("s33"),
+      ...semanticHit("s33", { headersMatch: "stream" }),
       stream: { finalOnly: true, compare: "s33" },
     }),
     miss("S33 the exact prompt stream with another schema body misses", "responses", responses(p2.canonical, { stream: true, text: wordFormat("scw_word", true, "answer") }), [H.key("s33")], {
@@ -1312,10 +1313,11 @@ function folderS() {
     }),
     hit("S34 the exact repeat stream is a direct hit", "openai", sdkChat(p5.canonical, { stream: true, n: 1 }), [H.key("s34s")], {
       same: "s34s",
+      headersMatch: "stream",
       stream: { done: true, finalOnly: true, compare: "s34s" },
     }),
     hit("S34 the paraphrase stream with the same n is a semantic hit", "openai", sdkChat(p5.paraphrase, { stream: true, n: 1 }), [H.key("s34s")], {
-      ...semanticHit("s34s"),
+      ...semanticHit("s34s", { headersMatch: "stream" }),
       stream: { done: true, finalOnly: true, compare: "s34s" },
     }),
     miss("S34 the exact prompt stream with n changed misses", "openai", sdkChat(p5.canonical, { stream: true, n: 2 }), [H.key("s34s")], {
