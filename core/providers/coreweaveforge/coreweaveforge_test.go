@@ -439,6 +439,51 @@ func TestCoreWeaveForgeReasoningFieldMapping(t *testing.T) {
 		}
 	})
 
+	t.Run("Responses", func(t *testing.T) {
+		provider, captured := newMockCoreWeaveForge(t, map[string]http.HandlerFunc{
+			"POST /v1/chat/completions": jsonResponse(http.StatusOK, chatBody),
+		})
+
+		req := responsesRequest()
+		req.Params = &schemas.ResponsesParameters{
+			Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("low")},
+		}
+
+		resp, err := provider.Responses(testContext(t), testKey(""), req)
+		if err != nil {
+			t.Fatalf("Responses: %v", llmtests.GetErrorMessage(err))
+		}
+
+		// Responses ingress reaches Forge as a chat request carrying reasoning_effort.
+		reqs := captured()
+		var wireReq map[string]any
+		if unmarshalErr := sonic.Unmarshal(reqs[0].body, &wireReq); unmarshalErr != nil {
+			t.Fatalf("unmarshal wire request: %v", unmarshalErr)
+		}
+		if got, _ := wireReq["reasoning_effort"].(string); got != "low" {
+			t.Errorf("wire reasoning_effort = %q, want low", got)
+		}
+
+		// message.reasoning comes back as a reasoning output item.
+		var reasoningItem *schemas.ResponsesMessage
+		for i := range resp.Output {
+			if resp.Output[i].Type != nil && *resp.Output[i].Type == schemas.ResponsesMessageTypeReasoning {
+				reasoningItem = &resp.Output[i]
+				break
+			}
+		}
+		if reasoningItem == nil {
+			t.Fatalf("no reasoning output item: %+v", resp.Output)
+		}
+		raw, marshalErr := sonic.Marshal(reasoningItem)
+		if marshalErr != nil {
+			t.Fatalf("marshal reasoning item: %v", marshalErr)
+		}
+		if !strings.Contains(string(raw), "thinking") {
+			t.Errorf("reasoning item does not carry the upstream reasoning text: %s", raw)
+		}
+	})
+
 	t.Run("Streaming", func(t *testing.T) {
 		provider, _ := newMockCoreWeaveForge(t, map[string]http.HandlerFunc{
 			"POST /v1/chat/completions": sseResponse(
