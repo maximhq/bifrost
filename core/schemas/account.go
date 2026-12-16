@@ -177,7 +177,13 @@ type Key struct {
 // served name. A key without a configured served name accepts any model here.
 func (key *Key) SupportsVLLMModel(model string) bool {
 	config := key.VLLMKeyConfig
-	return config == nil || config.ModelName == "" || key.Aliases.Resolve(model) == config.ModelName
+	return config == nil || key.Aliases.MatchesVLLMServedName(model, config.ModelName)
+}
+
+// MatchesVLLMServedName compares a public model name to the configured vLLM
+// served name after resolving key aliases. An empty served name is unrestricted.
+func (aliases KeyAliases) MatchesVLLMServedName(model, servedName string) bool {
+	return servedName == "" || aliases.Resolve(model) == servedName
 }
 
 // ModelFamily is a typed enum identifying the underlying model family of an alias target.
