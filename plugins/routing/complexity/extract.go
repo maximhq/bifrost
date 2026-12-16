@@ -532,10 +532,6 @@ func detectComplexityHarness(ctx *schemas.BifrostContext) complexityHarness {
 	}
 
 	userAgent, _ := ctx.Value(schemas.BifrostContextKeyUserAgent).(string)
-	if strings.TrimSpace(userAgent) == "" {
-		headers, _ := ctx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string)
-		userAgent = headers["user-agent"]
-	}
 	return complexityHarnessForUserAgent(userAgent)
 }
 

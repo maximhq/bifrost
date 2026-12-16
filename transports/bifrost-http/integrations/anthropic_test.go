@@ -421,6 +421,7 @@ func TestCheckAnthropicPassthrough_OutputConfigEscapeHatch(t *testing.T) {
 				},
 			}
 
+			withRequestUserAgent(reqCtx, bifrostCtx)
 			if err := checkAnthropicPassthrough(reqCtx, bifrostCtx, req); err != nil {
 				t.Fatalf("checkAnthropicPassthrough: %v", err)
 			}
@@ -466,6 +467,7 @@ func TestCheckAnthropicPassthrough_VertexBetaKeepsNativeResponseForwarding(t *te
 				Model:     "vertex/claude-opus-4-6",
 				MaxTokens: 1024,
 			}
+			withRequestUserAgent(reqCtx, bifrostCtx)
 			if err := checkAnthropicPassthrough(reqCtx, bifrostCtx, req); err != nil {
 				t.Fatalf("checkAnthropicPassthrough() error = %v", err)
 			}
@@ -507,6 +509,7 @@ func TestCheckAnthropicPassthrough_OAuthHeaderRouting(t *testing.T) {
 	})
 
 	req := &anthropic.AnthropicMessageRequest{Model: "claude-opus-4-8", MaxTokens: 1024}
+	withRequestUserAgent(reqCtx, bifrostCtx)
 	if err := checkAnthropicPassthrough(reqCtx, bifrostCtx, req); err != nil {
 		t.Fatalf("checkAnthropicPassthrough: %v", err)
 	}
@@ -578,6 +581,7 @@ func TestCheckAnthropicPassthrough_APIKeyPreservesExtraHeaders(t *testing.T) {
 		bifrostCtx.SetValue(schemas.BifrostContextKeyExtraHeaders, existing)
 
 		req := &anthropic.AnthropicMessageRequest{Model: "claude-opus-5-5", MaxTokens: 1024}
+		withRequestUserAgent(reqCtx, bifrostCtx)
 		require.NoError(t, checkAnthropicPassthrough(reqCtx, bifrostCtx, req))
 
 		extra, ok := bifrostCtx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
@@ -620,6 +624,7 @@ func TestCheckAnthropicPassthrough_APIKeyPreservesExtraHeaders(t *testing.T) {
 		bifrostCtx.SetValue(schemas.BifrostContextKeyExtraHeaders, existing)
 
 		req := &anthropic.AnthropicMessageRequest{Model: "claude-opus-5-5", MaxTokens: 1024}
+		withRequestUserAgent(reqCtx, bifrostCtx)
 		require.NoError(t, checkAnthropicPassthrough(reqCtx, bifrostCtx, req))
 
 		// Both the pre-existing custom beta and the raw request betas must reach MergeBetaHeaders.
@@ -648,6 +653,7 @@ func TestCheckAnthropicPassthrough_APIKeyPreservesExtraHeaders(t *testing.T) {
 		bifrostCtx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
 
 		req := &anthropic.AnthropicMessageRequest{Model: "claude-opus-5-5", MaxTokens: 1024}
+		withRequestUserAgent(reqCtx, bifrostCtx)
 		require.NoError(t, checkAnthropicPassthrough(reqCtx, bifrostCtx, req))
 
 		extra, ok := bifrostCtx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
@@ -671,6 +677,7 @@ func BenchmarkCheckAnthropicPassthrough_APIKey(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			bifrostCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			withRequestUserAgent(reqCtx, bifrostCtx)
 			if err := checkAnthropicPassthrough(reqCtx, bifrostCtx, req); err != nil {
 				b.Fatal(err)
 			}
@@ -686,6 +693,7 @@ func BenchmarkCheckAnthropicPassthrough_APIKey(b *testing.B) {
 		for b.Loop() {
 			bifrostCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 			bifrostCtx.SetValue(schemas.BifrostContextKeyExtraHeaders, existing)
+			withRequestUserAgent(reqCtx, bifrostCtx)
 			if err := checkAnthropicPassthrough(reqCtx, bifrostCtx, req); err != nil {
 				b.Fatal(err)
 			}
@@ -790,6 +798,7 @@ func TestCheckAnthropicPassthrough_ProviderPrefixedClaudeModel(t *testing.T) {
 			defer cancel()
 
 			req := &anthropic.AnthropicMessageRequest{Model: tc.model, MaxTokens: 1024}
+			withRequestUserAgent(reqCtx, bifrostCtx)
 			if err := checkAnthropicPassthrough(reqCtx, bifrostCtx, req); err != nil {
 				t.Fatalf("checkAnthropicPassthrough: %v", err)
 			}
@@ -1190,4 +1199,12 @@ func TestAnthropicMessagesStreamDeclaresItsCleanup(t *testing.T) {
 			"route %s: a stream that closes without a terminal frame has no other release point", route.Path)
 	}
 	require.NotZero(t, streaming, "expected at least one streaming Anthropic messages route")
+}
+
+// withRequestUserAgent sets the User-Agent key from the request, as lib.ConvertToBifrostContext does
+// on every route before an integration's callbacks run.
+func withRequestUserAgent(reqCtx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext) {
+	if ua := string(reqCtx.Request.Header.UserAgent()); ua != "" {
+		bifrostCtx.SetValue(schemas.BifrostContextKeyUserAgent, ua)
+	}
 }

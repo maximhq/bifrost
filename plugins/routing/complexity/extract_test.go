@@ -652,8 +652,7 @@ func TestBuildComplexityInput_CodexRequestKinds(t *testing.T) {
 			if rawMetadata == "" {
 				rawMetadata = `{"request_kind":"` + tt.requestKind + `"}`
 			}
-			ctx := complexityHarnessContext("", map[string]string{
-				"user-agent":            tt.userAgent,
+			ctx := complexityHarnessContext(tt.userAgent, map[string]string{
 				codexTurnMetadataHeader: rawMetadata,
 			})
 

@@ -189,6 +189,16 @@ func TestResolveRealtimeTargetAzurePaths(t *testing.T) {
 
 // TestRealtimeIntegrationTypeForPath pins the integration a realtime path reports to routing, which the
 // model catalog uses to prefer that integration's provider for a bare model.
+func TestPopulateRealtimeRequestContextSetsTheUserAgent(t *testing.T) {
+	requestCtx := &fasthttp.RequestCtx{}
+	requestCtx.Request.Header.Set("User-Agent", "claude-cli/2.0.14 (external, cli)")
+	bifrostCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	populateRealtimeRequestContext(requestCtx, bifrostCtx)
+	if got, _ := bifrostCtx.Value(schemas.BifrostContextKeyUserAgent).(string); got != "claude-cli/2.0.14 (external, cli)" {
+		t.Fatalf("user agent = %q, want the request's", got)
+	}
+}
+
 func TestRealtimeIntegrationTypeForPath(t *testing.T) {
 	for path, want := range map[string]string{
 		"/openai/v1/realtime":        "openai",

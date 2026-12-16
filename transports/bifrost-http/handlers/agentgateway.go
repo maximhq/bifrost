@@ -1538,6 +1538,7 @@ func bifrostIdentityContext(fastCtx *fasthttp.RequestCtx, parent context.Context
 		return true
 	})
 	bifrostCtx.SetValue(schemas.BifrostContextKeyRequestHeaders, requestHeaders)
+	lib.SetRequestUserAgent(bifrostCtx, requestHeaders)
 	if authentication.acceptedCredential != nil {
 		bifrostCtx.SetValue(schemas.BifrostContextKeyAcceptedCredential, *authentication.acceptedCredential)
 	}

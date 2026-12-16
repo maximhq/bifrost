@@ -1504,9 +1504,6 @@ func extractAndSetModelAndRequestType(ctx *fasthttp.RequestCtx, bifrostCtx *sche
 	explicitGemini := effectiveProvider == schemas.Gemini &&
 		(headerProvider == schemas.Gemini || prefixProvider == schemas.Gemini)
 
-	headers := extractHeadersFromRequest(ctx)
-	schemas.ExtractAndSetUserAgentFromHeaders(headers, bifrostCtx)
-
 	// Set the model and flags in the request
 	switch r := req.(type) {
 	case *gemini.GeminiGenerationRequest:

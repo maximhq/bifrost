@@ -245,58 +245,20 @@ func TestProcessBatchReconcilesA2ACorrelationAfterInsert(t *testing.T) {
 	require.Equal(t, contextID, *found.ContextID)
 }
 
-func TestUserAgentFromContextUsesRequestHeaders(t *testing.T) {
+// userAgentFromContext reads the User-Agent the transport sets on every request, and nothing else:
+// a raw header map without the key gives no User-Agent.
+func TestUserAgentFromContextReadsTheUserAgentKey(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
-		"user-agent": "codex-tui/1.0",
-	})
-	ctx.SetValue(schemas.BifrostContextKeyUserAgent, "fallback/1.0")
-
+	ctx.SetValue(schemas.BifrostContextKeyUserAgent, "codex-tui/1.0")
+	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{"user-agent": "other/1.0"})
 	if got := userAgentFromContext(ctx); got != "codex-tui/1.0" {
-		t.Fatalf("expected request-header user agent, got %q", got)
+		t.Fatalf("expected the user agent key, got %q", got)
 	}
-}
 
-func TestUserAgentFromContextUsesCanonicalRequestHeader(t *testing.T) {
-	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
-		"User-Agent": "Claude-Code/1.0",
-	})
-
-	if got := userAgentFromContext(ctx); got != "Claude-Code/1.0" {
-		t.Fatalf("expected canonical request-header user agent, got %q", got)
-	}
-}
-
-func TestUserAgentFromContextUsesUppercaseRequestHeader(t *testing.T) {
-	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
-		"USER-AGENT": "Cursor/0.47",
-	})
-
-	if got := userAgentFromContext(ctx); got != "Cursor/0.47" {
-		t.Fatalf("expected uppercase request-header user agent, got %q", got)
-	}
-}
-
-func TestUserAgentFromContextFallsBackWhenHeaderValueIsEmpty(t *testing.T) {
-	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
-		"user-agent": "",
-	})
-	ctx.SetValue(schemas.BifrostContextKeyUserAgent, "fallback/1.0")
-
-	if got := userAgentFromContext(ctx); got != "fallback/1.0" {
-		t.Fatalf("expected fallback user agent for empty header, got %q", got)
-	}
-}
-
-func TestUserAgentFromContextFallsBackToUserAgentKey(t *testing.T) {
-	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ctx.SetValue(schemas.BifrostContextKeyUserAgent, "cursor/0.47")
-
-	if got := userAgentFromContext(ctx); got != "cursor/0.47" {
-		t.Fatalf("expected fallback user agent, got %q", got)
+	headersOnly := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	headersOnly.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{"user-agent": "Cursor/0.47"})
+	if got := userAgentFromContext(headersOnly); got != "" {
+		t.Fatalf("expected no user agent without the key, got %q", got)
 	}
 }
 
@@ -305,8 +267,7 @@ func TestAntigravityLogClassification(t *testing.T) {
 	plugin := &LoggerPlugin{}
 	for userAgent, expected := range map[string]string{"antigravity/2.23.0": "Antigravity Desktop", "antigravity-cli/1.0": "Antigravity CLI"} {
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-		ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{"user-agent": userAgent})
-		ctx.SetValue(schemas.BifrostContextKeyUserAgent, "bifrost-edge/0.1.0")
+		ctx.SetValue(schemas.BifrostContextKeyUserAgent, userAgent)
 		actual := userAgentFromContext(ctx)
 		if actual != userAgent || plugin.detectAppFromUserAgent(actual) != expected {
 			t.Fatalf("user agent %q was not classified as %s", actual, expected)
@@ -342,6 +303,7 @@ func TestPreLLMHookSetsAppContextFromDetectedApp(t *testing.T) {
 		"x-bf-vk":      "vk-test",
 		"x-bf-user-id": "user-test",
 	})
+	ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-cli/2.1.168 (external, cli)")
 
 	_, _, err = plugin.PreLLMHook(ctx, &schemas.BifrostRequest{
 		RequestType: schemas.ChatCompletionRequest,
@@ -387,6 +349,7 @@ func TestPreLLMHookContextKeyComesFromUserAgentNotAgentHeader(t *testing.T) {
 		"x-bf-app":                  "claude-cowork",
 		"x-bifrost-agent":           "bifrost-agent/0.1.0",
 	})
+	ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-cli/2.1.170 (external, local-agent, agent-sdk/0.3.170)")
 
 	_, _, err = plugin.PreLLMHook(ctx, &schemas.BifrostRequest{
 		RequestType: schemas.ChatCompletionRequest,
@@ -514,6 +477,7 @@ func TestPreLLMHookSetsAppContextFromCustomMapping(t *testing.T) {
 	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
 		"user-agent": "custom-wrapper/42",
 	})
+	ctx.SetValue(schemas.BifrostContextKeyUserAgent, "custom-wrapper/42")
 
 	_, _, err = plugin.PreLLMHook(ctx, &schemas.BifrostRequest{
 		RequestType: schemas.ChatCompletionRequest,

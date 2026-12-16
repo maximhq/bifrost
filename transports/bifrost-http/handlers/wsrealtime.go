@@ -299,6 +299,7 @@ func populateRealtimeRequestContext(ctx *fasthttp.RequestCtx, bifrostCtx *schema
 		return true
 	})
 	bifrostCtx.SetValue(schemas.BifrostContextKeyRequestHeaders, allHeaders)
+	lib.SetRequestUserAgent(bifrostCtx, allHeaders)
 	if queryArgs := ctx.Request.URI().QueryArgs(); queryArgs.Len() > 0 {
 		allQuery := make(map[string]string, queryArgs.Len())
 		queryArgs.All()(func(key, value []byte) bool {

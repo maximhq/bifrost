@@ -2010,14 +2010,10 @@ func requestHeaderFromContext(ctx *schemas.BifrostContext, name string) string {
 	return ""
 }
 
-// userAgentFromContext returns the raw HTTP User-Agent of the calling client from
-// the request header map, or "" when absent. Keys in the map are lowercased, so
-// the lookup is case-insensitive. The value is stored verbatim on the log entry;
-// mapping it to a client app happens in the UI.
+// userAgentFromContext returns the calling client's User-Agent, which the transport sets on every
+// request, or "" when absent. The value is stored verbatim on the log entry; mapping it to a client
+// app happens in the UI.
 func userAgentFromContext(ctx *schemas.BifrostContext) string {
-	if ua := requestHeaderFromContext(ctx, "user-agent"); ua != "" {
-		return ua
-	}
 	ua, _ := ctx.Value(schemas.BifrostContextKeyUserAgent).(string)
 	return ua
 }
