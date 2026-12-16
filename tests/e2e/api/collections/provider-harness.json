@@ -142455,7 +142455,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "// Route matters: ExtractAndSetUserAgentFromHeaders runs only in the integration routers (openai.go / anthropic.go / genai.go / cursor.go), so the native /v1/responses never populates BifrostContextKeyUserAgent and isCodingHarnessRequest can never match there.",
+                  "// The transport sets BifrostContextKeyUserAgent from the request on every route, so isCodingHarnessRequest sees the caller's User-Agent here as it does on /v1/responses.",
                   "// compat's PreLLMHook sets BifrostContextKeyChangeRequestType=chat_completion for an Azure",
                   "// DeepSeek Responses request from a coding harness; core/bifrost.go performs the conversion.",
                   "// The reasoning-drop branch in dropparams.go must NOT fire on the converted path.",
@@ -142528,7 +142528,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "// Route matters: ExtractAndSetUserAgentFromHeaders runs only in the integration routers (openai.go / anthropic.go / genai.go / cursor.go), so the native /v1/responses never populates BifrostContextKeyUserAgent and isCodingHarnessRequest can never match there.",
+                  "// The transport sets BifrostContextKeyUserAgent from the request on every route, so isCodingHarnessRequest sees the caller's User-Agent here as it does on /v1/responses.",
                   "// handleProviderStreamRequest converts the ResponsesStreamRequest and sets",
                   "// BifrostContextKeyIsResponsesToChatCompletionFallback. If that flag is ever not honored the",
                   "// caller receives raw chat chunks on a Responses endpoint - a silent protocol break.",
@@ -142602,7 +142602,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "// Route matters: ExtractAndSetUserAgentFromHeaders runs only in the integration routers (openai.go / anthropic.go / genai.go / cursor.go), so the native /v1/responses never populates BifrostContextKeyUserAgent and isCodingHarnessRequest can never match there.",
+                  "// The transport sets BifrostContextKeyUserAgent from the request on every route, so isCodingHarnessRequest sees the caller's User-Agent here as it does on /v1/responses.",
                   "// The other half of the design: Azure's Responses endpoint is the only one with web search, so",
                   "// a blanket responses->chat fallback would cost every non-harness caller that capability. Only",
                   "// a coding-harness user agent may be converted; everyone else keeps /v1/responses.",
@@ -142617,6 +142617,225 @@
                   "  pm.expect(ef.converted_request_type, 'a non-harness caller was converted to chat completions and would lose web search').to.not.eql('chat_completion');",
                   "});",
                   "pm.test('azure DeepSeek plain UA: Responses-shaped reply - responses-chat-routing', function () {",
+                  "  pm.expect(j.object, JSON.stringify(j).slice(0, 400)).to.eql('response');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "azure/DeepSeek-V4-Flash-0731 /v1/responses from a claude-cli UA converts to chat completions - responses-chat-routing",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "user-agent",
+                "value": "claude-cli/2.0.14 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/DeepSeek-V4-Flash-0731\",\n  \"input\": \"Reply with exactly: OK\",\n  \"reasoning\": {\n    \"effort\": \"high\"\n  },\n  \"max_output_tokens\": 256\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// /v1/responses carries the caller's User-Agent under BifrostContextKeyUserAgent as the integration routes do, so isCodingHarnessRequest decides the conversion here too.",
+                  "// compat's PreLLMHook sets BifrostContextKeyChangeRequestType=chat_completion for an Azure",
+                  "// DeepSeek Responses request from a coding harness; core/bifrost.go performs the conversion.",
+                  "// The reasoning-drop branch in dropparams.go must NOT fire on the converted path.",
+                  "var body = pm.response.text();",
+                  "pm.test('azure DeepSeek /v1/responses claude-cli UA: Azure accepted the converted body - responses-chat-routing', function () {",
+                  "  pm.expect(pm.response.code, 'a 4xx here usually means reasoning.effort reached Azure /responses, which rejects it: ' + body).to.be.below(400);",
+                  "});",
+                  "if (pm.response.code >= 400) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var ef = j.extra_fields || {};",
+                  "var dump = JSON.stringify(j).slice(0, 400);",
+                  "pm.test('azure DeepSeek /v1/responses claude-cli UA: converted_request_type is chat_completion - responses-chat-routing', function () {",
+                  "  pm.expect(ef.converted_request_type, 'the coding-harness conversion did not fire: ' + JSON.stringify(ef).slice(0, 400)).to.eql('chat_completion');",
+                  "});",
+                  "pm.test('azure DeepSeek /v1/responses claude-cli UA: reasoning survived the conversion - responses-chat-routing', function () {",
+                  "  var dropped = ef.dropped_compat_plugin_params || [];",
+                  "  pm.expect(dropped, 'reasoning was dropped even though the request was converted to chat completions').to.not.include('reasoning');",
+                  "});",
+                  "pm.test('azure DeepSeek /v1/responses claude-cli UA: caller still gets a Responses body - responses-chat-routing', function () {",
+                  "  pm.expect(j.object, dump).to.eql('response');",
+                  "  pm.expect(j, dump).to.not.have.property('choices');",
+                  "  pm.expect(j.id, dump).to.be.a('string').and.to.not.be.empty;",
+                  "  pm.expect(j.status, dump).to.be.a('string').and.to.not.be.empty;",
+                  "  pm.expect(j.usage, dump).to.have.property('input_tokens');",
+                  "  pm.expect(j.usage, 'chat-shaped usage leaked through the conversion: ' + dump).to.not.have.property('prompt_tokens');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "azure/DeepSeek-V4-Flash-0731 /v1/responses streaming from a codex-tui UA re-assembles Responses events - responses-chat-routing",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "user-agent",
+                "value": "codex-tui/0.5.0"
+              },
+              {
+                "key": "x-bf-send-back-raw-response",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/DeepSeek-V4-Flash-0731\",\n  \"input\": \"Count from 1 to 5.\",\n  \"reasoning\": {\n    \"effort\": \"high\"\n  },\n  \"max_output_tokens\": 512,\n  \"stream\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// /v1/responses carries the caller's User-Agent under BifrostContextKeyUserAgent as the integration routes do, so isCodingHarnessRequest decides the conversion here too.",
+                  "// handleProviderStreamRequest converts the ResponsesStreamRequest and sets",
+                  "// BifrostContextKeyIsResponsesToChatCompletionFallback. If that flag is ever not honored the",
+                  "// caller receives raw chat chunks on a Responses endpoint - a silent protocol break.",
+                  "var body = pm.response.text() || '';",
+                  "pm.test('azure DeepSeek /v1/responses codex-tui streaming: stream succeeded - responses-chat-routing', function () {",
+                  "  pm.expect(pm.response.code, 'stream request failed: ' + body.slice(0, 400)).to.equal(200);",
+                  "  pm.expect(body, 'no SSE frames: ' + body.slice(0, 400)).to.include('data:');",
+                  "});",
+                  "if (pm.response.code >= 400) { return; }",
+                  "// Parse the SSE frames: chat.completion.chunk legitimately appears inside extra_fields.raw_response,",
+                  "// so only a top-level object of that type is a protocol break.",
+                  "var ssePayloads = body.split(/\\r?\\n/).filter(function (line) { return line.indexOf('data:') === 0; }).map(function (line) {",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data || data === '[DONE]') { return null; }",
+                  "  try { return JSON.parse(data); } catch (e) { return null; }",
+                  "}).filter(function (payload) { return payload !== null; });",
+                  "pm.test('azure DeepSeek /v1/responses codex-tui streaming: frames are Responses events, never chat.completion.chunk - responses-chat-routing', function () {",
+                  "  var rawChatChunks = ssePayloads.filter(function (payload) { return payload.object === 'chat.completion.chunk'; });",
+                  "  var responseEvents = ssePayloads.filter(function (payload) { return typeof payload.type === 'string' && payload.type.indexOf('response.') === 0; });",
+                  "  pm.expect(rawChatChunks, 'top-level chat chunks were emitted on a Responses route - the fallback flag was not honored').to.be.empty;",
+                  "  pm.expect(responseEvents, 'no top-level response.* events on the wire: ' + body.slice(0, 400)).to.not.be.empty;",
+                  "});",
+                  "pm.test('azure DeepSeek /v1/responses codex-tui streaming: stream reached a terminal response event - responses-chat-routing', function () {",
+                  "  var terminated = ssePayloads.some(function (payload) { return payload.type === 'response.completed' || payload.type === 'response.incomplete'; });",
+                  "  pm.expect(terminated, 'stream never reached a terminal response.completed/response.incomplete (it must break on finish_reason + usage instead of waiting for [DONE]; response.incomplete is the correct terminal when the model exhausts max_output_tokens): ' + body.slice(-400)).to.be.true;",
+                  "  pm.expect(body, 'an idle-timeout error was appended after the terminal event - the stream did not close on finish_reason + usage and stalled until the idle timeout: ' + body.slice(-400)).to.not.include('request_timed_out');",
+                  "});",
+                  "// Positive evidence of the conversion: with x-bf-send-back-raw-response each event carries the upstream frames",
+                  "// it came from, so a converted stream shows Azure's chat.completion.chunk payloads and a native Responses",
+                  "// stream shows response.* events only.",
+                  "pm.test('azure DeepSeek /v1/responses codex-tui streaming: Azure answered with chat completion chunks - responses-chat-routing', function () {",
+                  "  var raw = ssePayloads.map(function (payload) { return ((payload.extra_fields || {}).raw_response) || ''; }).map(function (r) { return typeof r === 'string' ? r : JSON.stringify(r); }).join('\\n');",
+                  "  pm.expect(raw, 'no raw_response on any event - x-bf-send-back-raw-response not honored: ' + body.slice(0, 400)).to.not.be.empty;",
+                  "  pm.expect(raw, 'the upstream frames are not chat completion chunks, so the request was not converted: ' + raw.slice(0, 400)).to.include('chat.completion.chunk');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "azure/DeepSeek-V4-Flash-0731 /v1/responses from a non-harness UA stays on Azure's Responses endpoint - responses-chat-routing",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "user-agent",
+                "value": "bifrost-harness/1.0"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/DeepSeek-V4-Flash-0731\",\n  \"input\": \"Reply with exactly: OK\",\n  \"max_output_tokens\": 64\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// /v1/responses carries the caller's User-Agent under BifrostContextKeyUserAgent as the integration routes do, so isCodingHarnessRequest decides the conversion here too.",
+                  "// The other half of the design: Azure's Responses endpoint is the only one with web search, so",
+                  "// a blanket responses->chat fallback would cost every non-harness caller that capability. Only",
+                  "// a coding-harness user agent may be converted; everyone else keeps /v1/responses.",
+                  "var body = pm.response.text();",
+                  "pm.test('azure DeepSeek /v1/responses plain UA: 2xx on the native Responses endpoint - responses-chat-routing', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + body).to.be.below(400);",
+                  "});",
+                  "if (pm.response.code >= 400) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var ef = j.extra_fields || {};",
+                  "pm.test('azure DeepSeek /v1/responses plain UA: no responses->chat conversion - responses-chat-routing', function () {",
+                  "  pm.expect(ef.converted_request_type, 'a non-harness caller was converted to chat completions and would lose web search').to.not.eql('chat_completion');",
+                  "});",
+                  "pm.test('azure DeepSeek /v1/responses plain UA: Responses-shaped reply - responses-chat-routing', function () {",
                   "  pm.expect(j.object, JSON.stringify(j).slice(0, 400)).to.eql('response');",
                   "});"
                 ]
@@ -379230,6 +379449,165 @@
               "path": [
                 "api",
                 "config"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "496. Claude Code is recognised on /v1/responses: WebSearch history arguments (user-agent-every-route)",
+      "description": "The transport sets the caller's User-Agent under BifrostContextKeyUserAgent on every route, not only on the integration routes, so the Anthropic converter knows a Claude Code request that arrives on /v1/responses. For Claude Code it removes one of allowed_domains and blocked_domains from a WebSearch tool call in the conversation history before the call reaches Anthropic, keeping allowed_domains when both are set, as it already did on /anthropic/v1/messages. Another client's history is sent as written. Both cases send the same body with x-bf-send-back-raw-request and read the tool_use block Bifrost sent from extra_fields.raw_request.",
+      "item": [
+        {
+          "name": "anthropic/claude-haiku-4-5 /v1/responses from a claude-cli UA keeps only allowed_domains on a WebSearch call - user-agent-every-route",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "var j = {}; try { j = pm.response.json() || {}; } catch (e) { j = {}; }",
+                  "var rr = (j.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "function webSearchInput(raw) {",
+                  "  var messages = (raw && raw.messages) || [];",
+                  "  for (var i = 0; i < messages.length; i++) {",
+                  "    var content = Array.isArray(messages[i].content) ? messages[i].content : [];",
+                  "    for (var k = 0; k < content.length; k++) {",
+                  "      if (content[k].type === 'tool_use' && content[k].name === 'WebSearch') { return content[k].input || {}; }",
+                  "    }",
+                  "  }",
+                  "  return null;",
+                  "}",
+                  "var input = webSearchInput(rr);",
+                  "pm.test('claude-cli WebSearch history: 200 - user-agent-every-route', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + text.slice(0, 600)).to.equal(200);",
+                  "});",
+                  "pm.test('claude-cli WebSearch history: raw_request carries the WebSearch tool_use from the history - user-agent-every-route', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + text.slice(0, 400)).to.be.an('object');",
+                  "  pm.expect(input, 'no WebSearch tool_use block in raw_request.messages: ' + JSON.stringify(rr).slice(0, 600)).to.be.an('object');",
+                  "});",
+                  "pm.test('claude-cli WebSearch history: allowed_domains kept, blocked_domains removed - user-agent-every-route', function () {",
+                  "  var shown = JSON.stringify(input);",
+                  "  pm.expect(input && input.allowed_domains, 'input: ' + shown).to.eql(['github.com']);",
+                  "  pm.expect(input || {}, 'blocked_domains reached Anthropic for a Claude Code request: ' + shown).to.not.have.property('blocked_domains');",
+                  "  pm.expect(input && input.query, 'input: ' + shown).to.eql('bifrost ai gateway');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.0.14 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"max_output_tokens\": 64,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Search the web for the Bifrost AI gateway, then answer in one word.\"\n    },\n    {\n      \"type\": \"function_call\",\n      \"call_id\": \"toolu_websearch_01\",\n      \"name\": \"WebSearch\",\n      \"arguments\": \"{\\\"query\\\":\\\"bifrost ai gateway\\\",\\\"allowed_domains\\\":[\\\"github.com\\\"],\\\"blocked_domains\\\":[\\\"example.com\\\"]}\"\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"toolu_websearch_01\",\n      \"output\": \"No results.\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"WebSearch\",\n      \"description\": \"Search the web.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"query\": {\n            \"type\": \"string\"\n          },\n          \"allowed_domains\": {\n            \"type\": \"array\",\n            \"items\": {\n              \"type\": \"string\"\n            }\n          },\n          \"blocked_domains\": {\n            \"type\": \"array\",\n            \"items\": {\n              \"type\": \"string\"\n            }\n          }\n        },\n        \"required\": [\n          \"query\"\n        ]\n      }\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-haiku-4-5 /v1/responses from another client sends WebSearch arguments as written - user-agent-every-route",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "var j = {}; try { j = pm.response.json() || {}; } catch (e) { j = {}; }",
+                  "var rr = (j.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "function webSearchInput(raw) {",
+                  "  var messages = (raw && raw.messages) || [];",
+                  "  for (var i = 0; i < messages.length; i++) {",
+                  "    var content = Array.isArray(messages[i].content) ? messages[i].content : [];",
+                  "    for (var k = 0; k < content.length; k++) {",
+                  "      if (content[k].type === 'tool_use' && content[k].name === 'WebSearch') { return content[k].input || {}; }",
+                  "    }",
+                  "  }",
+                  "  return null;",
+                  "}",
+                  "var input = webSearchInput(rr);",
+                  "pm.test('other client WebSearch history: 200 - user-agent-every-route', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + text.slice(0, 600)).to.equal(200);",
+                  "});",
+                  "pm.test('other client WebSearch history: raw_request carries the WebSearch tool_use from the history - user-agent-every-route', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + text.slice(0, 400)).to.be.an('object');",
+                  "  pm.expect(input, 'no WebSearch tool_use block in raw_request.messages: ' + JSON.stringify(rr).slice(0, 600)).to.be.an('object');",
+                  "});",
+                  "pm.test('other client WebSearch history: both domain lists sent as written - user-agent-every-route', function () {",
+                  "  var shown = JSON.stringify(input);",
+                  "  pm.expect(input && input.allowed_domains, 'input: ' + shown).to.eql(['github.com']);",
+                  "  pm.expect(input && input.blocked_domains, 'input: ' + shown).to.eql(['example.com']);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "User-Agent",
+                "value": "bifrost-harness/1.0"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"max_output_tokens\": 64,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Search the web for the Bifrost AI gateway, then answer in one word.\"\n    },\n    {\n      \"type\": \"function_call\",\n      \"call_id\": \"toolu_websearch_01\",\n      \"name\": \"WebSearch\",\n      \"arguments\": \"{\\\"query\\\":\\\"bifrost ai gateway\\\",\\\"allowed_domains\\\":[\\\"github.com\\\"],\\\"blocked_domains\\\":[\\\"example.com\\\"]}\"\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"toolu_websearch_01\",\n      \"output\": \"No results.\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"WebSearch\",\n      \"description\": \"Search the web.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"query\": {\n            \"type\": \"string\"\n          },\n          \"allowed_domains\": {\n            \"type\": \"array\",\n            \"items\": {\n              \"type\": \"string\"\n            }\n          },\n          \"blocked_domains\": {\n            \"type\": \"array\",\n            \"items\": {\n              \"type\": \"string\"\n            }\n          }\n        },\n        \"required\": [\n          \"query\"\n        ]\n      }\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
               ]
             }
           }
