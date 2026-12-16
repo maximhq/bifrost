@@ -8550,6 +8550,9 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		// poolSize is the number of keys the attempt chain may rotate across; the upstream health
 		// tracker starts a cooldown only once a refusal has come back from every one of them.
 		poolSize := 0
+		// aliasTargets collects the models the chain's keys resolved the requested model to through
+		// a key alias, so a refused pool is tracked when the catalog knows any of them.
+		var aliasTargets []string
 		// poolNarrowed is set when the pool was cut down for this request alone (a Responses
 		// continuation that only some keys reach), so its refusals say nothing about the pair.
 		poolNarrowed := false
@@ -8788,6 +8791,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				}
 				if aliasConfig := k.Aliases.ResolveConfig(originalModelRequested); aliasConfig != nil {
 					resolvedModel = aliasConfig.ModelID
+					aliasTargets = appendAliasTarget(aliasTargets, aliasConfig.ModelID)
 					req.Context.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: originalModelRequested, Config: aliasConfig})
 				} else {
 					resolvedModel = originalModelRequested
@@ -8879,11 +8883,12 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					}
 					// The stream the client received ends here, on its provider goroutine: record
 					// how, before plugins can rewrite it. A startup error is the retry loop's, and
-					// the worker records the chain it ends. Reads only values fixed for this
-					// request, never the pooled req.
+					// the worker records the chain it ends. A final chunk that arrives after the
+					// client cancelled is no success: it must not clear a cooldown. Reads only values
+					// fixed for this request, never the pooled req.
 					if IsFinalChunk(ctx) {
 						healthEnded.Store(true)
-						if recordHealth && !startup.IsStartupError(err) {
+						if recordHealth && !startup.IsStartupError(err) && (err != nil || ctx.Err() == nil) {
 							bifrost.recordUpstreamStreamEnd(provider.GetProviderKey(), originalModelRequested, healthGen, err)
 						}
 					}
@@ -8957,6 +8962,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 			result, bifrostError = executeRequestWithRetries(req.Context, config, func(k schemas.Key) (*schemas.BifrostResponse, *schemas.BifrostError) {
 				if aliasConfig := k.Aliases.ResolveConfig(originalModelRequested); aliasConfig != nil {
 					resolvedModel = aliasConfig.ModelID
+					aliasTargets = appendAliasTarget(aliasTargets, aliasConfig.ModelID)
 					req.Context.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: originalModelRequested, Config: aliasConfig})
 				} else {
 					resolvedModel = originalModelRequested
@@ -8997,7 +9003,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		// a refusal that survived the key walk puts the pair in cooldown, a success clears it.
 		// A stream that started is recorded when it ends, by its postHookRunner.
 		if recordHealth && (bifrostError != nil || !IsStreamRequestType(req.RequestType)) {
-			bifrost.recordUpstreamOutcome(req.Context, provider.GetProviderKey(), model, bifrostError, poolSize)
+			bifrost.recordUpstreamOutcome(req.Context, provider.GetProviderKey(), model, bifrostError, poolSize, aliasTargets)
 		}
 
 		// For streaming with an error, route release through the LAST attempt's

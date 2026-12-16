@@ -1170,7 +1170,9 @@ VirtualKeyQuotaResponse:
         has only succeeded is absent and available. Only requests served from the provider's shared
         key pool, or by a keyless provider, are recorded: one pinned to a key by ID or name, one
         bringing its own credential, or one whose access names the provider keys it may use (even
-        when it names every key) is not. A keyless provider has no keys to pin or name, so neither a
+        when it names every key) is not, and neither is a batch or file request (its pool holds only
+        the keys enabled for the batch APIs) or a Vertex request whose path names a location (its
+        pool prefers that location's keys). A keyless provider has no keys to pin or name, so neither a
         key pin by ID or name nor a key restriction on it (an empty `key_ids`) stops its requests
         being recorded. A streamed request that fails before its stream starts (a 429 on the first
         answer) is recorded when the request fails, like a non-streamed one; a stream that started

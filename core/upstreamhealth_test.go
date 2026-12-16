@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/providers/openai"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -37,7 +38,7 @@ func findUpstreamHealth(t *testing.T, snap []schemas.UpstreamHealth, provider sc
 
 func TestUpstreamHealthRateLimitCoolsDownUntilRetryAfter(t *testing.T) {
 	b := &Bifrost{}
-	b.recordUpstreamOutcome(nil, schemas.Anthropic, "claude-x", upstreamError(429, "rate_limit_error", 20_000), 0)
+	b.recordUpstreamOutcome(nil, schemas.Anthropic, "claude-x", upstreamError(429, "rate_limit_error", 20_000), 0, nil)
 
 	now := time.Now()
 	h := findUpstreamHealth(t, b.UpstreamHealthSnapshot(now, nil), schemas.Anthropic, "claude-x")
@@ -59,8 +60,8 @@ func TestUpstreamHealthRateLimitCoolsDownUntilRetryAfter(t *testing.T) {
 
 func TestUpstreamHealthSuccessClearsCooldown(t *testing.T) {
 	b := &Bifrost{}
-	b.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", upstreamError(429, "insufficient_quota", 0), 0)
-	b.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", nil, 0)
+	b.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", upstreamError(429, "insufficient_quota", 0), 0, nil)
+	b.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", nil, 0, nil)
 
 	h := findUpstreamHealth(t, b.UpstreamHealthSnapshot(time.Now(), nil), schemas.OpenAI, "gpt-x")
 	if !h.Available || h.Status != schemas.UpstreamHealthAvailable || h.ConsecutiveFailures != 0 || h.LastSuccessAt == nil {
@@ -70,8 +71,8 @@ func TestUpstreamHealthSuccessClearsCooldown(t *testing.T) {
 
 func TestUpstreamHealthIgnoresCallerFaultsAndUntrackedSuccesses(t *testing.T) {
 	b := &Bifrost{}
-	b.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", upstreamError(400, "invalid_request_error", 0), 0)
-	b.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-y", nil, 0)
+	b.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", upstreamError(400, "invalid_request_error", 0), 0, nil)
+	b.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-y", nil, 0, nil)
 	if snap := b.UpstreamHealthSnapshot(time.Now(), nil); len(snap) != 0 {
 		t.Fatalf("expected no tracked pairs, got %+v", snap)
 	}
@@ -90,7 +91,7 @@ func TestUpstreamHealthCredentialsExhaustedUsesAttemptTrail(t *testing.T) {
 		Error:       &schemas.ErrorField{Type: schemas.Ptr("upstream_credentials_exhausted"), Message: "all keys dead"},
 		ExtraFields: schemas.BifrostErrorExtraFields{ErrorType: schemas.ErrorTypeProviderCredentialsExhausted},
 	}
-	b.recordUpstreamOutcome(ctx, schemas.Gemini, "gemini-x", exhausted, 2)
+	b.recordUpstreamOutcome(ctx, schemas.Gemini, "gemini-x", exhausted, 2, nil)
 
 	h := findUpstreamHealth(t, b.UpstreamHealthSnapshot(time.Now(), nil), schemas.Gemini, "gemini-x")
 	if h.Available || h.FailureClass != schemas.FailureClassRateLimit || h.StatusCode == nil || *h.StatusCode != 429 {
@@ -151,7 +152,7 @@ func TestUpstreamHealthMixedRefusalsCoolDownUntilSoonestKey(t *testing.T) {
 		{Attempt: 0, KeyID: "key-a", FailureClass: schemas.FailureClassRateLimit, StatusCode: schemas.Ptr(429), RetryAfter: 15_000, AnsweredAt: now},
 		{Attempt: 1, KeyID: "key-b", FailureClass: schemas.FailureClassCredential, StatusCode: schemas.Ptr(401), AnsweredAt: now},
 	})
-	b.recordUpstreamOutcome(ctx, schemas.OpenAI, "gpt-x", upstreamError(401, "invalid_api_key", 0), 2)
+	b.recordUpstreamOutcome(ctx, schemas.OpenAI, "gpt-x", upstreamError(401, "invalid_api_key", 0), 2, nil)
 
 	h := findUpstreamHealth(t, b.UpstreamHealthSnapshot(time.Now(), nil), schemas.OpenAI, "gpt-x")
 	if h.Available || h.FailureClass != schemas.FailureClassCredential || h.StatusCode == nil || *h.StatusCode != 401 {
@@ -168,7 +169,7 @@ func TestUpstreamHealthMixedRefusalsCoolDownUntilSoonestKey(t *testing.T) {
 		{Attempt: 0, KeyID: "key-a", FailureClass: schemas.FailureClassCredential, StatusCode: schemas.Ptr(401), AnsweredAt: now},
 		{Attempt: 1, KeyID: "key-b", FailureClass: schemas.FailureClassCredential, StatusCode: schemas.Ptr(401), AnsweredAt: now},
 	})
-	other.recordUpstreamOutcome(ctx, schemas.OpenAI, "gpt-x", upstreamError(401, "invalid_api_key", 0), 2)
+	other.recordUpstreamOutcome(ctx, schemas.OpenAI, "gpt-x", upstreamError(401, "invalid_api_key", 0), 2, nil)
 	h = findUpstreamHealth(t, other.UpstreamHealthSnapshot(time.Now(), nil), schemas.OpenAI, "gpt-x")
 	if h.CooldownUntil == nil || h.CooldownUntil.Before(now.Add(upstreamRefusalCooldown)) {
 		t.Fatalf("expected the refusal cooldown when every key's credential was rejected, got %+v", h)
@@ -185,7 +186,7 @@ func TestUpstreamHealthKeylessChainIgnoresEarlierTrail(t *testing.T) {
 		{Attempt: 0, KeyID: "key-a", FailureClass: schemas.FailureClassRateLimit, StatusCode: schemas.Ptr(429), RetryAfter: 60_000, AnsweredAt: time.Now()},
 	})
 	start := time.Now()
-	b.recordUpstreamOutcome(ctx, schemas.ModelProvider("my-local"), "local-x", upstreamError(429, "rate_limit_error", 5_000), 0)
+	b.recordUpstreamOutcome(ctx, schemas.ModelProvider("my-local"), "local-x", upstreamError(429, "rate_limit_error", 5_000), 0, nil)
 
 	h := findUpstreamHealth(t, b.UpstreamHealthSnapshot(time.Now(), nil), schemas.ModelProvider("my-local"), "local-x")
 	if h.Available || h.CooldownUntil == nil || h.CooldownUntil.After(time.Now().Add(5*time.Second)) || h.CooldownUntil.Before(start.Add(5*time.Second)) {
@@ -198,7 +199,7 @@ func TestUpstreamHealthKeylessChainIgnoresEarlierTrail(t *testing.T) {
 // update, or the update lands on a pair no snapshot reports.
 func TestUpstreamHealthFailureHoldsTrackerUntilPairLocked(t *testing.T) {
 	b := &Bifrost{}
-	b.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", upstreamError(503, "server_error", 0), 0)
+	b.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", upstreamError(503, "server_error", 0), 0, nil)
 	st := b.upstreamHealth.entries[upstreamHealthKey{schemas.OpenAI, "gpt-x"}]
 	if st == nil {
 		t.Fatal("expected the first failure to track the pair")
@@ -208,7 +209,7 @@ func TestUpstreamHealthFailureHoldsTrackerUntilPairLocked(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		b.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", upstreamError(503, "server_error", 0), 0)
+		b.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", upstreamError(503, "server_error", 0), 0, nil)
 	}()
 	// While the second failure waits for the pair, a writer must not get the tracker. Two misses in
 	// a row rule out catching the lookup's own brief read lock.
@@ -237,7 +238,7 @@ func TestUpstreamHealthCountsEveryFailureInWindow(t *testing.T) {
 	b := &Bifrost{}
 	const failures = 40
 	for range failures {
-		b.recordUpstreamOutcome(nil, schemas.Anthropic, "claude-x", upstreamError(429, "rate_limit_error", 0), 0)
+		b.recordUpstreamOutcome(nil, schemas.Anthropic, "claude-x", upstreamError(429, "rate_limit_error", 0), 0, nil)
 	}
 
 	now := time.Now()
@@ -278,15 +279,15 @@ func BenchmarkUpstreamHealthRecordOutcome(b *testing.B) {
 		client := &Bifrost{}
 		b.ReportAllocs()
 		for b.Loop() {
-			client.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", nil, 2)
+			client.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", nil, 2, nil)
 		}
 	})
 	b.Run("success_tracked", func(b *testing.B) {
 		client := &Bifrost{}
-		client.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", failure, 0)
+		client.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", failure, 0, nil)
 		b.ReportAllocs()
 		for b.Loop() {
-			client.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", nil, 2)
+			client.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", nil, 2, nil)
 		}
 	})
 	b.Run("failure_tracked", func(b *testing.B) {
@@ -298,16 +299,16 @@ func BenchmarkUpstreamHealthRecordOutcome(b *testing.B) {
 		})
 		b.ReportAllocs()
 		for b.Loop() {
-			client.recordUpstreamOutcome(ctx, schemas.OpenAI, "gpt-x", failure, 2)
+			client.recordUpstreamOutcome(ctx, schemas.OpenAI, "gpt-x", failure, 2, nil)
 		}
 	})
 	b.Run("parallel_success_tracked", func(b *testing.B) {
 		client := &Bifrost{}
-		client.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", failure, 0)
+		client.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", failure, 0, nil)
 		b.ReportAllocs()
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
-				client.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", nil, 2)
+				client.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", nil, 2, nil)
 			}
 		})
 	})
@@ -316,7 +317,7 @@ func BenchmarkUpstreamHealthRecordOutcome(b *testing.B) {
 		b.ReportAllocs()
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
-				client.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", failure, 0)
+				client.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", failure, 0, nil)
 			}
 		})
 	})
@@ -1145,5 +1146,142 @@ func TestUpstreamHealthModelRefusalThroughKeyAliasUsesTargetCatalog(t *testing.T
 		if h.Model == "team-made-up" || h.Model == "made-up-model" || h.Model == "gpt-4o" {
 			t.Fatalf("only the requested alias with a known target may be tracked, got %+v", h)
 		}
+	}
+}
+
+// A pool where only some keys alias the requested name: key-a resolves team-gpt to gpt-4o, key-b
+// sends team-gpt as is. A model refusal from both keys must still be tracked through key-a's
+// target, whichever key the chain tried last.
+func TestUpstreamHealthModelRefusalInMixedAliasPoolUsesAnyTarget(t *testing.T) {
+	schemas.SetCapabilityResolver(func(provider schemas.ModelProvider, model string) *schemas.ModelCapabilities {
+		if provider == schemas.OpenAI && model == "gpt-4o" {
+			return &schemas.ModelCapabilities{}
+		}
+		return nil
+	})
+	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+
+	var served []string
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var parsed struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(body, &parsed)
+		mu.Lock()
+		served = append(served, parsed.Model)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"error":{"message":"The model does not exist or you do not have access to it.","type":"invalid_request_error","code":"model_not_found"}}`)
+	}))
+	t.Cleanup(server.Close)
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 4, server.URL)
+	account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 1
+	account.configs[schemas.OpenAI].NetworkConfig.RetryBackoffInitial = time.Millisecond
+	account.configs[schemas.OpenAI].NetworkConfig.RetryBackoffMax = time.Millisecond
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{
+		{ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 100, Aliases: schemas.KeyAliases{"team-gpt": {ModelID: "gpt-4o"}}},
+		{ID: "key-b", Value: *schemas.NewSecretVar("sk-b"), Models: schemas.WhiteList{"*"}, Weight: 100},
+	})
+	client, err := Init(context.Background(), schemas.BifrostConfig{
+		Account: account, Logger: NewNoOpLogger(),
+		// key-a first, so the chain ends on the key without an alias.
+		KeySelector: func(_ *schemas.BifrostContext, keys []schemas.Key, _ schemas.ModelProvider, _ string) (schemas.Key, error) {
+			for _, k := range keys {
+				if k.ID == "key-a" {
+					return k, nil
+				}
+			}
+			return keys[0], nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	t.Cleanup(client.Shutdown)
+
+	request := upstreamHealthChatRequest()
+	request.Provider, request.Model = schemas.OpenAI, "team-gpt"
+	if _, bifrostErr := client.ChatCompletionRequest(schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second)), request); bifrostErr == nil {
+		t.Fatal("expected the upstream refusals to fail the request")
+	}
+	mu.Lock()
+	if strings.Join(served, ",") != "gpt-4o,team-gpt" {
+		t.Fatalf("expected key-a to send the alias target and key-b the requested name, got %v", served)
+	}
+	mu.Unlock()
+	if h := findUpstreamHealth(t, client.UpstreamHealthSnapshot(time.Now(), nil), schemas.OpenAI, "team-gpt"); h.FailureClass != schemas.FailureClassModelAccess || h.Available {
+		t.Fatalf("expected openai/team-gpt cooling down as a model refusal through key-a's alias target, got %+v", h)
+	}
+}
+
+// cancelledFinalChunkStreamProvider ends its stream with an errorless final chunk only after the
+// client cancelled the request.
+type cancelledFinalChunkStreamProvider struct {
+	schemas.Provider
+	started chan struct{}
+}
+
+func (p *cancelledFinalChunkStreamProvider) ChatCompletionStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), _ schemas.Key, _ *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	stream := make(chan *schemas.BifrostStreamChunk, 1)
+	go func() {
+		defer postHookSpanFinalizer(ctx)
+		defer close(stream)
+		close(p.started)
+		<-ctx.Done()
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		stop := "stop"
+		_, _ = postHookRunner(ctx, &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+			FinishReason:             &stop,
+			ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{Delta: &schemas.ChatStreamResponseChoiceDelta{}},
+		}}}}, nil)
+	}()
+	return stream, nil
+}
+
+// A stream whose final chunk arrives with no error after the client cancelled is no success: it
+// must not clear the pair's cooldown.
+func TestUpstreamHealthCancelledStreamKeepsCooldown(t *testing.T) {
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 1, 1)
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{
+		ID: "k", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 100,
+	}})
+	client := newStreamTestClient(t, account)
+	cfg, _ := account.GetConfigForProvider(schemas.OpenAI)
+	cfg.NetworkConfig.MaxRetries = 0
+	realPq, err := client.getProviderQueue(schemas.OpenAI)
+	if err != nil {
+		t.Fatalf("getProviderQueue: %v", err)
+	}
+	pq := &ProviderQueue{queue: make(chan *ChannelMessage, 1), done: make(chan struct{})}
+	client.requestQueues.Store(schemas.OpenAI, pq)
+	t.Cleanup(func() { client.requestQueues.Store(schemas.OpenAI, realPq) })
+	upstream := &cancelledFinalChunkStreamProvider{Provider: openai.NewOpenAIProvider(cfg, NewNoOpLogger()), started: make(chan struct{})}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go client.requestWorker(upstream, cfg, pq, &wg)
+
+	client.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-4o-mini", upstreamError(429, "rate_limit_error", 60_000), 0, nil)
+	if h := findUpstreamHealth(t, client.UpstreamHealthSnapshot(time.Now(), nil), schemas.OpenAI, "gpt-4o-mini"); h.Available {
+		t.Fatalf("expected the pair cooling down before the stream, got %+v", h)
+	}
+
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	go func() {
+		<-upstream.started
+		cancel()
+	}()
+	if stream, _ := client.ChatCompletionStreamRequest(ctx, upstreamHealthChatRequest()); stream != nil {
+		for range stream {
+		}
+	}
+	pq.signalClosing()
+	wg.Wait()
+	if h := findUpstreamHealth(t, client.UpstreamHealthSnapshot(time.Now(), nil), schemas.OpenAI, "gpt-4o-mini"); h.Available || h.LastSuccessAt != nil {
+		t.Fatalf("expected the cancelled stream to leave the cooldown in place, got %+v", h)
 	}
 }
