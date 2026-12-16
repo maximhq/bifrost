@@ -1,10 +1,10 @@
 ---
 title: "Governance"
-description: "Configure Bifrost governance in Helm - budgets, rate limits, virtual keys, routing rules, and admin authentication"
+description: "Configure Bifrost governance in Helm - budgets, rate limits, virtual keys, routers, and admin authentication"
 icon: "shield"
 ---
 
-Governance lets you control who can call which providers, how much they can spend, how fast they can go, and how traffic is routed. Everything is declared under `bifrost.governance` in your values file and seeded into the database at startup.
+Governance lets you control who can call which providers, how much they can spend, how fast they can go, and how traffic is routed. Everything is declared in your values file and seeded into the database at startup: routers under `bifrost.modelRouters`, the rest under `bifrost.governance`.
 
 <Note>
 The governance **plugin** must also be enabled for enforcement to take effect:
@@ -349,108 +349,130 @@ bifrost:
 
 ---
 
-## Routing Rules
+## Model Routers
 
-CEL-expression-based routing rules redirect requests to different providers or models based on request attributes.
+`bifrost.modelRouters` declares routers, which pick the provider and model for each request (see [Routers](/features/routers) for how they work). A **conditional** router sends the requests its CEL condition matches to weighted targets. A **classifier** router classifies each request it takes as `SIMPLE`, `MEDIUM`, or `COMPLEX` and sends it to that tier's targets. The chart renders the list as the top-level `model_routers` section of `config.json`, passing every field through as written, and the routers are stored in the config store.
 
-| Field | Description |
-|-------|-------------|
-| `cel_expression` | CEL expression evaluated against the request; if `true`, rule fires |
-| `targets` | Provider/model targets with weights |
-| `fallbacks` | Fallback chain tried if all targets fail. Each entry is a `provider/model` string (`provider/` keeps the incoming model), or an object `{ provider, model, provider_key_name }` that also pins a provider key |
-| `scope` | `global`, `team`, `customer`, or `virtual_key` |
-| `scope_id` | Required for non-global scopes |
-| `priority` | Lower number = evaluated first |
+<Warning>
+Bifrost v3.0.0 replaced routing rules and the Complexity Router with routers. The chart refuses `bifrost.governance.routingRules`, `bifrost.governance.complexityAnalyzerConfig`, and `tier_boundaries` on a `bifrost.modelRouters` entry, so `helm upgrade` fails before anything is deployed while a values file sets them. To move them into `bifrost.modelRouters`, run:
+
+```bash
+npx @maximhq/bifrost-migration-cli routers --values values.yaml --config-db <SQLite file or postgres:// URL>
+```
+
+It writes `values.migrated.yaml` next to the input and leaves the input unchanged. Rules already saved in the config store become routers when the upgraded gateway starts. See [Migrating to v3.0.0](/migration-guides/v3.0.0).
+</Warning>
+
+Omit `modelRouters` (the default) to render nothing and keep the routers that are stored. Any declared list is rendered, `[]` included: with `config.json` as the source of truth, routers the list does not name are removed, so `modelRouters: []` deletes every stored router except one the [v3.0.0 upgrade](/migration-guides/v3.0.0) made from a routing rule that the file has never declared.
+
+### Conditional routers
 
 ```yaml
 bifrost:
-  governance:
-    routingRules:
-      # Route all GPT requests to Azure
-      - id: "route-gpt-to-azure"
-        name: "GPT → Azure"
-        description: "Route all GPT model requests to Azure OpenAI"
-        enabled: true
+  modelRouters:
+    # Route all GPT requests to Azure
+    - id: "route-gpt-to-azure"
+      name: "GPT → Azure"
+      description: "Route all GPT model requests to Azure OpenAI"
+      mode: "conditional"
+      targets:
+        - provider: "azure"            # no model: keep the requested model
+          weight: 1
+          fallbacks: ["openai/"]       # "provider/" keeps the requested model
+      routing:
         cel_expression: "model.startsWith('gpt-')"
-        targets:
-          - provider: "azure"   # no model: keep the requested model
-            weight: 1.0
-        fallbacks: ["openai/"]  # "provider/" keeps the requested model
         scope: "global"
         priority: 0
 
-      # Route heavy models to a slower but cheaper provider
-      - id: "route-heavy-to-groq"
-        name: "Large context → Groq"
-        enabled: true
-        cel_expression: "model == 'gpt-4o' && request_body.max_tokens > 4000"
-        targets:
-          - provider: "groq"
-            model: "llama-3.3-70b-versatile"
-            weight: 1.0
-        fallbacks:
-          - "openai/gpt-4o"
-          - provider: "azure"            # object form pins a provider key for this fallback
-            model: "gpt-4o"
-            provider_key_name: "azure-eu"
+    # Send batch gpt-4o traffic to a cheaper provider
+    - id: "route-batch-to-groq"
+      name: "Batch gpt-4o → Groq"
+      mode: "conditional"
+      targets:
+        - provider: "groq"
+          model: "llama-3.3-70b-versatile"
+          weight: 1
+          fallbacks:
+            - "openai/gpt-4o"
+            - provider: "azure"            # object form pins a provider key for this fallback
+              model: "gpt-4o"
+              provider_key_name: "azure-eu"
+      routing:
+        cel_expression: "model == 'gpt-4o' && headers['x-workload'] == 'batch'"
         scope: "global"
         priority: 1
 
-      # Team-scoped rule
-      - id: "route-ml-team-bedrock"
-        name: "ML Team → Bedrock"
-        enabled: true
-        cel_expression: "true"    # match all requests for this scope
-        targets:
-          - provider: "bedrock"
-            weight: 1.0
-        fallbacks: ["openai/"]
+    # Team-scoped router: every request from this team goes to Bedrock
+    - id: "route-ml-team-bedrock"
+      name: "ML Team → Bedrock"
+      mode: "conditional"
+      targets:
+        - provider: "bedrock"
+          weight: 1
+          fallbacks: ["openai/"]
+      routing:
         scope: "team"
-        scope_id: "team-ml"
+        scope_id: "team-ml"            # the team's ID, not its name
         priority: 0
 ```
 
----
+A conditional router's routing is on unless it sets `enabled: false`, and an empty `cel_expression` takes every request in the scope. Each target carries its own `fallbacks`, which replace the request's chain when that target is chosen. See [Router conditions](/features/router-conditions) for the variables a condition can read.
 
-## Complexity Router Configuration
-
-If you use `complexity_tier` in routing rules, choose a decision model or Semantic as the primary classifier in Helm. The chart renders this block to `governance.complexity_analyzer_config` in `config.json`. The decision model is Typesafe Jev by default, or any decision model reachable through `/v1/decisions` (for example `gpt-6-luna` on `openai`, Clef on `cloudflare`, or Laya or Nimble served by a custom provider with `base_provider_type: typesafe`); it uses that provider's enabled key. Semantic needs an embedding provider and reference phrases.
-
-Omit this block, or leave `complexityAnalyzerConfig: null`, to leave complexity classification disabled. To enable it, supply all three `keywords` lists. They are required by the current config shape even when the decision model is primary, though it does not use the phrases. In the default split mode, supplied phrases merge with stored built-in defaults; with `sourceOfTruth: config.json`, the supplied lists are the complete phrase set.
-
-For a decision model as the primary classifier:
+### Classifier routers
 
 ```yaml
 bifrost:
-  governance:
-    complexityAnalyzerConfig:
+  modelRouters:
+    - id: "support"
+      name: "Support"
+      description: "Classifies support traffic"
+      mode: "classifier"                           # the default
       classifier: decision
       decision:
-        provider: typesafe             # Optional: omit provider and model for typesafe/jev-latest
-        model: jev-latest              # e.g. nimble-latest on a custom "nimble" provider
+        provider: typesafe                         # omit provider and model for typesafe/jev-latest
+        model: jev-latest                          # e.g. nimble-latest on a custom "nimble" provider
         previous_message_count: 1
         timeout: "1.5s"
-        criteria:                      # Optional: omit to use the shipped tier guidance
+        criteria:                                  # optional: omit to use the shipped tier guidance
           COMPLEX:
             definition: "Advanced expertise combined with substantial reasoning, design, or changes that must stay consistent across several components."
       session:
         enabled: true
       keywords:
-        simple_keywords: ["fix the grammar in this sentence."]
-        medium_keywords: ["apply a standard method to this technical question."]
-        complex_keywords: ["design a solution under several competing constraints."]
+        simple_keywords: ["how do I reset my password?"]
+        medium_keywords: ["why is my invoice higher than last month?"]
+        complex_keywords: ["plan a zero-downtime migration of our SSO setup."]
+      targets:                                     # weights within a tier sum to 1
+        - tier: SIMPLE
+          provider: "openai"
+          model: "gpt-4o-mini"
+          weight: 1
+        - tier: COMPLEX
+          provider: "anthropic"
+          model: "claude-sonnet-4-5"
+          weight: 1
+          fallbacks: ["openai/gpt-4o"]             # replaces the request's chain when this target is chosen
+      routing:
+        enabled: true                              # a classifier router is off until its routing turns it on
+        cel_expression: "model == 'support-assistant'"  # apps send model: "support-assistant"
+        scope: "team"
+        scope_id: "team-support"                   # the team's ID, not its name
+        priority: 1
 ```
 
-`decision.provider` and `decision.model` are set together; omit both to use `typesafe`/`jev-latest`. `decision.previous_message_count` accepts 0 to 5 earlier user messages in addition to the current request. `decision.min_confidence` (0 to 1, default `0`) is the confidence an answer must reach to publish its tier. Decision-model usage counts toward request cost and budgets.
+`classifier` is `semantic` (the default), `decision`, or `llm`; `llm` classifies with the model in the `llm` block. `keywords` (all three lists) is required for a classifier router. The decision model is Typesafe Jev by default, or any decision model reachable through `/v1/decisions` (for example `gpt-6-luna` on `openai`, Clef on `cloudflare`, or Laya or Nimble served by a custom provider with `base_provider_type: typesafe`); it uses that provider's enabled key. `decision.provider` and `decision.model` are set together. `decision.previous_message_count` accepts 0 to 5 earlier user messages in addition to the current request, and `decision.min_confidence` (0 to 1, default `0`) is the confidence an answer must reach to publish its tier. Decision-model usage counts toward request cost and budgets.
 
-`decision.criteria` optionally overrides the tier guidance the decision model classifies against. Its keys are `SIMPLE`, `MEDIUM`, and `COMPLEX`, each with an optional `definition` (max 500 characters), `signals`, and `examples` (each max 12 items of 300 characters). A supplied list replaces the whole default list, and anything omitted uses the shipped default. See [Tier guidance](/features/complexity-router#tier-guidance) for the defaults and how to write your own. To use the decision model after an inconclusive semantic result, keep the semantic configuration below, set `semantic.fallback: decision`, and optionally include the `decision` settings above.
+`decision.criteria` optionally overrides the tier guidance the decision model classifies against. Its keys are `SIMPLE`, `MEDIUM`, and `COMPLEX`, each with an optional `definition` (max 500 characters), `signals`, and `examples` (each max 12 items of 300 characters). A supplied list replaces the whole default list, and anything omitted uses the shipped default.
 
-For Semantic as the primary classifier:
+For Semantic as the classifier, give the router an embedding provider; it embeds the `keywords` phrases as its reference examples. To ask the decision model when semantic classification produces no tier, set `semantic.fallback: decision` and optionally include the `decision` settings above:
 
 ```yaml
 bifrost:
-  governance:
-    complexityAnalyzerConfig:
+  modelRouters:
+    - id: "coding"
+      name: "Coding"
+      mode: "classifier"
+      classifier: semantic
       semantic:
         provider: "openai"
         embedding_model: "text-embedding-3-small"
@@ -459,23 +481,44 @@ bifrost:
         message_history_count: 1
         count_toward_budgets: false
         vector_store: "embedded"
-      session:
-        enabled: true
       keywords:
         simple_keywords: ["what is a mutex?", "fix the grammar in this sentence."]
         medium_keywords: ["add api-key auth: hash the keys, reject revoked ones, and never log them."]
         complex_keywords: ["balance testing, prescribing rules, and staffing against rising resistant infections."]
+      targets:
+        - tier: SIMPLE
+          provider: "openai"
+          model: "gpt-4o-mini"
+          weight: 1
+        - tier: COMPLEX
+          provider: "anthropic"
+          model: "claude-sonnet-4-5"
+          weight: 1
+      routing:
+        enabled: true
+        cel_expression: "model == 'coding-assistant'"
+        scope: "global"
+        priority: 2
+        empty_target: "next_router"                # no target for the tier: pass the request to the next router
 ```
 
-`session.enabled` is optional and defaults to `false` for both classifiers. When enabled, an identified session retains its highest observed tier for 24 hours of inactivity; normally sequential turns can escalate while lower proposals keep the stored tier. Overlapping requests for the same session are best-effort and resolve by last writer wins. The lifetime is built in and is separate from provider prompt-cache TTLs.
+`session.enabled` is optional and defaults to `false`. When enabled, an identified session retains its highest observed tier for 24 hours of inactivity; normally sequential turns can escalate while lower proposals keep the stored tier. Overlapping requests for the same session are best-effort and resolve by last writer wins.
 
 <Note>
-In the default split mode, runtime UI and API edits are preserved while the matching Helm-rendered section is unchanged. When Helm changes a section, keyword lists are merged additively with stored runtime phrases (union with duplicates removed), and the semantic block is replaced as one unit. Use `bifrost.sourceOfTruth: config.json` only when Helm should replace stored config state. See [Source of Truth & Reconciliation](/deployment-guides/config-json/source-of-truth) for the full startup rules.
+In the default split mode, runtime UI and API edits to a router's classifier settings are preserved while the matching Helm-rendered entry leaves them unchanged. When Helm changes them, keyword lists are merged additively with stored runtime phrases (union with duplicates removed), and the semantic block is replaced as one unit. Use `bifrost.sourceOfTruth: config.json` only when Helm should replace stored config state. See [Source of Truth & Reconciliation](/deployment-guides/config-json/source-of-truth) for the full startup rules.
 </Note>
 
-<Note>
-Existing releases that still use `code_keywords`, `technical_keywords`, and `reasoning_keywords` remain valid during upgrade. Bifrost maps them into the three reference-phrase lists; new configurations should use the three-list shape shown above. Legacy `tier_boundaries` also remain accepted when present, but are optional and ignored by semantic routing.
-</Note>
+### Fields
+
+Each router takes an `id` (any text up to 255 characters; `defaults` is reserved), a `name`, an optional `description`, a `mode` (`classifier`, the default, or `conditional`, fixed when the router is created), `targets`, and `routing`. A classifier router also takes its classifier settings: `keywords`, `classifier`, `semantic`, `decision`, `llm`, `session`, and `suggestions`.
+
+`targets` sets where the router sends requests. A target's `provider` and `model` replace the request's; an omitted one keeps the request's value. A classifier router's targets each name a `tier`, and a tier with no target keeps the request's model unless `routing.empty_target` is `next_router`. A conditional router's targets name no tier. Weights within a tier, or across a conditional router's targets, sum to 1. A target can pin a key with `provider_key_name` (resolved to its key ID at load) or `key_id`, both needing `provider`, and can set `ttft_timeout_ms` (1 to 300000), a [first-token cutoff](/features/routers#first-token-cutoff) for streaming attempts that still have a fallback after them. Leave `targets` out to keep the targets set in the dashboard; an empty list clears them.
+
+`routing` decides which requests the router takes. Routers are tried narrowest scope first (virtual key, user, team, customer, then global), and by `priority` within a scope, lower first. Each router in a scope needs its own priority.
+
+Only enabled routers whose `cel_expression` matches can take the request. A matching conditional router with no targets passes the request to the next router. A classifier router with no target for the selected tier does the same when `empty_target: next_router`. Once a router picks a target, evaluation stops unless `chain: true` starts a new pass with the chosen provider and model. See [Chaining](/features/routers#chaining) for the `bifrost.client.routingChainMaxDepth` limit.
+
+`scope` is `global`, `team`, `customer`, or `virtual_key` (user-scoped routing can be set through the API only), and `scope_id` is the entity's ID. If Bifrost cannot resolve `scope_id` when applying routing, it skips the entire router entry with a warning and keeps any stored version. It retries on a later startup. A condition of `model == "<name>"` lets apps ask for the router by that model name. Leave `routing` out to keep the routing set in the dashboard; a new router without it is global, after the other global routers, and on for a conditional router or off for a classifier router.
 
 ---
 
@@ -491,11 +534,12 @@ bifrost:
     name: "bifrost-encryption"
     key: "encryption-key"
 
+  client:
+    enforceAuthOnInference: true   # require a virtual key (or other credential) on inference requests
+
   plugins:
     governance:
       enabled: true
-      config:
-        is_vk_mandatory: true
 
   governance:
     authConfig:

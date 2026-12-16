@@ -647,6 +647,26 @@ func TestPerformanceIndexesCoverProjectIDs(t *testing.T) {
 	assert.Equal(t, "mcp_tool_logs", tables["idx_mcp_logs_project_id"])
 }
 
+// TestRankingIndexStepRunsBeforeModelRouterColumns pins a SQLite upgrade from a release older
+// than the ranking index step: logs_add_ranking_name_timestamp_indexes runs before
+// logs_add_model_routing_columns adds model_router_id, so it must not index that column, and
+// logs_add_model_router_timestamp_index builds the router composite once the column exists.
+func TestRankingIndexStepRunsBeforeModelRouterColumns(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "migrations.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	// The logs table as a release before model routers left it.
+	require.NoError(t, db.Migrator().CreateTable(&Log{}))
+	require.NoError(t, db.Migrator().DropIndex(&Log{}, "idx_logs_model_router_ts"))
+	require.NoError(t, db.Migrator().DropColumn(&Log{}, "model_router_id"))
+
+	require.NoError(t, migrationAddRankingNameTimestampIndexes(ctx, db, testLogger{}), "the ranking step only indexes columns an older table has")
+
+	require.NoError(t, db.Migrator().AddColumn(&Log{}, "ModelRouterID"))
+	require.NoError(t, migrationAddModelRouterTimestampIndex(ctx, db, testLogger{}))
+	assert.True(t, db.Migrator().HasIndex(&Log{}, "idx_logs_model_router_ts"), "the last step builds the router composite")
+}
+
 // TestPerformanceIndexesHaveNoDuplicateColumns keeps the background builder from building the
 // same index twice under two names: a second index on the same columns costs a full build on
 // every upgraded deployment and a write on every insert, and the planner still picks one. A
@@ -1464,6 +1484,38 @@ func TestUserEmailColumnMigration(t *testing.T) {
 	}
 }
 
+func TestSafeguardsColumnMigration(t *testing.T) {
+	ctx := context.Background()
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "safeguards.db")}, testLogger{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close(ctx) })
+	db := store.db
+	require.True(t, db.Migrator().HasColumn(&Log{}, "safeguards"))
+	require.NoError(t, db.Migrator().DropColumn(&Log{}, "safeguards"))
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "logs_add_safeguards_column").Error)
+	require.NoError(t, migrationAddSafeguardsColumn(ctx, db, testLogger{}))
+	require.True(t, db.Migrator().HasColumn(&Log{}, "safeguards"), "added to an existing logs table")
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "logs_add_safeguards_column").Error)
+	require.NoError(t, migrationAddSafeguardsColumn(ctx, db, testLogger{}), "a rerun over an existing column succeeds")
+
+	row := &Log{ID: "reviewed", Timestamp: time.Now().UTC(), Object: "responses", Provider: "openai", Model: "m", Status: "success",
+		SafeguardsParsed: &LogSafeguards{Requested: true, Outcome: "flagged", ToolUses: map[string]string{"call": "flagged"}}}
+	require.NoError(t, store.Create(ctx, row))
+	got, err := store.FindByID(ctx, "reviewed")
+	require.NoError(t, err)
+	require.Equal(t, row.SafeguardsParsed, got.SafeguardsParsed)
+	listed, err := store.SearchLogs(ctx, SearchFilters{}, PaginationOptions{Limit: 5})
+	require.NoError(t, err)
+	require.Len(t, listed.Logs, 1)
+	require.Equal(t, row.SafeguardsParsed, listed.Logs[0].SafeguardsParsed, "the list view selects the column")
+
+	require.Error(t, safeguardsColumnMigration(ctx, testLogger{}).Rollback(db), "recorded verdicts cannot be regenerated")
+	require.True(t, db.Migrator().HasColumn(&Log{}, "safeguards"))
+	require.NoError(t, db.Exec("DELETE FROM logs").Error)
+	require.NoError(t, safeguardsColumnMigration(ctx, testLogger{}).Rollback(db))
+	require.False(t, db.Migrator().HasColumn(&Log{}, "safeguards"), "an empty column is dropped on rollback")
+}
+
 // TestUserEmailColumnMigration_NonRollbackable pins that rolling logs_add_user_email_column back is refused while any
 // table holds a recorded email: the snapshot cannot be rebuilt (relay exports carry only bodies), so the drop would delete it.
 func TestUserEmailColumnMigration_NonRollbackable(t *testing.T) {
@@ -1521,6 +1573,28 @@ func TestMigrationAddRelayLogLargePayloadResponse(t *testing.T) {
 	require.Equal(t, int64(1), count)
 }
 
+func TestCallerCorrelationIDColumnMigration(t *testing.T) {
+	ctx := context.Background()
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "caller-correlation-id.db")}, testLogger{})
+	require.NoError(t, err)
+	db := store.db
+	require.True(t, db.Migrator().HasColumn(&AgentLog{}, "caller_correlation_id"), "the migration adds the column")
+	require.True(t, db.Migrator().HasIndex(&AgentLog{}, "idx_agent_logs_caller_correlation_id"), "the migration adds the index")
+	require.NoError(t, callerCorrelationIDColumnMigration(ctx, testLogger{}).Migrate(db), "the migration is idempotent")
+
+	now := time.Now().UTC()
+	caller := "task-parent"
+	require.NoError(t, db.Create(&AgentLog{ID: "agent-1", Timestamp: now, CreatedAt: now, RecordKind: "request", Status: "success", AgentName: "fixture", RequestID: "req-1", CallerCorrelationID: &caller}).Error)
+	err = callerCorrelationIDColumnMigration(ctx, testLogger{}).Rollback(db)
+	require.Error(t, err, "rollback must refuse while caller_correlation_id holds a value")
+	assert.Contains(t, err.Error(), "non-rollbackable")
+	assert.True(t, db.Migrator().HasColumn(&AgentLog{}, "caller_correlation_id"), "caller_correlation_id survives a refused rollback")
+
+	require.NoError(t, db.Model(&AgentLog{}).Where("id = ?", "agent-1").Update("caller_correlation_id", nil).Error)
+	require.NoError(t, callerCorrelationIDColumnMigration(ctx, testLogger{}).Rollback(db), "an empty column rolls back")
+	assert.False(t, db.Migrator().HasColumn(&AgentLog{}, "caller_correlation_id"))
+}
+
 func TestRoundTripIDColumnMigration_NonRollbackable(t *testing.T) {
 	ctx := context.Background()
 	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "round-trip-id.db")}, testLogger{})
@@ -1540,4 +1614,297 @@ func TestRoundTripIDColumnMigration_NonRollbackable(t *testing.T) {
 	require.NoError(t, db.Model(&MCPToolLog{}).Where("id = ?", "mcp-1").Update("round_trip_id", nil).Error)
 	require.NoError(t, roundTripIDColumnMigration(ctx, testLogger{}).Rollback(db), "an empty column rolls back")
 	assert.False(t, db.Migrator().HasColumn(&MCPToolLog{}, "round_trip_id"))
+}
+
+// TestModelRoutingColumnsMigration_NonRollbackable pins that rolling
+// logs_add_model_routing_columns back is refused while any log records a
+// router: that attribution cannot be recaptured, so the drop would
+// delete data rather than reverse a schema change.
+func TestModelRoutingColumnsMigration_NonRollbackable(t *testing.T) {
+	ctx := context.Background()
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "model-routing.db")}, testLogger{})
+	require.NoError(t, err)
+	db := store.db
+	now := time.Now().UTC()
+	require.NoError(t, db.Create(&Log{ID: "log-1", Timestamp: now, CreatedAt: now, Object: "chat_completion", Provider: "openai", Model: "m", Status: "success"}).Error)
+	require.NoError(t, db.Model(&Log{}).Where("id = ?", "log-1").Update("model_router_name", "Support").Error)
+
+	err = modelRoutingColumnsMigration(ctx, testLogger{}).Rollback(db)
+	require.Error(t, err, "rollback must refuse while a log records a model router")
+	assert.Contains(t, err.Error(), "non-rollbackable")
+	for _, column := range modelRoutingColumns {
+		assert.True(t, db.Migrator().HasColumn(&Log{}, column), "logs.%s survives a refused rollback", column)
+	}
+
+	require.NoError(t, db.Model(&Log{}).Where("id = ?", "log-1").Update("model_router_name", nil).Error)
+	require.NoError(t, modelRoutingColumnsMigration(ctx, testLogger{}).Rollback(db), "with nothing recorded the rollback is a genuine reversal")
+	assert.False(t, db.Migrator().HasColumn(&Log{}, "model_router_id"))
+}
+
+// pgRelOptions returns a table's reloptions (storage parameters), or nil when it has none.
+func pgRelOptions(t *testing.T, db *gorm.DB, table string) []string {
+	t.Helper()
+	var opts []string
+	require.NoError(t, db.Raw("SELECT unnest(reloptions) FROM pg_class WHERE oid = to_regclass(?)", table).Scan(&opts).Error)
+	return opts
+}
+
+// Retention deletes rows hourly on Postgres. With the default autovacuum scale
+// factor (20% dead rows) a large logs table bloats between vacuums, so the
+// retention tables get per-table autovacuum settings that run vacuum after a
+// small, bounded share of dead rows.
+func TestMigrationTuneRetentionAutovacuum_Postgres(t *testing.T) {
+	// setupRetentionPostgres recreates only logs and mcp_tool_logs, so the other
+	// retention tables keep settings from an earlier run on a reused database.
+	// Clear them first, or a broken migration still passes on those tables.
+	if pre := trySetupPostgresDB(t); pre != nil {
+		reset := "RESET (" + strings.Join(retentionAutovacuumOptionNames(), ", ") + ")"
+		for _, table := range retentionAutovacuumTables {
+			require.NoError(t, pre.Exec("ALTER TABLE IF EXISTS "+table+" "+reset).Error)
+		}
+	}
+
+	_, db := setupRetentionPostgres(t, 0, 0)
+	for _, table := range retentionAutovacuumTables {
+		var exists bool
+		require.NoError(t, db.Raw("SELECT to_regclass(?) IS NOT NULL", table).Scan(&exists).Error)
+		require.True(t, exists, "%s is created by an earlier migration", table)
+		assert.Subset(t, pgRelOptions(t, db, table), retentionAutovacuumOptions, "%s must vacuum after a bounded share of dead rows", table)
+	}
+
+	tx := db.Begin()
+	require.NoError(t, tx.Error)
+	defer tx.Rollback()
+	require.NoError(t, retentionAutovacuumMigration(context.Background(), testLogger{}).Rollback(tx))
+	for _, table := range retentionAutovacuumTables {
+		assert.Empty(t, pgRelOptions(t, tx, table), "rollback restores the server's autovacuum defaults on %s", table)
+	}
+}
+
+// Every table the retention cleaner deletes from must get the autovacuum
+// settings. Adding a retention table without tuning it fails here.
+func TestRetentionAutovacuumTablesMatchCleaner(t *testing.T) {
+	cleaned := make([]string, 0, len(retentionAdvisoryLockKeys))
+	for table := range retentionAdvisoryLockKeys {
+		cleaned = append(cleaned, table)
+	}
+	assert.ElementsMatch(t, cleaned, retentionAutovacuumTables)
+}
+
+// The settings are Postgres storage parameters; SQLite and MySQL skip the step.
+func TestMigrationTuneRetentionAutovacuum_SQLite(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, migrationTuneRetentionAutovacuum(context.Background(), db, testLogger{}))
+}
+
+// relay_logs.job_id becomes text, so a job id of any length fits the start and job rows; run again it
+// changes nothing.
+func TestMigrationRelayLogWidenJobID_Postgres(t *testing.T) {
+	db := trySetupPostgresDB(t)
+	if db == nil {
+		t.Skip("postgres not available")
+	}
+	db.Exec("DROP TABLE IF EXISTS relay_logs CASCADE")
+	t.Cleanup(func() { db.Exec("DROP TABLE IF EXISTS relay_logs CASCADE") })
+	require.NoError(t, db.Exec(`CREATE TABLE relay_logs (id VARCHAR(255) PRIMARY KEY, job_id VARCHAR(255))`).Error)
+	require.NoError(t, db.Exec(`CREATE INDEX idx_relay_logs_job_id ON relay_logs (job_id)`).Error)
+	db.Exec(`DELETE FROM migrations WHERE id = 'relay_logs_widen_job_id'`)
+	long := strings.Repeat("j", 600)
+	insert := `INSERT INTO relay_logs (id, job_id) VALUES (?, ?)`
+	require.Error(t, db.Exec(insert, "a", long).Error, "varchar(255) refuses it before the migration")
+	require.NoError(t, migrationRelayLogWidenJobID(context.Background(), db, testLogger{}))
+	require.NoError(t, db.Exec(insert, "a", long).Error)
+	var found int64
+	require.NoError(t, db.Raw(`SELECT COUNT(*) FROM relay_logs WHERE job_id = ?`, long).Scan(&found).Error)
+	assert.Equal(t, int64(1), found, "the row is found by its full job id")
+	db.Exec(`DELETE FROM migrations WHERE id = 'relay_logs_widen_job_id'`)
+	require.NoError(t, migrationRelayLogWidenJobID(context.Background(), db, testLogger{}), "running it again is a no-op")
+}
+
+// One migration adds job_debug and makes job_status text, so a status past 64 characters fits; run
+// again it changes nothing.
+func TestMigrationRelayLogJobColumns_Postgres(t *testing.T) {
+	db := trySetupPostgresDB(t)
+	if db == nil {
+		t.Skip("postgres not available")
+	}
+	db.Exec("DROP TABLE IF EXISTS relay_logs CASCADE")
+	t.Cleanup(func() { db.Exec("DROP TABLE IF EXISTS relay_logs CASCADE") })
+	require.NoError(t, db.Exec(`CREATE TABLE relay_logs (id VARCHAR(255) PRIMARY KEY, job_status VARCHAR(64))`).Error)
+	db.Exec(`DELETE FROM migrations WHERE id = 'relay_logs_add_job_debug_widen_job_status'`)
+	long := strings.Repeat("s", 200)
+	insert := `INSERT INTO relay_logs (id, job_status) VALUES ('a', ?)`
+	require.Error(t, db.Exec(insert, long).Error, "varchar(64) refuses it before the migration")
+	require.NoError(t, migrationRelayLogJobColumns(context.Background(), db, testLogger{}))
+	require.NoError(t, db.Exec(insert, long).Error)
+	assert.True(t, db.Migrator().HasColumn(&RelayLog{}, "job_debug"), "job_debug is added in the same step")
+	db.Exec(`DELETE FROM migrations WHERE id = 'relay_logs_add_job_debug_widen_job_status'`)
+	require.NoError(t, migrationRelayLogJobColumns(context.Background(), db, testLogger{}), "running it again is a no-op")
+}
+
+// TestObjectStoreIDColumnMigration pins logs_add_object_store_id_column: every offloading table gains object_store_id,
+// a rerun is a no-op, and rollback drops it.
+func TestObjectStoreIDColumnMigration(t *testing.T) {
+	ctx := context.Background()
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "object-store-id.db")}, testLogger{})
+	require.NoError(t, err)
+	db := store.db
+	for _, model := range objectStoreIDColumnModels {
+		require.True(t, db.Migrator().HasColumn(model, "object_store_id"), "%T.object_store_id is created", model)
+		require.NoError(t, db.Migrator().DropColumn(model, "object_store_id"))
+	}
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "logs_add_object_store_id_column").Error)
+	require.NoError(t, migrationAddObjectStoreIDColumn(ctx, db, testLogger{}))
+	for _, model := range objectStoreIDColumnModels {
+		assert.True(t, db.Migrator().HasColumn(model, "object_store_id"), "%T.object_store_id is added to an existing table", model)
+	}
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "logs_add_object_store_id_column").Error)
+	require.NoError(t, migrationAddObjectStoreIDColumn(ctx, db, testLogger{}), "a rerun over an existing column succeeds")
+
+	require.NoError(t, objectStoreIDColumnMigration(ctx, testLogger{}).Rollback(db))
+	for _, model := range objectStoreIDColumnModels {
+		assert.False(t, db.Migrator().HasColumn(model, "object_store_id"), "%T.object_store_id is dropped on rollback", model)
+	}
+}
+
+// TestObjectStoreIDColumnMigration_NonRollbackable pins that the rollback is refused while any row names a store:
+// dropping the column would send that row's reads and deletes to the local bucket.
+func TestObjectStoreIDColumnMigration_NonRollbackable(t *testing.T) {
+	ctx := context.Background()
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "object-store-id.db")}, testLogger{})
+	require.NoError(t, err)
+	db := store.db
+	now := time.Now().UTC()
+	require.NoError(t, db.Create(&RelayLog{ID: "relay-1", RequestID: "relay-1", RelayName: "r", Status: RelayLogStatusSuccess, Timestamp: now, CreatedAt: now}).Error)
+	require.NoError(t, db.Model(&RelayLog{}).Where("id = ?", "relay-1").Update("object_store_id", "eu").Error)
+
+	err = objectStoreIDColumnMigration(ctx, testLogger{}).Rollback(db)
+	require.Error(t, err, "rollback must refuse while object_store_id holds a value")
+	assert.Contains(t, err.Error(), "non-rollbackable")
+	for _, model := range objectStoreIDColumnModels {
+		assert.True(t, db.Migrator().HasColumn(model, "object_store_id"), "%T.object_store_id survives a refused rollback", model)
+	}
+}
+
+// TestObjectStoreIDColumnMigration_Postgres runs the migration on Postgres tables that predate it.
+func TestObjectStoreIDColumnMigration_Postgres(t *testing.T) {
+	db := trySetupPostgresDB(t)
+	if db == nil {
+		t.Skip("Postgres not available")
+	}
+	ctx := context.Background()
+	for _, model := range objectStoreIDColumnModels {
+		require.NoError(t, db.Migrator().AutoMigrate(model))
+		if db.Migrator().HasColumn(model, "object_store_id") {
+			require.NoError(t, db.Migrator().DropColumn(model, "object_store_id"))
+		}
+	}
+	require.NoError(t, db.Exec("CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)").Error)
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "logs_add_object_store_id_column").Error)
+	require.NoError(t, migrationAddObjectStoreIDColumn(ctx, db, testLogger{}))
+	for _, model := range objectStoreIDColumnModels {
+		assert.True(t, db.Migrator().HasColumn(model, "object_store_id"), "%T.object_store_id is added on Postgres", model)
+	}
+}
+
+// TestMigrationWidenModelRouterIDColumns_Postgres runs the step on logs tables
+// shaped as before it and after it, each with the partial router index, a
+// filter view that selects every column of logs, as the team, customer and
+// business unit filter views do, and a filter view that names its columns.
+func TestMigrationWidenModelRouterIDColumns_Postgres(t *testing.T) {
+	db := trySetupPostgresDB(t)
+	if db == nil {
+		t.Skip("postgres not available")
+	}
+	const step = "logs_widen_model_router_id_columns"
+	setup := func(t *testing.T, width int) {
+		t.Helper()
+		drop := func() {
+			db.Exec("DROP MATERIALIZED VIEW IF EXISTS router_report")
+			db.Exec("DROP TABLE IF EXISTS logs CASCADE")
+			db.Exec("DROP TABLE IF EXISTS model_routing_suggestions CASCADE")
+		}
+		drop()
+		t.Cleanup(drop)
+		require.NoError(t, db.Exec(fmt.Sprintf(`CREATE TABLE logs (id VARCHAR(255) PRIMARY KEY, timestamp TIMESTAMP NOT NULL, team_id VARCHAR(255), model VARCHAR(255), model_router_id VARCHAR(%d))`, width)).Error)
+		require.NoError(t, db.Exec(`CREATE INDEX idx_logs_model_router_id ON logs(model_router_id) WHERE model_router_id IS NOT NULL`).Error)
+		require.NoError(t, db.Exec(`CREATE MATERIALIZED VIEW mv_filter_teams AS SELECT DISTINCT f.team_id AS id FROM (SELECT l.* FROM logs l) f`).Error)
+		require.NoError(t, db.Exec(`CREATE MATERIALIZED VIEW mv_filter_models AS SELECT DISTINCT model FROM logs`).Error)
+		require.NoError(t, db.Exec(fmt.Sprintf(`CREATE TABLE model_routing_suggestions (id VARCHAR(36) PRIMARY KEY, router_id VARCHAR(%d) NOT NULL)`, width)).Error)
+		db.Exec(`DELETE FROM migrations WHERE id = ?`, step)
+	}
+	// Each statement the step runs, in order.
+	var statements []string
+	require.NoError(t, db.Callback().Raw().After("gorm:raw").Register("test:capture_widen_statements", func(tx *gorm.DB) {
+		statements = append(statements, tx.Statement.SQL.String())
+	}))
+	t.Cleanup(func() { _ = db.Callback().Raw().Remove("test:capture_widen_statements") })
+	position := func(prefix string) int {
+		for i, sql := range statements {
+			if strings.HasPrefix(sql, prefix) {
+				return i
+			}
+		}
+		return -1
+	}
+	exists := func(kind, name string) bool {
+		var n int64
+		require.NoError(t, db.Raw(`SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = current_schema() AND c.relname = ? AND c.relkind = ?`, name, kind).Scan(&n).Error)
+		return n > 0
+	}
+	width := func(table, column string) int64 {
+		var n int64
+		require.NoError(t, db.Raw(`SELECT character_maximum_length FROM information_schema.columns
+			WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?`, table, column).Scan(&n).Error)
+		return n
+	}
+	long := strings.Repeat("r", 255)
+	insert := `INSERT INTO logs (id, timestamp, model_router_id) VALUES (?, NOW(), ?)`
+
+	t.Run("a column of 64 characters is widened once the index and views on it are gone", func(t *testing.T) {
+		setup(t, 64)
+		require.Error(t, db.Exec(insert, "before", long).Error, "varchar(64) refuses it before the migration")
+		statements = nil
+		require.NoError(t, migrationWidenModelRouterIDColumns(context.Background(), db, testLogger{}))
+
+		alter := position("ALTER TABLE logs ")
+		require.GreaterOrEqual(t, alter, 0, "logs is widened")
+		assert.Less(t, position("DROP INDEX IF EXISTS idx_logs_model_router_id"), alter, "the partial index is dropped before the widening, which would otherwise rebuild it under the lock")
+		assert.Less(t, position("DROP MATERIALIZED VIEW IF EXISTS mv_filter_teams"), alter, "the view reading the column is dropped before the widening, which it would otherwise block")
+		assert.False(t, exists("i", "idx_logs_model_router_id"))
+		assert.False(t, exists("m", "mv_filter_teams"), "the view upkeep makes it again after the migrations")
+		assert.True(t, exists("m", "mv_filter_models"), "a view that names its columns is kept")
+		assert.EqualValues(t, 255, width("logs", "model_router_id"))
+		assert.EqualValues(t, 255, width("model_routing_suggestions", "router_id"))
+		require.NoError(t, db.Exec(insert, "after", long).Error)
+		rebuilt := false
+		for _, idx := range modelRouterTimestampIndexes {
+			rebuilt = rebuilt || (idx.column == "model_router_id" && idx.replaces == "idx_logs_model_router_id")
+		}
+		assert.True(t, rebuilt, "the background index build makes the router index again")
+	})
+
+	t.Run("a column already 255 characters wide is left as it is", func(t *testing.T) {
+		setup(t, 255)
+		var before, after int64
+		require.NoError(t, db.Raw(`SELECT relfilenode FROM pg_class WHERE oid = to_regclass('idx_logs_model_router_id')`).Scan(&before).Error)
+		statements = nil
+		require.NoError(t, migrationWidenModelRouterIDColumns(context.Background(), db, testLogger{}))
+		require.NoError(t, db.Raw(`SELECT relfilenode FROM pg_class WHERE oid = to_regclass('idx_logs_model_router_id')`).Scan(&after).Error)
+		assert.Equal(t, before, after, "the index is kept, not rebuilt")
+		assert.True(t, exists("m", "mv_filter_teams"), "the view is kept")
+		assert.Negative(t, position("ALTER TABLE "), "nothing is altered")
+	})
+
+	t.Run("a view this store does not manage is left alone, and the step changes nothing", func(t *testing.T) {
+		setup(t, 64)
+		require.NoError(t, db.Exec(`CREATE MATERIALIZED VIEW router_report AS SELECT l.* FROM logs l`).Error)
+		require.Error(t, migrationWidenModelRouterIDColumns(context.Background(), db, testLogger{}), "Postgres refuses the widening while that view reads the column")
+		assert.True(t, exists("m", "router_report"))
+		assert.True(t, exists("m", "mv_filter_teams"), "the step's drops roll back with it")
+		assert.True(t, exists("i", "idx_logs_model_router_id"))
+		assert.EqualValues(t, 64, width("logs", "model_router_id"))
+	})
 }

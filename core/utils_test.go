@@ -115,7 +115,7 @@ func TestValidateExternalURL(t *testing.T) {
 			name:    "private 10.x.x.x",
 			url:     "http://10.0.0.1",
 			wantErr: true,
-			errMsg:  "private IP addresses are not allowed",
+			errMsg:  "private IP addresses are not allowed: set network_config.allow_private_network to true",
 		},
 		{
 			name:    "private 172.16.x.x",
@@ -403,6 +403,10 @@ func TestClearCtxForFallback(t *testing.T) {
 		schemas.BifrostContextKeySSEReaderFactory,
 		// The load balancer's record of the attempt that just failed.
 		schemas.BifrostContextKeyLoadBalancerAttempt,
+		// A fallback model decides its own structured-output path.
+		schemas.BifrostContextKeyStructuredOutputGrammarRetry,
+		// Tools the previous attempt's provider dropped; the next attempt reports its own.
+		schemas.BifrostContextKeyDroppedUnsupportedTools,
 	}
 	// The next attempt resolves its own limits, which needs the same credential and caller.
 	preserved := []schemas.BifrostContextKey{
@@ -955,6 +959,8 @@ func TestClearContextForInternalRequestShedsEveryKeyOnFreshChild(t *testing.T) {
 		schemas.BifrostContextKeyExtraHeaders:          map[string]string{"x-caller": "secret"},
 		schemas.BifrostContextKeyPassthroughHeaders:    map[string]string{"x-caller": "secret"},
 		schemas.BifrostContextKeyURLPath:               "/v1/caller/path",
+		schemas.BifrostContextKeyJobAccounting:         true,
+		schemas.BifrostContextKeyStreamProviderJob:     &schemas.BifrostPassthroughJob{ID: "v1_x"},
 	}
 
 	caller := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
@@ -1191,6 +1197,34 @@ func TestClearContextForInternalRequestKeepsTheAnthropicStreamPromptUsageWitness
 	}
 }
 
+// passesKeyListToProvider decides both which keyed requests get every key and which keyless
+// requests get the single zero key, so it must keep the exact set the worker used before:
+// every batch, file, container and cached content operation except the creates.
+func TestPassesKeyListToProvider(t *testing.T) {
+	legacy := func(rt schemas.RequestType) bool {
+		return (isBatchRequestType(rt) && rt != schemas.BatchCreateRequest) ||
+			(isFileRequestType(rt) && rt != schemas.FileUploadRequest) ||
+			(isContainerRequestType(rt) && rt != schemas.ContainerCreateRequest && rt != schemas.ContainerFileCreateRequest) ||
+			(isCachedContentRequestType(rt) && rt != schemas.CachedContentCreateRequest)
+	}
+	for _, rt := range []schemas.RequestType{
+		schemas.BatchCreateRequest, schemas.BatchListRequest, schemas.BatchRetrieveRequest, schemas.BatchCancelRequest, schemas.BatchResultsRequest, schemas.BatchDeleteRequest,
+		schemas.FileUploadRequest, schemas.FileListRequest, schemas.FileRetrieveRequest, schemas.FileDeleteRequest, schemas.FileContentRequest,
+		schemas.ContainerCreateRequest, schemas.ContainerListRequest, schemas.ContainerRetrieveRequest, schemas.ContainerDeleteRequest,
+		schemas.ContainerFileCreateRequest, schemas.ContainerFileListRequest, schemas.ContainerFileRetrieveRequest, schemas.ContainerFileContentRequest, schemas.ContainerFileDeleteRequest,
+		schemas.CachedContentCreateRequest, schemas.CachedContentListRequest, schemas.CachedContentRetrieveRequest, schemas.CachedContentUpdateRequest, schemas.CachedContentDeleteRequest,
+		schemas.ListModelsRequest, schemas.ChatCompletionRequest, schemas.ResponsesRequest, schemas.ResponsesRetrieveRequest,
+		schemas.VideoListRequest, schemas.VideoRetrieveRequest, schemas.PassthroughRequest,
+	} {
+		if got, want := passesKeyListToProvider(rt), legacy(rt); got != want {
+			t.Errorf("%s: passesKeyListToProvider = %v, want %v", rt, got, want)
+		}
+	}
+	if !passesKeyListToProvider(schemas.FileContentRequest) {
+		t.Fatal("file content must walk the key list")
+	}
+}
+
 // Only a video edit that names an existing video is walked across keys; one that uploads content keeps normal key selection.
 func TestIsKeyScopedLookupRequest_VideoEdit(t *testing.T) {
 	byID := &schemas.BifrostRequest{RequestType: schemas.VideoEditRequest, VideoEditRequest: &schemas.BifrostVideoEditRequest{Input: &schemas.VideoEditInput{Video: schemas.VideoInput{ID: "video_1"}}}}
@@ -1224,4 +1258,62 @@ func TestFallbackAttemptOfPrefersNestedErrorType(t *testing.T) {
 			assert.Equal(t, tc.want, fallbackAttemptOf(fallback, tc.err).Type)
 		})
 	}
+}
+
+func TestWrapConvertedStreamPostHookRunner_ToolCallIndexes(t *testing.T) {
+	added := func(output int, itemType schemas.ResponsesMessageType, callID string) *schemas.BifrostResponsesStreamResponse {
+		return &schemas.BifrostResponsesStreamResponse{
+			Type:        schemas.ResponsesStreamResponseTypeOutputItemAdded,
+			OutputIndex: schemas.Ptr(output),
+			Item: &schemas.ResponsesMessage{
+				ID:                   schemas.Ptr("item_" + callID),
+				Type:                 schemas.Ptr(itemType),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr(callID), Name: schemas.Ptr("tool_" + callID)},
+			},
+		}
+	}
+	argsDelta := func(output int, callID string) *schemas.BifrostResponsesStreamResponse {
+		return &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta, OutputIndex: schemas.Ptr(output), ItemID: schemas.Ptr("item_" + callID), Delta: schemas.Ptr(`{}`)}
+	}
+	inputDelta := func(output int, callID string) *schemas.BifrostResponsesStreamResponse {
+		return &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta, OutputIndex: schemas.Ptr(output), ItemID: schemas.Ptr("item_" + callID), Delta: schemas.Ptr("print(1)")}
+	}
+	nonTool := func(output int, itemType schemas.ResponsesMessageType) *schemas.BifrostResponsesStreamResponse {
+		return &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: schemas.Ptr(output), Item: &schemas.ResponsesMessage{Type: schemas.Ptr(itemType)}}
+	}
+	run := func(events ...*schemas.BifrostResponsesStreamResponse) []uint16 {
+		var indexes []uint16
+		runner := wrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			if result.ChatResponse != nil {
+				for _, choice := range result.ChatResponse.Choices {
+					if choice.ChatStreamResponseChoice != nil && choice.Delta != nil {
+						for _, tc := range choice.Delta.ToolCalls {
+							indexes = append(indexes, tc.Index)
+						}
+					}
+				}
+			}
+			return result, bifrostErr
+		}, schemas.ResponsesRequest)
+		for _, event := range events {
+			runner(nil, &schemas.BifrostResponse{ResponsesStreamResponse: event}, nil)
+		}
+		return indexes
+	}
+
+	t.Run("no reasoning item", func(t *testing.T) {
+		got := run(
+			added(0, schemas.ResponsesMessageTypeFunctionCall, "a"), argsDelta(0, "a"),
+			added(1, schemas.ResponsesMessageTypeCustomToolCall, "b"), inputDelta(1, "b"),
+		)
+		assert.Equal(t, []uint16{0, 0, 1, 1}, got)
+	})
+	t.Run("reasoning and a message first", func(t *testing.T) {
+		got := run(
+			nonTool(0, schemas.ResponsesMessageTypeReasoning), nonTool(1, schemas.ResponsesMessageTypeMessage),
+			added(2, schemas.ResponsesMessageTypeFunctionCall, "a"), argsDelta(2, "a"),
+			added(3, schemas.ResponsesMessageTypeFunctionCall, "b"), argsDelta(3, "b"),
+		)
+		assert.Equal(t, []uint16{0, 0, 1, 1}, got)
+	})
 }

@@ -10,43 +10,52 @@ import (
 	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/schemas"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 )
 
 // BaseAccount implements the Account interface for Bifrost.
 // It manages provider configurations using a in-memory store for persistent storage.
 // All data processing (environment variables, key configs) is done upfront in the store.
 type BaseAccount struct {
-	store *Config // store for in-memory configuration
+	config *Config // store for in-memory configuration
 }
 
 // NewBaseAccount creates a new BaseAccount with the given store
-func NewBaseAccount(store *Config) *BaseAccount {
+func NewBaseAccount(config *Config) *BaseAccount {
 	return &BaseAccount{
-		store: store,
+		config: config,
 	}
 }
 
 // GetConfiguredProviders returns a list of all configured providers.
 // Implements the Account interface.
 func (baseAccount *BaseAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
-	if baseAccount.store == nil {
-		return nil, fmt.Errorf("store not initialized")
+	if baseAccount.config == nil {
+		return nil, fmt.Errorf("config not initialized")
 	}
-	return baseAccount.store.GetAllProviders()
+	providers := []schemas.ModelProvider{}
+	baseAccount.config.LiveStore.Collections.Providers.Range(func(p *registry.Provider) bool {
+		providers = append(providers, p.Name)
+		return true
+	})
+	return providers, nil
 }
 
 // GetKeysForProvider returns the API keys configured for a specific provider.
 // Keys are already processed (environment variables resolved) by the store.
 // Implements the Account interface.
 func (baseAccount *BaseAccount) GetKeysForProvider(ctx context.Context, providerKey schemas.ModelProvider) ([]schemas.Key, error) {
-	if baseAccount.store == nil {
-		return nil, fmt.Errorf("store not initialized")
+	if baseAccount.config == nil {
+		return nil, fmt.Errorf("config not initialized")
 	}
-	config, err := baseAccount.store.GetProviderConfigRaw(providerKey)
-	if err != nil {
-		return nil, err
+	if _, ok := baseAccount.config.liveProvider(providerKey); !ok {
+		return nil, ErrNotFound
 	}
-	keys := config.Keys
+	// Shared with the live store: the slice is filtered into a new one, never changed in place.
+	var keys []schemas.Key
+	if list, ok := baseAccount.config.LiveStore.Views.ProviderKeyLists.Get(string(providerKey)); ok {
+		keys = *list
+	}
 	if v := ctx.Value(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys); v != nil {
 		if includeOnlyKeys, ok := v.([]string); ok {
 			if len(includeOnlyKeys) == 0 {
@@ -70,17 +79,85 @@ func (baseAccount *BaseAccount) GetKeysForProvider(ctx context.Context, provider
 	return keys, nil
 }
 
+// GetConfiguredMCPClients returns the IDs of the MCP clients in the live store.
+// Implements the Account interface.
+func (baseAccount *BaseAccount) GetConfiguredMCPClients() ([]string, error) {
+	if baseAccount.config == nil {
+		return nil, fmt.Errorf("store not initialized")
+	}
+	ids := []string{}
+	baseAccount.config.LiveStore.Collections.MCPClients.Range(func(client *registry.MCPClient) bool {
+		ids = append(ids, client.Config.ID)
+		return true
+	})
+	return ids, nil
+}
+
+// GetConfigForMCPClient returns an MCP client's configuration as the live store holds it, so the
+// caller must not change it. Implements the Account interface.
+func (baseAccount *BaseAccount) GetConfigForMCPClient(clientID string) (*schemas.MCPClientConfig, error) {
+	if baseAccount.config == nil {
+		return nil, fmt.Errorf("store not initialized")
+	}
+	client, ok := baseAccount.config.liveMCPClient(clientID)
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return &client.Config, nil
+}
+
+// GetConfigForMCPClientByName returns the configuration of the MCP client with this name as the
+// live store holds it, so the caller must not change it. Implements the Account interface.
+func (baseAccount *BaseAccount) GetConfigForMCPClientByName(name string) (*schemas.MCPClientConfig, error) {
+	if baseAccount.config == nil {
+		return nil, fmt.Errorf("store not initialized")
+	}
+	client, ok := baseAccount.config.LiveStore.Collections.MCPClients.GetBy(registry.MCPClientByName, name)
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return &client.Config, nil
+}
+
+// GetConfiguredRelays returns the names of the relays in the live store. Implements the Account
+// interface.
+func (baseAccount *BaseAccount) GetConfiguredRelays() ([]string, error) {
+	if baseAccount.config == nil {
+		return nil, fmt.Errorf("store not initialized")
+	}
+	names := []string{}
+	baseAccount.config.LiveStore.Collections.Relays.Range(func(r *registry.Relay) bool {
+		names = append(names, registry.RelayName(r))
+		return true
+	})
+	return names, nil
+}
+
+// GetConfigForRelay returns a relay's configuration as the live store holds it, so the caller must
+// not change it. Implements the Account interface.
+func (baseAccount *BaseAccount) GetConfigForRelay(name string) (*schemas.RelayConfig, error) {
+	if baseAccount.config == nil {
+		return nil, fmt.Errorf("store not initialized")
+	}
+	r, ok := baseAccount.config.LiveStore.Collections.Relays.Get(name)
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return &r.Config, nil
+}
+
 // GetConfigForProvider returns the complete configuration for a specific provider.
 // Configuration is already fully processed (environment variables, key configs) by the store.
 // Implements the Account interface.
 func (baseAccount *BaseAccount) GetConfigForProvider(providerKey schemas.ModelProvider) (*schemas.ProviderConfig, error) {
-	if baseAccount.store == nil {
-		return nil, fmt.Errorf("store not initialized")
+	if baseAccount.config == nil {
+		return nil, fmt.Errorf("config not initialized")
 	}
-	config, err := baseAccount.store.GetProviderConfigRaw(providerKey)
-	if err != nil {
-		return nil, err
+	p, ok := baseAccount.config.liveProvider(providerKey)
+	if !ok {
+		return nil, ErrNotFound
 	}
+	config := &p.Config
 	providerConfig := &schemas.ProviderConfig{}
 	if config.ProxyConfig != nil {
 		providerConfig.ProxyConfig = config.ProxyConfig
@@ -90,7 +167,7 @@ func (baseAccount *BaseAccount) GetConfigForProvider(providerKey schemas.ModelPr
 	} else {
 		providerConfig.NetworkConfig = schemas.DefaultNetworkConfig
 	}
-	inherited, ok, err := inheritGlobalProxy(providerConfig.ProxyConfig, baseAccount.store.GetGlobalProxyConfig())
+	inherited, ok, err := inheritGlobalProxy(providerConfig.ProxyConfig, baseAccount.config.GlobalProxyConfig())
 	if err != nil {
 		return nil, fmt.Errorf("provider %s: %w", providerKey, err)
 	}
@@ -109,6 +186,7 @@ func (baseAccount *BaseAccount) GetConfigForProvider(providerKey schemas.ModelPr
 	providerConfig.SendBackRawResponse = config.SendBackRawResponse
 	providerConfig.StoreRawRequestResponse = config.StoreRawRequestResponse
 	providerConfig.IgnoreProviderCost = config.IgnoreProviderCost
+	providerConfig.RawRequestResponseMode = config.RawRequestResponseMode
 	if config.CustomProviderConfig != nil {
 		providerConfig.CustomProviderConfig = config.CustomProviderConfig
 	}
@@ -208,4 +286,31 @@ func plainSecret(value string) *schemas.SecretVar {
 		return nil
 	}
 	return &schemas.SecretVar{Val: value, SecretType: schemas.SecretTypePlainText}
+}
+
+// GetConfiguredAgents returns the names of the agent registrations in the live store, disabled ones
+// included. Implements the Account interface.
+func (baseAccount *BaseAccount) GetConfiguredAgents() ([]string, error) {
+	if baseAccount.config == nil {
+		return nil, fmt.Errorf("config not initialized")
+	}
+	names := []string{}
+	baseAccount.config.LiveStore.Collections.Agents.Range(func(a *registry.Agent) bool {
+		names = append(names, a.Name)
+		return true
+	})
+	return names, nil
+}
+
+// GetConfigForAgent returns an agent registration as the live store holds it, without its grants,
+// so the caller must not change it. Implements the Account interface.
+func (baseAccount *BaseAccount) GetConfigForAgent(name string) (*schemas.AgentRegistration, error) {
+	if baseAccount.config == nil {
+		return nil, fmt.Errorf("config not initialized")
+	}
+	a, ok := baseAccount.config.LiveStore.Collections.Agents.Get(name)
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return &a.AgentRegistration, nil
 }

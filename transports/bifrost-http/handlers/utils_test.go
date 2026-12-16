@@ -2,6 +2,8 @@ package handlers
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/tracing"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
@@ -314,6 +317,7 @@ func TestSendBifrostError_StampsRootSpanForPreDispatchFailure(t *testing.T) {
 		schemas.AttrBifrostErrorType:    string(schemas.ErrorTypeCallerModelNotAvailable),
 		schemas.AttrRequestModel:        "claude-opus-5-5",
 		schemas.AttrBifrostProviderName: string(schemas.Vertex),
+		schemas.AttrLegacyRequestType:   string(schemas.ChatCompletionRequest),
 	} {
 		if got, _ := root.GetAttribute(key); got != want {
 			t.Errorf("root span %s = %v, want %v", key, got, want)
@@ -493,5 +497,40 @@ func TestPeriodLocationRejectsLocal(t *testing.T) {
 	}
 	if got := periodLocation("Asia/Kolkata"); got.String() != "Asia/Kolkata" {
 		t.Fatalf("periodLocation(\"Asia/Kolkata\") = %v, want Asia/Kolkata", got)
+	}
+}
+
+// TestSendReadBackFailureAnswersByWhatTheReadSays checks the answer a write gives when the retried
+// read-back of its saved row fails: a row gone or unreadable gets the route's own answer for that
+// read, and a read that kept failing until the retries ran out gets the saved-but-not-loaded 500.
+func TestSendReadBackFailureAnswersByWhatTheReadSays(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		err      error
+		loadErr  bool
+		status   int
+		contains string
+	}{
+		{"gone", &lib.SavedNotAppliedError{Err: configstore.ErrNotFound}, true, fasthttp.StatusNotFound, "row answer"},
+		{"unreadable", &lib.SavedNotAppliedError{Err: fmt.Errorf("%w: router", configstore.ErrConfigUnreadable)}, true, fasthttp.StatusNotFound, "row answer"},
+		{"retries exhausted", &lib.SavedNotAppliedError{Err: errors.New("connection reset")}, false, fasthttp.StatusInternalServerError, "Router updated in database but failed to reload in-memory state"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newTestRequestCtx("")
+			calledLoadErr := false
+			sendReadBackFailure(ctx, tc.err, "Router updated", func(error) {
+				calledLoadErr = true
+				SendError(ctx, fasthttp.StatusNotFound, "row answer")
+			})
+			if calledLoadErr != tc.loadErr {
+				t.Fatalf("route's read answer used = %v, want %v", calledLoadErr, tc.loadErr)
+			}
+			if got := ctx.Response.StatusCode(); got != tc.status {
+				t.Fatalf("status = %d, want %d", got, tc.status)
+			}
+			if body := string(ctx.Response.Body()); !strings.Contains(body, tc.contains) {
+				t.Fatalf("body %q does not say %q", body, tc.contains)
+			}
+		})
 	}
 }

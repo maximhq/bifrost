@@ -4,19 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
-	bifrost "github.com/maximhq/bifrost/core"
-	bifrostmcp "github.com/maximhq/bifrost/core/mcp"
+	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
-	"github.com/maximhq/bifrost/framework/mcp_headers"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/openapimcp"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -44,35 +46,89 @@ const petstoreSpecJSON = `{
 
 const petstoreSpecYAML = "openapi: 3.0.3\ninfo:\n  title: Petstore YAML\n  version: 2.0.0\nservers:\n  - url: https://petstore.example.com/v2\npaths:\n  /pets:\n    get:\n      operationId: listPets\n      responses:\n        '200':\n          description: ok\n"
 
-// openAPIRecordingManager stands in for the runtime: it accepts every add/update
-// and keeps the configs the handler handed over, so tests can assert on what
-// the runtime would have synthesized from.
+// openAPIRecordingManager stands in for the runtime: it follows every row the
+// handler wrote and keeps the record each reload read, so tests can assert on what
+// the runtime would have built from. A reload of a client memory did not hold is
+// recorded as added, one of a client it held as updated.
 type openAPIRecordingManager struct {
 	MCPManager
-	added     []*schemas.MCPClientConfig
-	updated   []*schemas.MCPClientConfig
-	refreshed []string
-	updateErr error // when set, UpdateMCPClient fails with it and records nothing
+	live        *livestore.Store // when set, a reload re-reads the client's row, as the server does
+	added       []*schemas.MCPClientConfig
+	updated     []*schemas.MCPClientConfig
+	refreshed   []string
+	reconnected []*schemas.MCPClientConfig
+	updateErr   error // when set, a reload of a client memory holds fails with it and records nothing
+	verifyErr   error // when set, the check before a create refuses every client with it
 }
 
+// heldMCPClient returns a copy of the client record memory holds for id, or nil.
+func (m *openAPIRecordingManager) heldMCPClient(id string) *schemas.MCPClientConfig {
+	if m.live == nil {
+		return nil
+	}
+	record, ok := m.live.Collections.MCPClients.Get(id)
+	if !ok {
+		return nil
+	}
+	config := record.Config
+	return &config
+}
+
+// refreshHeld re-reads a client's row into the live store when one is set, as the server does
+// before it reconnects the client.
+func (m *openAPIRecordingManager) refreshHeld(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	if m.live == nil {
+		return nil
+	}
+	return lib.RefreshLiveStore(ctx, m.live, []livestore.Ref{{Kind: livestore.KindMCPClient, ID: id}}, opts...)
+}
+
+// UpdateMCPClientCredentials re-reads the client's row and records the record memory then holds,
+// the one the server reconnects with.
+func (m *openAPIRecordingManager) UpdateMCPClientCredentials(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	if err := m.refreshHeld(ctx, id, opts...); err != nil {
+		return err
+	}
+	m.reconnected = append(m.reconnected, m.heldMCPClient(id))
+	return nil
+}
+
+// ReloadMCPClient re-reads the client's row into the live store, as the server does, and records
+// the record it read as added or updated; updateErr fails the reload of a held client.
+func (m *openAPIRecordingManager) ReloadMCPClient(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	if m.live == nil {
+		return nil
+	}
+	held := m.heldMCPClient(id) != nil
+	if held && m.updateErr != nil {
+		return m.updateErr
+	}
+	if err := lib.RefreshLiveStore(ctx, m.live, []livestore.Ref{{Kind: livestore.KindMCPClient, ID: id}}, opts...); err != nil {
+		return err
+	}
+	record := m.heldMCPClient(id)
+	switch {
+	case record == nil:
+	case held:
+		m.updated = append(m.updated, record)
+	default:
+		m.added = append(m.added, record)
+	}
+	return nil
+}
+
+// VerifyMCPClient dials nothing and accepts every client, or refuses it with verifyErr when set.
+func (m *openAPIRecordingManager) VerifyMCPClient(context.Context, *schemas.MCPClientConfig) (*schemas.MCPDiscovery, error) {
+	return nil, m.verifyErr
+}
+
+// RefreshMCPClientTools records the client whose tools were refreshed.
 func (m *openAPIRecordingManager) RefreshMCPClientTools(_ context.Context, id string) (int, error) {
 	m.refreshed = append(m.refreshed, id)
 	return 0, nil
 }
 
-func (m *openAPIRecordingManager) AddMCPClient(_ context.Context, c *schemas.MCPClientConfig) error {
-	m.added = append(m.added, c)
-	return nil
-}
-
-func (m *openAPIRecordingManager) UpdateMCPClient(_ context.Context, _ string, c *schemas.MCPClientConfig) error {
-	if m.updateErr != nil {
-		return m.updateErr
-	}
-	m.updated = append(m.updated, c)
-	return nil
-}
-
+// RequiresPerCallConnection reports a shared connection for every client.
 func (m *openAPIRecordingManager) RequiresPerCallConnection(*schemas.MCPClientConfig) bool {
 	return false
 }
@@ -89,16 +145,38 @@ func (m *openAPIRecordingManager) VerifyHeadersConnection(_ context.Context, c *
 func newOpenAPITestHandler(t *testing.T) (*MCPHandler, *openAPIRecordingManager) {
 	t.Helper()
 	SetLogger(&mockLogger{})
-	mgr := &openAPIRecordingManager{}
-	h := &MCPHandler{
-		store: &lib.Config{
-			ConfigStore:  newRealOAuth2Store(t),
-			ClientConfig: &configstore.ClientConfig{},
-			MCPConfig:    &schemas.MCPConfig{},
-		},
-		mcpManager: mgr,
-	}
+	store := libtest.FromStore(t, libtest.WithSettings(t, &lib.Config{ConfigStore: newRealOAuth2Store(t), MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}}))
+	store.OAuthProvider = newTestOAuthProvider(t, store.ConfigStore, &mockLogger{})
+	store.MCPHeadersProvider = newTestHeadersProvider(t, store.ConfigStore, &mockLogger{})
+	store.MCPPerUserDiscoveryStore = newTestPerUserDiscovery(t, store.ConfigStore, &mockLogger{})
+	mgr := &openAPIRecordingManager{live: store.LiveStore}
+	h := &MCPHandler{store: store, manager: mgr, governanceManager: pricingOverrideTestGovernanceManager{}}
 	return h, mgr
+}
+
+// loadMCPClient re-reads an MCP client's row into the handler's live store.
+func loadMCPClient(t *testing.T, h *MCPHandler, id string) {
+	t.Helper()
+	require.NoError(t, h.store.LiveStore.Refresh(context.Background(), []livestore.Ref{{Kind: livestore.KindMCPClient, ID: id}}))
+}
+
+// storeMCPClient writes client as a new row and loads it into the handler's live store.
+func storeMCPClient(t *testing.T, h *MCPHandler, client *schemas.MCPClientConfig) {
+	t.Helper()
+	require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(context.Background(), client, nil))
+	loadMCPClient(t, h, client.ID)
+}
+
+// editMCPClientRow changes an MCP client's stored row with edit, through the store's own update,
+// and loads it into the handler's live store.
+func editMCPClientRow(t *testing.T, h *MCPHandler, id string, edit func(*configstoreTables.TableMCPClient)) {
+	t.Helper()
+	ctx := context.Background()
+	row, err := h.store.ConfigStore.GetMCPClientByID(ctx, id)
+	require.NoError(t, err)
+	edit(row)
+	require.NoError(t, h.store.ConfigStore.UpdateMCPClientConfig(ctx, id, row))
+	loadMCPClient(t, h, id)
 }
 
 func doMCPRequest(t *testing.T, handler func(*fasthttp.RequestCtx), method, body, id string, authBypassed bool) (int, string) {
@@ -264,12 +342,41 @@ func TestPreviewOpenAPISpec_Errors(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusBadRequest, status)
 	assert.Contains(t, body, "top level must be a mapping")
 
-	huge, _ := json.Marshal(MCPOpenAPIPreviewRequest{Spec: "{" + strings.Repeat(" ", 5<<20) + "}"})
+	huge, _ := json.Marshal(MCPOpenAPIPreviewRequest{Spec: "{" + strings.Repeat(" ", openapimcp.MaxSpecBytes) + "}"})
 	status, body = doMCPRequest(t, h.previewOpenAPISpec, fasthttp.MethodPost, string(huge), "", false)
 	assert.Equal(t, fasthttp.StatusRequestEntityTooLarge, status, body)
 
 	status, _ = doMCPRequest(t, h.previewOpenAPISpec, fasthttp.MethodPost, `not json`, "", false)
 	assert.Equal(t, fasthttp.StatusBadRequest, status)
+}
+
+// client_config.mcp_openapi_max_spec_mb is read on every request: lowering it refuses a spec the
+// default admits, on preview and on create, and 0 restores the default.
+func TestOpenAPISpec_ConfiguredMaxSpecSize(t *testing.T) {
+	h, mgr := newOpenAPITestHandler(t)
+	// Padded inside the object: the handlers trim surrounding whitespace before measuring.
+	padded := "{" + strings.Repeat(" ", 1<<20) + strings.TrimPrefix(strings.TrimSpace(petstoreSpecJSON), "{")
+	preview, _ := json.Marshal(MCPOpenAPIPreviewRequest{Spec: padded})
+	create, _ := json.Marshal(map[string]any{
+		"name": "petstore_sized", "connection_type": "openapi", "auth_type": "none",
+		"tools_to_execute": []string{"*"},
+		"openapi_config":   map[string]any{"spec": padded},
+	})
+
+	libtest.SaveClientSettings(t, h.store, func(s *configstore.ClientConfig) { s.MCPOpenAPIMaxSpecMB = 1 })
+	status, body := doMCPRequest(t, h.previewOpenAPISpec, fasthttp.MethodPost, string(preview), "", false)
+	assert.Equal(t, fasthttp.StatusRequestEntityTooLarge, status, body)
+	assert.Contains(t, body, fmt.Sprintf("exceeds %d bytes", 1<<20))
+	status, body = doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(create), "", false)
+	assert.Equal(t, fasthttp.StatusRequestEntityTooLarge, status, body)
+	assert.Empty(t, mgr.added)
+
+	libtest.SaveClientSettings(t, h.store, func(s *configstore.ClientConfig) { s.MCPOpenAPIMaxSpecMB = 0 })
+	status, body = doMCPRequest(t, h.previewOpenAPISpec, fasthttp.MethodPost, string(preview), "", false)
+	assert.Equal(t, fasthttp.StatusOK, status, body)
+	status, body = doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(create), "", false)
+	assert.Equal(t, fasthttp.StatusOK, status, body)
+	assert.Len(t, mgr.added, 1)
 }
 
 func TestAddMCPClient_OpenAPI_CreatesClientFromSpec(t *testing.T) {
@@ -308,6 +415,26 @@ func TestAddMCPClient_OpenAPI_CreatesClientFromSpec(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, stored.OpenAPIConfig)
 	assert.JSONEq(t, petstoreSpecJSON, stored.OpenAPIConfig.Spec, "the row carries the document")
+}
+
+// TestAddMCPClient_OpenAPI_AWSSigV4: an OpenAPI client may sign its upstream API
+// calls with aws_sigv4 (API Gateway with IAM auth); the block reaches the manager.
+func TestAddMCPClient_OpenAPI_AWSSigV4(t *testing.T) {
+	h, mgr := newOpenAPITestHandler(t)
+	payload := map[string]any{
+		"name":             "iam_api",
+		"connection_type":  "openapi",
+		"auth_type":        "aws_sigv4",
+		"aws_sigv4":        map[string]string{"region": "us-east-1", "service": "execute-api"},
+		"tools_to_execute": []string{"*"},
+		"openapi_config":   map[string]any{"spec": petstoreSpecJSON, "base_url": "https://abc123.execute-api.us-east-1.amazonaws.com/prod"},
+	}
+	body, _ := json.Marshal(payload)
+	status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(body), "", false)
+	require.Equal(t, fasthttp.StatusOK, status, respBody)
+	require.Len(t, mgr.added, 1)
+	require.NotNil(t, mgr.added[0].AWSSigV4)
+	assert.Equal(t, "execute-api", mgr.added[0].AWSSigV4.Service)
 }
 
 func TestAddMCPClient_OpenAPI_SpecURLIsInlinedOnCreate(t *testing.T) {
@@ -421,9 +548,6 @@ func TestUpdateMCPClient_OpenAPI_ReplacesSpecAndValidatesTools(t *testing.T) {
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
 	require.Len(t, mgr.added, 1)
 	existing := mgr.added[0]
-	// The real server mirrors the runtime config into the in-memory MCPConfig;
-	// the stub manager does not, so do it here.
-	h.store.MCPConfig.ClientConfigs = []*schemas.MCPClientConfig{existing}
 
 	// Unknown tool against the stored spec.
 	status, respBody = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"tools_to_execute":["listPets","nope"]}`, existing.ID, false)
@@ -455,15 +579,16 @@ func TestUpdateMCPClient_OpenAPI_ReplacesSpecAndValidatesTools(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, petstoreSpecYAML, stored.OpenAPIConfig.Spec)
 
-	// An update without openapi_config leaves it alone (nil to the runtime).
+	// An update without openapi_config leaves the stored one alone, and memory follows it.
 	status, respBody = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"name":"petstore_renamed"}`, existing.ID, false)
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
 	require.Len(t, mgr.updated, 2)
-	assert.Nil(t, mgr.updated[1].OpenAPIConfig)
+	require.NotNil(t, mgr.updated[1].OpenAPIConfig)
+	assert.Equal(t, petstoreSpecYAML, mgr.updated[1].OpenAPIConfig.Spec)
 
 	// openapi_config on a non-openapi client is refused.
 	httpClient := &schemas.MCPClientConfig{ID: "http-1", Name: "remote", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("https://mcp.example.com"), AuthType: schemas.MCPAuthTypeNone}
-	h.store.MCPConfig.ClientConfigs = append(h.store.MCPConfig.ClientConfigs, httpClient)
+	storeMCPClient(t, h, httpClient)
 	status, respBody = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"openapi_config":{"spec":"x"}}`, "http-1", false)
 	assert.Equal(t, fasthttp.StatusBadRequest, status, respBody)
 	assert.Contains(t, respBody, "connection_type 'openapi'")
@@ -483,8 +608,9 @@ func TestUpdateMCPClient_OpenAPI_StoredSpecFileIsNotARequestField(t *testing.T) 
 	status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(createBody), "", false)
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
 	existing := mgr.added[0]
-	existing.OpenAPIConfig.SpecFile = strPtr("specs/petstore.json") // as prepareOpenAPIClientFromFile leaves it
-	h.store.MCPConfig.ClientConfigs = []*schemas.MCPClientConfig{existing}
+	editMCPClientRow(t, h, existing.ID, func(row *configstoreTables.TableMCPClient) {
+		row.OpenAPIConfig.SpecFile = strPtr("specs/petstore.json") // as prepareOpenAPIClientFromFile leaves it
+	})
 
 	status, respBody = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"tools_to_execute":["listPets","getPetById"]}`, existing.ID, false)
 	assert.Equal(t, fasthttp.StatusOK, status, respBody)
@@ -517,18 +643,20 @@ func TestUpdateMCPClient_OpenAPI_ToolOnlyEditLeavesLiveConfigAlone(t *testing.T)
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
 	existing := mgr.added[0]
 	// A config.json spec_url client: fetched at connect, never inlined.
-	existing.OpenAPIConfig.Spec = ""
-	existing.OpenAPIConfig.SpecTitle = ""
-	h.store.MCPConfig.ClientConfigs = []*schemas.MCPClientConfig{existing}
-	live := *existing.OpenAPIConfig
+	editMCPClientRow(t, h, existing.ID, func(row *configstoreTables.TableMCPClient) {
+		row.OpenAPIConfig.Spec = ""
+		row.OpenAPIConfig.SpecTitle = ""
+	})
+	liveOpenAPIConfig := func() schemas.MCPOpenAPIConfig { return *findMCPClientConfig(h.store, existing.ID).OpenAPIConfig }
+	live := liveOpenAPIConfig()
 
 	status, respBody = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"tools_to_execute":["listPets","nope"]}`, existing.ID, false)
 	require.Equal(t, fasthttp.StatusBadRequest, status, respBody)
-	assert.Equal(t, live, *existing.OpenAPIConfig, "a rejected edit leaves the live block untouched")
+	assert.Equal(t, live, liveOpenAPIConfig(), "a rejected edit leaves the live block untouched")
 
 	status, respBody = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"tools_to_execute":["listPets","getPetById"]}`, existing.ID, false)
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
-	assert.Equal(t, live, *existing.OpenAPIConfig, "validation does not inline the fetched spec into the live block")
+	assert.Equal(t, live, liveOpenAPIConfig(), "validation does not inline the fetched spec into the live block")
 	assert.Equal(t, []string{existing.ID}, mgr.refreshed, "the runtime rebuilds from the document the allow-list was checked against")
 
 	// A client being disabled has no live server to rebuild; enabling it later
@@ -541,7 +669,7 @@ func TestUpdateMCPClient_OpenAPI_ToolOnlyEditLeavesLiveConfigAlone(t *testing.T)
 
 	// An inline-spec client has nothing newer to rebuild from.
 	mgr.refreshed = nil
-	existing.OpenAPIConfig.Spec = petstoreSpecJSON
+	editMCPClientRow(t, h, existing.ID, func(row *configstoreTables.TableMCPClient) { row.OpenAPIConfig.Spec = petstoreSpecJSON })
 	status, respBody = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"tools_to_execute":["listPets"]}`, existing.ID, false)
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
 	assert.Empty(t, mgr.refreshed)
@@ -560,7 +688,6 @@ func TestUpdateMCPClient_InvalidVKConfigsApplyNothing(t *testing.T) {
 	status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(createBody), "", false)
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
 	existing := mgr.added[0]
-	h.store.MCPConfig.ClientConfigs = []*schemas.MCPClientConfig{existing}
 
 	for name, vkConfigs := range map[string]string{
 		"an empty virtual_key_id":     `[{"virtual_key_id":"","tools_to_execute":["*"]}]`,
@@ -641,7 +768,6 @@ func TestUpdateMCPClient_OpenAPI_PerUserHeaderCredentialConflict(t *testing.T) {
 		status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(body), "", false)
 		require.Equal(t, fasthttp.StatusOK, status, respBody)
 		client := mgr.added[len(mgr.added)-1]
-		h.store.MCPConfig.ClientConfigs = append(h.store.MCPConfig.ClientConfigs, client)
 		return client
 	}
 	stored := map[string]any{"ApiKeyAuth": map[string]string{"value": "k-admin"}}
@@ -675,7 +801,6 @@ func createPerUserHeadersOpenAPIClient(t *testing.T, h *MCPHandler, mgr *openAPI
 	status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(body), "", false)
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
 	require.Len(t, mgr.added, 1)
-	h.store.MCPConfig.ClientConfigs = []*schemas.MCPClientConfig{mgr.added[0]}
 	return mgr.added[0]
 }
 
@@ -685,7 +810,7 @@ func createPerUserHeadersOpenAPIClient(t *testing.T, h *MCPHandler, mgr *openAPI
 // the handshake for want of a connection URL.
 func TestFlowSubmit_OpenAPIPerUserHeadersSavesWithoutMCPHandshake(t *testing.T) {
 	h, mgr := newOpenAPITestHandler(t)
-	h.store.MCPHeadersProvider = mcp_headers.NewProvider(h.store.ConfigStore, &mockLogger{})
+	h.store.MCPHeadersProvider = newTestHeadersProvider(t, h.store.ConfigStore, &mockLogger{})
 	client := createPerUserHeadersOpenAPIClient(t, h, mgr)
 
 	now := time.Now()
@@ -695,7 +820,8 @@ func TestFlowSubmit_OpenAPIPerUserHeadersSavesWithoutMCPHandshake(t *testing.T) 
 	}
 	require.NoError(t, h.store.ConfigStore.CreateMCPPerUserHeaderFlow(context.Background(), flow))
 
-	headersHandler := NewMCPPerUserHeadersHandler(mgr, nil, h.store, nil)
+	headersHandler, err := NewMCPPerUserHeadersHandler(mgr, h.store, nil)
+	require.NoError(t, err)
 	status, respBody := doMCPRequest(t, headersHandler.flowSubmit, fasthttp.MethodPost, `{"headers":{"x-user-token":"abc"}}`, flow.ID, false)
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
 	cred, err := h.store.MCPHeadersProvider.GetCredentialByMode(context.Background(), schemas.MCPAuthModeSession, "session-1", client.ID)
@@ -708,7 +834,7 @@ func TestFlowSubmit_OpenAPIPerUserHeadersSavesWithoutMCPHandshake(t *testing.T) 
 // saves no credential, so the user restarts from the API error link.
 func TestFlowSubmit_ExpiredFlowIsGone(t *testing.T) {
 	h, mgr := newOpenAPITestHandler(t)
-	h.store.MCPHeadersProvider = mcp_headers.NewProvider(h.store.ConfigStore, &mockLogger{})
+	h.store.MCPHeadersProvider = newTestHeadersProvider(t, h.store.ConfigStore, &mockLogger{})
 	client := createPerUserHeadersOpenAPIClient(t, h, mgr)
 
 	expired := time.Now().Add(-time.Minute)
@@ -718,11 +844,12 @@ func TestFlowSubmit_ExpiredFlowIsGone(t *testing.T) {
 	}
 	require.NoError(t, h.store.ConfigStore.CreateMCPPerUserHeaderFlow(context.Background(), flow))
 
-	headersHandler := NewMCPPerUserHeadersHandler(mgr, nil, h.store, nil)
+	headersHandler, err := NewMCPPerUserHeadersHandler(mgr, h.store, nil)
+	require.NoError(t, err)
 	status, respBody := doMCPRequest(t, headersHandler.flowSubmit, fasthttp.MethodPost, `{"headers":{"x-user-token":"abc"}}`, flow.ID, false)
 	assert.Equal(t, fasthttp.StatusGone, status, respBody)
 	assert.Contains(t, respBody, "Headers submission flow has expired; restart from the API error link")
-	_, err := h.store.MCPHeadersProvider.GetCredentialByMode(context.Background(), schemas.MCPAuthModeSession, "session-1", client.ID)
+	_, err = h.store.MCPHeadersProvider.GetCredentialByMode(context.Background(), schemas.MCPAuthModeSession, "session-1", client.ID)
 	assert.ErrorContains(t, err, "credential not found", "nothing is saved for an expired flow")
 }
 
@@ -764,12 +891,12 @@ func TestPreviewOpenAPISpec_ClientNameMatchesCreateNaming(t *testing.T) {
 
 func TestGetMCPClientOpenAPISpec(t *testing.T) {
 	h, _ := newOpenAPITestHandler(t)
-	h.store.MCPConfig.ClientConfigs = []*schemas.MCPClientConfig{
-		{ID: "oa-json", Name: "a", ConnectionType: schemas.MCPConnectionTypeOpenAPI, OpenAPIConfig: &schemas.MCPOpenAPIConfig{Spec: petstoreSpecJSON}},
-		{ID: "oa-yaml", Name: "b", ConnectionType: schemas.MCPConnectionTypeOpenAPI, OpenAPIConfig: &schemas.MCPOpenAPIConfig{Spec: petstoreSpecYAML}},
-		{ID: "oa-url", Name: "c", ConnectionType: schemas.MCPConnectionTypeOpenAPI, OpenAPIConfig: &schemas.MCPOpenAPIConfig{SpecURL: strPtr("https://x/openapi.json")}},
-		{ID: "http-1", Name: "d", ConnectionType: schemas.MCPConnectionTypeHTTP},
-	}
+	libtest.MCPClients(t, h.store,
+		&schemas.MCPClientConfig{ID: "oa-json", Name: "a", ConnectionType: schemas.MCPConnectionTypeOpenAPI, OpenAPIConfig: &schemas.MCPOpenAPIConfig{Spec: petstoreSpecJSON}},
+		&schemas.MCPClientConfig{ID: "oa-yaml", Name: "b", ConnectionType: schemas.MCPConnectionTypeOpenAPI, OpenAPIConfig: &schemas.MCPOpenAPIConfig{Spec: petstoreSpecYAML}},
+		&schemas.MCPClientConfig{ID: "oa-url", Name: "c", ConnectionType: schemas.MCPConnectionTypeOpenAPI, OpenAPIConfig: &schemas.MCPOpenAPIConfig{SpecURL: strPtr("https://x/openapi.json")}},
+		&schemas.MCPClientConfig{ID: "http-1", Name: "d", ConnectionType: schemas.MCPConnectionTypeHTTP},
+	)
 	get := func(id string) (int, string, string) {
 		var req fasthttp.Request
 		req.Header.SetMethod(fasthttp.MethodGet)
@@ -864,7 +991,7 @@ func TestOpenAPICredentialSecretReferences(t *testing.T) {
 	assert.Equal(t, []string{"openapi_config.security_credentials.ApiKey.value", "openapi_config.security_credentials.Basic.password"}, refs)
 	assert.Nil(t, openAPICredentialSecretReferences(nil))
 
-	full := mcpClientSecretReferences(nil, nil, nil, nil, nil, &schemas.MCPOpenAPIConfig{SecurityCredentials: map[string]schemas.MCPOpenAPICredential{"ApiKey": {Value: &env}}})
+	full := mcpClientSecretReferences(nil, nil, nil, nil, nil, nil, &schemas.MCPOpenAPIConfig{SecurityCredentials: map[string]schemas.MCPOpenAPICredential{"ApiKey": {Value: &env}}})
 	assert.Equal(t, []string{"openapi_config.security_credentials.ApiKey.value"}, full)
 }
 
@@ -876,7 +1003,7 @@ func strPtr(s string) *string { return &s }
 // raw secrets.
 func TestGetMCPClients_OpenAPIConfigIsReturnedRedacted(t *testing.T) {
 	h, _ := newOpenAPITestHandler(t)
-	h.client = &bifrost.Bifrost{MCPManager: bifrostmcp.NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &mockLogger{}, nil)}
+	h.client = newVerificationRuntime(t)
 	createBody, _ := json.Marshal(map[string]any{
 		"name": "petstore", "connection_type": "openapi", "auth_type": "none",
 		"tools_to_execute": []string{"listPets"},
@@ -943,7 +1070,6 @@ func TestUpdateMCPClient_OpenAPI_RenameRevalidatesToolNames(t *testing.T) {
 	})
 	status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(createBody), "", false)
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
-	h.store.MCPConfig.ClientConfigs = []*schemas.MCPClientConfig{mgr.added[0]}
 	id := mgr.added[0].ID
 
 	status, respBody = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"name":"p_`+strings.Repeat("x", 30)+`"}`, id, false)
@@ -969,7 +1095,6 @@ func TestUpdateMCPClient_OpenAPI_OmittedOptionsKeepStoredValues(t *testing.T) {
 	})
 	status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(createBody), "", false)
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
-	h.store.MCPConfig.ClientConfigs = []*schemas.MCPClientConfig{mgr.added[0]}
 	id := mgr.added[0].ID
 
 	status, respBody = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"openapi_config":{"base_url":"https://other.example.com"}}`, id, false)
@@ -1000,7 +1125,6 @@ func TestUpdateMCPClient_OpenAPI_AuthBypassedDocumentChangeRequiresPublicTarget(
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
 	existing := mgr.added[0]
 	require.False(t, existing.RequirePublicTarget)
-	h.store.MCPConfig.ClientConfigs = []*schemas.MCPClientConfig{existing}
 
 	status, respBody = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"tools_to_execute":["listPets","createPet"]}`, existing.ID, false)
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
@@ -1013,6 +1137,41 @@ func TestUpdateMCPClient_OpenAPI_AuthBypassedDocumentChangeRequiresPublicTarget(
 	row, err := h.store.ConfigStore.GetMCPClientByID(context.Background(), existing.ID)
 	require.NoError(t, err)
 	assert.True(t, row.RequirePublicTarget, "the stored row gets the restriction")
+}
+
+// TestAddMCPClient_AuthBypassedCreateStoresRequirePublicTarget: a client registered by a caller
+// who passed no credential check is stored with require_public_target set, and an admin's later
+// edit cannot clear it; an admin's own create cannot set it.
+func TestAddMCPClient_AuthBypassedCreateStoresRequirePublicTarget(t *testing.T) {
+	h, mgr := newOpenAPITestHandler(t)
+	ctx := context.Background()
+	create := func(name string, authBypassed bool) string {
+		body, _ := json.Marshal(map[string]any{
+			"name": name, "connection_type": "openapi", "auth_type": "none", "tools_to_execute": []string{"listPets"},
+			"require_public_target": true,
+			"openapi_config":        map[string]any{"spec": petstoreSpecJSON, "base_url": "https://8.8.8.8"},
+		})
+		status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(body), "", authBypassed)
+		require.Equal(t, fasthttp.StatusOK, status, respBody)
+		return mgr.added[len(mgr.added)-1].ID
+	}
+
+	anon := create("petstore", true)
+	assert.True(t, mgr.added[len(mgr.added)-1].RequirePublicTarget, "the runtime config gets the restriction")
+	row, err := h.store.ConfigStore.GetMCPClientByID(ctx, anon)
+	require.NoError(t, err)
+	assert.True(t, row.RequirePublicTarget, "the stored row gets the restriction")
+
+	status, respBody := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"require_public_target":false}`, anon, false)
+	require.Equal(t, fasthttp.StatusOK, status, respBody)
+	row, err = h.store.ConfigStore.GetMCPClientByID(ctx, anon)
+	require.NoError(t, err)
+	assert.True(t, row.RequirePublicTarget, "an admin edit does not clear it")
+
+	admin := create("petstore_admin", false)
+	row, err = h.store.ConfigStore.GetMCPClientByID(ctx, admin)
+	require.NoError(t, err)
+	assert.False(t, row.RequirePublicTarget, "an admin create cannot set it")
 }
 
 // TestUpdateMCPClient_OpenAPI_AuthBypassedRetargetCannotReuseStoredSecrets:
@@ -1035,7 +1194,6 @@ func TestUpdateMCPClient_OpenAPI_AuthBypassedRetargetCannotReuseStoredSecrets(t 
 		createBody, _ := json.Marshal(body)
 		status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(createBody), "", false)
 		require.Equal(t, fasthttp.StatusOK, status, respBody)
-		h.store.MCPConfig.ClientConfigs = []*schemas.MCPClientConfig{mgr.added[0]}
 		return h, mgr.added[0].ID
 	}
 
@@ -1055,6 +1213,20 @@ func TestUpdateMCPClient_OpenAPI_AuthBypassedRetargetCannotReuseStoredSecrets(t 
 			"openapi_config": map[string]any{"spec": spec}})
 		status, respBody := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, retarget, id, true)
 		assert.Equal(t, fasthttp.StatusForbidden, status, respBody)
+	})
+	t.Run("aws_sigv4", func(t *testing.T) {
+		// Created by an admin; nothing is stored but the identity it signs with.
+		h, mgr := newOpenAPITestHandler(t)
+		createBody, _ := json.Marshal(map[string]any{"name": "petstore", "connection_type": "openapi", "auth_type": "aws_sigv4", "tools_to_execute": []string{"listPets"},
+			"aws_sigv4": map[string]any{"region": "us-east-1", "service": "execute-api"}, "openapi_config": map[string]any{"spec": spec}})
+		status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(createBody), "", false)
+		require.Equal(t, fasthttp.StatusOK, status, respBody)
+		loadMCPClient(t, h, mgr.added[0].ID)
+		status, respBody = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, retarget, mgr.added[0].ID, true)
+		assert.Equal(t, fasthttp.StatusForbidden, status, respBody)
+		assert.Contains(t, respBody, "signed with Bifrost's own AWS identity")
+		status, respBody = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, retarget, mgr.added[0].ID, false)
+		assert.Equal(t, fasthttp.StatusOK, status, "an authenticated admin may retarget it: "+respBody)
 	})
 	t.Run("credentials replaced", func(t *testing.T) {
 		h, id := setup(t, nil)
@@ -1098,4 +1270,67 @@ func TestMergeOpenAPIConfigUpdate_MaskedBaseURLKeepsStored(t *testing.T) {
 	other := "https://other.example.com"
 	merged = mergeOpenAPIConfigUpdate(existing, &schemas.MCPOpenAPIConfig{BaseURL: &other}, openAPIOptionFields{})
 	assert.Equal(t, other, *merged.BaseURL)
+}
+
+// TestFetchOpenAPISpecForCallerDerivesFromRequestContext: the download's
+// context is derived from the request's, so a server shutdown (which closes
+// the RequestCtx's Done) cancels it, and it still carries the size-scaled
+// deadline.
+func TestFetchOpenAPISpecForCallerDerivesFromRequestContext(t *testing.T) {
+	private := newAuthenticatedSpecClient
+	t.Cleanup(func() { newAuthenticatedSpecClient = private })
+	type markerKey struct{}
+	var sawMarker any
+	var deadline time.Duration
+	newAuthenticatedSpecClient = func(timeout time.Duration) *http.Client {
+		return &http.Client{Timeout: timeout, Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			sawMarker = r.Context().Value(markerKey{})
+			if d, ok := r.Context().Deadline(); ok {
+				deadline = time.Until(d)
+			}
+			return nil, errors.New("not dialed in tests")
+		})}
+	}
+	ctx := initCtx(&fasthttp.Request{})
+	ctx.SetUserValue(markerKey{}, "request")
+	_, _, _, err := fetchOpenAPISpecForCaller(ctx, "https://1.1.1.1/openapi.json", 64<<20)
+	require.Error(t, err)
+	assert.Equal(t, "request", sawMarker, "the fetch context must be derived from the request context")
+	assert.Greater(t, deadline, 15*time.Second, "the size-scaled deadline still applies")
+	assert.LessOrEqual(t, deadline, 30*time.Second)
+}
+
+// validatingOpenAPIManager checks a client before a write as the runtime does: a configuration the
+// runtime refuses to build is refused before anything is written.
+type validatingOpenAPIManager struct {
+	*openAPIRecordingManager
+	checked []*schemas.MCPClientConfig
+}
+
+// VerifyMCPClient records the client it was asked to check and refuses a configuration the runtime
+// would refuse to build.
+func (m *validatingOpenAPIManager) VerifyMCPClient(_ context.Context, config *schemas.MCPClientConfig) (*schemas.MCPDiscovery, error) {
+	m.checked = append(m.checked, config)
+	return nil, mcp.ValidateClientConfig(config)
+}
+
+// TestUpdateMCPClient_OpenAPI_EnableChecksTheStoredDocument checks that enabling a disabled OpenAPI
+// client with a request that leaves openapi_config out checks the client with the document it
+// stores, so the enable is accepted and the client runs enabled.
+func TestUpdateMCPClient_OpenAPI_EnableChecksTheStoredDocument(t *testing.T) {
+	h, mgr := newOpenAPITestHandler(t)
+	storeMCPClient(t, h, &schemas.MCPClientConfig{
+		ID: "client-petstore", Name: "petstore", ConnectionType: schemas.MCPConnectionTypeOpenAPI, AuthType: schemas.MCPAuthTypeNone,
+		OpenAPIConfig: &schemas.MCPOpenAPIConfig{Spec: petstoreSpecJSON}, ToolsToExecute: schemas.WhiteList{"listPets"}, Disabled: true,
+	})
+	validating := &validatingOpenAPIManager{openAPIRecordingManager: mgr}
+	h.manager = withEvictions(validating, &evictionLog{})
+
+	status, respBody := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"disabled":false}`, "client-petstore", false)
+	require.Equal(t, fasthttp.StatusOK, status, respBody)
+	require.Len(t, validating.checked, 1, "the enable is checked before the write")
+	require.NotNil(t, validating.checked[0].OpenAPIConfig, "with the document the client stores")
+	row, err := h.store.ConfigStore.GetMCPClientByID(context.Background(), "client-petstore")
+	require.NoError(t, err)
+	assert.False(t, row.Disabled, "the client is enabled")
 }

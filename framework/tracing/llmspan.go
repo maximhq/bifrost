@@ -207,7 +207,7 @@ func PopulateErrorAttributes(err *schemas.BifrostError) map[string]any {
 	return attrs
 }
 
-// PopulateContextAttributes extracts context-related attributes (virtual keys, retries, routing rules, etc.)
+// PopulateContextAttributes extracts context-related attributes (virtual keys, retries, model routers, etc.)
 //
 // Deprecated: has no callers. Superseded by the span-based context enrichment in
 // core (applyContextSpanAttributes), which writes the same dimensions straight
@@ -216,7 +216,7 @@ func PopulateContextAttributes(
 	attrs map[string]any,
 	virtualKeyID, virtualKeyName string,
 	selectedKeyID, selectedKeyName string,
-	routingRuleID, routingRuleName string,
+	modelRouterID, modelRouterName string,
 	teamID, teamName string,
 	customerID, customerName string,
 	businessUnitID, businessUnitName string,
@@ -232,9 +232,9 @@ func PopulateContextAttributes(
 		attrs[schemas.AttrBifrostSelectedKeyID] = selectedKeyID
 		attrs[schemas.AttrBifrostSelectedKeyName] = selectedKeyName
 	}
-	if routingRuleID != "" {
-		attrs[schemas.AttrBifrostRoutingRuleID] = routingRuleID
-		attrs[schemas.AttrBifrostRoutingRuleName] = routingRuleName
+	if modelRouterID != "" {
+		attrs[schemas.AttrBifrostModelRouterID] = modelRouterID
+		attrs[schemas.AttrBifrostModelRouterName] = modelRouterName
 	}
 	if teamID != "" {
 		attrs[schemas.AttrBifrostTeamID] = teamID
@@ -1254,7 +1254,13 @@ func PopulateFileUploadRequestAttributes(req *schemas.BifrostFileUploadRequest, 
 	if req.Purpose != "" {
 		attrs[schemas.AttrFilePurpose] = string(req.Purpose)
 	}
-	if len(req.File) > 0 {
+	// FileSource is uploaded instead of File when both are set, so its size is the upload's; an
+	// unknown source size is not reported rather than reporting File's length.
+	if req.FileSource != nil {
+		if size := req.FileSource.Size(); size >= 0 {
+			attrs[schemas.AttrFileBytes] = int(size)
+		}
+	} else if len(req.File) > 0 {
 		attrs[schemas.AttrFileBytes] = len(req.File)
 	}
 	// ExtraParams

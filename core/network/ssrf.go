@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -12,6 +13,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/net/idna"
 )
 
 // cgnat is the RFC 6598 Carrier-Grade NAT shared address space (100.64.0.0/10).
@@ -129,7 +133,8 @@ func embeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
 		return netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}), true
 	case b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b:
 		// NAT64 well-known 64:ff9b::/96 -> IPv4 in the low 32 bits (bytes 12..15).
-		if b[4] == 0x00 && b[5] == 0x00 {
+		// The whole /96 must match: 64:ff9b:0:1:: is an ordinary address.
+		if b[4]|b[5]|b[6]|b[7]|b[8]|b[9]|b[10]|b[11] == 0 {
 			return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
 		}
 		// NAT64 local-use 64:ff9b:1::/48 -> per RFC 6052 the IPv4 occupies
@@ -376,8 +381,8 @@ func isValidHostnameLiteral(s string) bool {
 // endpoints are refused; everything else, loopback and private ranges
 // included, is permitted. IPv6 forms that embed an IPv4 address (IPv4-mapped,
 // 6to4, NAT64) are judged by the embedded IPv4 as well, as IsPublicIP does,
-// so a blocked endpoint cannot be reached through a transition
-// representation.
+// so a blocked address (unspecified, link-local, metadata) cannot be reached
+// through a transition representation, whatever an allowlist permits.
 func checkPrivateNetworkPolicy(ip net.IP, host string) error {
 	if ip.IsUnspecified() {
 		return fmt.Errorf("blocked connection to unspecified address %s (host %s)", ip, host)
@@ -392,6 +397,9 @@ func checkPrivateNetworkPolicy(ip net.IP, host string) error {
 	addr = addr.Unmap()
 	if embedded, ok := embeddedIPv4(addr); ok {
 		addr = embedded
+		if addr.IsUnspecified() {
+			return fmt.Errorf("blocked connection to unspecified address %s (host %s)", ip, host)
+		}
 		if addr.IsLinkLocalUnicast() {
 			return fmt.Errorf("blocked connection to link-local address %s (host %s)", ip, host)
 		}
@@ -819,9 +827,15 @@ func guardedProxySelectorWith(next func(*http.Request) (*url.URL, error), checkI
 // nothing may reach the proxy unvetted); true leaves the name to the proxy,
 // which resolves it on its own side (the private-network proxied path, where a
 // proxy-only DNS deployment is the documented reason local resolution fails).
+// An internationalized hostname is looked up and checked in its ASCII form,
+// the name net/http sends to the proxy; one with no valid ASCII form is refused.
 func vetGuardedDestination(ctx context.Context, host string, deferUnresolved bool, resolver ipLookuper, checkIP func(ip net.IP, host string) error) error {
 	if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
 		return checkIP(ip, host)
+	}
+	host, err := asciiHostname(host)
+	if err != nil {
+		return err
 	}
 	ips, err := resolver.LookupIP(ctx, "ip", host)
 	if err != nil {
@@ -836,6 +850,34 @@ func vetGuardedDestination(ctx context.Context, host string, deferUnresolved boo
 		}
 	}
 	return nil
+}
+
+// IsTemporaryLookupFailure reports whether err, from a destination check, is a
+// lookup that ran out of time or failed temporarily, as opposed to a refusal by
+// policy or a name that does not exist: a retry may succeed, and editing the
+// request cannot fix it.
+func IsTemporaryLookupFailure(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	return errors.As(err, &dnsErr) && !dnsErr.IsNotFound && (dnsErr.IsTimeout || dnsErr.IsTemporary)
+}
+
+// asciiHostname returns host in the ASCII form net/http puts on the wire (the
+// IDNA lookup profile), host itself when it is already ASCII, so the common case
+// allocates nothing.
+func asciiHostname(host string) (string, error) {
+	for i := 0; i < len(host); i++ {
+		if host[i] >= utf8.RuneSelf {
+			ascii, err := idna.Lookup.ToASCII(host)
+			if err != nil {
+				return "", fmt.Errorf("invalid host name %q: %w", host, err)
+			}
+			return ascii, nil
+		}
+	}
+	return host, nil
 }
 
 // CheckProxiedDestination applies the dial-time destination policy to a
@@ -861,6 +903,18 @@ func CheckProxiedDestination(ctx context.Context, host string, strict bool, reso
 		}
 	}
 	return vetGuardedDestination(ctx, host, !strict, resolver, checkIP)
+}
+
+// CheckAllowlistedProxiedDestination is CheckProxiedDestination for the
+// AllowlistedPrivateDialContext policy: an IP literal, and every address a hostname
+// resolves to, must be public, or permitted by allow (by hostname or address) and
+// outside the link-local, metadata and unspecified ranges. A hostname the resolver
+// cannot answer, a lookup that ends with ctx included, is left to the proxy, as the
+// private-network policy does.
+func CheckAllowlistedProxiedDestination(ctx context.Context, host string, resolver IPLookuper, allow *Allowlist) error {
+	return vetGuardedDestination(ctx, host, true, resolver, func(ip net.IP, host string) error {
+		return checkAllowlistedPrivatePolicy(ip, host, allow)
+	})
 }
 
 // ProxyAwareTransport routes each request, by that request's own proxy

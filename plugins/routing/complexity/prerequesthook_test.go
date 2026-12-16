@@ -3,6 +3,7 @@ package complexity_test
 import (
 	"context"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,7 +13,6 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
-	"github.com/maximhq/bifrost/framework/kvstore"
 	"github.com/maximhq/bifrost/plugins/routing"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/plugins/routing/rules"
@@ -22,44 +22,72 @@ func chatString(text string) *schemas.ChatMessageContent {
 	return &schemas.ChatMessageContent{ContentStr: &text}
 }
 
-// newComplexityRuleFixture builds a routing plugin whose store carries one
-// rule that fires only when a complexity tier was published.
-func newComplexityRuleFixture(t *testing.T) *routing.RoutingPlugin {
-	return newComplexityRuleFixtureWithConfig(t, nil)
+// tierRouterID is the classifier router the classifier tests route through.
+const tierRouterID = "tier-router"
+
+// tierRouterTargets remembers where each fixture's router sends its tiers.
+var tierRouterTargets sync.Map // *routing.RoutingPlugin -> []configstoreTables.TableModelRouterTarget
+
+// newTierRouterFixture builds a routing plugin with one classifier router that takes every
+// request and sends any tier to openai/gpt-4o-mini.
+func newTierRouterFixture(t *testing.T) *routing.RoutingPlugin {
+	return newTierRouterFixtureWithConfig(t, nil)
 }
 
-func newComplexityRuleFixtureWithConfig(t *testing.T, config *routing.Config) *routing.RoutingPlugin {
+// newTierRouterFixtureWithConfig is newTierRouterFixture with a plugin config.
+func newTierRouterFixtureWithConfig(t *testing.T, config *routing.Config) *routing.RoutingPlugin {
+	return newTierRouterPlugin(t, config,
+		tierTarget(complexity.TierSimple, "openai", "gpt-4o-mini"),
+		tierTarget(complexity.TierMedium, "openai", "gpt-4o-mini"),
+		tierTarget(complexity.TierComplex, "openai", "gpt-4o-mini"),
+	)
+}
+
+// newTierRouterPlugin builds a routing plugin with one classifier router that takes every request
+// and sends each tier to its target. A request that gets no tier, or a tier with no target, goes
+// on unrouted. The router starts with the default settings, which classify nothing;
+// reloadTierRouter gives it a test's settings.
+func newTierRouterPlugin(t *testing.T, config *routing.Config, targets ...configstoreTables.TableModelRouterTarget) *routing.RoutingPlugin {
 	t.Helper()
 	logger := rules.NewMockLogger()
-	provider := "openai"
-	model := "gpt-4o-mini"
-
-	ruleStore, err := rules.NewLocalStore(context.Background(), logger, nil)
+	store, err := rules.NewTestStores(context.Background(), t.TempDir(), logger)
 	require.NoError(t, err)
-	require.NoError(t, ruleStore.UpsertRule(context.Background(), &configstoreTables.TableRoutingRule{
-		ID:            "rule-1",
-		Name:          "Complexity Available",
-		CelExpression: `complexity_tier != ""`,
-		Targets: []configstoreTables.TableRoutingTarget{
-			{Provider: &provider, Model: &model, Weight: 1.0},
-		},
-		Enabled:  schemas.Ptr(true),
-		Scope:    "global",
-		Priority: 0,
-	}))
-
-	plugin, err := routing.InitFromStore(context.Background(), config, logger, nil, ruleStore, routing.NewMockGovernance())
+	t.Cleanup(store.Close)
+	plugin, err := routing.Init(context.Background(), config, logger, nil, store.Live(), routing.NewMockGovernance())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
+	testRuleStores.Store(plugin, store)
+	t.Cleanup(func() { testRuleStores.Delete(plugin) })
+	tierRouterTargets.Store(plugin, targets)
+	t.Cleanup(func() { tierRouterTargets.Delete(plugin) })
+	require.NoError(t, reloadTierRouter(plugin, nil))
 	return plugin
 }
 
-func newSessionComplexityRuleFixture(t *testing.T) *routing.RoutingPlugin {
+// reloadTierRouter saves the fixture's router with the given classifier settings, the defaults
+// when nil, and serves it, as saving a router's configuration does.
+func reloadTierRouter(plugin *routing.RoutingPlugin, config *complexity.AnalyzerConfig) error {
+	settings := complexity.DefaultAnalyzerConfig()
+	if config != nil {
+		settings = *config
+	}
+	router := configstore.ModelRouter{ID: tierRouterID, Name: "Tier router", ComplexityAnalyzerConfig: settings, Routing: passingOn(globalRouting(0, ""))}
+	if targets, ok := tierRouterTargets.Load(plugin); ok {
+		router.Targets = targets.([]configstoreTables.TableModelRouterTarget)
+	}
+	return reloadRouter(plugin, &router)
+}
+
+// tierRouterSemanticStatus is the readiness of the fixture router's semantic classifier.
+func tierRouterSemanticStatus(plugin *routing.RoutingPlugin) complexity.SemanticStatusInfo {
+	status, _ := plugin.ModelRouterSemanticStatus(tierRouterID)
+	return status
+}
+
+// newSessionTierRouterFixture is newTierRouterFixture with a session store.
+func newSessionTierRouterFixture(t *testing.T) *routing.RoutingPlugin {
 	t.Helper()
-	store, err := kvstore.New(kvstore.Config{CleanupInterval: time.Hour})
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	return newComplexityRuleFixtureWithConfig(t, &routing.Config{KVStore: store})
+	return newTierRouterFixtureWithConfig(t, newTestKVStore(t))
 }
 
 func chatRequest(text string) *schemas.BifrostRequest {
@@ -83,18 +111,17 @@ func chatRequest(text string) *schemas.BifrostRequest {
 // lists but no embedding model publishes no tier at all rather than quietly
 // scoring those phrases as literal keywords.
 func TestPreRequestHook_ComplexitySkippedWithoutEmbeddingModel(t *testing.T) {
-	plugin := newComplexityRuleFixture(t)
+	plugin := newTierRouterFixture(t)
 
 	req := chatRequest("What is a vector database?")
 	bfCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	require.NoError(t, plugin.PreRequestHook(bfCtx, req))
 
 	// No embedding model is configured, so there is no mechanism left to
-	// classify with: the rule's complexity_tier reference cannot match, the
-	// routing-rule engine never fires, and the request keeps the model it
-	// arrived with.
+	// classify with: the router gets no tier, passes the request on, and the
+	// request keeps the model it arrived with.
 	engines, _ := bfCtx.Value(schemas.BifrostContextKeyRoutingEnginesUsed).([]string)
-	require.NotContains(t, engines, schemas.RoutingEngineRoutingRule)
+	require.NotContains(t, engines, schemas.RoutingEngineModelRouter)
 
 	providerOut, modelOut, _ := req.GetRequestFields()
 	require.Equal(t, schemas.OpenAI, providerOut)
@@ -146,7 +173,7 @@ func sessionAnalyzerConfig() *complexity.AnalyzerConfig {
 func waitForSemanticClassifier(t *testing.T, plugin *routing.RoutingPlugin) {
 	t.Helper()
 	require.Eventually(t, func() bool {
-		return plugin.ComplexitySemanticStatus().State == complexity.SemanticStatusReady
+		return tierRouterSemanticStatus(plugin).State == complexity.SemanticStatusReady
 	}, 5*time.Second, 10*time.Millisecond, "semantic warmup should become ready")
 }
 
@@ -180,11 +207,11 @@ func testEmbeddingExecutor(_ *schemas.BifrostContext, req *schemas.BifrostEmbedd
 // TestPreRequestHook_SemanticComplexityPublishesTierAndRoutes runs the full
 // path: exemplar warmup through the embedded store, nearest-neighbour
 // classification of the request, tier/mechanism/score publication, and the
-// complexity_tier rule firing on the published tier.
+// router routing on the published tier.
 func TestPreRequestHook_SemanticComplexityPublishesTierAndRoutes(t *testing.T) {
-	plugin := newComplexityRuleFixture(t)
+	plugin := newTierRouterFixture(t)
 	plugin.SetEmbeddingRequestExecutor(testEmbeddingExecutor)
-	plugin.ReloadComplexityAnalyzerConfig(&complexity.AnalyzerConfig{
+	reloadTierRouter(plugin, &complexity.AnalyzerConfig{
 		Keywords: configstore.ComplexityEditableKeywordConfig{
 			SimpleKeywords:  []string{"a casual greeting"},
 			MediumKeywords:  []string{"an implementation detail question"},
@@ -197,7 +224,7 @@ func TestPreRequestHook_SemanticComplexityPublishesTierAndRoutes(t *testing.T) {
 	})
 
 	require.Eventually(t, func() bool {
-		return plugin.ComplexitySemanticStatus().State == complexity.SemanticStatusReady
+		return tierRouterSemanticStatus(plugin).State == complexity.SemanticStatusReady
 	}, 5*time.Second, 10*time.Millisecond, "semantic warmup should become ready")
 
 	req := chatRequest("hey, quick question")
@@ -213,17 +240,17 @@ func TestPreRequestHook_SemanticComplexityPublishesTierAndRoutes(t *testing.T) {
 	require.True(t, ok, "complexity score should be published")
 	require.Greater(t, score, 0.0)
 
-	// The rule fired on the published tier and rewrote the model.
+	// The router routed on the published tier and rewrote the model.
 	engines, _ := bfCtx.Value(schemas.BifrostContextKeyRoutingEnginesUsed).([]string)
-	require.Contains(t, engines, schemas.RoutingEngineRoutingRule)
+	require.Contains(t, engines, schemas.RoutingEngineModelRouter)
 	_, modelOut, _ := req.GetRequestFields()
 	require.Equal(t, "gpt-4o-mini", modelOut)
 }
 
 func TestPreRequestHook_SessionComplexityOnlyEscalates(t *testing.T) {
-	plugin := newSessionComplexityRuleFixture(t)
+	plugin := newSessionTierRouterFixture(t)
 	plugin.SetEmbeddingRequestExecutor(testEmbeddingExecutor)
-	require.NoError(t, plugin.ReloadComplexityAnalyzerConfig(sessionAnalyzerConfig()))
+	require.NoError(t, reloadTierRouter(plugin, sessionAnalyzerConfig()))
 	waitForSemanticClassifier(t, plugin)
 
 	tests := []struct {
@@ -295,9 +322,9 @@ func TestPreRequestHook_SessionComplexityOnlyEscalates(t *testing.T) {
 }
 
 func TestPreRequestHook_SessionComplexityIsIsolatedBySessionID(t *testing.T) {
-	plugin := newSessionComplexityRuleFixture(t)
+	plugin := newSessionTierRouterFixture(t)
 	plugin.SetEmbeddingRequestExecutor(testEmbeddingExecutor)
-	require.NoError(t, plugin.ReloadComplexityAnalyzerConfig(sessionAnalyzerConfig()))
+	require.NoError(t, reloadTierRouter(plugin, sessionAnalyzerConfig()))
 	waitForSemanticClassifier(t, plugin)
 
 	complexCtx := complexitySessionContext("session-a")
@@ -311,9 +338,9 @@ func TestPreRequestHook_SessionComplexityIsIsolatedBySessionID(t *testing.T) {
 }
 
 func TestPreRequestHook_SessionModeWithoutIdentityRemainsPerRequest(t *testing.T) {
-	plugin := newSessionComplexityRuleFixture(t)
+	plugin := newSessionTierRouterFixture(t)
 	plugin.SetEmbeddingRequestExecutor(testEmbeddingExecutor)
-	require.NoError(t, plugin.ReloadComplexityAnalyzerConfig(sessionAnalyzerConfig()))
+	require.NoError(t, reloadTierRouter(plugin, sessionAnalyzerConfig()))
 	waitForSemanticClassifier(t, plugin)
 
 	complexCtx := complexitySessionContext("")
@@ -327,13 +354,14 @@ func TestPreRequestHook_SessionModeWithoutIdentityRemainsPerRequest(t *testing.T
 }
 
 func TestPreRequestHook_SessionStoreFailureFallsBackToCurrentClassification(t *testing.T) {
-	store, err := kvstore.New(kvstore.Config{CleanupInterval: time.Hour})
-	require.NoError(t, err)
-	plugin := newComplexityRuleFixtureWithConfig(t, &routing.Config{KVStore: store})
+	routingConfig, sessions := sessionConfigForTest(t)
+	plugin := newTierRouterFixtureWithConfig(t, routingConfig)
 	plugin.SetEmbeddingRequestExecutor(testEmbeddingExecutor)
-	require.NoError(t, plugin.ReloadComplexityAnalyzerConfig(sessionAnalyzerConfig()))
+	require.NoError(t, reloadTierRouter(plugin, sessionAnalyzerConfig()))
 	waitForSemanticClassifier(t, plugin)
-	require.NoError(t, store.Close())
+	require.NoError(t, plugin.PreRequestHook(complexitySessionContext("store-failure"), chatRequest("a simple request")))
+	require.Positive(t, sessions.Len(), "the first request stored session state")
+	corruptSessions(sessions)
 
 	ctx := complexitySessionContext("store-failure")
 	require.NoError(t, plugin.PreRequestHook(ctx, chatRequest("a medium request")))
@@ -342,9 +370,9 @@ func TestPreRequestHook_SessionStoreFailureFallsBackToCurrentClassification(t *t
 }
 
 func TestPreRequestHook_SessionContinuationReusesOrClassifiesRecoveredTask(t *testing.T) {
-	plugin := newSessionComplexityRuleFixture(t)
+	plugin := newSessionTierRouterFixture(t)
 	plugin.SetEmbeddingRequestExecutor(testEmbeddingExecutor)
-	require.NoError(t, plugin.ReloadComplexityAnalyzerConfig(sessionAnalyzerConfig()))
+	require.NoError(t, reloadTierRouter(plugin, sessionAnalyzerConfig()))
 	waitForSemanticClassifier(t, plugin)
 
 	continuationRequest := func() *schemas.BifrostRequest {
@@ -378,50 +406,21 @@ func TestPreRequestHook_SessionContinuationReusesOrClassifiesRecoveredTask(t *te
 	require.Nil(t, continuationCtx.Value(schemas.BifrostContextKeyGovernanceComplexityScore))
 }
 
-// newTieredComplexityRuleFixture gives each tier its own target, so a test can tell from the routed
-// model which tier's rule selected the request.
-func newTieredComplexityRuleFixture(t *testing.T) *routing.RoutingPlugin {
+// newTieredRouterFixture gives each tier its own target, so a test can tell from the routed model
+// which tier the request was routed on.
+func newTieredRouterFixture(t *testing.T) *routing.RoutingPlugin {
 	t.Helper()
-	store, err := kvstore.New(kvstore.Config{CleanupInterval: time.Hour})
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
-
-	logger := rules.NewMockLogger()
-	ruleStore, err := rules.NewLocalStore(context.Background(), logger, nil)
-	require.NoError(t, err)
-	tierTargets := []struct {
-		tier  string
-		model string
-	}{
-		{tier: complexity.TierSimple, model: "tier-simple-model"},
-		{tier: complexity.TierMedium, model: "tier-medium-model"},
-		{tier: complexity.TierComplex, model: "tier-complex-model"},
-	}
-	for priority, target := range tierTargets {
-		provider, model := "openai", target.model
-		require.NoError(t, ruleStore.UpsertRule(context.Background(), &configstoreTables.TableRoutingRule{
-			ID:            "rule-" + strings.ToLower(target.tier),
-			Name:          "Complexity " + target.tier,
-			CelExpression: `complexity_tier == "` + target.tier + `"`,
-			Targets: []configstoreTables.TableRoutingTarget{
-				{Provider: &provider, Model: &model, Weight: 1.0},
-			},
-			Enabled:  schemas.Ptr(true),
-			Scope:    "global",
-			Priority: priority,
-		}))
-	}
-
-	plugin, err := routing.InitFromStore(context.Background(), &routing.Config{KVStore: store}, logger, nil, ruleStore, routing.NewMockGovernance())
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
-	return plugin
+	return newTierRouterPlugin(t, newTestKVStore(t),
+		tierTarget(complexity.TierSimple, "openai", "tier-simple-model"),
+		tierTarget(complexity.TierMedium, "openai", "tier-medium-model"),
+		tierTarget(complexity.TierComplex, "openai", "tier-complex-model"),
+	)
 }
 
 func TestPreRequestHook_SubagentComplexityIsClassifiedIndependently(t *testing.T) {
-	plugin := newTieredComplexityRuleFixture(t)
+	plugin := newTieredRouterFixture(t)
 	plugin.SetEmbeddingRequestExecutor(testEmbeddingExecutor)
-	require.NoError(t, plugin.ReloadComplexityAnalyzerConfig(sessionAnalyzerConfig()))
+	require.NoError(t, reloadTierRouter(plugin, sessionAnalyzerConfig()))
 	waitForSemanticClassifier(t, plugin)
 
 	// Every request shares one session id, as harness subagents share their parent's.
@@ -455,11 +454,11 @@ func TestPreRequestHook_SubagentComplexityIsClassifiedIndependently(t *testing.T
 }
 
 func TestPreRequestHook_ToolContinuationReusesTurnTierWithoutSessionRouting(t *testing.T) {
-	plugin := newSessionComplexityRuleFixture(t)
+	plugin := newSessionTierRouterFixture(t)
 	plugin.SetEmbeddingRequestExecutor(testEmbeddingExecutor)
 	config := sessionAnalyzerConfig()
 	config.Session = nil
-	require.NoError(t, plugin.ReloadComplexityAnalyzerConfig(config))
+	require.NoError(t, reloadTierRouter(plugin, config))
 	waitForSemanticClassifier(t, plugin)
 
 	turnCtx := complexitySessionContext("turn-session")
@@ -495,14 +494,156 @@ func TestPreRequestHook_ToolContinuationReusesTurnTierWithoutSessionRouting(t *t
 	}
 }
 
+// claudeCodeContext is the context of a request in a Claude Code session: Claude Code's request
+// class and, for an agent it spawned, the agent id.
+func claudeCodeContext(sessionID, requestClass, agentID string) *schemas.BifrostContext {
+	ctx := complexitySessionContext(sessionID)
+	headers := map[string]string{"x-claude-code-request-class": requestClass}
+	if agentID != "" {
+		headers["x-claude-code-agent-id"] = agentID
+	}
+	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, headers)
+	return ctx
+}
+
+// withTools gives a chat request a function tool, as a request built on the conversation's
+// prompt carries the conversation's tools.
+func withTools(req *schemas.BifrostRequest) *schemas.BifrostRequest {
+	req.ChatRequest.Params = &schemas.ChatParameters{Tools: []schemas.ChatTool{
+		{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "read_file"}},
+	}}
+	return req
+}
+
+// claudeCodeStep is one request of a Claude Code session and the tier and model it must get.
+type claudeCodeStep struct {
+	label        string
+	requestClass string
+	agentID      string
+	req          *schemas.BifrostRequest
+	wantTier     string
+	wantModel    string
+	// wantLog, when set, is a routing log line the request must write.
+	wantLog string
+}
+
+// runClaudeCodeSteps sends the steps in order in one session and serves each one, so whatever a
+// served request keeps for its turn is in place before the next step.
+func runClaudeCodeSteps(t *testing.T, plugin *routing.RoutingPlugin, sessionID string, steps []claudeCodeStep) {
+	t.Helper()
+	for _, step := range steps {
+		ctx := claudeCodeContext(sessionID, step.requestClass, step.agentID)
+		require.NoError(t, plugin.PreRequestHook(ctx, step.req), step.label)
+		require.Equal(t, step.wantTier, ctx.Value(schemas.BifrostContextKeyGovernanceComplexityTier), step.label)
+		require.Equal(t, step.wantModel, routedModel(step.req), step.label)
+		if step.wantLog != "" {
+			require.Contains(t, routingLogs(ctx), step.wantLog, step.label)
+		}
+		_, _, err := plugin.PostLLMHook(ctx, servedChatResponse(), nil)
+		require.NoError(t, err, step.label)
+	}
+}
+
+// tieredSessionPlugin is the tiered fixture with the semantic classifier ready, with
+// session-aware routing on or off.
+func tieredSessionPlugin(t *testing.T, sessionRouting bool) *routing.RoutingPlugin {
+	t.Helper()
+	plugin := newTieredRouterFixture(t)
+	plugin.SetEmbeddingRequestExecutor(testEmbeddingExecutor)
+	config := sessionAnalyzerConfig()
+	if !sessionRouting {
+		config.Session = nil
+	}
+	require.NoError(t, reloadTierRouter(plugin, config))
+	waitForSemanticClassifier(t, plugin)
+	return plugin
+}
+
+const (
+	standaloneSideRequestLog = "Complexity classified a side request on its own, outside the conversation's tier state: request_class=auxiliary"
+	forkedSideRequestLog     = "Complexity followed the conversation's tier for a side request that shares its prompt: tier=MEDIUM request_class="
+)
+
+func TestPreRequestHook_ClaudeCodeStandaloneSideRequestKeepsTheTurnTier(t *testing.T) {
+	plugin := tieredSessionPlugin(t, false)
+	runClaudeCodeSteps(t, plugin, "standalone-turn", []claudeCodeStep{
+		{label: "a MEDIUM turn", requestClass: "main", req: withTools(chatRequest("a medium request")),
+			wantTier: complexity.TierMedium, wantModel: "tier-medium-model"},
+		{label: "a side request with its own prompt is classified on its own", requestClass: "auxiliary", req: chatRequest("a simple request"),
+			wantTier: complexity.TierSimple, wantModel: "tier-simple-model"},
+		{label: "the turn's tool continuation stays on the turn's tier", requestClass: "main", req: withTools(toolContinuationRequest("a medium request")),
+			wantTier: complexity.TierMedium, wantModel: "tier-medium-model", wantLog: "Complexity reused this turn's tier: tier=MEDIUM reason=tool-continuation"},
+	})
+}
+
+func TestPreRequestHook_ClaudeCodeForkedSideRequestsFollowTheTurnTier(t *testing.T) {
+	plugin := tieredSessionPlugin(t, false)
+	runClaudeCodeSteps(t, plugin, "forked-turn", []claudeCodeStep{
+		{label: "a MEDIUM turn", requestClass: "main", req: withTools(chatRequest("a medium request")),
+			wantTier: complexity.TierMedium, wantModel: "tier-medium-model"},
+		{label: "a side request on the conversation's prompt follows the turn", requestClass: "auxiliary", req: withTools(chatRequest("a simple request")),
+			wantTier: complexity.TierMedium, wantModel: "tier-medium-model", wantLog: forkedSideRequestLog + "auxiliary"},
+		{label: "a compaction follows the turn", requestClass: "compaction", req: withTools(chatRequest("a complex request")),
+			wantTier: complexity.TierMedium, wantModel: "tier-medium-model", wantLog: forkedSideRequestLog + "compaction"},
+		{label: "the turn's tool continuation stays on the turn's tier", requestClass: "main", req: withTools(toolContinuationRequest("a medium request")),
+			wantTier: complexity.TierMedium, wantModel: "tier-medium-model"},
+	})
+}
+
+func TestPreRequestHook_ClaudeCodeSideRequestsLeaveTheSessionTier(t *testing.T) {
+	plugin := tieredSessionPlugin(t, true)
+	runClaudeCodeSteps(t, plugin, "side-session", []claudeCodeStep{
+		{label: "the session starts MEDIUM", requestClass: "main", req: withTools(chatRequest("a medium request")),
+			wantTier: complexity.TierMedium, wantModel: "tier-medium-model"},
+		{label: "a standalone side request is not held at the session's tier", requestClass: "auxiliary", req: chatRequest("a simple request"),
+			wantTier: complexity.TierSimple, wantModel: "tier-simple-model", wantLog: standaloneSideRequestLog},
+		{label: "a standalone side request does not raise the session", requestClass: "auxiliary", req: chatRequest("a complex request"),
+			wantTier: complexity.TierComplex, wantModel: "tier-complex-model"},
+		{label: "a forked side request follows the session without raising it", requestClass: "auxiliary", req: withTools(chatRequest("a complex request")),
+			wantTier: complexity.TierMedium, wantModel: "tier-medium-model", wantLog: forkedSideRequestLog + "auxiliary"},
+		{label: "a compaction follows the session", requestClass: "compaction", req: withTools(chatRequest("a simple request")),
+			wantTier: complexity.TierMedium, wantModel: "tier-medium-model"},
+		{label: "the session is still MEDIUM", requestClass: "main", req: withTools(chatRequest("a simple request")),
+			wantTier: complexity.TierMedium, wantModel: "tier-medium-model"},
+	})
+}
+
+func TestPreRequestHook_ClaudeCodeStandaloneSideRequestSkipsTheComplexCeiling(t *testing.T) {
+	plugin := tieredSessionPlugin(t, true)
+	runClaudeCodeSteps(t, plugin, "side-ceiling", []claudeCodeStep{
+		{label: "the session reaches COMPLEX", requestClass: "main", req: withTools(chatRequest("a complex request")),
+			wantTier: complexity.TierComplex, wantModel: "tier-complex-model"},
+		{label: "a standalone side request is classified on its own", requestClass: "auxiliary", req: chatRequest("a simple request"),
+			wantTier: complexity.TierSimple, wantModel: "tier-simple-model", wantLog: standaloneSideRequestLog},
+		{label: "the session stays COMPLEX", requestClass: "main", req: withTools(chatRequest("a simple request")),
+			wantTier: complexity.TierComplex, wantModel: "tier-complex-model"},
+	})
+}
+
+func TestPreRequestHook_ClaudeCodeSideRequestFollowsTheAgentThatSentIt(t *testing.T) {
+	plugin := tieredSessionPlugin(t, true)
+	runClaudeCodeSteps(t, plugin, "side-agent", []claudeCodeStep{
+		{label: "the main conversation is MEDIUM", requestClass: "main", req: withTools(chatRequest("a medium request")),
+			wantTier: complexity.TierMedium, wantModel: "tier-medium-model"},
+		{label: "a subagent is SIMPLE", requestClass: "subagent", agentID: "agent-a", req: withTools(chatRequest("a simple request")),
+			wantTier: complexity.TierSimple, wantModel: "tier-simple-model"},
+		{label: "the subagent's compaction follows the subagent", requestClass: "compaction", agentID: "agent-a", req: withTools(chatRequest("a complex request")),
+			wantTier: complexity.TierSimple, wantModel: "tier-simple-model"},
+		{label: "the subagent is still SIMPLE", requestClass: "subagent", agentID: "agent-a", req: withTools(chatRequest("a simple request")),
+			wantTier: complexity.TierSimple, wantModel: "tier-simple-model"},
+		{label: "the main conversation is still MEDIUM", requestClass: "main", req: withTools(chatRequest("a simple request")),
+			wantTier: complexity.TierMedium, wantModel: "tier-medium-model"},
+	})
+}
+
 func TestPreRequestHook_ComplexSessionSkipsLaterClassifierCalls(t *testing.T) {
-	plugin := newSessionComplexityRuleFixture(t)
+	plugin := newSessionTierRouterFixture(t)
 	var calls atomic.Int64
 	plugin.SetEmbeddingRequestExecutor(func(ctx *schemas.BifrostContext, req *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
 		calls.Add(1)
 		return testEmbeddingExecutor(ctx, req)
 	})
-	require.NoError(t, plugin.ReloadComplexityAnalyzerConfig(sessionAnalyzerConfig()))
+	require.NoError(t, reloadTierRouter(plugin, sessionAnalyzerConfig()))
 	waitForSemanticClassifier(t, plugin)
 
 	beforeRequest := calls.Load()
@@ -519,7 +660,7 @@ func TestPreRequestHook_ComplexSessionSkipsLaterClassifierCalls(t *testing.T) {
 }
 
 func TestPreRequestHook_SemanticComplexityNotReadyLogsInfo(t *testing.T) {
-	plugin := newComplexityRuleFixture(t)
+	plugin := newTierRouterFixture(t)
 	warmupStarted := make(chan struct{}, 1)
 	releaseWarmup := make(chan struct{})
 	defer close(releaseWarmup)
@@ -532,7 +673,7 @@ func TestPreRequestHook_SemanticComplexityNotReadyLogsInfo(t *testing.T) {
 		<-releaseWarmup
 		return testEmbeddingExecutor(ctx, req)
 	})
-	plugin.ReloadComplexityAnalyzerConfig(&complexity.AnalyzerConfig{
+	reloadTierRouter(plugin, &complexity.AnalyzerConfig{
 		Keywords: configstore.ComplexityEditableKeywordConfig{
 			SimpleKeywords:  []string{"a casual greeting"},
 			MediumKeywords:  []string{"an implementation detail question"},
@@ -570,7 +711,7 @@ func TestPreRequestHook_SemanticComplexityNotReadyLogsInfo(t *testing.T) {
 // that a request type the extractor cannot read records mechanism=skipped
 // instead of silently publishing nothing.
 func TestPreRequestHook_ComplexityUnsupportedInputRecordsSkippedMechanism(t *testing.T) {
-	plugin := newComplexityRuleFixture(t)
+	plugin := newTierRouterFixture(t)
 
 	req := &schemas.BifrostRequest{
 		RequestType: schemas.EmbeddingRequest,
@@ -586,54 +727,4 @@ func TestPreRequestHook_ComplexityUnsupportedInputRecordsSkippedMechanism(t *tes
 	mechanism, ok := bfCtx.Value(schemas.BifrostContextKeyGovernanceComplexityMechanism).(string)
 	require.True(t, ok, "skipped mechanism should be recorded for unsupported input")
 	require.Equal(t, complexity.MechanismSkipped, mechanism)
-}
-
-func TestPreRequestHook_ComplexitySkippedWhenNoRulesReferenceIt(t *testing.T) {
-	logger := rules.NewMockLogger()
-	provider := "openai"
-	model := "gpt-4o-mini"
-
-	ruleStore, err := rules.NewLocalStore(context.Background(), logger, nil)
-	require.NoError(t, err)
-	require.NoError(t, ruleStore.UpsertRule(context.Background(), &configstoreTables.TableRoutingRule{
-		ID:            "rule-1",
-		Name:          "Always match",
-		CelExpression: "true",
-		Targets: []configstoreTables.TableRoutingTarget{
-			{Provider: &provider, Model: &model, Weight: 1.0},
-		},
-		Enabled:  schemas.Ptr(true),
-		Scope:    "global",
-		Priority: 0,
-	}))
-
-	plugin, err := routing.InitFromStore(context.Background(), nil, logger, nil, ruleStore, routing.NewMockGovernance())
-	require.NoError(t, err)
-	defer func() {
-		require.NoError(t, plugin.Cleanup())
-	}()
-
-	req := &schemas.BifrostRequest{
-		RequestType: schemas.ChatCompletionRequest,
-		ChatRequest: &schemas.BifrostChatRequest{
-			Provider: schemas.OpenAI,
-			Model:    "gpt-4o",
-			Input: []schemas.ChatMessage{
-				{
-					Role:    schemas.ChatMessageRoleUser,
-					Content: chatString("Hello"),
-				},
-			},
-		},
-	}
-
-	bfCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	require.NoError(t, plugin.PreRequestHook(bfCtx, req))
-
-	logs := bfCtx.GetRoutingEngineLogs()
-	for _, entry := range logs {
-		if entry.Engine == schemas.RoutingEngineRoutingRule && strings.Contains(entry.Message, "Complexity") {
-			t.Fatalf("expected no complexity logs when no rules reference complexity_tier, got: %s", entry.Message)
-		}
-	}
 }

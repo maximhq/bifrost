@@ -17,11 +17,16 @@
 		"datasheet": "Editor de fichas técnicas",
 		"modelProviders": "Proveedores de modelos",
 		"budgetsLimits": "Presupuestos y límites",
-		"routingRules": "Reglas de enrutamiento",
-		"complexityRouter": "Enrutador por complejidad",
+		"routers": "Enrutadores",
 		"circuitBreaker": "Disyuntor",
 		"pricingOverrides": "Anulaciones de precios",
 		"modelSettings": "Ajustes de modelos",
+		"finops": "FinOps",
+		"finopsOverview": "Resumen",
+		"finopsConnections": "Conexiones",
+		"finopsExplorer": "Explorador de costes",
+		"finopsForecast": "Previsión",
+		"finopsAnomalies": "Anomalías",
 		"mcpGateway": "Servidores MCP",
 		"mcpCatalog": "Catálogo MCP",
 		"mcpLibrary": "Biblioteca MCP",
@@ -66,6 +71,7 @@
 		"caching": "Caché",
 		"security": "Seguridad",
 		"warp": "Warp",
+		"gateways": "Gateways",
 		"proxy": "Proxy",
 		"apiKeys": "Claves API",
 		"performanceTuning": "Ajuste de rendimiento",
@@ -79,9 +85,10 @@
 		"agentSettings": "Ajustes de agentes",
 		"orgChart": "Organigrama",
 		"incidents": "Incidentes",
-		"cluster": "Clúster",
+		"systemHealth": "Estado del sistema",
 		"clusterNodes": "Nodos",
 		"clusterStorage": "Almacenamiento",
+		"inMemoryData": "Datos en memoria",
 		"skills": "Skills",
 		"skillsSettings": "Ajustes de skills"
 	},
@@ -100,11 +107,10 @@
 		"datasheet": "Edita límites, capacidades y precios de modelos",
 		"modelProviders": "Configurar modelos",
 		"budgetsLimits": "Presupuestos y límites de tasa",
-		"routingRules": "Reglas de enrutamiento inteligente",
-		"complexityRouter": "Enrutamiento por nivel de complejidad",
 		"circuitBreaker": "Reserva automática cuando fallan los endpoints principales",
 		"pricingOverrides": "Anulaciones de precios con alcance",
 		"modelSettings": "Configuración de modelos y enrutamiento",
+		"finops": "Gasto en IA de todas las cuentas de proveedores",
 		"mcpGateway": "Configuración MCP",
 		"mcpCatalog": "Catálogo de herramientas MCP",
 		"mcpLibrary": "Instalar servidores MCP seleccionados",
@@ -149,6 +155,7 @@
 		"caching": "Configuración de caché",
 		"security": "Ajustes de seguridad",
 		"warp": "Configuración del agente Warp",
+		"gateways": "Inicio de sesión de clientes de programación",
 		"proxy": "Configuración del proxy",
 		"apiKeys": "Gestión de claves API",
 		"performanceTuning": "Ajustes de rendimiento",
@@ -162,11 +169,12 @@
 		"agentSettings": "Configuración de Agent Gateway",
 		"orgChart": "Presupuestos y uso por unidades de negocio, equipos y usuarios",
 		"guardrailIncidents": "Solicitudes bloqueadas o marcadas por guardrails",
-		"cluster": "Supervisa el clúster de Bifrost",
+		"systemHealth": "Supervisa nodos, almacenamiento y datos en memoria",
 		"clusterNodes": "Estado de los nodos, CPU, memoria y tasa de solicitudes",
 		"clusterStorage": "Bases de datos de configuración y registros, pools y consultas lentas",
+		"inMemoryData": "Entradas y tamaño estimado de lo que cada nodo mantiene en memoria",
 		"clusterIncidents": "Incidentes de memoria, entrega de mensajes y base de datos",
-		"clusterSettings": "Supervisión, retención de muestras y umbral de memoria",
+		"clusterSettings": "Instantáneas, supervisión, retención de muestras y umbral de memoria",
 		"adaptiveRoutingIncidents": "Incidentes del enrutamiento adaptativo",
 		"skills": "Administra skills y los ajustes del marketplace",
 		"skillsSettings": "Configuración del marketplace de skills"
@@ -217,7 +225,6 @@
 			"team": "Crear equipo",
 			"customer": "Crear cliente",
 			"user": "Crear usuario",
-			"routingRule": "Crear regla de enrutamiento",
 			"mcpServer": "Añadir servidor MCP",
 			"modelLimit": "Crear límite de modelo",
 			"webhook": "Crear webhook",
@@ -235,7 +242,8 @@
 			"prompt": "Crear prompt",
 			"promptFolder": "Crear carpeta de prompts",
 			"skill": "Crear skill",
-			"apiKey": "Crear clave de API"
+			"apiKey": "Crear clave de API",
+			"modelRouter": "Crear router"
 		},
 		"toast": {
 			"linkCopied": "Enlace copiado",
@@ -321,6 +329,7 @@
 		"promptRepository": "Repositorio de prompts",
 		"modelProviders": "Proveedores de modelos",
 		"routingTree": "Árbol de enrutamiento",
+		"systemHealthSettings": "Ajustes del estado del sistema",
 		"userProvisioning": "Aprovisionamiento de usuarios"
 	},
 	"error": {
@@ -429,6 +438,10 @@
 			"indexStatusUnavailable": "Estado del índice no disponible",
 			"askAdminTurnOn": "Pide a un administrador que active Warp.",
 			"askAdminSetUp": "Pide a un administrador que configure Warp.",
+			"needsBifrostMCP": "Warp necesita el Bifrost MCP",
+			"needsBifrostMCPHint": "Configura la URL de Bifrost para que Warp pueda leer la configuración de este despliegue.",
+			"setUpBifrostMCP": "Configurar",
+			"askAdminBifrostMCP": "Pide a un administrador que configure el Bifrost MCP para Warp.",
 			"sendsWhenFinished": "Se envía cuando termine esta respuesta",
 			"remove": "Quitar"
 		},
@@ -452,7 +465,15 @@
 			"label": "Pregunta",
 			"skip": "Omitir",
 			"orType": "O escribe tu propia respuesta abajo.",
-			"skipAnswer": "Usa tu mejor criterio e indica qué has supuesto."
+			"skipAnswer": "Usa tu mejor criterio e indica qué has supuesto.",
+			"confirm": {
+				"subtitle": "Warp aplicará este cambio cuando lo confirmes.",
+				"destructiveSubtitle": "Warp aplicará este cambio cuando lo confirmes. Revísalo con cuidado.",
+				"cannotUndo": "Esta acción no se puede deshacer.",
+				"noArguments": "Sin argumentos.",
+				"cancel": "Cancelar",
+				"confirm": "Confirmar"
+			}
 		},
 		"message": {
 			"whatThisCovers": "Qué cubre esto",
@@ -543,10 +564,20 @@
 			}
 		},
 		"errors": {
+			"no_bifrost_mcp": {
+				"summary": "Warp no está configurado en este despliegue.",
+				"cause": "Warp necesita el Bifrost MCP para leer la configuración de este despliegue, y no está cargado.",
+				"suggestions": [
+					"Pide a un administrador que configure la URL de Bifrost en Ajustes del cliente."
+				]
+			},
 			"not_configured": {
 				"summary": "Warp aún no está configurado.",
 				"cause": "No hay proveedor ni modelo definidos, o Warp está desactivado en la configuración.",
-				"suggestions": ["Abre los ajustes de Warp y elige un proveedor y un modelo.", "Asegúrate de que Habilitar Warp esté activado."]
+				"suggestions": [
+					"Abre los ajustes de Warp y elige un proveedor y un modelo.",
+					"Asegúrate de que Habilitar Warp esté activado."
+				]
 			},
 			"max_iterations": {
 				"summary": "Warp no pudo llegar a una respuesta.",
@@ -592,7 +623,10 @@
 			"unknown": {
 				"summary": "Algo salió mal.",
 				"cause": "Warp devolvió un error sin un código reconocido.",
-				"suggestions": ["Vuelve a intentar la pregunta.", "Si sigue ocurriendo, infórmalo con los detalles de abajo."]
+				"suggestions": [
+					"Vuelve a intentar la pregunta.",
+					"Si sigue ocurriendo, infórmalo con los detalles de abajo."
+				]
 			},
 			"access_denied": {
 				"summary": "Tu cuenta no tiene acceso al modelo de Warp.",

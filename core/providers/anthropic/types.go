@@ -121,6 +121,9 @@ const (
 	AnthropicThinkingDisplayUpdatesBetaHeader = "thinking-display-updates-2026-08-18"
 	// AnthropicThinkingDisplayUpdates is the thinking.display value that needs that beta.
 	AnthropicThinkingDisplayUpdates = "updates"
+	// AnthropicThinkingBindingControlsBetaHeader gates thinking.block_binding (and the
+	// response's input_transformations). Without it the field is a 400.
+	AnthropicThinkingBindingControlsBetaHeader = "thinking-binding-controls-2026-08-01"
 
 	// AnthropicComputerUseBetaHeader is required for computer use (version-specific).
 	// computer_20251124 (Opus 4.6, Sonnet 4.6, Opus 4.5) uses the newer beta header.
@@ -155,6 +158,7 @@ const (
 	AnthropicMidConversationOutputConfigBetaHeaderPrefix = "mid-conversation-output-config-"
 	AnthropicInlineToolsBetaHeaderPrefix                 = "inline-tools-"
 	AnthropicThinkingDisplayUpdatesBetaHeaderPrefix      = "thinking-display-updates-"
+	AnthropicThinkingBindingControlsBetaHeaderPrefix     = "thinking-binding-controls-"
 )
 
 // ProviderFeatureSupport defines which Anthropic features a given provider supports.
@@ -224,9 +228,10 @@ type ProviderFeatureSupport struct {
 	ServerSideFallback     bool // native "fallbacks" request field — server-side-fallback-2026-06-01. Claude API only per docs ("not available on Amazon Bedrock, Google Cloud, or Microsoft Foundry").
 	FallbackCredit         bool // fallback_credit_token request field + stop_details credit fields — fallback-credit-2026-06-01. Documented on the Claude API, Amazon Bedrock, Google Cloud and Microsoft Foundry, i.e. the inverse of ServerSideFallback.
 	Safeguards             bool // Opaque Claude auto-mode classifier payloads; supported models require the dangerous-tool-use beta.
-	MidConvToolChanges     bool // tool_addition/tool_removal blocks — mid-conversation-tool-changes-2026-07-01. Native Anthropic surface (Claude API + Bedrock Mantle); Bedrock is Opus 5 only, enforced upstream.
+	MidConvToolChanges     bool // tool_addition/tool_removal blocks — mid-conversation-tool-changes-2026-07-01 (+ inline-tools-2026-09-15). Model gate enforced upstream; Bedrock carries them on InvokeModel only.
 	MidConvOutputConfig    bool // per-message output_config.effort on role:"system" messages — mid-conversation-output-config-2026-07-01. Claude API direct only; model-gated by DefaultSupportsMidConversationOutputConfig.
 	ThinkingDisplayUpdates bool // thinking.display:"updates" — thinking-display-updates-2026-08-18. Surface-level; SupportsThinkingDisplayUpdates adds the per-model gate.
+	ThinkingBinding        bool // thinking.block_binding — thinking-binding-controls-2026-08-01. Claude API, Foundry, Vertex, Bedrock and Bedrock Mantle (verified); stripped elsewhere.
 }
 
 // ProviderFeatures maps each provider to its supported Anthropic features.
@@ -253,6 +258,7 @@ var ProviderFeatures = map[schemas.ModelProvider]ProviderFeatureSupport{
 		MidConvOutputConfig: true, // mid-conversation-output-config-2026-07-01.
 
 		ThinkingDisplayUpdates: true, // thinking-display-updates-2026-08-18.
+		ThinkingBinding:        true, // thinking-binding-controls-2026-08-01.
 	},
 	// Google Vertex AI — cite: A (overview table) and V-platform.
 	// Notably NOT supported: MCP (MCP-excl), Skills/container.skills,
@@ -285,7 +291,9 @@ var ProviderFeatures = map[schemas.ModelProvider]ProviderFeatureSupport{
 		ThinkingDisplayUpdates: true, // thinking-display-updates-2026-08-18 — accepted on Vertex (verified live with the beta forwarded; without it display:"updates" 400s).
 		FastMode:               true, // speed:"fast" GA on Vertex for the models DefaultSupportsFastMode lists (Fable 5.2); global/us/eu locations only, Vertex 400s elsewhere (cite: V-fast)
 		FastModeHeaderless:     true, // V-fast: "No anthropic-beta header is required"
+		MidConvToolChanges:     true, // mid-conversation-tool-changes-2026-07-01 — accepted on rawPredict for Claude 5 (verified live 2026-11-10).
 		Safeguards:             true, // Claude Code auto-mode classifier — Vertex shares Anthropic's native request shape via BuildAnthropicResponsesRequestBody, so this is model-gated the same way as Anthropic direct's own model list (Sonnet 5 / Opus 4.7+ / Fable) via SupportsSafeguards.
+		ThinkingBinding:        true, // thinking-binding-controls-2026-08-01 — accepted on rawPredict (verified live: "error" returns the binding 400, "drop_block" drops only the bound-elsewhere block).
 	},
 	// AWS Bedrock — cite: A + B-header (definitive beta-header list).
 	// Notably NOT supported per docs: MCP, Skills, FilesAPI, WebFetch,
@@ -317,6 +325,8 @@ var ProviderFeatures = map[schemas.ModelProvider]ProviderFeatureSupport{
 		Safeguards:     true, // Claude Code auto-mode classifier, model-gated via SupportsSafeguards (Sonnet 5 / Opus 4.7+ / Fable). Converse has no slot for this undocumented Anthropic-native field, so responsesUsesAnthropicInvokePath (bedrock.go) routes a safeguards-bearing request to InvokeModel — same pattern as Compaction/ToolSearch above (#6825) — which reuses this package's builder end to end and this flag applies there.
 
 		ThinkingDisplayUpdates: true, // thinking-display-updates-2026-08-18 — accepted on Converse (verified live, beta in additionalModelRequestFields.anthropic_beta); InvokeModel carries the same body field.
+		MidConvToolChanges:     true, // mid-conversation-tool-changes-2026-07-01 — InvokeModel only; responsesUsesAnthropicInvokePath routes requests carrying the blocks there.
+		ThinkingBinding:        true, // thinking-binding-controls-2026-08-01 — honored on InvokeModel and Converse (verified live: "error" returns the binding 400, "drop_block" drops only the bound-elsewhere block; Converse returns no input_transformations).
 	},
 	// Bedrock Mantle — same AWS-hosted Claude models as Bedrock, reached through
 	// the native Anthropic Messages surface (/anthropic/v1/messages) instead of
@@ -361,6 +371,7 @@ var ProviderFeatures = map[schemas.ModelProvider]ProviderFeatureSupport{
 		MidConvToolChanges:     true, // mid-conversation-tool-changes-2026-07-01 — Opus 5 on Bedrock, enforced upstream.
 		ThinkingDisplayUpdates: true, // thinking-display-updates-2026-08-18 — accepted on Mantle (verified live with the beta forwarded).
 		Safeguards:             true,
+		ThinkingBinding:        true, // thinking-binding-controls-2026-08-01 — accepted on Mantle (verified live: "error" returns the binding 400, "drop_block" drops only the bound-elsewhere block).
 	},
 	// Microsoft Azure AI Foundry — cite: A (most features azureAiBeta) +
 	// Az-platform ("supports most of Claude's features"). Excluded per
@@ -382,6 +393,8 @@ var ProviderFeatures = map[schemas.ModelProvider]ProviderFeatureSupport{
 		Safeguards:     true, // Claude Code auto-mode classifier — Azure shares Anthropic's native request shape via BuildAnthropicResponsesRequestBody, model-gated via SupportsSafeguards (Sonnet 5 / Opus 4.7+ / Fable), same as Vertex above.
 
 		ThinkingDisplayUpdates: true, // thinking-display-updates-2026-08-18 — accepted on Foundry (verified live with the beta forwarded).
+		MidConvToolChanges:     true, // mid-conversation-tool-changes-2026-07-01.
+		ThinkingBinding:        true, // thinking-binding-controls-2026-08-01 — accepted on Foundry (verified live with the beta forwarded; the field alone 400s).
 	},
 	schemas.DeepSeek: {
 		WebSearch:              true,
@@ -779,6 +792,14 @@ type AnthropicThinking struct {
 	Type         string  `json:"type"`                    // "enabled", "disabled", "adaptive", or "between_tools"
 	BudgetTokens *int    `json:"budget_tokens,omitempty"` // Only for type "enabled" (not supported on Opus 4.7+)
 	Display      *string `json:"display,omitempty"`       // "summarized" | "omitted" | "updates" (beta) — controls whether thinking content appears in the response (Opus 4.7+)
+
+	BlockBinding *AnthropicThinkingBlockBinding `json:"block_binding,omitempty"` // thinking-binding-controls beta; adaptive/enabled only
+}
+
+// AnthropicThinkingBlockBinding is thinking.block_binding: what the API does with a
+// thinking block whose signature fails the conversation prefix check.
+type AnthropicThinkingBlockBinding struct {
+	PrefixMismatchBehavior *string `json:"prefix_mismatch_behavior,omitempty"` // "error" | "drop_block"; nil = model default
 }
 
 type ContextManagementEditType string
@@ -2092,6 +2113,9 @@ type AnthropicMessageResponse struct {
 	// verdicts (opaque, undocumented shape; the gateway compatibility guide requires
 	// forwarding it unchanged). Present only when the request carried safeguards.
 	SafeguardResults json.RawMessage `json:"safeguard_results,omitempty"`
+	// InputTransformations lists the thinking blocks the API dropped or let through
+	// (thinking-binding-controls-2026-08-01); an empty array means none.
+	InputTransformations *[]schemas.InputTransformation `json:"input_transformations,omitempty"`
 
 	// ExtraFields carries Bifrost's own response metadata (raw_request, raw_response,
 	// routing info, latency) on this route, mirroring the extra_fields member that
@@ -2163,6 +2187,20 @@ const AnthropicUsageIterationTypeFallbackMessage = "fallback_message"
 // AnthropicUsageIterationTypeCompaction marks the usage.iterations entry for the
 // compaction summarization pass when context_management compaction fires.
 const AnthropicUsageIterationTypeCompaction = "compaction"
+
+// anthropicCacheCreationTotal returns the cache-write tokens a usage object bills. cache_creation is
+// the 5m/1h split OF cache_creation_input_tokens, a breakdown and not an addend, so it stands in for
+// the total only when the top-level counter is absent. Every Anthropic usage converter goes through
+// this, so the same usage object bills the same on each route.
+func anthropicCacheCreationTotal(u *AnthropicUsage) int {
+	if u == nil {
+		return 0
+	}
+	if u.CacheCreationInputTokens != 0 {
+		return u.CacheCreationInputTokens
+	}
+	return u.CacheCreation.Ephemeral5mInputTokens + u.CacheCreation.Ephemeral1hInputTokens
+}
 
 // billableAnthropicUsage returns the usage Anthropic actually charges for billing.
 // Top-level input/output/cache fields mirror the reply (message) pass only; the
@@ -2332,6 +2370,7 @@ type AnthropicModel struct {
 	ID             string          `json:"id"`
 	Type           string          `json:"type"`
 	DisplayName    string          `json:"display_name"`
+	Description    string          `json:"description,omitempty"`
 	CreatedAt      time.Time       `json:"created_at"`
 	MaxInputTokens *int            `json:"max_input_tokens,omitempty"`
 	MaxTokens      *int            `json:"max_tokens,omitempty"`

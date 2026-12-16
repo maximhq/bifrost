@@ -323,7 +323,11 @@ export default function WebhooksView() {
 		if (!rotateTarget) return;
 		try {
 			const response = await rotateWebhookEndpointSecret(rotateTarget.id).unwrap();
-			toast.success(t("webhooks.rotated"));
+			if (response.loaded === false) {
+				toast.warning(t("webhooks.rotatedNotLoaded"));
+			} else {
+				toast.success(t("webhooks.rotated"));
+			}
 			setSecretReveal({ endpointName: response.endpoint.name, secret: response.secret });
 		} catch (err) {
 			toast.error(getErrorMessage(err));

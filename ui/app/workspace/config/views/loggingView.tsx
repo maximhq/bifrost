@@ -7,13 +7,15 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { getErrorMessage, useGetCoreConfigQuery, useUpdateCoreConfigMutation } from "@/lib/store";
 import { getRequestTypeLabel, RequestTypes } from "@/lib/constants/logs";
-import { CoreConfig, DefaultCoreConfig } from "@/lib/types/config";
+import { CoreConfig, DefaultCoreConfig, type ObjectStorageTags } from "@/lib/types/config";
 import { parseArrayFromText } from "@/lib/utils/array";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import type { TFunction } from "i18next";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { hasTagErrors, normalizeTags } from "./objectStorageTags.utils";
+import { ObjectStorageTagsSection } from "./objectStorageTagsSection";
 
 // Every known request type, plus any stored value the UI does not know about yet
 // (for example a type set from config.json on a newer server) so it stays selectable.
@@ -59,6 +61,7 @@ export default function LoggingView() {
 			localConfig.log_retention_days !== config.log_retention_days ||
 			localConfig.hide_deleted_virtual_keys_in_filters !== config.hide_deleted_virtual_keys_in_filters ||
 			JSON.stringify(localConfig.logging_headers || []) !== JSON.stringify(config.logging_headers || []) ||
+			normalizeTags(localConfig.object_storage_tags) !== normalizeTags(config.object_storage_tags) ||
 			!sameRequestTypes(localConfig.hidden_request_types, config.hidden_request_types)
 		);
 	}, [config, localConfig]);
@@ -71,6 +74,11 @@ export default function LoggingView() {
 			setNeedsRestart(true);
 		}
 	}, []);
+
+	const handleObjectStorageTagsChange = useCallback((tags: ObjectStorageTags) => {
+		setLocalConfig((prev) => ({ ...prev, object_storage_tags: tags }));
+	}, []);
+	const tagErrors = useMemo(() => hasTagErrors(localConfig.object_storage_tags), [localConfig.object_storage_tags]);
 
 	const handleLoggingHeadersChange = useCallback((value: string) => {
 		setLoggingHeadersText(value);
@@ -89,8 +97,17 @@ export default function LoggingView() {
 			return;
 		}
 
+		if (hasTagErrors(localConfig.object_storage_tags)) {
+			toast.error(t("logging.objectTags.fixErrors"));
+			return;
+		}
+
 		try {
-			await updateCoreConfig({ ...bifrostConfig, client_config: localConfig }).unwrap();
+			// Always send the tags, even when cleared, so a reset to defaults is saved.
+			await updateCoreConfig({
+				...bifrostConfig,
+				client_config: { ...localConfig, object_storage_tags: localConfig.object_storage_tags ?? {} },
+			}).unwrap();
 			toast.success(t("logging.toastSaved"));
 		} catch (error) {
 			toast.error(getErrorMessage(error));
@@ -305,10 +322,18 @@ export default function LoggingView() {
 						/>
 					</div>
 				)}
+
+				<ObjectStorageTagsSection
+					value={localConfig.object_storage_tags}
+					catalog={bifrostConfig?.object_storage_tag_catalog}
+					onChange={handleObjectStorageTagsChange}
+					connected={bifrostConfig?.is_object_storage_connected === true}
+					disabled={!hasSettingsUpdateAccess}
+				/>
 			</div>
 
 			<div className="bg-card sticky bottom-0 flex justify-end py-2">
-				<Button onClick={handleSave} disabled={!hasChanges || isLoading || !hasSettingsUpdateAccess}>
+				<Button onClick={handleSave} disabled={!hasChanges || tagErrors || isLoading || !hasSettingsUpdateAccess}>
 					{isLoading ? t("saving") : t("saveChanges")}
 				</Button>
 			</div>

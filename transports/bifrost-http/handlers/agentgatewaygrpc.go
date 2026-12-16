@@ -23,7 +23,6 @@ import (
 	a2agrpc "github.com/a2aproject/a2a-go/v2/a2agrpc/v1"
 	a2apb "github.com/a2aproject/a2a-go/v2/a2apb/v1"
 	"github.com/google/uuid"
-	"github.com/maximhq/bifrost/core/agent"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/tracing"
 	"github.com/maximhq/bifrost/plugins/governance"
@@ -42,7 +41,7 @@ import (
 // leasing, and forwarding semantics are identical across all three bindings.
 type AgentGatewayGRPCServer struct {
 	a2apb.UnimplementedA2AServiceServer
-	manager          *agent.Manager
+	manager          AgentManager
 	config           *lib.Config
 	validator        AgentGatewayVirtualKeyValidator
 	identityResolver AgentGatewayIdentityResolver
@@ -52,9 +51,9 @@ type AgentGatewayGRPCServer struct {
 }
 
 // NewAgentGatewayGRPCServer wires the dispatcher and its authentication
-// interceptors. Returns nil when a required dependency is missing, matching
-// NewAgentGatewayHandler.
-func NewAgentGatewayGRPCServer(manager *agent.Manager, config *lib.Config, validator AgentGatewayVirtualKeyValidator, baseDomain string, identityResolver AgentGatewayIdentityResolver, tracing *TracingMiddleware) *AgentGatewayGRPCServer {
+// interceptors; manager reaches each agent's request handler. Returns nil when a
+// required dependency is missing, matching NewAgentGatewayHandler.
+func NewAgentGatewayGRPCServer(manager AgentManager, config *lib.Config, validator AgentGatewayVirtualKeyValidator, baseDomain string, identityResolver AgentGatewayIdentityResolver, tracing *TracingMiddleware) *AgentGatewayGRPCServer {
 	if manager == nil || config == nil || baseDomain == "" {
 		return nil
 	}
@@ -273,7 +272,7 @@ func (s *AgentGatewayGRPCServer) delegateFor(ctx context.Context) (a2apb.A2AServ
 	if err != nil {
 		return nil, err
 	}
-	requestHandler, ok := s.manager.A2ARequestHandler(name)
+	requestHandler, ok := s.manager.AgentRequestHandler(name)
 	if !ok {
 		return nil, status.Error(codes.NotFound, "agent not found")
 	}
@@ -312,9 +311,7 @@ func (s *AgentGatewayGRPCServer) authenticate(ctx context.Context) (context.Cont
 	md, _ := metadata.FromIncomingContext(ctx)
 	rawVirtualKey, credentialKey := resolveVirtualKeyFromGRPCMetadata(md)
 
-	s.config.Mu.RLock()
-	enforceAuth := s.config.ClientConfig != nil && s.config.ClientConfig.EnforceAuthOnInference
-	s.config.Mu.RUnlock()
+	enforceAuth := s.config.ClientSettings().EnforceAuthOnInference
 
 	errUnauthenticated := status.Error(codes.Unauthenticated, "authentication required")
 	var userID string
@@ -324,10 +321,10 @@ func (s *AgentGatewayGRPCServer) authenticate(ctx context.Context) (context.Cont
 			return nil, nil, errUnauthenticated
 		}
 		vk, ok := s.validator.GetVirtualKey(ctx, rawVirtualKey)
-		if !ok || vk == nil || !vk.IsActiveValue() {
+		if !ok || vk == nil || !vk.Active {
 			return nil, nil, errUnauthenticated
 		}
-		rawVirtualKey = vk.Value.GetValue()
+		rawVirtualKey = vk.Value
 		acceptedCredential = &schemas.AcceptedBifrostCredential{
 			Header: credentialKey,
 			Value:  firstGRPCMetadataValue(md, credentialKey),

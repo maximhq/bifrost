@@ -113,6 +113,12 @@ _relay-log-filters:
     description: Exact upstream job ID.
     schema:
       type: string
+  unpriced:
+    name: unpriced
+    in: query
+    description: '`true` returns only job rows that ended without a price (a blank cost).'
+    schema:
+      type: boolean
   session_id:
     name: session_id
     in: query
@@ -243,8 +249,13 @@ relays:
     summary: Create relay
     description: |
       Validates and stores a relay, then serves it at `/relay/{name}` immediately. Secrets are written through
-      the config store so vault and encryption hooks apply; the response returns them redacted. A relay that
-      stores but cannot go live (an unparseable CA or proxy) is rolled back and reported as 400.
+      the config store so vault and encryption hooks apply; the response returns them redacted. The endpoint
+      is compiled before the relay is stored, so one that cannot go live (an unparseable CA or proxy) answers
+      400 and stores nothing. A relay that is stored but could not be applied (it could not be loaded, or its
+      endpoint did not compile once stored because the global proxy changed meanwhile) stays stored and
+      answers 500 with error code `saved_not_applied`; it is not served until a later save or a restart
+      builds it. A restart builds the same stored relay, so an endpoint that does not compile keeps failing
+      until the relay or the global proxy is changed.
       Requires the config store; returns 503 when it is disabled.
     tags:
       - Relays
@@ -277,7 +288,7 @@ relays:
             schema:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
       "503":
         $ref: "../../openapi.yaml#/components/responses/ConfigStoreUnavailable"
 
@@ -341,9 +352,10 @@ relay-by-name:
       Replaces the relay's configuration. The body is the whole relay, not a patch. `name` may be omitted or
       must equal the path name - a relay cannot be renamed. A secret sent back in its redacted form keeps the
       stored value, so a client that only ever sees redacted values can save an edit without holding the
-      credential; an `env.` or `vault.` reference is a real change. The new configuration goes live before it
-      is stored; if the save fails the previous configuration is restored. Requires the config store; returns
-      503 when it is disabled.
+      credential; an `env.` or `vault.` reference is a real change. The new configuration is validated and
+      stored first, then served; the previous configuration keeps serving until then, and also when the new
+      one is stored but could not be applied, which answers 500 with error code `saved_not_applied`. Requires
+      the config store; returns 503 when it is disabled.
     tags:
       - Relays
     parameters:
@@ -378,7 +390,7 @@ relay-by-name:
       "404":
         $ref: "../../openapi.yaml#/components/responses/NotFound"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
       "503":
         $ref: "../../openapi.yaml#/components/responses/ConfigStoreUnavailable"
 
@@ -419,7 +431,7 @@ relay-by-name:
       "404":
         $ref: "../../openapi.yaml#/components/responses/NotFound"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
       "503":
         $ref: "../../openapi.yaml#/components/responses/ConfigStoreUnavailable"
 
@@ -670,6 +682,7 @@ relay-logs:
       - $ref: '#/_relay-log-filters/max_cost'
       - $ref: '#/_relay-log-filters/request_id'
       - $ref: '#/_relay-log-filters/job_id'
+      - $ref: '#/_relay-log-filters/unpriced'
       - $ref: '#/_relay-log-filters/session_id'
       - $ref: '#/_relay-log-filters/min_latency'
       - $ref: '#/_relay-log-filters/max_latency'

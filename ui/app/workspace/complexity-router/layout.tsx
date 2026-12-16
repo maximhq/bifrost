@@ -1,16 +1,8 @@
-import { NoPermissionView } from "@/components/noPermissionView";
-import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
-import { createFileRoute } from "@tanstack/react-router";
-import ComplexityRouterPage from "./page";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 
-function RouteComponent() {
-	const hasRoutingRulesAccess = useRbac(RbacResource.RoutingRules, RbacOperation.View);
-	if (!hasRoutingRulesAccess) {
-		return <NoPermissionView entity="complexity router" />;
-	}
-	return <ComplexityRouterPage />;
-}
-
+// Sends old links to the Routers page.
 export const Route = createFileRoute("/workspace/complexity-router")({
-	component: RouteComponent,
+	beforeLoad: () => {
+		throw redirect({ to: "/workspace/model-routers", replace: true });
+	},
 });

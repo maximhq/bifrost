@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -19,12 +20,15 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/queryscope"
 	"github.com/maximhq/bifrost/framework/sidekiq"
 	"github.com/maximhq/bifrost/framework/warp"
 	loggingplugin "github.com/maximhq/bifrost/plugins/logging"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
@@ -86,7 +90,7 @@ func TestGetMCPLogsFilterDataServesScopeDimensions(t *testing.T) {
 	SetLogger(&mockLogger{})
 	fetch := func(t *testing.T, dimensions string) map[string][]loggingplugin.KeyPair {
 		t.Helper()
-		h := &LoggingHandler{logManager: mcpScopeOptionsLogManager{}}
+		h := &LoggingHandler{logManager: mcpScopeOptionsLogManager{}, config: loggingTestConfig(t)}
 		var req fasthttp.Request
 		// A search query bypasses the filter-data cache, which a bare handler lacks.
 		req.SetRequestURI("/api/mcp-logs/filterdata?dimensions=" + dimensions + "&q=a")
@@ -115,7 +119,7 @@ func TestGetMCPLogsFilterDataServesScopeDimensions(t *testing.T) {
 func TestGetMCPLatencyHistogramServesPercentiles(t *testing.T) {
 	SetLogger(&mockLogger{})
 	mgr := &dashboardLogManager{}
-	h := &LoggingHandler{logManager: mgr}
+	h := &LoggingHandler{logManager: mgr, config: loggingTestConfig(t)}
 	var req fasthttp.Request
 	req.SetRequestURI("/api/mcp-logs/histogram/latency?tool_names=calculator&period=24h")
 	ctx := &fasthttp.RequestCtx{}
@@ -134,14 +138,297 @@ func TestGetMCPLatencyHistogramServesPercentiles(t *testing.T) {
 	require.InDelta(t, 29, body.Buckets[0].P95Latency, 1e-9)
 }
 
+// routersMadeFromRules returns a config whose live store holds model routers as the upgrade from
+// routing rules leaves them: eu-azure kept its rule's id, tier-simple took three tier rules, the
+// promo rule was split into promo and promo-2, billing-rule was made from the rule billing whose id
+// a router already had, and support and billing were never rules.
+func routersMadeFromRules(t *testing.T) *lib.Config {
+	t.Helper()
+	ctx := context.Background()
+	config := libtest.Config(t, nil, nil)
+	made := func(rules ...string) *tables.ModelRouterMeta { return &tables.ModelRouterMeta{RoutingRuleIDs: rules} }
+	for _, router := range []configstore.ModelRouter{
+		{ID: "eu-azure", Name: "EU to Azure", Meta: made("eu-azure")},
+		{ID: "tier-simple", Name: "Simple tier", Meta: made("tier-simple", "tier-medium", "tier-complex")},
+		{ID: "promo", Name: "Promo", Meta: made("promo")},
+		{ID: "promo-2", Name: "Promo (2)", Meta: made("promo")},
+		{ID: "billing-rule", Name: "Billing rule", Meta: made("billing")},
+		{ID: "support", Name: "Support desk"},
+		{ID: "billing", Name: "Billing"},
+	} {
+		router.Mode = tables.ModelRouterModeConditional
+		require.NoError(t, config.ConfigStore.CreateModelRouter(ctx, &router))
+		_, ok, err := config.LiveStore.Collections.ModelRouters.Load(ctx, router.ID)
+		require.NoError(t, err)
+		require.True(t, ok)
+	}
+	return config
+}
+
+// serveLogs runs one logging handler route and returns the response, which must be a 200.
+func serveLogs(t *testing.T, uri string, serve func(*fasthttp.RequestCtx), userValues ...string) *fasthttp.RequestCtx {
+	t.Helper()
+	var req fasthttp.Request
+	req.SetRequestURI(uri)
+	rc := &fasthttp.RequestCtx{}
+	rc.Init(&req, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}, nil)
+	for i := 0; i+1 < len(userValues); i += 2 {
+		rc.SetUserValue(userValues[i], userValues[i+1])
+	}
+	serve(rc)
+	require.Equal(t, fasthttp.StatusOK, rc.Response.StatusCode(), string(rc.Response.Body()))
+	return rc
+}
+
+// routerRankingStore uses the real ranking reader for both the API and Warp.
+// Rules carry no router ID, just as they did before migration.
+func routerRankingStore(t *testing.T) (logstore.LogStore, *gorm.DB) {
+	t.Helper()
+	ctx := context.Background()
+	store, err := logstore.NewLogStore(ctx, &logstore.Config{
+		Enabled: true, Type: logstore.LogStoreTypeSQLite,
+		Config: &logstore.SQLiteConfig{Path: t.TempDir() + "/logs.db"},
+	}, &mockLogger{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close(ctx) })
+	return store, store.(interface {
+		ScopedDB(context.Context) *gorm.DB
+	}).ScopedDB(ctx)
+}
+
+func mixedRouterRankings(t *testing.T) logstore.LogStore {
+	t.Helper()
+	store, db := routerRankingStore(t)
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	seed := func(id, name string, legacy bool, count int, cost float64, at time.Time) {
+		var rule, router any
+		if legacy {
+			rule = id
+		} else {
+			router = id
+		}
+		for i := range count {
+			require.NoError(t, db.Exec(`INSERT INTO logs (id,timestamp,created_at,object_type,provider,model,status,routing_rule_id,routing_rule_name,model_router_id,model_router_name,total_tokens,cost)
+   VALUES (?, ?, ?, 'chat_completion', 'openai', 'm', 'success', ?, ?, ?, ?, 10, ?)`,
+				fmt.Sprintf("%s-%d-%d", id, at.Unix(), i), at, at, rule, name, router, name, cost).Error)
+		}
+	}
+	before, now := start.Add(-time.Minute), start.Add(time.Minute)
+	seed("tier-medium", "Medium tier", true, 50, 0, before)
+	seed("tier-simple", "Simple tier", true, 5, 0.2, before)
+	seed("support", "Support (old name)", false, 40, 0, before)
+	seed("tier-medium", "Medium tier", true, 30, 0.1, now)
+	seed("tier-simple", "Simple tier", false, 25, 0.08, now)
+	seed("support", "Support (old name)", false, 50, 0.1, now)
+	seed("old-promo", "Old promo", true, 4, 0, now)
+	return store
+}
+
+// TestRouterFiltersReadLogsFromBeforeRouters pins how a router filter and the router ranking read
+// logs written before model routers replaced routing rules, which name a rule and no router. A
+// rule's rows go with the router that has the rule's id, else the first router made from it. A
+// router asks for those rules too, its own id among them, so the filter finds a rule's rows the
+// logs show under the router; a rule asked for by an old link asks for its router; an id no router takes is matched as a rule too;
+// and a rule's ranking row adds to its router, under the router's current name, with a trend over
+// the router's summed totals.
+func TestRouterFiltersReadLogsFromBeforeRouters(t *testing.T) {
+	SetLogger(&mockLogger{})
+	mgr := &dashboardLogManager{rankingStore: mixedRouterRankings(t)}
+	h := &LoggingHandler{logManager: mgr, config: routersMadeFromRules(t)}
+
+	for _, tc := range []struct {
+		query          string
+		routers, rules []string
+	}{
+		{"model_router_ids=eu-azure", []string{"eu-azure"}, []string{"eu-azure"}},
+		{"model_router_ids=tier-simple", []string{"tier-simple"}, []string{"tier-simple", "tier-medium", "tier-complex"}},
+		// An old link's rule id is read as a router id.
+		{"routing_rule_ids=tier-medium", []string{"tier-medium", "tier-simple"}, []string{"tier-simple", "tier-medium", "tier-complex"}},
+		// A link naming a merged rule as a router.
+		{"model_router_ids=tier-medium", []string{"tier-medium", "tier-simple"}, []string{"tier-simple", "tier-medium", "tier-complex"}},
+		{"model_router_ids=promo", []string{"promo"}, []string{"promo"}},
+		{"model_router_ids=promo-2", []string{"promo-2"}, []string{"promo-2"}},
+		{"model_router_ids=billing", []string{"billing"}, []string{"billing"}},
+		{"model_router_ids=billing-rule", []string{"billing-rule"}, []string{"billing-rule"}},
+		// A router no rule became still finds a rule's rows logged under its id, which the logs
+		// and the ranking show under it.
+		{"model_router_ids=support", []string{"support"}, []string{"support"}},
+		// A rule deleted before the upgrade, or a router deleted since.
+		{"model_router_ids=old-promo", []string{"old-promo"}, []string{"old-promo"}},
+		{"routing_rule_ids=old-promo", []string{"old-promo"}, []string{"old-promo"}},
+	} {
+		serveLogs(t, "/api/logs?"+tc.query, h.getLogs)
+		require.ElementsMatch(t, tc.routers, mgr.lastLLMFilters.ModelRouterIDs, tc.query)
+		require.ElementsMatch(t, tc.rules, mgr.lastLLMFilters.RoutingRuleIDs, tc.query)
+	}
+
+	const rankingURL = "/api/logs/rankings?dimension=model_router&start_time=2026-12-01T00:00:00Z&end_time=2026-12-01T01:00:00Z"
+	rc := serveLogs(t, rankingURL, h.getDimensionRankings)
+	var ranked logstore.DimensionRankingResult
+	require.NoError(t, json.Unmarshal(rc.Response.Body(), &ranked))
+	counts, names := map[string]int64{}, map[string]string{}
+	for _, row := range ranked.Rankings {
+		counts[row.ID], names[row.ID] = row.TotalRequests, row.Name
+	}
+	require.Equal(t, map[string]int64{"tier-simple": 55, "support": 50, "old-promo": 4}, counts, "the merged rule's rows add to its router")
+	require.Equal(t, "tier-simple", ranked.Rankings[0].ID, "ranked by requests after merging")
+	merged := ranked.Rankings[0].Trend
+	require.True(t, merged.HasPreviousPeriod)
+	require.Zero(t, merged.RequestsTrend, "the merged row's trend is over its summed totals: 55 before, 55 now")
+	require.NotNil(t, merged.TokensTrend)
+	require.Zero(t, *merged.TokensTrend, "550 tokens before, 550 now")
+	require.NotNil(t, merged.CostTrend)
+	require.InDelta(t, 400.0, *merged.CostTrend, 1e-9, "the rule was free before: 1 before, 5 now")
+	require.Equal(t, 25.0, ranked.Rankings[1].Trend.RequestsTrend, "a standalone router compares its own totals")
+	require.Equal(t, map[string]string{"tier-simple": "Simple tier", "support": "Support desk", "old-promo": "Old promo"}, names,
+		"routers under their current names; one no router takes keeps its logged name")
+
+	rc = serveLogs(t, rankingURL+"&limit=1", h.getDimensionRankings)
+	ranked = logstore.DimensionRankingResult{}
+	require.NoError(t, json.Unmarshal(rc.Response.Body(), &ranked))
+	require.Len(t, ranked.Rankings, 1)
+	require.Equal(t, "tier-simple", ranked.Rankings[0].ID, "a limit applies once a rule's rows are added to its router")
+	require.EqualValues(t, 55, ranked.Rankings[0].TotalRequests)
+	require.NotNil(t, mgr.lastRankingFilters.RankingLimit)
+	require.Zero(t, *mgr.lastRankingFilters.RankingLimit, "the store ranks every router and rule")
+}
+
+// TestRouterFilterOfBlankIDsMatchesNoRow pins that a router filter of blank ids only, as a request
+// body can send it, is kept as sent, so it matches no row instead of reading every log, and that a
+// blank id beside a router's id is dropped.
+func TestRouterFilterOfBlankIDsMatchesNoRow(t *testing.T) {
+	SetLogger(&mockLogger{})
+	live := routersMadeFromRules(t).LiveStore
+	blank := WithRouterRules(live, &logstore.SearchFilters{ModelRouterIDs: []string{""}, RoutingRuleIDs: []string{" "}})
+	require.Equal(t, []string{""}, blank.ModelRouterIDs)
+	require.Equal(t, []string{" "}, blank.RoutingRuleIDs)
+
+	mixed := WithRouterRules(live, &logstore.SearchFilters{RoutingRuleIDs: []string{" ", "eu-azure"}})
+	require.Equal(t, []string{"eu-azure"}, mixed.ModelRouterIDs)
+	require.Equal(t, []string{"eu-azure"}, mixed.RoutingRuleIDs)
+}
+
+// TestWarpReadsModelRoutersAsTheLogsAPIDoes pins that Warp's log reader resolves a router filter,
+// shows a row from before model routers under its router, and lists and ranks routers the way the
+// logs API does, without changing the filters Warp holds and links from.
+func TestWarpReadsModelRoutersAsTheLogsAPIDoes(t *testing.T) {
+	SetLogger(&mockLogger{})
+	ctx := context.Background()
+	rule, name := "tier-medium", "Medium tier"
+	old := logstore.Log{ID: "req-1002", RoutingRuleID: &rule, RoutingRuleName: &name}
+	mgr := &dashboardLogManager{
+		searchLogs:   []logstore.Log{old},
+		modelRouters: []loggingplugin.KeyPair{{ID: "tier-medium", Name: "Medium tier"}, {ID: "old-promo", Name: "Old promo"}},
+		rankingStore: mixedRouterRankings(t),
+	}
+	reader := NewWarpLogReader(mgr, routersMadeFromRules(t).LiveStore)
+	filters := &logstore.SearchFilters{ModelRouterIDs: []string{"tier-simple"}}
+
+	_, err := reader.GetStats(ctx, filters)
+	require.NoError(t, err)
+	require.Equal(t, []string{"tier-simple"}, mgr.lastLLMFilters.ModelRouterIDs)
+	require.ElementsMatch(t, []string{"tier-simple", "tier-medium", "tier-complex"}, mgr.lastLLMFilters.RoutingRuleIDs, "a router asks for its rules' rows")
+	require.Nil(t, filters.RoutingRuleIDs, "the filters Warp holds are left as they were")
+
+	page, err := reader.Search(ctx, filters, &logstore.PaginationOptions{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, page.Logs, 1)
+	require.Equal(t, [2]string{"tier-simple", "Medium tier"}, [2]string{*page.Logs[0].ModelRouterID, *page.Logs[0].ModelRouterName}, "an old row under its router, with its logged name")
+
+	routers, err := reader.GetAvailableModelRouters(ctx, 10, "")
+	require.NoError(t, err)
+	require.Equal(t, []warp.KeyPair{{ID: "tier-simple", Name: "Simple tier"}, {ID: "old-promo", Name: "Old promo (deleted)"}}, routers)
+
+	one := 1
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	ranked, err := reader.GetDimensionRankings(ctx, &logstore.SearchFilters{RankingLimit: &one, StartTime: &start, EndTime: &end}, logstore.RankingDimensionModelRouter)
+	require.NoError(t, err)
+	require.Len(t, ranked.Rankings, 1)
+	require.Equal(t, "tier-simple", ranked.Rankings[0].ID)
+	require.EqualValues(t, 55, ranked.Rankings[0].TotalRequests, "a rule's rows are added to its router before the limit")
+}
+
+// TestLogRowsFromBeforeRoutersReadAsTheirRouter pins how the log list, a session and one log show a
+// row written before model routers replaced routing rules: under the router its rule's rows belong
+// to, and a rule no router takes under its own id, each with the name logged with the request, as
+// every name a log row shows is. Rows a router took keep the router and name they were logged with.
+func TestLogRowsFromBeforeRoutersReadAsTheirRouter(t *testing.T) {
+	SetLogger(&mockLogger{})
+	// A row from before model routers, as stored: its rule and no router.
+	ruleRow := func(id, rule, name string) logstore.Log {
+		return logstore.Log{ID: id, RoutingRuleID: &rule, RoutingRuleName: &name}
+	}
+	routerRow := func(id, router, name string) logstore.Log {
+		return logstore.Log{ID: id, ModelRouterID: &router, ModelRouterName: &name}
+	}
+	both, bothRule := routerRow("req-1003", "support", "Support (old name)"), "eu-azure"
+	both.RoutingRuleID = &bothRule
+	rows := []logstore.Log{
+		ruleRow("req-1001", "eu-azure", "EU (old name)"),
+		ruleRow("req-1002", "tier-medium", "Medium tier"),
+		ruleRow("req-1004", "old-promo", "Old promo"),
+		both,
+		routerRow("req-2001", "tier-simple", "Simple (old name)"),
+	}
+	want := map[string][2]string{
+		"req-1001": {"eu-azure", "EU (old name)"},
+		"req-1002": {"tier-simple", "Medium tier"},
+		"req-1004": {"old-promo", "Old promo"},
+		"req-1003": {"support", "Support (old name)"},
+		"req-2001": {"tier-simple", "Simple (old name)"},
+	}
+	config := routersMadeFromRules(t)
+	type row struct {
+		ID              string `json:"id"`
+		ModelRouterID   string `json:"model_router_id"`
+		ModelRouterName string `json:"model_router_name"`
+	}
+	read := func(body []byte) map[string][2]string {
+		var page struct{ Logs []row }
+		require.NoError(t, json.Unmarshal(body, &page))
+		got := map[string][2]string{}
+		for _, r := range page.Logs {
+			got[r.ID] = [2]string{r.ModelRouterID, r.ModelRouterName}
+		}
+		return got
+	}
+
+	for _, route := range []struct {
+		uri   string
+		serve func(*LoggingHandler) func(*fasthttp.RequestCtx)
+		vals  []string
+	}{
+		{"/api/logs", func(h *LoggingHandler) func(*fasthttp.RequestCtx) { return h.getLogs }, nil},
+		{"/api/logs/sessions/s-1", func(h *LoggingHandler) func(*fasthttp.RequestCtx) { return h.getLogSessionByID }, []string{"session_id", "s-1"}},
+	} {
+		mgr := &dashboardLogManager{searchLogs: slices.Clone(rows)}
+		h := &LoggingHandler{logManager: mgr, redactedKeysResolver: noRedactedKeys{}, config: config}
+		rc := serveLogs(t, route.uri, route.serve(h), route.vals...)
+		require.Equal(t, want, read(rc.Response.Body()), route.uri)
+		require.Equal(t, "Medium tier", *mgr.searchLogs[1].RoutingRuleName, "the rule as logged is left as it was")
+	}
+
+	merged := ruleRow("req-1002", "tier-medium", "Medium tier")
+	h := &LoggingHandler{logManager: &dashboardLogManager{logs: map[string]*logstore.Log{"req-1002": &merged}}, redactedKeysResolver: noRedactedKeys{}, config: config}
+	var one row
+	require.NoError(t, json.Unmarshal(serveLogs(t, "/api/logs/req-1002", h.getLogByID, "id", "req-1002").Response.Body(), &one))
+	require.Equal(t, [2]string{"tier-simple", "Medium tier"}, [2]string{one.ModelRouterID, one.ModelRouterName}, "one log reads the same")
+}
+
 func TestParseComplexityFilters(t *testing.T) {
 	t.Run("parses tier and mechanism", func(t *testing.T) {
 		ctx := &fasthttp.RequestCtx{}
 		ctx.QueryArgs().Set("complexity_tiers", "SIMPLE,COMPLEX")
 		ctx.QueryArgs().Set("complexity_mechanisms", "semantic,lexical")
+		ctx.QueryArgs().Set("model_router_ids", "billing,support")
 		filters := &logstore.SearchFilters{}
 
 		parseComplexityFilters(ctx, filters)
+
+		if got, want := filters.ModelRouterIDs, []string{"billing", "support"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("model router ids = %#v, want %#v", got, want)
+		}
 
 		if got, want := filters.ComplexityTiers, []string{"SIMPLE", "COMPLEX"}; !reflect.DeepEqual(got, want) {
 			t.Fatalf("complexity tiers = %#v, want %#v", got, want)
@@ -253,24 +540,45 @@ func TestParseMetadataFilters(t *testing.T) {
 	})
 }
 
-// TestParseGuardrailOutcomesFilter verifies guardrail_outcomes reaches the list and histogram filters.
-func TestParseGuardrailOutcomesFilter(t *testing.T) {
+// TestParseGuardrailFilters verifies the guardrail params reach the list and histogram filters.
+func TestParseGuardrailFilters(t *testing.T) {
 	t.Run("parses comma-separated outcomes", func(t *testing.T) {
 		ctx := &fasthttp.RequestCtx{}
 		ctx.QueryArgs().Set("guardrail_outcomes", "blocked,detected")
 		filters := &logstore.SearchFilters{}
 
-		parseGuardrailOutcomesFilter(ctx, filters)
+		parseGuardrailFilters(ctx, filters)
 
 		if got, want := filters.GuardrailOutcomes, []string{"blocked", "detected"}; !reflect.DeepEqual(got, want) {
 			t.Fatalf("guardrail outcomes = %#v, want %#v", got, want)
 		}
 	})
 
+	t.Run("parses comma-separated guardrail match filters", func(t *testing.T) {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.QueryArgs().Set("guardrail_actions", "blocked,redacted")
+		ctx.QueryArgs().Set("guardrail_rule_ids", "3,7")
+		ctx.QueryArgs().Set("guardrail_profile_ids", "12")
+		ctx.QueryArgs().Set("guardrail_phases", "input")
+		filters := &logstore.SearchFilters{}
+
+		parseGuardrailFilters(ctx, filters)
+
+		want := logstore.SearchFilters{
+			GuardrailActions:    []string{"blocked", "redacted"},
+			GuardrailRuleIDs:    []string{"3", "7"},
+			GuardrailProfileIDs: []string{"12"},
+			GuardrailPhases:     []string{"input"},
+		}
+		if !reflect.DeepEqual(*filters, want) {
+			t.Fatalf("guardrail match filters = %#v, want %#v", *filters, want)
+		}
+	})
+
 	t.Run("leaves filters unchanged when parameter is absent", func(t *testing.T) {
 		filters := &logstore.SearchFilters{}
 
-		parseGuardrailOutcomesFilter(&fasthttp.RequestCtx{}, filters)
+		parseGuardrailFilters(&fasthttp.RequestCtx{}, filters)
 
 		if filters.GuardrailOutcomes != nil {
 			t.Fatalf("guardrail outcomes = %#v, want nil", filters.GuardrailOutcomes)
@@ -342,7 +650,7 @@ func (m *topicFilterLogManager) GetStats(_ context.Context, filters *logstore.Se
 // checks the topic filter reaches the store from both.
 func TestLogsRoutesCarryTheTopicFilter(t *testing.T) {
 	mgr := &topicFilterLogManager{}
-	h := &LoggingHandler{logManager: mgr, redactedKeysManager: noRedactedKeys{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
+	h := &LoggingHandler{logManager: mgr, redactedKeysResolver: noRedactedKeys{}, config: libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}})}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.QueryArgs().Set("topic_ids", "topic-a,topic-b")
@@ -364,7 +672,7 @@ func TestLogsRoutesCarryTheTopicFilter(t *testing.T) {
 // rows, stats and histograms to every topic.
 func TestLogsRoutesRejectTopicIDsNamingNoTopic(t *testing.T) {
 	mgr := &topicFilterLogManager{}
-	h := &LoggingHandler{logManager: mgr, redactedKeysManager: noRedactedKeys{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
+	h := &LoggingHandler{logManager: mgr, redactedKeysResolver: noRedactedKeys{}, config: libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}})}
 	routes := map[string]fasthttp.RequestHandler{
 		"GET /api/logs":           h.getLogs,
 		"GET /api/logs/stats":     h.getLogsStats,
@@ -533,7 +841,7 @@ func TestGetMCPLogByIDRedactionMapping(t *testing.T) {
 				ID:               "mcp-1",
 				RedactionMapping: `plain:{"input":{"EMAIL-1":"private@example.com"}}`,
 			}}
-			handler := &LoggingHandler{logManager: manager}
+			handler := &LoggingHandler{logManager: manager, config: loggingTestConfig(t)}
 			if tt.resolver != nil {
 				handler.SetMCPLogRedactionMappingResolver(tt.resolver)
 			}
@@ -599,7 +907,7 @@ func TestGetLogByIDTimestampHint(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mgr := &timestampHintLogManager{}
-			h := &LoggingHandler{logManager: mgr}
+			h := &LoggingHandler{logManager: mgr, config: loggingTestConfig(t)}
 			ctx := &fasthttp.RequestCtx{}
 			ctx.Request.SetRequestURI("/api/logs/log-1?" + tt.query)
 			ctx.SetUserValue("id", "log-1")
@@ -655,7 +963,6 @@ func TestShouldCacheFilterDimensions_NonPostgresCachesEverything(t *testing.T) {
 	for _, h := range []*LoggingHandler{
 		{config: &lib.Config{LogsStoreConfig: &logstore.Config{Type: logstore.LogStoreTypeSQLite}}},
 		{config: &lib.Config{}}, // no logs-store config: fail safe, keep caching
-		{},                      // no config at all
 	} {
 		if !h.shouldCacheFilterDimensions([]string{filterDimUsers}) {
 			t.Fatal("stores without matviews must keep caching every dimension")
@@ -777,7 +1084,7 @@ func TestGetDashboard(t *testing.T) {
 			SetLogger(&mockLogger{})
 
 			mgr := &dashboardLogManager{failStats: tt.failStats}
-			h := &LoggingHandler{logManager: mgr}
+			h := &LoggingHandler{logManager: mgr, config: loggingTestConfig(t)}
 			var req fasthttp.Request
 			uri := "/api/logs/dashboard"
 			if tt.query != "" {
@@ -807,7 +1114,7 @@ func TestRecalculateLogCostsResolvesPeriodFilter(t *testing.T) {
 	mgr := &dashboardLogManager{}
 	store := newFakeSidekiqStore()
 	runner := sidekiq.New(store, &mockLogger{}, 1, "")
-	h := &LoggingHandler{logManager: mgr}
+	h := &LoggingHandler{logManager: mgr, config: loggingTestConfig(t)}
 	h.SetSidekiqBackend(runner, store)
 
 	var req fasthttp.Request
@@ -846,7 +1153,7 @@ func TestRecalculateLogCostsResolvesCalendarPeriodInTimezone(t *testing.T) {
 	mgr := &dashboardLogManager{}
 	store := newFakeSidekiqStore()
 	runner := sidekiq.New(store, &mockLogger{}, 1, "")
-	h := &LoggingHandler{logManager: mgr}
+	h := &LoggingHandler{logManager: mgr, config: loggingTestConfig(t)}
 	h.SetSidekiqBackend(runner, store)
 
 	var req fasthttp.Request
@@ -885,7 +1192,7 @@ func TestRecalculateLogCostsRejectsUnknownPeriod(t *testing.T) {
 	mgr := &dashboardLogManager{}
 	store := newFakeSidekiqStore()
 	runner := sidekiq.New(store, &mockLogger{}, 1, "")
-	h := &LoggingHandler{logManager: mgr}
+	h := &LoggingHandler{logManager: mgr, config: loggingTestConfig(t)}
 	h.SetSidekiqBackend(runner, store)
 
 	var req fasthttp.Request
@@ -901,6 +1208,53 @@ func TestRecalculateLogCostsRejectsUnknownPeriod(t *testing.T) {
 
 	if got := ctx.Response.StatusCode(); got != fasthttp.StatusBadRequest {
 		t.Fatalf("expected status 400, got %d: %s", got, string(ctx.Response.Body()))
+	}
+	if store.createdCount() != 0 {
+		t.Fatalf("expected no job to be enqueued, got %d", store.createdCount())
+	}
+}
+
+// TestRecalculateCostRoutesRefuseWithoutConfigStore registers the logging routes with the config
+// store disabled and sends each request through the router. The recalculate-cost routes keep
+// their job in the config store, so they answer 503 from RequireConfigStoreMiddleware even with
+// a job runner wired, and enqueue nothing; a log store route stays open.
+func TestRecalculateCostRoutesRefuseWithoutConfigStore(t *testing.T) {
+	SetLogger(&mockLogger{})
+
+	store := newFakeSidekiqStore()
+	h := &LoggingHandler{logManager: &dashboardLogManager{}, config: libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}})}
+	h.SetSidekiqBackend(sidekiq.New(store, &mockLogger{}, 1, ""), store)
+	r := router.New()
+	h.RegisterRoutes(r)
+
+	tests := []struct {
+		method  string
+		path    string
+		refused bool
+	}{
+		{fasthttp.MethodPost, "/api/logs/recalculate-cost", true},
+		{fasthttp.MethodGet, "/api/logs/recalculate-cost/status", true},
+		{fasthttp.MethodPost, "/api/logs/recalculate-cost/cancel", true},
+		{fasthttp.MethodGet, "/api/logs/search", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
+			var req fasthttp.Request
+			req.Header.SetMethod(tt.method)
+			req.SetRequestURI(tt.path)
+			req.Header.SetContentType("application/json")
+			req.SetBodyString(`{"filters":{"period":"1h"}}`)
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Init(&req, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}, nil)
+
+			r.Handler(ctx)
+
+			status, body := ctx.Response.StatusCode(), string(ctx.Response.Body())
+			refused := status == fasthttp.StatusServiceUnavailable && strings.Contains(body, "config store not available")
+			if refused != tt.refused {
+				t.Fatalf("refused = %v, want %v: status %d, body %s", refused, tt.refused, status, body)
+			}
+		})
 	}
 	if store.createdCount() != 0 {
 		t.Fatalf("expected no job to be enqueued, got %d", store.createdCount())
@@ -939,7 +1293,7 @@ func TestRecalculateLogCostsRejectsDuplicateJob(t *testing.T) {
 		Metadata: "{}",
 	}
 	runner := sidekiq.New(store, &mockLogger{}, 1, "")
-	h := &LoggingHandler{logManager: mgr}
+	h := &LoggingHandler{logManager: mgr, config: loggingTestConfig(t)}
 	h.SetSidekiqBackend(runner, store)
 
 	var req fasthttp.Request
@@ -974,7 +1328,7 @@ func TestCancelRecalculateCost(t *testing.T) {
 				store.inFlight = job
 			}
 		}
-		h := &LoggingHandler{logManager: &dashboardLogManager{}}
+		h := &LoggingHandler{logManager: &dashboardLogManager{}, config: loggingTestConfig(t)}
 		h.SetSidekiqBackend(sidekiq.New(store, &mockLogger{}, 1, ""), store)
 		return h, store
 	}
@@ -1071,7 +1425,7 @@ func TestCancelRecalculateCost(t *testing.T) {
 	})
 
 	t.Run("503 when the background runner is not wired", func(t *testing.T) {
-		h := &LoggingHandler{logManager: &dashboardLogManager{}}
+		h := &LoggingHandler{logManager: &dashboardLogManager{}, config: loggingTestConfig(t)}
 		ctx := call(h, "/api/logs/recalculate-cost/cancel")
 
 		if got := ctx.Response.StatusCode(); got != fasthttp.StatusServiceUnavailable {
@@ -1199,6 +1553,11 @@ func (s *fakeSidekiqStore) FailSidekiqJob(ctx context.Context, id, runnerID, met
 	return nil
 }
 
+// DeleteTerminalSidekiqJobs implements the test double used by logging handler tests.
+func (s *fakeSidekiqStore) DeleteTerminalSidekiqJobs(ctx context.Context, kind string, before time.Time, limit int) (int64, error) {
+	return 0, nil
+}
+
 // ListClaimableSidekiqJobs implements the test double used by logging handler tests.
 func (s *fakeSidekiqStore) ListClaimableSidekiqJobs(ctx context.Context, staleBefore time.Time) ([]tables.TableSidekiqJob, error) {
 	return nil, nil
@@ -1232,7 +1591,8 @@ func (s *fakeSidekiqStore) FinalizeCancelledSidekiqJob(ctx context.Context, id, 
 }
 
 type dashboardLogManager struct {
-	failStats bool
+	rankingStore logstore.LogStore
+	failStats    bool
 	// statsCalls records every GetStats filter in call order, so tests that
 	// trigger more than one stats query (compare_to_previous) can assert on both
 	// windows rather than just the last one.
@@ -1244,6 +1604,7 @@ type dashboardLogManager struct {
 	mcpStatsFunc           func(filters *logstore.MCPToolLogSearchFilters) (*logstore.MCPToolLogStats, error)
 	mcpLatencyBucketSize   int64
 	projects               []loggingplugin.KeyPair
+	modelRouters           []loggingplugin.KeyPair
 	mcpLog                 *logstore.MCPToolLog
 	lastLLMFilters         logstore.SearchFilters
 	lastMCPFilters         logstore.MCPToolLogSearchFilters
@@ -1252,24 +1613,38 @@ type dashboardLogManager struct {
 	deleteMCPCalls         int
 	deleteMCPIDs           []string
 	deleteMCPError         error
-	// rankings, when set, supplies the rows GetDimensionRankings returns per dimension.
-	rankings map[logstore.RankingDimension][]logstore.DimensionRankingWithTrend
+	// rankings, when set, supplies the rows GetDimensionRankings returns per dimension;
+	// lastRankingFilters is what the last GetDimensionRankings was asked with, under
+	// rankingMu, since the dashboard asks for every dimension at once.
+	rankings           map[logstore.RankingDimension][]logstore.DimensionRankingWithTrend
+	rankingMu          sync.Mutex
+	lastRankingFilters logstore.SearchFilters
+	// logs, when set, are the rows GetLog serves by id; searchLogs are what
+	// Search and GetSessionLogs return.
+	logs       map[string]*logstore.Log
+	searchLogs []logstore.Log
 }
 
 // GetLog implements the test double used by logging handler tests.
 func (m *dashboardLogManager) GetLog(ctx context.Context, id string) (*logstore.Log, error) {
+	if m.logs != nil {
+		if row, ok := m.logs[id]; ok {
+			return row, nil
+		}
+		return nil, logstore.ErrNotFound
+	}
 	return nil, nil
 }
 
 // Search implements the test double used by logging handler tests.
 func (m *dashboardLogManager) Search(ctx context.Context, filters *logstore.SearchFilters, pagination *logstore.PaginationOptions) (*logstore.SearchResult, error) {
 	m.lastLLMFilters = *filters
-	return &logstore.SearchResult{}, nil
+	return &logstore.SearchResult{Logs: m.searchLogs, Pagination: logstore.PaginationOptions{TotalCount: int64(len(m.searchLogs))}}, nil
 }
 
 // GetSessionLogs implements the test double used by logging handler tests.
 func (m *dashboardLogManager) GetSessionLogs(ctx context.Context, sessionID string, pagination *logstore.PaginationOptions) (*logstore.SessionDetailResult, error) {
-	return nil, nil
+	return &logstore.SessionDetailResult{SessionID: sessionID, Logs: m.searchLogs}, nil
 }
 
 // GetSessionSummary implements the test double used by logging handler tests.
@@ -1347,6 +1722,12 @@ func (m *dashboardLogManager) GetModelRankings(ctx context.Context, filters *log
 
 // GetDimensionRankings implements the test double used by logging handler tests.
 func (m *dashboardLogManager) GetDimensionRankings(ctx context.Context, filters *logstore.SearchFilters, dimension logstore.RankingDimension) (*logstore.DimensionRankingResult, error) {
+	m.rankingMu.Lock()
+	m.lastRankingFilters = *filters
+	m.rankingMu.Unlock()
+	if m.rankingStore != nil {
+		return m.rankingStore.GetDimensionRankings(ctx, *filters, dimension)
+	}
 	rows := append([]logstore.DimensionRankingWithTrend(nil), m.rankings[dimension]...)
 	return &logstore.DimensionRankingResult{Dimension: dimension, Rankings: rows}, nil
 }
@@ -1374,9 +1755,9 @@ func (m *dashboardLogManager) GetAvailableVirtualKeys(ctx context.Context, limit
 	return nil, nil
 }
 
-// GetAvailableRoutingRules implements the test double used by logging handler tests.
-func (m *dashboardLogManager) GetAvailableRoutingRules(ctx context.Context, limit int, query string) ([]loggingplugin.KeyPair, error) {
-	return nil, nil
+// GetAvailableModelRouters implements the test double used by logging handler tests.
+func (m *dashboardLogManager) GetAvailableModelRouters(ctx context.Context, limit int, query string) ([]loggingplugin.KeyPair, error) {
+	return m.modelRouters, nil
 }
 
 // GetAvailableRoutingEngines implements the test double used by logging handler tests.
@@ -1623,7 +2004,7 @@ func TestDeleteMCPLogsRequiresAuthenticatedAdmin(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			manager := &dashboardLogManager{deleteMCPError: tc.storeError}
-			h := &LoggingHandler{logManager: manager}
+			h := &LoggingHandler{logManager: manager, config: loggingTestConfig(t)}
 			am := &AuthMiddleware{store: &mcpLogAuthStore{}}
 			am.UpdateAuthConfig(tc.authConfig)
 			am.UpdateWhitelistedRoutes(tc.whitelist)
@@ -1716,6 +2097,12 @@ func (m *dashboardLogManager) GetAvailableMCPUserAgents(ctx context.Context, _ i
 	return nil, nil
 }
 
+// loggingTestConfig is the configuration a logging handler built in a test reads: a client config
+// with every setting off, held by the live store, and no database stores.
+func loggingTestConfig(t testing.TB) *lib.Config {
+	return libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}})
+}
+
 // noRedactedKeys is the redaction lookup for a listing that names no keys, which is what an empty
 // search result produces.
 type noRedactedKeys struct{}
@@ -1725,11 +2112,6 @@ func (noRedactedKeys) GetAllRedactedKeys(ctx context.Context, ids []string) []sc
 
 // GetAllRedactedVirtualKeys implements the test double used by logging handler tests.
 func (noRedactedKeys) GetAllRedactedVirtualKeys(ctx context.Context, ids []string) []tables.TableVirtualKey {
-	return nil
-}
-
-// GetAllRedactedRoutingRules implements the test double used by logging handler tests.
-func (noRedactedKeys) GetAllRedactedRoutingRules(ctx context.Context, ids []string) []tables.TableRoutingRule {
 	return nil
 }
 
@@ -1750,7 +2132,7 @@ func TestProjectFilterReachesEveryLogQuery(t *testing.T) {
 	for _, route := range routes {
 		t.Run(route.name, func(t *testing.T) {
 			mgr := &dashboardLogManager{}
-			h := &LoggingHandler{logManager: mgr, redactedKeysManager: noRedactedKeys{}}
+			h := &LoggingHandler{logManager: mgr, redactedKeysResolver: noRedactedKeys{}, config: loggingTestConfig(t)}
 			var req fasthttp.Request
 			req.SetRequestURI(route.uri)
 			ctx := &fasthttp.RequestCtx{}
@@ -1773,7 +2155,7 @@ func TestProjectFilterReachesEveryLogQuery(t *testing.T) {
 func TestFilterDataListsProjects(t *testing.T) {
 	SetLogger(&mockLogger{})
 	mgr := &dashboardLogManager{projects: []loggingplugin.KeyPair{{ID: "proj-a", Name: "Atlas"}}}
-	h := &LoggingHandler{logManager: mgr}
+	h := &LoggingHandler{logManager: mgr, config: loggingTestConfig(t)}
 	var req fasthttp.Request
 	// A search query bypasses the response cache, which a bare handler does not carry.
 	req.SetRequestURI("/api/logs/filterdata?dimensions=projects&q=at")
@@ -1794,6 +2176,39 @@ func TestFilterDataListsProjects(t *testing.T) {
 	if len(payload.Projects) != 1 || payload.Projects[0].ID != "proj-a" || payload.Projects[0].Name != "Atlas" {
 		t.Fatalf("expected the project pair under \"projects\", got %s", ctx.Response.Body())
 	}
+}
+
+// TestFilterDataListsModelRouters pins the logs filter's list of model routers: every router the
+// logs name is offered once, under the name it has now, with a routing rule's earlier rows listed
+// under the router they belong to, and one no router takes keeps the name it was logged under,
+// marked as deleted, so its logs can still be filtered.
+func TestFilterDataListsModelRouters(t *testing.T) {
+	SetLogger(&mockLogger{})
+	mgr := &dashboardLogManager{modelRouters: []loggingplugin.KeyPair{
+		{ID: "tier-medium", Name: "Medium tier"},
+		{ID: "tier-simple", Name: "Simple tier (old name)"},
+		{ID: "support", Name: "Support (old name)"},
+		{ID: "support", Name: "Support desk"},
+		{ID: "old-promo", Name: "Old promo"},
+		{ID: "promo", Name: "Promo"},
+	}}
+	h := &LoggingHandler{logManager: mgr, redactedKeysResolver: noRedactedKeys{}, config: routersMadeFromRules(t)}
+	list := func(h *LoggingHandler) []loggingplugin.KeyPair {
+		// A search query bypasses the response cache, which a bare handler does not carry.
+		rc := serveLogs(t, "/api/logs/filterdata?dimensions=model_routers&q=e", h.getAvailableFilterData)
+		var payload map[string][]loggingplugin.KeyPair
+		require.NoError(t, json.Unmarshal(rc.Response.Body(), &payload))
+		require.Contains(t, payload, "model_routers")
+		require.NotContains(t, payload, "routing_rules", "routing rules are no longer a filter")
+		return payload["model_routers"]
+	}
+	require.Equal(t, []loggingplugin.KeyPair{
+		{ID: "tier-simple", Name: "Simple tier"},
+		{ID: "support", Name: "Support desk"},
+		{ID: "old-promo", Name: "Old promo (deleted)"},
+		{ID: "promo", Name: "Promo"},
+	}, list(h))
+
 }
 
 // TestCorrelationFilterParsing keeps scalar correlation filters identical across
@@ -1858,8 +2273,8 @@ func TestMCPAttributionFilterParsing(t *testing.T) {
 // namedRedactedKeys is a redaction lookup holding a fixed name per id, which
 // records every id list it was asked for.
 type namedRedactedKeys struct {
-	keys, vks, rules map[string]string
-	calls            *[][]string
+	keys, vks map[string]string
+	calls     *[][]string
 }
 
 // record notes the id list of one lookup.
@@ -1888,18 +2303,6 @@ func (n namedRedactedKeys) GetAllRedactedVirtualKeys(ctx context.Context, ids []
 	for _, id := range ids {
 		if name, ok := n.vks[id]; ok {
 			out = append(out, tables.TableVirtualKey{ID: id, Name: name})
-		}
-	}
-	return out
-}
-
-// GetAllRedactedRoutingRules returns the known routing rules among ids.
-func (n namedRedactedKeys) GetAllRedactedRoutingRules(ctx context.Context, ids []string) []tables.TableRoutingRule {
-	n.record(ids)
-	var out []tables.TableRoutingRule
-	for _, id := range ids {
-		if name, ok := n.rules[id]; ok {
-			out = append(out, tables.TableRoutingRule{ID: id, Name: name})
 		}
 	}
 	return out
@@ -1960,10 +2363,9 @@ func TestApplyCurrentRankingNames(t *testing.T) {
 	SetLogger(&mockLogger{})
 	var calls [][]string
 	h := &LoggingHandler{
-		redactedKeysManager: namedRedactedKeys{
+		redactedKeysResolver: namedRedactedKeys{
 			keys:  map[string]string{"key-1": "Key Now"},
 			vks:   map[string]string{"vk-1": "VK Now"},
-			rules: map[string]string{"rr-1": "Rule Now"},
 			calls: &calls,
 		},
 		config: &lib.Config{ConfigStore: rankingNameStore{
@@ -1986,7 +2388,6 @@ func TestApplyCurrentRankingNames(t *testing.T) {
 		{logstore.RankingDimensionTeam, rankingRows("team-1", "Team Old", "team-gone", "Team Deleted"),
 			map[string]string{"team-1": "Team Now", "team-gone": "Team Deleted"}},
 		{logstore.RankingDimensionCustomer, rankingRows("cust-1", "Customer Old"), map[string]string{"cust-1": "Customer Now"}},
-		{logstore.RankingDimensionRoutingRule, rankingRows("rr-1", "Rule Old"), map[string]string{"rr-1": "Rule Now"}},
 		{logstore.RankingDimensionSelectedKey, rankingRows("key-1", "Key Old"), map[string]string{"key-1": "Key Now"}},
 		{logstore.RankingDimensionUser, rankingRows("user-1", "alice-old"), map[string]string{"user-1": "Alice"}},
 		{logstore.RankingDimensionProject, rankingRows("proj-1", "Project From Logs"), map[string]string{"proj-1": "Project From Logs"}},
@@ -2020,7 +2421,7 @@ func TestRankingEndpointsShowCurrentNames(t *testing.T) {
 			mgr := &dashboardLogManager{rankings: map[logstore.RankingDimension][]logstore.DimensionRankingWithTrend{
 				logstore.RankingDimensionVirtualKey: rankingRows("vk-1", "VK Old"),
 			}}
-			h := &LoggingHandler{logManager: mgr, redactedKeysManager: namedRedactedKeys{vks: map[string]string{"vk-1": "VK Now"}}}
+			h := &LoggingHandler{logManager: mgr, redactedKeysResolver: namedRedactedKeys{vks: map[string]string{"vk-1": "VK Now"}}, config: loggingTestConfig(t)}
 			var req fasthttp.Request
 			req.SetRequestURI(route.uri)
 			ctx := &fasthttp.RequestCtx{}
@@ -2035,7 +2436,7 @@ func TestRankingEndpointsShowCurrentNames(t *testing.T) {
 
 // TestApplyCurrentRankingNamesBatchesLookups pins that an uncapped ranking
 // (all=true) resolves names in bounded batches: the provider-key and
-// routing-rule lookups bind one parameter per id, so one call over every
+// virtual key lookups bind one parameter per id, so one call over every
 // ranked id could exceed the database's bind-parameter limit and silently
 // leave every row on its logged name.
 func TestApplyCurrentRankingNamesBatchesLookups(t *testing.T) {
@@ -2058,7 +2459,7 @@ func TestApplyCurrentRankingNamesBatchesLookups(t *testing.T) {
 		pairs = append(pairs, id, "old-"+id)
 	}
 	res := &logstore.DimensionRankingResult{Dimension: logstore.RankingDimensionVirtualKey, Rankings: rankingRows(pairs...)}
-	(&LoggingHandler{}).applyCurrentRankingNames(context.Background(), res)
+	(&LoggingHandler{config: loggingTestConfig(t)}).applyCurrentRankingNames(context.Background(), res)
 
 	require.Len(t, batches, 3, "2,500 ids must be resolved in three batches")
 	for _, size := range batches {
@@ -2094,7 +2495,7 @@ func (m *racingDropManager) GetDroppedDuringMaintenance(context.Context) int64 {
 // invariant dropped_during_maintenance <= dropped_requests even when a drop is
 // counted between the two reads.
 func TestGetDroppedRequestsMaintenanceSubsetNeverExceedsTotal(t *testing.T) {
-	h := &LoggingHandler{logManager: &racingDropManager{}}
+	h := &LoggingHandler{logManager: &racingDropManager{}, config: loggingTestConfig(t)}
 	var req fasthttp.Request
 	req.Header.SetMethod(fasthttp.MethodGet)
 	req.SetRequestURI("/api/logs/dropped")
@@ -2185,6 +2586,386 @@ func TestParseBucketSizeOverride(t *testing.T) {
 			}
 			if err != nil || got != tc.want {
 				t.Fatalf("got %d, %v; want %d", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// GET /api/logs/{id}/trace returns the chain behind any hop of a request, and
+// 404 for a row the caller cannot load.
+func TestGetLogTrace(t *testing.T) {
+	SetLogger(&mockLogger{})
+	ts := time.Date(2026, 9, 15, 10, 0, 0, 0, time.UTC)
+	hop := logstore.Log{ID: "hop", Timestamp: ts, Provider: "anthropic", Status: "success", FallbackIndex: 1, ParentRequestID: new("root")}
+	mgr := &dashboardLogManager{
+		logs: map[string]*logstore.Log{
+			"root": {ID: "root", Timestamp: ts, Provider: "openai", Status: "error"},
+			"hop":  &hop,
+		},
+		searchLogs: []logstore.Log{hop},
+	}
+	h := &LoggingHandler{logManager: mgr, config: loggingTestConfig(t)}
+	r := router.New()
+	h.RegisterRoutes(r)
+
+	get := func(path string) *fasthttp.RequestCtx {
+		var req fasthttp.Request
+		req.SetRequestURI(path)
+		ctx := initCtx(&req)
+		r.Handler(ctx)
+		return ctx
+	}
+
+	ctx := get("/api/logs/hop/trace")
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	var trace logstore.RequestTrace
+	require.NoError(t, json.Unmarshal(ctx.Response.Body(), &trace))
+	require.Equal(t, "root", trace.RootID)
+	require.Equal(t, 2, trace.ChainLength)
+	require.Equal(t, "success", trace.FinalStatus)
+	require.Equal(t, "root", mgr.lastLLMFilters.ParentRequestID)
+
+	ctx = get("/api/logs/missing/trace")
+	require.Equal(t, fasthttp.StatusNotFound, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+
+	// The plain log route is still the log, not its trace.
+	ctx = get("/api/logs/root")
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	require.NotContains(t, string(ctx.Response.Body()), "chain_length")
+}
+
+// recordingLogSearch is a LogSearcher that records what the route asked for
+// and answers with a fixed result or error.
+type recordingLogSearch struct {
+	queries []string
+	filters *logstore.SearchFilters
+	limit   int
+	hidden  any
+	result  warp.SemanticSearchResult
+	err     error
+}
+
+func (s *recordingLogSearch) SearchLogs(ctx context.Context, queries []string, filters *logstore.SearchFilters, limit int) (warp.SemanticSearchResult, error) {
+	s.queries, s.filters, s.limit = queries, filters, limit
+	s.hidden = ctx.Value(logstore.HiddenRequestTypesContextKey)
+	return s.result, s.err
+}
+
+// GET /api/logs/search passes every phrasing, the standard log filters, the
+// limit and the hidden request types to the search, and maps its refusals.
+func TestSearchLogs(t *testing.T) {
+	SetLogger(&mockLogger{})
+	search := &recordingLogSearch{result: warp.SemanticSearchResult{Rows: []warp.SemanticSearchRow{{Score: 0.71}}, Returned: 1, Threshold: 0.3}}
+	h := &LoggingHandler{
+		logManager: &dashboardLogManager{},
+		config:     libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{HiddenRequestTypes: []string{"embedding"}}}),
+	}
+	r := router.New()
+	h.RegisterRoutes(r)
+	get := func(path string) *fasthttp.RequestCtx {
+		var req fasthttp.Request
+		req.SetRequestURI(path)
+		ctx := initCtx(&req)
+		r.Handler(ctx)
+		return ctx
+	}
+
+	ctx := get("/api/logs/search?query=refunds")
+	require.Equal(t, fasthttp.StatusServiceUnavailable, ctx.Response.StatusCode(), "no search wired")
+
+	h.SetLogSearch(search)
+	ctx = get("/api/logs/search?query=refund+requests&query=money+back&providers=openai,anthropic&team_ids=team-1&limit=7")
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	require.Equal(t, []string{"refund requests", "money back"}, search.queries)
+	require.Equal(t, []string{"openai", "anthropic"}, search.filters.Providers)
+	require.Equal(t, []string{"team-1"}, search.filters.TeamIDs)
+	require.Equal(t, 7, search.limit)
+	require.Equal(t, []string{"embedding"}, search.hidden, "hidden request types apply as on every log read")
+	var result warp.SemanticSearchResult
+	require.NoError(t, json.Unmarshal(ctx.Response.Body(), &result))
+	require.Equal(t, 1, result.Returned)
+	require.InDelta(t, 0.3, result.Threshold, 1e-9)
+
+	// routing_rule_ids is no longer a filter, and the search does not filter on a model router:
+	// a filter that would be dropped is refused instead.
+	for _, bad := range []string{"limit=0", "limit=26", "limit=many", "routing_rule_ids=premium", "model_router_ids=premium"} {
+		ctx = get("/api/logs/search?query=refunds&" + bad)
+		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), bad)
+	}
+
+	search.err = fmt.Errorf("checked: %w", warp.ErrInvalidSearchQuery)
+	ctx = get("/api/logs/search")
+	require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode())
+
+	search.err = warp.ErrUnavailable
+	ctx = get("/api/logs/search?query=refunds")
+	require.Equal(t, fasthttp.StatusServiceUnavailable, ctx.Response.StatusCode())
+	require.Contains(t, string(ctx.Response.Body()), "Warp enabled")
+
+	// Any other failure is a 500 that names no internals: the cause is logged, not sent.
+	search.err = errors.New("dial tcp 10.0.0.7:8080: weaviate refused")
+	ctx = get("/api/logs/search?query=refunds")
+	require.Equal(t, fasthttp.StatusInternalServerError, ctx.Response.StatusCode())
+	require.NotContains(t, string(ctx.Response.Body()), "10.0.0.7")
+	require.Contains(t, string(ctx.Response.Body()), "semantic log search failed")
+}
+
+// GET /api/logs/search refuses a malformed or unsupported request with 400
+// before any search runs, and before checking whether search is available, so
+// a bad request reads the same whether or not Warp is on.
+func TestSearchLogsRefusesBadRequestsBeforeSearching(t *testing.T) {
+	SetLogger(&mockLogger{})
+	h := &LoggingHandler{logManager: &dashboardLogManager{}, config: libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}})}
+	r := router.New()
+	h.RegisterRoutes(r)
+	get := func(path string) *fasthttp.RequestCtx {
+		var req fasthttp.Request
+		req.SetRequestURI(path)
+		ctx := initCtx(&req)
+		r.Handler(ctx)
+		return ctx
+	}
+	bad := []string{
+		"",
+		"query=a&query=b&query=c&query=d&query=e&query=f",
+		"query=a&query=a&query=a&query=a&query=a&query=a",
+		"query=refunds&roots_only=true",
+		"query=refunds&group_sessions=true",
+		"query=refunds&roots_only=maybe",
+		"query=refunds&fallback_hops_only=true",
+		"query=refunds&fallback_hops_only=maybe",
+		"query=refunds&topic_ids=,,",
+		"query=refunds&providers=,",
+		"query=refunds&virtual_key_ids=%20,%20",
+		"query=refunds&cache_hit_types=,,",
+		"query=refunds&user_agents=%5B%5D",
+		"query=refunds&apps=,",
+		"query=refunds&metadata_=prod",
+		"query=refunds&metadata_env=",
+		"query=refunds&metadata_env=%5B%5D",
+		"query=refunds&metadata_env=%5B%22%22%5D",
+		"query=refunds&max_cost=100&max_cost=1",
+		"query=refunds&providers=openai&providers=anthropic",
+		"query=refunds&start_time=2026-10-01T00:00:00Z&start_time=2026-11-01T00:00:00Z",
+		"query=refunds&max_cost=abc",
+		"query=refunds&min_cost=abc",
+		"query=refunds&min_latency=fast",
+		"query=refunds&max_latency=slow",
+		"query=refunds&start_time=yesterday",
+		"query=refunds&end_time=2026-13-01",
+		"query=refunds&min_tokens=many",
+		"query=refunds&max_tokens=1.5",
+		"query=refunds&missing_cost_only=maybe",
+		"query=refunds&safeguard_classifier_only=maybe",
+		"query=refunds&period=last_quarter",
+		"query=refunds&min_latency=NaN",
+		"query=refunds&max_latency=nan",
+		"query=refunds&min_cost=NaN",
+		"query=refunds&max_cost=NaN",
+		"query=refunds&error_types=timeout",
+		"query=refunds&error_codes=429",
+		"query=refunds&status_codes=500",
+		"query=refunds&realtime_input_item_id=item-1",
+	}
+	for _, query := range bad {
+		ctx := get("/api/logs/search?" + query)
+		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), "no search wired, %q: %s", query, ctx.Response.Body())
+	}
+	search := &recordingLogSearch{}
+	h.SetLogSearch(search)
+	for _, query := range bad {
+		search.queries = nil
+		ctx := get("/api/logs/search?" + query)
+		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), "%q: %s", query, ctx.Response.Body())
+		require.Nil(t, search.queries, "%q reached the search", query)
+	}
+	// Infinity is a bound, not a malformed value: an open-ended range stays accepted.
+	for _, query := range []string{"query=refunds&max_latency=Inf", "query=refunds&min_cost=-Inf", "query=refunds&max_cost=%2BInf", "query=refunds&min_latency=-inf"} {
+		ctx := get("/api/logs/search?" + query)
+		require.NotEqual(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), "%q: %s", query, ctx.Response.Body())
+	}
+	// A metadata_<key> filter is one the route reads, so it reaches the search
+	// validator and its specific refusal, not the unknown-parameter one.
+	ctx := get("/api/logs/search?query=refunds&metadata_env=prod")
+	require.Contains(t, string(ctx.Response.Body()), "cannot filter on metadata_filters")
+	// query is repeatable by design, one phrasing each.
+	ctx = get("/api/logs/search?query=refunds&query=money+back")
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	ctx = get("/api/logs/search?query=refunds&error_types=timeout")
+	require.Contains(t, string(ctx.Response.Body()), "error_types is not a filter semantic log search can apply")
+	ctx = get("/api/logs/search?query=refunds&max_cost=0.5&start_time=2026-10-01T00:00:00Z&roots_only=false")
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	// A recognised period still searches; the strict checks only refuse what would be dropped.
+	ctx = get("/api/logs/search?query=refunds&period=7d&timezone=Not/AZone")
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	require.NotNil(t, search.filters.StartTime)
+	ctx = get("/api/logs/search?query=refunds&max_cost=0.5&start_time=2026-10-01T00:00:00Z&roots_only=false")
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	require.InDelta(t, 0.5, *search.filters.MaxCost, 1e-9)
+	require.NotNil(t, search.filters.StartTime)
+	ctx = get("/api/logs/search?query=refunds&safeguard_classifier_only=true")
+	require.Contains(t, string(ctx.Response.Body()), "cannot filter on safeguard_classifier_only")
+}
+
+// BenchmarkSearchLogs measures the route's own cost around a search: parsing
+// and checking the request, the call, and writing the result. The search is a
+// fake, so embedding and vector latency are left out.
+func BenchmarkSearchLogs(b *testing.B) {
+	SetLogger(&mockLogger{})
+	h := &LoggingHandler{logManager: &dashboardLogManager{}, config: libtest.WithSettings(b, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}})}
+	h.SetLogSearch(&recordingLogSearch{result: warp.SemanticSearchResult{Rows: []warp.SemanticSearchRow{{Score: 0.71}}, Returned: 1, Threshold: 0.3}})
+	var req fasthttp.Request
+	req.SetRequestURI("/api/logs/search?query=refund+requests&query=money+back&providers=openai&max_cost=0.5&start_time=2026-10-01T00:00:00Z&limit=7")
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx := initCtx(&req)
+		h.searchLogs(ctx)
+	}
+}
+
+// withFilterDataCaches gives a hand-built logging handler the filter-data caches NewLoggingHandler
+// builds, over a new live store.
+func withFilterDataCaches(t testing.TB, h *LoggingHandler) *LoggingHandler {
+	t.Helper()
+	live := liveStoreForTest(t)
+	var err error
+	h.filterDataCache, err = newFilterDataCache(live, logsFilterDataTable)
+	require.NoError(t, err)
+	h.mcpFilterDataCache, err = newFilterDataCache(live, mcpLogsFilterDataTable)
+	require.NoError(t, err)
+	return h
+}
+
+// TestFilterDataCacheSingleFlightKeepsNothingIdle pins the cache's behaviour: a request that misses
+// holds the key until it stores or releases, a request waiting on it is then served the stored
+// response, and once nobody holds a key its lock is gone (it used to stay for the life of the
+// process).
+func TestFilterDataCacheSingleFlightKeepsNothingIdle(t *testing.T) {
+	cache, err := newFilterDataCache(liveStoreForTest(t), logsFilterDataTable)
+	require.NoError(t, err)
+
+	leader, _, hit := cache.load("k")
+	require.False(t, hit)
+	served := make(chan map[string]interface{})
+	go func() {
+		_, payload, ok := cache.load("k")
+		if !ok {
+			served <- nil
+			return
+		}
+		served <- payload
+	}()
+	// Store only once the second caller holds the key too, so it is waiting on
+	// the leader's lock rather than arriving after the store.
+	require.Eventually(t, func() bool {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		build := cache.builds["k"]
+		return build != nil && build.refs == 2
+	}, 5*time.Second, time.Millisecond, "the second caller never waited on the key")
+	cache.store(leader, map[string]interface{}{"models": []string{"m"}})
+	got := <-served
+	require.Equal(t, map[string]interface{}{"models": []string{"m"}}, got, "the waiter must be served the leader's response")
+
+	failed, _, hit := cache.load("other")
+	require.False(t, hit)
+	cache.release(failed)
+	_, _, hit = cache.load("other")
+	require.False(t, hit, "a released miss stores nothing")
+
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	require.Len(t, cache.builds, 1, "only the key still held keeps a lock")
+}
+
+// A merged rule can have traffic only before the upgrade. It still contributes
+// to the comparison even when the current window contains just the router.
+func TestRouterRankingIncludesPreviousOnlyRules(t *testing.T) {
+	ctx := context.Background()
+	live := routersMadeFromRules(t).LiveStore
+	store, db := routerRankingStore(t)
+	mgr := &dashboardLogManager{rankingStore: store}
+	start := time.Now().UTC().Truncate(time.Hour)
+	end := start.Add(time.Hour)
+	for _, r := range []struct {
+		id      string
+		cost    float64
+		tokens  int
+		current bool
+	}{
+		{"tier-simple", 10, 10, false}, {"tier-medium", 90, 90, false}, {"tier-simple", 100, 50, true},
+	} {
+		at := start.Add(-time.Minute)
+		var rule, router any = r.id, nil
+		if r.current {
+			at = start.Add(time.Minute)
+			rule, router = nil, r.id
+		}
+		require.NoError(t, db.Exec(`INSERT INTO logs (id, timestamp, created_at, object_type, provider, model, status, routing_rule_id, model_router_id, total_tokens, cost)
+     VALUES (?, ?, ?, 'chat_completion', 'openai', 'm', 'success', ?, ?, ?, ?)`, fmt.Sprintf("%s-%t", r.id, r.current), at, at, rule, router, r.tokens, r.cost).Error)
+	}
+	filters := WithRouterRules(live, &logstore.SearchFilters{StartTime: &start, EndTime: &end, ModelRouterIDs: []string{"tier-simple"}})
+	rank := func(ctx context.Context) *logstore.DimensionRankingResult {
+		ranked, err := rankModelRouters(ctx, mgr, live, filters)
+		require.NoError(t, err)
+		return ranked
+	}
+	ranked := rank(ctx)
+	require.Len(t, ranked.Rankings, 1)
+	row := ranked.Rankings[0]
+	require.Equal(t, "tier-simple", row.ID)
+	require.Equal(t, 100.0, row.TotalCost)
+	require.Equal(t, -50.0, row.Trend.RequestsTrend)
+	require.Equal(t, schemas.Ptr(-50.0), row.Trend.TokensTrend)
+	require.Equal(t, schemas.Ptr(0.0), row.Trend.CostTrend)
+
+	scoped := queryscope.WithDimensionScope(ctx, func(col string) ([]string, bool) {
+		return []string{"tier-simple"}, col == logstore.ModelRouterOrRuleID
+	})
+	visible := rank(scoped)
+	require.Len(t, visible.Rankings, 1)
+	require.Zero(t, visible.Rankings[0].Trend.RequestsTrend, "the previous period respects the same dimension scope")
+}
+
+func TestRouterRankingKeepsStoreLimitWithoutMergedIDs(t *testing.T) {
+	live, err := livestore.New()
+	require.NoError(t, err)
+	t.Cleanup(live.Close)
+	router := &registry.ModelRouter{Router: configstore.ModelRouter{
+		ID: "support", Meta: &tables.ModelRouterMeta{RoutingRuleIDs: []string{"support"}},
+	}}
+	require.NoError(t, live.LoadRecords(t.Context(), []livestore.Record{livestore.Rec(live.Collections.ModelRouters, router)}))
+	mgr := &dashboardLogManager{}
+	filters := &logstore.SearchFilters{RankingLimit: schemas.Ptr(3)}
+	_, err = rankModelRouters(t.Context(), mgr, live, filters)
+	require.NoError(t, err)
+	require.Equal(t, filters.RankingLimit, mgr.lastRankingFilters.RankingLimit)
+}
+
+// BenchmarkRankModelRouters isolates the work around the log manager. The
+// manager returns no rows so the benchmark excludes SQL and result handling.
+func BenchmarkRankModelRouters(b *testing.B) {
+	for _, merged := range []bool{false, true} {
+		b.Run(fmt.Sprintf("merged=%t", merged), func(b *testing.B) {
+			live, err := livestore.New()
+			require.NoError(b, err)
+			defer live.Close()
+			var records []livestore.Record
+			for i := range 1000 {
+				r := configstore.ModelRouter{ID: fmt.Sprintf("router-%d", i)}
+				if merged && i == 0 {
+					r.Meta = &tables.ModelRouterMeta{RoutingRuleIDs: []string{r.ID, "old-rule"}}
+				}
+				records = append(records, livestore.Rec(live.Collections.ModelRouters, &registry.ModelRouter{Router: r}))
+			}
+			ctx := b.Context()
+			require.NoError(b, live.LoadRecords(ctx, records))
+			mgr, filters := &dashboardLogManager{}, &logstore.SearchFilters{}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := rankModelRouters(ctx, mgr, live, filters); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}

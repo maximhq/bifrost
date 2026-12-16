@@ -263,6 +263,36 @@ func TestListAgentLogHistoryFiltersWithoutSelectingPayloads(t *testing.T) {
 
 func ptrTime(value time.Time) *time.Time { return &value }
 
+// TestListAgentLogHistoryFiltersByCallerCorrelationID verifies that a caller's task finds the operations it delegated,
+// and that the list projection returns the link the trace tree nests on.
+func TestListAgentLogHistoryFiltersByCallerCorrelationID(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&AgentLog{}))
+	store := &RDBLogStore{db: db, logger: bifrost.NewDefaultLogger(schemas.LogLevelInfo)}
+	ctx := context.Background()
+	now := time.Now().UTC()
+	parentTask, childTask, contextID, caller := "task-parent", "task-child", "context-1", "task-parent"
+	rows := []*AgentLog{
+		{ID: "parent", Timestamp: now, RecordKind: "request", Operation: "SendMessage", Status: "success", AgentName: "revops-copilot", RequestID: "request-parent", TaskID: &parentTask, ContextID: &contextID},
+		{ID: "child", Timestamp: now.Add(time.Second), RecordKind: "request", Operation: "SendMessage", Status: "success", AgentName: "support-analyst", RequestID: "request-child", TaskID: &childTask, ContextID: &contextID, CallerCorrelationID: &caller},
+		{ID: "sibling-context", Timestamp: now.Add(2 * time.Second), RecordKind: "request", Operation: "SendMessage", Status: "success", AgentName: "publisher", RequestID: "request-other", ContextID: &contextID},
+	}
+	require.NoError(t, agentLogsCreateError(store.BatchCreateAgentLogsIfNotExists(ctx, rows)))
+
+	result, err := store.ListAgentLogHistory(ctx, AgentLogHistoryFilter{CallerCorrelationID: parentTask}, PaginationOptions{Limit: 10, Order: "desc"})
+	require.NoError(t, err)
+	require.Len(t, result.Logs, 1)
+	require.Equal(t, "child", result.Logs[0].ID)
+	require.NotNil(t, result.Logs[0].CallerCorrelationID)
+	require.Equal(t, parentTask, *result.Logs[0].CallerCorrelationID)
+
+	detail, err := store.FindAgentLog(ctx, "child")
+	require.NoError(t, err)
+	require.NotNil(t, detail.CallerCorrelationID)
+	require.Equal(t, parentTask, *detail.CallerCorrelationID)
+}
+
 // TestAgentLogLatencyBreakdownRoundTrip verifies that the upstream/overhead
 // latency columns and the JSON overhead breakdown survive persistence
 // (BeforeCreate/AfterFind) and appear in both the list projection and the
@@ -782,6 +812,8 @@ func assertMCPAttributionFilters(t *testing.T, store *RDBLogStore, create func(c
 			TeamIDsParsed: []string{"team-shared", a}, CustomerIDsParsed: []string{"customer-shared", a}, BusinessUnitIDsParsed: []string{"bu-shared", a},
 		},
 		{ID: b, ToolName: "Read", Timestamp: now.Add(time.Second), Status: "error", UserID: &b, TeamID: &b, CustomerID: &b, BusinessUnitID: &b, ProjectID: &b, DeviceID: &b},
+		// No owner on any dimension: only the "unassigned" filters match it.
+		{ID: "c", ToolName: "Read", Timestamp: now.Add(2 * time.Second), Status: "success"},
 	}))
 	start, end := now.Add(-time.Minute), now.Add(time.Minute)
 	for _, filters := range []MCPToolLogSearchFilters{
@@ -816,4 +848,32 @@ func assertMCPAttributionFilters(t *testing.T, store *RDBLogStore, create func(c
 		}
 		require.EqualValues(t, 1, histogramCount, "filters %+v", filters)
 	}
+	unassigned := []string{UnassignedDimensionID}
+	for _, filters := range []MCPToolLogSearchFilters{
+		{UserIDs: unassigned},
+		{TeamIDs: unassigned},
+		{CustomerIDs: unassigned},
+		{BusinessUnitIDs: unassigned},
+		{ProjectIDs: unassigned},
+	} {
+		filters.StartTime, filters.EndTime = &start, &end
+		result, err := store.SearchMCPToolLogs(ctx, filters, PaginationOptions{Limit: 10, SortBy: "timestamp", Order: "desc"})
+		require.NoError(t, err)
+		require.Len(t, result.Logs, 1, "filters %+v", filters)
+		require.Equal(t, "c", result.Logs[0].ID)
+	}
+	// "unassigned" beside a real id matches both.
+	both := MCPToolLogSearchFilters{TeamIDs: []string{"team-shared", UnassignedDimensionID}, StartTime: &start, EndTime: &end}
+	result, err := store.SearchMCPToolLogs(ctx, both, PaginationOptions{Limit: 10, SortBy: "timestamp", Order: "desc"})
+	require.NoError(t, err)
+	var ids []string
+	for _, entry := range result.Logs {
+		ids = append(ids, entry.ID)
+	}
+	require.ElementsMatch(t, []string{a, "c"}, ids)
+	// No row carries a virtual key, so all of them are unassigned on it.
+	noKey := MCPToolLogSearchFilters{VirtualKeyIDs: unassigned, StartTime: &start, EndTime: &end}
+	result, err = store.SearchMCPToolLogs(ctx, noKey, PaginationOptions{Limit: 10, SortBy: "timestamp", Order: "desc"})
+	require.NoError(t, err)
+	require.Len(t, result.Logs, 3)
 }

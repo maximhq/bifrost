@@ -94,7 +94,7 @@ const VALIDATION_METHODS = new Set([
 	"multipleOf",
 ]);
 // Units and literal keywords rendered next to values ("12 ms", "true").
-const NOT_PROSE = /^(ms|s|px|kb|mb|gb|true|false|null|undefined)$/i;
+const NOT_PROSE = /^(ms|s|px|kb|mb|gb|kib|mib|gib|true|false|null|undefined)$/i;
 // JSX parents whose text is code or data, not prose. `title` is the SVG element (icon names).
 const RAW_TEXT_TAGS = new Set(["code", "pre", "kbd", "samp", "style", "script", "title"]);
 const REVIEW_CATEGORIES = new Set(["object-field"]);

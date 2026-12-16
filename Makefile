@@ -3,6 +3,9 @@
 # Variables
 HOST ?= localhost
 PORT ?= 8080
+UI_PORT ?= 3000
+# Prints every descendant pid of $1, so cleanup reaches Vite under npm and the server under air.
+DESCENDANTS_FN = descendants() { for c in $$(pgrep -P "$$1" 2>/dev/null); do echo "$$c"; descendants "$$c"; done; };
 APP_DIR ?=
 PROMETHEUS_LABELS ?=
 LOG_STYLE ?= json
@@ -14,6 +17,10 @@ VERSION ?= dev-build
 LOCAL ?=
 DEBUG ?=
 COMPAT ?=
+# Fixed, non-secret value a harness-relay-* relay in tests/integrations/python/config.json reads
+# through an env. extra header; the relay harness asserts it. Exported so `make dev` on that profile has it.
+RELAY_E2E_HEADER := relay-e2e-header-value
+export RELAY_E2E_HEADER
 
 # Colors for output
 RED=\033[0;31m
@@ -67,7 +74,7 @@ define EXPOSE_ENV
 	fi
 endef
 
-.PHONY: test-memory all help dev dev-pulse build-ui build build-cli run run-cli install-air install-pulse clean test test-cli install-ui setup-workspace work-init work-clean docs docker-image docker-run cleanup-enterprise mod-tidy test-integrations test-integrations-py test-integrations-ts install-playwright run-e2e run-a11y-audit run-e2e-ui run-e2e-headed e2e-ui-down run-e2e-api run-mcp-codemode-test run-warp-test format ui install-newman run-provider-harness-test smoke-provider-harness-test run-cli-harness-test cli-harness-report test-harness-runner-lib run-video-costing-test list-video-costing-cases test-semantic-cache test-semantic-cache-complete _test-semantic-cache-complete-inner helm-index install-microsocks socks5-proxy install-tinyproxy http-proxy install-squid install-stunnel run-e2e-api-proxy run-mcp-harness-test run-log-store-matrix
+.PHONY: test-memory all help dev dev-pulse build-ui build build-cli run run-cli install-air install-pulse clean test test-cli install-ui setup-workspace work-init work-clean docs docker-image docker-run cleanup-enterprise mod-tidy test-integrations test-integrations-py test-integrations-ts install-playwright run-e2e run-a11y-audit run-e2e-ui run-e2e-headed e2e-ui-down run-e2e-api run-mcp-codemode-test run-warp-test format ui install-newman run-provider-harness-test smoke-provider-harness-test run-cli-harness-test cli-harness-report test-harness-runner-lib run-cached-read-rate-limit-harness run-video-costing-test list-video-costing-cases test-semantic-cache test-semantic-cache-complete _test-semantic-cache-complete-inner helm-index install-microsocks socks5-proxy install-tinyproxy http-proxy install-squid install-stunnel run-e2e-api-proxy run-mcp-harness-test run-relay-harness-test run-log-store-matrix
 
 all: help
 
@@ -85,6 +92,7 @@ help: ## Show this help message
 	@$(ECHO) "$(YELLOW)Environment Variables:$(NC)"
 	@$(ECHO) "  HOST              Server host (default: localhost)"
 	@$(ECHO) "  PORT              Server port (default: 8080)"
+	@$(ECHO) "  UI_PORT           Vite dev server port for make dev (default: 3000)"
 	@$(ECHO) "  PROMETHEUS_LABELS Labels for Prometheus metrics"
 	@$(ECHO) "  LOG_STYLE         Logger output format: json|pretty (default: json)"
 	@$(ECHO) "  LOG_LEVEL         Logger level: debug|info|warn|error (default: info)"
@@ -188,24 +196,23 @@ install-stunnel: ## Install stunnel (TLS in front of squid for https:// proxies)
 dev: install-ui install-air setup-workspace $(if $(DEBUG),install-delve) ## Start complete development environment (UI + API with proxy)
 	@$(EXPOSE_ENV); \
 	set +m; \
+	$(DESCENDANTS_FN) \
 	ui_pid=""; \
 	api_pid=""; \
 	cleanup() { \
 		$(ECHO) "$(YELLOW)[make dev] cleanup started; ui_pid=$$ui_pid api_pid=$$api_pid$(NC)"; \
 		trap - EXIT INT TERM HUP; \
+		tree=""; \
 		for pid in "$$ui_pid" "$$api_pid"; do \
-			if [ -n "$$pid" ]; then \
-				children="$$(pgrep -P "$$pid" 2>/dev/null || true)"; \
-				$(ECHO) "$(YELLOW)[make dev] sending TERM to pid $$pid and children: $${children:-none}$(NC)"; \
-				kill -TERM $$children "$$pid" 2>/dev/null || true; \
-			fi; \
+			if [ -n "$$pid" ]; then tree="$$tree $$pid $$(descendants "$$pid" | tr '\n' ' ')"; fi; \
 		done; \
+		$(ECHO) "$(YELLOW)[make dev] sending TERM to process trees:$${tree:- none}$(NC)"; \
+		kill -TERM $$tree 2>/dev/null || true; \
 		sleep 1; \
-		for pid in "$$ui_pid" "$$api_pid"; do \
-			if [ -n "$$pid" ]; then \
-				children="$$(pgrep -P "$$pid" 2>/dev/null || true)"; \
-				$(ECHO) "$(YELLOW)[make dev] sending KILL to pid $$pid and remaining children: $${children:-none}$(NC)"; \
-				kill -KILL $$children "$$pid" 2>/dev/null || true; \
+		for pid in $$tree; do \
+			if kill -0 "$$pid" 2>/dev/null; then \
+				$(ECHO) "$(YELLOW)[make dev] sending KILL to remaining pid $$pid$(NC)"; \
+				kill -KILL "$$pid" 2>/dev/null || true; \
 			fi; \
 		done; \
 		$(ECHO) "$(YELLOW)[make dev] waiting for background jobs to exit...$(NC)"; \
@@ -221,7 +228,7 @@ dev: install-ui install-air setup-workspace $(if $(DEBUG),install-delve) ## Star
 	trap stop_dev INT TERM HUP; \
 	$(ECHO) "$(GREEN)Starting Bifrost complete development environment...$(NC)"; \
 	$(ECHO) "$(YELLOW)This will start:$(NC)"; \
-	$(ECHO) "  1. UI development server (localhost:3000)"; \
+	$(ECHO) "  1. UI development server (localhost:$(UI_PORT))"; \
 	$(ECHO) "  2. API server with UI proxy (localhost:$(PORT))"; \
 	$(ECHO) "$(CYAN)Access everything at: http://localhost:$(PORT)$(NC)"; \
 	if [ -n "$(DEBUG)" ]; then \
@@ -236,9 +243,9 @@ dev: install-ui install-air setup-workspace $(if $(DEBUG),install-delve) ## Star
 	$(ECHO) "$(YELLOW)Starting UI development server...$(NC)"; \
 	$(USE_NODE); if [ -n "$(DISABLE_PROFILER)" ]; then \
 		$(ECHO) "$(CYAN)DevProfiler disabled for testing$(NC)"; \
-		(cd ui && BIFROST_PORT=$(PORT) BIFROST_DISABLE_PROFILER=1 npm run dev) & \
+		(cd ui && BIFROST_PORT=$(PORT) BIFROST_UI_PORT=$(UI_PORT) BIFROST_DISABLE_PROFILER=1 npm run dev) & \
 	else \
-		(cd ui && BIFROST_PORT=$(PORT) npm run dev) & \
+		(cd ui && BIFROST_PORT=$(PORT) BIFROST_UI_PORT=$(UI_PORT) npm run dev) & \
 	fi; \
 	ui_pid="$$!"; \
 	$(ECHO) "$(YELLOW)[make dev] UI dev server started with pid $$ui_pid$(NC)"; \
@@ -248,7 +255,7 @@ dev: install-ui install-air setup-workspace $(if $(DEBUG),install-delve) ## Star
 	if [ -n "$(DEBUG)" ]; then \
 		$(ECHO) "$(CYAN)Starting with air + delve debugger on port 2345...$(NC)"; \
 		$(ECHO) "$(YELLOW)Attach your debugger to localhost:2345$(NC)"; \
-		(cd transports/bifrost-http && BIFROST_UI_DEV=true air -c .air.debug.toml -- \
+		(cd transports/bifrost-http && BIFROST_UI_DEV=true BIFROST_UI_PORT=$(UI_PORT) air -c .air.debug.toml -- \
 			-host "$(HOST)" \
 			-port "$(PORT)" \
 			-log-style "$(LOG_STYLE)" \
@@ -257,7 +264,7 @@ dev: install-ui install-air setup-workspace $(if $(DEBUG),install-delve) ## Star
 			$(if $(BASE_PATH),-base-path "$(BASE_PATH)") \
 			$(if $(APP_DIR),-app-dir "$(abspath $(APP_DIR))")) & \
 	else \
-		(cd transports/bifrost-http && BIFROST_UI_DEV=true air -c .air.toml -- \
+		(cd transports/bifrost-http && BIFROST_UI_DEV=true BIFROST_UI_PORT=$(UI_PORT) air -c .air.toml -- \
 			-host "$(HOST)" \
 			-port "$(PORT)" \
 			-log-style "$(LOG_STYLE)" \
@@ -276,24 +283,23 @@ dev: install-ui install-air setup-workspace $(if $(DEBUG),install-delve) ## Star
 dev-pulse: install-ui install-pulse setup-workspace $(if $(DEBUG),install-delve) ## Start complete development environment using pulse for hot reloading
 	@$(EXPOSE_ENV); \
 	set +m; \
+	$(DESCENDANTS_FN) \
 	ui_pid=""; \
 	pulse_pid=""; \
 	cleanup() { \
 		$(ECHO) "$(YELLOW)[make dev-pulse] cleanup started; ui_pid=$$ui_pid pulse_pid=$$pulse_pid$(NC)"; \
 		trap - EXIT INT TERM HUP; \
+		tree=""; \
 		for pid in "$$ui_pid" "$$pulse_pid"; do \
-			if [ -n "$$pid" ]; then \
-				children="$$(pgrep -P "$$pid" 2>/dev/null || true)"; \
-				$(ECHO) "$(YELLOW)[make dev-pulse] sending TERM to pid $$pid and children: $${children:-none}$(NC)"; \
-				kill -TERM $$children "$$pid" 2>/dev/null || true; \
-			fi; \
+			if [ -n "$$pid" ]; then tree="$$tree $$pid $$(descendants "$$pid" | tr '\n' ' ')"; fi; \
 		done; \
+		$(ECHO) "$(YELLOW)[make dev-pulse] sending TERM to process trees:$${tree:- none}$(NC)"; \
+		kill -TERM $$tree 2>/dev/null || true; \
 		sleep 1; \
-		for pid in "$$ui_pid" "$$pulse_pid"; do \
-			if [ -n "$$pid" ]; then \
-				children="$$(pgrep -P "$$pid" 2>/dev/null || true)"; \
-				$(ECHO) "$(YELLOW)[make dev-pulse] sending KILL to pid $$pid and remaining children: $${children:-none}$(NC)"; \
-				kill -KILL $$children "$$pid" 2>/dev/null || true; \
+		for pid in $$tree; do \
+			if kill -0 "$$pid" 2>/dev/null; then \
+				$(ECHO) "$(YELLOW)[make dev-pulse] sending KILL to remaining pid $$pid$(NC)"; \
+				kill -KILL "$$pid" 2>/dev/null || true; \
 			fi; \
 		done; \
 		$(ECHO) "$(YELLOW)[make dev-pulse] waiting for background jobs to exit...$(NC)"; \
@@ -309,7 +315,7 @@ dev-pulse: install-ui install-pulse setup-workspace $(if $(DEBUG),install-delve)
 	trap stop_dev INT TERM HUP; \
 	$(ECHO) "$(GREEN)Starting Bifrost complete development environment (pulse)...$(NC)"; \
 	$(ECHO) "$(YELLOW)This will start:$(NC)"; \
-	$(ECHO) "  1. UI development server (localhost:3000)"; \
+	$(ECHO) "  1. UI development server (localhost:$(UI_PORT))"; \
 	$(ECHO) "  2. API server with UI proxy (localhost:$(PORT))"; \
 	$(ECHO) "$(CYAN)Access everything at: http://localhost:$(PORT)$(NC)"; \
 	if [ -n "$(DEBUG)" ]; then \
@@ -324,9 +330,9 @@ dev-pulse: install-ui install-pulse setup-workspace $(if $(DEBUG),install-delve)
 	$(ECHO) "$(YELLOW)Starting UI development server...$(NC)"; \
 	$(USE_NODE); if [ -n "$(DISABLE_PROFILER)" ]; then \
 		$(ECHO) "$(CYAN)DevProfiler disabled for testing$(NC)"; \
-		(cd ui && BIFROST_PORT=$(PORT) BIFROST_DISABLE_PROFILER=1 npm run dev) & \
+		(cd ui && BIFROST_PORT=$(PORT) BIFROST_UI_PORT=$(UI_PORT) BIFROST_DISABLE_PROFILER=1 npm run dev) & \
 	else \
-		(cd ui && BIFROST_PORT=$(PORT) npm run dev) & \
+		(cd ui && BIFROST_PORT=$(PORT) BIFROST_UI_PORT=$(UI_PORT) npm run dev) & \
 	fi; \
 	ui_pid="$$!"; \
 	$(ECHO) "$(YELLOW)[make dev-pulse] UI dev server started with pid $$ui_pid$(NC)"; \
@@ -336,10 +342,10 @@ dev-pulse: install-ui install-pulse setup-workspace $(if $(DEBUG),install-delve)
 	if [ -n "$(DEBUG)" ]; then \
 		$(ECHO) "$(CYAN)Starting with pulse + delve debugger on port 2345...$(NC)"; \
 		$(ECHO) "$(YELLOW)Attach your debugger to localhost:2345$(NC)"; \
-		PORT="$(PORT)" HOST="$(HOST)" LOG_STYLE="$(LOG_STYLE)" LOG_LEVEL="$(LOG_LEVEL)" BIFROST_UI_DEV=true \
+		PORT="$(PORT)" HOST="$(HOST)" LOG_STYLE="$(LOG_STYLE)" LOG_LEVEL="$(LOG_LEVEL)" BIFROST_UI_DEV=true BIFROST_UI_PORT=$(UI_PORT) \
 			$(if $(APP_DIR),APP_DIR="$(abspath $(APP_DIR))") pulse & \
 	else \
-		PORT="$(PORT)" HOST="$(HOST)" LOG_STYLE="$(LOG_STYLE)" LOG_LEVEL="$(LOG_LEVEL)" BIFROST_UI_DEV=true \
+		PORT="$(PORT)" HOST="$(HOST)" LOG_STYLE="$(LOG_STYLE)" LOG_LEVEL="$(LOG_LEVEL)" BIFROST_UI_DEV=true BIFROST_UI_PORT=$(UI_PORT) \
 			$(if $(APP_DIR),APP_DIR="$(abspath $(APP_DIR))") pulse & \
 	fi; \
 	pulse_pid="$$!"; \
@@ -445,7 +451,7 @@ _build-with-docker: # Internal target for Docker-based cross-compilation
 				-e GOOS=$(TARGET_OS) \
 				-e GOARCH=$(TARGET_ARCH) \
 				 $(if $(LOCAL),,-e GOWORK=off) \
-				golang:1.27.3-alpine3.24@sha256:f2c872bcee949b7be9c490efd02b48a8a2fbf947cdf533f1c58525ec9d8170fd \
+				golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 \
 				sh -c "apk add --no-cache gcc musl-dev && \
 				go build \
 					-ldflags='-w -s -X main.Version=v$(VERSION)' \
@@ -463,7 +469,7 @@ _build-with-docker: # Internal target for Docker-based cross-compilation
 				-e GOOS=$(TARGET_OS) \
 				-e GOARCH=$(TARGET_ARCH) \
 				 $(if $(LOCAL),,-e GOWORK=off) \
-				golang:1.27.3-alpine3.24@sha256:f2c872bcee949b7be9c490efd02b48a8a2fbf947cdf533f1c58525ec9d8170fd \
+				golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 \
 				sh -c "apk add --no-cache gcc musl-dev && \
 				go build \
 					-ldflags='-w -s -extldflags "-static" -X main.Version=v$(VERSION)' \
@@ -1742,12 +1748,8 @@ install-playwright: ## Install Playwright test dependencies
 	@which node > /dev/null || ($(ECHO) "$(RED)Error: Node.js is not installed. Please install Node.js first.$(NC)" && exit 1)
 	@which npm > /dev/null || ($(ECHO) "$(RED)Error: npm is not installed. Please install npm first.$(NC)" && exit 1)
 	@$(USE_NODE); cd tests/e2e && npm ci
-	@cd tests/e2e && if npx playwright install --list 2>/dev/null | grep -q "chromium"; then \
-		$(ECHO) "$(CYAN)Chromium is already installed, skipping download$(NC)"; \
-	else \
-		$(ECHO) "$(CYAN)Installing Chromium...$(NC)"; \
-		npx playwright install --with-deps chromium; \
-	fi
+	@$(ECHO) "$(CYAN)Installing the Chromium revision this Playwright version needs...$(NC)"
+	@cd tests/e2e && npx playwright install --with-deps chromium
 	@$(ECHO) "$(GREEN)Playwright is ready$(NC)"
 
 build-test-plugin: ## Build test plugin for E2E tests (copies to tmp/bifrost-test-plugin.so)
@@ -1825,7 +1827,7 @@ run-mcp-codemode-test: install-newman ## Run the hermetic MCP Code Mode E2E suit
 	$(ECHO) "$(GREEN)Running MCP Code Mode E2E tests against $$BINARY...$(NC)"; \
 	./tests/e2e/api/runners/individual/run-newman-mcp-codemode-tests.sh --binary "$$BINARY"
 
-run-mcp-harness-test: install-newman ## Run the MCP harness (generated by tests/e2e/api/runners/build-mcp-harness.mjs), one folder per test case. Hermetic: boots its own Bifrost and an mcpchaos fleet. Builds tmp/bifrost-http from local code with the harness build tag (OAS-45 needs it) unless BINARY is given (Usage: make run-mcp-harness-test [BINARY=path/to/bifrost-http] [FOLDER="ADM"] [HARNESS_PORT=8093] [CHAOS_PORT=8494] [INPUT_PORT=8496] [APPS_PORT=8497])
+run-mcp-harness-test: install-newman ## Run the MCP harness (generated by tests/e2e/api/runners/build-mcp-harness.mjs), one folder per test case. Hermetic: boots its own Bifrost and an mcpchaos fleet. Builds tmp/bifrost-http from local code with the harness build tag (OAS-45 needs it) unless BINARY is given (Usage: make run-mcp-harness-test [BINARY=path/to/bifrost-http] [FOLDER="ADM"] [HARNESS_PORT=8093] [CHAOS_PORT=8494] [INPUT_PORT=8496] [APPS_PORT=8497] [WELLKNOWN_AS_PORT=8499])
 	@BINARY="$(BINARY)"; \
 	if [ -z "$$BINARY" ]; then \
 		$(MAKE) build LOCAL=1 BUILD_TAGS=harness || exit 1; \
@@ -1838,9 +1840,24 @@ run-mcp-harness-test: install-newman ## Run the MCP harness (generated by tests/
 	BINARY="$$(cd "$$(dirname "$$BINARY")" && pwd)/$$(basename "$$BINARY")"; \
 	$(ECHO) "$(GREEN)Running MCP harness against $$BINARY...$(NC)"; \
 	./tests/e2e/api/runners/individual/run-newman-mcp-harness-tests.sh --binary "$$BINARY" \
-		$(if $(FOLDER),--folder "$(FOLDER)") $(if $(HARNESS_PORT),--port "$(HARNESS_PORT)") $(if $(CHAOS_PORT),--chaos-port "$(CHAOS_PORT)") $(if $(INPUT_PORT),--input-port "$(INPUT_PORT)") $(if $(APPS_PORT),--apps-port "$(APPS_PORT)")
+		$(if $(FOLDER),--folder "$(FOLDER)") $(if $(HARNESS_PORT),--port "$(HARNESS_PORT)") $(if $(CHAOS_PORT),--chaos-port "$(CHAOS_PORT)") $(if $(INPUT_PORT),--input-port "$(INPUT_PORT)") $(if $(APPS_PORT),--apps-port "$(APPS_PORT)") $(if $(WELLKNOWN_AS_PORT),--wellknown-as-port "$(WELLKNOWN_AS_PORT)")
 
-run-log-store-matrix: ## Relay and LLM log permutation matrix on every log store: sqlite, postgres, and hybrid over a local fake S3 (with and without offload exclusions). Hermetic: local upstreams, no API keys, no paid calls. Postgres cells need POSTGRES_URL. Builds tmp/bifrost-http unless BINARY is given (Usage: make run-log-store-matrix [BINARY=path/to/bifrost-http] [CELLS=sqlite,sqlite+s3] [SUITES=pricing,proxy] [PARALLEL=3] [POSTGRES_URL=postgresql://bifrost:bifrost_password@localhost:5432/postgres] [SKIP_CONTENT_MATRIX=1])
+run-relay-harness-test: install-newman ## Run the relay harness (generated by tests/e2e/api/runners/build-relay-harness.mjs). Hermetic: boots its own Bifrost on the profile's harness-relay-* relays and the local relay upstream fixture, so nothing third-party is called. Builds tmp/bifrost-http from local code unless BINARY is given (Usage: make run-relay-harness-test [BINARY=path/to/bifrost-http] [FOLDER="Access: relay grants on virtual keys"] [HARNESS_PORT=8794] [FIXTURE_PORT=8783])
+	@BINARY="$(BINARY)"; \
+	if [ -z "$$BINARY" ]; then \
+		$(MAKE) build LOCAL=1 || exit 1; \
+		BINARY=tmp/bifrost-http; \
+	fi; \
+	if [ ! -x "$$BINARY" ]; then \
+		$(ECHO) "$(RED)Error: bifrost-http binary not found or not executable: $$BINARY$(NC)"; \
+		exit 1; \
+	fi; \
+	BINARY="$$(cd "$$(dirname "$$BINARY")" && pwd)/$$(basename "$$BINARY")"; \
+	$(ECHO) "$(GREEN)Running relay harness against $$BINARY...$(NC)"; \
+	$(USE_NODE); ./tests/e2e/api/runners/individual/run-newman-relay-harness-tests.sh --binary "$$BINARY" \
+		$(if $(FOLDER),--folder "$(FOLDER)") $(if $(HARNESS_PORT),--port "$(HARNESS_PORT)") $(if $(FIXTURE_PORT),--fixture-port "$(FIXTURE_PORT)")
+
+run-log-store-matrix: ## Relay and LLM log permutation matrix on every log store: sqlite, postgres, and hybrid over a local fake S3 (with and without offload exclusions), plus a two-gateway multi-region cell (postgres+s3-multi-region) that logs in one region and reads and deletes from the other. Hermetic: local upstreams, no API keys, no paid calls. Postgres cells need POSTGRES_URL. Builds tmp/bifrost-http unless BINARY is given (Usage: make run-log-store-matrix [BINARY=path/to/bifrost-http] [CELLS=sqlite,sqlite+s3] [SUITES=pricing,proxy] [PARALLEL=3] [POSTGRES_URL=postgresql://bifrost:bifrost_password@localhost:5432/postgres] [SKIP_CONTENT_MATRIX=1])
 	@$(USE_NODE); BINARY="$(BINARY)"; \
 	if [ -z "$$BINARY" ]; then \
 		$(MAKE) build LOCAL=1 || exit 1; \
@@ -2070,7 +2087,7 @@ test-live-long: install-gotestsum ## Run the long GPT Live sessions: 17 min on t
 	$(MAKE) cleanup-junit-xml REPORT_FILE=$$REPORT_FILE; \
 	exit $$STATUS
 
-test-realtime: install-gotestsum
+test-realtime: install-gotestsum ## Run the Realtime API e2e tests against a running gateway (Usage: make test-realtime [TESTCASE=TestName|PATTERN=substring] [REALTIME_UPSTREAM=real|fake] [BIFROST_BASE_URL=http://localhost:8080]; fake mode: start the gateway with APP_DIR=$$(pwd)/tests/realtime/fake)
 	@$(EXPOSE_ENV); \
 	$(ECHO) "$(GREEN)Running Realtime API e2e tests...$(NC)"; \
 	mkdir -p $(TEST_REPORTS_DIR); \
@@ -2084,6 +2101,22 @@ test-realtime: install-gotestsum
 		--format=$(GOTESTSUM_FORMAT) \
 		--junitfile=../../$$REPORT_FILE \
 		-- -v -count 1 -timeout 600s $$RUN_FLAG; \
+	STATUS=$$?; \
+	cd ../..; \
+	$(MAKE) cleanup-junit-xml REPORT_FILE=$$REPORT_FILE; \
+	exit $$STATUS
+
+test-realtime-long: install-gotestsum ## Run the long Gemini and Vertex Live sessions against the real providers: 11 minutes, across Google's connection limit (Usage: make test-realtime-long [TESTCASE=TestName] [BIFROST_BASE_URL=http://localhost:8080]; start the gateway with APP_DIR=$$(pwd)/tests/realtime)
+	@$(EXPOSE_ENV); \
+	$(ECHO) "$(GREEN)Running long Gemini and Vertex Live sessions (real providers)...$(NC)"; \
+	mkdir -p $(TEST_REPORTS_DIR); \
+	RUN_FLAG="-run Long"; \
+	if [ -n "$(TESTCASE)" ]; then RUN_FLAG="-run ^$(TESTCASE)$$"; fi; \
+	REPORT_FILE="$(TEST_REPORTS_DIR)/realtime-long.xml"; \
+	cd tests/realtime && REALTIME_REQUIRE_GATEWAY=1 REALTIME_UPSTREAM=real REALTIME_LONG=1 GOWORK=off gotestsum \
+		--format=$(GOTESTSUM_FORMAT) \
+		--junitfile=../../$$REPORT_FILE \
+		-- -v -count 1 -timeout 40m $$RUN_FLAG; \
 	STATUS=$$?; \
 	cd ../..; \
 	$(MAKE) cleanup-junit-xml REPORT_FILE=$$REPORT_FILE; \
@@ -2152,12 +2185,37 @@ cli-harness-report: ## Regenerate tests/e2e/clis/reports/index.html from existin
 test-harness-runner-lib: ## Run the provider-harness runner unit tests (tests/e2e/api/runners/lib/*.test.mjs). No network, no Bifrost, no credentials.
 	@$(ECHO) "$(GREEN)Running provider-harness runner lib tests...$(NC)"
 	@$(USE_NODE); RC=0; \
+	: "check-egress-allowlist.sh, which run-proxy-matrix.test.mjs runs, needs PyYAML. When python3"; \
+	: "has none, install the hash-pinned one CI uses into a venv under tmp/ and put it on PATH."; \
+	: "If that fails the tests still run, and the egress tests name the missing prerequisite."; \
+	if ! python3 -c 'import yaml' >/dev/null 2>&1; then \
+		VENV="$$(pwd)/tmp/harness-runner-lib-venv"; \
+		{ [ -x "$$VENV/bin/python3" ] || python3 -m venv "$$VENV"; } && \
+		{ "$$VENV/bin/python3" -c 'import yaml' >/dev/null 2>&1 || "$$VENV/bin/python3" -m pip install --quiet --disable-pip-version-check --require-hashes -r .github/workflows/requirements/pyyaml.txt; } && \
+		PATH="$$VENV/bin:$$PATH" && export PATH || \
+		{ rm -rf "$$VENV"; $(ECHO) "$(YELLOW)Could not install PyYAML from .github/workflows/requirements/pyyaml.txt$(NC)"; }; \
+	fi; \
 	for t in tests/e2e/api/runners/lib/*.test.mjs; do \
 		printf '%s\n' "$(CYAN)-> $$t$(NC)"; \
 		node "$$t" || RC=1; \
 	done; \
 	if [ "$$RC" -ne 0 ]; then $(ECHO) "$(RED)harness runner lib tests failed$(NC)"; else $(ECHO) "$(GREEN)harness runner lib tests passed$(NC)"; fi; \
 	exit $$RC
+
+run-cached-read-rate-limit-harness: install-newman ## Run provider-harness folder 447 (rate limits that leave cached read tokens out). Hermetic: starts the synthetic Anthropic and Bedrock fixture (Bedrock on FIXTURE_PORT+3 over TLS, its control port on +4) and its own gateway on a fresh app dir; the fixture also serves the pricing and model-parameters datasheets the gateway downloads at boot, so with newman installed and a binary given the run needs no key and no outbound network (the folder is [SERIAL] and the ports must be free). Builds tmp/bifrost-http unless BINARY is given (Usage: make run-cached-read-rate-limit-harness [BINARY=path/to/bifrost-http] [FIXTURE_PORT=8801] [HARNESS_PORT=8802])
+	@BINARY="$(BINARY)"; \
+	if [ -z "$$BINARY" ]; then \
+		$(MAKE) build LOCAL=1 || exit 1; \
+		BINARY=tmp/bifrost-http; \
+	fi; \
+	if [ ! -x "$$BINARY" ]; then \
+		$(ECHO) "$(RED)Error: bifrost-http binary not found or not executable: $$BINARY$(NC)"; \
+		exit 1; \
+	fi; \
+	BINARY="$$(cd "$$(dirname "$$BINARY")" && pwd)/$$(basename "$$BINARY")"; \
+	$(USE_NODE); \
+	./tests/e2e/api/runners/run-cached-read-rate-limit-harness.sh --binary "$$BINARY" \
+		--fixture-port "$(or $(FIXTURE_PORT),8801)" --port "$(or $(HARNESS_PORT),8802)"
 
 # Video bills at SETTLEMENT, minutes after the POST returns, so neither newman
 # (no way to wait for an out-of-band row) nor a Go test (no provider) can check
@@ -2384,7 +2442,6 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 		printf '  %-30s %s\n' "tmp/harness-failures.md"     "Categorized failure analyzer output + coverage matrices."; \
 		printf '  %-30s %s\n' "tmp/bifrost-dev.log"         "Bifrost runtime log (only if we auto-started it)."; \
 		printf '  %-30s %s\n' "tmp/harness-mcp-fixture.log" "MCP test server log (sse_mcp on 3012; only if we started it)."; \
-		printf '  %-30s %s\n' "tmp/harness-relay-fixture.log" "Relay upstream fixture log (relays-e2e rows, 127.0.0.1:8783; only if we started it)."; \
 		printf '  %-30s %s\n' "tmp/harness-augmented.json"  "Provider harness plus generated streaming/thinking rows."; \
 		printf '  %-30s %s\n' "tmp/harness-filtered.json"   "Filtered collection (only if PROVIDER/FEATURE/RERUN_FAILED set)."; \
 		printf '  %-30s %s\n' "tmp/harness-timings.json"    "Measured median ms per request name, merged across runs. Drives both the shard sizing and the"; \
@@ -2605,10 +2662,6 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 			kill $$(cat tmp/harness-mcp-fixture.pid) 2>/dev/null; \
 			rm -f tmp/harness-mcp-fixture.pid; \
 		fi; \
-		if [ -f tmp/harness-relay-fixture.pid ]; then \
-			kill $$(cat tmp/harness-relay-fixture.pid) 2>/dev/null; \
-			rm -f tmp/harness-relay-fixture.pid; \
-		fi; \
 	}; \
 	preempt_viewer_port() { \
 		if [ -f tmp/harness-viewer.pid ]; then \
@@ -2671,26 +2724,6 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 			else \
 				say "$(RED)MCP test server did not open 3012. See tmp/harness-mcp-fixture.log$(NC)"; \
 			fi; \
-		fi; \
-	fi; \
-	: "The profile's relays (harness-relay-*) point at a local upstream on 127.0.0.1:8783, so the"; \
-	: "relays-e2e rows never reach a third party. The gateway dials it per request, not at boot."; \
-	if nc -z 127.0.0.1 8783 2>/dev/null; then \
-		if curl -fsS --max-time 2 http://127.0.0.1:8783/__relay/health 2>/dev/null | grep -q '"fixture":"relay-upstream"'; then \
-			say "$(GREEN)Relay upstream fixture already listening on 8783$(NC)"; \
-		else \
-			say "$(RED)Port 8783 is taken by something other than the relay upstream fixture (no /__relay/health match); relays-e2e rows will fail until it is freed.$(NC)"; \
-			case "$(FEATURE)" in *relay*) exit 1;; esac; \
-		fi; \
-	else \
-		$(USE_NODE); RELAY_UPSTREAM_FIXTURE_PORT=8783 node tests/e2e/api/runners/relay-upstream-fixture.mjs > tmp/harness-relay-fixture.log 2>&1 & \
-		echo $$! > tmp/harness-relay-fixture.pid; \
-		for i in $$(seq 1 40); do nc -z 127.0.0.1 8783 2>/dev/null && break; sleep 0.25; done; \
-		if nc -z 127.0.0.1 8783 2>/dev/null; then \
-			say "$(GREEN)Relay upstream fixture up on 8783 (log: tmp/harness-relay-fixture.log)$(NC)"; \
-		else \
-			say "$(RED)Relay upstream fixture did not open 8783; relays-e2e rows will fail. See tmp/harness-relay-fixture.log$(NC)"; \
-			case "$(FEATURE)" in *relay*) exit 1;; esac; \
 		fi; \
 	fi; \
 	if curl -fsS --max-time 2 "$$BASE_URL_VAL/health" > /dev/null 2>&1; then \
@@ -2920,11 +2953,11 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 		: "Runs in the foreground and returns the PIPELINE status (pipefail is set above), so the"; \
 		: "caller can record it; backgrounding stays at the call site so pids remain trackable."; \
 		: "Running SHARD jobs, excluding every long-lived helper this shell backgrounded: the"; \
-		: "monitor, the MCP and relay fixtures and a gateway started by 'make dev'. A plain"; \
+		: "monitor, the MCP fixture and a gateway started by 'make dev'. A plain"; \
 		: "'jobs -pr | wc -l' counts them as shards, and with a low HARNESS_JOBS the count would"; \
 		: "sit at the cap while 'wait -n' blocks on a process that never exits."; \
 		shard_jobs() { \
-			SJ_SKIP="$$(cat tmp/harness-monitor.pid tmp/harness-mcp-fixture.pid tmp/harness-relay-fixture.pid tmp/bifrost-dev.pid 2>/dev/null)"; \
+			SJ_SKIP="$$(cat tmp/harness-monitor.pid tmp/harness-mcp-fixture.pid tmp/bifrost-dev.pid 2>/dev/null)"; \
 			jobs -pr | grep -v -x -F "$${SJ_SKIP:-__none__}" | wc -l | tr -d ' '; \
 		}; \
 		newman_shard() { \
@@ -2934,6 +2967,7 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 				$(if $(filter on true 1 yes YES y Y,$(COMPAT)),--env-var "compat=true",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_PREVIEW)),--env-var "include_preview=1",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_SKIP)),--env-var "include_skip=1",) \
+				$(if $(filter 1 true TRUE yes YES y Y,$(PROVIDER_ERROR_FIXTURE) $(providerErrorFixture)),--env-var "providerErrorFixture=1",) \
 				$${BEDROCK_GUARDRAIL_IDENTIFIER:+--env-var "bedrockGuardrailIdentifier=$$BEDROCK_GUARDRAIL_IDENTIFIER"} \
 				$${BEDROCK_GUARDRAIL_VERSION:+--env-var "bedrockGuardrailVersion=$$BEDROCK_GUARDRAIL_VERSION"} \
 				$${VERTEX_GCS_BUCKET:+--env-var "vertexGcsBucket=$$VERTEX_GCS_BUCKET"} \
@@ -3207,6 +3241,7 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 				$(if $(filter on true 1 yes YES y Y,$(COMPAT)),--env-var "compat=true",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_PREVIEW)),--env-var "include_preview=1",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_SKIP)),--env-var "include_skip=1",) \
+				$(if $(filter 1 true TRUE yes YES y Y,$(PROVIDER_ERROR_FIXTURE) $(providerErrorFixture)),--env-var "providerErrorFixture=1",) \
 				$${BEDROCK_GUARDRAIL_IDENTIFIER:+--env-var "bedrockGuardrailIdentifier=$$BEDROCK_GUARDRAIL_IDENTIFIER"} \
 				$${BEDROCK_GUARDRAIL_VERSION:+--env-var "bedrockGuardrailVersion=$$BEDROCK_GUARDRAIL_VERSION"} \
 				$${VERTEX_GCS_BUCKET:+--env-var "vertexGcsBucket=$$VERTEX_GCS_BUCKET"} \
@@ -3272,6 +3307,7 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 				$(if $(filter on true 1 yes YES y Y,$(COMPAT)),--env-var "compat=true",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_PREVIEW)),--env-var "include_preview=1",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_SKIP)),--env-var "include_skip=1",) \
+				$(if $(filter 1 true TRUE yes YES y Y,$(PROVIDER_ERROR_FIXTURE) $(providerErrorFixture)),--env-var "providerErrorFixture=1",) \
 				$${OPENAI_API_KEY:+--env-var "openaiKey=$$OPENAI_API_KEY"} \
 				$${CHATGPT_ACCESS_TOKEN:+--env-var "chatgptAccessToken=$$CHATGPT_ACCESS_TOKEN"} \
 				$${ANTHROPIC_API_KEY:+--env-var "anthropicKey=$$ANTHROPIC_API_KEY"} \
@@ -3328,6 +3364,7 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 				$(if $(filter on true 1 yes YES y Y,$(COMPAT)),--env-var "compat=true",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_PREVIEW)),--env-var "include_preview=1",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_SKIP)),--env-var "include_skip=1",) \
+				$(if $(filter 1 true TRUE yes YES y Y,$(PROVIDER_ERROR_FIXTURE) $(providerErrorFixture)),--env-var "providerErrorFixture=1",) \
 				$${OPENAI_API_KEY:+--env-var "openaiKey=$$OPENAI_API_KEY"} \
 				$${CHATGPT_ACCESS_TOKEN:+--env-var "chatgptAccessToken=$$CHATGPT_ACCESS_TOKEN"} \
 				$${ANTHROPIC_API_KEY:+--env-var "anthropicKey=$$ANTHROPIC_API_KEY"} \

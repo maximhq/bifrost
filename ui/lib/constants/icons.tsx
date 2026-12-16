@@ -1,7 +1,8 @@
-import { Database, Landmark, Link2, Network, Shuffle, Workflow } from "lucide-react";
+import { Database, Landmark, Link2, Network, Shuffle, Split, Workflow } from "lucide-react";
 import { useTheme } from "next-themes";
 import { cn } from "../utils";
 import { withBasePath } from "@/lib/utils/basePath";
+import { ProviderLabels } from "./logs";
 
 type IconSize = "xs" | "sm" | "md" | "lg" | "xl" | number;
 type IconProps = {
@@ -965,6 +966,27 @@ export const ProviderIcons = {
 			</svg>
 		);
 	},
+	machgen: ({ size = "md", className = "" }: IconProps) => {
+		const resolvedSize = resolveSize(size);
+
+		return (
+			<svg
+				width={resolvedSize}
+				height={resolvedSize}
+				viewBox="0 0 996 996"
+				fill="none"
+				xmlns="http://www.w3.org/2000/svg"
+				className={className}
+			>
+				<title>MachGen</title>
+				<path
+					transform="translate(2.7 311.6)"
+					fill="#E33909"
+					d="M634.241 24.0729C635.741 25.5732 636.584 27.608 636.584 29.7297L636.585 143.152C636.585 144.77 638.408 145.718 639.733 144.789L835.057 7.86528C836.402 6.92204 838.006 6.41602 839.649 6.41602H967.27C969.392 6.41602 971.427 7.25887 972.927 8.75916L988.241 24.0729C989.741 25.5732 990.584 27.608 990.584 29.7297L990.585 343.103C990.585 345.225 989.742 347.26 988.242 348.76L972.928 364.074C971.428 365.574 969.393 366.417 967.271 366.417H728.899C726.777 366.417 724.742 365.574 723.242 364.074L709.173 350.004C707.415 348.246 707.669 345.327 709.705 343.9L949.176 176.026C951.312 174.528 952.584 172.084 952.584 169.475V149.059C952.584 147.441 950.762 146.493 949.436 147.422L639.109 364.967C637.764 365.91 636.161 366.416 634.517 366.416H374.898C372.776 366.416 370.741 365.573 369.241 364.073L355.172 350.003C353.414 348.245 353.668 345.326 355.704 343.899L595.177 176.024C597.313 174.526 598.585 172.082 598.585 169.473V149.059C598.585 147.441 596.763 146.493 595.437 147.422L285.11 364.967C283.764 365.91 282.161 366.416 280.517 366.416H20.8979C18.7761 366.416 16.7413 365.573 15.241 364.073L1.17165 350.003C-0.586215 348.245 -0.331622 345.326 1.70406 343.899L481.057 7.86528C482.402 6.92203 484.006 6.41602 485.649 6.41602H613.27C615.392 6.41602 617.427 7.25887 618.927 8.75916L634.241 24.0729Z"
+				/>
+			</svg>
+		);
+	},
 	baseten: ({ size = "md", className = "" }: IconProps) => {
 		const resolvedSize = resolveSize(size);
 
@@ -981,6 +1003,27 @@ export const ProviderIcons = {
 			>
 				<title>Baseten</title>
 				<path d="M2.316 4.8h14.682v4.8H7.31a.302.302 0 00-.308.3v4.2c0 .171.14.3.308.3h9.688v4.8h-4.686a.302.302 0 00-.308.3v4.2c0 .171.141.3.308.3h4.378a.297.297 0 00.308-.3v-4.5h4.694a.302.302 0 00.308-.3v-4.2c0-.171-.14-.3-.308-.3h-4.694V9.6h4.694A.302.302 0 0022 9.3V5.1c0-.171-.14-.3-.308-.3h-4.694V.3c0-.171-.14-.3-.308-.3H2.316A.31.31 0 002 .3v4.2c0 .171.14.3.316.3z" />
+			</svg>
+		);
+	},
+	kimchi: ({ size = "md", className = "" }: IconProps) => {
+		const resolvedSize = resolveSize(size);
+
+		return (
+			<svg
+				width={resolvedSize}
+				height={resolvedSize}
+				viewBox="0 0 104 104"
+				fill="none"
+				xmlns="http://www.w3.org/2000/svg"
+				className={className}
+			>
+				<title>Kimchi</title>
+				<circle cx="52" cy="52" r="52" fill="#FF521D" />
+				<path
+					d="M68.4459 24.9438C69.8639 24.1762 71.6471 23.7178 73.4821 24.2163C73.8278 24.2966 74.1339 24.3916 74.4362 24.5024L75.9186 25.0464L75.5104 26.5727C75.3469 27.1827 75.202 27.723 75.0387 28.3325L74.6442 29.8042L73.1354 29.5972C73.0242 29.5819 72.9246 29.5753 72.8082 29.5747C72.2474 29.5865 71.7542 29.8645 71.2662 30.6772C70.8883 31.307 70.5939 32.1486 70.3815 33.1079C74.871 36.0331 77.8444 41.0994 77.8444 46.8638C77.8443 49.5292 77.2072 52.0505 76.0758 54.2798C71.5108 64.3996 54.1783 84.8815 23.4655 79.0083C21.8797 78.7048 20.9918 77.4165 20.902 76.1245C20.8141 74.8561 21.479 73.487 22.8981 72.8813C31.0698 69.394 35.5884 65.7091 38.5983 61.2329C41.6553 56.6866 43.2606 51.1907 45.3287 43.7251C46.7942 36.1645 53.4462 30.4547 61.4362 30.4546L61.8834 30.4604C62.4398 30.4755 62.9894 30.519 63.5309 30.5884C63.9515 29.7288 64.4424 28.8863 65.0211 28.0659L65.1745 27.8423C65.9623 26.731 67.1108 25.6667 68.4459 24.9438Z"
+					fill="white"
+				/>
 			</svg>
 		);
 	},
@@ -1056,11 +1099,39 @@ export const ProviderIcons = {
 			</svg>
 		);
 	},
+	soniox: ({ size = "md", className = "" }: IconProps) => {
+		const resolvedSize = resolveSize(size);
+		return (
+			<img
+				src={withBasePath("/images/soniox.svg")}
+				alt="soniox"
+				width={resolvedSize}
+				height={resolvedSize}
+				loading="lazy"
+				decoding="async"
+				className={cn("object-contain", className)}
+			/>
+		);
+	},
+	coreweave_forge: ({ className = "" }: IconProps) => {
+		return (
+			<img
+				src={withBasePath("/images/coreweave-forge.webp")}
+				alt={ProviderLabels.coreweave_forge}
+				width={14}
+				height={14}
+				loading="lazy"
+				decoding="async"
+				className={cn("object-contain", className)}
+			/>
+		);
+	},
 } as const;
 
 // Routing Engine Icons
 export const RoutingEngineUsedIcons = {
 	"routing-rule": ({ className = "h-5 w-5 text-blue-800" }: { className?: string } = {}) => <Network className={className} />,
+	"model-router": ({ className = "h-5 w-5 text-indigo-800" }: { className?: string } = {}) => <Split className={className} />,
 	governance: ({ className = "h-5 w-5 text-green-800" }: { className?: string } = {}) => <Landmark className={className} />,
 	loadbalancing: ({ className = "h-5 w-5 text-orange-800" }: { className?: string } = {}) => <Shuffle className={className} />,
 	"model-catalog": ({ className = "h-5 w-5 text-purple-800" }: { className?: string } = {}) => <Database className={className} />,

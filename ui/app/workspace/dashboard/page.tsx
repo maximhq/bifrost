@@ -1,17 +1,21 @@
 import { LogsFilterSidebar } from "@/components/filters/logsFilterSidebar";
+import { Button } from "@/components/ui/button";
 import { DateTimePickerWithRange } from "@/components/ui/datePickerWithRange";
 import { ScrollArea } from "@/components/ui/scrollArea";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useTimezonePreference } from "@/lib/hooks/useTimezonePreference";
 import { parseAsSafeArrayOf, parseAsSafeString } from "@/lib/queryParamsParser";
-import { useGetMCPAvailableFilterDataQuery } from "@/lib/store";
-import type { LogFilters, MCPToolLogFilters } from "@/lib/types/logs";
+import { useAppDispatch, useAppSelector, useGetMCPAvailableFilterDataQuery } from "@/lib/store";
+import { baseApi } from "@/lib/store/apis/baseApi";
+import type { LogFilters, MCPToolLogFilters, ModelGroupBy } from "@/lib/types/logs";
 import { dateUtils } from "@/lib/types/logs";
 import { parseMetadataFiltersParam } from "@/lib/utils/metadataFilters";
 import { getRangeForPeriod, TIME_PERIODS } from "@/lib/utils/timeRange";
 import { useLocation } from "@tanstack/react-router";
+import { RefreshCw } from "lucide-react";
 import { parseAsBoolean, parseAsInteger, parseAsString, useQueryStates } from "nuqs";
-import { type RefObject, useCallback, useMemo, useRef, useState } from "react";
+import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { type ChartType } from "./components/charts/chartTypeToggle";
 import { ModelFilterSelect } from "./components/charts/modelFilterSelect";
@@ -57,17 +61,22 @@ export default function DashboardPage() {
 			selected_key_ids: parseAsSafeArrayOf.withDefault([]),
 			objects: parseAsSafeArrayOf.withDefault([]),
 			status: parseAsSafeArrayOf.withDefault([]),
+			// Older links filter by routing rule ID. The API reads a rule's ID as its router's, so the
+			// filters carry them as router IDs, and the next filter change drops this parameter.
 			routing_rule_ids: parseAsSafeArrayOf.withDefault([]),
+			model_router_ids: parseAsSafeArrayOf.withDefault([]),
 			routing_engine_used: parseAsSafeArrayOf.withDefault([]),
 			stop_reasons: parseAsSafeArrayOf.withDefault([]),
 			tool_call_names: parseAsSafeArrayOf.withDefault([]),
 			cache_hit_types: parseAsSafeArrayOf.withDefault([]),
 			missing_cost_only: parseAsBoolean.withDefault(false),
+			safeguard_classifier_only: parseAsBoolean.withDefault(false),
 			metadata_filters: parseAsString.withDefault(""),
 			volume_chart: parseAsString.withDefault("bar"),
 			token_chart: parseAsString.withDefault("bar"),
 			cost_chart: parseAsString.withDefault("bar"),
 			model_chart: parseAsString.withDefault("bar"),
+			model_group_by: parseAsString.withDefault("model_provider"),
 			latency_chart: parseAsString.withDefault("bar"),
 			overhead_chart: parseAsString.withDefault("bar"),
 			throughput_chart: parseAsString.withDefault("bar"),
@@ -96,6 +105,9 @@ export default function DashboardPage() {
 			project_ids: parseAsSafeArrayOf.withDefault([]),
 			aliases: parseAsSafeArrayOf.withDefault([]),
 			apps: parseAsSafeArrayOf.withDefault([]),
+			complexity_tiers: parseAsSafeArrayOf.withDefault([]),
+			complexity_mechanisms: parseAsSafeArrayOf.withDefault([]),
+			topic_ids: parseAsSafeArrayOf.withDefault([]),
 		},
 		{
 			history: "push",
@@ -128,8 +140,8 @@ export default function DashboardPage() {
 			}),
 			...(urlState.objects.length > 0 && { objects: urlState.objects }),
 			...(urlState.status.length > 0 && { status: urlState.status }),
-			...(urlState.routing_rule_ids.length > 0 && {
-				routing_rule_ids: urlState.routing_rule_ids,
+			...(urlState.model_router_ids.length + urlState.routing_rule_ids.length > 0 && {
+				model_router_ids: [...new Set([...urlState.model_router_ids, ...urlState.routing_rule_ids])],
 			}),
 			...(urlState.routing_engine_used.length > 0 && {
 				routing_engine_used: urlState.routing_engine_used,
@@ -138,6 +150,7 @@ export default function DashboardPage() {
 			...(urlState.tool_call_names.length > 0 && { tool_call_names: urlState.tool_call_names }),
 			...(urlState.cache_hit_types.length > 0 && { cache_hit_types: urlState.cache_hit_types }),
 			...(urlState.missing_cost_only && { missing_cost_only: true }),
+			...(urlState.safeguard_classifier_only && { safeguard_classifier_only: true }),
 			...(metadataFilters &&
 				Object.keys(metadataFilters).length > 0 && {
 					metadata_filters: metadataFilters,
@@ -153,6 +166,9 @@ export default function DashboardPage() {
 			...(urlState.project_ids.length > 0 && { project_ids: urlState.project_ids }),
 			...(urlState.aliases.length > 0 && { aliases: urlState.aliases }),
 			...(urlState.apps.length > 0 && { apps: urlState.apps }),
+			...(urlState.complexity_tiers.length > 0 && { complexity_tiers: urlState.complexity_tiers }),
+			...(urlState.complexity_mechanisms.length > 0 && { complexity_mechanisms: urlState.complexity_mechanisms }),
+			...(urlState.topic_ids.length > 0 && { topic_ids: urlState.topic_ids }),
 		}),
 		[
 			urlState.period,
@@ -169,11 +185,13 @@ export default function DashboardPage() {
 			urlState.objects,
 			urlState.status,
 			urlState.routing_rule_ids,
+			urlState.model_router_ids,
 			urlState.routing_engine_used,
 			urlState.stop_reasons,
 			urlState.tool_call_names,
 			urlState.cache_hit_types,
 			urlState.missing_cost_only,
+			urlState.safeguard_classifier_only,
 			metadataFilters,
 			urlState.user_ids,
 			urlState.team_ids,
@@ -182,6 +200,9 @@ export default function DashboardPage() {
 			urlState.project_ids,
 			urlState.aliases,
 			urlState.apps,
+			urlState.complexity_tiers,
+			urlState.complexity_mechanisms,
+			urlState.topic_ids,
 		],
 	);
 
@@ -278,6 +299,9 @@ export default function DashboardPage() {
 	// Which scope the in-flight export covers; null when not exporting.
 	// "all" force-mounts every tab, a single tab exports only what is open.
 	const [exportScope, setExportScope] = useState<ExportTab | null>(null);
+	// Set when the export menu starts, before exportScope: the PDF flow awaits a frame and a module import first.
+	const [exportBusy, setExportBusy] = useState(false);
+	const handleExportStart = useCallback(() => setExportBusy(true), []);
 	const exportingAll = exportScope === "all";
 	/** True while this tab is part of the running export, so rankings render their uncapped snapshot. */
 	const isExportingTab = (tab: DashboardTab) => exportingAll || exportScope === tab;
@@ -341,6 +365,7 @@ export default function DashboardPage() {
 
 	// Model / provider filter changes
 	const handleCostModelChange = useCallback((model: string) => setUrlState({ cost_model: model }), [setUrlState]);
+	const handleModelGroupByChange = useCallback((groupBy: ModelGroupBy) => setUrlState({ model_group_by: groupBy }), [setUrlState]);
 	const handleUsageModelChange = useCallback((model: string) => setUrlState({ usage_model: model }), [setUrlState]);
 	const handleProviderCostProviderChange = useCallback(
 		(provider: string) => setUrlState({ provider_cost_provider: provider }),
@@ -377,12 +402,14 @@ export default function DashboardPage() {
 				virtual_key_ids: newFilters.virtual_key_ids || [],
 				objects: newFilters.objects || [],
 				status: newFilters.status || [],
-				routing_rule_ids: newFilters.routing_rule_ids || [],
+				routing_rule_ids: [],
+				model_router_ids: newFilters.model_router_ids || [],
 				routing_engine_used: newFilters.routing_engine_used || [],
 				stop_reasons: newFilters.stop_reasons || [],
 				tool_call_names: newFilters.tool_call_names || [],
 				cache_hit_types: newFilters.cache_hit_types || [],
 				missing_cost_only: newFilters.missing_cost_only ?? false,
+				safeguard_classifier_only: newFilters.safeguard_classifier_only ?? false,
 				metadata_filters:
 					newFilters.metadata_filters && Object.keys(newFilters.metadata_filters).length > 0
 						? JSON.stringify(newFilters.metadata_filters)
@@ -398,6 +425,9 @@ export default function DashboardPage() {
 				project_ids: newFilters.project_ids || [],
 				aliases: newFilters.aliases || [],
 				apps: newFilters.apps || [],
+				complexity_tiers: newFilters.complexity_tiers || [],
+				complexity_mechanisms: newFilters.complexity_mechanisms || [],
+				topic_ids: newFilters.topic_ids || [],
 			});
 		},
 		[setUrlState, urlState.start_time, urlState.end_time],
@@ -488,7 +518,23 @@ export default function DashboardPage() {
 		hiddenTabsRef.current = [];
 
 		setExportScope(null);
+		setExportBusy(false);
 	}, []);
+
+	const dispatch = useAppDispatch();
+	const queriesPending = useAppSelector((state) => Object.values(state[baseApi.reducerPath].queries).some((q) => q?.status === "pending"));
+	const [refreshing, setRefreshing] = useState(false);
+	// Spins from the click until the refetches settle, with a short floor so a fast reply still shows feedback.
+	useEffect(() => {
+		if (!refreshing || queriesPending) return;
+		const id = setTimeout(() => setRefreshing(false), 400);
+		return () => clearTimeout(id);
+	}, [refreshing, queriesPending]);
+
+	const handleRefresh = useCallback(() => {
+		setRefreshing(true);
+		dispatch(baseApi.util.invalidateTags(["Logs", "MCPLogs"]));
+	}, [dispatch]);
 
 	const activeTab = (urlState.tab || "overview") as DashboardTab;
 
@@ -549,11 +595,28 @@ export default function DashboardPage() {
 								</TabsList>
 							</div>
 							<div className="flex shrink-0 flex-wrap items-center gap-2 lg:ml-auto">
+								<Tooltip>
+									<TooltipTrigger asChild>
+										<Button
+											variant="outline"
+											size="icon"
+											className="size-7.5"
+											onClick={handleRefresh}
+											disabled={refreshing || exportBusy || exportScope !== null}
+											data-testid="dashboard-refresh-btn"
+											aria-label={t("labels.refresh")}
+										>
+											<RefreshCw className={refreshing ? "h-4 w-4 animate-spin" : "h-4 w-4"} />
+										</Button>
+									</TooltipTrigger>
+									<TooltipContent side="bottom">{t("labels.refresh")}</TooltipContent>
+								</Tooltip>
 								<ExportPopover
 									getData={getDashboardData}
 									activeTab={activeTab}
 									onPreloadData={handlePreloadData}
 									onPdfExport={handlePdfExport}
+									onExportStart={handleExportStart}
 									onExportDone={handleExportDone}
 								/>
 								{activeTab === "mcp" && mcpFilterData && (
@@ -597,6 +660,8 @@ export default function DashboardPage() {
 									predefinedPeriod={urlState.period || undefined}
 									onPredefinedPeriodChange={handlePeriodChange}
 									triggerTestId="dashboard-filter-daterange"
+									className="flex-1 lg:flex-none"
+									buttonClassName="w-full lg:w-auto"
 									popupAlignment="end"
 									showTimezone
 									timezone={timezone}
@@ -674,6 +739,8 @@ export default function DashboardPage() {
 									startTime={urlState.start_time}
 									endTime={urlState.end_time}
 									pdfMode={isExportingTab("rankings")}
+									groupBy={urlState.model_group_by === "model" ? "model" : "model_provider"}
+									onGroupByChange={handleModelGroupByChange}
 								/>
 							</div>
 						</TabsContent>

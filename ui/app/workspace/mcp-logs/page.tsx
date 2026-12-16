@@ -3,6 +3,7 @@ import { MCPFilterSidebar } from "@/components/filters/mcpFilterSidebar";
 import FullPageLoader from "@/components/fullPageLoader";
 import { useColumnConfig } from "@/components/table";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { useCustomAppIcons } from "@/hooks/useCustomAppIcons";
 import {
 	getErrorMessage,
 	useDeleteMCPLogsMutation,
@@ -11,7 +12,6 @@ import {
 	useGetMCPLatencyHistogramQuery,
 	useGetMCPLogsQuery,
 	useGetMCPLogsStatsQuery,
-	useGetUserAgentMappingsQuery,
 } from "@/lib/store";
 import { useTranslation } from "react-i18next";
 import { useLazyGetMCPLogByIdQuery, useLazyGetMCPLogsQuery } from "@/lib/store/apis/mcpLogsApi";
@@ -400,16 +400,7 @@ export default function MCPLogsPage() {
 		[setUrlState, refreshAllData, urlState.period],
 	);
 
-	const { data: userAgentMappingsData } = useGetUserAgentMappingsQuery();
-	const customAppIcons = useMemo(() => {
-		const icons: Record<string, string> = {};
-		for (const mapping of userAgentMappingsData?.mappings ?? []) {
-			if (mapping.app && mapping.logo && mapping.logo_mime) {
-				icons[mapping.app] = `data:${mapping.logo_mime};base64,${mapping.logo}`;
-			}
-		}
-		return icons;
-	}, [userAgentMappingsData?.mappings]);
+	const customAppIcons = useCustomAppIcons();
 
 	const columns = useMemo(
 		() => createMCPColumns(handleDelete, hasDeleteAccess, customAppIcons, t),
@@ -521,7 +512,7 @@ export default function MCPLogsPage() {
 
 					{/* Main Content */}
 					<div className="bg-card flex min-w-0 flex-1 flex-col gap-2 overflow-hidden rounded-md border">
-						<div className="p-4 pb-0">
+						<div className="@container/mcp-logs-header p-4 pb-0">
 							<McpHeaderView
 								filters={filters}
 								onFiltersChange={setFilters}

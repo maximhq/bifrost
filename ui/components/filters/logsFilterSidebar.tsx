@@ -8,7 +8,7 @@ import { ScrollArea } from "@/components/ui/scrollArea";
 import { Skeleton } from "@/components/ui/skeleton";
 import { TruncatedLabel } from "@/components/ui/truncatedLabel";
 import { useIsMobile } from "@/hooks/use-mobile";
-import { getRequestTypeLabel, getRoutingEngineLabel, RequestTypes, Statuses } from "@/lib/constants/logs";
+import { getRequestTypeLabel, getRoutingEngineLabel, RequestTypes, Statuses, UNASSIGNED_FILTER_ID } from "@/lib/constants/logs";
 import {
 	getMetadataFilterGroups,
 	listedOptions,
@@ -21,7 +21,7 @@ import {
 	COMPLEXITY_MECHANISM_VALUES,
 	COMPLEXITY_TIER_VALUES,
 	LEGACY_COMPLEXITY_TIER_VALUES,
-} from "@/lib/types/complexityRouter";
+} from "@/lib/types/modelRouters";
 import type { LogFilters } from "@/lib/types/logs";
 import { cn } from "@/lib/utils";
 import { metadataFilterValueCount, normalizeMetadataFilters, toggleMetadataFilterValue } from "@/lib/utils/metadataFilters";
@@ -128,7 +128,7 @@ export function LogsFilterSidebar({ filters, onFiltersChange }: LogsSidebarProps
 					<TypeFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<AliasesFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<RoutingEnginesFilter filters={filters} onFiltersChange={onFiltersChange} />
-					<RoutingRulesFilter filters={filters} onFiltersChange={onFiltersChange} />
+					<ModelRouterFilter filters={filters} onFiltersChange={onFiltersChange} />
 					{getMetadataFilterGroups().map((group) => (
 						<LabelledMetadataFilter key={group.title} group={group} filters={filters} onFiltersChange={onFiltersChange} />
 					))}
@@ -146,6 +146,7 @@ export function LogsFilterSidebar({ filters, onFiltersChange }: LogsSidebarProps
 					<TopicFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<SessionFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<CostFilter filters={filters} onFiltersChange={onFiltersChange} />
+					<SafetyClassificationFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<StopReasonFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<ToolCallsFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<MetadataFilters filters={filters} onFiltersChange={onFiltersChange} />
@@ -167,6 +168,20 @@ function groupByName(items: { name: string; id: string }[]) {
 		map.set(item.name, ids);
 	}
 	return map;
+}
+
+/**
+ * Adds the Unassigned option to a name-keyed dimension's options. Its key is the filter id
+ * itself, which resolves to itself, so it never merges with an entity named "unassigned".
+ */
+function withUnassigned(nameToIds: Map<string, string[]>, names: string[], label: string) {
+	const resolved = new Map(nameToIds);
+	resolved.set(UNASSIGNED_FILTER_ID, [UNASSIGNED_FILTER_ID]);
+	const items = [
+		{ key: UNASSIGNED_FILTER_ID, label },
+		...names.filter((name) => name !== UNASSIGNED_FILTER_ID).map((name) => ({ key: name, label: name })),
+	];
+	return { resolved, items };
 }
 
 function dedup(items: { name: string }[]) {
@@ -813,7 +828,11 @@ function VirtualKeysFilter({ filters, onFiltersChange, defaultOpen }: FilterComp
 		isFetching,
 	} = useGetAvailableFilterDataQuery({ dimensions: ["virtual_keys"], q: searchQuery || undefined }, { skip: !opened && !hasActive });
 	const availableVirtualKeys = filterData?.virtual_keys || [];
-	const nameToIds = useMemo(() => groupByName(availableVirtualKeys), [availableVirtualKeys]);
+	const unassignedLabel = t("filters.unassigned");
+	const { resolved: nameToIds, items } = useMemo(
+		() => withUnassigned(groupByName(availableVirtualKeys), dedup(availableVirtualKeys), unassignedLabel),
+		[availableVirtualKeys, unassignedLabel],
+	);
 
 	if (!isUninitialized && !isLoading && availableVirtualKeys.length === 0 && !hasActive && !opened) return null;
 
@@ -844,7 +863,7 @@ function VirtualKeysFilter({ filters, onFiltersChange, defaultOpen }: FilterComp
 			<SearchableCheckboxList
 				inputRef={searchInputRef}
 				placeholder={t("filters.searchVirtualKeys")}
-				items={dedup(availableVirtualKeys).map((name) => ({ key: name, label: name }))}
+				items={items}
 				isSelected={isSelected}
 				onToggle={toggle}
 				onSearch={setSearchQuery}
@@ -905,12 +924,15 @@ function RoutingEnginesFilter({ filters, onFiltersChange, defaultOpen }: FilterC
 }
 
 // ---------------------------------------------------------------------------
-// RoutingRulesFilter
+// ModelRouterFilter – the model routers the logs name, so the list needs no
+// access to the routers themselves and offers a router that has since been
+// deleted, marked as such.
 // ---------------------------------------------------------------------------
 
-function RoutingRulesFilter({ filters, onFiltersChange, defaultOpen }: FilterComponentProps) {
+function ModelRouterFilter({ filters, onFiltersChange, defaultOpen }: FilterComponentProps) {
 	const { t } = useTranslation("observability");
-	const hasActive = (filters.routing_rule_ids || []).length > 0;
+	const selected = filters.model_router_ids || [];
+	const hasActive = selected.length > 0;
 	const [opened, setOpened] = useState(defaultOpen || hasActive);
 	const searchInputRef = useAutoFocusOnOpen(opened);
 	const [searchQuery, setSearchQuery] = useState("");
@@ -919,45 +941,51 @@ function RoutingRulesFilter({ filters, onFiltersChange, defaultOpen }: FilterCom
 		isUninitialized,
 		isLoading,
 		isFetching,
-	} = useGetAvailableFilterDataQuery({ dimensions: ["routing_rules"], q: searchQuery || undefined }, { skip: !opened && !hasActive });
-	const availableRoutingRules = filterData?.routing_rules || [];
-	const nameToIds = useMemo(() => groupByName(availableRoutingRules), [availableRoutingRules]);
+	} = useGetAvailableFilterDataQuery({ dimensions: ["model_routers"], q: searchQuery || undefined }, { skip: !opened && !hasActive });
+	const availableRouters = filterData?.model_routers || [];
+	const nameToIds = useMemo(() => groupByName(availableRouters), [availableRouters]);
 
-	if (!isUninitialized && !isLoading && availableRoutingRules.length === 0 && !hasActive && !opened) return null;
+	if (!isUninitialized && !isLoading && availableRouters.length === 0 && !hasActive && !opened) return null;
 
 	const toggle = (name: string) => {
 		const resolvedIds = nameToIds.get(name) || [name];
-		const current = filters.routing_rule_ids || [];
-		const allSelected = resolvedIds.every((id) => current.includes(id));
+		const allSelected = resolvedIds.every((id) => selected.includes(id));
 		const next = allSelected
-			? current.filter((v) => !resolvedIds.includes(v))
-			: [...current, ...resolvedIds.filter((id) => !current.includes(id))];
-		onFiltersChange({ ...filters, routing_rule_ids: next });
+			? selected.filter((v) => !resolvedIds.includes(v))
+			: [...selected, ...resolvedIds.filter((id) => !selected.includes(id))];
+		onFiltersChange({ ...filters, model_router_ids: next });
 	};
 
 	const isSelected = (name: string) => {
 		const resolvedIds = nameToIds.get(name) || [name];
-		const current = filters.routing_rule_ids || [];
-		return resolvedIds.every((id) => current.includes(id));
+		return resolvedIds.every((id) => selected.includes(id));
 	};
+
+	// A router a log link selected may be older than the list looks back, so
+	// outside a search it stays offered, by its id, and can be removed.
+	const listed = new Set(availableRouters.map((router) => router.id));
+	const items = [
+		...dedup(availableRouters).map((name) => ({ key: name, label: name })),
+		...(searchQuery ? [] : selected.filter((id) => !listed.has(id)).map((id) => ({ key: id, label: id }))),
+	];
 
 	return (
 		<FilterSection
-			title={t("filters.routingRules")}
+			title={t("filters.modelRouters")}
 			defaultOpen={defaultOpen || hasActive}
 			loading={isLoading}
 			onOpenChange={setOpened}
-			testId="routing-rules-filter-toggle"
+			testId="model-routers-filter-toggle"
 		>
 			<SearchableCheckboxList
 				inputRef={searchInputRef}
-				placeholder={t("filters.searchRules")}
-				items={dedup(availableRoutingRules).map((name) => ({ key: name, label: name }))}
+				placeholder={t("filters.searchModelRouters")}
+				items={items}
 				isSelected={isSelected}
 				onToggle={toggle}
 				onSearch={setSearchQuery}
 				fetching={isFetching}
-				testIdPrefix="routing-rules-filter"
+				testIdPrefix="model-routers-filter"
 			/>
 		</FilterSection>
 	);
@@ -1148,11 +1176,16 @@ function UserFilter({ filters, onFiltersChange, defaultOpen }: FilterComponentPr
 		isFetching,
 	} = useGetAvailableFilterDataQuery({ dimensions: ["users"], q: searchQuery || undefined }, { skip: !opened && !hasActive });
 	const availableUsers = filterData?.users || [];
+	const unassignedLabel = t("filters.unassigned");
 	const items = useMemo(() => {
-		const seen = new Set(availableUsers.map((u) => u.id));
+		const seen = new Set([UNASSIGNED_FILTER_ID, ...availableUsers.map((u) => u.id)]);
 		const extras = (filters.user_ids || []).filter((id) => !seen.has(id));
-		return [...availableUsers.map((u) => ({ key: u.id, label: u.name || u.id })), ...extras.map((id) => ({ key: id, label: id }))];
-	}, [availableUsers, filters.user_ids]);
+		return [
+			{ key: UNASSIGNED_FILTER_ID, label: unassignedLabel },
+			...availableUsers.map((u) => ({ key: u.id, label: u.name || u.id })),
+			...extras.map((id) => ({ key: id, label: id })),
+		];
+	}, [availableUsers, filters.user_ids, unassignedLabel]);
 
 	if (!isUninitialized && !isLoading && availableUsers.length === 0 && !hasActive && !opened) return null;
 
@@ -1200,7 +1233,11 @@ function TeamFilter({ filters, onFiltersChange, defaultOpen }: FilterComponentPr
 		isFetching,
 	} = useGetAvailableFilterDataQuery({ dimensions: ["teams"], q: searchQuery || undefined }, { skip: !opened && !hasActive });
 	const availableTeams = filterData?.teams || [];
-	const nameToIds = useMemo(() => groupByName(availableTeams), [availableTeams]);
+	const unassignedLabel = t("filters.unassigned");
+	const { resolved: nameToIds, items } = useMemo(
+		() => withUnassigned(groupByName(availableTeams), dedup(availableTeams), unassignedLabel),
+		[availableTeams, unassignedLabel],
+	);
 
 	if (!isUninitialized && !isLoading && availableTeams.length === 0 && !hasActive && !opened) return null;
 
@@ -1231,7 +1268,7 @@ function TeamFilter({ filters, onFiltersChange, defaultOpen }: FilterComponentPr
 			<SearchableCheckboxList
 				inputRef={searchInputRef}
 				placeholder={t("filters.searchOrAddATeam")}
-				items={dedup(availableTeams).map((name) => ({ key: name, label: name }))}
+				items={items}
 				isSelected={isSelected}
 				onToggle={toggle}
 				onSearch={setSearchQuery}
@@ -1259,7 +1296,11 @@ function CustomerFilter({ filters, onFiltersChange, defaultOpen }: FilterCompone
 		isFetching,
 	} = useGetAvailableFilterDataQuery({ dimensions: ["customers"], q: searchQuery || undefined }, { skip: !opened && !hasActive });
 	const availableCustomers = filterData?.customers || [];
-	const nameToIds = useMemo(() => groupByName(availableCustomers), [availableCustomers]);
+	const unassignedLabel = t("filters.unassigned");
+	const { resolved: nameToIds, items } = useMemo(
+		() => withUnassigned(groupByName(availableCustomers), dedup(availableCustomers), unassignedLabel),
+		[availableCustomers, unassignedLabel],
+	);
 
 	if (!isUninitialized && !isLoading && availableCustomers.length === 0 && !hasActive && !opened) return null;
 
@@ -1290,7 +1331,7 @@ function CustomerFilter({ filters, onFiltersChange, defaultOpen }: FilterCompone
 			<SearchableCheckboxList
 				inputRef={searchInputRef}
 				placeholder={t("filters.searchOrAddACustomer")}
-				items={dedup(availableCustomers).map((name) => ({ key: name, label: name }))}
+				items={items}
 				allowCustom
 				isSelected={isSelected}
 				onToggle={toggle}
@@ -1319,7 +1360,11 @@ function BusinessUnitFilter({ filters, onFiltersChange, defaultOpen }: FilterCom
 		isFetching,
 	} = useGetAvailableFilterDataQuery({ dimensions: ["business_units"], q: searchQuery || undefined }, { skip: !opened && !hasActive });
 	const availableBusinessUnits = filterData?.business_units || [];
-	const nameToIds = useMemo(() => groupByName(availableBusinessUnits), [availableBusinessUnits]);
+	const unassignedLabel = t("filters.unassigned");
+	const { resolved: nameToIds, items } = useMemo(
+		() => withUnassigned(groupByName(availableBusinessUnits), dedup(availableBusinessUnits), unassignedLabel),
+		[availableBusinessUnits, unassignedLabel],
+	);
 
 	if (!isUninitialized && !isLoading && availableBusinessUnits.length === 0 && !hasActive && !opened) return null;
 
@@ -1350,7 +1395,7 @@ function BusinessUnitFilter({ filters, onFiltersChange, defaultOpen }: FilterCom
 			<SearchableCheckboxList
 				inputRef={searchInputRef}
 				placeholder={t("filters.searchOrAddABusinessUnit")}
-				items={dedup(availableBusinessUnits).map((name) => ({ key: name, label: name }))}
+				items={items}
 				allowCustom
 				isSelected={isSelected}
 				onToggle={toggle}
@@ -1379,7 +1424,11 @@ function ProjectFilter({ filters, onFiltersChange, defaultOpen }: FilterComponen
 		isFetching,
 	} = useGetAvailableFilterDataQuery({ dimensions: ["projects"], q: searchQuery || undefined }, { skip: !opened && !hasActive });
 	const availableProjects = filterData?.projects || [];
-	const nameToIds = useMemo(() => groupByName(availableProjects), [availableProjects]);
+	const unassignedLabel = t("filters.unassigned");
+	const { resolved: nameToIds, items } = useMemo(
+		() => withUnassigned(groupByName(availableProjects), dedup(availableProjects), unassignedLabel),
+		[availableProjects, unassignedLabel],
+	);
 
 	if (!isUninitialized && !isLoading && availableProjects.length === 0 && !hasActive && !opened) return null;
 
@@ -1410,7 +1459,7 @@ function ProjectFilter({ filters, onFiltersChange, defaultOpen }: FilterComponen
 			<SearchableCheckboxList
 				inputRef={searchInputRef}
 				placeholder={t("filters.searchOrAddAProject")}
-				items={dedup(availableProjects).map((name) => ({ key: name, label: name }))}
+				items={items}
 				allowCustom
 				isSelected={isSelected}
 				onToggle={toggle}
@@ -1496,6 +1545,29 @@ function CostFilter({ filters, onFiltersChange, defaultOpen }: FilterComponentPr
 				checked={!!filters.missing_cost_only}
 				onCheckedChange={(checked) => onFiltersChange({ ...filters, missing_cost_only: !!checked })}
 				testId="cost-filter-missing-only-checkbox"
+			/>
+		</FilterSection>
+	);
+}
+
+// ---------------------------------------------------------------------------
+// SafetyClassificationFilter – only the gateway's safeguard classifier calls
+// ---------------------------------------------------------------------------
+
+function SafetyClassificationFilter({ filters, onFiltersChange, defaultOpen }: FilterComponentProps) {
+	const { t } = useTranslation("observability");
+	const hasActive = !!filters.safeguard_classifier_only;
+	return (
+		<FilterSection
+			title={t("filters.safetyClassification")}
+			defaultOpen={defaultOpen || hasActive}
+			testId="safety-classification-filter-toggle"
+		>
+			<CheckboxFilterItem
+				label={t("filters.showSafetyClassificationOnly")}
+				checked={!!filters.safeguard_classifier_only}
+				onCheckedChange={(checked) => onFiltersChange({ ...filters, safeguard_classifier_only: !!checked })}
+				testId="safety-classification-filter-only-checkbox"
 			/>
 		</FilterSection>
 	);

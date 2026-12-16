@@ -1,1 +1,2 @@
-- chore: upgraded core to v1.15.2 and framework to v1.12.2
+- fix: OTLP HTTP trace and metrics export refuse redirects instead of resending the batch and its headers to the redirect target. Behaviour change: a collector that relies on a 307 or 308 redirect now fails every export and must be configured with its final URL. HTTP metrics export now honours `export_timeout` (10s when unset), and the `OTEL_EXPORTER_OTLP_TIMEOUT` and `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT` environment variables no longer apply to it
+- [feat]: expose trace export failures and circuit-breaker skips as OTLP counters [@Constantine3](https://github.com/Constantine3)

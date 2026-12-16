@@ -4,9 +4,10 @@ package schemas
 // request's telemetry — which team, customer, virtual key it belongs to.
 //
 // The curated emitters derive their lists from this registry and a per-connector
-// conformance test pins each one to it: Prometheus labels (plugins/telemetry),
-// Datadog and Splunk metric tags, BigQuery columns. The generic emitters (otel,
-// kafka, pubsub) project the whole attribute map and need no derivation.
+// conformance test pins each one to it: Prometheus labels (plugins/telemetry), otel
+// metric labels, Datadog and Splunk metric tags, BigQuery columns. The generic
+// emitters (otel traces, kafka, pubsub) project the whole attribute map and need no
+// derivation.
 type EnrichmentDim struct {
 	// Name is used verbatim as the Prometheus label and Datadog tag key.
 	Name string
@@ -62,10 +63,10 @@ var EnrichmentDims = []EnrichmentDim{
 	{Name: "virtual_key_name", SpanAttr: AttrBifrostVirtualKeyName, Tier: TierMetric},
 	{Name: "selected_key_id", SpanAttr: AttrBifrostSelectedKeyID, Tier: TierMetric},
 	{Name: "selected_key_name", SpanAttr: AttrBifrostSelectedKeyName, Tier: TierMetric},
-	{Name: "routing_rule_id", SpanAttr: AttrBifrostRoutingRuleID, Tier: TierMetric},
-	{Name: "routing_rule_name", SpanAttr: AttrBifrostRoutingRuleName, Tier: TierMetric},
-	// complexity_tier and complexity_mechanism are set by the governance plugin only
-	// when a routing rule references complexity_tier. Both are closed value sets
+	{Name: "model_router_id", SpanAttr: AttrBifrostModelRouterID, Tier: TierMetric},
+	{Name: "model_router_name", SpanAttr: AttrBifrostModelRouterName, Tier: TierMetric},
+	// complexity_tier and complexity_mechanism are set only when a model router
+	// classified the request. Both are closed value sets
 	// (tiers: SIMPLE/MEDIUM/COMPLEX; mechanisms: semantic/llm/session/skipped), so
 	// they are metric-safe. The raw complexity score is deliberately NOT a
 	// dimension — unbounded cardinality; it lives only in the logstore columns.

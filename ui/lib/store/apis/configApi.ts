@@ -43,6 +43,12 @@ export const configApi = baseApi.injectEndpoints({
 			}),
 			invalidatesTags: ["UserAgentMappings"],
 		}),
+		getAppIcons: builder.query<{ icons: AppIcon[] }, void>({
+			query: () => ({
+				url: "/logs/app-icons",
+			}),
+			providesTags: ["UserAgentMappings"],
+		}),
 		deleteUserAgentMapping: builder.mutation<{ success: boolean }, string>({
 			query: (id) => ({
 				url: `/logs/user-agent-mappings/${id}`,
@@ -187,6 +193,12 @@ export interface UserAgentMapping {
 	updated_at: string;
 }
 
+export interface AppIcon {
+	app: string;
+	logo: string;
+	logo_mime: string;
+}
+
 export interface UserAgentMappingPayload {
 	pattern: string;
 	match_type: UserAgentMappingMatchType;
@@ -207,6 +219,7 @@ export const {
 	useGetLatestReleaseQuery,
 	useLazyGetLatestReleaseQuery,
 	useGetUserAgentMappingsQuery,
+	useGetAppIconsQuery,
 	useCreateUserAgentMappingMutation,
 	useUpdateUserAgentMappingMutation,
 	useDeleteUserAgentMappingMutation,

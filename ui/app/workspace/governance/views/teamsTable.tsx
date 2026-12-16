@@ -2,6 +2,7 @@ import PageTitle from "@/components/pageTitle";
 import { DisabledReason, DisabledReasonMenuItem } from "@/components/ui/disabledReason";
 import { actionDisabledReason } from "@/lib/utils/governance";
 import { PIN_SHADOW_RIGHT } from "@/components/table/columnPinning";
+import { SortableHeader, SortChange, UsageSortHeader, useBudgetSortModes, useRateLimitSortModes } from "@/components/table/sortHeaders";
 import {
 	AlertDialog,
 	AlertDialogAction,
@@ -23,7 +24,7 @@ import { resetDurationLabels } from "@/lib/constants/governance";
 import { getErrorMessage, useDeleteTeamMutation } from "@/lib/store";
 import { Team } from "@/lib/types/governance";
 import { cn } from "@/lib/utils";
-import { formatCurrency } from "@/lib/utils/governance";
+import { formatCurrency, getEffectiveBudgetLimit } from "@/lib/utils/governance";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { Link } from "@tanstack/react-router";
 import { ChevronLeft, ChevronRight, Edit, MoreHorizontal, Plus, ScrollText, Search, Trash2 } from "lucide-react";
@@ -137,6 +138,9 @@ interface TeamsTableProps {
 	offset: number;
 	limit: number;
 	onOffsetChange: (offset: number) => void;
+	sortBy?: string;
+	order?: string;
+	onSortChange: SortChange;
 	selectedTeamId: string | null;
 	onTeamAdd: () => void;
 	onTeamSelect: (team: Team | null) => void;
@@ -152,6 +156,9 @@ export default function TeamsTable({
 	offset,
 	limit,
 	onOffsetChange,
+	sortBy,
+	order,
+	onSortChange,
 	selectedTeamId,
 	onTeamAdd,
 	onTeamSelect,
@@ -169,6 +176,10 @@ export default function TeamsTable({
 			onDialogClose();
 		}
 	}, [selectedTeamId, editingTeam, onDialogClose]);
+
+	const budgetSortModes = useBudgetSortModes();
+	const rateLimitSortModes = useRateLimitSortModes();
+	const sort = { sortBy, order, onSortChange };
 
 	const hasCreateAccess = useRbac(RbacResource.Teams, RbacOperation.Create);
 	const hasUpdateAccess = useRbac(RbacResource.Teams, RbacOperation.Update);
@@ -261,11 +272,29 @@ export default function TeamsTable({
 							<Table className="min-w-[1100px]" containerClassName="h-full">
 								<TableHeader className="bg-background sticky top-0">
 									<TableRow>
-										<TableHead>{t("teams.columns.name")}</TableHead>
+										<TableHead>
+											<SortableHeader label={t("teams.columns.name")} column="name" testId="team-sort-name" {...sort} />
+										</TableHead>
 										<TableHead>{t("teams.columns.customer")}</TableHead>
-										<TableHead>{t("teams.columns.budget")}</TableHead>
-										<TableHead>{t("teams.columns.rateLimit")}</TableHead>
-										<TableHead>{t("teams.columns.virtualKeys")}</TableHead>
+										<TableHead>
+											<UsageSortHeader label={t("teams.columns.budget")} testId="team-sort-budget" modes={budgetSortModes} {...sort} />
+										</TableHead>
+										<TableHead>
+											<UsageSortHeader
+												label={t("teams.columns.rateLimit")}
+												testId="team-sort-rate-limit"
+												modes={rateLimitSortModes}
+												{...sort}
+											/>
+										</TableHead>
+										<TableHead>
+											<SortableHeader
+												label={t("teams.columns.virtualKeys")}
+												column="virtual_key_count"
+												testId="team-sort-virtual-keys"
+												{...sort}
+											/>
+										</TableHead>
 										<TableHead className={`bg-muted sticky right-0 z-10 w-[56px] text-right ${PIN_SHADOW_RIGHT}`}></TableHead>
 									</TableRow>
 								</TableHeader>
@@ -283,7 +312,9 @@ export default function TeamsTable({
 
 											// Budget calculations — any of the team's budgets exhausted
 											const teamBudgets = team.budgets ?? [];
-											const isBudgetExhausted = teamBudgets.some((b) => b.max_limit > 0 && b.current_usage >= b.max_limit);
+											const isBudgetExhausted = teamBudgets.some(
+												(b) => getEffectiveBudgetLimit(b) > 0 && b.current_usage >= getEffectiveBudgetLimit(b),
+											);
 
 											// Rate limit calculations
 											const isTokenLimitExhausted =
@@ -331,14 +362,15 @@ export default function TeamsTable({
 														{teamBudgets.length > 0 ? (
 															<div className="space-y-2.5">
 																{teamBudgets.map((b) => {
-																	const budgetPercentage = b.max_limit > 0 ? Math.min((b.current_usage / b.max_limit) * 100, 100) : 0;
-																	const isExhausted = b.max_limit > 0 && b.current_usage >= b.max_limit;
+																	const limit = getEffectiveBudgetLimit(b);
+																	const budgetPercentage = limit > 0 ? Math.min((b.current_usage / limit) * 100, 100) : 0;
+																	const isExhausted = limit > 0 && b.current_usage >= limit;
 																	return (
 																		<Tooltip key={b.id}>
 																			<TooltipTrigger asChild>
 																				<div className="space-y-1.5">
 																					<div className="flex items-center justify-between gap-4">
-																						<span className="font-medium">{formatCurrency(b.max_limit)}</span>
+																						<span className="font-medium">{formatCurrency(limit)}</span>
 																						<span className="text-muted-foreground text-xs">{formatResetDuration(b.reset_duration)}</span>
 																					</div>
 																					<Progress
@@ -355,9 +387,9 @@ export default function TeamsTable({
 																					/>
 																				</div>
 																			</TooltipTrigger>
-																			<TooltipContent>
+																			<TooltipContent className="pointer-events-none">
 																				<p className="font-medium">
-																					{formatCurrency(b.current_usage)} / {formatCurrency(b.max_limit)}
+																					{formatCurrency(b.current_usage)} / {formatCurrency(limit)}
 																				</p>
 																				<p className="text-primary-foreground/80 text-xs">
 																					{t("usage.resets", { period: formatResetDuration(b.reset_duration) })}
@@ -400,7 +432,7 @@ export default function TeamsTable({
 																				/>
 																			</div>
 																		</TooltipTrigger>
-																		<TooltipContent>
+																		<TooltipContent className="pointer-events-none">
 																			<p className="font-medium">
 																				{t("usage.tokenTooltip", {
 																					used: team.rate_limit.token_current_usage.toLocaleString(getLocale()),
@@ -439,7 +471,7 @@ export default function TeamsTable({
 																				/>
 																			</div>
 																		</TooltipTrigger>
-																		<TooltipContent>
+																		<TooltipContent className="pointer-events-none">
 																			<p className="font-medium">
 																				{t("usage.requestTooltip", {
 																					used: team.rate_limit.request_current_usage.toLocaleString(getLocale()),

@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bytedance/sonic"
 	"github.com/google/uuid"
@@ -204,8 +205,6 @@ func (p *LoggerPlugin) updateLogEntry(
 	latency int64,
 	virtualKeyID string,
 	virtualKeyName string,
-	routingRuleID string,
-	routingRuleName string,
 	numberOfRetries int,
 	cacheMetadata *schemas.BifrostCacheMetadata,
 	routingEngineLogs string,
@@ -228,12 +227,6 @@ func (p *LoggerPlugin) updateLogEntry(
 	}
 	if virtualKeyName != "" {
 		updates["virtual_key_name"] = virtualKeyName
-	}
-	if routingRuleID != "" {
-		updates["routing_rule_id"] = routingRuleID
-	}
-	if routingRuleName != "" {
-		updates["routing_rule_name"] = routingRuleName
 	}
 	if numberOfRetries != 0 {
 		updates["number_of_retries"] = numberOfRetries
@@ -388,6 +381,17 @@ func (p *LoggerPlugin) makePostWriteCallback(enrichFn func(*logstore.Log)) func(
 	}
 }
 
+// speechSessionObject is the object of a speech session's row, which an HTTP speech stream's is not.
+const speechSessionObject = "speech.session"
+
+// applySpeechSessionInput records the text a speech session spoke as the row's input.
+func applySpeechSessionInput(entry *logstore.Log, result *schemas.BifrostResponse, contentLoggingEnabled bool) {
+	if !contentLoggingEnabled || result == nil || result.SpeechStreamResponse == nil || result.SpeechStreamResponse.SessionInput == "" {
+		return
+	}
+	entry.SpeechInputParsed = &schemas.SpeechInput{Input: result.SpeechStreamResponse.SessionInput}
+}
+
 // applyStreamingOutputToEntry applies accumulated streaming data to a log entry.
 // shouldStoreRaw gates whether raw request/response bytes are written to the entry.
 func (p *LoggerPlugin) applyStreamingOutputToEntry(entry *logstore.Log, streamResponse *streaming.ProcessedStreamResponse, shouldStoreRaw bool, contentLoggingEnabled bool) {
@@ -459,7 +463,7 @@ func (p *LoggerPlugin) applyStreamingOutputToEntry(entry *logstore.Log, streamRe
 			entry.TranscriptionOutputParsed = streamResponse.Data.TranscriptionOutput
 		}
 		// Speech output
-		if streamResponse.Data.AudioOutput != nil {
+		if streamResponse.Data.AudioOutput != nil && len(streamResponse.Data.AudioOutput.Audio) > 0 {
 			entry.SpeechOutputParsed = streamResponse.Data.AudioOutput
 		}
 		// Image generation output
@@ -1238,10 +1242,11 @@ func (p *LoggerPlugin) GetAvailableVirtualKeys(ctx context.Context, limit int, q
 	return keyPairResultsToKeyPairs(results), nil
 }
 
-func (p *LoggerPlugin) GetAvailableRoutingRules(ctx context.Context, limit int, query string) ([]KeyPair, error) {
-	results, err := p.store.GetDistinctKeyPairs(ctx, "routing_rule_id", "routing_rule_name", limit, query)
+// GetAvailableModelRouters returns all unique model router ID-Name pairs from logs.
+func (p *LoggerPlugin) GetAvailableModelRouters(ctx context.Context, limit int, query string) ([]KeyPair, error) {
+	results, err := p.store.GetDistinctKeyPairs(ctx, logstore.ModelRouterOrRuleID, logstore.ModelRouterOrRuleName, limit, query)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get available routing rules: %w", err)
+		return nil, fmt.Errorf("failed to get available model routers: %w", err)
 	}
 	return keyPairResultsToKeyPairs(results), nil
 }
@@ -1366,6 +1371,13 @@ func (p *LoggerPlugin) GetAvailableApps(ctx context.Context, limit int, query st
 // them to a 400 rather than a 500.
 var ErrInvalidUserAgentMapping = errors.New("invalid user agent mapping")
 
+// Character limits of a user-agent mapping, the column sizes of the mapping table.
+const (
+	maxUserAgentMappingPatternLen  = 512
+	maxUserAgentMappingAppLen      = 128
+	maxUserAgentMappingLogoMIMELen = 128
+)
+
 func validateUserAgentMapping(mapping *logstore.UserAgentMapping) error {
 	mapping.Pattern = strings.TrimSpace(mapping.Pattern)
 	mapping.App = strings.TrimSpace(mapping.App)
@@ -1376,12 +1388,21 @@ func validateUserAgentMapping(mapping *logstore.UserAgentMapping) error {
 	if mapping.App == "" {
 		return fmt.Errorf("%w: app cannot be empty", ErrInvalidUserAgentMapping)
 	}
+	if utf8.RuneCountInString(mapping.Pattern) > maxUserAgentMappingPatternLen {
+		return fmt.Errorf("%w: pattern exceeds %d characters", ErrInvalidUserAgentMapping, maxUserAgentMappingPatternLen)
+	}
+	if utf8.RuneCountInString(mapping.App) > maxUserAgentMappingAppLen {
+		return fmt.Errorf("%w: app exceeds %d characters", ErrInvalidUserAgentMapping, maxUserAgentMappingAppLen)
+	}
+	if mapping.LogoMime != nil && utf8.RuneCountInString(*mapping.LogoMime) > maxUserAgentMappingLogoMIMELen {
+		return fmt.Errorf("%w: logo_mime exceeds %d characters", ErrInvalidUserAgentMapping, maxUserAgentMappingLogoMIMELen)
+	}
 	switch schemas.UserAgentMappingMatchType(mapping.MatchType) {
 	case schemas.UserAgentMappingMatchTypeContains,
 		schemas.UserAgentMappingMatchTypeStartsWith,
 		schemas.UserAgentMappingMatchTypeExact:
 	case schemas.UserAgentMappingMatchTypeRegex:
-		if _, err := regexp.Compile(mapping.Pattern); err != nil {
+		if _, err := regexp.Compile("(?i)" + mapping.Pattern); err != nil {
 			return fmt.Errorf("%w: invalid regex pattern: %v", ErrInvalidUserAgentMapping, err)
 		}
 	default:
@@ -1395,7 +1416,7 @@ func (p *LoggerPlugin) ListUserAgentMappings(ctx context.Context) ([]logstore.Us
 	return p.store.ListUserAgentMappings(ctx, false)
 }
 
-// CreateUserAgentMapping validates, stores, and activates a custom User-Agent mapping.
+// CreateUserAgentMapping validates and stores a custom User-Agent mapping; callers reload the matcher cache.
 func (p *LoggerPlugin) CreateUserAgentMapping(ctx context.Context, mapping *logstore.UserAgentMapping) (*logstore.UserAgentMapping, error) {
 	if err := validateUserAgentMapping(mapping); err != nil {
 		return nil, err
@@ -1404,20 +1425,13 @@ func (p *LoggerPlugin) CreateUserAgentMapping(ctx context.Context, mapping *logs
 	mapping.ID = uuid.NewString()
 	mapping.CreatedAt = now
 	mapping.UpdatedAt = now
-	p.userAgentMappingMu.Lock()
-	defer p.userAgentMappingMu.Unlock()
 	if err := p.store.CreateUserAgentMapping(ctx, mapping); err != nil {
 		return nil, err
-	}
-	// The write is committed; reload with a cancel-immune context and never fail the
-	// operation on reload error, otherwise the client may retry and create a duplicate.
-	if err := p.ReloadUserAgentMappings(context.WithoutCancel(ctx)); err != nil {
-		p.logger.Warn("user-agent mapping created but cache reload failed: %v", err)
 	}
 	return mapping, nil
 }
 
-// UpdateUserAgentMapping validates, stores, and activates changes to a custom User-Agent mapping.
+// UpdateUserAgentMapping validates and stores changes to a custom User-Agent mapping; callers reload the matcher cache.
 func (p *LoggerPlugin) UpdateUserAgentMapping(ctx context.Context, id string, mapping *logstore.UserAgentMapping) (*logstore.UserAgentMapping, error) {
 	if strings.TrimSpace(id) == "" {
 		return nil, fmt.Errorf("%w: id cannot be empty", ErrInvalidUserAgentMapping)
@@ -1426,32 +1440,19 @@ func (p *LoggerPlugin) UpdateUserAgentMapping(ctx context.Context, id string, ma
 		return nil, err
 	}
 	mapping.UpdatedAt = time.Now().UTC()
-	p.userAgentMappingMu.Lock()
-	defer p.userAgentMappingMu.Unlock()
 	if err := p.store.UpdateUserAgentMapping(ctx, id, mapping); err != nil {
 		return nil, err
-	}
-	if err := p.ReloadUserAgentMappings(context.WithoutCancel(ctx)); err != nil {
-		p.logger.Warn("user-agent mapping updated but cache reload failed: %v", err)
 	}
 	mapping.ID = id
 	return mapping, nil
 }
 
-// DeleteUserAgentMapping removes a custom User-Agent mapping and refreshes the matcher cache.
+// DeleteUserAgentMapping removes a custom User-Agent mapping; callers reload the matcher cache.
 func (p *LoggerPlugin) DeleteUserAgentMapping(ctx context.Context, id string) error {
 	if strings.TrimSpace(id) == "" {
 		return fmt.Errorf("%w: id cannot be empty", ErrInvalidUserAgentMapping)
 	}
-	p.userAgentMappingMu.Lock()
-	defer p.userAgentMappingMu.Unlock()
-	if err := p.store.DeleteUserAgentMapping(ctx, id); err != nil {
-		return err
-	}
-	if err := p.ReloadUserAgentMappings(context.WithoutCancel(ctx)); err != nil {
-		p.logger.Warn("user-agent mapping deleted but cache reload failed: %v", err)
-	}
-	return nil
+	return p.store.DeleteUserAgentMapping(ctx, id)
 }
 
 // keyPairResultsToKeyPairs converts logstore.KeyPairResult slice to KeyPair slice

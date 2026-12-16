@@ -161,7 +161,7 @@ var clis = map[string]CLI{
 			"CODEX_DISABLE_TELEMETRY": "1",
 		},
 		SingleTurnArgs: func(model, prompt string, extra []string) []string {
-			args := []string{"exec", "--json", "--skip-git-repo-check"}
+			args := []string{"exec", "--json", "--skip-git-repo-check", codexBypassSandboxFlag}
 			if model != "" {
 				args = append(args, "--model", model)
 			}
@@ -512,6 +512,21 @@ func claudePreLaunch(_, _, model string) ([]string, func(), error) {
 // (config.toml, sessions, auth) -- the same reason claudePreLaunch redirects
 // HOME. codexResume reuses this directory so `resume --last` reads the same
 // config and session store.
+//
+// project_doc_max_bytes = 0 stops codex from loading the repo's AGENTS.md
+// (codex-rs/core/src/agents_md.rs returns early on 0). The file is larger than
+// codex's 32 KiB default budget, and codex 0.169+ reports the truncation as an
+// item.completed event of type "error", which detectError fails the cell on.
+// codexBypassSandboxFlag turns off Codex's command sandbox and approvals, the
+// counterpart of Claude's --dangerously-skip-permissions. From codex-cli 0.174
+// the Linux sandbox is bubblewrap, which cannot set up its network namespace on
+// GitHub's Ubuntu runners ("bwrap: loopback: Failed RTM_NEWADDR: Operation not
+// permitted"). `codex exec` has nobody to approve the escalation, so every shell
+// read failed and file-read never saw the fixture. The CI runner is the outer
+// sandbox. `exec resume` has no --sandbox flag; this flag exists on both
+// (`codex exec --help`, `codex exec resume --help`, codex-cli 0.175.0).
+const codexBypassSandboxFlag = "--dangerously-bypass-approvals-and-sandbox"
+
 func codexPreLaunch(baseURL, _, _ string) ([]string, func(), error) {
 	tempHome, err := os.MkdirTemp("", "bifrost-clis-codex-home-*")
 	if err != nil {
@@ -520,6 +535,7 @@ func codexPreLaunch(baseURL, _, _ string) ([]string, func(), error) {
 	cleanup := func() { _ = os.RemoveAll(tempHome) }
 
 	cfg := fmt.Sprintf(`model_provider = "bifrost"
+project_doc_max_bytes = 0
 
 [model_providers.bifrost]
 name = "Bifrost"

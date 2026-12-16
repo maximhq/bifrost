@@ -20,6 +20,12 @@
         "connection_string": "http://localhost:3012/sse",
         "tools_to_execute": ["slow_echo"],
         "tools_to_auto_execute": ["slow_echo"]
+      },
+      {
+        "name": "bare_mcp",
+        "connection_type": "sse",
+        "connection_string": "http://localhost:3012/sse",
+        "tools_to_execute": ["bare_echo"]
       }
     ]
   },
@@ -35,6 +41,25 @@
           "weight": 1,
           "models": ["*"],
           "use_for_batch_api": true
+        },
+        {
+          "id": "openai-key-nocontent",
+          "name": "OpenAI API Key (content logging off)",
+          "value": "env.OPENAI_API_KEY",
+          "weight": 1,
+          "models": ["bf-nocontent-gpt-4o-mini"],
+          "aliases": { "bf-nocontent-gpt-4o-mini": { "model_id": "gpt-4o-mini" } },
+          "disable_content_logging": true
+        },
+        {
+          "name": "OpenAI Service Tier Key",
+          "value": "env.OPENAI_API_KEY",
+          "weight": 0,
+          "models": ["gpt-4o-mini", "gpt-4o-mini-tier-auto"],
+          "service_tier": "priority",
+          "aliases": {
+            "gpt-4o-mini-tier-auto": { "model_id": "gpt-4o-mini", "service_tier": "auto" }
+          }
         }
       ],
       "network_config": {
@@ -193,7 +218,10 @@
           "value": "env.ANTHROPIC_API_KEY",
           "weight": 1,
           "models": ["*"],
-          "use_for_batch_api": true
+          "use_for_batch_api": true,
+          "aliases": {
+            "claude-haiku-4-5-tier-default": { "model_id": "claude-haiku-4-5", "service_tier": "default" }
+          }
         }
       ],
       "network_config": {
@@ -213,7 +241,10 @@
           "value": "env.GEMINI_API_KEY",
           "weight": 1,
           "models": ["*"],
-          "use_for_batch_api": true
+          "use_for_batch_api": true,
+          "aliases": {
+            "gemini-3.8-flash-tier-priority": { "model_id": "gemini-3.8-flash", "service_tier": "priority" }
+          }
         }
       ],
       "network_config": {
@@ -242,6 +273,7 @@
             "minimaxai/minimax-m2-maas",
             "gemini-3.6-flash",
             "claude-fable-5-1",
+            "claude-fable-5-2",
             "gemini-3-pro-image",
             "gemini-3.7-flash",
             "gemini-3.1-flash-lite",
@@ -249,8 +281,16 @@
             "gemini-3.1-pro-preview",
             "gemini-3-flash-preview",
             "gemini-4-argon",
+            "gemini-4-carbon",
             "claude-opus-5-5",
-            "claude-sonnet-5-5"
+            "claude-sonnet-5-5",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6.1-sol",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "muse-ember-1.1"
           ]
         },
         {
@@ -267,8 +307,10 @@
             "moonshotai/kimi-k2-thinking-maas",
             "minimaxai/minimax-m2-maas",
             "claude-fable-5-1",
+            "claude-fable-5-2",
             "claude-opus-5-5",
-            "claude-sonnet-5-5"
+            "claude-sonnet-5-5",
+            "muse-ember-1.1"
           ]
         },
         {
@@ -288,7 +330,29 @@
             "gemini-3.1-flash-lite-preview",
             "gemini-3.1-pro-preview",
             "gemini-3-flash-preview",
-            "gemini-4-argon"
+            "gemini-4-argon",
+            "gemini-4-carbon",
+            "gemini-3.7-flash-tier-priority"
+          ],
+          "aliases": {
+            "gemini-3.7-flash-tier-priority": { "model_id": "gemini-3.7-flash", "service_tier": "priority" }
+          }
+        },
+        {
+          "name": "Vertex Global (OpenAI)",
+          "vertex_key_config": {
+            "project_id": "env.VERTEX_PROJECT_ID",
+            "region": "global",
+            "auth_credentials": "env.VERTEX_CREDENTIALS"
+          },
+          "weight": 1,
+          "models": [
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6.1-sol",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra"
           ]
         }
       ],
@@ -466,6 +530,22 @@
         "default_request_timeout_in_seconds": 300
       }
     },
+    "soniox": {
+      "send_back_raw_request": true,
+      "send_back_raw_response": true,
+      "store_raw_request_response": true,
+      "keys": [
+        {
+          "name": "Soniox API Key",
+          "value": "env.SONIOX_API_KEY",
+          "weight": 1,
+          "models": ["*"]
+        }
+      ],
+      "network_config": {
+        "default_request_timeout_in_seconds": 300
+      }
+    },
     "byteplus": {
       "send_back_raw_request": true,
       "send_back_raw_response": true,
@@ -504,6 +584,38 @@
         "default_request_timeout_in_seconds": 300
       }
     },
+    "kimchi": {
+      "send_back_raw_request": true,
+      "send_back_raw_response": true,
+      "store_raw_request_response": true,
+      "keys": [
+        {
+          "name": "Kimchi API Key",
+          "value": "env.KIMCHI_API_KEY",
+          "weight": 1,
+          "models": ["*"]
+        }
+      ],
+      "network_config": {
+        "default_request_timeout_in_seconds": 300
+      }
+    },
+    "coreweave_forge": {
+      "send_back_raw_request": true,
+      "send_back_raw_response": true,
+      "store_raw_request_response": true,
+      "keys": [
+        {
+          "name": "CoreWeave Forge API Key",
+          "value": "env.COREWEAVE_FORGE_API_KEY",
+          "weight": 1,
+          "models": ["*"]
+        }
+      ],
+      "network_config": {
+        "default_request_timeout_in_seconds": 300
+      }
+    },
     "openrouter": {
       "send_back_raw_request": true,
       "send_back_raw_response": true,
@@ -534,6 +646,7 @@
           "value": "env.AZURE_API_KEY",
           "aliases": {
             "Microsoft-Decision-1": "Decision-1",
+            "gpt-4o-mini-tier-auto": { "model_id": "gpt-4o-mini", "service_tier": "auto" },
             "speech-neural": { "model_id": "neural", "use_speech_endpoints": true },
             "speech-mai-voice": { "model_id": "MAI-Voice-2.1-Flash", "use_speech_endpoints": true },
             "speech-fast-transcription": {
@@ -579,6 +692,7 @@
               "gpt-5.6-luna": "gpt-5.6-luna",
               "claude-opus-5": "claude-opus-5",
               "claude-sonnet-5": "claude-sonnet-5",
+              "claude-sonnet-5-5": "claude-sonnet-5-5",
               "claude-opus-4-8": "claude-opus-4-8",
               "claude-opus-4-7": "claude-opus-4-7-1",
               "claude-opus-4-6": "claude-opus-4-6",
@@ -658,6 +772,19 @@
           },
           "weight": 1,
           "models": ["stability.stable-image-core-v1:1"]
+        },
+        {
+          "name": "Bedrock List Models Profile Alias",
+          "bedrock_key_config": {
+            "access_key": "env.AWS_ACCESS_KEY_ID",
+            "secret_key": "env.AWS_SECRET_ACCESS_KEY",
+            "region": "env.AWS_REGION"
+          },
+          "weight": 1,
+          "models": ["bf-listmodels-profile-alias"],
+          "aliases": {
+            "bf-listmodels-profile-alias": { "model_id": "global.anthropic.claude-sonnet-4-6" }
+          }
         }
       ],
       "network_config": {
@@ -709,6 +836,22 @@
         {
           "name": "Runware API Key",
           "value": "env.RUNWARE_API_KEY",
+          "weight": 1,
+          "models": ["*"]
+        }
+      ],
+      "network_config": {
+        "default_request_timeout_in_seconds": 300
+      }
+    },
+    "machgen": {
+      "send_back_raw_request": true,
+      "send_back_raw_response": true,
+      "store_raw_request_response": true,
+      "keys": [
+        {
+          "name": "MachGen API Key",
+          "value": "env.MACHGEN_API_KEY",
           "weight": 1,
           "models": ["*"]
         }
@@ -777,6 +920,10 @@
           "use_for_batch_api": false,
           "aliases": {
             "deepseek-v4-flash-anthropic": {
+              "model_id": "deepseek-flash",
+              "use_anthropic_endpoints": true
+            },
+            "deepseek-v4-flash-served-anthropic": {
               "model_id": "deepseek-v4-flash",
               "use_anthropic_endpoints": true
             },
@@ -1262,6 +1409,27 @@
         ]
       }
     },
+    "openai_raw_errors": {
+      "send_back_raw_request": true,
+      "send_back_raw_response": true,
+      "store_raw_request_response": true,
+      "raw_request_response_mode": "errors_only",
+      "keys": [
+        {
+          "name": "OpenAI API Key",
+          "value": "env.OPENAI_API_KEY",
+          "weight": 1,
+          "models": ["*"]
+        }
+      ],
+      "custom_provider_config": {
+        "base_provider_type": "openai",
+        "is_key_less": false
+      },
+      "network_config": {
+        "default_request_timeout_in_seconds": 300
+      }
+    },
     "anthropic_pc_edge": {
       "send_back_raw_request": true,
       "send_back_raw_response": true,
@@ -1397,177 +1565,242 @@
       "deferred_usage_concurrency": 10
     }
   },
-  "governance": {
-    "routing_rules": [
-      {
-        "id": "harness-session-pin-bind",
+  "model_routers": [
+    {
+      "id": "harness-session-pin-bind",
+      "name": "Harness session pin: bind the session to Anthropic",
+      "description": "Provider harness only (folder 'session-pin'). A request carrying x-harness-session-pin: bind is routed to Anthropic so its session binds there; the paired request then hits the pinned Vertex router below. Matches nothing without that header.",
+      "mode": "conditional",
+      "targets": [
+        {
+          "provider": "anthropic",
+          "weight": 1
+        }
+      ],
+      "routing": {
+        "enabled": true,
+        "scope": "global",
         "priority": 901,
-        "name": "Harness session pin: bind the session to Anthropic",
-        "description": "Provider harness only (folder 'session-pin'). A request carrying x-harness-session-pin: bind is routed to Anthropic so its session binds there; the paired request then hits the pinned Vertex rule below. Matches nothing without that header.",
-        "cel_expression": "\"x-harness-session-pin\" in headers && headers[\"x-harness-session-pin\"] == \"bind\"",
-        "targets": [
-          {
-            "provider": "anthropic",
-            "weight": 1
-          }
-        ]
-      },
-      {
-        "id": "harness-session-pin-vertex",
-        "priority": 902,
-        "name": "Harness session pin: Vertex with a pinned key, Anthropic fallback",
-        "description": "Provider harness only (folder 'session-pin'). Mirrors the production rule behind the 'no supported key found with id ... for provider: anthropic' report: a Vertex target with a pinned key and an Anthropic fallback on the incoming model. A session already bound to Anthropic moves the primary there, and the Vertex key pin must not follow it. Matches nothing without x-harness-session-pin: vertex.",
-        "cel_expression": "\"x-harness-session-pin\" in headers && headers[\"x-harness-session-pin\"] == \"vertex\"",
-        "targets": [
-          {
-            "provider": "vertex",
-            "provider_key_name": "Vertex Global (Claude)",
-            "weight": 1
-          }
-        ],
-        "fallbacks": ["anthropic/"]
-      },
-      {
-        "id": "harness-session-pin-rebind",
-        "priority": 903,
-        "name": "Harness session pin: Vertex fails, Anthropic rescues",
-        "description": "Provider harness only (folder 'session-affinity'). Sends the request to Vertex on a model Vertex rejects so the attempt fails upstream, then falls back to Anthropic on a real model. A served fallback binds the session to Anthropic, which is how the production sessions moved. Matches nothing without x-harness-session-pin: rebind.",
-        "cel_expression": "\"x-harness-session-pin\" in headers && headers[\"x-harness-session-pin\"] == \"rebind\"",
-        "targets": [
-          {
-            "provider": "vertex",
-            "model": "claude-does-not-exist-harness",
-            "weight": 1
-          }
-        ],
-        "fallbacks": ["anthropic/claude-sonnet-4-6"]
-      },
-      {
-        "id": "harness-session-pin-rescue",
-        "priority": 904,
-        "name": "Harness session pin: pinned Vertex rescues a failing Anthropic primary",
-        "description": "Provider harness only (folder 'session-affinity'). Same Vertex target and pin as the 'vertex' rule, but the Anthropic fallback is pinned to a key whose model list excludes every real model. In a session bound to Anthropic on the same model the promoted Anthropic attempt fails at key selection, and the demoted Vertex entry must serve on the key the rule pinned for it. Matches nothing without x-harness-session-pin: rescue.",
-        "cel_expression": "\"x-harness-session-pin\" in headers && headers[\"x-harness-session-pin\"] == \"rescue\"",
-        "targets": [
-          {
-            "provider": "vertex",
-            "provider_key_name": "Vertex Global (Claude)",
-            "weight": 1
-          }
-        ],
-        "fallbacks": [
-          {
-            "provider": "anthropic",
-            "provider_key_name": "Anthropic (harness, no models)"
-          }
-        ]
-      },
-      {
-        "id": "harness-session-pin-vertex-only",
-        "priority": 905,
-        "name": "Harness session pin: Vertex only, no fallbacks",
-        "description": "Provider harness only (folder 'session-affinity'). A one-provider chain: a session bound to Anthropic cannot follow its binding here, so the binding is dropped and the next served request rebinds. Matches nothing without x-harness-session-pin: vertex-only.",
-        "cel_expression": "\"x-harness-session-pin\" in headers && headers[\"x-harness-session-pin\"] == \"vertex-only\"",
-        "targets": [
-          {
-            "provider": "vertex",
-            "provider_key_name": "Vertex Global (Claude)",
-            "weight": 1
-          }
-        ]
-      },
-      {
-        "id": "harness-session-pin-anthropic-first",
-        "priority": 906,
-        "name": "Harness session pin: Anthropic first, Vertex fallback",
-        "description": "Provider harness only (folder 'session-affinity'). The mirror image of the 'vertex' rule: Anthropic is the primary and Vertex the fallback on the incoming model. A session bound to Vertex on that model moves Vertex first; a session whose Vertex binding was dropped follows this decision. Matches nothing without x-harness-session-pin: anthropic-first.",
-        "cel_expression": "\"x-harness-session-pin\" in headers && headers[\"x-harness-session-pin\"] == \"anthropic-first\"",
-        "targets": [
-          {
-            "provider": "anthropic",
-            "weight": 1
-          }
-        ],
-        "fallbacks": ["vertex/"]
-      },
-      {
-        "id": "harness-session-pin-anthropic-first-other-model",
-        "priority": 907,
-        "name": "Harness session pin: Anthropic first, Vertex fallback on another model",
-        "description": "Provider harness only (folder 'session-affinity'). Anthropic on the incoming model, with Vertex as a fallback on a different model. A session bound to Vertex on the incoming model must not be moved onto that entry: a binding names provider and model together, so the routing decision stands and the session rebinds on Anthropic. Matches nothing without x-harness-session-pin: anthropic-first-other-model.",
-        "cel_expression": "\"x-harness-session-pin\" in headers && headers[\"x-harness-session-pin\"] == \"anthropic-first-other-model\"",
-        "targets": [
-          {
-            "provider": "anthropic",
-            "weight": 1
-          }
-        ],
-        "fallbacks": [
-          {
-            "provider": "vertex",
-            "model": "claude-opus-4-8"
-          }
-        ]
-      },
-      {
-        "id": "harness-session-pin-vertex-badkey",
-        "priority": 908,
-        "name": "Harness session pin: Vertex pinned to a key that cannot serve the model",
-        "description": "Provider harness only (folder 'session-affinity'). Vertex on the incoming model, pinned to the Gemini-only key and with no fallback, so the request fails at key selection with 'no supported key found'. A session bound to Vertex on that model follows the binding into the failure, and must forget it. Matches nothing without x-harness-session-pin: vertex-badkey.",
-        "cel_expression": "\"x-harness-session-pin\" in headers && headers[\"x-harness-session-pin\"] == \"vertex-badkey\"",
-        "targets": [
-          {
-            "provider": "vertex",
-            "provider_key_name": "Vertex Global (Gemini 3)",
-            "weight": 1
-          }
-        ]
-      },
-      {
-        "id": "harness-custom-provider-fallback-boot",
-        "priority": 909,
-        "name": "Harness custom provider fallback loaded at boot",
-        "description": "Provider harness only (folder 117, #7538). Sends the request to OpenAI on a model OpenAI rejects, then falls back to the custom provider openai_pc_auto through a legacy 'provider/model' string. Rules are decoded before bifrost.Init registers custom providers, so this rule is the boot-time path that dropped the fallback. Matches nothing without x-harness-custom-fallback: boot.",
-        "cel_expression": "\"x-harness-custom-fallback\" in headers && headers[\"x-harness-custom-fallback\"] == \"boot\"",
-        "targets": [
-          {
-            "provider": "openai",
-            "model": "bifrost-harness-nonexistent-primary",
-            "weight": 1
-          }
-        ],
-        "fallbacks": ["openai_pc_auto/gpt-4o-mini"]
-      },
-      {
-        "id": "harness-custom-provider-fallback-boot-provider-only",
-        "priority": 910,
-        "name": "Harness custom provider-only fallback loaded at boot",
-        "description": "Provider harness only (folder 117, #7538). Same as harness-custom-provider-fallback-boot, but the fallback is the provider-only legacy form 'openai_pc_auto/', which must keep the custom provider and take the incoming model. Matches nothing without x-harness-custom-fallback: boot-provider-only.",
-        "cel_expression": "\"x-harness-custom-fallback\" in headers && headers[\"x-harness-custom-fallback\"] == \"boot-provider-only\"",
-        "targets": [
-          {
-            "provider": "openai",
-            "model": "bifrost-harness-nonexistent-primary",
-            "weight": 1
-          }
-        ],
-        "fallbacks": ["openai_pc_auto/"]
-      },
-      {
-        "id": "harness-requested-route-rewrite",
-        "priority": 911,
-        "name": "Harness requested route: rewrite the model",
-        "description": "Provider harness only (folder 120). Rewrites the caller's model to gpt-4o-mini so the response can report both the routed model and the model the caller sent (routing_info.requested_model and x-bifrost-routing-info-requested-model). Matches nothing without x-harness-requested-route: rewrite.",
-        "cel_expression": "\"x-harness-requested-route\" in headers && headers[\"x-harness-requested-route\"] == \"rewrite\"",
-        "targets": [
-          {
-            "provider": "openai",
-            "model": "gpt-4o-mini",
-            "weight": 1
-          }
-        ]
+        "cel_expression": "\"x-harness-session-pin\" in headers && headers[\"x-harness-session-pin\"] == \"bind\""
       }
-    ],
+    },
+    {
+      "id": "harness-session-pin-vertex",
+      "name": "Harness session pin: Vertex with a pinned key, Anthropic fallback",
+      "description": "Provider harness only (folder 'session-pin'). Mirrors the production routing behind the 'no supported key found with id ... for provider: anthropic' report: a Vertex target with a pinned key and an Anthropic fallback on the incoming model. A session already bound to Anthropic moves the primary there, and the Vertex key pin must not follow it. Matches nothing without x-harness-session-pin: vertex.",
+      "mode": "conditional",
+      "targets": [
+        {
+          "provider": "vertex",
+          "provider_key_name": "Vertex Global (Claude)",
+          "weight": 1,
+          "fallbacks": [
+            "anthropic/"
+          ]
+        }
+      ],
+      "routing": {
+        "enabled": true,
+        "scope": "global",
+        "priority": 902,
+        "cel_expression": "\"x-harness-session-pin\" in headers && headers[\"x-harness-session-pin\"] == \"vertex\""
+      }
+    },
+    {
+      "id": "harness-session-pin-rebind",
+      "name": "Harness session pin: Vertex fails, Anthropic rescues",
+      "description": "Provider harness only (folder 'session-affinity'). Sends the request to Vertex on a model Vertex rejects so the attempt fails upstream, then falls back to Anthropic on a real model. A served fallback binds the session to Anthropic. Matches nothing without x-harness-session-pin: rebind.",
+      "mode": "conditional",
+      "targets": [
+        {
+          "provider": "vertex",
+          "model": "claude-does-not-exist-harness",
+          "weight": 1,
+          "fallbacks": [
+            "anthropic/claude-sonnet-4-6"
+          ]
+        }
+      ],
+      "routing": {
+        "enabled": true,
+        "scope": "global",
+        "priority": 903,
+        "cel_expression": "\"x-harness-session-pin\" in headers && headers[\"x-harness-session-pin\"] == \"rebind\""
+      }
+    },
+    {
+      "id": "harness-session-pin-rescue",
+      "name": "Harness session pin: pinned Vertex rescues a failing Anthropic primary",
+      "description": "Provider harness only (folder 'session-affinity'). Same Vertex target and pin as the 'vertex' router, but the Anthropic fallback is pinned to a key whose model list excludes every real model. In a session bound to Anthropic on the same model the promoted Anthropic attempt fails at key selection, and the demoted Vertex entry must serve on the key the router pinned for it. Matches nothing without x-harness-session-pin: rescue.",
+      "mode": "conditional",
+      "targets": [
+        {
+          "provider": "vertex",
+          "provider_key_name": "Vertex Global (Claude)",
+          "weight": 1,
+          "fallbacks": [
+            {
+              "provider": "anthropic",
+              "provider_key_name": "Anthropic (harness, no models)"
+            }
+          ]
+        }
+      ],
+      "routing": {
+        "enabled": true,
+        "scope": "global",
+        "priority": 904,
+        "cel_expression": "\"x-harness-session-pin\" in headers && headers[\"x-harness-session-pin\"] == \"rescue\""
+      }
+    },
+    {
+      "id": "harness-session-pin-vertex-only",
+      "name": "Harness session pin: Vertex only, no fallbacks",
+      "description": "Provider harness only (folder 'session-affinity'). A one-provider chain: a session bound to Anthropic cannot follow its binding here, so the binding is dropped and the next served request rebinds. Matches nothing without x-harness-session-pin: vertex-only.",
+      "mode": "conditional",
+      "targets": [
+        {
+          "provider": "vertex",
+          "provider_key_name": "Vertex Global (Claude)",
+          "weight": 1
+        }
+      ],
+      "routing": {
+        "enabled": true,
+        "scope": "global",
+        "priority": 905,
+        "cel_expression": "\"x-harness-session-pin\" in headers && headers[\"x-harness-session-pin\"] == \"vertex-only\""
+      }
+    },
+    {
+      "id": "harness-session-pin-anthropic-first",
+      "name": "Harness session pin: Anthropic first, Vertex fallback",
+      "description": "Provider harness only (folder 'session-affinity'). The mirror image of the 'vertex' router: Anthropic is the primary and Vertex the fallback on the incoming model. A session bound to Vertex on that model moves Vertex first; a session whose Vertex binding was dropped follows this decision. Matches nothing without x-harness-session-pin: anthropic-first.",
+      "mode": "conditional",
+      "targets": [
+        {
+          "provider": "anthropic",
+          "weight": 1,
+          "fallbacks": [
+            "vertex/"
+          ]
+        }
+      ],
+      "routing": {
+        "enabled": true,
+        "scope": "global",
+        "priority": 906,
+        "cel_expression": "\"x-harness-session-pin\" in headers && headers[\"x-harness-session-pin\"] == \"anthropic-first\""
+      }
+    },
+    {
+      "id": "harness-session-pin-anthropic-first-other-model",
+      "name": "Harness session pin: Anthropic first, Vertex fallback on another model",
+      "description": "Provider harness only (folder 'session-affinity'). Anthropic on the incoming model, with Vertex as a fallback on a different model. A session bound to Vertex on the incoming model must not be moved onto that entry: a binding names provider and model together, so the routing decision stands and the session rebinds on Anthropic. Matches nothing without x-harness-session-pin: anthropic-first-other-model.",
+      "mode": "conditional",
+      "targets": [
+        {
+          "provider": "anthropic",
+          "weight": 1,
+          "fallbacks": [
+            {
+              "provider": "vertex",
+              "model": "claude-opus-4-8"
+            }
+          ]
+        }
+      ],
+      "routing": {
+        "enabled": true,
+        "scope": "global",
+        "priority": 907,
+        "cel_expression": "\"x-harness-session-pin\" in headers && headers[\"x-harness-session-pin\"] == \"anthropic-first-other-model\""
+      }
+    },
+    {
+      "id": "harness-session-pin-vertex-badkey",
+      "name": "Harness session pin: Vertex pinned to a key that cannot serve the model",
+      "description": "Provider harness only (folder 'session-affinity'). Vertex on the incoming model, pinned to the Gemini-only key and with no fallback, so the request fails at key selection with 'no supported key found'. A session bound to Vertex on that model follows the binding into the failure, and must forget it. Matches nothing without x-harness-session-pin: vertex-badkey.",
+      "mode": "conditional",
+      "targets": [
+        {
+          "provider": "vertex",
+          "provider_key_name": "Vertex Global (Gemini 3)",
+          "weight": 1
+        }
+      ],
+      "routing": {
+        "enabled": true,
+        "scope": "global",
+        "priority": 908,
+        "cel_expression": "\"x-harness-session-pin\" in headers && headers[\"x-harness-session-pin\"] == \"vertex-badkey\""
+      }
+    },
+    {
+      "id": "harness-custom-provider-fallback-boot",
+      "name": "Harness custom provider fallback loaded at boot",
+      "description": "Provider harness only (folder 117). Sends the request to OpenAI on a model OpenAI rejects, then falls back to the custom provider openai_pc_auto through a 'provider/model' string. The router is loaded from this file at boot, before bifrost.Init registers custom providers, so it exercises the boot-time path of a custom provider fallback. Matches nothing without x-harness-custom-fallback: boot.",
+      "mode": "conditional",
+      "targets": [
+        {
+          "provider": "openai",
+          "model": "bifrost-harness-nonexistent-primary",
+          "weight": 1,
+          "fallbacks": [
+            "openai_pc_auto/gpt-4o-mini"
+          ]
+        }
+      ],
+      "routing": {
+        "enabled": true,
+        "scope": "global",
+        "priority": 909,
+        "cel_expression": "\"x-harness-custom-fallback\" in headers && headers[\"x-harness-custom-fallback\"] == \"boot\""
+      }
+    },
+    {
+      "id": "harness-custom-provider-fallback-boot-provider-only",
+      "name": "Harness custom provider-only fallback loaded at boot",
+      "description": "Provider harness only (folder 117). Same as harness-custom-provider-fallback-boot, but the fallback is the provider-only form 'openai_pc_auto/', which must keep the custom provider and take the incoming model. Matches nothing without x-harness-custom-fallback: boot-provider-only.",
+      "mode": "conditional",
+      "targets": [
+        {
+          "provider": "openai",
+          "model": "bifrost-harness-nonexistent-primary",
+          "weight": 1,
+          "fallbacks": [
+            "openai_pc_auto/"
+          ]
+        }
+      ],
+      "routing": {
+        "enabled": true,
+        "scope": "global",
+        "priority": 910,
+        "cel_expression": "\"x-harness-custom-fallback\" in headers && headers[\"x-harness-custom-fallback\"] == \"boot-provider-only\""
+      }
+    },
+    {
+      "id": "harness-requested-route-rewrite",
+      "name": "Harness requested route: rewrite the model",
+      "description": "Provider harness only (folder 128, requested-route). Rewrites the caller's model to gpt-4o-mini so the response can report both the routed model and the model the caller sent (routing_info.requested_model and x-bifrost-routing-info-requested-model). Matches nothing without x-harness-requested-route: rewrite.",
+      "mode": "conditional",
+      "targets": [
+        {
+          "provider": "openai",
+          "model": "gpt-4o-mini",
+          "weight": 1
+        }
+      ],
+      "routing": {
+        "enabled": true,
+        "scope": "global",
+        "priority": 911,
+        "cel_expression": "\"x-harness-requested-route\" in headers && headers[\"x-harness-requested-route\"] == \"rewrite\""
+      }
+    }
+  ],
+  "governance": {
     "budgets": [
       {
         "id": "harness-cfgbudget-daily",
@@ -1580,6 +1813,13 @@
         "max_limit": 0.05,
         "reset_duration": "1d",
         "virtual_key_id": "vk-harness-relay-budget"
+      }
+    ],
+    "teams": [
+      {
+        "id": "team-nocontent",
+        "name": "Test Team (content logging off)",
+        "disable_content_logging": true
       }
     ],
     "virtual_keys": [
@@ -1713,6 +1953,18 @@
             "weight": 1.0
           },
           {
+            "provider": "kimchi",
+            "allowed_models": ["*"],
+            "key_ids": ["*"],
+            "weight": 1.0
+          },
+          {
+            "provider": "coreweave_forge",
+            "allowed_models": ["*"],
+            "key_ids": ["*"],
+            "weight": 1.0
+          },
+          {
             "provider": "openrouter",
             "allowed_models": ["*"],
             "key_ids": ["*"],
@@ -1779,6 +2031,15 @@
           },
           {
             "relay_name": "harness-relay-beta"
+          },
+          {
+            "relay_name": "harness-relay-forced"
+          },
+          {
+            "relay_name": "harness-relay-jobs"
+          },
+          {
+            "relay_name": "harness-relay-routes"
           }
         ]
       },
@@ -1794,6 +2055,20 @@
         ]
       },
       {
+        "name": "Harness relay key granted one route of harness-relay-routes",
+        "id": "vk-harness-relay-route",
+        "value": "sk-bf-harness-relay-route",
+        "is_active": true,
+        "relay_configs": [
+          {
+            "relay_name": "harness-relay-routes",
+            "routes": [
+              "5e1a7c00-0000-4000-8000-00000000a11d"
+            ]
+          }
+        ]
+      },
+      {
         "name": "Harness relay key with a relay budget",
         "id": "vk-harness-relay-budget",
         "value": "sk-bf-harness-relay-budget",
@@ -1801,6 +2076,22 @@
         "relay_grants": [
           {
             "relay_name": "harness-relay-pricing"
+          }
+        ]
+      },
+      {
+        "name": "Test Key (content logging on, team off)",
+        "id": "vk-test-teamoff",
+        "value": "sk-bf-test-key-teamoff",
+        "is_active": true,
+        "team_id": "team-nocontent",
+        "disable_content_logging": false,
+        "provider_configs": [
+          {
+            "provider": "openai",
+            "allowed_models": ["*"],
+            "key_ids": ["*"],
+            "weight": 1.0
           }
         ]
       }
@@ -1842,6 +2133,24 @@
         {
           "method": "GET",
           "path": "/v1/status"
+        },
+        {
+          "method": "GET",
+          "path": "/v1/files/**",
+          "billable": true,
+          "usage": {
+            "cost_per_request": 0.003,
+            "cost_per_unit": 0
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/v1/files/**/meta",
+          "billable": true,
+          "usage": {
+            "cost_per_request": 0.007,
+            "cost_per_unit": 0
+          }
         },
         {
           "method": "POST",
@@ -1928,6 +2237,14 @@
         {
           "method": "POST",
           "path": "/v1/echo"
+        },
+        {
+          "method": "POST",
+          "path": "/v1/forced",
+          "body_overrides": {
+            "include_usage": true,
+            "options.depth": "advanced"
+          }
         }
       ]
     },
@@ -1967,12 +2284,176 @@
         "cost_per_request": 0.003
       },
       "skip_route_check": true
+    },
+    {
+      "name": "harness-relay-routes",
+      "description": "Harness relay (relays-e2e): pinned route IDs and skip_route_check, granted per route to vk-harness-relay-route",
+      "base_url": "http://127.0.0.1:8783",
+      "auth": {
+        "type": "none"
+      },
+      "usage": {
+        "cost_per_request": 0.001
+      },
+      "skip_route_check": true,
+      "routes": [
+        {
+          "id": "5e1a7c00-0000-4000-8000-00000000a11d",
+          "method": "POST",
+          "path": "/v1/allowed"
+        },
+        {
+          "id": "5e1a7c00-0000-4000-8000-00000000de1d",
+          "method": "POST",
+          "path": "/v1/denied"
+        }
+      ]
+    },
+    {
+      "name": "harness-relay-forced",
+      "description": "Harness relay (relays-e2e): Tavily-shaped body_overrides. The relay forces include_usage: true on every call, routes add or replace fields, and the fixture's /v1/gated/** reports credits only when include_usage is true",
+      "base_url": "http://127.0.0.1:8783",
+      "auth": {
+        "type": "bearer"
+      },
+      "credential": {
+        "value": "sk-harness-relay-forced"
+      },
+      "usage": {
+        "units_path": "usage.credits",
+        "cost_per_unit": 0.008
+      },
+      "body_overrides": {
+        "include_usage": true
+      },
+      "skip_route_check": true,
+      "routes": [
+        {
+          "method": "POST",
+          "path": "/v1/gated/search"
+        },
+        {
+          "method": "POST",
+          "path": "/v1/gated/deep",
+          "body_overrides": {
+            "options.depth": "advanced"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/gated/off",
+          "body_overrides": {
+            "include_usage": false
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/v1/gated/status"
+        },
+        {
+          "method": "POST",
+          "path": "/v1/gated/stream",
+          "stream": true
+        },
+        {
+          "method": "POST",
+          "path": "/v1/gated/disabled",
+          "enabled": false
+        },
+        {
+          "method": "POST",
+          "path": "/v1/gated/raw",
+          "inherit_body_overrides": false
+        },
+        {
+          "method": "POST",
+          "path": "/v1/gated/own",
+          "inherit_body_overrides": false,
+          "body_overrides": {
+            "options.depth": "advanced"
+          }
+        }
+      ]
+    },
+    {
+      "name": "harness-relay-jobs",
+      "description": "Harness relay (relays-e2e): Textract-shaped async jobs. The start route charges a $0.01 fee and starts a job that settles once at DocumentMetadata.Pages x $0.05; the caller's own status checks are free. /v1/rest/jobs starts a job whose id lands in the poll path",
+      "base_url": "http://127.0.0.1:8783",
+      "auth": {
+        "type": "bearer"
+      },
+      "credential": {
+        "value": "sk-harness-relay-jobs"
+      },
+      "routes": [
+        {
+          "method": "POST",
+          "path": "/v1/textract",
+          "headers": {
+            "X-Amz-Target": "Textract.StartDocumentAnalysis"
+          },
+          "usage": {
+            "cost_per_request": 0.01
+          },
+          "job": {
+            "id_path": "JobId",
+            "poll": {
+              "method": "POST",
+              "path": "/v1/textract",
+              "headers": {
+                "X-Amz-Target": "Textract.GetDocumentAnalysis"
+              },
+              "body": "{\"JobId\":\"{{job.id}}\"}",
+              "content_type": "application/x-amz-json-1.1"
+            },
+            "status_path": "JobStatus",
+            "succeeded": [
+              "SUCCEEDED",
+              "PARTIAL_SUCCESS"
+            ],
+            "failed": [
+              "FAILED"
+            ],
+            "interval_seconds": 2,
+            "timeout_seconds": 300,
+            "usage": {
+              "units_path": "DocumentMetadata.Pages",
+              "cost_per_unit": 0.05
+            }
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/rest/jobs",
+          "usage": {
+            "cost_per_request": 0.01
+          },
+          "job": {
+            "id_path": "id",
+            "poll": {
+              "method": "GET",
+              "path": "/v1/rest/jobs/{{job.id}}"
+            },
+            "status_path": "status",
+            "succeeded": [
+              "done"
+            ],
+            "interval_seconds": 2,
+            "timeout_seconds": 60
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/v1/rest/jobs/**"
+        }
+      ]
     }
   ],
   "server": {
     "read_buffer_size": 65536
   },
   "client": {
+    "bifrost_url": "http://localhost:8080",
     "allow_per_request_raw_override": true,
     "allow_direct_keys": true,
     "drop_excess_requests": false,
@@ -1983,7 +2464,17 @@
     "max_request_body_size_mb": 100,
     "mcp_server_auth_mode": "both",
     "oauth2_server_config": {
-      "issuer_url": "http://localhost:8080"
+      "issuer_url": "http://localhost:8080",
+      "gateways": {
+        "claude_code": {
+          "enabled": true,
+          "managed_settings": {
+            "env": {
+              "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1"
+            }
+          }
+        }
+      }
     }
   },
   "vector_store": {

@@ -178,7 +178,7 @@ type jsonRPCFault struct {
 // connection. Sticky clients hold one connection; the rest connect per call.
 func connectUnreliableClient(t *testing.T, u *unreliableUpstream, id string, sticky bool) (*MCPManager, *schemas.MCPClientConfig) {
 	t.Helper()
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	t.Cleanup(func() { _ = m.Cleanup() })
 	config := &schemas.MCPClientConfig{
 		ID:                     id,
@@ -189,7 +189,7 @@ func connectUnreliableClient(t *testing.T, u *unreliableUpstream, id string, sti
 		NeedsSessionStickiness: schemas.Ptr(sticky),
 		ToolsToExecute:         []string{"*"},
 	}
-	require.NoError(t, m.AddClient(context.Background(), config))
+	require.NoError(t, addClient(context.Background(), m, config))
 	state, ok := snapshotClientState(m, id)
 	require.True(t, ok)
 	require.Equal(t, schemas.MCPConnectionStateHealthy, state.State)
@@ -437,8 +437,7 @@ func TestReconnectClient_ConcurrentReconnectsRunOnce(t *testing.T) {
 		}
 	}
 	require.Len(t, refused, 1, "exactly one of the two reconnects runs")
-	assert.True(t, errors.Is(refused[0], errReconnectInProgress))
-	assert.EqualError(t, refused[0], "reconnect already in progress for this client")
+	assert.True(t, errors.Is(refused[0], ErrMCPClientBusy))
 	assert.Equal(t, connects+1, u.count("initialize"), "the client is dialled once")
 	requireRecovered(t, m, config.ID)
 }

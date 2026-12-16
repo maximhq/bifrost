@@ -7,12 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"net/http"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 	"unsafe"
 
 	"github.com/bytedance/sonic"
@@ -28,20 +26,7 @@ var defaultGeminiImageURLSchemes = []string{"http", "https"}
 // isGemini3Plus returns true if the model is Gemini 3.0 or higher.
 // Uses simple string operations for hot path performance.
 func isGemini3Plus(model string) bool {
-	model = strings.ToLower(model)
-	idx := strings.Index(model, "gemini-")
-	if idx == -1 {
-		return false
-	}
-	afterPrefix := model[idx+7:] // len("gemini-") = 7
-	if len(afterPrefix) == 0 {
-		return false
-	}
-	firstChar := afterPrefix[0]
-	if firstChar < '0' || firstChar > '9' {
-		return false
-	}
-	return firstChar >= '3'
+	return schemas.IsGemini3PlusModel(model)
 }
 
 // isGemini4Plus reports whether model is Gemini 4.0 or newer.
@@ -103,6 +88,42 @@ func defaultEffortControl(model string) *schemas.EffortControl {
 	// clamps onto it, so "medium" on a low/high model lands on "high" without a
 	// second mechanism saying the same thing.
 	return &schemas.EffortControl{Levels: supportedThinkingLevels(model)}
+}
+
+// setRawServiceTier writes the attempt's service tier into a raw generateContent body, so a key
+// or alias tier also reaches client bytes sent as-is. flex and priority set service_tier; default
+// removes it, since Google documents an omitted tier as Standard. A camelCase serviceTier is
+// replaced so the body carries one value. The typed path, a request with no tier, and a body
+// already in that state are returned unchanged.
+func setRawServiceTier(ctx *schemas.BifrostContext, body []byte, tier *schemas.BifrostServiceTier) []byte {
+	if tier == nil || len(body) == 0 {
+		return body
+	}
+	if raw, ok := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); !ok || !raw {
+		return body
+	}
+	out := body
+	if providerUtils.JSONFieldExists(out, "serviceTier") {
+		if updated, err := providerUtils.DeleteJSONField(out, "serviceTier"); err == nil {
+			out = updated
+		}
+	}
+	want := mapBifrostServiceTierToGemini(*tier)
+	if want != ServiceTierFlex && want != ServiceTierPriority {
+		if providerUtils.JSONFieldExists(out, "service_tier") {
+			if updated, err := providerUtils.DeleteJSONField(out, "service_tier"); err == nil {
+				out = updated
+			}
+		}
+		return out
+	}
+	if providerUtils.GetJSONField(out, "service_tier").String() == string(want) {
+		return out
+	}
+	if updated, err := providerUtils.SetJSONField(out, "service_tier", string(want)); err == nil {
+		out = updated
+	}
+	return out
 }
 
 // NormalizeRawGenerateContentRequestForCompatibility applies the same
@@ -1108,6 +1129,28 @@ func ConvertGeminiFinishReasonToBifrost(providerReason FinishReason) string {
 	return string(providerReason)
 }
 
+// MalformedOutputError returns a retryable error when the first candidate ended with
+// MALFORMED_FUNCTION_CALL or MALFORMED_RESPONSE, and nil otherwise. Gemini uses these
+// when the model produced output it could not encode, typically a broken tool call,
+// so the candidate carries nothing usable. The finish reason map above renders them
+// as "stop", which a caller sees as a successful, empty turn: an agent client then
+// ends its turn mid-task. Failing with a 502 instead lets the retry loop and any
+// configured fallbacks treat it like the transient upstream failure it is.
+func (response *GenerateContentResponse) MalformedOutputError() *schemas.BifrostError {
+	if response == nil || len(response.Candidates) == 0 || response.Candidates[0] == nil {
+		return nil
+	}
+	reason := response.Candidates[0].FinishReason
+	if reason != FinishReasonMalformedFunctionCall && reason != FinishReasonMalformedResponse {
+		return nil
+	}
+	message := "gemini returned " + string(reason) + " with no usable output"
+	if finishMessage := response.Candidates[0].FinishMessage; finishMessage != "" {
+		message += ": " + finishMessage
+	}
+	return providerUtils.NewProviderAPIError(message, nil, fasthttp.StatusBadGateway, schemas.Ptr(strings.ToLower(string(reason))), nil)
+}
+
 // geminiResponsesStatus derives the Responses status and incomplete_details from a
 // stop reason already converted by ConvertGeminiFinishReasonToBifrost. Error finish
 // reasons are handled by the callers (status "failed") before this is consulted.
@@ -1118,6 +1161,24 @@ func geminiResponsesStatus(stopReason string) (*string, *schemas.ResponsesRespon
 		return schemas.Ptr(schemas.ResponsesResponseStatusIncomplete), nil
 	}
 	return &status, details
+}
+
+// geminiToolTurnStopReason converts finishReason, reporting tool_calls for a turn that hands
+// the caller a tool call. Gemini has no tool finish reason and ends such a turn with STOP, as
+// the chat conversion also handles. Only a clean STOP qualifies: error reasons such as
+// MALFORMED_FUNCTION_CALL also convert to "stop" but can leave a half-streamed call in output.
+// Gemini's only tool_search_call is the caller's client tool_search.
+func geminiToolTurnStopReason(finishReason FinishReason, output []schemas.ResponsesMessage) string {
+	stopReason := ConvertGeminiFinishReasonToBifrost(finishReason)
+	if finishReason != FinishReasonStop {
+		return stopReason
+	}
+	for i := range output {
+		if t := output[i].Type; t != nil && (*t == schemas.ResponsesMessageTypeFunctionCall || *t == schemas.ResponsesMessageTypeToolSearchCall) {
+			return string(schemas.BifrostFinishReasonToolCalls)
+		}
+	}
+	return stopReason
 }
 
 // promptBlockError returns the Responses error for a prompt Gemini refused before generating
@@ -1557,6 +1618,15 @@ func ConvertBifrostResponsesUsageToGeminiUsageMetadata(usage *schemas.ResponsesR
 	return metadata
 }
 
+// toGeminiSeed narrows a caller-supplied seed to the int32 Gemini accepts, refusing
+// out-of-range values as a caller error instead of letting them wrap around.
+func toGeminiSeed(seed int) (*int32, error) {
+	if seed < math.MinInt32 || seed > math.MaxInt32 {
+		return nil, providerUtils.InvalidRequestErrorf("seed must be between %d and %d for Gemini generationConfig.seed, got %d", math.MinInt32, math.MaxInt32, seed)
+	}
+	return schemas.Ptr(int32(seed)), nil
+}
+
 // convertParamsToGenerationConfig converts Bifrost parameters to Gemini GenerationConfig
 func convertParamsToGenerationConfig(params *schemas.ChatParameters, responseModalities []string, provider schemas.ModelProvider, model string) (GenerationConfig, error) {
 	config := GenerationConfig{}
@@ -1579,6 +1649,13 @@ func convertParamsToGenerationConfig(params *schemas.ChatParameters, responseMod
 	}
 	if params.Stop != nil {
 		config.StopSequences = params.Stop
+	}
+	if params.Seed != nil {
+		seed, err := toGeminiSeed(*params.Seed)
+		if err != nil {
+			return config, err
+		}
+		config.Seed = seed
 	}
 	if params.MaxCompletionTokens != nil {
 		config.MaxOutputTokens = int32(*params.MaxCompletionTokens)
@@ -1726,8 +1803,53 @@ func mapBifrostServiceTierToGemini(tier schemas.BifrostServiceTier) ServiceTier 
 	}
 }
 
-// convertBifrostToolsToGemini converts Bifrost tools to Gemini format
-func convertBifrostToolsToGemini(bifrostTools []schemas.ChatTool) ([]Tool, error) {
+// marshalGeminiToolParameters marshals tool parameters for Gemini's parametersJsonSchema,
+// dropping an explicit empty root required and bounding recursive maps that Gemini and
+// Vertex both reject.
+func marshalGeminiToolParameters(params *schemas.ToolFunctionParameters, flattenRoot, bound bool) (json.RawMessage, error) {
+	params = schemas.FlattenRootCompositionIf(params, flattenRoot && params.Properties.Len() == 0)
+	raw, err := providerUtils.MarshalSorted(withoutEmptyRootRequired(params))
+	if err != nil || !bound {
+		return raw, err
+	}
+	return schemas.BoundRecursiveToolSchemaMaps(raw), nil
+}
+
+// withoutEmptyRootRequired returns params without an explicit empty root required, copying
+// rather than mutating. Gemini has no strict mode that needs it, so it is omitted as before.
+func withoutEmptyRootRequired(params *schemas.ToolFunctionParameters) *schemas.ToolFunctionParameters {
+	if params == nil || params.Required == nil || len(params.Required) > 0 {
+		return params
+	}
+	cp := *params
+	cp.Required = nil
+	return &cp
+}
+
+// boundGeminiInteractionsParameters bounds recursive maps in parameters that carry definitions.
+func boundGeminiInteractionsParameters(params *schemas.ToolFunctionParameters) (*schemas.ToolFunctionParameters, error) {
+	if params == nil || (params.Defs.Len() == 0 && params.Definitions.Len() == 0) {
+		return params, nil
+	}
+	raw, err := providerUtils.MarshalSorted(params)
+	if err != nil {
+		return nil, err
+	}
+	out := schemas.BoundRecursiveToolSchemaMaps(raw)
+	if bytes.Equal(out, raw) {
+		return params, nil
+	}
+	var bounded schemas.ToolFunctionParameters
+	if err := schemas.Unmarshal(out, &bounded); err != nil {
+		return nil, err
+	}
+	return &bounded, nil
+}
+
+// convertBifrostToolsToGemini converts Bifrost tools to Gemini format. flattenRoot merges a
+// root oneOf/anyOf/allOf that carries every parameter for models that cannot read one in
+// every function-calling mode; a schema with root properties is sent as declared.
+func convertBifrostToolsToGemini(bifrostTools []schemas.ChatTool, flattenRoot, bound bool) ([]Tool, error) {
 	geminiTool := Tool{}
 
 	for _, tool := range bifrostTools {
@@ -1739,11 +1861,11 @@ func convertBifrostToolsToGemini(bifrostTools []schemas.ChatTool) ([]Tool, error
 				Name: tool.Function.Name,
 			}
 			if tool.Function.Parameters != nil {
-				raw, err := providerUtils.MarshalSorted(tool.Function.Parameters)
+				raw, err := marshalGeminiToolParameters(tool.Function.Parameters, flattenRoot, bound)
 				if err != nil {
 					return nil, fmt.Errorf("marshal tool %q parameters: %w", tool.Function.Name, err)
 				}
-				fd.ParametersJSONSchema = json.RawMessage(raw)
+				fd.ParametersJSONSchema = raw
 			}
 			if tool.Function.Description != nil {
 				fd.Description = *tool.Function.Description
@@ -2330,6 +2452,25 @@ func inlineGeminiChatSystemReminder(message schemas.ChatMessage) *Content {
 	return content
 }
 
+// thoughtSignatureFromExtraContent reads extra_content.google.thought_signature, the base64 field
+// Google's OpenAI-compatible endpoint uses to carry a function call's thought signature.
+func thoughtSignatureFromExtraContent(extraContent json.RawMessage) []byte {
+	if len(extraContent) == 0 {
+		return nil
+	}
+	signature := gjson.GetBytes(extraContent, "google.thought_signature")
+	if signature.Type != gjson.String || signature.Str == "" {
+		return nil
+	}
+	// the field's alphabet and padding are not specified, so accept all four base64 variants
+	for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if decoded, err := encoding.DecodeString(signature.Str); err == nil {
+			return decoded
+		}
+	}
+	return nil
+}
+
 // convertBifrostMessagesToGemini converts Bifrost messages to Gemini format
 func convertBifrostMessagesToGemini(messages []schemas.ChatMessage, allowedImageURLSchemes ...string) ([]Content, *Content, error) {
 	if len(allowedImageURLSchemes) == 0 {
@@ -2699,7 +2840,12 @@ func convertBifrostMessagesToGemini(messages []schemas.ChatMessage, allowedImage
 						}
 					}
 
-					if part.ThoughtSignature == nil {
+					// Google's OpenAI-compatible endpoint hands the signature back in extra_content
+					if len(part.ThoughtSignature) == 0 {
+						part.ThoughtSignature = thoughtSignatureFromExtraContent(toolCall.ExtraContent)
+					}
+
+					if len(part.ThoughtSignature) == 0 {
 						part.ThoughtSignature = []byte(skipThoughtSignatureValidator)
 					}
 
@@ -3431,38 +3577,16 @@ func encodeBytesToBase64String(bytes []byte) string {
 	return base64str
 }
 
-// downloadImageFromURL downloads an image from a URL and returns the base64-encoded string
+// downloadImageFromURL downloads an image from a URL and returns the base64-encoded string.
+// It goes through the shared resource fetcher, so the download uses the serving
+// provider's proxy, accepts http/https only, connects to public addresses only and
+// is bounded in size and time like every other remote resource Bifrost fetches.
 func downloadImageFromURL(ctx context.Context, imageURL string) (string, error) {
-	client := fasthttp.Client{
-		ReadTimeout: time.Second * 30,
-	}
-	req := fasthttp.AcquireRequest()
-	resp := fasthttp.AcquireResponse()
-	defer fasthttp.ReleaseRequest(req)
-	defer fasthttp.ReleaseResponse(resp)
-
-	req.SetRequestURI(imageURL)
-	req.Header.SetMethod(http.MethodGet)
-
-	_, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, &client, req, resp)
-	defer wait()
-	if bifrostErr != nil {
-		return "", fmt.Errorf("failed to download image: %v", bifrostErr)
-	}
-
-	if resp.StatusCode() != fasthttp.StatusOK {
-		return "", fmt.Errorf("failed to download image: status=%d", resp.StatusCode())
-	}
-
-	body, err := providerUtils.CheckAndDecodeBody(resp)
+	_, encoded, err := providerUtils.FetchAndEncodeURL(ctx, imageURL)
 	if err != nil {
-		return "", fmt.Errorf("failed to read image data: %w", err)
+		return "", fmt.Errorf("failed to download image: %w", err)
 	}
-
-	// Copy the body to avoid use-after-free
-	imageCopy := append([]byte(nil), body...)
-
-	return encodeBytesToBase64String(imageCopy), nil
+	return encoded, nil
 }
 
 // tokenToBytes converts a token string to its UTF-8 byte representation as []int
@@ -3513,6 +3637,7 @@ func ConvertGeminiLogprobsResultToBifrost(result *LogprobsResult) *schemas.Bifro
 // application/pdf, which sent a lie upstream for non-PDF content; filedata_mime_test.go pins that
 // bug shut. Reading an extension the caller already wrote is not the same as inventing a type, so
 // an extensionless URI - notably the Files API form https://.../v1beta/files/abc - still yields "".
+// The one exception is a YouTube URL, which Gemini only reads as a video: it yields video/mp4.
 //
 // The table is explicit rather than mime.TypeByExtension because that consults the host's
 // /etc/mime.types and appends charset parameters, making the wire format depend on the machine
@@ -3550,19 +3675,54 @@ func mimeTypeFromURI(uri string) string {
 	}
 	// Strip query and fragment first: "report.pdf?sig=abc" must still resolve, and a "." inside a
 	// query value must not be mistaken for the extension.
-	if i := strings.IndexAny(uri, "?#"); i >= 0 {
-		uri = uri[:i]
+	name := uri
+	if i := strings.IndexAny(name, "?#"); i >= 0 {
+		name = name[:i]
 	}
 	// Only the LAST path segment can carry the extension. Without this, a versioned directory such
 	// as "/v1.2/files/abc" would look like an ".2/files/abc" extension.
-	if i := strings.LastIndex(uri, "/"); i >= 0 {
-		uri = uri[i+1:]
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		name = name[i+1:]
 	}
-	dot := strings.LastIndex(uri, ".")
-	if dot < 0 {
+	if dot := strings.LastIndex(name, "."); dot >= 0 {
+		if mimeType, ok := uriExtensionMIMETypes[strings.ToLower(name[dot:])]; ok {
+			return mimeType
+		}
+	}
+	if IsYouTubeHost(uriHost(uri)) {
+		return "video/mp4"
+	}
+	return ""
+}
+
+// uriHost returns an absolute URI's host without allocating: the authority after "://", minus any
+// userinfo and port. It returns "" when the URI has no scheme.
+func uriHost(uri string) string {
+	scheme, rest, ok := strings.Cut(uri, "://")
+	if !ok || scheme == "" || strings.ContainsAny(scheme, "/?#") {
 		return ""
 	}
-	return uriExtensionMIMETypes[strings.ToLower(uri[dot:])]
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		rest = rest[:i]
+	}
+	if i := strings.LastIndexByte(rest, '@'); i >= 0 {
+		rest = rest[i+1:]
+	}
+	if i := strings.LastIndexByte(rest, ':'); i >= 0 && !strings.HasSuffix(rest, "]") {
+		rest = rest[:i]
+	}
+	return rest
+}
+
+// youTubeHosts are the hosts whose video URLs Gemini and Vertex read themselves from a fileUri.
+var youTubeHosts = map[string]bool{"youtube.com": true, "www.youtube.com": true, "m.youtube.com": true, "youtu.be": true}
+
+// IsYouTubeHost reports whether host is a YouTube host, compared case-insensitively.
+func IsYouTubeHost(host string) bool {
+	if len(host) > len("www.youtube.com") { // the longest entry; skips lowercasing and hashing other hosts
+		return false
+	}
+	return youTubeHosts[strings.ToLower(host)]
 }
 
 // schemaNeedsGeminiNormalization reports whether a raw JSON Schema contains any

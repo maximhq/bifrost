@@ -190,6 +190,63 @@ env.BIFROST_LOGS_POSTGRES_PASSWORD
 {{- end -}}
 {{- end -}}
 
+{{- /*
+  pgvector PostgreSQL helpers. When vectorStore.pgvector.external.enabled is true,
+  pgvector connects to that database; otherwise every helper falls back to the shared
+  bifrost.postgresql.* helpers, the database the config store uses.
+*/ -}}
+{{- define "bifrost.pgvector.host" -}}
+{{- if dig "pgvector" "external" "enabled" false .Values.vectorStore -}}
+{{- .Values.vectorStore.pgvector.external.host -}}
+{{- else -}}
+{{- include "bifrost.postgresql.host" . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "bifrost.pgvector.port" -}}
+{{- if dig "pgvector" "external" "enabled" false .Values.vectorStore -}}
+{{- .Values.vectorStore.pgvector.external.port | default 5432 -}}
+{{- else -}}
+{{- include "bifrost.postgresql.port" . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "bifrost.pgvector.database" -}}
+{{- if dig "pgvector" "external" "enabled" false .Values.vectorStore -}}
+{{- .Values.vectorStore.pgvector.external.database -}}
+{{- else -}}
+{{- include "bifrost.postgresql.database" . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "bifrost.pgvector.username" -}}
+{{- if dig "pgvector" "external" "enabled" false .Values.vectorStore -}}
+{{- .Values.vectorStore.pgvector.external.user -}}
+{{- else -}}
+{{- include "bifrost.postgresql.username" . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "bifrost.pgvector.password" -}}
+{{- if dig "pgvector" "external" "enabled" false .Values.vectorStore -}}
+{{- if .Values.vectorStore.pgvector.external.existingSecret -}}
+env.BIFROST_PGVECTOR_PASSWORD
+{{- else -}}
+{{- .Values.vectorStore.pgvector.external.password -}}
+{{- end -}}
+{{- else -}}
+{{- include "bifrost.postgresql.password" . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "bifrost.pgvector.sslMode" -}}
+{{- if dig "pgvector" "external" "enabled" false .Values.vectorStore -}}
+{{- .Values.vectorStore.pgvector.external.sslMode | default "require" -}}
+{{- else -}}
+{{- include "bifrost.postgresql.sslMode" . -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "bifrost.weaviate.host" -}}
 {{- if .Values.vectorStore.weaviate.external.enabled }}
 {{- .Values.vectorStore.weaviate.external.host }}
@@ -215,6 +272,11 @@ env.BIFROST_WEAVIATE_API_KEY
 {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{- /* Redis exporter port; the metrics values are optional, so the default lives here. */ -}}
+{{- define "bifrost.redis.metricsPort" -}}
+{{- .Values.vectorStore.redis.metrics.port | default 9121 -}}
+{{- end }}
 
 {{- define "bifrost.redis.host" -}}
 {{- if .Values.vectorStore.redis.external.enabled }}
@@ -326,6 +388,8 @@ false
 {{- if .provider }}{{- $_ := set $warp "provider" .provider }}{{- end }}
 {{- if .model }}{{- $_ := set $warp "model" .model }}{{- end }}
 {{- if .apiKeyId }}{{- $_ := set $warp "api_key_id" .apiKeyId }}{{- end }}
+{{- /* An empty string clears the stored key, so render it whenever set. */ -}}
+{{- if hasKey . "virtualKeyId" }}{{- $_ := set $warp "virtual_key_id" .virtualKeyId }}{{- end }}
 {{- if hasKey . "additionalModels" }}
 {{- $models := list }}
 {{- range .additionalModels }}
@@ -416,6 +480,9 @@ false
 {{- if hasKey .Values.bifrost.client "retainContentInObjectStorage" }}
 {{- $_ := set $client "retain_content_in_object_storage" .Values.bifrost.client.retainContentInObjectStorage }}
 {{- end }}
+{{- if hasKey .Values.bifrost.client "objectStorageTags" }}
+{{- $_ := set $client "object_storage_tags" .Values.bifrost.client.objectStorageTags }}
+{{- end }}
 {{- if hasKey .Values.bifrost.client "allowPerRequestContentStorageOverride" }}
 {{- $_ := set $client "allow_per_request_content_storage_override" .Values.bifrost.client.allowPerRequestContentStorageOverride }}
 {{- end }}
@@ -430,6 +497,9 @@ false
 {{- end }}
 {{- if hasKey .Values.bifrost.client "dumpErrorsInConsoleLogs" }}
 {{- $_ := set $client "dump_errors_in_console_logs" .Values.bifrost.client.dumpErrorsInConsoleLogs }}
+{{- end }}
+{{- if hasKey .Values.bifrost.client "disableBifrostUserAgent" }}
+{{- $_ := set $client "disable_bifrost_user_agent" .Values.bifrost.client.disableBifrostUserAgent }}
 {{- end }}
 {{- if .Values.bifrost.client.webhookConfig }}
 {{- $webhookConfig := dict }}
@@ -468,6 +538,9 @@ false
 {{- if .Values.bifrost.client.allowedHeaders }}
 {{- $_ := set $client "allowed_headers" .Values.bifrost.client.allowedHeaders }}
 {{- end }}
+{{- if .Values.bifrost.client.usageEstimationTokenizers }}
+{{- $_ := set $client "usage_estimation_tokenizers" .Values.bifrost.client.usageEstimationTokenizers }}
+{{- end }}
 {{- if .Values.bifrost.client.mcpAgentDepth }}
 {{- $_ := set $client "mcp_agent_depth" .Values.bifrost.client.mcpAgentDepth }}
 {{- end }}
@@ -492,6 +565,9 @@ false
 {{- if hasKey .Values.bifrost.client "skipAccessProfileUserVirtualKeyDeletion" }}
 {{- $_ := set $client "skip_access_profile_user_virtual_key_deletion" .Values.bifrost.client.skipAccessProfileUserVirtualKeyDeletion }}
 {{- end }}
+{{- if .Values.bifrost.client.entityAccessProfileMode }}
+{{- $_ := set $client "entity_access_profile_mode" .Values.bifrost.client.entityAccessProfileMode }}
+{{- end }}
 {{- if hasKey .Values.bifrost.client "vkRotationCooldown" }}
 {{- $_ := set $client "vk_rotation_cooldown" .Values.bifrost.client.vkRotationCooldown }}
 {{- end }}
@@ -509,6 +585,28 @@ false
 {{- end }}
 {{- if .Values.bifrost.client.mcpExternalClientUrl }}
 {{- $_ := set $client "mcp_external_client_url" .Values.bifrost.client.mcpExternalClientUrl }}
+{{- end }}
+{{- if hasKey .Values.bifrost.client "mcpClientMetadataUrl" }}
+{{- $_ := set $client "mcp_client_metadata_url" .Values.bifrost.client.mcpClientMetadataUrl }}
+{{- end }}
+{{- if .Values.bifrost.client.mcpOAuthClientName }}
+{{- $_ := set $client "mcp_oauth_client_name" .Values.bifrost.client.mcpOAuthClientName }}
+{{- end }}
+{{- if .Values.bifrost.client.mcpOAuthClientUri }}
+{{- $_ := set $client "mcp_oauth_client_uri" .Values.bifrost.client.mcpOAuthClientUri }}
+{{- end }}
+{{- if .Values.bifrost.client.mcpOAuthLogoUri }}
+{{- $_ := set $client "mcp_oauth_logo_uri" .Values.bifrost.client.mcpOAuthLogoUri }}
+{{- end }}
+{{- if hasKey .Values.bifrost.client "bifrostUrl" }}
+{{- $_ := set $client "bifrost_url" .Values.bifrost.client.bifrostUrl }}
+{{- end }}
+{{- /* hasKey: an explicit false must render, since the default is true */ -}}
+{{- if hasKey .Values.bifrost.client "bifrostMcpAllowWrites" }}
+{{- $_ := set $client "bifrost_mcp_allow_writes" .Values.bifrost.client.bifrostMcpAllowWrites }}
+{{- end }}
+{{- if hasKey .Values.bifrost.client "mcpOpenapiMaxSpecMb" }}
+{{- $_ := set $client "mcp_openapi_max_spec_mb" (.Values.bifrost.client.mcpOpenapiMaxSpecMb | int) }}
 {{- end }}
 {{- if hasKey .Values.bifrost.client "skillsExternalClientUrl" }}
 {{- $_ := set $client "skills_external_client_url" .Values.bifrost.client.skillsExternalClientUrl }}
@@ -530,10 +628,28 @@ false
 {{- if .Values.bifrost.client.oauth2ServerConfig }}
 {{- $oauth2 := dict }}
 {{- with .Values.bifrost.client.oauth2ServerConfig.issuerUrl }}{{- $_ := set $oauth2 "issuer_url" . }}{{- end }}
+{{- with .Values.bifrost.client.oauth2ServerConfig.browserBaseUrl }}{{- $_ := set $oauth2 "browser_base_url" . }}{{- end }}
+{{- with .Values.bifrost.client.oauth2ServerConfig.additionalIssuerUrls }}{{- $_ := set $oauth2 "additional_issuer_urls" . }}{{- end }}
 {{- with .Values.bifrost.client.oauth2ServerConfig.authCodeTtl }}{{- $_ := set $oauth2 "auth_code_ttl" (. | int) }}{{- end }}
 {{- with .Values.bifrost.client.oauth2ServerConfig.accessTokenTtl }}{{- $_ := set $oauth2 "access_token_ttl" (. | int) }}{{- end }}
 {{- if hasKey .Values.bifrost.client.oauth2ServerConfig "disableVkIdentity" }}{{- $_ := set $oauth2 "disable_vk_identity" .Values.bifrost.client.oauth2ServerConfig.disableVkIdentity }}{{- end }}
 {{- if hasKey .Values.bifrost.client.oauth2ServerConfig "allowedRedirectUris" }}{{- $_ := set $oauth2 "allowed_redirect_uris" (default (list) .Values.bifrost.client.oauth2ServerConfig.allowedRedirectUris) }}{{- end }}
+{{- with .Values.bifrost.client.oauth2ServerConfig.gateways }}
+{{- $gateways := dict }}
+{{- with .claudeCode }}
+{{- if and .enabled (not $.Values.bifrost.client.oauth2ServerConfig.issuerUrl) }}{{- fail "ERROR: bifrost.client.oauth2ServerConfig.issuerUrl is required when bifrost.client.oauth2ServerConfig.gateways.claudeCode.enabled is true. Bifrost exits at startup without it." }}{{- end }}
+{{- $claudeCode := dict "enabled" (.enabled | default false) }}
+{{- if hasKey . "managedSettings" }}{{- $_ := set $claudeCode "managed_settings" .managedSettings }}{{- end }}
+{{- with .telemetry }}
+{{- $telemetry := dict "enabled" (.enabled | default false) }}
+{{- with .destinations }}{{- $_ := set $telemetry "destinations" . }}{{- end }}
+{{- with .dropAttributes }}{{- $_ := set $telemetry "drop_attributes" . }}{{- end }}
+{{- $_ := set $claudeCode "telemetry" $telemetry }}
+{{- end }}
+{{- $_ := set $gateways "claude_code" $claudeCode }}
+{{- end }}
+{{- if $gateways }}{{- $_ := set $oauth2 "gateways" $gateways }}{{- end }}
+{{- end }}
 {{- if $oauth2 }}{{- $_ := set $client "oauth2_server_config" $oauth2 }}{{- end }}
 {{- end }}
 {{- $_ := set $config "client" $client }}
@@ -591,7 +707,11 @@ false
 {{- if not (kindIs "invalid" .Values.bifrost.framework.pricing.liveModelsSyncInterval) }}
 {{- $_ := set $pricing "live_models_sync_interval" .Values.bifrost.framework.pricing.liveModelsSyncInterval }}
 {{- end }}
-{{- if or $pricing.pricing_url $pricing.model_parameters_url $pricing.pricing_sync_interval $pricing.mcp_library_url (hasKey $pricing "mcp_library_sync_interval") (hasKey $pricing "live_models_sync_interval") }}
+{{- /* hasKey: "" must render (the build's default spec, clearing a stored override), since an omitted one keeps the stored value */ -}}
+{{- if hasKey .Values.bifrost.framework.pricing "openapiUrl" }}
+{{- $_ := set $pricing "openapi_url" .Values.bifrost.framework.pricing.openapiUrl }}
+{{- end }}
+{{- if or $pricing.pricing_url $pricing.model_parameters_url $pricing.pricing_sync_interval $pricing.mcp_library_url (hasKey $pricing "mcp_library_sync_interval") (hasKey $pricing "live_models_sync_interval") (hasKey $pricing "openapi_url") }}
 {{- $_ := set $framework "pricing" $pricing }}
 {{- end }}
 {{- end }}
@@ -753,6 +873,7 @@ false
 {{- if .provider_configs }}{{- $_ := set $vk "provider_configs" .provider_configs }}{{- end }}
 {{- if .mcp_configs }}{{- $_ := set $vk "mcp_configs" .mcp_configs }}{{- end }}
 {{- /* Rendered as declared; [] must survive so the key hash records an explicit empty list. */ -}}
+{{- if hasKey . "relay_configs" }}{{- $_ := set $vk "relay_configs" (default (list) .relay_configs) }}{{- end }}
 {{- if hasKey . "relay_grants" }}{{- $_ := set $vk "relay_grants" (default (list) .relay_grants) }}{{- end }}
 {{- $vks = append $vks $vk }}
 {{- end }}
@@ -760,9 +881,6 @@ false
 {{- end }}
 {{- if hasKey .Values.bifrost.governance "projects" }}
 {{- $_ := set $governance "projects" (default (list) .Values.bifrost.governance.projects) }}
-{{- end }}
-{{- if .Values.bifrost.governance.routingRules }}
-{{- $_ := set $governance "routing_rules" .Values.bifrost.governance.routingRules }}
 {{- end }}
 {{- if .Values.bifrost.governance.modelConfigs }}
 {{- $_ := set $governance "model_configs" .Values.bifrost.governance.modelConfigs }}
@@ -772,9 +890,6 @@ false
 {{- end }}
 {{- if .Values.bifrost.governance.pricingOverrides }}
 {{- $_ := set $governance "pricing_overrides" .Values.bifrost.governance.pricingOverrides }}
-{{- end }}
-{{- if .Values.bifrost.governance.complexityAnalyzerConfig }}
-{{- $_ := set $governance "complexity_analyzer_config" .Values.bifrost.governance.complexityAnalyzerConfig }}
 {{- end }}
 {{- if .Values.bifrost.governance.authConfig }}
 {{- $authConfig := dict }}
@@ -798,7 +913,7 @@ false
 {{- $_ := set $governance "auth_config" $authConfig }}
 {{- end }}
 {{- end }}
-{{- if or $governance.budgets $governance.rate_limits $governance.customers $governance.teams $governance.business_units $governance.roles $governance.virtual_keys (hasKey $governance "projects") $governance.routing_rules $governance.model_configs $governance.providers $governance.pricing_overrides $governance.complexity_analyzer_config $governance.auth_config }}
+{{- if or $governance.budgets $governance.rate_limits $governance.customers $governance.teams $governance.business_units $governance.roles $governance.virtual_keys (hasKey $governance "projects") $governance.model_configs $governance.providers $governance.pricing_overrides $governance.auth_config }}
 {{- $_ := set $config "governance" $governance }}
 {{- end }}
 {{- end }}
@@ -997,9 +1112,13 @@ false
 {{- if .timeout }}{{- $_ := set $rule "timeout" .timeout }}{{- end }}
 {{- if hasKey . "send_all_conversation_turns" }}{{- $_ := set $rule "send_all_conversation_turns" .send_all_conversation_turns }}{{- end }}
 {{- if hasKey . "max_turns_to_send" }}{{- $_ := set $rule "max_turns_to_send" .max_turns_to_send }}{{- end }}
+{{- if .exclude_system_prompt }}{{- $_ := set $rule "exclude_system_prompt" .exclude_system_prompt }}{{- end }}
 {{- if .evaluation_mode }}{{- $_ := set $rule "evaluation_mode" .evaluation_mode }}{{- end }}
 {{- if hasKey . "stream_replay_event_interval_ms" }}{{- $_ := set $rule "stream_replay_event_interval_ms" .stream_replay_event_interval_ms }}{{- end }}
 {{- if .output_mode }}{{- $_ := set $rule "output_mode" .output_mode }}{{- end }}
+{{- if .input_timing }}{{- $_ := set $rule "input_timing" .input_timing }}{{- end }}
+{{- if .fail_closed }}{{- $_ := set $rule "fail_closed" .fail_closed }}{{- end }}
+{{- if .profile_execution_mode }}{{- $_ := set $rule "profile_execution_mode" .profile_execution_mode }}{{- end }}
 {{- if .provider_config_ids }}{{- $_ := set $rule "provider_config_ids" .provider_config_ids }}{{- end }}
 {{- $rules = append $rules $rule }}
 {{- end }}
@@ -1093,6 +1212,18 @@ false
 {{- $seenRelayNames = append $seenRelayNames .name }}
 {{- end }}
 {{- $_ := set $config "relays" (default (list) .Values.bifrost.relays) }}
+{{- end }}
+{{- /* Model routers, each with its targets and routing, rendered as declared. Rendered whenever the
+       key is declared, [] included: with config.json as the source of truth an explicit list removes
+       stored routers it does not name, and omitting the key leaves them. */ -}}
+{{- if hasKey .Values.bifrost "modelRouters" }}
+{{- $_ := set $config "model_routers" (default (list) .Values.bifrost.modelRouters) }}
+{{- end }}
+{{- /* Datasheet overrides. Rendered whenever the key is declared, [] included: with config.json as
+       the source of truth an explicit list removes stored overrides it does not name, and omitting
+       the key leaves them. */ -}}
+{{- if hasKey .Values.bifrost "datasheetOverrides" }}
+{{- $_ := set $config "datasheet_overrides" (default (list) .Values.bifrost.datasheetOverrides) }}
 {{- end }}
 {{- /* Config Store */ -}}
 {{- if .Values.storage.configStore.enabled }}
@@ -1274,6 +1405,9 @@ false
 {{- if and .Values.storage.logsStore.objectStorage .Values.storage.logsStore.objectStorage.enabled }}
 {{- $os := .Values.storage.logsStore.objectStorage }}
 {{- $osConfig := dict "type" $os.type "bucket" $os.bucket }}
+{{- if $os.id }}
+{{- $_ := set $osConfig "id" $os.id }}
+{{- end }}
 {{- if $os.prefix }}
 {{- $_ := set $osConfig "prefix" $os.prefix }}
 {{- end }}
@@ -1343,6 +1477,14 @@ false
 {{- end }}
 {{- end }}
 {{- $_ := set (index $config "logs_store") "object_storage" $osConfig }}
+{{- if .Values.storage.logsStore.objectStoragePeers }}
+{{- if not $os.id }}
+{{- fail "ERROR: storage.logsStore.objectStorage.id is required when storage.logsStore.objectStoragePeers is set, so log rows can name the store that holds their payload." }}
+{{- end }}
+{{- $_ := set (index $config "logs_store") "object_storage_peers" .Values.storage.logsStore.objectStoragePeers }}
+{{- end }}
+{{- else if .Values.storage.logsStore.objectStoragePeers }}
+{{- fail "ERROR: storage.logsStore.objectStoragePeers requires storage.logsStore.objectStorage.enabled: true with an id." }}
 {{- end }}
 {{- if .Values.storage.logsStore.objectStorageExcludeFields }}
 {{- $_ := set (index $config "logs_store") "object_storage_exclude_fields" .Values.storage.logsStore.objectStorageExcludeFields }}
@@ -1473,6 +1615,31 @@ false
 {{- end }}
 {{- end }}
 {{- $_ := set $vectorStore "config" $chromemConfig }}
+{{- else if eq .Values.vectorStore.type "pgvector" }}
+{{- /* pgvector opens its own pool, on its external database or on the chart's shared PostgreSQL */ -}}
+{{- /* dig and default dict: a release upgraded with --reuse-values has no vectorStore.pgvector block */ -}}
+{{- $pgv := .Values.vectorStore.pgvector | default dict }}
+{{- $pgvConfig := dict "host" (include "bifrost.pgvector.host" .) "port" (include "bifrost.pgvector.port" .) "db_name" (include "bifrost.pgvector.database" .) "user" (include "bifrost.pgvector.username" .) "password" (include "bifrost.pgvector.password" .) "ssl_mode" (include "bifrost.pgvector.sslMode" .) }}
+{{- $pgvPasswordCommand := "" }}
+{{- $pgvConnMaxLifetime := "" }}
+{{- if dig "external" "enabled" false $pgv }}
+{{- $pgvPasswordCommand = $pgv.external.passwordCommand }}
+{{- $pgvConnMaxLifetime = $pgv.external.connMaxLifetime }}
+{{- else if .Values.postgresql.external.enabled }}
+{{- $pgvPasswordCommand = .Values.postgresql.external.passwordCommand }}
+{{- $pgvConnMaxLifetime = .Values.postgresql.external.connMaxLifetime }}
+{{- end }}
+{{- if $pgvPasswordCommand }}
+{{- $_ := set $pgvConfig "password_command" $pgvPasswordCommand }}
+{{- $_ := unset $pgvConfig "password" }}
+{{- end }}
+{{- with $pgvConnMaxLifetime }}{{- $_ := set $pgvConfig "conn_max_lifetime" . }}{{- end }}
+{{- with $pgv.maxIdleConns }}{{- $_ := set $pgvConfig "max_idle_conns" (. | int) }}{{- end }}
+{{- with $pgv.maxOpenConns }}{{- $_ := set $pgvConfig "max_open_conns" (. | int) }}{{- end }}
+{{- with $pgv.connMaxIdleTime }}{{- $_ := set $pgvConfig "conn_max_idle_time" . }}{{- end }}
+{{- with $pgv.statementTimeout }}{{- $_ := set $pgvConfig "statement_timeout" (toString .) }}{{- end }}
+{{- with $pgv.idleInTransactionSessionTimeout }}{{- $_ := set $pgvConfig "idle_in_transaction_session_timeout" (toString .) }}{{- end }}
+{{- $_ := set $vectorStore "config" $pgvConfig }}
 {{- end }}
 {{- $_ := set $config "vector_store" $vectorStore }}
 {{- end }}
@@ -1587,6 +1754,33 @@ false
 {{- with $client.tokenExchange.resourceClientAuthMethod }}{{- $_ := set $te "resource_client_auth_method" . }}{{- end }}
 {{- $_ := set $cc "token_exchange" $te }}
 {{- end }}
+{{- /* OAuth client_credentials grant for auth_type "client_credentials". resource is rendered when set, even empty: "" means send no resource. */ -}}
+{{- if $client.clientCredentials }}
+{{- $ccc := dict }}
+{{- with $client.clientCredentials.tokenUrl }}{{- $_ := set $ccc "token_url" . }}{{- end }}
+{{- with $client.clientCredentials.clientId }}{{- $_ := set $ccc "client_id" . }}{{- end }}
+{{- /* A whitespace-only secret or key counts as unset, as the values schema treats it; the value is rendered as written. */ -}}
+{{- if trim (toString (default "" $client.clientCredentials.clientSecret)) }}{{- $_ := set $ccc "client_secret" $client.clientCredentials.clientSecret }}{{- end }}
+{{- with $client.clientCredentials.authMethod }}{{- $_ := set $ccc "auth_method" . }}{{- end }}
+{{- if trim (toString (default "" $client.clientCredentials.privateKey)) }}{{- $_ := set $ccc "private_key" $client.clientCredentials.privateKey }}{{- end }}
+{{- with $client.clientCredentials.keyId }}{{- $_ := set $ccc "key_id" . }}{{- end }}
+{{- with $client.clientCredentials.signingAlgorithm }}{{- $_ := set $ccc "signing_algorithm" . }}{{- end }}
+{{- with $client.clientCredentials.assertionAudience }}{{- $_ := set $ccc "assertion_audience" . }}{{- end }}
+{{- with $client.clientCredentials.scopes }}{{- $_ := set $ccc "scopes" . }}{{- end }}
+{{- if hasKey $client.clientCredentials "resource" }}{{- $_ := set $ccc "resource" $client.clientCredentials.resource }}{{- end }}
+{{- with $client.clientCredentials.audience }}{{- $_ := set $ccc "audience" . }}{{- end }}
+{{- $_ := set $cc "client_credentials" $ccc }}
+{{- end }}
+{{- /* AWS SigV4 signing for auth_type "aws_sigv4": Bifrost signs with its own AWS identity, optionally assuming roleArn. */ -}}
+{{- if $client.awsSigV4 }}
+{{- $aws := dict }}
+{{- with $client.awsSigV4.region }}{{- $_ := set $aws "region" . }}{{- end }}
+{{- with $client.awsSigV4.service }}{{- $_ := set $aws "service" . }}{{- end }}
+{{- with $client.awsSigV4.roleArn }}{{- $_ := set $aws "role_arn" . }}{{- end }}
+{{- with $client.awsSigV4.externalId }}{{- $_ := set $aws "external_id" . }}{{- end }}
+{{- with $client.awsSigV4.sessionName }}{{- $_ := set $aws "session_name" . }}{{- end }}
+{{- $_ := set $cc "aws_sigv4" $aws }}
+{{- end }}
 {{- if hasKey $client "isPingAvailable" }}
 {{- $_ := set $cc "is_ping_available" $client.isPingAvailable }}
 {{- end }}
@@ -1601,6 +1795,9 @@ false
 {{- end }}
 {{- if hasKey $client "isCodeModeClient" }}
 {{- $_ := set $cc "is_code_mode_client" $client.isCodeModeClient }}
+{{- end }}
+{{- if $client.serverTypeOnSlug }}
+{{- $_ := set $cc "server_type_on_slug" $client.serverTypeOnSlug }}
 {{- end }}
 {{- if $client.toolSyncInterval }}
 {{- $_ := set $cc "tool_sync_interval" $client.toolSyncInterval }}
@@ -1636,6 +1833,9 @@ false
 {{- end }}
 {{- if $client.endpointSlug }}
 {{- $_ := set $cc "endpoint_slug" $client.endpointSlug }}
+{{- end }}
+{{- with $client.description }}
+{{- $_ := set $cc "description" . }}
 {{- end }}
 {{- /* Map tlsConfig -> tls_config (only for http/sse/websocket connection types) */ -}}
 {{- if and $client.tlsConfig (or (eq $client.connectionType "http") (eq $client.connectionType "sse") (eq $client.connectionType "websocket")) }}
@@ -1794,9 +1994,6 @@ false
 {{- end }}
 {{- if .Values.bifrost.plugins.governance.enabled }}
 {{- $governanceConfig := dict }}
-{{- if hasKey .Values.bifrost.plugins.governance.config "is_vk_mandatory" }}
-{{- $_ := set $governanceConfig "is_vk_mandatory" .Values.bifrost.plugins.governance.config.is_vk_mandatory }}
-{{- end }}
 {{- if .Values.bifrost.plugins.governance.config.required_headers }}
 {{- $_ := set $governanceConfig "required_headers" .Values.bifrost.plugins.governance.config.required_headers }}
 {{- end }}
@@ -1930,6 +2127,9 @@ false
 {{- if hasKey $inputConfig "disable_root_span_content" }}
 {{- $_ := set $otelConfig "disable_root_span_content" $inputConfig.disable_root_span_content }}
 {{- end }}
+{{- if hasKey $inputConfig "apply_trace_dimensions_to_child_spans" }}
+{{- $_ := set $otelConfig "apply_trace_dimensions_to_child_spans" $inputConfig.apply_trace_dimensions_to_child_spans }}
+{{- end }}
 {{- if hasKey $inputConfig "request_headers" }}
 {{- $_ := set $otelConfig "request_headers" $inputConfig.request_headers }}
 {{- end }}
@@ -1947,6 +2147,12 @@ false
 {{- end }}
 {{- if hasKey $inputConfig "overhead_breakdown_enabled" }}
 {{- $_ := set $otelConfig "overhead_breakdown_enabled" $inputConfig.overhead_breakdown_enabled }}
+{{- end }}
+{{- if hasKey $inputConfig "virtual_key_labels_enabled" }}
+{{- $_ := set $otelConfig "virtual_key_labels_enabled" $inputConfig.virtual_key_labels_enabled }}
+{{- end }}
+{{- if hasKey $inputConfig "user_labels_enabled" }}
+{{- $_ := set $otelConfig "user_labels_enabled" $inputConfig.user_labels_enabled }}
 {{- end }}
 {{- end }}
 {{- $plugin := dict "enabled" true "name" "otel" "config" $otelConfig }}
@@ -2751,6 +2957,19 @@ Call this template at the beginning of deployment/stateful templates
 {{- end }}
 {{- end }}
 
+{{/* Validate pgvector: its external database, or the chart's shared PostgreSQL it falls back to */}}
+{{- if and .Values.vectorStore.enabled (eq .Values.vectorStore.type "pgvector") }}
+{{- if dig "pgvector" "external" "enabled" false .Values.vectorStore }}
+{{- range $field := list "host" "user" "database" }}
+{{- if not (index $.Values.vectorStore.pgvector.external $field) }}
+{{- fail (printf "ERROR: vectorStore.pgvector.external.%s is required when using an external pgvector database." $field) }}
+{{- end }}
+{{- end }}
+{{- else if not (or .Values.postgresql.external.enabled (and (eq .Values.storage.mode "postgres") .Values.postgresql.enabled)) }}
+{{- fail "ERROR: vectorStore.type pgvector needs a PostgreSQL database. Set vectorStore.pgvector.external.enabled=true with its connection settings, or use the chart's PostgreSQL (postgresql.external.enabled=true, or storage.mode=postgres with postgresql.enabled=true)." }}
+{{- end }}
+{{- end }}
+
 {{/* Validate external PostgreSQL when enabled */}}
 {{- if .Values.postgresql.external.enabled }}
 {{- if not .Values.postgresql.external.host }}
@@ -2929,8 +3148,8 @@ Call this template at the beginning of deployment/stateful templates
 {{- fail (printf "ERROR: bifrost.mcp.clientConfigs[%d].openapiConfig needs one of spec, specFile or specUrl for client '%s'." $idx $client.name) }}
 {{- end }}
 {{- $oaAuth := default "none" (default $client.authType $client.auth_type) }}
-{{- if not (has $oaAuth (list "none" "headers" "per_user_headers")) }}
-{{- fail (printf "ERROR: bifrost.mcp.clientConfigs[%d].authType '%s' is not supported for connectionType 'openapi' (client '%s'). Use none, headers or per_user_headers; upstream API credentials go in openapiConfig.securityCredentials." $idx $oaAuth $client.name) }}
+{{- if not (has $oaAuth (list "none" "headers" "per_user_headers" "aws_sigv4")) }}
+{{- fail (printf "ERROR: bifrost.mcp.clientConfigs[%d].authType '%s' is not supported for connectionType 'openapi' (client '%s'). Use none, headers, per_user_headers or aws_sigv4; upstream API credentials go in openapiConfig.securityCredentials." $idx $oaAuth $client.name) }}
 {{- end }}
 {{- else if $client.openapiConfig }}
 {{- fail (printf "ERROR: bifrost.mcp.clientConfigs[%d].openapiConfig only applies to connectionType 'openapi' (client '%s' is '%s')." $idx $client.name $client.connectionType) }}
@@ -2940,6 +3159,15 @@ Call this template at the beginning of deployment/stateful templates
 {{- /* websocket renders as sse, so it takes the same restriction. */ -}}
 {{- if and (has $client.connectionType (list "sse" "stdio" "websocket")) (has $ccAuth $perUserAuthTypes) }}
 {{- fail (printf "ERROR: bifrost.mcp.clientConfigs[%d].authType '%s' is not supported for connectionType '%s' (client '%s'). Per-user auth types open a connection per call, which SSE and STDIO cannot serve; use none, headers or oauth." $idx $ccAuth $client.connectionType $client.name) }}
+{{- end }}
+{{- if and (eq $client.connectionType "stdio") (has $ccAuth (list "client_credentials" "aws_sigv4")) }}
+{{- fail (printf "ERROR: bifrost.mcp.clientConfigs[%d].authType '%s' is not supported for connectionType 'stdio' (client '%s'). It authenticates HTTP requests, which a STDIO server never receives." $idx $ccAuth $client.name) }}
+{{- end }}
+{{- if and (eq $ccAuth "client_credentials") (not (and $client.clientCredentials $client.clientCredentials.clientId)) }}
+{{- fail (printf "ERROR: bifrost.mcp.clientConfigs[%d].clientCredentials.clientId is required for authType 'client_credentials' (client '%s')." $idx $client.name) }}
+{{- end }}
+{{- if and (eq $ccAuth "aws_sigv4") (not (and $client.awsSigV4 $client.awsSigV4.region)) }}
+{{- fail (printf "ERROR: bifrost.mcp.clientConfigs[%d].awsSigV4.region is required for authType 'aws_sigv4' (client '%s')." $idx $client.name) }}
 {{- end }}
 {{- if $client.perUserDiscovery }}
 {{- if eq $client.connectionType "openapi" }}

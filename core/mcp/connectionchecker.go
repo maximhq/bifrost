@@ -139,7 +139,7 @@ func (c *ClientConnectionChecker) Start() {
 	var name string
 	if exists {
 		onSteady = clientState.State == schemas.MCPConnectionStateHealthy
-		name = clientState.ExecutionConfig.Name
+		name = clientState.Name
 	}
 	c.manager.mu.RUnlock()
 
@@ -298,7 +298,7 @@ func (c *ClientConnectionChecker) performCheck() (time.Duration, bool) {
 		isDisabled = clientState.State == schemas.MCPConnectionStateDisabled
 		needsReauth = clientState.State == schemas.MCPConnectionStateNeedsReauth
 		pendingVerification = clientState.State == schemas.MCPConnectionStatePendingVerification
-		config = clientState.ExecutionConfig
+		config = c.manager.config(c.clientID)
 		connGeneration = clientState.ConnGeneration
 	}
 	c.manager.mu.RUnlock()
@@ -539,7 +539,9 @@ func (c *ClientConnectionChecker) recordSuccess(clientName string, connGeneratio
 // persistent connection) can still complete afterward. Without this guard
 // its state write would land on an entry that has since moved on — e.g.
 // marking Unstable a client that just became per-call and has no connection
-// left to be unstable about.
+// left to be unstable about. The same holds for a client without a
+// connection whose credentials or discovery were replaced during the check:
+// the check describes the credentials it started with.
 //
 // stage and err describe the failure behind a non-Healthy state and are
 // recorded on the client under the same guards as the state itself, on every
@@ -555,7 +557,7 @@ func (c *ClientConnectionChecker) setState(state schemas.MCPConnectionState, con
 	}
 	if clientState.ConnGeneration != connGeneration {
 		c.manager.mu.Unlock()
-		c.logger.Debug("%s Skipping state write for %s: connection was replaced during check", MCPLogPrefix, c.clientID)
+		c.logger.Debug("%s Skipping state write for %s: the connection or the client's credentials were replaced during the check", MCPLogPrefix, c.clientID)
 		return
 	}
 	if clientState.State == schemas.MCPConnectionStateDisabled ||
@@ -566,10 +568,7 @@ func (c *ClientConnectionChecker) setState(state schemas.MCPConnectionState, con
 	}
 	oldState := clientState.State
 	stateChanged := oldState != state
-	name := ""
-	if clientState.ExecutionConfig != nil {
-		name = clientState.ExecutionConfig.Name
-	}
+	name := clientState.Name
 	var recorded *schemas.MCPConnectionFailure
 	if state == schemas.MCPConnectionStateHealthy {
 		markClientHealthy(clientState)

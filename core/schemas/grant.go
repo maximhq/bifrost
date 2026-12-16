@@ -1,5 +1,7 @@
 package schemas
 
+import "slices"
+
 // What a request has been granted: who it is made by, what it may reach, and what pays for it.
 //
 // Every request carries one Grant, reached through its context. It is an envelope of sections that
@@ -56,7 +58,7 @@ type Grant interface {
 // It is settled in two steps by two layers. The transport records what was presented, which is all
 // it can know. Resolving the request's access then fills in what that resolves to: the key row, the
 // user it belongs to, and the teams, business units and customers above them. Everything downstream
-// that attributes the request, whether to a log row, a routing rule or a budget, reads it from here
+// that attributes the request, whether to a log row, a model router or a budget, reads it from here
 // rather than looking any of it up again.
 //
 // Teams, Customers and BusinessUnits are every one the identity reaches, for attribution that fans
@@ -120,14 +122,18 @@ type Permit interface {
 	// AgentPermits is every Agent Gateway registration the permit allows.
 	AgentPermits() []string
 
-	// RelayPermits is every relay the permit allows by name.
-	RelayPermits() []string
+	// RelayPermits is every relay the permit allows, with the routes it allows on each.
+	RelayPermits() []RelayPermit
 
 	// AllowsAllProviders reports whether the permit grants every provider, including ones it holds no
 	// provider permit for. It coexists with ProviderPermits: a provider the permit lists still has
 	// that permit's model, key, and weight rules applied; a provider it lists none for is allowed with
 	// all models and all keys. False is the default, deny-by-default behaviour.
 	AllowsAllProviders() bool
+
+	// Level is the permit's place on the caller's side when levels intersect: 0 is the caller's own,
+	// higher levels cap the ones below. Permits sharing a level are read as one.
+	Level() int
 }
 
 // Access is an attempt's resolved access: the permits the caller holds, the permit scoping the
@@ -138,12 +144,19 @@ type Permit interface {
 // any of them allows may serve it, and every one of them that permits it pays for it (see
 // PermitsForModel). There is one scoping permit at most, composed under one mode.
 //
+// With intersecting levels (see LevelMode), the lowest level present grants and each level above it
+// caps. The scoping permit composes with the capped result.
+//
 // Either side may be empty. No caller permits means the caller holds no access of their own, which
 // is not the same as holding a permit that permits nothing. No scoping permit means the mode is
 // irrelevant and the answer is what the caller's permits permit.
 type Access interface {
-	// Bases returns the permits the caller holds, in attribution order. Empty when they hold none.
+	// Bases returns the permits that grant, in attribution order: all of them, or the lowest level
+	// when levels intersect. Empty when the caller holds none.
 	Bases() []Permit
+	// LevelMode returns how the caller's levels combine: "intersect" caps by every level, anything
+	// else reads the permits as one. Separate from Mode, which is the scoping permit's.
+	LevelMode() string
 	// Scoping returns the permit scoping this request, or nil when nothing scopes it.
 	Scoping() Permit
 	// Mode returns the composition mode governing this request, as the resolver that built it names
@@ -173,13 +186,14 @@ type Access interface {
 	// IsAgentAllowed reports whether the request may call the named Agent Gateway registration.
 	IsAgentAllowed(agentName string) bool
 
-	// IsRelayAllowed reports whether the request may call the named relay.
-	IsRelayAllowed(endpointName string) bool
+	// IsRelayAllowed reports whether the request may call routeID on the named relay. An empty
+	// routeID is a call no route matched (skip_route_check), which only an all-routes grant allows.
+	IsRelayAllowed(endpointName string, routeID string) bool
 
 	// PermitsForModel returns the permits the request answers to for model on provider: every one
-	// of the caller's permits that permits the pair, then the scoping permit whenever the request
-	// is scoped. Nil when the request may not use the pair at all. An empty model asks about the
-	// provider alone.
+	// of the caller's permits that permits the pair, then every capping level permit that permits
+	// it, then the scoping permit whenever the request is scoped. Nil when the request may not use
+	// the pair at all. An empty model asks about the provider alone.
 	//
 	// This is the attribution rule, and what the pair costs is gathered against every permit named
 	// here. The caller's permits are read as one, so each of them that permits the pair covers the
@@ -190,9 +204,9 @@ type Access interface {
 
 	// KeysForModel returns the provider keys the request may use for model on provider, and whether
 	// that list is restrictive at all: any key any of the caller's permitting permits allows,
-	// composed with the scoping permit's under the mode. restricted is false when every key of the
-	// provider is allowed, in which case keyIDs is nil; when restricted is true, only keyIDs may be
-	// used and an empty list allows none.
+	// narrowed by each capping level, then composed with the scoping permit's under the mode.
+	// restricted is false when every key of the provider is allowed, in which case keyIDs is nil;
+	// when restricted is true, only keyIDs may be used and an empty list allows none.
 	KeysForModel(provider string, model string) (keyIDs []string, restricted bool)
 	// ProvidersForModel returns every provider permit the request may serve model from, in
 	// evaluation order: the caller's permits first, each in full and in their order, then providers
@@ -222,8 +236,8 @@ type Access interface {
 	DeniedPermitsForModel(provider string, model string) []Permit
 	// DeniedPermitsForAgent is DeniedPermitsForModel for an Agent Gateway registration.
 	DeniedPermitsForAgent(agentName string) []Permit
-	// DeniedPermitsForRelay is DeniedPermitsForModel for a relay.
-	DeniedPermitsForRelay(endpointName string) []Permit
+	// DeniedPermitsForRelay is DeniedPermitsForModel for a relay route.
+	DeniedPermitsForRelay(endpointName string, routeID string) []Permit
 	// DeniedPermitsForMCPTool is DeniedPermitsForModel for an MCP tool pattern.
 	DeniedPermitsForMCPTool(toolPattern string) []Permit
 }
@@ -269,6 +283,21 @@ type MCPPermit struct {
 	//                       against the tool's own name, after the "<client>-" prefix is trimmed.
 }
 
+// RelayPermit is permission to call routes of one relay.
+type RelayPermit struct {
+	Relay  string    // relay name
+	Routes WhiteList // ["*"] allows every route, and calls no route matched; otherwise only the
+	//                  listed route IDs
+}
+
+// AllowsRoute reports whether the permit allows routeID; an empty routeID needs every route.
+func (r RelayPermit) AllowsRoute(routeID string) bool {
+	if r.Routes.IsUnrestricted() {
+		return true
+	}
+	return routeID != "" && slices.Contains(r.Routes, routeID)
+}
+
 // ProviderCandidate is one way a request could be served: a provider, with the weight and keys it
 // would operate under. One per provider permit, so a request holding two for the same provider has
 // two candidates that may carry different weights and keys.
@@ -299,7 +328,7 @@ type ProviderCandidate struct {
 //
 // Which requests a limit applies to is not recorded on it. It is settled by where the limit comes
 // from and by when it is gathered, since a request can fail over to another provider or have its
-// model re-resolved by a routing rule. So a limit that has been gathered for an attempt is one to
+// model re-resolved by a model router. So a limit that has been gathered for an attempt is one to
 // enforce; there is nothing further to match it against.
 type Limit struct {
 	ID string

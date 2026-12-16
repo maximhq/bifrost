@@ -3,13 +3,18 @@ package telemetry
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,7 +24,10 @@ import (
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/push"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/prometheus/common/expfmt"
+	"github.com/valyala/fasthttp"
 )
 
 // newTestPlugin builds a PrometheusPlugin on a fresh registry with no pricing manager (cost
@@ -27,6 +35,16 @@ import (
 func newTestPlugin(t *testing.T) *PrometheusPlugin {
 	t.Helper()
 	p, err := Init(&Config{}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	return p
+}
+
+// newKeyLabelPlugin is newTestPlugin with the virtual key labels turned on.
+func newKeyLabelPlugin(t *testing.T) *PrometheusPlugin {
+	t.Helper()
+	p, err := Init(&Config{VirtualKeyLabelsEnabled: boolPtr(true)}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	if err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -187,11 +205,11 @@ func TestTokenExtractionParityWithLogging(t *testing.T) {
 // governance already bill on a mid-stream cancel: a terminal error with no result must still
 // add its tokens, cache tokens and cost, not just the error count.
 func TestCancelledStreamRecordsBilledUsage(t *testing.T) {
-	ds := datasheet.NewTestStore(nil)
+	ds := testDatasheet(t, nil)
 	ds.SetPricingRowsForTest([]configstoreTables.TableModelPricing{
 		{Model: "claude-test", Provider: string(schemas.Anthropic), Mode: "chat", InputCostPerToken: new(3e-6), OutputCostPerToken: new(15e-6)},
 	})
-	mc := modelcatalog.NewTestCatalogWithDatasheet(ds)
+	mc := catalogWithDatasheetForTest(t, ds)
 	p, err := Init(&Config{}, mc, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	if err != nil {
 		t.Fatalf("Init: %v", err)
@@ -250,11 +268,11 @@ func TestCancelledStreamPricesResolvedModel(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ds := datasheet.NewTestStore(nil)
+			ds := testDatasheet(t, nil)
 			ds.SetPricingRowsForTest([]configstoreTables.TableModelPricing{
 				{Model: "claude-test", Provider: string(schemas.Anthropic), Mode: "chat", InputCostPerToken: new(3e-6), OutputCostPerToken: new(15e-6)},
 			})
-			mc := modelcatalog.NewTestCatalogWithDatasheet(ds)
+			mc := catalogWithDatasheetForTest(t, ds)
 			p, err := Init(&Config{}, mc, bifrost.NewDefaultLogger(schemas.LogLevelError))
 			if err != nil {
 				t.Fatalf("Init: %v", err)
@@ -305,9 +323,12 @@ func TestDroppedRequestSkipsUpstreamMetrics(t *testing.T) {
 				Error:      &schemas.ErrorField{Message: "unavailable", Type: new(tc.errType)},
 			}
 			bErr.PopulateExtraFields(schemas.ChatCompletionRequest, schemas.OpenAI, "gpt-4o", "gpt-4o")
-			if _, _, err := p.PostLLMHook(newHookContext(schemas.ChatCompletionRequest), nil, bErr); err != nil {
-				t.Fatalf("PostLLMHook: %v", err)
-			}
+			// Upstream latency is only observed when the attempt timed an outbound call.
+			ctx := newHookContext(schemas.ChatCompletionRequest)
+			ctx.ResetUpstreamLatency()
+			runAttempt(t, p, ctx, schemas.ChatCompletionRequest, func() {
+				schemas.AddUpstreamLatency(ctx, 40*time.Millisecond)
+			}, nil, bErr)
 			// The upstream metrics are written before this counter in the same goroutine.
 			waitForCounter(t, p.registry, "bifrost_error_requests_total", 1)
 
@@ -668,11 +689,22 @@ func TestPushGatewayPushesBifrostButNotRuntimeCollectors(t *testing.T) {
 	}
 	waitForCounter(t, p.registry, "bifrost_input_tokens_total", 3)
 
-	bodies := make(chan []byte, 4)
+	// A family that spans several batches must still reach the gateway as one family.
+	for i := range 2*scrapeBatch + 7 {
+		p.ObserveWarmupRoutingEmbedding("openai", "model-"+strconv.Itoa(i), 0)
+	}
+
+	type pushed struct {
+		method, path, contentType, encoding, user string
+		length                                    int64
+		body                                      []byte
+	}
+	pushes := make(chan pushed, 4)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		user, _, _ := r.BasicAuth()
 		select {
-		case bodies <- body:
+		case pushes <- pushed{r.Method, r.URL.EscapedPath(), r.Header.Get("Content-Type"), r.Header.Get("Content-Encoding"), user, r.ContentLength, body}:
 		default:
 		}
 		w.WriteHeader(http.StatusOK)
@@ -682,7 +714,9 @@ func TestPushGatewayPushesBifrostButNotRuntimeCollectors(t *testing.T) {
 	cfg := &PushGatewayConfig{
 		Enabled:        true,
 		PushGatewayURL: schemas.NewSecretVar(srv.URL),
+		InstanceID:     "gw-1",
 		PushInterval:   3600, // long, so only the immediate initial push fires during the test
+		BasicAuth:      &BasicAuthConfig{Username: schemas.NewSecretVar("pusher"), Password: schemas.NewSecretVar("secret")},
 	}
 	if err := p.EnablePushGateway(cfg); err != nil {
 		t.Fatalf("EnablePushGateway: %v", err)
@@ -690,15 +724,201 @@ func TestPushGatewayPushesBifrostButNotRuntimeCollectors(t *testing.T) {
 	defer p.DisablePushGateway()
 
 	select {
-	case body := <-bodies:
-		if !bytes.Contains(body, []byte("bifrost_input_tokens_total")) {
-			t.Error("pushed payload missing Bifrost metric bifrost_input_tokens_total")
+	case got := <-pushes:
+		if got.method != http.MethodPut || got.path != "/metrics/job/bifrost/instance/gw-1" {
+			t.Errorf("push was %s %s, want PUT /metrics/job/bifrost/instance/gw-1", got.method, got.path)
 		}
+		if got.contentType != "text/plain; version=0.0.4; charset=utf-8" || got.encoding != "gzip" {
+			t.Errorf("push was sent as %q with encoding %q, want gzip-compressed text", got.contentType, got.encoding)
+		}
+		if got.user != "pusher" {
+			t.Errorf("basic auth user = %q, want pusher", got.user)
+		}
+		// Streamed: the length is not known when the request starts.
+		if got.length != -1 {
+			t.Errorf("Content-Length = %d, want a chunked body", got.length)
+		}
+		body := gunzip(t, got.body)
 		if bytes.Contains(body, []byte("go_goroutines")) || bytes.Contains(body, []byte("process_cpu_seconds_total")) {
 			t.Error("pushed payload unexpectedly contains Go/process runtime collectors (should be push-excluded)")
 		}
+		// The same families, one header each and the same lines as a gather of the registry.
+		// Scraping it would add to the http_* metrics, so the registry is encoded directly.
+		mfs, err := p.registry.Gather()
+		if err != nil {
+			t.Fatalf("Gather: %v", err)
+		}
+		var want bytes.Buffer
+		if _, err := encodeMetrics(&want, mfs, nil, expfmt.NewFormat(expfmt.TypeTextPlain), false); err != nil {
+			t.Fatalf("encodeMetrics: %v", err)
+		}
+		families, lines := scrapeShape(body)
+		wantFamilies, wantLines := scrapeShape(want.Bytes())
+		if len(families) == 0 || !slices.Equal(families, wantFamilies) {
+			t.Errorf("pushed families = %q, registry holds %q", families, wantFamilies)
+		}
+		if !slices.Equal(lines, wantLines) {
+			t.Errorf("pushed lines differ from the registry's: got %d, want %d", len(lines), len(wantLines))
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("fake push gateway received no push within 5s")
+	}
+}
+
+// The push URL must be the one client_golang's pusher builds, which the gateway decodes.
+func TestPushGatewayURLMatchesClientGolang(t *testing.T) {
+	paths := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths <- r.URL.EscapedPath()
+	}))
+	defer srv.Close()
+	cases := []struct{ job, instance string }{
+		{"bifrost", "host-1"},
+		{"team/gateway", "host-1"},
+		{"bifrost", "eu/west/1"},
+		{"bifrost", ""},
+		{"job name+1", "host?a=b&c"},
+	}
+	for _, tc := range cases {
+		if err := push.New(srv.URL+"/", tc.job).Grouping("instance", tc.instance).Push(); err != nil {
+			t.Fatalf("client_golang push for %+v: %v", tc, err)
+		}
+		want := srv.URL + <-paths
+		if got := pushGatewayURL(srv.URL+"/", tc.job, tc.instance); got != want {
+			t.Errorf("pushGatewayURL(%q, %q) = %q, client_golang pushes to %q", tc.job, tc.instance, got, want)
+		}
+	}
+	if got := pushGatewayURL("pushgateway:9091", "bifrost", "h"); got != "http://pushgateway:9091/metrics/job/bifrost/instance/h" {
+		t.Errorf("a URL without a scheme became %q, want http:// added", got)
+	}
+}
+
+// A gateway that stops answering must not hold a push forever: the push ends when its context
+// is cancelled (DisablePushGateway, shutdown) or its deadline passes, and leaves nothing running.
+func TestPushGatewayPushEndsWhenTheGatewayHangs(t *testing.T) {
+	p := newTestPlugin(t)
+	for i := range 2000 { // more than the connection buffers, so the encoder is mid-write
+		p.ObserveWarmupRoutingEmbedding("openai", "model-"+strconv.Itoa(i), 0)
+	}
+	arrived, release := make(chan struct{}, 2), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arrived <- struct{}{}
+		<-release // never reads the body, never answers
+	}))
+	defer srv.Close()
+	idle := runtime.NumGoroutine()
+
+	t.Run("cancelled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- p.push(ctx, &pushTarget{url: srv.URL + "/metrics/job/bifrost", timeout: time.Minute}) }()
+		<-arrived
+		cancel()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Error("push to a hung gateway reported success")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("push did not return after its context was cancelled")
+		}
+	})
+	t.Run("deadline", func(t *testing.T) {
+		start := time.Now()
+		err := p.push(context.Background(), &pushTarget{url: srv.URL + "/metrics/job/bifrost", timeout: 100 * time.Millisecond})
+		if err == nil {
+			t.Error("push to a hung gateway reported success")
+		}
+		if took := time.Since(start); took > 5*time.Second {
+			t.Errorf("push took %v, want it to stop at its 100ms deadline", took)
+		}
+	})
+	close(release) // the handlers are goroutines too
+	http.DefaultClient.CloseIdleConnections()
+	srv.CloseClientConnections()
+	for deadline := time.Now().Add(5 * time.Second); runtime.NumGoroutine() > idle; {
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutines = %d, want %d: a push left its encoder running", runtime.NumGoroutine(), idle)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// A push the gateway rejects is an error carrying the gateway's answer.
+func TestPushGatewayPushReportsARejectedPush(t *testing.T) {
+	p := newTestPlugin(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		http.Error(w, "pushed metrics are invalid", http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	err := p.push(context.Background(), &pushTarget{url: srv.URL + "/metrics/job/bifrost", timeout: time.Minute})
+	if err == nil || !strings.Contains(err.Error(), "400") || !strings.Contains(err.Error(), "pushed metrics are invalid") {
+		t.Errorf("push error = %v, want the 400 and the gateway's message", err)
+	}
+}
+
+// A gateway URL that answers 307 or 308 is followed with the whole payload sent again, for the
+// plugin's own registry and for a supplied one. A redirect that never ends is an error.
+func TestPushGatewayPushFollowsMethodPreservingRedirects(t *testing.T) {
+	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
+	for _, supplied := range []bool{false, true} {
+		for _, code := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+			t.Run(fmt.Sprintf("supplied registry %v, %d", supplied, code), func(t *testing.T) {
+				cfg := &Config{}
+				if supplied {
+					cfg.Registry = prometheus.NewRegistry()
+				}
+				p, err := Init(cfg, nil, logger)
+				if err != nil {
+					t.Fatalf("Init: %v", err)
+				}
+				for i := range 2*scrapeBatch + 7 {
+					p.ObserveWarmupRoutingEmbedding("openai", "model-"+strconv.Itoa(i), 0)
+				}
+				type pushed struct {
+					method, path string
+					body         []byte
+				}
+				pushes := make(chan pushed, 1)
+				final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, _ := io.ReadAll(r.Body)
+					pushes <- pushed{r.Method, r.URL.Path, body}
+				}))
+				defer final.Close()
+				front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					http.Redirect(w, r, final.URL+r.URL.Path, code)
+				}))
+				defer front.Close()
+				if err := p.push(context.Background(), &pushTarget{url: front.URL + "/metrics/job/bifrost", timeout: time.Minute}); err != nil {
+					t.Fatalf("push: %v", err)
+				}
+				got := <-pushes
+				if got.method != http.MethodPut || got.path != "/metrics/job/bifrost" {
+					t.Errorf("redirected request = %s %s, want PUT /metrics/job/bifrost", got.method, got.path)
+				}
+				_, lines := scrapeShape(gunzip(t, got.body))
+				series := 0
+				for _, line := range lines {
+					if strings.HasPrefix(line, "bifrost_routing_embedding_requests_total{") {
+						series++
+					}
+				}
+				if want := 2*scrapeBatch + 7; series != want {
+					t.Errorf("redirected push carries %d routing embedding series, want %d", series, want)
+				}
+			})
+		}
+	}
+
+	p := newTestPlugin(t)
+	var loop *httptest.Server
+	loop = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, loop.URL+r.URL.Path, http.StatusPermanentRedirect)
+	}))
+	defer loop.Close()
+	if err := p.push(context.Background(), &pushTarget{url: loop.URL + "/metrics/job/bifrost", timeout: time.Minute}); err == nil || !strings.Contains(err.Error(), "redirects") {
+		t.Errorf("push through a redirect loop = %v, want the client's redirect limit", err)
 	}
 }
 
@@ -772,6 +992,210 @@ func TestApplyCustomLabels(t *testing.T) {
 // (is_success / status_code+error_type / cache_type), then the custom labels. Metric
 // vectors match values to label names purely by position, so any reordering here
 // silently attributes values to the wrong labels.
+// A custom-dimension header whose value is not valid UTF-8 is recorded with the bad bytes
+// replaced, so the HTTP metrics take it and the scrape stays valid.
+func TestHTTPMiddlewareReplacesInvalidUTF8InDimensionHeaders(t *testing.T) {
+	p, err := Init(&Config{CustomLabels: []string{"env"}}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	var req fasthttp.Request
+	req.SetRequestURI("http://bifrost/v1/chat/completions")
+	req.Header.SetBytesKV([]byte("x-bf-dim-env"), []byte("bad\xffval"))
+	var ctx fasthttp.RequestCtx
+	ctx.Init(&req, nil, nil)
+	p.HTTPMiddleware(func(*fasthttp.RequestCtx) {})(&ctx)
+
+	mfs, err := p.registry.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() != "http_requests_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "env" && l.GetValue() == "bad\ufffdval" && m.GetCounter().GetValue() == 1 {
+					return
+				}
+			}
+		}
+	}
+	t.Fatal("no http_requests_total series with env=\"bad\ufffdval\"")
+}
+
+// BenchmarkDimensionHeaders measures reading a request's labels in the HTTP middleware: with no
+// x-bf-dim-* header, with three valid ones, and with one whose value is not valid UTF-8.
+func BenchmarkDimensionHeaders(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		dims map[string]string
+	}{
+		{"no dimensions", nil},
+		{"three valid", map[string]string{"x-bf-dim-env": "production", "x-bf-dim-team": "platform-payments", "x-bf-dim-region": "eu-west-1"}},
+		{"one invalid", map[string]string{"x-bf-dim-env": "bad\xffvalue"}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var req fasthttp.Request
+			req.SetRequestURI("http://bifrost/v1/chat/completions")
+			req.Header.SetMethod(fasthttp.MethodPost)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer sk-bf-example")
+			for k, v := range tc.dims {
+				req.Header.Set(k, v)
+			}
+			var ctx fasthttp.RequestCtx
+			ctx.Init(&req, nil, nil)
+			b.ReportAllocs()
+			for b.Loop() {
+				collectPrometheusKeyValues(&ctx)
+			}
+		})
+	}
+}
+
+// BenchmarkTraceMetrics measures recording one A2A operation and one relay call from a finished
+// trace, for a label set that already has its series, with the virtual key labels on and off.
+func BenchmarkTraceMetrics(b *testing.B) {
+	for _, scenario := range []string{"a2a", "relay"} {
+		for _, enabled := range []bool{true, false} {
+			b.Run(fmt.Sprintf("%s/key labels %v", scenario, enabled), func(b *testing.B) {
+				p, err := Init(&Config{VirtualKeyLabelsEnabled: boolPtr(enabled)}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+				if err != nil {
+					b.Fatalf("Init: %v", err)
+				}
+				record := p.recordA2AMetrics
+				if scenario == "relay" {
+					record = p.recordRelayMetrics
+				}
+				trace := footprintTrace(scenario, 1)
+				record(trace)
+				b.ReportAllocs()
+				for b.Loop() {
+					record(trace)
+				}
+			})
+		}
+	}
+}
+
+// Concurrent requests read the plugin's label names and never write them, with the virtual key
+// labels off or on and custom labels configured. Run with -race.
+func TestHooksDoNotWriteSharedLabelNames(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		p, err := Init(&Config{CustomLabels: []string{"env", "region"}, VirtualKeyLabelsEnabled: boolPtr(enabled)}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+		if err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		mcpResp := &schemas.BifrostMCPResponse{ExtraFields: schemas.BifrostMCPResponseExtraFields{
+			MCPRequestType: schemas.MCPRequestTypeChatToolCall, ClientName: "ctx7", ToolName: "query-docs", Latency: 250,
+		}}
+		var wg sync.WaitGroup
+		for key := range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 50 {
+					ctx := footprintContext(schemas.ChatCompletionRequest, key)
+					if _, _, err := p.PostLLMHook(ctx, footprintResponse(schemas.ChatCompletionRequest, 0), nil); err != nil {
+						t.Errorf("PostLLMHook: %v", err)
+					}
+					if _, _, err := p.PostMCPHook(ctx, mcpResp, nil); err != nil {
+						t.Errorf("PostMCPHook: %v", err)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		waitForCounter(t, p.registry, "bifrost_upstream_requests_total", 400)
+		_ = p.Cleanup()
+	}
+}
+
+// The virtual key labels are on every per-key metric family only when the setting is on. With
+// it off, the default, requests by different keys land on the same series.
+func TestVirtualKeyLabelsFollowTheSetting(t *testing.T) {
+	families := []string{
+		"bifrost_upstream_requests_total", "bifrost_upstream_latency_seconds",
+		"bifrost_mcp_client_operation_duration_seconds", "bifrost_a2a_client_operation_duration_seconds",
+		"bifrost_relay_operation_duration_seconds", "bifrost_relay_cost_total",
+	}
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enabled=%v", enabled), func(t *testing.T) {
+			cfg := &Config{CustomLabels: []string{"virtual_key_id", "region"}}
+			if enabled {
+				cfg.VirtualKeyLabelsEnabled = boolPtr(true)
+			}
+			p, err := Init(cfg, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+			if err != nil {
+				t.Fatalf("Init: %v", err)
+			}
+			defer p.Cleanup()
+			mcpResp := &schemas.BifrostMCPResponse{ExtraFields: schemas.BifrostMCPResponseExtraFields{
+				MCPRequestType: schemas.MCPRequestTypeChatToolCall, ClientName: "ctx7", ToolName: "query-docs", Latency: 250,
+			}}
+			for key := range 2 {
+				ctx := footprintContext(schemas.ChatCompletionRequest, key)
+				// A dimension named like the label must not bring it back as a custom label.
+				ctx.SetValue(schemas.BifrostContextKeyDimensions, map[string]string{"virtual_key_id": "from-header", "region": "eu"})
+				if _, _, err := p.PostLLMHook(ctx, footprintResponse(schemas.ChatCompletionRequest, 0), nil); err != nil {
+					t.Fatalf("PostLLMHook: %v", err)
+				}
+				if _, _, err := p.PostMCPHook(ctx, mcpResp, nil); err != nil {
+					t.Fatalf("PostMCPHook: %v", err)
+				}
+				for _, scenario := range []string{"a2a", "relay"} {
+					if err := p.Inject(context.Background(), footprintTrace(scenario, key)); err != nil {
+						t.Fatalf("Inject %s: %v", scenario, err)
+					}
+				}
+			}
+			waitForCounter(t, p.registry, "bifrost_upstream_requests_total", 2)
+			waitForSamples(t, p, "bifrost_upstream_latency_seconds", 2)
+
+			mfs, err := p.registry.Gather()
+			if err != nil {
+				t.Fatalf("Gather: %v", err)
+			}
+			wantSeries := 1
+			if enabled {
+				wantSeries = 2
+			}
+			keyIDs := []string{fmt.Sprintf("%s%012d", footprintKeyPrefix, 0), fmt.Sprintf("%s%012d", footprintKeyPrefix, 1)}
+			seen := map[string]int{}
+			for _, mf := range mfs {
+				if !slices.Contains(families, mf.GetName()) {
+					continue
+				}
+				seen[mf.GetName()] = len(mf.GetMetric())
+				for i, m := range mf.GetMetric() {
+					labels := map[string]string{}
+					for _, l := range m.GetLabel() {
+						labels[l.GetName()] = l.GetValue()
+					}
+					id, hasID := labels["virtual_key_id"]
+					_, hasName := labels["virtual_key_name"]
+					if hasID != enabled || hasName != enabled {
+						t.Errorf("%s series %d: virtual_key_id present=%v virtual_key_name present=%v, want both %v", mf.GetName(), i, hasID, hasName, enabled)
+					}
+					if enabled && !slices.Contains(keyIDs, id) {
+						t.Errorf("%s series %d: virtual_key_id = %q, want one of %v", mf.GetName(), i, id, keyIDs)
+					}
+					if labels["team_name"] != "engineering" {
+						t.Errorf("%s series %d: team_name = %q, want engineering", mf.GetName(), i, labels["team_name"])
+					}
+				}
+			}
+			for _, name := range families {
+				if seen[name] != wantSeries {
+					t.Errorf("%s has %d series for two keys, want %d", name, seen[name], wantSeries)
+				}
+			}
+		})
+	}
+}
+
 func TestSpliceLabelValues(t *testing.T) {
 	defaults := []string{"openai", "gpt-4o", "chat"} // provider, model, method
 	custom := []string{"team-a", "env-prod"}         // custom dimension labels
@@ -1176,8 +1600,283 @@ func histogramSampleCount(t *testing.T, reg *prometheus.Registry, name string) u
 	return n
 }
 
+// runAttempt drives one attempt through the hooks the way core does: reset the request's
+// accumulator once, mark the attempt, run PreLLMHook, let the test shape what the attempt
+// did (provider time, queue wait, delays inside the hook window), then run PostLLMHook.
+func runAttempt(t *testing.T, p *PrometheusPlugin, ctx *schemas.BifrostContext, reqType schemas.RequestType, during func(), result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) {
+	t.Helper()
+	ctx.MarkAttemptStart()
+	if _, _, err := p.PreLLMHook(ctx, &schemas.BifrostRequest{RequestType: reqType}); err != nil {
+		t.Fatalf("PreLLMHook: %v", err)
+	}
+	if during != nil {
+		during()
+	}
+	if _, _, err := p.PostLLMHook(ctx, result, bifrostErr); err != nil {
+		t.Fatalf("PostLLMHook: %v", err)
+	}
+}
+
+// waitForSamples polls until the histogram family has want observations.
+func waitForSamples(t *testing.T, p *PrometheusPlugin, name string, want uint64) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if got := histogramSampleCount(t, p.registry, name); got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s samples = %d, want %d (timed out)", name, histogramSampleCount(t, p.registry, name), want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// settle waits for the metric goroutine of everything already run, using a counter the
+// goroutine records unconditionally, then lets any other observation land.
+func settle(t *testing.T, p *PrometheusPlugin, attempts uint64) {
+	t.Helper()
+	waitForSamples(t, p, "bifrost_request_retries", attempts)
+}
+
+// The point of the change: time spent in the hook window outside the provider call, a slow
+// plugin hook or a retry backoff sleep, is not upstream latency. The observation is the
+// socket time the attempt accumulated, whatever the wall clock between the hooks read.
+func TestUpstreamLatencyIsProviderTimeOnly(t *testing.T) {
+	p := newTestPlugin(t)
+	ctx := newHookContext(schemas.ChatCompletionRequest)
+	ctx.ResetUpstreamLatency()
+	runAttempt(t, p, ctx, schemas.ChatCompletionRequest, func() {
+		time.Sleep(60 * time.Millisecond)
+		schemas.AddUpstreamLatency(ctx, 25*time.Millisecond)
+	}, overheadResponse(), nil)
+	settle(t, p, 1)
+
+	if got := histogramSampleCount(t, p.registry, "bifrost_upstream_latency_seconds"); got != 1 {
+		t.Fatalf("samples = %d, want 1", got)
+	}
+	if got := histogramSum(t, p.registry, "bifrost_upstream_latency_seconds"); got != 0.025 {
+		t.Fatalf("upstream latency = %vs, want 0.025s: the 60ms of hook-window time outside the provider call leaked in", got)
+	}
+}
+
+// A retried attempt sums its calls, because the accumulator adds every socket wait and a
+// retry is the same attempt. Backoff between them is not counted.
+func TestUpstreamLatencySumsRetriesInsideOneAttempt(t *testing.T) {
+	p := newTestPlugin(t)
+	ctx := newHookContext(schemas.ChatCompletionRequest)
+	ctx.ResetUpstreamLatency()
+	runAttempt(t, p, ctx, schemas.ChatCompletionRequest, func() {
+		schemas.AddUpstreamLatency(ctx, 100*time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
+		schemas.AddUpstreamLatency(ctx, 100*time.Millisecond)
+	}, overheadResponse(), nil)
+	settle(t, p, 1)
+
+	if got := histogramSum(t, p.registry, "bifrost_upstream_latency_seconds"); got != 0.2 {
+		t.Fatalf("upstream latency = %vs, want 0.2s (two calls, no backoff)", got)
+	}
+}
+
+// A fallback runs PostLLMHook once per attempt on one shared accumulator. Each observation
+// must be its own attempt's share, so the primary's time is not counted again under the fallback.
+func TestUpstreamLatencyIsPerFallbackAttempt(t *testing.T) {
+	p := newTestPlugin(t)
+	ctx := newHookContext(schemas.ChatCompletionRequest)
+	ctx.ResetUpstreamLatency()
+
+	primaryErr := streamError(schemas.ChatCompletionRequest, 500)
+	runAttempt(t, p, ctx, schemas.ChatCompletionRequest, func() {
+		schemas.AddUpstreamLatency(ctx, 80*time.Millisecond)
+	}, nil, primaryErr)
+	settle(t, p, 1)
+	runAttempt(t, p, ctx, schemas.ChatCompletionRequest, func() {
+		schemas.AddUpstreamLatency(ctx, 30*time.Millisecond)
+	}, overheadResponse(), nil)
+	settle(t, p, 2)
+
+	if got := histogramSampleCount(t, p.registry, "bifrost_upstream_latency_seconds"); got != 2 {
+		t.Fatalf("samples = %d, want 2 (one per attempt)", got)
+	}
+	if got := histogramSum(t, p.registry, "bifrost_upstream_latency_seconds"); got < 0.1099 || got > 0.1101 {
+		t.Fatalf("upstream latency sum = %vs, want 0.110s: 0.080 primary + 0.030 fallback, not 0.080 + 0.110", got)
+	}
+}
+
+// An attempt that never blocks on a provider socket has no provider latency. Observing a zero
+// would put a cache hit or a rejected request into the lowest bucket and drag every quantile down.
+func TestUpstreamLatencyNotObservedWithoutProviderCall(t *testing.T) {
+	p := newTestPlugin(t)
+	ctx := newHookContext(schemas.ChatCompletionRequest)
+	ctx.ResetUpstreamLatency()
+	runAttempt(t, p, ctx, schemas.ChatCompletionRequest, func() { time.Sleep(20 * time.Millisecond) }, overheadResponse(), nil)
+	settle(t, p, 1)
+
+	if got := histogramSampleCount(t, p.registry, "bifrost_upstream_latency_seconds"); got != 0 {
+		t.Fatalf("samples = %d, want 0 for an attempt that made no provider call", got)
+	}
+	if got := histogramSampleCount(t, p.registry, "bifrost_provider_queue_wait_seconds"); got != 0 {
+		t.Fatalf("queue wait samples = %d, want 0 for an attempt that never reached a worker", got)
+	}
+}
+
+// WebSocket and realtime turns run the LLM hooks without core opening an attempt window, and they
+// skip the provider queue, so they keep the pre-hook to post-hook duration they always reported.
+func TestNoAttemptWindowReportsHookWindow(t *testing.T) {
+	p := newTestPlugin(t)
+	ctx := newHookContext(schemas.ChatCompletionRequest)
+	ctx.ResetUpstreamLatency()
+	schemas.AddUpstreamLatency(ctx, 50*time.Millisecond)
+	if _, _, err := p.PreLLMHook(ctx, &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest}); err != nil {
+		t.Fatalf("PreLLMHook: %v", err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if _, _, err := p.PostLLMHook(ctx, overheadResponse(), nil); err != nil {
+		t.Fatalf("PostLLMHook: %v", err)
+	}
+	settle(t, p, 1)
+
+	if got := histogramSampleCount(t, p.registry, "bifrost_upstream_latency_seconds"); got != 1 {
+		t.Fatalf("upstream samples = %d, want 1", got)
+	}
+	if got := histogramSum(t, p.registry, "bifrost_upstream_latency_seconds"); got < 0.02 || got >= 0.05 {
+		t.Fatalf("upstream latency = %vs, want the ~20ms hook window, not the 50ms accumulated before the hooks", got)
+	}
+}
+
+// A failed attempt still blocked on the provider, so its time lands in the is_success=false series.
+func TestUpstreamLatencyLabelsFailure(t *testing.T) {
+	p := newTestPlugin(t)
+	ctx := newHookContext(schemas.ChatCompletionRequest)
+	ctx.ResetUpstreamLatency()
+	runAttempt(t, p, ctx, schemas.ChatCompletionRequest, func() {
+		schemas.AddUpstreamLatency(ctx, 15*time.Millisecond)
+	}, nil, streamError(schemas.ChatCompletionRequest, 500))
+	settle(t, p, 1)
+
+	fams, err := p.registry.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	for _, mf := range fams {
+		if mf.GetName() != "bifrost_upstream_latency_seconds" {
+			continue
+		}
+		if len(mf.GetMetric()) != 1 {
+			t.Fatalf("series = %d, want 1", len(mf.GetMetric()))
+		}
+		for _, l := range mf.GetMetric()[0].GetLabel() {
+			if l.GetName() == "is_success" && l.GetValue() != "false" {
+				t.Fatalf("is_success = %q, want false", l.GetValue())
+			}
+		}
+		return
+	}
+	t.Fatal("bifrost_upstream_latency_seconds not exported")
+}
+
+// A request's series say which model router took it, by id and name, and carry no label for a
+// routing rule: model routers are what route a request.
+func TestMetricsLabelTheModelRouter(t *testing.T) {
+	p := newTestPlugin(t)
+	ctx := newHookContext(schemas.ChatCompletionRequest)
+	ctx.SetValue(schemas.BifrostContextKeyModelRouterID, "premium")
+	ctx.SetValue(schemas.BifrostContextKeyModelRouterName, "Premium tier")
+	ctx.ResetUpstreamLatency()
+	runAttempt(t, p, ctx, schemas.ChatCompletionRequest, func() {
+		schemas.AddUpstreamLatency(ctx, 15*time.Millisecond)
+	}, overheadResponse(), nil)
+	settle(t, p, 1)
+
+	fams, err := p.registry.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	for _, mf := range fams {
+		if mf.GetName() != "bifrost_upstream_latency_seconds" {
+			continue
+		}
+		if len(mf.GetMetric()) != 1 {
+			t.Fatalf("series = %d, want 1", len(mf.GetMetric()))
+		}
+		labels := map[string]string{}
+		for _, l := range mf.GetMetric()[0].GetLabel() {
+			labels[l.GetName()] = l.GetValue()
+		}
+		if labels["model_router_id"] != "premium" || labels["model_router_name"] != "Premium tier" {
+			t.Fatalf("model router labels = %q %q, want premium / Premium tier", labels["model_router_id"], labels["model_router_name"])
+		}
+		// New series carry the router only; the routing rule labels stay on series from before.
+		for name := range labels {
+			if strings.Contains(name, "routing_rule") {
+				t.Fatalf("series carries the label %q", name)
+			}
+		}
+		return
+	}
+	t.Fatal("bifrost_upstream_latency_seconds not exported")
+}
+
+// A stream records the provider time of the attempt that answered, once, on its final chunk.
+// Intermediate chunks record nothing, and the socket time that keeps accumulating while the
+// stream drains is part of the final read.
+func TestStreamUpstreamLatencyObservedOnFinalChunkOnly(t *testing.T) {
+	p := newTestPlugin(t)
+	ctx := newHookContext(schemas.ChatCompletionStreamRequest)
+	ctx.ResetUpstreamLatency()
+	ctx.MarkAttemptStart()
+	if _, _, err := p.PreLLMHook(ctx, &schemas.BifrostRequest{RequestType: schemas.ChatCompletionStreamRequest}); err != nil {
+		t.Fatalf("PreLLMHook: %v", err)
+	}
+	chunk := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}
+	chunk.PopulateExtraFields(schemas.ChatCompletionStreamRequest, "openai", "m", "m")
+
+	for range 3 {
+		schemas.AddUpstreamLatency(ctx, 20*time.Millisecond)
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, false)
+		if _, _, err := p.PostLLMHook(ctx, chunk, nil); err != nil {
+			t.Fatalf("PostLLMHook: %v", err)
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := histogramSampleCount(t, p.registry, "bifrost_upstream_latency_seconds"); got != 0 {
+		t.Fatalf("samples = %d after intermediate chunks, want 0", got)
+	}
+
+	schemas.AddUpstreamLatency(ctx, 20*time.Millisecond)
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	if _, _, err := p.PostLLMHook(ctx, chunk, nil); err != nil {
+		t.Fatalf("PostLLMHook: %v", err)
+	}
+	waitForSamples(t, p, "bifrost_upstream_latency_seconds", 1)
+	if got := histogramSum(t, p.registry, "bifrost_upstream_latency_seconds"); got < 0.0799 || got > 0.0801 {
+		t.Fatalf("stream upstream latency = %vs, want 0.080s (the whole stream's socket time)", got)
+	}
+}
+
+// Queue wait is its own series: it is observed from what the worker recorded, and it never
+// reaches the upstream latency histogram.
+func TestQueueWaitHistogramObservesRecordedWait(t *testing.T) {
+	p := newTestPlugin(t)
+	ctx := newHookContext(schemas.ChatCompletionRequest)
+	ctx.ResetUpstreamLatency()
+	runAttempt(t, p, ctx, schemas.ChatCompletionRequest, func() {
+		schemas.RecordQueueWait(ctx, 2*time.Second)
+		schemas.AddUpstreamLatency(ctx, 40*time.Millisecond)
+	}, overheadResponse(), nil)
+	settle(t, p, 1)
+
+	waitForSamples(t, p, "bifrost_provider_queue_wait_seconds", 1)
+	if got := histogramSum(t, p.registry, "bifrost_provider_queue_wait_seconds"); got != 2 {
+		t.Fatalf("queue wait = %vs, want 2s", got)
+	}
+	if got := histogramSum(t, p.registry, "bifrost_upstream_latency_seconds"); got != 0.04 {
+		t.Fatalf("upstream latency = %vs, want 0.04s: a saturated queue must not move it", got)
+	}
+}
+
 // BenchmarkTransportOverheadHooks covers the per-request transport work: slot stamp,
-// LLM-hook capture handoff, and the scalar overhead observation.
+// active-request slot, LLM-hook capture handoff, and the scalar overhead observation.
 func BenchmarkTransportOverheadHooks(b *testing.B) {
 	p, err := Init(&Config{}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	if err != nil {
@@ -1192,8 +1891,457 @@ func BenchmarkTransportOverheadHooks(b *testing.B) {
 	for b.Loop() {
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 		_, _ = p.HTTPTransportPreHook(ctx, req)
+		p.acquireActiveRequest(ctx, schemas.ResponsesStreamRequest)
 		slot := ctx.Value(overheadSlotKey).(*overheadSlot)
 		slot.capture.Store(&overheadCapture{labels: labels, root: root})
 		_ = p.HTTPTransportPostHook(ctx, req, resp)
 	}
+}
+
+// BenchmarkActiveRequestSDKPath covers acquire and release without a transport slot, as the Go SDK runs them.
+func BenchmarkActiveRequestSDKPath(b *testing.B) {
+	p, err := Init(&Config{}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		b.Fatalf("Init: %v", err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		p.acquireActiveRequest(ctx, schemas.ChatCompletionRequest)
+		p.releaseActiveRequest(ctx)
+	}
+}
+
+// BenchmarkPostLLMHook covers the per-attempt hook and the start of the metric goroutine it spawns.
+// The loop waits on the retries histogram, which is written after the upstream, queue wait and turn
+// duration observations and before the overhead, cost and token metrics, so those later writes may still
+// be running when the timer stops.
+func BenchmarkPostLLMHook(b *testing.B) {
+	p, err := Init(&Config{}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		b.Fatalf("Init: %v", err)
+	}
+	resp := overheadResponse()
+	recorded := func() uint64 {
+		fams, _ := p.registry.Gather()
+		var n uint64
+		for _, mf := range fams {
+			if mf.GetName() == "bifrost_request_retries" {
+				for _, m := range mf.GetMetric() {
+					n += m.GetHistogram().GetSampleCount()
+				}
+			}
+		}
+		return n
+	}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		ctx := newHookContext(schemas.ChatCompletionRequest)
+		ctx.ResetUpstreamLatency()
+		ctx.MarkAttemptStart()
+		schemas.AddUpstreamLatency(ctx, time.Millisecond)
+		schemas.RecordQueueWait(ctx, time.Millisecond)
+		if _, _, err := p.PostLLMHook(ctx, resp, nil); err != nil {
+			b.Fatalf("PostLLMHook: %v", err)
+		}
+	}
+	for recorded() < uint64(b.N) {
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// footprintKeyPrefix marks the virtual keys BenchmarkPerKeyFootprint records, so its series can be told apart in a scrape.
+const footprintKeyPrefix = "0069d1f4-0000-4000-8000-"
+
+// liveHeap returns the heap still reachable after a full collection.
+func liveHeap() uint64 {
+	runtime.GC()
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return m.HeapAlloc
+}
+
+// footprintResponse is a chat response or stream chunk with usage, so the token and cost counters record.
+func footprintResponse(reqType schemas.RequestType, chunkIndex int) *schemas.BifrostResponse {
+	resp := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
+		Usage: &schemas.BifrostLLMUsage{PromptTokens: 120, CompletionTokens: 40, TotalTokens: 160},
+	}}
+	resp.PopulateExtraFields(reqType, schemas.OpenAI, "gpt-4o-mini", "gpt-4o-mini")
+	resp.ChatResponse.ExtraFields.ChunkIndex = chunkIndex
+	resp.ChatResponse.ExtraFields.Latency = 20
+	return resp
+}
+
+// footprintContext is a hook context carrying the governance identity of virtual key i.
+func footprintContext(reqType schemas.RequestType, i int) *schemas.BifrostContext {
+	// No deadline: a context with one holds a goroutine until it passes.
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(startTimeKey, time.Now())
+	ctx.SetValue(activeRequestTypeKey, reqType)
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, fmt.Sprintf("%s%012d", footprintKeyPrefix, i))
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyName, "user-"+strconv.Itoa(i)+"-key")
+	ctx.SetValue(schemas.BifrostContextKeyUserID, fmt.Sprintf("%s%012d", footprintKeyPrefix, i)) // counted by footprintSink too
+	ctx.SetValue(schemas.BifrostContextKeyUserName, "Example User "+strconv.Itoa(i))
+	ctx.SetValue(schemas.BifrostContextKeySelectedKeyID, "11111111-0000-4000-8000-000000000001")
+	ctx.SetValue(schemas.BifrostContextKeySelectedKeyName, "openai-primary")
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceTeamID, "22222222-0000-4000-8000-000000000002")
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceTeamName, "engineering")
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceCustomerID, "33333333-0000-4000-8000-000000000003")
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceCustomerName, "example-co")
+	ctx.ResetUpstreamLatency()
+	ctx.MarkAttemptStart()
+	schemas.AddUpstreamLatency(ctx, 1200*time.Millisecond)
+	schemas.RecordQueueWait(ctx, 400*time.Microsecond)
+	return ctx
+}
+
+// footprintMeasure runs f and returns the bytes it allocated and the peak heap above the starting
+// live heap. The sampler collects before every reading, so the peak is what f keeps reachable.
+func footprintMeasure(f func()) (allocated, peak uint64) {
+	base := liveHeap()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	top := base
+	done, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		var m runtime.MemStats
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			runtime.GC()
+			runtime.ReadMemStats(&m)
+			top = max(top, m.HeapAlloc)
+		}
+	}()
+	f()
+	close(done)
+	<-stopped
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc, top - base
+}
+
+// footprintSink discards a scrape body, counting its bytes and the series lines that carry footprintKeyPrefix.
+type footprintSink struct {
+	bytes, series, text int
+	partial             []byte // start of a line split across writes
+}
+
+func (s *footprintSink) Write(p []byte) (int, error) {
+	s.bytes += len(p)
+	for rest := p; len(rest) > 0; {
+		i := bytes.IndexByte(rest, '\n')
+		if i < 0 {
+			s.partial = append(s.partial, rest...)
+			break
+		}
+		line := rest[:i]
+		if len(s.partial) > 0 {
+			s.partial = append(s.partial, line...)
+			line = s.partial
+		}
+		if bytes.Contains(line, []byte(footprintKeyPrefix)) {
+			s.series++
+			s.text += len(line) + 1
+		}
+		s.partial = s.partial[:0]
+		rest = rest[i+1:]
+	}
+	return len(p), nil
+}
+
+// footprintScrape serves one /metrics scrape through the plugin's handler, reads the body to the
+// end as a scraper would, and returns what was sent with what footprintMeasure saw.
+func footprintScrape(b testing.TB, p *PrometheusPlugin, encoding string) (sink *footprintSink, allocated, peak uint64) {
+	var req fasthttp.Request
+	req.SetRequestURI("http://bifrost/metrics")
+	if encoding != "" {
+		req.Header.Set("Accept-Encoding", encoding)
+	}
+	var ctx fasthttp.RequestCtx
+	ctx.Init(&req, nil, nil)
+	sink = &footprintSink{}
+	var err error
+	allocated, peak = footprintMeasure(func() {
+		p.ServeMetrics(&ctx)
+		err = ctx.Response.BodyWriteTo(sink)
+	})
+	footprintScrapeOK(b, &ctx, err)
+	return sink, allocated, peak
+}
+
+// footprintScrapeTime times one uncompressed scrape with no heap sampling running beside it.
+func footprintScrapeTime(b testing.TB, p *PrometheusPlugin) time.Duration {
+	var req fasthttp.Request
+	req.SetRequestURI("http://bifrost/metrics")
+	var ctx fasthttp.RequestCtx
+	ctx.Init(&req, nil, nil)
+	start := time.Now()
+	p.ServeMetrics(&ctx)
+	err := ctx.Response.BodyWriteTo(&footprintSink{})
+	took := time.Since(start)
+	footprintScrapeOK(b, &ctx, err)
+	return took
+}
+
+// footprintScrapeOK fails the benchmark unless the scrape answered 200 and its body was sent whole.
+func footprintScrapeOK(b testing.TB, ctx *fasthttp.RequestCtx, err error) {
+	b.Helper()
+	if code := ctx.Response.StatusCode(); code != fasthttp.StatusOK {
+		b.Fatalf("scrape answered %d", code)
+	}
+	if err != nil {
+		b.Fatalf("scrape body: %v", err)
+	}
+}
+
+// footprintKeyCount is the number of virtual keys the footprint benchmarks record: BIFROST_TELEMETRY_BENCH_KEYS, default 7001.
+func footprintKeyCount(b *testing.B) int {
+	v := os.Getenv("BIFROST_TELEMETRY_BENCH_KEYS")
+	if v == "" {
+		return 7001
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		b.Fatalf("BIFROST_TELEMETRY_BENCH_KEYS = %q, want a positive integer", v)
+	}
+	return n
+}
+
+// footprintCatalog prices gpt-4o-mini, so the footprint benchmarks record the cost counter too.
+func footprintCatalog(b *testing.B) *modelcatalog.ModelCatalog {
+	ds := testDatasheet(b, nil)
+	ds.SetPricingRowsForTest([]configstoreTables.TableModelPricing{
+		{Model: "gpt-4o-mini", Provider: string(schemas.OpenAI), Mode: "chat", InputCostPerToken: new(15e-8), OutputCostPerToken: new(6e-7)},
+	})
+	return catalogWithDatasheetForTest(b, ds)
+}
+
+// footprintDrain waits for the metric goroutines PostLLMHook started, down to idle goroutines.
+func footprintDrain(b *testing.B, idle int) {
+	for deadline := time.Now().Add(10 * time.Second); runtime.NumGoroutine() > idle; {
+		if time.Now().After(deadline) {
+			b.Fatalf("metric goroutines still running: %d, idle %d", runtime.NumGoroutine(), idle)
+		}
+		runtime.Gosched()
+	}
+}
+
+// footprintTrace is a completed trace of one A2A operation or one priced relay call by virtual key i.
+func footprintTrace(scenario string, i int) *schemas.Trace {
+	attrs := map[string]any{
+		schemas.AttrBifrostVirtualKeyID:   fmt.Sprintf("%s%012d", footprintKeyPrefix, i),
+		schemas.AttrBifrostVirtualKeyName: "user-" + strconv.Itoa(i) + "-key",
+		schemas.AttrBifrostTeamID:         "22222222-0000-4000-8000-000000000002",
+		schemas.AttrBifrostTeamName:       "engineering",
+		schemas.AttrBifrostCustomerID:     "33333333-0000-4000-8000-000000000003",
+		schemas.AttrBifrostCustomerName:   "example-co",
+	}
+	span := &schemas.Span{Kind: schemas.SpanKindA2AOperation, Status: schemas.SpanStatusOk, Attributes: attrs}
+	trace := &schemas.Trace{Spans: []*schemas.Span{span}}
+	if scenario == "a2a" {
+		attrs[schemas.AttrBifrostA2AOperationName], attrs[schemas.AttrA2AMethodName] = "SendMessage", "SendMessage"
+		attrs[schemas.AttrBifrostA2AUpstreamTransport], attrs[schemas.AttrBifrostA2AOperationDurationMs] = "GRPC", int64(250)
+		return trace
+	}
+	span.Kind = schemas.SpanKindRelay
+	attrs[schemas.AttrBifrostRelayName], attrs[schemas.AttrHTTPRequestMethod] = "tavily", "POST"
+	attrs[schemas.AttrBifrostRelayRoutePath], attrs[schemas.AttrHTTPResponseStatusCode] = "/search", 200
+	attrs[schemas.AttrBifrostRelayUpstreamDurationMs], attrs[schemas.AttrBifrostRelayDurationMs] = 500.0, 750.0
+	attrs[schemas.AttrBifrostRelayCost] = 0.002
+	trace.RootSpan = &schemas.Span{Attributes: map[string]any{schemas.AttrBifrostOverheadDurationMs: 3.0}}
+	return trace
+}
+
+// footprintPopulate records one request per key and waits for the metrics to land. unary is one
+// completed request; stream adds a first and a later chunk before the final one.
+func footprintPopulate(b *testing.B, p *PrometheusPlugin, scenario string, keys int) {
+	idle := runtime.NumGoroutine()
+	post := func(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse) {
+		if _, _, err := p.PostLLMHook(ctx, resp, nil); err != nil {
+			b.Fatalf("PostLLMHook: %v", err)
+		}
+	}
+	switch scenario {
+	case "unary":
+		resp := footprintResponse(schemas.ChatCompletionRequest, 0)
+		for i := range keys {
+			post(footprintContext(schemas.ChatCompletionRequest, i), resp)
+		}
+	case "mcp":
+		resp := &schemas.BifrostMCPResponse{ExtraFields: schemas.BifrostMCPResponseExtraFields{
+			MCPRequestType: schemas.MCPRequestTypeChatToolCall, ClientName: "ctx7", ToolName: "query-docs", Latency: 250,
+		}}
+		for i := range keys {
+			if _, _, err := p.PostMCPHook(footprintContext(schemas.ChatCompletionRequest, i), resp, nil); err != nil {
+				b.Fatalf("PostMCPHook: %v", err)
+			}
+		}
+	case "a2a", "relay":
+		for i := range keys {
+			if err := p.Inject(context.Background(), footprintTrace(scenario, i)); err != nil {
+				b.Fatalf("Inject: %v", err)
+			}
+		}
+	default:
+		first := footprintResponse(schemas.ChatCompletionStreamRequest, 0)
+		later := footprintResponse(schemas.ChatCompletionStreamRequest, 1)
+		for i := range keys {
+			ctx := footprintContext(schemas.ChatCompletionStreamRequest, i)
+			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, false)
+			post(ctx, first)
+			post(ctx, later)
+			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+			post(ctx, later)
+		}
+	}
+	footprintDrain(b, idle)
+}
+
+// BenchmarkPerKeyFootprint measures what one more virtual key costs: heap retained by its metric
+// series, the series and text it adds to a scrape, and the memory one scrape needs, plain and gzipped.
+// Run it with -benchtime=1x; ns/op is not reported because one iteration is the whole population.
+func BenchmarkPerKeyFootprint(b *testing.B) {
+	keys := footprintKeyCount(b)
+	mc := footprintCatalog(b)
+	// unary-nokeys is unary with the virtual key labels off, the default: nothing grows with keys.
+	for _, scenario := range []string{"unary", "stream", "mcp", "a2a", "relay", "unary-nokeys"} {
+		b.Run(scenario, func(b *testing.B) {
+			keyLabels := scenario != "unary-nokeys"
+			var heap, series, text, alloc, peak, gzText, gzAlloc, gzPeak, scrapeTime float64
+			for b.Loop() {
+				before := liveHeap()
+				p, err := Init(&Config{VirtualKeyLabelsEnabled: &keyLabels}, mc, bifrost.NewDefaultLogger(schemas.LogLevelError))
+				if err != nil {
+					b.Fatalf("Init: %v", err)
+				}
+				footprintPopulate(b, p, strings.TrimSuffix(scenario, "-nokeys"), keys)
+				heap += float64(liveHeap() - before)
+
+				sink, allocated, top := footprintScrape(b, p, "")
+				series += float64(sink.series)
+				text += float64(sink.text)
+				alloc += float64(allocated)
+				peak += float64(top)
+				sink, allocated, top = footprintScrape(b, p, "gzip")
+				gzText += float64(sink.bytes)
+				gzAlloc += float64(allocated)
+				gzPeak += float64(top)
+				scrapeTime += float64(footprintScrapeTime(b, p))
+				runtime.KeepAlive(p)
+			}
+			per := float64(b.N) * float64(keys)
+			b.ReportMetric(0, "ns/op")
+			b.ReportMetric(heap/per, "heap-B/key")
+			b.ReportMetric(series/per, "series/key")
+			b.ReportMetric(text/per, "scrape-B/key")
+			b.ReportMetric(alloc/per, "scrape-alloc-B/key")
+			b.ReportMetric(peak/per, "scrape-peak-B/key")
+			b.ReportMetric(scrapeTime/per, "scrape-ns/key")
+			b.ReportMetric(gzText/per, "gzip-scrape-B/key")
+			b.ReportMetric(gzAlloc/per, "gzip-scrape-alloc-B/key")
+			b.ReportMetric(gzPeak/per, "gzip-scrape-peak-B/key")
+		})
+	}
+}
+
+// BenchmarkRecordPerKey measures one request for a virtual key that already has its series, with
+// many keys present: the hook plus the metric goroutine it starts, which the loop waits for.
+func BenchmarkRecordPerKey(b *testing.B) {
+	keys := footprintKeyCount(b)
+	p, err := Init(&Config{VirtualKeyLabelsEnabled: boolPtr(true)}, footprintCatalog(b), bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		b.Fatalf("Init: %v", err)
+	}
+	footprintPopulate(b, p, "unary", keys)
+	ctxs := make([]*schemas.BifrostContext, keys)
+	for i := range ctxs {
+		ctxs[i] = footprintContext(schemas.ChatCompletionRequest, i)
+	}
+	resp := footprintResponse(schemas.ChatCompletionRequest, 0)
+	idle := runtime.NumGoroutine()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, err := p.PostLLMHook(ctxs[i%keys], resp, nil); err != nil {
+			b.Fatalf("PostLLMHook: %v", err)
+		}
+		// Drain in batches so the goroutines do not pile up and contend.
+		if i%256 == 255 {
+			footprintDrain(b, idle)
+		}
+	}
+	footprintDrain(b, idle)
+}
+
+// BenchmarkPushGatewayPush measures one push with many keys present: the payload sent and the memory
+// building it needs. Run it with -benchtime=1x.
+func BenchmarkPushGatewayPush(b *testing.B) {
+	keys := footprintKeyCount(b)
+	p, err := Init(&Config{VirtualKeyLabelsEnabled: boolPtr(true)}, footprintCatalog(b), bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		b.Fatalf("Init: %v", err)
+	}
+	footprintPopulate(b, p, "unary", keys)
+
+	var pushes, received atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n, _ := io.Copy(io.Discard, r.Body)
+		received.Add(n)
+		pushes.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	// A long interval, so only the initial push and the ones measured below are sent.
+	if err := p.EnablePushGateway(&PushGatewayConfig{Enabled: true, PushGatewayURL: schemas.NewSecretVar(srv.URL), PushInterval: 3600}); err != nil {
+		b.Fatalf("EnablePushGateway: %v", err)
+	}
+	defer p.DisablePushGateway()
+	for deadline := time.Now().Add(30 * time.Second); pushes.Load() == 0; {
+		if time.Now().After(deadline) {
+			b.Fatal("fake push gateway received no initial push within 30s")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	var sent, alloc, peak float64
+	for b.Loop() {
+		start := received.Load()
+		allocated, top := footprintMeasure(func() { p.doPush(context.Background()) })
+		sent += float64(received.Load() - start)
+		alloc += float64(allocated)
+		peak += float64(top)
+	}
+	per := float64(b.N) * float64(keys)
+	b.ReportMetric(0, "ns/op")
+	b.ReportMetric(sent/per, "push-B/key")
+	b.ReportMetric(alloc/per, "push-alloc-B/key")
+	b.ReportMetric(peak/per, "push-peak-B/key")
+}
+
+// catalogWithDatasheetForTest returns a test model catalog over ds that is
+// cleaned up when the test ends, failing the test if it cannot be built.
+func catalogWithDatasheetForTest(t testing.TB, ds *datasheet.Store) *modelcatalog.ModelCatalog {
+	t.Helper()
+	catalog, err := modelcatalog.NewTestCatalogWithDatasheet(ds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = catalog.Cleanup() })
+	return catalog
+}
+
+// testDatasheet returns a test datasheet over a live store of its own, closed when the test ends.
+func testDatasheet(t testing.TB, baseModelIndex map[string]string) *datasheet.Store {
+	t.Helper()
+	ds, err := datasheet.NewTestStore(baseModelIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ds.Close)
+	return ds
 }

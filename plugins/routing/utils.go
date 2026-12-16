@@ -1,14 +1,11 @@
 package routing
 
 import (
-	"context"
 	"fmt"
 	"strings"
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/framework/configstore"
-	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/plugins/routing/rules"
 )
 
@@ -30,24 +27,30 @@ func (p *RoutingPlugin) resolveGovernanceScope(ctx *schemas.BifrostContext) (rul
 	if access == nil {
 		return rules.GovernanceScope{}, true
 	}
+	teamIDs, _ := ctx.Value(schemas.BifrostContextKeyGovernanceTeamIDs).([]string)
+	customerIDs, _ := ctx.Value(schemas.BifrostContextKeyGovernanceCustomerIDs).([]string)
 	return rules.GovernanceScope{
 		VirtualKeyID:   bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceVirtualKeyID),
 		VirtualKeyName: bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceVirtualKeyName),
 		UserID:         bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyUserID),
 		TeamID:         bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceTeamID),
 		TeamName:       bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceTeamName),
+		TeamIDs:        teamIDs,
 		CustomerID:     bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceCustomerID),
 		CustomerName:   bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceCustomerName),
+		CustomerIDs:    customerIDs,
 	}, true
 }
 
-// warnFallbacksOutsideAccess notes in the routing trail each rule fallback the request's access does
+// warnFallbacksOutsideAccess notes in the routing trail each fallback the request's access does
 // not allow. Governance refuses such a fallback before it reaches its provider, and once the chain
-// runs out the caller is answered with the primary's error, so without this a misconfigured rule
-// reads as a fallback that never ran (#3261). The chain is left as the rule wrote it: the refusal is
-// governance's to make, per attempt. Only a matched rule that names fallbacks pays for the check,
-// and the access it reads was already resolved for this request.
-func (p *RoutingPlugin) warnFallbacksOutsideAccess(ctx *schemas.BifrostContext, ruleName string, fallbacks []schemas.Fallback) {
+// runs out the caller is answered with the primary's error, so without this a misconfigured router
+// reads as a fallback that never ran. The chain is left as it was written: the refusal is
+// governance's to make, per attempt. The warning is logged under engine and names who wrote the
+// chain (writer, e.g. "Model router"), so an operator looks in the right place. Only a matched
+// router target that names fallbacks pays for the check, and
+// the access it reads was already resolved for this request.
+func (p *RoutingPlugin) warnFallbacksOutsideAccess(ctx *schemas.BifrostContext, engine, writer, name string, fallbacks []schemas.Fallback) {
 	access, err := p.governance.ResolveAccess(ctx)
 	if err != nil || access == nil {
 		return
@@ -62,40 +65,8 @@ func (p *RoutingPlugin) warnFallbacksOutsideAccess(ctx *schemas.BifrostContext, 
 		if !access.IsProviderAllowed(string(fb.Provider)) {
 			reason = fmt.Sprintf("provider %s is not allowed for this request", fb.Provider)
 		}
-		ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, schemas.LogLevelWarn, fmt.Sprintf("Rule '%s': fallback %s/%s will be refused by governance: %s", ruleName, fb.Provider, fb.Model, reason))
+		ctx.AppendRoutingEngineLog(engine, schemas.LogLevelWarn, fmt.Sprintf("%s '%s': fallback %s/%s will be refused by governance: %s", writer, name, fb.Provider, fb.Model, reason))
 	}
-}
-
-// resolveAnalyzerConfigFromStoreOrArg prefers an explicitly configured analyzer config over
-// the persisted one. Returns nil when neither is usable, which leaves the analyzer on its
-// built-in defaults.
-func resolveAnalyzerConfigFromStoreOrArg(
-	ctx context.Context,
-	logger schemas.Logger,
-	configStore configstore.ConfigStore,
-	override *complexity.AnalyzerConfig,
-) *complexity.AnalyzerConfig {
-	if override != nil {
-		cfg, err := complexity.ValidateAndNormalize(override)
-		if err != nil {
-			if logger != nil {
-				logger.Warn("invalid complexity analyzer config from routing config: %v", err)
-			}
-		} else if cfg != nil {
-			return cfg
-		}
-	}
-	if configStore != nil {
-		cfg, err := configStore.GetComplexityAnalyzerConfig(ctx)
-		if err != nil {
-			if logger != nil {
-				logger.Warn("failed to load complexity analyzer config from store: %v", err)
-			}
-		} else if cfg != nil {
-			return cfg
-		}
-	}
-	return nil
 }
 
 // maxLoggedExemplarChars bounds one operator-supplied tier phrase echoed into

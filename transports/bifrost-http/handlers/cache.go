@@ -32,9 +32,13 @@ type CacheHandler struct {
 // NewCacheHandler returns a CacheHandler that resolves the current plugin
 // at request time. The handler is safe to wire unconditionally — when no
 // plugin is loaded, each cache-clear request returns HTTP 400 with a clear
-// message rather than the route being absent (HTTP 405).
-func NewCacheHandler(resolve CacheClearerResolver) *CacheHandler {
-	return &CacheHandler{resolve: resolve}
+// message rather than the route being absent (HTTP 405). resolve itself is required; it is what
+// returns nil while no plugin is loaded.
+func NewCacheHandler(resolve CacheClearerResolver) (*CacheHandler, error) {
+	if resolve == nil {
+		return nil, MissingDependency("cache", "resolve")
+	}
+	return &CacheHandler{resolve: resolve}, nil
 }
 
 func (h *CacheHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {
