@@ -1105,6 +1105,24 @@ test("manual datasheet sync adds missing retention to empty or populated client 
   }
 });
 
+test("manual datasheet sync sends an initial read failure to cleanup without restoring stale settings", () => {
+  for (const [responseCode, responseBody] of [
+    [503, SPA_FALLBACK], [200, SPA_FALLBACK], [200, '{"client_config":{},"framework_config":{}}'],
+  ]) {
+    const { vars, state } = run(readSyncSettings, {
+      responseCode, responseBody, strictExpect: true, variables: { catalog_client: "stale", catalog_interval: "7200" },
+    });
+    assert.strictEqual(state.tests[0].passed, false);
+    assert.strictEqual(state.nextRequest, "cleanup: read current client settings [manual-datasheet-sync]");
+    assert.strictEqual(vars.catalog_interval, undefined);
+    assert.strictEqual(vars.catalog_client, undefined);
+    const cleanup = manualSyncScript("Cleanup / cleanup: read current client settings", "prerequest");
+    assert.strictEqual(run(cleanup, { variables: vars }).state.skipped, true);
+    assert.strictEqual(run(restoreSync, { variables: vars }).state.skipped, true);
+    assert.strictEqual(run(cleanup, { variables: { catalog_interval: "0" } }).state.skipped, false);
+  }
+});
+
 test("manual datasheet cleanup reports a failed read, skips the unsafe restore and continues", () => {
   for (const [responseCode, responseBody] of [
     [503, SPA_FALLBACK], [200, SPA_FALLBACK], [200, "{}"], [200, '{"client_config":[]}'], [200, '{"client_config":null}'],

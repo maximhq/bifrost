@@ -10642,7 +10642,7 @@
                 "exec": [
                   "pm.collectionVariables.unset('catalog_client');",
                   "pm.collectionVariables.unset('catalog_interval');",
-                  "var cleanupReq = null;",
+                  "var cleanupReq = \"cleanup: read current client settings [manual-datasheet-sync]\";",
                   "function assertNow() {",
                   "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
                   "  var config = pm.response.json();",
@@ -10676,10 +10676,10 @@
                   "      client = '{\"log_retention_days\":1' + comma + client.slice(1);",
                   "    }",
                   "  }",
-                  "  pm.collectionVariables.set('catalog_client', client);",
                   "  var interval = config.framework_config.pricing_sync_interval;",
                   "  pm.expect(Number.isSafeInteger(interval) && interval >= 0, 'invalid pricing sync interval').to.equal(true);",
                   "  pm.collectionVariables.set('catalog_interval', String(interval));",
+                  "  pm.collectionVariables.set('catalog_client', client);",
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
@@ -10893,6 +10893,18 @@
               "name": "cleanup: read current client settings [manual-datasheet-sync]",
               "event": [
                 {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (pm.collectionVariables.get('catalog_interval') === undefined) {",
+                      "  pm.execution.skipRequest();",
+                      "  return;",
+                      "}"
+                    ]
+                  }
+                },
+                {
                   "listen": "test",
                   "script": {
                     "type": "text/javascript",
@@ -10970,6 +10982,10 @@
                   "script": {
                     "type": "text/javascript",
                     "exec": [
+                      "if (pm.collectionVariables.get('catalog_interval') === undefined) {",
+                      "  pm.execution.skipRequest();",
+                      "  return;",
+                      "}",
                       "var client = pm.collectionVariables.get('catalog_client');",
                       "pm.collectionVariables.unset('catalog_client');",
                       "var interval = Number(pm.collectionVariables.get('catalog_interval'));",

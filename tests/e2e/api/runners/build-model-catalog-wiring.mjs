@@ -197,8 +197,7 @@ if (!(config.client_config.log_retention_days >= 1)) {
     var comma = Object.keys(config.client_config).length ? ',' : '';
     client = '{"log_retention_days":1' + comma + client.slice(1);
   }
-}
-pm.collectionVariables.set('catalog_client', client);`.split("\n");
+}`.split("\n");
 
 // Keep failed assertions visible in Newman without redirecting or stopping
 // the collection. A failed read must also prevent the following restore.
@@ -227,6 +226,13 @@ function expandScenario(sc) {
 
   // PUT also writes client_config. Read it immediately before each write so
   // cleanup keeps client edits made since the scenario started.
+  // When the initial read fails, nothing changed and neither cleanup request is needed.
+  const skipWithoutInterval = [
+    "if (pm.collectionVariables.get('catalog_interval') === undefined) {",
+    "  pm.execution.skipRequest();",
+    "  return;",
+    "}",
+  ];
   const readSettings = (name, captureInterval) => {
     const checks = [
       "pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
@@ -237,13 +243,14 @@ function expandScenario(sc) {
         "pm.expect(Number.isSafeInteger(interval) && interval >= 0, 'invalid pricing sync interval').to.equal(true);",
         "pm.collectionVariables.set('catalog_interval', String(interval));",
       ] : []),
+      "pm.collectionVariables.set('catalog_client', client);",
     ];
     return item(
       nextId("read-settings"), name, request("GET", url(["api", "config"], [{ key: "from_db", value: "true" }])),
-      events(null, [
+      events(captureInterval ? null : skipWithoutInterval, [
         "pm.collectionVariables.unset('catalog_client');",
         ...(captureInterval
-          ? ["pm.collectionVariables.unset('catalog_interval');", ...singleTest(name, checks, null)]
+          ? ["pm.collectionVariables.unset('catalog_interval');", ...singleTest(name, checks, cleanupName)]
           : checkCleanup(name, checks)),
       ])
     );
@@ -252,6 +259,7 @@ function expandScenario(sc) {
   const saveInterval = (name, restore) => item(
     nextId("save-interval"), name, request("PUT", url(["api", "config"]), {}),
     events([
+      ...(restore ? skipWithoutInterval : []),
       "var client = pm.collectionVariables.get('catalog_client');",
       "pm.collectionVariables.unset('catalog_client');",
       `var interval = ${restore ? "Number(pm.collectionVariables.get('catalog_interval'))" : "0"};`,
