@@ -56,6 +56,23 @@ test.describe("Providers", () => {
     await providersPage.goto();
   });
 
+  // Deletes a provider a test created, logging a failure instead of throwing so it never replaces
+  // the test's own failure. A provider that is still there stays tracked for afterEach.
+  const deleteProviderInFinally = async (request: APIRequestContext, providerPath: string, name: string) => {
+    try {
+      const response = await request.delete(providerPath);
+      if (response.ok() || response.status() === 404) {
+        const idx = createdProviders.indexOf(name);
+        if (idx >= 0) createdProviders.splice(idx, 1);
+        return;
+      }
+      console.error(`[CLEANUP ERROR] Failed to delete provider ${name}: HTTP ${response.status()} ${await response.text()}`);
+    } catch (error) {
+      const errorMsg = error instanceof Error ? error.message : String(error);
+      console.error(`[CLEANUP ERROR] Failed to delete provider ${name}: ${errorMsg}`);
+    }
+  };
+
   test.afterEach(async ({ providersPage }) => {
     // A test that fails with the key sheet open leaves it over the provider list, where it
     // blocks the cleanup clicks below. Close it first.
@@ -941,15 +958,7 @@ test.describe("Providers", () => {
           await reloadAndExpectCompatibility(enabled);
         }
       } finally {
-        const response = await page.request.delete(providerPath);
-        if (response.ok()) {
-          const idx = createdProviders.indexOf(providerData.name);
-          if (idx >= 0) createdProviders.splice(idx, 1);
-        }
-        expect(
-          response.ok(),
-          `Failed to delete provider ${providerData.name}: HTTP ${response.status()} ${await response.text()}`,
-        ).toBe(true);
+        await deleteProviderInFinally(page.request, providerPath, providerData.name);
       }
     });
 
@@ -989,15 +998,7 @@ test.describe("Providers", () => {
 
         await expect(providerSettingsPage.getBooleanSchemaNodesUnsupportedSwitch()).toHaveCount(0);
       } finally {
-        const response = await page.request.delete(`/api/providers/${encodeURIComponent(providerData.name)}`);
-        if (response.ok()) {
-          const idx = createdProviders.indexOf(providerData.name);
-          if (idx >= 0) createdProviders.splice(idx, 1);
-        }
-        expect(
-          response.ok(),
-          `Failed to delete provider ${providerData.name}: HTTP ${response.status()} ${await response.text()}`,
-        ).toBe(true);
+        await deleteProviderInFinally(page.request, `/api/providers/${encodeURIComponent(providerData.name)}`, providerData.name);
       }
     });
 

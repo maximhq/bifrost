@@ -752,6 +752,18 @@ bifrost:
   #       weight: 1
   #       coreweave_forge_key_config:
   #         project: "my-team/my-project"             # Optional, sent as OpenAI-Project header
+  #
+  # # Custom provider example: an OpenAI-compatible endpoint under its own name
+  # my-openai-compatible:
+  #   keys:
+  #     - name: "my-openai-compatible-key"
+  #       value: "env.MY_PROVIDER_API_KEY"
+  #       weight: 1
+  #   network_config:
+  #     base_url: "https://llm.example.com"
+  #   custom_provider_config:
+  #     base_provider_type: "openai"
+  #     boolean_schema_nodes_unsupported: true    # Send boolean tool subschemas as {} (true) and {"not":{}} (false) for validators that reject them
 
   # Provider secrets - use existing Kubernetes secrets for provider API keys
   # These will be injected as environment variables that can be referenced in providers config
