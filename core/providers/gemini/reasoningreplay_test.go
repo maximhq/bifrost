@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/maximhq/bifrost/core/providers/anthropic"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -690,6 +692,14 @@ func TestGeminiPairsCallSignatureByCallID(t *testing.T) {
 			ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr(id), Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: schemas.Ptr("ok")}},
 		}
 	}
+	t.Run("exact call wins over a parallel sanitized lookalike", func(t *testing.T) {
+		raw := "call:a.1"
+		safe := providerUtils.SanitizeAnthropicToolUseID(raw)
+		items := []schemas.ResponsesMessage{reasoning(markedCallSignature(raw, sig)), call(safe), call(raw)}
+		got := callSignatures(items, nil)
+		require.Equal(t, map[string][]byte{raw: sig}, got)
+	})
+
 	marked := markedCallSignature("call_a", sig)
 	for name, tc := range map[string]struct {
 		input []schemas.ResponsesMessage
@@ -837,33 +847,40 @@ func TestGenAIEgressPutsCallSignatureOnItsCall(t *testing.T) {
 // Claude Code on /anthropic gets the signature as a redacted_thinking block before the
 // tool_use, replays the turn as it received it, and Gemini gets the signature on its call.
 func TestAnthropicRouteCarriesCallSignatureInRedactedThinking(t *testing.T) {
-	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	sig := bytes.Repeat([]byte{0xA5}, 400)
-	resp, _ := geminiSignedFunctionCallFixture(sig, 16)
+	for _, rawID := range []string{"call_a", "call:a.b", "call:a:b", "call.a", "call.ts.1", "工具/a"} {
+		t.Run(rawID, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			sig := bytes.Repeat([]byte{0xA5}, 400)
+			resp, _ := geminiSignedFunctionCallFixture(sig, 16)
 
-	blocks := anthropic.ToAnthropicResponsesResponse(ctx, resp.ToResponsesBifrostResponsesResponse()).Content
-	require.Len(t, blocks, 3)
-	assert.Equal(t, anthropic.AnthropicContentBlockTypeRedactedThinking, blocks[0].Type)
-	require.NotNil(t, blocks[0].Data)
-	assert.Equal(t, markedCallSignature("call_a", sig), *blocks[0].Data)
-	for i, id := range []string{"call_a", "call_b"} {
-		assert.Equal(t, anthropic.AnthropicContentBlockTypeToolUse, blocks[i+1].Type)
-		require.NotNil(t, blocks[i+1].ID)
-		assert.Equal(t, id, *blocks[i+1].ID)
-	}
+			resp.Candidates[0].Content.Parts[0].FunctionCall.ID = rawID
+			id := providerUtils.SanitizeAnthropicToolUseID(rawID)
+			blocks := anthropic.ToAnthropicResponsesResponse(ctx, resp.ToResponsesBifrostResponsesResponse()).Content
+			require.Len(t, blocks, 3)
+			assert.Equal(t, anthropic.AnthropicContentBlockTypeRedactedThinking, blocks[0].Type)
+			require.NotNil(t, blocks[0].Data)
+			assert.Equal(t, markedCallSignature(rawID, sig), *blocks[0].Data)
+			for i, wantID := range []string{id, "call_b"} {
+				assert.Equal(t, anthropic.AnthropicContentBlockTypeToolUse, blocks[i+1].Type)
+				require.NotNil(t, blocks[i+1].ID)
+				assert.Equal(t, wantID, *blocks[i+1].ID)
+			}
 
-	toolResult := func(id string) anthropic.AnthropicContentBlock {
-		return anthropic.AnthropicContentBlock{Type: anthropic.AnthropicContentBlockTypeToolResult, ToolUseID: schemas.Ptr(id),
-			Content: &anthropic.AnthropicContent{ContentStr: schemas.Ptr("ok")}}
+			toolResult := func(id string) anthropic.AnthropicContentBlock {
+				return anthropic.AnthropicContentBlock{Type: anthropic.AnthropicContentBlockTypeToolResult, ToolUseID: schemas.Ptr(id),
+					Content: &anthropic.AnthropicContent{ContentStr: schemas.Ptr("ok")}}
+			}
+			out := buildGeminiRequestFromAnthropic(t, []anthropic.AnthropicMessage{
+				anthropicTextMessage(anthropic.AnthropicMessageRoleUser, "go"),
+				{Role: anthropic.AnthropicMessageRoleAssistant, Content: anthropic.AnthropicContent{ContentBlocks: blocks}},
+				{Role: anthropic.AnthropicMessageRoleUser, Content: anthropic.AnthropicContent{ContentBlocks: []anthropic.AnthropicContentBlock{toolResult(id), toolResult("call_b")}}},
+			}, nil)
+			calls := geminiCallParts(t, out.Contents)
+			replayedID := providerUtils.StripThoughtSignature(id)
+			require.Contains(t, calls, replayedID)
+			assert.Equal(t, sig, calls[replayedID].ThoughtSignature)
+		})
 	}
-	out := buildGeminiRequestFromAnthropic(t, []anthropic.AnthropicMessage{
-		anthropicTextMessage(anthropic.AnthropicMessageRoleUser, "go"),
-		{Role: anthropic.AnthropicMessageRoleAssistant, Content: anthropic.AnthropicContent{ContentBlocks: blocks}},
-		{Role: anthropic.AnthropicMessageRoleUser, Content: anthropic.AnthropicContent{ContentBlocks: []anthropic.AnthropicContentBlock{toolResult("call_a"), toolResult("call_b")}}},
-	}, nil)
-	calls := geminiCallParts(t, out.Contents)
-	require.Contains(t, calls, "call_a")
-	assert.Equal(t, sig, calls["call_a"].ThoughtSignature)
 }
 
 // A text answer whose signature Gemini sends on a trailing empty part, as live Vertex streams do.
@@ -941,6 +958,158 @@ func TestAnthropicRouteEndsTextTurnOnText(t *testing.T) {
 			}, nil)
 			require.Len(t, out.Contents, 3)
 			assert.Equal(t, "model", out.Contents[1].Role)
+		})
+	}
+}
+
+func TestGeminiStreamCallIDCollision(t *testing.T) {
+	const first = `data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{}},"thoughtSignature":"YQ=="}]}}]}`
+	const last = `data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"lookup_2","name":"lookup","args":{}}}]}, "finishReason":"STOP"}]}`
+	for name, middle := range map[string]string{
+		"whole": `data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"lookup","name":"lookup","args":{}},"thoughtSignature":"Yg=="}]}}]}`,
+		"partial": `data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"lookup","name":"lookup","willContinue":true},"thoughtSignature":"Yg=="}]}}]}
+data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"partialArgs":[{"jsonPath":"$.q","stringValue":"x"}]}}]}}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			sse := strings.Join([]string{first, middle, last}, "\n")
+			events := replayGeminiResponsesStream(t, sse, "")
+			calls, order := geminiResponsesCalls(t, events)
+			chat := replayGeminiChatStream(t, sse)
+			require.Len(t, order, 3)
+			require.Len(t, chat.calls, 3)
+			for i, want := range []string{"lookup", "lookup_2", "lookup_2_2"} {
+				c := calls[order[i]]
+				require.Equal(t, want, c.callID)
+				require.Equal(t, want, *c.item.CallID)
+				assert.Equal(t, want, geminiCallIDWithoutSignature(chat.calls[i].id))
+			}
+			assert.Equal(t, []string{"reasoning:bfts_lookup:YQ==", "function_call:lookup", "reasoning:bfts_lookup_2:Yg==", "function_call:lookup_2", "function_call:lookup_2_2"}, signedCallItems(geminiTerminalEvent(t, events).Response.Output))
+		})
+	}
+}
+
+func TestGeminiResultIDsFollowAssignedCalls(t *testing.T) {
+	parts := []*Part{
+		{FunctionCall: &FunctionCall{Name: "lookup"}},
+		{FunctionCall: &FunctionCall{Name: "lookup", ID: "lookup"}},
+		{FunctionResponse: &FunctionResponse{Name: "lookup", ID: "lookup", WillContinue: schemas.Ptr(true)}},
+		{FunctionResponse: &FunctionResponse{Name: "lookup", ID: "lookup"}},
+		{FunctionResponse: &FunctionResponse{Name: "lookup"}},
+	}
+	state := AcquireGeminiResponsesStreamState()
+	defer ReleaseGeminiResponsesStreamState(state)
+	var ids []string
+	for _, p := range parts {
+		if p.FunctionCall != nil {
+			processGeminiFunctionCallPart(p, state, 0)
+		} else {
+			events := processGeminiFunctionResponsePart(p, state, 0)
+			ids = append(ids, *events[0].Item.CallID)
+		}
+	}
+	assert.Equal(t, []string{"lookup_2", "lookup_2", "lookup"}, ids)
+	state.flush()
+	assert.Empty(t, state.callAliases)
+	out := convertGeminiCandidatesToResponsesOutput([]*Candidate{{Content: &Content{Role: "model", Parts: parts}}}, "msg")
+	require.Len(t, out, 5)
+	assert.Equal(t, "lookup_2", *out[0].CallID)
+	assert.Equal(t, "lookup", *out[1].CallID)
+	assert.Equal(t, *out[1].CallID, *out[2].CallID)
+	assert.Equal(t, *out[1].CallID, *out[3].CallID)
+	assert.Equal(t, *out[0].CallID, *out[4].CallID)
+}
+
+func TestGeminiResultIDsMatchPendingCalls(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, second, result string
+		want                        []string
+	}{
+		{"explicit then missing", "lookup", "", "", []string{"lookup", "lookup", "lookup_2"}},
+		{"both explicit", "a", "b", "", []string{"a", "a", "b"}},
+		{"reverse explicit", "a", "b", "b", []string{"b", "b", "a"}},
+		{"missing then explicit", "", "b", "", []string{"lookup", "lookup", "b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parts := []*Part{
+				{FunctionCall: &FunctionCall{Name: "lookup", ID: tc.first}},
+				{FunctionCall: &FunctionCall{Name: "lookup", ID: tc.second}},
+				{FunctionResponse: &FunctionResponse{Name: "lookup", ID: tc.result, WillContinue: schemas.Ptr(true)}},
+				{FunctionResponse: &FunctionResponse{Name: "lookup", ID: tc.result}},
+				{FunctionResponse: &FunctionResponse{Name: "lookup"}},
+			}
+			out := convertGeminiCandidatesToResponsesOutput([]*Candidate{{Content: &Content{Role: "model", Parts: parts}}}, "msg")
+			require.Len(t, out, 5)
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			blocks := anthropic.ToAnthropicResponsesResponse(ctx, &schemas.BifrostResponsesResponse{Output: out}).Content
+			require.Len(t, blocks, 5)
+			state := AcquireGeminiResponsesStreamState()
+			defer ReleaseGeminiResponsesStreamState(state)
+			for _, p := range parts[:2] {
+				processGeminiFunctionCallPart(p, state, 0)
+			}
+			for i, p := range parts[2:] {
+				assert.Equal(t, tc.want[i], *out[2+i].CallID, "unary")
+				assert.Equal(t, tc.want[i], *blocks[2+i].ToolUseID, "messages")
+				events := processGeminiFunctionResponsePart(p, state, 0)
+				assert.Equal(t, tc.want[i], *events[0].Item.CallID, "stream")
+			}
+		})
+	}
+}
+
+func TestGeminiGeneratedCallIDLength(t *testing.T) {
+	for _, n := range []int{62, 63, 64, 65} {
+		name := strings.Repeat("X", n)
+		taken := map[string]bool{}
+		for i := 1; i <= 12; i++ {
+			id := uniqueFallbackCallID(name, func(id string) bool { return taken[id] })
+			require.LessOrEqual(t, len(id), 64)
+			require.False(t, taken[id])
+			taken[id] = true
+		}
+	}
+	for _, base := range []string{strings.Repeat("X", 61) + "_ts", strings.Repeat("X", 63) + "é"} {
+		id := uniqueFallbackCallID(base, func(string) bool { return false })
+		assert.LessOrEqual(t, len(id), 64)
+		assert.False(t, hasSignatureSeparator(id))
+		assert.True(t, utf8.ValidString(id))
+	}
+	name := strings.Repeat("X", 64)
+	expected := name[:62] + "_2"
+	parts := []*Part{{FunctionCall: &FunctionCall{Name: name}}, {FunctionCall: &FunctionCall{Name: name, ID: name}}}
+	out := convertGeminiCandidatesToResponsesOutput([]*Candidate{{Content: &Content{Role: "model", Parts: parts}}}, "msg")
+	require.Equal(t, expected, *out[0].CallID)
+	require.Equal(t, name, *out[1].CallID)
+	sse := fmt.Sprintf(`data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":%[1]q,"args":{}}}]}}]}
+data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":%[1]q,"id":%[1]q,"args":{}},"thoughtSignature":"YQ=="}]},"finishReason":"STOP"}]}`, name)
+	events := replayGeminiResponsesStream(t, sse, "")
+	assert.Equal(t, []string{"function_call:" + name, "reasoning:bfts_" + expected + ":YQ==", "function_call:" + expected}, signedCallItems(geminiTerminalEvent(t, events).Response.Output))
+	chat := replayGeminiChatStream(t, sse)
+	require.Len(t, chat.calls, 2)
+	assert.Equal(t, expected, geminiCallIDWithoutSignature(chat.calls[1].id))
+}
+
+func BenchmarkGeminiCallIDPairing(b *testing.B) {
+	for _, id := range []string{"explicit", "", strings.Repeat("X", 64)} {
+		parts := []*Part{{FunctionCall: &FunctionCall{Name: "lookup", ID: id}}}
+		if len(id) == 64 {
+			parts = append([]*Part{{FunctionCall: &FunctionCall{Name: id}}}, parts...)
+		}
+		candidates := []*Candidate{{Content: &Content{Role: "model", Parts: parts}}}
+		b.Run(fmt.Sprintf("unary-%d", len(id)), func(b *testing.B) {
+			for b.Loop() {
+				convertGeminiCandidatesToResponsesOutput(candidates, "msg")
+			}
+		})
+		b.Run(fmt.Sprintf("stream-%d", len(id)), func(b *testing.B) {
+			state := AcquireGeminiResponsesStreamState()
+			defer ReleaseGeminiResponsesStreamState(state)
+			for b.Loop() {
+				for _, p := range parts {
+					processGeminiFunctionCallPart(p, state, 0)
+				}
+				state.flush()
+			}
 		})
 	}
 }
