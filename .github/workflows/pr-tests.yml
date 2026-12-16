@@ -141,6 +141,7 @@ jobs:
             api.runware.ai:443
             api.sarvam.ai:443
             api.typesafe.ai:443
+            api.inference.wandb.ai:443
 
       # workflow_dispatch carries no github.event.pull_request, so the PR has to be
       # looked up. Only PRs whose head branch lives in this repository are run:
@@ -232,6 +233,7 @@ jobs:
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
           BASETEN_API_KEY: ${{ secrets.BASETEN_API_KEY }}
           KIMCHI_API_KEY: ${{ secrets.KIMCHI_API_KEY }}
+          COREWEAVE_FORGE_API_KEY: ${{ secrets.COREWEAVE_FORGE_API_KEY }}
           SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
