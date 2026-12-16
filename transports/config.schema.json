@@ -1021,6 +1021,7 @@
         "parasail": {
           "$ref": "#/$defs/provider"
         },
+        "cloudwise": { "$ref": "#/$defs/provider" },
         "perplexity": {
           "$ref": "#/$defs/provider"
         },
@@ -5047,6 +5048,7 @@
                         "deepseek",
                         "vllm",
                         "parasail",
+                        "cloudwise",
                         "perplexity",
                         "replicate",
                         "sgl",
@@ -16655,6 +16657,7 @@
             "opencode-zen",
             "sgl",
             "parasail",
+            "cloudwise",
             "perplexity",
             "cerebras",
             "databricks",

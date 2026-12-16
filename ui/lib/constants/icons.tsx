@@ -415,6 +415,27 @@ export const ProviderIcons = {
 		);
 	},
 
+	cloudwise: ({ size = "md", className = "" }: IconProps) => {
+		const resolvedSize = resolveSize(size);
+		return (
+			<svg
+				width={resolvedSize}
+				height={resolvedSize}
+				viewBox="0 0 28 28"
+				fill="none"
+				xmlns="http://www.w3.org/2000/svg"
+				className={className}
+			>
+				<rect width="28" height="28" rx="6" fill="#0B63CE" />
+				<path
+					d="M19.4 11.1a4.6 4.6 0 0 0-1.5-.9 4.7 4.7 0 0 0-5.1 1.1 4.6 4.6 0 0 0-1.4 3.3c0 1.3.5 2.4 1.4 3.3.9.9 2.1 1.4 3.4 1.4.6 0 1.2-.1 1.7-.3l-.7-1.7c-.3.1-.6.2-1 .2-.7 0-1.4-.3-1.9-.8a2.7 2.7 0 0 1-.8-1.9c0-.7.3-1.4.8-1.9.5-.5 1.2-.8 1.9-.8.4 0 .7.1 1 .2l.7-1.7a4.6 4.6 0 0 0-1.5-.5Z"
+					fill="white"
+				/>
+				<circle cx="9.4" cy="14" r="1.9" fill="white" fillOpacity="0.75" />
+			</svg>
+		);
+	},
+
 	parasail: ({ size = "md", className = "" }: IconProps) => {
 		const resolvedSize = resolveSize(size);
 		return (

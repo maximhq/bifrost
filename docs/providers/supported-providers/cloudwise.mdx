@@ -1,0 +1,180 @@
+---
+title: "CloudWise MaaS"
+description: "CloudWise MaaS API conversion guide - OpenAI-compatible relay for GLM, DeepSeek, Kimi and Qwen models"
+icon: "c"
+---
+
+## Overview
+
+CloudWise MaaS is an **OpenAI-compatible relay** that serves third-party lab models (Zhipu GLM, DeepSeek, Moonshot Kimi, Alibaba Qwen) through a single endpoint. Bifrost delegates to the OpenAI implementation with standard parameter handling. Key characteristics:
+- **OpenAI API compatibility** - Identical request/response format
+- **Full streaming support** - Server-Sent Events with usage tracking
+- **Tool calling** - Complete function definition and execution
+- **Reasoning output** - Delivered in `reasoning_content`
+- **Responses API** - Fallback to Chat Completions
+
+The default base URL is `https://api-us.cloudwise.ai/api` (US region). The Hong Kong region uses `https://api.cloudwise.ai/api`.
+
+### Supported Operations
+
+| Operation | Non-Streaming | Streaming | Endpoint |
+|-----------|---------------|-----------|----------|
+| Chat Completions | ✅ | ✅ | `/v1/chat/completions` |
+| Responses API | ✅ | ✅ | `/v1/chat/completions` |
+| List Models | ✅ | - | `/v1/models` |
+| Embeddings | ❌ | - | - |
+| Text Completions | ❌ | ❌ | - |
+| Image Generation | ❌ | ❌ | - |
+| Speech (TTS) | ❌ | ❌ | - |
+| Transcriptions (STT) | ❌ | ❌ | - |
+| Files | ❌ | ❌ | - |
+| Batch | ❌ | ❌ | - |
+
+<Note>
+**Unsupported Operations** (❌): CloudWise publishes no embedding model and `/v1/embeddings` rejects every model name with `Model <name> is not supported`, so Embeddings returns `UnsupportedOperationError` rather than sending a request that always fails. Text Completions, Image Generation, Speech, Transcriptions, Files and Batch are not offered by the upstream API either.
+</Note>
+
+## Setup & Configuration
+
+Configure CloudWise MaaS as a provider.
+
+<Tabs>
+<Tab title="Web UI">
+
+1. Navigate to **Models** > **Model Providers**. Look for **CloudWise MaaS** under **Configured Providers**. If it is missing, click on **Add New Provider** and select **CloudWise MaaS**.
+2. Click **Add Key** or edit an existing key.
+3. Set a name for your key.
+4. Paste your API key directly or use an environment variable (for example, `env.CLOUDWISE_API_KEY`).
+5. Set **Allowed Models** to **All Models** (default) or the specific model allowlist you want this key to serve.
+6. Save the provider configuration.
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "providers": {
+    "cloudwise": {
+      "keys": [
+        {
+          "name": "cloudwise-key-1",
+          "value": "env.CLOUDWISE_API_KEY",
+          "models": [
+            "*"
+          ],
+          "weight": 1.0
+        }
+      ]
+    }
+  }
+}
+```
+
+</Tab>
+<Tab title="API">
+Refer to the API documentation for [Provider Keys Management](https://docs.getbifrost.ai/api-reference/providers/create-a-key-for-a-provider).
+</Tab>
+<Tab title="Go SDK">
+
+```go
+case schemas.CloudWise:
+    return []schemas.Key{{
+        Name:   "cloudwise-key-1",
+        Value:  *schemas.NewSecretVar("env.CLOUDWISE_API_KEY"),
+        Models: []string{"*"},
+        Weight: 1.0,
+    }}, nil
+```
+
+</Tab>
+</Tabs>
+
+---
+
+# 1. Chat Completions
+
+## Request Parameters
+
+CloudWise supports the standard OpenAI chat completion parameters. Model names are addressed as `cloudwise/<model-id>`, for example `cloudwise/glm-5.3` or `cloudwise/deepseek-v4-pro`.
+
+### Reasoning
+
+CloudWise returns reasoning in `reasoning_content` on the message object. Reasoning controls differ per model, because the host does not expose the same surface as the labs it relays:
+
+| Model | Toggle | Effort |
+|-------|--------|--------|
+| `glm-5.3` | none — `thinking.type=disabled` is rejected | `low` / `high` / `max` |
+| `glm-5.3-flash` | none — always thinks | `low` / `high` / `max` |
+| `glm-5.2` | `thinking.type` | `low` / `high` / `max` |
+| `deepseek-v4-flash` | `thinking.type` | `low` / `high` / `max` |
+| `deepseek-v4-pro` | `thinking.type` | `low` / `high` / `max` |
+| `deepseek-v4.1-flash` | `thinking.type` | `low` / `high` / `max` |
+| `kimi-k3` | `thinking.type` | `low` / `high` / `max` |
+| `qwen3.7-max` | `enable_thinking` + `thinking_budget` | — |
+
+```json
+{
+  "model": "cloudwise/deepseek-v4-pro",
+  "messages": [...],
+  "reasoning_effort": "high"
+}
+```
+
+CloudWise supports the standard OpenAI message types, tools, responses and streaming formats. For details on message handling, tool conversion, responses and streaming, refer to [OpenAI Chat Completions](/providers/supported-providers/openai#1-chat-completions).
+
+---
+
+# 2. Responses API
+
+Converted internally to Chat Completions:
+
+```
+ResponsesRequest → ChatRequest → ChatCompletion → ResponsesResponse
+```
+
+Same parameter support as Chat Completions.
+
+---
+
+# 3. List Models
+
+Lists available CloudWise models with capabilities and context information. The catalog is OpenAI-shaped and includes pricing, cache-read prices and context lengths.
+
+---
+
+## Unsupported Features
+
+| Feature | Reason |
+|---------|--------|
+| Embeddings | No embedding model is published; `/v1/embeddings` rejects every name |
+| Text Completions | Not offered by CloudWise API |
+| Image Generation | Not offered by CloudWise API |
+| Speech/TTS | Not offered by CloudWise API |
+| Transcription/STT | Not offered by CloudWise API |
+| Batch Operations | Not offered by CloudWise API |
+| File Management | Not offered by CloudWise API |
+
+---
+
+## Caveats
+
+<Accordion title="Model IDs Are Host-Specific">
+**Severity**: Low
+**Behavior**: Model IDs are the CloudWise catalog IDs, not the upstream lab IDs
+**Impact**: A model must be addressed by the name CloudWise publishes, for example `glm-5.3` rather than Zhipu's own ID
+**Code**: Passed through unchanged
+</Accordion>
+
+<Accordion title="Reasoning Surface Differs From The Labs">
+**Severity**: Low
+**Behavior**: Toggle availability and effort values come from the host, not the lab
+**Impact**: `glm-5.3` and `glm-5.3-flash` accept no toggle; `kimi-k3` accepts one even though the lab has thinking always on; `glm-5.2` accepts `low`, which its lab file does not list
+**Code**: Documented in the reasoning table above
+</Accordion>
+
+<Accordion title="Pricing Is USD">
+**Severity**: Low
+**Behavior**: The catalog reports prices in USD per token
+**Impact**: Some digits coincide with a lab's CNY list, such as `glm-5.2` at $8 / $28 / $2 per 1M, but they are billed as USD
+**Code**: Read from `GET /v1/models`
+</Accordion>

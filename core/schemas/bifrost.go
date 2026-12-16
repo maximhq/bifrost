@@ -70,6 +70,7 @@ const (
 	Groq          ModelProvider = "groq"
 	SGL           ModelProvider = "sgl"
 	Parasail      ModelProvider = "parasail"
+	CloudWise      ModelProvider = "cloudwise"
 	Perplexity    ModelProvider = "perplexity"
 	Cerebras      ModelProvider = "cerebras"
 	DeepSeek      ModelProvider = "deepseek"
@@ -128,6 +129,7 @@ var StandardProviders = []ModelProvider{
 	OpencodeZen,
 	OpenAI,
 	Parasail,
+	CloudWise,
 	Perplexity,
 	SGL,
 	Vertex,
