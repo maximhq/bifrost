@@ -44,6 +44,7 @@ export const KnownProvidersNames = [
 	"github-copilot",
 	"typesafe",
 	"soniox",
+	"coreweave_forge",
 	"iteracompute",
 ] as const;
 
@@ -215,6 +216,7 @@ export const ProviderLabels: Record<ProviderName, string> = {
 	"github-copilot": "GitHub Copilot",
 	typesafe: "TypeSafe",
 	soniox: "Soniox",
+	coreweave_forge: "CoreWeave Forge",
 	iteracompute: "IteraCompute",
 } as const;
 
