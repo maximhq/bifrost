@@ -25,7 +25,7 @@ OpenRouter is an **OpenAI-compatible provider routing service** that accesses mo
 | Speech (TTS) | ✅ | ❌ | `/v1/audio/speech` |
 | Transcriptions (STT) | ✅ | ❌ | `/v1/audio/transcriptions` |
 | Decisions | ✅ | - | `/v1/decisions` |
-| Image Generation | ✅ | ❌ | `/v1/images` |
+| Image Generation | ✅ | ❌ | `/v1/images/generations` |
 | Files | ❌ | ❌ | - |
 | Batch | ❌ | ❌ | - |
 
@@ -326,7 +326,7 @@ Supported sizes depend on the model. For example, the smallest size for `black-f
 - The response `id` is the `X-Generation-Id` response header, because OpenRouter's images body carries none.
 - Each `data[]` entry becomes an image with `b64_json` or `url` and its position as `index`. For `url` responses the link is a signed bearer URL that OpenRouter expires within 24 hours.
 - `media_type` of the images sets the response `output_format` (`image/png` becomes `png`).
-- `usage.prompt_tokens`, `completion_tokens` and `total_tokens` map to `input_tokens`, `output_tokens` and `total_tokens`. The output image-token breakdown is `completion_tokens_details.image_tokens` when OpenRouter reports a positive count. When it reports `0` or omits it, Bifrost derives the image tokens as completion tokens minus reasoning tokens, so output pricing still applies.
+- `usage.prompt_tokens`, `completion_tokens` and `total_tokens` map to `input_tokens`, `output_tokens` and `total_tokens`. The output image-token breakdown is `completion_tokens_details.image_tokens` when OpenRouter reports a positive count. When it reports `0` or omits it, Bifrost derives the image tokens as completion tokens minus reasoning tokens, floored at zero. How the output is priced then depends on the rates in the model catalog.
 - `usage.cost`, the amount OpenRouter billed in USD, is carried as `usage.cost.total_cost`, so logs and budgets use the billed price. A cost of zero or null is left unset and Bifrost prices the request from the model catalog; a resolution tier such as `"1K"` is priced as its square (1024x1024) when the catalog row is per pixel.
 
 Errors use the same parsing as the other OpenRouter operations, including the upstream provider's own message from `error.metadata.raw`.
