@@ -588,21 +588,14 @@ func TestChatReplayDropsForeignRedactedToken(t *testing.T) {
 // TestClaudeRedactedReasoningSurvivesTheReplayLoop is the Claude half of
 // TestRedactedReasoningSurvivesTheReplayLoop. The response side surfaces a Claude
 // redacted-thinking block as an encrypted reasoning detail the same way it does for
-// Grok, and replay has to carry that detail back for a text-shape model too.
-//
-// This currently assumes Bedrock/Anthropic returns a 400 for
-// reasoningContent.redactedContent on Claude, which is not yet confirmed by a live
-// run: the 400 documented on converseReasoningShape is about sending a model the
-// other family's variant rather than a block Claude minted itself. Because the
-// Responses converter already carries the identical item (empty summary plus
-// encrypted content) for a text-shape model as an empty-text reasoningText with
-// the blob in signature (TestConvertBifrostReasoningToBedrockReasoningEncryptedContent),
-// the Chat path currently replays it the same way.
+// Grok, and replay carries that detail back verbatim as redactedContent for a
+// text-shape model too: the blob was minted by Claude itself, so it is not a
+// signature over thinking text.
 func TestClaudeRedactedReasoningSurvivesTheReplayLoop(t *testing.T) {
 	blob := "Y2xhdWRlLXJlZGFjdGVkLWJsb2I="
 	const model = "global.anthropic.claude-sonnet-4-6"
 
-	t.Run("blob survives the replay in signature form", func(t *testing.T) {
+	t.Run("blob survives the replay as redactedContent", func(t *testing.T) {
 		resp := &BedrockConverseResponse{
 			Output: &BedrockConverseOutput{
 				Message: &BedrockMessage{
@@ -632,12 +625,10 @@ func TestClaudeRedactedReasoningSurvivesTheReplayLoop(t *testing.T) {
 		raw, err := sonic.Marshal(replayed)
 		require.NoError(t, err)
 
-		require.Equal(t, blob, gjson.GetBytes(raw, "content.0.reasoningContent.reasoningText.signature").String(),
+		require.Equal(t, blob, gjson.GetBytes(raw, "content.0.reasoningContent.redactedContent").String(),
 			"the redacted blob was dropped from the replay: %s", raw)
-		require.True(t, gjson.GetBytes(raw, "content.0.reasoningContent.reasoningText.text").Exists(),
-			"an absent text key is the Converse 400 (see reasoningTextInvariant): %s", raw)
-		require.False(t, gjson.GetBytes(raw, "content.#.reasoningContent.redactedContent").Exists() && len(gjson.GetBytes(raw, "content.#.reasoningContent.redactedContent").Array()) > 0,
-			"the candidate shape is reasoningText, so redactedContent must not be emitted: %s", raw)
+		require.False(t, gjson.GetBytes(raw, "content.#.reasoningContent.reasoningText").Exists() && len(gjson.GetBytes(raw, "content.#.reasoningContent.reasoningText").Array()) > 0,
+			"a redacted blob is not a thinking signature, so reasoningText must not be emitted: %s", raw)
 		require.Equal(t, "Hello!", gjson.GetBytes(raw, "content.#.text").Array()[0].String())
 	})
 
