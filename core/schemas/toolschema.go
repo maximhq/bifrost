@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
-	"strconv"
 	"strings"
 
 	"github.com/tidwall/gjson"
@@ -14,6 +13,10 @@ import (
 
 // ErrToolSchemaTooComplex reports a root composition FlattenRootComposition will not expand.
 var ErrToolSchemaTooComplex = errors.New("tool input schema is too complex")
+
+// ErrToolSchemaNeverMatches is returned for a schema no value can satisfy, such as one
+// whose root allOf has a false member; no object schema can carry that meaning.
+var ErrToolSchemaNeverMatches = errors.New("tool input schema never matches")
 
 const (
 	// Keep composition flattening bounded. A compact schema can otherwise
@@ -51,21 +54,30 @@ func FlattenRootCompositionIf(params *ToolFunctionParameters, flatten bool) *Too
 // object schema: properties are unioned, conflicting definitions become a
 // property-level anyOf, and only fields every alternative requires stay
 // required. Providers that reject a root composition and code-mode stubs use
-// it. It returns ErrToolSchemaTooComplex past its depth, branch and work limits.
+// it. It returns ErrToolSchemaTooComplex past its depth, branch and work limits,
+// and an error when raw parameters do not decode.
 //
 // The result approximates the composition: it is what a provider or a model is shown, not a
 // validator. It covers what schema generators emit (local $defs/definitions references, $ref
 // siblings, boolean members); exact validation stays with whoever receives the arguments.
-// Schemas without a root composition take a zero-allocation fast path.
-// Rewrites use a new root and property map while sharing immutable nested
-// definitions, so the caller-owned schema is not mutated and large $defs
-// trees are not copied twice.
+// Schemas without a root composition take a zero-allocation fast path; raw
+// parameters are checked without decoding them and are decoded only when they
+// need the rewrite. Rewrites use a new root and property map while sharing
+// immutable nested definitions, so the caller-owned schema is not mutated and
+// large $defs trees are not copied twice.
 func FlattenRootComposition(input *ToolFunctionParameters) (*ToolFunctionParameters, error) {
 	if input == nil {
 		return nil, nil
 	}
-	if len(input.OneOf) == 0 && len(input.AnyOf) == 0 && len(input.AllOf) == 0 {
+	if !input.HasRootComposition() {
 		return input, nil
+	}
+	if input.HasRawJSON() {
+		materialized, err := input.Materialize()
+		if err != nil {
+			return nil, fmt.Errorf("tool input schema is not valid: %w", err)
+		}
+		input = materialized
 	}
 
 	out := new(*input)
@@ -111,10 +123,17 @@ func FlattenRootComposition(input *ToolFunctionParameters) (*ToolFunctionParamet
 
 	// Every allOf member applies, so combine each member with the accumulated
 	// alternatives rather than treating the members as alternatives themselves.
+	// A member that never matches, such as false, makes the whole schema never match.
 	for i := range out.AllOf {
+		if neverMatches(&out.AllOf[i]) {
+			return nil, fmt.Errorf("%w: allOf member %d is false", ErrToolSchemaNeverMatches, i)
+		}
 		expanded, err := expandCompositionBranch(&out.AllOf[i], out.Defs, out.Definitions, nil, 1, &steps)
 		if err != nil {
 			return nil, err
+		}
+		if len(expanded) == 0 {
+			return nil, fmt.Errorf("%w: allOf member %d never matches", ErrToolSchemaNeverMatches, i)
 		}
 		branches, err = combineCompositionBranches(branches, expanded)
 		if err != nil {
@@ -144,7 +163,9 @@ func FlattenRootComposition(input *ToolFunctionParameters) (*ToolFunctionParamet
 }
 
 // expandCompositionBranch resolves local root references and recursively
-// expands root-level compositions into object-shaped alternatives.
+// expands root-level compositions into object-shaped alternatives. It returns no
+// alternatives for a schema that never matches, an allOf with a false member, so
+// an enclosing oneOf or anyOf drops it like a false alternative.
 func expandCompositionBranch(schema *OrderedMap, defs, definitions *OrderedMap, seen map[string]bool, depth int, steps *int) ([]compositionBranch, error) {
 	if depth > maxCompositionExpansionDepth {
 		return nil, compositionComplexityError("composition depth exceeds %d", maxCompositionExpansionDepth)
@@ -226,9 +247,15 @@ func expandCompositionBranch(schema *OrderedMap, defs, definitions *OrderedMap, 
 	}
 	if value, ok := resolved.Get("allOf"); ok {
 		for _, member := range compositionOrderedMapSlice(value) {
+			if neverMatches(member) {
+				return nil, nil
+			}
 			memberBranches, err := expandCompositionBranch(member, defs, definitions, cloneCompositionSeenRefs(seen), depth+1, steps)
 			if err != nil {
 				return nil, err
+			}
+			if len(memberBranches) == 0 {
+				return nil, nil
 			}
 			branches, err = combineCompositionBranches(branches, memberBranches)
 			if err != nil {
@@ -593,22 +620,26 @@ func BoundRecursiveToolSchemaMaps(raw []byte) []byte {
 	if !bytes.Contains(raw, []byte(`"$ref"`)) {
 		return raw
 	}
-	var root OrderedMap
-	if err := Unmarshal(raw, &root); err != nil {
+	// Numbers stay json.Number, so the rewrite writes every number back exactly as written.
+	if !gjson.ValidBytes(raw) {
+		return raw
+	}
+	root, ok := DecodeOrderedMapExact(raw)
+	if !ok {
 		return raw
 	}
 	walk := recursiveMapSchemaWalk{
-		root:        &root,
+		root:        root,
 		path:        make(map[*OrderedMap]recursiveMapSchemaRef),
 		sizes:       make(map[*OrderedMap]int),
 		remaining:   maxRecursiveToolSchemaSteps,
 		bytesLeft:   maxRecursiveToolSchemaBytes,
-		defs:        rootOrderedMap(&root, "$defs"),
-		definitions: rootOrderedMap(&root, "definitions"),
+		defs:        rootOrderedMap(root, "$defs"),
+		definitions: rootOrderedMap(root, "definitions"),
 	}
 	// If a finite rewrite would exceed the budget, lose a required branch or leave a
 	// dangling $ref, let the provider validate the original.
-	expanded := walk.expand(&root, 0, recursiveSchemaEdges{})
+	expanded := walk.expand(root, 0, recursiveSchemaEdges{})
 	if !walk.bounded || walk.exhausted || expanded == nil || !toolSchemaRewritable(gjson.ParseBytes(raw)) {
 		return raw
 	}
@@ -796,16 +827,13 @@ func withRefAnnotations(expanded any, ref *OrderedMap) any {
 }
 
 // toolSchemaRewritable rejects documents a rewrite would alter beyond its references: a $ref that is
-// not a string, or an integer that a float64 decode would round.
+// not a string. Numbers need no check, since DecodeOrderedMapExact keeps them as written.
 func toolSchemaRewritable(n gjson.Result) bool {
 	ok := true
 	n.ForEach(func(key, value gjson.Result) bool {
 		switch {
 		case key.Str == "$ref" && value.Type != gjson.String:
 			ok = false
-		case value.Type == gjson.Number && !strings.ContainsAny(value.Raw, ".eE"):
-			i, err := strconv.ParseInt(value.Raw, 10, 64)
-			ok = err == nil && i <= 1<<53 && i >= -(1<<53)
 		case value.IsObject() || value.IsArray():
 			ok = toolSchemaRewritable(value)
 		}

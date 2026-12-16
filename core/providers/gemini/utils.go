@@ -1807,7 +1807,7 @@ func mapBifrostServiceTierToGemini(tier schemas.BifrostServiceTier) ServiceTier 
 // dropping an explicit empty root required and bounding recursive maps that Gemini and
 // Vertex both reject.
 func marshalGeminiToolParameters(params *schemas.ToolFunctionParameters, flattenRoot, bound bool) (json.RawMessage, error) {
-	params = schemas.FlattenRootCompositionIf(params, flattenRoot && params.Properties.Len() == 0)
+	params = schemas.FlattenRootCompositionIf(params, flattenRoot && !params.HasRootProperties())
 	raw, err := providerUtils.MarshalSorted(withoutEmptyRootRequired(params))
 	if err != nil || !bound {
 		return raw, err
@@ -1817,7 +1817,22 @@ func marshalGeminiToolParameters(params *schemas.ToolFunctionParameters, flatten
 
 // withoutEmptyRootRequired returns params without an explicit empty root required, copying
 // rather than mutating. Gemini has no strict mode that needs it, so it is omitted as before.
+// Raw parameters from the Go SDK are checked without decoding them and stay raw.
 func withoutEmptyRootRequired(params *schemas.ToolFunctionParameters) *schemas.ToolFunctionParameters {
+	if raw := params.RawJSON(); raw != nil {
+		required := providerUtils.GetJSONField(raw, "required")
+		if !required.IsArray() || required.Get("#").Int() > 0 {
+			return params
+		}
+		trimmed, err := providerUtils.DeleteJSONField(raw, "required")
+		if err != nil {
+			return params
+		}
+		if rewritten, err := schemas.NewRawToolFunctionParameters(trimmed); err == nil {
+			return rewritten
+		}
+		return params
+	}
 	if params == nil || params.Required == nil || len(params.Required) > 0 {
 		return params
 	}
@@ -1827,23 +1842,28 @@ func withoutEmptyRootRequired(params *schemas.ToolFunctionParameters) *schemas.T
 }
 
 // boundGeminiInteractionsParameters bounds recursive maps in parameters that carry definitions.
+// The bounded schema is returned as raw parameters, typed input included, so numbers reach
+// Gemini as written: decoding it into typed fields would round an integer past 2^53.
 func boundGeminiInteractionsParameters(params *schemas.ToolFunctionParameters) (*schemas.ToolFunctionParameters, error) {
-	if params == nil || (params.Defs.Len() == 0 && params.Definitions.Len() == 0) {
-		return params, nil
-	}
-	raw, err := providerUtils.MarshalSorted(params)
-	if err != nil {
-		return nil, err
+	raw := params.RawJSON()
+	if raw != nil {
+		if !gjson.GetBytes(raw, `\$defs`).Exists() && !gjson.GetBytes(raw, "definitions").Exists() {
+			return params, nil
+		}
+	} else {
+		if params == nil || (params.Defs.Len() == 0 && params.Definitions.Len() == 0) {
+			return params, nil
+		}
+		var err error
+		if raw, err = providerUtils.MarshalSorted(params); err != nil {
+			return nil, err
+		}
 	}
 	out := schemas.BoundRecursiveToolSchemaMaps(raw)
 	if bytes.Equal(out, raw) {
 		return params, nil
 	}
-	var bounded schemas.ToolFunctionParameters
-	if err := schemas.Unmarshal(out, &bounded); err != nil {
-		return nil, err
-	}
-	return &bounded, nil
+	return schemas.NewRawToolFunctionParameters(out)
 }
 
 // convertBifrostToolsToGemini converts Bifrost tools to Gemini format. flattenRoot merges a

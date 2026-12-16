@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -692,39 +693,391 @@ type ToolFunctionParameters struct {
 
 	// keyOrder preserves the JSON key order from the original input so that
 	// MarshalJSON can emit keys in the same order the client sent them.
-	keyOrder JSONKeyOrder `json:"-"`
-	// explicitEmptyObject tracks a client-supplied raw {} schema.
-	explicitEmptyObject bool `json:"-"`
+	keyOrder JSONKeyOrder         `json:"-"`
+	extra    *toolParametersExtra `json:"-"` // what the client's JSON carried beyond the typed fields; nil for most schemas
+}
+
+// toolParametersExtra holds the state of ToolFunctionParameters that only some
+// schemas have. It sits behind one pointer, so the struct, which is copied for
+// every tool of every request, stays in the same allocation size class as it
+// would without raw parameter support. A value is never changed once set, so
+// copies of the parameters share it.
+type toolParametersExtra struct {
+	explicitEmptyObject bool            // the client supplied {} as the schema
+	rawJSON             json.RawMessage // a validated raw schema, forwarded without materializing the typed fields
+	unmodeledMembers    []byte          // root members of a materialized raw schema that have no typed field, as a JSON member list
+}
+
+// explicitEmptyToolParameters marks a decoded {} schema without an allocation.
+var explicitEmptyToolParameters = &toolParametersExtra{explicitEmptyObject: true}
+
+// rawSchema returns the raw schema bytes, or nil for parameters without one.
+func (t *ToolFunctionParameters) rawSchema() json.RawMessage {
+	if t == nil || t.extra == nil {
+		return nil
+	}
+	return t.extra.rawJSON
+}
+
+// unmodeled returns the root members kept from a materialized raw schema.
+func (t *ToolFunctionParameters) unmodeled() []byte {
+	if t == nil || t.extra == nil {
+		return nil
+	}
+	return t.extra.unmodeledMembers
+}
+
+// explicitEmpty reports whether the client supplied {} as the schema.
+func (t *ToolFunctionParameters) explicitEmpty() bool {
+	return t != nil && t.extra != nil && t.extra.explicitEmptyObject
+}
+
+// toolFunctionParametersKeys holds the JSON names of the root members that
+// ToolFunctionParameters models with a typed field.
+var toolFunctionParametersKeys = func() map[string]struct{} {
+	typ := reflect.TypeFor[ToolFunctionParameters]()
+	keys := make(map[string]struct{}, typ.NumField())
+	for i := range typ.NumField() {
+		name, _, _ := strings.Cut(typ.Field(i).Tag.Get("json"), ",")
+		if name != "" && name != "-" {
+			keys[name] = struct{}{}
+		}
+	}
+	return keys
+}()
+
+// NewRawToolFunctionParameters creates tool parameters backed by validated raw
+// JSON. Providers that serialize ToolFunctionParameters can forward the schema
+// without first decoding it into OrderedMaps and other intermediate values.
+// The JSON document must be an object; an empty object is retained as the
+// provider-neutral representation of a parameterless tool.
+// Provider-specific JSON Schema restrictions remain the provider's responsibility.
+func NewRawToolFunctionParameters(data []byte) (*ToolFunctionParameters, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || !json.Valid(trimmed) || trimmed[0] != '{' {
+		return nil, fmt.Errorf("invalid tool function parameters JSON")
+	}
+
+	return &ToolFunctionParameters{
+		extra: &toolParametersExtra{rawJSON: append(json.RawMessage(nil), trimmed...)},
+	}, nil
+}
+
+// HasRawJSON reports whether the parameters use the raw passthrough form.
+func (t *ToolFunctionParameters) HasRawJSON() bool {
+	return len(t.rawSchema()) > 0
+}
+
+// RawJSON returns the raw schema that MarshalJSON forwards unchanged, or nil when
+// the typed fields describe the schema, which includes raw parameters the caller
+// has filled in since. The bytes are shared with the parameters; callers must not
+// modify them.
+func (t *ToolFunctionParameters) RawJSON() []byte {
+	if len(t.rawSchema()) == 0 || t.hasDefinedSchemaFields() {
+		return nil
+	}
+	return t.rawSchema()
+}
+
+// IsExplicitEmptyObject reports whether the parameters were explicitly supplied
+// as an empty JSON object. It inspects raw parameters without decoding them.
+// A {} that the caller filled in afterwards is not empty: MarshalJSON emits the
+// typed fields, so this check follows them too.
+func (t *ToolFunctionParameters) IsExplicitEmptyObject() bool {
+	if t == nil || t.hasDefinedSchemaFields() {
+		return false
+	}
+	if len(t.rawSchema()) == 0 {
+		return t.explicitEmpty()
+	}
+
+	trimmed := bytes.TrimSpace(t.rawSchema())
+	return len(trimmed) >= 2 &&
+		trimmed[0] == '{' &&
+		trimmed[len(trimmed)-1] == '}' &&
+		len(bytes.TrimSpace(trimmed[1:len(trimmed)-1])) == 0
+}
+
+// HasRootComposition reports whether the schema has oneOf, anyOf or allOf at
+// its root. As in MarshalJSON, typed fields win once they are set; otherwise raw
+// parameters are checked with top-level lookups, without decoding them.
+func (t *ToolFunctionParameters) HasRootComposition() bool {
+	if t == nil {
+		return false
+	}
+	if len(t.OneOf) > 0 || len(t.AnyOf) > 0 || len(t.AllOf) > 0 {
+		return true
+	}
+	raw := t.RawJSON()
+	if raw == nil {
+		return false
+	}
+	return gjson.GetBytes(raw, "oneOf").Exists() ||
+		gjson.GetBytes(raw, "anyOf").Exists() ||
+		gjson.GetBytes(raw, "allOf").Exists()
+}
+
+// HasRootProperties reports whether the schema declares at least one root
+// property. Providers that send a root composition as declared when it sits
+// beside real root properties use it. As in MarshalJSON, typed fields win once
+// they are set; otherwise raw parameters are checked without decoding them.
+func (t *ToolFunctionParameters) HasRootProperties() bool {
+	if t == nil {
+		return false
+	}
+	if t.Properties.Len() > 0 {
+		return true
+	}
+	raw := t.RawJSON()
+	if raw == nil {
+		return false
+	}
+	properties := gjson.GetBytes(raw, "properties")
+	if !properties.IsObject() {
+		return false
+	}
+	found := false
+	properties.ForEach(func(_, _ gjson.Result) bool {
+		found = true
+		return false
+	})
+	return found
+}
+
+// Materialize returns parameters whose typed fields describe the schema. Raw
+// parameters are decoded into a new value; any other value is returned as is.
+// Root members the typed fields cannot hold (minProperties, $schema, vendor keys,
+// an enum that is not a list of strings, a list of types) are kept as raw JSON and
+// written back by MarshalJSON, so a rewrite of the typed fields does not drop them. Decoding gives
+// up the raw passthrough, so callers use it only for a schema they must rewrite.
+func (t *ToolFunctionParameters) Materialize() (*ToolFunctionParameters, error) {
+	raw := t.RawJSON()
+	if raw == nil {
+		return t, nil
+	}
+	decode, unmodeled := splitRawRootMembers(raw)
+	var typed ToolFunctionParameters
+	if err := Unmarshal(decode, &typed); err != nil {
+		return nil, err
+	}
+	if len(unmodeled) > 0 {
+		typed.extra = &toolParametersExtra{unmodeledMembers: unmodeled}
+	}
+	return &typed, nil
+}
+
+// RewriteKeptMembers returns parameters whose kept root members, the ones Materialize
+// keeps as written because no typed field holds them, are what rewrite makes of them.
+// rewrite receives the members as a JSON object and reports whether it changed them.
+// Parameters without kept members, or a rewrite that changes nothing or does not return
+// an object, are returned as is. Otherwise the result is a shallow copy, so the caller's
+// parameters are not changed.
+func (t *ToolFunctionParameters) RewriteKeptMembers(rewrite func(object []byte) ([]byte, bool)) (*ToolFunctionParameters, bool) {
+	members := t.unmodeled()
+	if len(members) == 0 {
+		return t, false
+	}
+	object := make([]byte, 0, len(members)+2)
+	object = append(append(append(object, '{'), members...), '}')
+	rewritten, changed := rewrite(object)
+	if !changed {
+		return t, false
+	}
+	rewritten = bytes.TrimSpace(rewritten)
+	if len(rewritten) < 2 || rewritten[0] != '{' || !json.Valid(rewritten) {
+		return t, false
+	}
+	out := *t
+	extra := *t.extra
+	extra.unmodeledMembers = bytes.TrimSpace(rewritten[1 : len(rewritten)-1])
+	out.extra = &extra
+	return &out, true
+}
+
+// splitRawRootMembers prepares a raw schema for the typed decode. It returns the
+// document to decode, and the root members to keep as written as a comma-separated
+// member list, or nil when there are none. Members without a typed field, and the
+// modeled ones their typed field cannot hold (see rawMemberKept), are kept and left
+// out of the decode. A
+// boolean member of a root oneOf, anyOf or allOf, which an OrderedMap cannot hold,
+// is decoded as its object form: {} for true, and {"not":{}} for false, which
+// FlattenRootComposition reads as a member that never matches. The document is
+// copied only when a member is left out or rewritten.
+func splitRawRootMembers(object json.RawMessage) (decode, unmodeled []byte) {
+	root := gjson.ParseBytes(object)
+	rewrite := false
+	root.ForEach(func(key, value gjson.Result) bool {
+		rewrite = rawMemberKept(key.Str, value) || hasBooleanCompositionMember(key.Str, value)
+		return !rewrite
+	})
+	var members []byte
+	root.ForEach(func(key, value gjson.Result) bool {
+		_, modeled := toolFunctionParametersKeys[key.Str]
+		switch {
+		case !modeled || rawMemberKept(key.Str, value):
+			unmodeled = appendJSONMember(unmodeled, key.Raw, value.Raw)
+		case rewrite && hasBooleanCompositionMember(key.Str, value):
+			members = appendJSONMember(members, key.Raw, objectCompositionMembers(value))
+		case rewrite:
+			members = appendJSONMember(members, key.Raw, value.Raw)
+		}
+		return true
+	})
+	if !rewrite {
+		return object, unmodeled
+	}
+	decode = make([]byte, 0, len(members)+2)
+	decode = append(decode, '{')
+	decode = append(decode, members...)
+	return append(decode, '}'), unmodeled
+}
+
+// appendJSONMember appends key:value to a comma-separated member list.
+func appendJSONMember(members []byte, key, value string) []byte {
+	if len(members) > 0 {
+		members = append(members, ',')
+	}
+	members = append(members, key...)
+	members = append(members, ':')
+	return append(members, value...)
+}
+
+// rawMemberKept reports whether a modeled root member is one its typed field cannot
+// hold: an enum that is not a list of strings, since JSON Schema allows enum values of
+// any type, or a type that is not a single string, such as ["object","null"].
+func rawMemberKept(key string, value gjson.Result) bool {
+	switch key {
+	case "type":
+		return value.Type != gjson.String
+	case "enum":
+		if !value.IsArray() {
+			return true
+		}
+		kept := false
+		value.ForEach(func(_, element gjson.Result) bool {
+			kept = element.Type != gjson.String
+			return !kept
+		})
+		return kept
+	}
+	return false
+}
+
+// hasBooleanCompositionMember reports whether a root oneOf, anyOf or allOf has a
+// boolean schema as a member.
+func hasBooleanCompositionMember(key string, value gjson.Result) bool {
+	if (key != "oneOf" && key != "anyOf" && key != "allOf") || !value.IsArray() {
+		return false
+	}
+	found := false
+	value.ForEach(func(_, member gjson.Result) bool {
+		found = member.Type == gjson.True || member.Type == gjson.False
+		return !found
+	})
+	return found
+}
+
+// objectCompositionMembers returns a composition array with each boolean member
+// replaced by its object form; object members are copied as written.
+func objectCompositionMembers(value gjson.Result) string {
+	var out strings.Builder
+	out.WriteByte('[')
+	first := true
+	value.ForEach(func(_, member gjson.Result) bool {
+		if !first {
+			out.WriteByte(',')
+		}
+		first = false
+		switch member.Type {
+		case gjson.True:
+			out.WriteString("{}")
+		case gjson.False:
+			out.WriteString(`{"not":{}}`)
+		default:
+			out.WriteString(member.Raw)
+		}
+		return true
+	})
+	out.WriteByte(']')
+	return out.String()
+}
+
+// withoutJSONMember returns a comma-separated member list without the member named
+// key, as a new slice; members is left as it is.
+func withoutJSONMember(members []byte, key string) []byte {
+	var out []byte
+	gjson.Parse("{" + string(members) + "}").ForEach(func(name, value gjson.Result) bool {
+		if name.Str != key {
+			out = appendJSONMember(out, name.Raw, value.Raw)
+		}
+		return true
+	})
+	return out
+}
+
+// appendObjectMembers adds a comma-separated member list to the end of a
+// marshaled JSON object. The typed fields never emit unmodeled keys, so no key
+// appears twice.
+func appendObjectMembers(object, members []byte) []byte {
+	end := bytes.LastIndexByte(object, '}')
+	if len(members) == 0 || end < 1 || object[0] != '{' {
+		return object
+	}
+	out := make([]byte, 0, len(object)+len(members)+1)
+	out = append(out, object[:end]...)
+	if len(bytes.TrimSpace(object[1:end])) > 0 {
+		out = append(out, ',')
+	}
+	out = append(out, members...)
+	return append(out, object[end:]...)
 }
 
 // MarshalJSON serializes ToolFunctionParameters while preserving the original
 // top-level key order when available. A client-supplied raw `{}` stays `{}`;
 // otherwise object schemas always emit `properties` as an object, never null.
 func (t ToolFunctionParameters) MarshalJSON() ([]byte, error) {
-	if t.explicitEmptyObject && !t.hasDefinedSchemaFields() {
+	if raw := t.RawJSON(); raw != nil {
+		return raw, nil
+	}
+	if t.explicitEmpty() && !t.hasDefinedSchemaFields() {
 		return []byte("{}"), nil
 	}
 	type Alias ToolFunctionParameters
+	var data []byte
+	var err error
 	// An empty properties beside a root oneOf/anyOf/allOf constrains nothing and reads
 	// as "no parameters" to some models (Gemini 3 calls the tool with {}), so omit it.
 	if (len(t.OneOf) > 0 || len(t.AnyOf) > 0 || len(t.AllOf) > 0) && (t.Properties == nil || t.Properties.Len() == 0) {
-		data, err := MarshalSorted(struct {
+		data, err = MarshalSorted(struct {
 			Alias
 			Properties *OrderedMap `json:"properties,omitempty"`
 		}{Alias: Alias(t)})
-		if err != nil {
-			return nil, err
+	} else {
+		if t.Properties == nil {
+			// Initialize with an empty map (not nil values) so it marshals to {} instead of null
+			// Required by OpenAI and JSON Schema spec
+			t.Properties = &OrderedMap{values: make(map[string]interface{})}
 		}
-		return t.keyOrder.Apply(data)
+		data, err = MarshalSorted(Alias(t))
 	}
-	if t.Properties == nil {
-		// Initialize with an empty map (not nil values) so it marshals to {} instead of null
-		// Required by OpenAI and JSON Schema spec
-		t.Properties = &OrderedMap{values: make(map[string]interface{})}
-	}
-	data, err := MarshalSorted(Alias(t))
 	if err != nil {
 		return nil, err
+	}
+	if members := t.unmodeled(); len(members) > 0 {
+		// The only modeled keys a member list can hold are an enum or a type the typed
+		// field could not; a typed value set since then replaces it.
+		if len(t.Enum) > 0 {
+			members = withoutJSONMember(members, "enum")
+		}
+		if t.Type != "" {
+			members = withoutJSONMember(members, "type")
+		} else if gjson.Get("{"+string(members)+"}", "type").Exists() {
+			// The typed field always writes "type", so an empty one would sit beside the kept list.
+			if trimmed, err := sjson.DeleteBytes(data, "type"); err == nil {
+				data = trimmed
+			}
+		}
+		data = appendObjectMembers(data, members)
 	}
 	return t.keyOrder.Apply(data)
 }
@@ -755,10 +1108,9 @@ func (t *ToolFunctionParameters) UnmarshalJSON(data []byte) error {
 
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' {
-		inner := bytes.TrimSpace(trimmed[1 : len(trimmed)-1])
-		t.explicitEmptyObject = len(inner) == 0
-	} else {
-		t.explicitEmptyObject = false
+		if inner := bytes.TrimSpace(trimmed[1 : len(trimmed)-1]); len(inner) == 0 {
+			t.extra = explicitEmptyToolParameters
+		}
 	}
 	t.keyOrder.Capture(data)
 	return nil
@@ -831,7 +1183,79 @@ func (t *ToolFunctionParameters) Normalized() *ToolFunctionParameters {
 	case []interface{}:
 		out.Default = sortedCopySlice(v)
 	}
+	if members := t.unmodeled(); len(members) > 0 {
+		extra := *t.extra
+		extra.unmodeledMembers = sortedObjectMembers(members)
+		out.extra = &extra
+	}
 	return &out
+}
+
+// sortedObjectMembers returns a new member list in the key order Normalized gives
+// the typed fields. Root members of a materialized raw schema need it, or the
+// normalized bytes would follow the order the client sent them in.
+func sortedObjectMembers(members []byte) []byte {
+	object := gjson.Parse("{" + string(members) + "}")
+	sorted := appendSortedJSON(make([]byte, 0, len(members)+2), object, false)
+	return sorted[1 : len(sorted)-1]
+}
+
+// appendSortedJSON appends value with the key order SortedCopyPreservingProperties
+// gives: object keys by schema priority, then alphabetically, except the property
+// names of a "properties" object, which keep their order (keepKeyOrder). Scalars
+// are copied as written, so nothing is decoded.
+func appendSortedJSON(dst []byte, value gjson.Result, keepKeyOrder bool) []byte {
+	switch {
+	case value.IsArray():
+		dst = append(dst, '[')
+		first := true
+		value.ForEach(func(_, element gjson.Result) bool {
+			if !first {
+				dst = append(dst, ',')
+			}
+			first = false
+			dst = appendSortedJSON(dst, element, false)
+			return true
+		})
+		return append(dst, ']')
+	case value.IsObject():
+		type member struct{ key, value gjson.Result }
+		var members []member
+		value.ForEach(func(key, nested gjson.Result) bool {
+			members = append(members, member{key, nested})
+			return true
+		})
+		if !keepKeyOrder {
+			slices.SortStableFunc(members, func(a, b member) int { return compareSchemaKeys(a.key.Str, b.key.Str) })
+		}
+		dst = append(dst, '{')
+		for i, m := range members {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = append(dst, m.key.Raw...)
+			dst = append(dst, ':')
+			dst = appendSortedJSON(dst, m.value, !keepKeyOrder && m.key.Str == "properties")
+		}
+		return append(dst, '}')
+	}
+	return append(dst, value.Raw...)
+}
+
+// compareSchemaKeys orders JSON Schema keys as SortKeys does: jsonSchemaPriority
+// keys first, in that order, then the rest alphabetically.
+func compareSchemaKeys(a, b string) int {
+	pa, okA := jsonSchemaPriority[a]
+	pb, okB := jsonSchemaPriority[b]
+	switch {
+	case okA && okB:
+		return pa - pb
+	case okA:
+		return -1
+	case okB:
+		return 1
+	}
+	return strings.Compare(a, b)
 }
 
 // hasDefinedSchemaFields reports whether the schema contains any real JSON Schema
@@ -841,7 +1265,7 @@ func (t *ToolFunctionParameters) hasDefinedSchemaFields() bool {
 	if t == nil {
 		return false
 	}
-	if t.Type != "" || t.Description != nil || len(t.Required) > 0 || t.AdditionalProperties != nil || len(t.Enum) > 0 {
+	if t.Type != "" || t.Description != nil || t.Required != nil || t.AdditionalProperties != nil || len(t.Enum) > 0 {
 		return true
 	}
 	if t.Properties != nil || t.Defs != nil || t.Definitions != nil || t.Ref != nil {

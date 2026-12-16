@@ -2,11 +2,33 @@ package anthropic
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"testing"
 
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
+
+// A root allOf with a member that never matches has no flattened object form, so the
+// chat and Responses converters, which both normalize here, answer the caller with a 400.
+func TestNormalizeAnthropicToolInputSchemaRejectsFalseAllOfMember(t *testing.T) {
+	var params schemas.ToolFunctionParameters
+	if err := schemas.Unmarshal([]byte(`{"type":"object","allOf":[{"not":{}},{"properties":{"q":{"type":"string"}},"required":["q"]}]}`), &params); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	_, err := NormalizeAnthropicToolInputSchema(&params)
+	if err == nil {
+		t.Fatal("expected the schema to be rejected")
+	}
+	bifrostErr, ok := providerUtils.AsBifrostBadRequestError(err)
+	if !ok || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected a 400, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "never matches") {
+		t.Fatalf("error does not say the schema never matches: %v", err)
+	}
+}
 
 // codexUnionToolSchema returns a reduced version of Codex's automation_update
 // schema: its root alternatives are references, while nullable fields retain a
@@ -97,6 +119,133 @@ func TestNormalizeAnthropicToolInputSchemaKeepsExplicitEmptyRequired(t *testing.
 			}
 		})
 	}
+}
+
+// TestNormalizeAnthropicToolInputSchemaRawRootCompositions verifies that raw
+// parameters keep root compositions only in their bytes, so the normalizer must
+// decode and rewrite them, while raw schemas without one still pass through.
+func TestNormalizeAnthropicToolInputSchemaRawRootCompositions(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		raw          string
+		wantRequired []string
+	}{
+		{
+			name:         "oneOf",
+			raw:          `{"type":"object","oneOf":[{"type":"object","properties":{"mode":{"type":"string"},"left":{"type":"string"}},"required":["mode","left"]},{"type":"object","properties":{"mode":{"type":"string"},"right":{"type":"string"}},"required":["mode","right"]}]}`,
+			wantRequired: []string{"mode"},
+		},
+		{
+			name:         "anyOf",
+			raw:          `{"type":"object","anyOf":[{"type":"object","properties":{"mode":{"type":"string"},"left":{"type":"string"}},"required":["mode","left"]},{"type":"object","properties":{"mode":{"type":"string"},"right":{"type":"string"}},"required":["mode","right"]}]}`,
+			wantRequired: []string{"mode"},
+		},
+		{
+			name:         "allOf",
+			raw:          `{"type":"object","allOf":[{"type":"object","properties":{"left":{"type":"string"}},"required":["left"]},{"type":"object","properties":{"right":{"type":"string"}},"required":["right"]}]}`,
+			wantRequired: []string{"left", "right"},
+		},
+		{
+			// A list of types is valid JSON Schema; the flattened root is an object either way.
+			name:         "anyOf under a list of types",
+			raw:          `{"type":["object"],"anyOf":[{"type":"object","properties":{"mode":{"type":"string"},"left":{"type":"string"}},"required":["mode","left"]},{"type":"object","properties":{"mode":{"type":"string"},"right":{"type":"string"}},"required":["mode","right"]}]}`,
+			wantRequired: []string{"mode"},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			params, err := schemas.NewRawToolFunctionParameters([]byte(test.raw))
+			if err != nil {
+				t.Fatalf("create raw tool parameters: %v", err)
+			}
+			normalized, err := NormalizeAnthropicToolInputSchema(params)
+			if err != nil {
+				t.Fatalf("normalize schema: %v", err)
+			}
+			marshaled, err := schemas.Marshal(normalized)
+			if err != nil {
+				t.Fatalf("marshal normalized schema: %v", err)
+			}
+			var root map[string]interface{}
+			if err := schemas.Unmarshal(marshaled, &root); err != nil {
+				t.Fatalf("unmarshal normalized schema: %v", err)
+			}
+			for _, key := range []string{"oneOf", "anyOf", "allOf"} {
+				if _, ok := root[key]; ok {
+					t.Fatalf("root %s reached the Anthropic input_schema: %s", key, marshaled)
+				}
+			}
+			if !equalStringSlices(normalized.Required, test.wantRequired) {
+				t.Fatalf("required = %v, want %v", normalized.Required, test.wantRequired)
+			}
+			if root["type"] != "object" {
+				t.Fatalf("root type = %v, want \"object\": %s", root["type"], marshaled)
+			}
+		})
+	}
+
+	t.Run("root members without a typed field survive the rewrite", func(t *testing.T) {
+		params, err := schemas.NewRawToolFunctionParameters([]byte(`{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","minProperties":1,"anyOf":[{"type":"object","properties":{"mode":{"type":"string"},"left":{"type":"string"}},"required":["mode","left"]},{"type":"object","properties":{"mode":{"type":"string"},"right":{"type":"string"}},"required":["mode","right"]}]}`))
+		if err != nil {
+			t.Fatalf("create raw tool parameters: %v", err)
+		}
+		normalized, err := NormalizeAnthropicToolInputSchema(params)
+		if err != nil {
+			t.Fatalf("normalize schema: %v", err)
+		}
+		// The chat path also applies Normalized() before sending the schema.
+		for name, schema := range map[string]*schemas.ToolFunctionParameters{"normalized": normalized, "key-sorted": normalized.Normalized()} {
+			marshaled, err := schemas.Marshal(schema)
+			if err != nil {
+				t.Fatalf("%s: marshal schema: %v", name, err)
+			}
+			var root map[string]interface{}
+			if err := schemas.Unmarshal(marshaled, &root); err != nil {
+				t.Fatalf("%s: unmarshal schema: %v", name, err)
+			}
+			if _, ok := root["anyOf"]; ok {
+				t.Fatalf("%s: root anyOf reached the Anthropic input_schema: %s", name, marshaled)
+			}
+			if root["$schema"] != "https://json-schema.org/draft/2020-12/schema" || root["minProperties"] != float64(1) {
+				t.Fatalf("%s: root members without a typed field were lost: %s", name, marshaled)
+			}
+		}
+	})
+
+	t.Run("raw schema without a root composition stays raw", func(t *testing.T) {
+		params, err := schemas.NewRawToolFunctionParameters([]byte(`{"type":"object","properties":{"note":{"anyOf":[{"type":"string"},{"type":"null"}]}}}`))
+		if err != nil {
+			t.Fatalf("create raw tool parameters: %v", err)
+		}
+		normalized, err := NormalizeAnthropicToolInputSchema(params)
+		if err != nil {
+			t.Fatalf("normalize schema: %v", err)
+		}
+		if normalized != params {
+			t.Fatal("expected the raw schema to pass through without being decoded")
+		}
+	})
+
+	t.Run("raw schema that does not decode is a bad request", func(t *testing.T) {
+		params, err := schemas.NewRawToolFunctionParameters([]byte(`{"required":"mode","oneOf":[{"type":"object"}]}`))
+		if err != nil {
+			t.Fatalf("create raw tool parameters: %v", err)
+		}
+		ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+		defer cancel()
+		_, bifrostErr := BuildAnthropicChatRequestBody(ctx, &schemas.BifrostChatRequest{
+			Provider: schemas.Anthropic,
+			Model:    "claude-fable-5",
+			Input: []schemas.ChatMessage{{
+				Role:    schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")},
+			}},
+			Params: &schemas.ChatParameters{Tools: []schemas.ChatTool{{
+				Type:     schemas.ChatToolTypeFunction,
+				Function: &schemas.ChatToolFunction{Name: "broken", Parameters: params},
+			}}},
+		}, AnthropicRequestBuildConfig{Provider: schemas.Anthropic})
+		assertAnthropicBadRequest(t, bifrostErr)
+	})
 }
 
 // TestNormalizeAnthropicToolInputSchemaRootOneOf verifies that root

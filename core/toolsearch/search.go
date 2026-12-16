@@ -136,10 +136,25 @@ func toolDocument(tool *schemas.ResponsesTool) []string {
 	if tool.Description != nil {
 		doc = append(doc, tokenize(*tool.Description)...)
 	}
-	if tool.ResponsesToolFunction != nil && tool.ResponsesToolFunction.Parameters != nil &&
-		tool.ResponsesToolFunction.Parameters.Properties != nil {
-		for _, key := range tool.ResponsesToolFunction.Parameters.Properties.Keys() {
-			doc = append(doc, tokenize(key)...)
+	if tool.ResponsesToolFunction != nil && tool.ResponsesToolFunction.Parameters != nil {
+		// Raw parameters from the Go SDK hold the schema as bytes; Properties reads the typed form.
+		params := tool.ResponsesToolFunction.Parameters
+		typed, err := params.Materialize()
+		if err != nil {
+			// A member the typed fields cannot hold ("items": true) fails the decode; the names are still in the bytes.
+			if properties := gjson.GetBytes(params.RawJSON(), "properties"); properties.IsObject() {
+				properties.ForEach(func(key, _ gjson.Result) bool {
+					doc = append(doc, tokenize(key.String())...)
+					return true
+				})
+			}
+			return doc
+		}
+		params = typed
+		if params.Properties != nil {
+			for _, key := range params.Properties.Keys() {
+				doc = append(doc, tokenize(key)...)
+			}
 		}
 	}
 	return doc

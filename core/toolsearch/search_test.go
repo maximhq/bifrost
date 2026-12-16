@@ -36,6 +36,45 @@ func TestSearchRanksByBM25(t *testing.T) {
 	assert.Len(t, search(catalog(), "weather", 1), 1)
 }
 
+// Parameter names are indexed whether the schema is typed or raw from the Go SDK.
+func TestToolDocumentIndexesRawParameterNames(t *testing.T) {
+	params, err := schemas.NewRawToolFunctionParameters([]byte(`{"type":"object","properties":{"postcode":{"type":"string"}}}`))
+	assert.NoError(t, err)
+	tool := schemas.ResponsesTool{
+		Type:                  schemas.ResponsesToolTypeFunction,
+		Name:                  schemas.Ptr("lookup_address"),
+		ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: params},
+	}
+	assert.Contains(t, toolDocument(&tool), "postcode")
+}
+
+// Raw parameters with a member the typed fields cannot hold ("items": true) do not decode;
+// their property names are read from the bytes instead.
+func TestToolDocumentIndexesNamesOfUndecodableRawParameters(t *testing.T) {
+	cases := []struct {
+		name   string
+		schema string
+		want   []string
+	}{
+		{"properties are an object", `{"type":"object","properties":{"postCode":{"type":"string"}},"items":true}`, []string{"lookup", "address", "lookup", "address", "post", "code"}},
+		{"properties are not an object", `{"type":"object","properties":true}`, []string{"lookup", "address", "lookup", "address"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			params, err := schemas.NewRawToolFunctionParameters([]byte(tc.schema))
+			assert.NoError(t, err)
+			_, err = params.Materialize()
+			assert.Error(t, err, "the schema must fail the typed decode for this test to mean anything")
+			tool := schemas.ResponsesTool{
+				Type:                  schemas.ResponsesToolTypeFunction,
+				Name:                  schemas.Ptr("lookup_address"),
+				ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: params},
+			}
+			assert.Equal(t, tc.want, toolDocument(&tool))
+		})
+	}
+}
+
 func TestSearchFallsBackToRegex(t *testing.T) {
 	assert.Equal(t, []string{"send_email"}, searchNames(search(catalog(), "^send_", 5)))
 	assert.Empty(t, search(catalog(), "zzz", 5))

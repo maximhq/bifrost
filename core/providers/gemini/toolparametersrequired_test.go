@@ -10,25 +10,36 @@ import (
 
 // TestGeminiToolParametersOmitEmptyRequired checks that every Gemini tool converter leaves an
 // explicit empty root required out of the tool schema it sends, keeps a non-empty one, and
-// does not modify the caller's schema.
+// does not modify the caller's schema. Raw parameters from the Go SDK get the same treatment.
 func TestGeminiToolParametersOmitEmptyRequired(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
 		name         string
 		schema       string
+		raw          bool
 		wantRequired []any
 	}{
-		{"explicit empty", `{"type":"object","properties":{},"required":[]}`, nil},
-		{"absent", `{"type":"object","properties":{}}`, nil},
-		{"non-empty", `{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}`, []any{"city"}},
+		{"explicit empty", `{"type":"object","properties":{},"required":[]}`, false, nil},
+		{"absent", `{"type":"object","properties":{}}`, false, nil},
+		{"non-empty", `{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}`, false, []any{"city"}},
+		{"raw explicit empty", `{"type":"object","properties":{},"required":[ ]}`, true, nil},
+		{"raw non-empty", `{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}`, true, []any{"city"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			var params schemas.ToolFunctionParameters
-			require.NoError(t, schemas.Unmarshal([]byte(tc.schema), &params))
+			if tc.raw {
+				rawParams, err := schemas.NewRawToolFunctionParameters([]byte(tc.schema))
+				require.NoError(t, err)
+				params = *rawParams
+			} else {
+				require.NoError(t, schemas.Unmarshal([]byte(tc.schema), &params))
+			}
 			before := params.Required
+			beforeJSON, err := json.Marshal(&params)
+			require.NoError(t, err)
 			sent := map[string]any{}
 
 			chatTools, err := convertBifrostToolsToGemini([]schemas.ChatTool{{
@@ -81,6 +92,9 @@ func TestGeminiToolParametersOmitEmptyRequired(t *testing.T) {
 				require.Equal(t, tc.wantRequired, required, "%s: %s", route, raw)
 			}
 			require.Equal(t, before, params.Required, "the caller's schema must not be modified")
+			afterJSON, err := json.Marshal(&params)
+			require.NoError(t, err)
+			require.Equal(t, string(beforeJSON), string(afterJSON), "the caller's schema must not be modified")
 		})
 	}
 }

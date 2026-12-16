@@ -4009,6 +4009,33 @@ func requireRootUnion(t *testing.T, params *schemas.ToolFunctionParameters, kept
 	require.Equal(t, []string{"kind"}, params.Required)
 }
 
+// rawRootUnionParams is rootUnionParams as raw parameters, with the bytes they hold.
+func rawRootUnionParams(t *testing.T) (*schemas.ToolFunctionParameters, []byte) {
+	t.Helper()
+	data, err := schemas.Marshal(rootUnionParams(t))
+	require.NoError(t, err)
+	params, err := schemas.NewRawToolFunctionParameters(data)
+	require.NoError(t, err)
+	return params, data
+}
+
+// requireRawRootUnion is requireRootUnion for raw parameters, checked through the bytes they
+// marshal to: a kept union stays raw and byte for byte unchanged.
+func requireRawRootUnion(t *testing.T, params *schemas.ToolFunctionParameters, raw []byte, kept bool) {
+	t.Helper()
+	require.NotNil(t, params)
+	data, err := schemas.Marshal(params)
+	require.NoError(t, err)
+	if kept {
+		require.True(t, params.HasRawJSON(), "a kept raw union must stay raw")
+		require.Equal(t, string(raw), string(data))
+		return
+	}
+	require.False(t, gjson.GetBytes(data, "oneOf").Exists(), "the root union must be flattened: %s", data)
+	require.Equal(t, `["kind","region","warehouse"]`, gjson.GetBytes(data, "@this.properties|@keys").Raw, "%s", data)
+	require.Equal(t, `["kind"]`, gjson.GetBytes(data, "required").Raw, "%s", data)
+}
+
 // stubRootSchemaCompositionDatasheet gives gpt-4o-mini a true row and gpt-5.6-luna a false row.
 func stubRootSchemaCompositionDatasheet(t *testing.T) {
 	rows := map[string]bool{"gpt-4o-mini": true, "gpt-5.6-luna": false}
@@ -4074,6 +4101,24 @@ func TestToOpenAIChatRequest_RootSchemaComposition(t *testing.T) {
 		result = ToOpenAIChatRequest(ctx, chatReq(schemas.OpenAI, "gpt-4o-mini", rootUnionParams(t)))
 		requireRootUnion(t, result.ChatParameters.Tools[0].Function.Parameters, false)
 	})
+
+	for _, tc := range []struct {
+		provider schemas.ModelProvider
+		model    string
+		kept     bool
+	}{
+		{schemas.OpenAI, "gpt-4o-mini", false},
+		{schemas.Azure, "gpt-5.4-mini", false},
+		{schemas.Bedrock, "us.openai.gpt-5.6-luna", true},
+	} {
+		t.Run("raw parameters/"+string(tc.provider)+"/"+tc.model, func(t *testing.T) {
+			params, raw := rawRootUnionParams(t)
+			result := ToOpenAIChatRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), chatReq(tc.provider, tc.model, params))
+			require.NotNil(t, result)
+			requireRawRootUnion(t, result.ChatParameters.Tools[0].Function.Parameters, raw, tc.kept)
+			require.True(t, params.HasRawJSON(), "the caller's schema must not be changed")
+		})
+	}
 
 	t.Run("schema without a root union is unchanged", func(t *testing.T) {
 		params := &schemas.ToolFunctionParameters{Type: "object", Properties: schemas.NewOrderedMapFromPairs(schemas.KV("q", map[string]any{"type": "string"}))}
@@ -4178,4 +4223,103 @@ func TestOpenRouterReasoningDetails_HoistedToolImages(t *testing.T) {
 		}
 		require.True(t, assistantFound, "expected at least one assistant message in the output")
 	})
+}
+
+func TestOpenAIConverters_PreserveRawToolParameters(t *testing.T) {
+	ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "empty schema",
+			raw:  `{ }`,
+		},
+		{
+			name: "populated schema",
+			raw:  `{"x-provider-key":{"enabled":true},"type":"object"}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			params, err := schemas.NewRawToolFunctionParameters([]byte(tt.raw))
+			if err != nil {
+				t.Fatalf("create raw tool parameters: %v", err)
+			}
+
+			t.Run("chat completions", func(t *testing.T) {
+				result := ToOpenAIChatRequest(ctx, &schemas.BifrostChatRequest{
+					Provider: schemas.OpenAI,
+					Model:    "gpt-4o",
+					Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser}},
+					Params: &schemas.ChatParameters{Tools: []schemas.ChatTool{{
+						Type: schemas.ChatToolTypeFunction,
+						Function: &schemas.ChatToolFunction{
+							Name:       "test_tool",
+							Parameters: params,
+						},
+					}}},
+				})
+				if result == nil {
+					t.Fatal("expected OpenAI chat request")
+				}
+				assertRawToolParameters(t, result.Tools[0].Function.Parameters, tt.raw)
+			})
+
+			t.Run("responses", func(t *testing.T) {
+				result := ToOpenAIResponsesRequest(nil, &schemas.BifrostResponsesRequest{
+					Provider: schemas.OpenAI,
+					Model:    "gpt-4o",
+					Input: []schemas.ResponsesMessage{{
+						Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+					}},
+					Params: &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{{
+						Type: schemas.ResponsesToolTypeFunction,
+						Name: schemas.Ptr("test_tool"),
+						ResponsesToolFunction: &schemas.ResponsesToolFunction{
+							Parameters: params,
+						},
+					}}},
+				})
+				if result == nil {
+					t.Fatal("expected OpenAI responses request")
+				}
+				assertRawToolParameters(t, result.Tools[0].ResponsesToolFunction.Parameters, tt.raw)
+			})
+		})
+	}
+}
+
+func assertRawToolParameters(t *testing.T, params *schemas.ToolFunctionParameters, want string) {
+	t.Helper()
+	if params == nil || !params.HasRawJSON() {
+		t.Fatal("expected raw-backed tool parameters")
+	}
+
+	raw, err := params.MarshalJSON()
+	if err != nil {
+		t.Fatalf("marshal raw tool parameters: %v", err)
+	}
+	if string(raw) != want {
+		t.Fatalf("unexpected raw tool parameters:\n got: %s\nwant: %s", raw, want)
+	}
+
+	// The tinygo/wasm encoder compacts what MarshalJSON returns ({ } becomes {}), so the
+	// wrapper's output is compared with the expected schema encoded the same way.
+	expectedParams, err := schemas.NewRawToolFunctionParameters([]byte(want))
+	if err != nil {
+		t.Fatalf("create expected tool parameters: %v", err)
+	}
+	expected, err := schemas.Marshal(expectedParams)
+	if err != nil {
+		t.Fatalf("marshal expected tool parameters: %v", err)
+	}
+	marshaled, err := schemas.Marshal(params)
+	if err != nil {
+		t.Fatalf("marshal tool parameters: %v", err)
+	}
+	if string(marshaled) != string(expected) {
+		t.Fatalf("unexpected tool parameters:\n got: %s\nwant: %s", marshaled, expected)
+	}
 }
