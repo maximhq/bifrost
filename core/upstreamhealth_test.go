@@ -1368,3 +1368,50 @@ func TestUpstreamHealthStreamModelRefusalThroughKeyAliasUsesTargetCatalog(t *tes
 		}
 	}
 }
+
+// A passthrough request returns the upstream's answer with no error whatever its status. A 429
+// relayed on the shared pool must be recorded as the refusal it is, with the upstream's hint,
+// not as a success that clears the pair; a 2xx answer then clears it.
+func TestUpstreamHealthPassthroughRecordsRelayedRefusal(t *testing.T) {
+	var refuse atomic.Bool
+	refuse.Store(true)
+	account := newUpstreamHealthTestAccount(t, 0, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if refuse.Load() {
+			w.Header().Set("Retry-After", "20")
+			w.WriteHeader(http.StatusTooManyRequests)
+			fmt.Fprint(w, `{"error":{"message":"Rate limit reached","type":"rate_limit_error","code":"rate_limit_exceeded"}}`)
+			return
+		}
+		fmt.Fprint(w, `{"id":"c1","object":"chat.completion","choices":[]}`)
+	})
+	// One key: the relayed refusal is the whole pool's.
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 100}})
+	client := newStreamTestClient(t, account)
+	send := func() *schemas.BifrostPassthroughResponse {
+		t.Helper()
+		ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second))
+		resp, bifrostErr := client.Passthrough(ctx, schemas.OpenAI, &schemas.BifrostPassthroughRequest{
+			Model: "gpt-4o-mini", Method: http.MethodPost, Path: "/v1/chat/completions",
+			Body: []byte(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}`), SafeHeaders: map[string]string{},
+		})
+		if bifrostErr != nil {
+			t.Fatalf("expected the upstream answer relayed, got %+v", bifrostErr)
+		}
+		return resp
+	}
+	if resp := send(); resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected the caller to get the upstream 429, got %d", resp.StatusCode)
+	}
+	h := findUpstreamHealth(t, client.UpstreamHealthSnapshot(time.Now(), nil), schemas.OpenAI, "gpt-4o-mini")
+	if h.Available || h.FailureClass != schemas.FailureClassRateLimit || h.RetryAfterMs <= 0 || h.RetryAfterMs > 20_000 || h.LastSuccessAt != nil {
+		t.Fatalf("expected the relayed 429 to cool the pair down by its hint, got %+v", h)
+	}
+	refuse.Store(false)
+	if resp := send(); resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected a 200 passthrough answer, got %d", resp.StatusCode)
+	}
+	if h := findUpstreamHealth(t, client.UpstreamHealthSnapshot(time.Now(), nil), schemas.OpenAI, "gpt-4o-mini"); !h.Available || h.LastSuccessAt == nil {
+		t.Fatalf("expected the 2xx passthrough answer to clear the pair, got %+v", h)
+	}
+}

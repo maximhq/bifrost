@@ -9001,9 +9001,15 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 
 		// Record what this provider's attempt chain says about the provider serving the model:
 		// a refusal that survived the key walk puts the pair in cooldown, a success clears it.
-		// A stream that started is recorded when it ends, by its postHookRunner.
+		// A stream that started is recorded when it ends, by its postHookRunner. A passthrough
+		// answer carries the upstream's own status with no error, so a refusal it relays is
+		// recorded as the failure it is.
 		if recordHealth && (bifrostError != nil || !IsStreamRequestType(req.RequestType)) {
-			bifrost.recordUpstreamOutcome(req.Context, provider.GetProviderKey(), model, bifrostError, poolSize, aliasTargets)
+			outcome := bifrostError
+			if outcome == nil && req.RequestType == schemas.PassthroughRequest && result != nil {
+				outcome = passthroughUpstreamFailure(result.PassthroughResponse)
+			}
+			bifrost.recordUpstreamOutcome(req.Context, provider.GetProviderKey(), model, outcome, poolSize, aliasTargets)
 		}
 
 		// For streaming with an error, route release through the LAST attempt's

@@ -339,6 +339,24 @@ const server = http.createServer((req, res) => {
 		// The model's behaviour picks the response, so only an own entry may be looked up: "constructor" or
 		// "toString" must be an unknown model, not an inherited function.
 		const name = model.split("~")[0];
+		// upstream-stream-model-refusal answers a streamed chat or Responses request with content and then a
+		// model_not_found error event: an upstream that refuses the model after its stream reached the client.
+		if (name === "upstream-stream-model-refusal" && parsed.stream === true) {
+			const refusal = { message: "The model does not exist or you do not have access to it.", type: "invalid_request_error", code: "model_not_found" };
+			res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+			const sse = (event, data) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+			if (path === "/v1/responses") {
+				const item = { id: "msg_fixture_refusal", type: "message", role: "assistant", status: "in_progress", content: [] };
+				return res.end([
+					sse("response.created", { type: "response.created", sequence_number: 0, response: { id: "resp_fixture_refusal", object: "response", created_at: 1, status: "in_progress", model, output: [] } }),
+					sse("response.output_item.added", { type: "response.output_item.added", sequence_number: 1, output_index: 0, item }),
+					sse("response.output_text.delta", { type: "response.output_text.delta", sequence_number: 2, item_id: item.id, output_index: 0, content_index: 0, delta: "he" }),
+					sse("error", { type: "error", sequence_number: 3, error: refusal }),
+				].join(""));
+			}
+			const chunk = { id: "chatcmpl-fixture-refusal", object: "chat.completion.chunk", created: 1, model, choices: [{ index: 0, delta: { role: "assistant", content: "he" }, finish_reason: null }] };
+			return res.end(`data: ${JSON.stringify(chunk)}\n\ndata: ${JSON.stringify({ error: refusal })}\n\n`);
+		}
 		if (path === "/v1/responses") {
 			// A Responses request whose model names an error behaviour gets that error; any other model gets the
 			// fixed reasoning response below.

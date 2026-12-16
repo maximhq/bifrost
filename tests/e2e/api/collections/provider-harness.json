@@ -380003,7 +380003,7 @@
     },
     {
       "name": "595. Virtual key quota reports upstream health (vk-quota-upstream-health)",
-      "description": "GET /api/governance/virtual-keys/quota adds upstream_health (per provider/model pairs the key can reach that the gateway has recently seen fail upstream) and upstream_health_window_seconds (300). The first case is the control: on a gateway that has seen no failure the list may be empty, and each entry it does carry must agree with itself (available is false exactly while cooling down, and a cooling-down pair reports 0 remaining and a cooldown_until). The second case needs the provider error fixture (providerErrorFixture=1 and providerErrorFixtureUrl, as folder 185): it creates a run-scoped OpenAI-backed provider whose only key the fixture answers with a 429 (Retry-After: 7) and a virtual key on it, sends one chat through the key so its shared pool is refused, then requires that pair in the key's quota as cooling_down, unavailable, at 0 remaining, with a rate_limit class and a cooldown of at most 7 seconds, and removes what it created. The next case repeats it on a keyless provider with no provider keys and a virtual key whose key_ids is empty: a keyless provider has no keys to narrow, so the restriction must not stop the 429 being recorded, and the pair must again be reported cooling_down. The case after it, also fixture-backed, runs a Gemini-backed provider whose stream sends content and then ends with no finish reason (upstream-gemini-eof), and requires its pair degraded, still available, with one transient failure. The last gives a custom OpenAI-backed provider two models the fixture refuses with 404 model_not_found, one of them known only through a datasheet capability override on the custom provider itself, and requires only that one tracked (model_access, cooling down); a third model is a key alias whose target carries the override, and its refusal must be tracked under the alias name. A sixth case gives the provider two keys, only the first aliasing the model (weights 1 and 0, so the chain ends on the key without the alias); the refused pool must still be tracked under the alias name, cooling down.",
+      "description": "GET /api/governance/virtual-keys/quota adds upstream_health (per provider/model pairs the key can reach that the gateway has recently seen fail upstream) and upstream_health_window_seconds (300). The first case is the control: on a gateway that has seen no failure the list may be empty, and each entry it does carry must agree with itself (available is false exactly while cooling down, and a cooling-down pair reports 0 remaining and a cooldown_until). The second case needs the provider error fixture (providerErrorFixture=1 and providerErrorFixtureUrl, as folder 185): it creates a run-scoped OpenAI-backed provider whose only key the fixture answers with a 429 (Retry-After: 7) and a virtual key on it, sends one chat through the key so its shared pool is refused, then requires that pair in the key's quota as cooling_down, unavailable, at 0 remaining, with a rate_limit class and a cooldown of at most 7 seconds, and removes what it created. The next case repeats it on a keyless provider with no provider keys and a virtual key whose key_ids is empty: a keyless provider has no keys to narrow, so the restriction must not stop the 429 being recorded, and the pair must again be reported cooling_down. The case after it, also fixture-backed, runs a Gemini-backed provider whose stream sends content and then ends with no finish reason (upstream-gemini-eof), and requires its pair degraded, still available, with one transient failure. The last gives a custom OpenAI-backed provider two models the fixture refuses with 404 model_not_found, one of them known only through a datasheet capability override on the custom provider itself, and requires only that one tracked (model_access, cooling down); a third model is a key alias whose target carries the override, and its refusal must be tracked under the alias name. A sixth case gives the provider two keys, only the first aliasing the model (weights 1 and 0, so the chain ends on the key without the alias); the refused pool must still be tracked under the alias name, cooling down. A seventh streams chat and Responses requests through key aliases to a fixture model that sends content and then a model_not_found error: an alias whose target carries an override must read degraded (no cooldown), one whose target no catalog knows is not tracked.",
       "item": [
         {
           "name": "openai GET /api/governance/virtual-keys/quota x-bf-vk upstream_health fields - vk-quota-upstream-health",
@@ -380649,6 +380649,154 @@
               {
                 "key": "x-bf-vk",
                 "value": "{{vkqhMixVK}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/virtual-keys/quota",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys",
+                "quota"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai a stream that fails with a model refusal through a key alias reports the alias degraded - vk-quota-upstream-health",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); return; }",
+                  "// A run-scoped OpenAI-backed provider on the provider error fixture with one key. Its aliases send three names to",
+                  "// upstream-stream-model-refusal targets, which stream content and then a model_not_found error. Two targets carry a",
+                  "// datasheet override on the provider (the base openai catalog knows neither), one does not. A chat stream and a",
+                  "// Responses stream go through the two known targets, and a chat stream through the unknown one. The stream reached",
+                  "// its client before the refusal, so a known target's alias must read degraded (no cooldown), and the unknown one is",
+                  "// not tracked; no target gets its own entry.",
+                  "var BASE = pm.variables.get('baseUrl');",
+                  "var FX = pm.variables.get('providerErrorFixtureUrl') || 'http://127.0.0.1:8791';",
+                  "var PREFIX = 'harness-vkqh-';",
+                  "function call(method, path, body, headers, cb) {",
+                  "  var h = { 'Content-Type': 'application/json' };",
+                  "  for (var k in (headers || {})) { h[k] = headers[k]; }",
+                  "  var req = { url: BASE + path, method: method, header: h };",
+                  "  if (body !== null) { req.body = { mode: 'raw', raw: JSON.stringify(body) }; }",
+                  "  pm.sendRequest(req, function (err, res) {",
+                  "    if (err) { pm.test(method + ' ' + path + ' reached the gateway', function () { pm.expect.fail(String(err)); }); return cb(null, null); }",
+                  "    cb(res, null);",
+                  "  });",
+                  "}",
+                  "function expectOk(label, res) {",
+                  "  pm.test(label, function () { pm.expect(res && res.code, 'unexpected status: ' + (res ? res.text() : 'no response')).to.eql(200); });",
+                  "  return !!(res && res.code === 200);",
+                  "}",
+                  "var run = 'str-' + Date.now();",
+                  "var state = {",
+                  "  provider: PREFIX + 'openai-' + run, chat: PREFIX + 'chat-' + run, responses: PREFIX + 'resp-' + run, unknown: PREFIX + 'unknown-' + run,",
+                  "  chatTarget: 'upstream-stream-model-refusal~c-' + run, responsesTarget: 'upstream-stream-model-refusal~r-' + run, unknownTarget: 'upstream-stream-model-refusal~u-' + run,",
+                  "  vk: null, overrides: []",
+                  "};",
+                  "pm.collectionVariables.set('vkqhStreamState', JSON.stringify(state));",
+                  "pm.collectionVariables.set('vkqhStreamVK', '');",
+                  "function save() { pm.collectionVariables.set('vkqhStreamState', JSON.stringify(state)); }",
+                  "var aliases = {}; aliases[state.chat] = state.chatTarget; aliases[state.responses] = state.responsesTarget; aliases[state.unknown] = state.unknownTarget;",
+                  "function override(model, cb) {",
+                  "  call('PUT', '/api/models/datasheet/overrides', { provider: state.provider, model: model, mode: 'chat', params_patch: { supports_function_calling: true } }, null, function (r) {",
+                  "    if (!expectOk('setup: saved a capability override for ' + model, r)) { return; }",
+                  "    var j = null; try { j = r.json(); } catch (e) { j = null; }",
+                  "    var id = ((j || {}).override || {}).id; if (id) { state.overrides.push(id); save(); }",
+                  "    cb();",
+                  "  });",
+                  "}",
+                  "function stream(path, body, label, cb) {",
+                  "  call('POST', path, body, { 'x-bf-vk': state.vk.value }, function (r) {",
+                  "    pm.test('setup: the ' + label + ' stream started and ended with the upstream refusal', function () {",
+                  "      pm.expect(r && r.code, r ? r.text() : 'no response').to.eql(200);",
+                  "      pm.expect(r.text(), r.text()).to.include('model_not_found');",
+                  "    });",
+                  "    cb();",
+                  "  });",
+                  "}",
+                  "call('POST', '/api/providers', { provider: state.provider, custom_provider_config: { base_provider_type: 'openai', is_key_less: false }, network_config: { base_url: FX, max_retries: 0, default_request_timeout_in_seconds: 30 } }, null, function (r1) {",
+                  "  if (!expectOk('setup: created the fixture provider', r1)) { return; }",
+                  "  call('POST', '/api/providers/' + encodeURIComponent(state.provider) + '/keys', { name: state.provider + '-k1', value: 'test-key', models: [state.chat, state.responses, state.unknown], aliases: aliases, weight: 1 }, null, function (r2) {",
+                  "    if (!expectOk('setup: created the fixture key', r2)) { return; }",
+                  "    override(state.chatTarget, function () { override(state.responsesTarget, function () {",
+                  "      call('POST', '/api/governance/virtual-keys', { name: PREFIX + 'vk-' + run, provider_configs: [{ provider: state.provider, allowed_models: ['*'], key_ids: ['*'] }] }, null, function (r4) {",
+                  "        if (!expectOk('setup: created the virtual key', r4)) { return; }",
+                  "        var j4 = null; try { j4 = r4.json(); } catch (e) { j4 = null; }",
+                  "        var vk = (j4 || {}).virtual_key || {};",
+                  "        state.vk = { id: vk.id, value: (vk.value && typeof vk.value === 'object') ? vk.value.value : vk.value };",
+                  "        save();",
+                  "        pm.collectionVariables.set('vkqhStreamVK', state.vk.value || '');",
+                  "        stream('/v1/chat/completions', { model: state.chat, messages: [{ role: 'user', content: 'hi' }], stream: true }, 'chat', function () {",
+                  "          stream('/v1/responses', { model: state.responses, input: 'hi', stream: true }, 'Responses', function () {",
+                  "            stream('/v1/chat/completions', { model: state.unknown, messages: [{ role: 'user', content: 'hi' }], stream: true }, 'unknown-target chat', function () {});",
+                  "          });",
+                  "        });",
+                  "      });",
+                  "    }); });",
+                  "  });",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var state = JSON.parse(pm.collectionVariables.get('vkqhStreamState') || '{}');",
+                  "var j = null; try { j = pm.response.json(); } catch (e) { j = null; }",
+                  "pm.test('vk quota upstream health: quota route answers for the virtual key', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.eql(200);",
+                  "});",
+                  "var health = ((j || {}).upstream_health) || [];",
+                  "var pick = function (model) { return health.filter(function (e) { return e.provider === state.provider && e.model === model; })[0]; };",
+                  "[['chat', state.chat], ['Responses', state.responses]].forEach(function (c) {",
+                  "  pm.test('vk quota upstream health: a ' + c[0] + ' stream refused through a key alias with a known target reads degraded under the alias', function () {",
+                  "    var entry = pick(c[1]);",
+                  "    pm.expect(entry, 'no entry for ' + state.provider + '/' + c[1] + ': ' + pm.response.text()).to.be.an('object');",
+                  "    pm.expect(entry.failure_class, JSON.stringify(entry)).to.eql('model_access');",
+                  "    pm.expect(entry.status, JSON.stringify(entry)).to.eql('degraded');",
+                  "    pm.expect(entry.available, JSON.stringify(entry)).to.eql(true);",
+                  "    pm.expect(entry.cooldown_until == null, JSON.stringify(entry)).to.eql(true);",
+                  "  });",
+                  "});",
+                  "pm.test('vk quota upstream health: a stream refused through an alias whose target no catalog knows is not tracked, nor is any target', function () {",
+                  "  pm.expect(pick(state.unknown), pm.response.text()).to.eql(undefined);",
+                  "  [state.chatTarget, state.responsesTarget, state.unknownTarget].forEach(function (m) { pm.expect(pick(m), pm.response.text()).to.eql(undefined); });",
+                  "});",
+                  "// Cleanup: the overrides, the virtual key, then the provider.",
+                  "var paths = [];",
+                  "(state.overrides || []).forEach(function (id) { paths.push('/api/models/datasheet/overrides/' + id); });",
+                  "if (state.vk && state.vk.id) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
+                  "if (state.provider) { paths.push('/api/providers/' + encodeURIComponent(state.provider)); }",
+                  "(function next() {",
+                  "  if (!paths.length) { return; }",
+                  "  var p = paths.shift();",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + p, method: 'DELETE' }, function (err, res) {",
+                  "    pm.test('cleanup: ' + p.split('/').slice(0, 4).join('/') + ' removed', function () { pm.expect([200, 204, 404], err ? String(err) : res.text()).to.include(res && res.code); });",
+                  "    next();",
+                  "  });",
+                  "})();"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkqhStreamVK}}"
               }
             ],
             "url": {

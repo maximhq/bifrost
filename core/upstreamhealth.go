@@ -1,6 +1,7 @@
 package bifrost
 
 import (
+	"encoding/json"
 	"slices"
 	"sort"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -705,4 +707,34 @@ func (bifrost *Bifrost) recordUpstreamStreamEnd(provider schemas.ModelProvider, 
 	bifrost.upstreamHealth.recordFailureWith(provider, model, []string{served}, ClassifyFailure(err), err.StatusCode, cooldownEnd, now, &gen, func(consecutive int) (time.Duration, bool) {
 		return upstreamCooldown(ClassifyFailure(err), 0, consecutive)
 	})
+}
+
+// passthroughUpstreamFailure is the failure a passthrough answer relays, nil for a success. A
+// passthrough request returns the upstream's answer whatever its status, with no error, so a
+// non-2xx answer is turned into the error a typed route would have returned for it: the status,
+// the OpenAI-style error object when the body has one, and the Retry-After hint.
+func passthroughUpstreamFailure(resp *schemas.BifrostPassthroughResponse) *schemas.BifrostError {
+	if resp == nil || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
+		return nil
+	}
+	status := resp.StatusCode
+	failure := &schemas.BifrostError{StatusCode: &status, Error: &schemas.ErrorField{}}
+	var body struct {
+		Error *struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+			Code    any    `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(resp.Body, &body) == nil && body.Error != nil {
+		failure.Error.Message = body.Error.Message
+		if body.Error.Type != "" {
+			failure.Error.Type = schemas.Ptr(body.Error.Type)
+		}
+		if code, ok := body.Error.Code.(string); ok && code != "" {
+			failure.Error.Code = schemas.Ptr(code)
+		}
+	}
+	providerUtils.ApplyRetryAfterHeaders(failure, resp.Headers)
+	return failure
 }

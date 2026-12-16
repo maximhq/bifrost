@@ -1175,7 +1175,8 @@ VirtualKeyQuotaResponse:
         pool prefers that location's keys). A keyless provider has no keys to pin or name, so neither a
         key pin by ID or name nor a key restriction on it (an empty `key_ids`) stops its requests
         being recorded. A streamed request that fails before its stream starts (a 429 on the first
-        answer) is recorded when the request fails, like a non-streamed one; a stream that started
+        answer) is recorded when the request fails, like a non-streamed one, and a passthrough answer
+        with a non-2xx status is recorded as the failure it relays; a stream that started
         is recorded when it ends, unless the client cancelled it: a cancelled stream that ends
         without an upstream error neither counts as a failure nor clears an existing cooldown, while
         an upstream error in its final chunk is recorded as a failure. A refusal saying the model does not
