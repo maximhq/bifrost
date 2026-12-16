@@ -2081,6 +2081,25 @@ func TestExecuteTool_UnsafeToolRetriesAnUnsentRequest(t *testing.T) {
 	}
 }
 
+// TestExecuteTool_UnsafeToolLaterRoundCredentialFailureSaysItMayHaveRun: a later round's
+// retryable credential failure is not sent again from the first round, which the upstream
+// already ran, so an unannotated tool's error says the tool may have run.
+func TestExecuteTool_UnsafeToolLaterRoundCredentialFailureSaysItMayHaveRun(t *testing.T) {
+	later := &laterRoundError{err: utils.NewAWSSigV4CredentialError(context.Background(), "us-east-1",
+		&smithyhttp.RequestSendError{Err: errors.New("connection refused")})}
+	state, stateDiscovery, toolName := newAuthRetryClientState("testclient", "dotool", nil, nil)
+	ft := &fakeCallToolTransport{callErrs: []error{later}}
+	conn := client.NewClient(ft, client.WithSession())
+	cm := &authRetryClientManager{state: state, stateDiscovery: stateDiscovery, acquireConn: conn}
+	tm := newAuthRetryToolsManager(cm, &authRetryCredStore{requiresPerCall: true})
+
+	_, err := tm.ExecuteTool(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), newAuthRetryToolCallRequest(toolName), conn, state.ExecutionConfig)
+
+	require.Error(t, err)
+	assert.Equal(t, 1, ft.CallCount(), "the call is not started over")
+	assert.Contains(t, err.Error(), "the tool may have run")
+}
+
 // TestIsTransientToolCallError_AWSSigV4CredentialFailure: a tool call whose aws_sigv4
 // credential fetch failed never left Bifrost, so the signer's typed decision rules: a
 // fetch a later attempt can get past is retried (and the call then goes through), while a

@@ -15,6 +15,7 @@ import (
 	"github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/maximhq/bifrost/core/mcp/credstore"
+	"github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -1023,7 +1024,11 @@ func (m *ToolsManager) executeToolInternal(
 	if callErr != nil {
 		// The upstream may have run the tool before the failure, and Bifrost did not send it
 		// again: say so, so the caller does not read the failure as nothing having happened.
-		if !replaySafe && isTransientToolCallError(callErr) && !isUnsentToolCallError(callErr) {
+		// A later round's credential failure counts too: nothing of that round was sent, but the
+		// upstream ran the first.
+		_, laterRound := errors.AsType[*laterRoundError](callErr)
+		mayHaveRun := isTransientToolCallError(callErr) || (laterRound && utils.IsRetryableAWSSigV4CredentialError(callErr))
+		if !replaySafe && mayHaveRun && !isUnsentToolCallError(callErr) {
 			callErr = fmt.Errorf("%w (the tool may have run; it was not retried because it is not annotated read-only or idempotent)", callErr)
 		}
 		// Set by the recovery below when it gave up because the tool budget ran
