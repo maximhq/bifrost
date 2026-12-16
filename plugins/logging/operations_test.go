@@ -6979,6 +6979,34 @@ func BenchmarkRelayLogHooks(b *testing.B) {
 	b.Run("ContentOff", func(b *testing.B) { run(b, boolPtr(true), reply) })
 }
 
+// BenchmarkLLMLogPreHook measures PreLLMHook for a chat request, the hook
+// that copies the row's provider and model out of the decoded request, with
+// content logging on and off. The pending entry it stores is removed each
+// iteration, so the map stays at one entry.
+func BenchmarkLLMLogPreHook(b *testing.B) {
+	run := func(b *testing.B, disableContent *bool) {
+		plugin := policyTestPlugin(b, disableContent, nil, true)
+		text := "what is the capital of France?"
+		req := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{
+			Provider: schemas.OpenAI, Model: "gpt-4o-mini",
+			Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &text}}},
+			Params: &schemas.ChatParameters{},
+		}}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			ctx := policyCtx(false, nil)
+			ctx.SetValue(schemas.BifrostContextKeyRequestID, "bench-llm")
+			if _, _, err := plugin.PreLLMHook(ctx, req); err != nil {
+				b.Fatal(err)
+			}
+			plugin.pendingLogsEntries.Delete("bench-llm")
+		}
+	}
+	b.Run("ContentOn", func(b *testing.B) { run(b, nil) })
+	b.Run("ContentOff", func(b *testing.B) { run(b, boolPtr(true)) })
+}
+
 func TestRelayLogQueryRedaction(t *testing.T) {
 	got := redactQuery("q=private-search&api_key=sk-123&access_token=tok&page=2&Signature=abc&X-Amz-Credential=akid&pwd=hunter2&flag")
 	require.NotContains(t, got, "akid", "the AWS presign parameters job validation refuses are masked too")

@@ -131,7 +131,9 @@ func toolCallNames(toolCalls []schemas.ChatAssistantMessageToolCall) []string {
 			continue
 		}
 		seen[name] = struct{}{}
-		names = append(names, name)
+		// A copy: the name points into the decoded response, which a queued
+		// row must not keep alive (it is kept with content logging off).
+		names = append(names, strings.Clone(name))
 	}
 	if len(names) == 0 {
 		return nil

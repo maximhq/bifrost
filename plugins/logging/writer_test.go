@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 	"weak"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
@@ -4959,6 +4960,192 @@ func TestHeldRowIsRechargedAfterItsFirstVerdict(t *testing.T) {
 	}
 	if want := int64(chargeOf(&writeQueueEntry{log: row})); p.chargedBytes.Load() != want {
 		t.Fatalf("charged %d bytes while the second verdict is pending, want %d", p.chargedBytes.Load(), want)
+	}
+}
+
+// decodedChatRequest decodes a chat body the way the HTTP handler does (the
+// model and the messages in passes of their own, with the handlers' decoder)
+// and returns the request the hooks see. Strings it holds may point into the
+// decoder's copies of body.
+func decodedChatRequest(t *testing.T, body []byte) *schemas.BifrostRequest {
+	t.Helper()
+	var head struct {
+		Model string `json:"model"`
+	}
+	if err := sonic.Unmarshal(body, &head); err != nil {
+		t.Fatalf("decode model: %v", err)
+	}
+	var messages struct {
+		Messages []schemas.ChatMessage `json:"messages"`
+	}
+	if err := sonic.Unmarshal(body, &messages); err != nil {
+		t.Fatalf("decode messages: %v", err)
+	}
+	provider, model := schemas.ParseModelString(head.Model, "")
+	return &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{
+		Provider: provider, Model: model, Input: messages.Messages, Params: &schemas.ChatParameters{},
+	}}
+}
+
+// handlerResponsesRequest is decoded the way the HTTP handler decodes a
+// Responses request: the parameters embedded by value next to the input and
+// the routing fields, each filled by its own decode pass over the body.
+type handlerResponsesRequest struct {
+	Input []schemas.ResponsesMessage `json:"input"`
+	Model string                     `json:"model"`
+	schemas.ResponsesParameters
+}
+
+// decodedResponsesRequest decodes body as the handler does and returns the
+// Bifrost request, whose parameters point into the decoded struct.
+func decodedResponsesRequest(t *testing.T, body []byte) *schemas.BifrostRequest {
+	t.Helper()
+	req := &handlerResponsesRequest{}
+	var input struct {
+		Input []schemas.ResponsesMessage `json:"input"`
+	}
+	var head struct {
+		Model string `json:"model"`
+	}
+	for _, target := range []any{&input, &head, &req.ResponsesParameters} {
+		if err := sonic.Unmarshal(body, target); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+	}
+	req.Input, req.Model = input.Input, head.Model
+	req.ResponsesParameters.ExtraParams = map[string]any{}
+	provider, model := schemas.ParseModelString(req.Model, "")
+	return &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{
+		Provider: provider, Model: model, Input: req.Input, Params: &req.ResponsesParameters,
+	}}
+}
+
+// TestResponsesRowsDecodedLikeTheHandlerStayWithinTheirCharge: a Responses
+// row with content, built from a request decoded as the handler decodes it
+// (parameters embedded by value in the decoded struct), keeps no more heap
+// than 1.5 times its charge: the row keeps a copy of the parameters, not a
+// pointer into the decoded request.
+func TestResponsesRowsDecodedLikeTheHandlerStayWithinTheirCharge(t *testing.T) {
+	const rows, size = 200, 256 << 10
+	p := limitedPlugin(t, newTestStore(t), 1<<30, rows)
+	p.live = livestoretest.WithClientSettings(t, configstore.ClientConfig{})
+	before := retainedHeap()
+	for i := 0; i < rows; i++ {
+		body := []byte(fmt.Sprintf(`{"model":"openai/gpt-4o","input":[{"role":"user","content":"%s"}]}`, strings.Repeat("x", size)))
+		req := decodedResponsesRequest(t, body)
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyRequestID, fmt.Sprintf("decoded-responses-%d", i))
+		if _, _, err := p.PreLLMHook(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		code := 500
+		bifrostErr := &schemas.BifrostError{StatusCode: &code, Error: &schemas.ErrorField{Message: "failed"}, ExtraFields: schemas.BifrostErrorExtraFields{
+			RequestType: schemas.ResponsesRequest, Provider: req.ResponsesRequest.Provider, OriginalModelRequested: req.ResponsesRequest.Model,
+		}}
+		if _, _, err := p.PostLLMHook(ctx, nil, bifrostErr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(p.writeQueue) != rows {
+		t.Fatalf("%d rows queued, want %d", len(p.writeQueue), rows)
+	}
+	heap, charge := int64(retainedHeap())-int64(before), p.chargedBytes.Load()
+	t.Logf("heap/row=%d charge/row=%d heap/charge=%.2f", heap/rows, charge/rows, float64(heap)/float64(charge))
+	if float64(heap) > 1.5*float64(charge) {
+		t.Fatalf("rows retain %d bytes of heap, charged %d: more than 1.5 times the charge", heap, charge)
+	}
+	runtime.KeepAlive(p)
+}
+
+// TestRowsDecodedFromARequestStayWithinTheirCharge: a row built by the hooks
+// from a request body decoded as the handler decodes it, and from a response
+// body decoded as a provider decodes it, keeps no more heap than 1.5 times its
+// charge while queued. With content logging off the row holds only
+// identifiers (model, stop reason, speed, inference geography), and a short
+// identifier must not keep either body alive.
+func TestRowsDecodedFromARequestStayWithinTheirCharge(t *testing.T) {
+	const rows, size = 200, 256 << 10
+	for _, success := range []bool{false, true} {
+		for _, contentOff := range []bool{true, false} {
+			t.Run(fmt.Sprintf("success %v content logging off %v", success, contentOff), func(t *testing.T) {
+				p := limitedPlugin(t, newTestStore(t), 1<<30, rows)
+				p.live = livestoretest.WithClientSettings(t, configstore.ClientConfig{DisableContentLogging: contentOff})
+				before := retainedHeap()
+				for i := 0; i < rows; i++ {
+					requestText := strings.Repeat("x", size)
+					if success {
+						requestText = "hi"
+					}
+					body := []byte(fmt.Sprintf(`{"model":"openai/gpt-4o","messages":[{"role":"user","content":"%s"}]}`, requestText))
+					req := decodedChatRequest(t, body)
+					ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+					ctx.SetValue(schemas.BifrostContextKeyRequestID, fmt.Sprintf("decoded-%v-%v-%d", success, contentOff, i))
+					if _, _, err := p.PreLLMHook(ctx, req); err != nil {
+						t.Fatal(err)
+					}
+					if success {
+						var resp schemas.BifrostChatResponse
+						respBody := []byte(fmt.Sprintf(`{"id":"r","model":"gpt-4o-2024","speed":"fast","inference_geo":"us","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"%s"}}],"usage":{"prompt_tokens":3,"completion_tokens":5,"total_tokens":8}}`, strings.Repeat("y", size)))
+						if err := sonic.Unmarshal(respBody, &resp); err != nil {
+							t.Fatal(err)
+						}
+						resp.ExtraFields.RequestType = schemas.ChatCompletionRequest
+						resp.ExtraFields.Provider = req.ChatRequest.Provider
+						resp.ExtraFields.OriginalModelRequested = req.ChatRequest.Model
+						if _, _, err := p.PostLLMHook(ctx, &schemas.BifrostResponse{ChatResponse: &resp}, nil); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						code := 500
+						bifrostErr := &schemas.BifrostError{StatusCode: &code, Error: &schemas.ErrorField{Message: "failed"}, ExtraFields: schemas.BifrostErrorExtraFields{
+							RequestType: schemas.ChatCompletionRequest, Provider: req.ChatRequest.Provider, OriginalModelRequested: req.ChatRequest.Model,
+						}}
+						if _, _, err := p.PostLLMHook(ctx, nil, bifrostErr); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if len(p.writeQueue) != rows {
+					t.Fatalf("%d rows queued, want %d", len(p.writeQueue), rows)
+				}
+				if success {
+					row := (<-p.writeQueue).log
+					if row.StopReason == nil || *row.StopReason != "stop" || row.Speed == nil || *row.Speed != "fast" || row.InferenceGeo == nil || *row.InferenceGeo != "us" {
+						t.Fatalf("stop reason %v, speed %v, inference geo %v; want the response's", row.StopReason, row.Speed, row.InferenceGeo)
+					}
+					p.writeQueue <- &writeQueueEntry{log: row}
+				}
+				heap, charge := int64(retainedHeap())-int64(before), p.chargedBytes.Load()
+				t.Logf("heap/row=%d charge/row=%d heap/charge=%.2f", heap/rows, charge/rows, float64(heap)/float64(charge))
+				if (contentOff || success) && float64(heap) > 1.5*float64(charge) {
+					t.Fatalf("rows retain %d bytes of heap, charged %d: more than 1.5 times the charge", heap, charge)
+				}
+				runtime.KeepAlive(p)
+			})
+		}
+	}
+}
+
+// TestPreLLMHookCopiesTheProviderAndModel: the provider and model a pending
+// row keeps do not share memory with the request that named them.
+func TestPreLLMHookCopiesTheProviderAndModel(t *testing.T) {
+	p := limitedPlugin(t, newTestStore(t), 1<<30, 4)
+	req := decodedChatRequest(t, []byte(`{"model":"openai/gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, "pre-hook-copy")
+	if _, _, err := p.PreLLMHook(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	value, ok := p.pendingLogsEntries.Load("pre-hook-copy")
+	if !ok {
+		t.Fatal("no pending row")
+	}
+	data := value.(*PendingLogData).InitialData
+	if data.Model != req.ChatRequest.Model || unsafe.StringData(data.Model) == unsafe.StringData(req.ChatRequest.Model) {
+		t.Fatalf("model %q shares the request's memory", data.Model)
+	}
+	if data.Provider != string(req.ChatRequest.Provider) || unsafe.StringData(data.Provider) == unsafe.StringData(string(req.ChatRequest.Provider)) {
+		t.Fatalf("provider %q shares the request's memory", data.Provider)
 	}
 }
 

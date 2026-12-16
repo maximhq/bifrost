@@ -2,6 +2,8 @@ package logging
 
 import (
 	"context"
+	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -41,6 +43,29 @@ func TestMergeLoadBalancerMetadata(t *testing.T) {
 	}
 	if got := mergeLoadBalancerMetadata(nil, ctx); got == nil || got[prefix+"decision"] != "pinned_rerouted" {
 		t.Fatalf("expected a fresh map when metadata was nil, got %#v", got)
+	}
+}
+
+// TestMergeLoadBalancerMetadataSizesTheMapForWhatItKeeps: a map the merge
+// creates is allocated for the keys it keeps, not for every key of the
+// attempt, so a row's metadata holds no slots it is not charged for.
+func TestMergeLoadBalancerMetadataSizesTheMapForWhatItKeeps(t *testing.T) {
+	attempt := make(map[string]string, 4097)
+	for i := 0; i < 4096; i++ {
+		attempt[fmt.Sprintf("other_%d", i)] = "x"
+	}
+	attempt[schemas.LoadBalancerMetadataPrefix+"decision"] = "pinned"
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyLoadBalancerAttempt, attempt)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got := mergeLoadBalancerMetadata(nil, ctx)
+	runtime.ReadMemStats(&after)
+	if len(got) != 1 {
+		t.Fatalf("kept %d keys, want 1", len(got))
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 4<<10 {
+		t.Fatalf("the merge allocated %d bytes for one kept key", allocated)
 	}
 }
 

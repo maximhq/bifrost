@@ -1560,16 +1560,20 @@ func applyApp(entry *logstore.Log, app string) {
 
 // applyModelAlias sets entry.Model to resolvedModel (falling back to requestedModel if empty)
 // and entry.Alias to requestedModel when the two differ (i.e. an alias mapping was applied).
+// The values kept are copied: they can point into a decoded request or response
+// body, which the queued row must not keep alive. The names are compared first,
+// so only what the row keeps is copied.
 func applyModelAlias(entry *logstore.Log, requestedModel, resolvedModel string) {
 	if resolvedModel != "" && resolvedModel != requestedModel {
-		entry.Model = resolvedModel
-		entry.Alias = &requestedModel
+		entry.Model = strings.Clone(resolvedModel)
+		alias := strings.Clone(requestedModel)
+		entry.Alias = &alias
 	} else {
 		// No alias mapping; keep whichever value is non-empty as the model.
 		if resolvedModel != "" {
-			entry.Model = resolvedModel
+			entry.Model = strings.Clone(resolvedModel)
 		} else if requestedModel != "" {
-			entry.Model = requestedModel
+			entry.Model = strings.Clone(requestedModel)
 		}
 		entry.Alias = nil
 	}
@@ -1593,7 +1597,8 @@ func applyResolvedAliasInfo(entry *logstore.Log, resolvedAlias *schemas.Resolved
 }
 
 // applyServedModel records the model the provider named on the response body when
-// it differs from the one the caller addressed.
+// it differs from the one the caller addressed, copied so the row does not keep
+// the decoded response body alive.
 func applyServedModel(entry *logstore.Log, result *schemas.BifrostResponse) {
 	if entry == nil {
 		return
@@ -1601,13 +1606,14 @@ func applyServedModel(entry *logstore.Log, result *schemas.BifrostResponse) {
 	// A passthrough that named no model (an Interactions poll) is recorded under the model or agent
 	// the upstream reports running, so its records can be filtered and priced by it.
 	if entry.Model == "" && result != nil && result.PassthroughResponse != nil && result.PassthroughResponse.ServedModel != "" {
-		entry.Model = result.PassthroughResponse.ServedModel
+		entry.Model = strings.Clone(result.PassthroughResponse.ServedModel)
 		return
 	}
 	served := result.ServedModel()
 	if served == "" || served == entry.Model {
 		return
 	}
+	served = strings.Clone(served)
 	entry.ServedModel = &served
 }
 
@@ -1709,7 +1715,13 @@ func applyOutputFieldsToEntry(
 	}
 	setUpstreamOverheadLatency(entry, upstreamLatency, overheadLatency)
 	if len(attemptTrail) > 0 {
-		entry.AttemptTrailParsed = attemptTrail
+		// A copy, so the fail reason, which can point into a provider error body, is replaced without changing the shared trail.
+		trail := make([]schemas.KeyAttemptRecord, len(attemptTrail))
+		for i, a := range attemptTrail {
+			a.FailReason = ownedString(a.FailReason, nil) // key IDs and names come from configuration
+			trail[i] = a
+		}
+		entry.AttemptTrailParsed = trail
 	}
 }
 
