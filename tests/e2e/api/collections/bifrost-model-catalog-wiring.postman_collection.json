@@ -12675,6 +12675,181 @@
           }
         },
         {
+          "id": "catwiring-vllm-served-names-route-updated-served-name",
+          "name": "route-updated-served-name [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('inference status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!body.choices || body.choices.length === 0) { throw new Error('inference returned no choices'); }",
+                  "  var expectedModel = \"alias-b\";",
+                  "  if (body.model !== expectedModel) { throw new Error('expected response.model ' + expectedModel + ', got ' + body.model); }",
+                  "  var routing = (body.extra_fields || {}).routing_info || {};",
+                  "  var expectedKey = pm.variables.replaceIn(\"catwiring-mc-vllm-served-names-k1-{{run_id}}\");",
+                  "  if (routing.provider !== 'vllm' || routing.key !== expectedKey) { throw new Error('expected vllm key ' + expectedKey + ', got ' + JSON.stringify(routing)); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"route-updated-served-name [vllm-served-names]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"alias-b\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
+          "id": "catwiring-vllm-served-names-reject-previous-served-name",
+          "name": "reject-previous-served-name [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected HTTP 400, got ' + pm.response.code + ': ' + pm.response.text()); }",
+                  "  var error = pm.response.json().error || {};",
+                  "  if ('type' in error) { throw new Error('unexpected error.type: ' + pm.response.text()); }",
+                  "  if (error.message !== 'could not auto resolve a provider for the request, please specify a provider explicitly') { throw new Error('unexpected refusal: ' + pm.response.text()); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"reject-previous-served-name [vllm-served-names]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"alias-a\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
+          "id": "catwiring-vllm-served-names-updated-name-in-inventory",
+          "name": "updated-name-in-inventory [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code !== 200) {",
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"updated-name-in-inventory [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "} else {",
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  var rows = pm.response.json().data;",
+                  "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
+                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var expected = [\"alias-b\"];",
+                  "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"updated-name-in-inventory [vllm-served-names]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"updated-name-in-inventory [vllm-served-names]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/v1/models?provider=vllm&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vllm"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
           "id": "catwiring-vllm-served-names-updated-name-in-catalog",
           "name": "updated-name-in-catalog [vllm-served-names]",
           "event": [
@@ -12818,108 +12993,6 @@
                   "value": "1000"
                 }
               ]
-            }
-          }
-        },
-        {
-          "id": "catwiring-vllm-served-names-route-updated-served-name",
-          "name": "route-updated-served-name [vllm-served-names]",
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
-                  "function assertNow() {",
-                  "  if (pm.response.code !== 200) { throw new Error('inference status ' + pm.response.code + ' body ' + pm.response.text()); }",
-                  "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('inference returned no choices'); }",
-                  "  var used = body.model || '';",
-                  "  if (used.indexOf(\"alias-b\") < 0) { throw new Error('expected resolved model alias-b in response.model=' + used); }",
-                  "  var routing = (body.extra_fields || {}).routing_info || {};",
-                  "  var expectedKey = pm.variables.replaceIn(\"catwiring-mc-vllm-served-names-k1-{{run_id}}\");",
-                  "  if (routing.provider !== 'vllm' || routing.key !== expectedKey) { throw new Error('expected vllm key ' + expectedKey + ', got ' + JSON.stringify(routing)); }",
-                  "}",
-                  "var ok = true, errMsg = '';",
-                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "pm.test(\"route-updated-served-name [vllm-served-names]\", function () { if (!ok) { throw new Error(errMsg); } });",
-                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "url": {
-              "raw": "{{base_url}}/v1/chat/completions",
-              "host": [
-                "{{base_url}}"
-              ],
-              "path": [
-                "v1",
-                "chat",
-                "completions"
-              ]
-            },
-            "body": {
-              "mode": "raw",
-              "raw": "{\"model\":\"alias-b\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":5}"
-            }
-          }
-        },
-        {
-          "id": "catwiring-vllm-served-names-reject-previous-served-name",
-          "name": "reject-previous-served-name [vllm-served-names]",
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
-                  "function assertNow() {",
-                  "  if (pm.response.code !== 400) { throw new Error('expected HTTP 400, got ' + pm.response.code + ': ' + pm.response.text()); }",
-                  "  var error = pm.response.json().error || {};",
-                  "  if ('type' in error) { throw new Error('unexpected error.type: ' + pm.response.text()); }",
-                  "  if (error.message !== 'could not auto resolve a provider for the request, please specify a provider explicitly') { throw new Error('unexpected refusal: ' + pm.response.text()); }",
-                  "}",
-                  "var ok = true, errMsg = '';",
-                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "pm.test(\"reject-previous-served-name [vllm-served-names]\", function () { if (!ok) { throw new Error(errMsg); } });",
-                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "url": {
-              "raw": "{{base_url}}/v1/chat/completions",
-              "host": [
-                "{{base_url}}"
-              ],
-              "path": [
-                "v1",
-                "chat",
-                "completions"
-              ]
-            },
-            "body": {
-              "mode": "raw",
-              "raw": "{\"model\":\"alias-a\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -13130,12 +13203,11 @@
                   "  if (pm.response.code !== 200) { throw new Error('inference status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  if (!body.choices || body.choices.length === 0) { throw new Error('inference returned no choices'); }",
-                  "  var used = body.model || '';",
-                  "  if (used.indexOf(\"alias-b\") < 0) { throw new Error('expected resolved model alias-b in response.model=' + used); }",
+                  "  var expectedModel = \"alias-b\";",
+                  "  if (body.model !== expectedModel) { throw new Error('expected response.model ' + expectedModel + ', got ' + body.model); }",
                   "  var routing = (body.extra_fields || {}).routing_info || {};",
                   "  var expectedKey = pm.variables.replaceIn(\"catwiring-mc-vllm-served-names-k1-{{run_id}}\");",
                   "  if (routing.provider !== 'vllm' || routing.key !== expectedKey) { throw new Error('expected vllm key ' + expectedKey + ', got ' + JSON.stringify(routing)); }",
-                  "  var expectedModel = \"alias-b\";",
                   "  if ((routing.resolved_key_alias || {}).model_id !== expectedModel) { throw new Error('expected resolved model ' + expectedModel + ', got ' + JSON.stringify(routing)); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -13718,12 +13790,11 @@
                   "  if (pm.response.code !== 200) { throw new Error('inference status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  if (!body.choices || body.choices.length === 0) { throw new Error('inference returned no choices'); }",
-                  "  var used = body.model || '';",
-                  "  if (used.indexOf(\"alias-b\") < 0) { throw new Error('expected resolved model alias-b in response.model=' + used); }",
+                  "  var expectedModel = \"alias-b\";",
+                  "  if (body.model !== expectedModel) { throw new Error('expected response.model ' + expectedModel + ', got ' + body.model); }",
                   "  var routing = (body.extra_fields || {}).routing_info || {};",
                   "  var expectedKey = pm.variables.replaceIn(\"catwiring-mc-vllm-served-names-k1-{{run_id}}\");",
                   "  if (routing.provider !== 'vllm' || routing.key !== expectedKey) { throw new Error('expected vllm key ' + expectedKey + ', got ' + JSON.stringify(routing)); }",
-                  "  var expectedModel = \"alias-b\";",
                   "  if ((routing.resolved_key_alias || {}).model_id !== expectedModel) { throw new Error('expected resolved model ' + expectedModel + ', got ' + JSON.stringify(routing)); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -14316,12 +14387,11 @@
                   "  if (pm.response.code !== 200) { throw new Error('inference status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  if (!body.choices || body.choices.length === 0) { throw new Error('inference returned no choices'); }",
-                  "  var used = body.model || '';",
-                  "  if (used.indexOf(\"alias-a\") < 0) { throw new Error('expected resolved model alias-a in response.model=' + used); }",
+                  "  var expectedModel = \"alias-a\";",
+                  "  if (body.model !== expectedModel) { throw new Error('expected response.model ' + expectedModel + ', got ' + body.model); }",
                   "  var routing = (body.extra_fields || {}).routing_info || {};",
                   "  var expectedKey = pm.variables.replaceIn(\"catwiring-mc-vllm-served-names-k1-{{run_id}}\");",
                   "  if (routing.provider !== 'vllm' || routing.key !== expectedKey) { throw new Error('expected vllm key ' + expectedKey + ', got ' + JSON.stringify(routing)); }",
-                  "  var expectedModel = \"alias-a\";",
                   "  if ((routing.resolved_key_alias || {}).model_id !== expectedModel) { throw new Error('expected resolved model ' + expectedModel + ', got ' + JSON.stringify(routing)); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -14375,12 +14445,11 @@
                   "  if (pm.response.code !== 200) { throw new Error('inference status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  if (!body.choices || body.choices.length === 0) { throw new Error('inference returned no choices'); }",
-                  "  var used = body.model || '';",
-                  "  if (used.indexOf(\"alias-b\") < 0) { throw new Error('expected resolved model alias-b in response.model=' + used); }",
+                  "  var expectedModel = \"alias-b\";",
+                  "  if (body.model !== expectedModel) { throw new Error('expected response.model ' + expectedModel + ', got ' + body.model); }",
                   "  var routing = (body.extra_fields || {}).routing_info || {};",
                   "  var expectedKey = pm.variables.replaceIn(\"catwiring-mc-vllm-served-names-k2-{{run_id}}\");",
                   "  if (routing.provider !== 'vllm' || routing.key !== expectedKey) { throw new Error('expected vllm key ' + expectedKey + ', got ' + JSON.stringify(routing)); }",
-                  "  var expectedModel = \"alias-b\";",
                   "  if ((routing.resolved_key_alias || {}).model_id !== expectedModel) { throw new Error('expected resolved model ' + expectedModel + ', got ' + JSON.stringify(routing)); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -14684,6 +14753,80 @@
           }
         },
         {
+          "id": "catwiring-vllm-served-names-both-keys-discovered-in-details",
+          "name": "both-keys-discovered-in-details [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code !== 200) {",
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"both-keys-discovered-in-details [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "} else {",
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  var rows = pm.response.json().models;",
+                  "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
+                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var expected = [\"alias-a\",\"alias-b\"];",
+                  "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"both-keys-discovered-in-details [vllm-served-names]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"both-keys-discovered-in-details [vllm-served-names]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=vllm&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vllm"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
           "id": "catwiring-vllm-served-names-warm-key-a",
           "name": "warm-key-a [vllm-served-names]",
           "event": [
@@ -14890,8 +15033,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('inference status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  if (!body.choices || body.choices.length === 0) { throw new Error('inference returned no choices'); }",
-                  "  var used = body.model || '';",
-                  "  if (used.indexOf(\"alias-a\") < 0) { throw new Error('expected resolved model alias-a in response.model=' + used); }",
+                  "  var expectedModel = \"alias-a\";",
+                  "  if (body.model !== expectedModel) { throw new Error('expected response.model ' + expectedModel + ', got ' + body.model); }",
                   "  var routing = (body.extra_fields || {}).routing_info || {};",
                   "  var expectedKey = pm.variables.replaceIn(\"catwiring-mc-vllm-served-names-k1-{{run_id}}\");",
                   "  if (routing.provider !== 'vllm' || routing.key !== expectedKey) { throw new Error('expected vllm key ' + expectedKey + ', got ' + JSON.stringify(routing)); }",

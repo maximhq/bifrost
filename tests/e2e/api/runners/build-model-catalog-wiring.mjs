@@ -145,11 +145,17 @@ function baseModelsAssertLines(target) {
   ];
 }
 
-function inferenceAssertLines(resolvedModel) {
+function inferenceSuccessLines() {
   return [
     "if (pm.response.code !== 200) { throw new Error('inference status ' + pm.response.code + ' body ' + pm.response.text()); }",
     "var body = pm.response.json();",
     "if (!body.choices || body.choices.length === 0) { throw new Error('inference returned no choices'); }",
+  ];
+}
+
+function inferenceAssertLines(resolvedModel) {
+  return [
+    ...inferenceSuccessLines(),
     "var used = body.model || '';",
     `if (used.indexOf(${JSON.stringify(resolvedModel)}) < 0) { throw new Error('expected resolved model ${resolvedModel} in response.model=' + used); }`,
   ];
@@ -603,14 +609,15 @@ function vllmServedNamesScenario() {
     }, (name) => singleTest(name, assertions, cleanupName), [], headers);
   };
   const servedBy = (keySlot, servedName) => [
-    ...inferenceAssertLines(servedName),
+    ...inferenceSuccessLines(),
+    `var expectedModel = ${JSON.stringify(servedName)};`,
+    "if (body.model !== expectedModel) { throw new Error('expected response.model ' + expectedModel + ', got ' + body.model); }",
     "var routing = (body.extra_fields || {}).routing_info || {};",
     `var expectedKey = pm.variables.replaceIn(${JSON.stringify(keyName(sid, keySlot))});`,
     "if (routing.provider !== 'vllm' || routing.key !== expectedKey) { throw new Error('expected vllm key ' + expectedKey + ', got ' + JSON.stringify(routing)); }",
   ];
   const resolvedKey = (keySlot, servedName) => [
     ...servedBy(keySlot, servedName),
-    `var expectedModel = ${JSON.stringify(servedName)};`,
     "if ((routing.resolved_key_alias || {}).model_id !== expectedModel) { throw new Error('expected resolved model ' + expectedModel + ', got ' + JSON.stringify(routing)); }",
   ];
   const resolved = resolvedKey("k1", "alias-b");
@@ -633,10 +640,12 @@ function vllmServedNamesScenario() {
   const keyPath = ["api", "providers", "vllm", "keys", keyId(sid, "k1")];
   add("change-served-name", "PUT", keyPath, key("alias-b", { models: ["alias-a", "alias-b"] }),
     (name) => mutationTest(name, [200], cleanupName));
-  assertNames("updated-name-in-catalog", ["api", "models"], "models", ["alias-b"]);
-  assertNames("updated-name-in-details", ["api", "models", "details"], "models", ["alias-b"]);
+  // Exercise routing immediately, before any polling can mask stale key state.
   route("route-updated-served-name", "alias-b", servedBy("k1", "alias-b"));
   route("reject-previous-served-name", "alias-a", unresolved);
+  assertNames("updated-name-in-inventory", ["v1", "models"], "data", ["alias-b"]);
+  assertNames("updated-name-in-catalog", ["api", "models"], "models", ["alias-b"]);
+  assertNames("updated-name-in-details", ["api", "models", "details"], "models", ["alias-b"]);
   const aliasKey = key("alias-b", {
     models: ["exact-b", "case-b", "regex-b", "regex:^unlisted-b$", "blocked-b", "wrong-target"],
     blacklisted_models: ["blocked-b"],
@@ -706,6 +715,7 @@ function vllmServedNamesScenario() {
   add("discover-key-a", "PUT", keyPath, key("alias-a", { aliases: {} }),
     (name) => mutationTest(name, [200], cleanupName));
   assertNames("both-keys-discovered-in-catalog", ["api", "models"], "models", ["alias-a", "alias-b"]);
+  assertNames("both-keys-discovered-in-details", ["api", "models", "details"], "models", ["alias-a", "alias-b"]);
   const warmingKey = key("alias-a", { aliases: {} });
   warmingKey.vllm_key_config.url += "/warming";
   add("warm-key-a", "PUT", keyPath, warmingKey, (name) => mutationTest(name, [200], cleanupName));
