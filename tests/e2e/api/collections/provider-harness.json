@@ -232400,7 +232400,7 @@
       "description": "Pins OpenAI's decisions endpoint behind /v1/decisions (PR #8191): openai/gpt-6-luna, gated by the supports_decisions capability, answers the normalized body and the deprecated map form natively, reads image input, and serves as the fallback for an image a Typesafe model rejects. A chat model on the same provider (gpt-4o-mini) answers through emulation once opted in with x-bf-compat: [\"convert_decision_to_responses\"]; folder 184 pins that, and folder 195 pins the opt-in.",
       "item": [
         {
-          "name": "/v1/decisions - structured prompt in existing sorted order - normalized - openai/gpt-6-luna",
+          "name": "/v1/decisions - structured prompt in caller order - normalized - openai/gpt-6-luna",
           "request": {
             "method": "POST",
             "header": [
@@ -232434,12 +232434,12 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('OpenAI receives a existing sorted JSON prompt', function () {",
+                  "pm.test('OpenAI receives compact JSON in caller order', function () {",
                   "  pm.expect(pm.response.code, pm.response.text()).to.eql(200);",
                   "  var wire = (pm.response.json().extra_fields || {}).raw_request;",
                   "  if (typeof wire === 'string') wire = JSON.parse(wire);",
                   "  pm.expect(wire, pm.response.text()).to.be.an('object');",
-                  "  pm.expect(wire.input).to.eql('{\"a\":\"two  spaces\",\"z\":12345}');",
+                  "  pm.expect(wire.input).to.eql('{\"z\":12345,\"a\":\"two  spaces\"}');",
                   "});"
                 ]
               }
@@ -232447,7 +232447,7 @@
           ]
         },
         {
-          "name": "/v1/decisions - structured prompt in existing sorted order - legacy - openai/gpt-6-luna",
+          "name": "/v1/decisions - structured prompt in caller order - legacy - openai/gpt-6-luna",
           "request": {
             "method": "POST",
             "header": [
@@ -232481,12 +232481,12 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('OpenAI receives a existing sorted JSON prompt', function () {",
+                  "pm.test('OpenAI receives compact JSON in caller order', function () {",
                   "  pm.expect(pm.response.code, pm.response.text()).to.eql(200);",
                   "  var wire = (pm.response.json().extra_fields || {}).raw_request;",
                   "  if (typeof wire === 'string') wire = JSON.parse(wire);",
                   "  pm.expect(wire, pm.response.text()).to.be.an('object');",
-                  "  pm.expect(wire.input).to.eql('{\"a\":\"two  spaces\",\"z\":12345}');",
+                  "  pm.expect(wire.input).to.eql('{\"z\":12345,\"a\":\"two  spaces\"}');",
                   "});"
                 ]
               }

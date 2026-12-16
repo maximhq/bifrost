@@ -169,7 +169,7 @@ func decisionToolChoice(ctx *schemas.BifrostContext, provider schemas.ModelProvi
 
 // decisionStateText renders the input into a message body: text verbatim,
 // and messages, a structured input, or null as JSON text. Structured values
-// keep the key order they already have; Go maps are sorted.
+// retain their original key order. Go maps use sorted keys.
 func decisionStateText(input schemas.DecisionInput) (string, error) {
 	var value interface{} = input.Structured
 	switch {

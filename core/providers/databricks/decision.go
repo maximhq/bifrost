@@ -33,19 +33,9 @@ func ToDatabricksDecisionRequest(request *schemas.BifrostDecisionRequest) (*Data
 	if err != nil {
 		return nil, err
 	}
-	state := native.State
-	// ai_decide serializes questions as a map, so their wire order is sorted;
-	// the structured state keeps the caller's key order and JSON number
-	// precision because it is forwarded as it was received.
-	questions := make(map[string]typesafe.TypesafeQuestion, len(native.Questions))
-	for name, question := range native.Questions {
-		questions[name] = typesafe.TypesafeQuestion{
-			Type: question.Type, Instructions: question.Instructions, Criteria: question.Criteria,
-		}
-	}
 	return &DatabricksDecisionRequest{
-		State:       state,
-		Questions:   questions,
+		State:       native.State,
+		Questions:   native.Questions,
 		Options:     &DatabricksDecisionOptions{Version: databricksDecisionVersion},
 		ExtraParams: native.ExtraParams,
 	}, nil

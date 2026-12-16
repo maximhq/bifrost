@@ -104,7 +104,7 @@ func isGeminiDecisionKey(key string) bool {
 }
 
 // toGeminiDecisionInput writes the input as Gemini reads it: text as it is, a
-// structured input as sorted JSON text for wire input,
+// structured input as compact JSON text in caller order,
 // and messages as geminiDecisionMessages lays them out. An input that comes out
 // empty, such as blank text or messages with no content, is rejected before the
 // call, since Gemini requires one.
@@ -433,7 +433,7 @@ func geminiDecisionResolution(detail *string, blockType string) *string {
 }
 
 // geminiDecisionJSONText renders a structured value as JSON text. Go maps are sorted,
-// while raw JSON supplied by Go callers keeps the key order it already has.
+// while compacted input and raw JSON retain their original key order.
 func geminiDecisionJSONText(value interface{}) (string, error) {
 	raw, err := providerUtils.MarshalSorted(value)
 	if err != nil {
@@ -443,7 +443,7 @@ func geminiDecisionJSONText(value interface{}) (string, error) {
 }
 
 // geminiDecisionValueText is a description value as text: a string as it is,
-// a structured value as its sorted JSON, nil as empty.
+// a structured value as JSON text, nil as empty.
 func geminiDecisionValueText(value interface{}) string {
 	return providerUtils.DecisionTextString(&schemas.DecisionText{Structured: value})
 }

@@ -148,8 +148,8 @@ func probabilitiesSchema(desc string, keys []string) map[string]interface{} {
 }
 
 // DecisionTextString renders decision text as a plain string, for a provider
-// or prompt that takes only text: text as is, a structured value as sorted
-// JSON, and none as empty.
+// or prompt that takes only text. It passes through strings, renders structured
+// values as JSON and returns an empty string for missing text.
 func DecisionTextString(text *schemas.DecisionText) string {
 	return renderStructuredText(text.Value())
 }
