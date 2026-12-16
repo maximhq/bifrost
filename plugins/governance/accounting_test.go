@@ -11,6 +11,7 @@ import (
 	"github.com/maximhq/bifrost/framework/jobaccounting"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
+	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1003,9 +1004,9 @@ func TestAccounting_SessionContinuationSkipsRequestLimits(t *testing.T) {
 	assert.Equal(t, int64(1000), updated.TokenCurrentUsage, "the continuation's tokens are still charged")
 }
 
-// TestPostHookWorkerBillsEstimatedCancelledStream: a cancelled stream whose usage
+// TestRecordUsageBillsEstimatedCancelledStream: a cancelled stream whose usage
 // core estimated is billed like provider-reported partial usage, at catalog rates.
-func TestPostHookWorkerBillsEstimatedCancelledStream(t *testing.T) {
+func TestRecordUsageBillsEstimatedCancelledStream(t *testing.T) {
 	fixture := newAccountingFixture(t)
 	plugin := &GovernancePlugin{
 		ctx:          context.Background(),
@@ -1021,7 +1022,7 @@ func TestPostHookWorkerBillsEstimatedCancelledStream(t *testing.T) {
 	}
 
 	settled := settleLimits(fixture.store, "sk-bf-acct", schemas.OpenAI, "gpt-4o", &UsageUpdate{})
-	plugin.postHookWorker(nil, cancelled, schemas.OpenAI, "gpt-4o", schemas.ChatCompletionStreamRequest, "estimated-cancel", "", time.Time{}, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, nil)
+	plugin.recordUsage(nil, cancelled, schemas.OpenAI, "gpt-4o", schemas.ChatCompletionStreamRequest, "estimated-cancel", "", time.Time{}, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, nil)
 
 	// gpt-4o testdata: 2.5e-6 input, 1e-5 output.
 	want := float64(120)*2.5e-6 + float64(40)*1e-5
@@ -1169,10 +1170,10 @@ func TestAccountingUsesRequestStartWhenChargeTriggersReset(t *testing.T) {
 	require.Zero(t, got.RequestCurrentUsage)
 }
 
-// TestPostHookWorkerReadOfStoredRunChargesNoTokens: every read and cancel of a stored run repeats
+// TestRecordUsageReadOfStoredRunChargesNoTokens: every read and cancel of a stored run repeats
 // the run's full usage, and job accounting charges its tokens once, so a read that reports the run
 // charges none. A create, and a read of a run nothing settles, are charged as before.
-func TestPostHookWorkerReadOfStoredRunChargesNoTokens(t *testing.T) {
+func TestRecordUsageReadOfStoredRunChargesNoTokens(t *testing.T) {
 	usage := &schemas.ResponsesResponseUsage{InputTokens: 1000, OutputTokens: 100, TotalTokens: 1100}
 	run := &schemas.BifrostPassthroughJob{ID: "v1_run", Status: "completed", Terminal: true}
 	resp := func(job *schemas.BifrostPassthroughJob) *schemas.BifrostResponsesResponse {
@@ -1196,7 +1197,7 @@ func TestPostHookWorkerReadOfStoredRunChargesNoTokens(t *testing.T) {
 			fixture := newAccountingFixture(t)
 			plugin := &GovernancePlugin{ctx: context.Background(), tracker: fixture.tracker}
 			settled := settleLimits(fixture.store, "sk-bf-acct", schemas.Gemini, "gemini-3.8-flash", &UsageUpdate{})
-			plugin.postHookWorker(tc.result, nil, schemas.Gemini, "gemini-3.8-flash", tc.requestType, "read-"+name, "", time.Time{}, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, nil)
+			plugin.recordUsage(tc.result, nil, schemas.Gemini, "gemini-3.8-flash", tc.requestType, "read-"+name, "", time.Time{}, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, nil)
 			assert.EventuallyWithT(t, func(c *assert.CollectT) { assert.Equal(c, int64(1), fixture.requests()) }, time.Second, 10*time.Millisecond)
 			assert.Equal(t, tc.want, fixture.tokens())
 		})
@@ -1256,7 +1257,7 @@ func (f *cachedReadFixture) settle(t *testing.T, requestType schemas.RequestType
 	settled := settleLimits(f.store, "sk-bf-cache", schemas.OpenAI, "gpt-4o", &UsageUpdate{})
 	require.ElementsMatch(t, []string{"rl-net", "rl-gross"}, limitIDs(settled.RateLimits), "the request is charged to both limits")
 	before := f.limit("rl-gross").TokenCurrentUsage
-	f.plugin.postHookWorker(result, bifrostErr, schemas.OpenAI, "gpt-4o", requestType, requestID, "", time.Time{}, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, nil)
+	f.plugin.recordUsage(result, bifrostErr, schemas.OpenAI, "gpt-4o", requestType, requestID, "", time.Time{}, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, nil)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Greater(c, f.limit("rl-gross").TokenCurrentUsage, before)
 	}, time.Second, 10*time.Millisecond)
@@ -1745,9 +1746,9 @@ func BenchmarkChargeRateLimits(b *testing.B) {
 	})
 }
 
-// BenchmarkPostHookWorkerCachedReads measures the post hook's accounting of one chat result whose
+// BenchmarkRecordUsageCachedReads measures the post hook's accounting of one chat result whose
 // usage is mostly cached reads, charged to a key's limit that counts them and to one that does not.
-func BenchmarkPostHookWorkerCachedReads(b *testing.B) {
+func BenchmarkRecordUsageCachedReads(b *testing.B) {
 	for _, exclude := range []bool{false, true} {
 		name := "flag off"
 		if exclude {
@@ -1776,8 +1777,60 @@ func BenchmarkPostHookWorkerCachedReads(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				// An empty request ID is never deduplicated, so every iteration charges.
-				plugin.postHookWorker(result, nil, schemas.OpenAI, "gpt-4o", schemas.ChatCompletionRequest, "", "", started, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, nil)
+				plugin.recordUsage(result, nil, schemas.OpenAI, "gpt-4o", schemas.ChatCompletionRequest, "", "", started, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, nil)
 			}
 		})
+	}
+}
+
+// recordUsage measures an attempt and settles it with the tracker synchronously, so tests can
+// read the result without waiting on PostLLMHook's goroutine.
+func (p *GovernancePlugin) recordUsage(result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError, provider schemas.ModelProvider, model string, requestType schemas.RequestType, requestID string, billingNonce string, requestStartedAt time.Time, isFinalChunk bool, attemptNumber int, fallbackIndex int, skipRequestCount bool, pricingScopes *modelcatalog.PricingLookupScopes, budgets, rateLimits []schemas.Limit, routingMetadata *schemas.BifrostRoutingMetadata) {
+	if update := p.usageUpdate(result, bifrostErr, provider, model, requestType, requestID, billingNonce, requestStartedAt, isFinalChunk, attemptNumber, fallbackIndex, skipRequestCount, pricingScopes, budgets, rateLimits, routingMetadata); update != nil {
+		p.tracker.UpdateUsage(p.ctx, update)
+	}
+}
+
+// Core keeps updating a response after its post-hooks return: it writes the routing fields again,
+// adds a fallback's identity, and an MCP agent loop puts the usage summed over its turns on the
+// last turn. Governance must bill what the attempt spent when the hook saw it, and must not read
+// the response from its goroutine, which -race reports.
+func TestAccounting_BillsTheResponseAsTheHookSawIt(t *testing.T) {
+	logger := NewMockLogger()
+	keyRL := buildRateLimitWithUsage("rl-key", 1_000_000, 0, 1_000_000, 0)
+	vk := buildVirtualKeyWithRateLimit("vk1", "sk-bf-hook-time", "Hook time VK", keyRL)
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+		RateLimits:  []configstoreTables.TableRateLimit{*keyRL},
+	}, nil, nil)
+	require.NoError(t, err)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, store, nil, nil, nil, store.live)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
+
+	ctx := resolverCtx(store, "sk-bf-hook-time")
+	_, shortCircuit, err := plugin.PreLLMHook(ctx, newChatRequest())
+	require.NoError(t, err)
+	require.Nil(t, shortCircuit)
+
+	result := countableResponse()
+	_, _, err = plugin.PostLLMHook(ctx, result, nil)
+	require.NoError(t, err)
+	result.ChatResponse.Usage = &schemas.BifrostLLMUsage{PromptTokens: 1200, CompletionTokens: 800, TotalTokens: 2000}
+	result.ChatResponse.ExtraFields.OriginalModelRequested = "gpt-4o-primary"
+	plugin.wg.Wait()
+
+	limit := store.GetGovernanceData(context.Background()).RateLimits["rl-key"]
+	assert.Equal(t, int64(1000), limit.TokenCurrentUsage)
+}
+
+// usageUpdate runs inside PostLLMHook, once per non-stream attempt and on a stream's final chunk.
+func BenchmarkUsageUpdate(b *testing.B) {
+	plugin := &GovernancePlugin{ctx: context.Background(), modelCatalog: newOfflinePricingCatalog(b), logger: NewMockLogger()}
+	result := countableResponse()
+	started := time.Now()
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = plugin.usageUpdate(result, nil, schemas.OpenAI, "gpt-4o", schemas.ChatCompletionRequest, "", "", started, true, 0, 0, false, nil, nil, nil, nil)
 	}
 }

@@ -65,9 +65,8 @@ type agentAPIAdapter interface {
 	// extractUsage returns the token usage from a response as BifrostLLMUsage.
 	extractUsage(response interface{}) *schemas.BifrostLLMUsage
 
-	// withUsage returns the response carrying usage, as a shallow copy when the usage
-	// differs: the response has been through post-hooks, whose workers may still read it.
-	withUsage(response interface{}, usage *schemas.BifrostLLMUsage) interface{}
+	// applyUsage sets accumulated usage on the response in place.
+	applyUsage(response interface{}, usage *schemas.BifrostLLMUsage)
 
 	// carryForward records the assistant text and reasoning of a turn the loop is about to
 	// supersede, leaving out the tool calls Bifrost executed for it.
@@ -204,14 +203,8 @@ func (c *chatAPIAdapter) extractUsage(response interface{}) *schemas.BifrostLLMU
 	return response.(*schemas.BifrostChatResponse).Usage
 }
 
-func (c *chatAPIAdapter) withUsage(response interface{}, usage *schemas.BifrostLLMUsage) interface{} {
-	chatResponse := response.(*schemas.BifrostChatResponse)
-	if chatResponse.Usage == usage {
-		return response
-	}
-	copied := *chatResponse
-	copied.Usage = usage
-	return &copied
+func (c *chatAPIAdapter) applyUsage(response interface{}, usage *schemas.BifrostLLMUsage) {
+	response.(*schemas.BifrostChatResponse).Usage = usage
 }
 
 func (c *chatAPIAdapter) routingInfo(response interface{}) schemas.RoutingInfo {
@@ -548,14 +541,8 @@ func (r *responsesAPIAdapter) extractUsage(response interface{}) *schemas.Bifros
 	return response.(*schemas.BifrostResponsesResponse).Usage.ToBifrostLLMUsage()
 }
 
-func (r *responsesAPIAdapter) withUsage(response interface{}, usage *schemas.BifrostLLMUsage) interface{} {
-	responsesResponse := response.(*schemas.BifrostResponsesResponse)
-	if responsesResponse.Usage == nil && usage == nil {
-		return response
-	}
-	copied := *responsesResponse
-	copied.Usage = usage.ToResponsesResponseUsage()
-	return &copied
+func (r *responsesAPIAdapter) applyUsage(response interface{}, usage *schemas.BifrostLLMUsage) {
+	response.(*schemas.BifrostResponsesResponse).Usage = usage.ToResponsesResponseUsage()
 }
 
 func (r *responsesAPIAdapter) routingInfo(response interface{}) schemas.RoutingInfo {

@@ -15,7 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newOfflinePricingCatalog(t *testing.T) *modelcatalog.ModelCatalog {
+func newOfflinePricingCatalog(t testing.TB) *modelcatalog.ModelCatalog {
 	t.Helper()
 	abs, err := filepath.Abs("../../framework/modelcatalog/datasheet/testdata/pricing.json")
 	require.NoError(t, err)
@@ -62,7 +62,7 @@ func TestAttributeRoutingEmbeddingCostWithoutStoreOrCatalog(t *testing.T) {
 	(&GovernancePlugin{}).AttributeRoutingEmbeddingCost("openai", "text-embedding-3-small", 1000)
 }
 
-func TestPostHookWorkerAddsRoutingCostToProviderUsageOnError(t *testing.T) {
+func TestRecordUsageAddsRoutingCostToProviderUsageOnError(t *testing.T) {
 	fixture := newAccountingFixture(t)
 	plugin := &GovernancePlugin{
 		ctx:          context.Background(),
@@ -92,12 +92,12 @@ func TestPostHookWorkerAddsRoutingCostToProviderUsageOnError(t *testing.T) {
 	}
 
 	settled := settleLimits(fixture.store, "sk-bf-acct", schemas.OpenAI, "gpt-4o", &UsageUpdate{})
-	plugin.postHookWorker(nil, bifrostErr, schemas.OpenAI, "gpt-4o", schemas.ChatCompletionRequest, "routing-error", "", time.Time{}, false, 0, 0, false, nil, settled.Budgets, settled.RateLimits, routingMetadata)
+	plugin.recordUsage(nil, bifrostErr, schemas.OpenAI, "gpt-4o", schemas.ChatCompletionRequest, "routing-error", "", time.Time{}, false, 0, 0, false, nil, settled.Budgets, settled.RateLimits, routingMetadata)
 
 	// gpt-4o testdata: 2.5e-6 input, 1e-5 output. Routing embedding:
 	// text-embedding-3-small at 2e-8/input token. Both calls are billable.
 	want := float64(100)*2.5e-6 + float64(50)*1e-5 + float64(routingTokens)*2e-8
-	// postHookWorker hands the update to the tracker, which the plugin treats as
+	// recordUsage hands the update to the tracker, which the plugin treats as
 	// an asynchronous queue. Poll for the settled total instead of sleeping for a
 	// fixed interval that is either wasted time or, if the tracker ever moves the
 	// work off the caller's goroutine, too short.
