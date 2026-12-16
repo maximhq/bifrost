@@ -43,6 +43,10 @@ import (
 // "<baseID>_ts_<signature>".
 const ThoughtSignatureSeparator = "_ts_"
 
+// ThoughtSignatureCallMarker prefixes a reasoning item's encrypted_content that carries one
+// function call's Gemini thoughtSignature, formatted as "<marker><callID>:<base64 signature>".
+const ThoughtSignatureCallMarker = "bfts_"
+
 // anthropicUnsafeToolUseIDCharRegex matches any character outside Anthropic's
 // required tool_use/tool_result id charset (^[a-zA-Z0-9_-]+$).
 var anthropicUnsafeToolUseIDCharRegex = regexp.MustCompile(`[^A-Za-z0-9_-]+`)
