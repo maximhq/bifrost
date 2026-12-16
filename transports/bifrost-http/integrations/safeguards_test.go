@@ -1295,3 +1295,37 @@ func TestSafeguardStreamFinishedOnlyAfterStopSent(t *testing.T) {
 		require.Equal(t, "message_stop", events[len(events)-1])
 	}
 }
+
+// A held message_stop is not released once the request deadline has passed, even when the review
+// verdict is ready at the same moment: the stream was incomplete at expiry, so settled (and a stop
+// arriving after settlement) reports the deadline instead of completing the stream.
+func TestSafeguardStreamHeldStopNotReleasedAfterDeadline(t *testing.T) {
+	for _, stopHeld := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stopHeld=%v", stopHeld), func(t *testing.T) {
+			var events []string
+			ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(50*time.Millisecond))
+			defer ctx.Cancel()
+			stream := newSafeguardStream(&safeguardReview{}, ctx, func(event string, _ []byte) bool { events = append(events, event); return true })
+			require.NoError(t, stream.frame("message_delta", []byte(`{"delta":{"stop_reason":"end_turn"}}`)))
+			results := awaitSafeguardSettlement(t, stream)
+			if stopHeld {
+				require.NoError(t, stream.frame("message_stop", []byte("{}")), "the stop is held while the review runs")
+			}
+			<-ctx.Done()
+			require.ErrorIs(t, stream.settled(results), errSafeguardStreamDeadline)
+			require.False(t, stream.finished(), "events %v", events)
+			require.NotContains(t, events, "message_stop")
+		})
+	}
+	// A stop arriving after the review settled before the deadline is not forwarded once it passed.
+	var events []string
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(50*time.Millisecond))
+	defer ctx.Cancel()
+	stream := newSafeguardStream(&safeguardReview{}, ctx, func(event string, _ []byte) bool { events = append(events, event); return true })
+	require.NoError(t, stream.frame("message_delta", []byte(`{"delta":{"stop_reason":"end_turn"}}`)))
+	require.NoError(t, stream.settled(awaitSafeguardSettlement(t, stream)))
+	<-ctx.Done()
+	require.ErrorIs(t, stream.frame("message_stop", []byte("{}")), errSafeguardStreamDeadline)
+	require.False(t, stream.finished())
+	require.NotContains(t, events, "message_stop")
+}

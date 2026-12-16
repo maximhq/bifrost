@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
@@ -24,6 +25,9 @@ type reviewBlock struct {
 	closed    bool
 }
 type safeguardStream struct {
+	// ctx is the request's context: its deadline (x-bf-request-timeout) decides whether a held
+	// terminal frame may still be released.
+	ctx         *schemas.BifrostContext
 	turn        reviewTurn
 	send        func(string, []byte) bool
 	blocks      map[int64]*reviewBlock
@@ -41,7 +45,7 @@ type safeguardStream struct {
 }
 
 func newSafeguardStream(r *safeguardReview, ctx *schemas.BifrostContext, send func(string, []byte) bool) *safeguardStream {
-	return &safeguardStream{turn: newReviewTurn(r, ctx), send: send, blocks: map[int64]*reviewBlock{}, seen: reviewResults{}, invalid: map[string]bool{}}
+	return &safeguardStream{ctx: ctx, turn: newReviewTurn(r, ctx), send: send, blocks: map[int64]*reviewBlock{}, seen: reviewResults{}, invalid: map[string]bool{}}
 }
 func (s *safeguardStream) close(cancel context.CancelFunc, upstream <-chan *schemas.BifrostStreamChunk) {
 	cancel()
@@ -56,6 +60,20 @@ func (s *safeguardStream) completeAtEOF() bool { return s.terminal && s.stopped 
 // finished reports whether the client already has the stream's message_stop.
 func (s *safeguardStream) finished() bool { return s.stopSent }
 
+// errSafeguardStreamDeadline is returned instead of releasing a terminal frame once the request's
+// deadline has passed: the stream was incomplete at expiry, so it ends with the timeout frame.
+var errSafeguardStreamDeadline = errors.New("request deadline passed before the reviewed stream completed")
+
+// pastDeadline reads the request deadline itself, as expired does: Err lags it while the
+// context's timer goroutine catches up, and a verdict ready at the same moment must not win.
+func (s *safeguardStream) pastDeadline() bool {
+	if s.ctx == nil {
+		return false
+	}
+	deadline, ok := s.ctx.Deadline()
+	return ok && !time.Now().Before(deadline)
+}
+
 func (s *safeguardStream) wait() {
 	if s.complete != nil {
 		<-s.complete
@@ -64,6 +82,9 @@ func (s *safeguardStream) wait() {
 }
 func (s *safeguardStream) settled(results reviewResults) error {
 	s.complete = nil
+	if s.pastDeadline() {
+		return errSafeguardStreamDeadline
+	}
 	maps.Copy(s.seen, results)
 	for id := range s.invalid {
 		s.seen[id] = unavailable()
@@ -201,6 +222,9 @@ func (s *safeguardStream) frame(event string, data []byte) error {
 		if s.complete != nil {
 			s.stop = bytes.Clone(data)
 			return nil
+		}
+		if s.pastDeadline() {
+			return errSafeguardStreamDeadline
 		}
 	}
 	if !s.send(event, data) {

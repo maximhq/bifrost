@@ -274,3 +274,51 @@ func TestImageStreamDeadlineEndsWithTypedTimeoutError(t *testing.T) {
 		})
 	}
 }
+
+// An unreviewed Anthropic stream whose message_stop reached the client before the deadline is
+// complete: a deadline that passes before the channel closes adds no timeout frame after it.
+// The same deadline over a stream that never sent its terminal event still ends with one.
+func TestStreamDeadlineAfterTerminalEventAddsNoTimeoutFrame(t *testing.T) {
+	var route RouteConfig
+	for _, r := range CreateAnthropicRouteConfigs("/anthropic", bifrost.NewNoOpLogger()) {
+		if r.Method == "POST" && r.Path == "/anthropic/v1/messages" {
+			route = r
+		}
+	}
+	require.Equal(t, "/anthropic/v1/messages", route.Path, "route not found")
+	for _, terminal := range []bool{true, false} {
+		t.Run(fmt.Sprintf("terminal=%v", terminal), func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(100*time.Millisecond))
+			defer ctx.Cancel()
+			chunks := []*schemas.BifrostResponsesStreamResponse{
+				{Type: schemas.ResponsesStreamResponseTypeCreated, Response: &schemas.BifrostResponsesResponse{ID: schemas.Ptr("resp_1"), Model: "claude-haiku-4-5"}},
+			}
+			if terminal {
+				chunks = append(chunks, &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCompleted, SequenceNumber: 1, Response: &schemas.BifrostResponsesResponse{ID: schemas.Ptr("resp_1"), Model: "claude-haiku-4-5", Status: schemas.Ptr("completed")}})
+			}
+			stream := make(chan *schemas.BifrostStreamChunk, len(chunks))
+			for _, c := range chunks {
+				stream <- &schemas.BifrostStreamChunk{BifrostResponsesStreamResponse: c}
+			}
+			// The channel closes only once the deadline has passed: EOF is processed after expiry.
+			go func() {
+				<-ctx.Done()
+				close(stream)
+			}()
+			router := NewGenericRouter(nil, &mockHandlerStore{}, nil, nil, nil, bifrost.NewNoOpLogger())
+			httpCtx := &fasthttp.RequestCtx{}
+			router.handleStreaming(httpCtx, ctx, route, schemas.ResponsesStreamRequest, stream, ctx.Cancel)
+			body, err := io.ReadAll(httpCtx.Response.BodyStream())
+			require.NoError(t, err)
+			wire := string(body)
+			require.Contains(t, wire, "event: message_start", "wire stream: %q", wire)
+			if terminal {
+				require.Contains(t, wire, "event: message_stop", "wire stream: %q", wire)
+				require.NotContains(t, wire, string(schemas.RequestTimedOut), "a completed stream gained a timeout frame: %q", wire)
+				return
+			}
+			require.NotContains(t, wire, "event: message_stop", "wire stream: %q", wire)
+			require.Contains(t, wire, string(schemas.RequestTimedOut), "an incomplete stream ended without its timeout frame: %q", wire)
+		})
+	}
+}

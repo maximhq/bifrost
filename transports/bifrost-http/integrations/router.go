@@ -3232,6 +3232,21 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 			shouldSendDoneMarker = false
 		}
 
+		// sendDeadlineError ends a stream the request deadline cut short. Called once the deadline
+		// has passed by the clock, it waits for the context to report it.
+		sendDeadlineError := func() {
+			<-bifrostCtx.Done()
+			if deadlineErr := lib.StreamDeadlineError(bifrostCtx, streamRequestType); deadlineErr != nil {
+				sendConvertedStreamError(deadlineErr)
+			}
+		}
+
+		// terminalSent is set once an unreviewed stream's own terminal event (a Responses
+		// response.completed, response.incomplete or response.failed, which the Anthropic route
+		// sends as message_stop) has reached the client: the stream is complete, so a deadline
+		// that passes before the channel closes ends nothing.
+		terminalSent := false
+
 		// Process streaming responses
 		var reviewStream *safeguardStream
 		reviewChecked := false
@@ -3262,6 +3277,9 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 					return
 				case verdicts := <-completed:
 					if err := reviewStream.settled(verdicts); err != nil {
+						if errors.Is(err, errSafeguardStreamDeadline) {
+							sendDeadlineError()
+						}
 						cancel()
 						return
 					}
@@ -3429,7 +3447,11 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 				}
 				if reviewStream != nil {
 					if err := reviewStream.converted(eventType, convertedResponse, stripExtraFields); err != nil {
-						sendConvertedStreamError(newBifrostError(err, "safeguard stream failed"))
+						if errors.Is(err, errSafeguardStreamDeadline) {
+							sendDeadlineError()
+						} else {
+							sendConvertedStreamError(newBifrostError(err, "safeguard stream failed"))
+						}
 						cancel()
 						return
 					}
@@ -3501,15 +3523,21 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 					return
 				}
 				clientWriteNs += time.Since(writeStart).Nanoseconds()
+				if r := chunk.BifrostResponsesStreamResponse; r != nil {
+					switch r.Type {
+					case schemas.ResponsesStreamResponseTypeCompleted, schemas.ResponsesStreamResponseTypeIncomplete, schemas.ResponsesStreamResponseTypeFailed:
+						terminalSent = true
+					}
+				}
 			}
 		}
 
 		// A deadline that passed mid-stream closes the channel without the provider's
 		// timeout chunk reaching it (an error chunk returns above); end with the route's
-		// error frame instead of [DONE], so partial output does not look complete. A reviewed
-		// stream whose message_stop was already sent is complete and gets no frame after it.
+		// error frame instead of [DONE], so partial output does not look complete. A stream whose
+		// terminal event (or reviewed message_stop) was already sent is complete and gets no frame after it.
 		if deadlineErr := lib.StreamDeadlineError(bifrostCtx, streamRequestType); deadlineErr != nil {
-			if reviewStream == nil || !reviewStream.finished() {
+			if !terminalSent && (reviewStream == nil || !reviewStream.finished()) {
 				sendConvertedStreamError(deadlineErr)
 			}
 			return
