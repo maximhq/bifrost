@@ -138,6 +138,32 @@ type MistralTranscriptionUsage struct {
 }
 
 // ============================================================================
+// Speech Types
+// ============================================================================
+
+// MistralSpeechRequest is the JSON body of Mistral's POST /v1/audio/speech
+// (Voxtral TTS, e.g. voxtral-mini-tts-latest).
+type MistralSpeechRequest struct {
+	Model          string  `json:"model"`
+	Input          string  `json:"input"`
+	VoiceID        *string `json:"voice_id,omitempty"`
+	ResponseFormat *string `json:"response_format,omitempty"`
+
+	ExtraParams map[string]interface{} `json:"-"`
+}
+
+// GetExtraParams satisfies providerUtils.RequestBodyWithExtraParams.
+func (r *MistralSpeechRequest) GetExtraParams() map[string]interface{} {
+	return r.ExtraParams
+}
+
+// MistralSpeechResponse is the JSON response of Mistral's POST /v1/audio/speech:
+// the audio is base64-encoded in audio_data.
+type MistralSpeechResponse struct {
+	AudioData string `json:"audio_data"`
+}
+
+// ============================================================================
 // OCR Types
 // ============================================================================
 
