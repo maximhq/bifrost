@@ -2680,6 +2680,9 @@ func parseImageDimensions(size string) (int, int) {
 // number is taken as pixels ("512" is 512x512). Without this a pixel-priced row would bill a
 // tiered request at zero. Returns 0, 0 for an empty or unrecognised size.
 func parseImageSize(size string) (int, int) {
+	// OpenRouter accepts "1024X1024" and " 1024x1024 " and sends them as "1024x1024", but the
+	// response carries the caller's spelling.
+	size = strings.ToLower(strings.TrimSpace(size))
 	if width, height := parseImageDimensions(size); width > 0 {
 		return width, height
 	}

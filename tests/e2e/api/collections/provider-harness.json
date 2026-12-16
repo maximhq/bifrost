@@ -380002,11 +380002,11 @@
       ]
     },
     {
-      "name": "590. OpenRouter /v1/images/generations through the dedicated images endpoint (openrouter image generation)",
+      "name": "590. OpenRouter /v1/images/generations through the dedicated images endpoint (#11372 / PR #11373) (openrouter image generation)",
       "description": "OpenRouter serves image-only models such as FLUX only through POST /api/v1/images, whose body is not OpenAI's: usage is prompt/completion tokens plus a billed cost, images carry a media_type, the generation id is the x-generation-id response header and reference images go in input_references. Bifrost converts /v1/images/generations to that endpoint. These cases pin the b64_json and url responses (image data, generation id, output format from media_type, token usage and the billed cost, the size tier \"1K\" accepted as sent) and that an unusable input image is a 400 before any upstream call. Streaming and /v1/images/edits are not supported on OpenRouter. The tier-size pricing path (a \"1K\" response with no billed cost priced from a per-pixel catalog row) cannot be forced against the live API and is pinned by TestCalculateCost_ImageGeneration_OpenRouterTierSize_PixelOnlyRow_NoBilledCost in framework/modelcatalog/datasheet.",
       "item": [
         {
-          "name": "/v1/images/generations - b64_json image, generation id, usage and billed cost - openrouter/black-forest-labs/flux-3-1-image",
+          "name": "/v1/images/generations - b64_json image, generation id, usage and billed cost - openrouter/black-forest-labs/flux-3-1-image - #11372",
           "event": [
             {
               "listen": "test",
@@ -380059,7 +380059,7 @@
           }
         },
         {
-          "name": "/v1/images/generations - response_format url returns a signed URL - openrouter/black-forest-labs/flux-3-1-image",
+          "name": "/v1/images/generations - response_format url returns a signed URL - openrouter/black-forest-labs/flux-3-1-image - #11372",
           "event": [
             {
               "listen": "test",
@@ -380104,7 +380104,7 @@
           }
         },
         {
-          "name": "[EXPECT-400] /v1/images/generations - an input image that is not a URL or base64 is rejected before OpenRouter is called - openrouter/black-forest-labs/flux-3-1-image",
+          "name": "[EXPECT-400] /v1/images/generations - an input image with an ftp scheme is rejected before OpenRouter is called - openrouter/black-forest-labs/flux-3-1-image - #11372",
           "event": [
             {
               "listen": "test",
@@ -380130,7 +380130,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"openrouter/black-forest-labs/flux-3-1-image\",\n  \"prompt\": \"make it a watercolor\",\n  \"size\": \"1K\",\n  \"input_images\": [\n    \"not an image reference\"\n  ]\n}"
+              "raw": "{\n  \"model\": \"openrouter/black-forest-labs/flux-3-1-image\",\n  \"prompt\": \"make it a watercolor\",\n  \"size\": \"1K\",\n  \"input_images\": [\n    \"ftp://example.com/a.png\"\n  ]\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/images/generations",

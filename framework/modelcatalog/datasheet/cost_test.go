@@ -2593,6 +2593,8 @@ func TestParseImageSize(t *testing.T) {
 		w, h int
 	}{
 		{"1024x1024", 1024, 1024},
+		{"1024X1024", 1024, 1024},
+		{" 1024x1024 ", 1024, 1024},
 		{"1536x1024", 1536, 1024},
 		{"1K", 1024, 1024},
 		{"1k", 1024, 1024},
@@ -2622,7 +2624,7 @@ func TestParseImageSize(t *testing.T) {
 func TestComputeImageCost_PerPixelOutput_ResolutionTier(t *testing.T) {
 	p := configstoreTables.TableModelPricing{OutputCostPerPixel: bifrost.Ptr(0.00000002)}
 	usage := &schemas.ImageUsage{OutputTokensDetails: &schemas.ImageTokenDetails{NImages: 2}}
-	for size, pixels := range map[string]int{"512": 512 * 512, "1K": 1024 * 1024, "2K": 2048 * 2048, "1.5K": 1536 * 1536} {
+	for size, pixels := range map[string]int{"512": 512 * 512, "1K": 1024 * 1024, "2K": 2048 * 2048, "1.5K": 1536 * 1536, "1024X1024": 1024 * 1024, " 1024x1024 ": 1024 * 1024} {
 		cost := computeImageCostTotal(&p, usage, size, "", serviceTier{})
 		assert.InDelta(t, float64(pixels*2)*0.00000002, cost, 1e-12, "size %s", size)
 	}
@@ -2632,6 +2634,14 @@ func TestComputeImageCost_PerPixelOutput_ResolutionTier(t *testing.T) {
 // asked for the "1K" tier, BackfillParams copies it onto the response, and the catalog's
 // pixel-only row prices it. Before tier sizing this billed zero.
 func TestCalculateCost_ImageGeneration_OpenRouterTierSize_PixelOnlyRow_NoBilledCost(t *testing.T) {
+	// The tier, and the spellings of 1024x1024 that OpenRouter accepts and the response echoes as sent.
+	for _, size := range []string{"1K", "1024X1024", " 1024x1024 "} {
+		t.Run(size, func(t *testing.T) { checkOpenRouterSizePricedPerPixel(t, size) })
+	}
+}
+
+func checkOpenRouterSizePricedPerPixel(t *testing.T, size string) {
+	t.Helper()
 	pricing := configstoreTables.TableModelPricing{
 		Model:              "black-forest-labs/flux-3-1-image",
 		Provider:           "openrouter",
@@ -2647,7 +2657,7 @@ func TestCalculateCost_ImageGeneration_OpenRouterTierSize_PixelOnlyRow_NoBilledC
 			Provider: "openrouter",
 			Model:    "black-forest-labs/flux-3-1-image",
 			Input:    &schemas.ImageGenerationInput{Prompt: "a red panda astronaut"},
-			Params:   &schemas.ImageGenerationParameters{Size: bifrost.Ptr("1K")},
+			Params:   &schemas.ImageGenerationParameters{Size: bifrost.Ptr(size)},
 		},
 	}
 	image := &schemas.BifrostImageGenerationResponse{
@@ -2666,7 +2676,7 @@ func TestCalculateCost_ImageGeneration_OpenRouterTierSize_PixelOnlyRow_NoBilledC
 	}
 	image.BackfillParams(request)
 	require.NotNil(t, image.ImageGenerationResponseParameters)
-	require.Equal(t, "1K", image.Size, "the request tier is carried to the response for pricing")
+	require.Equal(t, size, image.Size, "the request size is carried to the response for pricing")
 
 	cost := s.CalculateCost(&schemas.BifrostResponse{ImageGenerationResponse: image}, nil)
 	assert.InDelta(t, float64(1024*1024)*0.00000004, cost, 1e-12)
