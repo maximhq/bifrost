@@ -4804,6 +4804,47 @@ func TestRestoreRedactedProxySecretsMatchesExitsByURL(t *testing.T) {
 	}
 }
 
+// An exit that still matches a stored exit by URL but sends a mask of a value that is no longer
+// stored (the password was changed after the client read it) is refused like an unmatched exit,
+// rather than saving the mask as the password. A full value or an env. reference still replaces
+// the stored one.
+func TestRestoreRedactedProxySecretsRefusesStaleMaskOnMatchedExit(t *testing.T) {
+	stored := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://exit-a.example:3128"), Username: schemas.NewSecretVar("exit-user-a"), Password: schemas.NewSecretVar("password-current")},
+	}}
+	storedRedacted := stored.Redacted()
+	staleMask := schemas.NewSecretVar("password-before-rotation").Redacted()
+
+	for name, exit := range map[string]schemas.PoolExit{
+		"password": {Type: schemas.HTTPProxy, URL: storedRedacted.Exits[0].URL, Username: storedRedacted.Exits[0].Username, Password: staleMask},
+		"username": {Type: schemas.HTTPProxy, URL: storedRedacted.Exits[0].URL, Username: schemas.NewSecretVar("old-user-name").Redacted(), Password: storedRedacted.Exits[0].Password},
+	} {
+		incoming := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{exit}}
+		err := restoreRedactedProxySecrets(incoming, stored, storedRedacted)
+		if err == nil || !strings.Contains(err.Error(), "pool exit 0 sends back a redacted value") {
+			t.Fatalf("%s: err = %v, exit saved with password %q; want the stale mask refused", name, err, incoming.Exits[0].Password.GetValue())
+		}
+	}
+
+	for name, password := range map[string]*schemas.SecretVar{
+		"full value":    schemas.NewSecretVar("password-new"),
+		"env reference": schemas.NewSecretVar("env.BIFROST_TEST_POOL_EXIT_PASSWORD"),
+	} {
+		incoming := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{
+			{Type: schemas.HTTPProxy, URL: storedRedacted.Exits[0].URL, Username: storedRedacted.Exits[0].Username, Password: password},
+		}}
+		if err := restoreRedactedProxySecrets(incoming, stored, storedRedacted); err != nil {
+			t.Fatalf("%s: refused: %v", name, err)
+		}
+		if !incoming.Exits[0].Password.Equals(password) {
+			t.Fatalf("%s: password = %+v, want the sent value", name, incoming.Exits[0].Password)
+		}
+		if got := incoming.Exits[0].Username.GetValue(); got != "exit-user-a" {
+			t.Fatalf("%s: username = %q, want the stored value", name, got)
+		}
+	}
+}
+
 // Two stored URLs can redact to the same mask. An unchanged echo restores each exit in order,
 // but once one of them is removed the echo no longer says which exit was kept, so the save is
 // refused rather than handing the removed exit's URL and password to the kept one.

@@ -380049,7 +380049,7 @@
                   "    })();",
                   "  });",
                   "}",
-                  "var provider = PREFIX + 'run-' + Date.now();",
+                  "var provider = PREFIX + 'run-' + Date.now() + '-' + Math.floor(Math.random() * 1e9);",
                   "pm.collectionVariables.set('proxyPoolProvider', provider);",
                   "sweepThen(function () {});"
                 ],
@@ -380164,7 +380164,7 @@
                   "    })();",
                   "  });",
                   "}",
-                  "var provider = PREFIX + 'run-' + Date.now();",
+                  "var provider = PREFIX + 'run-' + Date.now() + '-' + Math.floor(Math.random() * 1e9);",
                   "pm.collectionVariables.set('proxyPoolProvider', provider);",
                   "sweepThen(function () {",
                   "  // The provider never serves a request; it only holds a valid pool for the update to replace.",

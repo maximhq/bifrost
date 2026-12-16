@@ -2275,20 +2275,33 @@ func restoreRedactedProxySecrets(incoming, stored, storedRedacted *schemas.Proxy
 	for i := range incoming.Exits {
 		exit := &incoming.Exits[i]
 		j := echoOf[i]
+		// A masked value is accepted only as the echo of the matched stored exit's value. One that
+		// differs (the value was changed after the client read it), or one on an exit that matches
+		// no stored exit, would otherwise be saved as the secret. Full env./vault. references are
+		// new values, not masked echoes, so they stay valid.
+		var fromRedacted schemas.PoolExit
+		if j >= 0 {
+			fromRedacted = storedRedacted.Exits[j]
+		}
+		if isStaleMask(exit.URL, fromRedacted.URL) || isStaleMask(exit.Username, fromRedacted.Username) || isStaleMask(exit.Password, fromRedacted.Password) || isStaleMask(exit.CACertPEM, fromRedacted.CACertPEM) {
+			return fmt.Errorf("invalid proxy configuration: pool exit %d sends back a redacted value but is not an unchanged stored exit; send its url and credentials in full", i)
+		}
 		if j < 0 {
-			// Full env./vault. references are new values, not masked echoes, so they stay valid.
-			if exit.URL.IsMaskedPlaceholder() || exit.Username.IsMaskedPlaceholder() || exit.Password.IsMaskedPlaceholder() || exit.CACertPEM.IsMaskedPlaceholder() {
-				return fmt.Errorf("invalid proxy configuration: pool exit %d sends back a redacted value but is not an unchanged stored exit; send its url and credentials in full", i)
-			}
 			continue
 		}
-		from, fromRedacted := &stored.Exits[j], &storedRedacted.Exits[j]
+		from := &stored.Exits[j]
 		exit.URL = restoreRedactedSecret(exit.URL, from.URL, fromRedacted.URL)
 		exit.Username = restoreRedactedSecret(exit.Username, from.Username, fromRedacted.Username)
 		exit.Password = restoreRedactedSecret(exit.Password, from.Password, fromRedacted.Password)
 		exit.CACertPEM = restoreRedactedSecret(exit.CACertPEM, from.CACertPEM, fromRedacted.CACertPEM)
 	}
 	return nil
+}
+
+// isStaleMask reports whether incoming is a masked placeholder other than storedRedacted, the
+// redacted stored value it would have to echo to be restored.
+func isStaleMask(incoming, storedRedacted *schemas.SecretVar) bool {
+	return incoming.IsMaskedPlaceholder() && !incoming.Equals(storedRedacted)
 }
 
 // storedExitsFor returns, for each incoming pool exit, the index of the stored exit it is an

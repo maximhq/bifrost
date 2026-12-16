@@ -12555,6 +12555,21 @@
       "required": [
         "type"
       ],
+      "if": {
+        "properties": {
+          "type": {
+            "const": "pool"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "exits"
+        ]
+      },
       "additionalProperties": false
     },
     "proxy_exit": {
