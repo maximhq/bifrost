@@ -138,3 +138,20 @@ func TestExtractInputHistoryStripsVideoReadMediaForEveryResponsesInput(t *testin
 	}
 	require.GreaterOrEqual(t, checked, 3, "expected the responses, count-tokens and compaction requests")
 }
+
+func TestMergeClientDisconnectMetadata(t *testing.T) {
+	ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	require.Nil(t, mergeClientDisconnectMetadata(nil, ctx))
+	m := map[string]any{"client_disconnected": "true", "other": "value"}
+	require.Equal(t, map[string]any{"other": "value"}, mergeClientDisconnectMetadata(m, ctx))
+	ctx.SetValue(schemas.BifrostContextKeyClientDisconnected, true)
+	require.Equal(t, map[string]any{"client_disconnected": true}, mergeClientDisconnectMetadata(nil, ctx))
+	require.Equal(t, map[string]any{"other": "value", "client_disconnected": true}, mergeClientDisconnectMetadata(m, ctx))
+}
+
+func BenchmarkMergeClientDisconnectMetadata(b *testing.B) {
+	ctx := schemas.NewBifrostContext(b.Context(), schemas.NoDeadline)
+	for b.Loop() {
+		mergeClientDisconnectMetadata(nil, ctx)
+	}
+}

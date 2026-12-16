@@ -1279,3 +1279,17 @@ func responsesInputWithoutVideoReadMedia(input []schemas.ResponsesMessage) []sch
 	}
 	return out
 }
+
+// Only the transport can mark a disconnect. A logging header or a virtual
+// key with the same metadata name must not produce a badge.
+func mergeClientDisconnectMetadata(metadata map[string]any, ctx *schemas.BifrostContext) map[string]any {
+	if !bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeyClientDisconnected) {
+		delete(metadata, "client_disconnected")
+		return metadata
+	}
+	if metadata == nil {
+		metadata = make(map[string]any)
+	}
+	metadata["client_disconnected"] = true
+	return metadata
+}

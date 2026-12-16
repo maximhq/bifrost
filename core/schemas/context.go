@@ -111,6 +111,7 @@ type BifrostContext struct {
 	done                  chan struct{}
 	doneOnce              sync.Once
 	err                   error
+	clientDisconnectProbe func() bool // HTTP transport only, guarded by errMu and released on cancellation
 	errMu                 sync.RWMutex
 	userValues            map[any]any
 	realtimeTurnKeys      map[any]struct{} // opt-in keys copied from HTTP setup into a realtime or Live session
@@ -380,6 +381,7 @@ func (bc *BifrostContext) cancel(err error) {
 	bc.doneOnce.Do(func() {
 		bc.errMu.Lock()
 		bc.err = err
+		bc.clientDisconnectProbe = nil
 		bc.errMu.Unlock()
 		close(bc.done)
 	})

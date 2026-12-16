@@ -332,6 +332,7 @@
 			"incompletePricing": "Preço sem taxa publicada, ou de dimensões que o fornecedor nunca confirmou, então este custo pode ser curto.",
 			"copyRequestBody": "Cópia do corpo de pedido",
 			"deleteLog": "Apagar o registo",
+			"clientDisconnect": "Desconexão do cliente",
 			"async": "Assíncrono",
 			"directCache": "Cache Direto",
 			"semanticCache": "Cache Semântico",

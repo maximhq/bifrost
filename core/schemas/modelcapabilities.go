@@ -204,6 +204,11 @@ type ModelCapabilities struct {
 	// and "current_turn", and gpt-5.4+ also "all_turns".
 	SupportedReasoningContexts []string `json:"supported_reasoning_contexts,omitempty"`
 
+	// What the provider bills when a request is cancelled mid-generation, keyed by API
+	// ("chat_completions", "responses", "text_completions"; "default" covers the rest).
+	// Read by on_client_disconnect "complete_if_billed"; absent means unknown, which cancels.
+	CancelBilling map[string]CancelBilling `json:"cancel_billing,omitempty"`
+
 	// Allowed thinking-budget range in tokens.
 	ReasoningBudget *BudgetControl `json:"reasoning_budget,omitempty"`
 

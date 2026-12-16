@@ -8932,6 +8932,25 @@
       ],
       "additionalProperties": false
     },
+    "client_disconnect_policy": {
+      "type": "object",
+      "description": "What happens to the upstream call when the client disconnects before the response finishes. 'cancel' (default) closes it. 'complete' lets it finish so its real usage is logged and billed. 'complete_if_billed' lets it finish only for models whose datasheet cancel_billing says the provider bills the full response anyway.",
+      "properties": {
+        "unary": {
+          "type": "string",
+          "enum": ["cancel", "complete", "complete_if_billed"],
+          "default": "cancel",
+          "description": "Applies to non-streaming requests."
+        },
+        "stream": {
+          "type": "string",
+          "enum": ["cancel", "complete", "complete_if_billed"],
+          "default": "cancel",
+          "description": "Applies to streaming requests."
+        }
+      },
+      "additionalProperties": false
+    },
     "passthrough_policy": {
       "type": "object",
       "description": "Routes the HTTP relays (/openai_passthrough, /anthropic_passthrough, /azure_passthrough, /genai_passthrough, /bedrock_passthrough) forward to this provider. Omit to use the default: a built-in provider forwards every route, a custom provider forwards none. An empty allowed_routes forwards nothing. A custom provider is reached on its base provider's route with the x-model-provider header, once it has a policy.",
@@ -10123,6 +10142,9 @@
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
         },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
+        },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
         }
@@ -10183,6 +10205,9 @@
         },
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
+        },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
         },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
@@ -10245,6 +10270,9 @@
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
         },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
+        },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
         }
@@ -10302,6 +10330,9 @@
         },
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
+        },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
         },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
@@ -10361,6 +10392,9 @@
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
         },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
+        },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
         }
@@ -10418,6 +10452,9 @@
         },
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
+        },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
         },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
@@ -10477,6 +10514,9 @@
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
         },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
+        },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
         }
@@ -10535,6 +10575,9 @@
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
         },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
+        },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
         }
@@ -10592,6 +10635,9 @@
         },
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
+        },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
         },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
@@ -10654,6 +10700,9 @@
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
         },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
+        },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
         }
@@ -10712,6 +10761,9 @@
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
         },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
+        },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
         }
@@ -10766,6 +10818,9 @@
         },
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
+        },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
         },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
@@ -10822,6 +10877,9 @@
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
         },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
+        },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
         }
@@ -10876,6 +10934,9 @@
         },
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
+        },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
         },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
@@ -10937,6 +10998,9 @@
         },
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
+        },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
         },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"

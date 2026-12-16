@@ -6397,6 +6397,29 @@ func TestProviderPassthroughRoundTrip(t *testing.T) {
 	assert.Nil(t, got.Passthrough, "updating with a nil policy must clear the stored column")
 }
 
+func TestProviderOnClientDisconnectRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	policy := &schemas.ClientDisconnectPolicy{Unary: schemas.ClientDisconnectCompleteIfBilled, Stream: schemas.ClientDisconnectComplete}
+
+	require.NoError(t, store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{
+		schemas.Vertex: {OnClientDisconnect: policy},
+	}))
+	all, err := store.GetProvidersConfig(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, policy, all[schemas.Vertex].OnClientDisconnect)
+
+	require.NoError(t, store.AddProvider(ctx, schemas.Anthropic, ProviderConfig{OnClientDisconnect: policy}))
+	got, err := store.GetProviderConfig(ctx, schemas.Anthropic)
+	require.NoError(t, err)
+	assert.Equal(t, policy, got.OnClientDisconnect)
+
+	require.NoError(t, store.UpdateProvider(ctx, schemas.Anthropic, ProviderConfig{}))
+	got, err = store.GetProviderConfig(ctx, schemas.Anthropic)
+	require.NoError(t, err)
+	assert.Nil(t, got.OnClientDisconnect, "updating with a nil policy must clear the stored column")
+}
+
 func TestUpdateClientConfig_CompatConvertDecisionToResponsesRoundTrip(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()

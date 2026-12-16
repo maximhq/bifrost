@@ -332,6 +332,7 @@
 			"incompletePricing": "Der Preis basiert auf keinem veröffentlichten Tarif oder auf Dimensionen, die der Anbieter nie bestätigt hat. Die Kosten könnten daher zu niedrig angesetzt sein.",
 			"copyRequestBody": "Request-Body kopieren",
 			"deleteLog": "Protokoll löschen",
+			"clientDisconnect": "Clientverbindung getrennt",
 			"async": "Asynchron",
 			"directCache": "Direkter Cache",
 			"semanticCache": "Semantischer Cache",
