@@ -230,9 +230,13 @@ services:
             CLICKHOUSE_DB: bifrost
             CLICKHOUSE_USER: bifrost
             CLICKHOUSE_PASSWORD: bifrost_password
+            # Lets the suite create a settings profile and user to test
+            # constraints on the settings Bifrost sends.
+            CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+        # Loopback only: the test user can manage users and grants.
         ports:
-            - "9001:9000"
-            - "8123:8123"
+            - "127.0.0.1:9001:9000"
+            - "127.0.0.1:8123:8123"
         volumes:
             - clickhouse_data:/var/lib/clickhouse
         ulimits:
