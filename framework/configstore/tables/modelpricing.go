@@ -31,6 +31,9 @@ type TableModelPricing struct {
 	OutputCostPerTokenUltrafast *float64 `gorm:"default:null;column:output_cost_per_token_ultrafast" json:"output_cost_per_token_ultrafast,omitempty"`
 	InputCostPerTokenFlex       *float64 `gorm:"default:null;column:input_cost_per_token_flex" json:"input_cost_per_token_flex,omitempty"`
 	OutputCostPerTokenFlex      *float64 `gorm:"default:null;column:output_cost_per_token_flex" json:"output_cost_per_token_flex,omitempty"`
+	// Deferred tier (Vertex Interactions service_tier "deferred").
+	InputCostPerTokenDeferred  *float64 `gorm:"default:null;column:input_cost_per_token_deferred" json:"input_cost_per_token_deferred,omitempty"`
+	OutputCostPerTokenDeferred *float64 `gorm:"default:null;column:output_cost_per_token_deferred" json:"output_cost_per_token_deferred,omitempty"`
 	// Fast mode (Anthropic research preview, speed:"fast" on Opus 4.6/4.7/4.8).
 	// Flat rate across the full context window; cache tokens use the _fast cache columns below.
 	InputCostPerTokenFast  *float64 `gorm:"default:null;column:input_cost_per_token_fast" json:"input_cost_per_token_fast,omitempty"`
@@ -54,6 +57,8 @@ type TableModelPricing struct {
 	InputCostPerTokenAbove200kTokensPriority  *float64 `gorm:"default:null;column:input_cost_per_token_above_200k_tokens_priority" json:"input_cost_per_token_above_200k_tokens_priority,omitempty"`
 	OutputCostPerTokenAbove200kTokens         *float64 `gorm:"default:null;column:output_cost_per_token_above_200k_tokens" json:"output_cost_per_token_above_200k_tokens,omitempty"`
 	OutputCostPerTokenAbove200kTokensPriority *float64 `gorm:"default:null;column:output_cost_per_token_above_200k_tokens_priority" json:"output_cost_per_token_above_200k_tokens_priority,omitempty"`
+	InputCostPerTokenAbove200kTokensDeferred  *float64 `gorm:"default:null;column:input_cost_per_token_above_200k_tokens_deferred" json:"input_cost_per_token_above_200k_tokens_deferred,omitempty"`
+	OutputCostPerTokenAbove200kTokensDeferred *float64 `gorm:"default:null;column:output_cost_per_token_above_200k_tokens_deferred" json:"output_cost_per_token_above_200k_tokens_deferred,omitempty"`
 	// Costs - 272k Tier
 	InputCostPerTokenAbove272kTokens           *float64 `gorm:"default:null;column:input_cost_per_token_above_272k_tokens" json:"input_cost_per_token_above_272k_tokens,omitempty"`
 	InputCostPerTokenAbove272kTokensPriority   *float64 `gorm:"default:null;column:input_cost_per_token_above_272k_tokens_priority" json:"input_cost_per_token_above_272k_tokens_priority,omitempty"`
@@ -79,6 +84,8 @@ type TableModelPricing struct {
 	CacheReadInputTokenCostPriority                    *float64 `gorm:"default:null;column:cache_read_input_token_cost_priority" json:"cache_read_input_token_cost_priority,omitempty"`
 	CacheReadInputTokenCostUltrafast                   *float64 `gorm:"default:null;column:cache_read_input_token_cost_ultrafast" json:"cache_read_input_token_cost_ultrafast,omitempty"`
 	CacheReadInputTokenCostFlex                        *float64 `gorm:"default:null;column:cache_read_input_token_cost_flex" json:"cache_read_input_token_cost_flex,omitempty"`
+	CacheReadInputTokenCostDeferred                    *float64 `gorm:"default:null;column:cache_read_input_token_cost_deferred" json:"cache_read_input_token_cost_deferred,omitempty"`
+	CacheReadInputTokenCostAbove200kTokensDeferred     *float64 `gorm:"default:null;column:cache_read_input_token_cost_above_200k_tokens_deferred" json:"cache_read_input_token_cost_above_200k_tokens_deferred,omitempty"`
 	CacheReadInputImageTokenCost                       *float64 `gorm:"default:null;column:cache_read_input_image_token_cost" json:"cache_read_input_image_token_cost,omitempty"`
 	CacheReadInputTokenCostAbove272kTokens             *float64 `gorm:"default:null;column:cache_read_input_token_cost_above_272k_tokens" json:"cache_read_input_token_cost_above_272k_tokens,omitempty"`
 	CacheReadInputTokenCostAbove272kTokensPriority     *float64 `gorm:"default:null;column:cache_read_input_token_cost_above_272k_tokens_priority" json:"cache_read_input_token_cost_above_272k_tokens_priority,omitempty"`

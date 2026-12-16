@@ -4257,6 +4257,58 @@ func TestCalculateCost_InteractionsPollPricedAtServedAgent(t *testing.T) {
 	assert.Zero(t, store.CalculateCost(poll(""), nil), "with no model anywhere there is nothing to price")
 }
 
+// A Vertex deferred interaction reports service_tier "deferred" and bills at the _deferred rates,
+// including the >200k deferred rate; a model without deferred rates bills at the standard rates.
+func TestCalculateCost_VertexDeferredInteraction(t *testing.T) {
+	model := chatPricing(0.000002, 0.000012)
+	model.Provider, model.Model = "vertex", "gemini-3.1-pro-preview"
+	model.InputCostPerTokenAbove200kTokens = bifrost.Ptr(0.000004)
+	model.OutputCostPerTokenAbove200kTokens = bifrost.Ptr(0.000018)
+	model.CacheReadInputTokenCost = bifrost.Ptr(0.0000002)
+	model.InputCostPerTokenFlex = bifrost.Ptr(0.0000015) // a flex rate must not be used for deferred
+	model.InputCostPerTokenDeferred = bifrost.Ptr(0.000001)
+	model.OutputCostPerTokenDeferred = bifrost.Ptr(0.000006)
+	model.CacheReadInputTokenCostDeferred = bifrost.Ptr(0.0000001)
+	model.InputCostPerTokenAbove200kTokensDeferred = bifrost.Ptr(0.000002)
+	model.OutputCostPerTokenAbove200kTokensDeferred = bifrost.Ptr(0.000009)
+	model.CacheReadInputTokenCostAbove200kTokensDeferred = bifrost.Ptr(0.0000002)
+	store := testStoreWithPricing(map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized(model.Model, model.Provider, model.Mode): model,
+	})
+	run := func(tier string, prompt, cached, completion int) *schemas.BifrostResponse {
+		usage := &schemas.BifrostPassthroughUsage{LLMUsage: &schemas.BifrostLLMUsage{
+			PromptTokens: prompt, CompletionTokens: completion, TotalTokens: prompt + completion,
+			PromptTokensDetails: &schemas.ChatPromptTokensDetails{CachedReadTokens: cached},
+		}}
+		if tier != "" {
+			st := schemas.BifrostServiceTier(tier)
+			usage.ServiceTier = &st
+		}
+		return &schemas.BifrostResponse{PassthroughResponse: &schemas.BifrostPassthroughResponse{
+			PassthroughUsage: usage,
+			ServedModel:      model.Model,
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType:     schemas.PassthroughRequest,
+				PassthroughPath: "/projects/p/locations/global/interactions/int_1",
+				RoutingInfo:     routingInfoFor(schemas.Vertex, model.Model),
+			},
+		}}
+	}
+	assert.InDelta(t, 600*0.000001+400*0.0000001+100*0.000006, store.CalculateCost(run("deferred", 1000, 400, 100), nil), 1e-12)
+	assert.InDelta(t, 600*0.000002+400*0.0000002+100*0.000012, store.CalculateCost(run("", 1000, 400, 100), nil), 1e-12, "standard run")
+	assert.InDelta(t, 250000*0.000002+100*0.000009, store.CalculateCost(run("deferred", 250000, 0, 100), nil), 1e-9, ">200k deferred rates")
+
+	plain := chatPricing(0.000002, 0.000012)
+	plain.Provider, plain.Model = "vertex", "gemini-3.5-flash"
+	store = testStoreWithPricing(map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized(plain.Model, plain.Provider, plain.Mode): plain,
+	})
+	resp := run("deferred", 1000, 0, 100)
+	resp.PassthroughResponse.ServedModel = plain.Model
+	resp.PassthroughResponse.ExtraFields.RoutingInfo = routingInfoFor(schemas.Vertex, plain.Model)
+	assert.InDelta(t, 1000*0.000002+100*0.000012, store.CalculateCost(resp, nil), 1e-12, "no deferred rate bills standard")
+}
+
 // Muse on Vertex passthrough names the bare model in its body, and its datasheet row is filed under
 // responses mode; the publisher path has no :action, so the lookup reaches it through the chat fallback.
 func TestCalculateCost_VertexMetaPublisherPassthrough(t *testing.T) {

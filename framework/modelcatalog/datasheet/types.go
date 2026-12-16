@@ -112,6 +112,9 @@ type Options struct {
 	OutputCostPerTokenUltrafast *float64 `json:"output_cost_per_token_ultrafast,omitempty"`
 	InputCostPerTokenFlex       *float64 `json:"input_cost_per_token_flex,omitempty"`
 	OutputCostPerTokenFlex      *float64 `json:"output_cost_per_token_flex,omitempty"`
+	// Deferred tier (Vertex Interactions service_tier "deferred").
+	InputCostPerTokenDeferred  *float64 `json:"input_cost_per_token_deferred,omitempty"`
+	OutputCostPerTokenDeferred *float64 `json:"output_cost_per_token_deferred,omitempty"`
 	// Decision requests on a model whose row is another mode (OpenAI's gpt-6-luna
 	// is a chat row served natively on /v1/decisions). See computeDecisionCost.
 	InputCostPerTokenDecisions  *float64 `json:"input_cost_per_token_decisions,omitempty"`
@@ -135,6 +138,8 @@ type Options struct {
 	InputCostPerTokenAbove200kTokensPriority  *float64 `json:"input_cost_per_token_above_200k_tokens_priority,omitempty"`
 	OutputCostPerTokenAbove200kTokens         *float64 `json:"output_cost_per_token_above_200k_tokens,omitempty"`
 	OutputCostPerTokenAbove200kTokensPriority *float64 `json:"output_cost_per_token_above_200k_tokens_priority,omitempty"`
+	InputCostPerTokenAbove200kTokensDeferred  *float64 `json:"input_cost_per_token_above_200k_tokens_deferred,omitempty"`
+	OutputCostPerTokenAbove200kTokensDeferred *float64 `json:"output_cost_per_token_above_200k_tokens_deferred,omitempty"`
 	// Costs - 272k Tier
 	InputCostPerTokenAbove272kTokens           *float64 `json:"input_cost_per_token_above_272k_tokens,omitempty"`
 	InputCostPerTokenAbove272kTokensPriority   *float64 `json:"input_cost_per_token_above_272k_tokens_priority,omitempty"`
@@ -160,6 +165,8 @@ type Options struct {
 	CacheReadInputTokenCostPriority                    *float64 `json:"cache_read_input_token_cost_priority,omitempty"`
 	CacheReadInputTokenCostUltrafast                   *float64 `json:"cache_read_input_token_cost_ultrafast,omitempty"`
 	CacheReadInputTokenCostFlex                        *float64 `json:"cache_read_input_token_cost_flex,omitempty"`
+	CacheReadInputTokenCostDeferred                    *float64 `json:"cache_read_input_token_cost_deferred,omitempty"`
+	CacheReadInputTokenCostAbove200kTokensDeferred     *float64 `json:"cache_read_input_token_cost_above_200k_tokens_deferred,omitempty"`
 	CacheReadInputImageTokenCost                       *float64 `json:"cache_read_input_image_token_cost,omitempty"`
 	CacheReadInputTokenCostAbove272kTokens             *float64 `json:"cache_read_input_token_cost_above_272k_tokens,omitempty"`
 	CacheReadInputTokenCostAbove272kTokensPriority     *float64 `json:"cache_read_input_token_cost_above_272k_tokens_priority,omitempty"`
@@ -428,6 +435,7 @@ type Override struct {
 type serviceTier struct {
 	isPriority  bool // true when service_tier == "priority" or "fast" (OpenAI renamed Priority to Fast on 2026-07-30)
 	isFlex      bool // true when service_tier == "flex"
+	isDeferred  bool // true when service_tier == "deferred" (Vertex Interactions)
 	isUltrafast bool // true when service_tier == "ultrafast"
 	isFast      bool // true when usage.speed == "fast" (Anthropic fast mode)
 	// processing region that served the request, lowercased ("us", "eu"); selects the regional uplift multiplier
@@ -830,40 +838,46 @@ func convertEntryToTablePricing(modelKey string, entry Entry) configstoreTables.
 		Architecture:    entry.Architecture,
 		IsDeprecated:    entry.IsDeprecated,
 
-		InputCostPerToken:                          entry.InputCostPerToken,
-		OutputCostPerToken:                         entry.OutputCostPerToken,
-		InputCostPerTokenBatches:                   entry.InputCostPerTokenBatches,
-		OutputCostPerTokenBatches:                  entry.OutputCostPerTokenBatches,
-		InputCostPerTokenPriority:                  entry.InputCostPerTokenPriority,
-		OutputCostPerTokenPriority:                 entry.OutputCostPerTokenPriority,
-		InputCostPerTokenUltrafast:                 entry.InputCostPerTokenUltrafast,
-		OutputCostPerTokenUltrafast:                entry.OutputCostPerTokenUltrafast,
-		InputCostPerTokenFlex:                      entry.InputCostPerTokenFlex,
-		OutputCostPerTokenFlex:                     entry.OutputCostPerTokenFlex,
-		InputCostPerTokenDecisions:                 entry.InputCostPerTokenDecisions,
-		OutputCostPerTokenDecisions:                entry.OutputCostPerTokenDecisions,
-		InputCostPerTokenFast:                      entry.InputCostPerTokenFast,
-		OutputCostPerTokenFast:                     entry.OutputCostPerTokenFast,
-		InputCostPerTokenAbove200kTokens:           entry.InputCostPerTokenAbove200kTokens,
-		InputCostPerTokenAbove200kTokensPriority:   entry.InputCostPerTokenAbove200kTokensPriority,
-		OutputCostPerTokenAbove200kTokens:          entry.OutputCostPerTokenAbove200kTokens,
-		OutputCostPerTokenAbove200kTokensPriority:  entry.OutputCostPerTokenAbove200kTokensPriority,
-		InputCostPerTokenAbove272kTokens:           entry.InputCostPerTokenAbove272kTokens,
-		InputCostPerTokenAbove272kTokensPriority:   entry.InputCostPerTokenAbove272kTokensPriority,
-		InputCostPerTokenFlexAbove272kTokens:       entry.InputCostPerTokenFlexAbove272kTokens,
-		OutputCostPerTokenAbove272kTokens:          entry.OutputCostPerTokenAbove272kTokens,
-		OutputCostPerTokenAbove272kTokensPriority:  entry.OutputCostPerTokenAbove272kTokensPriority,
-		OutputCostPerTokenFlexAbove272kTokens:      entry.OutputCostPerTokenFlexAbove272kTokens,
-		InputCostPerTokenAbove272kTokensUltrafast:  entry.InputCostPerTokenAbove272kTokensUltrafast,
-		OutputCostPerTokenAbove272kTokensUltrafast: entry.OutputCostPerTokenAbove272kTokensUltrafast,
-		InputCostPerCharacter:                      entry.InputCostPerCharacter,
-		InputCostPerTokenAbove128kTokens:           entry.InputCostPerTokenAbove128kTokens,
-		InputCostPerImageAbove128kTokens:           entry.InputCostPerImageAbove128kTokens,
-		InputCostPerVideoPerSecondAbove128kTokens:  entry.InputCostPerVideoPerSecondAbove128kTokens,
-		InputCostPerAudioPerSecondAbove128kTokens:  entry.InputCostPerAudioPerSecondAbove128kTokens,
-		OutputCostPerTokenAbove128kTokens:          entry.OutputCostPerTokenAbove128kTokens,
-		InputCostPerTokenAbove100kTokens:           entry.InputCostPerTokenAbove100kTokens,
-		OutputCostPerTokenAbove100kTokens:          entry.OutputCostPerTokenAbove100kTokens,
+		InputCostPerToken:                              entry.InputCostPerToken,
+		OutputCostPerToken:                             entry.OutputCostPerToken,
+		InputCostPerTokenBatches:                       entry.InputCostPerTokenBatches,
+		OutputCostPerTokenBatches:                      entry.OutputCostPerTokenBatches,
+		InputCostPerTokenPriority:                      entry.InputCostPerTokenPriority,
+		OutputCostPerTokenPriority:                     entry.OutputCostPerTokenPriority,
+		InputCostPerTokenUltrafast:                     entry.InputCostPerTokenUltrafast,
+		OutputCostPerTokenUltrafast:                    entry.OutputCostPerTokenUltrafast,
+		InputCostPerTokenFlex:                          entry.InputCostPerTokenFlex,
+		InputCostPerTokenDeferred:                      entry.InputCostPerTokenDeferred,
+		OutputCostPerTokenDeferred:                     entry.OutputCostPerTokenDeferred,
+		InputCostPerTokenAbove200kTokensDeferred:       entry.InputCostPerTokenAbove200kTokensDeferred,
+		OutputCostPerTokenAbove200kTokensDeferred:      entry.OutputCostPerTokenAbove200kTokensDeferred,
+		CacheReadInputTokenCostDeferred:                entry.CacheReadInputTokenCostDeferred,
+		CacheReadInputTokenCostAbove200kTokensDeferred: entry.CacheReadInputTokenCostAbove200kTokensDeferred,
+		OutputCostPerTokenFlex:                         entry.OutputCostPerTokenFlex,
+		InputCostPerTokenDecisions:                     entry.InputCostPerTokenDecisions,
+		OutputCostPerTokenDecisions:                    entry.OutputCostPerTokenDecisions,
+		InputCostPerTokenFast:                          entry.InputCostPerTokenFast,
+		OutputCostPerTokenFast:                         entry.OutputCostPerTokenFast,
+		InputCostPerTokenAbove200kTokens:               entry.InputCostPerTokenAbove200kTokens,
+		InputCostPerTokenAbove200kTokensPriority:       entry.InputCostPerTokenAbove200kTokensPriority,
+		OutputCostPerTokenAbove200kTokens:              entry.OutputCostPerTokenAbove200kTokens,
+		OutputCostPerTokenAbove200kTokensPriority:      entry.OutputCostPerTokenAbove200kTokensPriority,
+		InputCostPerTokenAbove272kTokens:               entry.InputCostPerTokenAbove272kTokens,
+		InputCostPerTokenAbove272kTokensPriority:       entry.InputCostPerTokenAbove272kTokensPriority,
+		InputCostPerTokenFlexAbove272kTokens:           entry.InputCostPerTokenFlexAbove272kTokens,
+		OutputCostPerTokenAbove272kTokens:              entry.OutputCostPerTokenAbove272kTokens,
+		OutputCostPerTokenAbove272kTokensPriority:      entry.OutputCostPerTokenAbove272kTokensPriority,
+		OutputCostPerTokenFlexAbove272kTokens:          entry.OutputCostPerTokenFlexAbove272kTokens,
+		InputCostPerTokenAbove272kTokensUltrafast:      entry.InputCostPerTokenAbove272kTokensUltrafast,
+		OutputCostPerTokenAbove272kTokensUltrafast:     entry.OutputCostPerTokenAbove272kTokensUltrafast,
+		InputCostPerCharacter:                          entry.InputCostPerCharacter,
+		InputCostPerTokenAbove128kTokens:               entry.InputCostPerTokenAbove128kTokens,
+		InputCostPerImageAbove128kTokens:               entry.InputCostPerImageAbove128kTokens,
+		InputCostPerVideoPerSecondAbove128kTokens:      entry.InputCostPerVideoPerSecondAbove128kTokens,
+		InputCostPerAudioPerSecondAbove128kTokens:      entry.InputCostPerAudioPerSecondAbove128kTokens,
+		OutputCostPerTokenAbove128kTokens:              entry.OutputCostPerTokenAbove128kTokens,
+		InputCostPerTokenAbove100kTokens:               entry.InputCostPerTokenAbove100kTokens,
+		OutputCostPerTokenAbove100kTokens:              entry.OutputCostPerTokenAbove100kTokens,
 
 		CacheCreationInputTokenCost:                                  entry.CacheCreationInputTokenCost,
 		CacheReadInputTokenCost:                                      entry.CacheReadInputTokenCost,
@@ -990,40 +1004,46 @@ func convertEntryToTablePricing(modelKey string, entry Entry) configstoreTables.
 // into the Entry shape callers consume.
 func convertTablePricingToEntry(pricing *configstoreTables.TableModelPricing) *Entry {
 	options := Options{
-		InputCostPerToken:                          pricing.InputCostPerToken,
-		OutputCostPerToken:                         pricing.OutputCostPerToken,
-		InputCostPerTokenBatches:                   pricing.InputCostPerTokenBatches,
-		OutputCostPerTokenBatches:                  pricing.OutputCostPerTokenBatches,
-		InputCostPerTokenPriority:                  pricing.InputCostPerTokenPriority,
-		OutputCostPerTokenPriority:                 pricing.OutputCostPerTokenPriority,
-		InputCostPerTokenUltrafast:                 pricing.InputCostPerTokenUltrafast,
-		OutputCostPerTokenUltrafast:                pricing.OutputCostPerTokenUltrafast,
-		InputCostPerTokenFlex:                      pricing.InputCostPerTokenFlex,
-		OutputCostPerTokenFlex:                     pricing.OutputCostPerTokenFlex,
-		InputCostPerTokenDecisions:                 pricing.InputCostPerTokenDecisions,
-		OutputCostPerTokenDecisions:                pricing.OutputCostPerTokenDecisions,
-		InputCostPerTokenFast:                      pricing.InputCostPerTokenFast,
-		OutputCostPerTokenFast:                     pricing.OutputCostPerTokenFast,
-		InputCostPerTokenAbove200kTokens:           pricing.InputCostPerTokenAbove200kTokens,
-		InputCostPerTokenAbove200kTokensPriority:   pricing.InputCostPerTokenAbove200kTokensPriority,
-		OutputCostPerTokenAbove200kTokens:          pricing.OutputCostPerTokenAbove200kTokens,
-		OutputCostPerTokenAbove200kTokensPriority:  pricing.OutputCostPerTokenAbove200kTokensPriority,
-		InputCostPerTokenAbove272kTokens:           pricing.InputCostPerTokenAbove272kTokens,
-		InputCostPerTokenAbove272kTokensPriority:   pricing.InputCostPerTokenAbove272kTokensPriority,
-		InputCostPerTokenFlexAbove272kTokens:       pricing.InputCostPerTokenFlexAbove272kTokens,
-		OutputCostPerTokenAbove272kTokens:          pricing.OutputCostPerTokenAbove272kTokens,
-		OutputCostPerTokenAbove272kTokensPriority:  pricing.OutputCostPerTokenAbove272kTokensPriority,
-		OutputCostPerTokenFlexAbove272kTokens:      pricing.OutputCostPerTokenFlexAbove272kTokens,
-		InputCostPerTokenAbove272kTokensUltrafast:  pricing.InputCostPerTokenAbove272kTokensUltrafast,
-		OutputCostPerTokenAbove272kTokensUltrafast: pricing.OutputCostPerTokenAbove272kTokensUltrafast,
-		InputCostPerCharacter:                      pricing.InputCostPerCharacter,
-		InputCostPerTokenAbove128kTokens:           pricing.InputCostPerTokenAbove128kTokens,
-		InputCostPerImageAbove128kTokens:           pricing.InputCostPerImageAbove128kTokens,
-		InputCostPerVideoPerSecondAbove128kTokens:  pricing.InputCostPerVideoPerSecondAbove128kTokens,
-		InputCostPerAudioPerSecondAbove128kTokens:  pricing.InputCostPerAudioPerSecondAbove128kTokens,
-		OutputCostPerTokenAbove128kTokens:          pricing.OutputCostPerTokenAbove128kTokens,
-		InputCostPerTokenAbove100kTokens:           pricing.InputCostPerTokenAbove100kTokens,
-		OutputCostPerTokenAbove100kTokens:          pricing.OutputCostPerTokenAbove100kTokens,
+		InputCostPerToken:                              pricing.InputCostPerToken,
+		OutputCostPerToken:                             pricing.OutputCostPerToken,
+		InputCostPerTokenBatches:                       pricing.InputCostPerTokenBatches,
+		OutputCostPerTokenBatches:                      pricing.OutputCostPerTokenBatches,
+		InputCostPerTokenPriority:                      pricing.InputCostPerTokenPriority,
+		OutputCostPerTokenPriority:                     pricing.OutputCostPerTokenPriority,
+		InputCostPerTokenUltrafast:                     pricing.InputCostPerTokenUltrafast,
+		OutputCostPerTokenUltrafast:                    pricing.OutputCostPerTokenUltrafast,
+		InputCostPerTokenFlex:                          pricing.InputCostPerTokenFlex,
+		InputCostPerTokenDeferred:                      pricing.InputCostPerTokenDeferred,
+		OutputCostPerTokenDeferred:                     pricing.OutputCostPerTokenDeferred,
+		InputCostPerTokenAbove200kTokensDeferred:       pricing.InputCostPerTokenAbove200kTokensDeferred,
+		OutputCostPerTokenAbove200kTokensDeferred:      pricing.OutputCostPerTokenAbove200kTokensDeferred,
+		CacheReadInputTokenCostDeferred:                pricing.CacheReadInputTokenCostDeferred,
+		CacheReadInputTokenCostAbove200kTokensDeferred: pricing.CacheReadInputTokenCostAbove200kTokensDeferred,
+		OutputCostPerTokenFlex:                         pricing.OutputCostPerTokenFlex,
+		InputCostPerTokenDecisions:                     pricing.InputCostPerTokenDecisions,
+		OutputCostPerTokenDecisions:                    pricing.OutputCostPerTokenDecisions,
+		InputCostPerTokenFast:                          pricing.InputCostPerTokenFast,
+		OutputCostPerTokenFast:                         pricing.OutputCostPerTokenFast,
+		InputCostPerTokenAbove200kTokens:               pricing.InputCostPerTokenAbove200kTokens,
+		InputCostPerTokenAbove200kTokensPriority:       pricing.InputCostPerTokenAbove200kTokensPriority,
+		OutputCostPerTokenAbove200kTokens:              pricing.OutputCostPerTokenAbove200kTokens,
+		OutputCostPerTokenAbove200kTokensPriority:      pricing.OutputCostPerTokenAbove200kTokensPriority,
+		InputCostPerTokenAbove272kTokens:               pricing.InputCostPerTokenAbove272kTokens,
+		InputCostPerTokenAbove272kTokensPriority:       pricing.InputCostPerTokenAbove272kTokensPriority,
+		InputCostPerTokenFlexAbove272kTokens:           pricing.InputCostPerTokenFlexAbove272kTokens,
+		OutputCostPerTokenAbove272kTokens:              pricing.OutputCostPerTokenAbove272kTokens,
+		OutputCostPerTokenAbove272kTokensPriority:      pricing.OutputCostPerTokenAbove272kTokensPriority,
+		OutputCostPerTokenFlexAbove272kTokens:          pricing.OutputCostPerTokenFlexAbove272kTokens,
+		InputCostPerTokenAbove272kTokensUltrafast:      pricing.InputCostPerTokenAbove272kTokensUltrafast,
+		OutputCostPerTokenAbove272kTokensUltrafast:     pricing.OutputCostPerTokenAbove272kTokensUltrafast,
+		InputCostPerCharacter:                          pricing.InputCostPerCharacter,
+		InputCostPerTokenAbove128kTokens:               pricing.InputCostPerTokenAbove128kTokens,
+		InputCostPerImageAbove128kTokens:               pricing.InputCostPerImageAbove128kTokens,
+		InputCostPerVideoPerSecondAbove128kTokens:      pricing.InputCostPerVideoPerSecondAbove128kTokens,
+		InputCostPerAudioPerSecondAbove128kTokens:      pricing.InputCostPerAudioPerSecondAbove128kTokens,
+		OutputCostPerTokenAbove128kTokens:              pricing.OutputCostPerTokenAbove128kTokens,
+		InputCostPerTokenAbove100kTokens:               pricing.InputCostPerTokenAbove100kTokens,
+		OutputCostPerTokenAbove100kTokens:              pricing.OutputCostPerTokenAbove100kTokens,
 
 		CacheCreationInputTokenCost:                                  pricing.CacheCreationInputTokenCost,
 		CacheReadInputTokenCost:                                      pricing.CacheReadInputTokenCost,
