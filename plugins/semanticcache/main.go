@@ -196,8 +196,8 @@ const (
 // SelectFields enumerates the properties projected back from the vector store
 // on a cache hit. params_hash and from_bifrost_semantic_cache_plugin are
 // filter-only (used in WHERE-style queries to narrow matches) and intentionally
-// omitted from this projection — keep them defined in VectorStoreProperties
-// below so the store creates the columns/indexes, but don't fetch them.
+// omitted from this projection. Stores that index selectively (Qdrant,
+// Weaviate, Redis/Valkey) index only the Filterable properties below.
 var SelectFields = []string{"response", "stream_chunks", "expires_at", "cache_key", "provider", "model"}
 
 var VectorStoreProperties = map[string]vectorstore.VectorStoreProperties{

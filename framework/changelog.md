@@ -31,5 +31,7 @@
 - fix: jobaccounting - Seedance video settlements record output tokens
 - fix: openapimcp - every tool argument gets a name clients accept
 - chore: upgraded Go to 1.27.4 and core to v1.16.0
-- fix: Redis/Valkey and Weaviate index only filterable fields in annotated schemas, avoiding indexes on semantic-cache response payloads while preserving legacy schemas and existing indexes
-- fix: Qdrant indexes only filterable fields in annotated schemas, avoiding unnecessary semantic-cache response indexes while preserving legacy schemas and existing indexes
+- fix: vectorstore - Qdrant, Weaviate and Redis/Valkey index only filterable fields in annotated schemas; legacy schemas and existing indexes are unchanged
+- fix: vectorstore - Redis/Valkey searches read payload-only fields with HMGET, so engines whose FT.SEARCH RETURN covers only indexed fields (Amazon MemoryDB) still return semantic-cache responses
+- fix: vectorstore - a lost Redis/Valkey semantic-cache index is recreated on the next search
+- fix: vectorstore - valkey-search compatibility: DeleteNamespace without FT.DROPINDEX DD, FT.INFO dimensions, concurrent FT.CREATE, and scan-fallback matching of hex-encoded TAG filters

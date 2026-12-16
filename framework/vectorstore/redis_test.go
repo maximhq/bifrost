@@ -3,6 +3,7 @@ package vectorstore
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -24,8 +25,10 @@ import (
 // Capture the concrete client's provisioning commands without substituting
 // the VectorStore implementation or needing a search server for unit tests.
 type redisNamespaceHook struct {
-	existing bool
-	creates  [][]interface{}
+	existing  bool
+	infoErr   error // FT.INFO reply when the index is not existing
+	createErr error // FT.CREATE reply, e.g. another replica won the race
+	creates   [][]interface{}
 }
 
 func (h *redisNamespaceHook) DialHook(next redis.DialHook) redis.DialHook { return next }
@@ -38,11 +41,17 @@ func (h *redisNamespaceHook) ProcessHook(_ redis.ProcessHook) redis.ProcessHook 
 		switch cmd.Name() {
 		case "ft.info":
 			if !h.existing {
+				if h.infoErr != nil {
+					return h.infoErr
+				}
 				return fmt.Errorf("unknown index name")
 			}
 			cmd.SetVal([]interface{}{"attributes", []interface{}{[]interface{}{"type", "VECTOR", "dim", int64(3)}}})
 		case "ft.create":
 			h.creates = append(h.creates, append([]interface{}(nil), cmd.Args()...))
+			if h.createErr != nil {
+				return h.createErr
+			}
 			cmd.SetVal("OK")
 		default:
 			return fmt.Errorf("unexpected command %s", cmd.Name())
@@ -85,7 +94,7 @@ func TestRedisStore_CreateNamespaceIndexPolicy(t *testing.T) {
 				t.Cleanup(func() { assert.NoError(t, client.Close()) })
 				hook := &redisNamespaceHook{existing: existing}
 				client.AddHook(hook)
-				store := &RedisStore{client: client}
+				store := &RedisStore{client: client, logger: bifrost.NewDefaultLogger(schemas.LogLevelError)}
 				require.NoError(t, store.CreateNamespace(context.Background(), "index-policy", 3, tt.properties))
 				if len(tt.properties) > 0 {
 					assert.Equal(t, tt.properties, store.getNamespaceFieldTypes("index-policy"), "encoding metadata must retain payload-only definitions too")
@@ -113,6 +122,468 @@ func TestRedisStore_CreateNamespaceIndexPolicy(t *testing.T) {
 			})
 		}
 	}
+}
+
+// memoryDBSearchHook answers like an engine whose FT.SEARCH RETURN projects
+// only indexed fields (Amazon MemoryDB documents this), and serves HMGET from
+// the same hashes, so the payload read path is tested without that engine.
+// With missing set, the first FT.SEARCH fails as if the index were lost.
+type memoryDBSearchHook struct {
+	mu        sync.Mutex
+	indexed   map[string]bool
+	hashes    map[string]map[string]string
+	missing   bool
+	noDD      bool  // FT.DROPINDEX rejects DD, as valkey-search does
+	dropErr   error // FT.DROPINDEX reply
+	createErr error // FT.CREATE reply
+	searches  [][]interface{}
+	creates   int
+	drops     []string
+}
+
+func (h *memoryDBSearchHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h *memoryDBSearchHook) ProcessHook(_ redis.ProcessHook) redis.ProcessHook {
+	return func(_ context.Context, command redis.Cmder) error {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		switch typed := command.(type) {
+		case *redis.ScanCmd:
+			keys := []string{}
+			for key := range h.hashes {
+				if strings.HasPrefix(key, "ns:") {
+					keys = append(keys, key)
+				}
+			}
+			typed.SetVal(keys, 0)
+			return nil
+		case *redis.IntCmd:
+			for _, key := range typed.Args()[1:] {
+				delete(h.hashes, key.(string))
+			}
+			return nil
+		}
+		cmd := command.(*redis.Cmd)
+		switch cmd.Name() {
+		case "ft.dropindex":
+			h.drops = append(h.drops, strings.TrimSpace(fmt.Sprintln(cmd.Args()...)))
+			// valkey-search checks arity before existence.
+			switch {
+			case h.dropErr != nil:
+				return h.dropErr
+			case h.noDD && len(cmd.Args()) == 3:
+				return fmt.Errorf("ERR wrong number of arguments for 'FT.DROPINDEX' command")
+			case h.missing:
+				return fmt.Errorf("Index with name 'ns' not found")
+			}
+			cmd.SetVal("OK")
+		case "ft.info":
+			if h.missing {
+				return fmt.Errorf("Index with name 'ns' not found")
+			}
+			cmd.SetVal(map[interface{}]interface{}{"attributes": []interface{}{}})
+		case "ft.create":
+			h.creates++
+			if h.createErr != nil {
+				return h.createErr
+			}
+			h.missing = false
+			cmd.SetVal("OK")
+		case "ft.search":
+			h.searches = append(h.searches, append([]interface{}(nil), cmd.Args()...))
+			if h.missing {
+				return fmt.Errorf("Index with name 'ns' not found")
+			}
+			returned := map[string]bool{}
+			args := cmd.Args()
+			for i, arg := range args {
+				if arg == "RETURN" {
+					n := args[i+1].(int)
+					for _, field := range args[i+2 : i+2+n] {
+						returned[field.(string)] = true
+					}
+				}
+			}
+			results := []interface{}{}
+			for key, hash := range h.hashes {
+				attrs := map[interface{}]interface{}{"score": "0"}
+				for field, value := range hash {
+					if returned[field] && h.indexed[field] {
+						attrs[field] = value
+					}
+				}
+				results = append(results, map[interface{}]interface{}{"id": key, "extra_attributes": attrs})
+			}
+			cmd.SetVal(map[interface{}]interface{}{"results": results})
+		default:
+			return fmt.Errorf("unexpected command %s", cmd.Name())
+		}
+		return nil
+	}
+}
+func (h *memoryDBSearchHook) ProcessPipelineHook(_ redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(_ context.Context, commands []redis.Cmder) error {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		for _, command := range commands {
+			cmd, ok := command.(*redis.SliceCmd)
+			if !ok || cmd.Name() != "hmget" {
+				return fmt.Errorf("unexpected pipelined command %s", command.Name())
+			}
+			args := cmd.Args()
+			hash := h.hashes[args[1].(string)]
+			values := make([]interface{}, 0, len(args)-2)
+			for _, field := range args[2:] {
+				if value, ok := hash[field.(string)]; ok {
+					values = append(values, value)
+				} else {
+					values = append(values, nil)
+				}
+			}
+			cmd.SetVal(values)
+		}
+		return nil
+	}
+}
+
+func newMemoryDBSearchStore(t *testing.T, hook *memoryDBSearchHook, properties map[string]VectorStoreProperties) *RedisStore {
+	t.Helper()
+	client := redis.NewClient(&redis.Options{Addr: "unused"})
+	t.Cleanup(func() { assert.NoError(t, client.Close()) })
+	client.AddHook(hook)
+	store := &RedisStore{client: client, logger: bifrost.NewDefaultLogger(schemas.LogLevelError)}
+	store.recordNamespaceSchema("ns", 3, properties)
+	return store
+}
+
+var semanticCacheLikeProperties = map[string]VectorStoreProperties{
+	"cache_key":     {DataType: VectorStorePropertyTypeString, Filterable: true},
+	"response":      {DataType: VectorStorePropertyTypeString},
+	"stream_chunks": {DataType: VectorStorePropertyTypeStringArray},
+	"expires_at":    {DataType: VectorStorePropertyTypeInteger},
+}
+
+// A search must not rely on RETURN for fields the index does not hold: on an
+// engine that projects only indexed fields, a semantic-cache hit would come
+// back without its response and be treated as a miss.
+func TestRedisStore_SearchReadsPayloadFieldsFromHash(t *testing.T) {
+	newHook := func() *memoryDBSearchHook {
+		return &memoryDBSearchHook{
+			indexed: map[string]bool{"cache_key": true},
+			hashes: map[string]map[string]string{
+				"ns:doc-1": {"cache_key": encodeTagValue("tenant"), "response": `{"ok":true}`, "expires_at": "123"},
+			},
+		}
+	}
+	projection := []string{"response", "stream_chunks", "expires_at", "cache_key"}
+	assertPayload := func(t *testing.T, hook *memoryDBSearchHook, results []SearchResult) {
+		t.Helper()
+		require.Len(t, results, 1)
+		assert.Equal(t, `{"ok":true}`, results[0].Properties["response"])
+		assert.Equal(t, "123", results[0].Properties["expires_at"])
+		assert.Equal(t, "tenant", results[0].Properties["cache_key"])
+		assert.NotContains(t, results[0].Properties, "stream_chunks", "a field the hash lacks stays absent")
+		require.Len(t, hook.searches, 1)
+		assert.NotContains(t, hook.searches[0], "response", "payload fields are not projected through RETURN")
+	}
+
+	t.Run("GetNearest", func(t *testing.T) {
+		hook := newHook()
+		store := newMemoryDBSearchStore(t, hook, semanticCacheLikeProperties)
+		results, err := store.GetNearest(context.Background(), "ns", []float32{1, 0, 0}, []Query{{Field: "cache_key", Operator: QueryOperatorEqual, Value: "tenant"}}, projection, 0.5, 1)
+		require.NoError(t, err)
+		assertPayload(t, hook, results)
+	})
+	t.Run("GetAll", func(t *testing.T) {
+		hook := newHook()
+		store := newMemoryDBSearchStore(t, hook, semanticCacheLikeProperties)
+		results, _, err := store.GetAll(WithDisableScanFallback(context.Background()), "ns", []Query{{Field: "cache_key", Operator: QueryOperatorEqual, Value: "tenant"}}, projection, nil, 10)
+		require.NoError(t, err)
+		assertPayload(t, hook, results)
+	})
+	t.Run("below threshold reads nothing more", func(t *testing.T) {
+		hook := newHook()
+		store := newMemoryDBSearchStore(t, hook, semanticCacheLikeProperties)
+		results, err := store.GetNearest(context.Background(), "ns", []float32{1, 0, 0}, nil, projection, 1.5, 1)
+		require.NoError(t, err)
+		assert.Empty(t, results)
+	})
+	t.Run("legacy schema keeps RETURN for every field", func(t *testing.T) {
+		indexed, payload := (&RedisStore{}).splitSelectFields("unknown", projection)
+		assert.Equal(t, projection, indexed)
+		assert.Empty(t, payload)
+	})
+}
+
+// A lost index (restart without persistence, FLUSHALL, FT.DROPINDEX) is
+// recreated from the schema CreateNamespace recorded, and the search retried.
+func TestRedisStore_SearchRecreatesLostIndex(t *testing.T) {
+	newHook := func() *memoryDBSearchHook {
+		return &memoryDBSearchHook{
+			missing: true,
+			indexed: map[string]bool{"cache_key": true},
+			hashes:  map[string]map[string]string{"ns:doc-1": {"cache_key": encodeTagValue("tenant"), "response": "r"}},
+		}
+	}
+	queries := []Query{{Field: "cache_key", Operator: QueryOperatorEqual, Value: "tenant"}}
+
+	t.Run("GetNearest", func(t *testing.T) {
+		hook := newHook()
+		store := newMemoryDBSearchStore(t, hook, semanticCacheLikeProperties)
+		results, err := store.GetNearest(context.Background(), "ns", []float32{1, 0, 0}, queries, []string{"response"}, 0.5, 1)
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+		assert.Equal(t, "r", results[0].Properties["response"])
+		assert.Equal(t, 1, hook.creates)
+		assert.Len(t, hook.searches, 2)
+	})
+	t.Run("GetAll", func(t *testing.T) {
+		hook := newHook()
+		store := newMemoryDBSearchStore(t, hook, semanticCacheLikeProperties)
+		results, _, err := store.GetAll(WithDisableScanFallback(context.Background()), "ns", queries, []string{"cache_key"}, nil, 10)
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+		assert.Equal(t, 1, hook.creates)
+	})
+	t.Run("DeleteAll", func(t *testing.T) {
+		hook := newHook()
+		store := newMemoryDBSearchStore(t, hook, semanticCacheLikeProperties)
+		ids, err := store.getAllMatchingIDs(context.Background(), "ns", queries)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"doc-1"}, ids)
+		assert.Equal(t, 1, hook.creates)
+	})
+	t.Run("concurrent searches recreate once", func(t *testing.T) {
+		hook := newHook()
+		store := newMemoryDBSearchStore(t, hook, semanticCacheLikeProperties)
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				// A search that finds recreation in progress returns the
+				// missing-index error rather than waiting.
+				_, err := store.GetNearest(context.Background(), "ns", []float32{1, 0, 0}, queries, []string{"response"}, 0.5, 1)
+				if err != nil {
+					assert.True(t, isUnknownIndexError(err), err)
+				}
+			}()
+		}
+		wg.Wait()
+		assert.Equal(t, 1, hook.creates)
+	})
+	t.Run("a failed recreation backs off", func(t *testing.T) {
+		hook := newHook()
+		hook.createErr = fmt.Errorf("OOM command not allowed")
+		store := newMemoryDBSearchStore(t, hook, semanticCacheLikeProperties)
+		for range 3 {
+			_, err := store.GetNearest(context.Background(), "ns", []float32{1, 0, 0}, queries, []string{"response"}, 0.5, 1)
+			require.True(t, isUnknownIndexError(err), err)
+		}
+		assert.Equal(t, 1, hook.creates)
+	})
+	t.Run("a deleted namespace is not recreated", func(t *testing.T) {
+		hook := newHook()
+		store := newMemoryDBSearchStore(t, hook, semanticCacheLikeProperties)
+		store.forgetNamespaceSchema("ns")
+		_, err := store.GetNearest(context.Background(), "ns", []float32{1, 0, 0}, queries, []string{"response"}, 0.5, 1)
+		require.True(t, isUnknownIndexError(err), err)
+		assert.Zero(t, hook.creates)
+	})
+	// Routing and warp delete namespaces from other replicas on purpose.
+	t.Run("an unannotated namespace is not recreated", func(t *testing.T) {
+		hook := newHook()
+		store := newMemoryDBSearchStore(t, hook, map[string]VectorStoreProperties{"cache_key": {DataType: VectorStorePropertyTypeString}})
+		_, err := store.GetNearest(context.Background(), "ns", []float32{1, 0, 0}, nil, []string{"cache_key"}, 0.5, 1)
+		require.True(t, isUnknownIndexError(err), err)
+		assert.Zero(t, hook.creates)
+	})
+}
+
+func TestRedisStore_DeleteNamespace(t *testing.T) {
+	newHook := func() *memoryDBSearchHook {
+		return &memoryDBSearchHook{hashes: map[string]map[string]string{"ns:doc-1": {"response": "r"}, "other:doc-1": {"response": "r"}}}
+	}
+	// valkey-search and the AWS engines take no DD.
+	t.Run("without DD support", func(t *testing.T) {
+		hook := newHook()
+		hook.noDD = true
+		store := newMemoryDBSearchStore(t, hook, semanticCacheLikeProperties)
+		require.NoError(t, store.DeleteNamespace(context.Background(), "ns"))
+		assert.Equal(t, []string{"FT.DROPINDEX ns DD", "FT.DROPINDEX ns"}, hook.drops)
+		assert.NotContains(t, hook.hashes, "ns:doc-1", "the namespace's hashes are swept")
+		assert.Contains(t, hook.hashes, "other:doc-1")
+		_, ok := store.namespaceSchema("ns")
+		assert.False(t, ok)
+	})
+	t.Run("missing index without DD support", func(t *testing.T) {
+		hook := newHook()
+		hook.missing = true
+		hook.noDD = true
+		store := newMemoryDBSearchStore(t, hook, semanticCacheLikeProperties)
+		require.NoError(t, store.DeleteNamespace(context.Background(), "ns"))
+		assert.NotContains(t, hook.hashes, "ns:doc-1")
+	})
+	t.Run("missing index", func(t *testing.T) {
+		hook := newHook()
+		hook.missing = true
+		store := newMemoryDBSearchStore(t, hook, semanticCacheLikeProperties)
+		require.NoError(t, store.DeleteNamespace(context.Background(), "ns"))
+		assert.NotContains(t, hook.hashes, "ns:doc-1")
+		_, ok := store.namespaceSchema("ns")
+		assert.False(t, ok)
+	})
+	// The namespace still exists, so its schema must keep encoding TAG values.
+	t.Run("a failed drop keeps the schema", func(t *testing.T) {
+		hook := newHook()
+		hook.dropErr = fmt.Errorf("i/o timeout")
+		store := newMemoryDBSearchStore(t, hook, semanticCacheLikeProperties)
+		require.ErrorContains(t, store.DeleteNamespace(context.Background(), "ns"), "i/o timeout")
+		_, ok := store.namespaceSchema("ns")
+		assert.True(t, ok)
+	})
+}
+
+// Each engine words a missing or duplicate index differently; these are the
+// replies observed from RediSearch 2.6, 2.8 and 2.10, Redis 8.2 and
+// valkey-search 1.0 and 1.2.
+func TestRedisIndexErrorClassification(t *testing.T) {
+	for _, msg := range []string{
+		"nope: no such index",
+		"No such index nope",
+		"Unknown Index name",
+		"Unknown index name",
+		"Index with name 'nope' not found",
+		"Index with name 'nope' not found in database 0",
+	} {
+		assert.True(t, isUnknownIndexError(fmt.Errorf("%s", msg)), msg)
+		assert.False(t, isIndexExistsError(fmt.Errorf("%s", msg)), msg)
+	}
+	for _, msg := range []string{
+		"Index already exists",
+		"Index idx already exists.",
+		"Index idx in database 0 already exists.",
+	} {
+		assert.True(t, isIndexExistsError(fmt.Errorf("%s", msg)), msg)
+		assert.False(t, isUnknownIndexError(fmt.Errorf("%s", msg)), msg)
+	}
+	for _, err := range []error{nil, fmt.Errorf("Syntax error at offset 1 near tag"), fmt.Errorf("Invalid filter format. Missing `=>`")} {
+		assert.False(t, isUnknownIndexError(err))
+		assert.False(t, isIndexExistsError(err))
+	}
+}
+
+func TestMissingIndexedFields(t *testing.T) {
+	reply := map[interface{}]interface{}{"attributes": []interface{}{
+		map[interface{}]interface{}{"identifier": "embedding", "attribute": "embedding", "type": "VECTOR"},
+		[]interface{}{"identifier", "cache_key", "attribute", "cache_key", "type", "TAG"},
+	}}
+	assert.Empty(t, missingIndexedFields(reply, semanticCacheLikeProperties), "payload-only fields are not expected in the index")
+
+	withFilter := maps.Clone(semanticCacheLikeProperties)
+	withFilter["params_hash"] = VectorStoreProperties{DataType: VectorStorePropertyTypeString, Filterable: true}
+	assert.Equal(t, []string{"params_hash"}, missingIndexedFields(reply, withFilter))
+
+	legacy := map[string]VectorStoreProperties{"cache_key": {}, "response": {}}
+	assert.Equal(t, []string{"response"}, missingIndexedFields(reply, legacy), "an unannotated schema expects every field")
+	assert.Empty(t, missingIndexedFields(map[string]interface{}{}, withFilter), "no attribute list means nothing to compare")
+}
+
+func TestRedisStore_CreateNamespaceErrors(t *testing.T) {
+	newStore := func(t *testing.T, hook *redisNamespaceHook) *RedisStore {
+		client := redis.NewClient(&redis.Options{Addr: "unused"})
+		t.Cleanup(func() { assert.NoError(t, client.Close()) })
+		client.AddHook(hook)
+		return &RedisStore{client: client, logger: bifrost.NewDefaultLogger(schemas.LogLevelError)}
+	}
+	// Two Bifrost replicas starting together can both miss FT.INFO and race
+	// to FT.CREATE; the loser must not fail plugin startup.
+	t.Run("concurrent create", func(t *testing.T) {
+		store := newStore(t, &redisNamespaceHook{infoErr: fmt.Errorf("No such index ns"), createErr: fmt.Errorf("Index already exists")})
+		require.NoError(t, store.CreateNamespace(context.Background(), "ns", 3, semanticCacheLikeProperties))
+		schema, ok := store.namespaceSchema("ns")
+		require.True(t, ok)
+		assert.Equal(t, 3, schema.dimension)
+		assert.Equal(t, semanticCacheLikeProperties, schema.properties)
+	})
+	// An FT.INFO failure in unfamiliar wording still lets a missing index be
+	// created, but an existing index it could not check is not trusted.
+	t.Run("FT.INFO failure", func(t *testing.T) {
+		hook := &redisNamespaceHook{infoErr: fmt.Errorf("i/o timeout")}
+		require.NoError(t, newStore(t, hook).CreateNamespace(context.Background(), "ns", 3, semanticCacheLikeProperties))
+		assert.Len(t, hook.creates, 1)
+
+		hook = &redisNamespaceHook{infoErr: fmt.Errorf("i/o timeout"), createErr: fmt.Errorf("Index already exists")}
+		store := newStore(t, hook)
+		require.ErrorContains(t, store.CreateNamespace(context.Background(), "ns", 3, semanticCacheLikeProperties), "i/o timeout")
+		_, ok := store.namespaceSchema("ns")
+		assert.False(t, ok)
+	})
+	t.Run("a call without properties keeps the recorded ones", func(t *testing.T) {
+		store := newStore(t, &redisNamespaceHook{existing: true})
+		require.NoError(t, store.CreateNamespace(context.Background(), "ns", 3, semanticCacheLikeProperties))
+		require.NoError(t, store.CreateNamespace(context.Background(), "ns", 3, nil))
+		assert.Equal(t, semanticCacheLikeProperties, store.getNamespaceFieldTypes("ns"))
+	})
+}
+
+// TestRedisStore_RecoversLostIndexLive drops a live index without its
+// documents, as a restart without persistence or an operator would, and checks
+// the next search recreates it and finds the entries already stored.
+func TestRedisStore_RecoversLostIndexLive(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping search-server integration test in short mode")
+	}
+	setup := NewRedisTestSetup(t)
+	t.Cleanup(func() { setup.Cleanup(t) })
+	ctx := setup.ctx
+	namespace := "index-recovery-" + generateUUID()
+	t.Cleanup(func() { assert.NoError(t, setup.Store.DeleteNamespace(context.Background(), namespace)) })
+	require.NoError(t, setup.Store.CreateNamespace(ctx, namespace, 3, semanticCacheLikeProperties))
+	require.NoError(t, setup.Store.Add(ctx, namespace, "doc-1", []float32{1, 0, 0}, map[string]interface{}{
+		"cache_key": "tenant", "response": "cached", "expires_at": 123,
+	}))
+	queries := []Query{{Field: "cache_key", Operator: QueryOperatorEqual, Value: "tenant"}}
+	projection := []string{"response", "expires_at", "cache_key"}
+
+	require.NoError(t, setup.Store.client.Do(ctx, "FT.DROPINDEX", namespace).Err())
+	var results []SearchResult
+	require.Eventually(t, func() bool {
+		var err error
+		results, err = setup.Store.GetNearest(ctx, namespace, []float32{1, 0, 0}, queries, projection, 0.8, 1)
+		return err == nil && len(results) == 1
+	}, 10*time.Second, 50*time.Millisecond, "the recreated index backfills the stored entry")
+	assert.Equal(t, "cached", results[0].Properties["response"])
+	assert.Equal(t, "123", results[0].Properties["expires_at"])
+	assert.Equal(t, "tenant", results[0].Properties["cache_key"])
+
+	// A namespace removed on purpose stays removed.
+	require.NoError(t, setup.Store.DeleteNamespace(ctx, namespace))
+	_, err := setup.Store.GetNearest(ctx, namespace, []float32{1, 0, 0}, queries, projection, 0.8, 1)
+	require.Error(t, err)
+	assert.True(t, isUnknownIndexError(setup.Store.client.Do(ctx, "FT.INFO", namespace).Err()))
+}
+
+// The scan fallback serves filters on engines that answer only KNN searches
+// (valkey-search 1.0). Filterable TAG values are stored hex-encoded, so the
+// scan must decode them before matching and return them decoded.
+func TestRedisStore_ScanFallbackMatchesFilterableTags(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping search-server integration test in short mode")
+	}
+	setup := NewRedisTestSetup(t)
+	t.Cleanup(func() { setup.Cleanup(t) })
+	namespace := "scan-tags-" + generateUUID()
+	t.Cleanup(func() { assert.NoError(t, setup.Store.DeleteNamespace(context.Background(), namespace)) })
+	require.NoError(t, setup.Store.CreateNamespace(setup.ctx, namespace, 3, semanticCacheLikeProperties))
+	require.NoError(t, setup.Store.Add(setup.ctx, namespace, "doc-1", []float32{1, 0, 0}, map[string]interface{}{"cache_key": "tenant:a", "response": "r"}))
+	require.NoError(t, setup.Store.Add(setup.ctx, namespace, "doc-2", []float32{0, 1, 0}, map[string]interface{}{"cache_key": "tenant:b", "response": "r"}))
+
+	results, _, err := setup.Store.getAllByScan(setup.ctx, namespace, []Query{{Field: "cache_key", Operator: QueryOperatorEqual, Value: "tenant:a"}}, []string{"cache_key", "response"}, nil, 10)
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	assert.Equal(t, "doc-1", results[0].ID)
+	assert.Equal(t, "tenant:a", results[0].Properties["cache_key"])
+	assert.Equal(t, "r", results[0].Properties["response"])
 }
 
 // Run this against Redis Stack, or against Valkey search via REDIS_ADDR.
@@ -174,15 +645,21 @@ func TestRedisStore_FilterablePayloadRoundTrip(t *testing.T) {
 	assert.Equal(t, "1234567890", results[0].Properties["expires_at"])
 	assert.Equal(t, metadata["cache_key"], results[0].Properties["cache_key"])
 	all, _, err := setup.Store.GetAll(ctx, namespace, queries, projection, nil, 10)
-	require.NoError(t, err)
-	require.Len(t, all, 1)
-	assert.Equal(t, response, all[0].Properties["response"])
+	if errors.Is(err, ErrQuerySyntax) {
+		// valkey-search 1.0 answers only KNN queries; with scan fallback
+		// disabled a filter-only search is refused, not wrongly answered.
+		t.Logf("engine rejects filter-only search: %v", err)
+	} else {
+		require.NoError(t, err)
+		require.Len(t, all, 1)
+		assert.Equal(t, response, all[0].Properties["response"])
+	}
 	stored, err := setup.Store.GetChunk(ctx, namespace, id)
 	require.NoError(t, err)
 	assert.Equal(t, response, stored.Properties["response"])
 	// Simulate another process reopening the existing index. The field-type
 	// cache must be repopulated so marked TAGs still encode/decode correctly.
-	setup.Store.deleteNamespaceFieldTypes(namespace)
+	setup.Store.forgetNamespaceSchema(namespace)
 	require.NoError(t, setup.Store.CreateNamespace(ctx, namespace, 3, properties))
 	results, err = setup.Store.GetNearest(ctx, namespace, []float32{1, 0, 0}, queries, projection, 0.8, 1)
 	require.NoError(t, err)
@@ -192,7 +669,9 @@ func TestRedisStore_FilterablePayloadRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, results)
 	queries[0].Value = metadata["cache_key"]
-	deleted, err := setup.Store.DeleteAll(ctx, namespace, queries)
+	// Semantic cache deletes with scan fallback allowed, which is what lets
+	// valkey-search 1.0 (KNN-only) clear entries by filter.
+	deleted, err := setup.Store.DeleteAll(setup.ctx, namespace, queries)
 	require.NoError(t, err)
 	require.Len(t, deleted, 1)
 	assert.Equal(t, DeleteStatusSuccess, deleted[0].Status)
@@ -707,7 +1186,7 @@ func TestRedisStore_ExecuteSearch_DisableScanFallbackOnQuerySyntaxError(t *testi
 		config: RedisConfig{
 			ContextTimeout: schemas.Duration(time.Second),
 		},
-		namespaceFieldTypes: make(map[string]map[string]VectorStoreProperties),
+		namespaceSchemas: make(map[string]redisNamespaceSchema),
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -888,6 +1367,25 @@ func TestVectorDimensionFromFTInfo(t *testing.T) {
 			name:     "dim as string",
 			reply:    map[string]interface{}{"attributes": []interface{}{[]interface{}{"type", "VECTOR", "dim", "768"}}},
 			expected: 768,
+			found:    true,
+		},
+		{
+			// valkey-search nests the dimension under the attribute's index.
+			name: "valkey-search RESP3 nested index",
+			reply: map[interface{}]interface{}{"attributes": []interface{}{map[interface{}]interface{}{
+				"identifier": "embedding", "attribute": "embedding", "type": "VECTOR",
+				"index": map[interface{}]interface{}{"capacity": int64(10240), "dimensions": int64(2), "distance_metric": "COSINE"},
+			}}},
+			expected: 2,
+			found:    true,
+		},
+		{
+			name: "valkey-search RESP2 nested index",
+			reply: []interface{}{"attributes", []interface{}{[]interface{}{
+				"identifier", "embedding", "attribute", "embedding", "type", "VECTOR",
+				"index", []interface{}{"capacity", int64(10240), "dimensions", int64(384)},
+			}}},
+			expected: 384,
 			found:    true,
 		},
 		{
@@ -2431,4 +2929,44 @@ func TestRedisStore_VectorReadGoesPastTheSearchLimit(t *testing.T) {
 		cursor = next
 	}
 	require.Len(t, seen, entries)
+}
+
+// BenchmarkRedisStore_GetNearestSemanticCacheHit measures a semantic-cache
+// hit: a KNN search filtered by cache key, projecting the cached response.
+func BenchmarkRedisStore_GetNearestSemanticCacheHit(b *testing.B) {
+	store, err := newRedisStore(context.Background(), RedisConfig{Addr: schemas.NewSecretVar(getEnvWithDefault("REDIS_ADDR", DefaultTestAddr))}, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		b.Skipf("redis unavailable: %v", err)
+	}
+	ctx := context.Background()
+	namespace := "bench-hit-" + generateUUID()
+	properties := map[string]VectorStoreProperties{
+		"cache_key":     {DataType: VectorStorePropertyTypeString, Filterable: true},
+		"response":      {DataType: VectorStorePropertyTypeString},
+		"stream_chunks": {DataType: VectorStorePropertyTypeStringArray},
+		"expires_at":    {DataType: VectorStorePropertyTypeInteger},
+	}
+	if err := store.CreateNamespace(ctx, namespace, 3, properties); err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = store.DeleteNamespace(ctx, namespace); _ = store.Close(ctx, namespace) })
+	if err := store.Add(ctx, namespace, "doc-1", []float32{1, 0, 0}, map[string]interface{}{"cache_key": "tenant", "response": strings.Repeat("x", 2048), "expires_at": 123}); err != nil {
+		b.Fatal(err)
+	}
+	queries := []Query{{Field: "cache_key", Operator: QueryOperatorEqual, Value: "tenant"}}
+	projection := []string{"response", "expires_at", "cache_key"}
+	for range 50 {
+		if results, err := store.GetNearest(ctx, namespace, []float32{1, 0, 0}, queries, projection, 0.8, 1); err == nil && len(results) == 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		results, err := store.GetNearest(ctx, namespace, []float32{1, 0, 0}, queries, projection, 0.8, 1)
+		if err != nil || len(results) != 1 || results[0].Properties["response"] == nil {
+			b.Fatalf("expected a hit with its response, got %v %v", results, err)
+		}
+	}
 }

@@ -667,9 +667,8 @@ func (s *WeaviateStore) CreateNamespace(ctx context.Context, className string, d
 		return s.checkStoredVectorDimension(ctx, className, dimension)
 	}
 
-	// Keep every property in the storage schema, but disable inverted
-	// indexes on payload-only fields when the caller annotates filter fields.
-	// Unannotated schemas keep their existing filtering/search defaults.
+	// Every property stays in the schema; payload-only ones lose their
+	// inverted indexes.
 	selectiveIndexing := hasFilterableProperties(properties)
 
 	// Create properties
@@ -692,7 +691,7 @@ func (s *WeaviateStore) CreateNamespace(ctx context.Context, className string, d
 			DataType:    dataType,
 			Description: prop.Description,
 		}
-		if selectiveIndexing && !prop.Filterable {
+		if !isIndexedField(prop, selectiveIndexing) {
 			property.IndexFilterable = new(false)
 			if prop.DataType == VectorStorePropertyTypeString || prop.DataType == VectorStorePropertyTypeStringArray {
 				// A searchable text index can also serve filters, so disabling
