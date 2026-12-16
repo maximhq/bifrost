@@ -8,7 +8,11 @@ set -euo pipefail
 #   2. every job that runs the provider harness allowlists each external host
 #      the harness will dial - see the second python block for why that is not
 #      the same set as "the hosts the collection sends requests to";
-#   3. every job that signs with cosign allowlists the Sigstore hosts.
+#   3. every job that signs with cosign allowlists the Sigstore hosts;
+#   4. every job that runs the vulnerability gate allowlists each host its own
+#      steps reach on every leg: the apt, toolchain and Go hosts of the build
+#      job the leg mirrors, the checksum database and the vulnerability
+#      database.
 #
 # harden-runner's `egress-policy: block` drops every destination absent from
 # `allowed-endpoints`, so a job that shells out to `apt-get update` fails at the
@@ -39,6 +43,7 @@ else
 fi
 
 python3 - "${FILES[@]}" <<'PY' || STATUS=1
+import re
 import sys
 import yaml
 
@@ -122,8 +127,16 @@ for path in sys.argv[1:]:
         plain = sorted(e for e in allowed if e.endswith("ubuntu.com:80"))
         if plain:
             failures.append((path, job_name, [f"no plain-HTTP apt host ({', '.join(plain)})"]))
-        is_arm = "arm" in str(job.get("runs-on") or "").lower()
-        required = REQUIRED_ARM64_APT_HOSTS if is_arm else REQUIRED_APT_HOSTS
+        # A matrix job runs on each runner its matrix names, and one
+        # allowlist serves them all.
+        runs_on = str(job.get("runs-on") or "")
+        match = re.fullmatch(r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}", runs_on.strip())
+        matrix = (job.get("strategy") or {}).get("matrix") or {}
+        runners = ([str(e.get(match.group(1))) for e in matrix.get("include") or []] + list(matrix.get(match.group(1)) or [])
+                   if match else [runs_on])
+        required = ()
+        for runner in runners:
+            required += REQUIRED_ARM64_APT_HOSTS if "arm" in runner.lower() else REQUIRED_APT_HOSTS
         if installs_docker:
             required += DOCKER_HOSTS
         if installs_aws:
@@ -1092,5 +1105,75 @@ for path, job_name, missing in failures:
 if failures:
     sys.exit(1)
 print(f"OK: all {checked} signing blocked-egress job(s) allowlist the Sigstore hosts.")
+PY
+
+# ---------------------------------------------------------------------------
+# 4. Vulnerability gate hosts
+# ---------------------------------------------------------------------------
+# Each leg of the gate runs on the runner of a build job and repeats that
+# build's checkout, compiler installers and Go setup, then installs the pinned
+# govulncheck and reads the vulnerability database. So a leg needs the hosts
+# of its build's allowlist that serve those steps (apt and its SRV probes,
+# GitHub downloads, the Go proxy and toolchain store), the checksum database
+# and the vulnerability database. The build's upload, Node and Python hosts
+# are not the gate's. Under egress-policy: block a host missing here fails the
+# gate, which only a release shows. A job that only runs the gate tool's unit
+# tests is not held to them.
+python3 - "${FILES[@]}" <<'PY' || STATUS=1
+import re
+import sys
+import yaml
+
+GATE_HOSTS = {"vuln.go.dev:443", "proxy.golang.org:443", "sum.golang.org:443"}
+GATE_STEP_HOSTS = re.compile(r"(^|\.)(ubuntu\.com|packages\.microsoft\.com|github\.com|githubusercontent\.com"
+                             r"|golang\.org|storage\.googleapis\.com):443$")
+
+
+def steps_of(job):
+    return [s for s in (job or {}).get("steps") or [] if isinstance(s, dict)]
+
+
+def harden_of(job):
+    harden = next((s for s in steps_of(job) if "step-security/harden-runner" in (s.get("uses") or "")), None)
+    return (harden or {}).get("with") or {}
+
+
+def allowlist(job):
+    return set((harden_of(job).get("allowed-endpoints") or "").split())
+
+
+failures, checked = [], 0
+for path in sys.argv[1:]:
+    with open(path) as fh:
+        doc = yaml.safe_load(fh) or {}
+    jobs = doc.get("jobs") or {}
+    builds = {name: job for name, job in jobs.items()
+              if any("build-executables.sh" in (s.get("run") or "") for s in steps_of(job))}
+    for job_name, job in jobs.items():
+        if not any("run-vuln-gate.sh" in (s.get("run") or "") for s in steps_of(job)):
+            continue
+        if str(harden_of(job).get("egress-policy", "")).strip() != "block":
+            continue
+        checked += 1
+        runs_on = str(job.get("runs-on") or "").strip()
+        match = re.fullmatch(r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}", runs_on)
+        include = ((job.get("strategy") or {}).get("matrix") or {}).get("include") or []
+        runners = [str(e.get(match.group(1))) for e in include] if match else [runs_on]
+        required = set(GATE_HOSTS)
+        for runner in runners:
+            mirrored = [b for b in builds.values() if str(b.get("runs-on")) == runner]
+            if not mirrored:
+                failures.append((path, job_name, f"runs a gate leg on {runner}, where no build job runs to take its hosts from"))
+            for build in mirrored:
+                required |= {h for h in allowlist(build) if GATE_STEP_HOSTS.search(h)}
+        missing = sorted(required - allowlist(job))
+        if missing:
+            failures.append((path, job_name, f"runs the vulnerability gate under egress-policy: block but omits {', '.join(missing)}"))
+
+for path, job_name, message in failures:
+    print(f"FAIL {path} :: job '{job_name}' {message}", file=sys.stderr)
+if failures:
+    sys.exit(1)
+print(f"OK: all {checked} vulnerability gate blocked-egress job(s) allowlist the hosts their legs reach.")
 PY
 exit "$STATUS"
