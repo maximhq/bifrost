@@ -27468,7 +27468,7 @@
     },
     {
       "name": "x-bf-request-timeout ends a request whose primary keeps failing before its retries and fallback run out",
-      "description": "A answers 503 to every attempt and may retry 20 times (100 to 200ms backoff); B, the caller's fallback, would answer at once. Under a 1500ms x-bf-request-timeout the request ends with a 504 request_timed_out within the cap plus a 1000ms allowance: A was tried more than once, so retries ran under the deadline, and B was never called, so the deadline also stops the fallback chain. Under a 60s cap, and with no x-bf-request-timeout at all, the same request runs out all 21 of A's attempts and B serves (#10267).",
+      "description": "A answers 503 to every attempt and may retry 20 times (100 to 200ms backoff); B, the caller's fallback, would answer at once. Under a 1500ms x-bf-request-timeout the request ends with a 504 request_timed_out within the cap plus a 1000ms allowance: A was tried more than once, so retries ran under the deadline, and B was never called, so the deadline also stops the fallback chain. Under a 60s cap, and with no x-bf-request-timeout at all, the same request runs out all 21 of A's attempts and B serves. Each of the three requests sends its own model, which both keys alias to their own fixture tag, so a late attempt of the timed-out request is never counted against another request (#10267).",
       "item": [
         {
           "id": "rt-request-timeout-caps-retries-01-add-provider",
@@ -27554,7 +27554,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"id\":\"ka-{{run_id}}\",\"name\":\"catwiring-rt-request-timeout-caps-retries-ka-{{run_id}}\",\"models\":[\"catwiring-rto1-{{run_id}}\"],\"enabled\":true,\"value\":\"test-key\",\"aliases\":{\"catwiring-rto1-{{run_id}}\":\"upstream-503~rto1-a-{{run_id}}\"}}"
+              "raw": "{\"id\":\"ka-{{run_id}}\",\"name\":\"catwiring-rt-request-timeout-caps-retries-ka-{{run_id}}\",\"models\":[\"catwiring-rto1-{{run_id}}\",\"catwiring-rto1l-{{run_id}}\",\"catwiring-rto1n-{{run_id}}\"],\"enabled\":true,\"value\":\"test-key\",\"aliases\":{\"catwiring-rto1-{{run_id}}\":\"upstream-503~rto1-a-{{run_id}}\",\"catwiring-rto1l-{{run_id}}\":\"upstream-503~rto1l-a-{{run_id}}\",\"catwiring-rto1n-{{run_id}}\":\"upstream-503~rto1n-a-{{run_id}}\"}}"
             }
           }
         },
@@ -27642,7 +27642,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"id\":\"kb-{{run_id}}\",\"name\":\"catwiring-rt-request-timeout-caps-retries-kb-{{run_id}}\",\"models\":[\"catwiring-rto1-{{run_id}}\"],\"enabled\":true,\"value\":\"test-key\",\"aliases\":{\"catwiring-rto1-{{run_id}}\":\"upstream-ok~rto1-b-{{run_id}}\"}}"
+              "raw": "{\"id\":\"kb-{{run_id}}\",\"name\":\"catwiring-rt-request-timeout-caps-retries-kb-{{run_id}}\",\"models\":[\"catwiring-rto1-{{run_id}}\",\"catwiring-rto1l-{{run_id}}\",\"catwiring-rto1n-{{run_id}}\"],\"enabled\":true,\"value\":\"test-key\",\"aliases\":{\"catwiring-rto1-{{run_id}}\":\"upstream-ok~rto1-b-{{run_id}}\",\"catwiring-rto1l-{{run_id}}\":\"upstream-ok~rto1l-b-{{run_id}}\",\"catwiring-rto1n-{{run_id}}\":\"upstream-ok~rto1n-b-{{run_id}}\"}}"
             }
           }
         },
@@ -27673,7 +27673,7 @@
                   "var cleanupReq = \"cleanup: delete provider [request-timeout-caps-retries]\";",
                   "function assertNow() {",
                   "  var providerName = 'catwiring-rt-request-timeout-caps-retries-' + pm.variables.get('run_id');",
-                  "  var expected = [\"catwiring-rto1-{{run_id}}\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  var expected = [\"catwiring-rto1-{{run_id}}\",\"catwiring-rto1l-{{run_id}}\",\"catwiring-rto1n-{{run_id}}\"].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -27753,7 +27753,7 @@
                   "var cleanupReq = \"cleanup: delete provider [request-timeout-caps-retries]\";",
                   "function assertNow() {",
                   "  var providerName = 'catwiring-rt-request-timeout-caps-retries-b-' + pm.variables.get('run_id');",
-                  "  var expected = [\"catwiring-rto1-{{run_id}}\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  var expected = [\"catwiring-rto1-{{run_id}}\",\"catwiring-rto1l-{{run_id}}\",\"catwiring-rto1n-{{run_id}}\"].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -27963,7 +27963,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-request-timeout-caps-retries-{{run_id}}/catwiring-rto1-{{run_id}}\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"fallbacks\":[\"catwiring-rt-request-timeout-caps-retries-b-{{run_id}}/catwiring-rto1-{{run_id}}\"]}"
+              "raw": "{\"model\":\"catwiring-rt-request-timeout-caps-retries-{{run_id}}/catwiring-rto1l-{{run_id}}\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"fallbacks\":[\"catwiring-rt-request-timeout-caps-retries-b-{{run_id}}/catwiring-rto1l-{{run_id}}\"]}"
             }
           }
         },
@@ -27980,7 +27980,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('fixture hits status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var hits = (((pm.response.json() || {}).data || [])[0] || {}).hits || {};",
-                  "  [{\"model\":\"upstream-503~rto1-a-{{run_id}}\",\"min\":21,\"delta\":true},{\"model\":\"upstream-ok~rto1-b-{{run_id}}\",\"min\":1,\"delta\":true}].forEach(function (h) {",
+                  "  [{\"model\":\"upstream-503~rto1l-a-{{run_id}}\",\"min\":21},{\"model\":\"upstream-ok~rto1l-b-{{run_id}}\",\"min\":1}].forEach(function (h) {",
                   "    var model = pm.variables.replaceIn(h.model);",
                   "    var raw = hits[model];",
                   "    if (raw !== undefined && !(Number.isInteger(raw) && raw >= 0)) { throw new Error('the fixture reported ' + JSON.stringify(raw) + ' requests for ' + model + ', not a nonnegative integer'); }",
@@ -28064,7 +28064,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-request-timeout-caps-retries-{{run_id}}/catwiring-rto1-{{run_id}}\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"fallbacks\":[\"catwiring-rt-request-timeout-caps-retries-b-{{run_id}}/catwiring-rto1-{{run_id}}\"]}"
+              "raw": "{\"model\":\"catwiring-rt-request-timeout-caps-retries-{{run_id}}/catwiring-rto1n-{{run_id}}\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"fallbacks\":[\"catwiring-rt-request-timeout-caps-retries-b-{{run_id}}/catwiring-rto1n-{{run_id}}\"]}"
             }
           }
         },
@@ -28081,7 +28081,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('fixture hits status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var hits = (((pm.response.json() || {}).data || [])[0] || {}).hits || {};",
-                  "  [{\"model\":\"upstream-503~rto1-a-{{run_id}}\",\"min\":21,\"delta\":true},{\"model\":\"upstream-ok~rto1-b-{{run_id}}\",\"min\":1,\"delta\":true}].forEach(function (h) {",
+                  "  [{\"model\":\"upstream-503~rto1n-a-{{run_id}}\",\"min\":21},{\"model\":\"upstream-ok~rto1n-b-{{run_id}}\",\"min\":1}].forEach(function (h) {",
                   "    var model = pm.variables.replaceIn(h.model);",
                   "    var raw = hits[model];",
                   "    if (raw !== undefined && !(Number.isInteger(raw) && raw >= 0)) { throw new Error('the fixture reported ' + JSON.stringify(raw) + ' requests for ' + model + ', not a nonnegative integer'); }",

@@ -3251,8 +3251,9 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 				select {
 				case <-bifrostCtx.Done():
 					// A deadline that passes while the review holds the stream back ends it with the
-					// same timeout frame as an unreviewed stream; a client that left gets nothing.
-					if deadlineErr := lib.StreamDeadlineError(bifrostCtx, streamRequestType); deadlineErr != nil {
+					// same timeout frame as an unreviewed stream; a client that left, or one that
+					// already has the reviewed message_stop, gets nothing.
+					if deadlineErr := lib.StreamDeadlineError(bifrostCtx, streamRequestType); deadlineErr != nil && !reviewStream.finished() {
 						sendConvertedStreamError(deadlineErr)
 					}
 					return
@@ -3505,9 +3506,12 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 
 		// A deadline that passed mid-stream closes the channel without the provider's
 		// timeout chunk reaching it (an error chunk returns above); end with the route's
-		// error frame instead of [DONE], so partial output does not look complete.
+		// error frame instead of [DONE], so partial output does not look complete. A reviewed
+		// stream whose message_stop was already sent is complete and gets no frame after it.
 		if deadlineErr := lib.StreamDeadlineError(bifrostCtx, streamRequestType); deadlineErr != nil {
-			sendConvertedStreamError(deadlineErr)
+			if reviewStream == nil || !reviewStream.finished() {
+				sendConvertedStreamError(deadlineErr)
+			}
 			return
 		}
 

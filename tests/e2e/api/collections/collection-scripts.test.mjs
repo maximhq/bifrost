@@ -1354,6 +1354,26 @@ test("routing-wiring: the timeout cases accept the deadline in flight, during re
   }
 });
 
+// The retry-cap case's three requests (1500ms cap, 60s cap, no header) each send their own model,
+// and the hit count after each reads only that request's fixture tags: the timed-out request's
+// worker can still reach the fixture after the caller got its 504, and such a late hit must not
+// land in the 60s control's count.
+test("routing-wiring: the retry-cap case counts each request's attempts under its own fixture tag", () => {
+  const requests = routingWiringRequests().filter((item) => item.name.includes("[request-timeout-caps-retries]"));
+  const routes = requests.filter((item) => item.request.method === "POST" && item.request.url.path.join("/") === "v1/chat/completions");
+  assert.strictEqual(routes.length, 3, "the retry-cap case sends three requests");
+  const models = routes.map((item) => JSON.parse(item.request.body.raw).model.split("/").pop());
+  assert.strictEqual(new Set(models).size, 3, `the requests share a model: ${models}`);
+  const tags = [];
+  for (const route of routes) {
+    const hits = requests[requests.indexOf(route) + 1];
+    const src = listenScript(hits, "test");
+    const counted = JSON.parse(src.slice(src.indexOf("[{\"model\""), src.indexOf("].forEach") + 1)).map((h) => h.model);
+    assert.ok(counted.every((m) => !tags.includes(m)), `${hits.name} counts a tag an earlier request used: ${counted}`);
+    tags.push(...counted);
+  }
+});
+
 // Folder 590's streamed row in provider-harness.json, run against a stream body; returns the names
 // of the pm.test blocks that failed.
 function requestTimeoutStreamRow(body, contentType = "text/event-stream") {

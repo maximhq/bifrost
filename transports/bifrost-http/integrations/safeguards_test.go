@@ -1273,3 +1273,25 @@ func BenchmarkSafeguardInstructionBlocks(b *testing.B) {
 		reviewHistory(msgs)
 	}
 }
+
+// A reviewed stream counts as finished only once its message_stop has reached the client, held
+// back until the review settles or forwarded at once, so the router sends no deadline frame after it.
+func TestSafeguardStreamFinishedOnlyAfterStopSent(t *testing.T) {
+	for _, settleFirst := range []bool{false, true} {
+		var events []string
+		stream := newSafeguardStream(&safeguardReview{}, schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), func(event string, _ []byte) bool { events = append(events, event); return true })
+		require.NoError(t, stream.frame("message_delta", []byte(`{"delta":{"stop_reason":"end_turn"}}`)))
+		results := awaitSafeguardSettlement(t, stream)
+		if settleFirst {
+			require.NoError(t, stream.settled(results))
+			require.False(t, stream.finished(), "finished before message_stop was sent")
+		}
+		require.NoError(t, stream.frame("message_stop", []byte("{}")))
+		if !settleFirst {
+			require.False(t, stream.finished(), "finished while message_stop is held back")
+			require.NoError(t, stream.settled(results))
+		}
+		require.True(t, stream.finished(), "events %v", events)
+		require.Equal(t, "message_stop", events[len(events)-1])
+	}
+}

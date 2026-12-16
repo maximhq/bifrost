@@ -35,6 +35,9 @@ type safeguardStream struct {
 	lastID      string
 	terminal    bool
 	stopped     bool
+	// stopSent is set once message_stop has reached the client: the stream is complete, so a
+	// deadline that passes after it ends nothing.
+	stopSent bool
 }
 
 func newSafeguardStream(r *safeguardReview, ctx *schemas.BifrostContext, send func(string, []byte) bool) *safeguardStream {
@@ -49,6 +52,9 @@ func (s *safeguardStream) close(cancel context.CancelFunc, upstream <-chan *sche
 }
 
 func (s *safeguardStream) completeAtEOF() bool { return s.terminal && s.stopped }
+
+// finished reports whether the client already has the stream's message_stop.
+func (s *safeguardStream) finished() bool { return s.stopSent }
 
 func (s *safeguardStream) wait() {
 	if s.complete != nil {
@@ -71,8 +77,14 @@ func (s *safeguardStream) settled(results reviewResults) error {
 	if err != nil {
 		return err
 	}
-	if !s.send("message_delta", delta) || s.stop != nil && !s.send("message_stop", s.stop) {
+	if !s.send("message_delta", delta) {
 		return context.Canceled
+	}
+	if s.stop != nil {
+		if !s.send("message_stop", s.stop) {
+			return context.Canceled
+		}
+		s.stopSent = true
 	}
 	return nil
 }
@@ -193,6 +205,9 @@ func (s *safeguardStream) frame(event string, data []byte) error {
 	}
 	if !s.send(event, data) {
 		return context.Canceled
+	}
+	if event == "message_stop" {
+		s.stopSent = true
 	}
 	return nil
 }
