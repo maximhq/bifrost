@@ -1020,10 +1020,18 @@ func (p *LoggerPlugin) holdForDeferredGuardrail(deferred *schemas.DeferredGuardr
 
 // holdRow parks row in heldGuardrailRows under a key of its own, so rows that
 // share a log ID never replace each other, and returns that key. A verdict's
-// callback keeps only the key, not the row.
+// callback keeps only the key, not the row. The row is published first and
+// sealed checked after: if Cleanup sealed meanwhile, its final sweep may have
+// run before the row was stored, so the row is claimed back and settled and
+// counted as dropped, once whichever of the two claims it.
 func (p *LoggerPlugin) holdRow(row *writeQueueEntry) uint64 {
 	key := p.heldRowSeq.Add(1)
 	p.heldGuardrailRows.Store(key, row)
+	if p.sealed.Load() {
+		if late := p.claimHeldRow(key); late != nil && p.settle(late) {
+			p.countDrop()
+		}
+	}
 	return key
 }
 
@@ -1039,14 +1047,24 @@ func (p *LoggerPlugin) claimHeldRow(key uint64) *writeQueueEntry {
 
 // releaseHeldGuardrailRows writes every row still waiting on an output-monitor
 // result as it was built, so shutdown loses only the late result, never the row.
-// Cleanup runs it after setting closed, so no row can be held behind it.
 func (p *LoggerPlugin) releaseHeldGuardrailRows() {
+	for _, row := range p.takeHeldRows() {
+		p.writeHeldRow(row)
+	}
+}
+
+// takeHeldRows claims every row still waiting on a verdict and returns them,
+// each keeping its charge; a verdict that lands later finds its row gone.
+// Cleanup's drain writes them.
+func (p *LoggerPlugin) takeHeldRows() []*writeQueueEntry {
+	var rows []*writeQueueEntry
 	p.heldGuardrailRows.Range(func(key, _ any) bool {
 		if value, held := p.heldGuardrailRows.LoadAndDelete(key); held {
-			p.writeHeldRow(value.(*writeQueueEntry))
+			rows = append(rows, value.(*writeQueueEntry))
 		}
 		return true
 	})
+	return rows
 }
 
 // writeHeldRow queues a parked row, keeping its reservation. It skips the

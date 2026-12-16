@@ -1429,6 +1429,7 @@ type LoggerPlugin struct {
 	writeQueue                chan *writeQueueEntry          // Buffered channel for batch write queue
 	closed                    atomic.Bool                    // Set during cleanup to prevent sends on closed writeQueue
 	sealed                    atomic.Bool                    // Set by Cleanup after its drain (sealAndSweep): every offer to the write queue is refused
+	admitting                 atomic.Int64                   // offers to the write queue between their sealed check and their return (admit)
 	chargedBytes              atomic.Int64                   // Charged bytes of every entry the writer owns: queued, parked or in a batch (see admit)
 	deferredUsageSem          chan struct{}                  // Limits concurrent deferred usage DB updates
 	deferredUsageWatchSem     chan struct{}                  // Caps goroutines parked on a deferred-usage channel (see scheduleDeferredUsageUpdate)
@@ -1444,6 +1445,8 @@ type LoggerPlugin struct {
 	responseSweeperCancel     context.CancelFunc             // Cancels the background response accounting sweeper, when enabled
 	batchWriterDone           chan struct{}                  // Closed by batchWriter on exit; receiving from it transfers writeQueue ownership to Cleanup
 	recoveredBatch            []*writeQueueEntry             // batchWriter parks its in-memory batch here before exiting; safe to read after batchWriterDone closes (happens-before)
+	drainRequeued             []*writeQueueEntry             // entries sent back while drainPending runs, taken by it (its goroutine only)
+	drainTakesRequeues        atomic.Bool                    // set while drainPending runs: requeue hands entries to drainRequeued
 	userAgentMappings         atomic.Value                   // []compiledUserAgentMapping, read from request hot paths
 	userAgentMappingMu        sync.Mutex                     // serializes user-agent mapping reloads so the newest read stores last
 }
@@ -3047,9 +3050,6 @@ func (p *LoggerPlugin) Cleanup() error {
 			p.responseSweeperCancel = nil
 		}
 		p.mu.Unlock()
-		// After closed is set, so no new row can be held behind this pass, and
-		// before the writer stops, so the released rows are drained with the rest.
-		p.releaseHeldGuardrailRows()
 		if p.cleanupTicker != nil {
 			p.cleanupTicker.Stop()
 		}
@@ -3084,7 +3084,9 @@ func (p *LoggerPlugin) Cleanup() error {
 }
 
 // drainPending processes p.recoveredBatch followed by any entries still
-// buffered in p.writeQueue. Runs synchronously under a wall-clock deadline;
+// buffered in p.writeQueue and the rows still held for a verdict, and keeps
+// taking what is queued during it (requeued corrections, released rows) until
+// nothing is left or the deadline passes. Runs synchronously under a wall-clock deadline;
 // remaining entries past the deadline are counted as dropped.
 func (p *LoggerPlugin) drainPending() {
 	deadline := time.Now().Add(cleanupDrainTimeout)
@@ -3095,19 +3097,18 @@ func (p *LoggerPlugin) drainPending() {
 	// by the same wall-clock deadline instead.
 	drainCtx, cancelDrain := context.WithDeadline(p.ctx, deadline)
 	defer cancelDrain()
+	// Entries a chunk sends back stay with the drain: the bounded queue could
+	// refuse them. requeue is called only from processBatch, on this goroutine.
+	p.drainTakesRequeues.Store(true)
+	defer p.drainTakesRequeues.Store(false)
 
 	// Pull everything currently buffered in the channel. Non-blocking — we
 	// only want what is there right now; new sends are already blocked by
 	// p.closed.
-drainQueue:
-	for {
-		select {
-		case entry := <-p.writeQueue:
-			batch = append(batch, entry)
-		default:
-			break drainQueue
-		}
-	}
+	batch = p.takeQueued(batch)
+	// Rows still waiting on a verdict go straight into the drain with their
+	// charge: a full queue cannot refuse them.
+	batch = append(batch, p.takeHeldRows()...)
 
 	// Process in chunks of writerConfig.MaxBatchSize, checking the wall-clock deadline
 	// between chunks so a single slow processBatch cannot consume the whole
@@ -3124,6 +3125,18 @@ drainQueue:
 		}
 		left := p.safeProcessBatch(drainCtx, batch[:chunkSize])
 		batch = batch[chunkSize:]
+		// Rows a late verdict released go to the queue, corrections the chunk
+		// sent back to drainRequeued: take both behind the older work.
+		batch = p.takeQueued(batch)
+		for _, entry := range p.drainRequeued {
+			// A panic recovered later in the chunk settled and counted every
+			// entry of it, those sent back included: they are not taken again.
+			if !entry.settled.Load() {
+				batch = append(batch, entry)
+			}
+		}
+		clear(p.drainRequeued)
+		p.drainRequeued = p.drainRequeued[:0]
 		if len(left) > 0 {
 			// Only returned when drainCtx ended: the deadline passed or the
 			// plugin's parent context was cancelled. Either way nothing further
@@ -3133,6 +3146,19 @@ drainQueue:
 			p.dropEntries(left)
 			p.dropEntries(batch)
 			return
+		}
+	}
+}
+
+// takeQueued appends to batch every entry buffered in p.writeQueue, without
+// blocking.
+func (p *LoggerPlugin) takeQueued(batch []*writeQueueEntry) []*writeQueueEntry {
+	for {
+		select {
+		case entry := <-p.writeQueue:
+			batch = append(batch, entry)
+		default:
+			return batch
 		}
 	}
 }

@@ -3388,6 +3388,22 @@ func BenchmarkEnqueueLogEntry(b *testing.B) {
 				<-p.writeQueue
 			}
 		})
+		// A queue at its count cap refuses every row: the refusal must not
+		// pay for the charge walk.
+		b.Run(name+" full queue", func(b *testing.B) {
+			text := bigText(shape.size)
+			row := makeTestLog("bench-enqueue-full")
+			for i := 0; i < shape.messages; i++ {
+				row.InputHistoryParsed = append(row.InputHistoryParsed, schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &text}})
+			}
+			p := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, writerConfig: (&logstore.WriterConfig{}).WithDefaults(), writeQueue: make(chan *writeQueueEntry, 1)}
+			p.writeQueue <- &writeQueueEntry{log: makeTestLog("queued")}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				p.enqueueLogEntry(row, nil)
+			}
+		})
 	}
 }
 
@@ -3507,6 +3523,23 @@ func TestWriteQueueProducersStoreACharge(t *testing.T) {
 				t.Fatalf("queued with charge %d, want %d, the charge of what the entry holds", entry.charge, want)
 			}
 		})
+	}
+}
+
+// TestAdmissionAtAFullQueueSkipsTheCharge: a new entry offered to a queue at
+// its entry count cap is refused before it is charged, so producers refused
+// under overload do not walk their rows.
+func TestAdmissionAtAFullQueueSkipsTheCharge(t *testing.T) {
+	plugin := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 1)}
+	plugin.writeQueue <- &writeQueueEntry{log: makeTestLog("queued")}
+	row := makeTestLog("refused-at-the-cap")
+	row.InputHistory = bigText(64 << 10)
+	entry := &writeQueueEntry{log: row}
+	if outcome := plugin.admit(entry, admitNew); outcome != admitFull {
+		t.Fatalf("outcome %v, want admitFull", outcome)
+	}
+	if entry.charge != 0 || plugin.chargedBytes.Load() != 0 {
+		t.Fatalf("charge %d, charged bytes %d: a refusal at the count cap must not charge the entry", entry.charge, plugin.chargedBytes.Load())
 	}
 }
 
@@ -3639,6 +3672,122 @@ func TestAdmittedEntriesSettleOnce(t *testing.T) {
 	})
 }
 
+// TestSealWaitsForAPublicationInFlight: an offer that passed its sealed check
+// before Cleanup set it is waited for before the final sweep, so the row it
+// sends is swept, settled and counted instead of being left in the channel
+// with its charge held. The offer is held between its check and its send by
+// counting it in admitting by hand, as publish does.
+func TestSealWaitsForAPublicationInFlight(t *testing.T) {
+	p := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 4)}
+	entry := &writeQueueEntry{log: makeTestLog("seal-in-flight"), charge: 100}
+	p.reserve(100)
+	p.admitting.Add(1) // past the sealed check, not yet sent
+	p.closed.Store(true)
+	swept := make(chan struct{})
+	go func() { defer close(swept); p.sealAndSweep() }()
+	select {
+	case <-swept:
+		t.Fatal("the sweep ran before the publication in flight ended")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if p.send(entry) != admitQueued {
+		t.Fatal("the send must succeed")
+	}
+	p.admitting.Add(-1)
+	select {
+	case <-swept:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the sweep did not end after the publication in flight did")
+	}
+	if len(p.writeQueue) != 0 || p.chargedBytes.Load() != 0 || p.droppedRequests.Load() != 1 {
+		t.Fatalf("queued %d, charged %d, dropped %d; want the late row swept and counted once", len(p.writeQueue), p.chargedBytes.Load(), p.droppedRequests.Load())
+	}
+	if p.publish(&writeQueueEntry{log: makeTestLog("seal-after")}) != admitClosed {
+		t.Fatal("an offer after the seal must be refused")
+	}
+	if got := p.admitting.Load(); got != 0 {
+		t.Fatalf("admitting = %d after a refused offer, want 0", got)
+	}
+}
+
+// TestPublishRacingTheSealLosesNoRow: offers made through the real publish
+// while Cleanup seals and sweeps either are refused (and release their
+// charge) or are swept, settled and counted; none is left in the channel with
+// its charge held. Many rounds race the offers against the seal.
+func TestPublishRacingTheSealLosesNoRow(t *testing.T) {
+	const rounds, producers = 5000, 4
+	for round := 0; round < rounds; round++ {
+		p := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, producers)}
+		var wg sync.WaitGroup
+		var queued atomic.Int64
+		start := make(chan struct{})
+		for i := 0; i < producers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				entry := &writeQueueEntry{log: makeTestLog("publish-race"), charge: 10}
+				p.reserve(10)
+				<-start
+				if p.publish(entry) == admitQueued {
+					queued.Add(1)
+				} else {
+					p.release(10)
+				}
+			}()
+		}
+		close(start)
+		p.closed.Store(true)
+		p.sealAndSweep()
+		wg.Wait()
+		if left := len(p.writeQueue); left != 0 {
+			t.Fatalf("round %d: %d rows left in the channel after the sweep", round, left)
+		}
+		if got := p.chargedBytes.Load(); got != 0 {
+			t.Fatalf("round %d: %d charged bytes held after the sweep", round, got)
+		}
+		if got := p.droppedRequests.Load(); got != queued.Load() {
+			t.Fatalf("round %d: dropped %d, want the %d rows queued before the sweep", round, got, queued.Load())
+		}
+	}
+}
+
+// TestRowParkedAfterTheFinalSweepIsSettled: a row parked after Cleanup's final
+// sweep (a producer past the closed check, or a safeguard verdict re-parking
+// the row it claimed for its guardrail result) is settled and counted as
+// dropped at once, so its charge is not left held.
+func TestRowParkedAfterTheFinalSweepIsSettled(t *testing.T) {
+	t.Run("initial park", func(t *testing.T) {
+		p := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 4)}
+		p.closed.Store(true)
+		p.sealAndSweep()
+		p.holdForDeferredGuardrail(schemas.NewDeferredGuardrailResult(), p.parkRow(makeTestLog("park-after-sweep"), nil))
+		if p.chargedBytes.Load() != 0 || p.droppedRequests.Load() != 1 {
+			t.Fatalf("charged %d, dropped %d; want the late park settled and counted once", p.chargedBytes.Load(), p.droppedRequests.Load())
+		}
+		held := 0
+		p.heldGuardrailRows.Range(func(any, any) bool { held++; return true })
+		if held != 0 {
+			t.Fatalf("%d rows still parked", held)
+		}
+	})
+	t.Run("second registration", func(t *testing.T) {
+		p := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 4)}
+		var deliver func(map[string]string)
+		row := makeTestLog("repark-after-sweep")
+		row.SafeguardsParsed = &logstore.LogSafeguards{Requested: true, Await: func(cb func(map[string]string)) { deliver = cb }}
+		row.DeferredGuardrail = schemas.NewDeferredGuardrailResult()
+		p.enqueueLogEntry(row, nil)
+		// The verdict's callback claims the row and re-parks it for the
+		// guardrail result after the final sweep ran.
+		p.closed.Store(true)
+		p.sealed.Store(true)
+		deliver(nil)
+		if p.chargedBytes.Load() != 0 || p.droppedRequests.Load() != 1 {
+			t.Fatalf("charged %d, dropped %d; want the re-parked row settled and counted once", p.chargedBytes.Load(), p.droppedRequests.Load())
+		}
+	})
+}
+
 // panickingMCPInsertStore writes LLM rows and panics on any MCP insert.
 type panickingMCPInsertStore struct{ logstore.LogStore }
 
@@ -3673,6 +3822,129 @@ func TestRealtimeTranscriptRequeuedUntilAttemptsRunOut(t *testing.T) {
 	}
 	if got := plugin.droppedRequests.Load(); got != 1 {
 		t.Fatalf("the correction is dropped and counted once, got %d", got)
+	}
+}
+
+// TestCleanupDrainsHeldRowsPastAFullQueue: when the writer is stalled and the
+// queue is at its entry cap, a row still waiting on its guardrail result at
+// shutdown goes straight into the drain with its charge instead of being
+// refused by the full queue.
+func TestCleanupDrainsHeldRowsPastAFullQueue(t *testing.T) {
+	inner := newTestStore(t)
+	store := &blockingOnceStore{LogStore: inner}
+	plugin, err := Init(context.Background(), &Config{Writer: &logstore.WriterConfig{
+		MaxBatchSize: 1, BatchInterval: "10ms", WriteQueueCapacity: 1,
+	}}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	plugin.enqueueLogEntry(makeTestLog("stalled-write"), nil)
+	waitFor(t, "the writer blocked in the store", store.blocked.Load)
+	plugin.enqueueLogEntry(makeTestLog("queued-behind"), nil)
+	held := makeTestLog("held-at-shutdown")
+	held.DeferredGuardrail = schemas.NewDeferredGuardrailResult()
+	plugin.enqueueLogEntry(held, nil)
+	if len(plugin.writeQueue) != cap(plugin.writeQueue) {
+		t.Fatalf("queue holds %d of %d, want it full", len(plugin.writeQueue), cap(plugin.writeQueue))
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+	if got := countLogs(t, inner); got != 3 {
+		t.Fatalf("wrote %d rows, want the stalled, the queued and the held one", got)
+	}
+	if got := plugin.droppedRequests.Load(); got != 0 {
+		t.Fatalf("dropped %d, want 0", got)
+	}
+}
+
+// TestDrainWritesCorrectionsRequeuedDuringIt: a transcript correction the
+// drain sends back because its turn is not written yet is taken again by the
+// drain, after the chunk that writes the turn.
+func TestDrainWritesCorrectionsRequeuedDuringIt(t *testing.T) {
+	store := newTestStore(t)
+	p := &LoggerPlugin{live: livestoretest.Loaded(t), ctx: context.Background(), logger: testLogger{}, store: store, writeQueue: make(chan *writeQueueEntry, 8)}
+	p.writerConfig = (&logstore.WriterConfig{MaxBatchSize: 1}).WithDefaults()
+	turn := realtimeTranscriptFixture(t, p, "connection-drain", "turn-drain", false)
+	started := time.Now().Add(-time.Hour)
+	p.EnqueueRealtimeTranscript("connection-drain", started, "first", "drained words", "")
+	correction := <-p.writeQueue
+	p.recoveredBatch = []*writeQueueEntry{correction, {log: turn}}
+	p.drainPending()
+	got, err := store.FindByID(context.Background(), turn.ID)
+	if err != nil || !strings.Contains(got.InputHistory, "drained words") {
+		t.Fatalf("the correction requeued during the drain was not written (err %v)", err)
+	}
+	if p.droppedRequests.Load() != 0 {
+		t.Fatalf("dropped %d", p.droppedRequests.Load())
+	}
+}
+
+// reconcilePanicStore panics on agent reconciliation and counts the lookups
+// transcript corrections make.
+type reconcilePanicStore struct {
+	logstore.LogStore
+	lookups atomic.Int32
+}
+
+// SearchLogs counts a correction's lookup.
+func (s *reconcilePanicStore) SearchLogs(ctx context.Context, filters logstore.SearchFilters, opts logstore.PaginationOptions) (*logstore.SearchResult, error) {
+	s.lookups.Add(1)
+	return s.LogStore.SearchLogs(ctx, filters, opts)
+}
+
+// ReconcileAgentCorrelation panics.
+func (s *reconcilePanicStore) ReconcileAgentCorrelation(context.Context, []*logstore.AgentLog) error {
+	panic("reconcile panicked")
+}
+
+// TestDrainSkipsRequeuedEntriesSettledByARecoveredPanic: a correction the
+// drain sent back is settled and counted once when a later store call of the
+// same chunk panics; the drain does not take it again, so it is neither
+// looked up again nor counted twice.
+func TestDrainSkipsRequeuedEntriesSettledByARecoveredPanic(t *testing.T) {
+	store := &reconcilePanicStore{LogStore: newTestStore(t)}
+	p := &LoggerPlugin{live: livestoretest.Loaded(t), ctx: context.Background(), logger: testLogger{}, store: store, writeQueue: make(chan *writeQueueEntry, 4)}
+	p.writerConfig = (&logstore.WriterConfig{MaxBatchSize: 2}).WithDefaults()
+	correction := &writeQueueEntry{realtimeInput: &realtimeInputUpdate{sessionStartedAt: time.Now().Add(-time.Minute), connectionID: "rt-drain-panic", itemID: "item-1", transcript: "words"}}
+	p.recoveredBatch = []*writeQueueEntry{correction, {agentLog: makeTestAgentLog("agent-drain-panic")}}
+	p.drainPending()
+	if got := store.lookups.Load(); got != 1 {
+		t.Fatalf("the correction was looked up %d times, want once: the panic settled it", got)
+	}
+	if got := p.droppedRequests.Load(); got != 2 {
+		t.Fatalf("dropped_requests = %d, want 2 (the correction and the agent row, once each)", got)
+	}
+}
+
+// TestDrainKeepsEveryCorrectionRequeuedInOneChunk: corrections the drain
+// sends back stay with the drain, not the bounded queue, so more of them in
+// one chunk than the queue has slots are all written once their turn is.
+func TestDrainKeepsEveryCorrectionRequeuedInOneChunk(t *testing.T) {
+	store := newTestStore(t)
+	p := &LoggerPlugin{live: livestoretest.Loaded(t), ctx: context.Background(), logger: testLogger{}, store: store, writeQueue: make(chan *writeQueueEntry, 4)}
+	p.writerConfig = (&logstore.WriterConfig{MaxBatchSize: 2}).WithDefaults()
+	turn := realtimeTranscriptFixture(t, p, "connection-drain-many", "turn-drain-many", false)
+	started := time.Now().Add(-time.Hour)
+	var corrections []*writeQueueEntry
+	for i, item := range []string{"first", "second"} {
+		p.EnqueueRealtimeTranscript("connection-drain-many", started.Add(time.Duration(i)*time.Second), item, "words of "+item, "")
+		corrections = append(corrections, <-p.writeQueue)
+	}
+	p.writeQueue = make(chan *writeQueueEntry, 1)
+	p.recoveredBatch = append(corrections, &writeQueueEntry{log: turn})
+	p.drainPending()
+	got, err := store.FindByID(context.Background(), turn.ID)
+	if err != nil {
+		t.Fatalf("turn not written: %v", err)
+	}
+	for _, item := range []string{"first", "second"} {
+		if !strings.Contains(got.InputHistory, "words of "+item) {
+			t.Errorf("the correction for %s requeued during the drain was not written", item)
+		}
+	}
+	if p.droppedRequests.Load() != 0 {
+		t.Fatalf("dropped %d", p.droppedRequests.Load())
 	}
 }
 
