@@ -7,6 +7,8 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	cstables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -300,4 +302,89 @@ func TestInteractionSettlerBackoffStretchesWithTheRun(t *testing.T) {
 	assert.Equal(t, 2*time.Minute, s.Backoff(10, time.Minute))
 	assert.Equal(t, 5*time.Minute, s.Backoff(30, time.Minute))
 	assert.Equal(t, 10*time.Minute, s.Backoff(60, time.Minute))
+}
+
+func TestInteractionSettlement_OpenAIResponsesOverrideAndCostSplit(t *testing.T) {
+	const model = "gpt-4o-mini"
+	ds := datasheet.NewTestStore(nil)
+	ds.SetPricingRowsForTest([]cstables.TableModelPricing{{
+		Provider:           "openai",
+		Model:              model,
+		Mode:               "chat",
+		InputCostPerToken:  schemas.Ptr(0.000033),
+		OutputCostPerToken: schemas.Ptr(0.000066),
+	}})
+	require.NoError(t, ds.SetOverrides([]cstables.TablePricingOverride{{
+		ID:               "responses-price",
+		ScopeKind:        "global",
+		MatchType:        "exact",
+		Pattern:          model,
+		RequestTypes:     []schemas.RequestType{schemas.ResponsesRequest},
+		PricingPatchJSON: `{"input_cost_per_token":0.000011,"output_cost_per_token":0.000022}`,
+	}}))
+
+	run := finishedRun("resp_bg", "completed", 12, 2)
+	run.PollPath = "/v1/responses/resp_bg"
+	req := JobRequest{
+		Provider:      schemas.OpenAI,
+		ProviderJobID: run.ID,
+		Job:           &cstables.TableProviderJob{Endpoint: run.PollPath},
+		Payload:       InteractionPayload{Run: run, Model: model},
+	}
+	settlement, err := NewInteractionSettler(nil).Settle(t.Context(), modelcatalog.NewTestCatalogWithDatasheet(ds), req)
+	require.NoError(t, err)
+	require.True(t, settlement.Priced)
+	assert.InDelta(t, 0.000176, settlement.Cost, 1e-12)
+	assert.Equal(t, run.PollPath, req.Job.Endpoint)
+	assert.Nil(t, run.Usage.LLMUsage.Cost, "settlement must leave the provider response unchanged")
+
+	entry := buildAggregateLog(req, settlement, &Outcome{Usage: settlement.Usage, Cost: settlement.Cost}, time.Now(), "")
+	require.NoError(t, entry.SerializeFields())
+	assert.InDelta(t, 0.000132, entry.InputCost, 1e-12)
+	assert.InDelta(t, 0.000044, entry.OutputCost, 1e-12)
+}
+
+func BenchmarkInteractionSettlement(b *testing.B) {
+	s := NewInteractionSettler(nil)
+	for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Vertex} {
+		b.Run(string(provider), func(b *testing.B) {
+			run := finishedRun("run_1", "completed", 1000, 50)
+			if provider == schemas.OpenAI {
+				run.PollPath = "/v1/responses/run_1"
+			}
+			req := JobRequest{
+				Provider: provider,
+				Job:      &cstables.TableProviderJob{Endpoint: run.PollPath},
+				Payload:  InteractionPayload{Run: run, Model: deepResearch},
+			}
+			for b.Loop() {
+				settlement, err := s.Settle(b.Context(), fakePricing{}, req)
+				if err != nil || !settlement.Priced {
+					b.Fatal("settlement failed", err)
+				}
+			}
+		})
+	}
+}
+
+// An OpenAI background response is a stored run like a Gemini interaction: created queued, read until
+// it ends, and billed once from the final read's usage.
+func TestInteractionSettler_SettlesOpenAIBackgroundRuns(t *testing.T) {
+	s := NewInteractionSettler(nil)
+	for _, provider := range []schemas.ModelProvider{schemas.Gemini, schemas.Vertex, schemas.OpenAI} {
+		assert.True(t, s.SupportsProvider(provider), string(provider))
+	}
+	assert.False(t, s.SupportsProvider(schemas.Anthropic))
+
+	run := finishedRun("resp_bg", "completed", 1000, 50)
+	run.PollPath = "/v1/responses/resp_bg"
+	settlement, err := s.Settle(context.Background(), fakePricing{}, JobRequest{
+		Provider:      schemas.OpenAI,
+		ProviderJobID: run.ID,
+		FallbackModel: deepResearch,
+		Payload:       InteractionPayload{Run: run, Model: deepResearch},
+	})
+	require.NoError(t, err)
+	assert.True(t, settlement.Priced)
+	assert.InDelta(t, runCost(1000, 50), settlement.Cost, 1e-12)
 }

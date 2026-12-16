@@ -382,6 +382,9 @@ func TestPreLLMHookMarksJobAccounting(t *testing.T) {
 	responses := &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.Gemini, Model: "m", Params: &schemas.ResponsesParameters{}}}
 	assert.True(t, marked(newFakeBatchStore(), responses))
 	assert.False(t, marked(nil, responses))
+	// A retrieve or cancel reads a run the store settles, so it is not billed itself.
+	assert.True(t, marked(newFakeBatchStore(), &schemas.BifrostRequest{RequestType: schemas.ResponsesRetrieveRequest, ResponsesRetrieveRequest: &schemas.BifrostResponsesRetrieveRequest{Provider: schemas.OpenAI, ResponseID: "resp_bg"}}))
+	assert.True(t, marked(newFakeBatchStore(), &schemas.BifrostRequest{RequestType: schemas.ResponsesCancelRequest, ResponsesCancelRequest: &schemas.BifrostResponsesCancelRequest{Provider: schemas.OpenAI, ResponseID: "resp_bg"}}))
 	assert.False(t, marked(newFakeBatchStore(), &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.Gemini, Model: "m", Params: &schemas.ChatParameters{}}}))
 }
 

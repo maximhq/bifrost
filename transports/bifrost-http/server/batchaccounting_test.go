@@ -175,6 +175,83 @@ func TestInteractionPollerReadsTheRunWithTheCreatingKey(t *testing.T) {
 	assert.Equal(t, jobaccounting.ProviderCallGone, jobaccounting.ClassifyProviderCall(err))
 }
 
+// An OpenAI background response is polled through the typed retrieve, not passthrough, pinned to the
+// key that created it, and reports the run with the usage its final read carried.
+func TestInteractionPollerReadsAnOpenAIBackgroundResponse(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	defer func() { logger = prevLogger }()
+
+	var mu sync.Mutex
+	var seenKeys []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenKeys = append(seenKeys, r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/responses/resp_bg" {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"message":"Response not found.","type":"invalid_request_error"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"resp_bg","object":"response","created_at":1,"status":"completed","background":true,"model":"gpt-5","output":[],"usage":{"input_tokens":1000,"output_tokens":50,"total_tokens":1050}}`))
+	}))
+	defer upstream.Close()
+
+	cfg := &lib.Config{
+		ModelCatalog: modelcatalog.NewTestCatalog(nil),
+		Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
+			schemas.OpenAI: {
+				Keys: []schemas.Key{
+					{ID: "key-other", Value: *schemas.NewSecretVar("sk-other"), Models: schemas.WhiteList{"*"}, Weight: 1},
+					{ID: "key-creator", Value: *schemas.NewSecretVar("sk-creator"), Models: schemas.WhiteList{"*"}, Weight: 1},
+				},
+				NetworkConfig: &schemas.NetworkConfig{
+					BaseURL:                        upstream.URL,
+					AllowPrivateNetwork:            true,
+					DefaultRequestTimeoutInSeconds: 5,
+				},
+			},
+		},
+	}
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: lib.NewBaseAccount(cfg),
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+
+	job := func(id string) *cstables.TableProviderJob {
+		return &cstables.TableProviderJob{
+			Kind:          cstables.ProviderJobKindInteraction,
+			Provider:      string(schemas.OpenAI),
+			JobID:         id,
+			Model:         "gpt-5",
+			Endpoint:      "/v1/responses/" + id,
+			SelectedKeyID: "key-creator",
+		}
+	}
+	poller := &bifrostInteractionPoller{client: client}
+
+	for range 4 {
+		resp, err := poller.PollInteraction(context.Background(), job("resp_bg"))
+		require.NoError(t, err)
+		require.NotNil(t, resp.ProviderJob)
+		assert.Equal(t, "resp_bg", resp.ProviderJob.ID)
+		assert.True(t, resp.ProviderJob.Terminal)
+		require.NotNil(t, resp.ProviderJob.Usage)
+		assert.Equal(t, 1050, resp.ProviderJob.Usage.LLMUsage.TotalTokens)
+		assert.Equal(t, "gpt-5", resp.ServedModel)
+	}
+	mu.Lock()
+	assert.Equal(t, []string{"Bearer sk-creator", "Bearer sk-creator", "Bearer sk-creator", "Bearer sk-creator"}, seenKeys, "every poll uses the key that created the run")
+	mu.Unlock()
+
+	_, err = poller.PollInteraction(context.Background(), job("resp_gone"))
+	require.Error(t, err)
+	assert.Equal(t, jobaccounting.ProviderCallGone, jobaccounting.ClassifyProviderCall(err))
+}
+
 // A governance reload must replace the relay sweeper's reporter even with the logging plugin off.
 func TestWireBatchAccountingRestartsRelaySweeperWithoutLogging(t *testing.T) {
 	prevLogger := logger
