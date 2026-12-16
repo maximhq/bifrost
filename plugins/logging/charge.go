@@ -29,6 +29,10 @@ const (
 	// payload a request carries: what ends a cycle in a dynamic value is the
 	// node ceiling, chargeDynamicNodes, and a typed cycle stops here.
 	chargeDepthGuard = 1000
+	// chargeParamsPlanDepth is the deepest level of a dynamic value at which
+	// the walk looks for a parameter struct's plan: a row's ParamsParsed holds
+	// the struct behind an interface and a pointer.
+	chargeParamsPlanDepth = 2
 	// chargeFieldSyntax approximates the serialized bytes of a non-empty field
 	// besides its value: its quoted name, colon and separator.
 	chargeFieldSyntax = 12
@@ -55,7 +59,7 @@ var (
 // backing array of every slice (capacity times element size), each map entry
 // and each value boxed in an interface. Other kinds are charged twice the size estimate of their
 // serialized fields, at least chargeFloor. Fields JSON skips are charged like
-// any other. A value the walk cannot size makes the entry unsizable: a dynamic
+// any other, except a request's ExtraParams (chargeSkipsField). A value the walk cannot size makes the entry unsizable: a dynamic
 // value of more than chargeDynamicNodes nodes (a cycle among them), nesting
 // past chargeDepthGuard, or a kind JSON cannot encode (a channel, a
 // function, a complex number, a map key that is not a string, an integer or a
@@ -64,20 +68,40 @@ func chargeWriteQueueEntry(entry *writeQueueEntry) (charge int, sizable bool) {
 	if entry == nil {
 		return 0, true
 	}
-	var root reflect.Value
+	var (
+		root *chargePlan
+		ptr  unsafe.Pointer
+	)
 	switch {
 	case entry.log != nil:
-		root = reflect.ValueOf(entry.log).Elem()
+		root, ptr = chargeLogPlan, unsafe.Pointer(entry.log)
 	case entry.logUpdate != nil:
-		root = reflect.ValueOf(entry.logUpdate).Elem()
+		root, ptr = chargeLogPlan, unsafe.Pointer(entry.logUpdate)
 	case entry.mcpLog != nil:
-		root = reflect.ValueOf(entry.mcpLog).Elem()
+		root, ptr = chargeMCPPlan, unsafe.Pointer(entry.mcpLog)
 	default:
 		return max(2*estimateSerializedEntrySize(entry), chargeFloor), true
 	}
 	w := chargeWalk{sizable: true}
-	w.typed(root, 0)
-	return 2*w.bytes + w.heap + int(root.Type().Size()) + chargeOverhead, w.sizable
+	w.planned(root, ptr, 0)
+	return 2*w.bytes + w.heap + int(root.typ.Size()) + chargeOverhead, w.sizable
+}
+
+// chargeSkipsField reports whether field i of struct v is a request's
+// ExtraParams: the unknown top-level fields of a request body, which a row
+// never stores (json:"-") and a row's own copy of the parameters does not
+// keep, so a caller cannot grow the charge of its row with them. Only map
+// fields are looked up by name.
+func chargeSkipsField(v reflect.Value, i int) bool {
+	if v.Field(i).Kind() != reflect.Map {
+		return false
+	}
+	return isExtraParamsField(v.Type().Field(i))
+}
+
+// isExtraParamsField reports whether f is a parameter struct's ExtraParams.
+func isExtraParamsField(f reflect.StructField) bool {
+	return f.Name == "ExtraParams" && f.Tag.Get("json") == "-"
 }
 
 // chargeWalk accumulates the payload bytes of one entry.
@@ -88,6 +112,7 @@ type chargeWalk struct {
 	inDynamic bool // walking inside a dynamic value, under its budget
 	nodes     int  // nodes left in the current dynamic value's budget
 	exhausted bool // the current dynamic value ran out of budget or depth, or holds a kind JSON cannot encode
+	noPlans   bool // walk parameter structs through reflection too (the reference walk the plans are tested against)
 }
 
 // typed walks v, a value reached through typed fields, at the given depth.
@@ -114,6 +139,9 @@ func (w *chargeWalk) typed(v reflect.Value, depth int) {
 			return
 		}
 		for i := 0; i < v.NumField(); i++ {
+			if chargeSkipsField(v, i) {
+				continue
+			}
 			before := w.bytes
 			w.typed(v.Field(i), depth+1)
 			if w.bytes > before+chargeQuotes {
@@ -135,13 +163,11 @@ func (w *chargeWalk) typed(v reflect.Value, depth int) {
 // encoded, so a sequence of them is not sized.
 func (w *chargeWalk) sequence(v reflect.Value, depth int, visit func(reflect.Value, int)) {
 	elem := v.Type().Elem()
-	switch elem.Kind() {
-	case reflect.Complex64, reflect.Complex128:
+	switch {
+	case isUnencodableKind(elem.Kind()):
 		w.unencodable()
 		return
-	case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
-		reflect.Float32, reflect.Float64:
+	case isFixedWidth(elem.Kind()):
 		w.bytes += v.Cap() * int(elem.Size())
 		return
 	}
@@ -212,7 +238,20 @@ func (w *chargeWalk) anyValue(v reflect.Value, depth int) {
 		if v.Type() == chargeSkipTime {
 			return
 		}
+		// A parameter struct is the value of a row's ParamsParsed: the
+		// interface, a pointer, then the struct, so its plan is looked up only
+		// that near the top; a struct deeper in a dynamic value is walked
+		// field by field, which charges the same.
+		if depth <= chargeParamsPlanDepth && !w.noPlans && v.CanAddr() && v.CanInterface() {
+			if p := paramsPlanFor(v.Type()); p != nil {
+				w.plannedFields(p, unsafe.Pointer(v.UnsafeAddr()), depth)
+				return
+			}
+		}
 		for i := 0; i < v.NumField(); i++ {
+			if chargeSkipsField(v, i) {
+				continue
+			}
 			before := w.bytes
 			w.anyValue(v.Field(i), depth+1)
 			if w.bytes > before+chargeQuotes {
@@ -223,8 +262,10 @@ func (w *chargeWalk) anyValue(v reflect.Value, depth int) {
 		w.sequence(v, depth, w.anyValue)
 	case reflect.Map:
 		w.mapValue(v, depth)
-	case reflect.Chan, reflect.Func, reflect.UnsafePointer, reflect.Complex64, reflect.Complex128:
-		w.unencodable()
+	default:
+		if isUnencodableKind(v.Kind()) {
+			w.unencodable()
+		}
 	}
 }
 
