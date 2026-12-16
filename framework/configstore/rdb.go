@@ -6519,11 +6519,74 @@ func (s *RDBConfigStore) UnlinkCustomerBudgets(ctx context.Context, customerID s
 	return q.UpdateColumn("customer_id", nil).Error
 }
 
+// ClearBudgetBusinessUnit clears a budget's business_unit_id.
+func (s *RDBConfigStore) ClearBudgetBusinessUnit(ctx context.Context, id string, tx *gorm.DB) error {
+	return tx.WithContext(ctx).Model(&tables.TableBudget{}).Where("id = ?", id).UpdateColumn("business_unit_id", nil).Error
+}
+
+// BudgetIDsOfModelConfig lists, in id order, the budgets whose model_config_id is the model config.
+func (s *RDBConfigStore) BudgetIDsOfModelConfig(ctx context.Context, modelConfigID string, tx *gorm.DB) ([]string, error) {
+	var ids []string
+	if err := tx.WithContext(ctx).Model(&tables.TableBudget{}).Where("model_config_id = ?", modelConfigID).Order("id").Pluck("id", &ids).Error; err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// RowNames returns the stored name of each given row of model.
+func (s *RDBConfigStore) RowNames(ctx context.Context, model any, ids []string, tx *gorm.DB) (map[string]string, error) {
+	names := map[string]string{}
+	if len(ids) == 0 {
+		return names, nil
+	}
+	var rows []struct {
+		ID   string
+		Name string
+	}
+	if err := tx.WithContext(ctx).Model(model).Select("id", "name").Where("id IN ?", ids).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		names[row.ID] = row.Name
+	}
+	return names, nil
+}
+
+// ParkRowName writes a stand-in name on a row of model without its save hooks.
+func (s *RDBConfigStore) ParkRowName(ctx context.Context, model any, id, standIn string, tx *gorm.DB) error {
+	return tx.WithContext(ctx).Model(model).Where("id = ?", id).UpdateColumn("name", standIn).Error
+}
+
 // LockRateLimitsForUpdate locks the given rate limit rows in id order for the rest of tx, as
 // LockBudgetsForUpdate does for budgets.
 func (s *RDBConfigStore) LockRateLimitsForUpdate(ctx context.Context, ids []string, tx *gorm.DB) error {
 	if err := lockRowsByIDInOrder(ctx, tx, &tables.TableRateLimit{}, ids); err != nil {
 		return fmt.Errorf("failed to lock rate limits: %w", err)
+	}
+	return nil
+}
+
+// SetBudgetOwner points a budget at the owner columns of owner (team, virtual key, provider config, model
+// config, customer) and clears the rest; a nil owner detaches it. Usage, last_reset and business_unit_id
+// are left as they are, so the budget keeps its spend across the move.
+func (s *RDBConfigStore) SetBudgetOwner(ctx context.Context, budgetID string, owner *tables.TableBudget, tx ...*gorm.DB) error {
+	db := s.DB()
+	if len(tx) > 0 && tx[0] != nil {
+		db = tx[0]
+	}
+	columns := map[string]any{"team_id": nil, "virtual_key_id": nil, "provider_config_id": nil, "model_config_id": nil, "customer_id": nil}
+	if owner != nil {
+		columns["team_id"], columns["virtual_key_id"], columns["provider_config_id"] = owner.TeamID, owner.VirtualKeyID, owner.ProviderConfigID
+		columns["model_config_id"], columns["customer_id"] = owner.ModelConfigID, owner.CustomerID
+	}
+	columns["updated_at"] = time.Now()
+	result := db.WithContext(ctx).Session(&gorm.Session{SkipHooks: true}).Model(&tables.TableBudget{}).
+		Where("id = ?", budgetID).Updates(columns)
+	if result.Error != nil {
+		return s.parseGormError(result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return ErrNotFound
 	}
 	return nil
 }

@@ -553,11 +553,23 @@ type ConfigStore interface {
 	UpdateRateLimitUsage(ctx context.Context, id string, tokenCurrentUsage int64, requestCurrentUsage int64, tx ...*gorm.DB) error
 	// LockBudgetsForUpdate and LockRateLimitsForUpdate lock the given rows in id order for the rest of
 	// tx, the order the usage dump writes them in. No-ops where the database has no row locks.
+	// SetBudgetOwner sets a budget's owner columns to owner's and clears the others; nil detaches it.
+	// Usage and last_reset are kept.
+	SetBudgetOwner(ctx context.Context, budgetID string, owner *tables.TableBudget, tx ...*gorm.DB) error
 	LockBudgetsForUpdate(ctx context.Context, ids []string, tx *gorm.DB) error
 	LockRateLimitsForUpdate(ctx context.Context, ids []string, tx *gorm.DB) error
 	// UnlinkCustomerBudgets clears customer_id on the customer's budgets other than keep, for a sync
 	// that replaces or removes the customer's budget link.
 	UnlinkCustomerBudgets(ctx context.Context, customerID string, keep []string, tx *gorm.DB) error
+	// ClearBudgetBusinessUnit clears a budget's business_unit_id, for a budget the sync gives one owner.
+	ClearBudgetBusinessUnit(ctx context.Context, id string, tx *gorm.DB) error
+	// BudgetIDsOfModelConfig lists, in id order, the budgets whose model_config_id is the model config.
+	BudgetIDsOfModelConfig(ctx context.Context, modelConfigID string, tx *gorm.DB) ([]string, error)
+	// RowNames returns the stored name of each given row of model (a table with id and name columns).
+	RowNames(ctx context.Context, model any, ids []string, tx *gorm.DB) (map[string]string, error)
+	// ParkRowName writes a stand-in name on a row of model without its save hooks, so another row can take
+	// its name before the row's own update replaces the stand-in.
+	ParkRowName(ctx context.Context, model any, id, standIn string, tx *gorm.DB) error
 
 	// Routing Rules CRUD
 	GetRoutingRules(ctx context.Context) ([]tables.TableRoutingRule, error)
