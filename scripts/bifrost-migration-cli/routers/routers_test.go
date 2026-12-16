@@ -296,6 +296,8 @@ func TestRunWritesTheRoutersTheUpgradeMakes(t *testing.T) {
 	assert.Contains(t, report, "1 rule(s) saved in the config store are not in this file")
 
 	routers := fileRouters(t, written)
+	require.NotEmpty(t, routers)
+	assert.Equal(t, map[string]any{"previous_priority": float64(0)}, routers[0]["migration"])
 	ids := make([]string, 0, len(routers))
 	for _, router := range routers {
 		ids = append(ids, router["id"].(string))
@@ -354,6 +356,25 @@ func describeTargets(targets []tables.TableModelRouterTarget) []string {
 		out = append(out, strings.Join([]string{t.Tier, provider, model, key, string(weight), fallbacks}, "|"))
 	}
 	return out
+}
+
+func TestFileOnlyGroupsOnlyPiecesOfOneChainedRule(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "config.json")
+	writeFile(t, input, `{"governance":{"routing_rules":[
+		{"id":"r","name":"r","priority":0,"chain_rule":true,"cel_expression":"model == 'input' || complexity_tier == 'SIMPLE'","targets":[{"model":"middle","weight":1}]},
+		{"id":"next","name":"next","priority":1,"chain_rule":true,"cel_expression":"model == 'middle'","targets":[{"model":"done","weight":1}]}
+	]}}`)
+	runRouters(t, Options{ConfigPath: input, FileOnly: true})
+	data, err := os.ReadFile(filepath.Join(dir, "config.migrated.json"))
+	require.NoError(t, err)
+	routers := fileRouters(t, data)
+	require.Len(t, routers, 3)
+	for _, router := range routers[:2] {
+		assert.Equal(t, map[string]any{"chain_group": "r"}, router["migration"])
+		assert.NotContains(t, router, "meta")
+	}
+	assert.NotContains(t, routers[2], "migration")
 }
 
 // TestRunOnHelmValuesWritesWhatConfigJSONGets runs the command on a values file declaring what the
@@ -699,6 +720,7 @@ func TestRunPrintTellsWhatToDoByHand(t *testing.T) {
 		assert.True(t, strings.HasSuffix(stderr.String(), "\nnext, by hand in "+input+":\n"+
 			"  - add the routers printed on stdout to model_routers\n"+
 			"  - give each router a MOVE line names the priority it gives, which the routers added need free\n"+
+			"  - on each moved router set migration.previous_priority to its old file priority to preserve dashboard edits\n"+
 			"  - remove the keys the REMOVE lines name\n"), stderr.String())
 	})
 
