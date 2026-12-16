@@ -408,6 +408,7 @@ jobs:
             api.parasail.io:443
             api.perplexity.ai:443
             api.replicate.com:443
+            api.runcrate.ai:443
             api.tokenfactory.nebius.com:443
             api.x.ai:443
             archive.ubuntu.com:443
@@ -557,6 +558,7 @@ jobs:
           # sensitive, so vars.* (never auto-masked) is the right home.
           BEDROCK_GUARDRAIL_VERSION: ${{ vars.BEDROCK_GUARDRAIL_VERSION }}
           NEBIUS_API_KEY: ${{ secrets.NEBIUS_API_KEY }}
+          RUNCRATE_API_KEY: ${{ secrets.RUNCRATE_API_KEY }}
           RUNWAY_API_KEY: ${{ secrets.RUNWAY_API_KEY }}
           MACHGEN_API_KEY: ${{ secrets.MACHGEN_API_KEY }}
         run: ./.github/workflows/scripts/test-core.sh
@@ -670,6 +672,7 @@ jobs:
             inference.baseten.co:443
             api.perplexity.ai:443
             api.replicate.com:443
+            api.runcrate.ai:443
             api.tokenfactory.nebius.com:443
             api.x.ai:443
             archive.ubuntu.com:443
@@ -843,6 +846,7 @@ jobs:
           # sensitive, so vars.* (never auto-masked) is the right home.
           BEDROCK_GUARDRAIL_VERSION: ${{ vars.BEDROCK_GUARDRAIL_VERSION }}
           NEBIUS_API_KEY: ${{ secrets.NEBIUS_API_KEY }}
+          RUNCRATE_API_KEY: ${{ secrets.RUNCRATE_API_KEY }}
           RUNWAY_API_KEY: ${{ secrets.RUNWAY_API_KEY }}
           MACHGEN_API_KEY: ${{ secrets.MACHGEN_API_KEY }}
           RUNWARE_API_KEY: ${{ secrets.RUNWARE_API_KEY }}
@@ -907,6 +911,7 @@ jobs:
             api.parasail.io:443
             api.perplexity.ai:443
             api.replicate.com:443
+            api.runcrate.ai:443
             api.tokenfactory.nebius.com:443
             api.x.ai:443
             archive.ubuntu.com:443
@@ -1045,6 +1050,7 @@ jobs:
           XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
           REPLICATE_API_KEY: ${{ secrets.REPLICATE_API_KEY }}
           NEBIUS_API_KEY: ${{ secrets.NEBIUS_API_KEY }}
+          RUNCRATE_API_KEY: ${{ secrets.RUNCRATE_API_KEY }}
           RUNWAY_API_KEY: ${{ secrets.RUNWAY_API_KEY }}
           MACHGEN_API_KEY: ${{ secrets.MACHGEN_API_KEY }}
         run: ./.github/workflows/scripts/test-integrations.sh --parallel-files
@@ -1396,6 +1402,7 @@ jobs:
             api.mistral.ai:443
             api.openai.com:443
             api.parasail.io:443
+            api.runcrate.ai:443
             api.tokenfactory.nebius.com:443
             archive.ubuntu.com:443
             esm.ubuntu.com:443
@@ -1497,6 +1504,7 @@ jobs:
           HUGGING_FACE_API_KEY: ${{ secrets.HUGGING_FACE_API_KEY }}
           MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
           NEBIUS_API_KEY: ${{ secrets.NEBIUS_API_KEY }}
+          RUNCRATE_API_KEY: ${{ secrets.RUNCRATE_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           PARASAIL_API_KEY: ${{ secrets.PARASAIL_API_KEY }}
           PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
@@ -1639,6 +1647,7 @@ jobs:
             api.groq.com:443
             api.mistral.ai:443
             api.parasail.io:443
+            api.runcrate.ai:443
             api.tokenfactory.nebius.com:443
             auth.docker.io:443
             cluster.qdrant.io:443
@@ -1733,6 +1742,7 @@ jobs:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           GOOGLE_LOCATION: ${{ secrets.GOOGLE_LOCATION }}
           NEBIUS_API_KEY: ${{ secrets.NEBIUS_API_KEY }}
+          RUNCRATE_API_KEY: ${{ secrets.RUNCRATE_API_KEY }}
           REPLICATE_API_KEY: ${{ secrets.REPLICATE_API_KEY }}
           RUNWAY_API_KEY: ${{ secrets.RUNWAY_API_KEY }}
           MACHGEN_API_KEY: ${{ secrets.MACHGEN_API_KEY }}
@@ -1770,6 +1780,7 @@ jobs:
             api.groq.com:443
             api.mistral.ai:443
             api.parasail.io:443
+            api.runcrate.ai:443
             api.tokenfactory.nebius.com:443
             generativelanguage.googleapis.com:443
             openrouter.ai:443
@@ -1875,6 +1886,7 @@ jobs:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           GOOGLE_LOCATION: ${{ secrets.GOOGLE_LOCATION }}
           NEBIUS_API_KEY: ${{ secrets.NEBIUS_API_KEY }}
+          RUNCRATE_API_KEY: ${{ secrets.RUNCRATE_API_KEY }}
           REPLICATE_API_KEY: ${{ secrets.REPLICATE_API_KEY }}
           RUNWAY_API_KEY: ${{ secrets.RUNWAY_API_KEY }}
           MACHGEN_API_KEY: ${{ secrets.MACHGEN_API_KEY }}
@@ -1906,6 +1918,7 @@ jobs:
             api.groq.com:443
             api.mistral.ai:443
             api.parasail.io:443
+            api.runcrate.ai:443
             api.tokenfactory.nebius.com:443
             generativelanguage.googleapis.com:443
             iojs.org:443
@@ -2060,6 +2073,7 @@ jobs:
             api.mistral.ai:443
             api.openai.com:443
             api.parasail.io:443
+            api.runcrate.ai:443
             api.tokenfactory.nebius.com:443
             auth.docker.io:443
             archive.ubuntu.com:443
@@ -2224,6 +2238,7 @@ jobs:
             172.38.0.12:8080
             172.38.0.12:8301
             172.38.0.13:6379
+            api.runcrate.ai:443
             api.tokenfactory.nebius.com:443
             iojs.org:443
             aiplatform.googleapis.com:443
@@ -2390,6 +2405,7 @@ jobs:
           # through Nova; unset, newman sends the literal {{bedrock_s3_media_bucket}} and AWS 400s.
           bedrock_s3_media_bucket: ${{ secrets.AWS_S3_BUCKET }}
           NEBIUS_API_KEY: ${{ secrets.NEBIUS_API_KEY }}
+          RUNCRATE_API_KEY: ${{ secrets.RUNCRATE_API_KEY }}
           RUNWAY_API_KEY: ${{ secrets.RUNWAY_API_KEY }}
           MACHGEN_API_KEY: ${{ secrets.MACHGEN_API_KEY }}
         run: |
@@ -2545,6 +2561,7 @@ jobs:
             api.groq.com:443
             api.mistral.ai:443
             api.parasail.io:443
+            api.runcrate.ai:443
             api.tokenfactory.nebius.com:443
             auth.docker.io:443
             codeload.github.com:443
@@ -2648,6 +2665,7 @@ jobs:
             api.groq.com:443
             api.mistral.ai:443
             api.parasail.io:443
+            api.runcrate.ai:443
             api.tokenfactory.nebius.com:443
             bedrock.us-east-1.amazonaws.com:443
             codeload.github.com:443
@@ -2763,6 +2781,7 @@ jobs:
             api.parasail.io:443
             api.perplexity.ai:443
             api.replicate.com:443
+            api.runcrate.ai:443
             api.tokenfactory.nebius.com:443
             api.x.ai:443
             auth.docker.io:443
@@ -2866,6 +2885,7 @@ jobs:
           AWS_ARN: ${{ secrets.AWS_ARN }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           NEBIUS_API_KEY: ${{ secrets.NEBIUS_API_KEY }}
+          RUNCRATE_API_KEY: ${{ secrets.RUNCRATE_API_KEY }}
           RUNWAY_API_KEY: ${{ secrets.RUNWAY_API_KEY }}
           MACHGEN_API_KEY: ${{ secrets.MACHGEN_API_KEY }}
         run: |
@@ -2925,6 +2945,7 @@ jobs:
             api.parasail.io:443
             api.perplexity.ai:443
             api.replicate.com:443
+            api.runcrate.ai:443
             api.tokenfactory.nebius.com:443
             api.x.ai:443
             auth.docker.io:443
@@ -3038,6 +3059,7 @@ jobs:
           AWS_ARN: ${{ secrets.AWS_ARN }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           NEBIUS_API_KEY: ${{ secrets.NEBIUS_API_KEY }}
+          RUNCRATE_API_KEY: ${{ secrets.RUNCRATE_API_KEY }}
           RUNWAY_API_KEY: ${{ secrets.RUNWAY_API_KEY }}
           MACHGEN_API_KEY: ${{ secrets.MACHGEN_API_KEY }}
         run: |
