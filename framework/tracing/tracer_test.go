@@ -1324,6 +1324,7 @@ func streamProviderCostChunks(t *testing.T, tracer *Tracer, ctx *schemas.Bifrost
 // response from the accumulated result (Maxim) see each one instead of a single merged message.
 func TestProcessStreamingChunk_CarriesEveryChoiceOfAnNStream(t *testing.T) {
 	tracer := NewTracer(NewTraceStore(time.Hour, nil), nil, bifrost.NewNoOpLogger())
+	t.Cleanup(tracer.Stop)
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	traceID := "trace-stream-n-choices"
 	tracer.GetAccumulator().CreateStreamAccumulator(traceID, time.Now())
