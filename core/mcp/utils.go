@@ -619,8 +619,10 @@ var dialBarePermanentStatusCodes = []string{"400", "401", "403", "405", "422"}
 // statuses ahead of the timeout rule, because a port (8422) or a latency
 // (400ms) carries no keyword and so is never mistaken for one. The digits must
 // follow the keyword directly, separated by nothing but spaces and an optional
-// colon, so "HTTP transport error: ... 8422" does not match either.
-var httpStatusPattern = regexp.MustCompile(`(?i)\b(?:http|status(?:\s+code)?)\s*:?\s*(\d{3})\b`)
+// colon, so "HTTP transport error: ... 8422" does not match either. The keyword must
+// also stand apart from the digits and not follow a "/", so a URL path such as
+// "/status500" or "/http401" in the text is not read as a status.
+var httpStatusPattern = regexp.MustCompile(`(?i)(?:^|[^/\w])(?:http|status(?:\s+code)?)(?:\s*:\s*|\s+)(\d{3})\b`)
 
 // extractHTTPStatus returns the status code an error text reports, or "" when
 // it reports none. Covers "status 422", "status: 422", "status code: 401" and
@@ -789,8 +791,9 @@ func isAuthFailure(err error) bool {
 }
 
 // authStatusCode matches 401 or 403 as a number of its own, so a port, path or id that merely
-// contains those digits (":4010", "/tenants/84013") is not read as an auth status.
-var authStatusCode = regexp.MustCompile(`(?:^|[^0-9])40[13](?:[^0-9]|$)`)
+// contains those digits (":4010", "/tenants/84013", "/status401") is not read as an auth status.
+// The text is lowercased before it is matched.
+var authStatusCode = regexp.MustCompile(`(?:^|[^0-9a-z/])40[13](?:[^0-9]|$)`)
 
 // isAuthFailureErrorText reports whether an error's text reads like an auth
 // rejection (401/403/unauthorized/forbidden). isAuthFailure applies it only
