@@ -88,8 +88,8 @@ func ToOpenAIModelRetrieveResponse(response *schemas.BifrostModelRetrieveRespons
 		Object:              "model",
 		Created:             response.Created,
 		ShutdownDate:        response.ShutdownDate,
-		Architecture:        (*OpenAIModelArchitecture)(response.Architecture),
-		Pricing:             (*OpenAIModelPricing)(response.Pricing),
+		Architecture:        toOpenAIModelArchitecture(response.Architecture),
+		Pricing:             toOpenAIModelPricing(response.Pricing),
 		SupportedParameters: response.SupportedParameters,
 	}
 	if response.OwnedBy != nil {
@@ -116,8 +116,8 @@ func ToOpenAIListModelsResponse(response *schemas.BifrostListModelsResponse) *Op
 		openaiModel := OpenAIModel{
 			ID:                  model.ID,
 			Object:              "model",
-			Architecture:        (*OpenAIModelArchitecture)(model.Architecture),
-			Pricing:             (*OpenAIModelPricing)(model.Pricing),
+			Architecture:        toOpenAIModelArchitecture(model.Architecture),
+			Pricing:             toOpenAIModelPricing(model.Pricing),
 			SupportedParameters: model.SupportedParameters,
 		}
 		if model.Created != nil {

@@ -1723,6 +1723,10 @@ func (p *OpenAIModelPricing) UnmarshalJSON(data []byte) error {
 		*p = OpenAIModelPricing{}
 		return nil
 	}
+	for _, rate := range []**string{&rates.Prompt, &rates.Completion, &rates.Request, &rates.Image,
+		&rates.WebSearch, &rates.InternalReasoning, &rates.InputCacheRead, &rates.InputCacheWrite} {
+		*rate = nonEmpty(*rate)
+	}
 	*p = OpenAIModelPricing(rates)
 	return nil
 }
@@ -1748,8 +1752,44 @@ func (a *OpenAIModelArchitecture) UnmarshalJSON(data []byte) error {
 		*a = OpenAIModelArchitecture{}
 		return nil
 	}
+	arch.Modality = nonEmpty(arch.Modality)
+	arch.Tokenizer = nonEmpty(arch.Tokenizer)
+	arch.InstructType = nonEmpty(arch.InstructType)
 	*a = OpenAIModelArchitecture(arch)
 	return nil
+}
+
+// nonEmpty returns nil for an empty string: a blank rate or architecture value names nothing.
+func nonEmpty(s *string) *string {
+	if s == nil || *s == "" {
+		return nil
+	}
+	return s
+}
+
+// isBlank reports whether s is unset or empty.
+func isBlank(s *string) bool {
+	return s == nil || *s == ""
+}
+
+// toOpenAIModelPricing returns the rate card for an OpenAI-compatible model row, or nil when it
+// names no rate, so an empty block from catalog enrichment is omitted instead of sent as {}.
+func toOpenAIModelPricing(p *schemas.Pricing) *OpenAIModelPricing {
+	if p == nil || (isBlank(p.Prompt) && isBlank(p.Completion) && isBlank(p.Request) && isBlank(p.Image) &&
+		isBlank(p.WebSearch) && isBlank(p.InternalReasoning) && isBlank(p.InputCacheRead) && isBlank(p.InputCacheWrite)) {
+		return nil
+	}
+	return (*OpenAIModelPricing)(p)
+}
+
+// toOpenAIModelArchitecture returns the architecture for an OpenAI-compatible model row, or nil
+// when it names nothing, so a blank block is omitted instead of sent as {}.
+func toOpenAIModelArchitecture(a *schemas.Architecture) *OpenAIModelArchitecture {
+	if a == nil || (isBlank(a.Modality) && isBlank(a.Tokenizer) && isBlank(a.InstructType) &&
+		len(a.InputModalities) == 0 && len(a.OutputModalities) == 0) {
+		return nil
+	}
+	return (*OpenAIModelArchitecture)(a)
 }
 
 // bifrostArchitecture returns the row's architecture, or nil when it names nothing, so a

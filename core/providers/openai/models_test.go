@@ -80,6 +80,29 @@ func TestListModelsByKeyResponseShapes(t *testing.T) {
 			wantOwnedBy: "meta",
 			wantContext: 8192,
 		},
+		{
+			// Blocks whose every value is an empty string name no rate or architecture, so they
+			// drop like absent ones and the model catalog can still fill them in.
+			name:        "OpenAI envelope with blank pricing and architecture",
+			body:        `{"object":"list","data":[{"id":"blank-x","owned_by":"vendor","context_window":4096,"architecture":{"modality":"","tokenizer":""},"pricing":{"prompt":"","completion":""}}]}`,
+			wantID:      "test/blank-x",
+			wantOwnedBy: "vendor",
+			wantContext: 4096,
+		},
+		{
+			// A "0" rate is a known price and keeps the block; blank values beside it drop.
+			name:        "OpenAI envelope with a zero rate beside blank ones",
+			body:        `{"object":"list","data":[{"id":"free-x","owned_by":"vendor","context_window":4096,"architecture":{"modality":"","tokenizer":"cl100k"},"pricing":{"prompt":"0","completion":""}}]}`,
+			wantID:      "test/free-x",
+			wantOwnedBy: "vendor",
+			wantContext: 4096,
+			wantArchitecture: &schemas.Architecture{
+				Tokenizer: schemas.Ptr("cl100k"),
+			},
+			wantPricing: &schemas.Pricing{
+				Prompt: schemas.Ptr("0"),
+			},
+		},
 	}
 
 	for _, test := range tests {
@@ -130,6 +153,39 @@ func TestToOpenAIListModelsResponseKeepsCatalogMetadata(t *testing.T) {
 	body, err := sonic.Marshal(response.Data[0])
 	require.NoError(t, err)
 	require.JSONEq(t, `{"id":"test/vendor/model-x","object":"model","owned_by":"","architecture":{"input_modalities":["text"]},"pricing":{"prompt":"0.000004"},"supported_parameters":["tools"]}`, string(body))
+}
+
+// Catalog enrichment can attach an empty pricing block (an entry without cost fields) or a blank
+// architecture. Both OpenAI-compatible outputs omit them instead of emitting "pricing":{}, and
+// keep populated blocks with explicit "0" rates.
+func TestToOpenAIModelResponsesOmitBlankCatalogMetadata(t *testing.T) {
+	t.Parallel()
+
+	blank := schemas.Model{
+		ID:           "test/blank-x",
+		Architecture: &schemas.Architecture{Modality: schemas.Ptr("")},
+		Pricing:      &schemas.Pricing{},
+	}
+	zero := schemas.Model{
+		ID:           "test/free-x",
+		Architecture: &schemas.Architecture{OutputModalities: []string{"text"}},
+		Pricing:      &schemas.Pricing{Prompt: schemas.Ptr("0")},
+	}
+
+	list := ToOpenAIListModelsResponse(&schemas.BifrostListModelsResponse{Data: []schemas.Model{blank, zero}})
+	body, err := sonic.Marshal(list.Data)
+	require.NoError(t, err)
+	require.JSONEq(t, `[{"id":"test/blank-x","object":"model","owned_by":""},{"id":"test/free-x","object":"model","owned_by":"","architecture":{"output_modalities":["text"]},"pricing":{"prompt":"0"}}]`, string(body))
+
+	retrieved := ToOpenAIModelRetrieveResponse(&schemas.BifrostModelRetrieveResponse{Model: blank})
+	body, err = sonic.Marshal(retrieved)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"id":"test/blank-x","object":"model","owned_by":""}`, string(body))
+
+	retrieved = ToOpenAIModelRetrieveResponse(&schemas.BifrostModelRetrieveResponse{Model: zero})
+	body, err = sonic.Marshal(retrieved)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"id":"test/free-x","object":"model","owned_by":"","architecture":{"output_modalities":["text"]},"pricing":{"prompt":"0"}}`, string(body))
 }
 
 // BenchmarkOpenAIListModelsConversion measures decoding a /v1/models body and converting it to
