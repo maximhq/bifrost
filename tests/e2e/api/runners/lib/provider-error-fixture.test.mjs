@@ -149,3 +149,18 @@ test("a rerank model that is not a string is an unknown model and the fixture ke
   assert.equal(ok.status, 200, "a valid rerank after the malformed ones");
   assert.deepEqual((await ok.json()).data.map((d) => d.index), [1, 0]);
 });
+
+// A rerank body that parses but is not an object (null, a number, an array) is refused as invalid_body
+// instead of being read for a model, and the fixture keeps serving.
+test("a rerank body that is not a JSON object is refused and the fixture keeps serving", async (t) => {
+  const post = await startFixture(t);
+  const auth = { Authorization: "Bearer test-key" };
+  for (const body of [null, 42, []]) {
+    const res = await post(body, "/v1/rerank", auth);
+    assert.equal(res.status, 400, `body ${JSON.stringify(body)}`);
+    assert.equal((await res.json()).error.code, "invalid_body", `body ${JSON.stringify(body)}`);
+  }
+  const ok = await post({ model: "upstream-rerank-voyage", query: "q", documents: ["a", "b"] }, "/v1/rerank", auth);
+  assert.equal(ok.status, 200, "a valid rerank after the malformed ones");
+  assert.deepEqual((await ok.json()).data.map((d) => d.index), [1, 0]);
+});
