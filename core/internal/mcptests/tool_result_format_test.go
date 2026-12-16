@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -59,7 +60,7 @@ func TestToolResult_ComplexNestedStructures(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -109,7 +110,7 @@ func TestToolResult_MultiPartContent(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -179,7 +180,7 @@ func TestToolResult_LargePayload(t *testing.T) {
 			require.NoError(t, err)
 
 			bifrost := setupBifrost(t)
-			bifrost.SetMCPManager(manager)
+			require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 			ctx := createTestContext()
 
@@ -251,7 +252,7 @@ func TestToolResult_SpecialCharactersAndUnicode(t *testing.T) {
 			require.NoError(t, err)
 
 			bifrost := setupBifrost(t)
-			bifrost.SetMCPManager(manager)
+			require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 			ctx := createTestContext()
 
@@ -305,7 +306,7 @@ func TestToolResult_EmptyAndNullContent(t *testing.T) {
 			require.NoError(t, err)
 
 			bifrost := setupBifrost(t)
-			bifrost.SetMCPManager(manager)
+			require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 			ctx := createTestContext()
 
@@ -357,7 +358,7 @@ func TestToolResult_ArrayResults(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -406,7 +407,7 @@ func TestToolResult_MixedDataTypes(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -462,7 +463,7 @@ func TestToolResult_BothFormats_ComplexStructure(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -530,7 +531,7 @@ func TestToolResult_ContentEncoding(t *testing.T) {
 			require.NoError(t, err)
 
 			bifrost := setupBifrost(t)
-			bifrost.SetMCPManager(manager)
+			require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 			ctx := createTestContext()
 
