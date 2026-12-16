@@ -68,7 +68,8 @@ type InteractionPayload struct {
 // InteractionJobParams is what the job row's params column holds for an interaction: what a poll
 // needs beyond the path in Endpoint.
 type InteractionJobParams struct {
-	APIVersion string `json:"api_version,omitempty"`
+	APIVersion  string                        `json:"api_version,omitempty"`
+	ToolContext *schemas.ResponsesToolContext `json:"tool_context,omitempty"` // the create's server tool context, for settlement
 }
 
 // MarshalInteractionParams renders the params column for an interaction job row.
@@ -202,6 +203,9 @@ func (s *InteractionSettler) Settle(ctx context.Context, pricing PricingManager,
 	if load.Model == "" && load.Run.SearchQueries > 0 {
 		usage = withInteractionSearchUnits(usage, schemas.GeminiSearchUnits(load.Run.SearchQueries, model))
 	}
+	if toolContext := InteractionParamsFromJob(jobReq.Job).ToolContext; toolContext != nil {
+		usage = withServerToolUsage(usage, toolContext, load.Run)
+	}
 	settlement.Usage = *usage.LLMUsage
 	settlement.Usage.Cost = nil
 	if usage.ServiceTier != nil && *usage.ServiceTier != "" {
@@ -244,6 +248,15 @@ func withInteractionSearchUnits(usage *schemas.BifrostPassthroughUsage, units in
 	search.NumRequests = units
 	tools.WebSearch = &search
 	llm.CompletionTokensDetails, llm.ToolUsage = &details, &tools
+	out.LLMUsage = &llm
+	return &out
+}
+
+// withServerToolUsage returns a copy of usage priced for the create's server tools.
+func withServerToolUsage(usage *schemas.BifrostPassthroughUsage, toolContext *schemas.ResponsesToolContext, run *schemas.BifrostPassthroughJob) *schemas.BifrostPassthroughUsage {
+	out, llm := *usage, *usage.LLMUsage
+	llm.ToolUsage = llm.ToolUsage.DeepCopy()
+	schemas.RecordServerToolUsage(&llm.ToolUsage, toolContext, run.ToolCalls, run.CreatedAt)
 	out.LLMUsage = &llm
 	return &out
 }

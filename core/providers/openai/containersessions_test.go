@@ -340,3 +340,69 @@ func BenchmarkRecordImageGenToolModel_WithImages(b *testing.B) {
 		recordImageGenToolModel(u, req)
 	}
 }
+
+// backgroundToolRequest is a background create with an auto code interpreter container and an image tool.
+func backgroundToolRequest() *schemas.BifrostResponsesRequest {
+	req := containerSessionsRequest4g()
+	req.Params.Background = schemas.Ptr(true)
+	req.Params.Tools = append(req.Params.Tools, schemas.ResponsesTool{
+		Type:                         schemas.ResponsesToolTypeImageGeneration,
+		ResponsesToolImageGeneration: &schemas.ResponsesToolImageGeneration{Model: schemas.Ptr("gpt-image-1-mini")},
+	})
+	return req
+}
+
+// A background run's container sessions and image tool model depend on its request, which only the create
+// holds, and on its output, which only the final read holds. The create carries what the request decides
+// and the final read carries the container calls, so settlement counts the run exactly as a synchronous
+// response is counted.
+func TestResponses_BackgroundRunCarriesServerToolInputs(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			_, _ = w.Write([]byte(`{"id":"resp_1","object":"response","created_at":1,"status":"queued","background":true,"output":[]}`))
+			return
+		}
+		_, _ = w.Write([]byte(strings.Replace(codeInterpreterResponse, `"status":"completed","output"`, `"status":"completed","background":true,"output"`, 1)))
+	}))
+	defer server.Close()
+	provider := newStreamTestProvider(server.URL)
+	ctx := newStreamTestContext()
+	ctx.SetValue(schemas.BifrostContextKeyJobAccounting, true)
+
+	created, bifrostErr := provider.Responses(ctx, testKey(), backgroundToolRequest())
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, created.ProviderJob)
+	toolContext := created.ProviderJob.ToolContext
+	require.NotNil(t, toolContext, "the create keeps what its request decides about server tools")
+	assert.Equal(t, "gpt-image-1-mini", toolContext.ImageGenModel)
+
+	retrieved, bifrostErr := provider.ResponsesRetrieve(ctx, testKey(), &schemas.BifrostResponsesRetrieveRequest{ResponseID: "resp_1"})
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, retrieved.ProviderJob)
+	run := retrieved.ProviderJob
+	assert.Nil(t, run.ToolContext, "a read has no request to decide anything")
+	assert.Equal(t, map[string]int{"4g": 1}, schemas.CountContainerSessions(toolContext, run.ToolCalls, run.CreatedAt),
+		"the create's context and the final read's calls count the run's new container")
+}
+
+// A background stream that breaks hands its run over with the same request context a unary create keeps.
+func TestResponsesStream_BackgroundRunCarriesServerToolInputs(t *testing.T) {
+	server := truncatingSSEServer(t, "event: response.created\n"+
+		`data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_bg","object":"response","created_at":1,"status":"queued","background":true,"output":[]}}`+"\n\n")
+	defer server.Close()
+	ctx := newStreamTestContext()
+	ctx.SetValue(schemas.BifrostContextKeyJobAccounting, true)
+
+	stream, bifrostErr := newStreamTestProvider(server.URL).ResponsesStream(ctx, passthroughPostHook, nil, testKey(), backgroundToolRequest())
+	require.Nil(t, bifrostErr)
+	chunks := collectChunks(t, stream)
+	require.NotEmpty(t, chunks)
+	last := chunks[len(chunks)-1].BifrostError
+	require.NotNil(t, last)
+	require.NotNil(t, last.ExtraFields.ProviderJob)
+	toolContext := last.ExtraFields.ProviderJob.ToolContext
+	require.NotNil(t, toolContext)
+	assert.Equal(t, "gpt-image-1-mini", toolContext.ImageGenModel)
+	assert.Equal(t, map[string]int{"4g": 1}, schemas.CountContainerSessions(toolContext, parseOutput(t, codeInterpreterResponse), 1))
+}

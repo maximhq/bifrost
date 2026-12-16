@@ -129,7 +129,7 @@ func (p *LoggerPlugin) recordInteractionJob(entry *logstore.Log, run *schemas.Bi
 			sourceLogID := entry.ID
 			job.SourceLogID = &sourceLogID
 		}
-		if params, err := jobaccounting.MarshalInteractionParams(jobaccounting.InteractionJobParams{APIVersion: run.APIVersion}); err == nil {
+		if params, err := jobaccounting.MarshalInteractionParams(jobaccounting.InteractionJobParams{APIVersion: run.APIVersion, ToolContext: run.ToolContext}); err == nil {
 			job.Params = params
 		}
 	}

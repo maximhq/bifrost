@@ -215,13 +215,16 @@ type BifrostPassthroughResponse struct {
 // Interaction. Every read of a finished run repeats its full usage, so the usage rides here instead
 // of on PassthroughUsage: the request that read it is not charged, and the run is settled once.
 type BifrostPassthroughJob struct {
-	ID         string                   // provider-side run id
-	Status     string                   // provider status as reported
-	Terminal   bool                     // the provider will not advance the run further
-	Created    bool                     // this request started the run
-	PollPath   string                   // stripped provider path that reads the run by id
-	APIVersion string                   // version segment PollPath is served under
-	Usage      *BifrostPassthroughUsage // the run's usage as of this read
+	ID          string                   // provider-side run id
+	Status      string                   // provider status as reported
+	Terminal    bool                     // the provider will not advance the run further
+	Created     bool                     // this request started the run
+	PollPath    string                   // stripped provider path that reads the run by id
+	APIVersion  string                   // version segment PollPath is served under
+	Usage       *BifrostPassthroughUsage // the run's usage as of this read
+	ToolContext *ResponsesToolContext    // the create's server tool context
+	ToolCalls   []ResponsesMessage       // the finished run's container calls
+	CreatedAt   int64                    // the run's created_at
 	// SearchQueries is how many searches the run made, set when the read named no model to count them by.
 	SearchQueries int
 }
