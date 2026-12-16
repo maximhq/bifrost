@@ -1510,6 +1510,7 @@ type LoggerPlugin struct {
 	batchWriterDone           chan struct{}                  // Closed by batchWriter on exit; receiving from it transfers writeQueue ownership to Cleanup
 	recoveredBatch            []*writeQueueEntry             // batchWriter parks its in-memory batch here before exiting; safe to read after batchWriterDone closes (happens-before)
 	drainRequeued             []*writeQueueEntry             // entries sent back while drainPending runs, taken by it (its goroutine only)
+	shutdownDeadline          time.Time                      // set by Cleanup before the writer's handoff: the end of the drain
 	drainTakesRequeues        atomic.Bool                    // set while drainPending runs: requeue hands entries to drainRequeued
 	userAgentMappings         atomic.Value                   // []compiledUserAgentMapping, read from request hot paths
 	userAgentMappingMu        sync.Mutex                     // serializes user-agent mapping reloads so the newest read stores last
@@ -3129,10 +3130,17 @@ func (p *LoggerPlugin) Cleanup() error {
 		// absorbed by the enqueue recover path.
 		// Kill batchWriter. Its current in-memory batch is handed back via
 		// p.recoveredBatch; it does not issue any further DB writes.
+		// One deadline starts before the writer's handoff and ends the drain:
+		// the time the handoff takes comes out of the drain's budget. The
+		// handoff itself waits for the writer to return, which its store
+		// call does once it sees the cancelled context.
+		p.shutdownDeadline = time.Now().Add(cleanupDrainTimeout)
 		p.batchCancel()
 		// Receiving from batchWriterDone is the ownership handoff: after this
 		// point, no other goroutine reads from p.writeQueue, so we can drain
-		// it ourselves. This wait is microseconds (no DB work involved).
+		// it ourselves. The writer returns as soon as its store call sees the
+		// cancelled context; work it confirmed but did not finish (agent
+		// reconciliation) comes back to the drain with the rest.
 		<-p.batchWriterDone
 		// Drain p.recoveredBatch and whatever is still buffered in
 		// p.writeQueue under a bounded deadline.
@@ -3159,13 +3167,18 @@ func (p *LoggerPlugin) Cleanup() error {
 // remaining entries past the deadline are counted as dropped.
 func (p *LoggerPlugin) drainPending() {
 	p.draining.Store(true)
-	deadline := time.Now().Add(cleanupDrainTimeout)
+	deadline := p.shutdownDeadline
+	if deadline.IsZero() {
+		deadline = time.Now().Add(cleanupDrainTimeout)
+	}
 	batch := p.recoveredBatch
 	p.recoveredBatch = nil
 	// p.batchCtx is already cancelled (that is how batchWriter was stopped), so
 	// retries and splitting inside processBatch get their own context bounded
-	// by the same wall-clock deadline instead.
-	drainCtx, cancelDrain := context.WithDeadline(p.ctx, deadline)
+	// by the same wall-clock deadline instead. It keeps p.ctx's values but not
+	// its cancellation: a host that cancels that context before Cleanup must
+	// not end the drain, which the deadline bounds.
+	drainCtx, cancelDrain := context.WithDeadline(context.WithoutCancel(p.ctx), deadline)
 	defer cancelDrain()
 	// Entries a chunk sends back stay with the drain: the bounded queue could
 	// refuse them. requeue is called only from processBatch, on this goroutine.
@@ -3185,8 +3198,8 @@ func (p *LoggerPlugin) drainPending() {
 	// budget and starve later chunks.
 	for len(batch) > 0 {
 		if time.Now().After(deadline) {
-			p.logger.Warn("logging plugin cleanup deadline reached; dropping %d entries", len(batch))
-			p.dropEntries(batch)
+			lost, abandoned := p.dropEntries(batch)
+			p.logger.Warn("logging plugin cleanup deadline reached; dropped %d unwritten log entries and abandoned the reconciliation of %d stored agent rows", lost, abandoned)
 			return
 		}
 		// A chunk ends at max_batch_size entries or before the row that would carry it past the batch byte target.
@@ -3217,13 +3230,10 @@ func (p *LoggerPlugin) drainPending() {
 		clear(p.drainRequeued)
 		p.drainRequeued = p.drainRequeued[:0]
 		if len(left) > 0 {
-			// Only returned when drainCtx ended: the deadline passed or the
-			// plugin's parent context was cancelled. Either way nothing further
-			// can be written, so count what is left and stop.
-			remaining := len(left) + len(batch)
-			p.logger.Warn("logging plugin cleanup drain interrupted (%v); dropping %d entries", drainCtx.Err(), remaining)
-			p.dropEntries(left)
-			p.dropEntries(batch)
+			// Only returned when drainCtx ended, that is the deadline passed:
+			// nothing further can be written, so count what is left and stop.
+			lost, abandoned := p.dropEntries(append(left, batch...))
+			p.logger.Warn("logging plugin cleanup drain interrupted (%v); dropped %d unwritten log entries and abandoned the reconciliation of %d stored agent rows", drainCtx.Err(), lost, abandoned)
 			return
 		}
 	}
