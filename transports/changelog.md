@@ -26,6 +26,9 @@
 ## ✨ Features
 
 - **Manual datasheet sync** - Set `pricing_sync_interval` to `0` for manual sync only or to a value from `3600` to `9223372036` seconds for automatic sync. [@Constantine3](https://github.com/Constantine3)
+  <Warning>
+  If you relied on `0` falling back to daily sync, set `pricing_sync_interval` to `86400` before upgrading. Update callers of `POST /api/pricing/force-sync` to handle HTTP 500 when either feed fails or is skipped. Earlier versions could return success after a failed pricing download if stored prices were available. One feed can still be saved before the other fails.
+  </Warning>
 - **CoreWeave Forge provider** - Added `coreweave_forge` provider config, key schema (`coreweave_forge_key_config.project`), and per-key API/config.json persistence
 
 - **Bedrock S3 locations for virtual keys** - Bedrock reads and writes S3 with the key's own AWS credentials, so a request made with a virtual key may now name only the S3 locations a key allows: file operations, batch input, output and inline records, batch results and job counts, and `s3://` media in Converse, Nova embeddings, rerank and passthrough bodies. Maps keyed by names the caller picks (request metadata, prompt variables, agent session attributes) are not read as locations. Bifrost picks only among the keys that allow the request's locations. A key that lists buckets in `batch_s3_config.buckets` accepts only those buckets (inside their prefix). A key that lists none refuses them with a 403 unless it sets the new `batch_s3_config.allow_any_bucket`, and Bifrost logs one warning per provider at startup, naming such keys. Requests without a virtual key are unchanged

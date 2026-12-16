@@ -166,6 +166,53 @@ function inferenceAssertLines(resolvedModel) {
 // Step expansion
 // --------------------------------------------------------------------------- //
 
+// Both config PUTs must preserve client settings, including key order and
+// numbers outside JavaScript's exact integer range.
+const captureClient = String.raw`// The response has already been validated as JSON. Skip quoted strings and
+// nested values to find the original bytes of a field at this object's root.
+function rawField(text, key) {
+  var tokens = /"(?:\\.|[^"\\])*"|[{}\[\],:]/g;
+  var depth = 0, previous, start = -1, match;
+  while ((match = tokens.exec(text))) {
+    var token = match[0];
+    if (depth === 1 && start >= 0 && (token === ',' || token === '}')) {
+      var raw = text.slice(start, match.index);
+      return { value: raw.trim(), offset: start + raw.search(/\S/) };
+    }
+    if (token === '{' || token === '[') { depth++; }
+    else if (token === '}' || token === ']') { depth--; }
+    else if (depth === 1 && token === ':' && JSON.parse(previous) === key) { start = tokens.lastIndex; }
+    previous = token;
+  }
+}
+var field = rawField(pm.response.text(), 'client_config');
+pm.expect(field && field.value[0], 'client_config must be an object').to.equal('{');
+var client = field.value;
+// The gateway can return zero or omit retention but requires at least one day on PUT.
+if (!(config.client_config.log_retention_days >= 1)) {
+  var days = rawField(client, 'log_retention_days');
+  if (days) {
+    client = client.slice(0, days.offset) + '1' + client.slice(days.offset + days.value.length);
+  } else {
+    var comma = Object.keys(config.client_config).length ? ',' : '';
+    client = '{"log_retention_days":1' + comma + client.slice(1);
+  }
+}
+pm.collectionVariables.set('catalog_client', client);`.split("\n");
+
+// Keep failed assertions visible in Newman without redirecting or stopping
+// the collection. A failed read must also prevent the following restore.
+function checkCleanup(name, lines) {
+  return [
+    "var cleanupOK = false;",
+    `pm.test(${JSON.stringify(name)}, function () {`,
+    ...lines.map((line) => "  " + line),
+    "  cleanupOK = true;",
+    "});",
+    `if (!cleanupOK) { console.error(${JSON.stringify(name)} + ' failed (HTTP ' + pm.response.code + ')'); }`,
+  ];
+}
+
 function expandScenario(sc) {
   const sid = sc.id;
   const provider = sc.provider;
@@ -180,29 +227,43 @@ function expandScenario(sc) {
 
   // PUT also writes client_config. Read it immediately before each write so
   // cleanup keeps client edits made since the scenario started.
-  const readSettings = (name, captureInterval) => item(
-    nextId("read-settings"), name, request("GET", url(["api", "config"], [{ key: "from_db", value: "true" }])),
-    events(null, singleTest(name, [
-      "pm.collectionVariables.unset('catalog_client');",
+  const readSettings = (name, captureInterval) => {
+    const checks = [
       "pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
-      "var config = pm.response.json(), client = config.client_config;",
-      "pm.expect(client).to.be.an('object');",
+      "var config = pm.response.json();",
+      ...captureClient,
       ...(captureInterval ? [
         "var interval = config.framework_config.pricing_sync_interval;",
-        "pm.expect(interval).to.be.a('number');",
+        "pm.expect(Number.isSafeInteger(interval) && interval >= 0, 'invalid pricing sync interval').to.equal(true);",
         "pm.collectionVariables.set('catalog_interval', String(interval));",
       ] : []),
-      "if (!(client.log_retention_days >= 1)) { client.log_retention_days = 1; }",
-      "pm.collectionVariables.set('catalog_client', JSON.stringify(client));",
-    ], null))
-  );
+    ];
+    return item(
+      nextId("read-settings"), name, request("GET", url(["api", "config"], [{ key: "from_db", value: "true" }])),
+      events(null, [
+        "pm.collectionVariables.unset('catalog_client');",
+        ...(captureInterval
+          ? ["pm.collectionVariables.unset('catalog_interval');", ...singleTest(name, checks, null)]
+          : checkCleanup(name, checks)),
+      ])
+    );
+  };
 
-  const saveInterval = (name, interval, onFailure) => item(
+  const saveInterval = (name, restore) => item(
     nextId("save-interval"), name, request("PUT", url(["api", "config"]), {}),
     events([
-      "var client = JSON.parse(pm.collectionVariables.get('catalog_client'));",
-      `pm.request.body.raw = JSON.stringify({ client_config: client, framework_config: { pricing_sync_interval: ${interval} } });`,
-    ], mutationTest(name, [200], onFailure))
+      "var client = pm.collectionVariables.get('catalog_client');",
+      "pm.collectionVariables.unset('catalog_client');",
+      `var interval = ${restore ? "Number(pm.collectionVariables.get('catalog_interval'))" : "0"};`,
+      "if (!client || !Number.isSafeInteger(interval)) {",
+      "  console.error('Skipping pricing sync update without current client settings or a saved interval');",
+      "  pm.execution.skipRequest();",
+      "  return;",
+      "}",
+      `pm.request.body.raw = '{"client_config":' + client + ',"framework_config":{"pricing_sync_interval":' + interval + '}}';`,
+    ], restore
+      ? checkCleanup(name, ["pm.expect(pm.response.code, pm.response.text()).to.equal(200);"])
+      : mutationTest(name, [200], cleanupName))
   );
 
   const addKey = (k) => {
@@ -219,7 +280,7 @@ function expandScenario(sc) {
     switch (step.type) {
       case "disablePricingSync": {
         items.push(readSettings(uniq("read stored sync settings"), true));
-        items.push(saveInterval(uniq("disable automatic datasheet sync"), "0", cleanupName));
+        items.push(saveInterval(uniq("disable automatic datasheet sync"), false));
         break;
       }
       case "forcePricingSync": {
@@ -329,7 +390,7 @@ function expandScenario(sc) {
 
   const cleanupItems = changesInterval ? [
     readSettings(cleanupName, false),
-    saveInterval(`cleanup: restore pricing sync interval [${sid}]`, "Number(pm.collectionVariables.get('catalog_interval'))", null),
+    saveInterval(`cleanup: restore pricing sync interval [${sid}]`, true),
   ] : [item(
     `catwiring-${sid}-cleanup`,
     cleanupName,

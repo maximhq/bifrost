@@ -127,10 +127,10 @@ function sandbox({ responseBody = "", responseCode = 200, variables = {}, strict
   return { pm, vars, state };
 }
 
-function run(src, options) {
+function run(src, options, logger = console) {
   const ctx = sandbox(options);
   // eslint-disable-next-line no-new-func
-  new Function("pm", src)(ctx.pm);
+  new Function("pm", "console", src)(ctx.pm, logger);
   return ctx;
 }
 
@@ -1054,39 +1054,85 @@ const catalogBefore = JSON.stringify({
   },
 });
 
+const manualSyncScript = (name, event) => scriptFor(
+  `Manual datasheet sync with automatic sync disabled / ${name} [manual-datasheet-sync]`, event, catalogWiring,
+);
+const readSyncSettings = manualSyncScript("01. read stored sync settings", "test");
+const disableSync = manualSyncScript("02. disable automatic datasheet sync", "prerequest");
+const readCurrentClient = manualSyncScript("Cleanup / cleanup: read current client settings", "test");
+const restoreSync = manualSyncScript("Cleanup / cleanup: restore pricing sync interval", "prerequest");
+
 test("manual datasheet sync preserves client settings and restores the original interval, including zero", () => {
-  const script = (name, event) => scriptFor(
-    `Manual datasheet sync with automatic sync disabled / ${name} [manual-datasheet-sync]`, event, catalogWiring,
-  );
   for (const interval of [0, 7200]) {
-    const { vars } = run(script("01. read stored sync settings", "test"), {
+    const { vars } = run(readSyncSettings, {
       responseBody: catalogBefore.replace("86400", String(interval)),
     });
-    const payload = (name, variables) => JSON.parse(run(script(name, "prerequest"), { variables }).pm.request.body.raw);
+    const payload = (script, variables) => JSON.parse(run(script, { variables }).pm.request.body.raw);
     const client = { log_retention_days: 1, compat: { should_drop_params: true } };
-    assert.deepStrictEqual(payload("02. disable automatic datasheet sync", vars), {
+    assert.deepStrictEqual(payload(disableSync, vars), {
       client_config: client, framework_config: { pricing_sync_interval: 0 },
     });
     const current = { log_retention_days: 60, compat: { should_drop_params: false } };
-    const refreshed = run(script("Cleanup / cleanup: read current client settings", "test"), {
+    const refreshed = run(readCurrentClient, {
       variables: vars,
       responseBody: JSON.stringify({ client_config: current, framework_config: { pricing_sync_interval: 0 } }),
     });
-    assert.deepStrictEqual(payload("Cleanup / cleanup: restore pricing sync interval", refreshed.vars), {
+    assert.deepStrictEqual(payload(restoreSync, refreshed.vars), {
       client_config: current, framework_config: { pricing_sync_interval: interval },
     });
   }
 });
 
-test("manual datasheet cleanup stops without reusing stale client settings when the read fails", () => {
-  const read = scriptFor(
-    "Manual datasheet sync with automatic sync disabled / Cleanup / cleanup: read current client settings [manual-datasheet-sync]",
-    "test", catalogWiring,
-  );
-  const { vars, state } = run(read, { responseCode: 503, responseBody: SPA_FALLBACK, variables: { catalog_client: "stale" } });
-  assert.strictEqual(vars.catalog_client, undefined);
-  assert.strictEqual(state.nextRequest, null);
+test("manual datasheet sync sends both client snapshots verbatim except for the required retention correction", () => {
+  const client = '{ "10":9007199254740993, "2":[{"log_retention_days":0}], "log_retention_days" : 0 }';
+  const current = String.raw`{"note":"},\"client_config\":{", "id":9007199254740995, "log_retention_days":30}`;
+  const response = (raw) => `{"other":{"client_config":{}},"client_config": ${raw}, "framework_config":{"pricing_sync_interval":7200}}`;
+  const payload = (raw, interval) => `{"client_config":${raw},"framework_config":{"pricing_sync_interval":${interval}}}`;
+  const before = run(readSyncSettings, { responseBody: response(client) });
+  const disabled = run(disableSync, { variables: before.vars });
+  assert.strictEqual(disabled.pm.request.body.raw, payload(client.replace(" : 0", " : 1"), 0));
+  assert.strictEqual(disabled.vars.catalog_client, undefined);
+  const latest = run(readCurrentClient, { variables: disabled.vars, responseBody: response(current) });
+  assert.strictEqual(run(restoreSync, { variables: latest.vars }).pm.request.body.raw, payload(current, 7200));
+});
+
+test("manual datasheet sync adds missing retention to empty or populated client settings", () => {
+  for (const client of ["{ }", '{ "id":9007199254740993 }']) {
+    const { vars } = run(readSyncSettings, {
+      responseBody: `{"client_config":${client},"framework_config":{"pricing_sync_interval":0}}`,
+    });
+    assert.strictEqual(vars.catalog_client, '{"log_retention_days":1' + (client.includes("id") ? "," : "") + client.slice(1));
+  }
+});
+
+test("manual datasheet cleanup reports a failed read, skips the unsafe restore and continues", () => {
+  for (const [responseCode, responseBody] of [
+    [503, SPA_FALLBACK], [200, SPA_FALLBACK], [200, "{}"], [200, '{"client_config":[]}'], [200, '{"client_config":null}'],
+  ]) {
+    const errors = [];
+    const logger = { error: (...args) => errors.push(args.join(" ")) };
+    const { vars, state } = run(readCurrentClient, {
+      responseCode, responseBody, strictExpect: true, variables: { catalog_client: "stale", catalog_interval: "7200" },
+    }, logger);
+    assert.strictEqual(vars.catalog_client, undefined);
+    assert.strictEqual(state.nextRequest, undefined);
+    assert.strictEqual(state.tests[0].passed, false);
+    assert.match(errors.join(" "), /cleanup/i);
+    const restore = run(restoreSync, { variables: vars }, logger);
+    assert.strictEqual(restore.state.skipped, true);
+    assert.strictEqual(restore.state.nextRequest, undefined);
+  }
+});
+
+test("manual datasheet cleanup reports a failed restore and continues", () => {
+  const restore = manualSyncScript("Cleanup / cleanup: restore pricing sync interval", "test");
+  const errors = [];
+  const { state } = run(restore, { responseCode: 503, responseBody: SPA_FALLBACK, strictExpect: true }, {
+    error: (...args) => errors.push(args.join(" ")),
+  });
+  assert.strictEqual(state.nextRequest, undefined);
   assert.strictEqual(state.tests[0].passed, false);
+  assert.match(errors.join(" "), /503/);
 });
 
 test("catalog read stores a restore payload holding exactly the three earlier catalog URLs", () => {
