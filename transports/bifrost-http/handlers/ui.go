@@ -2,8 +2,10 @@ package handlers
 
 import (
 	"bytes"
+	"io"
 	"io/fs"
 	"mime"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
@@ -45,6 +47,8 @@ type UIHandler struct {
 	uiDevClient *fasthttp.HostClient
 	// uiDevAddr is the host:port uiDevClient dials.
 	uiDevAddr string
+	// devTunnelIdleTimeout closes a tunnelled dev WebSocket that carries nothing either way for this long.
+	devTunnelIdleTimeout time.Duration
 	// shellRewriter rewrites the pre-hydration shell. nil disables the rewrite
 	// entirely, which is the OSS path.
 	shellRewriter ShellRewriter
@@ -71,6 +75,7 @@ func NewUIHandler(uiContent fs.FS, shellRewriter ShellRewriter, basePath string)
 	// unresponsive, falling back to the embedded UI instead.
 	if IsDevMode() {
 		h.uiDevAddr = uiDevServerAddr()
+		h.devTunnelIdleTimeout = devTunnelIdleTimeout
 		h.uiDevClient = &fasthttp.HostClient{
 			Addr:         h.uiDevAddr,
 			ReadTimeout:  5 * time.Second,
@@ -283,6 +288,14 @@ func (h *UIHandler) serveDevDashboard(ctx *fasthttp.RequestCtx) bool {
 	if !ctx.RemoteIP().IsLoopback() {
 		return false
 	}
+	if isWebSocketUpgrade(ctx) {
+		if !isViteWebSocket(ctx) {
+			ctx.Error("only the dev server's hot-reload WebSocket is proxied", fasthttp.StatusBadRequest)
+			return true
+		}
+		h.tunnelDevWebSocket(ctx)
+		return true
+	}
 
 	var req fasthttp.Request
 	var resp fasthttp.Response
@@ -299,4 +312,101 @@ func (h *UIHandler) serveDevDashboard(ctx *fasthttp.RequestCtx) bool {
 
 	resp.CopyTo(&ctx.Response)
 	return true
+}
+
+// devTunnelIdleTimeout is how long a tunnelled dev WebSocket may carry nothing
+// in one direction before it is closed. The Vite client pings every 30 seconds
+// and the server answers, so a live hot-reload socket never reaches it.
+const devTunnelIdleTimeout = 2 * time.Minute
+
+// viteWebSocketProtocols are the subprotocols the Vite client opens: the
+// hot-reload socket, and the ping it sends to see whether the server is back.
+var viteWebSocketProtocols = []string{"vite-hmr", "vite-ping"}
+
+// isWebSocketUpgrade reports whether the request asks to switch its connection
+// to the WebSocket protocol.
+func isWebSocketUpgrade(ctx *fasthttp.RequestCtx) bool {
+	return ctx.Request.Header.ConnectionUpgrade() &&
+		strings.EqualFold(string(ctx.Request.Header.Peek(fasthttp.HeaderUpgrade)), "websocket")
+}
+
+// isViteWebSocket reports whether the upgrade offers one of the Vite client's
+// subprotocols, the only WebSockets the dev proxy tunnels.
+func isViteWebSocket(ctx *fasthttp.RequestCtx) bool {
+	for _, offered := range strings.Split(string(ctx.Request.Header.Peek("Sec-WebSocket-Protocol")), ",") {
+		for _, protocol := range viteWebSocketProtocols {
+			if strings.TrimSpace(offered) == protocol {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// tunnelDevWebSocket hands a Vite WebSocket upgrade to the dev server on a
+// connection of its own and copies bytes both ways until either side closes or
+// one direction stays idle for devTunnelIdleTimeout.
+// It never goes through uiDevClient: that client reads the 101 as a finished
+// response and returns the upgraded connection to its pool, so the next page
+// request would be written into the socket and the caller's frames would be
+// read as HTTP requests.
+func (h *UIHandler) tunnelDevWebSocket(ctx *fasthttp.RequestCtx) {
+	upstream, err := net.DialTimeout("tcp", h.uiDevAddr, 5*time.Second)
+	if err != nil {
+		ctx.Error("dashboard dev server unreachable", fasthttp.StatusBadGateway)
+		return
+	}
+	var req fasthttp.Request
+	ctx.Request.CopyTo(&req)
+	req.Header.SetHost(h.uiDevAddr)
+	if err := upstream.SetWriteDeadline(time.Now().Add(5 * time.Second)); err == nil {
+		_, err = req.WriteTo(upstream)
+	}
+	if err == nil {
+		err = upstream.SetWriteDeadline(time.Time{})
+	}
+	if err != nil {
+		upstream.Close()
+		ctx.Error("dashboard dev server unreachable", fasthttp.StatusBadGateway)
+		return
+	}
+
+	// The dev server writes the 101 itself, through the tunnel.
+	ctx.HijackSetNoResponse(true)
+	ctx.Hijack(func(client net.Conn) {
+		_ = client.SetDeadline(time.Time{})
+		done := make(chan struct{})
+		go func() {
+			copyUntilIdle(upstream, client, h.devTunnelIdleTimeout)
+			upstream.Close()
+			client.Close()
+			close(done)
+		}()
+		copyUntilIdle(client, upstream, h.devTunnelIdleTimeout)
+		client.Close()
+		upstream.Close()
+		<-done
+	})
+}
+
+// copyUntilIdle copies src to dst until either fails or src sends nothing for
+// idle. An idle of zero or less never times out.
+func copyUntilIdle(dst io.Writer, src net.Conn, idle time.Duration) {
+	buf := make([]byte, 32*1024)
+	for {
+		if idle > 0 {
+			if err := src.SetReadDeadline(time.Now().Add(idle)); err != nil {
+				return
+			}
+		}
+		n, err := src.Read(buf)
+		if n > 0 {
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
 }
