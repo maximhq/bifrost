@@ -196,11 +196,14 @@ func hasMultipleChoices(chunks []*ChatStreamChunk) bool {
 }
 
 // buildChatChoiceOutputs assembles every choice of an n>1 stream on its own, in index order, so the content, tool
-// calls, finish reason and logprobs of one choice never mix with another's.
+// calls, finish reason and logprobs of one choice never mix with another's. An event that carried no choice (a
+// usage-only frame) belongs to none, so it never opens a choice of its own.
 func buildChatChoiceOutputs(chunks []*ChatStreamChunk) []schemas.StreamChoiceOutput {
 	chunksByChoice := make(map[int][]*ChatStreamChunk)
 	for _, chunk := range chunks {
-		chunksByChoice[chunk.ChoiceIndex] = append(chunksByChoice[chunk.ChoiceIndex], chunk)
+		if !chunk.NoChoice {
+			chunksByChoice[chunk.ChoiceIndex] = append(chunksByChoice[chunk.ChoiceIndex], chunk)
+		}
 		for i := range chunk.ExtraChoices {
 			extra := &chunk.ExtraChoices[i]
 			chunksByChoice[extra.ChoiceIndex] = append(chunksByChoice[extra.ChoiceIndex], extra)
@@ -244,8 +247,15 @@ func mergeChatLogProbs(chunks []*ChatStreamChunk) *schemas.BifrostLogProbs {
 		}
 		merged.Content = append(merged.Content, chunk.LogProbs.Content...)
 		merged.Refusal = append(merged.Refusal, chunk.LogProbs.Refusal...)
-		if chunk.LogProbs.TextCompletionLogProb != nil {
-			merged.TextCompletionLogProb = chunk.LogProbs.TextCompletionLogProb
+		if text := chunk.LogProbs.TextCompletionLogProb; text != nil {
+			// A text stream sends a choice's logprobs a fragment per chunk, so the fragments are joined like Content.
+			if merged.TextCompletionLogProb == nil {
+				merged.TextCompletionLogProb = &schemas.TextCompletionLogProb{}
+			}
+			merged.TextCompletionLogProb.TextOffset = append(merged.TextCompletionLogProb.TextOffset, text.TextOffset...)
+			merged.TextCompletionLogProb.TokenLogProbs = append(merged.TextCompletionLogProb.TokenLogProbs, text.TokenLogProbs...)
+			merged.TextCompletionLogProb.Tokens = append(merged.TextCompletionLogProb.Tokens, text.Tokens...)
+			merged.TextCompletionLogProb.TopLogProbs = append(merged.TextCompletionLogProb.TopLogProbs, text.TopLogProbs...)
 		}
 	}
 	return merged
@@ -703,6 +713,7 @@ func (a *Accumulator) processChatStreamingResponse(ctx *schemas.BifrostContext, 
 			chunk.recordChoice(hasChoice, choice.Index, delta, choice.FinishReason, choice.LogProbs)
 			hasChoice = true
 		}
+		chunk.NoChoice = !hasChoice
 		// Extract token usage
 		if result.TextCompletionResponse.Usage != nil && result.TextCompletionResponse.Usage.TotalTokens > 0 {
 			chunk.TokenUsage = result.TextCompletionResponse.Usage
@@ -732,6 +743,7 @@ func (a *Accumulator) processChatStreamingResponse(ctx *schemas.BifrostContext, 
 			chunk.recordChoice(hasChoice, choice.Index, delta, choice.FinishReason, choice.LogProbs)
 			hasChoice = true
 		}
+		chunk.NoChoice = !hasChoice
 		// Extract token usage
 		if result.ChatResponse.Usage != nil && result.ChatResponse.Usage.TotalTokens > 0 {
 			chunk.TokenUsage = result.ChatResponse.Usage

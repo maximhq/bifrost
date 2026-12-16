@@ -91,6 +91,7 @@ type ChatStreamChunk struct {
 	ErrorDetails       *schemas.BifrostError                  // Error if any
 	ChunkIndex         int                                    // Index of the chunk in the stream
 	ChoiceIndex        int                                    // Index of the choice the delta belongs to
+	NoChoice           bool                                   // The event carried no choice (a usage-only frame), so it belongs to none
 	ExtraChoices       []ChatStreamChunk                      // Further choices carried by the same event, if any
 	RawResponse        *string                                // Raw response if available
 	RawResponseFormat  schemas.RawResponseFormat              // Declared format of RawResponse, if any
