@@ -797,8 +797,8 @@ func RequestDecompressionMiddleware(config *lib.Config) schemas.BifrostHTTPMiddl
 
 // shouldStreamDecompress returns true when the compressed request body should
 // use streaming decompression rather than full materialization. Uses the
-// config threshold (set by enterprise from LargePayloadConfig.RequestThresholdBytes)
-// or falls back to DefaultLargePayloadRequestThresholdBytes.
+// threshold config.StreamingDecompressThreshold answers for this request, or
+// DefaultLargePayloadRequestThresholdBytes without one.
 // Chunked requests (unknown size) always stream to be safe.
 func shouldStreamDecompress(config *lib.Config, ctx *fasthttp.RequestCtx) bool {
 	contentLength := ctx.Request.Header.ContentLength()
@@ -807,8 +807,10 @@ func shouldStreamDecompress(config *lib.Config, ctx *fasthttp.RequestCtx) bool {
 		return true
 	}
 	var threshold int64 = schemas.DefaultLargePayloadRequestThresholdBytes
-	if config != nil && config.StreamingDecompressThreshold > 0 {
-		threshold = config.StreamingDecompressThreshold
+	if config != nil && config.StreamingDecompressThreshold != nil {
+		if custom := config.StreamingDecompressThreshold(); custom > 0 {
+			threshold = custom
+		}
 	}
 	return int64(contentLength) > threshold
 }

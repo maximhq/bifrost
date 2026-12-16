@@ -120,32 +120,78 @@ func TestLoadMCPConfig_PreservesAndOverridesTLSConfigInMemory(t *testing.T) {
 				return store
 			}
 
-			// 1. Omitting tls_config in config.json preserves stored TLSConfig for both discovery and persistence.
+			// 1. Omitting tls_config in config.json preserves stored TLSConfig in merge/split mode,
+			// while source_of_truth=config.json treats the file as authoritative and clears it.
 			storePreserve := newSeededMock()
 			cfgPreserve := &Config{ConfigStore: storePreserve, boot: &bootConfig{client: &configstore.ClientConfig{}}}
-			loadMCPConfig(ctx, cfgPreserve, &ConfigData{
-				SourceOfTruth: sourceOfTruth,
-				MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{{
-					Name:             "cc_tls",
-					ConnectionType:   schemas.MCPConnectionTypeHTTP,
-					ConnectionString: schemas.NewSecretVar(upstream.URL + "/mcp"),
-					AuthType:         schemas.MCPAuthTypeClientCredentials,
-					ClientCredentials: &schemas.MCPClientCredentialsConfig{
-						ClientID:     schemas.NewSecretVar("svc"),
-						ClientSecret: schemas.NewSecretVar("new-secret"),
-					},
-					ToolsToExecute: schemas.WhiteList{"new_tool"},
-				}}},
-			})
+			if sourceOfTruth == SourceOfTruthConfigJSON {
+				// Without tls_config in source_of_truth=config.json, discovery against a self-signed
+				// server must not silently keep trusting the removed stored CA.
+				loadMCPConfig(ctx, cfgPreserve, &ConfigData{
+					SourceOfTruth: sourceOfTruth,
+					MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{{
+						Name:             "cc_tls",
+						ConnectionType:   schemas.MCPConnectionTypeHTTP,
+						ConnectionString: schemas.NewSecretVar(upstream.URL + "/mcp"),
+						AuthType:         schemas.MCPAuthTypeClientCredentials,
+						ClientCredentials: &schemas.MCPClientCredentialsConfig{
+							ClientID:     schemas.NewSecretVar("svc"),
+							ClientSecret: schemas.NewSecretVar("new-secret"),
+						},
+						ToolsToExecute: schemas.WhiteList{"new_tool"},
+					}}},
+				})
+				require.Empty(t, storePreserve.mcpClientConfigUpdates, "omitting tls_config without token_url must not reuse the removed CA for self-signed discovery")
 
-			require.Len(t, cfgPreserve.boot.mcpClients, 1)
-			require.NotNil(t, cfgPreserve.boot.mcpClients[0].TLSConfig)
-			assert.Equal(t, serverCAPEM, cfgPreserve.boot.mcpClients[0].TLSConfig.CACertPEM.GetValue())
-			require.NotNil(t, cfgPreserve.boot.mcpClients[0].ClientCredentials)
-			assert.Equal(t, upstream.URL+"/token", cfgPreserve.boot.mcpClients[0].ClientCredentials.TokenURL)
-			require.Len(t, storePreserve.mcpClientConfigUpdates, 1)
-			require.NotNil(t, storePreserve.mcpClientConfigUpdates[0].Config.TLSConfig)
-			assert.Equal(t, serverCAPEM, storePreserve.mcpClientConfigUpdates[0].Config.TLSConfig.CACertPEM.GetValue())
+				// When the entry can be loaded without the removed CA (explicit token_url),
+				// omitting tls_config clears the stored TLSConfig in both runtime and store.
+				storeClear := newSeededMock()
+				storeClear.mcpClients[0].TLSConfig.InsecureSkipVerify = true
+				cfgClear := &Config{ConfigStore: storeClear, boot: &bootConfig{client: &configstore.ClientConfig{}}}
+				loadMCPConfig(ctx, cfgClear, &ConfigData{
+					SourceOfTruth: sourceOfTruth,
+					MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{{
+						Name:             "cc_tls",
+						ConnectionType:   schemas.MCPConnectionTypeHTTP,
+						ConnectionString: schemas.NewSecretVar(upstream.URL + "/mcp"),
+						AuthType:         schemas.MCPAuthTypeClientCredentials,
+						ClientCredentials: &schemas.MCPClientCredentialsConfig{
+							TokenURL:     upstream.URL + "/token",
+							ClientID:     schemas.NewSecretVar("svc"),
+							ClientSecret: schemas.NewSecretVar("new-secret"),
+						},
+						ToolsToExecute: schemas.WhiteList{"new_tool"},
+					}}},
+				})
+				require.Len(t, cfgClear.boot.mcpClients, 1)
+				assert.Nil(t, cfgClear.boot.mcpClients[0].TLSConfig)
+				require.Len(t, storeClear.mcpClientConfigUpdates, 1)
+				assert.Nil(t, storeClear.mcpClientConfigUpdates[0].Config.TLSConfig)
+			} else {
+				loadMCPConfig(ctx, cfgPreserve, &ConfigData{
+					SourceOfTruth: sourceOfTruth,
+					MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{{
+						Name:             "cc_tls",
+						ConnectionType:   schemas.MCPConnectionTypeHTTP,
+						ConnectionString: schemas.NewSecretVar(upstream.URL + "/mcp"),
+						AuthType:         schemas.MCPAuthTypeClientCredentials,
+						ClientCredentials: &schemas.MCPClientCredentialsConfig{
+							ClientID:     schemas.NewSecretVar("svc"),
+							ClientSecret: schemas.NewSecretVar("new-secret"),
+						},
+						ToolsToExecute: schemas.WhiteList{"new_tool"},
+					}}},
+				})
+
+				require.Len(t, cfgPreserve.boot.mcpClients, 1)
+				require.NotNil(t, cfgPreserve.boot.mcpClients[0].TLSConfig)
+				assert.Equal(t, serverCAPEM, cfgPreserve.boot.mcpClients[0].TLSConfig.CACertPEM.GetValue())
+				require.NotNil(t, cfgPreserve.boot.mcpClients[0].ClientCredentials)
+				assert.Equal(t, upstream.URL+"/token", cfgPreserve.boot.mcpClients[0].ClientCredentials.TokenURL)
+				require.Len(t, storePreserve.mcpClientConfigUpdates, 1)
+				require.NotNil(t, storePreserve.mcpClientConfigUpdates[0].Config.TLSConfig)
+				assert.Equal(t, serverCAPEM, storePreserve.mcpClientConfigUpdates[0].Config.TLSConfig.CACertPEM.GetValue())
+			}
 
 			// 2. Providing an explicit tls_config in config.json overrides stored TLSConfig in runtime and row updates.
 			storeOverride := newSeededMock()
@@ -176,10 +222,10 @@ func TestLoadMCPConfig_PreservesAndOverridesTLSConfigInMemory(t *testing.T) {
 	}
 }
 
-// TestLoadMCPConfig_PreservesAndOverridesTLSConfigAcrossReconciliationModes checks that an
-// existing client_credentials client whose config.json entry omits token_url discovers over TLS
-// using the stored CA, keeps that stored CA across reconciliation when config.json omits tls_config,
-// and applies an explicit file tls_config override in both split and source_of_truth=config.json modes.
+// TestLoadMCPConfig_PreservesAndOverridesTLSConfigAcrossReconciliationModes checks that:
+//   - in split/merge mode, omitting tls_config keeps the stored CA for discovery, runtime, and SQLite;
+//   - in source_of_truth=config.json mode, omitting tls_config clears the stored TLSConfig in both runtime and SQLite;
+//   - an explicit file tls_config overrides the stored CA in both modes.
 func TestLoadMCPConfig_PreservesAndOverridesTLSConfigAcrossReconciliationModes(t *testing.T) {
 	for _, sourceOfTruth := range []string{"", SourceOfTruthConfigJSON} {
 		t.Run("source_of_truth="+sourceOfTruth, func(t *testing.T) {
@@ -203,42 +249,50 @@ func TestLoadMCPConfig_PreservesAndOverridesTLSConfigAcrossReconciliationModes(t
 					ClientSecret: schemas.NewSecretVar("old-secret"),
 					AuthMethod:   schemas.ClientSecretBasic,
 				},
-				TLSConfig:      &schemas.MCPTLSConfig{CACertPEM: schemas.NewSecretVar(serverCAPEM)},
+				TLSConfig:      &schemas.MCPTLSConfig{CACertPEM: schemas.NewSecretVar(serverCAPEM), InsecureSkipVerify: sourceOfTruth == SourceOfTruthConfigJSON},
 				ToolsToExecute: schemas.WhiteList{"old_tool"},
 				ConfigHash:     "stale-initial-hash",
 			}
 			require.NoError(t, store.CreateMCPClientConfig(ctx, initial, nil))
 
-			// 1. config.json omits both token_url and tls_config while updating tools_to_execute and secret:
-			// PrepareClientCredentials discovers over TLS using stored.TLSConfig, and reconciliation must
-			// preserve stored.TLSConfig in both the runtime boot list and SQLite tls_config_json.
+			// 1. config.json omits tls_config while updating tools_to_execute and secret:
+			// in split mode, stored TLSConfig is preserved for discovery, runtime, and SQLite;
+			// in source_of_truth=config.json mode, omitting tls_config clears it in both runtime and SQLite.
 			cfg := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
+			cc := &schemas.MCPClientCredentialsConfig{
+				ClientID:     schemas.NewSecretVar("svc"),
+				ClientSecret: schemas.NewSecretVar("new-secret"),
+			}
+			if sourceOfTruth == SourceOfTruthConfigJSON {
+				cc.TokenURL = upstream.URL + "/token"
+			}
 			loadMCPConfig(ctx, cfg, &ConfigData{
 				SourceOfTruth: sourceOfTruth,
 				MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{{
-					Name:             "cc_tls",
-					ConnectionType:   schemas.MCPConnectionTypeHTTP,
-					ConnectionString: schemas.NewSecretVar(upstream.URL + "/mcp"),
-					AuthType:         schemas.MCPAuthTypeClientCredentials,
-					ClientCredentials: &schemas.MCPClientCredentialsConfig{
-						ClientID:     schemas.NewSecretVar("svc"),
-						ClientSecret: schemas.NewSecretVar("new-secret"),
-					},
-					ToolsToExecute: schemas.WhiteList{"new_tool"},
+					Name:              "cc_tls",
+					ConnectionType:    schemas.MCPConnectionTypeHTTP,
+					ConnectionString:  schemas.NewSecretVar(upstream.URL + "/mcp"),
+					AuthType:          schemas.MCPAuthTypeClientCredentials,
+					ClientCredentials: cc,
+					ToolsToExecute:    schemas.WhiteList{"new_tool"},
 				}}},
 			})
 
 			require.Len(t, cfg.boot.mcpClients, 1)
-			require.NotNil(t, cfg.boot.mcpClients[0].TLSConfig, "runtime client must keep stored TLSConfig")
-			assert.Equal(t, serverCAPEM, cfg.boot.mcpClients[0].TLSConfig.CACertPEM.GetValue())
-			require.NotNil(t, cfg.boot.mcpClients[0].ClientCredentials)
-			assert.Equal(t, upstream.URL+"/token", cfg.boot.mcpClients[0].ClientCredentials.TokenURL)
-
 			persisted, err := store.GetMCPClientByName(ctx, "cc_tls")
 			require.NoError(t, err)
-			require.NotNil(t, persisted.TLSConfig, "SQLite tls_config_json must not be cleared when file omits tls_config")
-			assert.Equal(t, serverCAPEM, persisted.TLSConfig.CACertPEM.GetValue())
 			assert.Equal(t, schemas.WhiteList{"new_tool"}, persisted.ToolsToExecute)
+			if sourceOfTruth == SourceOfTruthConfigJSON {
+				assert.Nil(t, cfg.boot.mcpClients[0].TLSConfig, "source_of_truth=config.json must clear runtime TLSConfig when file omits tls_config")
+				assert.Nil(t, persisted.TLSConfig, "source_of_truth=config.json must clear SQLite tls_config_json when file omits tls_config")
+			} else {
+				require.NotNil(t, cfg.boot.mcpClients[0].TLSConfig, "runtime client must keep stored TLSConfig")
+				assert.Equal(t, serverCAPEM, cfg.boot.mcpClients[0].TLSConfig.CACertPEM.GetValue())
+				require.NotNil(t, cfg.boot.mcpClients[0].ClientCredentials)
+				assert.Equal(t, upstream.URL+"/token", cfg.boot.mcpClients[0].ClientCredentials.TokenURL)
+				require.NotNil(t, persisted.TLSConfig, "SQLite tls_config_json must not be cleared when file omits tls_config")
+				assert.Equal(t, serverCAPEM, persisted.TLSConfig.CACertPEM.GetValue())
+			}
 
 			// 2. An explicit tls_config in config.json overrides the stored CA in both runtime and SQLite.
 			cfgOverride := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
