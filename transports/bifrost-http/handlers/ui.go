@@ -2,7 +2,7 @@ package handlers
 
 import (
 	"bytes"
-	"io"
+	"errors"
 	"io/fs"
 	"mime"
 	"net"
@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/fasthttp/router"
@@ -315,8 +316,9 @@ func (h *UIHandler) serveDevDashboard(ctx *fasthttp.RequestCtx) bool {
 }
 
 // devTunnelIdleTimeout is how long a tunnelled dev WebSocket may carry nothing
-// in one direction before it is closed. The Vite client pings every 30 seconds
-// and the server answers, so a live hot-reload socket never reaches it.
+// in either direction before it is closed. The Vite client sends a ping every
+// 30 seconds that the server does not answer, so the limit covers the whole
+// tunnel rather than each direction.
 const devTunnelIdleTimeout = 2 * time.Minute
 
 // viteWebSocketProtocols are the subprotocols the Vite client opens: the
@@ -345,7 +347,7 @@ func isViteWebSocket(ctx *fasthttp.RequestCtx) bool {
 
 // tunnelDevWebSocket hands a Vite WebSocket upgrade to the dev server on a
 // connection of its own and copies bytes both ways until either side closes or
-// one direction stays idle for devTunnelIdleTimeout.
+// nothing crosses the tunnel for devTunnelIdleTimeout.
 // It never goes through uiDevClient: that client reads the 101 as a finished
 // response and returns the upgraded connection to its pool, so the next page
 // request would be written into the socket and the caller's frames would be
@@ -359,7 +361,7 @@ func (h *UIHandler) tunnelDevWebSocket(ctx *fasthttp.RequestCtx) {
 	var req fasthttp.Request
 	ctx.Request.CopyTo(&req)
 	req.Header.SetHost(h.uiDevAddr)
-	if err := upstream.SetWriteDeadline(time.Now().Add(5 * time.Second)); err == nil {
+	if err = upstream.SetWriteDeadline(time.Now().Add(5 * time.Second)); err == nil {
 		_, err = req.WriteTo(upstream)
 	}
 	if err == nil {
@@ -375,38 +377,84 @@ func (h *UIHandler) tunnelDevWebSocket(ctx *fasthttp.RequestCtx) {
 	ctx.HijackSetNoResponse(true)
 	ctx.Hijack(func(client net.Conn) {
 		_ = client.SetDeadline(time.Time{})
+		t := newDevTunnel(h.devTunnelIdleTimeout)
 		done := make(chan struct{})
 		go func() {
-			copyUntilIdle(upstream, client, h.devTunnelIdleTimeout)
-			upstream.Close()
-			client.Close()
+			t.copy(upstream, client)
+			t.stop(client, upstream)
 			close(done)
 		}()
-		copyUntilIdle(client, upstream, h.devTunnelIdleTimeout)
-		client.Close()
-		upstream.Close()
+		t.copy(client, upstream)
+		t.stop(client, upstream)
 		<-done
+		upstream.Close()
 	})
 }
 
-// copyUntilIdle copies src to dst until either fails or src sends nothing for
-// idle. An idle of zero or less never times out.
-func copyUntilIdle(dst io.Writer, src net.Conn, idle time.Duration) {
+// devTunnel copies a hijacked dev WebSocket both ways and closes it once
+// nothing has crossed it in either direction for idle.
+type devTunnel struct {
+	idle     time.Duration
+	last     atomic.Int64 // unix nanoseconds of the last byte read in either direction
+	stopping atomic.Bool
+}
+
+// newDevTunnel returns a tunnel whose inactivity clock starts now. An idle of
+// zero or less never times out.
+func newDevTunnel(idle time.Duration) *devTunnel {
+	t := &devTunnel{idle: idle}
+	t.last.Store(time.Now().UnixNano())
+	return t
+}
+
+// copy copies src to dst until either fails, the tunnel is stopping, or
+// nothing crossed the tunnel for idle. A read deadline that passes while the
+// other direction was active is extended rather than ending the copy.
+func (t *devTunnel) copy(dst, src net.Conn) {
 	buf := make([]byte, 32*1024)
 	for {
-		if idle > 0 {
-			if err := src.SetReadDeadline(time.Now().Add(idle)); err != nil {
+		if t.idle > 0 {
+			deadline := time.Unix(0, t.last.Load()).Add(t.idle)
+			if err := src.SetReadDeadline(deadline); err != nil {
 				return
 			}
 		}
+		// stop sets its past deadline after raising stopping, so checking here
+		// catches a stop whose deadline this iteration just overwrote.
+		if t.stopping.Load() {
+			return
+		}
 		n, err := src.Read(buf)
 		if n > 0 {
+			now := time.Now()
+			t.last.Store(now.UnixNano())
+			if t.idle > 0 {
+				if werr := dst.SetWriteDeadline(now.Add(t.idle)); werr != nil || t.stopping.Load() {
+					return
+				}
+			}
 			if _, werr := dst.Write(buf[:n]); werr != nil {
 				return
 			}
 		}
-		if err != nil {
+		if err == nil {
+			continue
+		}
+		var netErr net.Error
+		if t.stopping.Load() || !errors.As(err, &netErr) || !netErr.Timeout() || t.idle <= 0 {
+			return
+		}
+		if time.Since(time.Unix(0, t.last.Load())) >= t.idle {
 			return
 		}
 	}
+}
+
+// stop ends both copies: a past deadline unblocks reads and writes on the
+// hijacked client connection, whose Close does nothing while the server owns it.
+func (t *devTunnel) stop(client, upstream net.Conn) {
+	t.stopping.Store(true)
+	past := time.Unix(1, 0)
+	_ = client.SetDeadline(past)
+	_ = upstream.SetDeadline(past)
 }

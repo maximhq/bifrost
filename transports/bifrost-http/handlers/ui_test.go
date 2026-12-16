@@ -261,8 +261,10 @@ func TestNewUIHandler_DevModeUsesConfiguredUIPort(t *testing.T) {
 }
 
 // startFakeUIDevServer stands in for the Vite dev server on a loopback port: a
-// WebSocket upgrade is answered with 101 and every byte after it is echoed back,
-// and any other request gets a 200 "page" on a keep-alive connection. It
+// WebSocket upgrade is answered with 101 and every byte after it is echoed back
+// (with ?mode=silent it is read and never answered, with ?mode=close the
+// connection is closed right after the 101), and any other request gets a 200
+// "page" on a keep-alive connection. It
 // returns the address and a counter of the upgrades it received.
 func startFakeUIDevServer(t *testing.T) (string, *atomic.Int32) {
 	t.Helper()
@@ -287,7 +289,13 @@ func startFakeUIDevServer(t *testing.T) (string, *atomic.Int32) {
 					if strings.EqualFold(req.Header.Get("Upgrade"), "websocket") {
 						upgrades.Add(1)
 						io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
-						io.Copy(conn, br)
+						switch req.URL.Query().Get("mode") {
+						case "silent":
+							io.Copy(io.Discard, br)
+						case "close":
+						default:
+							io.Copy(conn, br)
+						}
 						return
 					}
 					io.Copy(io.Discard, req.Body)
@@ -323,15 +331,15 @@ func startDevDashboardProxy(t *testing.T, idle time.Duration) (string, *atomic.I
 }
 
 // sendWebSocketUpgrade opens a connection to addr, sends a WebSocket upgrade
-// offering protocol (none when empty) and returns the connection, a reader on
-// it and the response head.
-func sendWebSocketUpgrade(t *testing.T, addr, protocol string) (net.Conn, *bufio.Reader, *http.Response) {
+// for target offering protocol (none when empty) and returns the connection, a
+// reader on it and the response head.
+func sendWebSocketUpgrade(t *testing.T, addr, target, protocol string) (net.Conn, *bufio.Reader, *http.Response) {
 	t.Helper()
 	conn, err := net.Dial("tcp", addr)
 	require.NoError(t, err)
 	t.Cleanup(func() { conn.Close() })
 	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
-	head := "GET /?token=abc HTTP/1.1\r\nHost: " + addr + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+	head := "GET " + target + " HTTP/1.1\r\nHost: " + addr + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
 		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
 	if protocol != "" {
 		head += "Sec-WebSocket-Protocol: " + protocol + "\r\n"
@@ -352,7 +360,7 @@ func TestServeDevDashboardTunnelsWebSocketUpgrades(t *testing.T) {
 	for _, protocol := range []string{"vite-hmr", "vite-ping", "other, vite-hmr"} {
 		t.Run(protocol, func(t *testing.T) {
 			addr, upgrades := startDevDashboardProxy(t, time.Minute)
-			conn, br, resp := sendWebSocketUpgrade(t, addr, protocol)
+			conn, br, resp := sendWebSocketUpgrade(t, addr, "/?token=abc", protocol)
 			require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
 
 			frame := []byte("\x81\x84abcdping")
@@ -382,7 +390,7 @@ func TestServeDevDashboardRefusesOtherWebSocketUpgrades(t *testing.T) {
 	for _, protocol := range []string{"", "graphql-ws", "vite-hmr-extra"} {
 		t.Run("protocol="+protocol, func(t *testing.T) {
 			addr, upgrades := startDevDashboardProxy(t, time.Minute)
-			_, _, resp := sendWebSocketUpgrade(t, addr, protocol)
+			_, _, resp := sendWebSocketUpgrade(t, addr, "/?token=abc", protocol)
 			assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 			assert.Equal(t, int32(0), upgrades.Load())
 		})
@@ -393,12 +401,53 @@ func TestServeDevDashboardRefusesOtherWebSocketUpgrades(t *testing.T) {
 // carrying nothing for the idle timeout is closed rather than held open.
 func TestServeDevDashboardClosesIdleTunnels(t *testing.T) {
 	addr, _ := startDevDashboardProxy(t, 200*time.Millisecond)
-	conn, br, resp := sendWebSocketUpgrade(t, addr, "vite-hmr")
+	conn, br, resp := sendWebSocketUpgrade(t, addr, "/?token=abc", "vite-hmr")
 	require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
 
 	require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
 	start := time.Now()
 	_, err := br.ReadByte()
 	assert.ErrorIs(t, err, io.EOF, "an idle tunnel must be closed by the proxy, not by the test's read deadline")
+	assert.Less(t, time.Since(start), 2*time.Second)
+}
+
+// TestServeDevDashboardKeepsTunnelsOpenWhileOneSideTalks pins that the idle
+// limit covers the whole tunnel: the Vite client's pings, which the dev server
+// never answers, keep the hot-reload socket open past the idle timeout.
+func TestServeDevDashboardKeepsTunnelsOpenWhileOneSideTalks(t *testing.T) {
+	const idle = 300 * time.Millisecond
+	addr, _ := startDevDashboardProxy(t, idle)
+	conn, br, resp := sendWebSocketUpgrade(t, addr, "/?token=abc&mode=silent", "vite-hmr")
+	require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+
+	for elapsed := time.Duration(0); elapsed < 4*idle; elapsed += idle / 3 {
+		_, err := conn.Write([]byte("\x81\x84abcdping"))
+		require.NoError(t, err)
+		time.Sleep(idle / 3)
+	}
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(idle/3)))
+	_, err := br.ReadByte()
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr, "a tunnel the client keeps talking on must stay open, got %v", err)
+	assert.True(t, netErr.Timeout())
+
+	// Once the client goes quiet too, the tunnel closes.
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+	_, err = br.ReadByte()
+	assert.ErrorIs(t, err, io.EOF)
+}
+
+// TestServeDevDashboardClosesTheCallerWhenTheDevServerCloses pins that the
+// caller's connection ends as soon as the dev server closes its side, without
+// waiting for the idle timeout or the caller's next frame.
+func TestServeDevDashboardClosesTheCallerWhenTheDevServerCloses(t *testing.T) {
+	addr, _ := startDevDashboardProxy(t, time.Minute)
+	conn, br, resp := sendWebSocketUpgrade(t, addr, "/?token=abc&mode=close", "vite-hmr")
+	require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+	start := time.Now()
+	_, err := br.ReadByte()
+	assert.ErrorIs(t, err, io.EOF)
 	assert.Less(t, time.Since(start), 2*time.Second)
 }
