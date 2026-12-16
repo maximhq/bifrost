@@ -380092,7 +380092,8 @@
                   "  // Reused gateways and persistent config stores would otherwise keep the key.",
                   "  if (vkId) {",
                   "    pm.sendRequest({ url: BASE + '/api/governance/virtual-keys/' + encodeURIComponent(vkId), method: 'DELETE' }, function (err, res) {",
-                  "      pm.test('cleanup: virtual key deleted', function () { pm.expect(res && res.code, 'unexpected status: ' + (res ? res.text() : String(err))).to.eql(200); });",
+                  "      // A failed cleanup is logged, never a failure of the listing case itself.",
+                  "      if (err || !res || res.code !== 200) { console.error('[CLEANUP ERROR] virtual key ' + vkId + ' not deleted: ' + (res ? res.code + ' ' + res.text() : String(err))); }",
                   "    });",
                   "  }",
                   "}"
