@@ -380003,7 +380003,7 @@
     },
     {
       "name": "590. Proxy pools: invalid pools are rejected on create and update (proxy-pool-validation)",
-      "description": "A provider's proxy_config of type pool spreads its requests over exits, so a pool with no exits, or with a pool as an exit, cannot route anything. The gateway rejects both with 400 on create and on update, and a rejected update keeps the stored pool. Routing over exits is covered by the proxy e2e flow (pool cells of run-proxy-matrix.sh) and Go tests. Every request here is a management call. Run with FEATURE=\"proxy-pool-validation\".",
+      "description": "A provider's proxy_config of type pool spreads its requests over exits, so a pool with no exits, or with a pool as an exit, cannot route anything. The gateway rejects both with 400 on create and on update, and a rejected update keeps the stored pool. An update that sends a pool exit back with the masked value of a credential changed since the client read it is rejected with 400 too, keeping the stored exit, while a full replacement of the exit is saved. Routing over exits is covered by the proxy e2e flow (pool cells of run-proxy-matrix.sh) and Go tests. Every request here is a management call. Run with FEATURE=\"proxy-pool-validation\".",
       "item": [
         {
           "name": "[EXPECT-400] openai custom provider: a pool proxy without exits is rejected on create - proxy-pool-validation",
@@ -380239,6 +380239,166 @@
             "body": {
               "mode": "raw",
               "raw": "{ \"custom_provider_config\": { \"base_provider_type\": \"openai\", \"is_key_less\": false }, \"concurrency_and_buffer_size\": { \"concurrency\": 1000, \"buffer_size\": 5000 }, \"proxy_config\": { \"type\": \"pool\", \"exits\": [ { \"type\": \"pool\" } ] } }"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] openai custom provider: a pool exit sent back with a stale masked username is rejected on update, the stored exit is kept and a full replacement is saved - proxy-pool-validation",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// ---- in-script management calls (see the folder description) ----",
+                  "var BASE = pm.variables.get('baseUrl');",
+                  "function call(method, path, body, cb) {",
+                  "  var req = { url: BASE + path, method: method, header: { 'Content-Type': 'application/json' } };",
+                  "  if (body !== null && body !== undefined) { req.body = { mode: 'raw', raw: JSON.stringify(body) }; }",
+                  "  pm.sendRequest(req, function (err, res) {",
+                  "    if (err) { pm.test(method + ' ' + path + ' reached the gateway', function () { pm.expect.fail(String(err)); }); return cb(null, null); }",
+                  "    var json = null; try { json = res.json(); } catch (e) { json = null; }",
+                  "    cb(res, json);",
+                  "  });",
+                  "}",
+                  "function expectOk(label, res) {",
+                  "  pm.test(label, function () { pm.expect(res && res.code, 'unexpected status: ' + (res ? res.text() : 'no response')).to.eql(200); });",
+                  "  return !!(res && res.code === 200);",
+                  "}",
+                  "function errorMessage(json) { return ((json || {}).error || {}).message || ''; }",
+                  "var PREFIX = 'harness-proxypool-';",
+                  "// Providers left by an aborted earlier run carry their run timestamp in their names. Only ones older",
+                  "// than ten minutes are swept, so a parallel shard's live provider is never touched.",
+                  "function isStale(name) {",
+                  "  var m = String(name || '').indexOf(PREFIX) === 0 && String(name).match(/run-(\\d+)/);",
+                  "  return !!(m && (Date.now() - Number(m[1])) > 10 * 60 * 1000);",
+                  "}",
+                  "function sweepThen(done) {",
+                  "  call('GET', '/api/providers', null, function (res, j) {",
+                  "    if (!expectOk('setup: listed providers to sweep stale run-scoped ones', res)) { return; }",
+                  "    var stale = ((j && j.providers) || []).filter(function (p) { return isStale(p.name); });",
+                  "    var i = 0;",
+                  "    (function next() {",
+                  "      if (i < stale.length) {",
+                  "        var name = stale[i++].name;",
+                  "        return call('DELETE', '/api/providers/' + encodeURIComponent(name), null, function (r) { expectOk('setup: swept stale provider ' + name, r); next(); });",
+                  "      }",
+                  "      done();",
+                  "    })();",
+                  "  });",
+                  "}",
+                  "var provider = PREFIX + 'run-' + Date.now() + '-' + Math.floor(Math.random() * 1e9);",
+                  "pm.collectionVariables.set('proxyPoolProvider', provider);",
+                  "var path = '/api/providers/' + encodeURIComponent(provider);",
+                  "var base = { custom_provider_config: { base_provider_type: 'openai', is_key_less: false }, concurrency_and_buffer_size: { concurrency: 1000, buffer_size: 5000 } };",
+                  "function withExits(exits) { return Object.assign({}, base, { proxy_config: { type: 'pool', strategy: 'round_robin', exits: exits } }); }",
+                  "function storedExit(j) { return (((j && j.proxy_config) || {}).exits || [])[0] || {}; }",
+                  "function maskOf(secret) { return (secret && typeof secret === 'object') ? secret.value : secret; }",
+                  "sweepThen(function () {",
+                  "  // The exit never carries traffic (the provider serves no request); it only holds credentials for the API to mask.",
+                  "  call('POST', '/api/providers', { provider: provider, custom_provider_config: base.custom_provider_config, proxy_config: { type: 'pool', strategy: 'round_robin', exits: [{ type: 'http', url: 'http://127.0.0.1:3128', username: 'harness-user-before', password: 'harness-password-one' }] } }, function (r1) {",
+                  "    if (!expectOk('setup: created the run-scoped provider with a one-exit http pool', r1)) { return; }",
+                  "    // A client reads the provider: this masked exit is what it will later send back.",
+                  "    call('GET', path, null, function (r2, j2) {",
+                  "      if (!expectOk('setup: read the masked exit', r2)) { return; }",
+                  "      var stale = storedExit(j2);",
+                  "      // The username changes after that read. The URL and password are sent back masked, so only the username is replaced.",
+                  "      call('PUT', path, withExits([{ type: 'http', url: stale.url, username: 'harness-user-after', password: stale.password }]), function (r3) {",
+                  "        if (!expectOk('setup: changed the stored exit username', r3)) { return; }",
+                  "        call('GET', path, null, function (r4, j4) {",
+                  "          if (!expectOk('setup: read the exit after the change', r4)) { return; }",
+                  "          var current = storedExit(j4);",
+                  "          pm.test('setup: the changed username masks differently from the earlier read', function () {",
+                  "            pm.expect(maskOf(current.username), r4.text()).to.be.a('string').and.not.equal(maskOf(stale.username));",
+                  "          });",
+                  "          pm.collectionVariables.set('proxyPoolStoredUsernameMask', maskOf(current.username));",
+                  "          // The main request sends the exit exactly as it was read before the change.",
+                  "          pm.collectionVariables.set('proxyPoolStaleMaskBody', JSON.stringify(withExits([stale])));",
+                  "        });",
+                  "      });",
+                  "    });",
+                  "  });",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// ---- in-script management calls (see the folder description) ----",
+                  "var BASE = pm.variables.get('baseUrl');",
+                  "function call(method, path, body, cb) {",
+                  "  var req = { url: BASE + path, method: method, header: { 'Content-Type': 'application/json' } };",
+                  "  if (body !== null && body !== undefined) { req.body = { mode: 'raw', raw: JSON.stringify(body) }; }",
+                  "  pm.sendRequest(req, function (err, res) {",
+                  "    if (err) { pm.test(method + ' ' + path + ' reached the gateway', function () { pm.expect.fail(String(err)); }); return cb(null, null); }",
+                  "    var json = null; try { json = res.json(); } catch (e) { json = null; }",
+                  "    cb(res, json);",
+                  "  });",
+                  "}",
+                  "function expectOk(label, res) {",
+                  "  pm.test(label, function () { pm.expect(res && res.code, 'unexpected status: ' + (res ? res.text() : 'no response')).to.eql(200); });",
+                  "  return !!(res && res.code === 200);",
+                  "}",
+                  "function errorMessage(json) { return ((json || {}).error || {}).message || ''; }",
+                  "var PREFIX = 'harness-proxypool-';",
+                  "var provider = pm.collectionVariables.get('proxyPoolProvider');",
+                  "var path = '/api/providers/' + encodeURIComponent(provider);",
+                  "var storedMask = pm.collectionVariables.get('proxyPoolStoredUsernameMask');",
+                  "function storedExit(j) { return (((j && j.proxy_config) || {}).exits || [])[0] || {}; }",
+                  "function maskOf(secret) { return (secret && typeof secret === 'object') ? secret.value : secret; }",
+                  "var mainJson = null; try { mainJson = pm.response.json(); } catch (e) { mainJson = null; }",
+                  "pm.test('an update that sends back the masked username of an earlier read is rejected with 400', function () {",
+                  "  pm.expect(pm.response.code, 'a stale mask must never be stored as the username: ' + pm.response.text()).to.eql(400);",
+                  "});",
+                  "pm.test('the error asks for the exit in full', function () {",
+                  "  pm.expect(errorMessage(mainJson), pm.response.text()).to.include('sends back a redacted value but is not an unchanged stored exit');",
+                  "});",
+                  "call('GET', path, null, function (res, j) {",
+                  "  pm.test('the stored exit is unchanged: it keeps the changed username', function () {",
+                  "    pm.expect(maskOf(storedExit(j).username), res ? res.text() : 'no response').to.be.a('string').and.equal(storedMask);",
+                  "  });",
+                  "  // A full replacement of the exit, every secret sent in clear, is still saved.",
+                  "  var full = { custom_provider_config: { base_provider_type: 'openai', is_key_less: false }, concurrency_and_buffer_size: { concurrency: 1000, buffer_size: 5000 }, proxy_config: { type: 'pool', strategy: 'round_robin', exits: [{ type: 'http', url: 'http://127.0.0.1:3129', username: 'harness-user-replaced', password: 'harness-password-two' }] } };",
+                  "  call('PUT', path, full, function (r2) {",
+                  "    expectOk('a full replacement of the exit is saved', r2);",
+                  "    call('GET', path, null, function (r3, j3) {",
+                  "      var exit = storedExit(j3);",
+                  "      pm.test('the stored exit is the replacement', function () {",
+                  "        pm.expect({ url: maskOf(exit.url), username: maskOf(exit.username) }, r3 ? r3.text() : 'no response').to.eql({ url: 'http************************3129', username: 'harn************************aced' });",
+                  "      });",
+                  "      call('DELETE', path, null, function (r4) { expectOk('cleanup: deleted the run-scoped provider', r4); });",
+                  "    });",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/{{proxyPoolProvider}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "{{proxyPoolProvider}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{proxyPoolStaleMaskBody}}"
             }
           }
         }
