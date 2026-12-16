@@ -35,6 +35,8 @@
 		"disableDbPingsHelp": "If enabled, the /health endpoint will skip database connectivity checks and return OK immediately.",
 		"dumpErrors": "Dump Errors in Console Logs",
 		"dumpErrorsHelp": "If enabled, full error details are written to the server console logs. Useful for debugging, but may be noisy in production.",
+		"bifrostUserAgent": "Send Bifrost User-Agent to Providers",
+		"bifrostUserAgentHelp": "If enabled, provider API requests carry a <code>bifrost/&lt;version&gt;</code> User-Agent so a provider can tell the traffic comes from Bifrost. If disabled, the HTTP library's default goes out instead. A provider that sets its own User-Agent keeps it. Requires a restart.",
 		"asyncJobTtl": "Async Job Result TTL (seconds)",
 		"asyncJobTtlHelp": "Default time-to-live for async job results in seconds. Results are automatically cleaned up after expiry.",
 		"bifrostUrl": "Bifrost URL",
@@ -79,7 +81,7 @@
 		"toastMaxVsResponse": "Max payload size must be greater than or equal to the response threshold.",
 		"toastSaveClientFailed": "Failed to save client config: {{error}}",
 		"toastSaveLargePayloadFailed": "Failed to save large payload config: {{error}}",
-		"toastSavedWithRestart": "Settings updated. Large payload changes require a restart to apply.",
+		"toastSavedWithRestart": "Settings updated. Turning large payload optimization on or off applies after a restart.",
 		"toastSaved": "Client settings updated successfully.",
 		"droppedRequests_one": "Have dropped {{count}} request since last restart.",
 		"droppedRequests_other": "Have dropped {{count}} requests since last restart.",
@@ -536,7 +538,7 @@
 		"modelDiscoveryIntervalHelp": "How often each provider's model list is re-fetched in the background, so models a provider starts serving become available without a restart. Set to 0 to turn it off and refresh only from the Providers page.",
 		"modelDiscoveryOffHelp": "Background discovery is off. Model lists update only at startup, on key changes, and when refreshed manually.",
 		"routingChainMaxDepth": "Routing Chain Max Depth",
-		"routingChainMaxDepthHelp": "Maximum number of chained routing rule evaluations per request. Prevents infinite loops from circular rule definitions.",
+		"routingChainMaxDepthHelp": "Maximum number of times a chained model router's choice is routed again per request. Prevents loops between routers that chain into each other.",
 		"urlScheme": "URL must start with http://, https://, or file://",
 		"pricingSyncRequired": "Pricing sync interval is required",
 		"pricingSyncMin": "Sync interval must be at least 1 hour",
@@ -1117,12 +1119,41 @@
 		"quickStartGuide": "Quick Start Guide",
 		"readMore": "Read More",
 		"items": {
-			"quickStart": ["HTTP Transport Setup", "Go Package Usage", "Docker Guide"],
-			"architecture": ["System Overview", "Request Flow", "Concurrency Model", "Design Decisions"],
-			"usageGuides": ["Providers Setup", "Key Management", "Error Handling", "Memory & Networking"],
-			"contributing": ["Contributing Guide", "Adding Providers", "Plugin Development", "Code Conventions"],
-			"integrationExamples": ["OpenAI Integration", "Anthropic Integration", "GenAI Integration", "Migration Guides"],
-			"benchmarks": ["5K RPS Test Results", "Performance Metrics", "Configuration Tuning", "Hardware Comparisons"]
+			"quickStart": [
+				"HTTP Transport Setup",
+				"Go Package Usage",
+				"Docker Guide"
+			],
+			"architecture": [
+				"System Overview",
+				"Request Flow",
+				"Concurrency Model",
+				"Design Decisions"
+			],
+			"usageGuides": [
+				"Providers Setup",
+				"Key Management",
+				"Error Handling",
+				"Memory & Networking"
+			],
+			"contributing": [
+				"Contributing Guide",
+				"Adding Providers",
+				"Plugin Development",
+				"Code Conventions"
+			],
+			"integrationExamples": [
+				"OpenAI Integration",
+				"Anthropic Integration",
+				"GenAI Integration",
+				"Migration Guides"
+			],
+			"benchmarks": [
+				"5K RPS Test Results",
+				"Performance Metrics",
+				"Configuration Tuning",
+				"Hardware Comparisons"
+			]
 		}
 	},
 	"warp": {
@@ -1130,14 +1161,14 @@
 			"title": "Configuration tools",
 			"description": "Warp can read how Bifrost is configured. Choose which kinds of change it may also make; each one still waits for the user to confirm it.",
 			"reads": "Read configuration",
-			"readsHelp": "Providers, virtual keys, teams, budgets, routing rules and the rest.",
+			"readsHelp": "Providers, virtual keys, teams, budgets, model routers and the rest.",
 			"alwaysOn": "Always on",
 			"size_one": "{{count}} tool · ~{{tokens}} tokens",
 			"size_other": "{{count}} tools · ~{{tokens}} tokens",
 			"kinds": {
 				"create": {
 					"label": "Create",
-					"help": "Add virtual keys, teams, routing rules and more."
+					"help": "Add virtual keys, teams, model routers and more."
 				},
 				"update": {
 					"label": "Update",
@@ -1160,7 +1191,7 @@
 		"mcpNotice": {
 			"title": "Warp now works through the Bifrost MCP",
 			"intro": "Here's what changes, and the settings that control it.",
-			"changeReads": "Reads your configuration: providers, virtual keys, teams, budgets, routing rules and more.",
+			"changeReads": "Reads your configuration: providers, virtual keys, teams, budgets, model routers and more.",
 			"changeWrites": "Makes only the changes an admin allows in Warp settings, each after the user confirms. By default it only reads.",
 			"changeAccess": "Runs with each user's own permissions, and sends what it reads to Warp's model provider, without virtual key values.",
 			"settingsHeading": "Your settings",

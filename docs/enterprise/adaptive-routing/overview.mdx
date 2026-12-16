@@ -80,7 +80,7 @@ Each node reads health from its own traffic, so nothing waits on another node to
 
 ## Where it fits
 
-Adaptive routing runs after routing rules and virtual keys, and before session affinity. See [with other routing features](#with-other-routing-features) for how they combine.
+Adaptive routing runs after routers and virtual keys, and before session affinity. See [with other routing features](#with-other-routing-features) for how they combine.
 
 <CardGroup cols={2}>
   <Card title="How It Works" icon="diagram-project" href="/enterprise/adaptive-routing/how-it-works">
@@ -182,7 +182,7 @@ Settings saved from the dashboard or the API are stored in the database and take
 Several settings only matter for requests that already **name** a provider when they reach adaptive routing. A request names its provider when:
 
 - the caller sends `provider/model`,
-- a [routing rule](/providers/routing-rules) sets a provider, or
+- a [router](/features/routers) target sets a provider, or
 - the [virtual key's weighted provider configs](/features/governance/routing#weighted-load-balancing) pick one.
 
 By default adaptive routing keeps a named request's provider and fallbacks as they are and only picks the key. Requests that name no provider get the healthiest provider with the other healthy ones as fallbacks. For the order in which every routing layer runs, see [Provider Routing](/providers/provider-routing#how-governance-and-load-balancing-interact).
@@ -208,7 +208,7 @@ Picks the key on a provider from live health, latency and load. While it is on, 
 
 Gives a named request the healthy providers for its model as fallbacks, after its own. Requests that name no provider always get them, so this setting changes nothing for them.
 
-- **Turn it on** when callers, routing rules or virtual keys name providers and you want those requests to fail over instead of failing.
+- **Turn it on** when callers, routers or virtual keys name providers and you want those requests to fail over instead of failing.
 - **Leave it off** when a named request must only reach the providers it lists, for example for data residency or a contract.
 
 #### Redirect Away from Failing Providers and Redirect To
@@ -238,12 +238,12 @@ Drops providers that are failing for the model from a request's own fallbacks. I
 | Your traffic | Settings |
 |--------------|----------|
 | Callers send bare model names | The defaults. Turn on **Skip Failing Fallbacks** if callers send their own fallbacks. |
-| Callers, routing rules or virtual keys name providers | **Add Fallbacks When a Provider Is Named** on, **Redirect Away from Failing Providers** on, **Redirect To** set to **Best healthy provider**. Use **The request's own fallbacks** only when those fallbacks express intent, such as a smaller model or a specific key. |
+| Callers, routers or virtual keys name providers | **Add Fallbacks When a Provider Is Named** on, **Redirect Away from Failing Providers** on, **Redirect To** set to **Best healthy provider**. Use **The request's own fallbacks** only when those fallbacks express intent, such as a smaller model or a specific key. |
 | Strictly pinned traffic (compliance, data residency, direct keys) | **Add Fallbacks When a Provider Is Named** and **Redirect Away from Failing Providers** off. Restrict providers with [governance](/features/governance/routing#providermodel-restrictions). |
 
 ### With other routing features
 
-- **[Routing rules](/providers/routing-rules)** run before adaptive routing. A rule that sets a provider makes the request named, its fallbacks become the request's own, and its key pin wins over the caller's.
+- **[Routers](/features/routers)** run before adaptive routing. A router target that sets a provider makes the request named, its fallbacks (when it lists any) replace the request's own, and its key pin wins over the caller's.
 - **[Virtual keys](/features/governance/routing)** limit every provider adaptive routing picks or adds. Their weighted provider configs pick before adaptive routing, so that traffic is named.
 - **[Session affinity](/providers/session-affinity#health-aware-invalidation-enterprise)** runs after adaptive routing and can keep a session on its provider and key, but not on one that adaptive routing has failing or held on this node.
 - **[Retries and fallbacks](/features/retries-and-fallbacks)** run per attempt on the chain adaptive routing leaves, and decide which failures retry a key, rotate to another, or move to the next fallback.
