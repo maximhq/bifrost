@@ -380006,7 +380006,7 @@
       "description": "OpenAI's GPT-5.6 and GPT-6 reasoning models reject a /v1/chat/completions request that carries function tools together with reasoning_effort: 400 \"Function tools with reasoning_effort are not supported for <model> in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.\" The compat toggle force_reasoning_only_models_to_responses (folder 168) only routes a model up front when its datasheet row sets supports_reasoning_with_tool_calls: false, and the gpt-6-luna row does not. Core now replays such a rejected chat request through the provider's Responses API, converts the answer or stream back to chat, and serves later chat requests for that provider and model through Responses directly. A request with a chat parameter the Responses API cannot carry (n > 1, stop, seed, logit_bias, penalties, audio, prediction, web_search_options) keeps the provider's error instead of losing that parameter.\n\n590.1 pins the non-streaming replay: 200, converted_request_type responses, Responses-shaped outbound body with the tool and effort low kept, tool call mapped back to chat. Red before the fix (the provider 400 reached the caller). 590.2 is the streaming variant; in a full run 590.1 has already taught the gateway that gpt-6-luna needs Responses, so 590.2 checks the warm path. 590.4 streams on openai/gpt-5.6-luna, which no other row uses, so its first request is rejected and replayed: the streaming replay branch runs even in a full run. Both stream rows require [DONE] to be the last event. 590.3 pins the guard: with seed set, the provider's 400 is returned unchanged. If the datasheet later marks gpt-6-luna for Responses, 590.1 and 590.2 stay green through the compat route.",
       "item": [
         {
-          "name": "590.1 openai/gpt-6-luna chat with tools and reasoning_effort is replayed through Responses - responses-required-replay",
+          "name": "590.1 openai/gpt-6-luna chat with tools and reasoning_effort is replayed through Responses - responses-required-replay - #7275",
           "event": [
             {
               "listen": "test",
@@ -380073,7 +380073,7 @@
           }
         },
         {
-          "name": "590.2 openai/gpt-6-luna chat stream with tools and reasoning_effort is replayed through Responses - responses-required-replay",
+          "name": "590.2 openai/gpt-6-luna chat stream with tools and reasoning_effort is replayed through Responses - responses-required-replay - #7275",
           "event": [
             {
               "listen": "test",
@@ -380157,7 +380157,7 @@
           }
         },
         {
-          "name": "[EXPECT-400] 590.3 openai/gpt-6-luna chat with seed keeps the provider error instead of a replay - responses-required-replay",
+          "name": "[EXPECT-400] 590.3 openai/gpt-6-luna chat with seed keeps the provider error instead of a replay - responses-required-replay - #7275",
           "event": [
             {
               "listen": "test",
@@ -380207,7 +380207,7 @@
           }
         },
         {
-          "name": "590.4 openai/gpt-5.6-luna chat stream with tools and reasoning_effort is replayed through Responses from a cold start - responses-required-replay",
+          "name": "590.4 openai/gpt-5.6-luna chat stream with tools and reasoning_effort is replayed through Responses from a cold start - responses-required-replay - #7275",
           "event": [
             {
               "listen": "test",

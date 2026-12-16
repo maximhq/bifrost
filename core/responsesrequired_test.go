@@ -256,6 +256,11 @@ func TestDispatchChat_KeepsProviderErrorWhenReplayDoesNotApply(t *testing.T) {
 				schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: new("It is noon.")}, ChatAssistantMessage: &schemas.ChatAssistantMessage{Refusal: new("")}},
 				schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("And now?")}})
 		}},
+		{name: "refusal-only assistant message", provider: schemas.OpenAI, message: responsesRequiredMessage, prepare: func(_ *schemas.BifrostContext, req *schemas.BifrostChatRequest) {
+			req.Input = append(req.Input,
+				schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, ChatAssistantMessage: &schemas.ChatAssistantMessage{Refusal: new("I can't help with that.")}},
+				schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("And now?")}})
+		}},
 	}
 	for _, tc := range cases {
 		for _, stream := range []bool{false, true} {
@@ -535,7 +540,7 @@ func TestChatMessageConvertsLosslessly(t *testing.T) {
 		{"named user", schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Name: new("alice"), Content: text("hi")}, false},
 		{"system image", schemas.ChatMessage{Role: schemas.ChatMessageRoleSystem, Content: blocks(schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "https://example.com/a.png"}})}, false},
 		{"assistant text", schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: text("noon")}, true},
-		{"assistant refusal", schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, ChatAssistantMessage: &schemas.ChatAssistantMessage{Refusal: new("no")}}, true},
+		{"assistant refusal", schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, ChatAssistantMessage: &schemas.ChatAssistantMessage{Refusal: new("no")}}, false},
 		{"assistant text and refusal", schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: text("noon"), ChatAssistantMessage: &schemas.ChatAssistantMessage{Refusal: new("")}}, false},
 		{"assistant audio", schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: text("noon"), ChatAssistantMessage: &schemas.ChatAssistantMessage{Audio: &schemas.ChatAudioMessageAudio{}}}, false},
 		{"tool text", schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: text("12:00"), ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: new("call_1")}}, true},

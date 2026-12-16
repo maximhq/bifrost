@@ -115,9 +115,9 @@ func chatParamsConvertLosslessly(p *schemas.ChatParameters) bool {
 
 // chatMessageConvertsLosslessly reports whether ToResponsesMessages keeps
 // everything a chat message carries: no participant name (the Responses input has
-// none), content blocks the role's Responses item takes, an assistant message that
-// is either text or a refusal (the conversion keeps only the refusal when both are
-// set), a refusal without tool calls, and has no audio, images, annotations or Azure
+// none), content blocks the role's Responses item takes, an assistant message
+// without a refusal (the conversion emits it as a top-level refusal item the
+// Responses API does not take) and with no audio, images, annotations or Azure
 // context, and a tool result whose media every Responses provider reads
 // (ToolResultForResponses changes nothing) with no image file id or prompt cache
 // breakpoint, which a function_call_output does not keep.
@@ -138,11 +138,10 @@ func chatMessageConvertsLosslessly(message *schemas.ChatMessage) bool {
 			if am.Audio != nil || len(am.Images) > 0 || len(am.Annotations) > 0 || len(am.Context) > 0 {
 				return false
 			}
-			if am.Refusal != nil && message.Content != nil && ((message.Content.ContentStr != nil && *message.Content.ContentStr != "") || len(message.Content.ContentBlocks) > 0) {
-				return false
-			}
-			// With tool calls the conversion emits only the calls, so a refusal would be lost.
-			if am.Refusal != nil && len(am.ToolCalls) > 0 {
+			// The conversion turns a refusal into a top-level "refusal" input item, which the
+			// Responses API does not accept (it reads a refusal only inside an assistant message),
+			// so any refusal in the history keeps the request on Chat Completions.
+			if am.Refusal != nil {
 				return false
 			}
 		}
