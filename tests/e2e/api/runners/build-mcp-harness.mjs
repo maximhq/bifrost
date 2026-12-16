@@ -9816,17 +9816,24 @@ const FAIL29_TOOLS = [
   { name: "reader", annotations: { readOnlyHint: true } },
   { name: "setter", annotations: { destructiveHint: true, idempotentHint: true } },
 ];
-// fail29Exec resets fail29's counters, executes tool on /v1/mcp/tool/execute and checks how many calls the 503 answered.
-const fail29Exec = (tool, faulted, asserts) => [
-  mockPost("FAIL-29", "fail29", "counters/reset", "setup: reset fail29's counters"),
-  execTool("FAIL-29", `execute ${tool}`, `fail29-${tool}`, [A.status(400), A.msgContains("status 503"), ...asserts]),
-  mockGet("FAIL-29", "fail29", `${tool} was sent ${faulted} time${faulted === 1 ? "" : "s"}`, [counterIs("faulted", faulted)]),
-];
+// fail29Exec resets fail29's counters, executes tool on /v1/mcp/tool/execute with the x-request-id and argument
+// fail29-<tool>-r, checks how many calls the 503 answered, and that the call, however often it was sent, wrote
+// one MCP log entry: an error carrying the same message as the response.
+const fail29Exec = (tool, faulted, asserts, rowAsserts = []) => {
+  const R = `fail29-${tool}-r`;
+  return [
+    mockPost("FAIL-29", "fail29", "counters/reset", "setup: reset fail29's counters"),
+    execR("FAIL-29", `execute ${tool}`, R, `fail29-${tool}`, { text: R }, [A.status(400), A.msgContains("status 503"), ...asserts]),
+    mockGet("FAIL-29", "fail29", `${tool} was sent ${faulted} time${faulted === 1 ? "" : "s"}`, [counterIs("faulted", faulted)]),
+    logRow("FAIL-29", `${tool}'s log entry`, R, [rowIs("status", "error"), rowIs("tool_name", tool), rowErrorMsg("contains", "status 503"), ...rowAsserts]),
+    logsCount("FAIL-29", `${tool}'s call wrote one log entry`, `content_search=${R}`, 1),
+  ];
+};
 const FAIL29 = folder("FAIL-29 A transient failure retries only read-only or idempotent tools", "Setup: fleet server fail29 serving plain (no annotations), additive (destructiveHint false, idempotentHint false), reader (readOnlyHint true) and setter (destructiveHint true, idempotentHint true); an HTTP client fail29 on it, auth none, per call, tools_to_execute [\"*\"]; fail29 answers every tools/call with 503. A 503 does not say whether the tool ran, so only reader and setter are sent again (1 plus 2 retries); the others are sent once and their error says the tool may have run. Then fail29 answers the next tools/call with 503 once, and setter's retry succeeds.", [
   ...serveTools("FAIL-29", "fail29", FAIL29_TOOLS, "plain, additive, reader (read-only) and setter (idempotent)"),
   createClient("FAIL-29", httpClient("fail29-c", "fail29", "fail29", { tools_to_execute: ["*"] })),
   mockPost("FAIL-29", "fail29", "faults", "setup: fail29 answers every tools/call with 503", { faults: { status: 503, methods: ["tools/call"] } }),
-  ...fail29Exec("plain", 1, [A.msgContains(MAY_HAVE_RUN)]),
+  ...fail29Exec("plain", 1, [A.msgContains(MAY_HAVE_RUN)], [rowErrorMsg("contains", MAY_HAVE_RUN)]),
   ...fail29Exec("additive", 1, [A.msgContains(MAY_HAVE_RUN)]),
   ...fail29Exec("reader", 3, [A.msgNotContains(MAY_HAVE_RUN)]),
   ...fail29Exec("setter", 3, [A.msgNotContains(MAY_HAVE_RUN)]),
