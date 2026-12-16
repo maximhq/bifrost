@@ -53,6 +53,12 @@ providers:
       proxy_config.url, proxy_config.ca_cert_pem, network_config.ca_cert_pem,
       network_config.insecure_skip_verify, and any absolute (scheme and host)
       custom_provider_config.request_path_overrides value.
+
+      The provider's instance is built once it is stored. A provider that is stored but whose instance
+      cannot be built, or that could not be loaded into memory, stays stored and answers 500 with error
+      code `saved_not_applied`. Each request to it tries to build the instance again and fails the same
+      way until the stored configuration builds; a provider that could not be loaded into memory is
+      served once it is saved again or Bifrost restarts.
     tags:
       - Providers
     requestBody:
@@ -86,7 +92,7 @@ providers:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -202,7 +208,7 @@ providers-by-name:
           and dashboard authentication is disabled or unconfigured (the request was not
           genuinely authenticated)
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -248,7 +254,7 @@ providers-by-name:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -372,7 +378,7 @@ provider-keys:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -503,7 +509,7 @@ provider-key-by-id:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -555,7 +561,7 @@ provider-key-by-id:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -1353,9 +1359,9 @@ models-catalog:
     description: |
       Batch-updates the additional attributes stored on model catalog (pricing) entries,
       keyed by model and provider. Every entry must name a model and provider that already
-      exist in the catalog; if any is missing, the whole batch is rejected and nothing is
-      written. An entry with an empty or omitted additional_attributes map clears that
-      entry's attributes.
+      exist in the catalog; if any is missing, the whole batch is rejected with a 500 that does
+      not carry `saved_not_applied`, and nothing is written. An entry with an empty or omitted
+      additional_attributes map clears that entry's attributes.
     tags:
       - Providers
     requestBody:
@@ -1375,6 +1381,6 @@ models-catalog:
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'

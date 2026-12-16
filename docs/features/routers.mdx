@@ -1,54 +1,94 @@
 ---
 title: "Routers"
-description: "Classify each request by complexity and send each tier to its own model, with as many routers as your traffic needs."
-tag: "Beta"
+description: "Route requests by condition or by complexity. A conditional router sends the requests its condition matches to weighted targets; a classifier router sends each complexity tier to its own model."
 icon: "arrows-split-up-and-left"
 ---
 
 <Info>
-**Coming from the Complexity Router?** It is deprecated and will be replaced by Routers in **Bifrost v3.0.0**. Your current setup keeps working until then, and v3.0.0 will migrate it to routers. We recommend moving to Routers for both existing and new setups; see [Moving from the Complexity Router](#moving-from-the-complexity-router).
+**Coming from routing rules or the Complexity Router?** In Bifrost v3.0.0 both became routers. Each routing rule is now a **conditional router**, and each rule that read `complexity_tier` is now a **classifier router** with the Complexity Router's settings. The upgrade converts the rules in your config store; a `config.json` or Helm values file that still declares them is updated with the migration command. See [Migrating to v3.0.0](/migration-guides/v3.0.0).
 </Info>
 
 ## Overview
 
-A router sends each request to a model that fits how hard the request is. It has three parts:
+A router decides which provider and model a request goes to. Bifrost has two types of router:
 
-- **Classifier**: gives the request a **Simple**, **Medium**, or **Complex** tier. Choose a [decision model](#decision-model-classifier), [semantic reference phrases](#semantic-classifier), or an [LLM classifier](#llm-classifier).
-- **Models**: the model each tier sends requests to. A tier can split traffic across several weighted models, each with its own API key and fallbacks.
-- **Routing**: which requests the router takes: a scope (global, a team, a customer, a virtual key, or a user), a priority, an optional CEL condition, and an on/off switch.
+| | Conditional router | Classifier router |
+|---|---|---|
+| **Decides by** | A [CEL condition](/features/router-conditions) on the request: its model, provider, headers, parameters, virtual key, team, customer, or budget and rate-limit usage | How complex the request is: **Simple**, **Medium**, or **Complex** |
+| **Sends the request to** | One of its targets, picked by weight | A target of the request's tier, picked by weight |
+| **Use it for** | Per-team or per-key routing, A/B splits, failover when a budget runs low, regional routing, model aliases | Sending simple requests to small models and demanding ones to frontier models |
 
-You can run several routers side by side. For example, a support router can use a decision model and cheap models for the Simple and Medium tiers, while a router for your engineering team uses semantic phrases written from real coding prompts and a frontier model for Complex. Each router keeps its own classifier settings, models, session state, and traffic figures.
+Both types are built from the same parts:
 
-A router needs no routing rules. Once it is on, it classifies the requests its routing matches and sends each one to its tier's model, with no changes to your application.
+- **Targets**: where the request goes. Each target has a provider, a model, an optional API key, a weight, fallbacks, and an optional first-token cutoff for streams.
+- **Routing**: which requests the router takes. A scope (global, a virtual key, a user, a team, or a customer), a priority within the scope, an optional condition, an on/off switch, and whether it [chains](#chaining) into the next routers.
+
+A classifier router also has a **classifier** (a decision model, semantic reference phrases, or an LLM) with its settings.
+
+You can run many routers side by side. Each one keeps its own targets, routing, classifier settings, session state, and traffic figures, and the routers list shows them in the order they are tried.
+
+<Frame>
+  <img src="/media/routers/ui-routers-tree.png" alt="Routing Tree: the incoming request branches to each router by scope and condition, with each router's priority, targets and on/off state, and chained routers linked by static and dynamic chain edges" />
+</Frame>
 
 ---
 
 ## How a request is routed
 
-1. **Routing rules run first.** A router picks up the request as the [routing rules](/providers/routing-rules) left it, including any provider or model a rule changed.
-2. **Routers are tried in scope order**: virtual key, user, team, customer, then global. Within a scope, a lower priority is tried first. Only routers that are on are tried.
-3. **The first router whose condition holds takes the request.** No other router is tried, whatever happens next.
-4. **The router classifies the request** with its classifier. Each router classifies a request at most once.
-5. **The router sends it to the tier's model.** When the tier has several models, one is picked by weight.
-6. **The virtual key's provider allowlist and load balancing run last**, on the model the router chose.
+<img src="/media/routers-flow.svg" alt="Router request flow: routers are evaluated first, then governance, then load balancing" />
 
-When the router moves the request to its tier's model:
+### Scope hierarchy and precedence
 
-- **Provider and model.** The target's provider and model replace the request's. A target that leaves one of them empty keeps the request's value.
-- **API key.** A target that pins a key pins it. A key a routing rule pinned is cleared when the router moves the request to another provider, since that key belongs to the old provider.
-- **Fallbacks.** A target's fallbacks replace the request's fallback chain. A target without fallbacks keeps the chain the request already had (the routing rule's, or the caller's). A fallback written as `provider/` uses the model the router received.
+Routers are organized by scope with **first-match-wins** evaluation:
 
-The request keeps the model it already had when:
+```
+Virtual key scope (highest priority)
+    ↓
+User scope
+    ↓
+Team scope
+    ↓
+Customer scope
+    ↓
+Global scope (lowest priority, applies to every request)
+```
 
-- No router's routing matches it.
-- The router cannot classify it (the classifier is not ready, fails, times out, finds no confident match, or the request has no user text). See [Which requests can be classified](#which-requests-can-be-classified).
-- The router's tier has no model.
+**How it works:**
 
-The [routing decision log](#observability) records which of these happened.
+1. Bifrost builds the request's scope chain from its virtual key and, on Enterprise, its user, then its team and customer.
+2. Routers are tried in scope order, most specific first. Within a scope, a lower priority is tried first (`0` before `10`). Only routers that are on are tried.
+3. The **first router whose condition holds takes the request**. A router without a condition takes every request in its scope.
+   - A **conditional router** picks one of its targets by weight. A conditional router with no targets passes the request on to the next router.
+   - A **classifier router** classifies the request and picks a target of that tier by weight. When it cannot classify the request, or the tier has no target, it keeps the request as it is, or passes it on to the next router when it is set to **Try the next router** (`empty_target: next_router`).
+4. A router that picks a target ends the evaluation, unless it [chains](#chaining).
+5. When no router takes the request, it keeps the provider and model it asked for.
+6. [Governance and load balancing](#routers-governance-and-load-balancing) then run on the request as the routers left it.
 
-<Note>
-Routers do not set the `complexity_tier` variable that routing rules read. Rules that use `complexity_tier` still get it from the deprecated Complexity Router. To have a router handle them instead, see [Moving from the Complexity Router](#moving-from-the-complexity-router).
-</Note>
+**Example:**
+
+```
+Virtual key vk-123 belongs to team team-456,
+which belongs to customer cust-789
+
+Evaluation order:
+1. Routers scoped to virtual key vk-123
+2. Routers scoped to team team-456
+3. Routers scoped to customer cust-789
+4. Global routers
+
+First router that takes the request → its target
+```
+
+### What a target changes
+
+When a router sends a request to one of its targets:
+
+- **Provider and model.** The target's provider and model replace the request's. A target that leaves one of them empty keeps the request's value, so a target can switch only the provider, or only the model.
+- **API key.** A target that pins a key sends the request with that key. See [Targets](#targets) for how a pin interacts with the caller's own key headers.
+- **Fallbacks.** A target's fallbacks replace the request's fallback chain. A target without fallbacks keeps the chain the caller sent. A fallback written as `provider/` uses the model the router received.
+- **First-token cutoff.** A target's `ttft_timeout_ms` cuts off a streaming attempt that sends no first token in time. See [First-token cutoff](#first-token-cutoff).
+
+The request keeps the model it asked for when no router's routing matches it, or when the classifier router that took it could not place it and keeps it. The [routing decision log](#observability) records which router took the request and why.
 
 ---
 
@@ -61,73 +101,63 @@ Routers do not set the `complexity_tier` variable that routing rules read. Rules
 Go to **Models > Routers** and select **New router**. The wizard has three steps:
 
 1. **General**: the router's name and an optional description.
-2. **Classifier**: Decision model, Semantic, or LLM classifier. See [Choosing a classifier](#choosing-a-classifier).
-3. **Configuration**: the classifier's settings, starting from the built-in defaults.
-
-The router is created when you finish the last step, so leaving the wizard part-way saves nothing. A new router starts **off**, global, after the other global routers. Set its models and routing on its page, then turn it on.
-
-The **Routers** list shows each router's name and description, classifier, scope, priority, requests over the selected period, and an **Active** switch. The ⋯ menu on each row has **Edit** and **Delete**. Deleting a router also deletes its models and routing.
-
-A router's page has four tabs, plus a **Suggestions** tab on a semantic router when [phrase suggestions](#phrase-suggestions) are enabled. Its ⋯ menu has **View logs**, **Edit**, and **Delete**.
-
-**Overview tab**
+2. **Type**: **Conditional** or **Classifier**. A classifier router also picks its classifier here: **Decision model**, **Semantic**, or **LLM classifier** (see [Choosing a classifier](#choosing-a-classifier)).
+3. For a conditional router, **Routing**: its condition, scope, priority, targets, fallbacks, and first-token cutoff (see [Conditional routers](#conditional-routers)). For a classifier router, **Configuration**: the classifier's settings, starting from the built-in defaults.
 
 <Frame>
-  <img src="/media/routers/ui-router-overview.png" alt="Router Overview tab showing requests and cost for the last 7 days, the requests split by tier, a facts strip for classifier, tiers, models and routing, and a Taking requests status" />
+  <img src="/media/routers/ui-router-type.png" alt="New router wizard on the Type step, with Conditional and Classifier to choose from" />
 </Frame>
 
-- **Requests** and **Cost** for the selected period, with the requests split by tier and the cost compared with the previous period. The date picker has presets, custom ranges, and a timezone. The period is kept in the URL, so it is shared by the routers list and the router's page.
-- **Finish setting up**: a checklist while the classifier or the tiers' models are not set.
-- **Facts**: classifier and model, tiers and whether session-aware routing is on, how many models are set across how many tiers, and the routing (priority, scope, and whether a condition is set). Select a fact to open its tab.
-- **Status**: **This router is off** with a **Turn on** button, which opens the edit sheet with the switch already on so you can check the routing before you save. Once on, it reads **Taking requests**, or **No traffic routed here** when nothing matched in the period. **View requests** opens the logs filtered to this router.
+The router is created when you finish the last step, so leaving the wizard part-way saves nothing. A conditional router is on as soon as it is created, unless you turned **Enable Router** off. A classifier router starts off, global, after the other global routers: set its targets and routing with **Edit**, then turn it on.
 
-**Configuration tab**
+**The Routers list**
 
 <Frame>
-  <img src="/media/routers/ui-router-configuration.png" alt="Router Configuration tab with Decision model selected among Decision model, Semantic and LLM classifier, and the definition, signals and examples editors for the Simple, Medium and Complex tiers" />
+  <img src="/media/routers/ui-routers-list.png" alt="Routers list showing each router's name, type, targets, scope, priority, and Enabled switch, with the migration notice and Migrated tags on routers made from routing rules" />
 </Frame>
 
-Choose the classifier and set it up. Each classifier keeps its own settings, including your reference phrases, so you can switch back without losing anything. The settings are described under [Classifiers](#classifiers).
+The list shows each router's name and description, type (with its classifier, and its condition or **Every request in scope**), targets, scope, priority, and an **Enabled** switch, in the order the routers are tried: by priority, lowest first. Search by name, filter by status, or select **View Tree** to open the **Routing Tree**: every router by scope and condition, from the incoming request to its targets. A chained router links back into the tree, since its provider and model go back in as a new request: a solid edge is a **Static chain**, where the routers it reaches next are known for certain, and a dashed edge a **Dynamic chain**, where that depends on a condition the tree cannot evaluate in advance. The ⋯ menu on each row has **View logs**, **Edit**, and **Delete**. Deleting a router also deletes its targets and routing.
 
-- **Decision model**: tier guidance (definition, signals, and examples for each tier), plus the model, message history, timeout, and confidence threshold.
-- **Semantic**: reference phrases for each tier, the embedding configuration, and an optional [fallback classifier](#fallback-classifiers).
-- **LLM classifier**: the chat model, its settings, and the classification prompt.
-- **Session-aware routing**: see [Session-aware routing](#session-aware-routing).
+Routers that the v3.0.0 upgrade made from routing rules carry a **Migrated** tag, and the list shows a notice while any of them exists.
 
-**Restore defaults** restores the built-in phrases and guidance, **Discard changes** drops unsaved edits, and **Save changes** applies them. Saved changes apply from the next request; a semantic router first embeds changed phrases in the background (see [Status and warmup](#status-and-warmup)).
+**Edit**
 
-**Models tab**
+**Edit** opens one sheet with everything the router routes by:
 
 <Frame>
-  <img src="/media/routers/ui-router-models.png" alt="Router Models tab with one target per tier: Anthropic claude-haiku-5-5 for Simple, claude-sonnet-5-5 for Medium and claude-opus-5-5 for Complex, each with weight 1, an optional API key and Add Fallback" />
+  <img src="/media/routers/ui-router-edit.png" alt="Edit Router sheet of a team-scoped conditional router: Enable Router, Chain Router, scope, priority and team, the condition builder with its CEL preview, one Anthropic target with its weight and an optional API key, and Fallbacks" />
 </Frame>
-
-Pick the model each tier sends requests to. Each target has:
-
-- **Provider** and **Model**. Leave one empty to keep the request's value.
-- **API Key** (optional). Leave it unset to let Bifrost pick the provider's key as usual.
-- **Weight**. When a tier has several targets, requests are split by weight. The weights in a tier must add up to 1.
-- **Add Fallback**: a fallback chain used when this target is chosen.
-
-**Add model** adds another target to a tier. A tier with no model keeps the model the request asked for.
-
-**Routing tab**
-
-<Frame>
-  <img src="/media/routers/ui-router-routing.png" alt="Router Routing tab showing a global scope, priority 10, the expression provider == anthropic, and the Active switch, below a note that routing rules run first" />
-</Frame>
-
-Choose which requests the router takes. The row shows the scope, priority, condition, and an **Active** switch. Select the pencil to open **Edit router**, which holds:
 
 - **Name** and **Description**.
-- **Turn on the router**. While it is off, the router takes no requests.
+- **Enable Router**. While it is off, the router takes no requests.
+- **Chain Router**: after this router picks a target, evaluate the routers again on the new provider and model. See [Chaining](#chaining).
 - **Scope**: global, or a team, customer, or virtual key (and a user, on Enterprise).
-- **Priority**: lower is tried first within a scope. Routers have their own priorities, separate from routing rules.
-- **Condition**: built with the condition builder or written in CEL. Leave it empty to take every request in the scope.
+- **Priority**: lower is tried first within a scope.
+- **Condition Builder**: build the condition visually, or switch to **CEL** to write it. Leave it empty to take every request in the scope. See [Router conditions](/features/router-conditions).
+- **Routing Targets**: provider, model, API key, and weight for each target. A classifier router has targets for each tier, and **When a tier has no model** to keep the request's model or try the next router.
+- **Fallbacks**: one list for a conditional router's targets, or one for each tier of a classifier router.
+- **Time to first token cutoff (ms)**, applied to every target.
 
-**Save** sends only what changed. The **Active** switch sends only the on/off state, so it never writes back a scope or priority someone else changed.
+**Save** sends only what changed. The list's **Enabled** switch sends only the on/off state, so it never writes back a scope or priority someone else changed.
 
-When enabled routing rules use `complexity_tier`, this tab warns that the same request is classified twice, once by the deprecated Complexity Router and once by this router, and links to the rules. See [Moving from the Complexity Router](#moving-from-the-complexity-router).
+**A router's page**
+
+A conditional router's page is its overview. A classifier router's page also has a **Classifier** tab for its classifier settings, and a semantic router has a **Suggestions** tab when [phrase suggestions](#phrase-suggestions) are on.
+
+<Frame>
+  <img src="/media/routers/ui-router-overview.png" alt="Overview tab of a migrated semantic classifier router: requests for the last 30 days split by tier, the cost of routed requests, facts for its classifier, models, fallbacks and routing, and its status" />
+</Frame>
+
+- **Requests** and **Cost of routed requests** for the selected period. A classifier router splits its requests by tier, a conditional router by the model that served them. The date picker has presets, custom ranges, and a timezone, and the period is kept in the URL.
+- **Facts**: for a conditional router, its type, targets, fallbacks with the first-token cutoff, and routing (condition, scope, priority, and whether it chains). For a classifier router, its classifier (with the embedding model and whether session-aware routing is on), the model on each tier, the tiers with fallbacks, and routing.
+- **Finish setting up**: until the router can route, a checklist of what is left: a target for a conditional router, the classifier and its tier models for a classifier router.
+- **Status**: **This router is disabled**, **Taking requests**, or **No traffic routed here** when nothing matched in the period.
+
+<Frame>
+  <img src="/media/routers/ui-router-configuration.png" alt="Classifier tab of a semantic router: Semantic selected among Decision model, Semantic and LLM classifier, the Classifier ready badge, the reference phrases for the Simple, Medium and Complex tiers, and the Session-aware routing switch" />
+</Frame>
+
+On a classifier router's **Classifier** tab, choose the classifier and set it up; a badge shows whether the classifier is ready (see [Status and warmup](#status-and-warmup)), and a semantic router has **Edit embedding configuration** for its embedding model. Each classifier keeps its own settings, including your reference phrases, so you can switch back without losing anything. **Restore defaults** restores the built-in phrases and guidance, **Discard changes** drops unsaved edits, and **Save changes** applies them from the next request; a semantic router first embeds changed phrases in the background (see [Status and warmup](#status-and-warmup)).
 
 </Tab>
 
@@ -137,41 +167,58 @@ When enabled routing rules use `complexity_tier`, this tab warns that the same r
 
 | Method and path | What it does |
 |---|---|
-| `GET /api/routing/model-routers` | List routers |
-| `POST /api/routing/model-routers` | Create a router (classifier settings, and optionally its routing) |
-| `GET /api/routing/model-routers/defaults` | The built-in configuration, decision guidance, and LLM prompt a new router starts from |
+| `GET /api/routing/model-routers` | List routers, by priority, lowest first |
+| `POST /api/routing/model-routers` | Create a router, with its targets and routing |
+| `GET /api/routing/model-routers/defaults` | The built-in classifier configuration, decision guidance, and LLM prompt a new classifier router starts from |
 | `GET /api/routing/model-routers/{router_id}` | Get one router, with its targets and routing |
-| `PUT /api/routing/model-routers/{router_id}` | Rename it, change its description, or replace its classifier settings |
+| `PUT /api/routing/model-routers/{router_id}` | Rename it, change its description, or replace a classifier router's classifier settings |
 | `DELETE /api/routing/model-routers/{router_id}` | Delete it with its targets and routing |
-| `POST /api/routing/model-routers/{router_id}/reset` | Restore the built-in reference phrases, keeping everything else |
 | `PUT /api/routing/model-routers/{router_id}/targets` | Replace its targets |
 | `PUT /api/routing/model-routers/{router_id}/routing` | Change its routing |
-| `GET /api/routing/model-routers/{router_id}/status` | Classifier readiness and semantic warmup |
+| `POST /api/routing/model-routers/{router_id}/reset` | Restore a classifier router's built-in reference phrases, keeping everything else |
+| `GET /api/routing/model-routers/{router_id}/status` | A classifier router's readiness and semantic warmup |
 | `POST /api/routing/model-routers/{router_id}/status/retry` | Restart a failed semantic warmup |
-| `POST /api/routing/model-routers/{router_id}/classify` | [Test the router](#test-a-router) on statements you supply |
+| `POST /api/routing/model-routers/{router_id}/classify` | [Test a classifier router](#test-a-router) on statements you supply |
 | `POST /api/routing/model-routers/{router_id}/phrases` | Add reference phrases and serve them. See [Phrase suggestions](#use-suggestions-through-the-api) for this and the `/suggestions` endpoints |
 
+**A conditional router**, created on in one call:
+
 ```bash
-# 1. Create a router with the decision model. It starts off.
+curl -X POST http://localhost:8080/api/routing/model-routers \
+  -H "Content-Type: application/json" \
+  -d '{
+    "id": "premium-fast-track",
+    "name": "Premium fast track",
+    "mode": "conditional",
+    "targets": [
+      { "provider": "openai", "model": "gpt-5", "weight": 1, "fallbacks": ["azure/gpt-5"] }
+    ],
+    "routing": {
+      "scope": "global",
+      "cel_expression": "headers[\"x-tier\"] == \"premium\"",
+      "priority": 10
+    }
+  }'
+```
+
+**A classifier router**, then its routing:
+
+```bash
+# 1. Create it with the decision model and a model for each tier. It starts off.
 curl -X POST http://localhost:8080/api/routing/model-routers \
   -H "Content-Type: application/json" \
   -d '{
     "id": "support",
     "name": "Support",
     "description": "Classifies support traffic",
+    "mode": "classifier",
     "classifier": "decision",
     "decision": { "provider": "typesafe", "model": "jev-latest", "timeout": "1.5s" },
     "keywords": {
       "simple_keywords": ["how do I reset my password?"],
       "medium_keywords": ["why is my invoice higher than last month?"],
       "complex_keywords": ["plan a zero-downtime migration of our SSO setup."]
-    }
-  }'
-
-# 2. Pick each tier's model
-curl -X PUT http://localhost:8080/api/routing/model-routers/support/targets \
-  -H "Content-Type: application/json" \
-  -d '{
+    },
     "targets": [
       { "tier": "SIMPLE",  "provider": "anthropic", "model": "claude-haiku-5-5",  "weight": 1 },
       { "tier": "MEDIUM",  "provider": "anthropic", "model": "claude-sonnet-5-5", "weight": 1 },
@@ -180,7 +227,7 @@ curl -X PUT http://localhost:8080/api/routing/model-routers/support/targets \
     ]
   }'
 
-# 3. Set its routing and turn it on
+# 2. Set its routing and turn it on
 curl -X PUT http://localhost:8080/api/routing/model-routers/support/routing \
   -H "Content-Type: application/json" \
   -d '{
@@ -197,25 +244,39 @@ curl -X PUT http://localhost:8080/api/routing/model-routers/support/routing \
   -d '{ "enabled": false }'
 ```
 
-- **Create.** An omitted `id` is generated. IDs use letters, digits, `-`, and `_`, up to 64 characters, and `defaults` is reserved. Names are unique, up to 255 characters. All three `keywords` lists are required, even for a decision-model or LLM router; start from the ones `GET .../defaults` returns. Targets are ignored on create: set them with `PUT .../targets`.
-- **Update.** A body without classifier settings changes only the name and description. A body with any classifier setting replaces the whole configuration, as the Complexity Router's update did. Targets and routing are never changed by this endpoint.
-- **Targets.** `targets` is required. Send `[]` to clear them.
-- **Routing.** Only the fields you send change, so turning a router on or off keeps its scope, condition, and priority. A priority already taken in the scope returns `409`; a scope entity that does not exist returns `400`.
-- **Classifier settings** are the same as the Complexity Router's; see the [settings reference](#classifier-settings-reference).
+- **Create.** An omitted `id` is generated; an `id` is any text of up to 255 characters, and `defaults` is reserved. A name another router in the same scope has is refused with `409`. An omitted `mode` makes a classifier router, which needs all three `keywords` lists (start from the ones `GET .../defaults` returns); a conditional router needs none. The targets and routing in the body are saved with the router. Without routing, the router is global and after every other global router; without a priority, it goes after every router in its scope. A conditional router is on unless its routing sets `enabled` to `false`; a classifier router is off unless its routing turns it on.
+- **Update.** Changes the name and description. For a classifier router, a body with any classifier setting replaces its whole classifier configuration. This endpoint never changes targets or routing.
+- **Targets.** `targets` is required and replaces the router's targets. Send `[]` to clear them.
+- **Routing.** Only the fields you send change, so turning a router on or off keeps its scope, condition, and priority. A priority another router in the scope holds returns `409`; a condition that does not compile, or a scope entity that does not exist, returns `400`.
+- **A router's type** is set when it is created and cannot change.
 
 </Tab>
 
 <Tab title="config.json">
 
-Declare routers in the top-level `model_routers` list. Each entry has an `id`, a unique `name`, an optional `description`, the [classifier settings](#classifier-settings-reference), `targets`, and `routing`:
+Declare routers in the top-level `model_routers` list. Each entry has an `id`, a `name`, an optional `description`, a `mode`, its `targets`, and its `routing`; a classifier router also has its [classifier settings](#classifier-settings-reference):
 
 ```json
 {
   "model_routers": [
     {
+      "id": "premium-fast-track",
+      "name": "Premium fast track",
+      "mode": "conditional",
+      "targets": [
+        { "provider": "openai", "model": "gpt-5", "weight": 1, "fallbacks": ["azure/gpt-5"] }
+      ],
+      "routing": {
+        "scope": "global",
+        "cel_expression": "headers[\"x-tier\"] == \"premium\"",
+        "priority": 10
+      }
+    },
+    {
       "id": "support",
       "name": "Support",
       "description": "Classifies support traffic",
+      "mode": "classifier",
       "classifier": "decision",
       "decision": {
         "provider": "typesafe",
@@ -252,12 +313,18 @@ Declare routers in the top-level `model_routers` list. Each entry has an `id`, a
 }
 ```
 
-- **`targets`**: leave it out to keep the targets set in the dashboard; an empty list clears them. Pin a target's key with `key_id`. Fallbacks can pin a key by name with `provider_key_name`, as in routing rules; targets cannot.
-- **`routing`**: leave it out to keep the routing set in the dashboard. A new router without it starts off, global, after the other global routers. In `config.json`, `scope` is `global`, `team`, `customer`, or `virtual_key`.
+- **`mode`**: `conditional` or `classifier` (the default). A router's type cannot change: an entry whose `mode` differs from the stored router's is skipped with a warning.
+- **`targets`**: leave it out to keep the targets set in the dashboard; an empty list clears them. Pin a key with `key_id`, or by name with `provider_key_name`, on a target or a fallback.
+- **`routing`**: leave it out to keep the routing set in the dashboard. Left out, `enabled` is on for a conditional router and off for a classifier router. In `config.json`, `scope` is `global`, `team`, `customer`, or `virtual_key`.
 - **A scope that does not exist yet.** A router whose `scope_id` names no existing team, customer, or virtual key is skipped whole at load with a warning: a stored router keeps its last version, and a new one is not created. It is applied on a later start once the entity exists.
+- **Two routers on one priority in a scope.** The first one keeps it; the other is skipped with a warning, and a stored version of it is kept.
 - **Split mode** (the default) applies only the parts of a router whose `config.json` entry changed since the last start, merged into what is stored, so dashboard edits to the rest survive a restart. Phrase lists merge with the stored ones; the `decision` and `semantic` blocks are replaced as a whole when they change.
-- **`"source_of_truth": "config.json"`** writes each router as the file declares it, and deletes stored routers that a declared `model_routers` list does not name. In Helm this is `bifrost.sourceOfTruth`.
+- **`"source_of_truth": "config.json"`** writes each router as the file declares it, and deletes stored routers that a declared `model_routers` list does not name, except a router the v3.0.0 upgrade made from routing rules that the file has never declared. In Helm this is `bifrost.sourceOfTruth`.
 - Each router is applied on its own, so one bad entry is logged and skipped without holding back the others. A gateway without a config store logs a warning and skips `model_routers`.
+
+<Note>
+`governance.routing_rules`, `governance.complexity_analyzer_config`, and `tier_boundaries` on a router were removed in v3.0.0. Startup fails if `governance.routing_rules` is non-empty, or if `governance.complexity_analyzer_config` or a router's `tier_boundaries` is non-null. See [Migrating to v3.0.0](/migration-guides/v3.0.0).
+</Note>
 
 </Tab>
 
@@ -268,9 +335,21 @@ The chart renders `bifrost.modelRouters` as the top-level `model_routers` list i
 ```yaml
 bifrost:
   modelRouters:
+    - id: "premium-fast-track"
+      name: "Premium fast track"
+      mode: conditional
+      targets:                                   # weights across the targets sum to 1
+        - provider: "openai"
+          model: "gpt-5"
+          weight: 1
+          fallbacks: ["azure/gpt-5"]
+      routing:
+        scope: "global"
+        cel_expression: "headers[\"x-tier\"] == \"premium\""
+        priority: 10
     - id: "support"
       name: "Support"
-      description: "Classifies support traffic"
+      mode: classifier
       classifier: decision
       decision:
         provider: typesafe
@@ -284,10 +363,6 @@ bifrost:
           provider: "anthropic"
           model: "claude-haiku-5-5"
           weight: 1
-        - tier: MEDIUM
-          provider: "anthropic"
-          model: "claude-sonnet-5-5"
-          weight: 1
         - tier: COMPLEX
           provider: "anthropic"
           model: "claude-opus-5-5"
@@ -299,58 +374,427 @@ bifrost:
         scope_id: "team-support"                 # the team's ID, not its name
         cel_expression: "headers[\"x-app\"] == \"support\""
         priority: 0
+        empty_target: next_router                # Medium has no model: try the next router
 ```
 
-See [Model Routers in the Helm guide](/deployment-guides/helm/governance#model-routers) for the full field list.
+The chart refuses `bifrost.governance.routingRules`, `bifrost.governance.complexityAnalyzerConfig`, and `tier_boundaries` on a router, which v3.0.0 removed. See [Model Routers in the Helm guide](/deployment-guides/helm/governance#model-routers) for the full field list.
 
 </Tab>
 
 </Tabs>
 
-### Models (targets)
+---
 
-A router's targets set the model each tier gets. Each target has:
+## Targets
+
+A router's targets are where it sends requests. A conditional router picks one of its targets by weight; a classifier router picks one of the targets of the request's tier.
 
 | Field | Description |
 |---|---|
-| `tier` | `SIMPLE`, `MEDIUM`, or `COMPLEX` |
+| `tier` | `SIMPLE`, `MEDIUM`, or `COMPLEX`. Required on a classifier router's targets; a conditional router's targets have none |
 | `provider` | Provider to send the request to. Omit to keep the request's provider |
 | `model` | Model to send the request to. Omit to keep the request's model |
 | `key_id` | Optional ID of a provider key to pin. Requires `provider` |
-| `weight` | Share of the tier's requests, greater than `0`. The weights in a tier must add up to `1` |
-| `fallbacks` | Optional fallback chain used when this target is chosen, as strings (`"openai/gpt-4o"`, or `"openai/"` for the model the router received) or objects that can pin a key |
+| `provider_key_name` | `config.json` and Helm only: the key's name, resolved to its ID when the file loads. Requires `provider`; not together with `key_id` |
+| `weight` | Share of requests, greater than `0`. A conditional router's weights, and the weights within a tier, must add up to `1` |
+| `fallbacks` | Optional fallback chain used when this target is chosen, as strings (`"openai/gpt-5"`, or `"openai/"` for the model the router received) or objects that can pin a key |
+| `ttft_timeout_ms` | Optional [first-token cutoff](#first-token-cutoff) for streaming requests, from `1` to `300000` |
 
-A target must set a provider, a model, or both, and a tier cannot list the same provider, model, and key twice. A tier with no targets keeps the request's model.
+A target can set a provider, a model, both, or neither (to keep the request as it is). A conditional router, or a tier, cannot list the same provider, model, and key twice.
 
-### Routing
+**Weights.** Each request is sent to one target, picked at random in proportion to the weights. Two targets weighted `0.7` and `0.3` get about 70% and 30% of the requests.
+
+**Fallbacks.** A target's fallbacks replace the fallback chain the caller sent; a target without fallbacks keeps the caller's. The chain flows into [load balancing](#routers-governance-and-load-balancing): each fallback is tried in order, with its provider's keys. A fallback can pin its own key, which skips key selection for that attempt:
+
+```json
+{
+  "provider": "openai",
+  "model": "gpt-5",
+  "weight": 1,
+  "fallbacks": [
+    "azure/gpt-5",
+    { "provider": "vertex", "model": "gemini-2.5-pro", "key_id": "8f3c1d2e-..." }
+  ]
+}
+```
+
+Each attempt is pinned independently, so an unpinned fallback later in the chain still load balances normally. If a pinned key is not in that provider's pool, the attempt is skipped and the chain moves to the next entry. A fallback naming a provider that is no longer configured (deleted after the router was saved, for example) is skipped with a warning in the routing decision log.
+
+**Key pins.** A target's `key_id` outranks the caller's own key pins: when a target pins the key, `x-bf-api-key-id` and `x-bf-api-key` do not apply to the primary attempt. Without a target `key_id`, the caller's pin applies only to the first provider, its retries included: the router's target, or the provider [session affinity](/providers/session-affinity) moved the request to, and that attempt fails key selection when its provider does not hold the key. A caller's [direct key](/providers/request-options#direct-api-key) outranks both, since it bypasses the key pool. Fallbacks run on their configured keys, their own pins included.
+
+A pin stays with its provider when [session affinity](/providers/session-affinity) reorders the chain. A session that moves the primary to another provider carries the target's pin onto that provider's fallback entry, and a fallback the session promotes brings its own pin to the primary attempt.
+
+---
+
+## Routing
 
 A router's routing decides which requests it takes.
 
 | Field | Description |
 |---|---|
-| `enabled` | Whether the router takes requests. A new router starts off |
+| `enabled` | Whether the router takes requests |
 | `scope` | `global`, `team`, `customer`, `virtual_key`, or `user`. A `user` scope can be set through the API, or in the Enterprise dashboard; not in `config.json` |
 | `scope_id` | The team, customer, virtual key, or user ID. Required unless the scope is `global`. A team, customer, or virtual key must exist |
-| `cel_expression` | Optional CEL condition. Empty takes every request in the scope |
-| `priority` | Order within the scope, lower first. `0` or higher; the dashboard accepts `0` to `1000`. Unique among the routers in the same scope, and separate from routing rule priorities |
+| `cel_expression` | Optional [CEL condition](/features/router-conditions). Empty takes every request in the scope |
+| `priority` | Order within the scope, lower first. `0` or higher; unique among the routers in the same scope |
+| `chain` | Evaluate the routers again on this router's choice. See [Chaining](#chaining). Default `false` |
+| `empty_target` | Classifier routers only: `original_model` (the default) keeps the request's model when the router produces no tier or the tier has no target; `next_router` passes the request on |
 
-A router created without routing starts off, global, at the priority after the last global router.
+### Conditions
 
-#### Conditions
-
-A condition uses the same CEL variables as [routing rules](/providers/routing-rules): `model`, `provider`, `request_type`, `headers`, `params`, `virtual_key_id`, `virtual_key_name`, `user_id`, `team_id`, `team_name`, `customer_id`, `customer_name`, `budget_used`, `tokens_used`, and `request`. They describe the request as the routing rules left it. A missing header or parameter makes the condition false.
-
-It cannot use `complexity_tier`: the router decides the tier only after it takes the request. A condition that does not compile, or that uses `complexity_tier`, is refused when you save it.
+A condition is a CEL expression over the request as it reaches the router: its `model` and `provider`, `request_type`, `headers` and `params`, the virtual key, user, team, and customer, and the budget and rate-limit usage of its provider and model. A missing header or parameter can cause an evaluation error, but a true branch of `||` still matches.
 
 ```cel
-headers["x-app"] == "support"                       // One application
+headers["x-tier"] == "premium"                      // One customer tier
 request_type == "chat_completion"                   // Chat only, not streaming
-team_name == "research" && budget_used < 80         // A team, while it has budget left
+team_name == "research" && budget_used < 80.0         // A team, while it has budget left
 ```
 
-### Classifier settings reference
+A condition cannot use `complexity_tier`: a classifier router decides the tier only after it takes the request. A condition that does not compile, or that uses `complexity_tier`, is refused when you save it. See [Router conditions](/features/router-conditions) for every variable, operator, and example.
 
-These settings are the same for routers and for the deprecated Complexity Router's `complexity_analyzer_config`.
+### Priority and ordering
+
+Routers within the same scope are tried in **ascending priority order**:
+
+```
+Priority 0 → Priority 5 → Priority 10 → Priority 100 (first match wins)
+```
+
+Two routers in the same scope cannot share a priority: creating a router, or moving one, onto a priority another router in its scope holds returns `409 Conflict`. Routers in different scopes, or for different virtual keys, teams, or customers, can use the same number.
+
+**Best practice:** use priority 0–10 for critical routers and 100+ for catch-alls, and leave gaps (0, 10, 20) so you can insert a router later.
+
+**Performance.** A router's condition is compiled once, when it is saved, and kept with its routing, so a request evaluates the compiled program (microseconds). A router that is off is not evaluated at all, and a gateway with no enabled router skips the routing step on one counter read.
+
+---
+
+## Chaining
+
+A router with `chain: true` (**Chain Router** in the dashboard) does not end the evaluation when it picks a target. Its choice becomes the request's provider and model, and the routers are evaluated again, from the top of the scope chain.
+
+### How chaining works
+
+```
+Request arrives (provider=openai, model=gpt-4)
+    ↓
+Router A matches (chain: true) → resolves model to gpt-4.1
+    ↓
+Evaluate the routers again with (provider=openai, model=gpt-4.1)
+    ↓
+Router B matches (chain: false) → resolves provider to azure
+    ↓
+Final decision: azure / gpt-4.1
+```
+
+### Termination conditions
+
+The chain stops when any of the following occurs:
+
+| Condition | Description |
+|---|---|
+| **No match** | No router takes the request on this pass |
+| **Terminal router** | The router that takes it has `chain: false` (the default) |
+| **Fired once** | A chained router fires once per request, so it cannot take the request again and loop |
+| **Max depth** | The routers have been evaluated `client.routing_chain_max_depth` times in all, the first pass included (default `10`) |
+
+### Decision accumulation
+
+| Field | Strategy |
+|---|---|
+| Provider and model | Each chained router's choice is what the next pass evaluates; the last router that picked a target decides |
+| API key, fallbacks, first-token cutoff | Those of the last router that picked a target |
+
+A router that keeps the request after a chained router changes nothing: the request goes on with the chained router's choice, and is recorded under that router. Every pass is recorded in the [routing decision log](#observability).
+
+### Configuration example
+
+```json
+{
+  "model_routers": [
+    {
+      "id": "normalize-alias",
+      "name": "Normalize gpt-4 alias",
+      "mode": "conditional",
+      "targets": [{ "model": "gpt-4.1", "weight": 1 }],
+      "routing": { "scope": "global", "cel_expression": "model == \"gpt-4\"", "priority": 0, "chain": true }
+    },
+    {
+      "id": "route-gpt-4-1",
+      "name": "Route gpt-4.1 to Azure",
+      "mode": "conditional",
+      "targets": [{ "provider": "azure", "model": "gpt-4.1", "weight": 1 }],
+      "routing": { "scope": "global", "cel_expression": "model == \"gpt-4.1\"", "priority": 1 }
+    }
+  ]
+}
+```
+
+**Result:** a request for `gpt-4` is renamed to `gpt-4.1` by the first router (the chain continues), then sent to Azure by the second (the chain stops).
+
+A chained router can also hand a request to a classifier router: for example, a conditional router that picks a model family for a team, chained into a classifier router that picks the tier's model in that family. The classifier router sees the model the chained router chose.
+
+### Use cases
+
+- **Model alias normalization**: rewrite short aliases to canonical model names before routing.
+- **Tiered policy application**: apply a team-level override first, then a global key-pinning router.
+- **Feature flag injection**: a chained router sets the target to an experimental model; a later router sends that model to the right provider.
+- **Budget-aware escalation**: a chained router downgrades the model when the budget is high; the next router routes the downgraded model.
+
+### Best practices
+
+- Keep chains short (2–3 steps); long chains are harder to reason about.
+- Make the last router of every intended chain terminal (`chain: false`).
+- Treat the depth limit as a safety net, not a way to end a chain; if you rely on it, your routers likely have a gap.
+- Name chained routers for their role: "Normalize X", "Enrich context", and so on.
+
+---
+
+## First-token cutoff
+
+A provider can accept a streaming request and then stall before it sends any output. Set `ttft_timeout_ms` on a target to cap that wait (**Time to first token cutoff (ms)** in the dashboard, which sets it on every target). When the target is chosen for a streaming request, each attempt that still has a fallback after it gets this deadline. If an attempt has not produced its first token in time, Bifrost closes its connection and moves to the next fallback. The client never sees the slow attempt: nothing is streamed to it until the first token arrives.
+
+```json
+{
+  "model_routers": [
+    {
+      "id": "fast-gpt",
+      "name": "Fast GPT",
+      "mode": "conditional",
+      "targets": [
+        {
+          "provider": "openai",
+          "model": "gpt-5",
+          "weight": 1,
+          "fallbacks": ["azure/gpt-5", "bedrock/openai.gpt-oss-120b-1:0"],
+          "ttft_timeout_ms": 1500
+        }
+      ],
+      "routing": { "scope": "global", "cel_expression": "model == \"gpt-5\"", "priority": 0 }
+    }
+  ]
+}
+```
+
+How the cutoff behaves:
+
+- **Streaming only.** Non-streaming requests ignore it.
+- **The last attempt is never cut off.** In the example, OpenAI and Azure each get 1.5 s. Bedrock, the last fallback, runs under the normal timeouts, so a slow last provider still gets its full request timeout. A target without fallbacks (and a request that brings none) is never cut off.
+- **No retry on the same provider.** A cutoff goes straight to the next fallback. It does not use the provider's `max_retries`, because retrying a slow provider adds more latency.
+- **What counts as the first token.** Real output: text, reasoning, tool call arguments, audio or image data, a finish reason, or usage. Startup events such as `response.created` or an empty assistant role delta do not count. The deadline covers the whole wait, from sending the request to the first token, including the wait for response headers.
+- **Chaining.** The cutoff comes from the last router that picked a target, together with that target's fallbacks.
+- **Range.** 1 to 300000 ms. Omit it to turn it off.
+
+A cutoff is recorded in the routing decision log as `TTFT timeout: <provider>/<model> produced no first token within <duration>`, and in the key attempt trail as `ttft_timeout`.
+
+<Note>
+The provider may still bill the prompt tokens of an attempt that was cut off, because it already received the request.
+</Note>
+
+---
+
+## Routers, governance, and load balancing
+
+Routers run **before** the virtual key's weighted provider selection and can override it.
+
+**If a router takes the request:**
+
+```
+1. Routers → the first router whose routing matches (first match wins)
+2. The router picks a target (by weight, or by the request's tier)
+3. provider/model/key_id/fallbacks are overridden from the target
+4. Virtual key weighted provider selection → skipped when the target sets a provider
+5. Load balancing → picks the best key (unless the target pinned one)
+```
+
+**If no router takes the request:**
+
+```
+1. Routers → no routing matches
+2. Governance routing → provider/model selection (weighted random)
+3. Load balancing → picks the best key
+```
+
+**Example:**
+
+- The virtual key is configured with 70% Azure, 30% OpenAI.
+- A conditional router has the condition `budget_used > 85.0` and a Groq target.
+- A request arrives with `budget_used` at 90%.
+- **Result:** the router sends it to Groq, and the virtual key's weights are **not used**. Groq must still be allowed by the virtual key: governance checks every attempt and refuses a provider the virtual key does not allow with `403`.
+
+### Load balancing
+
+Routers determine the provider before adaptive load balancing runs:
+
+```
+1. Routers → determine the provider (if a router took the request)
+   OR
+2. Governance → selects the provider (if none did)
+   ↓
+3. Load balancing level 1 (Enterprise) → keeps the chosen provider as primary; appends healthy fallbacks only with the append-fallbacks-to-pinned toggle on, and moves a provider failing for the model only with the re-route toggle on (both off by default)
+4. Load balancing level 2 → key selection (performance-based within the selected provider)
+```
+
+Level 2 (key selection) always runs, whether a router or governance chose the provider, so you get key-level optimization in every case.
+
+---
+
+## Conditional routers
+
+A conditional router is the direct replacement for a routing rule. Its condition decides which requests it takes, and it sends each one to one of its targets, picked by weight. Use it for:
+
+- Routing based on request headers or parameters
+- Capacity-based routing: move traffic when a budget or rate limit runs high
+- Organization-based routing: different targets for different virtual keys, teams, or customers
+- A/B tests and canary deployments
+- Model aliases that resolve to a real provider and model
+
+<Frame>
+  <img src="/media/routers/ui-router-conditional.png" alt="Overview of a chained conditional router: its requests split by the model that served them, the cost of routed requests, one Anthropic target, one fallback with a 70 ms first-token cutoff, and its condition, scope and priority" />
+</Frame>
+
+### Use case 1: tier-based routing
+
+Send premium traffic to a faster model, with a fallback:
+
+```json
+{
+  "id": "premium-fast-track",
+  "name": "Premium tier fast track",
+  "mode": "conditional",
+  "targets": [{ "provider": "openai", "model": "gpt-5", "weight": 1, "fallbacks": ["azure/gpt-5"] }],
+  "routing": { "scope": "global", "cel_expression": "headers[\"x-tier\"] == \"premium\"", "priority": 10 }
+}
+```
+
+### Use case 2: capacity-based failover
+
+Move to a cheaper provider when the budget is nearly spent:
+
+```json
+{
+  "id": "budget-exhaustion-fallback",
+  "name": "Budget exhaustion fallback",
+  "mode": "conditional",
+  "targets": [{ "provider": "groq", "model": "llama-3.3-70b-versatile", "weight": 1 }],
+  "routing": { "scope": "global", "cel_expression": "budget_used > 90.0", "priority": 5 }
+}
+```
+
+### Use case 3: team-specific routing
+
+Send a team's requests to its preferred provider:
+
+```json
+{
+  "id": "ml-team-anthropic",
+  "name": "ML team Anthropic preference",
+  "mode": "conditional",
+  "targets": [{ "provider": "anthropic", "model": "claude-opus-5-5", "weight": 1, "fallbacks": ["openai/gpt-5"] }],
+  "routing": { "scope": "team", "scope_id": "team-ml-research-uuid", "priority": 0 }
+}
+```
+
+A team-scoped router needs no condition: its scope already limits it to the team's requests.
+
+### Use case 4: multi-condition routing
+
+Combine several criteria:
+
+```json
+{
+  "id": "production-premium",
+  "name": "Production premium route",
+  "mode": "conditional",
+  "targets": [{ "provider": "openai", "model": "gpt-5", "weight": 1, "fallbacks": ["azure/gpt-5"] }],
+  "routing": {
+    "scope": "global",
+    "cel_expression": "headers[\"x-environment\"] == \"production\" && headers[\"x-priority\"] == \"high\" && tokens_used < 75.0",
+    "priority": 5
+  }
+}
+```
+
+### Use case 5: probabilistic A/B testing
+
+Split traffic across providers or models by weight, for a canary deployment or to compare cost:
+
+```json
+{
+  "id": "split-openai-groq",
+  "name": "Split traffic OpenAI vs Groq",
+  "mode": "conditional",
+  "targets": [
+    { "provider": "openai", "model": "gpt-5", "weight": 0.7 },
+    { "provider": "groq", "model": "llama-3.3-70b-versatile", "weight": 0.3 }
+  ],
+  "routing": { "scope": "global", "priority": 15 }
+}
+```
+
+Each request this router takes has a 70% chance of going to OpenAI and a 30% chance of going to Groq. Weights must sum to 1.
+
+### Use case 6: regional routing
+
+Route requests marked `eu` to an Azure deployment configured in the EU. This selects a primary deployment only. The target has no fallbacks, so Bifrost keeps the caller's fallback chain. For EU residency, restrict caller fallbacks to EU deployments or set an EU-only fallback chain on the target. Any load balancer that can reroute requests or append fallbacks must also use only EU deployments.
+
+```json
+{
+  "id": "eu-primary",
+  "name": "EU primary",
+  "mode": "conditional",
+  "targets": [{ "provider": "azure", "model": "gpt-5", "weight": 1 }],
+  "routing": { "scope": "global", "cel_expression": "headers[\"x-region\"] == \"eu\"", "priority": 0 }
+}
+```
+
+### Use case 7: model aliases
+
+Let clients ask for a stable name and resolve it to a real model, so you can change the model without changing the clients:
+
+```json
+{
+  "id": "alias-sonnet-model",
+  "name": "sonnet-model alias",
+  "mode": "conditional",
+  "targets": [{ "provider": "anthropic", "model": "claude-sonnet-5-5", "weight": 1 }],
+  "routing": { "scope": "global", "cel_expression": "model == \"sonnet-model\"", "priority": 0 }
+}
+```
+
+See [Aliasing models](/providers/aliasing-models) for other ways to alias a model.
+
+### Use case 8: logical alias for decision models
+
+Give decision clients one stable name, such as `judge`, and choose the decision model and its fallbacks on the server. Clients send `"model": "judge"` to `/v1/decisions`; the router rewrites it to the target and installs the fallbacks in order:
+
+```json
+{
+  "id": "judge-alias",
+  "name": "Judge alias",
+  "mode": "conditional",
+  "targets": [{ "provider": "openai", "model": "gpt-6-luna", "weight": 1, "fallbacks": ["cloudflare/clef-flash", "azure/Microsoft-Decision-1"] }],
+  "routing": { "scope": "global", "cel_expression": "request_type == \"decisions\" && model == \"judge\"", "priority": 0 }
+}
+```
+
+- `request_type == "decisions"` keeps the alias to decision requests, so a chat request for `judge` is not rewritten.
+- To give one virtual key its own judge, create the same router with `"scope": "virtual_key"` and `"scope_id"` set to the virtual key's ID. Virtual key routers are evaluated before global ones, so that key gets its own target while every other caller keeps the global router.
+- Give every target and fallback as `provider/model`. A bare model ID that no router rewrites is resolved by the model catalog, which picks a provider that lists the model, not necessarily one that serves it on a decisions endpoint.
+- Check each target and fallback with [`POST /api/providers/{provider}/decisions/probe`](/quickstart/gateway/decisions#testing-a-route) before pointing clients at the alias.
+
+---
+
+## Classifier routers
+
+A classifier router sends a request to a model that fits how hard the request is. It classifies each request it takes as **Simple**, **Medium**, or **Complex** with its classifier, then sends it to a target of that tier. It replaces the Complexity Router and the routing rules that read `complexity_tier`.
+
+- **Classifier**: a [decision model](#decision-model-classifier), [semantic reference phrases](#semantic-classifier), or an [LLM classifier](#llm-classifier). Each router classifies a request at most once, and routers with the same classifier settings share one classification of a request.
+- **Targets per tier**: a tier can split traffic across several weighted models, each with its own API key and fallbacks.
+- **When a tier has no model**: a tier without a target, or a request the router cannot classify, keeps the request's model (`empty_target: original_model`, the default) or tries the next router (`next_router`). Use `next_router` for a router that only handles some tiers, such as one with only a Complex target, so other routers can take the rest.
+
+For example, a support router can use a decision model and cheap models for the Simple and Medium tiers, while a router for your engineering team uses semantic phrases written from real coding prompts and a frontier model for Complex.
+
+### Classifier settings reference
 
 | Field | Type | Default | Description |
 |---|---|---|---|
@@ -621,13 +1065,15 @@ A router does **not** classify:
 - Image generation, embeddings, rerank, OCR, audio/speech/transcription, video, or count-tokens requests
 - Chat or Responses requests where user content mixes text with image, file, or audio blocks
 - Requests that contain only system or developer text and no user text
-- Requests in large payload mode, whose body streams to the provider without being parsed. Routers are skipped for them entirely; routing rules still apply.
+- Requests in large payload mode, whose body streams to the provider without being parsed. A classifier router decides them only from a tier the session already remembers, and otherwise passes them on to the next router. Conditional routers take them as usual.
 
-A router can still take such a request; it keeps its model because there is no tier.
+A classifier router can still take such a request; with no tier, it keeps the request's model or tries the next router, as its routing says.
 
 ---
 
 ## Test a router
+
+<Note>Classifier routers only.</Note>
 
 `POST /api/routing/model-routers/{router_id}/classify` classifies up to 100 statements with the router as it is served now, and returns the tier each one gets. Use it to check a router's phrases, guidance, `min_similarity`, or decision model against a labelled set before live traffic depends on it. It works on a router that is off.
 
@@ -725,7 +1171,7 @@ Suggestions are part of the router's classifier settings, so send the `suggestio
 
 ```bash
 curl -s http://localhost:8080/api/routing/model-routers/support \
-  | jq '{classifier, semantic, decision, llm, session, keywords, tier_boundaries}
+  | jq '{classifier, semantic, decision, llm, session, keywords}
       | with_entries(select(.value != null))
       | .suggestions = {
           enabled: true, sample_rate: 0.1, lookback_days: 7,
@@ -925,34 +1371,40 @@ Every saved router keeps its classifier built while it is off, so status and [te
 
 ## Observability
 
-A request a router takes records the router and the tier in its log:
+A request a router takes records the router in its log, and a classifier router also records the tier:
 
 | Field | Values | Meaning |
 |---|---|---|
 | `model_router_id` | Router ID | The router that took the request |
 | `model_router_name` | Router name | Its name when the request ran |
-| `complexity_tier` | `SIMPLE`, `MEDIUM`, `COMPLEX` | The tier the request was classified into |
-| `complexity_mechanism` | `semantic`, `decision`, `llm`, `session`, `skipped` | How the tier was produced: a phrase match, the decision model, the LLM classifier, a reused session tier, or no tier at all (`skipped`) |
-| `complexity_score` | Backend-specific number | Similarity of the matched reference phrase. Set only for `semantic` |
+| `routing_engines_used` | Includes `model-router` | A router took the request |
+| `complexity_tier` | `SIMPLE`, `MEDIUM`, `COMPLEX` | Classifier routers: the tier the request was classified into |
+| `complexity_mechanism` | `semantic`, `decision`, `llm`, `session`, `skipped` | Classifier routers: how the tier was produced: a phrase match, the decision model, the LLM classifier, a reused session tier, or no tier at all (`skipped`) |
+| `complexity_score` | Backend-specific number | Classifier routers: similarity of the matched reference phrase. Set only for `semantic` |
 
-In the log explorer, filter by **Routers**, tier, and mechanism; a log's detail shows the router that took it. **View logs** on a router's page and **View requests** on its Overview open this filter. The logs API takes the same filters:
+In the log explorer, filter by **Routers**, tier, and mechanism; a log's detail shows the router that took it, and its **Routing** tab lists every router that was evaluated with whether it matched. **View logs** on a router opens this filter. The logs API takes the same filters:
 
 ```bash
 curl "http://localhost:8080/api/logs?model_router_ids=support&complexity_tiers=COMPLEX"
 ```
 
+Log filters still accept pre-v3.0.0 links with `routing_rule_ids`. Bifrost uses the original rule IDs to find historical logs even when several rules share a router. For router API calls, use the [migrated router ID](/migration-guides/v3.0.0#update-api-clients).
+
 The routing decision log shows each step:
 
 ```text
+Evaluating model routers for model=gpt-4o, provider=openai, requestType=chat_completion
+Scope chain: [virtual_key(vk-123) team(team-456) global]
+Model router 'Premium tier fast track' [headers["x-tier"] == "premium"] → matched, selected target (weight=1.00): provider=openai, model=gpt-5, fallbacks=[azure/gpt-5]
 Model router 'Support' tier=COMPLEX → provider=anthropic, model=claude-opus-5-5
 Model router 'Support' has no model for tier=MEDIUM; keeping provider=openai, model=gpt-4o
-Model router 'Support' produced no tier; keeping provider=openai, model=gpt-4o
+Model router 'Support' produced no tier; trying the next router
 Decision model complexity: tier=MEDIUM confidence=0.90 model=typesafe/jev-latest
 Semantic complexity: tier=MEDIUM similarity=0.62 matched="produce a customer-facing incident summary from an already established cause and remediation."
 LLM complexity: tier=COMPLEX model=openai/gpt-4o-mini
 ```
 
-When no router takes a request, the log says nothing about routers. To find out why, check the router is on, then its scope and condition against the request.
+When no router takes a request, the log lists the routers it evaluated. A condition that reads a header or parameter the request did not send says which one.
 
 **Telemetry.** Spans carry `bifrost.complexity_tier`, `bifrost.complexity_mechanism`, and `bifrost.complexity_score`. Semantic embedding cost is in `bifrost_routing_embedding_requests_total` and `bifrost_routing_embedding_cost_total`, and LLM classifier cost in `bifrost_routing_llm_requests_total` and `bifrost_routing_llm_cost_total`. Decision-model usage goes into the request's routing cost and budgets. See [Telemetry](/features/telemetry) and [Prometheus](/features/observability/prometheus).
 
@@ -966,171 +1418,78 @@ When no router takes a request, the log says nothing about routers. To find out 
 Enterprise only.
 </Note>
 
-- **RBAC.** Routers have their own **Routers** resource, separate from **Governance** (which keeps the Complexity Router) and **RoutingRules**. **View** reads routers, **Create** adds, resets, retries warmup, and runs [classify](#test-a-router), **Update** edits them, and **Delete** removes them. See [Role-Based Access Control](/enterprise/rbac).
+- **RBAC.** Routers have their own **Routers** resource. **View** reads routers, **Create** adds them, resets a classifier router's phrases, retries warmup, and runs [classify](#test-a-router), **Update** edits them, and **Delete** removes them. The **RoutingRules** resource was removed in v3.0.0; the upgrade gave each role the same Routers permissions it had on RoutingRules. See [Role-Based Access Control](/enterprise/rbac).
 - **Data access control.** A user sees the routers whose routing falls inside their data scope; any other router reads as not found (`404`). See [Data Access Control](/enterprise/data-access-control).
 
 ---
 
-## Moving from the Complexity Router
+## Best practices
 
-The Complexity Router, the `complexity_tier` routing-rule variable, `governance.complexity_analyzer_config`, the Helm `complexityAnalyzerConfig` value, and the `/api/routing/complexity-analyzer-*` endpoints are deprecated and will be replaced by Routers in **Bifrost v3.0.0**.
+<AccordionGroup>
+  <Accordion title="Router naming">
+    ✅ **Good names:**
+    - "Premium tier fast track"
+    - "Budget exhaustion fallback"
+    - "ML team Anthropic route"
+    - "Support complexity ladder"
 
-Your current setup keeps working, and v3.0.0 will include a migration that moves it to routers, so nothing has to move right away. We still recommend moving existing setups now, and using Routers for new ones, to get what routers add today: a router for each use case, each tier sent to its own model without routing rules, and per-router traffic. The rest of this section shows how to move by hand.
+    ❌ **Bad names:**
+    - "Router 1"
+    - "Fix"
+    - "Temp"
+  </Accordion>
 
-### What happens until then
-
-- **Nothing breaks.** The Complexity Router and your `complexity_tier` rules keep working as they do today.
-- **Routers start empty.** A new router starts from the built-in defaults, not from your Complexity Router settings.
-- **Routers do not feed `complexity_tier`.** Your rules keep reading it from the Complexity Router.
-- **Running both classifies twice.** A request that matches a `complexity_tier` rule is classified by the Complexity Router while the rules run, and again by the router that then takes it. That adds latency and, for a decision model, a second billed call. The router's **Routing** tab warns about these rules.
-
-### What maps to what
-
-| Complexity Router | Router |
-|---|---|
-| **Models > Complexity Router** settings: classifier, tier guidance, phrases, embedding, fallback, LLM prompt, session-aware routing | A router's **Configuration** tab (same settings) |
-| `governance.complexity_analyzer_config` in `config.json` | An entry in the top-level `model_routers` list, plus `id` and `name` |
-| Helm `bifrost.governance.complexityAnalyzerConfig` | Helm `bifrost.modelRouters` |
-| `/api/routing/complexity-analyzer-config` and `-status` | `/api/routing/model-routers/{router_id}` and `.../status` |
-| A rule's `complexity_tier == "X"` and its targets | The router's model for tier X (**Models** tab or `targets`) |
-| `complexity_tier in ["MEDIUM", "COMPLEX"]` | The same model on both tiers |
-| A rule's other conditions (headers, team, request type) | The router's condition, without `complexity_tier` |
-| A rule's scope and scope ID | The router's scope and scope ID |
-| A rule's fallbacks | The fallbacks on each tier's target |
-| A rule's priority | The router's priority, in the routers' own priority space |
-| **Governance** permission (Enterprise) | **Routers** permission |
-
-### Steps
-
-<Steps>
-  <Step title="Find the rules to move">
-    In **Models > Routing Rules**, search for `complexity_tier`. Note each rule's tier, scope, other conditions, targets, and fallbacks. Rules with the same scope and conditions that differ only by tier become one router.
-  </Step>
-  <Step title="Note your Complexity Router settings">
-    Open **Models > Complexity Router**, or `GET /api/routing/complexity-analyzer-config`. Note anything you changed from the defaults: the classifier, tier guidance, reference phrases, embedding settings, fallback, LLM prompt, and session-aware routing.
-  </Step>
-  <Step title="Create a router">
-    In **Models > Routers**, select **New router**, choose the same classifier, and re-enter your changes on **Configuration**. To copy every setting at once, post the Complexity Router's configuration as a new router:
-
-    ```bash
-    curl -s http://localhost:8080/api/routing/complexity-analyzer-config \
-      | jq '. + {id: "general", name: "General"}' \
-      | curl -X POST http://localhost:8080/api/routing/model-routers \
-          -H "Content-Type: application/json" -d @-
+  <Accordion title="Condition safety">
+    ✅ **Safe patterns:**
+    ```cel
+    headers["x-tier"] == "premium"                   // Exact match
+    headers["x-region"] in ["us", "eu", "asia"]      // Membership
+    team_name.startsWith("prod-")                    // Prefix check
+    budget_used > 80.0                                 // Numeric comparison
     ```
-  </Step>
-  <Step title="Pick each tier's model">
-    On **Models**, give each tier the target its rule had, with the same key and fallbacks. A rule that matched several tiers becomes the same target on each of them.
-  </Step>
-  <Step title="Set the routing">
-    On **Routing**, set the rule's scope, and its condition without the `complexity_tier` part. A global rule with no other condition becomes a global router with an empty condition.
-  </Step>
-  <Step title="Test it">
-    Run a labelled sample through [classify](#test-a-router) and compare the tiers with what your rules produced. The router is still off, so live traffic is unaffected.
-  </Step>
-  <Step title="Switch over">
-    Turn the router on and turn off its `complexity_tier` rules in the same change window. While both are on, the rule changes the model first and the router then classifies the request again and replaces it.
-  </Step>
-  <Step title="Watch the router's traffic">
-    On the router's **Overview**, check the requests per tier, then **View requests** to read individual decisions. Once no enabled rule uses `complexity_tier`, the Complexity Router no longer classifies anything, and you can leave its settings as they are.
-  </Step>
-</Steps>
 
-### Example: a three-tier ladder
+    ❌ **Risky patterns:**
+    ```cel
+    headers["x-tier"].matches(".*premium.*")         // Complex regex
+    headers["x-config"].contains("json")             // Fragile
+    ```
+  </Accordion>
 
-Before, three routing rules read `complexity_tier`:
+  <Accordion title="Scope design">
+    ✅ **Good scope design:**
+    - Global routers for organization-wide policies
+    - Customer scope for compliance (EU, data residency)
+    - Team scope for team preferences
+    - Virtual key scope for specific integrations
 
-```json
-{
-  "governance": {
-    "complexity_analyzer_config": {
-      "classifier": "decision",
-      "decision": { "provider": "typesafe", "model": "jev-latest" },
-      "session": { "enabled": true },
-      "keywords": {
-        "simple_keywords": ["fix the grammar in this sentence."],
-        "medium_keywords": ["apply a standard method to this technical question."],
-        "complex_keywords": ["design a solution under several competing constraints."]
-      }
-    },
-    "routing_rules": [
-      {
-        "id": "complexity-simple",
-        "name": "Simple → Fast model",
-        "enabled": true,
-        "cel_expression": "complexity_tier == \"SIMPLE\"",
-        "targets": [{ "provider": "groq", "model": "llama-3.1-8b-instant", "weight": 1 }],
-        "scope": "global",
-        "priority": 0
-      },
-      {
-        "id": "complexity-medium",
-        "name": "Medium → Balanced model",
-        "enabled": true,
-        "cel_expression": "complexity_tier == \"MEDIUM\"",
-        "targets": [{ "provider": "openai", "model": "gpt-4o-mini", "weight": 1 }],
-        "scope": "global",
-        "priority": 1
-      },
-      {
-        "id": "complexity-complex",
-        "name": "Complex → Frontier model",
-        "enabled": true,
-        "cel_expression": "complexity_tier == \"COMPLEX\"",
-        "targets": [{ "provider": "anthropic", "model": "claude-opus-4-5", "weight": 1 }],
-        "scope": "global",
-        "priority": 2
-      }
-    ]
-  }
-}
-```
+    ❌ **Avoid:**
+    - Too many virtual key-level routers (hard to maintain)
+    - Routers in different scopes that contradict each other
+    - Routers that duplicate the virtual key's own provider weights
+  </Accordion>
 
-After, one router does the same, and the three rules and `complexity_analyzer_config` are removed from the file:
+  <Accordion title="Testing and validation">
+    ✅ **Before you turn a router on:**
+    1. Check the condition against the headers your clients actually send (header names are lowercase in conditions)
+    2. Check the targets' providers and models exist in your setup, and that your virtual keys allow them
+    3. Check the fallbacks name configured providers
+    4. Check the `scope_id` is the entity's ID, not its name
+    5. For a classifier router, run real requests through [classify](#test-a-router)
+    6. Send a test request and open its **Routing** tab in the logs: every router evaluated is listed with whether it matched
+  </Accordion>
 
-```json
-{
-  "model_routers": [
-    {
-      "id": "general",
-      "name": "General",
-      "classifier": "decision",
-      "decision": { "provider": "typesafe", "model": "jev-latest" },
-      "session": { "enabled": true },
-      "keywords": {
-        "simple_keywords": ["fix the grammar in this sentence."],
-        "medium_keywords": ["apply a standard method to this technical question."],
-        "complex_keywords": ["design a solution under several competing constraints."]
-      },
-      "targets": [
-        { "tier": "SIMPLE", "provider": "groq", "model": "llama-3.1-8b-instant", "weight": 1 },
-        { "tier": "MEDIUM", "provider": "openai", "model": "gpt-4o-mini", "weight": 1 },
-        { "tier": "COMPLEX", "provider": "anthropic", "model": "claude-opus-4-5", "weight": 1 }
-      ],
-      "routing": { "enabled": true, "scope": "global", "priority": 0 }
-    }
-  ]
-}
-```
+  <Accordion title="Monitoring">
+    ✅ **Track router usage:**
+    - The routers list and each router's **Overview** show its traffic over the period
+    - Filter the logs by router to read individual decisions
+    - Alert on unexpected provider selection patterns
+    - Review the priority order from time to time
 
-<Warning>
-Removing the rules from `config.json` does not delete them from the store. In the default split mode, stored rules the file no longer lists are kept, and with `"source_of_truth": "config.json"` a section the file leaves out is left alone too. Turn the three rules off or delete them in **Models > Routing Rules** (or with `DELETE /api/routing/rules/{rule_id}`) when you turn the router on, as in [Switch over](#steps).
-</Warning>
-
-A team-scoped rule such as `complexity_tier == "COMPLEX"` with `"scope": "team"` becomes a router with that team's scope, the Complex target, and no Simple or Medium target, so the team's other requests keep their model.
-
-### What works differently
-
-Check these before you switch; they are the places where a router does not behave like the rules it replaces.
-
-- **Routers always run after every routing rule.** A complexity rule used to run at its own priority, and when it matched, lower-priority rules did not run. Once it is gone, those rules may now match first, and the router then picks up the request where they left it.
-- **No chaining.** Routers have no `chain_rule`, and only the first matching router acts.
-- **No fall-through to the next router.** A router that cannot classify a request, or has no model for its tier, keeps the request's model. A rule with no usable target let the next rule try.
-- **No streaming first-token deadline.** Router targets have no `ttft_timeout_ms`, and a router that changes the provider or model drops the one a rule set.
-- **No key names on targets in `config.json`.** Use the key's `key_id`. Fallbacks still accept `provider_key_name`.
-- **Requests in large payload mode skip routers.** Rules applied to them before; routers do not classify them at all.
-- **Fallbacks are per target**, not per rule, so each tier can have its own chain.
-- **Separate priorities.** A router's priority only orders routers in the same scope.
+    ❌ **Don't forget:**
+    - Turning off unused routers instead of deleting them, so you can turn them back on
+    - Testing fallback chains
+  </Accordion>
+</AccordionGroup>
 
 ---
 
@@ -1138,15 +1497,25 @@ Check these before you switch; they are the places where a router does not behav
 
 ### A router never takes requests
 
-- Check the router is on: the **Active** switch, or `routing.enabled`.
+- Check the router is on: the **Enabled** switch, or `routing.enabled`.
 - Check its scope: a team-scoped router only takes requests from that team's virtual keys and users.
-- Check its condition against the request **as the routing rules left it**. A rule that changed the model or provider changes what `model` and `provider` read.
-- Check for another router that matches first: a narrower scope, or a lower priority in the same scope.
-- Requests in large payload mode skip routers.
+- Check its condition against the request **as it reaches the router**. A chained router before it may have changed the model or provider that `model` and `provider` read.
+- Check for another router that matches first: a narrower scope, or a lower priority in the same scope. Open the request's **Routing** tab in the logs to see the order the routers were evaluated in.
 
-### Requests reach the router but keep their model
+### A header or parameter does not match
 
-The routing decision log says why. `produced no tier` means the classifier could not classify the request: see [Which requests can be classified](#which-requests-can-be-classified) and the status checks below. `has no model for tier` means the tier has no target on **Models**.
+Header names are lowercase in a condition, whatever case the client sent: use `headers["x-tier"]`, not `headers["X-Tier"]`. If a missing header or parameter causes the whole expression to fail, Bifrost skips the router and logs the error. A true branch of `||` can still make the expression match.
+
+### Requests reach a classifier router but keep their model
+
+The routing decision log says why. `produced no tier` means the classifier could not classify the request: see [Which requests can be classified](#which-requests-can-be-classified) and the status checks below. `has no model for tier` means the tier has no target. To let another router take these requests, set **When a tier has no model** to **Try the next router**.
+
+### The wrong provider is selected
+
+- Read the request's **Routing** tab: it shows the scope chain, every router evaluated, and the target picked.
+- A chained router may have handed the request to a later router.
+- A `403` naming the provider means the virtual key does not allow the target's provider or model: governance checks every attempt.
+- With several weighted targets, each request is picked at random by weight, so a single request can go to either.
 
 ### No tier is ever published (everything is `skipped`)
 
@@ -1164,9 +1533,21 @@ If Semantic is ready but some requests still get no tier, add a [fallback](#fall
 
 ### Saving the routing is refused
 
-- `409`: another router in the same scope has that priority. Pick another one.
+- `409`: another router in the same scope has that priority, or the same name. Pick another one.
 - `400` for the condition: it does not compile, or it uses `complexity_tier`.
 - `400` for the scope: the team, customer, or virtual key does not exist.
+
+### A router from `config.json` is skipped at startup
+
+The startup log names the router and why:
+
+- Its `scope_id` names no existing team, customer, or virtual key (use the entity's ID, not its name).
+- Another router in the same scope already holds its priority.
+- Its `mode` differs from the stored router's; a router's type cannot change, so delete the router to declare it again.
+- Its condition does not compile, or a target or fallback is invalid.
+- The gateway has no config store.
+
+If the gateway fails to start, check the [legacy settings that block startup](/migration-guides/v3.0.0#migrate-a-configjson).
 
 ### Requests landing in the wrong tier
 
@@ -1195,16 +1576,22 @@ Classify tests the router as it is served, so save a fix before checking it.
 ## Next Steps
 
 <CardGroup cols={2}>
-  <Card title="Routing Rules" icon="chart-diagram" href="/providers/routing-rules">
-    CEL variables, scope hierarchy, and the rules that run before routers
+  <Card title="Router conditions" icon="code" href="/features/router-conditions">
+    Every CEL variable, operator, and example for a router's condition
+  </Card>
+  <Card title="Migrating to v3.0.0" icon="arrow-right-arrow-left" href="/migration-guides/v3.0.0">
+    Move routing rules and the Complexity Router to routers
+  </Card>
+  <Card title="Provider Routing" icon="route" href="/providers/provider-routing">
+    How routers fit into the full request routing pipeline
   </Card>
   <Card title="Session Affinity" icon="link" href="/providers/session-affinity">
     Keep a session on one provider and key alongside session-aware tiers
   </Card>
   <Card title="Self-Hosted Decision Models" icon="server" href="/providers/self-hosted-decision-models">
-    Run Laya or Nimble as a router's decision model
+    Run Laya or Nimble as a classifier router's decision model
   </Card>
-  <Card title="Provider Routing" icon="route" href="/providers/provider-routing">
-    How routers fit into the full request routing pipeline
+  <Card title="Aliasing Models" icon="tag" href="/providers/aliasing-models">
+    Give models stable names your clients can rely on
   </Card>
 </CardGroup>

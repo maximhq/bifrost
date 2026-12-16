@@ -12,7 +12,7 @@ Bifrost serves decisions on three routes. Each one reaches **every** decision pr
 
 | Route | Shape | Use it from | Bare model name goes to |
 |-------|-------|-------------|-------------------------|
-| `POST /v1/decisions` | Bifrost's unified shape (this page) | `curl`, any HTTP client, the [Go SDK](/quickstart/go-sdk/decisions) | A configured provider that serves it, picked by routing rules or the model catalog |
+| `POST /v1/decisions` | Bifrost's unified shape (this page) | `curl`, any HTTP client, the [Go SDK](/quickstart/go-sdk/decisions) | A configured provider that serves it, picked by [routers](/features/routers) or the model catalog |
 | `POST /openai/v1/decisions` | OpenAI's Decisions API | [OpenAI SDKs](/integrations/openai-sdk/overview#decisions-api) | `openai` |
 | `POST /typesafe/v1/systemone` | TypeSafe's System One API | [TypeSafe SDK](/integrations/typesafe-sdk) | `typesafe` |
 
@@ -283,7 +283,7 @@ Add `fallbacks` to try other models in order when one fails, including when it r
 }
 ```
 
-To keep the model choice and its fallbacks on the server instead of in every client, send a logical name such as `judge` and let a routing rule map it to a decision model. See [Logical Alias for Decision Models](/providers/routing-rules#use-case-7-logical-alias-for-decision-models).
+To keep the model choice and its fallbacks on the server instead of in every client, send a logical name such as `judge` and let a router map it to a decision model. See [Logical alias for decision models](/features/routers#use-case-8-logical-alias-for-decision-models).
 
 ## Testing a Route
 
