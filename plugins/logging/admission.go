@@ -151,8 +151,29 @@ func chargeOwnedRow(entry *writeQueueEntry) (sizable bool) {
 	if sizable {
 		return true
 	}
+	row, content, redaction := redactionScope(entry)
+	hadRedaction := nonZeroFields(row, redaction)
 	if !clearRowFields(entry, func(_ reflect.StructField, _ reflect.Value, w *chargeWalk) bool { return !w.sizable }, &entry.stripped) {
 		return false
+	}
+	// Redaction data is never cleared alone: if a strip took any of it, the
+	// content goes in the same step, so nothing unredacted is stored. An MCP
+	// row loses the columns redaction applies to; an LLM row or log update
+	// loses the whole content list the capacity strip clears, since the store
+	// rebuilds a content summary from sources beyond the redacted columns.
+	if hadRedaction != nonZeroFields(row, redaction) {
+		if entry.mcpLog != nil {
+			clearFields(row, content, &entry.stripped)
+		} else {
+			var names []string
+			clearLogContent(row, &names)
+			for _, name := range names {
+				if entry.stripped != "" {
+					entry.stripped += ", "
+				}
+				entry.stripped += name
+			}
+		}
 	}
 	entry.charge, sizable = chargeWriteQueueEntry(entry)
 	return sizable
@@ -189,6 +210,80 @@ func guardrailPricingOnly(g *schemas.BifrostGuardrailMetadata) *schemas.BifrostG
 		calls[i] = schemas.BifrostGuardrailJudgeCall{JudgeProvider: c.JudgeProvider, JudgeModel: c.JudgeModel, JudgeRequestType: c.JudgeRequestType, PromptTokens: c.PromptTokens, PromptTokensDetails: c.PromptTokensDetails, CompletionTokens: c.CompletionTokens, CompletionTokensDetails: c.CompletionTokensDetails, TotalTokens: c.TotalTokens}
 	}
 	return &schemas.BifrostGuardrailMetadata{JudgeCalls: calls}
+}
+
+// redactionLogFields and redactionMCPFields are the redaction data of a row:
+// what the store's redaction wrapper applies, the mapping it writes, and the
+// mapping a permitted read reveals.
+var (
+	redactionLogFields = []string{"RedactionData", "RedactionMapping", "RevealRedactionMapping"}
+	redactionMCPFields = []string{"RedactionData", "RedactionMapping", "RevealRedactionMapping"}
+)
+
+// redactedLogFields are the Log columns the store's redaction wrapper applies
+// RedactionData to: the request and response histories and outputs, the
+// embedding, speech, image and video inputs, passthrough parameters, the raw
+// and passthrough bodies, the content summary and the error details.
+// redactedMCPFields are the MCP row's: arguments, result and error details.
+// A strip that clears redaction data clears these with it.
+var (
+	redactedLogFields = []string{
+		"InputHistory", "InputHistoryParsed", "ResponsesInputHistory", "ResponsesInputHistoryParsed",
+		"OutputMessage", "OutputMessageParsed", "ResponsesOutput", "ResponsesOutputParsed",
+		"EmbeddingInput", "EmbeddingInputParsed", "SpeechInput", "SpeechInputParsed",
+		"ImageGenerationInput", "ImageGenerationInputParsed", "ImageEditInput", "ImageEditInputParsed",
+		"VideoGenerationInput", "VideoGenerationInputParsed", "Params", "ParamsParsed",
+		"RawRequest", "RawResponse", "PassthroughRequestBody", "PassthroughResponseBody",
+		"ContentSummary", "ErrorDetails", "ErrorDetailsParsed",
+	}
+	redactedMCPFields = []string{"Arguments", "ArgumentsParsed", "Result", "ResultParsed", "ErrorDetails", "ErrorDetailsParsed"}
+)
+
+// Indexes of the lists above, resolved once.
+var (
+	redactionLogIndexes = fieldIndexes(reflect.TypeOf(logstore.Log{}), redactionLogFields)
+	redactedLogIndexes  = fieldIndexes(reflect.TypeOf(logstore.Log{}), redactedLogFields)
+	redactionMCPIndexes = fieldIndexes(reflect.TypeOf(logstore.MCPToolLog{}), redactionMCPFields)
+	redactedMCPIndexes  = fieldIndexes(reflect.TypeOf(logstore.MCPToolLog{}), redactedMCPFields)
+)
+
+// redactionScope returns entry's row and the indexes of its redacted content
+// and of its redaction data, or an invalid value for an entry with no such row.
+func redactionScope(entry *writeQueueEntry) (row reflect.Value, content, redaction []int) {
+	switch {
+	case entry.log != nil:
+		return reflect.ValueOf(entry.log).Elem(), redactedLogIndexes, redactionLogIndexes
+	case entry.logUpdate != nil:
+		return reflect.ValueOf(entry.logUpdate).Elem(), redactedLogIndexes, redactionLogIndexes
+	case entry.mcpLog != nil:
+		return reflect.ValueOf(entry.mcpLog).Elem(), redactedMCPIndexes, redactionMCPIndexes
+	}
+	return reflect.Value{}, nil, nil
+}
+
+// nonZeroFields returns how many of the fields at indexes are set on row.
+func nonZeroFields(row reflect.Value, indexes []int) int {
+	n := 0
+	for _, i := range indexes {
+		if row.IsValid() && !row.Field(i).IsZero() {
+			n++
+		}
+	}
+	return n
+}
+
+// clearFields clears the set fields at indexes on row and appends their names
+// to names.
+func clearFields(row reflect.Value, indexes []int, names *string) {
+	for _, i := range indexes {
+		if field := row.Field(i); !field.IsZero() {
+			field.SetZero()
+			if *names != "" {
+				*names += ", "
+			}
+			*names += row.Type().Field(i).Name
+		}
+	}
 }
 
 // capacityKeptLogFields are the Log columns a row stripped for capacity
@@ -258,16 +353,15 @@ var capacityClearedLogFields = []string{
 // capacityClearedLogIndexes are the indexes in logstore.Log of
 // capacityClearedLogFields, resolved once; a listed name that is not a field
 // stops the process at start.
-var capacityClearedLogIndexes = logFieldIndexes(capacityClearedLogFields)
+var capacityClearedLogIndexes = fieldIndexes(reflect.TypeOf(logstore.Log{}), capacityClearedLogFields)
 
-// logFieldIndexes returns the index in logstore.Log of each named field.
-func logFieldIndexes(names []string) []int {
-	t := reflect.TypeOf(logstore.Log{})
+// fieldIndexes returns the index in struct type t of each named field.
+func fieldIndexes(t reflect.Type, names []string) []int {
 	indexes := make([]int, len(names))
 	for i, name := range names {
 		field, ok := t.FieldByName(name)
 		if !ok || len(field.Index) != 1 {
-			panic("logging: capacity strip lists unknown Log field " + name)
+			panic("logging: strip lists unknown " + t.Name() + " field " + name)
 		}
 		indexes[i] = field.Index[0]
 	}

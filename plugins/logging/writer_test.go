@@ -5804,6 +5804,213 @@ func TestKeptColumnGrowthAtAFullLimitIsCharged(t *testing.T) {
 	}
 }
 
+// unsizableReplacements returns replacement data with more entries than the
+// charge walk's node ceiling, so a row holding it cannot be sized.
+func unsizableReplacements(secret string) *schemas.RedactionData {
+	replacements := make(map[string]string, chargeDynamicNodes+2)
+	for i := 0; i <= chargeDynamicNodes; i++ {
+		replacements[fmt.Sprintf("k%d", i)] = "v"
+	}
+	replacements[secret] = "[REDACTED]"
+	return &schemas.RedactionData{LiteralReplacements: schemas.RedactionMapsByPhase{Input: replacements, Output: replacements}}
+}
+
+// TestUnsizableRedactionClearsEverySummarySource: when a row's redaction data
+// cannot be sized, the strip clears the whole content list, so a protected
+// value held only in a source the store rebuilds the content summary from
+// (rerank documents, OCR pages, a transcription, a video edit prompt) is
+// nowhere in the stored row.
+func TestUnsizableRedactionClearsEverySummarySource(t *testing.T) {
+	cases := map[string]func(row *logstore.Log, secret string){
+		"rerank document": func(row *logstore.Log, secret string) {
+			row.RerankOutputParsed = []schemas.RerankResult{{Index: 0, Document: &schemas.RerankDocument{Text: "doc " + secret}}}
+		},
+		"ocr markdown": func(row *logstore.Log, secret string) {
+			row.OCROutputParsed = &schemas.BifrostOCRResponse{Model: "ocr", Pages: []schemas.OCRPage{{Markdown: "page " + secret}}}
+		},
+		"transcription text": func(row *logstore.Log, secret string) {
+			row.TranscriptionOutputParsed = &schemas.BifrostTranscriptionResponse{Text: "said " + secret}
+		},
+		"video edit prompt": func(row *logstore.Log, secret string) {
+			row.VideoEditInputParsed = &schemas.VideoEditInput{Prompt: "edit " + secret}
+		},
+	}
+	for name, seed := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := limitedPlugin(t, newTestStore(t), 256<<20, 4)
+			secret := "protected-" + strings.ReplaceAll(name, " ", "-")
+			row := makeTestLog("summary-source-" + strings.ReplaceAll(name, " ", "-"))
+			seed(row, secret)
+			row.RedactionData = unsizableReplacements(secret)
+			p.enqueueLogEntry(row, nil)
+			if len(p.writeQueue) != 1 {
+				t.Fatal("the row must be admitted without what could not be sized")
+			}
+			drainAndWrite(p)
+			got, err := p.store.FindByID(context.Background(), row.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stored, err := json.Marshal(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(stored), secret) || strings.Contains(got.ContentSummary, secret) {
+				t.Fatalf("the protected value from the %s reached the stored row: summary %q", name, got.ContentSummary)
+			}
+		})
+	}
+}
+
+// TestStrippedRedactionKeepsIdentityOnEveryRowKind: an LLM row, a partial
+// update and an MCP row whose redaction data cannot be sized go through real
+// admission and the store without any of their protected input, output or
+// summary values, and keep their identity and attribution.
+func TestStrippedRedactionKeepsIdentityOnEveryRowKind(t *testing.T) {
+	text := func(s string) *schemas.ChatMessageContent { return &schemas.ChatMessageContent{ContentStr: &s} }
+	noSecret := func(t *testing.T, row any, secrets ...string) {
+		t.Helper()
+		stored, err := json.Marshal(row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, secret := range secrets {
+			if strings.Contains(string(stored), secret) {
+				t.Errorf("%s reached the stored row", secret)
+			}
+		}
+	}
+	t.Run("log insert", func(t *testing.T) {
+		p := limitedPlugin(t, newTestStore(t), 256<<20, 4)
+		row := makeTestLog("privacy-insert")
+		row.Status, row.Provider, row.Model = "success", "openai", "gpt-4o"
+		vk := "vk-privacy"
+		row.VirtualKeyID = &vk
+		row.TeamIDsParsed = []string{"team-privacy"}
+		row.InputHistoryParsed = []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: text("input-secret")}}
+		row.OutputMessageParsed = &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: text("output-secret")}
+		row.RerankOutputParsed = []schemas.RerankResult{{Document: &schemas.RerankDocument{Text: "summary-secret"}}}
+		row.RedactionData = unsizableReplacements("input-secret")
+		p.enqueueLogEntry(row, nil)
+		drainAndWrite(p)
+		got, err := p.store.FindByID(context.Background(), "privacy-insert")
+		if err != nil {
+			t.Fatal(err)
+		}
+		noSecret(t, got, "input-secret", "output-secret", "summary-secret")
+		if got.Status != "success" || got.Provider != "openai" || got.Model != "gpt-4o" || got.VirtualKeyID == nil || *got.VirtualKeyID != vk ||
+			got.TeamIDs == nil || !strings.Contains(*got.TeamIDs, "team-privacy") {
+			t.Fatalf("identity or attribution lost: status %q provider %q model %q vk %v teams %v", got.Status, got.Provider, got.Model, got.VirtualKeyID, got.TeamIDs)
+		}
+	})
+	t.Run("partial update", func(t *testing.T) {
+		p := limitedPlugin(t, newTestStore(t), 256<<20, 4)
+		base := makeTestLog("privacy-update")
+		base.Status = "processing"
+		if err := p.store.Create(context.Background(), base); err != nil {
+			t.Fatal(err)
+		}
+		update := &logstore.Log{ID: "privacy-update", Status: "success",
+			OutputMessageParsed: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: text("update-output-secret")},
+			RedactionData:       unsizableReplacements("update-output-secret")}
+		p.enqueueLogUpdate(update, nil)
+		drainAndWrite(p)
+		got, err := p.store.FindByID(context.Background(), "privacy-update")
+		if err != nil {
+			t.Fatal(err)
+		}
+		noSecret(t, got, "update-output-secret")
+		if got.Status != "success" {
+			t.Fatalf("status %q, want the update's status applied", got.Status)
+		}
+	})
+	t.Run("MCP row", func(t *testing.T) {
+		p := limitedPlugin(t, newTestStore(t), 256<<20, 4)
+		row := &logstore.MCPToolLog{ID: "privacy-mcp", RequestID: "req-privacy-mcp", ToolName: "lookup", ServerLabel: "local", Status: "success",
+			Timestamp: time.Now().UTC(), CreatedAt: time.Now().UTC(),
+			ArgumentsParsed: map[string]any{"q": "mcp-arg-secret"}, ResultParsed: map[string]any{"r": "mcp-result-secret"},
+			RedactionData: unsizableReplacements("mcp-arg-secret")}
+		p.enqueueMCPToolLogEntry(row, nil)
+		drainAndWrite(p)
+		got, err := p.store.FindMCPToolLog(context.Background(), "privacy-mcp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		noSecret(t, got, "mcp-arg-secret", "mcp-result-secret")
+		if got.ToolName != "lookup" || got.ServerLabel != "local" || got.RequestID != "req-privacy-mcp" || got.Status != "success" {
+			t.Fatalf("identity lost: %q %q %q %q", got.ToolName, got.ServerLabel, got.RequestID, got.Status)
+		}
+	})
+}
+
+// TestContentSummarySourcesAreClearedWithRedactionData: every field the store
+// rebuilds a content summary from (BuildContentSummary, BuildInputContentSummary)
+// is in the content list a strip clears with redaction data, so a summary
+// cannot be rebuilt from content the redaction no longer covers.
+func TestContentSummarySourcesAreClearedWithRedactionData(t *testing.T) {
+	cleared := map[string]bool{}
+	for _, name := range capacityClearedLogFields {
+		cleared[name] = true
+	}
+	for _, name := range []string{
+		"InputHistoryParsed", "ResponsesInputHistoryParsed", "OutputMessageParsed", "ResponsesOutputParsed",
+		"EmbeddingInputParsed", "SpeechInputParsed", "ImageGenerationInputParsed", "ImageEditInputParsed",
+		"VideoGenerationInputParsed", "VideoEditInputParsed", "RerankOutputParsed", "OCROutputParsed",
+		"TranscriptionOutputParsed", "ErrorDetailsParsed", "ContentSummary",
+	} {
+		if !cleared[name] {
+			t.Errorf("%s is a content summary source but the strip keeps it", name)
+		}
+	}
+}
+
+// TestUnsizableRedactionDataTakesItsContentWithIt: a row whose redaction data
+// cannot be sized (more replacements than the node ceiling) loses that data
+// and, in the same step, every content column it applies to, short ones
+// included, so nothing it would have redacted reaches the store.
+func TestUnsizableRedactionDataTakesItsContentWithIt(t *testing.T) {
+	p := limitedPlugin(t, newTestStore(t), 256<<20, 4)
+	replacements := make(map[string]string, chargeDynamicNodes+1)
+	for i := 0; i <= chargeDynamicNodes; i++ {
+		replacements[fmt.Sprintf("k%d", i)] = "v"
+	}
+	replacements["alex@example.com"] = "[EMAIL]"
+	row := makeTestLog("redaction-unsizable")
+	row.RawRequest = "short secret alex@example.com"
+	row.ContentSummary = "alex@example.com asked"
+	row.RedactionData = &schemas.RedactionData{LiteralReplacements: schemas.RedactionMapsByPhase{Input: replacements}}
+	p.enqueueLogEntry(row, nil)
+	if len(p.writeQueue) != 1 {
+		t.Fatal("the row must be admitted without what could not be sized")
+	}
+	drainAndWrite(p)
+	got, err := p.store.FindByID(context.Background(), "redaction-unsizable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for column, value := range map[string]string{"raw_request": got.RawRequest, "content_summary": got.ContentSummary, "input_history": got.InputHistory} {
+		if strings.Contains(value, "alex@example.com") {
+			t.Errorf("%s holds unredacted content after its redaction data was stripped: %q", column, value)
+		}
+	}
+}
+
+// TestRedactedColumnsAreClearedWithTheirRedactionData: the columns the store's
+// redaction wrapper applies RedactionData to, and the redaction data itself,
+// are all cleared by a capacity strip, so the two lists cannot drift apart and
+// leave content without the redaction meant for it.
+func TestRedactedColumnsAreClearedWithTheirRedactionData(t *testing.T) {
+	cleared := map[string]bool{}
+	for _, name := range capacityClearedLogFields {
+		cleared[name] = true
+	}
+	for _, name := range append(append([]string{}, redactedLogFields...), redactionLogFields...) {
+		if !cleared[name] {
+			t.Errorf("%s is redacted content or redaction data but a capacity strip keeps it", name)
+		}
+	}
+}
+
 // TestGuardrailResultCompletedBeforeRegistration: a result that landed before
 // the row was parked writes the row at once, charged once and released once.
 func TestGuardrailResultCompletedBeforeRegistration(t *testing.T) {
