@@ -216,8 +216,10 @@ func (a *MyAccount) GetConfigForProvider(provider schemas.ModelProvider) (*schem
     return nil, fmt.Errorf("provider %s not supported", provider)
 }
 
-// An Account also serves its MCP clients: GetConfiguredMCPClients, GetConfigForMCPClient and
-// GetConfigForMCPClientByName, as in the setup guide (an app with none returns none).
+// An Account also serves its MCP clients (GetConfiguredMCPClients, GetConfigForMCPClient and
+// GetConfigForMCPClientByName), its relays (GetConfiguredRelays and GetConfigForRelay) and its
+// agent registrations (GetConfiguredAgents and GetConfigForAgent), as in the setup guide (an app
+// with none returns none).
 ```
 
 </Tab>
@@ -724,7 +726,7 @@ Use your custom provider name in requests:
 A provider created with `POST /api/providers` resolves by its `name/model` prefix as
 soon as its configuration is stored, including while model discovery for it is still
 running. No warm-up request or successful discovery is needed. Credential checks and
-routing rules still apply.
+routers still apply.
 
 Provider names containing `/` are accepted and registered, but `ParseModelString`
 splits only at the first `/`. With both `team` and `team/edge` registered,

@@ -1,0 +1,239 @@
+---
+title: "Router conditions"
+description: "Write the CEL condition that decides which requests a router takes: every variable, operator, and function, with examples."
+icon: "code"
+---
+
+## Overview
+
+A router's condition is a **CEL expression** (Common Expression Language) evaluated on each request in the router's scope. When it is true, the router takes the request; when it is false, the next router is tried. A router without a condition takes every request in its scope.
+
+Conditions read the request as it reaches the router: its model and provider, its headers and query parameters, the virtual key, user, team, and customer it came from, and the budget and rate-limit usage of its provider and model. This page lists everything a condition can use. See [Routers](/features/routers) for how routers are evaluated and what they do once they take a request.
+
+---
+
+## Variables
+
+### Request context
+
+```cel
+model          // Requested model (string), as it reaches the router
+provider       // Current provider (string), empty when the request named none
+request_type   // Request type, e.g. "chat_completion", "embedding", "image_generation"; streaming requests end in "_stream", e.g. "chat_completion_stream"
+```
+
+`model` and `provider` describe the request as the previous routers left it: a [chained router](/features/routers#chaining) that changed the model or provider changes what a later router's condition reads.
+
+### Headers and parameters
+
+```cel
+headers["header-name"]     // Request header, with the name in lowercase
+params["param-name"]       // Query parameter, with the name in lowercase
+```
+
+Header and parameter names are lowercase in a condition, whatever case the client sent. Looking up a missing key raises a CEL error. A condition can still match if another branch of `||` is true. For example, `budget_used > 90.0 || headers["x-priority"] == "high"` matches at 95% usage even without the header.
+
+**Header examples:**
+
+```cel
+headers["x-tier"] == "premium"
+headers["x-api-version"] == "v2"
+headers["user-agent"].contains("mobile")
+```
+
+### Organization context
+
+```cel
+virtual_key_id             // Virtual key ID (string, empty without a virtual key)
+virtual_key_name           // Virtual key name (string)
+user_id                    // User ID (string, empty without a user)
+team_id                    // Team ID (string, empty when not in a team)
+team_name                  // Team name (string)
+customer_id                // Customer ID (string)
+customer_name              // Customer name (string)
+```
+
+**Organization examples:**
+
+```cel
+team_name == "ml-research"
+customer_id == "acme-corp"
+virtual_key_name.startsWith("prod-")
+```
+
+### Capacity variables
+
+Percentages from 0 to 100:
+
+```cel
+budget_used      // Budget usage percentage for the request's provider and model (0.0 to 100.0)
+tokens_used      // Token rate-limit usage percentage (0.0 to 100.0)
+request          // Request rate-limit usage percentage (0.0 to 100.0)
+```
+
+Use decimal thresholds such as `80.0` because CEL compares these percentages as doubles.
+
+```cel
+budget_used > 80.0           // Move traffic when budget usage exceeds 80%
+tokens_used < 50.0           // Use a fast provider while below 50% of the token limit
+request > 90.0               // Switch providers when the request limit is nearly reached
+```
+
+#### How capacity variables are resolved
+
+Each variable reflects **current usage as a percentage of the configured limit** for the request's provider and model. Values above 100 mean the limit is exhausted.
+
+Bifrost reads the limits in this order (most specific first):
+
+1. **Model and provider config**: a budget or rate limit set on a `provider/model` pair (for example `openai/gpt-4o`)
+2. **Model-only config**: a budget or rate limit set on a model name without a provider (matched across all providers)
+3. **Global provider config**: a budget or rate limit attached to the provider itself (for example all `openai` traffic)
+4. **Virtual key provider config**: a rate limit or budget attached to a provider entry in the virtual key's provider configs
+
+When several levels are configured for the same request, **the highest percentage across all matched levels is used**. For example, if the model-only budget is 95% used and the global provider budget is 60% used, `budget_used` is `95`.
+
+**If no limit is configured** for the provider and model, the variable is `0.0`, so a condition like `budget_used > 80.0` never matches.
+
+With [chaining](/features/routers#chaining), capacity values are **read again on every pass**, against the provider and model the previous router chose.
+
+### Complexity tier
+
+A router's condition **cannot** use `complexity_tier`. A [classifier router](/features/routers#classifier-routers) classifies a request only after its condition has taken it, so there is no tier yet when conditions are evaluated. A condition that uses `complexity_tier` is refused when you save it.
+
+To route by complexity, create a classifier router: its condition picks the requests, and its classifier picks the tier.
+
+---
+
+## Operators and functions
+
+### Comparison operators
+
+```cel
+==    // Equal
+!=    // Not equal
+>     // Greater than
+<     // Less than
+>=    // Greater or equal
+<=    // Less or equal
+```
+
+### Logical operators
+
+```cel
+&&    // AND
+||    // OR
+!     // NOT
+```
+
+### String functions
+
+```cel
+.startsWith("prefix")      // Check string prefix
+.endsWith("suffix")        // Check string suffix
+.contains("substring")     // Check substring
+.matches("regex")          // Regex match
+```
+
+### Collections
+
+```cel
+"value" in ["item1", "item2", "item3"]    // Check membership
+```
+
+---
+
+## Examples
+
+### Simple conditions
+
+```cel
+// Route based on a header value
+headers["x-tier"] == "premium"
+
+// Route based on team
+team_name == "research"
+
+// Route based on model
+model == "gpt-4o"
+
+// Route based on request type
+request_type == "embedding"
+
+// Move traffic when the budget is high
+budget_used > 80.0
+```
+
+### Multiple criteria
+
+```cel
+// Premium tier research team
+headers["x-tier"] == "premium" && team_name == "research"
+
+// Nearly out of budget, or high priority
+budget_used > 90.0 || headers["x-priority"] == "high"
+
+// Specific team and model family
+team_name == "ml-ops" && model.startsWith("claude-")
+
+// Region-based with a capacity check
+headers["x-region"] == "us-east" && tokens_used < 75.0
+
+// Send embeddings elsewhere once half the budget is used
+request_type == "embedding" && budget_used > 50.0
+
+// Streaming chat only
+request_type == "chat_completion_stream"
+```
+
+### Pattern matching
+
+```cel
+// Models starting with a prefix
+model.startsWith("gpt-4")
+
+// A custom header with one of several values
+headers["x-environment"] in ["staging", "testing"]
+
+// Email domain
+headers["x-user-email"].contains("@company.com")
+
+// Regex patterns
+headers["x-app-version"].matches("[0-9]+\\.[0-9]+\\.[0-9]+")
+```
+
+---
+
+## The condition builder
+
+In the dashboard, a router's **Condition Builder** builds the condition visually:
+
+- **Rules**: pick a field, an operator, and a value. The fields are the variables on this page, apart from `complexity_tier`.
+- **Groups**: combine rules with **AND** or **OR**, and nest groups.
+- **CEL**: switch to **CEL** to write the expression yourself. Switching to CEL starts from what the builder produced. Switching back to the builder discards hand-written CEL, since it cannot be turned back into rules, so the dashboard asks first.
+- **Preview**: the CEL expression the builder produces is shown under it, ready to copy.
+
+A router whose condition was written as CEL, through the API or in `config.json`, has no builder state, so it opens on the **CEL** tab and its condition stays visible and editable. A router the v3.0.0 upgrade made from a routing rule built in the builder keeps the rule's builder state and opens in the builder.
+
+---
+
+## Validation and errors
+
+- **A condition that does not compile** is refused when you save it (`400`), and a router declared in `config.json` with one is skipped at startup with an error naming it.
+- **A condition that uses `complexity_tier`** is refused the same way.
+- **A missing header or parameter** can cause a lookup error. If the whole expression evaluates to an error, Bifrost skips the router. Check the routing decision log for the missing key.
+- **An empty condition** takes every request in the router's scope.
+
+A router's condition is compiled once, when it is saved, so evaluating it on a request takes microseconds. Prefer exact comparisons (`==`, `in`) to regular expressions where you can.
+
+---
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Routers" icon="arrows-split-up-and-left" href="/features/routers">
+    Conditional and classifier routers, their targets, scopes, and chaining
+  </Card>
+  <Card title="Budgets and Limits" icon="money-bill" href="/features/governance/budget-and-limits">
+    Set the budgets and rate limits that capacity variables read
+  </Card>
+</CardGroup>

@@ -29,6 +29,7 @@ func fullLogRow() *Log {
 		VirtualKeyName:   s("Prod key (EU)"),
 		SelectedKeyID:    "sk_1",
 		RoutingRuleID:    s("rr_1"),
+		ModelRouterID:    s("mr_1"),
 		TeamID:           s("team_1"),
 		BusinessUnitID:   s("bu_1"),
 		Stream:           false,
@@ -47,7 +48,7 @@ func TestObjectTags_DefaultsMatchFixedSet(t *testing.T) {
 
 	assert.Equal(t, map[string]string{
 		"provider": "openai", "model": "gpt-4o", "status": "success", "object_type": "chat.completion",
-		"virtual_key_id": "vk_1", "selected_key_id": "sk_1", "routing_rule_id": "rr_1",
+		"virtual_key_id": "vk_1", "selected_key_id": "sk_1", "model_router_id": "mr_1",
 		"stream": "false", "has_error": "false", "date": "2026-12-02",
 	}, BuildTags(fullLogRow()))
 
@@ -97,7 +98,7 @@ func TestObjectTags_FieldValueLeftOffWhenEmpty(t *testing.T) {
 	require.NoError(t, ApplyObjectStorageTags(nil, nil))
 	tags := BuildTags(&Log{Provider: "openai", Status: "success", Timestamp: time.Now()})
 	assert.NotContains(t, tags, "virtual_key_id")
-	assert.NotContains(t, tags, "routing_rule_id")
+	assert.NotContains(t, tags, "model_router_id")
 }
 
 func TestObjectTags_Validation(t *testing.T) {

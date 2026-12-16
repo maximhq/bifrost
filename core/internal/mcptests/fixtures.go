@@ -1502,6 +1502,26 @@ func (a *testAccount) GetConfigForMCPClientByName(name string) (*schemas.MCPClie
 	return nil, fmt.Errorf("MCP client %s is not configured", name)
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a *testAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a *testAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a *testAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a *testAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // managerAccounts maps each manager built by newTestManager to the testAccount it reads its clients
 // from, so helpers given only the manager can reach its records.
 var managerAccounts sync.Map
