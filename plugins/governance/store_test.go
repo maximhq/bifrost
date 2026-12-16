@@ -3329,18 +3329,22 @@ func calendarOwners() map[string]calendarOwner {
 	}
 }
 
-// openWindow returns limits with usage in a window opened before this month's boundary.
+// openWindow returns limits with usage in a window opened before this week's boundary. The reload and
+// the sweep read the wall clock, so the fixture is weekly: the gap back to Monday is always shorter than
+// the rolling week, where a 30-day month cannot reach back to the 1st on the 31st.
 func openWindow() (time.Time, configstoreTables.TableBudget, configstoreTables.TableRateLimit) {
-	month, day := "1M", "1d"
+	week, day := "1w", "1d"
 	now := time.Now().UTC()
-	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
-	opened := monthStart.Add(-10 * 24 * time.Hour)
-	budget := configstoreTables.TableBudget{ID: "budget", MaxLimit: 100, CurrentUsage: 7, ResetDuration: month, CreatedAt: opened, LastReset: opened}
+	weekStart := configstoreTables.GetCalendarPeriodStart(week, now, configstoreTables.QuarterStartNotApplicable)
+	// Just before the boundary and inside the rolling week, even in the last minute before next Monday.
+	opened := weekStart.Add(-min(time.Minute, weekStart.Add(7*24*time.Hour).Sub(now)/2))
+	budget := configstoreTables.TableBudget{ID: "budget", MaxLimit: 100, CurrentUsage: 7, ResetDuration: week, CreatedAt: opened, LastReset: opened}
 	rate := *buildRateLimit("rate", 100, 100)
-	rate.TokenResetDuration, rate.RequestResetDuration = &month, &day
+	rate.TokenResetDuration, rate.RequestResetDuration = &week, &day
 	rate.TokenCurrentUsage, rate.RequestCurrentUsage = 17, 19
-	rate.TokenLastReset, rate.RequestLastReset = opened, opened
-	return monthStart, budget, rate
+	// The daily counter opened an hour ago, inside its rolling day, so adoption does not leave it overdue.
+	rate.TokenLastReset, rate.RequestLastReset = opened, now.Add(-time.Hour)
+	return weekStart, budget, rate
 }
 
 // TestReloadAdoptsCalendarBeforeSweep checks that a sweep running right after the
@@ -3350,7 +3354,7 @@ func TestReloadAdoptsCalendarBeforeSweep(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			store := newStandaloneStore(t)
-			monthStart, budget, rate := openWindow()
+			weekStart, budget, rate := openWindow()
 			reload(ctx, store, false, budget, rate)
 			reload(ctx, store, true, budget, rate)
 
@@ -3358,10 +3362,10 @@ func TestReloadAdoptsCalendarBeforeSweep(t *testing.T) {
 			require.Empty(t, store.ResetExpiredRateLimitsInMemory(ctx, true, rate.ID))
 			liveBudget, liveRate := store.LoadBudget(ctx, budget.ID), store.LoadRateLimit(ctx, rate.ID)
 			require.Equal(t, 7.0, liveBudget.CurrentUsage)
-			require.True(t, liveBudget.LastReset.Equal(monthStart))
+			require.True(t, liveBudget.LastReset.Equal(weekStart))
 			require.Equal(t, int64(17), liveRate.TokenCurrentUsage)
 			require.Equal(t, int64(19), liveRate.RequestCurrentUsage)
-			require.True(t, liveRate.TokenLastReset.Equal(monthStart))
+			require.True(t, liveRate.TokenLastReset.Equal(weekStart))
 		})
 	}
 }
@@ -3373,7 +3377,7 @@ func TestReloadAdoptsCalendarWithNewDuration(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			store := newStandaloneStore(t)
-			monthStart, budget, rate := openWindow()
+			weekStart, budget, rate := openWindow()
 			hourly := budget
 			hourly.ResetDuration = "1h"
 			reload(ctx, store, false, hourly, rate)
@@ -3382,7 +3386,7 @@ func TestReloadAdoptsCalendarWithNewDuration(t *testing.T) {
 			require.Empty(t, store.ResetExpiredBudgetsInMemory(ctx, true, budget.ID))
 			live := store.LoadBudget(ctx, budget.ID)
 			require.Equal(t, 7.0, live.CurrentUsage)
-			require.True(t, live.LastReset.Equal(monthStart))
+			require.True(t, live.LastReset.Equal(weekStart))
 		})
 	}
 }
@@ -3395,14 +3399,14 @@ func TestReloadKeepsDueCalendarReset(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			store := newStandaloneStore(t)
-			monthStart, budget, rate := openWindow()
+			weekStart, budget, rate := openWindow()
 			reload(ctx, store, true, budget, rate)
 			unstampedBudget, unstampedRate := budget, rate
 			store.budgets.Store(budget.ID, &unstampedBudget)
 			store.rateLimits.Store(rate.ID, &unstampedRate)
 			reload(ctx, store, true, budget, rate)
 
-			require.True(t, store.LoadBudget(ctx, budget.ID).LastReset.Before(monthStart))
+			require.True(t, store.LoadBudget(ctx, budget.ID).LastReset.Before(weekStart))
 			require.Len(t, store.ResetExpiredBudgetsInMemory(ctx, true, budget.ID), 1)
 			require.Len(t, store.ResetExpiredRateLimitsInMemory(ctx, true, rate.ID), 1)
 			require.Zero(t, store.LoadBudget(ctx, budget.ID).CurrentUsage)

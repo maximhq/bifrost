@@ -221,7 +221,8 @@ func TestRateLimitResetPreservesCalendarAdoptedRequests(t *testing.T) {
 	fixture := newDumpSkipFixture(t)
 	store := fixture.store
 	adoption := time.Date(2026, 3, 2, 12, 0, 0, 0, time.UTC)
-	old := adoption.Add(-24 * time.Hour)
+	// Before the day boundary but inside its rolling day, so the daily counter adopts rather than expires.
+	old := adoption.Add(-18 * time.Hour)
 	hour, day := "1h", "1d"
 	rate := buildRateLimitWithUsage("adopted-requests", 1000, 17, 100, 19)
 	rate.CreatedAt, rate.TokenLastReset, rate.RequestLastReset = old, old, old

@@ -6566,6 +6566,342 @@ func LockRowsInIDOrder(ctx context.Context, tx *gorm.DB, table string, ids []str
 	return locked, nil
 }
 
+// calendarAlignmentChunk bounds each IN list and VALUES batch, below SQLite's default limit on query variables.
+const calendarAlignmentChunk = 500
+
+// ownerAlignment reads calendar_aligned of the given rows of model by id.
+func ownerAlignment(db *gorm.DB, model any, ids []string) (map[string]bool, error) {
+	aligned := map[string]bool{}
+	for chunk := range slices.Chunk(ids, calendarAlignmentChunk) {
+		var rows []struct {
+			ID              string
+			CalendarAligned bool
+		}
+		if err := db.Model(model).Select("id", "calendar_aligned").Where("id IN ?", chunk).Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			aligned[row.ID] = row.CalendarAligned
+		}
+	}
+	return aligned, nil
+}
+
+// GetLimitCalendarAlignment reports, for each existing budget and rate limit, whether it follows an
+// aligned owner: a budget its owner's calendar_aligned (a provider config's budget its key's), a rate
+// limit whether any owner linking it is aligned. Rows that don't exist are left out of the maps. A nil
+// tx (the mock store's transactions) reads nothing.
+func GetLimitCalendarAlignment(ctx context.Context, tx *gorm.DB, budgetIDs, rateLimitIDs []string) (map[string]bool, map[string]bool, error) {
+	if tx == nil {
+		return nil, nil, nil
+	}
+	db := tx.WithContext(ctx)
+	budgets, rateLimits := map[string]bool{}, map[string]bool{}
+
+	type budgetOwners struct {
+		ID               string
+		TeamID           *string
+		CustomerID       *string
+		VirtualKeyID     *string
+		ProviderConfigID *uint
+		ModelConfigID    *string
+	}
+	var budgetRows []budgetOwners
+	for chunk := range slices.Chunk(budgetIDs, calendarAlignmentChunk) {
+		var rows []budgetOwners
+		if err := db.Model(&tables.TableBudget{}).Select("id", "team_id", "customer_id", "virtual_key_id", "provider_config_id", "model_config_id").Where("id IN ?", chunk).Find(&rows).Error; err != nil {
+			return nil, nil, fmt.Errorf("failed to read budget owners: %w", err)
+		}
+		budgetRows = append(budgetRows, rows...)
+	}
+	var teamIDs, customerIDs, keyIDs, modelConfigIDs []string
+	var providerConfigIDs []uint
+	for _, b := range budgetRows {
+		if b.TeamID != nil {
+			teamIDs = append(teamIDs, *b.TeamID)
+		}
+		if b.CustomerID != nil {
+			customerIDs = append(customerIDs, *b.CustomerID)
+		}
+		if b.VirtualKeyID != nil {
+			keyIDs = append(keyIDs, *b.VirtualKeyID)
+		}
+		if b.ModelConfigID != nil {
+			modelConfigIDs = append(modelConfigIDs, *b.ModelConfigID)
+		}
+		if b.ProviderConfigID != nil {
+			providerConfigIDs = append(providerConfigIDs, *b.ProviderConfigID)
+		}
+	}
+	keyOfProviderConfig := map[uint]string{}
+	for chunk := range slices.Chunk(providerConfigIDs, calendarAlignmentChunk) {
+		var rows []struct {
+			ID           uint
+			VirtualKeyID string
+		}
+		if err := db.Model(&tables.TableVirtualKeyProviderConfig{}).Select("id", "virtual_key_id").Where("id IN ?", chunk).Find(&rows).Error; err != nil {
+			return nil, nil, fmt.Errorf("failed to read provider configs of budgets: %w", err)
+		}
+		for _, row := range rows {
+			keyOfProviderConfig[row.ID] = row.VirtualKeyID
+			keyIDs = append(keyIDs, row.VirtualKeyID)
+		}
+	}
+	teams, err := ownerAlignment(db, &tables.TableTeam{}, teamIDs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read team alignment: %w", err)
+	}
+	customers, err := ownerAlignment(db, &tables.TableCustomer{}, customerIDs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read customer alignment: %w", err)
+	}
+	keys, err := ownerAlignment(db, &tables.TableVirtualKey{}, keyIDs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read virtual key alignment: %w", err)
+	}
+	modelConfigs, err := ownerAlignment(db, &tables.TableModelConfig{}, modelConfigIDs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read model config alignment: %w", err)
+	}
+	for _, b := range budgetRows {
+		budgets[b.ID] = (b.TeamID != nil && teams[*b.TeamID]) ||
+			(b.CustomerID != nil && customers[*b.CustomerID]) ||
+			(b.VirtualKeyID != nil && keys[*b.VirtualKeyID]) ||
+			(b.ModelConfigID != nil && modelConfigs[*b.ModelConfigID]) ||
+			(b.ProviderConfigID != nil && keys[keyOfProviderConfig[*b.ProviderConfigID]])
+	}
+
+	for chunk := range slices.Chunk(rateLimitIDs, calendarAlignmentChunk) {
+		if err := rateLimitChunkAlignment(db, chunk, rateLimits); err != nil {
+			return nil, nil, fmt.Errorf("failed to read rate limit alignment: %w", err)
+		}
+	}
+	return budgets, rateLimits, nil
+}
+
+// rateLimitChunkAlignment records in aligned whether each existing rate limit of chunk is linked by an
+// aligned owner. A provider config's rate limit follows its key.
+func rateLimitChunkAlignment(db *gorm.DB, chunk []string, aligned map[string]bool) error {
+	var existing []string
+	if err := db.Model(&tables.TableRateLimit{}).Where("id IN ?", chunk).Pluck("id", &existing).Error; err != nil {
+		return err
+	}
+	for _, id := range existing {
+		aligned[id] = false
+	}
+	markLinked := func(linked []string) {
+		for _, id := range linked {
+			if _, ok := aligned[id]; ok {
+				aligned[id] = true
+			}
+		}
+	}
+	for _, model := range []any{&tables.TableTeam{}, &tables.TableCustomer{}, &tables.TableVirtualKey{}, &tables.TableModelConfig{}} {
+		var linked []string
+		if err := db.Model(model).Where("rate_limit_id IN ? AND calendar_aligned = ?", chunk, true).Pluck("rate_limit_id", &linked).Error; err != nil {
+			return err
+		}
+		markLinked(linked)
+	}
+	var linked []string
+	if err := db.Model(&tables.TableVirtualKeyProviderConfig{}).
+		Joins("JOIN governance_virtual_keys ON governance_virtual_keys.id = governance_virtual_key_provider_configs.virtual_key_id").
+		Where("governance_virtual_key_provider_configs.rate_limit_id IN ? AND governance_virtual_keys.calendar_aligned = ?", chunk, true).
+		Pluck("governance_virtual_key_provider_configs.rate_limit_id", &linked).Error; err != nil {
+		return err
+	}
+	markLinked(linked)
+	return nil
+}
+
+// forwardOnly scopes a re-anchoring write so its boundary column only moves forward. SQLite has no SQL
+// guard: the row was read inside the transaction holding the database write lock, so the exact Go
+// comparison in AdoptCalendarAlignment already decided it, and julianday() rounds to milliseconds and
+// would reject a valid move just before the boundary.
+func forwardOnly(db *gorm.DB, column string, boundary time.Time) *gorm.DB {
+	if db.Dialector.Name() == "sqlite" {
+		return db
+	}
+	return db.Where(column+" < ?", boundary)
+}
+
+// lockedInIDOrder scopes a read to lock its rows for update, in the order LockRowsInIDOrder takes them, so
+// the re-anchoring read waits on the usage dump instead of deadlocking with it. No lock outside Postgres.
+func lockedInIDOrder(db *gorm.DB) *gorm.DB {
+	if db.Dialector.Name() != "postgres" {
+		return db
+	}
+	// A string, since gorm's Order drops a clause.Expr without emitting ORDER BY.
+	return dbForUpdate(db).Order(`id COLLATE "C"`)
+}
+
+// AdoptBudgetCalendarAlignment moves the open windows of the given budgets, whose owners just switched
+// calendar alignment on, forward onto the calendar boundary keeping usage, as the API does for the same
+// switch. last_reset never moves back. Returns how many rows moved; a nil tx (the mock store) moves none.
+func AdoptBudgetCalendarAlignment(ctx context.Context, tx *gorm.DB, budgetIDs []string, now time.Time) (int, error) {
+	if tx == nil {
+		return 0, nil
+	}
+	return adoptBudgetCalendarAlignment(tx.WithContext(ctx), budgetIDs, now, tx.Dialector.Name() == "postgres")
+}
+
+// adoptBudgetCalendarAlignment reads each chunk of budgets once, then writes the moved ones in one
+// UPDATE ... FROM (VALUES ...) when batch is set, or one UPDATE per row (SQLite).
+func adoptBudgetCalendarAlignment(db *gorm.DB, budgetIDs []string, now time.Time, batch bool) (int, error) {
+	moved := 0
+	for chunk := range slices.Chunk(budgetIDs, calendarAlignmentChunk) {
+		var budgets []tables.TableBudget
+		if err := lockedInIDOrder(db).Where("id IN ?", chunk).Find(&budgets).Error; err != nil {
+			return moved, fmt.Errorf("failed to read budgets: %w", err)
+		}
+		var adopted []tables.TableBudget
+		for _, budget := range budgets {
+			// Not persisted on the row; the owner has just switched it on.
+			budget.IsCalendarAligned = true
+			if !budget.AdoptCalendarAlignment(now) {
+				continue
+			}
+			budget.RefreshOverrideCyclesRemaining()
+			adopted = append(adopted, budget)
+		}
+		if len(adopted) == 0 {
+			continue
+		}
+		if batch {
+			n, err := adoptBudgetsInOneUpdate(db, adopted)
+			if err != nil {
+				return moved, err
+			}
+			moved += n
+			continue
+		}
+		for _, budget := range adopted {
+			result := forwardOnly(db.Session(&gorm.Session{SkipHooks: true}).Model(&tables.TableBudget{}), "last_reset", budget.LastReset).
+				Where("id = ?", budget.ID).
+				Updates(map[string]any{
+					"last_reset":                budget.LastReset,
+					"override_amount":           budget.OverrideAmount,
+					"override_mode":             budget.OverrideMode,
+					"override_cycles_remaining": budget.OverrideCyclesRemaining,
+					"override_cycles_total":     budget.OverrideCyclesTotal,
+					"override_anchor_reset":     budget.OverrideAnchorReset,
+				})
+			if result.Error != nil {
+				return moved, fmt.Errorf("failed to re-anchor budget %s: %w", budget.ID, result.Error)
+			}
+			moved += int(result.RowsAffected)
+		}
+	}
+	return moved, nil
+}
+
+// adoptBudgetsInOneUpdate writes the re-anchored budgets in one Postgres statement, each row under the same
+// forward-only guard as the per-row path.
+func adoptBudgetsInOneUpdate(db *gorm.DB, budgets []tables.TableBudget) (int, error) {
+	rows := make([]string, 0, len(budgets))
+	args := make([]any, 0, len(budgets)*7)
+	for _, b := range budgets {
+		rows = append(rows, "(?, ?::timestamptz, ?::double precision, ?::varchar, ?::bigint, ?::bigint, ?::timestamptz)")
+		args = append(args, b.ID, b.LastReset, b.OverrideAmount, string(b.OverrideMode), b.OverrideCyclesRemaining, b.OverrideCyclesTotal, b.OverrideAnchorReset)
+	}
+	result := db.Exec(`UPDATE governance_budgets AS t SET last_reset = v.last_reset, override_amount = v.override_amount,
+override_mode = v.override_mode, override_cycles_remaining = v.override_cycles_remaining,
+override_cycles_total = v.override_cycles_total, override_anchor_reset = v.override_anchor_reset
+FROM (VALUES `+strings.Join(rows, ", ")+`) AS v(id, last_reset, override_amount, override_mode, override_cycles_remaining, override_cycles_total, override_anchor_reset)
+WHERE t.id = v.id AND t.last_reset < v.last_reset`, args...)
+	if result.Error != nil {
+		return 0, fmt.Errorf("failed to re-anchor %d budgets: %w", len(budgets), result.Error)
+	}
+	return int(result.RowsAffected), nil
+}
+
+// AdoptRateLimitCalendarAlignment is AdoptBudgetCalendarAlignment for rate limits: the token and request
+// boundaries each move forward onto the calendar grid under their own guard, usage untouched.
+func AdoptRateLimitCalendarAlignment(ctx context.Context, tx *gorm.DB, rateLimitIDs []string, now time.Time) (int, error) {
+	if tx == nil {
+		return 0, nil
+	}
+	return adoptRateLimitCalendarAlignment(tx.WithContext(ctx), rateLimitIDs, now, tx.Dialector.Name() == "postgres")
+}
+
+// adoptRateLimitCalendarAlignment mirrors adoptBudgetCalendarAlignment. A counter that did not move is
+// passed with its stored boundary, so its guard keeps it as it is.
+func adoptRateLimitCalendarAlignment(db *gorm.DB, rateLimitIDs []string, now time.Time, batch bool) (int, error) {
+	moved := 0
+	for chunk := range slices.Chunk(rateLimitIDs, calendarAlignmentChunk) {
+		var rateLimits []tables.TableRateLimit
+		if err := lockedInIDOrder(db).Where("id IN ?", chunk).Find(&rateLimits).Error; err != nil {
+			return moved, fmt.Errorf("failed to read rate limits: %w", err)
+		}
+		var adopted, before []tables.TableRateLimit
+		for _, rateLimit := range rateLimits {
+			stored := rateLimit
+			rateLimit.IsCalendarAligned = true
+			if !rateLimit.AdoptCalendarAlignment(now) {
+				continue
+			}
+			adopted = append(adopted, rateLimit)
+			before = append(before, stored)
+		}
+		if len(adopted) == 0 {
+			continue
+		}
+		if batch {
+			n, err := adoptRateLimitsInOneUpdate(db, adopted)
+			if err != nil {
+				return moved, err
+			}
+			moved += n
+			continue
+		}
+		for i, rateLimit := range adopted {
+			rowMoved := false
+			for _, column := range []struct {
+				name          string
+				before, after time.Time
+			}{
+				{"token_last_reset", before[i].TokenLastReset, rateLimit.TokenLastReset},
+				{"request_last_reset", before[i].RequestLastReset, rateLimit.RequestLastReset},
+			} {
+				if column.after.Equal(column.before) {
+					continue
+				}
+				result := forwardOnly(db.Session(&gorm.Session{SkipHooks: true}).Model(&tables.TableRateLimit{}), column.name, column.after).
+					Where("id = ?", rateLimit.ID).
+					Update(column.name, column.after)
+				if result.Error != nil {
+					return moved, fmt.Errorf("failed to re-anchor rate limit %s: %w", rateLimit.ID, result.Error)
+				}
+				rowMoved = rowMoved || result.RowsAffected > 0
+			}
+			if rowMoved {
+				moved++
+			}
+		}
+	}
+	return moved, nil
+}
+
+// adoptRateLimitsInOneUpdate writes the re-anchored rate limits in one Postgres statement; each counter
+// moves only forward, independently of the other.
+func adoptRateLimitsInOneUpdate(db *gorm.DB, rateLimits []tables.TableRateLimit) (int, error) {
+	rows := make([]string, 0, len(rateLimits))
+	args := make([]any, 0, len(rateLimits)*3)
+	for _, rl := range rateLimits {
+		rows = append(rows, "(?, ?::timestamptz, ?::timestamptz)")
+		args = append(args, rl.ID, rl.TokenLastReset, rl.RequestLastReset)
+	}
+	result := db.Exec(`UPDATE governance_rate_limits AS t SET
+token_last_reset = CASE WHEN t.token_last_reset < v.token_last_reset THEN v.token_last_reset ELSE t.token_last_reset END,
+request_last_reset = CASE WHEN t.request_last_reset < v.request_last_reset THEN v.request_last_reset ELSE t.request_last_reset END
+FROM (VALUES `+strings.Join(rows, ", ")+`) AS v(id, token_last_reset, request_last_reset)
+WHERE t.id = v.id AND (t.token_last_reset < v.token_last_reset OR t.request_last_reset < v.request_last_reset)`, args...)
+	if result.Error != nil {
+		return 0, fmt.Errorf("failed to re-anchor %d rate limits: %w", len(rateLimits), result.Error)
+	}
+	return int(result.RowsAffected), nil
+}
+
 // UpdateBudgetUsage updates only the current_usage field of a budget.
 // Uses SkipHooks to avoid triggering BeforeSave validation since we're only updating usage.
 func (s *RDBConfigStore) UpdateBudgetUsage(ctx context.Context, id string, currentUsage float64, tx ...*gorm.DB) error {
