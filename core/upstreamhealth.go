@@ -268,15 +268,17 @@ func (t *upstreamHealthTracker) recordSuccessIn(provider schemas.ModelProvider, 
 // to the pair's cooldown. A stream that failed after reaching the client ends it: that counts as
 // a failure, but no other key could have taken over and the upstream did serve the pair.
 func (t *upstreamHealthTracker) recordFailure(provider schemas.ModelProvider, model string, class schemas.FailureClass, statusCode *int, retryAfterMs int64, effect upstreamCooldownEffect, now time.Time) {
-	t.recordFailureWith(provider, model, class, statusCode, effect, now, nil, func(consecutive int) (time.Duration, bool) {
+	t.recordFailureWith(provider, model, "", class, statusCode, effect, now, nil, func(consecutive int) (time.Duration, bool) {
 		return upstreamCooldown(class, retryAfterMs, consecutive)
 	})
 }
 
 // recordFailureWith is recordFailure with the cooldown a cooldownStart sets given by cooldown,
 // from the pair's consecutive failures including this one. A non-nil gen records the failure
-// only while provider is still in that generation.
-func (t *upstreamHealthTracker) recordFailureWith(provider schemas.ModelProvider, model string, class schemas.FailureClass, statusCode *int, effect upstreamCooldownEffect, now time.Time, gen *uint64, cooldown func(consecutive int) (time.Duration, bool)) {
+// only while provider is still in that generation. served is the model a key alias resolved
+// model to for the request ("" when none did): the pair is still model, but a refusal may start
+// tracking it when the catalog knows served.
+func (t *upstreamHealthTracker) recordFailureWith(provider schemas.ModelProvider, model, served string, class schemas.FailureClass, statusCode *int, effect upstreamCooldownEffect, now time.Time, gen *uint64, cooldown func(consecutive int) (time.Duration, bool)) {
 	if model == "" || !recordsUpstreamFailure(class) {
 		return
 	}
@@ -294,7 +296,7 @@ func (t *upstreamHealthTracker) recordFailureWith(provider schemas.ModelProvider
 		t.mu.RUnlock()
 	} else {
 		t.mu.RUnlock()
-		if !t.admitsNewPair(provider, model, class) {
+		if !t.admitsNewPair(provider, model, served, class) {
 			return
 		}
 		t.mu.Lock()
@@ -371,11 +373,21 @@ func (t *upstreamHealthTracker) recordFailureWith(provider schemas.ModelProvider
 // (model access, retired model) would let any caller fill the tracker with names it made up. Such
 // a refusal starts tracking only a model the model catalog knows for the provider itself (a custom
 // provider's own override included) or for its base provider (a custom my-openai is also looked up
-// as openai); one already tracked is updated whatever its class.
-func (t *upstreamHealthTracker) admitsNewPair(provider schemas.ModelProvider, model string, class schemas.FailureClass) bool {
+// as openai); one already tracked is updated whatever its class. A name that a key alias in the
+// request's pool resolved (served, the alias target) is admitted when the catalog knows its
+// target: the alias itself has no catalog row, and only the key's owner defines it.
+func (t *upstreamHealthTracker) admitsNewPair(provider schemas.ModelProvider, model, served string, class schemas.FailureClass) bool {
 	if class != schemas.FailureClassModelAccess && class != schemas.FailureClassModelGone {
 		return true
 	}
+	if t.catalogKnows(provider, model) {
+		return true
+	}
+	return served != "" && served != model && t.catalogKnows(provider, served)
+}
+
+// catalogKnows reports whether the model catalog has model for provider or its base provider.
+func (t *upstreamHealthTracker) catalogKnows(provider schemas.ModelProvider, model string) bool {
 	if schemas.CapabilitiesFor(provider, model) != nil {
 		return true
 	}
@@ -618,11 +630,18 @@ func (bifrost *Bifrost) recordUpstreamOutcome(ctx *schemas.BifrostContext, provi
 		trail, _ = ctx.Value(schemas.BifrostContextKeyAttemptTrail).([]schemas.KeyAttemptRecord)
 	}
 	class, statusCode, retryAfter := upstreamFinalFailure(trail, err)
+	// The alias the chain's last attempt resolved model through, if a key in the pool defines one.
+	served := ""
+	if alias := schemas.GetResolvedAlias(ctx); alias != nil && alias.Config != nil && alias.Key == model {
+		served = alias.Config.ModelID
+	}
 	if !upstreamPoolRefused(ctx, poolSize) {
-		bifrost.upstreamHealth.recordFailure(provider, model, class, statusCode, retryAfter, cooldownKeep, now)
+		bifrost.upstreamHealth.recordFailureWith(provider, model, served, class, statusCode, cooldownKeep, now, nil, func(consecutive int) (time.Duration, bool) {
+			return upstreamCooldown(class, retryAfter, consecutive)
+		})
 		return
 	}
-	bifrost.upstreamHealth.recordFailureWith(provider, model, class, statusCode, cooldownStart, now, nil, func(consecutive int) (time.Duration, bool) {
+	bifrost.upstreamHealth.recordFailureWith(provider, model, served, class, statusCode, cooldownStart, now, nil, func(consecutive int) (time.Duration, bool) {
 		return upstreamPoolCooldown(trail, class, retryAfter, consecutive, now)
 	})
 }
@@ -671,7 +690,7 @@ func (bifrost *Bifrost) recordUpstreamStreamEnd(provider schemas.ModelProvider, 
 		bifrost.upstreamHealth.recordSuccessIn(provider, model, &gen, now)
 		return
 	}
-	bifrost.upstreamHealth.recordFailureWith(provider, model, ClassifyFailure(err), err.StatusCode, cooldownEnd, now, &gen, func(consecutive int) (time.Duration, bool) {
+	bifrost.upstreamHealth.recordFailureWith(provider, model, "", ClassifyFailure(err), err.StatusCode, cooldownEnd, now, &gen, func(consecutive int) (time.Duration, bool) {
 		return upstreamCooldown(ClassifyFailure(err), 0, consecutive)
 	})
 }

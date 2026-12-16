@@ -2,9 +2,12 @@ package bifrost
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1081,6 +1084,66 @@ func TestUpstreamHealthModelRefusalOnCustomProviderUsesBaseCatalog(t *testing.T)
 	for _, h := range snap {
 		if h.Model == "made-up-model" {
 			t.Fatalf("a model the catalog does not know must not be tracked, got %+v", h)
+		}
+	}
+}
+
+// A shared-pool request may name a key alias (team-gpt for gpt-4o). The pair is reported under the
+// requested name, and a model refusal starts tracking it when the catalog knows the alias target;
+// an alias whose target the catalog does not know still starts no entry.
+func TestUpstreamHealthModelRefusalThroughKeyAliasUsesTargetCatalog(t *testing.T) {
+	schemas.SetCapabilityResolver(func(provider schemas.ModelProvider, model string) *schemas.ModelCapabilities {
+		if provider == schemas.OpenAI && model == "gpt-4o" {
+			return &schemas.ModelCapabilities{}
+		}
+		return nil
+	})
+	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+
+	var served []string
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var parsed struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(body, &parsed)
+		mu.Lock()
+		served = append(served, parsed.Model)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"error":{"message":"The model does not exist or you do not have access to it.","type":"invalid_request_error","code":"model_not_found"}}`)
+	}))
+	t.Cleanup(server.Close)
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 4, server.URL)
+	account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{
+		ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 100,
+		Aliases: schemas.KeyAliases{"team-gpt": {ModelID: "gpt-4o"}, "team-made-up": {ModelID: "made-up-model"}},
+	}})
+	client := newStreamTestClient(t, account)
+
+	for _, model := range []string{"team-gpt", "team-made-up"} {
+		request := upstreamHealthChatRequest()
+		request.Provider, request.Model = schemas.OpenAI, model
+		if _, bifrostErr := client.ChatCompletionRequest(schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second)), request); bifrostErr == nil {
+			t.Fatalf("%s: expected the upstream refusal to fail the request", model)
+		}
+	}
+	mu.Lock()
+	if strings.Join(served, ",") != "gpt-4o,made-up-model" {
+		t.Fatalf("expected the upstream to see the alias targets, got %v", served)
+	}
+	mu.Unlock()
+	snap := client.UpstreamHealthSnapshot(time.Now(), nil)
+	if h := findUpstreamHealth(t, snap, schemas.OpenAI, "team-gpt"); h.FailureClass != schemas.FailureClassModelAccess {
+		t.Fatalf("expected openai/team-gpt tracked as a model refusal through its alias target, got %+v", h)
+	}
+	for _, h := range snap {
+		if h.Model == "team-made-up" || h.Model == "made-up-model" || h.Model == "gpt-4o" {
+			t.Fatalf("only the requested alias with a known target may be tracked, got %+v", h)
 		}
 	}
 }
