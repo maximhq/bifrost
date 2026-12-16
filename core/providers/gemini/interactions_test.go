@@ -50,6 +50,29 @@ func TestShouldUseGeminiInteractions(t *testing.T) {
 	assert.True(t, ShouldUseGeminiInteractions(routed, plain))
 }
 
+func deferredInteractionRequest() *schemas.BifrostResponsesRequest {
+	return &schemas.BifrostResponsesRequest{
+		Provider: schemas.Vertex,
+		Model:    "gemini-3.1-pro-preview",
+		Input:    []schemas.ResponsesMessage{interactionsUserText("Hello")},
+		Params: &schemas.ResponsesParameters{
+			Background:  schemas.Ptr(true),
+			ServiceTier: schemas.Ptr(schemas.BifrostServiceTierDeferred),
+		},
+	}
+}
+
+func TestGeminiInteractionsDeferredServiceTier(t *testing.T) {
+	native, err := ToGeminiInteractionsRequest(deferredInteractionRequest())
+	require.NoError(t, err)
+	assert.Equal(t, "deferred", gjson.Get(marshalInteractionsBody(t, native), "service_tier").String())
+
+	roundTrip, err := native.ToBifrostResponsesRequest()
+	require.NoError(t, err)
+	require.NotNil(t, roundTrip.Params.ServiceTier)
+	assert.Equal(t, schemas.BifrostServiceTierDeferred, *roundTrip.Params.ServiceTier)
+}
+
 func TestToGeminiInteractionsRequestSingleTurn(t *testing.T) {
 	req := &schemas.BifrostResponsesRequest{
 		Model: "gemini-3.8-flash",
@@ -678,6 +701,15 @@ func TestGeminiResponsesStreamViaInteractions(t *testing.T) {
 	assert.Equal(t, want, rawEvents, "every upstream event reaches a native caller exactly once, in order")
 	assert.Contains(t, types, schemas.ResponsesStreamResponseTypeInteractionEvent)
 	assert.Equal(t, schemas.ResponsesStreamResponseTypeCompleted, types[len(types)-1])
+}
+
+func BenchmarkGeminiInteractionsDeferredTier(b *testing.B) {
+	req := deferredInteractionRequest()
+	for b.Loop() {
+		if _, err := ToGeminiInteractionsRequest(req); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
 // BenchmarkToGeminiInteractionsRequest measures converting a multi-turn Responses request with a
