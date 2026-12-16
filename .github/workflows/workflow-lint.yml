@@ -16,6 +16,7 @@ on:
       - "transports/Dockerfile"
       - "transports/Dockerfile.local"
       - "transports/Dockerfile.redhat"
+      - "transports/vulnallow.txt"
       - "transports/docker-node-base.test.sh"
       - ".nvmrc"
       - "deploy/**"
@@ -97,6 +98,15 @@ jobs:
 
       - name: Check egress allowlists
         run: ./.github/workflows/scripts/check-egress-allowlist.sh
+
+      - name: Check that every gateway publisher needs the vulnerability gate
+        run: ./.github/workflows/scripts/check-vuln-gate.sh
+
+      - name: Check the vulnerability gate guard
+        run: bash ./.github/workflows/scripts/check-vuln-gate.test.sh
+
+      - name: Check the vulnerability gate runner
+        run: bash ./.github/workflows/scripts/run-vuln-gate.test.sh
 
       - name: Check version-format guard
         run: ./.github/workflows/scripts/version-format.test.sh
