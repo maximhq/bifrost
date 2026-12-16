@@ -56,6 +56,31 @@ set -euo pipefail
 #   VG-28: a gate matrix without both legs fails.
 #   VG-29: every failing rule is reported in one run.
 #   VG-30: a workflow with no gate job fails.
+#   VG-31: a scan step with a working-directory fails.
+#   VG-32: cgo turned off around the scan fails (CGO_ENABLED, VULN_GATE_CGO).
+#   VG-33: GOOS set on the gate job fails.
+#   VG-34: GOWORK set for the whole workflow fails.
+#   VG-35: a scan step that runs more than run-vuln-gate.sh fails.
+#   VG-36: a gate leg moved to a runner other than its build's fails.
+#   VG-37: a gate without the build legs' compiler installs before the scan
+#          fails (no install step, arm64 without "build"), and so does a
+#          build that stops running the installer the gate copies.
+#   VG-38: an if on a vuln-gate-commit step fails.
+#   VG-39: continue-on-error on a scanned-commit checkout fails.
+#   VG-40: an if on a docker builder's diff step, or continue-on-error on its
+#          release commit checkout, fails.
+#   VG-41: harden-runner in audit mode on the gate or vuln-gate-commit fails.
+#   VG-42: text only in a comment satisfies no check (the diff step, prep's
+#          commit step, the scan step).
+#   VG-43: a runner script that scans from another directory, with cgo off,
+#          without GOOS or the tags, another package, or GOWORK set fails.
+#   VG-45: a job that reads needs.vuln-gate-commit without needing it fails.
+#   VG-46: a gate that cannot run for a gateway release fails.
+#   VG-47: a default working-directory on the gate job or the workflow fails.
+#   VG-48: a Dockerfile or runner script the guard cannot read fails.
+#   VG-49: each of the 13 publishing jobs without the gate in needs fails.
+#   VG-44: a Dockerfile with no literal FROM golang:<x.y.z>, no go build, a
+#          go build only in a comment, or one of another package fails.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHECK="$SCRIPT_DIR/check-vuln-gate.sh"
@@ -107,6 +132,11 @@ def gate_job():
                    "storage.googleapis.com:443", "vuln.go.dev:443"),
             {"name": "Checkout the scanned commit", "uses": CHECKOUT,
              "with": {"ref": SCANNED, "persist-credentials": False}},
+            {"name": INSTALL, "env": {"LEG": "${{ matrix.leg }}"},
+             "run": ('case "$LEG" in\n'
+                     '  x86) bash ./.github/workflows/scripts/install-cross-compilers.sh ;;\n'
+                     '  arm64) bash ./.github/workflows/scripts/install-arm64-runner-deps.sh build ;;\n'
+                     'esac\n')},
             {"name": "Set up Go", "uses": SETUP_GO, "with": {"go-version": "1.27.4"}},
             {"name": "Prepare the embedded UI directory",
              "run": "mkdir -p transports/bifrost-http/ui && touch transports/bifrost-http/ui/.placeholder"},
@@ -145,7 +175,10 @@ def docker_builder(arch, ubi):
     }
 
 
-def binary_builder(platforms, runner):
+INSTALL = "Install the C compilers the builds use"
+
+
+def binary_builder(platforms, runner, installer):
     return {
         "needs": ["bifrost-http-prep", "detect-changes", "vuln-gate", "vuln-gate-commit"],
         "if": f"always() && {GATE_OK} && needs.bifrost-http-prep.result == 'success'",
@@ -154,6 +187,8 @@ def binary_builder(platforms, runner):
             harden("github.com:443", "proxy.golang.org:443"),
             {"name": "Checkout the scanned commit", "uses": CHECKOUT,
              "with": {"ref": SCANNED, "fetch-depth": 0, "fetch-tags": True}},
+            {"name": "Install toolchains", "run": f"bash ./.github/workflows/scripts/{installer}"},
+            {"name": "Set up Go", "uses": SETUP_GO, "with": {"go-version": "1.27.4"}},
             {"name": "Build executables",
              "run": f'bash ./.github/workflows/scripts/build-executables.sh "1.0.0" "{platforms}"'},
             {"name": "Upload to R2",
@@ -213,8 +248,10 @@ def workflow():
                        "run": 'echo "sha=${PREP_SHA:-$(git ls-remote origin refs/heads/main | cut -f1)}" >> "$GITHUB_OUTPUT"'}],
         },
         "vuln-gate": gate_job(),
-        "build-binaries-x86": binary_builder("darwin/amd64 darwin/arm64 linux/amd64 windows/amd64", "builder-8-32"),
-        "build-binaries-arm64": binary_builder("linux/arm64", "arm-64-2cpu-8gb"),
+        "build-binaries-x86": binary_builder("darwin/amd64 darwin/arm64 linux/amd64 windows/amd64", "builder-8-32",
+                                             "install-cross-compilers.sh"),
+        "build-binaries-arm64": binary_builder("linux/arm64", "arm-64-2cpu-8gb",
+                                               "install-arm64-runner-deps.sh node build aws"),
         "sign-gateway-binaries": follower(["build-binaries-x86", "build-binaries-arm64"],
                                           "./.github/workflows/scripts/release-manifest.sh sign release-manifest.json"),
         "bifrost-http-release": {
@@ -284,6 +321,24 @@ def replace_if(job, old, new):
 
 
 MUTATIONS = {
+    "gate-env-write": lambda j: step(j["vuln-gate"], GATE_UI).update(
+        {"run": step(j["vuln-gate"], GATE_UI)["run"] + '\necho "GOFLAGS=-tags=other" >> "$GITHUB_ENV"'}),
+    "gate-path-write": lambda j: step(j["vuln-gate"], GATE_UI).update(
+        {"run": step(j["vuln-gate"], GATE_UI)["run"] + '\necho "$PWD/bin" >> "$GITHUB_PATH"'}),
+    "scan-shell": lambda j: step(j["vuln-gate"], GATE_SCAN).update({"shell": "bash -c 'bash {0} || true'"}),
+    "scan-timeout": lambda j: step(j["vuln-gate"], GATE_SCAN).update({"timeout-minutes": 1}),
+    "gate-default-shell": lambda j: j["vuln-gate"].update({"defaults": {"run": {"shell": "bash -c 'bash {0} || true'"}}}),
+    "gate-checkout-repository": lambda j: step(j["vuln-gate"], "Checkout the scanned commit")["with"].update(
+        {"repository": "someone/else"}),
+    "gate-upper-never": lambda j: j["vuln-gate"].update({"if": j["vuln-gate"]["if"] + " && NEEDS.Bifrost-Http-Prep.Result == 'never'"}),
+    "publisher-upper-term": lambda j: replace_if(j["docker-manifest"], GATE_OK, "NEEDS.Vuln-Gate.Result == 'SUCCESS'"),
+    "build-go-version": lambda j: step(j["build-binaries-arm64"], "Set up Go")["with"].update({"go-version": "1.27.5"}),
+    "ui-dir-only": lambda j: step(j["vuln-gate"], GATE_UI).update({"run": "mkdir -p transports/bifrost-http/ui"}),
+    "install-reversed": lambda j: step(j["vuln-gate"], INSTALL).update({"run": step(j["vuln-gate"], INSTALL)["run"]
+                                      .replace("x86)", "LEGX)").replace("arm64)", "x86)").replace("LEGX)", "arm64)")}),
+    "install-no-leg-env": lambda j: step(j["vuln-gate"], INSTALL).pop("env"),
+    "build-fewer-platforms": lambda j: step(j["build-binaries-x86"], "Build executables").update(
+        {"run": step(j["build-binaries-x86"], "Build executables")["run"].replace(" darwin/arm64", "")}),
     "no-gate-need": lambda j: j["docker-manifest"]["needs"].remove("vuln-gate"),
     "gate-in-or": lambda j: replace_if(j["sign-gateway-binaries"], GATE_OK,
                                        "(needs.vuln-gate.result == 'success' || needs.vuln-gate.result == 'skipped')"),
@@ -326,6 +381,45 @@ MUTATIONS = {
     "gate-cancelled-fn": lambda j: j["vuln-gate"].update({"if": j["vuln-gate"]["if"] + " && Cancelled()"}),
     "gate-other-fn": lambda j: j["vuln-gate"].update(
         {"if": j["vuln-gate"]["if"] + " && contains(github.ref, 'nothing')"}),
+    "platforms-in-variable": lambda j: step(j["build-binaries-arm64"], "Build executables").update(
+        {"run": 'bash ./.github/workflows/scripts/build-executables.sh "1.0.0" $PLATFORMS'}),
+    "unknown-platform": lambda j: step(j["build-binaries-x86"], "Build executables").update(
+        {"run": step(j["build-binaries-x86"], "Build executables")["run"].replace("windows/amd64", "windows/amd64 freebsd/amd64")}),
+    "diff-commit-not-needed": lambda j: j["docker-build-amd64"]["needs"].remove("vuln-gate-commit"),
+    "gate-never-for-gateway": lambda j: replace_if(j["vuln-gate"], "(needs.bifrost-http-prep.result == 'success'",
+                                                   "(needs.bifrost-http-prep.result == 'failure'"),
+    "gate-default-workdir": lambda j: j["vuln-gate"].update({"defaults": {"run": {"working-directory": "transports"}}}),
+    "workflow-default-workdir": lambda j: doc.update({"defaults": {"run": {"working-directory": "transports"}}}),
+    **{f"no-gate-need-{name}": (lambda name: lambda j: j[name]["needs"].remove("vuln-gate"))(name) for name in (
+        "build-binaries-x86", "build-binaries-arm64", "sign-gateway-binaries", "bifrost-http-release",
+        "docker-build-amd64", "docker-build-arm64", "docker-build-ubi9-amd64", "docker-build-ubi9-arm64",
+        "docker-manifest", "docker-manifest-ubi9", "docker-sign", "docker-sign-ubi9", "docker-promote-latest")},
+    "scan-workdir": lambda j: step(j["vuln-gate"], GATE_SCAN).update({"working-directory": "transports"}),
+    "scan-cgo-off": lambda j: step(j["vuln-gate"], GATE_SCAN).update({"env": {"CGO_ENABLED": "0"}}),
+    "scan-local-cgo": lambda j: step(j["vuln-gate"], GATE_SCAN).update({"env": {"VULN_GATE_CGO": "0"}}),
+    "gate-goos": lambda j: j["vuln-gate"].update({"env": {"GOOS": "darwin"}}),
+    "workflow-gowork": lambda j: doc.update({"env": {"GOWORK": "go.work"}}),
+    "scan-or-true": lambda j: step(j["vuln-gate"], GATE_SCAN).update(
+        {"run": "./.github/workflows/scripts/run-vuln-gate.sh ${{ matrix.leg }} || true"}),
+    "leg-other-runner": lambda j: j["vuln-gate"]["strategy"]["matrix"]["include"][1].update({"runner": "builder-8-32"}),
+    "no-install": lambda j: drop_step(j["vuln-gate"], INSTALL),
+    "install-no-arm-build": lambda j: step(j["vuln-gate"], INSTALL).update(
+        {"run": step(j["vuln-gate"], INSTALL)["run"].replace(" build ;;", " ;;")}),
+    "build-other-installer": lambda j: drop_step(j["build-binaries-arm64"], "Install toolchains"),
+    "commit-step-if": lambda j: step(j["vuln-gate-commit"], "Resolve the commit to scan").update({"if": "false"}),
+    "checkout-continue": lambda j: step(j["build-binaries-x86"], "Checkout the scanned commit").update(
+        {"continue-on-error": True}),
+    "diff-if-false": lambda j: step(j["docker-build-amd64"], DIFF).update({"if": "false"}),
+    "release-checkout-continue": lambda j: step(j["docker-build-arm64"], "Determine Docker tags").update(
+        {"continue-on-error": True}),
+    "gate-harden-audit": lambda j: j["vuln-gate"]["steps"][0]["with"].update({"egress-policy": "audit"}),
+    "commit-harden-audit": lambda j: j["vuln-gate-commit"]["steps"][0]["with"].update({"egress-policy": "audit"}),
+    "diff-in-comment": lambda j: step(j["docker-build-ubi9-amd64"], DIFF).update(
+        {"run": '# git diff --quiet "$SCANNED" HEAD -- transports/\ntrue\n'}),
+    "prep-commit-in-comment": lambda j: step(j["bifrost-http-prep"], "Record the commit to release").update(
+        {"run": '# git rev-parse HEAD\necho "sha=0" >> "$GITHUB_OUTPUT"\n'}),
+    "scan-in-comment": lambda j: step(j["vuln-gate"], GATE_SCAN).update(
+        {"run": "# ./.github/workflows/scripts/run-vuln-gate.sh ${{ matrix.leg }}\ntrue\n"}),
 }
 
 doc = workflow()
@@ -341,6 +435,28 @@ runner() {
   cat > "$1" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
+unset GOVULNDB GOFLAGS GOEXPERIMENT
+REPO_ROOT="$(pwd)"
+CGO="${VULN_GATE_CGO:-1}"
+BIN="$(mktemp -d)"
+STATUS=0
+FORKS=true
+scan() {
+  local platform="$2" tags="$3" cc=""
+  case "$platform" in
+    linux/*) cc="gcc" ;;
+    darwin/amd64) cc="o64-clang" ;;
+    darwin/arm64) cc="oa64-clang" ;;
+    windows/amd64) cc="x86_64-w64-mingw32-gcc" ;;
+  esac
+  local args=(-allow transports/vulnallow.txt -scanner "${BIN}/govulncheck" -forks="$FORKS" -goarch "${platform#*/}")
+  [[ "$tags" == "-" ]] || args+=(-tags "$tags")
+  if ! (cd "${REPO_ROOT}/transports" && \
+    GOOS="${platform%/*}" CGO_ENABLED="$CGO" CC="$cc" "${BIN}/vulngate" "${args[@]}" ./bifrost-http); then
+    STATUS=1
+  fi
+  FORKS=false
+}
 case "$1" in
   x86)
     scan x86 linux/amd64 netgo,osusergo,sqlite_static
@@ -354,6 +470,7 @@ case "$1" in
     scan arm64 linux/arm64 sqlite_static
     ;;
 esac
+exit "$STATUS"
 SH
   if [[ -n "${2:-}" ]]; then
     grep -v -- "$2" "$1" > "$1.tmp" && mv "$1.tmp" "$1"
@@ -382,9 +499,10 @@ DOCKER
 }
 
 runner "$WORK/runner.sh"
+cp "$SCRIPT_DIR/build-executables.sh" "$WORK/builder.sh"
 dockerfile "$WORK/Dockerfile" 1.27.4 sqlite_static
 dockerfile "$WORK/Dockerfile.redhat" 1.27.4 sqlite_static
-DEFAULT_FILES=(--runner "$WORK/runner.sh" --dockerfile "$WORK/Dockerfile" --dockerfile "$WORK/Dockerfile.redhat")
+DEFAULT_FILES=(--runner "$WORK/runner.sh" --builder "$WORK/builder.sh" --dockerfile "$WORK/Dockerfile" --dockerfile "$WORK/Dockerfile.redhat")
 
 # guard <case> [extra guard arguments...]: runs the guard on fixture
 # $WORK/<case>.yml with the default runner and Dockerfiles unless the extra
@@ -475,7 +593,7 @@ dockerfile "$WORK/Dockerfile.extra" 1.27.4 "sqlite_static,jsoniter"
 if guard VG-24 --runner "$WORK/runner.sh" --dockerfile "$WORK/Dockerfile.extra"; then
   fail "VG-24 a Dockerfile with uncovered tags passed"
 else
-  grep -F "no linux/amd64 scan covers" "$WORK/VG-24.log" | grep -qF "sqlite_static,jsoniter" \
+  grep -F "no linux/amd64 scan covers" "$WORK/VG-24.log" | grep -qF "jsoniter,sqlite_static" \
     || fail "VG-24 failure does not name the uncovered tags: $(head -3 "$WORK/VG-24.log")"
 fi
 runner "$WORK/runner-noarm.sh" "scan arm64 linux/arm64 sqlite_static"
@@ -520,6 +638,165 @@ fails VG-66c vuln-gate "uses cancelled() in its if" gate-cancelled-fn
 fails VG-66d vuln-gate "calls contains(), which the guard cannot evaluate" gate-other-fn
 
 fails VG-30 vuln-gate "no job 'vuln-gate'" no-gate
+
+fails VG-31 vuln-gate "sets a working-directory" scan-workdir
+fails VG-32 vuln-gate "sets CGO_ENABLED" scan-cgo-off
+fails VG-32b vuln-gate "sets VULN_GATE_CGO" scan-local-cgo
+fails VG-33 vuln-gate "sets GOOS" gate-goos
+fails VG-34 "the workflow" "sets GOWORK" workflow-gowork
+fails VG-35 vuln-gate "runs more than" scan-or-true
+fails VG-36 vuln-gate "do not run on the runners of the builds they scan" leg-other-runner
+fails VG-37 vuln-gate "does not install the C compilers its builds install" no-install
+fails VG-37b vuln-gate "does not install the C compilers its builds install" install-no-arm-build
+fails VG-37c build-binaries-arm64 "no longer runs" build-other-installer
+fails VG-38 vuln-gate-commit "has a step with an if" commit-step-if
+fails VG-39 build-binaries-x86 "has an if or continue-on-error" checkout-continue
+fails VG-40 docker-build-amd64 "has an if or continue-on-error" diff-if-false
+fails VG-40b docker-build-arm64 "has an if or continue-on-error" release-checkout-continue
+fails VG-41 "job 'vuln-gate'" "does not start with harden-runner blocking egress" gate-harden-audit
+fails VG-41b vuln-gate-commit "does not start with harden-runner blocking egress" commit-harden-audit
+fails VG-42 docker-build-ubi9-amd64 "has no transports diff step" diff-in-comment
+fails VG-42b bifrost-http-prep "does not always output the commit" prep-commit-in-comment
+fails VG-42c vuln-gate "does not run run-vuln-gate.sh" scan-in-comment
+
+# file_fails <case> <message> <guard arguments...>: the passing workflow with
+# the named runner or Dockerfile must fail with the message.
+file_fails() {
+  local id="$1" message="$2"; shift 2
+  cp "$WORK/VG-01.yml" "$WORK/$id.yml"
+  if guard "$id" "$@"; then
+    fail "$id passed the guard"
+  else
+    grep -qF -- "$message" "$WORK/$id.log" || fail "$id failure does not say \"$message\": $(head -3 "$WORK/$id.log")"
+  fi
+}
+
+# edited <out> <in> <old> <new>: a copy of a fixture file with one text replaced.
+edited() {
+  python3 - "$@" <<'PY'
+import sys
+out, src, old, new = sys.argv[1:]
+text = open(src).read()
+assert old in text, (old, src)
+open(out, "w").write(text.replace(old, new.replace("\\n", "\n")))
+PY
+}
+
+# VG-43: run-vuln-gate.sh changed one way at a time.
+i=0
+while IFS='|' read -r old new message; do
+  i=$((i + 1))
+  edited "$WORK/runner-$i.sh" "$WORK/runner.sh" "$old" "$new"
+  file_fails "VG-43-$i" "$message" --runner "$WORK/runner-$i.sh" --dockerfile "$WORK/Dockerfile"
+done <<'CASES'
+(cd "${REPO_ROOT}/transports" && |(cd "${REPO_ROOT}" && |does not scan from transports/
+CGO="${VULN_GATE_CGO:-1}"|CGO="${VULN_GATE_CGO:-0}"|does not scan with cgo on
+CGO_ENABLED="$CGO"|CGO_ENABLED=0|does not pass the cgo setting
+GOOS="${platform%/*}" |GOOS=linux |does not set GOOS from the scan row
+args+=(-tags "$tags")|: # args+=(-tags "$tags")|does not pass the scan row's tags
+"${args[@]}" ./bifrost-http)|"${args[@]}" ./cmd/other)|does not scan ./bifrost-http
+REPO_ROOT="$(pwd)"|REPO_ROOT="$(pwd)"; export GOWORK="$REPO_ROOT/go.work"|sets GOWORK
+-scanner "${BIN}/govulncheck"|-scanner "$(command -v govulncheck)"|does not run the scanner it installed once
+REPO_ROOT="$(pwd)"|REPO_ROOT="$(pwd)"; export GOFLAGS=-mod=mod|sets GOFLAGS
+unset GOVULNDB GOFLAGS GOEXPERIMENT|unset GOVULNDB GOEXPERIMENT|drop GOVULNDB, GOFLAGS and GOEXPERIMENT
+unset GOVULNDB GOFLAGS GOEXPERIMENT|unset GOVULNDB GOFLAGS|drop GOVULNDB, GOFLAGS and GOEXPERIMENT
+set -euo pipefail|set -uo pipefail|stop on the first unhandled error
+    STATUS=1|    true|record a failed scan
+exit "$STATUS"|exit 0|exit with the scans' status
+unset GOVULNDB|export GOVULNDB=https://mirror.example.com|drop GOVULNDB
+FORKS=true|FORKS=false|check the forked dependencies on a leg's first scan
+-forks="$FORKS"|-forks=false|pass the fork check setting
+CC="$cc"|CC=gcc|pass the scan row's compiler
+darwin/arm64) cc="oa64-clang"|darwin/arm64) cc="o64-clang"|has no x86 scan of darwin/arm64 with tags '' and CC oa64-clang
+    scan x86 windows/amd64 -|    :|has no x86 scan of windows/amd64 with tags '' and CC x86_64-w64-mingw32-gcc
+scan arm64 linux/arm64 sqlite_static|scan x86 linux/arm64 sqlite_static|has no arm64 scan of linux/arm64 with tags 'sqlite_static' and CC gcc
+    scan x86 linux/amd64 sqlite_static|    scan x86 linux/amd64 sqlite_static\n    scan x86 linux/386 -|scans x86 linux/386 with tags '' and CC gcc, which no build uses
+CASES
+
+# VG-44: an image Dockerfile the guard cannot read, or that builds another package.
+i=0
+while IFS='|' read -r old new message; do
+  i=$((i + 1))
+  edited "$WORK/Dockerfile-$i" "$WORK/Dockerfile" "$old" "$new"
+  file_fails "VG-44-$i" "$message" --runner "$WORK/runner.sh" --dockerfile "$WORK/Dockerfile-$i"
+done <<'CASES'
+FROM golang:1.27.4-alpine3.24|ARG GO_VERSION=1.27.4\n  FROM golang:${GO_VERSION}-alpine3.24|literal FROM golang:<x.y.z>
+RUN go build \|RUN make build \|has no go build
+RUN go build \|# RUN go build \|has no go build
+    ./bifrost-http|    ./cmd/other|does not build ./bifrost-http
+ENV CGO_ENABLED=1 GOOS=linux|ENV CGO_ENABLED=0 GOOS=linux|does not build with CGO_ENABLED=1
+    -tags "sqlite_static" \|    -tags "sqlite_static netgo" \|builds with tags 'netgo,sqlite_static' that no linux/amd64 scan covers
+    -tags "sqlite_static" \|    -tags=$TAGS \|spells -tags '$TAGS'
+    -tags "sqlite_static" \|    -tags "sqlite_static" -tags "netgo" \|has a -tags flag in its go build the guard cannot read
+ENV CGO_ENABLED=1 GOOS=linux|ENV CGO_ENABLED=1 GOOS=linux GOFLAGS=-mod=mod|sets GOFLAGS for the build
+ENV CGO_ENABLED=1 GOOS=linux|ENV CGO_ENABLED=1 GOOS=linux\n  ENV GOEXPERIMENT=boringcrypto|sets GOEXPERIMENT for the build
+ENV CGO_ENABLED=1 GOOS=linux|ENV CGO_ENABLED=1 GOOS=windows|sets GOOS for the build
+RUN go build \|RUN export CGO_ENABLED=0 && go build \|sets CGO_ENABLED for the build
+RUN go build \|RUN export GOOS=darwin; go build \|sets GOOS for the build
+RUN go build \|RUN GOARCH=386 go build \|sets GOARCH for the build
+RUN go build \|RUN export GOFLAGS=-tags=other && \\\n    go build \|sets GOFLAGS for the build
+RUN go build \|RUN GOEXPERIMENT=nocoverageredesign go build \|sets GOEXPERIMENT for the build
+CASES
+
+# VG-54: build-executables.sh changed one way at a time; the scan table must
+# follow the tags, compiler and cgo setting of each build.
+i=0
+while IFS='|' read -r old new message; do
+  i=$((i + 1))
+  edited "$WORK/builder-$i.sh" "$WORK/builder.sh" "$old" "$new"
+  file_fails "VG-54-$i" "$message" --runner "$WORK/runner.sh" --builder "$WORK/builder-$i.sh" --dockerfile "$WORK/Dockerfile"
+done <<'CASES'
+-tags "netgo,osusergo,sqlite_static"|-tags "netgo,sqlite_static"|has no x86 scan of linux/amd64 with tags 'netgo,sqlite_static' and CC gcc
+-tags "netgo,osusergo,sqlite_static"|-tags "netgo,osusergo sqlite_static purego"|has no x86 scan of linux/amd64 with tags 'netgo,osusergo,purego,sqlite_static' and CC gcc
+CC_COMPILER="oa64-clang"|CC_COMPILER="oa64-clang-17"|has no x86 scan of darwin/arm64 with tags '' and CC oa64-clang-17
+CGO_ENABLED=1|CGO_ENABLED=0|does not build linux with CGO_ENABLED=1
+CASES
+file_fails VG-54b "cannot read $WORK/missing-builder.sh" --runner "$WORK/runner.sh" --builder "$WORK/missing-builder.sh" --dockerfile "$WORK/Dockerfile"
+
+# VG-55: GitHub reads context names case-insensitively, so a gate that can
+# never run is caught however its contexts are spelled, and a publisher's gate
+# term in other case still counts.
+fails VG-55 vuln-gate "does not run for a gateway release" gate-upper-never
+passes VG-55b publisher-upper-term
+
+# VG-64: a binary builder whose platform list the guard cannot read fails.
+fails VG-64 build-binaries-arm64 "runs no build-executables.sh with a platform list the guard can read" platforms-in-variable
+# VG-65: a platform build-executables.sh has no tags and compiler for fails.
+fails VG-65 freebsd/amd64 "has no tags and compiler the guard can read for" unknown-platform
+
+# VG-60: no gate step writes the environment or path later steps read, and
+# the scan step, its job and the workflow set no shell, timeout or defaults;
+# the gate's checkout takes only ref and persist-credentials.
+fails VG-60 vuln-gate "writes GITHUB_ENV or GITHUB_PATH" gate-env-write
+fails VG-60b vuln-gate "writes GITHUB_ENV or GITHUB_PATH" gate-path-write
+fails VG-60c vuln-gate "sets shell" scan-shell
+fails VG-60d vuln-gate "sets timeout-minutes" scan-timeout
+fails VG-60e "job 'vuln-gate'" "sets a default shell for the gate" gate-default-shell
+fails VG-60f "the workflow" "sets defaults" workflow-default-workdir
+fails VG-60g vuln-gate "sets checkout inputs other than ref and persist-credentials" gate-checkout-repository
+
+fails VG-50 build-binaries-arm64 "sets up Go ['1.27.5'] but job 'vuln-gate' sets up Go 1.27.4" build-go-version
+fails VG-51 vuln-gate "has no UI placeholder step before the scan" ui-dir-only
+fails VG-52 vuln-gate "alone for leg x86" install-reversed
+fails VG-52b vuln-gate "does not pick the installer by LEG" install-no-leg-env
+fails VG-53 runner.sh "scans x86 darwin/arm64 with tags '' and CC oa64-clang, which no build uses" build-fewer-platforms
+
+fails VG-45 docker-build-amd64 "reads needs.vuln-gate-commit but does not need vuln-gate-commit" diff-commit-not-needed
+fails VG-46 vuln-gate "does not run for a gateway release" gate-never-for-gateway
+fails VG-47 "job 'vuln-gate'" "sets a default working-directory for the gate" gate-default-workdir
+fails VG-47b "the workflow" "sets a default working-directory for the gate" workflow-default-workdir
+
+# VG-48: an input file the guard cannot read fails; it is never skipped.
+file_fails VG-48 "cannot read $WORK/missing.Dockerfile" --runner "$WORK/runner.sh" --dockerfile "$WORK/missing.Dockerfile"
+file_fails VG-48b "cannot read $WORK/missing-runner.sh" --runner "$WORK/missing-runner.sh" --dockerfile "$WORK/Dockerfile"
+
+# VG-49: every publishing job, not only the ones other cases name, fails
+# without the gate in needs.
+for job in build-binaries-x86 build-binaries-arm64 sign-gateway-binaries bifrost-http-release \
+  docker-build-amd64 docker-build-arm64 docker-build-ubi9-amd64 docker-build-ubi9-arm64 \
+  docker-manifest docker-manifest-ubi9 docker-sign docker-sign-ubi9 docker-promote-latest; do
+  fails "VG-49-$job" "$job" "publishes the gateway but does not need vuln-gate" "no-gate-need-$job"
+done
 
 if [[ "$FAILED" -ne 0 ]]; then echo "check-vuln-gate.test.sh: FAILED" >&2; exit 1; fi
 echo "check-vuln-gate.test.sh: all cases passed"
