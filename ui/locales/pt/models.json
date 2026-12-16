@@ -2449,6 +2449,10 @@
 			"noDescription": "Sem descrição",
 			"migrated": "Migrado",
 			"migratedHint": "Criado a partir das suas regras de encaminhamento durante a atualização para a v3.0.",
+			"migrationNotice": {
+				"title": "As suas regras de encaminhamento foram movidas para os roteadores",
+				"description": "As regras de encaminhamento são agora roteadores condicionais. As regras de encaminhamento com uma condição de nível de complexidade são agora roteadores classificadores. Cada roteador migrado mantém a prioridade da sua regra."
+			},
 			"deleted": "Encaminhador eliminado",
 			"deleteTitle": "Eliminar {{name}}?",
 			"deleteDescription": "O roteador deixa de assumir solicitações e é excluído com seus modelos e seu roteamento. Esta ação não pode ser desfeita.",
@@ -2531,15 +2535,13 @@
 				},
 				"status": {
 					"offTitle": "Este roteador está desativado",
-					"offDetail": "Ative-o para que comece a aceitar as solicitações que correspondem ao seu roteamento.",
+					"offDetail": "Não aceita solicitações enquanto estiver desativado.",
 					"onTitle": "Este roteador está ativado",
 					"noTrafficTitle": "Nenhum tráfego roteado para cá",
 					"noTrafficDetail": "Nenhuma solicitação correspondeu ao roteamento deste roteador neste período.",
 					"servingTitle": "Assumindo solicitações",
 					"servingDetail": "As solicitações que correspondem ao seu roteamento são classificadas e enviadas ao modelo do seu nível.",
-					"conditionalServingDetail": "As solicitações que correspondem ao seu roteamento são enviadas aos seus destinos conforme o peso.",
-					"viewRequests": "Ver solicitações",
-					"turnOn": "Ativar"
+					"conditionalServingDetail": "As solicitações que correspondem ao seu roteamento são enviadas aos seus destinos conforme o peso."
 				}
 			},
 			"models": {

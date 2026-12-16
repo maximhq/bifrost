@@ -67,7 +67,7 @@ type TableModelRouter struct {
 	ChainRouter   bool    `gorm:"not null;default:false" json:"-"`                     // the routers are walked again after this one applies a target
 	EmptyTarget   string  `gorm:"type:varchar(20);not null;default:''" json:"-"`       // classifier routers: "next_router", or empty for original_model
 
-	// Deprecated lexical tier boundaries, still accepted and returned; zero reads as the default.
+	// Lexical tier boundaries, no longer a router setting: kept for a rolled-back release, which reads them.
 	SimpleMediumBoundary  float64 `json:"-"`
 	MediumComplexBoundary float64 `json:"-"`
 

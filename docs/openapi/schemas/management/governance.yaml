@@ -335,13 +335,13 @@ BudgetRequest:
       format: date-time
     budget:
       $ref: "#/BudgetRequestBudgetSnapshot"
-    live_reload:
-      type: string
+    loaded:
+      type: boolean
       description: |
-        `retrying` when the approval is saved but applying it to live governance state failed and is being
-        retried in the background. Omitted otherwise.
-      enum:
-        - retrying
+        Returned only by the approve answer: whether the gateway applied the approved override. `false` when
+        the approval is saved but not applied yet, so the previous limit is still enforced until the virtual
+        key or the requester's access profile is saved again or Bifrost restarts. Nothing retries it in the
+        background.
 
 BudgetRequestBudgetSnapshot:
   type: object
@@ -2946,33 +2946,6 @@ ListPricingOverridesResponse:
       type: integer
       description: Offset used for this response
 
-# Complexity Tier Boundaries
-
-ComplexityTierBoundaries:
-  type: object
-  deprecated: true
-  description: |
-    Deprecated score thresholds for the retired lexical complexity classifier.
-    This block is optional and ignored by semantic classification, but remains
-    accepted for backward compatibility. When supplied, values must satisfy
-    0 < simple_medium < medium_complex < 1.
-  additionalProperties: false
-  required:
-    - simple_medium
-    - medium_complex
-  properties:
-    simple_medium:
-      type: number
-      deprecated: true
-      description: Deprecated score boundary between SIMPLE and MEDIUM tiers (ignored by semantic classification)
-      exclusiveMinimum: 0
-      exclusiveMaximum: 1
-    medium_complex:
-      type: number
-      deprecated: true
-      description: Deprecated score boundary between MEDIUM and COMPLEX tiers (ignored by semantic classification)
-      exclusiveMinimum: 0
-      exclusiveMaximum: 1
 
 ComplexityKeywordConfig:
   type: object
@@ -3337,8 +3310,6 @@ ComplexityAnalyzerConfig:
         required:
           - llm
   properties:
-    tier_boundaries:
-      $ref: '#/ComplexityTierBoundaries'
     keywords:
       $ref: '#/ComplexityKeywordConfig'
     classifier:
@@ -3991,11 +3962,6 @@ ModelRouter:
       type: boolean
       readOnly: true
       description: True for a router the upgrade from routing rules made. Set on every read and never stored, so a body that sends it changes nothing. Omitted when false.
-    tier_boundaries:
-      allOf:
-        - $ref: '#/ComplexityTierBoundaries'
-      deprecated: true
-      description: Classifier routers only. Deprecated - stored and returned, but no classifier reads it.
     keywords:
       allOf:
         - $ref: '#/ComplexityKeywordConfig'
@@ -4121,7 +4087,6 @@ ModelRouterUpdate:
   # Any classifier setting replaces the whole config, whose keyword lists
   # must be non-empty, so a body that sends one must send keywords too.
   dependentRequired:
-    tier_boundaries: [keywords]
     classifier: [keywords]
     semantic: [keywords]
     decision: [keywords]
@@ -4150,11 +4115,6 @@ ModelRouterUpdate:
       type: boolean
       readOnly: true
       description: True for a router the upgrade from routing rules made. Set on every read and never stored, so a body that sends it changes nothing. Omitted when false.
-    tier_boundaries:
-      allOf:
-        - $ref: '#/ComplexityTierBoundaries'
-      deprecated: true
-      description: Classifier routers only. Deprecated - stored and returned, but no classifier reads it.
     keywords:
       allOf:
         - $ref: '#/ComplexityKeywordConfig'
@@ -4196,7 +4156,7 @@ ModelRouterUpdate:
 
 ModelRouterRead:
   type: object
-  description: A model router as Bifrost returns it, with ModelRouter's fields read back as stored. A conditional router has no classifier settings, so its keywords lists are null and its tier_boundaries are 0; in a list read with include_keywords=false every router's keywords lists are null. ModelRouter's cross-field rules bind what a request sends, not this.
+  description: A model router as Bifrost returns it, with ModelRouter's fields read back as stored. A conditional router has no classifier settings, so its keywords lists are null; in a list read with include_keywords=false every router's keywords lists are null. ModelRouter's cross-field rules bind what a request sends, not this.
   required:
     - id
     - name
@@ -4211,15 +4171,6 @@ ModelRouterRead:
       $ref: '#/ModelRouter/properties/mode'
     migrated_from_routing_rules:
       $ref: '#/ModelRouter/properties/migrated_from_routing_rules'
-    tier_boundaries:
-      type: object
-      deprecated: true
-      description: Classifier routers only. Deprecated - stored and returned, but no classifier reads it. A conditional router returns 0 for both.
-      properties:
-        simple_medium:
-          type: number
-        medium_complex:
-          type: number
     keywords:
       type: object
       description: A classifier router's reference phrases per tier (see ComplexityKeywordConfig). Each list is null for a conditional router, and for every router in a list read with include_keywords=false; GET /api/routing/model-routers/{router_id} returns a classifier router's phrases.

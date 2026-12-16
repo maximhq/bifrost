@@ -259016,7 +259016,7 @@
     },
     {
       "name": "232. parallel_tool_calls=false reaches Claude as disable_parallel_tool_use (parallel tool use)",
-      "description": "Customer report: parallel_tool_calls: false (and Anthropic tool_choice.disable_parallel_tool_use) was dropped on the way to Claude on Bedrock, so Claude still answered with several tool calls in one turn. Bedrock Converse has no typed field for it: the only spelling it accepts is a typeless additionalModelRequestFields.tool_choice.disable_parallel_tool_use next to toolConfig.toolChoice (a type there is a ValidationException); with server tools only it carries its own type, and a pinned server tool carries it on the tunneled choice. Per Anthropic, the flag with auto means at most one tool call and with any/tool exactly one, so auto rows assert at most one plus the wire, and forced rows assert exactly one. Native /bedrock routes echo no raw_request, so their forced rows carry the proof. 232.1-232.5 replay the customer report (Sonnet 5 / Opus 5 on /v1/responses and /anthropic). The rest cover every route that reaches Claude: Bedrock Converse on chat, chat stream, Responses, Responses stream and /anthropic; tool_choice omitted/auto/required/pinned (none moved to 496); reasoning; tools rebuilt from history; server tools; the InvokeModel path a deferred tool takes; native /bedrock InvokeModel and Converse; Nova (no flag); and Anthropic direct.",
+      "description": "Customer report: parallel_tool_calls: false (and Anthropic tool_choice.disable_parallel_tool_use) was dropped on the way to Claude on Bedrock, so Claude still answered with several tool calls in one turn. Bedrock Converse has no typed field for it: the only spelling it accepts is a typeless additionalModelRequestFields.tool_choice.disable_parallel_tool_use next to toolConfig.toolChoice (a type there is a ValidationException); with server tools only it carries its own type, and a pinned server tool carries it on the tunneled choice. Per Anthropic, the flag with auto means at most one tool call and with any/tool exactly one, so auto rows assert at most one plus the wire, and forced rows assert exactly one. Native /bedrock routes echo no raw_request, so their forced rows carry the proof. 232.1-232.5 replay the customer report (Sonnet 5 / Opus 5 on /v1/responses and /anthropic). The rest cover every route that reaches Claude: Bedrock Converse on chat, chat stream, Responses, Responses stream and /anthropic; tool_choice omitted/auto/required/pinned/none; reasoning; tools rebuilt from history; server tools; the InvokeModel path a deferred tool takes; native /bedrock InvokeModel and Converse; Nova (no flag); and Anthropic direct.",
       "item": [
         {
           "name": "232.1 [customer report] bedrock/global.anthropic.claude-sonnet-5 /v1/responses parallel_tool_calls=false sends the flag, at most one function_call (parallel tool use)",
@@ -379237,8 +379237,124 @@
       ]
     },
     {
-      "name": "454. Bedrock Responses tool_choice none reaches Claude with the tools kept (bedrock tool choice none mock) - #11064",
-      "description": "Bedrock Converse has no typed toolChoice \"none\", so a Responses request that asks for tool_choice none used to keep its tools and lose the instruction, leaving Claude on the default auto and free to call a tool again on a turn meant to summarize earlier results. The fix carries {\"type\":\"none\"} through additionalModelRequestFields for Anthropic models and leaves toolConfig.tools in place, since replaying earlier toolUse/toolResult blocks needs those definitions. The typed toolConfig.toolChoice has no \"none\" member and must stay unset. Local fixture only: run tests/e2e/api/runners/bedrock-endpoint-fixture.mjs --app-dir <dir>, start Bifrost against that directory, and set bedrockEndpointFixture=1; every case is skipped otherwise. The cases read the Converse body the gateway built from extra_fields.raw_request, so they need no live AWS call. Case 454.1 pins a plain tools plus tool_choice none request; case 454.2 pins the replay shape with an earlier function_call and function_call_output in the history.",
+      "name": "589. Rotating a switched-off virtual key leaves it switched off (vk-rotation-keeps-inactive)",
+      "description": "Pins what a rotation leaves alone. POST /api/governance/virtual-keys/{vk_id}/rotate replaces the key's value and its rotation fields only: a key switched off with PUT /api/governance/virtual-keys/{vk_id} {\"is_active\": false} is still switched off after it is rotated, and keeps the description that update set.\n\nThe bug this belongs to is a race: the rotation read the key, another request switched it off, and the rotation wrote its earlier copy back, is_active included. Requests here run one after another, so no case can put the update between the rotation's read and its write; the Go tests (TestRotateVirtualKeyKeepsAConcurrentDeactivation, TestRotateVirtualKeyAnswersWithTheStoredRowWhenTheReloadFails, TestRotateVirtualKeyValue_WritesOnlyRotationColumns) pin that. This case passes with or without the fix and pins the sequential behaviour on the route.\n\nThe case creates a run-scoped virtual key, switches it off, rotates it, reads it back and deletes it. No inference request is sent. The case name carries openai only so the openai provider filter selects it. Run with FEATURE=\"vk-rotation-keeps-inactive\".",
+      "item": [
+        {
+          "name": "openai virtual key switched off then rotated gets a new value and stays switched off - vk-rotation-keeps-inactive",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "var mgmtHeaders = {'Content-Type': 'application/json'};",
+                  "if (managementToken) { mgmtHeaders.Authorization = 'Bearer ' + managementToken; }",
+                  "function mgmt(method, path, body, cb) {",
+                  "  var req = {url: pm.variables.replaceIn('{{baseUrl}}') + path, method: method, header: mgmtHeaders};",
+                  "  if (body !== null) { req.body = {mode: 'raw', raw: body}; }",
+                  "  pm.sendRequest(req, cb);",
+                  "}",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }",
+                  "pm.variables.unset('vkRotationKeepsInactiveId');",
+                  "mgmt('POST', '/api/governance/virtual-keys', JSON.stringify({name: 'harness-vk-rotation-keeps-inactive-run-' + Date.now() + '-' + Math.floor(Math.random() * 1e9), description: 'created active'}), function (err, res) {",
+                  "  var vk = (!err && res.code === 200) ? ((res.json() || {}).virtual_key || {}) : {};",
+                  "  pm.test('setup: created the run-scoped virtual key', function () {",
+                  "    pm.expect(err).to.equal(null);",
+                  "    pm.expect(res.code, res.text()).to.equal(200);",
+                  "    pm.expect(vk.id, res.text()).to.be.a('string').and.not.empty;",
+                  "  });",
+                  "  pm.variables.set('vkRotationKeepsInactiveId', vk.id || 'missing');",
+                  "  pm.variables.set('vkRotationKeepsInactiveValue', vk.value || '');",
+                  "  if (!vk.id) { return; }",
+                  "  mgmt('PUT', '/api/governance/virtual-keys/' + encodeURIComponent(vk.id), JSON.stringify({is_active: false, description: 'switched off'}), function (err2, res2) {",
+                  "    pm.test('setup: switched the virtual key off', function () {",
+                  "      pm.expect(err2).to.equal(null);",
+                  "      pm.expect(res2.code, res2.text()).to.equal(200);",
+                  "      pm.expect(((res2.json() || {}).virtual_key || {}).is_active, res2.text()).to.equal(false);",
+                  "    });",
+                  "  });",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "var mgmtHeaders = {'Content-Type': 'application/json'};",
+                  "if (managementToken) { mgmtHeaders.Authorization = 'Bearer ' + managementToken; }",
+                  "function mgmt(method, path, body, cb) {",
+                  "  var req = {url: pm.variables.replaceIn('{{baseUrl}}') + path, method: method, header: mgmtHeaders};",
+                  "  if (body !== null) { req.body = {mode: 'raw', raw: body}; }",
+                  "  pm.sendRequest(req, cb);",
+                  "}",
+                  "var id = pm.variables.get('vkRotationKeepsInactiveId');",
+                  "var oldValue = pm.variables.get('vkRotationKeepsInactiveValue');",
+                  "var text = pm.response.text();",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rotated = body.virtual_key || {};",
+                  "pm.test('the rotation returns a new value for a key that is still switched off', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + text).to.equal(200);",
+                  "  pm.expect(rotated.value, text).to.be.a('string').and.match(/^sk-bf-/);",
+                  "  pm.expect(rotated.value, 'the value must change').to.not.equal(oldValue);",
+                  "  pm.expect(rotated.is_active, 'rotation must not switch the key back on: ' + text).to.equal(false);",
+                  "  pm.expect(rotated.description, text).to.equal('switched off');",
+                  "});",
+                  "if (!id || id === 'missing') { return; }",
+                  "mgmt('GET', '/api/governance/virtual-keys/' + encodeURIComponent(id), null, function (err, res) {",
+                  "  pm.test('the stored key has the new value and is still switched off', function () {",
+                  "    pm.expect(err).to.equal(null);",
+                  "    pm.expect(res.code, res.text()).to.equal(200);",
+                  "    var stored = (res.json() || {}).virtual_key || {};",
+                  "    pm.expect(stored.value, res.text()).to.equal(rotated.value);",
+                  "    pm.expect(stored.is_active, 'rotation must not switch the key back on: ' + res.text()).to.equal(false);",
+                  "    pm.expect(stored.description, res.text()).to.equal('switched off');",
+                  "    pm.expect(stored.rotated_at, res.text()).to.be.a('string').and.not.empty;",
+                  "  });",
+                  "  mgmt('DELETE', '/api/governance/virtual-keys/' + encodeURIComponent(id), null, function (err2, res2) {",
+                  "    pm.test('cleanup: deleted the run-scoped virtual key', function () {",
+                  "      pm.expect(err2).to.equal(null);",
+                  "      pm.expect(res2.code, res2.text()).to.be.below(300);",
+                  "    });",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/virtual-keys/{{vkRotationKeepsInactiveId}}/rotate",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys",
+                "{{vkRotationKeepsInactiveId}}",
+                "rotate"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "591. Bedrock Responses tool_choice none reaches Claude with the tools kept (bedrock tool choice none mock) - #11064",
+      "description": "Bedrock Converse has no typed toolChoice \"none\", so a Responses request that asks for tool_choice none used to keep its tools and lose the instruction, leaving Claude on the default auto and free to call a tool again on a turn meant to summarize earlier results. The fix carries {\"type\":\"none\"} through additionalModelRequestFields for Anthropic models and leaves toolConfig.tools in place, since replaying earlier toolUse/toolResult blocks needs those definitions. The typed toolConfig.toolChoice has no \"none\" member and must stay unset. Local fixture only: run tests/e2e/api/runners/bedrock-endpoint-fixture.mjs --app-dir <dir>, start Bifrost against that directory, and set bedrockEndpointFixture=1; every case is skipped otherwise. The cases read the Converse body the gateway built from extra_fields.raw_request, so they need no live AWS call. Case 591.1 pins a plain tools plus tool_choice none request; case 591.2 pins the replay shape with an earlier function_call and function_call_output in the history.",
       "event": [
         {
           "listen": "prerequest",
@@ -379284,7 +379400,7 @@
       ],
       "item": [
         {
-          "name": "454.1 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice none keeps the tool spec - #11064",
+          "name": "591.1 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice none keeps the tool spec - #11064",
           "request": {
             "method": "POST",
             "url": "{{baseUrl}}/v1/responses",
@@ -379295,7 +379411,7 @@
           }
         },
         {
-          "name": "454.2 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool history replay with tool_choice none - #11064",
+          "name": "591.2 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool history replay with tool_choice none - #11064",
           "request": {
             "method": "POST",
             "url": "{{baseUrl}}/v1/responses",
@@ -379308,18 +379424,18 @@
       ]
     },
     {
-      "name": "496. Bedrock Responses tool_choice none reaches the live Claude model with the tools kept (bedrock tool choice none live) - #11064 / PR #11163",
-      "description": "Bedrock Converse has no typed toolChoice \"none\", so a Responses request that asks for tool_choice none used to keep its tools and lose the instruction, leaving Claude on the default auto and free to call a tool again on a turn meant to summarize earlier results. The fix carries {\"type\":\"none\"} through additionalModelRequestFields for Anthropic models and leaves toolConfig.tools in place, since replaying earlier toolUse/toolResult blocks needs those definitions; the typed toolConfig.toolChoice has no \"none\" member and stays unset. The live counterpart of folder 454, which reads the Converse body from a local fixture: these rows hit the production /v1/responses path against the real model and assert both the wire and what came back. 496.1 pins the non-streaming turn, 496.2 the streamed turn (response.completed, no function_call delta), and 496.3 a turn replayed after a tool round trip, where the rebuilt tool history has to survive tool_choice none.",
+      "name": "592. Bedrock Responses tool_choice none reaches the live Claude model with the tools kept (bedrock tool choice none live) - #11064 / PR #11163",
+      "description": "Bedrock Converse has no typed toolChoice \"none\", so a Responses request that asks for tool_choice none used to keep its tools and lose the instruction, leaving Claude on the default auto and free to call a tool again on a turn meant to summarize earlier results. The fix carries {\"type\":\"none\"} through additionalModelRequestFields for Anthropic models and leaves toolConfig.tools in place, since replaying earlier toolUse/toolResult blocks needs those definitions; the typed toolConfig.toolChoice has no \"none\" member and stays unset. The live counterpart of folder 454, which reads the Converse body from a local fixture: these rows hit the production /v1/responses path against the real model and assert both the wire and what came back. 592.1 pins the non-streaming turn, 592.2 the streamed turn (response.completed, no function_call delta), and 592.3 a turn replayed after a tool round trip, where the rebuilt tool history has to survive tool_choice none.",
       "item": [
         {
-          "name": "496.1 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice=none sends native none, keeps the tools, no function_call (bedrock tool choice none live) - #11064",
+          "name": "592.1 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice=none sends native none, keeps the tools, no function_call (bedrock tool choice none live) - #11064",
           "event": [
             {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('496.1 exact success status', function () {",
+                  "pm.test('592.1 exact success status', function () {",
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
                   "});",
                   "if (pm.response.code !== 200) { return; }",
@@ -379327,7 +379443,7 @@
                   "var rr = (body.extra_fields || {}).raw_request;",
                   "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
                   "var wire = JSON.stringify(rr || null);",
-                  "pm.test('496.1 native none reaches Converse and the tools stay', function () {",
+                  "pm.test('592.1 native none reaches Converse and the tools stay', function () {",
                   "  pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 500)).to.be.an('object');",
                   "  pm.expect((rr.additionalModelRequestFields || {}).tool_choice, 'additionalModelRequestFields.tool_choice: ' + wire.slice(0, 1500)).to.eql({\"type\":\"none\"});",
                   "  pm.expect((rr.toolConfig || {}).toolChoice, 'toolConfig.toolChoice: ' + wire.slice(0, 1500)).to.eql(undefined);",
@@ -379337,7 +379453,7 @@
                   "var text = (body.output || []).filter(function (o) { return o && o.type === 'message'; }).map(function (m) {",
                   "  return (m.content || []).map(function (c) { return c.text || ''; }).join('');",
                   "}).join('');",
-                  "pm.test('496.1 answer is text and no function_call comes back', function () {",
+                  "pm.test('592.1 answer is text and no function_call comes back', function () {",
                   "  pm.expect(calls, 'tool call despite tool_choice none: ' + pm.response.text().slice(0, 1500)).to.equal(0);",
                   "  pm.expect(text.length, 'empty text: ' + pm.response.text().slice(0, 1500)).to.be.above(0);",
                   "});"
@@ -379374,14 +379490,14 @@
           }
         },
         {
-          "name": "496.2 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses stream tool_choice=none sends native none, keeps the tools, no function_call (bedrock tool choice none live) - #11064",
+          "name": "592.2 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses stream tool_choice=none sends native none, keeps the tools, no function_call (bedrock tool choice none live) - #11064",
           "event": [
             {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('496.2 exact success status', function () {",
+                  "pm.test('592.2 exact success status', function () {",
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
                   "});",
                   "if (pm.response.code !== 200) { return; }",
@@ -379400,7 +379516,7 @@
                   "});",
                   "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
                   "var wire = JSON.stringify(rr || null);",
-                  "pm.test('496.2 native none reaches Converse and the tools stay', function () {",
+                  "pm.test('592.2 native none reaches Converse and the tools stay', function () {",
                   "  pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 500)).to.be.an('object');",
                   "  pm.expect((rr.additionalModelRequestFields || {}).tool_choice, 'additionalModelRequestFields.tool_choice: ' + wire.slice(0, 1500)).to.eql({\"type\":\"none\"});",
                   "  pm.expect((rr.toolConfig || {}).toolChoice, 'toolConfig.toolChoice: ' + wire.slice(0, 1500)).to.eql(undefined);",
@@ -379408,10 +379524,10 @@
                   "});",
                   "var calls = frames.filter(function (f) { return f.type === 'response.output_item.done' && (f.item || {}).type === 'function_call'; }).length;",
                   "var textOut = frames.filter(function (f) { return f.type === 'response.output_text.delta'; }).map(function (f) { return f.delta || ''; }).join('');",
-                  "pm.test('496.2 stream reaches response.completed', function () {",
+                  "pm.test('592.2 stream reaches response.completed', function () {",
                   "  pm.expect(frames.some(function (f) { return f.type === 'response.completed'; }), 'missing response.completed: ' + text.slice(-800)).to.equal(true);",
                   "});",
-                  "pm.test('496.2 answer is text and no function_call streams back', function () {",
+                  "pm.test('592.2 answer is text and no function_call streams back', function () {",
                   "  pm.expect(calls, 'tool call despite tool_choice none: ' + text.slice(0, 1500)).to.equal(0);",
                   "  pm.expect(textOut.length, 'empty text: ' + text.slice(0, 1500)).to.be.above(0);",
                   "});"
@@ -379448,14 +379564,14 @@
           }
         },
         {
-          "name": "496.3 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice=none after a tool turn keeps the rebuilt tools, no function_call (bedrock tool choice none live) - #11064",
+          "name": "592.3 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice=none after a tool turn keeps the rebuilt tools, no function_call (bedrock tool choice none live) - #11064",
           "event": [
             {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('496.3 exact success status', function () {",
+                  "pm.test('592.3 exact success status', function () {",
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
                   "});",
                   "if (pm.response.code !== 200) { return; }",
@@ -379463,11 +379579,11 @@
                   "var rr = (body.extra_fields || {}).raw_request;",
                   "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
                   "var wire = JSON.stringify(rr || null);",
-                  "pm.test('496.3 replayed tool history reaches Converse', function () {",
+                  "pm.test('592.3 replayed tool history reaches Converse', function () {",
                   "  pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 500)).to.be.an('object');",
                   "  pm.expect(wire.indexOf('toolResult') !== -1, 'no toolResult in the replayed messages: ' + wire.slice(0, 1500)).to.equal(true);",
                   "});",
-                  "pm.test('496.3 native none survives the replay and the rebuilt tools stay', function () {",
+                  "pm.test('592.3 native none survives the replay and the rebuilt tools stay', function () {",
                   "  pm.expect((rr.additionalModelRequestFields || {}).tool_choice, 'additionalModelRequestFields.tool_choice: ' + wire.slice(0, 1500)).to.eql({\"type\":\"none\"});",
                   "  pm.expect((rr.toolConfig || {}).toolChoice, 'toolConfig.toolChoice: ' + wire.slice(0, 1500)).to.eql(undefined);",
                   "  pm.expect(((rr.toolConfig || {}).tools || []).length, 'toolConfig.tools: ' + wire.slice(0, 1500)).to.equal(1);",
@@ -379476,7 +379592,7 @@
                   "var text = (body.output || []).filter(function (o) { return o && o.type === 'message'; }).map(function (m) {",
                   "  return (m.content || []).map(function (c) { return c.text || ''; }).join('');",
                   "}).join('');",
-                  "pm.test('496.3 answer is text and no function_call comes back', function () {",
+                  "pm.test('592.3 answer is text and no function_call comes back', function () {",
                   "  pm.expect(calls, 'tool call despite tool_choice none: ' + pm.response.text().slice(0, 1500)).to.equal(0);",
                   "  pm.expect(text.length, 'empty text: ' + pm.response.text().slice(0, 1500)).to.be.above(0);",
                   "});"

@@ -35,6 +35,11 @@ func parseJSONDocument(data []byte) (*jsonDocument, error) {
 		return nil, errors.New("not a JSON object")
 	}
 	decl := &declared{rulesKey: jsonRulesPath, complexityKey: jsonComplexityPath, routersKey: jsonRoutersPath}
+	if roles := gjson.GetBytes(data, "governance.roles"); roles.Exists() {
+		if err := json.Unmarshal([]byte(roles.Raw), &decl.roles); err != nil {
+			return nil, fmt.Errorf("governance.roles: %w", err)
+		}
+	}
 	if rules := gjson.GetBytes(data, jsonRulesPath); rules.Exists() {
 		decl.hasRoutingRules = true
 		if rules.Type != gjson.Null {
@@ -75,16 +80,19 @@ func parseJSONDocument(data []byte) (*jsonDocument, error) {
 	return &jsonDocument{data: data, unit: indentUnit(data), decl: decl}, nil
 }
 
-// decodeDeclaredRouter reads the id and routing of a declared model router.
+// decodeDeclaredRouter reads the id and routing of a declared model router, and whether it sets
+// tier_boundaries to anything but null.
 func decodeDeclaredRouter(data []byte) (declaredRouter, error) {
 	var entry struct {
-		ID      string                          `json:"id"`
-		Routing *configstore.ModelRouterRouting `json:"routing"`
+		ID             string                          `json:"id"`
+		Routing        *configstore.ModelRouterRouting `json:"routing"`
+		TierBoundaries json.RawMessage                 `json:"tier_boundaries"`
 	}
 	if err := json.Unmarshal(data, &entry); err != nil {
 		return declaredRouter{}, err
 	}
-	return declaredRouter{id: entry.ID, routing: entry.Routing}, nil
+	tiers := strings.TrimSpace(string(entry.TierBoundaries))
+	return declaredRouter{id: entry.ID, routing: entry.Routing, tierBoundaries: tiers != "" && tiers != "null"}, nil
 }
 
 func (d *jsonDocument) declared() *declared { return d.decl }
@@ -92,6 +100,41 @@ func (d *jsonDocument) declared() *declared { return d.decl }
 func (d *jsonDocument) apply(p *plan) ([]byte, error) {
 	out := append([]byte(nil), d.data...)
 	var err error
+	for _, edit := range p.roles {
+		path := fmt.Sprintf("governance.roles.%d.", edit.index)
+		for _, i := range edit.rename {
+			out, err = replaceJSONValue(out, fmt.Sprintf("%spermissions.%d.resource", path, i), []byte(`"Routers"`))
+			if err != nil {
+				return nil, err
+			}
+		}
+		for _, i := range edit.drop {
+			item := gjson.GetBytes(out, fmt.Sprintf("%spermissions.%d", path, i))
+			if !item.Exists() {
+				return nil, errEditMismatch
+			}
+			out = deleteJSONItem(out, item.Index, item.Index+len(item.Raw))
+		}
+		out = deleteJSONKey(out, path+"entity_dac.RoutingRules")
+		if edit.scope != "" {
+			value, _ := json.Marshal(edit.scope)
+			scopes := gjson.GetBytes(out, path+"entity_dac")
+			if !scopes.IsObject() {
+				return nil, errEditMismatch
+			}
+			if scopes.Get("Routers").Exists() {
+				out, err = replaceJSONValue(out, path+"entity_dac.Routers", value)
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				out = d.addKey(out, scopes, "Routers", value)
+			}
+		}
+	}
+	for _, index := range p.tierBoundaries {
+		out = deleteJSONKey(out, fmt.Sprintf("%s.%d.tier_boundaries", jsonRoutersPath, index))
+	}
 	for index, priority := range p.moved {
 		if out, err = d.setPriority(out, index, priority); err != nil {
 			return nil, err
@@ -335,7 +378,11 @@ func deleteJSONKey(data []byte, path string) []byte {
 	for i >= 0 && !(data[i] == '"' && !escaped(data, i)) {
 		i--
 	}
-	keyStart := i
+	return deleteJSONItem(data, i, valueEnd)
+}
+
+// deleteJSONItem removes an object member or array element with its separator.
+func deleteJSONItem(data []byte, keyStart, valueEnd int) []byte {
 	before := keyStart - 1
 	for before >= 0 && isJSONSpace(data[before]) {
 		before--
@@ -354,7 +401,7 @@ func deleteJSONKey(data []byte, path string) []byte {
 		}
 		return splice(data, keyStart, after, nil)
 	}
-	// The only key: the object is left empty.
+	// The only item leaves an empty container.
 	return splice(data, before+1, after, nil)
 }
 

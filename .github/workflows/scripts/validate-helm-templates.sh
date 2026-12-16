@@ -1443,15 +1443,14 @@ expect_render_failure "model routers: schema requires semantic for enabled sugge
   --set-json 'bifrost.modelRouters=[{"id":"support","name":"Support","keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]},"suggestions":{"enabled":true,"provider":"openai","model":"gpt-4.1-mini"}}]'
 expect_render_failure "model routers: schema requires a model for enabled suggestions" "llm" \
   --set-json 'bifrost.modelRouters=[{"id":"support","name":"Support","keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]},"semantic":{"provider":"openai","embedding_model":"text-embedding-3-small"},"suggestions":{"enabled":true}}]'
-# Routing and classifier settings live on model routers. The chart still takes the deprecated
-# governance keys and renders them, so the gateway warns that it drops them and names the migration
-# command.
-check_config "governance: deprecated complexityAnalyzerConfig renders as governance.complexity_analyzer_config" \
-  'assert cfg["governance"]["complexity_analyzer_config"]["keywords"]["simple_keywords"] == ["a"], "complexity_analyzer_config: %r" % cfg.get("governance")' \
+# Routing and classifier settings live on model routers: the chart refuses the governance keys
+# v3.0.0 removed, as config.json refuses them at boot, and a model router's tier_boundaries.
+expect_render_failure "governance: schema rejects complexityAnalyzerConfig, which model routers carry" "complexityAnalyzerConfig" \
   --set-json 'bifrost.governance.complexityAnalyzerConfig={"keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]}}'
-check_config "governance: deprecated routingRules render as governance.routing_rules" \
-  'assert cfg["governance"]["routing_rules"] == [{"name": "Route", "cel_expression": "true", "targets": [{"provider": "openai", "weight": 1}]}], "routing_rules: %r" % cfg.get("governance")' \
+expect_render_failure "governance: schema rejects routingRules, which model routers replace" "routingRules" \
   --set-json 'bifrost.governance.routingRules=[{"name":"Route","cel_expression":"true","targets":[{"provider":"openai","weight":1}]}]'
+expect_render_failure "model routers: schema rejects tier_boundaries, which v3.0.0 removed" "tier_boundaries" \
+  --set-json 'bifrost.modelRouters=[{"id":"support","name":"Support","keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]},"tier_boundaries":{"simple_medium":0.2,"medium_complex":0.4}}]'
 
 # 10. ServiceMonitor
 echo ""

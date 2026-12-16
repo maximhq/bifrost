@@ -81,7 +81,7 @@
 		"toastMaxVsResponse": "最大ペイロードサイズはレスポンスしきい値以上である必要があります。",
 		"toastSaveClientFailed": "クライアント構成の保存に失敗しました：{{error}}",
 		"toastSaveLargePayloadFailed": "大容量ペイロード構成の保存に失敗しました：{{error}}",
-		"toastSavedWithRestart": "設定を更新しました。大容量ペイロードの変更は再起動後に反映されます。",
+		"toastSavedWithRestart": "設定を更新しました。大容量ペイロード最適化のオン/オフは再起動後に反映されます。",
 		"toastSaved": "クライアント設定を更新しました。",
 		"droppedRequests_one": "前回の再起動以降、{{count}} 件のリクエストを破棄しました。",
 		"droppedRequests_other": "前回の再起動以降、{{count}} 件のリクエストを破棄しました。",

@@ -102,7 +102,9 @@ func validateAgentVirtualKeyIDs(ctx context.Context, tx *gorm.DB, virtualKeyIDs 
 
 // CreateAgentRegistration persists a registration and its direct virtual-key grants
 // in one transaction, so a caller never observes an agent without its intended
-// grants or grants without their agent. Referenced virtual keys are validated first.
+// grants or grants without their agent. Referenced virtual keys are validated first. A name already
+// taken is ErrAlreadyExists, also when another create takes it after the check, which the
+// database's unique name refuses.
 func (s *RDBConfigStore) CreateAgentRegistration(ctx context.Context, registration *schemas.AgentRegistration) error {
 	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := validateAgentVirtualKeyIDs(ctx, tx, registration.VirtualKeyIDs); err != nil {
@@ -115,11 +117,18 @@ func (s *RDBConfigStore) CreateAgentRegistration(ctx context.Context, registrati
 			return err
 		}
 		if count > 0 {
-			return errors.New("agent with name '" + registration.Name + "' already exists")
+			return fmt.Errorf("agent with name %q %w", registration.Name, ErrAlreadyExists)
 		}
 		row := registrationToTable(registration)
 		if err := tx.Create(&row).Error; err != nil {
-			return err
+			return s.parseGormError(err)
+		}
+		// enabled has a default:true, which gorm writes in place of a false on insert, so a disabled
+		// registration is stored disabled by a write of its own.
+		if !registration.Enabled {
+			if err := tx.Model(&tables.TableAgentRegistration{}).Where("name = ?", registration.Name).UpdateColumn("enabled", false).Error; err != nil {
+				return err
+			}
 		}
 		for _, vkID := range registration.VirtualKeyIDs {
 			if err := tx.Create(&tables.TableVirtualKeyAgentGrant{VirtualKeyID: vkID, AgentName: registration.Name, CreatedAt: registration.CreatedAt}).Error; err != nil {

@@ -90,6 +90,25 @@ func TestJSONDocumentApply(t *testing.T) {
 }
 
 // TestParseJSONDocument pins what is read from config.json.
+// TestJSONDocumentRemovesTierBoundaries pins that a declared router's tier_boundaries is removed
+// with the comma beside it and every other byte kept, and that a null one, which declares nothing,
+// is left.
+func TestJSONDocumentRemovesTierBoundaries(t *testing.T) {
+	in := "{\n  \"model_routers\": [\n    {\"id\": \"a\", \"tier_boundaries\": {\"simple_medium\": 0.2, \"medium_complex\": 0.4}, \"name\": \"A\"},\n" +
+		"    {\"id\": \"b\", \"name\": \"B\", \"tier_boundaries\": {\"simple_medium\": 0.3, \"medium_complex\": 0.6}},\n    {\"id\": \"c\", \"tier_boundaries\": null}\n  ]\n}\n"
+	doc, err := parseJSONDocument([]byte(in))
+	require.NoError(t, err)
+	var setting []bool
+	for _, router := range doc.declared().routers {
+		setting = append(setting, router.tierBoundaries)
+	}
+	assert.Equal(t, []bool{true, true, false}, setting)
+	out, err := doc.apply(&plan{moved: map[int]int{}, tierBoundaries: []int{0, 1}})
+	require.NoError(t, err)
+	want := "{\n  \"model_routers\": [\n    {\"id\": \"a\", \"name\": \"A\"},\n    {\"id\": \"b\", \"name\": \"B\"},\n    {\"id\": \"c\", \"tier_boundaries\": null}\n  ]\n}\n"
+	assert.Equal(t, want, string(out))
+}
+
 func TestParseJSONDocument(t *testing.T) {
 	doc, err := parseJSONDocument([]byte(`{
 		"config_store": {"enabled": false},

@@ -81,7 +81,7 @@
 		"toastMaxVsResponse": "Max payload size must be greater than or equal to the response threshold.",
 		"toastSaveClientFailed": "Failed to save client config: {{error}}",
 		"toastSaveLargePayloadFailed": "Failed to save large payload config: {{error}}",
-		"toastSavedWithRestart": "Settings updated. Large payload changes require a restart to apply.",
+		"toastSavedWithRestart": "Settings updated. Turning large payload optimization on or off applies after a restart.",
 		"toastSaved": "Client settings updated successfully.",
 		"droppedRequests_one": "Have dropped {{count}} request since last restart.",
 		"droppedRequests_other": "Have dropped {{count}} requests since last restart.",

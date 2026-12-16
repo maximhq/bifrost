@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -163,10 +164,9 @@ func (p deleteContractProviders) RemoveProvider(ctx context.Context, provider sc
 	return p.e.refresh(ctx, removeRef(livestore.KindProvider, string(provider)))
 }
 
-// OnKeyDeleted counts the call; the key's memory work is the config's.
-func (p deleteContractProviders) OnKeyDeleted(context.Context, schemas.ModelProvider, string) error {
-	p.e.calls++
-	return nil
+// OnKeyDeleted drops the key; the live store re-reads the keys that granted it.
+func (p deleteContractProviders) OnKeyDeleted(ctx context.Context, _ schemas.ModelProvider, keyID string) error {
+	return p.e.refresh(ctx, removeRef(livestore.KindProviderKey, keyID))
 }
 
 // deleteContractRouting is the routing manager of the model router delete route.
@@ -189,6 +189,31 @@ type deleteContractWebhooks struct {
 // RemoveWebhookEndpoint drops the endpoint.
 func (w deleteContractWebhooks) RemoveWebhookEndpoint(ctx context.Context, id string) error {
 	return w.e.refresh(ctx, removeRef(livestore.KindWebhookEndpoint, id))
+}
+
+// deleteContractRelays is the relay manager of the relay delete route.
+type deleteContractRelays struct {
+	e *deleteContractEnv
+}
+
+// ValidateRelay is not reached by a delete.
+func (deleteContractRelays) ValidateRelay(*schemas.RelayConfig) error {
+	return errors.New("not reached by a delete")
+}
+
+// ReloadRelay is not reached by a delete.
+func (deleteContractRelays) ReloadRelay(context.Context, string, ...livestore.RefreshOption) error {
+	return errors.New("not reached by a delete")
+}
+
+// ServeRelay is not reached by a delete.
+func (deleteContractRelays) ServeRelay(*schemas.BifrostContext, relay.Request) (*relay.Result, *schemas.BifrostError) {
+	return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "not reached by a delete"}}
+}
+
+// RemoveRelay drops the relay; the keys that granted it are re-read through the grant link.
+func (r deleteContractRelays) RemoveRelay(ctx context.Context, name string) error {
+	return r.e.refresh(ctx, removeRef(livestore.KindRelay, name))
 }
 
 // deleteContractPrompts is the prompt manager of the folder and prompt version delete routes.
@@ -232,6 +257,7 @@ type deleteContractRoute struct {
 	name  string
 	noun  string // the change SendReloadFailure names
 	event string // the audit event the delete records
+	ok    int    // the status a successful delete answers; 200 when unset
 	// seed commits the row the route deletes and any record naming it, before the live store loads.
 	seed func(t *testing.T, ctx context.Context, store configstore.ConfigStore)
 	// call runs the route against the seeded row.
@@ -239,7 +265,8 @@ type deleteContractRoute struct {
 	// held reports whether memory holds the deleted record.
 	held func(e *deleteContractEnv) bool
 	// names, when set, reports whether a record memory holds still names the deleted one: the
-	// record the route seeds to name it, which the live store re-reads through its link.
+	// record the route seeds to name it, which the live store re-reads through its link. That
+	// record missing from memory counts as naming it, so a delete that drops it fails the check.
 	names func(e *deleteContractEnv) bool
 	// stored reports whether the database still holds the deleted row.
 	stored func(t *testing.T, e *deleteContractEnv) bool
@@ -248,9 +275,6 @@ type deleteContractRoute struct {
 	// part marks a row that is part of another record, which its delete updates: when the re-read of
 	// that record fails, memory keeps it as it was.
 	part bool
-	// armAfterCommit, when set, arms e.reads once the route's delete has committed, for a route
-	// whose removal runs outside its manager call; the manager then does not fail.
-	armAfterCommit func(t *testing.T, e *deleteContractEnv)
 }
 
 // deleteContractRoutes lists every delete route the rule covers that a handler test can drive
@@ -401,7 +425,6 @@ func deleteContractRoutes() []deleteContractRoute {
 			name: "model router", noun: "Model router deleted", event: "model_router.deleted",
 			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
 				require.NoError(t, store.CreateModelRouter(ctx, &configstore.ModelRouter{ID: "router-del", Name: "Deleted router", ComplexityAnalyzerConfig: configstore.ComplexityAnalyzerConfig{
-					TierBoundaries: configstore.ComplexityTierBoundaries{SimpleMedium: 0.10, MediumComplex: 0.30},
 					Keywords: configstore.ComplexityEditableKeywordConfig{
 						SimpleKeywords: []string{"hello"}, MediumKeywords: []string{"api"}, ComplexKeywords: []string{"tradeoffs"},
 					},
@@ -563,13 +586,6 @@ func deleteContractRoutes() []deleteContractRoute {
 			drop: func(t *testing.T, e *deleteContractEnv) {
 				require.NoError(t, e.store.DeleteProviderKey(context.Background(), schemas.OpenAI, "k-del"))
 			},
-			armAfterCommit: func(t *testing.T, e *deleteContractEnv) {
-				require.NoError(t, e.store.DB().Callback().Delete().After("gorm:delete").Register("test:arm_after_key_delete", func(tx *gorm.DB) {
-					if tx.Statement.Table == (configstoreTables.TableKey{}).TableName() {
-						e.reads.left.Store(-1)
-					}
-				}))
-			},
 		},
 		{
 			name: "prompt folder", noun: "Folder deleted", event: "prompt_folder.deleted",
@@ -617,6 +633,35 @@ func deleteContractRoutes() []deleteContractRoute {
 				require.NoError(t, e.store.DeletePromptVersion(context.Background(), 2))
 			},
 		},
+		{
+			name: "relay", noun: "Relay deleted", event: "relay.deleted", ok: fasthttp.StatusNoContent,
+			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
+				require.NoError(t, store.CreateRelay(ctx, &schemas.RelayConfig{
+					Name: "relay-del", BaseURL: "https://relay.example.com", Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},
+					Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-relay")},
+				}, ""))
+				require.NoError(t, store.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
+					ID: "vk-relay", Name: "vk-relay", Value: *schemas.NewSecretVar("sk-bf-vk-relay"), IsActive: schemas.Ptr(true),
+					RelayConfigs: []configstoreTables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-relay", RelayName: "relay-del"}},
+				}))
+			},
+			call: func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue("name", "relay-del")
+				(&RelaysHandler{manager: deleteContractRelays{e: e}, config: e.config}).delete(ctx)
+			},
+			held: func(e *deleteContractEnv) bool { _, ok := e.live.Collections.Relays.Get("relay-del"); return ok },
+			names: func(e *deleteContractEnv) bool {
+				vk, ok := e.live.Collections.VirtualKeys.Get("vk-relay")
+				return !ok || slices.Contains(registry.GrantedRelays(vk.Grants), "relay-del")
+			},
+			stored: func(t *testing.T, e *deleteContractEnv) bool {
+				_, err := e.store.GetRelay(context.Background(), "relay-del")
+				return exists(err)
+			},
+			drop: func(t *testing.T, e *deleteContractEnv) {
+				require.NoError(t, e.store.DeleteRelay(context.Background(), "relay-del"))
+			},
+		},
 	}
 }
 
@@ -637,7 +682,11 @@ func TestDeleteRoutesFollowTheDeleteRule(t *testing.T) {
 			ctx := newTestRequestCtx("")
 			route.call(t, e, ctx)
 
-			requireStatus(t, ctx, fasthttp.StatusOK)
+			want := fasthttp.StatusOK
+			if route.ok != 0 {
+				want = route.ok
+			}
+			requireStatus(t, ctx, want)
 			requireSingleAuditChange(t, ctx, route.event)
 			require.False(t, route.stored(t, e), "the row is deleted")
 			require.False(t, route.held(e), "the record leaves memory")
@@ -648,11 +697,7 @@ func TestDeleteRoutesFollowTheDeleteRule(t *testing.T) {
 		t.Run(route.name+"/a failed re-read after the commit", func(t *testing.T) {
 			e := newDeleteContractEnv(t, route.seed)
 			require.True(t, route.held(e), "memory holds the record before the delete")
-			if route.armAfterCommit != nil {
-				route.armAfterCommit(t, e)
-			} else {
-				e.fail = true
-			}
+			e.fail = true
 			ctx := newTestRequestCtx("")
 			route.call(t, e, ctx)
 			e.reads.left.Store(0)
