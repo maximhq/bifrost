@@ -1378,6 +1378,9 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 		// predates the v1/v2 allow-list split.
 		promoteDeprecatedCalendarAligned(&configData)
 		ignoreBudgetBusinessUnitIDs(&configData, logger.Warn)
+		if err := resolveProviderBaseURLEnvRefs(&configData); err != nil {
+			return nil, err
+		}
 		// If version is 1, apply v1.4.x compatibility: empty allow-list arrays mean "allow all"
 		if configData.Version == 1 {
 			logger.Info("config version 1 detected, applying v1.4.x compatibility semantics (empty arrays = allow all)")
@@ -2251,6 +2254,52 @@ func applyToolManagerToClientConfig(cc *configstore.ClientConfig, tm *schemas.MC
 	if tm.OAuthPrivateAllowlist != nil {
 		cc.MCPOAuthPrivateAllowlist = tm.OAuthPrivateAllowlist
 	}
+}
+
+// envReferenceNamePattern matches a valid environment variable name: a letter or
+// underscore followed by letters, digits or underscores. No whitespace or other
+// punctuation, so a malformed reference fails instead of resolving a different name.
+var envReferenceNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// resolveProviderBaseURLEnvRefs resolves "env.VAR_NAME" in each provider's
+// network_config.base_url from the process environment.
+//
+// It runs only on the config.json load path, never in schemas.NetworkConfig's decoder:
+// that decoder also reads POST/PUT /api/providers bodies and stored provider rows, and
+// resolving there would let anyone who can write a provider read any environment
+// variable that holds a URL. The check is an explicit prefix match, so a URL that merely
+// contains "env." (https://host/env.path) is left alone.
+//
+// An unset variable or a malformed name returns an error and fails the config load:
+// a quiet fallback to the provider's default endpoint would send traffic, and the
+// provider's keys, somewhere the operator did not choose.
+func resolveProviderBaseURLEnvRefs(configData *ConfigData) error {
+	for providerName, providerCfg := range configData.Providers {
+		nc := providerCfg.NetworkConfig
+		if nc == nil {
+			continue
+		}
+		name, isRef := strings.CutPrefix(nc.BaseURL, "env.")
+		if !isRef {
+			continue
+		}
+		if !envReferenceNamePattern.MatchString(name) {
+			return fmt.Errorf("provider %s: network_config.base_url: invalid environment variable name %q; must match %s", providerName, name, envReferenceNamePattern.String())
+		}
+		resolved, err := envutils.ProcessEnvValue(nc.BaseURL)
+		if err != nil {
+			return fmt.Errorf("provider %s: network_config.base_url: %w", providerName, err)
+		}
+		// A variable that is set but empty is as unusable as an unset one: an empty
+		// base_url means "use the provider's default endpoint", so accepting it would
+		// send traffic, and the provider's keys, to the default host without saying so.
+		// The error names the variable, never its value.
+		if strings.TrimSpace(resolved) == "" {
+			return fmt.Errorf("provider %s: network_config.base_url: environment variable %s is set but empty", providerName, name)
+		}
+		nc.BaseURL = resolved
+	}
+	return nil
 }
 
 // loadProviders loads and merges providers from file with store using hash reconciliation. A
