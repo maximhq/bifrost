@@ -7430,7 +7430,7 @@
           "type": "string",
           "enum": ["global", "team", "customer", "virtual_key"],
           "default": "global",
-          "description": "Scope level. User-scoped routing can be set through the API only. Routing whose scope_id does not resolve is skipped at load with a warning."
+          "description": "Scope level. User-scoped routing can be set through the API only. If scope_id cannot be resolved when applying routing, the entire router entry is skipped with a warning. Any stored version stays in effect."
         },
         "scope_id": {
           "type": ["string", "null"],

@@ -2,15 +2,16 @@ import type { ModelRouter, ModelRouterTarget } from "@/lib/types/modelRouters";
 import { describe, expect, it } from "vitest";
 import { DEFAULT_DECISION_CONFIG } from "@/lib/types/modelRouters";
 import { getProviderLabel } from "@/lib/constants/logs";
+import { targetsByTier } from "./tierTargets";
 import {
 	classifierSummary,
+	fallbackNames,
 	modelCount,
 	modelLabel,
 	overviewStatus,
 	targetEntries,
 	tierEntries,
-	tiersWithFallbacks,
-	conditionalFallbackNames,
+	tierFallbacks,
 	tiersWithModels,
 	wholeShares,
 } from "./overviewTab";
@@ -169,18 +170,22 @@ describe("classifierSummary", () => {
 	});
 });
 
-describe("tiersWithFallbacks", () => {
-	it("counts each tier whose models carry fallbacks once", () => {
-		expect(
-			tiersWithFallbacks(
-				router([
-					{ tier: "SIMPLE", model: "a", weight: 0.5, fallbacks: ["openai/gpt-4o-mini"] },
-					{ tier: "SIMPLE", model: "b", weight: 0.5, fallbacks: ["openai/gpt-4o-mini"] },
-					{ tier: "COMPLEX", model: "c", weight: 1, fallbacks: [] },
-					{ tier: "MEDIUM", model: "d", weight: 1 },
-				]),
-			),
-		).toBe(1);
+describe("tierFallbacks", () => {
+	it("shows shared fallbacks once per tier in tier and fallback order, skipping empty tiers", () => {
+		const byTier = targetsByTier([
+			{ tier: "COMPLEX", model: "c", weight: 1, fallbacks: ["openai/mini"] },
+			{ tier: "SIMPLE", model: "a", weight: 0.5, fallbacks: ["openai/mini", "azure/backup"] },
+			{ tier: "SIMPLE", model: "b", weight: 0.5, fallbacks: ["openai/mini", "azure/backup"] },
+			{ tier: "MEDIUM", model: "d", weight: 1, fallbacks: [] },
+		]);
+		expect(tierFallbacks(byTier)).toEqual([
+			{ tier: "SIMPLE", names: ["openai/mini", "azure/backup"] },
+			{ tier: "COMPLEX", names: ["openai/mini"] },
+		]);
+	});
+
+	it("omits tiers without fallbacks", () => {
+		expect(tierFallbacks(targetsByTier([{ tier: "MEDIUM", weight: 1 }]))).toEqual([]);
 	});
 });
 
@@ -282,27 +287,24 @@ describe("targetEntries", () => {
 	});
 });
 
-describe("conditionalFallbackNames", () => {
-	const router = (...lists: ModelRouterTarget["fallbacks"][]) =>
-		({
-			mode: "conditional",
-			targets: lists.map((fallbacks) => ({ provider: "anthropic", weight: 1 / lists.length, fallbacks })),
-		}) as unknown as ModelRouter;
+describe("fallbackNames", () => {
+	const targets = (...lists: ModelRouterTarget["fallbacks"][]) =>
+		lists.map((fallbacks) => ({ provider: "anthropic", weight: 1 / lists.length, fallbacks }));
 	const pinned: ModelRouterTarget["fallbacks"] = [
 		{ provider: "openai", model: "gpt-4o", key_id: "key-a" },
 		{ provider: "openai", model: "gpt-4o", key_id: "key-b" },
 	];
 
 	it("counts every entry of a list, two pinned to different keys of one model included", () => {
-		expect(conditionalFallbackNames(router(pinned))).toEqual(["openai/gpt-4o", "openai/gpt-4o"]);
+		expect(fallbackNames(targets(pinned))).toEqual(["openai/gpt-4o", "openai/gpt-4o"]);
 	});
 
 	it("names a list its targets share once", () => {
-		expect(conditionalFallbackNames(router(["azure/gpt-4o"], ["azure/gpt-4o"]))).toEqual(["azure/gpt-4o"]);
+		expect(fallbackNames(targets(["azure/gpt-4o"], ["azure/gpt-4o"]))).toEqual(["azure/gpt-4o"]);
 	});
 
 	it("names each list once when the targets carry different ones, and none for a target without", () => {
-		expect(conditionalFallbackNames(router(["azure/gpt-4o"], ["openai/gpt-4o-mini"], undefined, ["azure/gpt-4o"]))).toEqual([
+		expect(fallbackNames(targets(["azure/gpt-4o"], ["openai/gpt-4o-mini"], undefined, ["azure/gpt-4o"]))).toEqual([
 			"azure/gpt-4o",
 			"openai/gpt-4o-mini",
 		]);
