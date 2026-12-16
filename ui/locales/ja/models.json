@@ -913,6 +913,13 @@
 			"updateFailed": "料金設定の更新に失敗しました",
 			"ignoreProviderCost": "プロバイダー報告のコストを無視",
 			"ignoreProviderCostHelp": "プロバイダーが usage オブジェクトで返すコストを破棄し、モデルの料金と料金オーバーライドから Bifrost 側でコストを計算します。クレジットや USD 以外の通貨など、プロバイダーが独自の単位でコストを報告する場合に使用してください。料金設定もオーバーライドもないモデルは $0 として記録されます。",
+			"clientDisconnect": "クライアントが切断したとき",
+			"clientDisconnectHelp": "Bifrost は既定でアップストリーム呼び出しをキャンセルしますが、一部のプロバイダーはそれでもレスポンス全体を課金します。「完了」を選ぶと呼び出しを最後まで実行して実際の使用量を記録します。「課金される場合は完了」を選ぶと、キャンセル時にプロバイダーが全量を課金するとデータシートに記載されたモデルに限ってそうします。",
+			"clientDisconnectUnary": "非ストリーミングリクエスト",
+			"clientDisconnectStream": "ストリーミングリクエスト",
+			"clientDisconnectCancel": "キャンセル（既定）",
+			"clientDisconnectComplete": "完了",
+			"clientDisconnectCompleteIfBilled": "課金される場合は完了",
 			"save": "料金設定を保存"
 		},
 		"passthrough": {

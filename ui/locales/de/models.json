@@ -913,6 +913,13 @@
 			"updateFailed": "Preiskonfiguration konnte nicht aktualisiert werden",
 			"ignoreProviderCost": "Vom Anbieter gemeldete Kosten ignorieren",
 			"ignoreProviderCostHelp": "Verwirf die Kosten, die der Anbieter in seinem Nutzungsobjekt zurückgibt, und berechne sie in Bifrost anhand der Modellpreise und Preisüberschreibungen. Verwende diese Option, wenn ein Anbieter Kosten in eigenen Einheiten wie Credits oder einer anderen Währung als USD meldet. Modelle ohne Preise oder Überschreibung werden mit 0 $ protokolliert.",
+			"clientDisconnect": "Wenn der Client die Verbindung trennt",
+			"clientDisconnectHelp": "Bifrost bricht den Upstream-Aufruf standardmäßig ab, und manche Anbieter berechnen trotzdem die gesamte Antwort. Wählen Sie Abschließen, damit der Aufruf zu Ende läuft und die tatsächliche Nutzung protokolliert wird, oder Abschließen bei Abrechnung, um dies nur für Modelle zu tun, bei denen laut Datenblatt der Anbieter bei Abbruch die vollständige Antwort berechnet.",
+			"clientDisconnectUnary": "Anfragen ohne Streaming",
+			"clientDisconnectStream": "Streaming-Anfragen",
+			"clientDisconnectCancel": "Abbrechen (Standard)",
+			"clientDisconnectComplete": "Abschließen",
+			"clientDisconnectCompleteIfBilled": "Abschließen bei Abrechnung",
 			"save": "Preiskonfiguration speichern"
 		},
 		"passthrough": {

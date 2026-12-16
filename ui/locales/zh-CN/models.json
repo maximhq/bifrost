@@ -913,6 +913,13 @@
 			"updateFailed": "更新定价配置失败",
 			"ignoreProviderCost": "忽略供应商上报的费用",
 			"ignoreProviderCostHelp": "丢弃供应商在 usage 对象中返回的费用，改由 Bifrost 根据模型定价和定价覆盖计算。当供应商以自有单位（如积分或非美元货币）上报费用时请使用此项。没有定价或覆盖的模型将记为 $0。",
+			"clientDisconnect": "客户端断开连接时",
+			"clientDisconnectHelp": "Bifrost 默认会取消上游调用，但部分提供商仍会对完整响应计费。选择“完成”会让调用运行到结束并记录实际用量；选择“计费时完成”则只对数据表标明取消时提供商仍按完整响应计费的模型这样做。",
+			"clientDisconnectUnary": "非流式请求",
+			"clientDisconnectStream": "流式请求",
+			"clientDisconnectCancel": "取消（默认）",
+			"clientDisconnectComplete": "完成",
+			"clientDisconnectCompleteIfBilled": "计费时完成",
 			"save": "保存定价配置"
 		},
 		"passthrough": {

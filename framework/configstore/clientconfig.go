@@ -866,12 +866,13 @@ type ProviderConfig struct {
 	CustomProviderConfig     *schemas.CustomProviderConfig     `json:"custom_provider_config,omitempty"`      // Custom provider configuration
 	OpenAIConfig             *schemas.OpenAIConfig             `json:"openai_config,omitempty"`               // OpenAI-specific configuration
 	SafeguardsClassifier     *schemas.SafeguardsClassifier     `json:"safeguards_classifier,omitempty"`
-	PromptCache              *schemas.PromptCacheConfig        `json:"prompt_cache,omitempty"`   // Prompt-cache breakpoint injection
-	InjectedTools            []schemas.InjectedTool            `json:"injected_tools,omitempty"` // MCP tools injected and auto-executed server side
-	Passthrough              *schemas.PassthroughPolicy        `json:"passthrough,omitempty"`    // Routes the HTTP relays may forward
-	ConfigHash               string                            `json:"config_hash,omitempty"`    // Hash of config.json version, used for change detection
-	Status                   string                            `json:"status,omitempty"`         // Model discovery status for keyless providers
-	Description              string                            `json:"description,omitempty"`    // Model discovery error message for keyless providers
+	PromptCache              *schemas.PromptCacheConfig        `json:"prompt_cache,omitempty"`         // Prompt-cache breakpoint injection
+	InjectedTools            []schemas.InjectedTool            `json:"injected_tools,omitempty"`       // MCP tools injected and auto-executed server side
+	Passthrough              *schemas.PassthroughPolicy        `json:"passthrough,omitempty"`          // Routes the HTTP relays may forward
+	OnClientDisconnect       *schemas.ClientDisconnectPolicy   `json:"on_client_disconnect,omitempty"` // Whether upstream calls keep running after the client disconnects
+	ConfigHash               string                            `json:"config_hash,omitempty"`          // Hash of config.json version, used for change detection
+	Status                   string                            `json:"status,omitempty"`               // Model discovery status for keyless providers
+	Description              string                            `json:"description,omitempty"`          // Model discovery error message for keyless providers
 }
 
 // Redacted returns a redacted copy of the provider configuration.
@@ -895,6 +896,7 @@ func (p *ProviderConfig) Redacted() *ProviderConfig {
 		PromptCache:              p.PromptCache,
 		InjectedTools:            p.InjectedTools,
 		Passthrough:              p.Passthrough,
+		OnClientDisconnect:       p.OnClientDisconnect,
 		ConfigHash:               p.ConfigHash,
 		Status:                   p.Status,
 		Description:              p.Description,
@@ -1330,6 +1332,15 @@ func (p *ProviderConfig) generateConfigHash(providerName string, customProviderC
 	// Hash Passthrough
 	if p.Passthrough != nil {
 		data, err := sonic.Marshal(p.Passthrough)
+		if err != nil {
+			return "", err
+		}
+		hash.Write(data)
+	}
+
+	// Hash OnClientDisconnect
+	if p.OnClientDisconnect != nil {
+		data, err := sonic.Marshal(p.OnClientDisconnect)
 		if err != nil {
 			return "", err
 		}

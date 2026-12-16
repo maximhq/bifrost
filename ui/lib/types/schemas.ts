@@ -1896,8 +1896,12 @@ export const debuggingFormSchema = z.object({
 export type DebuggingFormSchema = z.infer<typeof debuggingFormSchema>;
 
 // Pricing tab (provider-reported cost handling)
+export const clientDisconnectModeSchema = z.enum(["cancel", "complete", "complete_if_billed"]);
+
 export const pricingFormSchema = z.object({
 	ignore_provider_cost: z.boolean(),
+	on_client_disconnect_unary: clientDisconnectModeSchema,
+	on_client_disconnect_stream: clientDisconnectModeSchema,
 });
 
 export type PricingFormSchema = z.infer<typeof pricingFormSchema>;

@@ -549,6 +549,24 @@ func TestProviderWrites_RejectMalformedPassthrough(t *testing.T) {
 	}
 }
 
+func TestProviderWrites_RejectUnknownClientDisconnectMode(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	h := &ProviderHandler{
+		inMemoryStore: &lib.Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{}},
+		modelsManager: &mockModelsManager{},
+	}
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetBody([]byte(`{"provider": "mock-openai", "custom_provider_config": {"base_provider_type": "openai", "is_key_less": true}, "on_client_disconnect": {"stream": "finish"}}`))
+	h.addProvider(ctx)
+	if ctx.Response.StatusCode() != fasthttp.StatusBadRequest || !strings.Contains(string(ctx.Response.Body()), "on_client_disconnect") {
+		t.Fatalf("expected on_client_disconnect rejection, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
+	}
+	if len(h.inMemoryStore.Providers) != 0 {
+		t.Fatal("invalid provider was persisted")
+	}
+}
+
 // A valid passthrough policy on create is stored, returned, and an update that does not
 // mention it leaves it in place.
 func TestProviderWrites_StorePassthrough(t *testing.T) {

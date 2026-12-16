@@ -6243,6 +6243,9 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 
 	// Try fallbacks in order
 	for i, fallback := range fallbacks {
+		if checkClientDisconnect(ctx) {
+			break
+		}
 		ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, i+1)
 		bifrost.logger.Debug("trying fallback provider %s with model %s", fallback.Provider, fallback.Model)
 		ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Trying fallback %d/%d: %s/%s (previous attempt failed: %s)", i+1, len(fallbacks), fallback.Provider, fallback.Model, routingErrorSummary(lastErr)))
@@ -6512,6 +6515,9 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 
 	// Try fallbacks in order
 	for i, fallback := range fallbacks {
+		if checkClientDisconnect(ctx) {
+			break
+		}
 		ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, i+1)
 		ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Trying fallback %d/%d: %s/%s (previous attempt failed: %s)", i+1, len(fallbacks), fallback.Provider, fallback.Model, routingErrorSummary(lastErr)))
 		ctx.SetValue(schemas.BifrostContextKeyFallbackRequestID, uuid.New().String())
@@ -7491,6 +7497,10 @@ func executeRequestWithRetries[T any](
 	lastWasStructuredOutputForceTool := false
 
 	for attempts = 0; attempts <= config.NetworkConfig.MaxRetries+extraAttempts; attempts++ {
+		// A client that left while its call was kept running gets no further paid attempt.
+		if attempts > 0 && clientDisconnected(ctx) {
+			break
+		}
 		ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, attempts)
 
 		// Reset the trail on the first attempt so a reused caller context
@@ -7697,6 +7707,19 @@ func executeRequestWithRetries[T any](
 				ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, attempts-1)
 				bifrostError = newBifrostCtxDoneError(ctx, stage)
 				break
+			}
+			// A kept-alive request can lose its client during backoff without
+			// ending its context. Preserve the last failure and its retry count.
+			if checkClientDisconnect(ctx) {
+				ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, attempts-1)
+				break
+			}
+		} else if GetIntFromContext(ctx, schemas.BifrostContextKeyFallbackIndex) > 0 && checkClientDisconnect(ctx) {
+			// A kept-alive primary can lose its client while the fallback is queued.
+			// Completing an in-flight call never authorizes starting another one.
+			return result, &schemas.BifrostError{
+				IsBifrostError: true, StatusCode: new(499), AllowFallbacks: new(false),
+				Error: &schemas.ErrorField{Type: new(schemas.RequestCancelled), Message: "Client disconnected before fallback dispatch", Error: context.Canceled},
 			}
 		}
 
@@ -8718,6 +8741,18 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		// Set once the current attempt's provider goroutine has ended the stream for plugins.
 		var streamEnded atomic.Bool
 
+		// Key rotation can change the billed model. Publish the policy only
+		// after resolving this attempt's alias and raw-body passthrough.
+		var keepOnDisconnect bool
+		setDisconnectPolicy := func() {
+			keepOnDisconnect = completeOnClientDisconnect(req.Context, config, baseProvider, resolvedModel, &req.BifrostRequest)
+			if keepOnDisconnect {
+				req.Context.SetValue(schemas.BifrostContextKeyCompleteOnClientDisconnect, true)
+			} else {
+				req.Context.ClearValue(schemas.BifrostContextKeyCompleteOnClientDisconnect)
+			}
+		}
+
 		// Execute request with retries. For streaming, the plugin pipeline,
 		// postHookRunner, and finalizer are allocated per-attempt inside the
 		// request handler closure. If they were request-scoped, a retry
@@ -8754,6 +8789,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				}
 				injectedTools := bifrost.injectedToolsForAttempt(req.Context, config, &req.BifrostRequest, baseProvider, resolvedModel)
 				injectedTools = clearAnthropicPassthroughForInjectedTools(req.Context, injectedTools, &req.BifrostRequest)
+				setDisconnectPolicy()
 				applyRawCaptureSignals(req.Context, config)
 				applyProviderProxySignal(req.Context, config)
 				// Snapshot per-attempt so postHookRunner doesn't observe a later retry's
@@ -8821,7 +8857,10 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 						return nil, err
 					}
 					if err != nil {
-						streamusage.Estimate(ctx, &schemas.BifrostRequest{ChatRequest: attemptChat, ResponsesRequest: attemptResponses, TextCompletionRequest: attemptText}, attemptResolvedModel, err)
+						input := schemas.BifrostRequest{ChatRequest: attemptChat, ResponsesRequest: attemptResponses, TextCompletionRequest: attemptText}
+						if !unbilledStreamCancellation(ctx, config, baseProvider, attemptResolvedModel, &input, err) {
+							streamusage.Estimate(ctx, &input, attemptResolvedModel, err)
+						}
 						// The estimate can create billed usage after PopulateRoutingInfo stamped the
 						// region, and a failed request is priced from its usage alone.
 						err.ApplyProcessingRegion(perAttemptRoutingInfo.ProcessingRegion)
@@ -8906,6 +8945,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				}
 				injectedTools := bifrost.injectedToolsForAttempt(req.Context, config, &req.BifrostRequest, baseProvider, resolvedModel)
 				injectedTools = clearAnthropicPassthroughForInjectedTools(req.Context, injectedTools, &req.BifrostRequest)
+				setDisconnectPolicy()
 				applyRawCaptureSignals(req.Context, config)
 				applyProviderProxySignal(req.Context, config)
 				attemptRoutingInfo = schemas.BuildRoutingInfo(req.Context, provider.GetProviderKey(), originalModelRequested, k)
@@ -8920,6 +8960,12 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					result, bifrostError = fallback, nil
 				}
 			}
+		}
+
+		// Unary calls and failed stream startups can finish before the first
+		// socket poll. Record a disconnect before terminal post-hooks log them.
+		if keepOnDisconnect && (bifrostError != nil || !IsStreamRequestType(req.RequestType)) {
+			checkClientDisconnect(req.Context)
 		}
 
 		// For streaming with an error, route release through the LAST attempt's

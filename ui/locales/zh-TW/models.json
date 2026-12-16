@@ -913,6 +913,13 @@
 			"updateFailed": "更新定價配置失敗",
 			"ignoreProviderCost": "忽略供應商回報的費用",
 			"ignoreProviderCostHelp": "捨棄供應商在 usage 物件中回傳的費用，改由 Bifrost 依模型定價與定價覆蓋計算。當供應商以自己的單位（例如點數或非美元貨幣）回報費用時，請使用此選項。沒有定價或覆蓋的模型會以 $0 記錄。",
+			"clientDisconnect": "用戶端中斷連線時",
+			"clientDisconnectHelp": "Bifrost 預設會取消上游呼叫，但部分供應商仍會對完整回應計費。選擇「完成」會讓呼叫執行到結束並記錄實際用量；選擇「計費時完成」則只對資料表標明取消時供應商仍按完整回應計費的模型這樣做。",
+			"clientDisconnectUnary": "非串流請求",
+			"clientDisconnectStream": "串流請求",
+			"clientDisconnectCancel": "取消（預設）",
+			"clientDisconnectComplete": "完成",
+			"clientDisconnectCompleteIfBilled": "計費時完成",
 			"save": "儲存定價配置"
 		},
 		"passthrough": {

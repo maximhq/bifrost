@@ -327,6 +327,7 @@
 			"incompletePricing": "按未公布费率计价，或使用了提供商未确认的维度，因此此费用可能偏低。",
 			"copyRequestBody": "复制请求体",
 			"deleteLog": "删除日志",
+			"clientDisconnect": "客户端断开连接",
 			"async": "异步",
 			"directCache": "直接缓存",
 			"semanticCache": "语义缓存",

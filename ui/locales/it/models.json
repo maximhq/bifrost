@@ -913,6 +913,13 @@
 			"updateFailed": "Impossibile aggiornare la configurazione dei prezzi",
 			"ignoreProviderCost": "Ignora il costo riportato dal provider",
 			"ignoreProviderCostHelp": "Scarta il costo restituito dal provider nel proprio oggetto usage e calcolalo in Bifrost in base ai prezzi del modello e agli override dei prezzi. Usalo quando un provider riporta il costo in unità proprie, come crediti o una valuta diversa dal USD. I modelli senza prezzi o override vengono registrati a $0.",
+			"clientDisconnect": "Quando il client si disconnette",
+			"clientDisconnectHelp": "Per impostazione predefinita Bifrost annulla la chiamata al provider, e alcuni provider addebitano comunque l'intera risposta. Scegli Completa per lasciare terminare la chiamata e registrarne l'utilizzo reale, oppure Completa se addebitato per farlo solo con i modelli la cui scheda indica che il provider addebita la risposta completa in caso di annullamento.",
+			"clientDisconnectUnary": "Richieste senza streaming",
+			"clientDisconnectStream": "Richieste in streaming",
+			"clientDisconnectCancel": "Annulla (predefinito)",
+			"clientDisconnectComplete": "Completa",
+			"clientDisconnectCompleteIfBilled": "Completa se addebitato",
 			"save": "Salva configurazione dei prezzi"
 		},
 		"passthrough": {

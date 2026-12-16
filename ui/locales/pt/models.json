@@ -913,6 +913,13 @@
 			"updateFailed": "Falha ao atualizar a configuração de preços",
 			"ignoreProviderCost": "Ignorar o custo comunicado pelo fornecedor",
 			"ignoreProviderCostHelp": "Descarta o custo que o fornecedor devolve no objeto de utilização e calcula-o no Bifrost a partir dos preços do modelo e das sobreposições de preços. Use esta opção quando um fornecedor comunica o custo nas suas próprias unidades, como créditos ou uma moeda que não seja USD. Os modelos sem preços nem sobreposição são registados a $0.",
+			"clientDisconnect": "Quando o cliente se desconecta",
+			"clientDisconnectHelp": "Por padrão, o Bifrost cancela a chamada ao provedor, e alguns provedores cobram a resposta inteira mesmo assim. Escolha Concluir para deixar a chamada terminar e registrar o uso real, ou Concluir se cobrado para fazer isso apenas nos modelos cuja ficha indica que o provedor cobra a resposta completa no cancelamento.",
+			"clientDisconnectUnary": "Solicitações sem streaming",
+			"clientDisconnectStream": "Solicitações com streaming",
+			"clientDisconnectCancel": "Cancelar (padrão)",
+			"clientDisconnectComplete": "Concluir",
+			"clientDisconnectCompleteIfBilled": "Concluir se cobrado",
 			"save": "Guardar configuração de preços"
 		},
 		"passthrough": {

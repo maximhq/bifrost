@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
 	"github.com/bytedance/sonic"
@@ -1546,5 +1547,84 @@ func Test_bedrockPreCallback_ReadsInvokeGuardrailHeaders(t *testing.T) {
 				assert.False(t, has, "no guardrail must be invented without headers")
 			}
 		})
+	}
+}
+
+func TestStreamDisconnectBeforeTerminalUsage(t *testing.T) {
+	for _, route := range []string{"bedrock", "review waiting", "review write"} {
+		for _, keep := range []bool{false, true} {
+			mode := "cancel"
+			if keep {
+				mode = "complete"
+			}
+			t.Run(route+"/"+mode, func(t *testing.T) {
+				bctx, cancel := schemas.NewBifrostContextWithCancel(t.Context())
+				defer cancel()
+				bctx.SetValue(schemas.BifrostContextKeyCompleteOnClientDisconnect, keep)
+				config := RouteConfig{Type: RouteConfigTypeAnthropic, StreamConfig: &StreamConfig{}}
+				if route == "bedrock" {
+					config.Type = RouteConfigTypeBedrock
+				} else {
+					config.review = &safeguardReview{settings: reviewStore{}}
+				}
+				config.StreamConfig.ResponsesStreamResponseConverter = func(*schemas.BifrostContext, *schemas.BifrostResponsesStreamResponse) (string, interface{}, error) {
+					if route == "bedrock" {
+						return "", &bedrock.BedrockStreamEvent{Role: schemas.Ptr("assistant")}, nil
+					}
+					return "message_start", []byte(`{"type":"message_start"}`), nil
+				}
+				upstream := make(chan *schemas.BifrostStreamChunk, 1)
+				finished := make(chan struct{})
+				ctx := &fasthttp.RequestCtx{}
+				ctx.SetUserValue(schemas.BifrostContextKeyTraceCompleter, func([]schemas.PluginLogEntry) { close(finished) })
+				router := NewGenericRouter(nil, &mockHandlerStore{}, nil, nil, nil, bifrost.NewNoOpLogger())
+				router.handleStreaming(ctx, bctx, config, schemas.ResponsesStreamRequest, upstream, cancel)
+				closed := false
+				defer func() {
+					if !closed {
+						close(upstream)
+					}
+				}()
+				first := &schemas.BifrostStreamChunk{BifrostResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{}}
+				reader := ctx.Response.BodyStream().(*lib.SSEStreamReader)
+				if route == "review waiting" {
+					upstream <- first
+					_, err := reader.Read(make([]byte, 512))
+					require.NoError(t, err)
+				}
+				require.NoError(t, reader.Close())
+				if route != "review waiting" {
+					upstream <- first
+				}
+				require.Eventually(t, func() bool {
+					return bctx.Err() != nil || bctx.Value(schemas.BifrostContextKeyClientDisconnected) == true
+				}, time.Second, time.Millisecond)
+				if keep {
+					require.NoError(t, bctx.Err())
+					require.Equal(t, true, bctx.Value(schemas.BifrostContextKeyClientDisconnected))
+				} else {
+					require.ErrorIs(t, bctx.Err(), context.Canceled)
+				}
+				select {
+				case <-finished:
+					t.Fatal("trace finished before upstream drained")
+				default:
+				}
+				upstream <- &schemas.BifrostStreamChunk{
+					BifrostResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+						Type:     schemas.ResponsesStreamResponseTypeCompleted,
+						Response: &schemas.BifrostResponsesResponse{Usage: &schemas.ResponsesResponseUsage{TotalTokens: 42}},
+					},
+				}
+				close(upstream)
+				closed = true
+				select {
+				case <-finished:
+				case <-time.After(time.Second):
+					t.Fatal("stream did not finish")
+				}
+				require.Empty(t, upstream)
+			})
+		}
 	}
 }

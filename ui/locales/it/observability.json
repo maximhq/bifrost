@@ -332,6 +332,7 @@
 			"incompletePricing": "Prezzato senza tariffa pubblicata, o da dimensioni mai confermate dal provider: questo costo potrebbe essere incompleto.",
 			"copyRequestBody": "Copia corpo richiesta",
 			"deleteLog": "Elimina log",
+			"clientDisconnect": "Disconnessione del client",
 			"async": "Asincrono",
 			"directCache": "Cache diretta",
 			"semanticCache": "Cache semantica",

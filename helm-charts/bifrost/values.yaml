@@ -563,6 +563,9 @@ bifrost:
   # See https://getbifrost.ai/schema for the full provider schema.
   providers: {}
   # openai:
+  #   on_client_disconnect:           # cancel (default), complete, or complete_if_billed
+  #     unary: cancel
+  #     stream: complete_if_billed
   #   keys:
   #     - name: "primary-key"         # Key name (required, must be unique)
   #       value: "sk-..."             # Direct value

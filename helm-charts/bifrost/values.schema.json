@@ -9100,6 +9100,15 @@
           "required": ["allowed_routes"],
           "additionalProperties": false
         },
+        "on_client_disconnect": {
+          "type": "object",
+          "description": "What happens to the upstream call when the client disconnects: cancel (default), complete, or complete_if_billed (only for models whose datasheet says the provider bills the full response anyway)",
+          "properties": {
+            "unary": { "type": "string", "enum": ["cancel", "complete", "complete_if_billed"] },
+            "stream": { "type": "string", "enum": ["cancel", "complete", "complete_if_billed"] }
+          },
+          "additionalProperties": false
+        },
         "custom_provider_config": {
           "type": "object",
           "description": "Custom provider configuration",
