@@ -238,6 +238,7 @@ type BifrostHTTPServer struct {
 	wsPool                 *bfws.Pool
 	agentGatewayCloseOnce  sync.Once
 	endpointSweeperCancel  context.CancelFunc
+	endpointSweeperDone    chan struct{}
 	endpointSweeperMu      sync.Mutex // serializes sweeper restarts from concurrent plugin reloads
 	agentGatewayGRPCServer *handlers.AgentGatewayGRPCServer
 }
@@ -2666,14 +2667,23 @@ func (s *BifrostHTTPServer) stopPlugin(ctx context.Context, displayName string, 
 	plugin, findErr := s.Config.FindPluginByName(name)
 	if findErr == nil {
 		_, isObservability := plugin.(schemas.ObservabilityPlugin)
+		// Stop and drain the active relay sweeper before unregistering governance;
+		// if a concurrent reload starts another in between, the restart below stops it again.
+		isGovernance := s.Ctx != nil && name == s.getGovernancePluginName()
+		if isGovernance {
+			s.stopEndpointJobSweeper()
+		}
 		if err := s.Config.UnregisterPlugin(name); err != nil && !errors.Is(err, dynamicPlugins.ErrPluginNotFound) {
+			if isGovernance {
+				s.startEndpointJobSweeper(s.endpointUsageReporter())
+			}
 			return err
 		}
 		if err := s.Client.RemovePlugin(name, InferPluginTypes(plugin)); err != nil {
 			logger.Warn("failed to reload bifrost config after plugin removal: %v", err)
 		}
 		// The relay sweeper holds the governance reporter, so it restarts without the removed plugin.
-		if s.Ctx != nil && name == s.getGovernancePluginName() {
+		if isGovernance {
 			s.startEndpointJobSweeper(s.endpointUsageReporter())
 		}
 		// Routing's captured request vectors have no owner without it. After the client removal,
@@ -2731,6 +2741,22 @@ func (s *BifrostHTTPServer) RelaysConfig() *schemas.RelaysConfig {
 	return config
 }
 
+// stopEndpointJobSweeper cancels the active relay sweeper and waits for it to drain.
+func (s *BifrostHTTPServer) stopEndpointJobSweeper() {
+	s.endpointSweeperMu.Lock()
+	cancel := s.endpointSweeperCancel
+	done := s.endpointSweeperDone
+	s.endpointSweeperCancel = nil
+	s.endpointSweeperDone = nil
+	s.endpointSweeperMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
 // startEndpointJobSweeper (re)starts the sweeper that settles async jobs relay
 // routes started. It runs on every reload so the reporter tracks the live governance plugin.
 // It ticks every 10s, so a job's interval_seconds below 30 is honoured; each tick is one indexed
@@ -2741,6 +2767,10 @@ func (s *BifrostHTTPServer) startEndpointJobSweeper(reporter jobaccounting.Relay
 	if s.endpointSweeperCancel != nil {
 		s.endpointSweeperCancel()
 		s.endpointSweeperCancel = nil
+	}
+	if s.endpointSweeperDone != nil {
+		<-s.endpointSweeperDone
+		s.endpointSweeperDone = nil
 	}
 	if !s.hasClientAndConfigStore() {
 		return
@@ -2775,10 +2805,15 @@ func (s *BifrostHTTPServer) startEndpointJobSweeper(reporter jobaccounting.Relay
 		base = s.Ctx
 	}
 	sweepCtx, cancel := context.WithCancel(base)
+	done := make(chan struct{})
 	s.endpointSweeperCancel = cancel
+	s.endpointSweeperDone = done
 	config := jobaccounting.SweeperConfig{Interval: 10 * time.Second, Logger: logger, ClaimedBy: jobaccounting.RunnerID("relay-sweeper", nodeID)}
 	sweeper := jobaccounting.NewRelayJobSweeper(store, s.Client, s.Config.LogsStore, reporter, emitter, config)
-	go sweeper.Run(sweepCtx)
+	go func() {
+		defer close(done)
+		sweeper.Run(sweepCtx)
+	}()
 }
 
 // rebuildRelays recompiles every endpoint after the global proxy changes, since an endpoint without
