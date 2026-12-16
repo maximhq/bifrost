@@ -594,6 +594,32 @@ function vllmServedNamesScenario() {
       "}",
     ], query);
   };
+  const route = (tag, model, assertions, keySlot) => {
+    const headers = keySlot ? [{ key: "x-bf-api-key-id", value: keyId(sid, keySlot) }] : [];
+    add(tag, "POST", ["v1", "chat", "completions"], {
+      model,
+      messages: [{ role: "user", content: "hello" }],
+      max_tokens: 5,
+    }, (name) => singleTest(name, assertions, cleanupName), [], headers);
+  };
+  const servedBy = (keySlot, servedName) => [
+    ...inferenceAssertLines(servedName),
+    "var routing = (body.extra_fields || {}).routing_info || {};",
+    `var expectedKey = pm.variables.replaceIn(${JSON.stringify(keyName(sid, keySlot))});`,
+    "if (routing.provider !== 'vllm' || routing.key !== expectedKey) { throw new Error('expected vllm key ' + expectedKey + ', got ' + JSON.stringify(routing)); }",
+  ];
+  const resolvedKey = (keySlot, servedName) => [
+    ...servedBy(keySlot, servedName),
+    `var expectedModel = ${JSON.stringify(servedName)};`,
+    "if ((routing.resolved_key_alias || {}).model_id !== expectedModel) { throw new Error('expected resolved model ' + expectedModel + ', got ' + JSON.stringify(routing)); }",
+  ];
+  const resolved = resolvedKey("k1", "alias-b");
+  const unresolved = [
+    "if (pm.response.code !== 400) { throw new Error('expected HTTP 400, got ' + pm.response.code + ': ' + pm.response.text()); }",
+    "var error = pm.response.json().error || {};",
+    "if ('type' in error) { throw new Error('unexpected error.type: ' + pm.response.text()); }",
+    "if (error.message !== 'could not auto resolve a provider for the request, please specify a provider explicitly') { throw new Error('unexpected refusal: ' + pm.response.text()); }",
+  ];
   add("create-provider", "POST", ["api", "providers"], {
     provider: "vllm", network_config: { allow_private_network: true },
   }, (name) => mutationTest(name, [200, 201], null));
@@ -603,11 +629,14 @@ function vllmServedNamesScenario() {
   assertNames("configured-name-in-details", ["api", "models", "details"], "models", ["alias-a"]);
   assertNames("configured-name-in-inventory", ["v1", "models"], "data", ["alias-a"]);
   assertNames("unfiltered-names", ["api", "models"], "models", ["alias-a", "alias-b"], true);
+  assertNames("unfiltered-names-in-details", ["api", "models", "details"], "models", ["alias-a", "alias-b"], true);
   const keyPath = ["api", "providers", "vllm", "keys", keyId(sid, "k1")];
   add("change-served-name", "PUT", keyPath, key("alias-b", { models: ["alias-a", "alias-b"] }),
     (name) => mutationTest(name, [200], cleanupName));
   assertNames("updated-name-in-catalog", ["api", "models"], "models", ["alias-b"]);
   assertNames("updated-name-in-details", ["api", "models", "details"], "models", ["alias-b"]);
+  route("route-updated-served-name", "alias-b", servedBy("k1", "alias-b"));
+  route("reject-previous-served-name", "alias-a", unresolved);
   const aliasKey = key("alias-b", {
     models: ["exact-b", "case-b", "regex-b", "regex:^unlisted-b$", "blocked-b", "wrong-target"],
     blacklisted_models: ["blocked-b"],
@@ -625,32 +654,11 @@ function vllmServedNamesScenario() {
   const allowedAliases = ["exact-b", "Case-B", "case-b", "regex-b"];
   assertNames("key-aliases-in-catalog", ["api", "models"], "models", allowedAliases);
   assertNames("key-aliases-in-details", ["api", "models", "details"], "models", allowedAliases);
-  const route = (tag, model, assertions, keySlot) => {
-    const headers = keySlot ? [{ key: "x-bf-api-key-id", value: keyId(sid, keySlot) }] : [];
-    add(tag, "POST", ["v1", "chat", "completions"], {
-      model,
-      messages: [{ role: "user", content: "hello" }],
-      max_tokens: 5,
-    }, (name) => singleTest(name, assertions, cleanupName), [], headers);
-  };
-  const resolvedKey = (keySlot, servedName) => [
-    ...inferenceAssertLines(servedName),
-    "var routing = (body.extra_fields || {}).routing_info || {};",
-    `var expectedKey = pm.variables.replaceIn(${JSON.stringify(keyName(sid, keySlot))});`,
-    `var expectedModel = ${JSON.stringify(servedName)};`,
-    "if (routing.provider !== 'vllm' || routing.key !== expectedKey || (routing.resolved_key_alias || {}).model_id !== expectedModel) { throw new Error('expected vllm key ' + expectedKey + ' and resolved model ' + expectedModel + ', got ' + JSON.stringify(routing)); }",
-  ];
-  const resolved = resolvedKey("k1", "alias-b");
-  const unresolved = [
-    "if (pm.response.code !== 400) { throw new Error('expected HTTP 400, got ' + pm.response.code + ': ' + pm.response.text()); }",
-    "var error = pm.response.json().error || {};",
-    "if ('type' in error) { throw new Error('unexpected error.type: ' + pm.response.text()); }",
-    "if (error.message !== 'could not auto resolve a provider for the request, please specify a provider explicitly') { throw new Error('unexpected refusal: ' + pm.response.text()); }",
-  ];
   // The exact catalog assertions above exclude unlisted-b. Only the regex
   // allowlist and regex alias can admit this concrete name during routing.
   route("route-unlisted-regex-alias", "unlisted-b", resolved);
   route("reject-bare-served-name-while-enabled", "alias-b", unresolved);
+  route("reject-blacklisted-name-while-enabled", "blocked-b", unresolved);
   add("disable-key", "PUT", keyPath, { ...aliasKey, enabled: false },
     (name) => mutationTest(name, [200], cleanupName));
   assertNames("disabled-key-in-catalog", ["api", "models"], "models", []);
@@ -691,21 +699,19 @@ function vllmServedNamesScenario() {
   route("reject-sibling-served-name-from-key-a", "wrong-key-a", unresolved);
   route("reject-sibling-served-name-from-key-b", "wrong-key-b", unresolved);
 
-  // Key B has a catalog while key A can serve requests but has no inventory yet.
+  // Establish that both keys contribute before simulating an empty inventory for key A.
   const keyBPath = ["api", "providers", "vllm", "keys", keyId(sid, "k2")];
   add("discover-key-b", "PUT", keyBPath, key("alias-b", { keySlot: "k2", aliases: {} }),
     (name) => mutationTest(name, [200], cleanupName));
+  add("discover-key-a", "PUT", keyPath, key("alias-a", { aliases: {} }),
+    (name) => mutationTest(name, [200], cleanupName));
+  assertNames("both-keys-discovered-in-catalog", ["api", "models"], "models", ["alias-a", "alias-b"]);
   const warmingKey = key("alias-a", { aliases: {} });
   warmingKey.vllm_key_config.url += "/warming";
   add("warm-key-a", "PUT", keyPath, warmingKey, (name) => mutationTest(name, [200], cleanupName));
   assertNames("partial-discovery-in-catalog", ["api", "models"], "models", ["alias-b"]);
   assertNames("partial-discovery-in-details", ["api", "models", "details"], "models", ["alias-b"]);
-  route("route-configured-name-during-discovery", "alias-a", [
-    ...inferenceAssertLines("alias-a"),
-    "var routing = (body.extra_fields || {}).routing_info || {};",
-    `var expectedKey = pm.variables.replaceIn(${JSON.stringify(keyName(sid, "k1"))});`,
-    "if (routing.provider !== 'vllm' || routing.key !== expectedKey) { throw new Error('expected vllm key ' + expectedKey + ', got ' + JSON.stringify(routing)); }",
-  ]);
+  route("route-configured-name-during-discovery", "alias-a", servedBy("k1", "alias-a"));
   route("reject-unknown-name-during-discovery", "alias-c", unresolved);
   return {
     name: "vLLM configured served model names (#10831)",
