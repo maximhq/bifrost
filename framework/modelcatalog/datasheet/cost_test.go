@@ -2587,6 +2587,92 @@ func TestComputeImageCost_PerPixelOutput(t *testing.T) {
 	assert.InDelta(t, 1048576*0.000000019, cost, 1e-12)
 }
 
+func TestParseImageSize(t *testing.T) {
+	cases := []struct {
+		size string
+		w, h int
+	}{
+		{"1024x1024", 1024, 1024},
+		{"1536x1024", 1536, 1024},
+		{"1K", 1024, 1024},
+		{"1k", 1024, 1024},
+		{"2K", 2048, 2048},
+		{"4K", 4096, 4096},
+		{"1.5K", 1536, 1536},
+		{"512", 512, 512},
+		{" 2K ", 2048, 2048},
+		{"", 0, 0},
+		{"auto", 0, 0},
+		{"0K", 0, 0},
+		{"-1K", 0, 0},
+		{"NaN", 0, 0},
+		{"Inf", 0, 0},
+		{"99999K", 0, 0},
+		{"1Kx1K", 0, 0},
+	}
+	for _, c := range cases {
+		w, h := parseImageSize(c.size)
+		assert.Equal(t, c.w, w, "width of %q", c.size)
+		assert.Equal(t, c.h, h, "height of %q", c.size)
+	}
+}
+
+// OpenRouter echoes a resolution tier ("1K", "512") where other providers report WxH. A row priced
+// only per pixel must still bill a tiered request, at the tier's nominal square.
+func TestComputeImageCost_PerPixelOutput_ResolutionTier(t *testing.T) {
+	p := configstoreTables.TableModelPricing{OutputCostPerPixel: bifrost.Ptr(0.00000002)}
+	usage := &schemas.ImageUsage{OutputTokensDetails: &schemas.ImageTokenDetails{NImages: 2}}
+	for size, pixels := range map[string]int{"512": 512 * 512, "1K": 1024 * 1024, "2K": 2048 * 2048, "1.5K": 1536 * 1536} {
+		cost := computeImageCostTotal(&p, usage, size, "", serviceTier{})
+		assert.InDelta(t, float64(pixels*2)*0.00000002, cost, 1e-12, "size %s", size)
+	}
+}
+
+// End to end through the request: OpenRouter returns usage without a billed cost, the request
+// asked for the "1K" tier, BackfillParams copies it onto the response, and the catalog's
+// pixel-only row prices it. Before tier sizing this billed zero.
+func TestCalculateCost_ImageGeneration_OpenRouterTierSize_PixelOnlyRow_NoBilledCost(t *testing.T) {
+	pricing := configstoreTables.TableModelPricing{
+		Model:              "black-forest-labs/flux-3-1-image",
+		Provider:           "openrouter",
+		Mode:               "image_generation",
+		OutputCostPerPixel: bifrost.Ptr(0.00000004),
+	}
+	s := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized("black-forest-labs/flux-3-1-image", "openrouter", "image_generation"): pricing,
+	})
+
+	request := &schemas.BifrostRequest{
+		ImageGenerationRequest: &schemas.BifrostImageGenerationRequest{
+			Provider: "openrouter",
+			Model:    "black-forest-labs/flux-3-1-image",
+			Input:    &schemas.ImageGenerationInput{Prompt: "a red panda astronaut"},
+			Params:   &schemas.ImageGenerationParameters{Size: bifrost.Ptr("1K")},
+		},
+	}
+	image := &schemas.BifrostImageGenerationResponse{
+		Data: []schemas.ImageData{{B64JSON: "aGVsbG8gaW1hZ2U=", Index: 0}},
+		// What the OpenRouter provider returns when usage.cost is absent or zero: tokens, no billed cost.
+		Usage: &schemas.ImageUsage{
+			InputTokens:         12,
+			OutputTokens:        4175,
+			TotalTokens:         4187,
+			OutputTokensDetails: &schemas.ImageTokenDetails{ImageTokens: 4175},
+		},
+		ExtraFields: schemas.BifrostResponseExtraFields{
+			RequestType: schemas.ImageGenerationRequest,
+			RoutingInfo: routingInfoFor("openrouter", "black-forest-labs/flux-3-1-image"),
+		},
+	}
+	image.BackfillParams(request)
+	require.NotNil(t, image.ImageGenerationResponseParameters)
+	require.Equal(t, "1K", image.Size, "the request tier is carried to the response for pricing")
+
+	cost := s.CalculateCost(&schemas.BifrostResponse{ImageGenerationResponse: image}, nil)
+	assert.InDelta(t, float64(1024*1024)*0.00000004, cost, 1e-12)
+	assert.Nil(t, image.Usage.Cost, "CalculateCost must not mutate the response")
+}
+
 func TestComputeImageCost_PerPixelInputAndOutput(t *testing.T) {
 	p := configstoreTables.TableModelPricing{
 		InputCostPerPixel:  bifrost.Ptr(0.00000001),
