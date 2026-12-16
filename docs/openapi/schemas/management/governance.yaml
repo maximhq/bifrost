@@ -1164,7 +1164,7 @@ VirtualKeyQuotaResponse:
         reach (its provider configs, allowed and blacklisted models, and with `allow_all_providers`
         every configured provider it names no config for). A pair appears once a request
         to it failed upstream; a pair that has only succeeded is absent and available. Only requests
-        served from the provider's shared key pool are recorded: one pinned to a key by ID or name,
+        served from the provider's shared key pool, or by a keyless provider, are recorded: one pinned to a key by ID or name,
         one bringing its own credential, or one whose access names the provider keys it may use
         (even when it names every key) is not. A
         streamed request is recorded when its stream ends. A refusal saying the model does not

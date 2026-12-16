@@ -369,16 +369,21 @@ func (t *upstreamHealthTracker) recordFailureWith(provider schemas.ModelProvider
 // admitsNewPair reports whether a failure may start tracking a pair not tracked yet. The model is
 // the name the client sent, so a refusal that says the model does not exist or is not served
 // (model access, retired model) would let any caller fill the tracker with names it made up. Such
-// a refusal starts tracking only a model the model catalog knows for the provider's base provider
-// (a custom my-openai is looked up as openai); one already tracked is updated whatever its class.
+// a refusal starts tracking only a model the model catalog knows for the provider itself (a custom
+// provider's own override included) or for its base provider (a custom my-openai is also looked up
+// as openai); one already tracked is updated whatever its class.
 func (t *upstreamHealthTracker) admitsNewPair(provider schemas.ModelProvider, model string, class schemas.FailureClass) bool {
 	if class != schemas.FailureClassModelAccess && class != schemas.FailureClassModelGone {
 		return true
 	}
-	if t.baseProvider != nil {
-		provider = t.baseProvider(provider)
+	if schemas.CapabilitiesFor(provider, model) != nil {
+		return true
 	}
-	return schemas.CapabilitiesFor(provider, model) != nil
+	if t.baseProvider == nil {
+		return false
+	}
+	base := t.baseProvider(provider)
+	return base != provider && schemas.CapabilitiesFor(base, model) != nil
 }
 
 // upstreamFailureStep is the failure counter step now falls in.

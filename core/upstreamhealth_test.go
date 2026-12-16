@@ -924,6 +924,45 @@ func TestUpstreamHealthRemoveProviderDropsItsPairs(t *testing.T) {
 	}
 }
 
+// A Gemini chat stream that sends content and then reaches EOF without a finish reason closes with
+// no final callback. The client saw a stream cut short, so the pair must read degraded with the
+// failure counted, as a stream that fails after its first chunk does.
+func TestUpstreamHealthRecordsStreamClosedWithoutFinalCallback(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, `data: {"responseId":"r1","modelVersion":"gemini-2.5-flash","candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"he"}]}}]}`+"\n\n")
+		w.(http.Flusher).Flush()
+	}))
+	t.Cleanup(server.Close)
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.Gemini, 1, 4, server.URL+"/v1beta")
+	account.configs[schemas.Gemini].NetworkConfig.MaxRetries = 0
+	account.SetKeysForProvider(schemas.Gemini, []schemas.Key{{ID: "key-a", Value: *schemas.NewSecretVar("k"), Models: schemas.WhiteList{"*"}, Weight: 100}})
+	client := newStreamTestClient(t, account)
+
+	request := upstreamHealthChatRequest()
+	request.Provider, request.Model = schemas.Gemini, "gemini-2.5-flash"
+	ch, err := client.ChatCompletionStreamRequest(schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second)), request)
+	if ch == nil {
+		t.Fatalf("expected the stream to start, got %v", err)
+	}
+	if content, _ := drainChatStream(ch); content != "he" {
+		t.Fatalf("expected the content before EOF, got %q", content)
+	}
+	// The provider goroutine closes the stream before its deferred finalizer runs.
+	var h schemas.UpstreamHealth
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if snap := client.UpstreamHealthSnapshot(time.Now(), nil); len(snap) == 1 {
+			h = snap[0]
+			break
+		}
+	}
+	if h.Provider != schemas.Gemini || h.Model != "gemini-2.5-flash" || !h.Available || h.Status != schemas.UpstreamHealthDegraded ||
+		h.FailureClass != schemas.FailureClassTransient || h.ConsecutiveFailures != 1 || h.RecentFailures != 1 {
+		t.Fatalf("expected the cut-short stream to leave the pair degraded with one failure, got %+v", h)
+	}
+}
+
 // A stream outlives the worker that started it. One that fails after its provider was removed
 // must not record health for the removed provider again.
 func TestUpstreamHealthStreamEndingAfterRemoveProviderRecordsNothing(t *testing.T) {
@@ -974,10 +1013,12 @@ func TestUpstreamHealthStreamEndingAfterRemoveProviderRecordsNothing(t *testing.
 
 // A model refusal on a custom provider is admitted by the catalog row of the provider it is built
 // on, so my-openai's refusal of gpt-4o is tracked (the catalog keys gpt-4o by openai) under
-// my-openai, while a model the catalog does not know still starts no entry.
+// my-openai, and by the custom provider's own override, so a model only my-openai's override
+// describes is tracked too, while a model the catalog does not know still starts no entry.
 func TestUpstreamHealthModelRefusalOnCustomProviderUsesBaseCatalog(t *testing.T) {
+	const custom = schemas.ModelProvider("my-openai")
 	schemas.SetCapabilityResolver(func(provider schemas.ModelProvider, model string) *schemas.ModelCapabilities {
-		if provider == schemas.OpenAI && model == "gpt-4o" {
+		if (provider == schemas.OpenAI && model == "gpt-4o") || (provider == custom && model == "custom-only-model") {
 			return &schemas.ModelCapabilities{}
 		}
 		return nil
@@ -990,7 +1031,6 @@ func TestUpstreamHealthModelRefusalOnCustomProviderUsesBaseCatalog(t *testing.T)
 		fmt.Fprint(w, `{"error":{"message":"The model does not exist or you do not have access to it.","type":"invalid_request_error","code":"model_not_found"}}`)
 	}))
 	t.Cleanup(server.Close)
-	const custom = schemas.ModelProvider("my-openai")
 	account := NewMockAccount()
 	account.AddProviderWithBaseURL(custom, 1, 4, server.URL)
 	account.configs[custom].NetworkConfig.MaxRetries = 0
@@ -998,7 +1038,7 @@ func TestUpstreamHealthModelRefusalOnCustomProviderUsesBaseCatalog(t *testing.T)
 	account.SetKeysForProvider(custom, []schemas.Key{{ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 100}})
 	client := newStreamTestClient(t, account)
 
-	for _, model := range []string{"gpt-4o", "made-up-model"} {
+	for _, model := range []string{"gpt-4o", "custom-only-model", "made-up-model"} {
 		request := upstreamHealthChatRequest()
 		request.Provider, request.Model = custom, model
 		if _, bifrostErr := client.ChatCompletionRequest(schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second)), request); bifrostErr == nil {
@@ -1008,6 +1048,9 @@ func TestUpstreamHealthModelRefusalOnCustomProviderUsesBaseCatalog(t *testing.T)
 	snap := client.UpstreamHealthSnapshot(time.Now(), nil)
 	if h := findUpstreamHealth(t, snap, custom, "gpt-4o"); h.FailureClass != schemas.FailureClassModelAccess {
 		t.Fatalf("expected my-openai/gpt-4o tracked as a model refusal, got %+v", h)
+	}
+	if h := findUpstreamHealth(t, snap, custom, "custom-only-model"); h.FailureClass != schemas.FailureClassModelAccess {
+		t.Fatalf("expected my-openai/custom-only-model tracked by its own override, got %+v", h)
 	}
 	for _, h := range snap {
 		if h.Model == "made-up-model" {

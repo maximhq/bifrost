@@ -8850,6 +8850,10 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				}
 				startup := providerUtils.NewStreamStartupState(isPreamble, providerUtils.AttemptAbortFromContext(req.Context) != nil)
 				streamEnded.Store(false)
+				// Whether this attempt's stream reached its client, and whether its end went through
+				// postHookRunner. A provider goroutine that falls out of its read loop on EOF without a
+				// finish reason closes the stream with no final callback, so the finalizer records it.
+				var healthCommitted, healthEnded atomic.Bool
 				postHookRunner := func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 					// Populate extra fields before RunPostLLMHooks so plugins (e.g. logging)
 					// can read requestType/provider/model from the chunk or error.
@@ -8877,8 +8881,11 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					// how, before plugins can rewrite it. A startup error is the retry loop's, and
 					// the worker records the chain it ends. Reads only values fixed for this
 					// request, never the pooled req.
-					if recordHealth && IsFinalChunk(ctx) && !startup.IsStartupError(err) {
-						bifrost.recordUpstreamStreamEnd(provider.GetProviderKey(), originalModelRequested, healthGen, err)
+					if IsFinalChunk(ctx) {
+						healthEnded.Store(true)
+						if recordHealth && !startup.IsStartupError(err) {
+							bifrost.recordUpstreamStreamEnd(provider.GetProviderKey(), originalModelRequested, healthGen, err)
+						}
 					}
 					if err != nil {
 						streamusage.Estimate(ctx, &schemas.BifrostRequest{ChatRequest: attemptChat, ResponsesRequest: attemptResponses, TextCompletionRequest: attemptText}, attemptResolvedModel, err)
@@ -8898,6 +8905,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 						resp.PopulateRoutingInfo(perAttemptRoutingInfo)
 					}
 					if startup.ObserveResult(ctx, resp, bifrostErr) {
+						healthCommitted.Store(true)
 						readyHeldStreamCommit(ctx)
 					}
 					return resp, bifrostErr
@@ -8909,6 +8917,13 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				var finalizerOnce sync.Once
 				postHookSpanFinalizer := func(ctx context.Context) {
 					finalizerOnce.Do(func() {
+						// A stream the client received that closed with no final callback ended
+						// early: record it as the truncated upstream stream it is. A cancelled or
+						// timed-out stream goes through postHookRunner, so it is never seen here.
+						if recordHealth && healthCommitted.Load() && !healthEnded.Load() && ctx.Err() == nil {
+							bifrost.recordUpstreamStreamEnd(provider.GetProviderKey(), originalModelRequested, healthGen,
+								providerUtils.NewBifrostUpstreamConnectionError(schemas.ErrProviderStreamTruncated, io.ErrUnexpectedEOF))
+						}
 						pipeline.FinalizeStreamingPostHookSpans(ctx)
 						bifrost.releasePluginPipeline(pipeline)
 					})
