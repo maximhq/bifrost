@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/mcp"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/jobaccounting"
@@ -4237,21 +4238,29 @@ func addSafeguardPresence(safeguards *logstore.LogSafeguards, ctx *schemas.Bifro
 	return safeguards
 }
 
-// safeguardResultsOf returns the safeguard_results the provider's response or stream event carried.
+// safeguardResultsOf returns the first non-empty safeguard_results the provider's response or stream event carried.
+// An empty list is skipped: Anthropic answers [] when the request had no safeguards.
 func safeguardResultsOf(result *schemas.BifrostResponse) json.RawMessage {
 	if result == nil {
 		return nil
 	}
 	if r := result.ResponsesStreamResponse; r != nil {
-		if len(r.SafeguardResults) == 0 && r.Response != nil {
+		if hasSafeguardEntries(r.SafeguardResults) {
+			return r.SafeguardResults
+		}
+		if r.Response != nil && hasSafeguardEntries(r.Response.SafeguardResults) {
 			return r.Response.SafeguardResults
 		}
-		return r.SafeguardResults
+		return nil
 	}
-	if r := result.ResponsesResponse; r != nil {
+	if r := result.ResponsesResponse; r != nil && hasSafeguardEntries(r.SafeguardResults) {
 		return r.SafeguardResults
 	}
 	return nil
+}
+
+func hasSafeguardEntries(raw json.RawMessage) bool {
+	return len(raw) > 0 && providerUtils.GetJSONField(raw, "#").Int() > 0
 }
 
 // nativeSafeguardOutcome records only the verdict category, including when content logging is disabled.
