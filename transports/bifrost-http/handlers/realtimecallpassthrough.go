@@ -59,10 +59,10 @@ func (p *realtimeCallPassthrough) target(ctx *fasthttp.RequestCtx) (schemas.Real
 	if providerKey == "" || strings.TrimSpace(model) == "" {
 		return nil, "", "", false
 	}
-	providerCfg, err := p.config.GetProviderConfigRaw(providerKey)
-	if err != nil || providerCfg == nil || providerCfg.CustomProviderConfig == nil ||
-		!providerCfg.CustomProviderConfig.RealtimeCallPassthrough ||
-		providerCfg.CustomProviderConfig.BaseProviderType != schemas.OpenAI {
+	stored, ok := p.config.LiveStore.Collections.Providers.Get(string(providerKey))
+	if !ok || stored.Config.CustomProviderConfig == nil ||
+		!stored.Config.CustomProviderConfig.RealtimeCallPassthrough ||
+		stored.Config.CustomProviderConfig.BaseProviderType != schemas.OpenAI {
 		return nil, "", "", false
 	}
 	provider := p.client.GetProviderByKey(providerKey)
@@ -108,7 +108,7 @@ func (p *realtimeCallPassthrough) admit(
 		return nil, nil, schemas.Key{}, "", err
 	}
 
-	enforce := p.config.ClientConfig.EnforceAuthOnInference
+	enforce := p.config.ClientSettings().EnforceAuthOnInference
 	if authErr := refuseUnauthenticatedRealtime(enforce, bifrostCtx, string(ctx.Request.Header.Peek("Authorization"))); authErr != nil {
 		return fail(authErr)
 	}
@@ -273,8 +273,8 @@ func (p *realtimeCallPassthrough) handleSideband(ctx *fasthttp.RequestCtx, upgra
 		return
 	}
 	var proxyConfig *schemas.ProxyConfig
-	if providerCfg, cfgErr := p.config.GetProviderConfigRaw(providerKey); cfgErr == nil && providerCfg != nil {
-		proxyConfig = providerCfg.ProxyConfig
+	if stored, ok := p.config.LiveStore.Collections.Providers.Get(string(providerKey)); ok {
+		proxyConfig = stored.Config.ProxyConfig
 	}
 	upstream, resp, err := bfws.Dial(target.String(), mapToHTTPHeader(headers), proxyConfig)
 	if err != nil {
