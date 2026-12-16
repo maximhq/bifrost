@@ -312,7 +312,7 @@ OpenRouter serves image-only models (for example `black-forest-labs/flux-3-1-ima
 | `params.response_format` | `response_format` | `b64_json` (default) or `url` |
 | `params.seed` | `seed` | |
 | `params.user` | `user` | |
-| `params.input_images` | `input_references` | Each entry becomes an `image_url` content part; blank entries are ignored; a value made only of base64 characters is turned into a data URL without being decoded (line feeds and spaces are removed, carriage returns are not), so a malformed payload is left for OpenRouter to reject; any other nonblank entry that is not an http(s) or data URL is a 400 |
+| `params.input_images` | `input_references` | Each entry becomes an `image_url` content part; blank entries are ignored. Each entry must be an http(s) URL, a data URL, or raw base64; entries are validated by Bifrost's shared image-input handling, and anything it cannot accept is rejected with a 400 or by OpenRouter |
 | `params.extra_params` | merged into the body | Only with extra-param passthrough enabled, for fields such as `provider` |
 
 <Note>
@@ -326,7 +326,7 @@ Supported sizes depend on the model. For example, the smallest size for `black-f
 - The response `id` is the `X-Generation-Id` response header, because OpenRouter's images body carries none.
 - Each `data[]` entry becomes an image with `b64_json` or `url` and its position as `index`. For `url` responses the link is a signed bearer URL that OpenRouter expires within 24 hours.
 - `media_type` of the images sets the response `output_format` (`image/png` becomes `png`).
-- `usage.prompt_tokens`, `completion_tokens` and `total_tokens` map to `input_tokens`, `output_tokens` and `total_tokens`. The output image-token breakdown is `completion_tokens_details.image_tokens` when OpenRouter reports it, otherwise every completion token that is not a reasoning token.
+- `usage.prompt_tokens`, `completion_tokens` and `total_tokens` map to `input_tokens`, `output_tokens` and `total_tokens`. The output image-token breakdown is `completion_tokens_details.image_tokens` when OpenRouter reports a positive count. When it reports `0` or omits it, Bifrost derives the image tokens as completion tokens minus reasoning tokens, so output pricing still applies.
 - `usage.cost`, the amount OpenRouter billed in USD, is carried as `usage.cost.total_cost`, so logs and budgets use the billed price. A cost of zero or null is left unset and Bifrost prices the request from the model catalog; a resolution tier such as `"1K"` is priced as its square (1024x1024) when the catalog row is per pixel.
 
 Errors use the same parsing as the other OpenRouter operations, including the upstream provider's own message from `error.metadata.raw`.
