@@ -9,6 +9,7 @@ import (
 	"time"
 
 	core "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -27,7 +28,7 @@ func TestConcurrent_MultipleToolExecutions(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -86,7 +87,7 @@ func TestConcurrent_SameTool(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -145,7 +146,7 @@ func TestConcurrent_DifferentTools(t *testing.T) {
 	require.NoError(t, RegisterWeatherTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -220,7 +221,7 @@ func TestConcurrent_AddClientDuringExecution(t *testing.T) {
 	require.NoError(t, RegisterEchoTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -296,7 +297,7 @@ func TestConcurrent_RemoveClientDuringExecution(t *testing.T) {
 	require.NoError(t, RegisterCalculatorTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -382,7 +383,7 @@ func TestConcurrent_EditClientDuringExecution(t *testing.T) {
 
 	manager := setupMCPManager(t, clientConfig)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -473,7 +474,7 @@ func TestConcurrent_HealthCheckDuringExecution(t *testing.T) {
 	require.NoError(t, RegisterEchoTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -539,7 +540,7 @@ func TestConcurrent_MultipleHealthChecks(t *testing.T) {
 	require.NoError(t, RegisterWeatherTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -630,7 +631,7 @@ func TestConcurrent_ClientStateMutations(t *testing.T) {
 	require.NoError(t, RegisterCalculatorTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -808,7 +809,7 @@ func TestConcurrent_PluginHooks(t *testing.T) {
 		Logger:     core.NewDefaultLogger(schemas.LogLevelInfo),
 	})
 	require.NoError(t, err)
-	bifrostInstance.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrostInstance, manager))
 
 	ctx := createTestContext()
 
@@ -912,7 +913,7 @@ func TestConcurrent_MultiplePlugins(t *testing.T) {
 		Logger: core.NewDefaultLogger(schemas.LogLevelInfo),
 	})
 	require.NoError(t, err)
-	bifrostInstance.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrostInstance, manager))
 
 	ctx := createTestContext()
 
@@ -1067,7 +1068,7 @@ func TestConcurrent_RaceConditions(t *testing.T) {
 	require.NoError(t, RegisterWeatherTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -1150,7 +1151,7 @@ func TestConcurrent_StressTest(t *testing.T) {
 	require.NoError(t, RegisterDelayTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 

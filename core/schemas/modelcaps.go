@@ -112,7 +112,7 @@ func (c ModelCaps) SupportsFastMode(fallback bool) bool {
 // `safeguard_results` response field) on surfaces where the feature is
 // model-gated. Auto mode on Amazon Bedrock, Google Cloud's Agent Platform,
 // Microsoft Foundry, and Claude apps gateway sessions is supported only on
-// Sonnet 5, Opus 4.7 or later, and the Fable models. Anthropic direct uses the
+// Sonnet 5, Opus 4.7 or later, Haiku 5.5, and the Fable models. Anthropic direct uses the
 // same model gate. Payloads are forwarded opaquely after capability filtering.
 //
 // Sources:
