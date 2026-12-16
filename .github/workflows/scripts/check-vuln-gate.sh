@@ -8,8 +8,12 @@ set -euo pipefail
 # publishing job needs the gate job and requires its success as a top-level
 # AND term of its if, so always() cannot carry it past a failed, cancelled or
 # skipped gate. The jobs that build or tag the gateway check out the commit
-# the gate scanned, and the docker builders, which build a later commit,
-# prove transports/ did not change since it. The gate itself cannot be
+# the gate scanned, and the docker builders, which build a later commit, check
+# it out with checkout-release-commit.sh in one pinned step that proves its Go
+# source equals the scanned commit's; no other git command in a publishing job
+# moves HEAD. The commit the gate scans is resolved by one job whose output is
+# a checked 40-hex SHA, and the resolver and the gate run exactly in the
+# release modes that publish the gateway. The gate itself cannot be
 # skipped, softened or pointed at other code, and it scans every Go version
 # and tag set the image Dockerfiles build with. Each gate leg runs on the
 # runner of the build it scans, installs the C compilers that build installs,
@@ -75,7 +79,29 @@ OTHERS = {
     "notify", COMMIT, GATE,
 }
 SCANNED_CHECKOUT = ("build-binaries-x86", "build-binaries-arm64", "bifrost-http-release", GATE)
-DOCKER_BUILDERS = ("docker-build-amd64", "docker-build-arm64", "docker-build-ubi9-amd64", "docker-build-ubi9-arm64")
+# Each image builder, the Dockerfile it builds and its platform.
+DOCKER_IMAGES = {"docker-build-amd64": ("./transports/Dockerfile", "linux/amd64"),
+                 "docker-build-arm64": ("./transports/Dockerfile", "linux/arm64"),
+                 "docker-build-ubi9-amd64": ("./transports/Dockerfile.redhat", "linux/amd64"),
+                 "docker-build-ubi9-arm64": ("./transports/Dockerfile.redhat", "linux/arm64")}
+DOCKER_BUILDERS = tuple(DOCKER_IMAGES)
+RESOLVE_STEP_RUN = ('./.github/workflows/scripts/resolve-scan-commit.sh "$PREP_RESULT" "$PREP_SHA" '
+                    '"$GATEWAY_RELEASE" "$REPO_URL" "$BRANCH"')
+RESOLVE_STEP_ENV = {"PREP_RESULT": f"${{{{needs.{PREP}.result}}}}", "PREP_SHA": f"${{{{needs.{PREP}.outputs.sha}}}}",
+                    "GATEWAY_RELEASE": "${{needs.detect-changes.outputs.bifrost-http-needs-release}}",
+                    "REPO_URL": "${{github.server_url}}/${{github.repository}}", "BRANCH": "${{github.ref_name}}"}
+# The jobs whose if results the resolver and the gate read, so each must need
+# them directly.
+DIRECT_NEEDS = {COMMIT: {"check-skip", "detect-changes", PREP}, GATE: {"check-skip", "detect-changes", PREP, COMMIT}}
+RELEASE_STEP_RUN = './.github/workflows/scripts/checkout-release-commit.sh "$RELEASE_SHA" "$BRANCH" "$SCANNED_SHA"'
+RELEASE_STEP_ENV = {"RELEASE_SHA": "${{needs.release-commit.outputs.sha}}", "BRANCH": "${{github.ref_name}}",
+                    "SCANNED_SHA": SCANNED}
+HEAD_MOVES = re.compile(r"\b(git)\b[^\n;&|]*?\s(checkout|switch|reset|pull|merge|rebase|cherry-pick|restore|read-tree|apply|stash)\b"
+                        r"|\b(gh)\b[^\n;&|]*?\s(pr\s+checkout|co|repo\s+clone|repo\s+sync)\b")
+# An image built by a run step, or by an action other than build-push-action,
+# which the guard cannot check like that action.
+IMAGE_RUN = re.compile(r"\b(?:docker|podman|buildah|nerdctl)\b[^\n;&|]*?\s(?:build|bake|bud|buildx\s+b)\b")
+IMAGE_ACTION = re.compile(r"^(?![^@]*/setup-)[^@]*(?:build|bake)[^@]*@")
 SCAN_RUN = "./.github/workflows/scripts/run-vuln-gate.sh ${{ matrix.leg }}"
 # The build job each gate leg scans and how that build installs its C
 # compilers, keyed by leg. The leg runs on the build's runner and its job runs
@@ -308,14 +334,26 @@ for name, job in jobs.items():
         fail(workflow, f"job '{name}' is not classified: add it to PUBLISHERS or OTHERS in check-vuln-gate.sh")
     if "needs.vuln-gate-commit" in squash(job) and COMMIT not in needs_of(job):
         fail(workflow, f"job '{name}' reads needs.{COMMIT} but does not need {COMMIT}")
+    if name in PUBLISHERS or name == GATE:
+        what = "publishes the gateway and runs" if name in PUBLISHERS else "runs"
+        for step in steps_of(job):
+            for match in HEAD_MOVES.finditer(run_of(step)):
+                command = " ".join(g for g in match.groups() if g)
+                fail(workflow, f"job '{name}' {what} {command} in step '{step_label(step)}'; only its checkout "
+                               f"and the pinned checkout-release-commit.sh step change what is checked out")
     if name in PUBLISHERS:
         if GATE not in needs_of(job):
             fail(workflow, f"job '{name}' publishes the gateway but does not need {GATE}")
         if "needs.vuln-gate.result=='success'" not in top_level_terms(expression(job)):
             fail(workflow, f"job '{name}' publishes the gateway but its if does not require "
                            f"needs.vuln-gate.result == 'success' as a top-level AND term")
-        if any(re.search(r"\bgit\s+pull\b", s.get("run") or "") for s in steps_of(job)):
-            fail(workflow, f"job '{name}' publishes the gateway and runs git pull")
+        if "always()" not in top_level_terms(expression(job)):
+            fail(workflow, f"job '{name}' publishes the gateway but its if has no top-level always() term, so a "
+                           f"skipped need stops it without its own terms deciding")
+        for step in steps_of(job):
+            if "checkout-release-commit.sh" in run_of(step) and run_of(step).strip() != RELEASE_STEP_RUN:
+                fail(workflow, f"job '{name}' step '{step_label(step)}' runs checkout-release-commit.sh "
+                               f"other than as {RELEASE_STEP_RUN}")
     if name in SCANNED_CHECKOUT:
         checkouts = [s for s in steps_of(job) if "actions/checkout" in (s.get("uses") or "")]
         if (COMMIT not in needs_of(job) or not checkouts
@@ -329,20 +367,34 @@ for name, job in jobs.items():
         if not {"needs.release-commit.outputs.sha!=''", "needs.release-commit.result=='success'"} & set(terms):
             fail(workflow, f"job '{name}' can build with an empty release commit")
         steps = steps_of(job)
-        diff = step_index(steps, lambda s: "git diff --quiet" in run_of(s)
-                          and "HEAD -- transports/" in run_of(s)
-                          and "needs.vuln-gate-commit.outputs.sha" in squash([run_of(s), s.get("env")]))
-        checkout = step_index(steps, lambda s: "checkout-release-commit.sh" in run_of(s))
-        build = step_index(steps, lambda s: "docker-build-push-action" in (s.get("uses") or ""))
-        if diff is None:
-            fail(workflow, f"job '{name}' has no transports diff step against the scanned commit")
-        elif build is None or diff > build:
-            fail(workflow, f"job '{name}' runs the transports diff step after the build")
-        elif checkout is None or diff < checkout:
-            fail(workflow, f"job '{name}' runs the transports diff step before it checks out the release commit")
-        for index in (diff, checkout):
-            if index is not None and softened(steps[index]):
-                fail(workflow, f"job '{name}' step '{step_label(steps[index])}' has an if or continue-on-error")
+        pinned = [i for i, s in enumerate(steps) if run_of(s).strip() == RELEASE_STEP_RUN]
+        checkouts = [i for i, s in enumerate(steps) if "actions/checkout" in (s.get("uses") or "")]
+        builds = [i for i, s in enumerate(steps)
+                  if IMAGE_ACTION.match(s.get("uses") or "") or IMAGE_RUN.search(run_of(s))]
+        if not builds:
+            fail(workflow, f"job '{name}' has no image build step")
+        if len(pinned) != 1:
+            fail(workflow, f"job '{name}' does not run {RELEASE_STEP_RUN} in exactly one step")
+        else:
+            step = steps[pinned[0]]
+            if {k: squash(v) for k, v in (step.get("env") or {}).items()} != RELEASE_STEP_ENV:
+                fail(workflow, f"job '{name}' step '{step_label(step)}' does not set exactly {RELEASE_STEP_ENV}")
+            if softened(step):
+                fail(workflow, f"job '{name}' step '{step_label(step)}' has an if or continue-on-error")
+            if checkouts and max(checkouts) > pinned[0]:
+                fail(workflow, f"job '{name}' checks out code after it verifies the release commit")
+            if builds and min(builds) < pinned[0]:
+                fail(workflow, f"job '{name}' builds before it verifies the release commit")
+        dockerfile, platform = DOCKER_IMAGES[name]
+        for step in (steps[i] for i in builds):
+            if "build-push-action" not in (step.get("uses") or "") or run_of(step):
+                fail(workflow, f"job '{name}' step '{step_label(step)}' builds an image other than with "
+                               f"build-push-action, which the guard cannot check")
+                continue
+            given = step.get("with") or {}
+            if (given.get("context") != "." or given.get("file") != dockerfile or given.get("platforms") != platform):
+                fail(workflow, f"job '{name}' step '{step_label(step)}' does not build {dockerfile} for {platform} "
+                               f"from the checked-out tree (context: .)")
     if name in (GATE, COMMIT):
         first = (steps_of(job) or [{}])[0]
         if ("step-security/harden-runner" not in (first.get("uses") or "")
@@ -362,6 +414,68 @@ if prep:
         fail(workflow, f"job '{PREP}' does not always output the commit it leaves (outputs.sha from an "
                        f"unconditional git rev-parse HEAD step after the prep step)")
 
+commit = jobs.get(COMMIT)
+if commit is None:
+    fail(workflow, f"no job '{COMMIT}' resolves the commit the gate scans")
+else:
+    steps = steps_of(commit)
+    match = re.fullmatch(r"\$\{\{steps\.([\w-]+)\.outputs\.sha\}\}", squash((commit.get("outputs") or {}).get("sha")))
+    resolve = step_index(steps, lambda s: match and s.get("id") == match.group(1))
+    checkouts = [i for i, s in enumerate(steps) if "actions/checkout" in (s.get("uses") or "")]
+    if resolve is None or run_of(steps[resolve]).strip() != RESOLVE_STEP_RUN:
+        fail(workflow, f"job '{COMMIT}' does not output the commit {RESOLVE_STEP_RUN} resolves")
+    elif {k: squash(v) for k, v in (steps[resolve].get("env") or {}).items()} != RESOLVE_STEP_ENV:
+        fail(workflow, f"job '{COMMIT}' step '{step_label(steps[resolve])}' does not set exactly {RESOLVE_STEP_ENV}")
+    elif (len(checkouts) != 1 or checkouts[0] > resolve
+          or set(steps[checkouts[0]].get("with") or {}) - {"persist-credentials"}):
+        fail(workflow, f"job '{COMMIT}' does not check out the triggering commit once before it resolves")
+
+for name, want in DIRECT_NEEDS.items():
+    if name in jobs:
+        missing = want - set(needs_of(jobs[name]))
+        if missing:
+            fail(workflow, f"job '{name}' does not need {', '.join(sorted(missing))}, whose results its if reads")
+        if "always()" not in top_level_terms(expression(jobs[name])):
+            fail(workflow, f"job '{name}' has no top-level always() term, so a skipped {PREP} stops it "
+                           f"for a docker-only release")
+
+# The release modes, as the values the resolver's and the gate's ifs read, and
+# whether the gateway is published in each. Each if is checked on its own: the
+# gate is evaluated as if the resolver succeeded, so its own terms must keep
+# it from running in a mode that publishes nothing. The skip modes carry a
+# docker-only release's values, so only their skip terms can stop the job.
+MODES = (
+    ("a gateway release", {"gateway": "true", "docker": "true", "prep": "success"}, True),
+    ("a gateway release without images", {"gateway": "true", "docker": "false", "prep": "success"}, True),
+    ("a docker-only release", {"gateway": "false", "docker": "true", "prep": "skipped"}, True),
+    ("a tests-only run", {"tests-only": "true", "gateway": "false", "docker": "true", "prep": "skipped"}, False),
+    ("a skipped pipeline", {"should-skip": "true", "gateway": "false", "docker": "true", "prep": "skipped"}, False),
+    ("a library-only release", {"gateway": "false", "docker": "false", "prep": "skipped"}, False),
+    ("a failed prep", {"gateway": "true", "docker": "true", "prep": "failure"}, False),
+    ("a cancelled prep", {"gateway": "true", "docker": "true", "prep": "cancelled"}, False),
+    ("a prep skipped although a gateway release is due", {"gateway": "true", "docker": "true", "prep": "skipped"}, False),
+)
+for name in (COMMIT, GATE):
+    if name not in jobs:
+        continue
+    problems = unevaluable(name, expression(jobs[name]))
+    for problem in problems:
+        fail(workflow, problem)
+    if problems:
+        continue
+    for mode, given, publishes in MODES:
+        runs = evaluate(expression(jobs[name]), {
+            "needs.check-skip.outputs.should-skip": given.get("should-skip", "false"),
+            "needs.check-skip.outputs.tests-only": given.get("tests-only", "false"),
+            "needs.detect-changes.result": "success",
+            "needs.detect-changes.outputs.bifrost-http-needs-release": given["gateway"],
+            "needs.detect-changes.outputs.docker-needs-release": given["docker"],
+            f"needs.{PREP}.result": given["prep"],
+            f"needs.{COMMIT}.result": "success",
+        })
+        if runs != publishes:
+            fail(workflow, f"job '{name}' {'does not run' if publishes else 'runs'} for {mode}")
+
 gate = jobs.get(GATE) or {}
 go_version = None
 if gate:
@@ -376,24 +490,8 @@ if gate:
     if re.search(r"skip[-_]tests", condition):
         fail(workflow, f"job '{GATE}' is skipped by skip-tests")
 
-    problems = unevaluable(GATE, condition)
-    for problem in problems:
-        fail(workflow, problem)
-
-    def runs(prep_result, gateway, docker):
-        return evaluate(condition, {
-            f"needs.{PREP}.result": prep_result,
-            "needs.detect-changes.outputs.bifrost-http-needs-release": gateway,
-            "needs.detect-changes.outputs.docker-needs-release": docker,
-        })
-
-    if not problems:
-        if runs("skipped", "true", "true") or runs("skipped", "true", "false"):
-            fail(workflow, f"job '{GATE}' runs when {PREP} was skipped although a gateway release is due")
-        if not runs("skipped", "false", "true"):
-            fail(workflow, f"job '{GATE}' cannot run for a docker-only release")
-        if not runs("success", "true", "false"):
-            fail(workflow, f"job '{GATE}' does not run for a gateway release")
+    if COMMIT not in needs_of(gate) or f"needs.{COMMIT}.result=='success'" not in top_level_terms(condition):
+        fail(workflow, f"job '{GATE}' does not require needs.{COMMIT}.result == 'success' as a top-level AND term")
     scan = step_index(steps, lambda s: "run-vuln-gate.sh" in run_of(s))
     ui = step_index(steps, lambda s: re.search(r"^\s*(?:mkdir -p transports/bifrost-http/ui && )?"
                                                r"touch transports/bifrost-http/ui/\.placeholder\s*$", run_of(s), re.M))

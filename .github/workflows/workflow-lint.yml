@@ -237,6 +237,9 @@ jobs:
       - name: Check the release commit checkout
         run: bash ./.github/workflows/scripts/checkout-release-commit.test.sh
 
+      - name: Check the commit the vulnerability gate scans
+        run: bash ./.github/workflows/scripts/resolve-scan-commit.test.sh
+
       - name: Check the release record and its lookup
         run: bash ./.github/workflows/scripts/release-record.test.sh
 

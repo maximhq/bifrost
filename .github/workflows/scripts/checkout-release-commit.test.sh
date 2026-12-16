@@ -35,10 +35,25 @@ job() {
   git clone -q "$WORK/origin.git" "$WORK/$1" 2>/dev/null
   git -C "$WORK/$1" checkout -q --detach "$2"
 }
-# run_job <name> <commit> : runs the script in that job's checkout.
+# reset_main <sha>: moves origin's main back to that commit.
+reset_main() {
+  git -C "$WORK/dev" reset -q --hard "$1"
+  git -C "$WORK/dev" push -q -f origin HEAD:main
+}
+# push_file <path> <text>: a new commit on origin's main changing one file;
+# prints its SHA.
+push_file() {
+  mkdir -p "$(dirname "$WORK/dev/$1")"
+  echo "$2" > "$WORK/dev/$1"
+  "${G[@]}" -C "$WORK/dev" add "$1"
+  "${G[@]}" -C "$WORK/dev" commit -qm "change $1"
+  "${G[@]}" -C "$WORK/dev" push -q origin HEAD:main
+  git -C "$WORK/dev" rev-parse HEAD
+}
+# run_job <name> <commit> [<scanned>]: runs the script in that job's checkout.
 run_job() {
   set +e
-  OUT="$(cd "$WORK/$1" && bash "$SUT" "$2" main 2> "$WORK/$1.log")"
+  OUT="$(cd "$WORK/$1" && bash "$SUT" "$2" main "${@:3}" 2> "$WORK/$1.log")"
   RC=$?
   set -e
 }
@@ -68,17 +83,68 @@ run_job rerun "$RELEASE"
 [[ "$RC" -eq 0 && "$(git -C "$WORK/rerun" rev-parse HEAD)" == "$RELEASE" ]] || fail "RC-02 the rerun built another commit"
 
 # ---------------------------------------------------------------------------
-# RC-03: without a resolved commit the job builds the branch tip and says so;
-# a value that is not a commit SHA is refused.
+# RC-03: an empty release commit and a value that is not a commit SHA are
+# refused, and the checkout stays where it was; nothing builds the branch tip.
 # ---------------------------------------------------------------------------
 case_start "RC-03 unresolved and malformed commits"
 job fallback "$TRIGGER"
 run_job fallback ""
-[[ "$RC" -eq 0 && "$(git -C "$WORK/fallback" rev-parse HEAD)" == "$(git -C "$WORK/dev" rev-parse HEAD)" ]] || fail "RC-03 without a release commit the branch tip was not built (exit $RC)"
-grep -q '^::warning.*Release commit unknown' "$WORK/fallback.log" || fail "RC-03 no warning for the unresolved release commit"
+[[ "$RC" -eq 1 && "$(git -C "$WORK/fallback" rev-parse HEAD)" == "$TRIGGER" ]] || fail "RC-03 an empty release commit was accepted (exit $RC)"
+grep -q '^::error::.*start a new run' "$WORK/fallback.log" || fail "RC-03 no error for the empty release commit"
 job bad "$TRIGGER"
 run_job bad "main"
 [[ "$RC" -eq 1 && "$(git -C "$WORK/bad" rev-parse HEAD)" == "$TRIGGER" ]] || fail "RC-03 a branch name was accepted as the release commit"
+
+# ---------------------------------------------------------------------------
+# RC-05: with the scanned commit, the release commit builds only when what the
+# image build reads equals the scanned commit's: a change to the changelog,
+# the version file or the UI directory passes; a Go source, go.mod, go.sum,
+# Dockerfile, C or assembly file, new embedded directory, .dockerignore or
+# other markdown file change stops it.
+# ---------------------------------------------------------------------------
+case_start "RC-05 the release commit must hold the scanned image build input"
+SCANNED="$(push_file transports/bifrost-http/main.go "package main")"
+push_file transports/go.mod "module example.com/transports" >/dev/null
+SCANNED="$(push_file transports/bifrost-http/lib/go.sum "h1 one")"
+i=0
+for change in "transports/changelog.md|- fix: notes" "transports/version|2.0.1" "transports/bifrost-http/ui/app.js|ui"; do
+  i=$((i + 1))
+  reset_main "$SCANNED"
+  DOCS="$(push_file "${change%%|*}" "${change#*|}")"
+  job "docs$i" "$TRIGGER"
+  run_job "docs$i" "$DOCS" "$SCANNED"
+  [[ "$RC" -eq 0 && "$OUT" == "$DOCS" ]] || fail "RC-05 a change to ${change%%|*} alone stopped the build (exit $RC): $(cat "$WORK/docs$i.log")"
+done
+for change in "transports/bifrost-http/main.go|package main // changed" "transports/go.mod|module example.com/other" \
+  "transports/bifrost-http/lib/go.sum|h1 two" "transports/bifrost-http/new.go|package main" \
+  "transports/Dockerfile|FROM golang:1.27.5" "transports/Dockerfile.redhat|RUN go build -tags extra ./bifrost-http" \
+  "transports/bifrost-http/lib/native.c|int f(void);" "transports/bifrost-http/lib/asm_amd64.s|TEXT f(SB),0,\$0" \
+  "transports/bifrost-http/static/index.html|embedded" ".dockerignore|transports/bifrost-http" \
+  "transports/README.md|notes"; do
+  i=$((i + 1))
+  reset_main "$SCANNED"
+  RELEASE_GO="$(push_file "${change%%|*}" "${change#*|}")"
+  job "go$i" "$TRIGGER"
+  run_job "go$i" "$RELEASE_GO" "$SCANNED"
+  [[ "$RC" -eq 1 ]] || fail "RC-05 a change to ${change%%|*} between the scanned and release commits built (exit $RC)"
+  grep -q '^::error::.*differs between the scanned commit.*start a new run' "$WORK/go$i.log" \
+    || fail "RC-05 no error naming the scanned commit for ${change%%|*}: $(cat "$WORK/go$i.log")"
+done
+job badscan "$TRIGGER"
+run_job badscan "$DOCS" "main"
+[[ "$RC" -eq 1 && "$(git -C "$WORK/badscan" rev-parse HEAD)" == "$TRIGGER" ]] || fail "RC-05 a branch name was accepted as the scanned commit"
+job emptyscan "$TRIGGER"
+run_job emptyscan "$DOCS" ""
+[[ "$RC" -eq 1 ]] || fail "RC-05 an empty scanned commit was accepted"
+
+# RC-06: a checkout of the release commit that git refuses (an untracked file
+# the commit would overwrite) stops the build on the commit it started from.
+case_start "RC-06 a refused checkout stops the build"
+job blocked "$TRIGGER"
+mkdir -p "$WORK/blocked/transports/bifrost-http" && echo "local" > "$WORK/blocked/transports/bifrost-http/main.go"
+run_job blocked "$DOCS"
+[[ "$RC" -ne 0 && "$(git -C "$WORK/blocked" rev-parse HEAD)" == "$TRIGGER" ]] \
+  || fail "RC-06 a refused checkout of the release commit went on (exit $RC, output '$OUT')"
 
 # ---------------------------------------------------------------------------
 # RC-04: release-pipeline.yml resolves the commit once and every image build
@@ -105,11 +171,17 @@ for n in ("docker-build-amd64", "docker-build-arm64", "docker-build-ubi9-amd64",
     j = jobs[n]
     if "release-commit" not in (j.get("needs") or []):
         problems.append(f"{n} does not need release-commit")
-    if "needs.release-commit.result" in str(j.get("if", "")) or "always()" not in str(j.get("if", "")):
-        problems.append(f"{n} must run whatever release-commit did")
     r = runs(j)
-    if "checkout-release-commit.sh" not in r or "needs.release-commit.outputs.sha" not in r:
-        problems.append(f"{n} does not check out the release commit")
+    # The one step that runs the helper passes it the resolved commit as its
+    # first argument, written out or through that step's env. When the job
+    # runs is the vulnerability gate guard's to check.
+    helper = [st for st in j.get("steps", []) if "checkout-release-commit.sh" in (st.get("run") or "")]
+    first = re.search(r'checkout-release-commit\.sh "([^"]*)"', helper[0]["run"]) if len(helper) == 1 else None
+    commit = first.group(1) if first else ""
+    if commit.startswith("$") and not commit.startswith("${{"):
+        commit = str((helper[0].get("env") or {}).get(commit.strip("${}"), ""))
+    if commit != "${{ needs.release-commit.outputs.sha }}":
+        problems.append(f"{n} does not check out the release commit in one helper step")
     if "git pull origin" in r:
         problems.append(f"{n} still pulls the moving branch")
 for n, j in jobs.items():
