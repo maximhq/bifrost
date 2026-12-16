@@ -830,7 +830,7 @@
                     "type": "object",
                     "properties": {
                       "key": { "type": "string", "minLength": 1, "maxLength": 128, "allOf": [{ "pattern": "\\S" }, { "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$" }], "not": { "pattern": "^\\s*[aA][wW][sS]:" } },
-                      "field": { "type": "string", "enum": ["provider", "model", "status", "object_type", "virtual_key_id", "virtual_key_name", "selected_key_id", "selected_key_name", "routing_rule_id", "routing_rule_name", "alias", "app", "stream", "has_error", "date", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name", "business_unit_id", "business_unit_name", "project_id", "project_name"] },
+                      "field": { "type": "string", "enum": ["provider", "model", "status", "object_type", "virtual_key_id", "virtual_key_name", "selected_key_id", "selected_key_name", "routing_rule_id", "routing_rule_name", "model_router_id", "model_router_name", "alias", "app", "stream", "has_error", "date", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name", "business_unit_id", "business_unit_name", "project_id", "project_name"] },
                       "value": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$" }
                     },
                     "required": ["key"],
@@ -3076,19 +3076,6 @@
               "items": {
                 "$ref": "#/$defs/project"
               }
-            },
-            "routingRules": {
-              "type": "array",
-              "items": {
-                "type": "object"
-              },
-              "deprecated": true,
-              "description": "Deprecated and ignored: routing rules became model routers (bifrost.modelRouters). Rendered as governance.routing_rules so the gateway logs a warning and drops it; rules an earlier release saved in the config store become model routers when it starts. Run `npx @maximhq/bifrost-migration-cli routers --values <values file> --config-db <database>` to write the values with these rules as bifrost.modelRouters."
-            },
-            "complexityAnalyzerConfig": {
-              "type": ["object", "null"],
-              "deprecated": true,
-              "description": "Deprecated and ignored: the Complexity Router's settings are carried by each classifier model router (bifrost.modelRouters). Rendered as governance.complexity_analyzer_config so the gateway logs a warning and drops it. The migration CLI copies them into the routers made from routing rules that read complexity_tier."
             },
             "authConfig": {
               "$ref": "#/$defs/authConfig"
@@ -5758,7 +5745,7 @@
                   },
                   "primary_key_ids": {
                     "type": "array",
-                    "description": "Optional key UUIDs to monitor individually; empty uses a single shared circuit",
+                    "description": "Keys the policy covers: [\"*\"] for every key with a single shared circuit, or key UUIDs to monitor individually; empty covers no key",
                     "items": {
                       "type": "string"
                     }
@@ -7229,6 +7216,24 @@
           "type": "string",
           "description": "What the router is for."
         },
+        "migration": {
+          "type": "object",
+          "description": "Written by the v3 migration CLI. Keep these values when copying the generated router.",
+          "additionalProperties": false,
+          "properties": {
+            "previous_priority": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Original file priority used to recognize an automatic priority move and preserve dashboard edits."
+            },
+            "chain_group": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "description": "The first router ID of a split chained rule. All pieces fire at most once together per request."
+            }
+          }
+        },
         "mode": {
           "type": "string",
           "enum": ["classifier", "conditional"],
@@ -7443,7 +7448,7 @@
           "type": "string",
           "enum": ["global", "team", "customer", "virtual_key"],
           "default": "global",
-          "description": "Scope level. User-scoped routing can be set through the API only. Routing whose scope_id does not resolve is skipped at load with a warning."
+          "description": "Scope level. User-scoped routing can be set through the API only. If scope_id cannot be resolved when applying routing, the entire router entry is skipped with a warning. Any stored version stays in effect."
         },
         "scope_id": {
           "type": ["string", "null"],
@@ -9316,6 +9321,17 @@
             }
           },
           "required": ["account_id"],
+          "additionalProperties": false
+        },
+        "coreweave_forge_key_config": {
+          "type": "object",
+          "description": "Optional CoreWeave Forge key configuration.",
+          "properties": {
+            "project": {
+              "type": "string",
+              "description": "CoreWeave Forge billing project in <team>/<project> format sent as the OpenAI-Project header (optional)"
+            }
+          },
           "additionalProperties": false
         },
         "oauth_key_config": {

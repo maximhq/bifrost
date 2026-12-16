@@ -67,10 +67,6 @@ const (
 	MechanismSkipped = "skipped"
 )
 
-// TierBoundaries contains deprecated score thresholds, accepted and returned in a
-// router's config; no classifier reads them.
-type TierBoundaries = configstore.ComplexityTierBoundaries
-
 // EditableKeywordConfig is the user-facing subset of analyzer keyword lists.
 type EditableKeywordConfig = configstore.ComplexityEditableKeywordConfig
 
@@ -98,12 +94,6 @@ const DefaultSuggestionsLookbackDays = configstore.DefaultComplexitySuggestionsL
 // AnalyzerConfig is the runtime configuration for the complexity analyzer.
 type AnalyzerConfig = configstore.ComplexityAnalyzerConfig
 
-// DefaultTierBoundaries returns the deprecated thresholds a config without its
-// own reads as.
-func DefaultTierBoundaries() TierBoundaries {
-	return configstore.DefaultComplexityTierBoundaries()
-}
-
 // DefaultEditableKeywordConfig returns the default per-tier reference phrases
 // the semantic classifier embeds.
 func DefaultEditableKeywordConfig() EditableKeywordConfig {
@@ -118,8 +108,7 @@ func DefaultEditableKeywordConfig() EditableKeywordConfig {
 // DefaultAnalyzerConfig returns the built-in analyzer config.
 func DefaultAnalyzerConfig() AnalyzerConfig {
 	return AnalyzerConfig{
-		TierBoundaries: DefaultTierBoundaries(),
-		Keywords:       DefaultEditableKeywordConfig(),
+		Keywords: DefaultEditableKeywordConfig(),
 	}
 }
 

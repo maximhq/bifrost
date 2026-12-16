@@ -613,7 +613,7 @@ model-routers:
 
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: List model routers
-    description: Returns the model routers, oldest first. Sending limit, offset, search or enabled returns one page with `total_count`, `limit` and `offset`; without them every router is returned. The list is empty until a router is created. A router stored in a form this version cannot read is left out of the list.
+    description: Returns the model routers by priority, lowest first; among routers of different scopes that share a priority, the newest comes first. Sending limit, offset, search or enabled returns one page with `total_count`, `limit` and `offset`; without them every router is returned. The list is empty until a router is created. A router stored in a form this version cannot read is left out of the list.
     tags:
       - Routing
     parameters:

@@ -3586,7 +3586,6 @@ func TestMigrationBackfillDefaultComplexityExemplars(t *testing.T) {
 			ComplexKeywords: []string{"custom complex"},
 		}
 		config.ConfigHashes = ComplexityAnalyzerConfigHashes{
-			TierBoundaries:   "tier-hash",
 			SimpleKeywords:   "simple-hash",
 			MediumKeywords:   "medium-hash",
 			ComplexKeywords:  "complex-hash",
@@ -7834,4 +7833,35 @@ func TestKeepVirtualKeyOtelMetricLabelsMigration(t *testing.T) {
 			require.Equal(t, "file-hash", plugins[0].ConfigHash, "the config.json baseline is kept")
 		})
 	}
+}
+
+func TestMigrationAddCoreWeaveForgeKeyConfigColumn(t *testing.T) {
+	db := setupTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&tables.TableKey{}))
+	require.NoError(t, db.Migrator().DropColumn(&tables.TableKey{}, "coreweave_forge_project"))
+	require.False(t, db.Migrator().HasColumn(&tables.TableKey{}, "coreweave_forge_project"))
+
+	require.NoError(t, migrationAddCoreWeaveForgeKeyConfigColumn(ctx, db, testMigrationLogger))
+	require.True(t, db.Migrator().HasColumn(&tables.TableKey{}, "coreweave_forge_project"))
+	// Re-running is a no-op.
+	require.NoError(t, migrationAddCoreWeaveForgeKeyConfigColumn(ctx, db, testMigrationLogger))
+	require.True(t, db.Migrator().HasColumn(&tables.TableKey{}, "coreweave_forge_project"))
+
+	// Verify a key with CoreWeaveForgeKeyConfig persists and reloads after migration.
+	key := &tables.TableKey{
+		Name:       "cw-migrated-key",
+		ProviderID: 1,
+		Provider:   "coreweave_forge",
+		KeyID:      "cw-migrated-1",
+		Value:      *schemas.NewSecretVar("cw-secret"),
+		CoreWeaveForgeKeyConfig: &schemas.CoreWeaveForgeKeyConfig{
+			Project: "acme/forge",
+		},
+	}
+	require.NoError(t, db.Create(key).Error)
+	var loaded tables.TableKey
+	require.NoError(t, db.First(&loaded, key.ID).Error)
+	require.NotNil(t, loaded.CoreWeaveForgeKeyConfig)
+	assert.Equal(t, "acme/forge", loaded.CoreWeaveForgeKeyConfig.Project)
 }

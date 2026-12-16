@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,8 @@ import (
 
 	"github.com/fasthttp/router"
 	"github.com/google/uuid"
+	"github.com/mark3labs/mcp-go/mcp"
+	mcpserver "github.com/mark3labs/mcp-go/server"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/network"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -1735,8 +1738,8 @@ func TestProviderRegistration_FirstHTTPRequestHonorsPrefix(t *testing.T) {
 }
 
 // reloadWithRequest sends a first inference request to the new provider while its first post-create
-// reload is in flight, runs during (if set), then fails that reload when fail is set so the create is
-// rolled back. Later reloads pass straight through.
+// reload is in flight, runs during (if set), then fails that reload when fail is set. Later reloads
+// pass straight through.
 type reloadWithRequest struct {
 	*BifrostHTTPServer
 	t              *testing.T
@@ -1796,48 +1799,10 @@ func TestProviderRegistration_PrefixRoutesDuringPostCreateReload(t *testing.T) {
 	assert.Zero(t, fixture.otherCalls.Load(), "a request during the reload lost its prefix and was load balanced")
 }
 
-// deleteObserver reports each provider deletion to onDelete before passing it to the store.
-type deleteObserver struct {
-	configstore.ConfigStore
-	onDelete func(schemas.ModelProvider)
-}
-
-// DeleteProvider reports the provider to onDelete, then deletes it through the store.
-func (d *deleteObserver) DeleteProvider(ctx context.Context, provider schemas.ModelProvider, tx ...*gorm.DB) error {
-	d.onDelete(provider)
-	return d.ConfigStore.DeleteProvider(ctx, provider, tx...)
-}
-
-// A request during the post-create reload prepares the provider in core. A failed create must stop
-// that runtime provider, not only drop the configuration and the prefix. The configuration goes
-// first: while it is still stored, a request can lazily prepare a provider that was just stopped.
-func TestProviderRegistration_FailedCreateStopsRuntimeProvider(t *testing.T) {
-	fixture := newProviderRegistrationFixture(t)
-	runningAtConfigDelete := false
-	fixture.server.Config.ConfigStore = &deleteObserver{ConfigStore: fixture.server.Config.ConfigStore, onDelete: func(provider schemas.ModelProvider) {
-		if provider == fixture.provider {
-			// GetConfiguredProviders reads only live providers; GetProviderByKey would lazily prepare one.
-			running, _ := fixture.server.Client.GetConfiguredProviders()
-			runningAtConfigDelete = slices.Contains(running, provider)
-		}
-	}}
-	manager, baseURL, httpClient := startReloadWithRequest(t, fixture, true)
-
-	status, body := providerRegistrationHTTPRequest(t, httpClient, "POST", baseURL+"/api/providers", fixture.createBody, "")
-	require.Equal(t, 500, status, body)
-	require.Equal(t, 200, manager.status, manager.body)
-	require.EqualValues(t, 1, fixture.targetCalls.Load(), "the in-window request should have reached the new provider")
-	assert.True(t, runningAtConfigDelete, "runtime provider was stopped while its configuration was still stored, so a request could prepare it again")
-	assert.Nil(t, fixture.server.Client.GetProviderByKey(fixture.provider), "rolled-back provider is still running in core")
-	assert.False(t, schemas.IsKnownProvider(string(fixture.provider)), "rolled-back provider prefix is still registered")
-	assert.False(t, fixture.server.Config.IsProviderConfigured(fixture.provider), "rolled-back provider configuration is still stored")
-}
-
-// A rolled-back create removes the configuration and then stops the runtime provider. A second
-// create for the same name must not run in between: its configuration would pass the absence
-// check and the rollback would then stop its runtime and unregister its prefix. Creates for one
-// name are serialized, so the second create waits for the rollback and then keeps its provider.
-func TestProviderRegistration_ConcurrentCreateWaitsForRollback(t *testing.T) {
+// A create whose post-create reload fails after the write keeps the provider: nothing writes the
+// store again, so the provider stays configured and running, its prefix keeps routing, and the
+// create answers 200. A second create of the same name waits for the first and is refused.
+func TestProviderRegistration_ACreateWhoseReloadFailsKeepsTheProvider(t *testing.T) {
 	fixture := newProviderRegistrationFixture(t)
 	manager, baseURL, httpClient := startReloadWithRequest(t, fixture, true)
 	second := make(chan [2]any, 1)
@@ -1850,22 +1815,19 @@ func TestProviderRegistration_ConcurrentCreateWaitsForRollback(t *testing.T) {
 	}
 
 	status, body := providerRegistrationHTTPRequest(t, httpClient, "POST", baseURL+"/api/providers", fixture.createBody, "")
-	require.Equal(t, 500, status, body)
+	require.Equal(t, 200, status, body)
+	require.Equal(t, 200, manager.status, manager.body)
+	require.EqualValues(t, 1, fixture.targetCalls.Load(), "the in-window request reached the new provider")
 	result := <-second
-	require.Equal(t, 200, result[0], result[1])
-	assert.True(t, schemas.IsKnownProvider(string(fixture.provider)), "the rollback unregistered the second create's prefix")
-
-	// The rollback deleted the provider, and with it the key's provider config naming it, as every
-	// provider delete does, and memory followed; the key is granted the provider again for the request.
-	ctx := context.Background()
-	require.NoError(t, fixture.server.Config.ConfigStore.CreateVirtualKeyProviderConfig(ctx, &configstoreTables.TableVirtualKeyProviderConfig{
-		VirtualKeyID: "registration-vk", Provider: string(fixture.provider), AllowedModels: schemas.WhiteList{"*"}, AllowAllKeys: true, Weight: schemas.Ptr(0.0),
-	}))
-	require.NoError(t, fixture.server.Config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "registration-vk"}}))
+	require.Equal(t, 409, result[0], result[1])
+	assert.True(t, fixture.server.Config.IsProviderConfigured(fixture.provider), "the provider's configuration stays")
+	running, _ := fixture.server.Client.GetConfiguredProviders()
+	assert.Contains(t, running, fixture.provider, "the provider keeps running")
+	assert.True(t, schemas.IsKnownProvider(string(fixture.provider)), "the provider's prefix stays registered")
 
 	status, body = providerRegistrationHTTPRequest(t, httpClient, "POST", baseURL+"/v1/chat/completions", fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"Hi"}]}`, string(fixture.provider)+"/registration-model"), "sk-bf-registration")
 	require.Equal(t, 200, status, body)
-	assert.Zero(t, fixture.otherCalls.Load(), "the second create's provider lost its prefix")
+	assert.Zero(t, fixture.otherCalls.Load(), "the provider's prefix still routes to it")
 }
 
 // TestReloadProvider_FailedRefetchKeepsPreviousCatalog is the regression guard
@@ -2448,7 +2410,7 @@ func TestReloadProxyConfigAcceptsRemoval(t *testing.T) {
 
 // ctxRecordingVectorStore records the context the semantic cache constructor creates its
 // namespace with, which it derives from its own, and whether it was already done then; the
-// constructor cancels it on return. That is how a test observes the context ReloadPlugin
+// constructor cancels it on return. That is how a test observes the context loadPlugin
 // handed the plugin constructor.
 type ctxRecordingVectorStore struct {
 	vectorstore.VectorStore
@@ -2456,7 +2418,7 @@ type ctxRecordingVectorStore struct {
 	errAt  error
 }
 
-// errStopAfterInstantiation ends ReloadPlugin at the constructor, before it needs a live
+// errStopAfterInstantiation ends loadPlugin at the constructor, before it needs a live
 // Bifrost client, so the test can inspect the context the constructor was given.
 var errStopAfterInstantiation = errors.New("stop after instantiation")
 
@@ -2466,11 +2428,10 @@ func (s *ctxRecordingVectorStore) CreateNamespace(ctx context.Context, _ string,
 	return errStopAfterInstantiation
 }
 
-// A plugin outlives the request that loaded it, so ReloadPlugin must hand its constructor
-// the server-lifetime context, never the pooled *fasthttp.RequestCtx an admin reload
-// arrives on. Deriving long-lived work from the request context is what produced the
-// "missing cancel error" panic on shutdown.
-func TestReloadPluginGivesTheConstructorTheServerContext(t *testing.T) {
+// TestLoadPluginGivesTheConstructorTheServerContext checks that loadPlugin hands a plugin's
+// constructor the server-lifetime context, never the pooled *fasthttp.RequestCtx an admin
+// reload arrives on, since a plugin outlives the request that loaded it.
+func TestLoadPluginGivesTheConstructorTheServerContext(t *testing.T) {
 	SetLogger(bifrost.NewNoOpLogger())
 
 	serverCtx, cancelServer := schemas.NewBifrostContextWithCancel(
@@ -2485,7 +2446,7 @@ func TestReloadPluginGivesTheConstructorTheServerContext(t *testing.T) {
 	reloadReqCtx, cancelRequest := context.WithCancel(context.Background())
 	cancelRequest()
 
-	err := s.ReloadPlugin(reloadReqCtx, semanticcache.PluginName, nil, map[string]any{"dimension": 1}, nil, nil)
+	err := s.loadPlugin(reloadReqCtx, semanticCacheRecord(map[string]any{"dimension": 1}))
 
 	if store.gotCtx == nil {
 		t.Fatal("the plugin constructor never reached the store")
@@ -2494,7 +2455,7 @@ func TestReloadPluginGivesTheConstructorTheServerContext(t *testing.T) {
 		t.Errorf("constructor context was already cancelled (%v); it must be the server context, not the reload request's", cerr)
 	}
 	if !errors.Is(err, errStopAfterInstantiation) {
-		t.Errorf("ReloadPlugin error = %v, want the constructor's own error", err)
+		t.Errorf("loadPlugin error = %v, want the constructor's own error", err)
 	}
 	if got := governancePluginNameFromContext(store.gotCtx); got != "governance-custom" {
 		t.Errorf("constructor context governance plugin name = %q, want it inherited from the server context", got)
@@ -2520,9 +2481,9 @@ func (p loadedStubPlugin) Cleanup() error  { return nil }
 // A reload whose new instance fails to load leaves the running one in place, so the status keeps
 // describing that instance rather than reporting an error for a plugin that is still serving. With
 // nothing running, the failure is the plugin's state and is reported as an error.
-func TestReloadPluginFailureKeepsTheRunningInstanceStatus(t *testing.T) {
+func TestLoadPluginFailureKeepsTheRunningInstanceStatus(t *testing.T) {
 	SetLogger(bifrost.NewNoOpLogger())
-	directOnly := map[string]any{"dimension": 1}
+	directOnly := semanticCacheRecord(map[string]any{"dimension": 1})
 
 	t.Run("an instance is running", func(t *testing.T) {
 		cfg := &lib.Config{VectorStore: mismatchVectorStore{}}
@@ -2531,7 +2492,7 @@ func TestReloadPluginFailureKeepsTheRunningInstanceStatus(t *testing.T) {
 		cfg.UpdatePluginOverallStatus(semanticcache.PluginName, semanticcache.PluginName, schemas.PluginStatusActive, nil, []schemas.PluginType{schemas.PluginTypeLLM})
 		s := &BifrostHTTPServer{Ctx: schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), Config: cfg}
 
-		err := s.ReloadPlugin(context.Background(), semanticcache.PluginName, nil, directOnly, nil, nil)
+		err := s.loadPlugin(context.Background(), directOnly)
 		require.ErrorIs(t, err, vectorstore.ErrDimensionMismatch)
 
 		status, ok := cfg.GetPluginStatusByName(semanticcache.PluginName)
@@ -2543,7 +2504,7 @@ func TestReloadPluginFailureKeepsTheRunningInstanceStatus(t *testing.T) {
 		cfg := &lib.Config{VectorStore: mismatchVectorStore{}}
 		s := &BifrostHTTPServer{Ctx: schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), Config: cfg}
 
-		err := s.ReloadPlugin(context.Background(), semanticcache.PluginName, nil, directOnly, nil, nil)
+		err := s.loadPlugin(context.Background(), directOnly)
 		require.ErrorIs(t, err, vectorstore.ErrDimensionMismatch)
 
 		status, ok := cfg.GetPluginStatusByName(semanticcache.PluginName)
@@ -2552,11 +2513,12 @@ func TestReloadPluginFailureKeepsTheRunningInstanceStatus(t *testing.T) {
 	})
 }
 
-// semantic_cache configs are checked when the plugin is about to run, not when one is saved. The
-// plugins API loads a plugin only when it is enabled, so a cache that no longer passes (an
-// embedding provider since deleted, a row saved before validation existed) can still be disabled.
-// A config refused at load wraps lib.ErrInvalidPluginConfig and touches no plugin status.
-func TestReloadPluginValidatesSemanticCacheConfig(t *testing.T) {
+// semantic_cache configs are checked before an enabled cache is saved and again when it is about to
+// run. A disabled cache is never loaded, so its config is not checked: a cache that no longer passes
+// (an embedding provider since deleted, a row saved before validation existed) can still be
+// disabled. A refused config wraps lib.ErrInvalidPluginConfig, and a refused load touches no plugin
+// status.
+func TestSemanticCacheConfigIsValidatedBeforeSaveAndLoad(t *testing.T) {
 	SetLogger(bifrost.NewNoOpLogger())
 	cfg := libtest.FileOnly(t, &lib.Config{
 		VectorStore: mismatchVectorStore{},
@@ -2579,7 +2541,11 @@ func TestReloadPluginValidatesSemanticCacheConfig(t *testing.T) {
 	}
 	for _, tc := range rejected {
 		t.Run(tc.name, func(t *testing.T) {
-			err := s.ReloadPlugin(context.Background(), semanticcache.PluginName, nil, tc.config, nil, nil)
+			err := s.ValidatePlugin(semanticcache.PluginName, true, tc.config)
+			require.ErrorIs(t, err, lib.ErrInvalidPluginConfig)
+			assert.Contains(t, err.Error(), tc.want)
+
+			err = s.loadPlugin(context.Background(), semanticCacheRecord(tc.config))
 			require.ErrorIs(t, err, lib.ErrInvalidPluginConfig)
 			assert.Contains(t, err.Error(), tc.want)
 			_, hasStatus := cfg.GetPluginStatusByName(semanticcache.PluginName)
@@ -2587,17 +2553,191 @@ func TestReloadPluginValidatesSemanticCacheConfig(t *testing.T) {
 		})
 	}
 
-	t.Run("saving does not validate, so a cache that no longer passes can be disabled", func(t *testing.T) {
-		_, err := s.NormalizePluginConfig(semanticcache.PluginName, map[string]any{"provider": "missing", "embedding_model": "text-embedding-3-small", "dimension": 1536})
+	t.Run("a disabled cache is not checked, so one that no longer passes can be disabled", func(t *testing.T) {
+		stale := map[string]any{"provider": "missing", "embedding_model": "text-embedding-3-small", "dimension": 1536}
+		require.NoError(t, s.ValidatePlugin(semanticcache.PluginName, false, stale))
+		_, err := s.NormalizePluginConfig(semanticcache.PluginName, stale)
 		require.NoError(t, err)
+	})
+
+	t.Run("validation leaves the config it checks as it was", func(t *testing.T) {
+		config := map[string]any{"dimension": 1, "keys": []any{"k"}, "embedding_model": "unused"}
+		require.NoError(t, s.ValidatePlugin(semanticcache.PluginName, true, config))
+		assert.Equal(t, map[string]any{"dimension": 1, "keys": []any{"k"}, "embedding_model": "unused"}, config)
 	})
 
 	t.Run("a valid config goes on to load, nulls included", func(t *testing.T) {
 		// The mismatch store refuses every namespace, so a config that passed validation ends in
 		// the store's error, not the validation one.
-		err := s.ReloadPlugin(context.Background(), semanticcache.PluginName, nil, map[string]any{"provider": nil, "embedding_model": nil, "dimension": 1, "ttl": "10m"}, nil, nil)
+		config := map[string]any{"provider": nil, "embedding_model": nil, "dimension": 1, "ttl": "10m"}
+		require.NoError(t, s.ValidatePlugin(semanticcache.PluginName, true, config))
+		err := s.loadPlugin(context.Background(), semanticCacheRecord(config))
 		require.ErrorIs(t, err, vectorstore.ErrDimensionMismatch)
 		assert.NotErrorIs(t, err, lib.ErrInvalidPluginConfig)
+	})
+}
+
+// semanticCacheRecord is an enabled semantic_cache plugin record holding config.
+func semanticCacheRecord(config map[string]any) *registry.Plugin {
+	return &registry.Plugin{Name: semanticcache.PluginName, Enabled: true, Config: config}
+}
+
+// namespaceVectorStore creates every namespace while broken is unset, and records the namespace of
+// each delete, which is how a test sees which semantic_cache instance serves.
+type namespaceVectorStore struct {
+	vectorstore.VectorStore
+	broken  atomic.Bool
+	deleted atomic.Value
+}
+
+// CreateNamespace refuses every namespace while broken is set.
+func (s *namespaceVectorStore) CreateNamespace(_ context.Context, namespace string, _ int, _ map[string]vectorstore.VectorStoreProperties) error {
+	if s.broken.Load() {
+		return fmt.Errorf("vector store refuses namespace %q", namespace)
+	}
+	return nil
+}
+
+// Delete records the namespace it was asked to delete from.
+func (s *namespaceVectorStore) Delete(_ context.Context, namespace, _ string) error {
+	s.deleted.Store(namespace)
+	return nil
+}
+
+// pluginServer returns a server with a config store and a client, whose plugins use a
+// namespaceVectorStore, with read failures installed on its database and off.
+func pluginServer(t *testing.T) (*BifrostHTTPServer, *namespaceVectorStore, *readFailures) {
+	t.Helper()
+	previousLogger := logger
+	logger = noopTestLogger{}
+	t.Cleanup(func() { logger = previousLogger })
+	store := &namespaceVectorStore{}
+	cfg := libtest.Config(t, nil, nil)
+	cfg.VectorStore = store
+	reads := &readFailures{}
+	reads.install(t, cfg.ConfigStore.DB())
+	server := &BifrostHTTPServer{Ctx: schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), Client: newProviderClient(t, cfg), Config: cfg}
+	return server, store, reads
+}
+
+// semanticCacheRow is a direct-only semantic_cache plugin row storing in namespace.
+func semanticCacheRow(namespace string, enabled bool) *configstoreTables.TablePlugin {
+	return &configstoreTables.TablePlugin{Name: semanticcache.PluginName, Enabled: enabled, Config: map[string]any{"dimension": 1, "vector_store_namespace": namespace}}
+}
+
+// servingNamespace returns the namespace the running semantic_cache instance stores in.
+func servingNamespace(t *testing.T, server *BifrostHTTPServer, store *namespaceVectorStore) string {
+	t.Helper()
+	running, err := server.Config.FindPluginByName(semanticcache.PluginName)
+	require.NoError(t, err, "a semantic_cache instance runs")
+	cache, ok := running.(*semanticcache.Plugin)
+	require.True(t, ok, "the running instance is the semantic cache, got %T", running)
+	require.NoError(t, cache.ClearCacheForCacheID("probe"))
+	namespace, _ := store.deleted.Load().(string)
+	return namespace
+}
+
+// TestAPluginFollowsItsRecord checks that the plugins this node runs follow the plugin's record:
+// ReloadPlugin brings the saved row into memory and loads an enabled plugin, a later reload of a
+// disabled row stops it and keeps the record, and RemovePlugin after a delete drops the record and
+// the plugin's status.
+func TestAPluginFollowsItsRecord(t *testing.T) {
+	server, store, _ := pluginServer(t)
+	ctx := context.Background()
+	plugins := server.Config.LiveStore.Collections.Plugins
+
+	require.NoError(t, server.Config.ConfigStore.CreatePlugin(ctx, semanticCacheRow("first", true)))
+	require.NoError(t, server.ReloadPlugin(ctx, semanticcache.PluginName))
+	record, ok := plugins.Get(semanticcache.PluginName)
+	require.True(t, ok, "memory holds the saved plugin")
+	require.True(t, record.Enabled)
+	require.Equal(t, "first", servingNamespace(t, server, store))
+
+	require.NoError(t, server.Config.ConfigStore.UpdatePlugin(ctx, semanticCacheRow("first", false)))
+	require.NoError(t, server.ReloadPlugin(ctx, semanticcache.PluginName))
+	record, ok = plugins.Get(semanticcache.PluginName)
+	require.True(t, ok, "a disabled plugin keeps its record")
+	require.False(t, record.Enabled)
+	_, err := server.Config.FindPluginByName(semanticcache.PluginName)
+	require.Error(t, err, "a disabled plugin is not running")
+	status, ok := server.Config.GetPluginStatusByName(semanticcache.PluginName)
+	require.True(t, ok)
+	require.Equal(t, schemas.PluginStatusDisabled, status.Status)
+
+	require.NoError(t, server.Config.ConfigStore.DeletePlugin(ctx, semanticcache.PluginName))
+	require.NoError(t, server.RemovePlugin(ctx, semanticcache.PluginName))
+	_, ok = plugins.Get(semanticcache.PluginName)
+	require.False(t, ok, "a deleted plugin leaves memory")
+	_, ok = server.Config.GetPluginStatusByName(semanticcache.PluginName)
+	require.False(t, ok, "a deleted plugin has no status")
+}
+
+// TestAPluginReloadKeepsThePreviousStateWhenItsRereadFails checks a plugin reload whose re-read
+// into the live store fails every time, after the plugin was written: the error says the write is
+// saved but not loaded, the record keeps its previous state, and the instance running before keeps
+// serving, so a change never goes live before memory holds it. A delete reads nothing, so it stops
+// the plugin with every read failing.
+func TestAPluginReloadKeepsThePreviousStateWhenItsRereadFails(t *testing.T) {
+	server, store, reads := pluginServer(t)
+	ctx := context.Background()
+	require.NoError(t, server.Config.ConfigStore.CreatePlugin(ctx, semanticCacheRow("first", true)))
+	require.NoError(t, server.ReloadPlugin(ctx, semanticcache.PluginName))
+
+	require.NoError(t, server.Config.ConfigStore.UpdatePlugin(ctx, semanticCacheRow("second", true)))
+	reads.left.Store(-1)
+	err := server.ReloadPlugin(shortDeadline(t), semanticcache.PluginName)
+	reads.left.Store(0)
+	require.Error(t, err)
+	require.True(t, lib.IsSavedNotApplied(err), "the error says the update is saved: %v", err)
+	var notLoaded *lib.SavedNotAppliedError
+	require.ErrorAs(t, err, &notLoaded, "a failed re-read is a saved-not-loaded error")
+	require.False(t, lib.IsNotApplied(err), "a failed re-read is not a failed build: %v", err)
+	record, ok := server.Config.LiveStore.Collections.Plugins.Get(semanticcache.PluginName)
+	require.True(t, ok)
+	require.Equal(t, "first", record.Config.(map[string]any)["vector_store_namespace"], "the record keeps its previous state")
+	require.Equal(t, "first", servingNamespace(t, server, store), "an update whose re-read failed does not go live")
+
+	require.NoError(t, server.Config.ConfigStore.DeletePlugin(ctx, semanticcache.PluginName))
+	reads.left.Store(-1)
+	err = server.RemovePlugin(shortDeadline(t), semanticcache.PluginName)
+	reads.left.Store(0)
+	require.NoError(t, err, "removing the record reads nothing")
+	_, err = server.Config.FindPluginByName(semanticcache.PluginName)
+	require.Error(t, err, "the deleted plugin is not running")
+}
+
+// TestAPluginCreateIsLoadedOnlyOnceItsRereadSucceeds checks the reload a plugin create runs, with
+// no previous record to keep: a re-read that fails once is retried and the plugin is loaded and
+// runs, and one that keeps failing says the plugin is saved but not loaded, publishes no record and
+// starts no instance, while the created row stays saved.
+func TestAPluginCreateIsLoadedOnlyOnceItsRereadSucceeds(t *testing.T) {
+	t.Run("a re-read that fails once is retried", func(t *testing.T) {
+		server, store, reads := pluginServer(t)
+		ctx := context.Background()
+		require.NoError(t, server.Config.ConfigStore.CreatePlugin(ctx, semanticCacheRow("first", true)))
+		reads.left.Store(1)
+		require.NoError(t, server.ReloadPlugin(ctx, semanticcache.PluginName))
+		require.Zero(t, reads.left.Load(), "one read failed before the retry")
+		_, ok := server.Config.LiveStore.Collections.Plugins.Get(semanticcache.PluginName)
+		require.True(t, ok, "the created plugin's record is published")
+		require.Equal(t, "first", servingNamespace(t, server, store), "the created plugin runs")
+	})
+	t.Run("a re-read that keeps failing loads nothing", func(t *testing.T) {
+		server, _, reads := pluginServer(t)
+		ctx := context.Background()
+		require.NoError(t, server.Config.ConfigStore.CreatePlugin(ctx, semanticCacheRow("first", true)))
+		reads.left.Store(-1)
+		err := server.ReloadPlugin(shortDeadline(t), semanticcache.PluginName)
+		reads.left.Store(0)
+		var notLoaded *lib.SavedNotAppliedError
+		require.ErrorAs(t, err, &notLoaded, "a failed re-read is a saved-not-loaded error")
+		_, ok := server.Config.LiveStore.Collections.Plugins.Get(semanticcache.PluginName)
+		require.False(t, ok, "no record is published")
+		_, err = server.Config.FindPluginByName(semanticcache.PluginName)
+		require.Error(t, err, "no instance runs")
+		row, err := server.Config.ConfigStore.GetPlugin(ctx, semanticcache.PluginName)
+		require.NoError(t, err, "the created row stays saved")
+		require.Equal(t, "first", row.Config.(map[string]any)["vector_store_namespace"])
 	})
 }
 
@@ -3170,7 +3310,7 @@ func TestCapturedVectorsFollowLogDeletesAndTheRoutingPlugin(t *testing.T) {
 		return p
 	}
 
-	cfg := &lib.Config{LiveStore: liveStoreForTest(t), LogsStore: ls, VectorStore: vs}
+	cfg := libtest.FileOnly(t, &lib.Config{LogsStore: ls, VectorStore: vs}, nil, nil)
 	first := newRouting()
 	t.Cleanup(func() { _ = first.Cleanup() })
 	cfg.BasePlugins.Store(&[]schemas.BasePlugin{first})
@@ -4181,5 +4321,313 @@ func TestEnsureConfigDirCreatesOwnerOnlyDirectory(t *testing.T) {
 	}
 	if got := info.Mode().Perm(); got != 0o755 {
 		t.Fatalf("existing directory mode = %o, want it left at 755", got)
+	}
+}
+
+// breakableRelayServer is relayServer with a relay runtime whose global proxy cannot be read while
+// broken is set, so a relay that inherits it does not compile.
+func breakableRelayServer(t *testing.T) (*BifrostHTTPServer, *atomic.Bool) {
+	t.Helper()
+	server, _ := relayServer(t)
+	broken := &atomic.Bool{}
+	buildRelayClient(t, server, &schemas.RelaysConfig{GlobalProxy: func() (*schemas.ProxyConfig, error) {
+		if broken.Load() {
+			return nil, errors.New("global proxy is unreadable")
+		}
+		return nil, nil
+	}})
+	return server, broken
+}
+
+// failedBuildCase is one runtime kind set up with a record whose runtime serves "first": change
+// saves a version whose build fails on this node and runs the kind's manager, repair makes the
+// build succeed again and runs the manager once more, serving says which version the runtime serves
+// and recorded which one memory holds.
+type failedBuildCase struct {
+	change   func() error
+	repair   func() error
+	serving  func() string
+	recorded func() string
+}
+
+// namedChatUpstream serves one chat completion answer and counts the calls it gets.
+func namedChatUpstream(t *testing.T) (string, *atomic.Int64) {
+	t.Helper()
+	calls := &atomic.Int64{}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"chat_runtime","object":"chat.completion","model":"runtime-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	}))
+	t.Cleanup(upstream.Close)
+	return upstream.URL, calls
+}
+
+// firstOrSecond names which of two values got is.
+func firstOrSecond(got, first, second string) string {
+	switch got {
+	case first:
+		return "first"
+	case second:
+		return "second"
+	}
+	return got
+}
+
+// providerFailedBuildCase is a keyless custom provider whose instance reaches one upstream; its
+// change moves it to another upstream with a base provider type the client cannot build, as a row
+// written by another version can hold, and the repair stores the move with a type it can build.
+func providerFailedBuildCase(t *testing.T) failedBuildCase {
+	const provider schemas.ModelProvider = "runtime-failed-build-provider"
+	t.Cleanup(func() { schemas.UnregisterKnownProvider(provider) })
+	first, firstCalls := namedChatUpstream(t)
+	second, secondCalls := namedChatUpstream(t)
+	stored := func(baseURL string, base schemas.ModelProvider) configstore.ProviderConfig {
+		return configstore.ProviderConfig{
+			NetworkConfig:            &schemas.NetworkConfig{BaseURL: baseURL, AllowPrivateNetwork: true},
+			ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 2},
+			// list_models is not allowed, so no reload reaches the upstreams.
+			CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: base, IsKeyLess: true, AllowedRequests: &schemas.AllowedRequests{ChatCompletion: true}},
+		}
+	}
+	cfg := libtest.WithProviders(t, &lib.Config{ModelCatalog: catalogForTest(t, nil)}, map[schemas.ModelProvider]configstore.ProviderConfig{provider: stored(first, schemas.OpenAI)}, nil)
+	server := &BifrostHTTPServer{Ctx: schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), Client: newProviderClient(t, cfg), Config: cfg}
+	ctx := context.Background()
+	require.NoError(t, server.ReloadProvider(ctx, provider, true))
+	update := func(config configstore.ProviderConfig) {
+		require.NoError(t, cfg.ConfigStore.UpdateProvider(ctx, provider, config))
+	}
+	return failedBuildCase{
+		change: func() error {
+			update(stored(second, "unsupported-base"))
+			return server.ReloadProvider(ctx, provider, false)
+		},
+		repair: func() error {
+			update(stored(second, schemas.OpenAI))
+			return server.ReloadProvider(ctx, provider, false)
+		},
+		serving: func() string {
+			before := [2]int64{firstCalls.Load(), secondCalls.Load()}
+			bctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			_, failure := server.Client.ChatCompletionRequest(bctx, &schemas.BifrostChatRequest{Provider: provider, Model: "runtime-model", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}}})
+			require.Nil(t, failure, "the provider answers")
+			switch {
+			case firstCalls.Load() > before[0]:
+				return "first"
+			case secondCalls.Load() > before[1]:
+				return "second"
+			}
+			return "neither"
+		},
+		recorded: func() string {
+			record, ok := cfg.LiveStore.Collections.Providers.Get(string(provider))
+			require.True(t, ok, "memory holds the provider")
+			return firstOrSecond(record.Config.NetworkConfig.BaseURL, first, second)
+		},
+	}
+}
+
+// relayFailedBuildCase is a relay whose endpoint serves a credential; its change edits the
+// credential while the global proxy cannot be read, and the repair makes the proxy read again.
+func relayFailedBuildCase(t *testing.T) failedBuildCase {
+	server, broken := breakableRelayServer(t)
+	ctx := context.Background()
+	relayTo, received := credentialUpstream(t)
+	require.NoError(t, server.Config.ConfigStore.CreateRelay(ctx, relayTo("search", "sk-first"), ""))
+	require.NoError(t, server.ReloadRelay(ctx, "search"))
+	return failedBuildCase{
+		change: func() error {
+			broken.Store(true)
+			require.NoError(t, server.Config.ConfigStore.UpdateRelay(ctx, relayTo("search", "sk-second"), ""))
+			return server.ReloadRelay(ctx, "search")
+		},
+		repair: func() error {
+			broken.Store(false)
+			return server.ReloadRelay(ctx, "search")
+		},
+		serving: func() string {
+			return firstOrSecond(servedCredential(t, server, "search", received), "Bearer sk-first", "Bearer sk-second")
+		},
+		recorded: func() string {
+			record, ok := liveRelay(server, "search")
+			require.True(t, ok, "memory holds the relay")
+			return firstOrSecond(record.Config.Credential.Value.GetValue(), "sk-first", "sk-second")
+		},
+	}
+}
+
+// agentFailedBuildCase is an agent whose runtime reaches one upstream; its change moves it to
+// another upstream with a discovery auth type the registration validator refuses, as a row written
+// by another version can hold, and the repair stores the move with no auth.
+func agentFailedBuildCase(t *testing.T) failedBuildCase {
+	config := agentGatewayTestConfig(t)
+	server := agentGatewayTestServer(t, config)
+	ctx := context.Background()
+	first, _ := agentUpstream(t, "first-upstream")
+	second, _ := agentUpstream(t, "second-upstream")
+	status, body := agentRoute(server, fasthttp.MethodPost, "/api/agents", `{"name":"alpha","agent_card_url":`+strconv.Quote(first)+`}`)
+	require.Equal(t, fasthttp.StatusCreated, status, body)
+	store := func(auth *schemas.UpstreamAuth) {
+		reg, err := config.ConfigStore.GetAgentRegistration(ctx, "alpha")
+		require.NoError(t, err)
+		reg.AgentCardURL, reg.DiscoveryAuth = second, auth
+		require.NoError(t, config.ConfigStore.UpdateAgentRegistration(ctx, reg))
+	}
+	return failedBuildCase{
+		change: func() error {
+			store(&schemas.UpstreamAuth{Type: "unsupported"})
+			return server.ReloadAgentRegistration(ctx, "alpha")
+		},
+		repair: func() error {
+			store(nil)
+			return server.ReloadAgentRegistration(ctx, "alpha")
+		},
+		serving: func() string {
+			card, ok := servedCardName(t, server, "alpha")
+			require.True(t, ok, "a runtime serves the agent")
+			switch {
+			case strings.Contains(card, "first-upstream"):
+				return "first"
+			case strings.Contains(card, "second-upstream"):
+				return "second"
+			}
+			return card
+		},
+		recorded: func() string {
+			record, ok := config.LiveStore.Collections.Agents.Get("alpha")
+			require.True(t, ok, "memory holds the agent")
+			return firstOrSecond(record.AgentCardURL, first, second)
+		},
+	}
+}
+
+// pluginFailedBuildCase is a direct-only semantic_cache plugin whose instance stores in one
+// namespace; its change moves it to another namespace while the vector store refuses to create
+// one, and the repair lets the store create it again.
+func pluginFailedBuildCase(t *testing.T) failedBuildCase {
+	server, store, _ := pluginServer(t)
+	ctx := context.Background()
+	require.NoError(t, server.Config.ConfigStore.CreatePlugin(ctx, semanticCacheRow("first", true)))
+	require.NoError(t, server.ReloadPlugin(ctx, semanticcache.PluginName))
+	return failedBuildCase{
+		change: func() error {
+			store.broken.Store(true)
+			require.NoError(t, server.Config.ConfigStore.UpdatePlugin(ctx, semanticCacheRow("second", true)))
+			return server.ReloadPlugin(ctx, semanticcache.PluginName)
+		},
+		repair: func() error {
+			store.broken.Store(false)
+			return server.ReloadPlugin(ctx, semanticcache.PluginName)
+		},
+		serving: func() string { return servingNamespace(t, server, store) },
+		recorded: func() string {
+			record, ok := server.Config.LiveStore.Collections.Plugins.Get(semanticcache.PluginName)
+			require.True(t, ok, "memory holds the plugin")
+			config, ok := record.Config.(map[string]any)
+			require.True(t, ok, "the plugin's config is a map, got %T", record.Config)
+			namespace, _ := config["vector_store_namespace"].(string)
+			return namespace
+		},
+	}
+}
+
+// mcpFailedBuildCase is a sticky MCP client whose connection carries one X-Key header; its change
+// stores another value, which the upstream refuses, and applies it the way the update handler
+// does (ReloadMCPClient, then UpdateMCPClientCredentials to redial with the new header); the
+// repair lets the upstream accept the value. The upstream records the X-Key of each request.
+func mcpFailedBuildCase(t *testing.T) failedBuildCase {
+	ctx := context.Background()
+	upstream := mcpserver.NewMCPServer("docs", "1.0.0", mcpserver.WithToolCapabilities(true))
+	upstream.AddTool(mcp.NewTool("search"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("found"), nil
+	})
+	handler := mcpserver.NewStreamableHTTPServer(upstream)
+	var refuseSecond atomic.Bool
+	var lastKey atomic.Value
+	lastKey.Store("")
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.Header.Get("X-Key")
+		if key == "second" && refuseSecond.Load() {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		lastKey.Store(key)
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	server, _ := governedServer(t)
+	client, err := bifrost.Init(ctx, schemas.BifrostConfig{Account: lib.NewBaseAccount(server.Config), Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	server.Client = client
+	server.Config.SetBifrostClient(client)
+	docs := &schemas.MCPClientConfig{
+		ID: "docs-id", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(ts.URL), AuthType: schemas.MCPAuthTypeHeaders,
+		Headers: map[string]schemas.SecretVar{"X-Key": *schemas.NewSecretVar("first")}, NeedsSessionStickiness: schemas.Ptr(true),
+		ToolsToExecute: schemas.WhiteList{"*"},
+	}
+	require.NoError(t, server.Config.ConfigStore.CreateMCPClientConfig(ctx, docs, nil))
+	require.NoError(t, server.ReloadMCPClient(ctx, docs.ID))
+	return failedBuildCase{
+		change: func() error {
+			refuseSecond.Store(true)
+			row, err := server.Config.ConfigStore.GetMCPClientByID(ctx, docs.ID)
+			require.NoError(t, err)
+			row.Headers = map[string]schemas.SecretVar{"X-Key": *schemas.NewSecretVar("second")}
+			require.NoError(t, server.Config.ConfigStore.UpdateMCPClientConfig(ctx, docs.ID, row))
+			if err := server.ReloadMCPClient(ctx, docs.ID); err != nil {
+				return err
+			}
+			return server.UpdateMCPClientCredentials(ctx, docs.ID)
+		},
+		repair: func() error {
+			refuseSecond.Store(false)
+			return server.UpdateMCPClientCredentials(ctx, docs.ID)
+		},
+		serving: func() string {
+			_, callErr := client.ExecuteChatMCPTool(schemas.NewBifrostContext(ctx, time.Time{}), &schemas.ChatAssistantMessageToolCall{
+				ID: schemas.Ptr("c1"), Type: schemas.Ptr("function"),
+				Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("docs-search"), Arguments: "{}"},
+			})
+			require.Nil(t, callErr, "the client serves its tool")
+			return lastKey.Load().(string)
+		},
+		recorded: func() string {
+			record, ok := server.Config.LiveStore.Collections.MCPClients.Get(docs.ID)
+			require.True(t, ok, "memory holds the client")
+			key := record.Config.Headers["X-Key"]
+			return key.GetValue()
+		},
+	}
+}
+
+// TestAFailedBuildKeepsThePreviousRuntime walks each runtime kind the server builds from a saved
+// record through a write whose build fails on this node: the manager returns a *lib.NotAppliedError,
+// which is saved but not applied, memory holds the change, and the runtime built before keeps
+// serving; once the build can succeed, the next reload builds the change.
+func TestAFailedBuildKeepsThePreviousRuntime(t *testing.T) {
+	for name, setUp := range map[string]func(t *testing.T) failedBuildCase{
+		"provider": providerFailedBuildCase,
+		"relay":    relayFailedBuildCase,
+		"agent":    agentFailedBuildCase,
+		"plugin":   pluginFailedBuildCase,
+		"mcp":      mcpFailedBuildCase,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := setUp(t)
+			require.Equal(t, "first", c.serving(), "fixture check: the created record's runtime serves")
+
+			err := c.change()
+			var notApplied *lib.NotAppliedError
+			require.ErrorAs(t, err, &notApplied, "a build that fails after the write is not applied, never unsaved")
+			require.True(t, lib.IsSavedNotApplied(err), "the route answers it as saved but not applied")
+			require.Equal(t, "second", c.recorded(), "memory holds the change")
+			require.Equal(t, "first", c.serving(), "the runtime built before keeps serving")
+
+			require.NoError(t, c.repair())
+			require.Equal(t, "second", c.serving(), "the next reload builds the change")
+		})
 	}
 }

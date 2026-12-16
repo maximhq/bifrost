@@ -1129,6 +1129,12 @@ func RedactedKey(key schemas.Key) schemas.Key {
 		redacted.CloudflareKeyConfig = cloudflareConfig
 	}
 
+	if key.CoreWeaveForgeKeyConfig != nil {
+		redacted.CoreWeaveForgeKeyConfig = &schemas.CoreWeaveForgeKeyConfig{
+			Project: key.CoreWeaveForgeKeyConfig.Project,
+		}
+	}
+
 	if key.AnthropicKeyConfig != nil {
 		// Identifiers readable unless secret-backed; the identity token always masked.
 		redacted.AnthropicKeyConfig = key.AnthropicKeyConfig.Redacted()
@@ -1684,6 +1690,14 @@ func generateKeyHash(key schemas.Key, aliases []byte) (string, error) {
 		}
 		hash.Write(data)
 	}
+	// Hash CoreWeaveForgeKeyConfig
+	if key.CoreWeaveForgeKeyConfig != nil && key.CoreWeaveForgeKeyConfig.Project != "" {
+		data, err := sonic.Marshal(key.CoreWeaveForgeKeyConfig)
+		if err != nil {
+			return "", err
+		}
+		hash.Write(data)
+	}
 	// Hash AnthropicKeyConfig by source, as OAuthKeyConfig below.
 	if key.AnthropicKeyConfig != nil {
 		data, err := providerUtils.MarshalSorted(anthropicKeyConfigHashView(key.AnthropicKeyConfig))
@@ -2212,10 +2226,6 @@ func GenerateComplexityAnalyzerConfigHashes(config *ComplexityAnalyzerConfig) (C
 		return ComplexityAnalyzerConfigHashes{}, err
 	}
 
-	tierHash, err := hashComplexityValue(normalized.TierBoundaries)
-	if err != nil {
-		return ComplexityAnalyzerConfigHashes{}, fmt.Errorf("failed to hash tier boundaries: %w", err)
-	}
 	simpleHash, err := hashComplexityValue(normalized.Keywords.SimpleKeywords)
 	if err != nil {
 		return ComplexityAnalyzerConfigHashes{}, fmt.Errorf("failed to hash simple keywords: %w", err)
@@ -2230,7 +2240,6 @@ func GenerateComplexityAnalyzerConfigHashes(config *ComplexityAnalyzerConfig) (C
 	}
 
 	hashes := ComplexityAnalyzerConfigHashes{
-		TierBoundaries:  tierHash,
 		SimpleKeywords:  simpleHash,
 		MediumKeywords:  mediumHash,
 		ComplexKeywords: complexHash,

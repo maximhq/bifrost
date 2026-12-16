@@ -164,6 +164,9 @@ func TestConnectHook_PostHookPopulatesServerInfo(t *testing.T) {
 	assert.Equal(t, "server_info", pre[0].ConnectRequest.ClientName)
 }
 
+// TestConnectHook_PreHookShortCircuitError_FailsAddClient checks that a connect a plugin refuses
+// fails the add, and that the client is kept unstable with no tools, for the connection checker to
+// retry once the plugin lets it through.
 func TestConnectHook_PreHookShortCircuitError_FailsAddClient(t *testing.T) {
 	t.Parallel()
 
@@ -182,11 +185,17 @@ func TestConnectHook_PreHookShortCircuitError_FailsAddClient(t *testing.T) {
 	assert.Len(t, plugin.GetPostHookCalls(), 0, "PostHook only fires on success or recovery; raw error short-circuit yields no response")
 	assert.Len(t, plugin.GetPreHookCalls(), 1, "PreHook ran once before short-circuit")
 
-	// Verify no client was registered.
-	clients := manager.GetClients()
-	for _, c := range clients {
-		assert.NotEqual(t, "blocked_client", c.Name, "no client should be registered after error short-circuit")
+	// The client is kept unstable, serving no tools.
+	var kept *schemas.MCPClientState
+	for _, c := range manager.GetClients() {
+		if c.Name == "blocked_client" {
+			kept = &c
+		}
 	}
+	require.NotNil(t, kept, "a client whose connect a plugin refused is kept for the checker to retry")
+	assert.Equal(t, schemas.MCPConnectionStateUnstable, kept.State)
+	require.NotNil(t, kept.LastFailure, "the refusal is recorded on the client")
+	assert.Empty(t, manager.GetToolPerClient(context.Background())["blocked_client"], "a refused client serves no tools")
 }
 
 func TestConnectHook_PreHookShortCircuitResponse_RegistersWithEmptyTools(t *testing.T) {
@@ -391,14 +400,10 @@ func TestListToolsHook_PreHookShortCircuitWithSyntheticTools(t *testing.T) {
 	assert.False(t, hasEcho, "real server tools should not appear when PreHook short-circuited")
 }
 
-// TestListToolsHook_InitialListToolsFailure_FailsConnect is the regression test for
-// issue #4314. A transport that connects+initializes but whose initial list_tools call
-// fails (here forced via a plugin error short-circuit) must NOT be registered as
-// Connected with an empty ToolMap. Previously the connect path swallowed the failure
-// and left a sticky "connected but serves zero tools" client that /api/mcp/clients
-// reported as healthy while tools/list returned nothing. The fix treats it as a
-// connection failure so the standard Disconnected + health-monitor reconnect path
-// retries a full connect+list.
+// TestListToolsHook_InitialListToolsFailure_FailsConnect checks a transport that connects and
+// initializes but whose initial list_tools call fails (here forced via a plugin error
+// short-circuit): the connect fails, and the client is kept unstable with no tools, never as a
+// healthy client serving zero tools, so the connection checker retries a full connect and list.
 func TestListToolsHook_InitialListToolsFailure_FailsConnect(t *testing.T) {
 	t.Parallel()
 
@@ -414,13 +419,15 @@ func TestListToolsHook_InitialListToolsFailure_FailsConnect(t *testing.T) {
 	require.Error(t, err, "AddClient must fail when initial list_tools errors")
 	assert.Contains(t, err.Error(), "list_tools upstream timeout")
 
-	// AddClient cleans up the failed entry, so the client must not linger as a
-	// Connected-but-empty entry that would lie to /api/mcp/clients.
-	clientNames := make([]string, 0, len(manager.GetClients()))
+	// The client is kept for the checker to recover, unstable rather than healthy.
+	var kept *schemas.MCPClientState
 	for _, c := range manager.GetClients() {
-		clientNames = append(clientNames, c.Name)
+		if c.Name == "list_err" {
+			kept = &c
+		}
 	}
-	assert.NotContains(t, clientNames, "list_err", "failed list_tools client must be removed")
+	require.NotNil(t, kept, "a client whose first connect failed is kept for the checker to recover")
+	assert.Equal(t, schemas.MCPConnectionStateUnstable, kept.State, "a client whose list_tools failed is not reported healthy")
 
 	// tools/list (served via GetToolPerClient) must not surface this client's tools.
 	served := manager.GetToolPerClient(context.Background())

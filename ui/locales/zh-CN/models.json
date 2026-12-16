@@ -789,6 +789,8 @@
 			"sessionRouting": "会话路由",
 			"sessionRoutingHelp": "将每个请求的 prompt_cache_key 作为 session_id 发送给 Gemini 模型。Vertex 会将具有相同会话 ID 的请求路由到同一副本，以复用其隐式缓存。仅当 Google 已为此密钥所属项目启用会话路由时才开启。",
 			"cloudflareAccountIdHelp": "运行 Workers AI 的 Cloudflare 账户。",
+			"coreweaveForgeProject": "项目",
+			"coreweaveForgeProjectHelp": "<team>/<project> 格式的 CoreWeave 计费项目（作为 OpenAI-Project 请求头发送）。留空则计费到默认团队的 \"inference\" 项目。",
 			"oauthTab": "OAuth（签发令牌）",
 			"oauthHelp": "Bifrost 从令牌端点请求访问令牌，将其作为 bearer 令牌发送，按凭据缓存，并在令牌过期前刷新。适用于上游签发短期令牌而非静态密钥的情况。",
 			"oauthGrantType": "授权类型",
@@ -2447,6 +2449,10 @@
 			"noDescription": "无描述",
 			"migrated": "已迁移",
 			"migratedHint": "在升级到 v3.0 时由您的路由规则创建。",
+			"migrationNotice": {
+				"title": "您的路由规则已迁移到路由器",
+				"description": "路由规则现在是条件路由器。带有复杂度层级条件的路由规则现在是分类器路由器。每个迁移的路由器都保留其规则的优先级。"
+			},
 			"deleted": "路由器已删除",
 			"deleteTitle": "删除 {{name}}？",
 			"deleteDescription": "路由器将停止接管请求，并连同其模型和路由一起删除。此操作无法撤销。",
@@ -2526,16 +2532,14 @@
 					"scopeEntity": "{{scope}}：{{name}}"
 				},
 				"status": {
-					"offTitle": "此路由器已关闭",
-					"offDetail": "开启后，它将开始处理与其路由匹配的请求。",
-					"onTitle": "此路由器已开启",
+					"offTitle": "此路由器已停用",
+					"offDetail": "停用期间不处理任何请求。",
+					"onTitle": "此路由器已启用",
 					"noTrafficTitle": "没有流量路由到这里",
 					"noTrafficDetail": "此时间段内没有请求与此路由器的路由匹配。",
 					"servingTitle": "正在接管请求",
 					"servingDetail": "与其路由匹配的请求会被分类，并发送到对应层级的模型。",
-					"conditionalServingDetail": "与其路由匹配的请求会按权重发送到其目标。",
-					"viewRequests": "查看请求",
-					"turnOn": "开启"
+					"conditionalServingDetail": "与其路由匹配的请求会按权重发送到其目标。"
 				}
 			},
 			"models": {

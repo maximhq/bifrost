@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -109,11 +110,13 @@ func (m *mockProviderManager) ReloadProvider(ctx context.Context, provider schem
 	return m.follow(ctx, livestore.Ref{Kind: livestore.KindProvider, ID: string(provider)})
 }
 
+// RemoveProvider answers remove when it is set, and otherwise drops the provider's record, as the
+// server's removal does.
 func (m *mockProviderManager) RemoveProvider(ctx context.Context, provider schemas.ModelProvider) error {
 	if m.remove != nil {
 		return m.remove(ctx, provider)
 	}
-	return nil
+	return m.follow(ctx, livestore.Ref{Kind: livestore.KindProvider, ID: string(provider), Remove: true})
 }
 
 func (m *mockProviderManager) GetModelsForProvider(provider schemas.ModelProvider) []string {
@@ -240,10 +243,10 @@ func TestAddProvider_ZeroKeyCustomProviderResolvesByPrefix(t *testing.T) {
 	const name = schemas.ModelProvider("harness-zero-key-direct")
 	t.Cleanup(func() { schemas.UnregisterKnownProvider(name) })
 	cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{}, nil)
+	// The manager's removal drops the provider's record, which is what unregisters the prefix.
 	h := withLiveProviders(&ProviderHandler{
-		config: cfg,
-		// The server removes the configuration, which is what unregisters the prefix.
-		manager: &mockProviderManager{remove: cfg.RemoveProvider},
+		config:  cfg,
+		manager: &mockProviderManager{},
 	})
 	body, err := sonic.Marshal(providerCreatePayload{
 		Provider:             name,
@@ -1144,8 +1147,7 @@ func TestProviderWrites_TellTheReloadWhetherTheyAdded(t *testing.T) {
 	}
 }
 
-// newProviderTestClient builds a client over cfg. A rollback's runtime removal of a provider the
-// client never started answers "not found", which the handler ignores.
+// newProviderTestClient builds a client over cfg.
 func newProviderTestClient(t *testing.T, cfg *lib.Config) *bifrost.Bifrost {
 	t.Helper()
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: lib.NewBaseAccount(cfg), Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
@@ -1154,59 +1156,50 @@ func newProviderTestClient(t *testing.T, cfg *lib.Config) *bifrost.Bifrost {
 	return client
 }
 
-func TestAddProvider_ReturnsErrorWhenRuntimeReloadFails(t *testing.T) {
-	SetLogger(&mockLogger{})
-	lib.SetLogger(&mockLogger{})
-	// Another test may have left the name registered; this one checks its own create leaves none.
-	schemas.UnregisterKnownProvider("mock-openai")
+// TestAddProviderKeepsAProviderItsReloadCouldNotApply checks that a provider create whose reload
+// fails after the write keeps the provider: an instance that cannot be built is answered with the
+// saved-but-not-applied 500, a catalog that does not follow with the usual 200, and nothing deletes
+// the row.
+func TestAddProviderKeepsAProviderItsReloadCouldNotApply(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		reloadErr  error
+		wantStatus int
+	}{
+		{"its instance cannot be built", &lib.NotAppliedError{Kind: livestore.KindProvider, ID: "mock-openai", Err: errors.New("unsupported base provider type")}, fasthttp.StatusInternalServerError},
+		{"its catalog does not follow", context.DeadlineExceeded, fasthttp.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			SetLogger(&mockLogger{})
+			lib.SetLogger(&mockLogger{})
+			providerManager := &mockProviderManager{reloadErr: tc.reloadErr}
+			cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{}, nil)
+			h := withLiveProviders(&ProviderHandler{
+				config:  cfg,
+				client:  newProviderTestClient(t, cfg),
+				manager: providerManager,
+			})
+			body, err := sonic.Marshal(providerCreatePayload{
+				Provider:             "mock-openai",
+				CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: true},
+			})
+			require.NoError(t, err)
+			ctx := newBareRequestCtx()
+			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+			ctx.Request.SetRequestURI("/api/providers")
+			ctx.Request.SetBody(body)
 
-	providerManager := &mockProviderManager{reloadErr: context.DeadlineExceeded}
-	cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{}, nil)
-	h := withLiveProviders(&ProviderHandler{
-		config:  cfg,
-		client:  newProviderTestClient(t, cfg),
-		manager: providerManager,
-	})
+			h.addProvider(ctx)
 
-	body, err := sonic.Marshal(providerCreatePayload{
-		Provider: "mock-openai",
-		CustomProviderConfig: &schemas.CustomProviderConfig{
-			BaseProviderType: schemas.OpenAI,
-			IsKeyLess:        true,
-		},
-	})
-	if err != nil {
-		t.Fatalf("failed to marshal request body: %v", err)
-	}
-
-	ctx := newBareRequestCtx()
-	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
-	ctx.Request.SetRequestURI("/api/providers")
-	ctx.Request.SetBody(body)
-
-	h.addProvider(ctx)
-
-	if ctx.Response.StatusCode() != fasthttp.StatusInternalServerError {
-		t.Fatalf("expected 500, got %d: %s", ctx.Response.StatusCode(), string(ctx.Response.Body()))
-	}
-	if len(providerManager.reloadCalls) != 1 || providerManager.reloadCalls[0] != "mock-openai" {
-		t.Fatalf("expected single provider reload for mock-openai, got %#v", providerManager.reloadCalls)
-	}
-	var bifrostErr schemas.BifrostError
-	if err := json.Unmarshal(ctx.Response.Body(), &bifrostErr); err != nil {
-		t.Fatalf("failed to unmarshal error response: %v", err)
-	}
-	if bifrostErr.Error == nil || bifrostErr.Error.Message == "" {
-		t.Fatalf("expected error message in response, got %#v", bifrostErr)
-	}
-	if bifrostErr.Error.Message != "Failed to initialize provider after add: context deadline exceeded" {
-		t.Fatalf("unexpected error message: %q", bifrostErr.Error.Message)
-	}
-	if _, exists := libtest.Providers(h.config)["mock-openai"]; exists {
-		t.Fatalf("expected provider rollback after reload failure")
-	}
-	if schemas.IsKnownProvider("mock-openai") {
-		t.Fatal("failed reload left a registered provider prefix")
+			require.Equal(t, tc.wantStatus, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			if tc.wantStatus != fasthttp.StatusOK {
+				require.Contains(t, string(ctx.Response.Body()), SavedNotAppliedCode)
+			}
+			require.Equal(t, []schemas.ModelProvider{"mock-openai"}, providerManager.reloadCalls)
+			stored, err := cfg.ConfigStore.GetProviderConfig(context.Background(), "mock-openai")
+			require.NoError(t, err, "the row stays")
+			require.NotNil(t, stored)
+		})
 	}
 }
 
@@ -1455,7 +1448,7 @@ func TestProviderHandler_RejectsUnrestorableMaskedHeaders(t *testing.T) {
 // field is omitted when there are no headers.
 func TestProviderResponse_ExtraHeadersSecretVars(t *testing.T) {
 	t.Setenv("BF_TEST_RESPONSE_HDR", "resolved-env-secret")
-	h := &ProviderHandler{}
+	h := &ProviderHandler{manager: &mockProviderManager{}}
 	config := configstore.ProviderConfig{NetworkConfig: &schemas.NetworkConfig{
 		BaseURL: "https://upstream.example",
 		ExtraHeaders: map[string]schemas.SecretVar{
@@ -1599,6 +1592,62 @@ func TestListModels_ReturnsExactAccessibleByKeysAndSkipsDisabledKeys(t *testing.
 	}
 	if len(got["gpt-4o-mini"]) != 1 || got["gpt-4o-mini"][0] != "key-b" {
 		t.Fatalf("expected gpt-4o-mini to be accessible by [key-b], got %#v", got["gpt-4o-mini"])
+	}
+}
+
+func TestManagementModelListsRespectVLLMServedName(t *testing.T) {
+	SetLogger(&mockLogger{})
+	keys := []schemas.Key{
+		{ID: "key-a", Models: schemas.WhiteList{"*"}, VLLMKeyConfig: &schemas.VLLMKeyConfig{ModelName: "served-a"},
+			Aliases: schemas.KeyAliases{"only-a": {ModelID: "served-a"}, "shared": {ModelID: "served-a"}}},
+		{ID: "key-b", Models: schemas.WhiteList{"*"}, VLLMKeyConfig: &schemas.VLLMKeyConfig{ModelName: "served-b"},
+			Aliases: schemas.KeyAliases{"only-b": {ModelID: "served-b"}, "shared": {ModelID: "served-b"}}},
+		{ID: "key-unpinned", Models: schemas.WhiteList{"only-b"}, VLLMKeyConfig: &schemas.VLLMKeyConfig{}},
+	}
+	models := []string{"only-a", "only-b", "shared"}
+	h := providerHandlerForTest(t, schemas.VLLM, keys, models, models)
+	h.config.ModelCatalog = catalogForTest(t, nil)
+
+	for path, handler := range map[string]func(*fasthttp.RequestCtx){
+		"/api/models":         h.listModels,
+		"/api/models/details": h.listModelDetails,
+	} {
+		for _, tc := range []struct {
+			name string
+			keys string
+			want map[string][]string
+		}{
+			{"one key", "key-a", map[string][]string{"only-a": {"key-a"}, "shared": {"key-a"}}},
+			{"both keys", "key-a,key-b", map[string][]string{"only-a": {"key-a"}, "only-b": {"key-b"}, "shared": {"key-a", "key-b"}}},
+			{"unpinned key", "key-unpinned", map[string][]string{"only-b": {"key-unpinned"}}},
+		} {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				ctx := newBareRequestCtx()
+				ctx.Request.Header.SetMethod("GET")
+				ctx.Request.SetRequestURI(path + "?provider=vllm&keys=" + tc.keys)
+				handler(ctx)
+				if ctx.Response.StatusCode() != fasthttp.StatusOK {
+					t.Fatalf("expected 200, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
+				}
+
+				var response ListModelsResponse
+				if err := json.Unmarshal(ctx.Response.Body(), &response); err != nil {
+					t.Fatal(err)
+				}
+				got := make(map[string][]string, len(response.Models))
+				for _, model := range response.Models {
+					got[model.Name] = model.AccessibleByKeys
+				}
+				if response.Total != len(tc.want) || len(got) != len(tc.want) {
+					t.Errorf("got total %d and models %v, want %v", response.Total, got, tc.want)
+				}
+				for model, want := range tc.want {
+					if !slices.Equal(got[model], want) {
+						t.Errorf("%s accessible_by_keys = %v, want %v", model, got[model], want)
+					}
+				}
+			})
+		}
 	}
 }
 

@@ -260,8 +260,8 @@ func TestRecordsHoldOnlyWhatTheirLoaderFills(t *testing.T) {
 // TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills holds the kinds
 // TestRecordsHoldOnlyWhatTheirLoaderFills does not write to the same rule: for providers, provider
 // keys, budgets, rate limits, agents, folders, prompts, prompt versions, model routers, routing
-// rules, pricing overrides, virtual MCPs, webhook endpoints, relays, relay routes and MCP user
-// discoveries it writes rows that together set every column the records are read from, through the
+// rules, pricing overrides, virtual MCPs, webhook endpoints, relays, relay routes, plugins and MCP
+// user discoveries it writes rows that together set every column the records are read from, through the
 // store's own writes where it has one, reads them through each kind's loader, and fails for a
 // record field no record fills unless the kind's list names it with the reason its loader leaves it
 // empty. A record that holds a configuration type declared outside the registry (a provider's
@@ -342,6 +342,9 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 		})},
 		schemas.Cloudflare: {withKey("k-cloudflare", func(k *schemas.Key) {
 			k.CloudflareKeyConfig = &schemas.CloudflareKeyConfig{AccountID: *secret("account")}
+		})},
+		schemas.CoreWeaveForge: {withKey("k-coreweave-forge", func(k *schemas.Key) {
+			k.CoreWeaveForgeKeyConfig = &schemas.CoreWeaveForgeKeyConfig{Project: "team/project"}
 		})},
 		schemas.Anthropic: {withKey("k-anthropic", func(k *schemas.Key) {
 			k.AnthropicKeyConfig = &schemas.AnthropicKeyConfig{WorkloadIdentity: &schemas.AnthropicWorkloadIdentityConfig{
@@ -526,9 +529,19 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "relay route", routes, nil)
 
+	pluginPath := "/plugins/custom.so"
+	pluginPlacement := schemas.PluginPlacementPostBuiltin
+	pluginOrder := 2
+	require.NoError(t, store.CreatePlugin(ctx, &tables.TablePlugin{
+		Name: "custom", Enabled: true, Path: &pluginPath, Config: map[string]any{"endpoint": "https://collector.example"},
+		Placement: &pluginPlacement, Order: &pluginOrder,
+	}))
+	plugins, err := PluginsByName(ctx, db, []string{"custom"})
+	require.NoError(t, err)
+	requireLoaderFillsEveryField(t, "plugin", plugins, nil)
+
 	router := &configstore.ModelRouter{ID: "support", Name: "Support", Description: "support traffic", ComplexityAnalyzerConfig: configstore.ComplexityAnalyzerConfig{
-		TierBoundaries: configstore.ComplexityTierBoundaries{SimpleMedium: 0.1, MediumComplex: 0.3},
-		Keywords:       configstore.ComplexityEditableKeywordConfig{SimpleKeywords: []string{"hello"}, MediumKeywords: []string{"api"}, ComplexKeywords: []string{"tradeoffs"}},
+		Keywords: configstore.ComplexityEditableKeywordConfig{SimpleKeywords: []string{"hello"}, MediumKeywords: []string{"api"}, ComplexKeywords: []string{"tradeoffs"}},
 	}}
 	router.ConfigHashes, err = configstore.GenerateComplexityAnalyzerConfigHashes(&router.ComplexityAnalyzerConfig)
 	require.NoError(t, err)

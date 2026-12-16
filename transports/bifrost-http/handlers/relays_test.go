@@ -34,9 +34,9 @@ import (
 )
 
 // liveRelayManager makes memory follow the handler's relay writes as the server does: it re-reads a
-// written relay into the live store and has the runtime rebuild its endpoint from the account, and
-// drops a deleted relay's record, the live store re-reading the keys that granted it, then has the
-// runtime follow it.
+// written relay into the live store and has the runtime rebuild its endpoint from the account, an
+// endpoint that does not compile being a *lib.NotAppliedError, and drops a deleted relay's record,
+// the live store re-reading the keys that granted it, then has the runtime follow it.
 type liveRelayManager struct {
 	config  *lib.Config
 	runtime *bifrost.Bifrost
@@ -48,7 +48,7 @@ func (m *liveRelayManager) ReloadRelay(ctx context.Context, name string, opts ..
 		return err
 	}
 	if err := m.runtime.ReloadRelay(name); err != nil {
-		return &lib.SavedNotAppliedError{Err: err}
+		return &lib.NotAppliedError{Kind: livestore.KindRelay, ID: name, Err: err}
 	}
 	return nil
 }
@@ -202,9 +202,10 @@ func TestRelaysHandlerCRUD(t *testing.T) {
 }
 
 // TestRelaysHandlerChecksACreateInOrder checks the order a create's refusals come in: a relay whose
-// endpoint settings are invalid is refused for them before a repeated route, a name already taken is
-// refused with 409 before the endpoint is built, and a relay whose endpoint does not build is refused
-// with 400 and leaves no row, no record, no endpoint and no audit event.
+// endpoint settings are invalid is refused for them before a repeated route; the name is checked
+// before the endpoint is built, so a taken name answers 409 whether or not its endpoint builds; and a
+// relay whose endpoint does not build is refused with 400 and leaves no row, no record, no endpoint
+// and no audit event.
 func TestRelaysHandlerChecksACreateInOrder(t *testing.T) {
 	h, store, runtime := newRelaysTestHandler(t)
 	create := pteRequest(fasthttp.MethodPost, `{"name":"tavily","base_url":"https://search.example.com","auth":{"type":"none"}}`, "")
@@ -216,9 +217,12 @@ func TestRelaysHandlerChecksACreateInOrder(t *testing.T) {
 	require.Equal(t, fasthttp.StatusBadRequest, both.Response.StatusCode())
 	assert.Contains(t, string(both.Response.Body()), "base_url", "the endpoint settings are checked before the routes")
 
-	taken := pteRequest(fasthttp.MethodPost, `{"name":"tavily","base_url":"https://search.example.com","auth":{"type":"none"},"network":{"ca_cert_pem":"not pem"}}`, "")
+	takenUnbuildable := pteRequest(fasthttp.MethodPost, `{"name":"tavily","base_url":"https://search.example.com","auth":{"type":"none"},"network":{"ca_cert_pem":"not pem"}}`, "")
+	h.create(takenUnbuildable)
+	assert.Equal(t, fasthttp.StatusConflict, takenUnbuildable.Response.StatusCode(), "the name is checked before the endpoint is built: %s", takenUnbuildable.Response.Body())
+	taken := pteRequest(fasthttp.MethodPost, `{"name":"tavily","base_url":"https://search.example.com","auth":{"type":"none"}}`, "")
 	h.create(taken)
-	assert.Equal(t, fasthttp.StatusConflict, taken.Response.StatusCode(), "a taken name is refused before the endpoint is built: %s", taken.Response.Body())
+	assert.Equal(t, fasthttp.StatusConflict, taken.Response.StatusCode(), string(taken.Response.Body()))
 
 	unbuildable := pteRequest(fasthttp.MethodPost, `{"name":"broken","base_url":"https://search.example.com","auth":{"type":"none"},"network":{"ca_cert_pem":"not pem"}}`, "")
 	h.create(unbuildable)
@@ -496,51 +500,58 @@ func TestRelaysHandlerAnswers500WhenTheWrittenRelayCannotReload(t *testing.T) {
 	assert.Equal(t, "tvly-secret-1", record.Config.Credential.Value.GetValue(), "memory keeps the relay as it was before the update")
 }
 
-// uncompilableRelayReloads re-reads the written relay into the live store as liveRelayManager does,
-// then reports that its endpoint did not compile, as a runtime whose global proxy cannot be read
-// once the relay is stored does.
-type uncompilableRelayReloads struct {
+// unbuiltRelayReloads re-reads the written relay into the live store as liveRelayManager does, then
+// reports that its endpoint did not compile, as a runtime whose global proxy became unreadable
+// between the handler's check and the build does.
+type unbuiltRelayReloads struct {
 	*liveRelayManager
 	removed []string
 }
 
-// ReloadRelay refreshes the record and answers a saved error wrapping relay.ErrInvalidConfig.
-func (m *uncompilableRelayReloads) ReloadRelay(ctx context.Context, name string, opts ...livestore.RefreshOption) error {
+// ReloadRelay refreshes the record and answers a *lib.NotAppliedError wrapping relay.ErrInvalidConfig.
+func (m *unbuiltRelayReloads) ReloadRelay(ctx context.Context, name string, opts ...livestore.RefreshOption) error {
 	if err := lib.RefreshLiveStore(ctx, m.config.LiveStore, []livestore.Ref{{Kind: livestore.KindRelay, ID: name}}, opts...); err != nil {
 		return err
 	}
-	return &lib.SavedNotAppliedError{Err: fmt.Errorf("%w: global proxy: unreadable", relay.ErrInvalidConfig)}
+	return &lib.NotAppliedError{Kind: livestore.KindRelay, ID: name, Err: fmt.Errorf("%w: global proxy: unreadable", relay.ErrInvalidConfig)}
 }
 
 // RemoveRelay records the removal and removes the relay as liveRelayManager does.
-func (m *uncompilableRelayReloads) RemoveRelay(ctx context.Context, name string) error {
+func (m *unbuiltRelayReloads) RemoveRelay(ctx context.Context, name string) error {
 	m.removed = append(m.removed, name)
 	return m.liveRelayManager.RemoveRelay(ctx, name)
 }
 
-// A create whose endpoint does not compile once the relay is stored is undone: the row is deleted
-// again, the record its reload brought into memory is dropped, the create's audit event is
-// discarded and the caller gets the 400 the compile error answers, so a retry never meets a relay
-// that never served.
-func TestRelaysHandlerUndoesACreateWhoseEndpointDoesNotCompile(t *testing.T) {
+// A create or update whose endpoint does not compile once the relay is stored is kept: the row
+// stays, memory holds the record, the change's audit event stands, nothing is removed, and the
+// answer is the saved-but-not-applied 500.
+func TestRelaysHandlerKeepsAWriteWhoseEndpointDoesNotCompileOnceStored(t *testing.T) {
 	config, runtime, live := relaysTestConfig(t, &lib.Config{})
-	manager := &uncompilableRelayReloads{liveRelayManager: live}
+	manager := &unbuiltRelayReloads{liveRelayManager: live}
 	h, err := NewRelaysHandler(manager, config)
 	require.NoError(t, err)
 
 	create := pteRequest(fasthttp.MethodPost, `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"}}`, "")
 	h.create(create)
-	assert.Equal(t, fasthttp.StatusBadRequest, create.Response.StatusCode(), string(create.Response.Body()))
-	assert.Contains(t, string(create.Response.Body()), "global proxy")
+	requireSavedNotLoaded(t, create, "Relay created")
 	_, err = config.ConfigStore.GetRelay(context.Background(), "tavily")
-	assert.ErrorIs(t, err, configstore.ErrNotFound, "the stored row is deleted again")
+	assert.NoError(t, err, "the row is kept")
 	_, ok := config.LiveStore.Collections.Relays.Get("tavily")
-	assert.False(t, ok, "the record the reload brought in is dropped")
-	assert.Equal(t, []string{"tavily"}, manager.removed)
-	assert.Empty(t, runtime.RelayNames())
-	changes := auditChanges(t, create)
-	require.Len(t, changes, 1)
-	assert.True(t, changes[0].Discarded, "the undone create's event is discarded")
+	assert.True(t, ok, "memory holds the record")
+	assert.Empty(t, manager.removed, "nothing undoes the create")
+	assert.Empty(t, runtime.RelayNames(), "nothing serves the relay")
+	assert.False(t, requireSingleAuditChange(t, create, "relay.created").Discarded, "the create's event stands")
+
+	update := pteRequest(fasthttp.MethodPut, `{"base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"},"description":"edited"}`, "tavily")
+	h.update(update)
+	requireSavedNotLoaded(t, update, "Relay updated")
+	record, ok := config.LiveStore.Collections.Relays.Get("tavily")
+	require.True(t, ok)
+	assert.Equal(t, "edited", record.Config.Description, "memory holds the update")
+	stored, err := config.ConfigStore.GetRelay(context.Background(), "tavily")
+	require.NoError(t, err)
+	assert.Equal(t, "edited", stored.Description, "the row keeps the update")
+	assert.False(t, requireSingleAuditChange(t, update, "relay.updated").Discarded, "the update's event stands")
 }
 
 // relayManagerRecorder stands in for a clustered server's RelayManager: it makes memory follow as

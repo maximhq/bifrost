@@ -254,7 +254,8 @@ echo "🧪 Running model-catalog-wiring newman collection..."
 
 # The model router suite routes through the provider error fixture, which it starts, classifiers
 # included: no keys and no paid calls. It also checks how the gateway boots from a config.json that
-# declares routing rules (refused) and one that declares model routers (loaded and routing).
+# declares routing rules (refused, with the migration command) and one that declares model routers
+# (loaded and routing).
 echo ""
 echo "🧪 Running model-router-wiring newman collection..."
 "$REPO_ROOT/tests/e2e/api/runners/individual/run-newman-model-router-wiring-tests.sh" --binary "$BIFROST_BINARY" --port "$((PORT + 12))" --fixture-port "$((PORT + 13))"

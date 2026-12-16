@@ -789,6 +789,8 @@
 			"sessionRouting": "セッションルーティング",
 			"sessionRoutingHelp": "各リクエストの prompt_cache_key を Gemini モデルに session_id として送信します。Vertex は同じセッション ID のリクエストを同じレプリカにルーティングするため、暗黙的キャッシュを再利用できます。このキーのプロジェクトで Google がセッションルーティングを有効にしている場合のみ有効にしてください。",
 			"cloudflareAccountIdHelp": "Workers AI を実行する Cloudflare アカウントです。",
+			"coreweaveForgeProject": "プロジェクト",
+			"coreweaveForgeProjectHelp": "<team>/<project> 形式の CoreWeave 課金プロジェクト（OpenAI-Project ヘッダーとして送信されます）。空欄のままにすると、デフォルトチームの \"inference\" プロジェクトに課金されます。",
 			"oauthTab": "OAuth（発行トークン）",
 			"oauthHelp": "Bifrost はトークンエンドポイントからアクセストークンを取得し、Bearer として送信します。資格情報ごとにキャッシュし、有効期限前に更新します。固定キーではなく短命トークンを発行するアップストリームで使用してください。",
 			"oauthGrantType": "Grant Type",
@@ -2447,6 +2449,10 @@
 			"noDescription": "説明なし",
 			"migrated": "移行済み",
 			"migratedHint": "v3.0 へのアップグレード時にルーティングルールから作成されました。",
+			"migrationNotice": {
+				"title": "ルーティングルールはルーターに移行されました",
+				"description": "ルーティングルールは条件付きルーターになりました。複雑さの階層の条件を持つルーティングルールは分類器ルーターになりました。移行された各ルーターは元のルールの優先度を維持します。"
+			},
 			"deleted": "ルーターを削除しました",
 			"deleteTitle": "{{name}} を削除しますか？",
 			"deleteDescription": "ルーターはリクエストの受け持ちを停止し、モデルとルーティングとともに削除されます。この操作は元に戻せません。",
@@ -2526,16 +2532,14 @@
 					"scopeEntity": "{{scope}}: {{name}}"
 				},
 				"status": {
-					"offTitle": "このルーターはオフです",
-					"offDetail": "オンにすると、ルーティングに一致するリクエストの処理を開始します。",
-					"onTitle": "このルーターはオンです",
+					"offTitle": "このルーターは無効です",
+					"offDetail": "無効の間はリクエストを処理しません。",
+					"onTitle": "このルーターは有効です",
 					"noTrafficTitle": "ここにはトラフィックがルーティングされていません",
 					"noTrafficDetail": "この期間、このルーターのルーティングに一致したリクエストはありません。",
 					"servingTitle": "リクエストを受け持っています",
 					"servingDetail": "ルーティングに一致するリクエストは分類され、そのティアのモデルに送られます。",
-					"conditionalServingDetail": "ルーティングに一致するリクエストは、重みに従ってターゲットに送られます。",
-					"viewRequests": "リクエストを表示",
-					"turnOn": "オンにする"
+					"conditionalServingDetail": "ルーティングに一致するリクエストは、重みに従ってターゲットに送られます。"
 				}
 			},
 			"models": {

@@ -84,7 +84,9 @@ type AgentManager interface {
 	// ReloadAgentRegistration brings a registration's row, just written, into the live store,
 	// retried with lib.RefreshRetry unless opts are given, then rebuilds the agent's runtime from the
 	// account. When the re-read fails, the record and the runtime keep their previous state and the
-	// error is a *lib.SavedNotAppliedError.
+	// error is a *lib.SavedNotAppliedError. A registration the runtime's validator refuses is a
+	// *lib.NotAppliedError, with the previous runtime still serving; both are saved but not applied
+	// (lib.IsSavedNotApplied).
 	ReloadAgentRegistration(ctx context.Context, name string, opts ...livestore.RefreshOption) error
 	// RemoveAgentRegistration retires a deleted registration's runtime and drops its record; the
 	// records that held a grant of the agent are re-read. The removal stands whatever the re-read
@@ -409,6 +411,16 @@ func (h *AgentGatewayHandler) create(ctx *fasthttp.RequestCtx) {
 	bypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool)
 	workCtx = agent.WithPublicTargetsOnly(workCtx, bypassed)
 	reg := newAgentRegistration(strings.TrimSpace(req.Name), req.AgentCardURL, req.Enabled == nil || *req.Enabled, bypassed, req.agentRegistrationFields)
+	// A name another agent holds is refused before the registration is checked, so the conflict is
+	// reported whether or not the agent's card is reachable; the write still refuses a name another
+	// create takes meanwhile.
+	if _, err := h.config.ConfigStore.GetAgentRegistration(workCtx, reg.Name); err == nil {
+		h.registrationMutationError(ctx, configstore.ErrAlreadyExists)
+		return
+	} else if !errors.Is(err, configstore.ErrNotFound) {
+		h.registrationMutationError(ctx, err)
+		return
+	}
 	if err := h.manager.ValidateAgent(workCtx, reg); err != nil {
 		h.registrationMutationError(ctx, err)
 		return

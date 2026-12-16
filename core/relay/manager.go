@@ -162,9 +162,10 @@ func (m *Manager) remove(name string) {
 	m.endpoints.Store(&next)
 }
 
-// replace swaps the whole set for cfgs, skipping and reporting the ones that fail to compile.
-// Callers hold writeMu.
+// replace swaps the whole set for cfgs, reporting the ones that fail to compile: each keeps the
+// endpoint built before when one is live, and is left out otherwise. Callers hold writeMu.
 func (m *Manager) replace(cfgs []*schemas.RelayConfig) error {
+	live := *m.endpoints.Load()
 	next := make(map[string]*endpoint, len(cfgs))
 	var skipped []string
 	for _, cfg := range cfgs {
@@ -174,6 +175,9 @@ func (m *Manager) replace(cfgs []*schemas.RelayConfig) error {
 		e, err := m.compile(cfg)
 		if err != nil {
 			skipped = append(skipped, fmt.Sprintf("%s: %v", cfg.Name, err))
+			if previous, ok := live[cfg.Name]; ok {
+				next[cfg.Name] = previous
+			}
 			continue
 		}
 		next[cfg.Name] = e
@@ -187,8 +191,9 @@ func (m *Manager) replace(cfgs []*schemas.RelayConfig) error {
 
 // Reload rebuilds every endpoint from the relays the account serves, replacing the whole set. It
 // runs when the manager is built and after the global proxy changes, since an endpoint without its
-// own proxy resolved the inherited one when it was built. A relay that does not compile is skipped
-// and reported, and one the account lists but no longer serves is left out; the rest go live.
+// own proxy resolved the inherited one when it was built. A relay that does not compile is reported
+// and keeps the endpoint built before, if any; one the account lists but no longer serves is left
+// out; the rest go live.
 func (m *Manager) Reload() error {
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()

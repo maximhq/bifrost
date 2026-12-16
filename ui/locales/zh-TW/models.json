@@ -789,6 +789,8 @@
 			"sessionRouting": "工作階段路由",
 			"sessionRoutingHelp": "將每個請求的 prompt_cache_key 作為 session_id 傳給 Gemini 模型。Vertex 會將具有相同工作階段 ID 的請求路由至同一個副本，以重用其隱式快取。只有在 Google 已為此金鑰所屬專案啟用工作階段路由時才開啟。",
 			"cloudflareAccountIdHelp": "執行 Workers AI 的 Cloudflare 帳戶。",
+			"coreweaveForgeProject": "專案",
+			"coreweaveForgeProjectHelp": "<team>/<project> 格式的 CoreWeave 計費專案（作為 OpenAI-Project 標頭傳送）。留空則計費至預設團隊的 \"inference\" 專案。",
 			"oauthTab": "OAuth（簽發的權杖）",
 			"oauthHelp": "Bifrost 會向權杖端點要求存取權杖，以 bearer 權杖形式傳送，依憑證快取，並在到期前更新。適用於簽發短效權杖而非固定金鑰的上游服務。",
 			"oauthGrantType": "授權類型",
@@ -2447,6 +2449,10 @@
 			"noDescription": "無描述",
 			"migrated": "已遷移",
 			"migratedHint": "在升級至 v3.0 時由您的路由規則建立。",
+			"migrationNotice": {
+				"title": "您的路由規則已移轉至路由器",
+				"description": "路由規則現在是條件路由器。帶有複雜度層級條件的路由規則現在是分類器路由器。每個移轉的路由器都保留其規則的優先順序。"
+			},
 			"deleted": "路由器已刪除",
 			"deleteTitle": "刪除 {{name}}？",
 			"deleteDescription": "路由器將停止接手請求，並連同其模型和路由一併刪除。此動作無法復原。",
@@ -2526,16 +2532,14 @@
 					"scopeEntity": "{{scope}}：{{name}}"
 				},
 				"status": {
-					"offTitle": "此路由器已關閉",
-					"offDetail": "開啟後，它將開始處理與其路由相符的請求。",
-					"onTitle": "此路由器已開啟",
+					"offTitle": "此路由器已停用",
+					"offDetail": "停用期間不處理任何請求。",
+					"onTitle": "此路由器已啟用",
 					"noTrafficTitle": "沒有流量路由到這裡",
 					"noTrafficDetail": "此時間範圍內沒有請求與此路由器的路由相符。",
 					"servingTitle": "正在接手請求",
 					"servingDetail": "與其路由相符的請求會被分類，並傳送到對應層級的模型。",
-					"conditionalServingDetail": "與其路由相符的請求會依權重傳送到其目標。",
-					"viewRequests": "檢視請求",
-					"turnOn": "開啟"
+					"conditionalServingDetail": "與其路由相符的請求會依權重傳送到其目標。"
 				}
 			},
 			"models": {
