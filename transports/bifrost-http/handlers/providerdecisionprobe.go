@@ -70,7 +70,7 @@ type DecisionProbeError struct {
 // probeDecision handles POST /api/providers/{provider}/decisions/probe. It
 // sends one fixed decision request to exactly the given provider and model so
 // an operator can check a route before relying on it. The request skips the
-// plugin pipeline (routing rules, governance, caching, request logs; the HTTP
+// plugin pipeline (routers, governance, caching, request logs; the HTTP
 // access log still records the call) and carries no fallbacks, so the answer,
 // or the error, comes from that route alone.
 func (h *ProviderHandler) probeDecision(ctx *fasthttp.RequestCtx) {

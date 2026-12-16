@@ -603,8 +603,8 @@ func PrepareContextForInternalRequest(ctx *schemas.BifrostContext) {
 // PrepareContextForSingleAttemptInternalRequest is PrepareContextForInternalRequest
 // for an internal request that must reach the provider exactly once, such as a
 // route probe: it also sets BifrostContextKeyDisableRetries (a reserved core
-// key), so no retry, key rotation, or encrypted-reasoning retry replaces the
-// first upstream answer.
+// key), so no retry, key rotation, recovery re-send or transport resend on a
+// reused connection replaces the first upstream answer.
 func PrepareContextForSingleAttemptInternalRequest(ctx *schemas.BifrostContext) {
 	PrepareContextForInternalRequest(ctx)
 	ctx.SetValue(schemas.BifrostContextKeyDisableRetries, true)
