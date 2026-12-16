@@ -584,6 +584,8 @@ function vllmServedNamesScenario() {
       events(null, script(name))));
   };
   const assertNames = (tag, path, field, expected, unfiltered = false) => {
+    const inventory = field === "data";
+    const values = inventory ? expected.map((name) => `vllm/${name}`) : [...expected];
     const query = [{ key: "provider", value: "vllm" }, { key: "limit", value: "1000" }];
     if (unfiltered) query.push({ key: "unfiltered", value: "true" });
     add(tag, "GET", path, null, (name) => [
@@ -593,8 +595,8 @@ function vllmServedNamesScenario() {
       ...pollTest(name, [
         `var rows = pm.response.json().${field};`,
         "if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-        "var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
-        `var expected = ${JSON.stringify([...expected].sort())};`,
+        `var names = rows.map(function (m) { return m.${inventory ? "id" : "name"}; }).sort();`,
+        `var expected = ${JSON.stringify(values.sort())};`,
         "if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
       ], cleanupName),
       "}",
@@ -659,6 +661,8 @@ function vllmServedNamesScenario() {
   });
   add("allow-only-key-aliases", "PUT", keyPath, aliasKey,
     (name) => mutationTest(name, [200], cleanupName));
+  route("route-exact-alias", "exact-b", resolved);
+  route("route-case-insensitive-alias", "case-b", resolved);
   // The catalog preserves both the alias spelling and the explicit allowlist spelling.
   const allowedAliases = ["exact-b", "Case-B", "case-b", "regex-b"];
   assertNames("key-aliases-in-catalog", ["api", "models"], "models", allowedAliases);
@@ -670,19 +674,19 @@ function vllmServedNamesScenario() {
   route("reject-blacklisted-name-while-enabled", "blocked-b", unresolved);
   add("disable-key", "PUT", keyPath, { ...aliasKey, enabled: false },
     (name) => mutationTest(name, [200], cleanupName));
+  route("reject-bare-alias-while-disabled", "regex-b", unresolved);
   assertNames("disabled-key-in-catalog", ["api", "models"], "models", []);
   assertNames("disabled-key-in-details", ["api", "models", "details"], "models", []);
-  route("reject-bare-alias-while-disabled", "regex-b", unresolved);
   add("reenable-key", "PUT", keyPath, { ...aliasKey, enabled: true },
     (name) => mutationTest(name, [200], cleanupName));
+  route("route-bare-alias", "regex-b", resolved);
   assertNames("reenabled-key-in-catalog", ["api", "models"], "models", allowedAliases);
   assertNames("reenabled-key-in-details", ["api", "models", "details"], "models", allowedAliases);
-  route("route-bare-alias", "regex-b", resolved);
   add("delete-key", "DELETE", keyPath, null,
     (name) => mutationTest(name, [200, 204], cleanupName));
+  route("reject-bare-alias-after-delete", "regex-b", unresolved);
   assertNames("deleted-key-in-catalog", ["api", "models"], "models", []);
   assertNames("deleted-key-in-details", ["api", "models", "details"], "models", []);
-  route("reject-bare-alias-after-delete", "regex-b", unresolved);
 
   const sharedAlias = "shared-vllm";
   // Each key permits its own served name. A sibling's served name appearing

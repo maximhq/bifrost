@@ -12277,7 +12277,7 @@
                   "function assertNow() {",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var names = rows.map(function (m) { return m.name; }).sort();",
                   "  var expected = [\"alias-a\"];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
@@ -12350,7 +12350,7 @@
                   "function assertNow() {",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var names = rows.map(function (m) { return m.name; }).sort();",
                   "  var expected = [\"alias-a\"];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
@@ -12424,8 +12424,8 @@
                   "function assertNow() {",
                   "  var rows = pm.response.json().data;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
-                  "  var expected = [\"alias-a\"];",
+                  "  var names = rows.map(function (m) { return m.id; }).sort();",
+                  "  var expected = [\"vllm/alias-a\"];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -12497,7 +12497,7 @@
                   "function assertNow() {",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var names = rows.map(function (m) { return m.name; }).sort();",
                   "  var expected = [\"alias-a\",\"alias-b\"];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
@@ -12574,7 +12574,7 @@
                   "function assertNow() {",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var names = rows.map(function (m) { return m.name; }).sort();",
                   "  var expected = [\"alias-a\",\"alias-b\"];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
@@ -12800,8 +12800,8 @@
                   "function assertNow() {",
                   "  var rows = pm.response.json().data;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
-                  "  var expected = [\"alias-b\"];",
+                  "  var names = rows.map(function (m) { return m.id; }).sort();",
+                  "  var expected = [\"vllm/alias-b\"];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -12873,7 +12873,7 @@
                   "function assertNow() {",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var names = rows.map(function (m) { return m.name; }).sort();",
                   "  var expected = [\"alias-b\"];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
@@ -12946,7 +12946,7 @@
                   "function assertNow() {",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var names = rows.map(function (m) { return m.name; }).sort();",
                   "  var expected = [\"alias-b\"];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
@@ -13043,6 +13043,114 @@
           }
         },
         {
+          "id": "catwiring-vllm-served-names-route-exact-alias",
+          "name": "route-exact-alias [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('inference status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!body.choices || body.choices.length === 0) { throw new Error('inference returned no choices'); }",
+                  "  var expectedModel = \"alias-b\";",
+                  "  if (body.model !== expectedModel) { throw new Error('expected response.model ' + expectedModel + ', got ' + body.model); }",
+                  "  var routing = (body.extra_fields || {}).routing_info || {};",
+                  "  var expectedKey = pm.variables.replaceIn(\"catwiring-mc-vllm-served-names-k1-{{run_id}}\");",
+                  "  if (routing.provider !== 'vllm' || routing.key !== expectedKey) { throw new Error('expected vllm key ' + expectedKey + ', got ' + JSON.stringify(routing)); }",
+                  "  if ((routing.resolved_key_alias || {}).model_id !== expectedModel) { throw new Error('expected resolved model ' + expectedModel + ', got ' + JSON.stringify(routing)); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"route-exact-alias [vllm-served-names]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"exact-b\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
+          "id": "catwiring-vllm-served-names-route-case-insensitive-alias",
+          "name": "route-case-insensitive-alias [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('inference status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!body.choices || body.choices.length === 0) { throw new Error('inference returned no choices'); }",
+                  "  var expectedModel = \"alias-b\";",
+                  "  if (body.model !== expectedModel) { throw new Error('expected response.model ' + expectedModel + ', got ' + body.model); }",
+                  "  var routing = (body.extra_fields || {}).routing_info || {};",
+                  "  var expectedKey = pm.variables.replaceIn(\"catwiring-mc-vllm-served-names-k1-{{run_id}}\");",
+                  "  if (routing.provider !== 'vllm' || routing.key !== expectedKey) { throw new Error('expected vllm key ' + expectedKey + ', got ' + JSON.stringify(routing)); }",
+                  "  if ((routing.resolved_key_alias || {}).model_id !== expectedModel) { throw new Error('expected resolved model ' + expectedModel + ', got ' + JSON.stringify(routing)); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"route-case-insensitive-alias [vllm-served-names]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"case-b\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
           "id": "catwiring-vllm-served-names-key-aliases-in-catalog",
           "name": "key-aliases-in-catalog [vllm-served-names]",
           "event": [
@@ -13066,7 +13174,7 @@
                   "function assertNow() {",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var names = rows.map(function (m) { return m.name; }).sort();",
                   "  var expected = [\"Case-B\",\"case-b\",\"exact-b\",\"regex-b\"];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
@@ -13139,7 +13247,7 @@
                   "function assertNow() {",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var names = rows.map(function (m) { return m.name; }).sort();",
                   "  var expected = [\"Case-B\",\"case-b\",\"exact-b\",\"regex-b\"];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
@@ -13388,6 +13496,55 @@
           }
         },
         {
+          "id": "catwiring-vllm-served-names-reject-bare-alias-while-disabled",
+          "name": "reject-bare-alias-while-disabled [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected HTTP 400, got ' + pm.response.code + ': ' + pm.response.text()); }",
+                  "  var error = pm.response.json().error || {};",
+                  "  if ('type' in error) { throw new Error('unexpected error.type: ' + pm.response.text()); }",
+                  "  if (error.message !== 'could not auto resolve a provider for the request, please specify a provider explicitly') { throw new Error('unexpected refusal: ' + pm.response.text()); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"reject-bare-alias-while-disabled [vllm-served-names]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"regex-b\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
           "id": "catwiring-vllm-served-names-disabled-key-in-catalog",
           "name": "disabled-key-in-catalog [vllm-served-names]",
           "event": [
@@ -13411,7 +13568,7 @@
                   "function assertNow() {",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var names = rows.map(function (m) { return m.name; }).sort();",
                   "  var expected = [];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
@@ -13484,7 +13641,7 @@
                   "function assertNow() {",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var names = rows.map(function (m) { return m.name; }).sort();",
                   "  var expected = [];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
@@ -13535,55 +13692,6 @@
           }
         },
         {
-          "id": "catwiring-vllm-served-names-reject-bare-alias-while-disabled",
-          "name": "reject-bare-alias-while-disabled [vllm-served-names]",
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
-                  "function assertNow() {",
-                  "  if (pm.response.code !== 400) { throw new Error('expected HTTP 400, got ' + pm.response.code + ': ' + pm.response.text()); }",
-                  "  var error = pm.response.json().error || {};",
-                  "  if ('type' in error) { throw new Error('unexpected error.type: ' + pm.response.text()); }",
-                  "  if (error.message !== 'could not auto resolve a provider for the request, please specify a provider explicitly') { throw new Error('unexpected refusal: ' + pm.response.text()); }",
-                  "}",
-                  "var ok = true, errMsg = '';",
-                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "pm.test(\"reject-bare-alias-while-disabled [vllm-served-names]\", function () { if (!ok) { throw new Error(errMsg); } });",
-                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "url": {
-              "raw": "{{base_url}}/v1/chat/completions",
-              "host": [
-                "{{base_url}}"
-              ],
-              "path": [
-                "v1",
-                "chat",
-                "completions"
-              ]
-            },
-            "body": {
-              "mode": "raw",
-              "raw": "{\"model\":\"regex-b\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":5}"
-            }
-          }
-        },
-        {
           "id": "catwiring-vllm-served-names-reenable-key",
           "name": "reenable-key [vllm-served-names]",
           "event": [
@@ -13630,6 +13738,60 @@
           }
         },
         {
+          "id": "catwiring-vllm-served-names-route-bare-alias",
+          "name": "route-bare-alias [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('inference status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!body.choices || body.choices.length === 0) { throw new Error('inference returned no choices'); }",
+                  "  var expectedModel = \"alias-b\";",
+                  "  if (body.model !== expectedModel) { throw new Error('expected response.model ' + expectedModel + ', got ' + body.model); }",
+                  "  var routing = (body.extra_fields || {}).routing_info || {};",
+                  "  var expectedKey = pm.variables.replaceIn(\"catwiring-mc-vllm-served-names-k1-{{run_id}}\");",
+                  "  if (routing.provider !== 'vllm' || routing.key !== expectedKey) { throw new Error('expected vllm key ' + expectedKey + ', got ' + JSON.stringify(routing)); }",
+                  "  if ((routing.resolved_key_alias || {}).model_id !== expectedModel) { throw new Error('expected resolved model ' + expectedModel + ', got ' + JSON.stringify(routing)); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"route-bare-alias [vllm-served-names]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"regex-b\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
           "id": "catwiring-vllm-served-names-reenabled-key-in-catalog",
           "name": "reenabled-key-in-catalog [vllm-served-names]",
           "event": [
@@ -13653,7 +13815,7 @@
                   "function assertNow() {",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var names = rows.map(function (m) { return m.name; }).sort();",
                   "  var expected = [\"Case-B\",\"case-b\",\"exact-b\",\"regex-b\"];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
@@ -13726,7 +13888,7 @@
                   "function assertNow() {",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var names = rows.map(function (m) { return m.name; }).sort();",
                   "  var expected = [\"Case-B\",\"case-b\",\"exact-b\",\"regex-b\"];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
@@ -13777,60 +13939,6 @@
           }
         },
         {
-          "id": "catwiring-vllm-served-names-route-bare-alias",
-          "name": "route-bare-alias [vllm-served-names]",
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
-                  "function assertNow() {",
-                  "  if (pm.response.code !== 200) { throw new Error('inference status ' + pm.response.code + ' body ' + pm.response.text()); }",
-                  "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('inference returned no choices'); }",
-                  "  var expectedModel = \"alias-b\";",
-                  "  if (body.model !== expectedModel) { throw new Error('expected response.model ' + expectedModel + ', got ' + body.model); }",
-                  "  var routing = (body.extra_fields || {}).routing_info || {};",
-                  "  var expectedKey = pm.variables.replaceIn(\"catwiring-mc-vllm-served-names-k1-{{run_id}}\");",
-                  "  if (routing.provider !== 'vllm' || routing.key !== expectedKey) { throw new Error('expected vllm key ' + expectedKey + ', got ' + JSON.stringify(routing)); }",
-                  "  if ((routing.resolved_key_alias || {}).model_id !== expectedModel) { throw new Error('expected resolved model ' + expectedModel + ', got ' + JSON.stringify(routing)); }",
-                  "}",
-                  "var ok = true, errMsg = '';",
-                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "pm.test(\"route-bare-alias [vllm-served-names]\", function () { if (!ok) { throw new Error(errMsg); } });",
-                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "url": {
-              "raw": "{{base_url}}/v1/chat/completions",
-              "host": [
-                "{{base_url}}"
-              ],
-              "path": [
-                "v1",
-                "chat",
-                "completions"
-              ]
-            },
-            "body": {
-              "mode": "raw",
-              "raw": "{\"model\":\"regex-b\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":5}"
-            }
-          }
-        },
-        {
           "id": "catwiring-vllm-served-names-delete-key",
           "name": "delete-key [vllm-served-names]",
           "event": [
@@ -13868,6 +13976,55 @@
           }
         },
         {
+          "id": "catwiring-vllm-served-names-reject-bare-alias-after-delete",
+          "name": "reject-bare-alias-after-delete [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected HTTP 400, got ' + pm.response.code + ': ' + pm.response.text()); }",
+                  "  var error = pm.response.json().error || {};",
+                  "  if ('type' in error) { throw new Error('unexpected error.type: ' + pm.response.text()); }",
+                  "  if (error.message !== 'could not auto resolve a provider for the request, please specify a provider explicitly') { throw new Error('unexpected refusal: ' + pm.response.text()); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"reject-bare-alias-after-delete [vllm-served-names]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"regex-b\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
           "id": "catwiring-vllm-served-names-deleted-key-in-catalog",
           "name": "deleted-key-in-catalog [vllm-served-names]",
           "event": [
@@ -13891,7 +14048,7 @@
                   "function assertNow() {",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var names = rows.map(function (m) { return m.name; }).sort();",
                   "  var expected = [];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
@@ -13964,7 +14121,7 @@
                   "function assertNow() {",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var names = rows.map(function (m) { return m.name; }).sort();",
                   "  var expected = [];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
@@ -14011,55 +14168,6 @@
                   "value": "1000"
                 }
               ]
-            }
-          }
-        },
-        {
-          "id": "catwiring-vllm-served-names-reject-bare-alias-after-delete",
-          "name": "reject-bare-alias-after-delete [vllm-served-names]",
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
-                  "function assertNow() {",
-                  "  if (pm.response.code !== 400) { throw new Error('expected HTTP 400, got ' + pm.response.code + ': ' + pm.response.text()); }",
-                  "  var error = pm.response.json().error || {};",
-                  "  if ('type' in error) { throw new Error('unexpected error.type: ' + pm.response.text()); }",
-                  "  if (error.message !== 'could not auto resolve a provider for the request, please specify a provider explicitly') { throw new Error('unexpected refusal: ' + pm.response.text()); }",
-                  "}",
-                  "var ok = true, errMsg = '';",
-                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "pm.test(\"reject-bare-alias-after-delete [vllm-served-names]\", function () { if (!ok) { throw new Error(errMsg); } });",
-                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "url": {
-              "raw": "{{base_url}}/v1/chat/completions",
-              "host": [
-                "{{base_url}}"
-              ],
-              "path": [
-                "v1",
-                "chat",
-                "completions"
-              ]
-            },
-            "body": {
-              "mode": "raw",
-              "raw": "{\"model\":\"regex-b\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -14177,7 +14285,7 @@
                   "function assertNow() {",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var names = rows.map(function (m) { return m.name; }).sort();",
                   "  var expected = [\"only-a\",\"only-b\",\"shared-vllm\"];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
@@ -14250,7 +14358,7 @@
                   "function assertNow() {",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var names = rows.map(function (m) { return m.name; }).sort();",
                   "  var expected = [\"only-a\",\"only-b\",\"shared-vllm\"];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
@@ -14324,8 +14432,8 @@
                   "function assertNow() {",
                   "  var rows = pm.response.json().data;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
-                  "  var expected = [\"only-a\",\"only-b\",\"shared-vllm\"];",
+                  "  var names = rows.map(function (m) { return m.id; }).sort();",
+                  "  var expected = [\"vllm/only-a\",\"vllm/only-b\",\"vllm/shared-vllm\"];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -14703,7 +14811,7 @@
                   "function assertNow() {",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var names = rows.map(function (m) { return m.name; }).sort();",
                   "  var expected = [\"alias-a\",\"alias-b\"];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
@@ -14776,7 +14884,7 @@
                   "function assertNow() {",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var names = rows.map(function (m) { return m.name; }).sort();",
                   "  var expected = [\"alias-a\",\"alias-b\"];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
@@ -14896,7 +15004,7 @@
                   "function assertNow() {",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var names = rows.map(function (m) { return m.name; }).sort();",
                   "  var expected = [\"alias-b\"];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
@@ -14969,7 +15077,7 @@
                   "function assertNow() {",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var names = rows.map(function (m) { return m.name; }).sort();",
                   "  var expected = [\"alias-b\"];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
