@@ -48,12 +48,57 @@ fi
 # shellcheck source=./harness-gateway.sh
 source "$SCRIPT_DIR/harness-gateway.sh"
 
+VERTEX_ACCESS_TOKEN_START=""
+
+scrub_harness_artifacts() {
+  local scrubber="$REPO_ROOT/tests/e2e/api/runners/lib/scrub-secrets.mjs"
+  [ -f "$scrubber" ] || return 0
+  command -v node >/dev/null 2>&1 || return 0
+
+  # Include any cached Vertex access token minted by gcloud during the run so
+  # direct-provider parity requests are scrubbed alongside static env secrets.
+  local vertex_token_now=""
+  if command -v gcloud >/dev/null 2>&1; then
+    vertex_token_now="$(gcloud auth print-access-token 2>/dev/null || true)"
+  fi
+
+  local targets=()
+  local p
+  for p in \
+    "$REPO_ROOT"/tmp/newman-report*.json \
+    "$REPO_ROOT"/tmp/newman-cli*.log \
+    "$REPO_ROOT/tmp/provider-harness-report.html" \
+    "$REPO_ROOT/tmp/harness-failures.md" \
+    "$REPO_ROOT/tmp/harness-token-parity.md" \
+    "$REPO_ROOT/tmp/stream-cancel-report.json" \
+    "$REPO_ROOT/tmp/bifrost-dev.log" \
+    "$REPO_ROOT/tmp/harness-attempts"; do
+    if [ -e "$p" ]; then
+      targets+=("$p")
+    fi
+  done
+
+  if [ "${#targets[@]}" -eq 0 ]; then
+    return 0
+  fi
+
+  echo "🧹 Scrubbing secrets from provider harness artifacts..."
+  if ! VERTEX_ACCESS_TOKEN_START="${VERTEX_ACCESS_TOKEN_START:-}" \
+       VERTEX_ACCESS_TOKEN_END="$vertex_token_now" \
+       node "$scrubber" "${targets[@]}"; then
+    echo "⚠️  Secret scrubbing failed" >&2
+  fi
+}
+
 cleanup() {
   local exit_code=$?
   harness_stop_gateway
-  # The service-account key is the only secret written to disk; never leave it
-  # behind for the artifact-upload step to pick up.
+  # The service-account key is written to disk only for gcloud auth; never leave
+  # it behind for the artifact-upload step to pick up.
   rm -f "$GCLOUD_KEY_FILE"
+  # Scrub all uploaded harness artifacts after every rerun, report render, and
+  # gateway shutdown has finished, whether the harness passed or failed.
+  scrub_harness_artifacts
   exit $exit_code
 }
 trap cleanup EXIT
@@ -74,6 +119,7 @@ if [ -n "${VERTEX_CREDENTIALS:-}" ] && command -v gcloud >/dev/null 2>&1; then
   printf '%s' "$VERTEX_CREDENTIALS" > "$GCLOUD_KEY_FILE"
   if gcloud auth activate-service-account --key-file="$GCLOUD_KEY_FILE" --quiet; then
     echo "✅ gcloud authenticated"
+    VERTEX_ACCESS_TOKEN_START="$(gcloud auth print-access-token 2>/dev/null || true)"
   else
     echo "⚠️  gcloud auth failed - Vertex direct-provider parity cells will 401"
   fi
