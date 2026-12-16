@@ -1,6 +1,64 @@
 import { expect, test } from '../../core/fixtures/base.fixture'
 import { ObservabilityState } from './pages/observability.page'
 
+test('preserves omitted and explicit OTLP timeouts and clears explicit values', async ({ observabilityPage }) => {
+  const { page } = observabilityPage
+  const profile = {
+    protocol: 'http',
+    traces_enabled: false,
+    metrics_enabled: true,
+    metrics_endpoint: 'http://127.0.0.1:4318/v1/metrics',
+  }
+  const plugin = {
+    name: 'otel',
+    enabled: true,
+    isCustom: false,
+    path: '',
+    config: {
+      profiles: [
+        { ...profile, service_name: 'default timeout' },
+        { ...profile, service_name: 'explicit timeout', export_timeout: 17 },
+      ],
+    },
+  }
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: { plugins: [plugin] } }))
+  await page.route('**/api/plugins/otel', (route) => {
+    if (route.request().method() !== 'PUT') return route.fulfill({ json: plugin })
+    const data = route.request().postDataJSON() as Pick<typeof plugin, 'config' | 'enabled'>
+    return route.fulfill({ json: { plugin: { ...plugin, ...data } } })
+  })
+
+  await observabilityPage.goto()
+  await observabilityPage.selectConnector('otel')
+  await observabilityPage.expandOtelProfile(0)
+  await observabilityPage.expandOtelProfile(1)
+  const omitted = page.getByTestId('otel-profile-0-export-timeout')
+  const explicit = page.getByTestId('otel-profile-1-export-timeout')
+  await expect(omitted).toHaveValue('')
+  await expect(explicit).toHaveValue('17')
+
+  const saveButton = page.getByRole('button', { name: 'Save OTEL Configuration' })
+  const save = async () => {
+    const [response] = await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith('/api/plugins/otel') && response.request().method() === 'PUT'),
+      saveButton.click(),
+    ])
+    expect(response.ok()).toBe(true)
+    await expect(saveButton).toBeDisabled()
+    return (response.request().postDataJSON() as Pick<typeof plugin, 'config'>).config.profiles
+  }
+
+  await observabilityPage.getConnectorToggle('otel').click()
+  const untouched = await save()
+  expect(untouched[0]).not.toHaveProperty('export_timeout')
+  expect(untouched[1]).toHaveProperty('export_timeout', 17)
+
+  await explicit.clear()
+  const cleared = await save()
+  expect(cleared[0]).not.toHaveProperty('export_timeout')
+  expect(cleared[1]).not.toHaveProperty('export_timeout')
+})
+
 test.describe('Observability', () => {
   let originalState: ObservabilityState
 
