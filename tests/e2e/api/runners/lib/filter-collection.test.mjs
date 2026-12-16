@@ -50,7 +50,7 @@ try {
   execFileSync("node", [AUGMENT, "--source", SOURCE, "--out", augmented], { stdio: "pipe" });
   machgenRows = rowNames(JSON.parse(readFileSync(augmented, "utf8"))).filter((n) => n.includes("MachGen Provider Coverage"));
   coreweaveRows = rowNames(JSON.parse(readFileSync(augmented, "utf8"))).filter((n) => n.includes("CoreWeave Forge provider"));
-  for (const provider of ["machgen", "minimax", "replicate", "runware", "gemini", "openai", "coreweave_forge"]) {
+  for (const provider of ["machgen", "minimax", "replicate", "runware", "gemini", "openai", "coreweave_forge", "mistral"]) {
     const out = join(scratch, `${provider}.json`);
     execFileSync("node", [FILTER, "--source", augmented, "--out", out, "--provider", provider], { stdio: "pipe" });
     partitions[provider] = rowNames(JSON.parse(readFileSync(out, "utf8")));
@@ -85,6 +85,14 @@ test("the coreweave_forge partition selects every CoreWeave Forge row", () => {
   assert.ok(coreweaveRows.length > 0, "no rows found in the CoreWeave Forge provider folder");
   const missing = coreweaveRows.filter((n) => !partitions.coreweave_forge.includes(n));
   assert.deepEqual(missing, [], "CoreWeave Forge rows dropped from the coreweave_forge partition");
+});
+
+// A Mistral row on the OpenAI drop-in route (/openai/v1/audio/speech with a "mistral/" model) calls Mistral,
+// but its URL carries the openai keywords. An openai run must leave it to the mistral partition.
+test("a Mistral row on the OpenAI drop-in route is Mistral's", () => {
+  const rows = (provider) => partitions[provider].filter((n) => n.includes("mistral/voxtral-mini-tts-latest OpenAI drop-in"));
+  assert.deepEqual(rows("openai"), [], "the Mistral speech row on /openai/v1/audio/speech is claimed by the openai partition");
+  assert.equal(rows("mistral").length, 1, "the Mistral speech row on /openai/v1/audio/speech is in the mistral partition");
 });
 
 test("CoreWeave Forge rows stay out of the openai partition their model ids name", () => {

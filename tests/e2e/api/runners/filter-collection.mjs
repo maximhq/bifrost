@@ -406,6 +406,9 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
     buildHaystack({ ...item, request: { ...item.request, body: undefined } }, ancestorNames).includes("soniox");
   if (provider === "soniox") return isSoniox;
   if (isSoniox) return false;
+  // A Mistral row on an OpenAI drop-in route (/openai/v1/audio/speech with a "mistral/" model) calls Mistral, but its
+  // URL carries the openai keywords. Keep it out of the openai partition; it still matches mistral through its model.
+  if (provider === "openai" && /"model"\s*:\s*"mistral\//.test(item.request?.body?.raw || "")) return false;
   // Hugging Face's router reaches Baseten-hosted models ("huggingface/baseten/..."), so those rows
   // contain "baseten" too. They call Hugging Face with a Hugging Face token, never the baseten
   // provider, so keep them out of the baseten partition. A Hugging Face row is known by what it
