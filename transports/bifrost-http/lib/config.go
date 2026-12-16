@@ -6960,6 +6960,8 @@ func ResolveFrameworkPricingConfig(
 	fileMCPLibrarySyncSeconds := (*int64)(nil)
 	fileLiveModelsSyncSeconds := (*int64)(nil)
 	fileOpenAPIURL := (*string)(nil)
+	fileAAKey := (*schemas.SecretVar)(nil)
+	fileScoresSyncSeconds := (*int64)(nil)
 	skipURLBackfill := false // prevent DB backfill of unresolved env references
 	skipModelParamsURLBackfill := false
 	skipMCPLibraryURLBackfill := false
@@ -7093,6 +7095,26 @@ func ResolveFrameworkPricingConfig(
 				fileLiveModelsSyncSeconds = &val
 			}
 		}
+		if key := fileConfig.Pricing.ArtificialAnalysisAPIKey; key != nil && key.IsSet() {
+			fileAAKey = key
+		}
+		if fileConfig.Pricing.CapabilityScoresSyncInterval != nil {
+			val := *fileConfig.Pricing.CapabilityScoresSyncInterval
+			switch {
+			case val <= 0:
+				logger.Warn("capability_scores_sync_interval in config.json is invalid (%d seconds), ignoring — using default", val)
+			case val < modelcatalog.MinimumCapabilityScoresSyncIntervalSec:
+				clamped := modelcatalog.MinimumCapabilityScoresSyncIntervalSec
+				logger.Warn("capability_scores_sync_interval in config.json is below minimum (%d seconds), clamping to %d seconds", val, clamped)
+				fileScoresSyncSeconds = &clamped
+			case val > modelcatalog.MaximumCapabilityScoresSyncIntervalSec:
+				clamped := modelcatalog.MaximumCapabilityScoresSyncIntervalSec
+				logger.Warn("capability_scores_sync_interval in config.json is above maximum (%d seconds), clamping to %d seconds", val, clamped)
+				fileScoresSyncSeconds = &clamped
+			default:
+				fileScoresSyncSeconds = &val
+			}
+		}
 	}
 
 	// --- Phase 2: apply file config over defaults ---
@@ -7107,6 +7129,10 @@ func ResolveFrameworkPricingConfig(
 	resolvedMCPLibrarySyncInterval := &defaultMCPLibrarySyncSeconds
 	resolvedLiveModelsSyncInterval := &defaultLiveModelsSyncSeconds
 	resolvedOpenAPIURL := nonEmptyOpenAPIURL(fileOpenAPIURL)
+	// The capability scores key and interval have no default to backfill: unset
+	// is the feature off and the catalog default cadence.
+	resolvedAAKey := fileAAKey
+	resolvedScoresSyncSeconds := fileScoresSyncSeconds
 
 	if filePricingURL != nil {
 		resolvedPricingURL = filePricingURL
@@ -7147,7 +7173,7 @@ func ResolveFrameworkPricingConfig(
 	fileHasHashableMCPConfig := (fileMCPLibraryURL != nil && !skipMCPLibraryURLBackfill) || fileMCPLibrarySyncSeconds != nil
 	// Folded into the same predicate so a config.json edit that touches only
 	// live_models_sync_interval still registers as a file change.
-	fileHasHashableOptionalConfig := fileHasHashableMCPConfig || fileLiveModelsSyncSeconds != nil || fileOpenAPIURL != nil
+	fileHasHashableOptionalConfig := fileHasHashableMCPConfig || fileLiveModelsSyncSeconds != nil || fileOpenAPIURL != nil || fileAAKey != nil || fileScoresSyncSeconds != nil
 	if fileConfig != nil && fileConfig.Pricing != nil && !skipURLBackfill && (filePricingURL != nil || (fileModelParametersURL != nil && !skipModelParamsURLBackfill) || fileSyncSeconds != nil || fileHasHashableOptionalConfig) {
 		var h string
 		var err error
@@ -7161,6 +7187,10 @@ func ResolveFrameworkPricingConfig(
 				MCPLibrarySyncInterval: fileMCPLibrarySyncSeconds,
 				LiveModelsSyncInterval: fileLiveModelsSyncSeconds,
 				OpenAPIURL:             fileOpenAPIURL,
+				// Hashed as written (the env or vault reference, or the value), so a
+				// rotated env value is not a config.json change.
+				ArtificialAnalysisAPIKey:     secretVarHashInput(fileAAKey),
+				CapabilityScoresSyncInterval: fileScoresSyncSeconds,
 			})
 		} else {
 			h, err = configstore.GenerateFrameworkConfigHash(filePricingURL, fileModelParametersURL, fileSyncSeconds)
@@ -7326,6 +7356,21 @@ func ResolveFrameworkPricingConfig(
 			resolvedOpenAPIURL = nonEmptyOpenAPIURL(fileOpenAPIURL)
 			needsDBUpdate = true
 		}
+
+		// Capability scores: the stored key and interval win while the file is
+		// unchanged; a changed file that sets one wins and is saved.
+		resolvedAAKey = dbConfig.ArtificialAnalysisAPIKey
+		if fileChanged && fileAAKey != nil {
+			logger.Info("artificial_analysis_api_key from config.json overrides DB (file hash changed) — updating DB")
+			resolvedAAKey = fileAAKey
+			needsDBUpdate = true
+		}
+		resolvedScoresSyncSeconds = dbConfig.CapabilityScoresSyncInterval
+		if fileChanged && fileScoresSyncSeconds != nil {
+			logger.Info("capability_scores_sync_interval from config.json overrides DB (file hash changed) — updating DB")
+			resolvedScoresSyncSeconds = fileScoresSyncSeconds
+			needsDBUpdate = true
+		}
 	}
 
 	// --- Phase 4: nil guard ---
@@ -7372,6 +7417,9 @@ func ResolveFrameworkPricingConfig(
 		OpenAPIURL:             resolvedOpenAPIURL,
 		ConfigHash:             persistedHash,
 
+		ArtificialAnalysisAPIKey:     resolvedAAKey,
+		CapabilityScoresSyncInterval: resolvedScoresSyncSeconds,
+
 		PricingURLPublicOnly:         pricingURLPublicOnly,
 		ModelParametersURLPublicOnly: modelParametersURLPublicOnly,
 		MCPLibraryURLPublicOnly:      mcpLibraryURLPublicOnly,
@@ -7384,10 +7432,22 @@ func ResolveFrameworkPricingConfig(
 		LiveModelsSyncInterval: resolvedLiveModelsSyncInterval,
 		OpenAPIURL:             resolvedOpenAPIURL,
 
+		ArtificialAnalysisAPIKey:     resolvedAAKey,
+		CapabilityScoresSyncInterval: resolvedScoresSyncSeconds,
+
 		PricingURLPublicOnly:         pricingURLPublicOnly,
 		ModelParametersURLPublicOnly: modelParametersURLPublicOnly,
 		MCPLibraryURLPublicOnly:      mcpLibraryURLPublicOnly,
 	}, needsDBUpdate
+}
+
+// secretVarHashInput is a secret as config.json writes it, nil when unset.
+func secretVarHashInput(v *schemas.SecretVar) *string {
+	if v == nil {
+		return nil
+	}
+	s := schemas.SecretVarAsString(v)
+	return &s
 }
 
 // nonEmptyOpenAPIURL is the stored form of an openapi_url: nil for the build's

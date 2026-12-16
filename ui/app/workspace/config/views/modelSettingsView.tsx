@@ -2,16 +2,20 @@ import PageTitle from "@/components/pageTitle";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { SecretVarInput } from "@/components/ui/secretVarInput";
 import { getErrorMessage, useForcePricingSyncMutation, useGetCoreConfigQuery, useUpdateCoreConfigMutation } from "@/lib/store";
 import {
+	DEFAULT_CAPABILITY_SCORES_SYNC_INTERVAL,
 	DEFAULT_LIVE_MODELS_SYNC_INTERVAL,
 	DefaultCoreConfig,
 	LIVE_MODELS_SYNC_DISABLED,
+	MIN_CAPABILITY_SCORES_SYNC_INTERVAL,
 	MIN_LIVE_MODELS_SYNC_INTERVAL,
 } from "@/lib/types/config";
+import { SecretVar } from "@/lib/types/schemas";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { useEffect, useMemo } from "react";
-import { useForm } from "react-hook-form";
+import { Controller, useForm } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
@@ -26,9 +30,23 @@ interface ModelSettingsFormData {
 	 * upstream. 0 means the background refresh is off.
 	 */
 	live_models_sync_interval_minutes: number;
+	/** Redacted as the server returns it; sent back unchanged, the server keeps the stored key. */
+	artificial_analysis_api_key: SecretVar;
+	capability_scores_sync_interval_hours: number;
 }
 
 const SECONDS_PER_MINUTE = 60;
+const SECONDS_PER_HOUR = 3600;
+const EMPTY_SECRET: SecretVar = { value: "", ref: "" };
+
+/** Server seconds to form hours for the capability scores interval, unrounded so a save keeps the stored seconds. */
+function toScoresHours(intervalSeconds: number | undefined): number {
+	return (intervalSeconds ?? DEFAULT_CAPABILITY_SCORES_SYNC_INTERVAL) / SECONDS_PER_HOUR;
+}
+
+function sameSecret(a: SecretVar | undefined, b: SecretVar | undefined): boolean {
+	return (a?.value ?? "") === (b?.value ?? "") && (a?.ref ?? "") === (b?.ref ?? "");
+}
 
 /** Server seconds to form minutes, falling back to the default when unset. */
 function toSyncMinutes(intervalSeconds: number | undefined): number {
@@ -47,6 +65,7 @@ export default function ModelSettingsView() {
 	const [forcePricingSync, { isLoading: isForceSyncing }] = useForcePricingSyncMutation();
 
 	const {
+		control,
 		register,
 		handleSubmit,
 		formState: { errors, isDirty },
@@ -59,6 +78,8 @@ export default function ModelSettingsView() {
 			model_parameters_url: "",
 			routing_chain_max_depth: DefaultCoreConfig.routing_chain_max_depth,
 			live_models_sync_interval_minutes: DEFAULT_LIVE_MODELS_SYNC_INTERVAL / SECONDS_PER_MINUTE,
+			artificial_analysis_api_key: EMPTY_SECRET,
+			capability_scores_sync_interval_hours: DEFAULT_CAPABILITY_SCORES_SYNC_INTERVAL / SECONDS_PER_HOUR,
 		},
 	});
 
@@ -72,12 +93,16 @@ export default function ModelSettingsView() {
 			model_parameters_url: frameworkConfig?.model_parameters_url || "",
 			routing_chain_max_depth: clientConfig?.routing_chain_max_depth ?? DefaultCoreConfig.routing_chain_max_depth,
 			live_models_sync_interval_minutes: toSyncMinutes(frameworkConfig?.live_models_sync_interval),
+			artificial_analysis_api_key: frameworkConfig?.artificial_analysis_api_key ?? EMPTY_SECRET,
+			capability_scores_sync_interval_hours: toScoresHours(frameworkConfig?.capability_scores_sync_interval),
 		});
 	}, [
 		frameworkConfig?.pricing_url,
 		frameworkConfig?.pricing_sync_interval,
 		frameworkConfig?.model_parameters_url,
 		frameworkConfig?.live_models_sync_interval,
+		frameworkConfig?.artificial_analysis_api_key,
+		frameworkConfig?.capability_scores_sync_interval,
 		clientConfig?.routing_chain_max_depth,
 		isDirty,
 		reset,
@@ -95,7 +120,9 @@ export default function ModelSettingsView() {
 			formValues.pricing_sync_interval_hours !== serverInterval ||
 			formValues.model_parameters_url !== serverModelParamsUrl ||
 			formValues.routing_chain_max_depth !== serverDepth ||
-			formValues.live_models_sync_interval_minutes !== serverLiveModelsMinutes
+			formValues.live_models_sync_interval_minutes !== serverLiveModelsMinutes ||
+			!sameSecret(formValues.artificial_analysis_api_key, frameworkConfig?.artificial_analysis_api_key) ||
+			formValues.capability_scores_sync_interval_hours !== toScoresHours(frameworkConfig?.capability_scores_sync_interval)
 		);
 	}, [bifrostConfig, frameworkConfig, clientConfig, formValues, isDirty]);
 
@@ -110,6 +137,8 @@ export default function ModelSettingsView() {
 					pricing_sync_interval: data.pricing_sync_interval_hours * 3600,
 					model_parameters_url: data.model_parameters_url,
 					live_models_sync_interval: data.live_models_sync_interval_minutes * SECONDS_PER_MINUTE,
+					artificial_analysis_api_key: data.artificial_analysis_api_key,
+					capability_scores_sync_interval: Math.round(data.capability_scores_sync_interval_hours * SECONDS_PER_HOUR),
 				},
 				client_config: {
 					...clientConfig!,
@@ -234,6 +263,50 @@ export default function ModelSettingsView() {
 						)}
 						{formValues.live_models_sync_interval_minutes === 0 && !errors.live_models_sync_interval_minutes && (
 							<p className="text-muted-foreground text-sm">{t("modelSettings.modelDiscoveryOffHelp")}</p>
+						)}
+					</div>
+
+					{/* Capability scores */}
+					<div className="space-y-2 rounded-sm border p-4">
+						<div className="space-y-0.5">
+							<Label htmlFor="artificial-analysis-api-key">{t("modelSettings.capabilityScoresKey")}</Label>
+							<p className="text-muted-foreground text-sm">{t("modelSettings.capabilityScoresKeyHelp")}</p>
+						</div>
+						<Controller
+							control={control}
+							name="artificial_analysis_api_key"
+							render={({ field }) => (
+								<SecretVarInput
+									id="artificial-analysis-api-key"
+									data-testid="artificial-analysis-api-key-input"
+									placeholder="env.ARTIFICIAL_ANALYSIS_API_KEY"
+									value={field.value}
+									onChange={field.onChange}
+								/>
+							)}
+						/>
+					</div>
+
+					<div className="space-y-2 rounded-sm border p-4">
+						<div className="space-y-0.5">
+							<Label htmlFor="capability-scores-sync-interval">{t("modelSettings.capabilityScoresInterval")}</Label>
+							<p className="text-muted-foreground text-sm">{t("modelSettings.capabilityScoresIntervalHelp")}</p>
+						</div>
+						<Input
+							id="capability-scores-sync-interval"
+							type="number"
+							step="any"
+							data-testid="capability-scores-sync-interval-input"
+							className={errors.capability_scores_sync_interval_hours ? "border-destructive" : ""}
+							{...register("capability_scores_sync_interval_hours", {
+								required: t("modelSettings.capabilityScoresIntervalRequired"),
+								min: { value: MIN_CAPABILITY_SCORES_SYNC_INTERVAL / SECONDS_PER_HOUR, message: t("modelSettings.pricingSyncMin") },
+								max: { value: 8760, message: t("modelSettings.pricingSyncMax") },
+								valueAsNumber: true,
+							})}
+						/>
+						{errors.capability_scores_sync_interval_hours && (
+							<p className="text-destructive text-sm">{errors.capability_scores_sync_interval_hours.message}</p>
 						)}
 					</div>
 

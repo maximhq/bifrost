@@ -62,6 +62,25 @@ Model:
       type: array
       items:
         type: string
+    benchmarks:
+      $ref: '#/ModelBenchmarks'
+
+ModelBenchmarks:
+  type: object
+  description: Independent capability scores from Artificial Analysis, present only when the gateway has an Artificial Analysis API key configured (framework config artificial_analysis_api_key) and the model has a score row. Scores are per model, on the publisher's own scale; an unmeasured index is omitted.
+  properties:
+    intelligence:
+      type: number
+      description: Artificial Analysis intelligence index
+    coding:
+      type: number
+      description: Artificial Analysis coding index
+    agentic:
+      type: number
+      description: Artificial Analysis agentic index
+    source:
+      type: string
+      description: Publisher of the scores (artificialanalysis.ai)
 
 Architecture:
   type: object

@@ -79,6 +79,7 @@
 - **Databricks Scoped OAuth Secrets** - Databricks service principals whose OAuth secret is limited to specific scopes work without configuration: Bifrost retries the token request with the scopes its routes need, and a scope 403 is reported as the provider's own message
 - **Virtual MCPs on Virtual Keys** - The virtual key details sheet lists the Virtual MCPs assigned to the key
 - **FIPS-Approved Key Derivation** - In FIPS 140-3 mode, the encryption data key is derived with PBKDF2-HMAC-SHA-256 and passwords are hashed with PBKDF2-HMAC-SHA-256. Standard builds keep writing the earlier formats, and both formats stay readable, so a rolling deploy is safe
+- **Capability Scores on List Models** - With an Artificial Analysis API key set in the framework settings (`framework.pricing.artificial_analysis_api_key`, the config API or Model Settings in the UI), `GET /v1/models` and `GET /v1/models/{model}` report each model's Artificial Analysis intelligence, coding and agentic indices under `benchmarks`, so clients can rank models without holding their own benchmark key. The model catalog's sync worker refreshes them on `capability_scores_sync_interval` (default 6 hours), and a list-models request never waits on it; without the key nothing is fetched and the field is absent (thanks [@Xytronix](https://github.com/Xytronix)!)
 
 ## 🐞 Fixed
 
@@ -174,6 +175,7 @@ This release adds columns to the `logs` table (`logs_add_model_routing_columns`)
 - **add_client_config_mcp_openapi_max_spec_mb_column** - Adds `mcp_openapi_max_spec_mb` to `config_client`. Reversible: rolls back by dropping the column.
 - **add_client_config_bifrost_url_and_bifrost_mcp_columns** - Adds the Bifrost URL and Bifrost MCP settings to `config_client`. Reversible: rolls back by dropping the columns.
 - **add_framework_config_openapi_url_column** - Adds the OpenAPI URL to the framework config. Reversible: rolls back by dropping the column.
+- **add_framework_config_capability_scores_columns** - Adds `artificial_analysis_api_key` and `capability_scores_sync_interval` (both nullable) and `encryption_status` (default `plain_text`) to `framework_configs`. Reversible: rolls back by dropping the three columns.
 - **add_warp_management_writes_column** - Adds `management_writes` to the Warp config. Reversible: without the column Warp offers reads only.
 - **add_client_config_entity_access_profile_mode_column** - Adds `entity_access_profile_mode` (default `union`) to `config_client`. Reversible: rolls back by dropping the column.
 - **add_budget_business_unit_id_column** - Adds a nullable `business_unit_id` owner column to `governance_budgets`. Reversible: rolls back by dropping the column.

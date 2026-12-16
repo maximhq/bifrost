@@ -69,6 +69,9 @@ func pricingSettings(rec *configstoreTables.TableFrameworkConfig) *modelcatalog.
 		LiveModelsSyncInterval: int64Or(rec.LiveModelsSyncInterval, int64(modelcatalog.DefaultLiveModelsSyncInterval.Seconds())),
 		OpenAPIURL:             nonEmptyOpenAPIURL(rec.OpenAPIURL),
 
+		ArtificialAnalysisAPIKey:     rec.ArtificialAnalysisAPIKey,
+		CapabilityScoresSyncInterval: rec.CapabilityScoresSyncInterval,
+
 		// A mark holds only while its URL comes from rec: the built-in default is never public-only.
 		PricingURLPublicOnly:         rec.PricingURLPublicOnly && isSet(rec.PricingURL),
 		ModelParametersURLPublicOnly: rec.ModelParametersURLPublicOnly && isSet(rec.ModelParametersURL),

@@ -1393,6 +1393,43 @@ def test_access_programs_contract():
     assert not problems, "access_programs contract drift:\n    " + "\n    ".join(problems)
 
 
+def test_capability_scores_sync_interval_accepts_integer_or_null():
+    """capability_scores_sync_interval is a pointer on the server: null means never set
+    (read) or keep the stored value (update). OpenAPI 3.1 has no `nullable`, so the type must
+    list "null"; `integer` with `nullable: true` would make a null value invalid. Checked in
+    the FrameworkConfig source and in GetConfigResponse and UpdateConfigRequest of both bundles,
+    with the 3600..31536000 bounds kept for integers."""
+    import jsonschema
+
+    accepted = [None, 3600, 21600, 31536000]
+    rejected = [3599, 31536001, "21600", 3600.5]
+
+    def problems_for(name, schema):
+        found = []
+        if "nullable" in schema:
+            found.append(f"{name} uses nullable, which OpenAPI 3.1 ignores; list null in type")
+        validator = jsonschema.Draft202012Validator(schema)
+        found += [f"{name} rejects {v!r}" for v in accepted if not validator.is_valid(v)]
+        found += [f"{name} accepts {v!r}" for v in rejected if validator.is_valid(v)]
+        return found
+
+    source = load(HERE / "schemas" / "management" / "config.yaml")
+    problems = problems_for(
+        "config.yaml FrameworkConfig",
+        ((source.get("FrameworkConfig") or {}).get("properties") or {}).get("capability_scores_sync_interval") or {},
+    )
+    for bundle_name in ("openapi.json", "openapi-oss.json"):
+        schemas = json.loads((HERE / bundle_name).read_text(encoding="utf-8"))["components"]["schemas"]
+        for owner in ("GetConfigResponse", "UpdateConfigRequest"):
+            framework = ((schemas.get(owner) or {}).get("properties") or {}).get("framework_config") or {}
+            interval = (framework.get("properties") or {}).get("capability_scores_sync_interval")
+            if interval is None:
+                problems.append(f"{bundle_name} {owner}.framework_config has no capability_scores_sync_interval")
+                continue
+            problems += problems_for(f"{bundle_name} {owner}", interval)
+    assert not problems, "capability_scores_sync_interval contract drift:\n    " + "\n    ".join(problems)
+
+
 def test_users_service_account_contract():
     """Creating a user requires an email unless is_service_account is true, which refuses one; the
     list filters by user_type, role_id, team_id and business_unit_id; a user carries is_service_account."""
@@ -1463,5 +1500,6 @@ check("clamped list endpoints document limit maximum 100 and default 25", test_c
 check("genai interactions input types match the decoder", test_genai_interactions_input_types_match_the_decoder)
 check("access_programs schema: cyber programs, forwarded unknown members, one component on every Responses body", test_access_programs_contract)
 check("users: email required unless is_service_account, list filters by user type, role, team and business unit", test_users_service_account_contract)
+check("capability_scores_sync_interval accepts integer or null within its bounds in source and both bundles", test_capability_scores_sync_interval_accepts_integer_or_null)
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(0 if failed == 0 else 1)

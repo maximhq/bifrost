@@ -3181,26 +3181,31 @@ func GeneratePluginHash(p tables.TablePlugin) (string, error) {
 
 // frameworkConfigHashPayload holds the config.json-sourced fields used for hashing.
 //
-// LiveModelsSyncInterval and OpenAPIURL carry omitempty deliberately: a nil pointer must
-// marshal to exactly the bytes this struct produced before the field existed,
-// so hashes already persisted in framework_configs stay valid and no upgraded
-// deployment sees a spurious "file changed" override on first boot.
+// LiveModelsSyncInterval, OpenAPIURL and the two capability scores fields carry omitempty
+// deliberately: a nil pointer must marshal to exactly the bytes this struct produced before
+// the field existed, so hashes already persisted in framework_configs stay valid and no
+// upgraded deployment sees a spurious "file changed" override on first boot. The same holds
+// for frameworkConfigHashPayloadWithMCP.
 type frameworkConfigHashPayload struct {
-	PricingURL             *string `json:"pricing_url"`
-	ModelParametersURL     *string `json:"model_parameters_url"`
-	PricingSyncInterval    *int64  `json:"pricing_sync_interval"`
-	LiveModelsSyncInterval *int64  `json:"live_models_sync_interval,omitempty"`
-	OpenAPIURL             *string `json:"openapi_url,omitempty"`
+	PricingURL                   *string `json:"pricing_url"`
+	ModelParametersURL           *string `json:"model_parameters_url"`
+	PricingSyncInterval          *int64  `json:"pricing_sync_interval"`
+	LiveModelsSyncInterval       *int64  `json:"live_models_sync_interval,omitempty"`
+	OpenAPIURL                   *string `json:"openapi_url,omitempty"`
+	ArtificialAnalysisAPIKey     *string `json:"artificial_analysis_api_key,omitempty"`
+	CapabilityScoresSyncInterval *int64  `json:"capability_scores_sync_interval,omitempty"`
 }
 
 type frameworkConfigHashPayloadWithMCP struct {
-	PricingURL             *string `json:"pricing_url"`
-	ModelParametersURL     *string `json:"model_parameters_url"`
-	PricingSyncInterval    *int64  `json:"pricing_sync_interval"`
-	MCPLibraryURL          *string `json:"mcp_library_url"`
-	MCPLibrarySyncInterval *int64  `json:"mcp_library_sync_interval"`
-	LiveModelsSyncInterval *int64  `json:"live_models_sync_interval,omitempty"`
-	OpenAPIURL             *string `json:"openapi_url,omitempty"`
+	PricingURL                   *string `json:"pricing_url"`
+	ModelParametersURL           *string `json:"model_parameters_url"`
+	PricingSyncInterval          *int64  `json:"pricing_sync_interval"`
+	MCPLibraryURL                *string `json:"mcp_library_url"`
+	MCPLibrarySyncInterval       *int64  `json:"mcp_library_sync_interval"`
+	LiveModelsSyncInterval       *int64  `json:"live_models_sync_interval,omitempty"`
+	OpenAPIURL                   *string `json:"openapi_url,omitempty"`
+	ArtificialAnalysisAPIKey     *string `json:"artificial_analysis_api_key,omitempty"`
+	CapabilityScoresSyncInterval *int64  `json:"capability_scores_sync_interval,omitempty"`
 }
 
 // FrameworkConfigHashOptions adds optional framework config fields to the
@@ -3211,6 +3216,10 @@ type FrameworkConfigHashOptions struct {
 	MCPLibrarySyncInterval *int64
 	LiveModelsSyncInterval *int64
 	OpenAPIURL             *string
+	// ArtificialAnalysisAPIKey is the key as config.json writes it: the env or
+	// vault reference, or the literal value.
+	ArtificialAnalysisAPIKey     *string
+	CapabilityScoresSyncInterval *int64
 }
 
 // GenerateFrameworkConfigHash generates a SHA256 hash for a framework config.
@@ -3224,21 +3233,25 @@ func GenerateFrameworkConfigHash(pricingURL *string, modelParametersURL *string,
 			// payload keeps the digest identical to a pre-MCP deployment's when
 			// the live interval is also nil.
 			data, err = sonic.Marshal(frameworkConfigHashPayload{
-				PricingURL:             pricingURL,
-				ModelParametersURL:     modelParametersURL,
-				PricingSyncInterval:    pricingSyncInterval,
-				LiveModelsSyncInterval: opts[0].LiveModelsSyncInterval,
-				OpenAPIURL:             opts[0].OpenAPIURL,
+				PricingURL:                   pricingURL,
+				ModelParametersURL:           modelParametersURL,
+				PricingSyncInterval:          pricingSyncInterval,
+				LiveModelsSyncInterval:       opts[0].LiveModelsSyncInterval,
+				OpenAPIURL:                   opts[0].OpenAPIURL,
+				ArtificialAnalysisAPIKey:     opts[0].ArtificialAnalysisAPIKey,
+				CapabilityScoresSyncInterval: opts[0].CapabilityScoresSyncInterval,
 			})
 		} else {
 			data, err = sonic.Marshal(frameworkConfigHashPayloadWithMCP{
-				PricingURL:             pricingURL,
-				ModelParametersURL:     modelParametersURL,
-				PricingSyncInterval:    pricingSyncInterval,
-				MCPLibraryURL:          opts[0].MCPLibraryURL,
-				MCPLibrarySyncInterval: opts[0].MCPLibrarySyncInterval,
-				LiveModelsSyncInterval: opts[0].LiveModelsSyncInterval,
-				OpenAPIURL:             opts[0].OpenAPIURL,
+				PricingURL:                   pricingURL,
+				ModelParametersURL:           modelParametersURL,
+				PricingSyncInterval:          pricingSyncInterval,
+				MCPLibraryURL:                opts[0].MCPLibraryURL,
+				MCPLibrarySyncInterval:       opts[0].MCPLibrarySyncInterval,
+				LiveModelsSyncInterval:       opts[0].LiveModelsSyncInterval,
+				OpenAPIURL:                   opts[0].OpenAPIURL,
+				ArtificialAnalysisAPIKey:     opts[0].ArtificialAnalysisAPIKey,
+				CapabilityScoresSyncInterval: opts[0].CapabilityScoresSyncInterval,
 			})
 		}
 	} else {

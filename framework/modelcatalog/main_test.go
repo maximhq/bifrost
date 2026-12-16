@@ -204,6 +204,26 @@ func TestForceReloadPricingGateOpenFiresHookOnce(t *testing.T) {
 	require.Equal(t, 1, *hookCalls)
 }
 
+// A forced reload leaves the worker's ticker on its fixed period: the capability
+// scores and the MCP library are checked on that ticker against their own
+// intervals, so it must not stretch to the pricing interval.
+func TestForceReloadPricingKeepsTheWorkerTickerPeriod(t *testing.T) {
+	mc, _ := newSyncTestCatalog(t, true)
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	mc.syncTicker = ticker
+
+	require.NoError(t, mc.ForceReloadPricing(context.Background()))
+	require.False(t, mc.datasheet.LastSyncedAt().IsZero(), "a reload that ran must mark the node synced")
+	for range 2 { // drain a tick that fired before the reload returned
+		select {
+		case <-ticker.C:
+		case <-time.After(time.Second):
+			t.Fatal("the worker ticker was stretched to the pricing sync interval")
+		}
+	}
+}
+
 // stateStoresForTest returns a live-models store and a key config store over a new live store
 // closed when the test ends.
 func stateStoresForTest(t testing.TB) (*live.Store, *keyconfig.Store) {

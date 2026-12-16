@@ -106,6 +106,31 @@ func TestGenerateFrameworkConfigHash_NilLiveIntervalPreservesLegacyDigest(t *tes
 		require.NoError(t, err)
 		assert.NotEqual(t, base, withOpenAPI, "setting openapi_url in config.json must register as a file change")
 	})
+
+	t.Run("each capability scores setting changes both payloads", func(t *testing.T) {
+		mcpURL := "https://example.com/mcp.json"
+		mcpInterval := int64(86400)
+		key := "env.AA_KEY"
+		scoresInterval := int64(7200)
+		for name, mcp := range map[string]FrameworkConfigHashOptions{
+			"pricing-only": {},
+			"mcp":          {MCPLibraryURL: &mcpURL, MCPLibrarySyncInterval: &mcpInterval},
+		} {
+			base, err := GenerateFrameworkConfigHash(&pricingURL, &modelParamsURL, &syncInterval, mcp)
+			require.NoError(t, err)
+			withKey := mcp
+			withKey.ArtificialAnalysisAPIKey = &key
+			keyHash, err := GenerateFrameworkConfigHash(&pricingURL, &modelParamsURL, &syncInterval, withKey)
+			require.NoError(t, err)
+			withInterval := mcp
+			withInterval.CapabilityScoresSyncInterval = &scoresInterval
+			intervalHash, err := GenerateFrameworkConfigHash(&pricingURL, &modelParamsURL, &syncInterval, withInterval)
+			require.NoError(t, err)
+			assert.NotEqual(t, base, keyHash, "%s: setting artificial_analysis_api_key must register as a file change", name)
+			assert.NotEqual(t, base, intervalHash, "%s: setting capability_scores_sync_interval must register as a file change", name)
+			assert.NotEqual(t, keyHash, intervalHash, "%s: the key and the interval must hash differently", name)
+		}
+	})
 }
 
 // ruleWithFallbacks decodes a routing fixture through the persisted fallback wire format.

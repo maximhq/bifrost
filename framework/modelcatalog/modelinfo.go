@@ -45,7 +45,8 @@ func (mc *ModelCatalog) GetModelInfo(provider schemas.ModelProvider, model strin
 // EnrichListModelsResponse backfills every listed model from the catalog through
 // ApplyModelInfo, resolving each entry by its ID and then by its alias. Every
 // models route (native and SDK drop-in) calls this so they report the same
-// limits, pricing and deprecation for the same model.
+// limits, pricing and deprecation for the same model. It also attaches the
+// capability scores when an Artificial Analysis key is configured.
 func (mc *ModelCatalog) EnrichListModelsResponse(resp *schemas.BifrostListModelsResponse) {
 	if mc == nil || resp == nil {
 		return
@@ -71,6 +72,9 @@ func (mc *ModelCatalog) enrichModel(model *schemas.Model) {
 		entry = mc.GetPricingEntryForModel(*model.Alias, provider)
 	}
 	ApplyModelInfo(model, entry)
+	if model.Benchmarks == nil {
+		model.Benchmarks = mc.scores.lookup(modelName, model.Alias)
+	}
 }
 
 // ApplyModelInfo merges catalog metadata from entry into model, filling only
