@@ -324,6 +324,32 @@ func (m *Manager) RunWithPluginPipeline(
 	return runPost(resp, bErr)
 }
 
+// RecordAuthenticationRefusal records a request the gateway refused for its
+// credentials before any operation ran, so it leaves the same Agent Logs row,
+// operation span and metrics as an operation that failed inside the gate. It
+// runs the full gate with an operation that returns the refusal, so every
+// plugin observes it through its usual hooks. Unknown and disabled agents are
+// skipped, which keeps names the caller made up out of the logs. ctx must carry
+// no identity, credentials or body; the result is ignored because the refusal
+// has already been sent to the caller.
+func (m *Manager) RecordAuthenticationRefusal(ctx *schemas.BifrostContext, agentName string, reqType schemas.A2ARequestType, refusal schemas.AuthenticationRefusal) {
+	if m == nil || ctx == nil {
+		return
+	}
+	if _, ok := m.runtimes.load(agentName); !ok {
+		return
+	}
+	ctx.SetValue(schemas.BifrostContextKeyAuthenticationRefusal, true)
+	req := &schemas.BifrostA2ARequest{RequestType: reqType, AgentName: agentName}
+	// No request ends this context, so the gate context is cancelled here to
+	// stop its cancellation watcher.
+	gateCtx := gateContext(ctx)
+	defer gateCtx.Cancel()
+	m.RunWithPluginPipeline(gateCtx, req, func(*schemas.BifrostA2ARequest, func(*schemas.BifrostA2AEvent)) (*schemas.BifrostA2AResponse, error) {
+		return nil, refusal
+	})
+}
+
 // a2aErrorType classifies a failed A2A operation for the error.type span
 // attribute and metric dimension, keeping cardinality bounded.
 func a2aErrorType(bErr *schemas.BifrostError) string {
@@ -331,6 +357,8 @@ func a2aErrorType(bErr *schemas.BifrostError) string {
 		return "_OTHER"
 	}
 	switch {
+	case errors.Is(bErr.Error.Error, schemas.ErrAuthenticationRefused):
+		return "unauthenticated"
 	case errors.Is(bErr.Error.Error, context.Canceled):
 		return "canceled"
 	case errors.Is(bErr.Error.Error, context.DeadlineExceeded):
@@ -370,11 +398,13 @@ func wrapA2AOpError(opErr error, reqType schemas.A2ARequestType, agentName strin
 	var blocked *network.PrivateTargetNotAllowedError
 	var policyError gatewayPolicyError
 	isBifrostError := errors.As(opErr, &blocked) || errors.As(opErr, &policyError)
-	return &schemas.BifrostError{
+	bErr := &schemas.BifrostError{
 		IsBifrostError: isBifrostError,
 		Error:          &schemas.ErrorField{Message: opErr.Error(), Error: opErr},
 		ExtraFields:    schemas.BifrostErrorExtraFields{A2ARequestType: reqType, A2AAgentName: agentName},
 	}
+	schemas.ApplyAuthenticationRefusal(bErr, opErr)
+	return bErr
 }
 
 // a2aPanicError converts a recovered panic value into a BifrostError so a panic

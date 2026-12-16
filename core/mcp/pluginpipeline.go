@@ -192,6 +192,7 @@ func (m *MCPManager) RunWithPluginPipeline(
 			if errors.As(opErr, &authRequiredErr) {
 				bErr.ExtraFields.MCPAuthRequired = authRequiredErr
 			}
+			schemas.ApplyAuthenticationRefusal(bErr, opErr)
 			return resp, bErr
 		}
 		return resp, nil
@@ -266,6 +267,7 @@ func (m *MCPManager) RunWithPluginPipeline(
 		if errors.As(opErr, &authRequiredErr) {
 			bErr.ExtraFields.MCPAuthRequired = authRequiredErr
 		}
+		schemas.ApplyAuthenticationRefusal(bErr, opErr)
 	}
 
 	finalResp, finalErr := pipeline.RunMCPPostHooks(ctx, resp, bErr, preCount)
@@ -275,6 +277,36 @@ func (m *MCPManager) RunWithPluginPipeline(
 		return finalResp, finalErr
 	}
 	return finalResp, nil
+}
+
+// RecordAuthenticationRefusal records a tool call the gateway refused for its
+// credentials as an MCP Logs row, operation span and metrics, by running the
+// gate with an operation that returns the refusal. The request carries only the
+// tool name, and plugins that enforce policy skip it by its context marker. Only
+// a tool in an enabled client's shared discovery is recorded, resolved as an
+// admitted call resolves it. The row gets a fresh log ID the caller cannot
+// choose. ctx must carry no identity, credentials, arguments or body.
+func (m *MCPManager) RecordAuthenticationRefusal(ctx *schemas.BifrostContext, toolName string, refusal schemas.AuthenticationRefusal) {
+	if m == nil || ctx == nil {
+		return
+	}
+	client, _ := m.GetClientForTool(ctx, toolName)
+	if client == nil || client.State == schemas.MCPConnectionStateDisabled {
+		return
+	}
+	clientName := client.ExecutionConfig.Name
+	ctx.SetValue(schemas.BifrostContextKeyAuthenticationRefusal, true)
+	ctx.SetValue(schemas.BifrostContextKeyMCPLogID, uuid.New().String())
+	req := &schemas.BifrostMCPRequest{
+		RequestType: schemas.MCPRequestTypeChatToolCall,
+		ClientName:  clientName,
+		ChatAssistantMessageToolCall: &schemas.ChatAssistantMessageToolCall{
+			Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(toolName)},
+		},
+	}
+	m.RunWithPluginPipeline(ctx, req, func(*schemas.BifrostMCPRequest) (*schemas.BifrostMCPResponse, error) {
+		return nil, refusal
+	})
 }
 
 // MCPConnectOpFunc is the closure each Connect call site provides to
@@ -569,6 +601,8 @@ func mcpErrorType(bErr *schemas.BifrostError) string {
 	}
 	if bErr.Error != nil && bErr.Error.Error != nil {
 		switch {
+		case errors.Is(bErr.Error.Error, schemas.ErrAuthenticationRefused):
+			return "unauthenticated"
 		case errors.Is(bErr.Error.Error, ErrMCPToolTimeout):
 			return "timeout"
 		case errors.Is(bErr.Error.Error, ErrMCPToolCallFailed):

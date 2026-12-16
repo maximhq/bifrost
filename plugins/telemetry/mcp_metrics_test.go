@@ -2,6 +2,8 @@ package telemetry
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -207,6 +209,61 @@ func TestPostMCPHookErrorPathSkipsCodemode(t *testing.T) {
 	}
 	if samples := gatherMCP(t, p.registry); len(samples) != 0 {
 		t.Fatalf("want 0 mcp series (failed codemode call must be skipped), got %d", len(samples))
+	}
+}
+
+// TestMCPErrorTypeClassification verifies the error_type label: an upstream auth challenge is
+// auth_required, a gateway authentication refusal (direct or wrapped) is unauthenticated, and
+// everything else, including no error, is _OTHER.
+func TestMCPErrorTypeClassification(t *testing.T) {
+	refusal := schemas.AuthenticationRefusal{Status: 401, Reason: schemas.AuthenticationRefusalCredentialInvalid}
+	for _, tc := range []struct {
+		name string
+		err  *schemas.BifrostError
+		want string
+	}{
+		{"nil", nil, "_OTHER"},
+		{"no detail", &schemas.BifrostError{}, "_OTHER"},
+		{"other error", &schemas.BifrostError{Error: &schemas.ErrorField{Error: errors.New("boom")}}, "_OTHER"},
+		{"auth required", &schemas.BifrostError{ExtraFields: schemas.BifrostErrorExtraFields{MCPAuthRequired: &schemas.MCPAuthRequiredError{}}}, "auth_required"},
+		{"refusal", &schemas.BifrostError{Error: &schemas.ErrorField{Error: refusal}}, "unauthenticated"},
+		{"wrapped refusal", &schemas.BifrostError{Error: &schemas.ErrorField{Error: fmt.Errorf("gate: %w", refusal)}}, "unauthenticated"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := mcpErrorType(tc.err); got != tc.want {
+				t.Fatalf("mcpErrorType = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestPostMCPHookLabelsAuthenticationRefusal verifies a recorded authentication refusal is counted
+// under its tool with error_type unauthenticated.
+func TestPostMCPHookLabelsAuthenticationRefusal(t *testing.T) {
+	p := newTestPlugin(t)
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(time.Minute))
+	ctx.SetValue(schemas.BifrostContextKeyAuthenticationRefusal, true)
+
+	if _, _, err := p.PreMCPHook(ctx, mcpToolReq("ctx7", "ctx7-query-docs")); err != nil {
+		t.Fatalf("PreMCPHook: %v", err)
+	}
+	refusal := schemas.AuthenticationRefusal{Status: 401, Reason: schemas.AuthenticationRefusalCredentialRequired}
+	bifrostErr := &schemas.BifrostError{Error: &schemas.ErrorField{Message: refusal.Error(), Error: refusal}}
+	bifrostErr.PopulateMCPExtraFields(schemas.MCPRequestTypeChatToolCall, "ctx7", "ctx7-query-docs")
+	schemas.ApplyAuthenticationRefusal(bifrostErr, refusal)
+	if _, _, err := p.PostMCPHook(ctx, nil, bifrostErr); err != nil {
+		t.Fatalf("PostMCPHook: %v", err)
+	}
+
+	samples := gatherMCP(t, p.registry)
+	if len(samples) != 1 {
+		t.Fatalf("want 1 mcp series, got %d", len(samples))
+	}
+	if got := samples[0].labels["error_type"]; got != "unauthenticated" {
+		t.Fatalf("error_type = %q, want unauthenticated", got)
+	}
+	if got := samples[0].labels["mcp_client"]; got != "ctx7" {
+		t.Fatalf("mcp_client = %q, want ctx7", got)
 	}
 }
 
