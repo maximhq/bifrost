@@ -1492,6 +1492,7 @@ type LoggerPlugin struct {
 	callbackBytes             atomic.Int64                   // Charged bytes held by queued and running callbacks, inside the byte limit
 	clock                     writerClock                    // Time source of admission times and recovery pauses; nil is the wall clock
 	pacer                     writePacer                     // Writer-wide backoff of the paced recovery (pacedWrite)
+	lastResort                *writeQueueEntry               // the entry writeRow is writing through its per-row fallback; only the goroutine running processBatch touches it
 	draining                  atomic.Bool                    // Set by drainPending: writes keep the drain's short policy
 	admissionStats            admissionStats                 // Refusal, age and callback counters reported by writerCounters
 	deferredUsageSem          chan struct{}                  // Limits concurrent deferred usage DB updates
