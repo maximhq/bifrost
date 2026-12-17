@@ -380000,6 +380000,99 @@
           }
         }
       ]
+    },
+    {
+      "name": "590. Anthropic chat refusal mapping (anthropic-chat-refusal)",
+      "description": "Deterministic local Anthropic fixture covers unary and streamed /v1/chat/completions refusal mapping. Start: node tests/e2e/api/runners/run-anthropic-refusal-fixture.mjs /tmp/bifrost-anthropic-refusal; in another terminal run make dev PORT=3022 APP_DIR=/tmp/bifrost-anthropic-refusal. Wait for /health, log in at /api/session/login as refusal-fixture with password fixture-only-password, and set BIFROST_E2E_AUTH_HEADER to Bearer plus the session token. Run make run-provider-harness-test PROVIDER=anthropic FEATURE=\"anthropic-chat-refusal\" INCLUDE_PREVIEW=1 PARALLEL=0 COMPAT=off DB_VERIFY=0 SKIP_STREAM_CANCEL=1 BASE_URL=http://localhost:3022. Use an unused app directory and port; stop both processes afterward. PREVIEW keeps the fixture out of live provider runs.",
+      "item": [
+        {
+          "name": "590.1 [PREVIEW] [NO-CONTENT] anthropic /v1/chat/completions unary refusal (anthropic-chat-refusal)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('unary response maps Anthropic refusal and explanation', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.eql(200);",
+                  "  var choice = pm.response.json().choices[0];",
+                  "  pm.expect(choice.finish_reason).to.eql('content_filter');",
+                  "  pm.expect(choice.message.refusal).to.eql('Fixture refusal explanation');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic-refusal-fixture/refusal\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"fixture\"\n    }\n  ],\n  \"max_tokens\": 32,\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "590.2 [PREVIEW] [NO-CONTENT] anthropic /v1/chat/completions stream refusal (anthropic-chat-refusal)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('stream maps Anthropic refusal and explanation', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.eql(200);",
+                  "  var events = pm.response.text().split('\\n').filter(function (line) { return line.indexOf('data: {') === 0; }).map(function (line) { return JSON.parse(line.slice(6)); });",
+                  "  var choices = events.reduce(function (out, event) { return out.concat(event.choices || []); }, []);",
+                  "  pm.expect(choices.some(function (c) { return c.finish_reason === 'content_filter'; }), 'missing finish reason').to.eql(true);",
+                  "  pm.expect(choices.some(function (c) { return c.delta && c.delta.refusal === 'Fixture refusal explanation'; }), 'missing refusal explanation').to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic-refusal-fixture/refusal\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"fixture\"\n    }\n  ],\n  \"max_tokens\": 32,\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

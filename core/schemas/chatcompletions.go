@@ -1939,8 +1939,10 @@ type ChatAudioMessageAudio struct {
 // IMPORTANT: Only one of TextCompletionResponseChoice, NonStreamResponseChoice or StreamResponseChoice
 // should be non-nil at a time.
 type BifrostResponseChoice struct {
-	Index                int              `json:"index"`
-	FinishReason         *string          `json:"finish_reason"`
+	Index        int     `json:"index"`
+	FinishReason *string `json:"finish_reason"`
+	// OriginalFinishReason retains a provider-specific reason for native response conversion.
+	OriginalFinishReason *string          `json:"-"`
 	LogProbs             *BifrostLogProbs `json:"logprobs"`
 	ContentFilterResults json.RawMessage  `json:"content_filter_results,omitempty"` // Azure content-filter annotations for this choice, passed through untouched
 

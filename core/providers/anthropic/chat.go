@@ -1460,6 +1460,12 @@ func (response *AnthropicMessageResponse) ToBifrostChatResponse(ctx *schemas.Bif
 		}
 		assistantMessage.Annotations = annotations
 	}
+	if refusal := anthropicRefusalExplanation(response.StopReason, response.StopDetails); refusal != nil {
+		if assistantMessage == nil {
+			assistantMessage = &schemas.ChatAssistantMessage{}
+		}
+		assistantMessage.Refusal = refusal
+	}
 
 	// Create message
 	message := schemas.ChatMessage{
@@ -1470,14 +1476,15 @@ func (response *AnthropicMessageResponse) ToBifrostChatResponse(ctx *schemas.Bif
 
 	// Create choice
 	choice := schemas.BifrostResponseChoice{
-		Index: 0,
+		Index:                0,
+		OriginalFinishReason: anthropicChatOriginalReason(response.StopReason),
 		ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{
 			Message:    &message,
 			StopString: response.StopSequence,
 		},
 		FinishReason: func() *string {
 			if response.StopReason != "" {
-				mapped := ConvertAnthropicFinishReasonToBifrost(response.StopReason)
+				mapped := anthropicChatFinishReason(response.StopReason)
 				// When the structured output tool was folded back into text content, the
 				// stop reason should be "stop", not "tool_calls".
 				if usedStructuredOutputTool && len(toolCalls) == 0 &&
@@ -1617,7 +1624,13 @@ func ToAnthropicChatResponse(bifrostResp *schemas.BifrostChatResponse) *Anthropi
 			stopString = choice.StopString
 		}
 		if choice.FinishReason != nil {
-			anthropicResp.StopReason, anthropicResp.StopSequence = anthropicStopReasonWithSequence(ConvertBifrostFinishReasonToAnthropic(*choice.FinishReason), stopString)
+			anthropicResp.StopReason, anthropicResp.StopSequence = anthropicStopReasonWithSequence(anthropicChatEgressReason(choice), stopString)
+		}
+		if anthropicResp.StopReason == AnthropicStopReasonRefusal {
+			anthropicResp.StopDetails = &AnthropicStopDetails{Type: "refusal"}
+			if choice.ChatNonStreamResponseChoice != nil && choice.Message != nil && choice.Message.ChatAssistantMessage != nil {
+				anthropicResp.StopDetails.Explanation = choice.Message.ChatAssistantMessage.Refusal
+			}
 		}
 
 		// Add reasoning content
@@ -2215,11 +2228,14 @@ func ToAnthropicChatStreamResponse(bifrostResp *schemas.BifrostChatResponse) str
 				}
 			} else if choice.FinishReason != nil && *choice.FinishReason != "" {
 				// Handle finish reason - map back to Anthropic format
-				stopReason := ConvertBifrostFinishReasonToAnthropic(*choice.FinishReason)
+				stopReason := anthropicChatEgressReason(choice)
 				streamResp.Type = "message_delta"
 				streamResp.Delta = &AnthropicStreamDelta{
 					Type:       "message_delta",
 					StopReason: &stopReason,
+				}
+				if stopReason == AnthropicStopReasonRefusal {
+					streamResp.Delta.StopDetails = &AnthropicStopDetails{Type: "refusal", Explanation: delta.Refusal}
 				}
 			}
 
