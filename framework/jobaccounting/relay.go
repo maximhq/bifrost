@@ -750,6 +750,14 @@ func (e *relayLogsRecord) Emit(ctx context.Context) {
 
 func (e *relayLogsRecord) CanReport() bool { return e.reporter != nil }
 
+func (e *relayLogsRecord) BeginUsage(ctx context.Context) (context.Context, func()) {
+	gate, ok := e.reporter.(UsageGate)
+	if !ok {
+		return ctx, func() {}
+	}
+	return gate.BeginUsage(ctx, decodeIDs(e.job.BudgetIDs), decodeIDs(e.job.RateLimitIDs))
+}
+
 // Report charges what the row records, so an attempt resuming after a failure bills the same cost.
 func (e *relayLogsRecord) Report(ctx context.Context) error {
 	row, err := e.logs.FindRelayLog(ctx, relayRowID(e.job))
