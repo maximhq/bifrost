@@ -6555,6 +6555,128 @@ func TestCompetingProducersNeverExceedTheLimit(t *testing.T) {
 	}
 }
 
+// TestBlockedSubscriberDoesNotStopWritesOrExceedItsShare: a subscriber that
+// never returns does not stop rows being written; the callbacks waiting on it
+// hold at most one eighth of the limit, the rest are shed and counted, and a
+// shed callback is not a lost row.
+func TestBlockedSubscriberDoesNotStopWritesOrExceedItsShare(t *testing.T) {
+	store := newTestStore(t)
+	p := limitedPlugin(t, store, minWriterQueueMaxBytes, 1000)
+	block := make(chan struct{})
+	t.Cleanup(func() { close(block) })
+	var peak atomic.Int64
+	callback := func(*logstore.Log) { <-block }
+	for round := 0; round < 20; round++ {
+		for i := 0; i < 5; i++ {
+			row, _ := rowCharging(t, fmt.Sprintf("blocked-%d-%d", round, i), 8<<10)
+			p.enqueueLogEntry(row, callback)
+		}
+		drainAndWrite(p)
+		if c := p.callbackChargedBytes(); c > peak.Load() {
+			peak.Store(c)
+		}
+		if c := p.chargedBytes.Load(); c > minWriterQueueMaxBytes {
+			t.Fatalf("round %d: the writer holds %d charged bytes, limit %d", round, c, minWriterQueueMaxBytes)
+		}
+	}
+	if got := p.writerCounters().RefusedCapacity; got != 0 {
+		t.Fatalf("%d rows refused at the byte limit: callback-held charge must stay within its share", got)
+	}
+	if got := countLogs(t, store); got != 100 {
+		t.Fatalf("rows written with a blocked subscriber = %d, want 100", got)
+	}
+	if peak.Load() > minWriterQueueMaxBytes/8 {
+		t.Fatalf("callbacks held %d bytes, share is %d", peak.Load(), minWriterQueueMaxBytes/8)
+	}
+	if p.writerCounters().ShedCallbacks == 0 {
+		t.Fatal("callbacks past the share must be shed and counted")
+	}
+	if got := p.droppedRequests.Load(); got != 0 {
+		t.Fatalf("a shed callback is not a lost row, dropped %d", got)
+	}
+}
+
+// TestCallbackPanicLogsNoPanicValue: a subscriber that panics with a value
+// holding request content is recovered and logged with a fixed message, and its
+// charge is released.
+func TestCallbackPanicLogsNoPanicValue(t *testing.T) {
+	const secret = "sk-callback-secret-value"
+	p := limitedPlugin(t, newTestStore(t), 256<<20, 4)
+	warnings := &warningLogger{}
+	p.logger = warnings
+	p.enqueueLogEntry(makeTestLog("panicking-callback"), func(*logstore.Log) { panic(secret) })
+	drainAndWrite(p)
+	waitFor(t, "the callback's charge released", func() bool { return p.chargedBytes.Load() == 0 })
+	got := warnings.all()
+	if len(got) != 1 {
+		t.Fatalf("warnings = %q, want one for the panic", got)
+	}
+	if strings.Contains(got[0], secret) {
+		t.Fatalf("the warning carries the panic value: %q", got[0])
+	}
+}
+
+// TestShutdownShedsWaitingCallbacks: callbacks still waiting behind a blocked
+// subscriber when the plugin shuts down are shed and counted, and their
+// charge is released; only the running one keeps its charge until it returns.
+func TestShutdownShedsWaitingCallbacks(t *testing.T) {
+	p := limitedPlugin(t, newTestStore(t), 256<<20, 8)
+	p.writerConfig.BatchInterval = "5ms"
+	p.done = make(chan struct{})
+	entered, unblock := make(chan struct{}, 4), make(chan struct{})
+	callback := func(*logstore.Log) { entered <- struct{}{}; <-unblock }
+	for i := 0; i < 3; i++ {
+		p.enqueueLogEntry(makeTestLog(fmt.Sprintf("waiting-callback-%d", i)), callback)
+	}
+	// The three rows are the same size, so each carries a third of the total.
+	all := p.chargedBytes.Load()
+	running := all / 3
+	release := sync.OnceFunc(func() { close(unblock) })
+	stop := runBatchWriter(p)
+	t.Cleanup(func() { release(); stop() }) // stop returns at once after Cleanup stopped the writer
+	waitForSignal(t, entered, "the first callback")
+	waitFor(t, "all three callbacks submitted", func() bool { return p.callbackChargedBytes() == all })
+	cleaned := make(chan struct{})
+	go func() { _ = p.Cleanup(); close(cleaned) }()
+	select {
+	case <-cleaned:
+	case <-time.After(callbackShutdownGrace + 10*time.Second):
+		t.Fatal("Cleanup waited on a blocked subscriber past its grace")
+	}
+	if got := p.writerCounters().ShedCallbacks; got != 2 {
+		t.Fatalf("shed %d callbacks, want the 2 waiting", got)
+	}
+	if got := p.chargedBytes.Load(); got != running {
+		t.Fatalf("charged %d after shutdown, want only the running callback's charge %d", got, running)
+	}
+	release()
+	waitFor(t, "the running callback's charge released", func() bool { return p.chargedBytes.Load() == 0 && p.callbackChargedBytes() == 0 })
+}
+
+// TestCallbacksKeepTheirOrderAcrossBatches: one worker runs callbacks, so a
+// subscriber sees rows in write order across batches.
+func TestCallbacksKeepTheirOrderAcrossBatches(t *testing.T) {
+	p := limitedPlugin(t, newTestStore(t), 256<<20, 16)
+	var mu sync.Mutex
+	var seen []string
+	callback := func(l *logstore.Log) { mu.Lock(); seen = append(seen, l.ID); mu.Unlock() }
+	var want []string
+	for i := 0; i < 50; i++ {
+		id := fmt.Sprintf("order-%02d", i)
+		want = append(want, id)
+		p.enqueueLogEntry(makeTestLog(id), callback)
+		drainAndWrite(p)
+	}
+	waitFor(t, "every callback", func() bool { mu.Lock(); defer mu.Unlock(); return len(seen) == 50 })
+	mu.Lock()
+	defer mu.Unlock()
+	for i := range want {
+		if seen[i] != want[i] {
+			t.Fatalf("callback %d saw %s, want %s (order %v)", i, seen[i], want[i], seen)
+		}
+	}
+}
+
 // nestedObjectSchema returns a JSON schema whose properties nest levels object
 // levels deep; with anyOf, the innermost object is one branch of an anyOf.
 func nestedObjectSchema(levels int, anyOf bool) string {

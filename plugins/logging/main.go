@@ -1485,9 +1485,11 @@ type LoggerPlugin struct {
 	closed                    atomic.Bool                    // Set during cleanup to prevent sends on closed writeQueue
 	sealed                    atomic.Bool                    // Set by Cleanup after its drain (sealAndSweep): every offer to the write queue is refused
 	admitting                 atomic.Int64                   // offers to the write queue between their sealed check and their return (admit)
-	chargedBytes              atomic.Int64                   // Charged bytes of every entry the writer owns: queued, parked or in a batch (see admit)
+	chargedBytes              atomic.Int64                   // Charged bytes of every entry the writer owns: queued, parked, in a batch, or waiting for or running its callback (see admit)
 	writerWake                chan struct{}                  // Coalesced wake: a capacity refusal asks the writer to flush what it holds
 	wakeRequested             atomic.Bool                    // A wake is waiting for the writer (see wake)
+	callbacks                 callbackQueue                  // Completion callbacks of written rows, run in order by one worker
+	callbackBytes             atomic.Int64                   // Charged bytes held by queued and running callbacks, inside the byte limit
 	admissionStats            admissionStats                 // Refusal, age and callback counters reported by writerCounters
 	deferredUsageSem          chan struct{}                  // Limits concurrent deferred usage DB updates
 	deferredUsageWatchSem     chan struct{}                  // Caps goroutines parked on a deferred-usage channel (see scheduleDeferredUsageUpdate)
@@ -3134,6 +3136,7 @@ func (p *LoggerPlugin) Cleanup() error {
 		// Refuse everything from here on and count what slipped in during the
 		// drain (a released held row, a realtime requeue) as dropped.
 		p.sealAndSweep()
+		p.shedWaitingCallbacks(callbackShutdownGrace)
 		// Close the channel as hygiene. The defer/recover in enqueueLogEntry
 		// (writer.go:254-259) absorbs any racing producer send.
 		close(p.writeQueue)
