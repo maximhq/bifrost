@@ -2049,6 +2049,13 @@
 			"deleteTraceConfirm": "이 트레이스를 삭제할까요? 이 작업은 되돌릴 수 없습니다.",
 			"noProjects": "아직 프로젝트가 없습니다. 먼저 트레이싱 키를 만드세요."
 		},
+		"player": {
+			"play": "Play conversation",
+			"pause": "Pause",
+			"previous": "Previous",
+			"next": "Next",
+			"position": "{{current}} of {{total}}"
+		},
 		"attachments": {
 			"heading": "Attachments ({{count}})",
 			"missing": "The file was not uploaded",
@@ -2157,7 +2164,8 @@
 			"descriptionOpen": "Admin auth is not set up on this gateway, so SDKs send no API key: leave the key unset. If an SDK refuses to start without one, any value works.",
 			"descriptionEnterprise": "SDKs authenticate with an API key. Create one for tracing and use it as the SDK's API key.",
 			"createApiKey": "Create a tracing API key",
-			"connectInfoFailed": "이 게이트웨이의 설정 정보를 불러올 수 없습니다."
+			"connectInfoFailed": "이 게이트웨이의 설정 정보를 불러올 수 없습니다.",
+			"copySetup": "{{sdk}} 설정 복사"
 		},
 		"viewer": {
 			"untitled": "Untitled trace",
