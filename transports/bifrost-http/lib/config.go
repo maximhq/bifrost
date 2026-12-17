@@ -4391,7 +4391,7 @@ func loadGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 		// Without the file's bytes (a config built in code) there is nothing to restart from, and a
 		// failure after the commit is not fixed by running the sync again.
 		var committed *governanceSyncCommittedError
-		if attempt >= governanceSyncAttempts || configData.governanceInputs == nil || errors.As(err, &committed) || !configstore.IsRetryableTransactionError(err) {
+		if attempt >= governanceSyncAttempts || configData.governanceInputs == nil || errors.As(err, &committed) || !isRetryableGovernanceSyncError(err) {
 			logger.Fatal("failed to sync governance config: %v", err)
 			return
 		}
@@ -4404,6 +4404,15 @@ func loadGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 		case <-time.After(delay):
 		}
 	}
+}
+
+// errGovernanceStoreChanged marks an attempt that found a row gone that its store read had, such as a
+// virtual key another replica deleted first. A fresh attempt reads the store again.
+var errGovernanceStoreChanged = errors.New("governance store changed during the sync")
+
+// isRetryableGovernanceSyncError reports whether a fresh sync attempt may succeed where this one failed.
+func isRetryableGovernanceSyncError(err error) bool {
+	return configstore.IsRetryableTransactionError(err) || errors.Is(err, errGovernanceStoreChanged)
 }
 
 // governanceSyncAttempts bounds the startup governance sync retries.
@@ -4664,7 +4673,7 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 		if config.GovernanceConfig == nil {
 			config.GovernanceConfig = governanceConfig
 		}
-		afterCommit, err := syncGovernanceConfig(ctx, config, configData, governanceConfig, nil, nil)
+		afterCommit, err := syncGovernanceConfig(ctx, config, configData, governanceConfig, nil, nil, nil)
 		if err != nil {
 			return err
 		}
@@ -4679,13 +4688,34 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 			return fmt.Errorf("failed to read governance config from store: %w", err)
 		}
 		firstImport = snapshot == nil
+		locks := newGovernanceLimitLocks()
+		guard := &virtualKeyGuardAnswer{}
+		if snapshot != nil && configData.isConfigJSONSourceOfTruth() {
+			// The guard is asked once per sync, over the keys the file dropped. A key an entry without an id
+			// adopts by name is kept, not dropped, so it is never sent: a guard answer for it would keep the
+			// limits the file removes from it.
+			candidates := droppedVirtualKeys(snapshot.VirtualKeys, configData)
+			guard.resolve(ctx, config.ConfigStore, tx, candidates)
+			// Dropped keys whose name or value a file entry takes go before any write, so the replacement's
+			// insert does not hit the unique index; the rest wait for the prune, after the writes have moved
+			// what they own. The transaction keeps the delete and the writes all-or-nothing.
+			deleted, err := deleteDroppedVirtualKeys(ctx, config.ConfigStore, tx, locks, snapshot, configData, candidates, guard.protected)
+			if err != nil {
+				return err
+			}
+			if deleted {
+				if snapshot, err = config.ConfigStore.GetGovernanceConfig(ctx, tx); err != nil {
+					return fmt.Errorf("failed to read governance config from store: %w", err)
+				}
+			}
+		}
 		if snapshot == nil {
 			// Nothing stored yet: merge against an empty snapshot so the first import follows the same
 			// id normalization and persistence path.
 			snapshot = &configstore.GovernanceConfig{AuthConfig: configData.Governance.AuthConfig}
 		}
 		config.GovernanceConfig = snapshot
-		afterCommit, err = syncGovernanceConfig(ctx, config, configData, snapshot, tx, newGovernanceLimitLocks())
+		afterCommit, err = syncGovernanceConfig(ctx, config, configData, snapshot, tx, locks, guard)
 		return err
 	})
 	if err != nil {
@@ -4711,8 +4741,9 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 
 // syncGovernanceConfig diffs the file against the stored snapshot and, inside tx, writes the changes and
 // prunes under source of truth. Without a config store tx is nil and only memory is merged. locks records
-// the limits tx has locked. The returned func publishes what must wait for the commit.
-func syncGovernanceConfig(ctx context.Context, config *Config, configData *ConfigData, governanceConfig *configstore.GovernanceConfig, tx *gorm.DB, locks *governanceLimitLocks) (func(), error) {
+// the limits tx has locked and guard the prune guard's answers so far. The returned func publishes what
+// must wait for the commit.
+func syncGovernanceConfig(ctx context.Context, config *Config, configData *ConfigData, governanceConfig *configstore.GovernanceConfig, tx *gorm.DB, locks *governanceLimitLocks, guard *virtualKeyGuardAnswer) (func(), error) {
 	logger.Debug("merging governance config from config file with store")
 	// When config.json is the source of truth, file-present entities must be
 	// re-synced even when the stored ConfigHash still matches the file. The stored
@@ -5330,7 +5361,7 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 		}
 	}
 	if configData.isConfigJSONSourceOfTruth() {
-		if err := pruneGovernanceConfigToFile(ctx, config, configData, tx, locks); err != nil {
+		if err := pruneGovernanceConfigToFile(ctx, config, configData, tx, locks, guard); err != nil {
 			return nil, fmt.Errorf("failed to prune governance config: %w", err)
 		}
 	}
@@ -5446,8 +5477,9 @@ func mergeComplexityAnalyzerConfigFromFile(current, fileConfig *configstore.Comp
 // pruned - those keys are materialised from the access profile, not authored in
 // config.json, and deleting them revokes live access. It takes the store because it
 // runs inside LoadConfig, before any wrapper around the store exists, and the sync's
-// transaction tx, which it should read through so it sees the sync's own writes. Nil
-// in OSS (nothing to guard).
+// transaction tx, which it should read through. It is called once per sync, at the
+// start of the transaction before any write, and its answer serves both the early
+// delete and the prune. Nil in OSS (nothing to guard).
 type VirtualKeyPruneGuard func(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, virtualKeyIDs []string) (map[string]bool, error)
 
 var (
@@ -5455,9 +5487,8 @@ var (
 	virtualKeyPruneGuard   VirtualKeyPruneGuard
 )
 
-// RegisterVirtualKeyPruneGuard installs the guard consulted by
-// pruneGovernanceConfigToFile before deleting virtual keys. Must be called before
-// LoadConfig.
+// RegisterVirtualKeyPruneGuard installs the guard consulted, inside the sync's
+// transaction, before config.json deletes virtual keys. Must be called before LoadConfig.
 func RegisterVirtualKeyPruneGuard(fn VirtualKeyPruneGuard) {
 	virtualKeyPruneGuardMu.Lock()
 	virtualKeyPruneGuard = fn
@@ -5513,6 +5544,146 @@ func runConfigStoreReadyHook(ctx context.Context, store configstore.ConfigStore)
 		return
 	}
 	hook(ctx, store)
+}
+
+// droppedVirtualKeys lists the stored virtual keys config.json drops: prune candidates other than those
+// an entry without an id takes over by name later in the sync.
+func droppedVirtualKeys(stored []configstoreTables.TableVirtualKey, configData *ConfigData) []string {
+	adopted := virtualKeysAdoptedByName(stored, configData.Governance.VirtualKeys)
+	return slices.DeleteFunc(virtualKeyPruneCandidates(stored, configData), func(id string) bool { return adopted[id] })
+}
+
+// deleteDroppedVirtualKeys deletes, under source of truth and before the sync writes any key, the dropped
+// keys (droppedVirtualKeys) not in protected, the guard's answer, whose name or value a file entry with
+// another id takes, and reports whether it deleted any. Other dropped keys are left to the prune, since
+// deleting them now would cascade to model configs and limits the writes may still move. It locks the
+// governance limits first, in the order every writer uses, as the sync locks them all under source of truth.
+func deleteDroppedVirtualKeys(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, locks *governanceLimitLocks, stored *configstore.GovernanceConfig, configData *ConfigData, dropped []string, protected map[string]bool) (bool, error) {
+	colliding := virtualKeysTakenByFile(stored.VirtualKeys, configData.Governance.VirtualKeys)
+	candidates := slices.DeleteFunc(slices.Clone(dropped), func(id string) bool { return protected[id] || !colliding[id] })
+	if len(candidates) == 0 {
+		return false, nil
+	}
+	budgetIDs, rateLimitIDs := governanceLimitIDs(stored, configData.Governance)
+	if err := lockGovernanceLimits(ctx, tx, locks, budgetIDs, rateLimitIDs); err != nil {
+		return false, err
+	}
+	deleted, err := deleteUnprotectedVirtualKeys(ctx, store, tx, candidates, protected)
+	return len(deleted) > 0, err
+}
+
+// virtualKeysTakenByFile returns the stored keys whose name, or value hash, a file entry with a different id
+// also has, so inserting that entry would hit the unique name or value index. The file value is resolved and
+// hashed as the insert does; one without the key prefix is replaced by a generated value and cannot collide,
+// and one whose secret reference does not resolve is not written at all.
+func virtualKeysTakenByFile(stored, file []configstoreTables.TableVirtualKey) map[string]bool {
+	taken := map[string]bool{}
+	for _, f := range file {
+		// The key writer skips an entry whose secret reference does not resolve, so it takes nothing.
+		if f.Value.IsFromSecret() && f.Value.GetValue() == "" {
+			continue
+		}
+		valueHash := ""
+		if v := f.Value.GetValue(); v != "" && strings.HasPrefix(v, governance.VirtualKeyPrefix) {
+			valueHash = encrypt.HashSHA256(v)
+		}
+		for _, s := range stored {
+			if s.ID == f.ID {
+				continue
+			}
+			if f.Name != "" && s.Name == f.Name {
+				taken[s.ID] = true
+				continue
+			}
+			if valueHash == "" {
+				continue
+			}
+			storedHash := s.ValueHash
+			if storedHash == "" {
+				if v := s.Value.GetValue(); v != "" {
+					storedHash = encrypt.HashSHA256(v)
+				}
+			}
+			if storedHash == valueHash {
+				taken[s.ID] = true
+			}
+		}
+	}
+	return taken
+}
+
+// deleteUnprotectedVirtualKeys deletes the given virtual keys inside tx, skipping those in protected, and
+// returns the ids it deleted. Both the early delete and the prune use it, so they agree on what goes.
+func deleteUnprotectedVirtualKeys(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, vkIDs []string, protected map[string]bool) ([]string, error) {
+	var deleted []string
+	for _, vkID := range vkIDs {
+		if protected[vkID] {
+			logger.Debug("keeping virtual key %s absent from config.json: protected by prune guard", vkID)
+			continue
+		}
+		if err := store.DeleteVirtualKey(ctx, vkID, tx); err != nil {
+			if errors.Is(err, configstore.ErrNotFound) {
+				return deleted, fmt.Errorf("virtual key %s was deleted after the sync read the store: %w", vkID, errGovernanceStoreChanged)
+			}
+			return deleted, fmt.Errorf("failed to delete virtual key %s: %w", vkID, err)
+		}
+		deleted = append(deleted, vkID)
+	}
+	return deleted, nil
+}
+
+// virtualKeysAdoptedByName returns the stored keys that file entries without an id take over, by the merge's
+// rule: such an entry adopts the first stored key with its name.
+func virtualKeysAdoptedByName(stored, file []configstoreTables.TableVirtualKey) map[string]bool {
+	adopted := map[string]bool{}
+	for _, vk := range file {
+		if vk.ID != "" {
+			continue
+		}
+		for _, s := range stored {
+			if s.Name == vk.Name {
+				adopted[s.ID] = true
+				break
+			}
+		}
+	}
+	return adopted
+}
+
+// virtualKeyGuardAnswer is the prune guard's answer within one sync: the ids it was asked about and those
+// it protects.
+type virtualKeyGuardAnswer struct {
+	asked     map[string]bool
+	protected map[string]bool
+}
+
+// resolve asks the guard about the candidates it has not been asked about yet, inside tx, and adds its
+// answer. The sync asks once up front; the prune asks again only for a key that was not a candidate then.
+func (a *virtualKeyGuardAnswer) resolve(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, candidates []string) {
+	var fresh []string
+	for _, id := range candidates {
+		if !a.asked[id] {
+			fresh = append(fresh, id)
+		}
+	}
+	if len(fresh) == 0 {
+		return
+	}
+	if a.asked == nil {
+		a.asked = make(map[string]bool, len(fresh))
+	}
+	for _, id := range fresh {
+		a.asked[id] = true
+	}
+	for id, keep := range resolveProtectedVirtualKeys(ctx, store, tx, fresh) {
+		if !keep {
+			continue
+		}
+		if a.protected == nil {
+			a.protected = map[string]bool{}
+		}
+		a.protected[id] = true
+	}
 }
 
 // resolveProtectedVirtualKeys asks the registered guard which of the virtual keys
@@ -6172,14 +6343,21 @@ func dropRoutingRulePriorityConflicts(
 }
 
 // pruneGovernanceConfigToFile removes DB-only governance rows for file-present collections, as the last
-// step of the sync's transaction tx. Its error is returned so the caller can retry the sync.
-func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData *ConfigData, tx *gorm.DB, locks *governanceLimitLocks) error {
+// step of the sync's transaction tx. guard holds the prune guard's answers, resolved at the start of the
+// sync in tx. Its error is returned so the caller can retry the sync.
+func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData *ConfigData, tx *gorm.DB, locks *governanceLimitLocks, guard *virtualKeyGuardAnswer) error {
 	if config.ConfigStore == nil || config.GovernanceConfig == nil || configData.Governance == nil {
 		return nil
 	}
 	logger.Debug("source_of_truth=config.json: pruning governance rows not present in config file")
-	protected := resolveProtectedVirtualKeys(ctx, config.ConfigStore, tx,
-		virtualKeyPruneCandidates(config.GovernanceConfig.VirtualKeys, configData))
+	if guard == nil {
+		guard = &virtualKeyGuardAnswer{}
+	}
+	// Usually already answered. A name-matched entry that ended up without an id leaves its key a
+	// candidate the start of the sync did not ask about, so only such keys are asked here.
+	pruneCandidates := virtualKeyPruneCandidates(config.GovernanceConfig.VirtualKeys, configData)
+	guard.resolve(ctx, config.ConfigStore, tx, pruneCandidates)
+	protected := guard.protected
 	// From the store: the merged entries came from the file, which carries no provider-config ids.
 	tierOfProviderConfig, tiersKnown, err := providerConfigTiers(ctx, config.ConfigStore, tx)
 	if err != nil {
@@ -6212,14 +6390,9 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 					return fmt.Errorf("failed to reconcile associations for virtual key %s: %w", vk.ID, err)
 				}
 			}
-			for _, vkID := range virtualKeyPruneCandidates(config.GovernanceConfig.VirtualKeys, configData) {
-				if protected[vkID] {
-					logger.Debug("keeping virtual key %s absent from config.json: protected by prune guard", vkID)
-					continue
-				}
-				if err := config.ConfigStore.DeleteVirtualKey(ctx, vkID, tx); err != nil {
-					return fmt.Errorf("failed to delete virtual key %s: %w", vkID, err)
-				}
+			// The dropped keys no file entry collides with, plus a name-adopted key whose entry kept no id.
+			if _, err := deleteUnprotectedVirtualKeys(ctx, config.ConfigStore, tx, pruneCandidates, protected); err != nil {
+				return err
 			}
 		}
 		// Routing rules are pruned in mergeGovernanceConfig instead, where the deletes can run
