@@ -149,6 +149,7 @@ func TestClassifyFailure(t *testing.T) {
 		{"gemini input token count", providerError(400, "INVALID_ARGUMENT", "400", "The input token count (185586) exceeds the maximum number of tokens allowed (131072)."), schemas.FailureClassCallerFault},
 		{"cohere unknown field 422", providerError(422, "", "", "unknown field: parameter tool_content is not a valid field."), schemas.FailureClassCallerFault},
 		{"azure operation not supported", providerError(400, "", "OperationNotSupported", "The completion operation does not work with the specified model, gpt-35-turbo."), schemas.FailureClassCallerFault},
+		{"locally unsupported operation has no status", &schemas.BifrostError{Error: &schemas.ErrorField{Message: "count_tokens is not supported by bedrock_mantle provider", Code: Ptr("unsupported_operation")}}, schemas.FailureClassCallerFault},
 		{"azure network acl 403", providerError(403, "", "403", "Access denied due to Virtual Network/Firewall rules."), schemas.FailureClassCredential},
 		{"groq capacity 498", providerError(498, "", "capacity_exceeded", ""), schemas.FailureClassUnknown},
 
