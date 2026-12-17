@@ -51,9 +51,21 @@ func (r traceExportResult) diagnostic() string {
 	}
 	for name, value := range r.headers {
 		recordSecret(value)
-		if strings.EqualFold(name, "Authorization") {
-			if _, credential, ok := strings.Cut(value, " "); ok {
-				recordSecret(strings.TrimSpace(credential))
+		if strings.EqualFold(name, "Authorization") || strings.EqualFold(name, "Proxy-Authorization") {
+			if scheme, credential, ok := strings.Cut(strings.TrimSpace(value), " "); ok {
+				credential = strings.TrimSpace(credential)
+				recordSecret(credential)
+				if strings.EqualFold(scheme, "Basic") {
+					if decoded, err := base64.StdEncoding.DecodeString(credential); err == nil {
+						if username, password, hasColon := strings.Cut(string(decoded), ":"); hasColon {
+							if password == "" {
+								recordSecret(username)
+							} else {
+								recordSecret(password)
+							}
+						}
+					}
+				}
 			}
 		}
 	}

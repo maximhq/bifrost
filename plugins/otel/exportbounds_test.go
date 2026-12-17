@@ -640,19 +640,71 @@ func TestDiagnosticRedactsOverlappingValues(t *testing.T) {
 }
 
 func TestDiagnosticRedactsAuthorizationWhitespace(t *testing.T) {
-	for _, authorization := range []string{
-		"Bearer example-credential",
-		"Bearer  example-credential",
-		"Bearer   example-credential ",
-		"Basic  example-credential",
+	for _, headerName := range []string{"authorization", "Proxy-Authorization"} {
+		for _, authorization := range []string{
+			"Bearer example-credential",
+			"Bearer  example-credential",
+			"Bearer   example-credential ",
+			"Basic  example-credential",
+		} {
+			t.Run(headerName+"/"+authorization, func(t *testing.T) {
+				result := traceExportResult{
+					partialSuccess: &collectorpb.ExportTracePartialSuccess{ErrorMessage: `deprecated credential "example-credential"; tenant example`},
+					headers:        map[string]string{headerName: authorization, "X-Tenant": "example"},
+				}
+				for range 100 {
+					require.Equal(t, `deprecated credential "[redacted]"; tenant [redacted]`, result.diagnostic())
+				}
+			})
+		}
+	}
+}
+
+func TestDiagnosticRedactsDecodedBasicAuthAndProxyAuthorization(t *testing.T) {
+	encodedWithPassword := base64.StdEncoding.EncodeToString([]byte("fixture-user:fixture-password"))
+	encodedUsernameOnly := base64.StdEncoding.EncodeToString([]byte("fixture-token:"))
+	for _, tc := range []struct {
+		name    string
+		headers map[string]string
+		raw     string
+		want    string
+	}{
+		{
+			name:    "proxy_authorization_bearer_bare_token",
+			headers: map[string]string{"Proxy-Authorization": "Bearer  fixture-token"},
+			raw:     "invalid token fixture-token",
+			want:    "invalid token [redacted]",
+		},
+		{
+			name:    "authorization_basic_decoded_password",
+			headers: map[string]string{"Authorization": "Basic " + encodedWithPassword},
+			raw:     "invalid password fixture-password and encoded " + encodedWithPassword,
+			want:    "invalid password [redacted] and encoded [redacted]",
+		},
+		{
+			name:    "proxy_authorization_basic_decoded_password_overlapping",
+			headers: map[string]string{"Proxy-Authorization": "basic  " + encodedWithPassword, "X-Overlap": "password fixture"},
+			raw:     "invalid password fixture-password",
+			want:    "invalid [redacted]",
+		},
+		{
+			name:    "authorization_basic_username_only_token",
+			headers: map[string]string{"Authorization": "Basic " + encodedUsernameOnly},
+			raw:     "invalid token fixture-token",
+			want:    "invalid token [redacted]",
+		},
 	} {
-		t.Run(authorization, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			result := traceExportResult{
-				partialSuccess: &collectorpb.ExportTracePartialSuccess{ErrorMessage: `deprecated credential "example-credential"; tenant example`},
-				headers:        map[string]string{"authorization": authorization, "X-Tenant": "example"},
+				partialSuccess: &collectorpb.ExportTracePartialSuccess{ErrorMessage: tc.raw},
+				headers:        tc.headers,
 			}
 			for range 100 {
-				require.Equal(t, `deprecated credential "[redacted]"; tenant [redacted]`, result.diagnostic())
+				got := result.diagnostic()
+				require.Equal(t, tc.want, got)
+				require.NotContains(t, got, "fixture-password")
+				require.NotContains(t, got, "fixture-token")
+				require.NotContains(t, got, encodedWithPassword)
 			}
 		})
 	}
