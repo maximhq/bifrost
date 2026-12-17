@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/bytedance/sonic"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/require"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 )
 
@@ -864,5 +867,88 @@ func TestExcludedAttributesDropConverterAddedKeys(t *testing.T) {
 	}
 	if _, ok := got[schemas.AttrProviderName]; !ok {
 		t.Error("an undenied span attribute was dropped")
+	}
+}
+
+// An allowlist is read from JSON and stored before the exporter sees it, so every case goes through
+// both and then Init and Inject: a profile that loses the list on the way exports everything.
+func TestIncludedAttributesLimitExport(t *testing.T) {
+	const unknownParam = "safeguards" // an unrecognised request field, exported under its own name
+	names := func(kvs []*KeyValue) []string { return slices.Sorted(maps.Keys(kvMap(kvs))) }
+	export := func(t *testing.T, options string) (root, llm, event []string) {
+		t.Helper()
+		var cfg, stored Config
+		raw := `{"profiles": [{"collector_url": "http://127.0.0.1:4318", "protocol": "http", "request_headers": ["x-tenant"], "export_raw_payloads": true` + options + `}]}`
+		require.NoError(t, sonic.Unmarshal([]byte(raw), &cfg))
+		data, err := cfg.MarshalForStorage()
+		require.NoError(t, err)
+		require.NoError(t, sonic.Unmarshal(data, &stored))
+		plugin, err := Init(context.Background(), &stored, testLogger{}, nil, "")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = plugin.Cleanup() })
+		_ = plugin.targets[0].client.Close()
+		client := &captureOtelClient{}
+		plugin.targets[0].client = client
+
+		rootSpan := &schemas.Span{SpanID: "01", Name: "request", Attributes: map[string]any{schemas.AttrHTTPRequestMethod: "POST"}}
+		llmSpan := &schemas.Span{
+			SpanID: "02", ParentID: "01", Name: "llm.call",
+			Attributes: map[string]any{
+				schemas.AttrProviderName:  "openai",
+				schemas.AttrRequestModel:  "gpt-5",
+				schemas.AttrResponseModel: "gpt-5-2025",
+				schemas.AttrInputTokens:   10,
+				schemas.AttrUsageCost:     0.5,
+				schemas.AttrInputMessages: "hello",
+				unknownParam:              "paths",
+			},
+			LLM:    &schemas.LLMSpanData{RawRequest: `{"model":"gpt-5"}`},
+			Events: []schemas.SpanEvent{{Name: "retry", Attributes: map[string]any{schemas.AttrProviderName: "openai", unknownParam: "paths"}}},
+		}
+		trace := &schemas.Trace{
+			TraceID: "0a", RequestID: "req-1", RootSpan: rootSpan, Spans: []*schemas.Span{rootSpan, llmSpan},
+			Attributes:     map[string]any{schemas.TraceAttrSessionID: "sess-1"},
+			RequestHeaders: map[string]string{"x-tenant": "acme"},
+		}
+		require.NoError(t, plugin.Inject(context.Background(), trace))
+		require.Contains(t, llmSpan.Attributes, unknownParam, "the source trace is shared and must not change")
+		require.Contains(t, llmSpan.Events[0].Attributes, unknownParam, "the source trace is shared and must not change")
+
+		require.Len(t, client.emitted, 1)
+		spans := client.emitted[0].ScopeSpans[0].Spans
+		require.Len(t, spans, 2)
+		require.Len(t, spans[1].Events, 1, "the allowlist filters attributes, not events")
+		require.NotEmpty(t, client.emitted[0].Resource.Attributes, "resource attributes are not span attributes")
+		return names(spans[0].Attributes), names(spans[1].Attributes), names(spans[1].Events[0].Attributes)
+	}
+
+	allRoot, allLLM, allEvent := export(t, "")
+	require.Subset(t, allRoot, []string{schemas.AttrHTTPRequestMethod, "session.id", schemas.AttrBifrostRequestID, "http.request.header.x-tenant"})
+	require.Subset(t, allLLM, []string{unknownParam, schemas.AttrInputMessages, schemas.AttrBifrostRawRequest})
+	require.Contains(t, allEvent, unknownParam)
+
+	modelAndUsage := []string{schemas.AttrRequestModel, schemas.AttrResponseModel, schemas.AttrUsageCost, schemas.AttrInputTokens}
+	for _, tc := range []struct {
+		name             string
+		options          string
+		root, llm, event []string
+	}{
+		{"an empty list exports everything", `, "included_attributes": []`, allRoot, allLLM, allEvent},
+		{"a lone wildcard exports everything", `, "included_attributes": ["*"]`, allRoot, allLLM, allEvent},
+		{"names match exactly, on events too", `, "included_attributes": ["gen_ai.provider.name", "session"]`, nil, append([]string{schemas.AttrProviderName}, modelAndUsage...), []string{schemas.AttrProviderName}},
+		{"a trailing wildcard matches a prefix", `, "included_attributes": ["http.*", "session.*"]`, []string{"http.request.header.x-tenant", schemas.AttrHTTPRequestMethod, "session.id"}, modelAndUsage, nil},
+		{"a wildcard elsewhere is literal", `, "included_attributes": ["*.name", "gen_ai.*.name"]`, nil, modelAndUsage, nil},
+		{"names are case-sensitive", `, "included_attributes": ["Safeguards", "SESSION.*"]`, nil, modelAndUsage, nil},
+		{"a blank entry matches nothing", `, "included_attributes": [""]`, nil, modelAndUsage, nil},
+		{"a raw body is exported when named", `, "included_attributes": ["bifrost.raw_request"]`, nil, append([]string{schemas.AttrBifrostRawRequest}, modelAndUsage...), nil},
+		{"excluded_attributes wins", `, "included_attributes": ["safeguards", "session.id"], "excluded_attributes": ["safeguards", "gen_ai.usage.cost"]`, []string{"session.id"}, []string{schemas.AttrRequestModel, schemas.AttrResponseModel, schemas.AttrInputTokens}, nil},
+		{"naming content does not undo disable_content_logging", `, "included_attributes": ["gen_ai.input.messages", "bifrost.raw_request"], "disable_content_logging": true`, nil, modelAndUsage, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, llm, event := export(t, tc.options)
+			require.ElementsMatch(t, tc.root, root, "root span")
+			require.ElementsMatch(t, tc.llm, llm, "llm span")
+			require.ElementsMatch(t, tc.event, event, "span event")
+		})
 	}
 }

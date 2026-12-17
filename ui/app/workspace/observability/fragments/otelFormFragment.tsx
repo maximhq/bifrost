@@ -46,6 +46,8 @@ interface StoredOtelProfile {
 	custom_labels?: string[];
 	export_timeout?: number;
 	request_headers?: string[];
+	included_attributes?: string[];
+	excluded_attributes?: string[];
 	disable_content_logging?: boolean;
 	apply_trace_dimensions_to_child_spans?: boolean;
 	export_raw_payloads?: boolean;
@@ -121,6 +123,8 @@ const emptyProfile = (): ProfileForm => ({
 	metrics_push_interval: 15,
 	custom_labels: [],
 	request_headers: [],
+	included_attributes: [],
+	excluded_attributes: [],
 	disable_content_logging: false,
 	apply_trace_dimensions_to_child_spans: false,
 	export_raw_payloads: false,
@@ -150,6 +154,8 @@ const toProfileForm = (p?: StoredOtelProfile): ProfileForm => ({
 	custom_labels: p?.custom_labels ?? [],
 	export_timeout: p?.export_timeout || undefined,
 	request_headers: p?.request_headers ?? [],
+	included_attributes: p?.included_attributes ?? [],
+	excluded_attributes: p?.excluded_attributes ?? [],
 	disable_content_logging: p?.disable_content_logging ?? false,
 	apply_trace_dimensions_to_child_spans: p?.apply_trace_dimensions_to_child_spans ?? false,
 	export_raw_payloads: p?.export_raw_payloads ?? false,
@@ -699,6 +705,54 @@ function OtelProfileSection({ form, control, index, hasOtelAccess, canRemove, op
 														value={field.value ?? []}
 														onChange={field.onChange}
 														data-testid={`request-headers-textarea-${index}`}
+													/>
+												</FormControl>
+												<FormMessage />
+											</FormItem>
+										)}
+									/>
+									<FormField
+										control={control}
+										name={`${base}.included_attributes`}
+										render={({ field }) => (
+											<FormItem className="w-full">
+												<FormLabel>
+													{t("connectors.otel.includedAttributes")}{" "}
+													<span className="text-muted-foreground font-normal">{t("connectors.otel.optional")}</span>
+												</FormLabel>
+												<FormDescription>{t("connectors.otel.includedAttributesHelp")}</FormDescription>
+												<FormControl>
+													<RequestHeadersTextarea
+														className="h-20"
+														placeholder="gen_ai.provider.name, gen_ai.request.*" // i18n-ignore: example attribute names
+														disabled={!hasOtelAccess}
+														value={field.value ?? []}
+														onChange={field.onChange}
+														data-testid={`otel-included-attributes-textarea-${index}`}
+													/>
+												</FormControl>
+												<FormMessage />
+											</FormItem>
+										)}
+									/>
+									<FormField
+										control={control}
+										name={`${base}.excluded_attributes`}
+										render={({ field }) => (
+											<FormItem className="w-full">
+												<FormLabel>
+													{t("connectors.otel.excludedAttributes")}{" "}
+													<span className="text-muted-foreground font-normal">{t("connectors.otel.optional")}</span>
+												</FormLabel>
+												<FormDescription>{t("connectors.otel.excludedAttributesHelp")}</FormDescription>
+												<FormControl>
+													<RequestHeadersTextarea
+														className="h-20"
+														placeholder="gen_ai.request.tools" // i18n-ignore: example attribute names
+														disabled={!hasOtelAccess}
+														value={field.value ?? []}
+														onChange={field.onChange}
+														data-testid={`otel-excluded-attributes-textarea-${index}`}
 													/>
 												</FormControl>
 												<FormMessage />

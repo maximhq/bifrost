@@ -1,2 +1,4 @@
+- [feat]: add `included_attributes` to export only the listed span attributes [@officialasishkumar](https://github.com/officialasishkumar)
+- [fix]: keep a profile's `excluded_attributes` when the dashboard saves the OTel connector [@officialasishkumar](https://github.com/officialasishkumar)
 - fix: OTLP HTTP trace and metrics export refuse redirects instead of resending the batch and its headers to the redirect target. Behaviour change: a collector that relies on a 307 or 308 redirect now fails every export and must be configured with its final URL. HTTP metrics export now honours `export_timeout` (10s when unset), and the `OTEL_EXPORTER_OTLP_TIMEOUT` and `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT` environment variables no longer apply to it
 - [feat]: expose trace export failures and circuit-breaker skips as OTLP counters [@Constantine3](https://github.com/Constantine3)

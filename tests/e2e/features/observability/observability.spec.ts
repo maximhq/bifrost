@@ -59,6 +59,54 @@ test('preserves omitted and explicit OTLP timeouts and clears explicit values', 
   expect(cleared[1]).not.toHaveProperty('export_timeout')
 })
 
+test('saving an OTEL profile keeps its attribute filters', async ({ observabilityPage }) => {
+  const { page } = observabilityPage
+  const included = ['gen_ai.provider.name', 'http.*']
+  const excluded = ['gen_ai.request.tools']
+  const plugin = {
+    name: 'otel',
+    enabled: true,
+    isCustom: false,
+    path: '',
+    config: {
+      profiles: [
+        { protocol: 'http', collector_url: 'http://127.0.0.1:4318/v1/traces', included_attributes: included, excluded_attributes: excluded },
+      ],
+    },
+  }
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: { plugins: [plugin] } }))
+  await page.route('**/api/plugins/otel', (route) => {
+    if (route.request().method() !== 'PUT') return route.fulfill({ json: plugin })
+    const data = route.request().postDataJSON() as Pick<typeof plugin, 'config' | 'enabled'>
+    return route.fulfill({ json: { plugin: { ...plugin, ...data } } })
+  })
+
+  await observabilityPage.goto()
+  await observabilityPage.selectConnector('otel')
+  await observabilityPage.expandOtelProfile(0)
+  const includedInput = page.getByTestId('otel-included-attributes-textarea-0')
+  await expect(includedInput).toHaveValue(included.join(', '))
+  await expect(page.getByTestId('otel-excluded-attributes-textarea-0')).toHaveValue(excluded.join(', '))
+
+  const saveButton = page.getByRole('button', { name: 'Save OTEL Configuration' })
+  const save = async () => {
+    const [response] = await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith('/api/plugins/otel') && response.request().method() === 'PUT'),
+      saveButton.click(),
+    ])
+    expect(response.ok()).toBe(true)
+    await observabilityPage.waitForSuccessToast()
+    return (response.request().postDataJSON() as Pick<typeof plugin, 'config'>).config.profiles[0]
+  }
+
+  // The form sends whole profiles, so a save that touches another setting must carry both lists.
+  await observabilityPage.getConnectorToggle('otel').click()
+  expect(await save()).toMatchObject({ included_attributes: included, excluded_attributes: excluded })
+
+  await includedInput.fill('session.id, gen_ai.request.*')
+  expect(await save()).toMatchObject({ included_attributes: ['session.id', 'gen_ai.request.*'], excluded_attributes: excluded })
+})
+
 test.describe('Observability', () => {
   let originalState: ObservabilityState
 
