@@ -327,9 +327,28 @@ func TestHistogramRefusesARangeTooLongForADuration(t *testing.T) {
 // blockingSpanStore holds span writes until released, so a commit stays pending.
 type blockingSpanStore struct {
 	logstore.LogStore
-	entered chan struct{}
-	release chan struct{}
-	once    atomic.Bool
+	entered     chan struct{}
+	release     chan struct{}
+	once        atomic.Bool
+	releaseOnce sync.Once
+}
+
+// unblock releases the held write; it is safe to call more than once.
+func (b *blockingSpanStore) unblock() { b.releaseOnce.Do(func() { close(b.release) }) }
+
+// awaitBlocked waits until a request is held in the store, failing at once when the request ended
+// first (so it never reached the store) or nothing arrives in time. It also registers an unblock
+// on cleanup, so a failed assertion cannot leave a writer blocked.
+func (b *blockingSpanStore) awaitBlocked(t *testing.T, requestDone <-chan int) {
+	t.Helper()
+	t.Cleanup(b.unblock)
+	select {
+	case <-b.entered:
+	case status := <-requestDone:
+		t.Fatalf("the request ended with status %d before it reached the store", status)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the request never reached the store")
+	}
 }
 
 func (b *blockingSpanStore) UpsertTraceSpans(ctx context.Context, spans []*logstore.TraceSpan) error {

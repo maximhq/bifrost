@@ -4,8 +4,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"fmt"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +26,41 @@ import (
 // langfuseAuth is the header a Langfuse SDK sends: Basic public:secret, the secret being the key.
 func langfuseAuth() map[string]string {
 	return map[string]string{"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte("pk-lf-anything:"+traceTestKey)), "Content-Type": "application/json"}
+}
+
+// getOK sends a GET and returns the response, requiring the 200 an SDK accepts.
+func (e *traceIngestTestEnv) getOK(t *testing.T, path string, headers map[string]string) *fasthttp.RequestCtx {
+	t.Helper()
+	resp := e.do(fasthttp.MethodGet, path, headers, nil)
+	require.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), path+": "+string(resp.Response.Body()))
+	return resp
+}
+
+// An observation event that reuses its trace id as its own id is reported as a per-event error and
+// the events beside it are stored.
+func TestLangfuseLegacyBatchRefusesAnObservationWithTheTraceID(t *testing.T) {
+	ctx := context.Background()
+	env := newTraceIngestTestEnv(t)
+	batch := `{"batch":[
+		{"id":"e1","type":"trace-create","timestamp":"2026-11-12T10:00:00Z","body":{"id":"tr-9","name":"chat-app"}},
+		{"id":"e2","type":"generation-create","timestamp":"2026-11-12T10:00:00Z","body":{"id":"tr-9","traceId":"tr-9","name":"clash"}},
+		{"id":"e3","type":"generation-create","timestamp":"2026-11-12T10:00:00Z","body":{"id":"gen-9","traceId":"tr-9","name":"llm"}}
+	]}`
+	resp := env.do(fasthttp.MethodPost, "/tracing/langfuse/api/public/ingestion", langfuseAuth(), []byte(batch))
+	require.Equal(t, fasthttp.StatusMultiStatus, resp.Response.StatusCode(), string(resp.Response.Body()))
+	var result struct {
+		Errors []struct {
+			ID     string `json:"id"`
+			Status int    `json:"status"`
+		} `json:"errors"`
+	}
+	require.NoError(t, sonic.Unmarshal(resp.Response.Body(), &result))
+	require.Len(t, result.Errors, 1)
+	assert.Equal(t, "e2", result.Errors[0].ID)
+	assert.Equal(t, 400, result.Errors[0].Status)
+	spans, err := env.store.ListTraceSpans(ctx, "p1", "tr-9")
+	require.NoError(t, err)
+	assert.Len(t, spans, 2, "the trace and the sibling observation are stored")
 }
 
 // TestLangfuseLegacyBatchAnswers207PerEvent pins POST /api/public/ingestion: each event gets its
@@ -263,10 +302,10 @@ func TestLangfuseDeleteTraceWaitsForQueuedCommits(t *testing.T) {
 	go func() {
 		ingested <- env.do(fasthttp.MethodPost, "/tracing/langfuse/api/public/ingestion", langfuseAuth(), []byte(batch)).Response.StatusCode()
 	}()
-	<-blocking.entered
+	blocking.awaitBlocked(t, ingested)
 	go func() {
 		time.Sleep(200 * time.Millisecond)
-		close(blocking.release)
+		blocking.unblock()
 	}()
 	resp := env.do(fasthttp.MethodDelete, "/tracing/langfuse/api/public/traces/late", langfuseAuth(), nil)
 	require.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), string(resp.Response.Body()))
@@ -342,4 +381,740 @@ func TestLangfuseMediaURLIsSignedAndWorksWithoutDashboardAuth(t *testing.T) {
 	} {
 		assert.Equal(t, fasthttp.StatusForbidden, env.do(fasthttp.MethodGet, uri, nil, nil).Response.StatusCode(), name)
 	}
+}
+
+// Deleting a score waits for commits already queued, so a score a queued span commit writes is
+// found once the commit lands. Such a score is part of its span's data, which the span's next fold
+// writes again, so its delete is refused and the score stays.
+func TestLangfuseDeleteScoreWaitsForQueuedCommits(t *testing.T) {
+	ctx := context.Background()
+	blocking := &blockingSpanStore{entered: make(chan struct{}), release: make(chan struct{})}
+	env := newTraceIngestTestEnvOver(t, traceingest.Config{}, func(store logstore.LogStore) logstore.LogStore {
+		blocking.LogStore = store
+		return blocking
+	})
+	rows := `{"rows":[{"id":"row-late","span_id":"s","root_span_id":"late","project_id":"p1","log_id":"g","span_attributes":{"name":"run","type":"task"},"metrics":{"start":1700000000},"scores":{"helpful":1}}],"api_version":2}`
+	ingested := make(chan int, 1)
+	go func() {
+		ingested <- env.do(fasthttp.MethodPost, "/tracing/braintrust/logs3", braintrustAuth(), []byte(rows)).Response.StatusCode()
+	}()
+	blocking.awaitBlocked(t, ingested)
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		blocking.unblock()
+	}()
+	id := traceingest.SpanScoreID("p1", "late", "s", "helpful")
+	resp := env.do(fasthttp.MethodDelete, "/tracing/langfuse/api/public/scores/"+id, langfuseAuth(), nil)
+	require.Equal(t, fasthttp.StatusConflict, resp.Response.StatusCode(), "the queued commit's score is found and refused: %s", string(resp.Response.Body()))
+	require.Equal(t, fasthttp.StatusOK, <-ingested)
+	scores, err := env.store.SearchTraceScores(ctx, logstore.TraceScoreFilters{ProjectID: "p1", IDs: []string{id}}, 1, 0)
+	require.NoError(t, err)
+	assert.Len(t, scores, 1, "a span's score stays")
+}
+
+// A score that arrived on its own is deleted, while a score carried in a span's data is refused
+// with 409, which the span's next fold would write back.
+func TestLangfuseDeleteScoreRefusesAScoreFromSpanData(t *testing.T) {
+	ctx := context.Background()
+	env := newTraceIngestTestEnv(t)
+	rows := `{"rows":[{"id":"row-1","span_id":"s","root_span_id":"tr","project_id":"p1","log_id":"g","span_attributes":{"name":"run","type":"task"},"metrics":{"start":1700000000},"scores":{"helpful":1}}],"api_version":2}`
+	require.Equal(t, fasthttp.StatusOK, env.do(fasthttp.MethodPost, "/tracing/braintrust/logs3", braintrustAuth(), []byte(rows)).Response.StatusCode())
+	standalone := `{"batch":[{"id":"e1","type":"score-create","timestamp":"2026-11-12T10:00:01Z","body":{"id":"sc-own","traceId":"tr","name":"tone","value":1}}]}`
+	require.Equal(t, fasthttp.StatusMultiStatus, env.do(fasthttp.MethodPost, "/tracing/langfuse/api/public/ingestion", langfuseAuth(), []byte(standalone)).Response.StatusCode())
+
+	spanScore := traceingest.SpanScoreID("p1", "tr", "s", "helpful")
+	assert.Equal(t, fasthttp.StatusConflict, env.do(fasthttp.MethodDelete, "/tracing/langfuse/api/public/scores/"+spanScore, langfuseAuth(), nil).Response.StatusCode())
+	assert.Equal(t, fasthttp.StatusNoContent, env.do(fasthttp.MethodDelete, "/tracing/langfuse/api/public/scores/sc-own", langfuseAuth(), nil).Response.StatusCode())
+	scores, err := env.store.SearchTraceScores(ctx, logstore.TraceScoreFilters{ProjectID: "p1", IDs: []string{spanScore, "sc-own"}}, 10, 0)
+	require.NoError(t, err)
+	require.Len(t, scores, 1)
+	assert.Equal(t, spanScore, scores[0].ID, "only the standalone score is deleted")
+}
+
+// TestLangfuseReadAPI pins the read routes of Langfuse's current API, in the shapes its SDK models
+// require: every required ObservationV2 field is present (as null when Bifrost holds no value),
+// paging is by cursor, and a score carries its data type with a value of the matching JSON type.
+func TestLangfuseReadAPI(t *testing.T) {
+	ctx := context.Background()
+	env := newTraceIngestTestEnv(t)
+	auth := langfuseAuth()
+	batch := `{"batch":[
+		{"id":"e1","type":"trace-create","timestamp":"2026-11-12T10:00:00Z","body":{"id":"tr-1","name":"chat-app"}},
+		{"id":"e2","type":"generation-create","timestamp":"2026-11-12T10:00:00Z","body":{"id":"gen-1","traceId":"tr-1","name":"llm","model":"gpt-4o","startTime":"2026-11-12T10:00:00.100Z","endTime":"2026-11-12T10:00:01.100Z","input":[{"role":"user","content":"hi"}],"output":"hello","usage":{"input":9,"output":3,"total":12},"costDetails":{"total":0.0004}}},
+		{"id":"e3","type":"span-create","timestamp":"2026-11-12T10:00:00Z","body":{"id":"sp-1","traceId":"tr-1","name":"retrieve","parentObservationId":"gen-1","startTime":"2026-11-12T10:00:00.200Z","level":"ERROR","statusMessage":"timeout"}},
+		{"id":"e4","type":"score-create","timestamp":"2026-11-12T10:00:03Z","body":{"id":"sc-num","traceId":"tr-1","observationId":"gen-1","name":"helpful","value":0.8}},
+		{"id":"e5","type":"score-create","timestamp":"2026-11-12T10:00:04Z","body":{"id":"sc-cat","traceId":"tr-1","name":"tone","value":"formal"}}
+	]}`
+	require.Equal(t, fasthttp.StatusMultiStatus, env.do(fasthttp.MethodPost, "/tracing/langfuse/api/public/ingestion", auth, []byte(batch)).Response.StatusCode())
+
+	type observationPage struct {
+		Data []map[string]any `json:"data"`
+		Meta map[string]any   `json:"meta"`
+	}
+	var observations observationPage
+	resp := env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/v2/observations?traceId=tr-1&type=GENERATION&fields=core,basic,io,usage,metrics", auth, nil)
+	require.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), string(resp.Response.Body()))
+	require.NoError(t, sonic.Unmarshal(resp.Response.Body(), &observations))
+	require.Len(t, observations.Data, 1)
+	generation := observations.Data[0]
+	for _, required := range []string{"id", "traceId", "startTime", "endTime", "projectId", "parentObservationId", "type", "modelId", "inputPrice", "outputPrice", "totalPrice"} {
+		assert.Contains(t, generation, required, "ObservationV2 requires %s", required)
+	}
+	assert.Equal(t, "GENERATION", generation["type"])
+	assert.Nil(t, generation["parentObservationId"], "an observation under the trace root has no parent observation")
+	assert.Equal(t, "2026-11-12T10:00:00.100Z", generation["startTime"])
+	assert.Equal(t, map[string]any{"input": 9.0, "output": 3.0, "total": 12.0}, generation["usageDetails"])
+	assert.InDelta(t, 1.0, generation["latency"], 1e-9, "latency is in seconds")
+	require.IsType(t, "", generation["input"], "IO is always returned as the raw string")
+	assert.JSONEq(t, `[{"role":"user","content":"hi"}]`, generation["input"].(string))
+	assert.Equal(t, "hello", generation["output"])
+
+	// Field groups: core and basic by default; core (and the schema's always-present nullable
+	// fields) whatever is asked for.
+	bare := observationPage{}
+	require.NoError(t, sonic.Unmarshal(env.getOK(t, "/tracing/langfuse/api/public/v2/observations?traceId=tr-1&type=GENERATION", auth).Response.Body(), &bare))
+	require.Len(t, bare.Data, 1)
+	assert.Equal(t, "llm", bare.Data[0]["name"], "basic is a default group")
+	for _, absent := range []string{"input", "output", "usageDetails", "latency", "metadata"} {
+		assert.NotContains(t, bare.Data[0], absent, "%s is not in the default groups", absent)
+	}
+	coreOnly := observationPage{}
+	require.NoError(t, sonic.Unmarshal(env.getOK(t, "/tracing/langfuse/api/public/v2/observations?traceId=tr-1&type=GENERATION&fields=core", auth).Response.Body(), &coreOnly))
+	require.Len(t, coreOnly.Data, 1)
+	assert.NotContains(t, coreOnly.Data[0], "name")
+	assert.Contains(t, coreOnly.Data[0], "modelId", "the schema's required nullable fields are always present")
+	assert.Equal(t, fasthttp.StatusBadRequest, env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/v2/observations?parseIoAsJson=true", auth, nil).Response.StatusCode(), "parseIoAsJson=true is refused")
+	assert.Equal(t, fasthttp.StatusOK, env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/v2/observations?parseIoAsJson=false", auth, nil).Response.StatusCode())
+	assert.Equal(t, fasthttp.StatusBadRequest, env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/v2/observations?parseIoAsJson=maybe", auth, nil).Response.StatusCode(), "a value that is not a boolean is refused")
+	assert.Equal(t, fasthttp.StatusOK, env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/v2/observations", auth, nil).Response.StatusCode(), "an absent parseIoAsJson is accepted")
+
+	all := env.getOK(t, "/tracing/langfuse/api/public/v2/observations?traceId=tr-1", auth)
+	observations = observationPage{}
+	require.NoError(t, sonic.Unmarshal(all.Response.Body(), &observations))
+	assert.Len(t, observations.Data, 2, "the span that stands for the trace object is not an observation")
+	paged := env.getOK(t, "/tracing/langfuse/api/public/v2/observations?traceId=tr-1&limit=1", auth)
+	observations = observationPage{}
+	require.NoError(t, sonic.Unmarshal(paged.Response.Body(), &observations))
+	require.Len(t, observations.Data, 1)
+	require.Equal(t, "1", observations.Meta["cursor"])
+	errors := env.getOK(t, "/tracing/langfuse/api/public/v2/observations?level=ERROR", auth)
+	observations = observationPage{}
+	require.NoError(t, sonic.Unmarshal(errors.Response.Body(), &observations))
+	require.Len(t, observations.Data, 1)
+	assert.Equal(t, "sp-1", observations.Data[0]["id"])
+	assert.NotContains(t, observations.Meta, "cursor", "the last page carries no cursor")
+	assert.Equal(t, fasthttp.StatusBadRequest, env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/v2/observations?limit=5000", auth, nil).Response.StatusCode())
+	assert.Equal(t, fasthttp.StatusUnauthorized, env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/v2/observations", nil, nil).Response.StatusCode())
+
+	var scores struct {
+		Data []map[string]any `json:"data"`
+		Meta map[string]any   `json:"meta"`
+	}
+	listed := env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/v3/scores?traceId=tr-1", auth, nil)
+	require.Equal(t, fasthttp.StatusOK, listed.Response.StatusCode(), string(listed.Response.Body()))
+	require.NoError(t, sonic.Unmarshal(listed.Response.Body(), &scores))
+	require.Len(t, scores.Data, 2)
+	assert.EqualValues(t, 50, scores.Meta["limit"])
+	byID := map[string]map[string]any{}
+	for _, score := range scores.Data {
+		byID[score["id"].(string)] = score
+		for _, required := range []string{"id", "projectId", "name", "source", "timestamp", "environment", "createdAt", "updatedAt", "dataType", "value"} {
+			assert.Contains(t, score, required)
+		}
+	}
+	assert.Equal(t, "NUMERIC", byID["sc-num"]["dataType"])
+	assert.Equal(t, 0.8, byID["sc-num"]["value"])
+	assert.Equal(t, "API", byID["sc-num"]["source"])
+	assert.Equal(t, "CATEGORICAL", byID["sc-cat"]["dataType"])
+	assert.Equal(t, "formal", byID["sc-cat"]["value"])
+
+	// A page shorter than the result carries a cursor, and following it reaches the rest.
+	var seen []string
+	next := ""
+	for page := 0; page < 3; page++ {
+		url := "/tracing/langfuse/api/public/v3/scores?traceId=tr-1&limit=1"
+		if next != "" {
+			url += "&cursor=" + next
+		}
+		var paged struct {
+			Data []map[string]any `json:"data"`
+			Meta map[string]any   `json:"meta"`
+		}
+		resp := env.do(fasthttp.MethodGet, url, auth, nil)
+		require.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), string(resp.Response.Body()))
+		require.NoError(t, sonic.Unmarshal(resp.Response.Body(), &paged))
+		require.Len(t, paged.Data, 1)
+		seen = append(seen, paged.Data[0]["id"].(string))
+		cursor, more := paged.Meta["cursor"].(string)
+		if !more {
+			break
+		}
+		next = cursor
+	}
+	assert.ElementsMatch(t, []string{"sc-num", "sc-cat"}, seen, "the cursor of page one leads to the other score, and the last page has none")
+
+	require.Equal(t, fasthttp.StatusNoContent, env.do(fasthttp.MethodDelete, "/tracing/langfuse/api/public/scores/sc-cat", auth, nil).Response.StatusCode())
+	assert.Equal(t, fasthttp.StatusNotFound, env.do(fasthttp.MethodDelete, "/tracing/langfuse/api/public/scores/sc-cat", auth, nil).Response.StatusCode())
+	start := time.Now().UTC().Add(-time.Minute)
+	require.NoError(t, env.store.UpsertTraceSpans(ctx, []*logstore.TraceSpan{
+		{ProjectID: "p1", TraceID: "tr-2", SpanID: "tr-2-root", Source: logstore.TraceSourceLangfuse, Name: "second", StartTime: start},
+		{ProjectID: "p1", TraceID: "tr-keep", SpanID: "tr-keep-root", Source: logstore.TraceSourceLangfuse, Name: "kept", StartTime: start},
+	}))
+	require.Equal(t, fasthttp.StatusOK, env.do(fasthttp.MethodDelete, "/tracing/langfuse/api/public/traces", auth, []byte(`{"traceIds":["tr-1","tr-2"]}`)).Response.StatusCode())
+	for _, deleted := range []string{"tr-1", "tr-2"} {
+		spans, err := env.store.ListTraceSpans(ctx, "p1", deleted)
+		require.NoError(t, err)
+		assert.Empty(t, spans, "every requested trace is deleted: %s", deleted)
+	}
+	kept, err := env.store.ListTraceSpans(ctx, "p1", "tr-keep")
+	require.NoError(t, err)
+	assert.Len(t, kept, 1, "a trace the request did not name is kept")
+}
+
+// Deleting traces waits for commits already queued for them, so a commit that read the trace's
+// parts before the delete does not write its spans back after it.
+func TestLangfuseDeleteTracesWaitsForQueuedCommits(t *testing.T) {
+	ctx := context.Background()
+	blocking := &blockingSpanStore{entered: make(chan struct{}), release: make(chan struct{})}
+	env := newTraceIngestTestEnvOver(t, traceingest.Config{}, func(store logstore.LogStore) logstore.LogStore {
+		blocking.LogStore = store
+		return blocking
+	})
+	batch := `{"batch":[{"id":"e1","type":"trace-create","timestamp":"2026-11-12T10:00:00Z","body":{"id":"late","name":"run"}}]}`
+	ingested := make(chan int, 1)
+	go func() {
+		ingested <- env.do(fasthttp.MethodPost, "/tracing/langfuse/api/public/ingestion", langfuseAuth(), []byte(batch)).Response.StatusCode()
+	}()
+	blocking.awaitBlocked(t, ingested)
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		blocking.unblock()
+	}()
+	resp := env.do(fasthttp.MethodDelete, "/tracing/langfuse/api/public/traces", langfuseAuth(), []byte(`{"traceIds":["late"]}`))
+	require.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), string(resp.Response.Body()))
+	require.Equal(t, fasthttp.StatusMultiStatus, <-ingested)
+	spans, err := env.store.ListTraceSpans(ctx, "p1", "late")
+	require.NoError(t, err)
+	assert.Empty(t, spans, "the queued commit is written before the delete, and deleted with the trace")
+}
+
+// Observation filters follow Langfuse's definitions: an empty parentObservationId means roots only,
+// environment may repeat, and every level filters by the level the observation is rendered with.
+func TestLangfuseObservationFilters(t *testing.T) {
+	ctx := context.Background()
+	env := newTraceIngestTestEnv(t)
+	auth := langfuseAuth()
+	start := time.Now().UTC().Add(-time.Minute)
+	span := func(id, parent, environment, status string) *logstore.TraceSpan {
+		return &logstore.TraceSpan{ProjectID: "p1", TraceID: "tf", SpanID: id, ParentSpanID: parent, Source: logstore.TraceSourceLangfuse, Name: id, Kind: logstore.TraceSpanKindTask, StartTime: start, Environment: environment, Status: status}
+	}
+	require.NoError(t, env.store.UpsertTraceSpans(ctx, []*logstore.TraceSpan{
+		span("a", "", "prod", logstore.TraceSpanStatusOK),
+		span("b", "a", "staging", logstore.TraceSpanStatusError),
+		span("c", "a", "dev", logstore.TraceSpanStatusOK),
+	}))
+	ids := func(query string) []string {
+		resp := env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/v2/observations?traceId=tf&"+query, auth, nil)
+		require.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), query+": "+string(resp.Response.Body()))
+		var page struct {
+			Data []map[string]any `json:"data"`
+		}
+		require.NoError(t, sonic.Unmarshal(resp.Response.Body(), &page))
+		found := make([]string, 0, len(page.Data))
+		for _, observation := range page.Data {
+			found = append(found, observation["id"].(string))
+		}
+		slices.Sort(found)
+		return found
+	}
+	assert.Equal(t, []string{"a"}, ids("parentObservationId="), "an empty parent means roots only")
+	assert.Equal(t, []string{"b", "c"}, ids("parentObservationId=a"))
+	assert.Equal(t, []string{"a", "b"}, ids("environment=prod&environment=staging"), "every environment occurrence counts")
+	assert.Equal(t, []string{"a", "c"}, ids("environment=prod,dev"))
+	assert.Equal(t, []string{"a", "c"}, ids("level=DEFAULT"), "DEFAULT excludes what renders as ERROR")
+	assert.Equal(t, []string{"b"}, ids("level=ERROR"))
+	assert.Empty(t, ids("level=WARNING"), "Bifrost stores no WARNING or DEBUG observations")
+	assert.Equal(t, fasthttp.StatusBadRequest, env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/v2/observations?level=LOUD", auth, nil).Response.StatusCode())
+}
+
+// Page sizes up to Langfuse's maximum of 1000 keep every observation reachable through the cursor.
+func TestLangfuseObservationPagingAboveFiveHundred(t *testing.T) {
+	ctx := context.Background()
+	env := newTraceIngestTestEnv(t)
+	auth := langfuseAuth()
+	start := time.Now().UTC().Add(-time.Hour)
+	const total = 1001
+	spans := make([]*logstore.TraceSpan, total)
+	for i := range spans {
+		spans[i] = &logstore.TraceSpan{ProjectID: "p1", TraceID: "big", SpanID: fmt.Sprintf("s%04d", i), ParentSpanID: "root", Source: logstore.TraceSourceLangfuse, Name: "n", Kind: logstore.TraceSpanKindTask, StartTime: start.Add(time.Duration(i) * time.Millisecond)}
+	}
+	require.NoError(t, env.store.UpsertTraceSpans(ctx, spans))
+	for _, limit := range []int{499, 500, 1000} {
+		seen := map[string]struct{}{}
+		cursor := ""
+		for pages := 0; pages < 10; pages++ {
+			url := fmt.Sprintf("/tracing/langfuse/api/public/v2/observations?traceId=big&fields=core&limit=%d", limit)
+			if cursor != "" {
+				url += "&cursor=" + cursor
+			}
+			resp := env.do(fasthttp.MethodGet, url, auth, nil)
+			require.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), string(resp.Response.Body()))
+			var page struct {
+				Data []map[string]any `json:"data"`
+				Meta map[string]any   `json:"meta"`
+			}
+			require.NoError(t, sonic.Unmarshal(resp.Response.Body(), &page))
+			assert.LessOrEqual(t, len(page.Data), limit)
+			for _, observation := range page.Data {
+				id := observation["id"].(string)
+				require.NotContains(t, seen, id, "limit %d returned %s on two pages", limit, id)
+				seen[id] = struct{}{}
+			}
+			next, _ := page.Meta["cursor"].(string)
+			if next == "" {
+				break
+			}
+			cursor = next
+		}
+		assert.Len(t, seen, total, "limit %d reaches every observation", limit)
+	}
+}
+
+// Scores v3 filters by data type and value, and refuses the combinations Langfuse refuses.
+func TestLangfuseScoreTypeAndValueFilters(t *testing.T) {
+	ctx := context.Background()
+	env := newTraceIngestTestEnv(t)
+	auth := langfuseAuth()
+	require.NoError(t, env.store.UpsertTraceScores(ctx, []*logstore.TraceScore{
+		{ID: "low", ProjectID: "p1", TraceID: "t", Name: "n", Value: new(0.1), Source: logstore.TraceAuthorSDK},
+		{ID: "high", ProjectID: "p1", TraceID: "t", Name: "n", Value: new(0.5), Source: logstore.TraceAuthorSDK},
+		{ID: "yes", ProjectID: "p1", TraceID: "t", Name: "n", Value: new(1.0), DataType: "boolean", Source: logstore.TraceAuthorSDK},
+		{ID: "cat", ProjectID: "p1", TraceID: "t", Name: "n", StringValue: "formal", Source: logstore.TraceAuthorSDK},
+		{ID: "txt", ProjectID: "p1", TraceID: "t", Name: "n", StringValue: "long note", DataType: "text", Source: logstore.TraceAuthorSDK},
+		{ID: "fix", ProjectID: "p1", TraceID: "t", Name: "n", StringValue: "the right answer", DataType: "correction", Source: logstore.TraceAuthorSDK},
+	}))
+	ids := func(query string) []string {
+		resp := env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/v3/scores?"+query, auth, nil)
+		require.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), query+": "+string(resp.Response.Body()))
+		var page struct {
+			Data []map[string]any `json:"data"`
+		}
+		require.NoError(t, sonic.Unmarshal(resp.Response.Body(), &page))
+		found := make([]string, 0, len(page.Data))
+		for _, score := range page.Data {
+			found = append(found, score["id"].(string))
+		}
+		slices.Sort(found)
+		return found
+	}
+	assert.Equal(t, []string{"low"}, ids("dataType=NUMERIC&valueMax=0.2"))
+	assert.Equal(t, []string{"high"}, ids("dataType=numeric&valueMin=0.2"))
+	assert.Equal(t, []string{"high", "low"}, ids("dataType=NUMERIC"))
+	assert.Equal(t, []string{"yes"}, ids("dataType=BOOLEAN&value=true"))
+	assert.Equal(t, []string{"cat"}, ids("dataType=CATEGORICAL&value=formal"))
+	assert.Equal(t, []string{"cat", "txt"}, ids("dataType=CATEGORICAL,TEXT"), "a correction is not categorical")
+	assert.Equal(t, []string{"fix"}, ids("dataType=CORRECTION"))
+	assert.Equal(t, []string{"fix", "txt"}, ids("dataType=correction,text"))
+	listed := env.getOK(t, "/tracing/langfuse/api/public/v3/scores?dataType=CORRECTION", auth)
+	assert.Contains(t, string(listed.Response.Body()), `"dataType":"CORRECTION"`, "the score reads back as a correction")
+	assert.Equal(t, []string{"low"}, ids("dataType=NUMERIC&value=0.1"))
+	for _, refused := range []string{
+		"valueMax=0.2", "dataType=BOOLEAN&valueMin=0", "dataType=NUMERIC,BOOLEAN&valueMin=0",
+		"dataType=TEXT&value=x", "dataType=NUMERIC&value=abc", "dataType=BOOLEAN&value=maybe", "dataType=LOUD", "valueMin=x&dataType=NUMERIC",
+	} {
+		assert.Equal(t, fasthttp.StatusBadRequest, env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/v3/scores?"+refused, auth, nil).Response.StatusCode(), refused)
+	}
+}
+
+// langfuseIDs reads the ids of one page of a Langfuse list route, sorted.
+func langfuseIDs(t *testing.T, env *traceIngestTestEnv, path string) []string {
+	t.Helper()
+	resp := env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/"+path, langfuseAuth(), nil)
+	require.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), path+": "+string(resp.Response.Body()))
+	var page struct {
+		Data []map[string]any `json:"data"`
+	}
+	require.NoError(t, sonic.Unmarshal(resp.Response.Body(), &page))
+	found := make([]string, 0, len(page.Data))
+	for _, row := range page.Data {
+		found = append(found, row["id"].(string))
+	}
+	slices.Sort(found)
+	return found
+}
+
+// A generation's completionStartTime is in the time group: its start plus the stored offset, and
+// absent when the generation reported none.
+func TestLangfuseObservationsReturnCompletionStartTimeInTheTimeGroup(t *testing.T) {
+	env := newTraceIngestTestEnv(t)
+	batch := `{"batch":[
+		{"id":"e1","type":"generation-create","timestamp":"2026-11-12T10:00:00Z","body":{"id":"gen-ttft","traceId":"tr-ttft","name":"llm","startTime":"2026-11-12T10:00:00Z","completionStartTime":"2026-11-12T10:00:00.250Z"}},
+		{"id":"e2","type":"generation-create","timestamp":"2026-11-12T10:00:00Z","body":{"id":"gen-none","traceId":"tr-ttft","name":"llm","startTime":"2026-11-12T10:00:01Z"}}
+	]}`
+	require.Equal(t, fasthttp.StatusMultiStatus, env.do(fasthttp.MethodPost, "/tracing/langfuse/api/public/ingestion", langfuseAuth(), []byte(batch)).Response.StatusCode())
+	fetch := func(fields string) map[string]map[string]any {
+		resp := env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/v2/observations?traceId=tr-ttft&fields="+fields, langfuseAuth(), nil)
+		require.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), string(resp.Response.Body()))
+		var page struct {
+			Data []map[string]any `json:"data"`
+		}
+		require.NoError(t, sonic.Unmarshal(resp.Response.Body(), &page))
+		byID := map[string]map[string]any{}
+		for _, row := range page.Data {
+			byID[row["id"].(string)] = row
+		}
+		return byID
+	}
+	timed := fetch("core,time")
+	require.Contains(t, timed, "gen-ttft")
+	require.Contains(t, timed, "gen-none")
+	assert.Equal(t, "2026-11-12T10:00:00.250Z", timed["gen-ttft"]["completionStartTime"])
+	assert.NotContains(t, timed["gen-none"], "completionStartTime")
+	assert.NotContains(t, timed["gen-ttft"], "timeToFirstToken", "the metrics group is not requested")
+	metricsOnly := fetch("core,metrics")
+	require.Contains(t, metricsOnly, "gen-ttft")
+	assert.NotContains(t, metricsOnly["gen-ttft"], "completionStartTime")
+}
+
+// The upper time bounds of both list routes are exclusive, so adjacent windows never return the
+// same row twice.
+func TestLangfuseReadUpperTimeBoundsAreExclusive(t *testing.T) {
+	ctx := context.Background()
+	env := newTraceIngestTestEnv(t)
+	edge := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	before := edge.Add(-time.Second)
+	span := func(id string, start time.Time) *logstore.TraceSpan {
+		return &logstore.TraceSpan{ProjectID: "p1", TraceID: "tb", SpanID: id, ParentSpanID: "tb", Source: logstore.TraceSourceLangfuse, Name: id, Kind: logstore.TraceSpanKindTask, StartTime: start}
+	}
+	require.NoError(t, env.store.UpsertTraceSpans(ctx, []*logstore.TraceSpan{span("before", before), span("edge", edge)}))
+	require.NoError(t, env.store.UpsertTraceScores(ctx, []*logstore.TraceScore{
+		{ID: "before", ProjectID: "p1", TraceID: "tb", Name: "n", Value: new(1.0), Source: logstore.TraceAuthorSDK, CreatedAt: before},
+		{ID: "edge", ProjectID: "p1", TraceID: "tb", Name: "n", Value: new(1.0), Source: logstore.TraceAuthorSDK, CreatedAt: edge},
+	}))
+	window := "=" + before.Format(time.RFC3339)
+	end := "=" + edge.Format(time.RFC3339)
+	assert.Equal(t, []string{"before"}, langfuseIDs(t, env, "v2/observations?traceId=tb&fromStartTime"+window+"&toStartTime"+end))
+	assert.Equal(t, []string{"edge"}, langfuseIDs(t, env, "v2/observations?traceId=tb&fromStartTime"+end), "the lower bound stays inclusive")
+	assert.Equal(t, []string{"before"}, langfuseIDs(t, env, "v3/scores?fromTimestamp"+window+"&toTimestamp"+end))
+	assert.Equal(t, []string{"edge"}, langfuseIDs(t, env, "v3/scores?fromTimestamp"+end))
+
+	// The same instants written with an offset select the same rows.
+	offset := func(at time.Time) string {
+		return "=" + url.QueryEscape(at.In(time.FixedZone("", 2*3600)).Format(time.RFC3339))
+	}
+	assert.Equal(t, []string{"before"}, langfuseIDs(t, env, "v2/observations?traceId=tb&fromStartTime"+offset(before)+"&toStartTime"+offset(edge)))
+	assert.Equal(t, []string{"edge"}, langfuseIDs(t, env, "v2/observations?traceId=tb&fromStartTime"+offset(edge)))
+	assert.Equal(t, []string{"before"}, langfuseIDs(t, env, "v3/scores?fromTimestamp"+offset(before)+"&toTimestamp"+offset(edge)))
+	assert.Equal(t, []string{"edge"}, langfuseIDs(t, env, "v3/scores?fromTimestamp"+offset(edge)))
+}
+
+// Observation filters Bifrost cannot apply are refused, never ignored, and the ones it applies
+// select what the response renders.
+func TestLangfuseObservationFiltersAreAppliedOrRefused(t *testing.T) {
+	ctx := context.Background()
+	env := newTraceIngestTestEnv(t)
+	start := time.Now().UTC().Add(-time.Minute)
+	span := func(id, parent, kind string) *logstore.TraceSpan {
+		return &logstore.TraceSpan{ProjectID: "p1", TraceID: "tr", SpanID: id, ParentSpanID: parent, Source: logstore.TraceSourceLangfuse, Name: id, Kind: kind, StartTime: start}
+	}
+	child := span("child", "root", logstore.TraceSpanKindLLM)
+	child.AttributesParsed = map[string]any{"langfuse.model_parameters": map[string]any{"temperature": 0.2}}
+	// A Braintrust root can share its id with its trace; a Langfuse trace row always does. A span
+	// under that Braintrust root has the trace id as its parent and is not a root.
+	braintrustRoot := &logstore.TraceSpan{ProjectID: "p1", TraceID: "bt", SpanID: "bt", Source: logstore.TraceSourceBraintrust, Name: "bt", Kind: logstore.TraceSpanKindTask, StartTime: start}
+	braintrustChild := &logstore.TraceSpan{ProjectID: "p1", TraceID: "bt", SpanID: "bt-child", ParentSpanID: "bt", Source: logstore.TraceSourceBraintrust, Name: "bt-child", Kind: logstore.TraceSpanKindLLM, StartTime: start}
+	require.NoError(t, env.store.UpsertTraceSpans(ctx, []*logstore.TraceSpan{
+		span("tr", "", logstore.TraceSpanKindTask),
+		span("root", "tr", logstore.TraceSpanKindTask),
+		child,
+		braintrustRoot,
+		braintrustChild,
+	}))
+	assert.Equal(t, []string{"child", "root"}, langfuseIDs(t, env, "v2/observations?traceId=tr"), "the Langfuse trace row is not an observation")
+	assert.Equal(t, []string{"bt", "bt-child"}, langfuseIDs(t, env, "v2/observations?traceId=bt"), "a real root that shares the trace id is")
+	assert.Equal(t, []string{"bt"}, langfuseIDs(t, env, "v2/observations?traceId=bt&isRootObservation=true"))
+	assert.Equal(t, []string{"bt-child"}, langfuseIDs(t, env, "v2/observations?traceId=bt&isRootObservation=false"))
+	assert.Equal(t, []string{"bt"}, langfuseIDs(t, env, "v2/observations?traceId=bt&parentObservationId="))
+	assert.Equal(t, []string{"bt-child"}, langfuseIDs(t, env, "v2/observations?traceId=bt&parentObservationId=bt"), "a Braintrust root is a real parent")
+	assert.Equal(t, []string{"child"}, langfuseIDs(t, env, "v2/observations?traceId=tr&parentObservationId=root"))
+	assert.Empty(t, langfuseIDs(t, env, "v2/observations?traceId=tr&parentObservationId=tr"), "the Langfuse trace row is not a parent observation, and the response never names it")
+	btChild := env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/v2/observations?traceId=bt&isRootObservation=false", langfuseAuth(), nil)
+	require.Equal(t, fasthttp.StatusOK, btChild.Response.StatusCode(), string(btChild.Response.Body()))
+	var btPage struct {
+		Data []map[string]any `json:"data"`
+	}
+	require.NoError(t, sonic.Unmarshal(btChild.Response.Body(), &btPage))
+	require.Len(t, btPage.Data, 1)
+	assert.Equal(t, "bt", btPage.Data[0]["parentObservationId"], "the Braintrust root is a real parent")
+	assert.Equal(t, false, btPage.Data[0]["isRootObservation"])
+	assert.Equal(t, []string{"child"}, langfuseIDs(t, env, "v2/observations?traceId=tr&isRootObservation=false"))
+	assert.Equal(t, []string{"root"}, langfuseIDs(t, env, "v2/observations?traceId=tr&isRootObservation=true"))
+	assert.Equal(t, []string{"root"}, langfuseIDs(t, env, "v2/observations?traceId=tr&type=SPAN"))
+	assert.Equal(t, []string{"child"}, langfuseIDs(t, env, "v2/observations?traceId=tr&type=generation"))
+	for _, refused := range []string{"type=GENRATON", "type=GENRATON&level=WARNING", "isRootObservation=maybe", "version=v2", `filter=[{"type":"string","column":"name","operator":"=","value":"beta"}]`} {
+		assert.Equal(t, fasthttp.StatusBadRequest, env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/v2/observations?"+refused, langfuseAuth(), nil).Response.StatusCode(), refused)
+	}
+
+	page := func(query string) map[string]any {
+		resp := env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/v2/observations?traceId=tr&type=SPAN&"+query, langfuseAuth(), nil)
+		require.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), string(resp.Response.Body()))
+		var body struct {
+			Data []map[string]any `json:"data"`
+		}
+		require.NoError(t, sonic.Unmarshal(resp.Response.Body(), &body))
+		require.Len(t, body.Data, 1)
+		return body.Data[0]
+	}
+	assert.NotContains(t, page(""), "createdAt", "time fields are left out by default")
+	timed := page("fields=core,time")
+	assert.Contains(t, timed, "createdAt")
+	assert.Contains(t, timed, "updatedAt")
+
+	generation := func(query string) map[string]any {
+		resp := env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/v2/observations?traceId=tr&type=GENERATION&"+query, langfuseAuth(), nil)
+		require.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), string(resp.Response.Body()))
+		var body struct {
+			Data []map[string]any `json:"data"`
+		}
+		require.NoError(t, sonic.Unmarshal(resp.Response.Body(), &body))
+		require.Len(t, body.Data, 1)
+		return body.Data[0]
+	}
+	assert.NotContains(t, generation(""), "modelParameters", "model parameters are in the model group")
+	assert.Equal(t, map[string]any{"temperature": 0.2}, generation("fields=core,model")["modelParameters"])
+}
+
+// Score filters Bifrost cannot apply are refused or match nothing, never ignored.
+func TestLangfuseScoreFiltersAreAppliedOrRefused(t *testing.T) {
+	ctx := context.Background()
+	env := newTraceIngestTestEnv(t)
+	require.NoError(t, env.store.UpsertTraceScores(ctx, []*logstore.TraceScore{
+		{ID: "on-obs", ProjectID: "p1", TraceID: "t1", SpanID: "obs-1", Name: "n", Value: new(1.0), Source: logstore.TraceAuthorSDK},
+		{ID: "other-trace", ProjectID: "p1", TraceID: "t2", SpanID: "obs-1", Name: "n", Value: new(1.0), Source: logstore.TraceAuthorSDK},
+	}))
+	assert.Equal(t, []string{"on-obs"}, langfuseIDs(t, env, "v3/scores?traceId=t1&observationId=obs-1"))
+	assert.Equal(t, []string{"on-obs", "other-trace"}, langfuseIDs(t, env, "v3/scores?environment=default"))
+	assert.Empty(t, langfuseIDs(t, env, "v3/scores?environment=prod"), "every score is in the default environment")
+	assert.Equal(t, []string{"on-obs", "other-trace"}, langfuseIDs(t, env, "v3/scores?source=api"))
+	require.NoError(t, env.store.UpsertTraceScores(ctx, []*logstore.TraceScore{
+		{ID: "spaced", ProjectID: "p1", TraceID: "t3", Name: "tone", StringValue: " formal ", DataType: logstore.TraceScoreTypeCategorical, Source: logstore.TraceAuthorSDK},
+		{ID: "two", ProjectID: "p1", TraceID: "t3", Name: "ok", Value: new(2.0), DataType: logstore.TraceScoreTypeBoolean, Source: logstore.TraceAuthorSDK},
+		{ID: "zero", ProjectID: "p1", TraceID: "t3", Name: "ok", Value: new(0.0), DataType: logstore.TraceScoreTypeBoolean, Source: logstore.TraceAuthorSDK},
+	}))
+	assert.Equal(t, []string{"spaced"}, langfuseIDs(t, env, "v3/scores?dataType=CATEGORICAL&value=%20formal%20"), "a categorical value matches as sent, spaces included")
+	assert.Empty(t, langfuseIDs(t, env, "v3/scores?dataType=CATEGORICAL&value=formal"))
+	assert.Equal(t, []string{"two"}, langfuseIDs(t, env, "v3/scores?dataType=BOOLEAN&value=true"), "a boolean score matches the value it is rendered as")
+	assert.Equal(t, []string{"zero"}, langfuseIDs(t, env, "v3/scores?dataType=BOOLEAN&value=false"))
+	for _, refused := range []string{"observationId=obs-1", "source=EVALUTOR", "sessionId=s1", "experimentId=e1", "configId=cfg-1", "queueId=q-1", "authorUserId=u-1"} {
+		assert.Equal(t, fasthttp.StatusBadRequest, env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/v3/scores?"+refused, langfuseAuth(), nil).Response.StatusCode(), refused)
+	}
+
+	// A score on a real root whose id is its trace's keeps its observation id.
+	require.NoError(t, env.store.UpsertTraceScores(ctx, []*logstore.TraceScore{
+		{ID: "on-root", ProjectID: "p1", TraceID: "root-trace", SpanID: "root-trace", Name: "n", Value: new(1.0), Source: logstore.TraceAuthorSDK},
+	}))
+	onRoot := env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/v3/scores?traceId=root-trace&observationId=root-trace", langfuseAuth(), nil)
+	require.Equal(t, fasthttp.StatusOK, onRoot.Response.StatusCode(), string(onRoot.Response.Body()))
+	var rootScores struct {
+		Data []map[string]any `json:"data"`
+	}
+	require.NoError(t, sonic.Unmarshal(onRoot.Response.Body(), &rootScores))
+	require.Len(t, rootScores.Data, 1)
+	assert.Equal(t, "root-trace", rootScores.Data[0]["observationId"])
+}
+
+// undercountingSpanStore answers every span search with a count that stops at the page it
+// returns, as a count read before a concurrent insert does.
+type undercountingSpanStore struct {
+	logstore.LogStore
+}
+
+// SearchTraceSpans runs the search and then sets the count to the rows of the page.
+func (s undercountingSpanStore) SearchTraceSpans(ctx context.Context, filters logstore.TraceFilters, pagination logstore.PaginationOptions) (*logstore.TraceSpanSearchResult, error) {
+	result, err := s.LogStore.SearchTraceSpans(ctx, filters, pagination)
+	if err != nil {
+		return nil, err
+	}
+	result.Pagination.TotalCount = int64(pagination.Offset + len(result.Spans))
+	return result, nil
+}
+
+// A full page of observations carries a cursor even when the count, read apart from the page,
+// does not reach past it, so a span written between the two cannot end the listing early.
+func TestLangfuseObservationsCursorSurvivesACountTakenBeforeAnInsert(t *testing.T) {
+	ctx := context.Background()
+	env := newTraceIngestTestEnvOver(t, traceingest.Config{}, func(store logstore.LogStore) logstore.LogStore {
+		return undercountingSpanStore{LogStore: store}
+	})
+	start := time.Now().UTC().Add(-time.Minute)
+	require.NoError(t, env.store.UpsertTraceSpans(ctx, []*logstore.TraceSpan{
+		{ProjectID: "p1", TraceID: "tc", SpanID: "older", ParentSpanID: "tc", Source: logstore.TraceSourceLangfuse, Name: "older", Kind: logstore.TraceSpanKindLLM, StartTime: start},
+		{ProjectID: "p1", TraceID: "tc", SpanID: "newer", ParentSpanID: "tc", Source: logstore.TraceSourceLangfuse, Name: "newer", Kind: logstore.TraceSpanKindLLM, StartTime: start.Add(time.Second)},
+	}))
+	page := func(cursor string) ([]string, string) {
+		url := "/tracing/langfuse/api/public/v2/observations?traceId=tc&limit=1"
+		if cursor != "" {
+			url += "&cursor=" + cursor
+		}
+		resp := env.do(fasthttp.MethodGet, url, langfuseAuth(), nil)
+		require.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), string(resp.Response.Body()))
+		var body struct {
+			Data []map[string]any `json:"data"`
+			Meta map[string]any   `json:"meta"`
+		}
+		require.NoError(t, sonic.Unmarshal(resp.Response.Body(), &body))
+		ids := make([]string, 0, len(body.Data))
+		for _, observation := range body.Data {
+			ids = append(ids, observation["id"].(string))
+		}
+		next, _ := body.Meta["cursor"].(string)
+		return ids, next
+	}
+	first, cursor := page("")
+	require.Len(t, first, 1)
+	require.Equal(t, "1", cursor, "a full page carries a cursor")
+	second, _ := page(cursor)
+	require.Len(t, second, 1)
+	assert.ElementsMatch(t, []string{"older", "newer"}, append(first, second...), "following the cursor reaches the other observation")
+}
+
+// The userId and sessionId filters match an observation by its trace's user and session, which
+// Langfuse sets on the trace, and the observation reports them.
+func TestLangfuseObservationsFilterByTheTracesUserAndSession(t *testing.T) {
+	env := newTraceIngestTestEnv(t)
+	auth := langfuseAuth()
+	batch := `{"batch":[
+		{"id":"e1","type":"trace-create","timestamp":"2026-11-12T10:00:00Z","body":{"id":"tr-u","name":"run","userId":"U","sessionId":"S"}},
+		{"id":"e2","type":"generation-create","timestamp":"2026-11-12T10:00:00Z","body":{"id":"gen-u","traceId":"tr-u","name":"llm","startTime":"2026-11-12T10:00:00.100Z"}},
+		{"id":"e3","type":"trace-create","timestamp":"2026-11-12T10:00:00Z","body":{"id":"tr-other","name":"run","userId":"V","sessionId":"T"}},
+		{"id":"e4","type":"generation-create","timestamp":"2026-11-12T10:00:00Z","body":{"id":"gen-other","traceId":"tr-other","name":"llm","startTime":"2026-11-12T10:00:00.100Z"}}
+	]}`
+	require.Equal(t, fasthttp.StatusMultiStatus, env.do(fasthttp.MethodPost, "/tracing/langfuse/api/public/ingestion", auth, []byte(batch)).Response.StatusCode())
+	list := func(query string) []map[string]any {
+		resp := env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/v2/observations?fields=basic&"+query, auth, nil)
+		require.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), query+": "+string(resp.Response.Body()))
+		var page struct {
+			Data []map[string]any `json:"data"`
+		}
+		require.NoError(t, sonic.Unmarshal(resp.Response.Body(), &page))
+		return page.Data
+	}
+	for _, query := range []string{"userId=U", "sessionId=S", "userId=U&sessionId=S"} {
+		found := list(query)
+		require.Len(t, found, 1, query)
+		assert.Equal(t, "gen-u", found[0]["id"], query)
+		assert.Equal(t, "U", found[0]["userId"], "the observation reports its trace's user")
+		assert.Equal(t, "S", found[0]["sessionId"], "the observation reports its trace's session")
+	}
+	assert.Empty(t, list("userId=nobody"))
+	assert.Empty(t, list("userId=U&sessionId=T"), "both filters must match")
+}
+
+// An observation that holds its own user and session is matched by them, not by its trace's, so a
+// filter never selects an observation the response then renders with other values.
+func TestLangfuseObservationsFilterPrefersTheirOwnUserAndSession(t *testing.T) {
+	env := newTraceIngestTestEnv(t)
+	auth := langfuseAuth()
+	batch := `{"batch":[
+		{"id":"e1","type":"trace-create","timestamp":"2026-11-12T10:00:00Z","body":{"id":"tr-u","name":"run","userId":"U","sessionId":"S"}},
+		{"id":"e2","type":"generation-create","timestamp":"2026-11-12T10:00:00Z","body":{"id":"gen-u","traceId":"tr-u","name":"llm","startTime":"2026-11-12T10:00:00.100Z"}}
+	]}`
+	require.Equal(t, fasthttp.StatusMultiStatus, env.do(fasthttp.MethodPost, "/tracing/langfuse/api/public/ingestion", auth, []byte(batch)).Response.StatusCode())
+	require.NoError(t, env.store.UpsertTraceSpans(context.Background(), []*logstore.TraceSpan{
+		{ProjectID: "p1", TraceID: "tr-u", SpanID: "gen-own", ParentSpanID: "tr-u", Source: logstore.TraceSourceLangfuse, Name: "own", Kind: logstore.TraceSpanKindLLM, StartTime: time.Now().UTC().Add(-time.Minute), UserID: "V", SessionID: "T"},
+	}))
+	ids := func(query string) []string {
+		resp := env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/v2/observations?fields=basic&"+query, auth, nil)
+		require.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), query+": "+string(resp.Response.Body()))
+		var page struct {
+			Data []map[string]any `json:"data"`
+		}
+		require.NoError(t, sonic.Unmarshal(resp.Response.Body(), &page))
+		found := []string{}
+		for _, observation := range page.Data {
+			found = append(found, observation["id"].(string))
+		}
+		return found
+	}
+	assert.ElementsMatch(t, []string{"gen-u"}, ids("userId=U&traceId=tr-u"), "an observation with its own user is not matched by its trace's")
+	assert.ElementsMatch(t, []string{"gen-own"}, ids("userId=V&traceId=tr-u"))
+	assert.ElementsMatch(t, []string{"gen-u"}, ids("sessionId=S&traceId=tr-u"))
+	assert.ElementsMatch(t, []string{"gen-own"}, ids("sessionId=T&traceId=tr-u"))
+}
+
+// spanLookupCountingStore counts the span lookups a request makes.
+type spanLookupCountingStore struct {
+	logstore.LogStore
+	lookups atomic.Int32
+}
+
+// FindTraceSpans counts the call and reads through to the wrapped store.
+func (s *spanLookupCountingStore) FindTraceSpans(ctx context.Context, projectID string, keys []logstore.TraceSpanKey) ([]*logstore.TraceSpan, error) {
+	s.lookups.Add(1)
+	return s.LogStore.FindTraceSpans(ctx, projectID, keys)
+}
+
+// An observation reports its trace's tags, name and release in the trace_context group, which a
+// generation never carries itself, and the trace row is read only when a requested group needs it.
+func TestLangfuseObservationsReportTheirTraceContext(t *testing.T) {
+	counting := &spanLookupCountingStore{}
+	env := newTraceIngestTestEnvOver(t, traceingest.Config{}, func(store logstore.LogStore) logstore.LogStore {
+		counting.LogStore = store
+		return counting
+	})
+	auth := langfuseAuth()
+	batch := `{"batch":[
+		{"id":"e1","type":"trace-create","timestamp":"2026-11-12T10:00:00Z","body":{"id":"tr-ctx","name":"checkout","release":"v7","tags":["prod","eu"],"userId":"U"}},
+		{"id":"e2","type":"generation-create","timestamp":"2026-11-12T10:00:00Z","body":{"id":"gen-ctx","traceId":"tr-ctx","name":"llm","startTime":"2026-11-12T10:00:00.100Z"}}
+	]}`
+	require.Equal(t, fasthttp.StatusMultiStatus, env.do(fasthttp.MethodPost, "/tracing/langfuse/api/public/ingestion", auth, []byte(batch)).Response.StatusCode())
+	fetch := func(fields string) map[string]any {
+		resp := env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/v2/observations?traceId=tr-ctx&fields="+fields, auth, nil)
+		require.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), string(resp.Response.Body()))
+		var page struct {
+			Data []map[string]any `json:"data"`
+		}
+		require.NoError(t, sonic.Unmarshal(resp.Response.Body(), &page))
+		require.Len(t, page.Data, 1)
+		return page.Data[0]
+	}
+	withContext := fetch("core,trace_context")
+	assert.ElementsMatch(t, []any{"prod", "eu"}, withContext["tags"])
+	assert.Equal(t, "checkout", withContext["traceName"])
+	assert.Equal(t, "v7", withContext["release"])
+	without := fetch("core,basic")
+	for _, field := range []string{"tags", "traceName", "release"} {
+		assert.NotContains(t, without, field, "the trace_context group is not requested")
+	}
+	assert.Equal(t, "U", without["userId"])
+
+	before := counting.lookups.Load()
+	fetch("core,io")
+	assert.Equal(t, before, counting.lookups.Load(), "no requested group reads the trace row")
+}
+
+// A score is dated at the timestamp the client gave it, which the time filters and the rendered
+// timestamp use; a batch score without one takes its event's timestamp.
+func TestLangfuseScoreKeepsItsTimestamp(t *testing.T) {
+	env := newTraceIngestTestEnv(t)
+	auth := langfuseAuth()
+	created := env.do(fasthttp.MethodPost, "/tracing/langfuse/api/public/scores", auth, []byte(`{"id":"sc-ts","traceId":"tr-1","name":"x","value":1,"timestamp":"2026-11-12T10:00:00Z"}`))
+	require.Equal(t, fasthttp.StatusOK, created.Response.StatusCode(), string(created.Response.Body()))
+	batch := `{"batch":[{"id":"e1","type":"score-create","timestamp":"2026-11-12T10:00:03Z","body":{"id":"sc-event","traceId":"tr-1","name":"y","value":1}}]}`
+	require.Equal(t, fasthttp.StatusMultiStatus, env.do(fasthttp.MethodPost, "/tracing/langfuse/api/public/ingestion", auth, []byte(batch)).Response.StatusCode())
+	list := func(query string) map[string]string {
+		resp := env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/v3/scores?"+query, auth, nil)
+		require.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), query+": "+string(resp.Response.Body()))
+		var page struct {
+			Data []map[string]any `json:"data"`
+		}
+		require.NoError(t, sonic.Unmarshal(resp.Response.Body(), &page))
+		found := map[string]string{}
+		for _, score := range page.Data {
+			found[score["id"].(string)] = score["timestamp"].(string)
+		}
+		return found
+	}
+	assert.Equal(t, map[string]string{"sc-ts": "2026-11-12T10:00:00.000Z"}, list("fromTimestamp=2026-11-12T10:00:00Z&toTimestamp=2026-11-12T10:00:01Z"))
+	assert.Equal(t, map[string]string{"sc-event": "2026-11-12T10:00:03.000Z"}, list("fromTimestamp=2026-11-12T10:00:02Z&toTimestamp=2026-11-12T10:00:04Z"))
 }

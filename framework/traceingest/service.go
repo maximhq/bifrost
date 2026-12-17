@@ -757,6 +757,15 @@ func (s *Service) Barrier(ctx context.Context) error {
 	}
 }
 
+// DeleteTraces removes the traces with their spans, parts, scores and comments, waiting for the
+// enrichment write that holds a span copy, so that write cannot insert the copy again after the
+// delete. A caller waits for the queued commits first (Barrier).
+func (s *Service) DeleteTraces(ctx context.Context, keys []logstore.TraceKey) error {
+	s.spanWriteMu.Lock()
+	defer s.spanWriteMu.Unlock()
+	return s.store.DeleteTraces(ctx, keys)
+}
+
 // spanExpiry is when a span of the project stops being kept, nil for never.
 func (s *Service) spanExpiry(project *tables.TableTraceProject, from time.Time) *time.Time {
 	days := 0
@@ -1083,7 +1092,7 @@ func (s *Service) foldTrace(ctx context.Context, key logstore.TraceKey, spanIDs 
 		result.spans = append(result.spans, span)
 		for name, value := range part.Scores {
 			result.scores = append(result.scores, &logstore.TraceScore{
-				ID: rowID("score", key.ProjectID, key.TraceID, spanID, name), ProjectID: key.ProjectID, TraceID: key.TraceID, SpanID: spanID,
+				ID: SpanScoreID(key.ProjectID, key.TraceID, spanID, name), ProjectID: key.ProjectID, TraceID: key.TraceID, SpanID: spanID,
 				Name: name, Value: new(value), DataType: "numeric", Source: logstore.TraceAuthorSDK, ExpiresAt: span.ExpiresAt,
 			})
 		}
@@ -1104,6 +1113,13 @@ func rowID(fields ...string) string {
 		fmt.Fprintf(h, "%d:%s", len(field), field)
 	}
 	return hex.EncodeToString(h.Sum(nil))[:40]
+}
+
+// SpanScoreID is the id a score carried in a span's data is stored under. It is the same on every
+// fold of the span, so a later part of the span rewrites the score rather than adding another, and
+// a score whose id it is comes from span data rather than from a standalone score write.
+func SpanScoreID(projectID, traceID, spanID, name string) string {
+	return rowID("score", projectID, traceID, spanID, name)
 }
 
 // rollupLoop rebuilds the rollup row of every trace marked dirty.
