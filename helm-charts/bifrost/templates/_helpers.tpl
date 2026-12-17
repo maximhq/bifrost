@@ -2484,6 +2484,30 @@ false
 {{- if .Values.bifrost.auditLogs.omitIpAddresses }}
 {{- $_ := set $auditLogs "omit_ip_addresses" true }}
 {{- end }}
+{{- if hasKey .Values.bifrost.auditLogs "retentionDays" }}
+{{- $_ := set $auditLogs "retention_days" (int64 .Values.bifrost.auditLogs.retentionDays) }}
+{{- end }}
+{{- if .Values.bifrost.auditLogs.hmacKeys }}
+{{- $_ := set $auditLogs "hmac_keys" .Values.bifrost.auditLogs.hmacKeys }}
+{{- end }}
+{{- if .Values.bifrost.auditLogs.activeKeyId }}
+{{- $_ := set $auditLogs "active_key_id" .Values.bifrost.auditLogs.activeKeyId }}
+{{- end }}
+{{- if .Values.bifrost.auditLogs.includeReads }}
+{{- $_ := set $auditLogs "include_reads" true }}
+{{- end }}
+{{- /* Connectors pass through as written. An explicit list, even [], is emitted so a
+       config.json source of truth can prune connectors it does not name. */ -}}
+{{- if hasKey .Values.bifrost.auditLogs "connectors" }}
+{{- $seenConnectorTypes := dict }}
+{{- range .Values.bifrost.auditLogs.connectors }}
+{{- if hasKey $seenConnectorTypes (toString .type) }}
+{{- fail (printf "ERROR: bifrost.auditLogs.connectors has more than one entry of type '%s'. Bifrost allows one connector per type." .type) }}
+{{- end }}
+{{- $_ := set $seenConnectorTypes (toString .type) true }}
+{{- end }}
+{{- $_ := set $auditLogs "connectors" (default (list) .Values.bifrost.auditLogs.connectors) }}
+{{- end }}
 {{- if .Values.bifrost.auditLogs.archiveInterval }}
 {{- $_ := set $auditLogs "archive_interval" .Values.bifrost.auditLogs.archiveInterval }}
 {{- end }}
@@ -2543,7 +2567,7 @@ false
 {{- end }}
 {{- $_ := set $auditLogs "object_storage" $aosConfig }}
 {{- end }}
-{{- if or (hasKey $auditLogs "disabled") $auditLogs.hmac_key $auditLogs.object_storage }}
+{{- if $auditLogs }}
 {{- $_ := set $config "audit_logs" $auditLogs }}
 {{- end }}
 {{- end }}
