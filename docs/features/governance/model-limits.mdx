@@ -108,9 +108,9 @@ curl "http://localhost:8080/api/governance/model-configs?scope=virtual_key&provi
 | `limit` | integer | Page size |
 | `offset` | integer | Page offset |
 | `search` | string | Filter by model name (case-insensitive) |
-| `scope` | string | Filter by scope. Accepts a comma-separated list, so `user,access_profile` returns both the limits set on a user directly and those that came from their access profiles — which is what the dashboard's `User` filter sends. Unknown values are ignored. |
+| `scope` | string | Filter by scope. Without `from_memory`, it accepts a comma-separated list and returns the limits in any of the listed scopes, so `user,access_profile` returns both the limits set on a user directly and those that came from their access profiles (what the dashboard's `User` filter sends). A listed value that is not a scope adds nothing. With `from_memory=true`, it takes a single scope and matches it exactly, so a comma-separated list returns no limits. |
 | `provider` | string | Filter by provider name |
-| `from_memory` | boolean | Read from in-memory cache (faster, may lag DB by one poll cycle) |
+| `from_memory` | boolean | List the saved model limits with the usage the gateway is tracking live rather than the last stored figures. Answers `500` when governance data cannot be read |
 
 **Response:**
 
