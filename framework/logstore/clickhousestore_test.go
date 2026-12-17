@@ -4936,3 +4936,145 @@ func TestClickHouseMarkHasObjectScopedOnEveryTable(t *testing.T) {
 		assert.Zero(t, chCountRows(t, store.db, "logs", id), "nothing is written for a row that does not exist")
 	})
 }
+
+// TestClickHouseHybridDefaultsMissingTimestamps pins that agent and relay logs
+// written through the hybrid without a timestamp are flagged once uploaded:
+// the hybrid gives the entry its timestamp before it copies it, builds the
+// object key and queues the mark, so the mark matches the stored row exactly
+// and the row hydrates from its object. A supplied timestamp is kept.
+func TestClickHouseHybridDefaultsMissingTimestamps(t *testing.T) {
+	ch := trySetupClickHouseStore(t)
+	hybrid := newPassDrivenHybrid(t, ch, objectstore.NewInMemoryObjectStore())
+	ctx := context.Background()
+	run := strconv.FormatInt(time.Now().UnixNano(), 36)
+
+	agentBody := `{"message":"agent payload ` + strings.Repeat("a", 300) + `"}`
+	agent := &AgentLog{
+		ID: "default-ts-agent-" + run, RecordKind: "request", Operation: "SendMessage", Status: "success",
+		AgentName: "fixture", RequestID: "req-default-ts-" + run, RequestBody: &agentBody,
+	}
+	_, err := hybrid.BatchCreateAgentLogsIfNotExists(ctx, []*AgentLog{agent})
+	require.NoError(t, err)
+	relay := relayLogWithBodies("default-ts-relay-"+run, time.Time{}, `{"query":"`+strings.Repeat("q", 2000)+`"}`, `{"results":"ok"}`)
+	relay.CreatedAt = time.Now().UTC() // relay_logs expires rows by created_at
+	_, err = hybrid.BatchCreateRelayLogsIfNotExists(ctx, []*RelayLog{relay})
+	require.NoError(t, err)
+	supplied := time.Now().Add(-time.Hour).UTC().Truncate(time.Millisecond)
+	kept := relayLogWithBodies("supplied-ts-relay-"+run, supplied, `{"query":"`+strings.Repeat("s", 2000)+`"}`, `{"results":"ok"}`)
+	kept.CreatedAt = time.Now().UTC()
+	_, err = hybrid.BatchCreateRelayLogsIfNotExists(ctx, []*RelayLog{kept})
+	require.NoError(t, err)
+	assert.False(t, agent.Timestamp.IsZero(), "the hybrid gives a missing timestamp a value")
+	assert.False(t, relay.Timestamp.IsZero())
+	assert.True(t, supplied.Equal(kept.Timestamp), "a supplied timestamp is kept")
+
+	require.Eventually(t, func() bool { return hybrid.pendingMarks() == 3 }, 10*time.Second, 5*time.Millisecond, "every upload hands its mark to the worker")
+	hybrid.markPass(ctx)
+
+	agentRow, err := ch.FindAgentLog(ctx, agent.ID)
+	require.NoError(t, err)
+	assert.True(t, agentRow.HasObject, "the agent row written without a timestamp ends flagged")
+	foundAgent, err := hybrid.FindAgentLog(ctx, agent.ID)
+	require.NoError(t, err)
+	require.NotNil(t, foundAgent.RequestBody)
+	assert.Equal(t, agentBody, *foundAgent.RequestBody, "and hydrates from its object")
+
+	for _, r := range []*RelayLog{relay, kept} {
+		row, err := ch.FindRelayLog(ctx, r.ID)
+		require.NoError(t, err)
+		assert.True(t, row.HasObject, "relay row %s ends flagged", r.ID)
+		found, err := hybrid.FindRelayLog(ctx, r.ID)
+		require.NoError(t, err)
+		require.NotNil(t, found.RequestBody)
+		assert.Equal(t, *r.RequestBody, *found.RequestBody, "relay row %s hydrates from its object", r.ID)
+	}
+}
+
+// TestClickHouseHybridDefaultsMissingTimestampsOnEveryCreatePath pins the same
+// for the LLM and MCP create paths: each gives an entry without a timestamp a
+// value, and the row it writes ends flagged after a mark pass and hydrates
+// from its object.
+func TestClickHouseHybridDefaultsMissingTimestampsOnEveryCreatePath(t *testing.T) {
+	ch := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	run := strconv.FormatInt(time.Now().UnixNano(), 36)
+	reply := "reply " + strings.Repeat("r", 300)
+	argument := strings.Repeat("m", 300)
+	llm := func(id string) *Log {
+		entry := newChatLog(id, reply)
+		entry.Timestamp, entry.CreatedAt = time.Time{}, time.Now().UTC()
+		return entry
+	}
+	mcp := func(id string) *MCPToolLog {
+		return &MCPToolLog{
+			ID: id, RequestID: "req-" + id, ToolName: "echo", ServerLabel: "local", Status: "success", CreatedAt: time.Now().UTC(),
+			ArgumentsParsed: map[string]any{"input": argument}, ResultParsed: map[string]any{"ok": true},
+		}
+	}
+	checkLog := func(t *testing.T, hybrid *HybridLogStore, entry *Log) {
+		t.Helper()
+		row, err := ch.FindByID(ctx, entry.ID)
+		require.NoError(t, err)
+		assert.True(t, row.HasObject, "the row written without a timestamp ends flagged")
+		found, err := hybrid.FindByID(ctx, entry.ID)
+		require.NoError(t, err)
+		require.NotNil(t, found.OutputMessageParsed)
+		require.NotNil(t, found.OutputMessageParsed.Content)
+		assert.Equal(t, reply, *found.OutputMessageParsed.Content.ContentStr, "and hydrates from its object")
+	}
+	checkMCP := func(t *testing.T, hybrid *HybridLogStore, entry *MCPToolLog) {
+		t.Helper()
+		row, err := ch.FindMCPToolLog(ctx, entry.ID)
+		require.NoError(t, err)
+		assert.True(t, row.HasObject, "the row written without a timestamp ends flagged")
+		found, err := hybrid.FindMCPToolLog(ctx, entry.ID)
+		require.NoError(t, err)
+		args, ok := found.ArgumentsParsed.(map[string]any)
+		require.True(t, ok, "and hydrates from its object: %T", found.ArgumentsParsed)
+		assert.Equal(t, argument, args["input"])
+	}
+	cases := []struct {
+		name  string
+		write func(t *testing.T, hybrid *HybridLogStore, id string) (*time.Time, func(*testing.T, *HybridLogStore))
+	}{
+		{"Create", func(t *testing.T, hybrid *HybridLogStore, id string) (*time.Time, func(*testing.T, *HybridLogStore)) {
+			entry := llm(id)
+			require.NoError(t, hybrid.Create(ctx, entry))
+			return &entry.Timestamp, func(t *testing.T, h *HybridLogStore) { checkLog(t, h, entry) }
+		}},
+		{"CreateIfNotExists", func(t *testing.T, hybrid *HybridLogStore, id string) (*time.Time, func(*testing.T, *HybridLogStore)) {
+			entry := llm(id)
+			require.NoError(t, hybrid.CreateIfNotExists(ctx, entry))
+			return &entry.Timestamp, func(t *testing.T, h *HybridLogStore) { checkLog(t, h, entry) }
+		}},
+		{"BatchCreateIfNotExists", func(t *testing.T, hybrid *HybridLogStore, id string) (*time.Time, func(*testing.T, *HybridLogStore)) {
+			entry := llm(id)
+			require.NoError(t, hybrid.BatchCreateIfNotExists(ctx, []*Log{entry}))
+			return &entry.Timestamp, func(t *testing.T, h *HybridLogStore) { checkLog(t, h, entry) }
+		}},
+		{"CreateMCPToolLog", func(t *testing.T, hybrid *HybridLogStore, id string) (*time.Time, func(*testing.T, *HybridLogStore)) {
+			entry := mcp(id)
+			require.NoError(t, hybrid.CreateMCPToolLog(ctx, entry))
+			return &entry.Timestamp, func(t *testing.T, h *HybridLogStore) { checkMCP(t, h, entry) }
+		}},
+		{"BatchCreateMCPToolLogsIfNotExists", func(t *testing.T, hybrid *HybridLogStore, id string) (*time.Time, func(*testing.T, *HybridLogStore)) {
+			entry := mcp(id)
+			require.NoError(t, hybrid.BatchCreateMCPToolLogsIfNotExists(ctx, []*MCPToolLog{entry}))
+			return &entry.Timestamp, func(t *testing.T, h *HybridLogStore) { checkMCP(t, h, entry) }
+		}},
+	}
+	// One hybrid and one mark pass for every path: the hybrid's Close also
+	// closes the store it wraps, and a table gets one statement per pass.
+	hybrid := newPassDrivenHybrid(t, ch, objectstore.NewInMemoryObjectStore())
+	checks := make([]func(*testing.T, *HybridLogStore), len(cases))
+	for i, c := range cases {
+		ts, check := c.write(t, hybrid, "default-ts-"+strings.ToLower(c.name)+"-"+run)
+		assert.False(t, ts.IsZero(), "%s gives a missing timestamp a value", c.name)
+		checks[i] = check
+	}
+	require.Eventually(t, func() bool { return hybrid.pendingMarks() == len(cases) }, 10*time.Second, 5*time.Millisecond, "every upload hands its mark to the worker")
+	hybrid.markPass(ctx)
+	for i, c := range cases {
+		t.Run(c.name, func(t *testing.T) { checks[i](t, hybrid) })
+	}
+}
