@@ -2666,6 +2666,24 @@ const EP53 = folder("EP-53 Log entry for a /mcp call", `Setup: ${FLEET}; the ful
   deleteVK("EP-53", "full"), ...fleetTeardown("EP-53"),
 ]);
 
+// EP-90: a /mcp call that names a pushed trace records the trace and parent span on its log row, so
+// the trace matcher can link the tool span to it; a call that names none records neither.
+const EP90_TRACE = "4bf92f3577b34da6a3ce929d0e0e4736";
+const EP90_SPAN = "00f067aa0ba902b7";
+const EP90 = folder("EP-90 Trace link on the log entry of a /mcp call", `Setup: ${FLEET}; the full-access VK (${VKS.full.text}); tools/call alpha-echo with x-request-id ep90-linked, x-bf-trace-id ${EP90_TRACE} and x-bf-parent-span-id ${EP90_SPAN}, then with x-request-id ep90-plain and no trace headers.`, [
+  ...fleetSetup("EP-90"), createVK("EP-90", "full"),
+  rpc("EP-90", "setup: tools/call alpha-echo naming a trace", call("alpha-echo", { text: "hi" }), { headers: [MCP_ACCEPT, vkHeader("EP-90", "full"), { key: "x-request-id", value: "ep90-linked" }, { key: "x-bf-trace-id", value: EP90_TRACE }, { key: "x-bf-parent-span-id", value: EP90_SPAN }], asserts: [A.status(200)] }),
+  rpc("EP-90", "setup: tools/call alpha-echo naming no trace", call("alpha-echo", { text: "hi" }), { headers: [MCP_ACCEPT, vkHeader("EP-90", "full"), { key: "x-request-id", value: "ep90-plain" }], asserts: [A.status(200)] }),
+  request("EP-90", "GET /api/mcp-logs/ep90-linked", "GET", "/api/mcp-logs/ep90-linked", { pre: pollLogRow("ep90-linked"), asserts: [A.status(200), A.jsonEquals("status", "success"), A.jsonEquals("trace_id", EP90_TRACE), A.jsonEquals("parent_span_id", EP90_SPAN)] }),
+  request("EP-90", "GET /api/mcp-logs/ep90-plain", "GET", "/api/mcp-logs/ep90-plain", { pre: pollLogRow("ep90-plain"), asserts: [A.status(200), A.jsonEquals("status", "success"), A.custom("the row names no trace", [
+    "var b = pm.response.json();",
+    "pm.expect(b.trace_id, 'body: ' + pm.response.text()).to.be.undefined;",
+    "pm.expect(b.parent_span_id, 'body: ' + pm.response.text()).to.be.undefined;",
+  ])] }),
+  request("EP-90", "teardown: delete the log entries", "DELETE", "/api/mcp-logs", { body: { ids: ["ep90-linked", "ep90-plain"] }, asserts: [A.status(200)] }),
+  deleteVK("EP-90", "full"), ...fleetTeardown("EP-90"),
+]);
+
 // ================================================================ OAS redirect allowlist and SET client settings
 
 const APP_CB = "https://app.example/cb";
@@ -15376,7 +15394,7 @@ const collection = {
     section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91, ADM92, ADM93, ADM94]),
     section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76, AUTH77]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, CONN31, GO34, GO36]),
-    section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, EP87, EP88, EP89, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
+    section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, EP87, EP88, EP89, EP90, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET36, SET37, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39, GOV40]),

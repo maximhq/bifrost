@@ -129,6 +129,10 @@ func putRowFields(payload map[string]string, l *Log) {
 	payload["id"] = l.ID
 	payload["object_type"] = l.Object
 	putIfPresent(payload, "parent_request_id", l.ParentRequestID)
+	putIfPresent(payload, "trace_id", l.TraceID)
+	putIfPresent(payload, "parent_span_id", l.ParentSpanID)
+	putIfPresent(payload, "provider_response_id", l.ProviderResponseID)
+	putIfPresent(payload, "input_fingerprint", l.InputFingerprint)
 	putIfPresent(payload, "alias", l.Alias)
 	putIfPresent(payload, "canonical_model_name", l.CanonicalModelName)
 	putIfPresent(payload, "alias_model_family", l.AliasModelFamily)
