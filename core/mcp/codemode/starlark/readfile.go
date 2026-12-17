@@ -85,47 +85,43 @@ func (s *StarlarkCodeMode) handleReadToolFile(ctx context.Context, toolCall sche
 	var matchedTools []schemas.ChatTool
 	var serverName string
 	var isToolLevel bool
+	toolNames := toolNameCache{}
 	match := func(servers []string) *schemas.ChatMessage {
 		var toolName string
-		serverName, toolName, isToolLevel = resolveVFSFilePath(fileName, servers, availableToolsPerClient)
-		matchCount := 0
-		for clientName, tools := range availableToolsPerClient {
-			if len(tools) == 0 || !strings.EqualFold(clientName, serverName) || !s.isCodeModeServer(ctx, clientName) {
-				continue
+		serverName, toolName, isToolLevel = resolveVFSFilePath(fileName, servers, availableToolsPerClient, toolNames)
+		clientName, candidates := s.matchCodeModeServer(ctx, availableToolsPerClient, serverName)
+		if len(candidates) > 1 {
+			errorMsg := fmt.Sprintf("Multiple servers match filename '%s':\n", fileName)
+			for _, name := range candidates {
+				errorMsg += fmt.Sprintf("  - %s\n", name)
 			}
+			errorMsg += "\nPlease use a more specific filename. Use the exact display name from listToolFiles to avoid ambiguity."
+			return createToolResponseMessage(toolCall, errorMsg, true)
+		}
+		if clientName == "" {
+			return nil
+		}
+		matchedClientName = clientName
+		tools := availableToolsPerClient[clientName]
 
-			matchCount++
-			if matchCount > 1 {
-				// Multiple matches found
-				errorMsg := fmt.Sprintf("Multiple servers match filename '%s':\n", fileName)
-				for name := range availableToolsPerClient {
-					if strings.EqualFold(name, serverName) {
-						errorMsg += fmt.Sprintf("  - %s\n", name)
+		if isToolLevel {
+			// Tool-level: filter to specific tool
+			server := toolNames.of(clientName, tools)
+			i := findToolReference(tools, server, toolName, clientName)
+			if i < 0 {
+				names := server.names
+				errorMsg := fmt.Sprintf("Tool '%s' not found in server '%s'. Available tools in this server are:\n", toolName, clientName)
+				for _, tool := range tools {
+					if tool.Function != nil {
+						errorMsg += fmt.Sprintf("  - servers/%s/%s.pyi\n", clientName, names[tool.Function.Name])
 					}
 				}
-				errorMsg += "\nPlease use a more specific filename. Use the exact display name from listToolFiles to avoid ambiguity."
 				return createToolResponseMessage(toolCall, errorMsg, true)
 			}
-
-			matchedClientName = clientName
-
-			if isToolLevel {
-				// Tool-level: filter to specific tool
-				foundTool := findToolReference(tools, clientName, toolName)
-				if foundTool == nil {
-					errorMsg := fmt.Sprintf("Tool '%s' not found in server '%s'. Available tools in this server are:\n", toolName, clientName)
-					for _, tool := range tools {
-						if tool.Function != nil {
-							errorMsg += fmt.Sprintf("  - servers/%s/%s.pyi\n", clientName, getCanonicalToolName(clientName, tool.Function.Name))
-						}
-					}
-					return createToolResponseMessage(toolCall, errorMsg, true)
-				}
-				matchedTools = []schemas.ChatTool{*foundTool}
-			} else {
-				// Server-level: use all tools
-				matchedTools = tools
-			}
+			matchedTools = []schemas.ChatTool{tools[i]}
+		} else {
+			// Server-level: use all tools
+			matchedTools = tools
 		}
 		return nil
 	}
@@ -157,7 +153,7 @@ func (s *StarlarkCodeMode) handleReadToolFile(ctx context.Context, toolCall sche
 	}
 
 	// Generate compact Python signatures
-	fileContent := generateCompactSignatures(matchedClientName, matchedTools, isToolLevel, s.serverInstructionsComment(ctx, matchedClientName), !s.jsonModuleShadowed(ctx, availableToolsPerClient))
+	fileContent := generateCompactSignatures(matchedClientName, matchedTools, toolNames.of(matchedClientName, availableToolsPerClient[matchedClientName]).names, isToolLevel, s.serverInstructionsComment(ctx, matchedClientName), !s.jsonModuleShadowed(ctx, availableToolsPerClient))
 	lines := strings.Split(fileContent, "\n")
 	totalLines := len(lines)
 
@@ -213,6 +209,29 @@ func (s *StarlarkCodeMode) handleReadToolFile(ctx context.Context, toolCall sche
 	}
 
 	return createToolResponseMessage(toolCall, fileContent, false), nil
+}
+
+// matchCodeModeServer finds the code mode server a file path or getToolDocs
+// call names. Client names may differ only by case (crm and CRM), so a name
+// that matches one exactly wins, as it does in listToolFiles(query=...).
+// Otherwise it matches case-insensitively, and candidates lists every match
+// when that is ambiguous, in which case match is empty. Code mode is checked
+// only for the servers the name matches.
+func (s *StarlarkCodeMode) matchCodeModeServer(ctx context.Context, toolsPerClient map[string][]schemas.ChatTool, serverName string) (match string, candidates []string) {
+	for clientName, tools := range toolsPerClient {
+		if len(tools) == 0 || !strings.EqualFold(clientName, serverName) || !s.isCodeModeServer(ctx, clientName) {
+			continue
+		}
+		if clientName == serverName {
+			return clientName, nil
+		}
+		candidates = append(candidates, clientName)
+	}
+	if len(candidates) == 1 {
+		return candidates[0], nil
+	}
+	slices.Sort(candidates)
+	return "", candidates
 }
 
 // serverNames returns the names of the servers in toolsPerClient that expose tools, in no
@@ -298,16 +317,17 @@ func trimVFSPath(p string, servers []string) (trimmed string, hadStubExtension b
 
 // resolveVFSFilePath parses fileName like parseVFSFilePath, but first tries it with a ".py"
 // suffix kept, so "codey.report.py()" reads tool "report.py" when codey has one and falls
-// back to tool "report" otherwise. toolsPerClient holds the connected servers' tools. Only a
-// path that still ends in ".py" needs that tool scan; any other path parses directly.
-func resolveVFSFilePath(fileName string, servers []string, toolsPerClient map[string][]schemas.ChatTool) (serverName, toolName string, isToolLevel bool) {
+// back to tool "report" otherwise. toolsPerClient holds the connected servers' tools, and
+// toolNames the call's names of their tools. Only a path that still ends in ".py" needs that
+// tool scan; any other path parses directly.
+func resolveVFSFilePath(fileName string, servers []string, toolsPerClient map[string][]schemas.ChatTool, toolNames toolNameCache) (serverName, toolName string, isToolLevel bool) {
 	trimmed, hadStubExtension := trimVFSPath(fileName, servers)
 	if !strings.HasSuffix(trimmed, ".py") {
 		return parseVFSBasePath(trimmed, servers)
 	}
 	if server, tool, toolLevel := parseVFSBasePath(trimmed, servers); toolLevel {
 		for clientName, tools := range toolsPerClient {
-			if strings.EqualFold(clientName, server) && isKnownServer(clientName, servers) && findToolReference(tools, clientName, tool) != nil {
+			if strings.EqualFold(clientName, server) && isKnownServer(clientName, servers) && findToolReference(tools, toolNames.of(clientName, tools), tool, clientName) >= 0 {
 				return server, tool, true
 			}
 		}
@@ -378,14 +398,16 @@ func parseVFSBasePath(basePath string, servers []string) (serverName, toolName s
 }
 
 // generateCompactSignatures generates compact Python function signatures for tools.
+// names maps each raw tool name to its callable name (see callableChatToolNames).
 // jsonModuleAvailable says whether the sandbox's json module is reachable (see generateTypeDefinitions).
-func generateCompactSignatures(clientName string, tools []schemas.ChatTool, isToolLevel bool, instructions string, jsonModuleAvailable bool) string {
+func generateCompactSignatures(clientName string, tools []schemas.ChatTool, names map[string]string, isToolLevel bool, instructions string, jsonModuleAvailable bool) string {
 	var sb strings.Builder
 
 	// Minimal header
+	docsToolName := "tool_name"
 	if isToolLevel && len(tools) == 1 && tools[0].Function != nil {
-		toolName := getCanonicalToolName(clientName, tools[0].Function.Name)
-		sb.WriteString(fmt.Sprintf("# %s.%s tool\n", clientName, toolName))
+		docsToolName = names[tools[0].Function.Name]
+		sb.WriteString(fmt.Sprintf("# %s.%s tool\n", clientName, docsToolName))
 	} else {
 		sb.WriteString(fmt.Sprintf("# %s server tools\n", clientName))
 	}
@@ -397,7 +419,7 @@ func generateCompactSignatures(clientName string, tools []schemas.ChatTool, isTo
 		sb.WriteString("# json.decode(s) parses a str that holds JSON; plain text raises.\n")
 	}
 	sb.WriteString("# A call that fails returns an error value: check hasattr(r, \"error\"); r.error holds the message, and fail(r.error) stops the run.\n")
-	sb.WriteString(fmt.Sprintf("# For detailed docs: use getToolDocs(server=\"%s\", tool=\"tool_name\")\n", clientName))
+	sb.WriteString(fmt.Sprintf("# For detailed docs: use getToolDocs(server=\"%s\", tool=\"%s\")\n", clientName, docsToolName))
 	sb.WriteString("# Note: Descriptions may be truncated. Use getToolDocs for full details.\n")
 	if instructions != "" {
 		sb.WriteString("#\n")
@@ -410,7 +432,7 @@ func generateCompactSignatures(clientName string, tools []schemas.ChatTool, isTo
 			continue
 		}
 
-		toolName := getCanonicalToolName(clientName, tool.Function.Name)
+		toolName := names[tool.Function.Name]
 
 		// Format inline parameters in Python style
 		params := formatPythonParams(stubParameters(tool.Function.Parameters))
