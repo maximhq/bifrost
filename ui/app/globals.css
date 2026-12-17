@@ -1,3 +1,6 @@
+/* markdown.css loads later, with the Markdown renderer. Its utilities sit in their own layer below
+   `utilities`, so one it repeats (such as .hidden) never overrides a responsive variant here. */
+@layer theme, base, components, markdown-utilities, utilities;
 @import "tailwindcss" source(none);
 @import "tw-animate-css";
 @import "./theme.css";
