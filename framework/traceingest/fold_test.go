@@ -1,6 +1,7 @@
 package traceingest
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
@@ -156,4 +157,19 @@ func TestFoldInfersTheStatusAgainAfterALaterError(t *testing.T) {
 
 	quiet := Fold(stored, []*SpanPart{{ID: "c", ReceivedAt: start.Add(time.Second), IsMerge: true, TraceID: "t", SpanID: "s", Model: "gpt-4o"}}).Span("p1", logstore.TraceSourceBraintrust, stored)
 	assert.Equal(t, logstore.TraceSpanStatusOK, quiet.Status)
+}
+
+// TestFoldMergesLargeTagListsInLinearTime pins that overlaying a part with a very large tag list
+// deduplicates against a set, not a contains scan per tag. It asserts the result only: a quadratic
+// scan over this many tags runs far past the package timeout, and a wall-clock bound would make the
+// test depend on the runner.
+func TestFoldMergesLargeTagListsInLinearTime(t *testing.T) {
+	const count = 100000
+	dst, src := &SpanPart{}, &SpanPart{}
+	for i := 0; i < count; i++ {
+		dst.Tags = append(dst.Tags, "a-"+strconv.Itoa(i))
+		src.Tags = append(src.Tags, "a-"+strconv.Itoa(i), "b-"+strconv.Itoa(i))
+	}
+	overlay(dst, src)
+	assert.Len(t, dst.Tags, count*2)
 }

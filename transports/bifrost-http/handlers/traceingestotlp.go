@@ -87,7 +87,7 @@ func (h *TraceIngestHandler) receiveOTLP(ctx *fasthttp.RequestCtx, source string
 	if resourceNamesProject {
 		projectHeader = string(ctx.Request.Header.Peek("x-project-name"))
 	}
-	if err := h.ingestOTLP(principal, source, resources, projectHeader, resourceNamesProject); err != nil {
+	if err := h.ingestOTLP(ctx, principal, source, resources, projectHeader, resourceNamesProject); err != nil {
 		h.failOTLP(ctx, isJSON, err)
 		return
 	}
@@ -185,7 +185,19 @@ var otlpProjectAttributes = []string{"openinference.project.name", "arize.projec
 // ingestOTLP stores decoded resources. Each resource goes to the project it names. explicitProject,
 // from a request header, overrides every resource and must resolve. A name taken from a resource
 // attribute is a hint: when the key cannot use it, the next hint is tried, then the key's default.
-func (h *TraceIngestHandler) ingestOTLP(principal *traceingest.Principal, source string, resources []otlpResource, explicitProject string, resourceNamesProject bool) error {
+//
+// attach, when given, is where Braintrust's x-bt-parent attaches the spans. Its experiment is set
+// on every span that names none of its own, and the project it names is only looked up, never
+// created; with ExistingOnly set the lookup matches the project's exact id only. Its trace and
+// span ids, when it names an existing span, move every span of the export into that span's trace
+// and its root spans under that span.
+func (h *TraceIngestHandler) ingestOTLP(ctx *fasthttp.RequestCtx, principal *traceingest.Principal, source string, resources []otlpResource, explicitProject string, resourceNamesProject bool, attachTo ...otlpAttach) error {
+	var attach otlpAttach
+	if len(attachTo) > 0 {
+		attach = attachTo[0]
+	}
+	experiment := attach.ExperimentID
+	moved := attach.movedSpans(resources)
 	storeCtx, cancel := ingestContext()
 	defer cancel()
 	byProject := make(map[string][]*traceingest.SpanPart)
@@ -212,7 +224,17 @@ func (h *TraceIngestHandler) ingestOTLP(principal *traceingest.Principal, source
 		var projectID string
 		var lastErr error
 		for _, candidate := range candidates {
-			project, err := h.runtime.ResolveProject(storeCtx, principal, candidate)
+			var project *tables.TableTraceProject
+			var err error
+			if experiment != "" || attach.ExistingOnly {
+				project, err = h.runtime.FindProject(storeCtx, principal, candidate)
+				if err == nil && attach.ExistingOnly && project.ID != strings.TrimSpace(candidate) {
+					// FindProject also matches a project's name; an id selector names an id.
+					err = fmt.Errorf("%w: %q", traceingest.ErrProjectNotFound, candidate)
+				}
+			} else {
+				project, err = h.resolveProject(ctx, storeCtx, principal, candidate)
+			}
 			if err == nil {
 				projectID = project.ID
 				admitted[projectID] = project
@@ -228,9 +250,14 @@ func (h *TraceIngestHandler) ingestOTLP(principal *traceingest.Principal, source
 		if projectID == "" {
 			return lastErr
 		}
+		attach.applyTo(resource.Spans, moved)
 		for _, span := range resource.Spans {
 			span.Resource = resource.Attributes
-			byProject[projectID] = append(byProject[projectID], traceingest.MapOTelSpan(span))
+			part := traceingest.MapOTelSpan(span)
+			if part.ExperimentID == "" {
+				part.ExperimentID = experiment
+			}
+			byProject[projectID] = append(byProject[projectID], part)
 		}
 	}
 	// The whole export is charged once against the rate limit, then stored project by project.
@@ -253,6 +280,59 @@ func (h *TraceIngestHandler) ingestOTLP(principal *traceingest.Principal, source
 		}
 	}
 	return nil
+}
+
+// otlpAttach says where an OTLP export attaches, from a Braintrust x-bt-parent. The header is set
+// per exporter, so it covers every span that exporter sends, in whichever export each one arrives.
+type otlpAttach struct {
+	ExperimentID string // set on spans that name no experiment of their own
+	ExistingOnly bool   // the project is looked up by this exact id, never by name and never created
+	TraceID      string // the trace of an exported parent span; with SpanID, every span joins it
+	SpanID       string // the exported parent span the export's root spans hang under
+}
+
+// otlpSpanKey names a span by its trace and span ids as the exporter sent them.
+type otlpSpanKey struct{ traceID, spanID string }
+
+// movedSpans lists, before any span is rewritten, the spans of every resource of the export that
+// join the exported parent's trace, so a link between them can be told apart from one to a span
+// that stays where it was. It is empty when the parent names no span.
+func (a otlpAttach) movedSpans(resources []otlpResource) map[otlpSpanKey]bool {
+	moved := make(map[otlpSpanKey]bool)
+	if a.TraceID == "" || a.SpanID == "" {
+		return moved
+	}
+	for _, resource := range resources {
+		for _, span := range resource.Spans {
+			moved[otlpSpanKey{span.TraceID, span.SpanID}] = true
+		}
+	}
+	return moved
+}
+
+// applyTo moves every span of one resource into the exported parent's trace, and its root spans
+// under the parent span. Parent links between exported spans are kept, so a child exported before
+// its root (as a batch exporter does when the child ends first) joins the same trace and points at
+// the root that arrives in a later export. A parent that names no span (an object only) leaves the
+// ids alone. A link follows its target into the parent's trace when the target is one of the moved
+// spans, in this resource or another, or when it names the span's own original trace; a link to
+// anything else is left as sent.
+func (a otlpAttach) applyTo(spans []*traceingest.OTelSpan, moved map[otlpSpanKey]bool) {
+	if a.TraceID == "" || a.SpanID == "" {
+		return
+	}
+	for _, span := range spans {
+		if span.ParentSpanID == "" {
+			span.ParentSpanID = a.SpanID
+		}
+		originalTrace := span.TraceID
+		span.TraceID = a.TraceID
+		for i := range span.Links {
+			if span.Links[i].TraceID == originalTrace || moved[otlpSpanKey{span.Links[i].TraceID, span.Links[i].SpanID}] {
+				span.Links[i].TraceID = a.TraceID
+			}
+		}
+	}
 }
 
 // decodeOTLP decodes an ExportTraceServiceRequest. OTLP/JSON is not plain protobuf JSON: ids are

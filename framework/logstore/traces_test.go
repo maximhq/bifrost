@@ -2198,6 +2198,85 @@ func TestTraceHistogramWithoutBoundsIsCapped(t *testing.T) {
 	assert.Len(t, result.Buckets, (MaxTraceHistogramBuckets+2)/2, "a bucket size that fits is unchanged")
 }
 
+// A pending upload that is issued again gets a fresh window and token, so the new upload URL works.
+// A finished upload is never reopened.
+func TestCreateTraceUploadRefreshesAPendingUpload(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	old := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Second)
+	require.NoError(t, store.CreateTraceUpload(ctx, &TraceUpload{ID: "bt-key", ProjectID: "p1", Source: TraceSourceBraintrust, Token: "first", CreatedAt: old}))
+	require.NoError(t, store.CreateTraceUpload(ctx, &TraceUpload{ID: "bt-key", ProjectID: "p1", Source: TraceSourceBraintrust, Token: "second"}))
+	upload, err := store.FindTraceUpload(ctx, "bt-key")
+	require.NoError(t, err)
+	assert.Equal(t, "second", upload.Token)
+	assert.True(t, upload.CreatedAt.After(old), "the upload window starts again")
+
+	// Issued again while its window is open, the upload keeps its token, so the URL handed out
+	// first still works, and the caller is given that token.
+	open := &TraceUpload{ID: "bt-key", ProjectID: "p1", Source: TraceSourceBraintrust, Token: "too-soon"}
+	require.NoError(t, store.CreateTraceUpload(ctx, open))
+	assert.Equal(t, "second", open.Token)
+	upload, err = store.FindTraceUpload(ctx, "bt-key")
+	require.NoError(t, err)
+	assert.Equal(t, "second", upload.Token)
+
+	require.NoError(t, store.SaveTraceUploadBytes(ctx, "bt-key", []byte("png")))
+	require.NoError(t, store.CreateTraceUpload(ctx, &TraceUpload{ID: "bt-key", ProjectID: "p1", Source: TraceSourceBraintrust, Token: "third"}))
+	done, err := store.FindTraceUpload(ctx, "bt-key")
+	require.NoError(t, err)
+	assert.Equal(t, TraceUploadStatusDone, done.Status, "a finished upload stays finished")
+	assert.Equal(t, "second", done.Token)
+
+	// The caller learns what holds: the finished upload's status and token, not the ones it asked for.
+	reissued := &TraceUpload{ID: "bt-key", ProjectID: "p1", Source: TraceSourceBraintrust, Token: "fourth"}
+	require.NoError(t, store.CreateTraceUpload(ctx, reissued))
+	assert.Equal(t, TraceUploadStatusDone, reissued.Status)
+	assert.Equal(t, "second", reissued.Token)
+
+	// Another project's expired pending upload with the same id is not refreshed: only the project
+	// check can keep it, since the age check alone would let the refresh through.
+	require.NoError(t, store.CreateTraceUpload(ctx, &TraceUpload{ID: "bt-pending", ProjectID: "p1", Source: TraceSourceBraintrust, Token: "mine", CreatedAt: old}))
+	other := &TraceUpload{ID: "bt-pending", ProjectID: "p2", Source: TraceSourceBraintrust, Token: "theirs"}
+	require.NoError(t, store.CreateTraceUpload(ctx, other))
+	assert.Equal(t, "p1", other.ProjectID, "the caller sees whose upload it is")
+	pending, err := store.FindTraceUpload(ctx, "bt-pending")
+	require.NoError(t, err)
+	assert.Equal(t, "mine", pending.Token)
+	assert.Equal(t, old, pending.CreatedAt.UTC().Truncate(time.Second), "the other project's upload window is untouched")
+}
+
+// TestFindTraceSpansByRowIDsAcceptsMoreIDsThanABackendBindsAtOnce pins that a lookup of more row ids
+// than a statement can bind (SQLite stops at 32766) is split, and still finds the spans.
+func TestFindTraceSpansByRowIDsAcceptsMoreIDsThanABackendBindsAtOnce(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{
+		{ProjectID: "p1", TraceID: "t1", SpanID: "s1", RowID: "row-0"},
+		{ProjectID: "p1", TraceID: "t1", SpanID: "s2", RowID: "row-39999"},
+	}))
+	ids := make([]string, 40000)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("row-%d", i)
+	}
+	found, err := store.FindTraceSpansByRowIDs(ctx, "p1", ids)
+	require.NoError(t, err)
+	assert.Len(t, found, 2)
+}
+
+// TestCompletedUploadRowKeepsTheStoredToken pins that a completion which read its row before the
+// upload URL was issued again lays only its outcome over the stored row, so it cannot bring back
+// the old token or window.
+func TestCompletedUploadRowKeepsTheStoredToken(t *testing.T) {
+	stored := &TraceUpload{ID: "u1", ProjectID: "p1", Token: "fresh", Status: TraceUploadStatusPending, CreatedAt: time.Now().UTC()}
+	retained := &TraceUpload{ID: "u1", ProjectID: "p1", Token: "stale", Status: TraceUploadStatusDone, ObjectKey: "k", SizeBytes: 7, CreatedAt: time.Now().UTC().Add(-time.Minute)}
+	row := completedUploadRow(stored, retained)
+	assert.Equal(t, "fresh", row.Token)
+	assert.Equal(t, stored.CreatedAt, row.CreatedAt)
+	assert.Equal(t, TraceUploadStatusDone, row.Status)
+	assert.Equal(t, "k", row.ObjectKey)
+	assert.EqualValues(t, 7, row.SizeBytes)
+}
+
 const evalQALogStoreDB = "evalsqa_logstore"
 
 // trySetupEvalQAPostgresLogDB opens a fresh schema in the dedicated evalsqa_logstore Postgres database.

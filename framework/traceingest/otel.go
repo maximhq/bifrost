@@ -760,10 +760,46 @@ func appendTags(tags []string, value any) []string {
 			found = []any{v}
 		}
 	}
+	seen := tagSet(tags, len(found))
 	for _, tag := range found {
-		if text, ok := tag.(string); ok && text != "" && !slices.Contains(tags, text) {
-			tags = append(tags, text)
+		if text, ok := tag.(string); ok && text != "" {
+			seen.add(&tags, text)
 		}
 	}
 	return tags
+}
+
+// tagSetThreshold is the tag count above which duplicates are found with a set: a contains scan
+// per tag is quadratic, and one request can carry tens of thousands of tags.
+const tagSetThreshold = 32
+
+// tagSeen finds duplicate tags. Below tagSetThreshold it scans the slice; above it, a set.
+type tagSeen map[string]struct{}
+
+// tagSet returns the duplicate finder for tags that are about to take incoming more tags.
+func tagSet(tags []string, incoming int) tagSeen {
+	if len(tags)+incoming <= tagSetThreshold {
+		return nil
+	}
+	seen := make(tagSeen, len(tags)+incoming)
+	for _, tag := range tags {
+		seen[tag] = struct{}{}
+	}
+	return seen
+}
+
+// add appends text to tags unless it is already there, and reports whether it was added.
+func (s tagSeen) add(tags *[]string, text string) bool {
+	if s == nil {
+		if slices.Contains(*tags, text) {
+			return false
+		}
+	} else {
+		if _, dup := s[text]; dup {
+			return false
+		}
+		s[text] = struct{}{}
+	}
+	*tags = append(*tags, text)
+	return true
 }
