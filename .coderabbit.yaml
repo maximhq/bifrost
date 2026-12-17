@@ -203,6 +203,9 @@ reviews:
         - Owner update: the update refreshes the owner alone; its owned children (budgets, rate limits, scoped model
           configs, discovery bindings) are re-read with it. Flag an update that gathers the children it deleted to remove
           them by ID.
+        - Partial re-read: a path that re-reads a record for one part of it (a model router's targets or routing, a key's
+          model discovery status) also applies to the runtime whatever else differs from the record memory held before.
+          Flag one that applies its part alone, and one that re-reads a record when it needs only what belongs to it.
         - A committed write is never rolled back because only its re-read failed; it answers handlers.SendReloadFailure.
           A row a reload reads before its refresh, and a row a handler reads back after its write to answer, are read with
           retries (lib.ReadDBRowWithRetries); a failed read-back is answered through sendReadBackFailure (a row gone or

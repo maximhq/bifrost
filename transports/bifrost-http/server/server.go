@@ -1679,7 +1679,8 @@ func (s *BifrostHTTPServer) ReloadClientConfig(ctx context.Context, opts ...live
 // lib.RefreshLiveStore (RefreshRetry unless opts are given), and hands the
 // record to the auth middleware, which then permanently clears the one-time bootstrap setup token: an
 // admin account exists from here on. A read that still fails keeps the previous record and middleware
-// and returns a *lib.SavedNotAppliedError.
+// and returns a *lib.SavedNotAppliedError. Rows that are gone clear the record and leave the middleware
+// on the credentials it runs until the next start: handed none, it would let every request in.
 func (s *BifrostHTTPServer) ReloadAuthConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return fmt.Errorf("config store not found")
@@ -1687,8 +1688,8 @@ func (s *BifrostHTTPServer) ReloadAuthConfig(ctx context.Context, opts ...livest
 	if err := s.Config.RefreshAuthSettings(ctx, opts...); err != nil {
 		return err
 	}
-	if s.AuthMiddleware != nil {
-		s.AuthMiddleware.UpdateAuthConfig(s.Config.AuthSettings())
+	if settings := s.Config.AuthSettings(); settings != nil && s.AuthMiddleware != nil {
+		s.AuthMiddleware.UpdateAuthConfig(settings)
 		s.AuthMiddleware.ClearBootstrapToken()
 	}
 	return nil
