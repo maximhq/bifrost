@@ -26,10 +26,12 @@ import { ModelProvider } from "@/lib/types/config";
 import { cn } from "@/lib/utils";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { AlertCircle, CheckCircle2, EllipsisIcon, PencilIcon, PlusIcon, RefreshCwIcon, TrashIcon } from "lucide-react";
-import { ReactNode, useState } from "react";
+import { lazy, ReactNode, Suspense, useState } from "react";
 import { toast } from "sonner";
-import AddNewKeySheet from "../dialogs/addNewKeySheet";
 import { useTranslation } from "react-i18next";
+
+const loadAddNewKeySheet = () => import("../dialogs/addNewKeySheet");
+const AddNewKeySheet = lazy(loadAddNewKeySheet);
 
 interface Props {
 	className?: string;
@@ -69,6 +71,8 @@ function ProviderKeyActionsMenu({
 			</DropdownMenuTrigger>
 			<DropdownMenuContent align="end">
 				<DropdownMenuItem
+					onMouseEnter={() => void loadAddNewKeySheet()}
+					onFocus={() => void loadAddNewKeySheet()}
 					onSelect={(e) => {
 						e.preventDefault();
 						onEdit(keyId);
@@ -193,13 +197,15 @@ export default function ModelProviderKeysTableView({ provider, className, header
 				</AlertDialog>
 			)}
 			{showAddNewKeyDialog && (
-				<AddNewKeySheet
-					show={showAddNewKeyDialog.show}
-					onCancel={() => setShowAddNewKeyDialog(undefined)}
-					provider={provider}
-					keyId={showAddNewKeyDialog.keyId}
-					providerName={providerName}
-				/>
+				<Suspense fallback={null}>
+					<AddNewKeySheet
+						show={showAddNewKeyDialog.show}
+						onCancel={() => setShowAddNewKeyDialog(undefined)}
+						provider={provider}
+						keyId={showAddNewKeyDialog.keyId}
+						providerName={providerName}
+					/>
+				</Suspense>
 			)}
 			<CardHeader className="mb-4 px-0">
 				<CardTitle className="flex flex-col items-stretch gap-3 md:flex-row md:items-center md:justify-between">
@@ -234,6 +240,8 @@ export default function ModelProviderKeysTableView({ provider, className, header
 										data-testid="add-key-btn"
 										aria-label={t("providers.addEntity", { entity: EntityLabel })}
 										className="size-9 px-0 @3xl/card-header:h-9 @3xl/card-header:w-auto @3xl/card-header:px-4"
+										onMouseEnter={() => void loadAddNewKeySheet()}
+										onFocus={() => void loadAddNewKeySheet()}
 										onClick={() => {
 											handleAddKey();
 										}}

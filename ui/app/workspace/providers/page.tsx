@@ -3,6 +3,7 @@ import FullPageLoader from "@/components/fullPageLoader";
 import { LoadErrorView } from "@/components/loadErrorView";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { LazyMount } from "@/components/ui/lazyMount";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { TruncatedLabel } from "@/components/ui/truncatedLabel";
 import { useIsMobile } from "@/hooks/use-mobile";
@@ -30,17 +31,25 @@ import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { useNavigate } from "@tanstack/react-router";
 import { AlertCircle, ArrowLeft, Server } from "lucide-react";
 import { useQueryState } from "nuqs";
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import AddCustomProviderSheet from "./dialogs/addNewCustomProviderSheet";
-import ConfirmDeleteProviderDialog from "./dialogs/confirmDeleteProviderDialog";
-import ConfirmRedirectionDialog from "./dialogs/confirmRedirection";
-import CloudflareMigrationDialog from "./dialogs/cloudflareMigrationDialog";
-import DatabricksMigrationDialog from "./dialogs/databricksMigrationDialog";
-import FirstPartyProviderAvailableDialog from "./dialogs/firstPartyProviderAvailableDialog";
 import { AddProviderDropdown } from "./views/addProviderDropdown";
 import { ProvidersEmptyState } from "./views/providersEmptyState";
+
+const loadAddCustomProviderSheet = () => import("./dialogs/addNewCustomProviderSheet");
+const loadConfirmDeleteProviderDialog = () => import("./dialogs/confirmDeleteProviderDialog");
+const loadConfirmRedirectionDialog = () => import("./dialogs/confirmRedirection");
+const loadCloudflareMigrationDialog = () => import("./dialogs/cloudflareMigrationDialog");
+const loadDatabricksMigrationDialog = () => import("./dialogs/databricksMigrationDialog");
+const loadFirstPartyProviderAvailableDialog = () => import("./dialogs/firstPartyProviderAvailableDialog");
+
+const AddCustomProviderSheet = lazy(loadAddCustomProviderSheet);
+const ConfirmDeleteProviderDialog = lazy(loadConfirmDeleteProviderDialog);
+const ConfirmRedirectionDialog = lazy(loadConfirmRedirectionDialog);
+const CloudflareMigrationDialog = lazy(loadCloudflareMigrationDialog);
+const DatabricksMigrationDialog = lazy(loadDatabricksMigrationDialog);
+const FirstPartyProviderAvailableDialog = lazy(loadFirstPartyProviderAvailableDialog);
 
 export default function Providers() {
 	const isMobile = useIsMobile();
@@ -238,10 +247,80 @@ export default function Providers() {
 							knownProviders={knownProviders}
 							onSelectKnownProvider={handleSelectKnownProvider}
 							onAddCustomProvider={() => setShowCustomProviderSheet(true)}
+							onCustomProviderPrefetch={() => void loadAddCustomProviderSheet()}
 							variant="empty"
 						/>
 					}
 				/>
+				<LazyMount open={showCustomProviderSheet}>
+					<AddCustomProviderSheet
+						show={showCustomProviderSheet}
+						onClose={() => setShowCustomProviderSheet(false)}
+						onSave={(providerName) => {
+							setTimeout(() => setProvider(providerName), 300);
+							setShowCustomProviderSheet(false);
+						}}
+					/>
+				</LazyMount>
+			</div>
+		);
+	}
+
+	return (
+		<div className="flex h-full w-full min-w-0 flex-col gap-4 p-4 md:flex-row md:p-0">
+			<LazyMount open={showDeleteProviderDialog}>
+				<ConfirmDeleteProviderDialog
+					provider={selectedProvider!}
+					show={showDeleteProviderDialog}
+					onCancel={() => setShowDeleteProviderDialog(false)}
+					onDelete={() => {
+						const next = configuredProviders.filter((p) => p.name !== selectedProvider?.name)[0];
+						setProvider(next?.name ?? null);
+						setShowDeleteProviderDialog(false);
+					}}
+				/>
+			</LazyMount>
+			{migrationSession && (
+				<Suspense fallback={null}>
+					<MigrationDialog
+						show
+						provider={migrationSession.provider}
+						onDeferred={() => {
+							setMigrationDeferredFor(migrationSession.provider.name);
+							setMigrationSession(undefined);
+						}}
+						onMigrated={() => {
+							setMigrationDeferredFor(undefined);
+							setMigrationSession(undefined);
+							setProvider(migrationSession.target);
+							if (isMobile) setMobileDetailOpen(true);
+						}}
+					/>
+				</Suspense>
+			)}
+			{activeCollision && !migrationSession && (
+				<Suspense fallback={null}>
+					<FirstPartyProviderAvailableDialog
+						show
+						customProviderName={activeCollision.customName}
+						knownProvider={activeCollision.knownProvider}
+						onDismiss={() => dismissCollision(activeCollision.customName)}
+						onProceed={handleCollisionProceed}
+					/>
+				</Suspense>
+			)}
+			<LazyMount open={showRedirectionDialog}>
+				<ConfirmRedirectionDialog
+					show={showRedirectionDialog}
+					onCancel={() => setShowRedirectionDialog(false)}
+					onContinue={() => {
+						setShowRedirectionDialog(false);
+						if (pendingRedirection) setProvider(pendingRedirection);
+						setPendingRedirection(undefined);
+					}}
+				/>
+			</LazyMount>
+			<LazyMount open={showCustomProviderSheet}>
 				<AddCustomProviderSheet
 					show={showCustomProviderSheet}
 					onClose={() => setShowCustomProviderSheet(false)}
@@ -250,64 +329,7 @@ export default function Providers() {
 						setShowCustomProviderSheet(false);
 					}}
 				/>
-			</div>
-		);
-	}
-
-	return (
-		<div className="flex h-full w-full min-w-0 flex-col gap-4 p-4 md:flex-row md:p-0">
-			<ConfirmDeleteProviderDialog
-				provider={selectedProvider!}
-				show={showDeleteProviderDialog}
-				onCancel={() => setShowDeleteProviderDialog(false)}
-				onDelete={() => {
-					const next = configuredProviders.filter((p) => p.name !== selectedProvider?.name)[0];
-					setProvider(next?.name ?? null);
-					setShowDeleteProviderDialog(false);
-				}}
-			/>
-			{migrationSession && (
-				<MigrationDialog
-					show
-					provider={migrationSession.provider}
-					onDeferred={() => {
-						setMigrationDeferredFor(migrationSession.provider.name);
-						setMigrationSession(undefined);
-					}}
-					onMigrated={() => {
-						setMigrationDeferredFor(undefined);
-						setMigrationSession(undefined);
-						setProvider(migrationSession.target);
-						if (isMobile) setMobileDetailOpen(true);
-					}}
-				/>
-			)}
-			{activeCollision && !migrationSession && (
-				<FirstPartyProviderAvailableDialog
-					show
-					customProviderName={activeCollision.customName}
-					knownProvider={activeCollision.knownProvider}
-					onDismiss={() => dismissCollision(activeCollision.customName)}
-					onProceed={handleCollisionProceed}
-				/>
-			)}
-			<ConfirmRedirectionDialog
-				show={showRedirectionDialog}
-				onCancel={() => setShowRedirectionDialog(false)}
-				onContinue={() => {
-					setShowRedirectionDialog(false);
-					if (pendingRedirection) setProvider(pendingRedirection);
-					setPendingRedirection(undefined);
-				}}
-			/>
-			<AddCustomProviderSheet
-				show={showCustomProviderSheet}
-				onClose={() => setShowCustomProviderSheet(false)}
-				onSave={(providerName) => {
-					setTimeout(() => setProvider(providerName), 300);
-					setShowCustomProviderSheet(false);
-				}}
-			/>
+			</LazyMount>
 			<div
 				className={cn(
 					"w-full flex-col md:flex md:h-[calc(var(--app-content-viewport)_-_55px)] md:w-[300px]",
@@ -399,6 +421,7 @@ export default function Providers() {
 										knownProviders={knownProviders}
 										onSelectKnownProvider={handleSelectKnownProvider}
 										onAddCustomProvider={() => setShowCustomProviderSheet(true)}
+										onCustomProviderPrefetch={() => void loadAddCustomProviderSheet()}
 									/>
 								</div>
 							) : null}
@@ -422,7 +445,11 @@ export default function Providers() {
 					</div>
 				)}
 				{!isLoadingProvider && selectedProvider && (
-					<ModelProviderConfig provider={selectedProvider} onRequestDelete={() => setShowDeleteProviderDialog(true)} />
+					<ModelProviderConfig
+						provider={selectedProvider}
+						onRequestDelete={() => setShowDeleteProviderDialog(true)}
+						onDeletePrefetch={() => void loadConfirmDeleteProviderDialog()}
+					/>
 				)}
 			</div>
 		</div>
