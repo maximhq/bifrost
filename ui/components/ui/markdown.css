@@ -1,0 +1,5 @@
+@import "streamdown/styles.css";
+@import "tailwindcss/theme" reference;
+@import "../../app/theme.css" reference;
+@import "tailwindcss/utilities" source(none);
+@source "../../node_modules/streamdown/dist/*.js";

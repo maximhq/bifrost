@@ -1,7 +1,7 @@
 import * as React from "react";
 import { Streamdown, type StreamdownProps, type CodeHighlighterPlugin } from "streamdown";
 import { code as bifrostCode } from "@/lib/markdown/codePlugin";
-import "streamdown/styles.css";
+import "./markdown.css";
 
 // Our custom plugin only declares the languages we ship; cast widens the
 // signature to match streamdown's BundledLanguage-typed interface.
