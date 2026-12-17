@@ -4422,6 +4422,29 @@ func TestStoredAgentRowsAreReconciledBeforeCorrections(t *testing.T) {
 	}
 }
 
+// TestStoredAgentRowsAreReleasedBeforeCorrections: a batch's stored and
+// reconciled agent rows release their charge before its transcript
+// corrections run, so a correction call that stalls does not keep finished
+// rows charged against the write queue.
+func TestStoredAgentRowsAreReleasedBeforeCorrections(t *testing.T) {
+	var p *LoggerPlugin
+	chargedAtLookup := int64(-1)
+	store := &correctionLookupStore{LogStore: newTestStore(t), lookup: func(context.Context) error {
+		chargedAtLookup = p.chargedBytes.Load()
+		return errors.New("lookup rejected by the store")
+	}}
+	p = limitedPlugin(t, store, 256<<20, 4)
+	agent := &writeQueueEntry{agentLog: makeTestAgentLog("agent-released"), charge: 4096}
+	p.reserve(4096)
+	p.processBatch(context.Background(), []*writeQueueEntry{agent, testCorrection("rt-after-agent", 0)})
+	if store.lookups.Load() != 1 {
+		t.Fatalf("%d lookups, want the correction looked up once", store.lookups.Load())
+	}
+	if chargedAtLookup != 0 || !agent.settled.Load() {
+		t.Fatalf("charged %d at the correction lookup (agent settled %v); want the stored agent row released first", chargedAtLookup, agent.settled.Load())
+	}
+}
+
 // TestDrainDeadlineDuringReconciliationReleasesTheRow: a reconciliation-only
 // row whose reconciliation runs in the drain until the drain's deadline
 // passes is released and not counted as a lost write, since the row is stored.
