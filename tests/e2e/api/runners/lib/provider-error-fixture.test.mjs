@@ -135,3 +135,17 @@ test("the decision classifier's tier comes from the latest user message, not the
   );
 });
 
+
+test("upstream-stream-model-refusal streams content and then a model_not_found error, for chat and Responses", async (t) => {
+  const post = await startFixture(t);
+  const chat = await post({ model: "upstream-stream-model-refusal~t1", messages: [{ role: "user", content: "hi" }], stream: true });
+  assert.equal(chat.status, 200);
+  const frames = (await chat.text()).split("\n\n").filter(Boolean).map((f) => JSON.parse(f.replace(/^data: /, "")));
+  assert.equal(frames.length, 2, JSON.stringify(frames));
+  assert.equal(frames[0].choices[0].delta.content, "he");
+  assert.equal(frames[1].error.code, "model_not_found");
+  const responses = await post({ model: "upstream-stream-model-refusal~t1", input: "hi", stream: true }, "/v1/responses");
+  assert.equal(responses.status, 200);
+  const events = (await responses.text()).split("\n\n").filter(Boolean).map((e) => e.split("\n")[0]);
+  assert.deepEqual(events, ["event: response.created", "event: response.output_item.added", "event: response.output_text.delta", "event: error"]);
+});

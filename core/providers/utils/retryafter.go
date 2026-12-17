@@ -89,3 +89,22 @@ func scaledDuration(count float64, unit time.Duration) time.Duration {
 	bound := float64(maxRetryAfter / unit)
 	return time.Duration(min(max(count, 0), bound) * float64(unit))
 }
+
+// ApplyRetryAfterHeaders is ApplyRetryAfter for headers already copied into a map, as a
+// passthrough response carries them. Header names are matched case-insensitively.
+func ApplyRetryAfterHeaders(bifrostErr *schemas.BifrostError, headers map[string]string) {
+	if bifrostErr == nil || len(headers) == 0 || bifrostErr.ExtraFields.RetryAfter != 0 {
+		return
+	}
+	header := func(name string) string {
+		for k, v := range headers {
+			if strings.EqualFold(k, name) {
+				return strings.TrimSpace(v)
+			}
+		}
+		return ""
+	}
+	if hint, ok := retryAfterHint(header, time.Now()); ok {
+		SetRetryAfter(bifrostErr, hint)
+	}
+}
