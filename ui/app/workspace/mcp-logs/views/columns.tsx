@@ -1,3 +1,4 @@
+import { useRelativeTimeTick } from "@/lib/hooks/useRelativeTimeTick";
 import { getMCPLogPresentation, getMCPArgumentPreview, getMCPReadKind } from "@/lib/utils/mcpLogPresentation";
 import { AttributionCell } from "@/components/logAttributionCell";
 import { Badge } from "@/components/ui/badge";
@@ -17,17 +18,18 @@ import { dateFnsLocale } from "@/lib/i18n/dateLocale";
 
 const MCPLogTimeCell = memo(function MCPLogTimeCell({ timestamp }: { timestamp?: string | null }) {
 	const { t, i18n: activeI18n } = useTranslation("observability");
-	const lang = activeI18n.resolvedLanguage ?? getLocale();
-	const formatted = useMemo(() => {
+	// Keyed on the resolved locale, not the language code, so the text follows the date-fns
+	// locale once its chunk arrives.
+	const locale = dateFnsLocale(activeI18n.resolvedLanguage ?? getLocale());
+	const date = useMemo(() => {
 		if (!timestamp) return null;
-		const date = new Date(timestamp);
-		if (!isValid(date)) return null;
-		const locale = dateFnsLocale(lang);
-		return {
-			displayTime: format(date, "MMM dd  HH:mm:ss", { locale }),
-			relative: formatDistanceToNow(date, { addSuffix: true, locale }),
-		};
-	}, [timestamp, lang]);
+		const d = new Date(timestamp);
+		return isValid(d) ? d : null;
+	}, [timestamp]);
+	const displayTime = useMemo(() => (date ? format(date, "MMM dd  HH:mm:ss", { locale }) : null), [date, locale]);
+	// Re-renders this cell on the shared tick so the relative time stays current.
+	useRelativeTimeTick();
+	const formatted = date && displayTime ? { displayTime, relative: formatDistanceToNow(date, { addSuffix: true, locale }) } : null;
 
 	if (!formatted) {
 		return <div className="truncate text-xs">{t("mcpLogs.detail.invalidDate")}</div>;

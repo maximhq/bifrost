@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
 import { createMCPColumns } from "@/app/workspace/mcp-logs/views/columns";
 import { MCPLogsDataTable } from "@/app/workspace/mcp-logs/views/mcpLogsTable";
+import { RELATIVE_TIME_TICK_MS } from "@/lib/hooks/useRelativeTimeTick";
 import { LogTimeCell } from "./columns";
 import { LogsDataTable } from "./logsTable";
 
@@ -243,5 +244,29 @@ describe("LogsDataTable & MCPLogsDataTable row memoization and getRowId", () => 
 		expect(btn).not.toBeNull();
 		expect(btn.getAttribute("aria-label")).toContain("Jun 01");
 		expect(btn.textContent).toContain("Jun 01");
+	});
+
+	it("keeps the relative time current on the shared tick without a parent re-render", async () => {
+		vi.useFakeTimers({ now: new Date("2026-06-01T12:00:10Z") });
+		try {
+			await act(async () => {
+				root.render(
+					<I18nextProvider i18n={i18n}>
+						<LogTimeCell timestamp="2026-06-01T12:00:00Z" />
+					</I18nextProvider>,
+				);
+			});
+			const btn = () => container.querySelector('[data-testid="logs-row-open-btn"]') as HTMLButtonElement;
+			expect(btn().textContent).toContain("less than a minute ago");
+
+			await act(async () => {
+				vi.setSystemTime(new Date("2026-06-01T12:02:30Z"));
+				vi.advanceTimersByTime(RELATIVE_TIME_TICK_MS);
+			});
+			expect(btn().textContent).toContain("3 minutes ago");
+			expect(btn().getAttribute("aria-label")).toContain("3 minutes ago");
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });
