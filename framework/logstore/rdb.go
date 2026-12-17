@@ -81,6 +81,18 @@ func modelGroupColumns(dialect string, groupBy ModelGroupBy, withProviders bool)
 	return selectCols, "model_key"
 }
 
+// addCanonicalModelName records name for key, skipping empty names and keys that already are the name.
+func addCanonicalModelName(names map[string]string, key string, name sql.NullString) map[string]string {
+	if name.String == "" || name.String == key {
+		return names
+	}
+	if names == nil {
+		names = make(map[string]string)
+	}
+	names[key] = name.String
+	return names
+}
+
 // providerListExpr aggregates the distinct providers of a group into one comma-joined string.
 func providerListExpr(dialect string) string {
 	switch dialect {
@@ -2837,14 +2849,16 @@ func (s *RDBLogStore) GetCostHistogram(ctx context.Context, filters SearchFilter
 
 	// Query grouped by bucket and model
 	var results []struct {
-		BucketTimestamp int64   `gorm:"column:bucket_timestamp"`
-		Model           string  `gorm:"column:model"`
-		TotalCost       float64 `gorm:"column:total_cost"`
+		BucketTimestamp int64          `gorm:"column:bucket_timestamp"`
+		Model           string         `gorm:"column:model"`
+		CanonicalName   sql.NullString `gorm:"column:canonical_name"`
+		TotalCost       float64        `gorm:"column:total_cost"`
 	}
 
 	selectClause := fmt.Sprintf(`
 			%s as bucket_timestamp,
 			model,
+			MAX(NULLIF(canonical_model_name, '')) as canonical_name,
 			COALESCE(SUM(cost), 0) as total_cost
 		`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp"))
 
@@ -2859,9 +2873,11 @@ func (s *RDBLogStore) GetCostHistogram(ctx context.Context, filters SearchFilter
 	// Aggregate results into buckets with model breakdown
 	bucketMap := make(map[int64]*CostHistogramBucket)
 	modelsSet := make(map[string]bool)
+	var canonicalNames map[string]string
 
 	for _, r := range results {
 		modelsSet[r.Model] = true
+		canonicalNames = addCanonicalModelName(canonicalNames, r.Model, r.CanonicalName)
 		if bucket, exists := bucketMap[r.BucketTimestamp]; exists {
 			bucket.TotalCost += r.TotalCost
 			bucket.ByModel[r.Model] = r.TotalCost
@@ -2897,9 +2913,10 @@ func (s *RDBLogStore) GetCostHistogram(ctx context.Context, filters SearchFilter
 		})
 
 		return &CostHistogramResult{
-			Buckets:           buckets,
-			BucketSizeSeconds: bucketSizeSeconds,
-			Models:            models,
+			Buckets:             buckets,
+			BucketSizeSeconds:   bucketSizeSeconds,
+			Models:              models,
+			CanonicalModelNames: canonicalNames,
 		}, nil
 	}
 
@@ -2918,9 +2935,10 @@ func (s *RDBLogStore) GetCostHistogram(ctx context.Context, filters SearchFilter
 	}
 
 	return &CostHistogramResult{
-		Buckets:           buckets,
-		BucketSizeSeconds: bucketSizeSeconds,
-		Models:            models,
+		Buckets:             buckets,
+		BucketSizeSeconds:   bucketSizeSeconds,
+		Models:              models,
+		CanonicalModelNames: canonicalNames,
 	}, nil
 }
 
@@ -2944,19 +2962,21 @@ func (s *RDBLogStore) GetModelHistogram(ctx context.Context, filters SearchFilte
 
 	// Query grouped by bucket and model with status counts
 	var results []struct {
-		BucketTimestamp int64  `gorm:"column:bucket_timestamp"`
-		Model           string `gorm:"column:model"`
-		ModelKey        string `gorm:"column:model_key"`
-		Total           int64  `gorm:"column:total"`
-		Success         int64  `gorm:"column:success"`
-		Error           int64  `gorm:"column:error_count"`
-		Cancelled       int64  `gorm:"column:cancelled_count"`
+		BucketTimestamp int64          `gorm:"column:bucket_timestamp"`
+		Model           string         `gorm:"column:model"`
+		ModelKey        string         `gorm:"column:model_key"`
+		CanonicalName   sql.NullString `gorm:"column:canonical_name"`
+		Total           int64          `gorm:"column:total"`
+		Success         int64          `gorm:"column:success"`
+		Error           int64          `gorm:"column:error_count"`
+		Cancelled       int64          `gorm:"column:cancelled_count"`
 	}
 
 	groupSelect, groupCols := modelGroupColumns(dialect, filters.ModelGroupBy, false)
 	selectClause := fmt.Sprintf(`
 			%s as bucket_timestamp,
 			%s,
+			MAX(NULLIF(canonical_model_name, '')) as canonical_name,
 			COUNT(*) as total,
 			SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) as success,
 			SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) as error_count,
@@ -2974,30 +2994,26 @@ func (s *RDBLogStore) GetModelHistogram(ctx context.Context, filters SearchFilte
 	// Aggregate results into buckets with model breakdown
 	bucketMap := make(map[int64]*ModelHistogramBucket)
 	modelsSet := make(map[string]bool)
+	var canonicalNames map[string]string
 
 	for _, r := range results {
 		if filters.ModelGroupBy == ModelGroupByModel {
 			r.Model = r.ModelKey
 		}
 		modelsSet[r.Model] = true
+		canonicalNames = addCanonicalModelName(canonicalNames, r.Model, r.CanonicalName)
+		stats := ModelUsageStats{
+			Total:     r.Total,
+			Success:   r.Success,
+			Error:     r.Error,
+			Cancelled: r.Cancelled,
+		}
 		if bucket, exists := bucketMap[r.BucketTimestamp]; exists {
-			bucket.ByModel[r.Model] = ModelUsageStats{
-				Total:     r.Total,
-				Success:   r.Success,
-				Error:     r.Error,
-				Cancelled: r.Cancelled,
-			}
+			bucket.ByModel[r.Model] = stats
 		} else {
 			bucketMap[r.BucketTimestamp] = &ModelHistogramBucket{
 				Timestamp: time.Unix(r.BucketTimestamp, 0).UTC(),
-				ByModel: map[string]ModelUsageStats{
-					r.Model: {
-						Total:     r.Total,
-						Success:   r.Success,
-						Error:     r.Error,
-						Cancelled: r.Cancelled,
-					},
-				},
+				ByModel:   map[string]ModelUsageStats{r.Model: stats},
 			}
 		}
 	}
@@ -3025,9 +3041,10 @@ func (s *RDBLogStore) GetModelHistogram(ctx context.Context, filters SearchFilte
 		})
 
 		return &ModelHistogramResult{
-			Buckets:           buckets,
-			BucketSizeSeconds: bucketSizeSeconds,
-			Models:            models,
+			Buckets:             buckets,
+			BucketSizeSeconds:   bucketSizeSeconds,
+			Models:              models,
+			CanonicalModelNames: canonicalNames,
 		}, nil
 	}
 
@@ -3045,9 +3062,10 @@ func (s *RDBLogStore) GetModelHistogram(ctx context.Context, filters SearchFilte
 	}
 
 	return &ModelHistogramResult{
-		Buckets:           buckets,
-		BucketSizeSeconds: bucketSizeSeconds,
-		Models:            models,
+		Buckets:             buckets,
+		BucketSizeSeconds:   bucketSizeSeconds,
+		Models:              models,
+		CanonicalModelNames: canonicalNames,
 	}, nil
 }
 

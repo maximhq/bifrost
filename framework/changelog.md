@@ -1,1 +1,2 @@
+- feat: model and cost histogram results carry canonical_model_names, read from canonical_model_name in the existing raw and mv_logs_hourly queries
 - chore: increase default matview sync limit to 4 hours
