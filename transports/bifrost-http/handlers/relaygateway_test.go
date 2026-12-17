@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maximhq/bifrost/core/relay"
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -21,6 +21,47 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
+
+// relayAccount serves the relays it holds by name, as the gateway's account serves the live store's.
+type relayAccount struct {
+	schemas.Account
+	relays []*schemas.RelayConfig
+}
+
+// GetConfiguredRelays names the relays the account holds.
+func (a relayAccount) GetConfiguredRelays() ([]string, error) {
+	names := make([]string, len(a.relays))
+	for i, cfg := range a.relays {
+		names[i] = cfg.Name
+	}
+	return names, nil
+}
+
+// GetConfigForRelay returns the relay named, or lib.ErrNotFound when the account holds none.
+func (a relayAccount) GetConfigForRelay(name string) (*schemas.RelayConfig, error) {
+	for _, cfg := range a.relays {
+		if cfg.Name == name {
+			return cfg, nil
+		}
+	}
+	return nil, lib.ErrNotFound
+}
+
+// servingRelays returns a relay manager over a client serving cfgs, loaded from its account as boot
+// loads it, with plugins as its relay plugins.
+func servingRelays(tb testing.TB, plugins []schemas.RelayPlugin, cfgs ...*schemas.RelayConfig) RelayManager {
+	tb.Helper()
+	client, err := bifrost.Init(tb.Context(), schemas.BifrostConfig{
+		Account:      relayAccount{Account: wsSpanTestAccount{}, relays: cfgs},
+		Logger:       bifrost.NewDefaultLogger(schemas.LogLevelError),
+		RelayPlugins: plugins,
+		RelayConfig:  &schemas.RelaysConfig{},
+	})
+	require.NoError(tb, err)
+	tb.Cleanup(client.Shutdown)
+	require.Len(tb, client.RelayNames(), len(cfgs), "every relay compiles")
+	return &liveRelayManager{runtime: client}
+}
 
 func TestEndpointRequestPath(t *testing.T) {
 	cases := []struct {
@@ -55,13 +96,12 @@ func TestRelayGatewayHandlerRelays(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	manager := relay.NewManager(nil, nil)
-	require.NoError(t, manager.Upsert(&schemas.RelayConfig{
+	relays := servingRelays(t, nil, &schemas.RelayConfig{
 		Name: "tavily", BaseURL: upstream.URL, SkipRouteCheck: true,
 		Auth:       schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},
 		Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-endpoint")},
-	}))
-	router, err := NewRelayGatewayHandler(manager, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil)
+	})
+	router, err := NewRelayGatewayHandler(relays, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil)
 	require.NoError(t, err)
 
 	var ctx fasthttp.RequestCtx
@@ -113,13 +153,12 @@ func TestRelayGatewayHeadersErrorsAndExtraHeaders(t *testing.T) {
 		_, _ = io.WriteString(w, `{"ok":true}`)
 	}))
 	defer upstream.Close()
-	manager := relay.NewManager(nil, nil)
-	require.NoError(t, manager.Upsert(&schemas.RelayConfig{
+	relays := servingRelays(t, nil, &schemas.RelayConfig{
 		Name: "tavily", BaseURL: upstream.URL, SkipRouteCheck: true,
 		Auth:       schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},
 		Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-endpoint")},
-	}))
-	h, err := NewRelayGatewayHandler(manager, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil)
+	})
+	h, err := NewRelayGatewayHandler(relays, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil)
 	require.NoError(t, err)
 
 	var ok fasthttp.RequestCtx
@@ -166,12 +205,11 @@ func TestRelayGatewayHonoursHeaderFilter(t *testing.T) {
 		_, _ = io.WriteString(w, `{"ok":true}`)
 	}))
 	defer upstream.Close()
-	manager := relay.NewManager(nil, nil)
-	require.NoError(t, manager.Upsert(&schemas.RelayConfig{
+	manager := servingRelays(t, nil, &schemas.RelayConfig{
 		Name: "tavily", BaseURL: upstream.URL, SkipRouteCheck: true,
 		Auth:       schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},
 		Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-endpoint")},
-	}))
+	})
 
 	send := func(t *testing.T, filter *configstoreTables.GlobalHeaderFilterConfig, headers map[string]string) http.Header {
 		t.Helper()
@@ -253,13 +291,12 @@ func TestRelayGatewayRouteHeaderMatcherFollowsHeaderFilter(t *testing.T) {
 		_, _ = io.WriteString(w, `{"ok":true}`)
 	}))
 	defer upstream.Close()
-	manager := relay.NewManager(nil, nil)
-	require.NoError(t, manager.Upsert(&schemas.RelayConfig{
+	manager := servingRelays(t, nil, &schemas.RelayConfig{
 		Name: "tenanted", BaseURL: upstream.URL,
 		Auth:       schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},
 		Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-endpoint")},
 		Routes:     []schemas.RelayRouteConfig{{Method: "POST", Path: "/search", Headers: map[string]string{"X-Tenant": "acme"}}},
-	}))
+	})
 	call := func(filter *configstoreTables.GlobalHeaderFilterConfig) int {
 		h, err := NewRelayGatewayHandler(manager, testWSHandlerStore{matcher: lib.NewHeaderMatcher(filter)}, nil)
 		require.NoError(t, err)
@@ -303,16 +340,17 @@ func serveRelayGatewayHTTP(t *testing.T, h *RelayGatewayHandler) string {
 	return "http://" + ln.Addr().String()
 }
 
-func streamingRelay(t *testing.T, name, upstreamURL string) *RelayGatewayHandler {
+// streamingRelay returns a gateway handler over a client serving one streaming bearer relay named
+// name that sends to upstreamURL, with plugins as its relay plugins.
+func streamingRelay(t *testing.T, name, upstreamURL string, plugins ...schemas.RelayPlugin) *RelayGatewayHandler {
 	t.Helper()
-	manager := relay.NewManager(nil, nil)
-	require.NoError(t, manager.Upsert(&schemas.RelayConfig{
+	relays := servingRelays(t, plugins, &schemas.RelayConfig{
 		Name: name, BaseURL: upstreamURL,
 		Auth:       schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},
 		Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-endpoint")},
 		Routes:     []schemas.RelayRouteConfig{{Method: "POST", Path: "/s", Stream: schemas.Ptr(true)}},
-	}))
-	h, err := NewRelayGatewayHandler(manager, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil)
+	})
+	h, err := NewRelayGatewayHandler(relays, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil)
 	require.NoError(t, err)
 	return h
 }
@@ -383,27 +421,35 @@ func TestRelayStreamCancelsUpstreamWhenCallerLeaves(t *testing.T) {
 	}
 }
 
-// panickingRelayPipeline panics in the post-hook, as a faulty plugin would.
-type panickingRelayPipeline struct{}
+// panickingRelayPlugin is a relay plugin that panics in its post-hook, as a faulty plugin would.
+type panickingRelayPlugin struct{}
 
-func (panickingRelayPipeline) RunRelayPreHooks(_ *schemas.BifrostContext, req *schemas.BifrostRelayRequest, _ func(int)) (*schemas.BifrostRelayRequest, *schemas.RelayPluginShortCircuit, int) {
-	return req, nil, 0
+// GetName names the plugin.
+func (panickingRelayPlugin) GetName() string { return "panicking-relay" }
+
+// Cleanup releases nothing.
+func (panickingRelayPlugin) Cleanup() error { return nil }
+
+// PreRelayHook lets the call through.
+func (panickingRelayPlugin) PreRelayHook(_ *schemas.BifrostContext, req *schemas.BifrostRelayRequest) (*schemas.BifrostRelayRequest, *schemas.RelayPluginShortCircuit, error) {
+	return req, nil, nil
 }
 
-func (panickingRelayPipeline) RunRelayPostHooks(*schemas.BifrostContext, *schemas.BifrostRelayResponse, *schemas.BifrostError, int) (*schemas.BifrostRelayResponse, *schemas.BifrostError) {
+// PostRelayHook panics.
+func (panickingRelayPlugin) PostRelayHook(*schemas.BifrostContext, *schemas.BifrostRelayResponse, *schemas.BifrostError) (*schemas.BifrostRelayResponse, *schemas.BifrostError, error) {
 	panic("post-hook failed")
 }
 
-// A panic on a relay stream's goroutines (here a post-hook, which runs when the upstream ends)
-// ends that stream, not the process, and the caller still gets the bytes and the end of the body.
-func TestRelayStreamSurvivesPanicOnItsGoroutines(t *testing.T) {
+// A relay plugin whose post-hook panics (the post-hooks run on the stream's goroutines when the
+// upstream ends) ends neither the stream nor the process: the caller still gets the bytes and the
+// end of the body.
+func TestRelayStreamSurvivesAPanickingPostHook(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, "data: one\n\n")
 	}))
 	defer upstream.Close()
-	h := streamingRelay(t, "boom", upstream.URL)
-	h.runtime.SetPluginPipeline(func() relay.PluginPipeline { return panickingRelayPipeline{} }, func(relay.PluginPipeline) {})
+	h := streamingRelay(t, "boom", upstream.URL, panickingRelayPlugin{})
 	base := serveRelayGatewayHTTP(t, h)
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Post(base+"/relay/boom/s", "application/json", strings.NewReader(`{}`))
@@ -425,20 +471,17 @@ func BenchmarkRelayStreamForward(b *testing.B) {
 		_, _ = w.Write(payload)
 	}))
 	defer upstream.Close()
-	manager := relay.NewManager(nil, nil)
-	if err := manager.Upsert(&schemas.RelayConfig{
+	relays := servingRelays(b, nil, &schemas.RelayConfig{
 		Name: "bench", BaseURL: upstream.URL,
 		Auth:       schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},
 		Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-endpoint")},
 		Routes:     []schemas.RelayRouteConfig{{Method: "POST", Path: "/s", Stream: schemas.Ptr(true)}},
-	}); err != nil {
-		b.Fatal(err)
-	}
+	})
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		b.Fatal(err)
 	}
-	gateway, err := NewRelayGatewayHandler(manager, libtest.WithSettings(b, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil)
+	gateway, err := NewRelayGatewayHandler(relays, libtest.WithSettings(b, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil)
 	require.NoError(b, err)
 	// Publishes the transport post-hook completer after the handler returns, as
 	// TransportInterceptorMiddleware does, so the stream does not wait out the bounded poll.
@@ -475,12 +518,11 @@ func BenchmarkRelayGatewayHeaderFilter(b *testing.B) {
 		_, _ = io.WriteString(w, `{"ok":true}`)
 	}))
 	defer upstream.Close()
-	manager := relay.NewManager(nil, nil)
-	require.NoError(b, manager.Upsert(&schemas.RelayConfig{
+	manager := servingRelays(b, nil, &schemas.RelayConfig{
 		Name: "tavily", BaseURL: upstream.URL, SkipRouteCheck: true,
 		Auth:       schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},
 		Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-endpoint")},
-	}))
+	})
 	headers := map[string]string{
 		"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "bench/1.0",
 		"Accept-Language": "en", "Cache-Control": "no-cache", "X-Request-Id": "req-1", "X-Tenant": "acme",
@@ -511,6 +553,30 @@ func BenchmarkRelayGatewayHeaderFilter(b *testing.B) {
 					b.Fatalf("status %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
 				}
 			}
+		})
+	}
+}
+
+// TestRelayHeaderAllowed pins the nil-matcher fast path and the baseline exemption under a filter.
+func TestRelayHeaderAllowed(t *testing.T) {
+	allow := lib.NewHeaderMatcher(&configstoreTables.GlobalHeaderFilterConfig{Allowlist: []string{"x-allowed"}})
+	deny := lib.NewHeaderMatcher(&configstoreTables.GlobalHeaderFilterConfig{Denylist: []string{"x-denied", "content-type"}})
+	for _, tc := range []struct {
+		name    string
+		matcher *lib.HeaderMatcher
+		header  string
+		want    bool
+	}{
+		{"nil matcher allows a custom header", nil, "x-custom", true},
+		{"nil matcher allows a baseline header", nil, "content-type", true},
+		{"allowlist keeps a listed header", allow, "x-allowed", true},
+		{"allowlist drops an unlisted header", allow, "x-custom", false},
+		{"allowlist keeps an unlisted baseline header", allow, "accept", true},
+		{"denylist drops a listed header", deny, "x-denied", false},
+		{"denylist never drops a baseline header", deny, "content-type", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, relayHeaderAllowed(tc.matcher, tc.header))
 		})
 	}
 }

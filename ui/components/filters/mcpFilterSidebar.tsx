@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scrollArea";
 import { useIsMobile } from "@/hooks/use-mobile";
-import { MCPStatuses } from "@/lib/constants/logs";
+import { MCPStatuses, UNASSIGNED_FILTER_ID } from "@/lib/constants/logs";
 import { useGetAgentsQuery, useGetMCPLogsFilterDataQuery } from "@/lib/store";
 import type { MCPToolLogFilters } from "@/lib/types/logs";
 import { PanelLeftClose, RotateCcw, Search } from "lucide-react";
@@ -141,6 +141,7 @@ export function MCPFilterSidebar({ filters, onFiltersChange }: MCPFilterSidebarP
 						filters={filters}
 						onFiltersChange={onFiltersChange}
 						filterKey="user_ids"
+						includeUnassigned
 						dimension="users"
 						useFilterData={useGetMCPLogsFilterDataQuery}
 						title={t("filters.users")}
@@ -152,6 +153,7 @@ export function MCPFilterSidebar({ filters, onFiltersChange }: MCPFilterSidebarP
 						filters={filters}
 						onFiltersChange={onFiltersChange}
 						filterKey="team_ids"
+						includeUnassigned
 						dimension="teams"
 						useFilterData={useGetMCPLogsFilterDataQuery}
 						title={t("filters.teams")}
@@ -163,6 +165,7 @@ export function MCPFilterSidebar({ filters, onFiltersChange }: MCPFilterSidebarP
 						filters={filters}
 						onFiltersChange={onFiltersChange}
 						filterKey="customer_ids"
+						includeUnassigned
 						dimension="customers"
 						useFilterData={useGetMCPLogsFilterDataQuery}
 						title={t("filters.customers")}
@@ -174,6 +177,7 @@ export function MCPFilterSidebar({ filters, onFiltersChange }: MCPFilterSidebarP
 						filters={filters}
 						onFiltersChange={onFiltersChange}
 						filterKey="business_unit_ids"
+						includeUnassigned
 						dimension="business_units"
 						useFilterData={useGetMCPLogsFilterDataQuery}
 						title={t("filters.businessUnits")}
@@ -185,6 +189,7 @@ export function MCPFilterSidebar({ filters, onFiltersChange }: MCPFilterSidebarP
 						filters={filters}
 						onFiltersChange={onFiltersChange}
 						filterKey="project_ids"
+						includeUnassigned
 						dimension="projects"
 						useFilterData={useGetMCPLogsFilterDataQuery}
 						title={t("filters.projects")}
@@ -469,13 +474,13 @@ function VirtualKeysFilter({ filters, onFiltersChange, defaultOpen }: FilterComp
 
 	if (!isUninitialized && !isLoading && availableVirtualKeys.length === 0 && !hasActive && !opened) return null;
 
-	const isSelected = (name: string) => {
-		const id = nameToId.get(name) || name;
-		return (filters.virtual_key_ids || []).includes(id);
-	};
+	// Options are keyed by name; the Unassigned option is keyed by its own id.
+	const resolveId = (name: string) => (name === UNASSIGNED_FILTER_ID ? name : nameToId.get(name) || name);
+
+	const isSelected = (name: string) => (filters.virtual_key_ids || []).includes(resolveId(name));
 
 	const toggle = (name: string) => {
-		const id = nameToId.get(name) || name;
+		const id = resolveId(name);
 		const current = filters.virtual_key_ids || [];
 		const next = current.includes(id) ? current.filter((v) => v !== id) : [...current, id];
 		onFiltersChange({ ...filters, virtual_key_ids: next });
@@ -486,7 +491,10 @@ function VirtualKeysFilter({ filters, onFiltersChange, defaultOpen }: FilterComp
 			<SearchableCheckboxList
 				inputRef={searchInputRef}
 				placeholder={t("filters.searchVirtualKeys")}
-				items={availableVirtualKeys.map((key) => ({ key: key.name, label: key.name }))}
+				items={[
+					{ key: UNASSIGNED_FILTER_ID, label: t("filters.unassigned") },
+					...availableVirtualKeys.map((key) => ({ key: key.name, label: key.name })),
+				]}
 				isSelected={isSelected}
 				onToggle={toggle}
 				onSearch={setSearchQuery}
