@@ -30,10 +30,10 @@ const (
 	defaultMaxUploadQueueBytes = 1 << 30 // 1 GiB
 	// has_object flips are batched when the inner store implements
 	// hasObjectMarker; markWorkerOptions describes each limit.
-	// markMutationInterval leaves room for one statement to finish before the
-	// table's next one starts: on a replicated table with a few hundred active
-	// parts a has_object mutation takes about 7s, every part being mutated.
-	markMutationInterval  = 15 * time.Second
+	// markMutationInterval paces each table's has_object statements: one scoped
+	// to a monthly partition takes well under a second on a replicated table
+	// with a few hundred parts, three pods at once included.
+	markMutationInterval  = 5 * time.Second
 	markStatementCap      = chMarkStatementCap
 	markStatementMaxBytes = chMarkStatementMaxBytes
 	markBufferCap         = 50_000
