@@ -2139,11 +2139,28 @@ type maintenanceDropReporter interface {
 	GetDroppedDuringMaintenance(ctx context.Context) int64
 }
 
+// writerCounterReporter is the optional LogManager extension that reports the
+// log writer's admission counters (rows refused at its byte limit, rows dropped
+// by age, shed callbacks, charged bytes) by response field name. It is asserted
+// rather than added to LogManager so other implementations keep compiling.
+type writerCounterReporter interface {
+	GetWriterCounters(ctx context.Context) map[string]int64
+}
+
 // getDroppedRequests handles GET /api/logs/dropped - Get the number of dropped requests
 func (h *LoggingHandler) getDroppedRequests(ctx *fasthttp.RequestCtx) {
-	// Read the maintenance subset before the total: a drop counted between the
-	// two reads then lands only in the total, so the subset never exceeds it.
+	// Read the subsets before the total: the writer counts a drop in the total
+	// before its subset (dropped_during_maintenance, refused_capacity,
+	// refused_oversize, dropped_by_age), so a drop counted between the reads
+	// lands only in the total and no subset exceeds it. refused_unsizable is
+	// not a subset: it also counts rows stored without a value that could not
+	// be sized.
 	response := map[string]int64{}
+	if reporter, ok := h.logManager.(writerCounterReporter); ok {
+		for field, value := range reporter.GetWriterCounters(ctx) {
+			response[field] = value
+		}
+	}
 	if reporter, ok := h.logManager.(maintenanceDropReporter); ok {
 		response["dropped_during_maintenance"] = reporter.GetDroppedDuringMaintenance(ctx)
 	}

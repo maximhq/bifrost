@@ -358,6 +358,32 @@ func (p *PluginLogManager) GetDroppedDuringMaintenance(ctx context.Context) int6
 	return p.plugin.droppedDuringMaintenance.Load()
 }
 
+// GetWriterCounters returns the log writer's admission counters under their
+// GET /api/logs/dropped field names, each count with its charged bytes where
+// it has them: rows refused at the byte limit (capacity, oversize); rows with
+// a value that could not be sized (unsizable), whether refused or stored
+// without that value, so a stored row counts there too and a stripped row lost
+// later also counts in its refusal class; rows dropped by age; shed callbacks;
+// rows held for verdicts stripped of their content because their growth did
+// not fit (stripped_for_capacity, an event on the held row whatever its final
+// outcome); and the charged bytes held now and at most.
+func (p *PluginLogManager) GetWriterCounters(ctx context.Context) map[string]int64 {
+	c := p.plugin.writerCounters()
+	return map[string]int64{
+		"refused_capacity":         c.RefusedCapacity,
+		"refused_capacity_bytes":   c.RefusedCapacityBytes,
+		"refused_oversize":         c.RefusedOversize,
+		"refused_oversize_bytes":   c.RefusedOversizeBytes,
+		"refused_unsizable":        c.RefusedUnsizable,
+		"refused_unsizable_bytes":  c.RefusedUnsizableBytes,
+		"dropped_by_age":           c.DroppedByAge,
+		"shed_callbacks":           c.ShedCallbacks,
+		"stripped_for_capacity":    c.StrippedForCapacity,
+		"charged_bytes":            c.ChargedBytes,
+		"charged_bytes_high_water": c.ChargedBytesHighWater,
+	}
+}
+
 // GetAvailableModels returns all unique models from logs
 func (p *PluginLogManager) GetAvailableModels(ctx context.Context, limit int, query string) ([]string, error) {
 	return p.plugin.GetAvailableModels(ctx, limit, query)

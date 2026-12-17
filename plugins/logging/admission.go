@@ -61,13 +61,17 @@ type WriterCounters struct {
 // writerCounters returns a snapshot of the admission counters.
 func (p *LoggerPlugin) writerCounters() WriterCounters {
 	s := &p.admissionStats
+	// The charge read here is published to the peak before the peak is read,
+	// so the peak is never below it and never falls between two reports.
+	charged := p.chargedBytes.Load()
+	p.noteHighWater(charged)
 	return WriterCounters{
 		RefusedCapacity: s.refusedCapacity.Load(), RefusedCapacityBytes: s.refusedCapacityBytes.Load(),
 		RefusedOversize: s.refusedOversize.Load(), RefusedOversizeBytes: s.refusedOversizeBytes.Load(),
 		RefusedUnsizable: s.refusedUnsizable.Load(), RefusedUnsizableBytes: s.refusedUnsizableBytes.Load(),
 		DroppedByAge: s.droppedByAge.Load(), ShedCallbacks: s.shedCallbacks.Load(),
 		StrippedForCapacity: s.strippedForCapacity.Load(),
-		ChargedBytes:        p.chargedBytes.Load(), ChargedBytesHighWater: s.chargedHighWater.Load(),
+		ChargedBytes:        charged, ChargedBytesHighWater: s.chargedHighWater.Load(),
 	}
 }
 
@@ -746,7 +750,8 @@ func (p *LoggerPlugin) batchByteTarget() int {
 // that is its last owner: every refusal but a closed plugin is one lost row in
 // dropped_requests. A full queue or a capacity refusal is attributed to a
 // migration pause when the writer is paused; capacity, oversize and unsizable
-// refusals also count in their class with the entry's charge, and a row
+// refusals also count in their class with the entry's charge, after the total,
+// so a reader that loads the class first never sees it above the total; a row
 // stripped of an unsizable value counts once as unsizable too. A warning is
 // logged at most once per reason per refusalWarnInterval.
 func (p *LoggerPlugin) countRefusal(outcome admitOutcome, entry *writeQueueEntry, kind, id string) {
@@ -758,17 +763,17 @@ func (p *LoggerPlugin) countRefusal(outcome admitOutcome, entry *writeQueueEntry
 	case admitSendFailed:
 		p.droppedRequests.Add(1)
 	case admitCapacity:
+		p.countDrop()
 		s.refusedCapacity.Add(1)
 		s.refusedCapacityBytes.Add(charge)
-		p.countDrop()
 	case admitOversize:
+		p.droppedRequests.Add(1)
 		s.refusedOversize.Add(1)
 		s.refusedOversizeBytes.Add(charge)
-		p.droppedRequests.Add(1)
 	case admitUnsizable:
+		p.droppedRequests.Add(1)
 		s.refusedUnsizable.Add(1)
 		s.refusedUnsizableBytes.Add(charge)
-		p.droppedRequests.Add(1)
 	default:
 		return
 	}
