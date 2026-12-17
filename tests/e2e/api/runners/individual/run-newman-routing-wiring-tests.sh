@@ -9,7 +9,7 @@
 # it runs against BIFROST_BASE_URL, else the environment file's base_url.
 # The retry scenarios point a provider at a scripted upstream, provider-error-fixture.mjs,
 # which the runner starts on PROVIDER_ERROR_FIXTURE_PORT (default 8791) and stops on exit.
-# The server under test must reach it on 127.0.0.1.
+# The server under test must reach it on 127.0.0.1, or set PROVIDER_ERROR_FIXTURE_URL to a running one.
 #
 # Usage: run-newman-routing-wiring-tests.sh [--binary <bifrost-http> [--port <port>]]
 
@@ -150,28 +150,34 @@ if [ "$ci_normalized" = "1" ] || [ "$ci_normalized" = "true" ]; then
 fi
 
 # The scripted upstream. stop_fixture returns the run's exit status, which stop_clean_bifrost reads next.
+# PROVIDER_ERROR_FIXTURE_URL names a fixture already running that both Newman and the server under
+# test can reach (a gateway on another host or in a container); the runner then starts none.
 FIXTURE_PORT="${PROVIDER_ERROR_FIXTURE_PORT:-8791}"
+FIXTURE_URL="${PROVIDER_ERROR_FIXTURE_URL:-http://127.0.0.1:$FIXTURE_PORT}"
 FIXTURE_PID=""
 stop_fixture() {
     [ -n "$FIXTURE_PID" ] && kill "$FIXTURE_PID" 2>/dev/null
     return "$1"
 }
-if (echo >/dev/tcp/127.0.0.1/"$FIXTURE_PORT") 2>/dev/null; then
-    echo -e "${RED}Error: port $FIXTURE_PORT is already in use; set PROVIDER_ERROR_FIXTURE_PORT to use another${NC}" >&2
-    exit 1
-fi
 trap 'code=$?; set +e; stop_fixture "$code"' EXIT
-PROVIDER_ERROR_FIXTURE_PORT="$FIXTURE_PORT" node "$SCRIPT_DIR/../provider-error-fixture.mjs" > "$REPORT_DIR/provider-error-fixture.log" 2>&1 &
-FIXTURE_PID=$!
-until (echo >/dev/tcp/127.0.0.1/"$FIXTURE_PORT") 2>/dev/null; do
-    if ! kill -0 "$FIXTURE_PID" 2>/dev/null; then
-        echo -e "${RED}Error: the provider error fixture exited before it was ready${NC}" >&2
-        cat "$REPORT_DIR/provider-error-fixture.log" >&2
+if [ -z "${PROVIDER_ERROR_FIXTURE_URL:-}" ]; then
+    if (echo >/dev/tcp/127.0.0.1/"$FIXTURE_PORT") 2>/dev/null; then
+        echo -e "${RED}Error: port $FIXTURE_PORT is already in use; set PROVIDER_ERROR_FIXTURE_PORT to use another${NC}" >&2
         exit 1
     fi
-    sleep 0.2
-done
-cmd+=(--env-var "fixture_url=http://127.0.0.1:$FIXTURE_PORT")
+    PROVIDER_ERROR_FIXTURE_PORT="$FIXTURE_PORT" node "$SCRIPT_DIR/../provider-error-fixture.mjs" > "$REPORT_DIR/provider-error-fixture.log" 2>&1 &
+    FIXTURE_PID=$!
+    waited=0
+    until (echo >/dev/tcp/127.0.0.1/"$FIXTURE_PORT") 2>/dev/null; do
+        if ! kill -0 "$FIXTURE_PID" 2>/dev/null || [ $waited -ge 40 ]; then
+            echo -e "${RED}Error: the provider error fixture did not start on port $FIXTURE_PORT${NC}" >&2
+            cat "$REPORT_DIR/provider-error-fixture.log" >&2
+            exit 1
+        fi
+        sleep 0.5; waited=$((waited + 1))
+    done
+fi
+cmd+=(--env-var "fixture_url=$FIXTURE_URL")
 
 if [ -n "$BIFROST_BINARY" ]; then
     source "$SCRIPT_DIR/../lib/clean-bifrost.sh"
