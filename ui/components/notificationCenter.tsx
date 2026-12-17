@@ -15,7 +15,6 @@ import {
 	visibleSidekiqJobs,
 } from "@/components/notificationCenter.utils";
 import RSSFeedIcon from "@/components/rssFeedIcon";
-import RSSSourcesSheet from "@/components/rssSourcesSheet";
 import SidekiqJobsSection from "@/components/sidekiqJobsSection";
 import { countAttentionNotices, useLiveNotices, type LiveNotice } from "@/lib/registries/liveNotices";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -57,11 +56,13 @@ import {
 	TriangleAlert,
 	X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 // Side-effect import: registers downstream live-notice sources (enterprise
 // cluster health). A no-op in OSS builds.
 import "@enterprise/lib/registrations/liveNotices";
+
+const RSSSourcesSheet = lazy(() => import("@/components/rssSourcesSheet"));
 
 const severityStyles: Record<NotificationSeverity, string> = {
 	info: "bg-blue-500/10 text-blue-600 dark:text-blue-400",
@@ -461,7 +462,11 @@ export default function NotificationCenter() {
 					</Tabs>
 				</PopoverContent>
 			</Popover>
-			<RSSSourcesSheet open={sourcesOpen} onClose={() => setSourcesOpen(false)} />
+			{sourcesOpen && (
+				<Suspense fallback={null}>
+					<RSSSourcesSheet open={sourcesOpen} onClose={() => setSourcesOpen(false)} />
+				</Suspense>
+			)}
 		</>
 	);
 }
