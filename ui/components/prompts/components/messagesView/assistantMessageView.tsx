@@ -1,3 +1,5 @@
+import { automaticCalls } from "../../utils/mcpTools";
+import { AutomaticToolCalls } from "./automaticToolCalls";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { getLocale } from "@/lib/i18n";
@@ -56,6 +58,7 @@ export function AssistantMessageView({
 	const content = message.content;
 	const { markers, sources } = useMemo(() => webCitations(message.responses?.items ?? []), [message.responses]);
 	const citations = useMemo(() => (markers.length ? citationPlugin(markers) : undefined), [markers]);
+	const calls = automaticCalls(message.responses?.items ?? []);
 	const isEmpty = !content;
 	const usage = message.usage;
 	const items = streamingItems ?? message.responses?.items;
@@ -156,6 +159,7 @@ export function AssistantMessageView({
 			</div>
 
 			<ReasoningView {...reasoning} isStreaming={isStreaming} />
+			<AutomaticToolCalls calls={calls} />
 			<div>
 				<WebSearchCalls responses={message.responses} />
 				{isStreaming && isEmpty ? (
@@ -189,9 +193,8 @@ export function AssistantMessageView({
 				) : isEmpty ? (
 					!message.incompleteReason &&
 					!reasoning.text &&
-					!reasoning.encryptedOnly && (
-						<div className="text-muted-foreground min-h-[20px] text-sm italic">{t("promptRepo.enterAssistantMessage")}</div>
-					)
+					!reasoning.encryptedOnly &&
+					!calls.length && <div className="text-muted-foreground min-h-[20px] text-sm italic">{t("promptRepo.enterAssistantMessage")}</div>
 				) : formattedJson !== undefined ? (
 					<CodeEditor
 						wrap

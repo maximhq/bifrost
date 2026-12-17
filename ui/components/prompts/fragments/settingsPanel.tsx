@@ -23,6 +23,7 @@ import { ApiKeySelectorView } from "../components/apiKeySelectorView";
 import { OutputFormat } from "../components/outputFormat";
 import { ReasoningControls } from "../components/reasoningControls";
 import { WebSearchSettings } from "../components/webSearchSettings";
+import { McpToolsSection } from "../components/mcpToolsSection";
 import { VariablesTableView } from "../components/variablesTableView";
 import { usePromptContext } from "../context";
 
@@ -160,7 +161,7 @@ export function SettingsPanel() {
 
 	const hasModel = Boolean(model);
 
-	type SettingsSection = "parameters" | "deployments";
+	type SettingsSection = "parameters" | "deployments" | "mcpTools";
 	const [openSection, setOpenSection] = useState<SettingsSection | undefined>("parameters");
 
 	if (isInitialLoading) {
@@ -188,7 +189,7 @@ export function SettingsPanel() {
 					collapsible
 					value={openSection ?? ""}
 					onValueChange={(v) => {
-						if (v === "parameters" || v === "deployments") {
+						if (v === "parameters" || v === "deployments" || v === "mcpTools") {
 							setOpenSection(v);
 						} else {
 							setOpenSection(undefined);
@@ -307,7 +308,8 @@ export function SettingsPanel() {
 							</div>
 						</AccordionContent>
 					</AccordionItem>
-					{selectedPromptId && <PromptDeploymentsAccordionItem activeSection={openSection} />}
+					<McpToolsSection key={selectedPromptId} />
+					{selectedPromptId && <PromptDeploymentsAccordionItem activeSection={openSection === "mcpTools" ? undefined : openSection} />}
 				</Accordion>
 			</div>
 		</div>

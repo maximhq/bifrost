@@ -914,6 +914,12 @@
 		"itemCount_other": "{{count}} elementos"
 	},
 	"promptRepo": {
+		"mcpTools": {
+			"title": "Herramientas MCP",
+			"all": "Todas las herramientas",
+			"ran": "Ejecutada automáticamente",
+			"summary": "{{selected}} / {{total}}"
+		},
 		"webSearch": {
 			"label": "Búsqueda web",
 			"size": "Tamaño del contexto de búsqueda",

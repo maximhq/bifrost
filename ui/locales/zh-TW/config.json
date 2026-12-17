@@ -913,6 +913,12 @@
 		"itemCount_other": "{{count}} 項"
 	},
 	"promptRepo": {
+		"mcpTools": {
+			"title": "MCP 工具",
+			"all": "所有工具",
+			"ran": "已自動執行",
+			"summary": "{{selected}} / {{total}}"
+		},
 		"webSearch": {
 			"label": "網路搜尋",
 			"size": "搜尋上下文大小",
