@@ -149462,6 +149462,11 @@
                 "default": false,
                 "description": "Dump error details in console logs."
               },
+              "disable_bifrost_user_agent": {
+                "type": "boolean",
+                "default": false,
+                "description": "Send the HTTP library's default User-Agent to providers and relays instead of bifrost/<version>. Takes a restart."
+              },
               "dual_credential_conflict_behavior": {
                 "type": "string",
                 "enum": [
@@ -151027,6 +151032,11 @@
                 "type": "boolean",
                 "default": false,
                 "description": "Dump error details in console logs."
+              },
+              "disable_bifrost_user_agent": {
+                "type": "boolean",
+                "default": false,
+                "description": "Send the HTTP library's default User-Agent to providers and relays instead of bifrost/<version>. Takes a restart."
               },
               "dual_credential_conflict_behavior": {
                 "type": "string",
@@ -165178,7 +165188,7 @@
           "pattern": {
             "type": "string",
             "description": "Model name or boundary wildcard pattern (e.g. \"gpt-4o\", \"claude-3*\", \"*-free\", or \"*sonnet*\")",
-            "pattern": "^(?:[^*]+|\\*|\\*[^*]+|[^*]+\\*|\\*[^*]+\\*)$"
+            "pattern": "^(?:\\s*[^*\\s][^*]*|[^*]*\\*\\s*|\\s*\\*[^*]+(?:\\*\\s*)?)$"
           },
           "request_types": {
             "type": "array",
@@ -165246,7 +165256,7 @@
             "then": {
               "properties": {
                 "pattern": {
-                  "pattern": "^(?:\\*|\\*[^*]+|[^*]+\\*|\\*[^*]+\\*)$"
+                  "pattern": "\\*"
                 }
               }
             }
@@ -165297,7 +165307,7 @@
           "pattern": {
             "type": "string",
             "description": "Model name or wildcard pattern with * at the beginning, end, or both ends (e.g. \"claude-3*\", \"*-free\", or \"*sonnet*\")",
-            "pattern": "^(?:[^*]+|\\*|\\*[^*]+|[^*]+\\*|\\*[^*]+\\*)$"
+            "pattern": "^(?:\\s*[^*\\s][^*]*|[^*]*\\*\\s*|\\s*\\*[^*]+(?:\\*\\s*)?)$"
           },
           "request_types": {
             "type": "array",
@@ -165345,7 +165355,7 @@
             "then": {
               "properties": {
                 "pattern": {
-                  "pattern": "^(?:\\*|\\*[^*]+|[^*]+\\*|\\*[^*]+\\*)$"
+                  "pattern": "\\*"
                 }
               }
             }
@@ -165401,7 +165411,7 @@
           "pattern": {
             "type": "string",
             "description": "Model name or wildcard pattern with * at the beginning, end, or both ends (e.g. \"claude-3*\", \"*-free\", or \"*sonnet*\")",
-            "pattern": "^(?:[^*]+|\\*|\\*[^*]+|[^*]+\\*|\\*[^*]+\\*)$"
+            "pattern": "^(?:\\s*[^*\\s][^*]*|[^*]*\\*\\s*|\\s*\\*[^*]+(?:\\*\\s*)?)$"
           },
           "request_types": {
             "type": "array",
@@ -165449,7 +165459,7 @@
             "then": {
               "properties": {
                 "pattern": {
-                  "pattern": "^(?:\\*|\\*[^*]+|[^*]+\\*|\\*[^*]+\\*)$"
+                  "pattern": "\\*"
                 }
               }
             }

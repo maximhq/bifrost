@@ -16665,7 +16665,7 @@
         "pattern": {
           "type": "string",
           "description": "Model name pattern to match (exact name or wildcard with * at the beginning, end, or both ends)",
-          "pattern": "^(?:[^*]+|\\*|\\*[^*]+|[^*]+\\*|\\*[^*]+\\*)$"
+          "pattern": "^(?:\\s*[^*\\s][^*]*|[^*]*\\*\\s*|\\s*\\*[^*]+(?:\\*\\s*)?)$"
         },
         "request_types": {
           "type": "array",
@@ -16715,7 +16715,7 @@
           },
           "then": {
             "properties": {
-              "pattern": { "pattern": "^(?:\\*|\\*[^*]+|[^*]+\\*|\\*[^*]+\\*)$" }
+              "pattern": { "pattern": "\\*" }
             }
           }
         }

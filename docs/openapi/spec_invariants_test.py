@@ -1279,6 +1279,36 @@ def test_clamped_list_endpoints_document_the_page_bounds():
     assert not problems, "clamped list endpoints drift from ClampPaginationParams:\n    " + "\n    ".join(problems)
 
 
+def test_pricing_override_patterns():
+    """Create and partial update accept padded boundary wildcards, but not arbitrary globs."""
+    import jsonschema
+
+    cases = [
+        ("exact", " gpt-4o ", True),
+        ("exact", "   ", False),
+        ("exact", " gpt-4* ", False),
+        ("wildcard", "gpt-4* ", True),
+        ("wildcard", " *-free", True),
+        ("wildcard", "\t*sonnet* ", True),
+        ("wildcard", " * ", True),
+        ("wildcard", " gpt-4o ", False),
+        ("wildcard", " gpt-*-mini ", False),
+        ("wildcard", " ** ", False),
+    ]
+    bundle = json.loads((HERE / "openapi.json").read_text(encoding="utf-8"))
+    root = jsonschema.Draft202012Validator(bundle)
+    for name in ("CreatePricingOverrideRequest", "UpdatePricingOverrideRequest"):
+        validator = root.evolve(schema=bundle["components"]["schemas"][name])
+        for match_type, pattern, valid in cases:
+            body = {"match_type": match_type, "pattern": pattern}
+            if name == "CreatePricingOverrideRequest":
+                body.update(name="test", scope_kind="global", request_types=["chat_completion"])
+            assert validator.is_valid(body) == valid, f"{name}: {body} expected valid={valid}"
+        if name == "UpdatePricingOverrideRequest":
+            assert validator.is_valid({"pattern": " *sonnet* "})
+            assert not validator.is_valid({"pattern": " gpt-*-mini "})
+
+
 def test_pricing_patch_above_12hr_fields():
     """The eight OpenAI 12h cache-creation rates on PricingPatch are non-negative numbers,
     identical in governance.yaml and the bundled openapi.json."""
@@ -1458,6 +1488,7 @@ check("oauth token_url descriptions state the loopback and URL-part rules", test
 check("adaptive routing legacy alias declares Link and Warning on every response", test_adaptive_routing_legacy_alias_declares_deprecation_headers_on_every_response)
 check("adaptive routing PUT descriptions state that an empty reroute_target is stored as pool", test_adaptive_routing_put_descriptions_state_the_empty_reroute_target)
 
+check("pricing override patterns match server validation", test_pricing_override_patterns)
 check("pricing patch OpenAI 12h cache-creation rates are non-negative numbers in source and bundle", test_pricing_patch_above_12hr_fields)
 check("clamped list endpoints document limit maximum 100 and default 25", test_clamped_list_endpoints_document_the_page_bounds)
 check("genai interactions input types match the decoder", test_genai_interactions_input_types_match_the_decoder)

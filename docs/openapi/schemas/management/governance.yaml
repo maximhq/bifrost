@@ -2806,7 +2806,7 @@ PricingOverride:
     pattern:
       type: string
       description: Model name or boundary wildcard pattern (e.g. "gpt-4o", "claude-3*", "*-free", or "*sonnet*")
-      pattern: '^(?:[^*]+|\*|\*[^*]+|[^*]+\*|\*[^*]+\*)$'
+      pattern: '^(?:\s*[^*\s][^*]*|[^*]*\*\s*|\s*\*[^*]+(?:\*\s*)?)$'
     request_types:
       type: array
       minItems: 1
@@ -2848,7 +2848,7 @@ PricingOverride:
       then:
         properties:
           pattern:
-            pattern: '^(?:\*|\*[^*]+|[^*]+\*|\*[^*]+\*)$'
+            pattern: '\*'
 
 CreatePricingOverrideRequest:
   type: object
@@ -2885,7 +2885,7 @@ CreatePricingOverrideRequest:
     pattern:
       type: string
       description: Model name or wildcard pattern with * at the beginning, end, or both ends (e.g. "claude-3*", "*-free", or "*sonnet*")
-      pattern: '^(?:[^*]+|\*|\*[^*]+|[^*]+\*|\*[^*]+\*)$'
+      pattern: '^(?:\s*[^*\s][^*]*|[^*]*\*\s*|\s*\*[^*]+(?:\*\s*)?)$'
     request_types:
       type: array
       minItems: 1
@@ -2914,7 +2914,7 @@ CreatePricingOverrideRequest:
       then:
         properties:
           pattern:
-            pattern: '^(?:\*|\*[^*]+|[^*]+\*|\*[^*]+\*)$'
+            pattern: '\*'
 
 UpdatePricingOverrideRequest:
   type: object
@@ -2948,7 +2948,7 @@ UpdatePricingOverrideRequest:
     pattern:
       type: string
       description: Model name or wildcard pattern with * at the beginning, end, or both ends (e.g. "claude-3*", "*-free", or "*sonnet*")
-      pattern: '^(?:[^*]+|\*|\*[^*]+|[^*]+\*|\*[^*]+\*)$'
+      pattern: '^(?:\s*[^*\s][^*]*|[^*]*\*\s*|\s*\*[^*]+(?:\*\s*)?)$'
     request_types:
       type: array
       minItems: 1
@@ -2977,7 +2977,7 @@ UpdatePricingOverrideRequest:
       then:
         properties:
           pattern:
-            pattern: '^(?:\*|\*[^*]+|[^*]+\*|\*[^*]+\*)$'
+            pattern: '\*'
 
 PricingOverrideResponse:
   type: object
