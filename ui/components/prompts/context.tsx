@@ -211,21 +211,17 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 		if (!Array.isArray(raw)) return [];
 		return raw.map((item) => String(item)).filter((s) => s.length > 0);
 	}, [coreConfig]);
+	// Only remove former required keys. Free-form headers share this map.
+	const previousRequired = useRef<string[]>([]);
 	useEffect(() => {
+		const removed = previousRequired.current.filter((name) => !requiredHeaders.includes(name));
+		previousRequired.current = requiredHeaders;
 		setCustomHeaders((prev) => {
-			if (requiredHeaders.length === 0) {
-				return Object.keys(prev).length > 0 ? {} : prev;
-			}
-			const next: Record<string, string> = {};
-			let changed = false;
-			for (const name of requiredHeaders) {
-				next[name] = prev[name] ?? "";
-				if (!(name in prev)) changed = true;
-			}
-			for (const name of Object.keys(prev)) {
-				if (!requiredHeaders.includes(name)) changed = true;
-			}
-			return changed ? next : prev;
+			if (!removed.length && requiredHeaders.every((name) => Object.hasOwn(prev, name))) return prev;
+			const next = { ...prev };
+			for (const name of removed) delete next[name];
+			for (const name of requiredHeaders) next[name] ??= "";
+			return next;
 		});
 	}, [requiredHeaders]);
 

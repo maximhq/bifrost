@@ -914,6 +914,27 @@
 		"itemCount_other": "{{count}} items"
 	},
 	"promptRepo": {
+		"gatewayControls": {
+			"title": "Gateway",
+			"fallbacks": "Fallbacks",
+			"up": "Move up",
+			"down": "Move down",
+			"remove": "Remove",
+			"hint": "Cache headers apply only when the semantic cache plugin is enabled.",
+			"off": "Enable the semantic cache plugin to use these settings.",
+			"key": "Cache key",
+			"ttl": "TTL (seconds or duration, e.g. 5m)",
+			"invalidTTL": "Enter positive whole seconds or a duration like 1h30m.",
+			"type": "Cache type",
+			"direct": "Direct",
+			"semantic": "Semantic",
+			"noStore": "Don’t store the response",
+			"headers": "Custom headers",
+			"name": "Header name",
+			"reserved": "The playground ignores this reserved header.",
+			"duplicate": "This header is already managed elsewhere.",
+			"invalid": "Invalid header name or value."
+		},
 		"mcpTools": {
 			"title": "MCP tools",
 			"all": "All tools",

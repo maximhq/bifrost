@@ -913,6 +913,27 @@
 		"itemCount_other": "{{count}}개 항목"
 	},
 	"promptRepo": {
+		"gatewayControls": {
+			"title": "게이트웨이",
+			"fallbacks": "대체 모델",
+			"up": "위로 이동",
+			"down": "아래로 이동",
+			"remove": "삭제",
+			"hint": "시맨틱 캐시 플러그인이 활성화된 경우에만 캐시 헤더가 적용됩니다.",
+			"off": "이 설정을 사용하려면 시맨틱 캐시 플러그인을 활성화하세요.",
+			"key": "캐시 키",
+			"ttl": "TTL(초 또는 기간, 예 5m)",
+			"invalidTTL": "양의 정수로 초를 입력하거나 1h30m 같은 기간을 입력하세요.",
+			"type": "캐시 유형",
+			"direct": "직접",
+			"semantic": "시맨틱",
+			"noStore": "응답 저장 안 함",
+			"headers": "사용자 지정 헤더",
+			"name": "헤더 이름",
+			"reserved": "플레이그라운드에서 이 예약된 헤더를 무시합니다.",
+			"duplicate": "다른 곳에서 이미 관리하는 헤더입니다.",
+			"invalid": "헤더 이름 또는 값이 잘못되었습니다."
+		},
 		"mcpTools": {
 			"title": "MCP 도구",
 			"all": "모든 도구",

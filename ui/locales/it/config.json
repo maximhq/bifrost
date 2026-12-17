@@ -914,6 +914,27 @@
 		"itemCount_other": "{{count}} elementi"
 	},
 	"promptRepo": {
+		"gatewayControls": {
+			"title": "Gateway",
+			"fallbacks": "Modelli di riserva",
+			"up": "Sposta su",
+			"down": "Sposta giù",
+			"remove": "Rimuovi",
+			"hint": "Le intestazioni della cache si applicano solo con il plugin di cache semantica attivo.",
+			"off": "Attiva il plugin di cache semantica per usare queste impostazioni.",
+			"key": "Chiave cache",
+			"ttl": "TTL (secondi o durata, ad es. 5m)",
+			"invalidTTL": "Inserisci secondi interi positivi o una durata come 1h30m.",
+			"type": "Tipo di cache",
+			"direct": "Diretta",
+			"semantic": "Semantica",
+			"noStore": "Non salvare la risposta",
+			"headers": "Intestazioni personalizzate",
+			"name": "Nome intestazione",
+			"reserved": "Il playground ignora questa intestazione riservata.",
+			"duplicate": "Questa intestazione è già gestita altrove.",
+			"invalid": "Nome o valore di intestazione non valido."
+		},
 		"mcpTools": {
 			"title": "Strumenti MCP",
 			"all": "Tutti gli strumenti",

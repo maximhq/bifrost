@@ -913,6 +913,27 @@
 		"itemCount_other": "{{count}} 項"
 	},
 	"promptRepo": {
+		"gatewayControls": {
+			"title": "閘道",
+			"fallbacks": "備援模型",
+			"up": "上移",
+			"down": "下移",
+			"remove": "移除",
+			"hint": "快取標頭僅在啟用語意快取外掛程式時生效。",
+			"off": "請啟用語意快取外掛程式以使用這些設定。",
+			"key": "快取鍵",
+			"ttl": "TTL（秒數或時長，例如 5m）",
+			"invalidTTL": "請輸入正整數秒數或類似 1h30m 的時長。",
+			"type": "快取類型",
+			"direct": "直接",
+			"semantic": "語意",
+			"noStore": "不儲存回應",
+			"headers": "自訂標頭",
+			"name": "標頭名稱",
+			"reserved": "測試環境會忽略此保留標頭。",
+			"duplicate": "此標頭已在其他位置管理。",
+			"invalid": "標頭名稱或值無效。"
+		},
 		"mcpTools": {
 			"title": "MCP 工具",
 			"all": "所有工具",
