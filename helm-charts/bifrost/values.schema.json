@@ -5993,6 +5993,19 @@
         },
         "auditLogs": {
           "type": "object",
+          "if": {
+            "anyOf": [
+              {
+                "required": ["hmacKeys"],
+                "properties": { "hmacKeys": { "minItems": 2 } }
+              },
+              {
+                "required": ["hmacKeys", "hmacKey"],
+                "properties": { "hmacKeys": { "minItems": 1 }, "hmacKey": { "minLength": 1 } }
+              }
+            ]
+          },
+          "then": { "required": ["activeKeyId"] },
           "properties": {
             "disabled": {
               "type": "boolean"

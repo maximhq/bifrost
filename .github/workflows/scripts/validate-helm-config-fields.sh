@@ -1313,6 +1313,15 @@ assert_field_value 'audit_logs.connectors[2].config.flush_interval_seconds' '.au
 render_config <(printf 'bifrost:\n  auditLogs:\n    connectors: []\n')
 assert_field_value 'audit_logs.connectors [] is kept' '.audit_logs.connectors' '[]'
 
+# Key setups the gateway starts with must render. One key signs on its own, and an empty
+# hmacKey is dropped, so neither needs activeKeyId.
+render_config <(printf 'bifrost:\n  auditLogs:\n    hmacKeys: [{id: k1, key: "env.AK_ONE"}]\n')
+assert_field_value 'audit_logs one hmac_keys entry needs no active_key_id' '.audit_logs.hmac_keys.[0].id' '"k1"'
+render_config <(printf 'bifrost:\n  auditLogs:\n    hmacKey: ""\n    hmacKeys: [{id: k1, key: "env.AK_ONE"}]\n')
+assert_field_value 'audit_logs empty hmacKey plus one hmac_keys entry needs no active_key_id' '.audit_logs.hmac_keys.[0].id' '"k1"'
+render_config <(printf 'bifrost:\n  auditLogs:\n    hmacKey: "env.AK_DEFAULT"\n    hmacKeys: [{id: k1, key: "env.AK_ONE"}]\n    activeKeyId: default\n')
+assert_field_value 'audit_logs active_key_id may name hmacKey as default' '.audit_logs.active_key_id' '"default"'
+
 # Each case must fail to render and name the reason in the error.
 while IFS='|' read -r name expected args; do
   # shellcheck disable=SC2086
@@ -1331,6 +1340,9 @@ audit_logs.connectors enabled splunk without token|token|--set bifrost.auditLogs
 audit_logs.connectors enabled splunk on http without allow_http|allow_http|--set bifrost.auditLogs.connectors[0].type=splunk --set bifrost.auditLogs.connectors[0].enabled=true --set bifrost.auditLogs.connectors[0].config.endpoint=http://splunk.example.com:8088 --set bifrost.auditLogs.connectors[0].config.token=env.T
 audit_logs.connectors unknown type|value must be one of 'splunk'|--set bifrost.auditLogs.connectors[0].type=datadog
 audit_logs.connectors unknown splunk field|additional properties|--set bifrost.auditLogs.connectors[0].type=splunk --set bifrost.auditLogs.connectors[0].config.hec_url=x
+audit_logs.connectors enabled sumologic url with from_env false|url|--set bifrost.auditLogs.connectors[0].type=sumologic --set bifrost.auditLogs.connectors[0].enabled=true --set bifrost.auditLogs.connectors[0].config.url.env_var=SUMO_URL --set bifrost.auditLogs.connectors[0].config.url.from_env=false
+audit_logs two hmac_keys without activeKeyId|activeKeyId|--set bifrost.auditLogs.hmacKeys[0].id=k1 --set bifrost.auditLogs.hmacKeys[0].key=env.AK_ONE --set bifrost.auditLogs.hmacKeys[1].id=k2 --set bifrost.auditLogs.hmacKeys[1].key=env.AK_TWO
+audit_logs hmacKey plus one hmac_keys entry without activeKeyId|activeKeyId|--set bifrost.auditLogs.hmacKey=env.AK_DEFAULT --set bifrost.auditLogs.hmacKeys[0].id=k1 --set bifrost.auditLogs.hmacKeys[0].key=env.AK_ONE
 CASES
 
 ###############################################################################
