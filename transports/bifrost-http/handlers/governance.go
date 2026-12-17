@@ -1911,6 +1911,8 @@ type UpdateProviderGovernanceRequest struct {
 }
 
 // RegisterRoutes registers all governance routes with the default OSS family handlers.
+// The enterprise server locks the whole /api/governance/ group for writes while a usage sync runs, so keep
+// governance write routes under that prefix.
 func (h *GovernanceHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {
 	h.RegisterRoutesWithOverrides(r, GovernanceRouteOverrides{}, middlewares...)
 }
