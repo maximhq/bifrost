@@ -380278,6 +380278,188 @@
           }
         }
       ]
+    },
+    {
+      "name": "593. Realtime call passthrough: an opted-in OpenAI custom provider signals WebRTC calls itself (realtime call passthrough)",
+      "description": "openai_call_passthrough is a custom provider with base type openai pointed at OpenAI and custom_provider_config.realtime_call_passthrough on. POST /v1/realtime/calls?model=openai_call_passthrough/gpt-realtime goes to OpenAI's /v1/realtime/calls as sent, and OpenAI's 201, SDP answer and Location come back unchanged. A body naming another model than the query, and an ephemeral client secret, are refused before OpenAI is called. The call_id sideband is a WebSocket newman cannot open; it is covered by the handler tests in transports/bifrost-http/handlers/realtimecallpassthrough_test.go.",
+      "item": [
+        {
+          "name": "[EXPECT-201] 593.1 openai_call_passthrough gpt-realtime POST /v1/realtime/calls returns the provider's 201, SDP answer and Location (realtime call passthrough)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "// The opted-in provider signals the call itself: the gateway forwards the offer and returns",
+                  "// OpenAI's own answer. Any status but 201 is a failure.",
+                  "pm.test('realtime call passthrough: status is 201', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.eql(201);",
+                  "});",
+                  "pm.test('realtime call passthrough: the body is the provider SDP answer', function () {",
+                  "  pm.expect(txt, 'not an SDP answer: ' + txt.slice(0, 400)).to.match(/^v=0/);",
+                  "});",
+                  "pm.test('realtime call passthrough: Location names the provider call', function () {",
+                  "  var location = pm.response.headers.get('Location') || '';",
+                  "  pm.expect(location, 'missing Location').to.match(/\\/v1\\/realtime\\/calls\\/rtc_[A-Za-z0-9]+$/);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/sdp"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "v=0\r\no=- 4611731400430051336 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\na=extmap-allow-mixed\r\na=msid-semantic: WMS\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\na=ice-ufrag:pXcB\r\na=ice-pwd:zSLR0wBNBUdLtJdu2yYq1T9H\r\na=ice-options:trickle\r\na=fingerprint:sha-256 3B:8E:21:9C:5A:07:F1:6D:44:A2:E8:0B:99:CD:71:2F:60:1E:B4:83:57:C9:0A:FD:26:38:E5:7B:12:D0:9F:4C\r\na=setup:actpass\r\na=mid:0\r\na=sendrecv\r\na=msid:- audio0\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:pXcB\r\na=ice-pwd:zSLR0wBNBUdLtJdu2yYq1T9H\r\na=ice-options:trickle\r\na=fingerprint:sha-256 3B:8E:21:9C:5A:07:F1:6D:44:A2:E8:0B:99:CD:71:2F:60:1E:B4:83:57:C9:0A:FD:26:38:E5:7B:12:D0:9F:4C\r\na=setup:actpass\r\na=mid:1\r\na=sctp-port:5000\r\na=max-message-size:262144\r\n"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/realtime/calls?model=openai_call_passthrough/gpt-realtime",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "realtime",
+                "calls"
+              ],
+              "query": [
+                {
+                  "key": "model",
+                  "value": "openai_call_passthrough/gpt-realtime"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-400] 593.2 openai_call_passthrough gpt-realtime POST /v1/realtime/calls refuses a session.model that differs from the query (realtime call passthrough)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "// The query's model is the one admission authorizes, and the body is forwarded as it is, so a",
+                  "// body naming another model is refused before the provider is called.",
+                  "pm.test('realtime call passthrough body model: status is 400', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.eql(400);",
+                  "});",
+                  "pm.test('realtime call passthrough body model: the 400 names the mismatch', function () {",
+                  "  var body = {};",
+                  "  try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "  pm.expect(body.error && body.error.message, 'unexpected 400 body: ' + txt.slice(0, 400)).to.include('does not match the model query parameter');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "sdp",
+                  "value": "v=0\r\no=- 4611731400430051336 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\na=extmap-allow-mixed\r\na=msid-semantic: WMS\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\na=ice-ufrag:pXcB\r\na=ice-pwd:zSLR0wBNBUdLtJdu2yYq1T9H\r\na=ice-options:trickle\r\na=fingerprint:sha-256 3B:8E:21:9C:5A:07:F1:6D:44:A2:E8:0B:99:CD:71:2F:60:1E:B4:83:57:C9:0A:FD:26:38:E5:7B:12:D0:9F:4C\r\na=setup:actpass\r\na=mid:0\r\na=sendrecv\r\na=msid:- audio0\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:pXcB\r\na=ice-pwd:zSLR0wBNBUdLtJdu2yYq1T9H\r\na=ice-options:trickle\r\na=fingerprint:sha-256 3B:8E:21:9C:5A:07:F1:6D:44:A2:E8:0B:99:CD:71:2F:60:1E:B4:83:57:C9:0A:FD:26:38:E5:7B:12:D0:9F:4C\r\na=setup:actpass\r\na=mid:1\r\na=sctp-port:5000\r\na=max-message-size:262144\r\n",
+                  "type": "text"
+                },
+                {
+                  "key": "session",
+                  "value": "{\"type\":\"realtime\",\"model\":\"openai/gpt-realtime-mini\"}",
+                  "type": "text"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/realtime/calls?model=openai_call_passthrough/gpt-realtime",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "realtime",
+                "calls"
+              ],
+              "query": [
+                {
+                  "key": "model",
+                  "value": "openai_call_passthrough/gpt-realtime"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-401] 593.3 openai_call_passthrough gpt-realtime POST /v1/realtime/calls refuses an ephemeral client secret (realtime call passthrough)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "// A passthrough call is opened by a virtual key; a client secret is refused before the provider.",
+                  "pm.test('realtime call passthrough client secret: status is 401', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.eql(401);",
+                  "});",
+                  "pm.test('realtime call passthrough client secret: the 401 says a virtual key is needed', function () {",
+                  "  var body = {};",
+                  "  try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "  pm.expect(body.error && body.error.message, 'unexpected 401 body: ' + txt.slice(0, 400)).to.include('needs a virtual key');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/sdp"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer ek_harness_probe"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "v=0\r\no=- 4611731400430051336 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\na=extmap-allow-mixed\r\na=msid-semantic: WMS\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\na=ice-ufrag:pXcB\r\na=ice-pwd:zSLR0wBNBUdLtJdu2yYq1T9H\r\na=ice-options:trickle\r\na=fingerprint:sha-256 3B:8E:21:9C:5A:07:F1:6D:44:A2:E8:0B:99:CD:71:2F:60:1E:B4:83:57:C9:0A:FD:26:38:E5:7B:12:D0:9F:4C\r\na=setup:actpass\r\na=mid:0\r\na=sendrecv\r\na=msid:- audio0\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:pXcB\r\na=ice-pwd:zSLR0wBNBUdLtJdu2yYq1T9H\r\na=ice-options:trickle\r\na=fingerprint:sha-256 3B:8E:21:9C:5A:07:F1:6D:44:A2:E8:0B:99:CD:71:2F:60:1E:B4:83:57:C9:0A:FD:26:38:E5:7B:12:D0:9F:4C\r\na=setup:actpass\r\na=mid:1\r\na=sctp-port:5000\r\na=max-message-size:262144\r\n"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/realtime/calls?model=openai_call_passthrough/gpt-realtime",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "realtime",
+                "calls"
+              ],
+              "query": [
+                {
+                  "key": "model",
+                  "value": "openai_call_passthrough/gpt-realtime"
+                }
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }

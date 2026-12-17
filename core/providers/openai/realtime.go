@@ -70,6 +70,57 @@ func (provider *OpenAIProvider) ExchangeRealtimeWebRTCSDP(
 	return provider.exchangeWebRTCSDP(ctx, key, path, sdp, session)
 }
 
+// SignalRealtimeCall posts a WebRTC call offer to the provider's /v1/realtime/calls?model=, for a
+// provider that signals its calls itself (custom_provider_config.realtime_call_passthrough). The body
+// goes as the caller wrote it, under its content type, through this provider's client, so its proxy,
+// TLS and dial settings apply. The answer comes back as the provider gave it, whatever its status:
+// status, headers (Location, which names the call, among them) and body. A redirect is returned, not
+// followed.
+func (provider *OpenAIProvider) SignalRealtimeCall(
+	ctx *schemas.BifrostContext,
+	key schemas.Key,
+	model string,
+	contentType string,
+	body []byte,
+) (*schemas.BifrostPassthroughResponse, *schemas.BifrostError) {
+	key, keyErr := provider.resolveKey(ctx, key)
+	if keyErr != nil {
+		return nil, keyErr
+	}
+	req := fasthttp.AcquireRequest()
+	resp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseRequest(req)
+	defer fasthttp.ReleaseResponse(resp)
+
+	req.SetRequestURI(provider.buildRequestURL(ctx, "/v1/realtime/calls?model="+url.QueryEscape(model), schemas.RealtimeRequest))
+	req.Header.SetMethod(http.MethodPost)
+	req.Header.SetContentType(contentType)
+	for k, v := range provider.realtimeSessionHeaders(key) {
+		req.Header.Set(k, v)
+	}
+	req.SetBodyRaw(body)
+
+	latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.client, req, resp)
+	defer wait()
+	if bifrostErr != nil {
+		return nil, bifrostErr
+	}
+	headers := providerUtils.ExtractPassthroughProviderResponseHeaders(resp)
+	answer, err := providerUtils.CheckAndDecodeBody(resp)
+	if err != nil {
+		return nil, providerUtils.NewBifrostOperationError("failed to decode response body", err)
+	}
+	return &schemas.BifrostPassthroughResponse{
+		StatusCode: resp.StatusCode(),
+		Headers:    headers,
+		Body:       answer,
+		ExtraFields: schemas.BifrostResponseExtraFields{
+			Latency:                 latency.Milliseconds(),
+			ProviderResponseHeaders: headers,
+		},
+	}, nil
+}
+
 // ExchangeLegacyRealtimeWebRTCSDP performs the beta SDP exchange via multipart POST to /v1/realtime.
 // Same multipart format but targets the legacy endpoint with model in the URL.
 func (provider *OpenAIProvider) ExchangeLegacyRealtimeWebRTCSDP(

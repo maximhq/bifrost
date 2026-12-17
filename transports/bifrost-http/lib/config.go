@@ -828,6 +828,10 @@ type Config struct {
 	// mcpHeaderAllowlist is the MCP header allowlist view: every MCP client's allowed extra headers
 	// combined, rebuilt when a client changes (see AttachLiveStore). Read-only.
 	mcpHeaderAllowlist atomic.Pointer[schemas.WhiteList]
+	// realtimeCallPassthrough is the set of custom providers with base type openai that opted in to
+	// realtime call passthrough, rebuilt when a provider changes (see AttachLiveStore), so the
+	// realtime routes tell a passthrough call from any other with one map lookup. Read-only.
+	realtimeCallPassthrough atomic.Pointer[map[string]struct{}]
 
 	// In-memory storage. The client, framework, proxy and auth settings are live-store records, read
 	// through ClientSettings, FrameworkSettings, GlobalProxyConfig and AuthSettings.
@@ -8676,6 +8680,32 @@ func (c *Config) GetMCPHeaderCombinedAllowlist() schemas.WhiteList {
 		return *allowlist
 	}
 	return schemas.WhiteList{}
+}
+
+// IsRealtimeCallPassthrough reports whether the provider named by name is a custom provider with base
+// type openai that opted in to realtime call passthrough
+// (custom_provider_config.realtime_call_passthrough). It takes the name as bytes, straight from a
+// request, so a lookup allocates nothing.
+func (c *Config) IsRealtimeCallPassthrough(name []byte) bool {
+	set := c.realtimeCallPassthrough.Load()
+	if set == nil {
+		return false
+	}
+	_, ok := (*set)[string(name)]
+	return ok
+}
+
+// rebuildRealtimeCallPassthrough recomputes the realtime call passthrough set from the live store's
+// providers.
+func (c *Config) rebuildRealtimeCallPassthrough() {
+	set := map[string]struct{}{}
+	c.LiveStore.Collections.Providers.Range(func(p *registry.Provider) bool {
+		if custom := p.Config.CustomProviderConfig; custom != nil && custom.RealtimeCallPassthrough && custom.BaseProviderType == schemas.OpenAI {
+			set[string(p.Name)] = struct{}{}
+		}
+		return true
+	})
+	c.realtimeCallPassthrough.Store(&set)
 }
 
 // rebuildMCPHeaderAllowlist recomputes the MCP header allowlist view from the live store's MCP

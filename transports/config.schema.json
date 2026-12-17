@@ -16735,6 +16735,11 @@
           "type": "boolean",
           "description": "With does_not_send_done_marker, keep reading past finish_reason so the trailing usage-only chunk is collected instead of dropped. Without it the request records zero tokens and zero cost. An upstream that then goes silent ends on network_config.stream_idle_timeout_in_seconds"
         },
+        "realtime_call_passthrough": {
+          "type": "boolean",
+          "default": false,
+          "description": "Base type openai only: send WebRTC realtime calls for this provider to the provider itself. POST /v1/realtime/calls?model=<provider>/<model> is forwarded verbatim to its /v1/realtime/calls, and only the caller that opened a call may attach its sideband (GET /v1/realtime?model=...&call_id=<id>), which is relayed frame for frame. Each response.done the sideband relays is metered; a call with no sideband attached is metered only for its signaling request"
+        },
         "base_provider_type": {
           "type": "string",
           "enum": [

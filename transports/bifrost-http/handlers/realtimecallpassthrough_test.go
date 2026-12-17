@@ -1,0 +1,416 @@
+package handlers
+
+import (
+	"bytes"
+	"context"
+	"mime/multipart"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/fasthttp/router"
+	ws "github.com/fasthttp/websocket"
+	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/grant"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
+	bfws "github.com/maximhq/bifrost/transports/v2/bifrost-http/websocket"
+	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
+)
+
+const (
+	callGateway      schemas.ModelProvider = "call_gateway"
+	callGatewayOff   schemas.ModelProvider = "call_gateway_off"
+	callGatewayAzure schemas.ModelProvider = "call_gateway_azure"
+)
+
+// farGateway is the upstream a passthrough provider points at: another gateway that signals calls
+// itself. It answers /v1/realtime/calls with a Location naming a new call and serves each call's
+// sideband, recording what reached it.
+type farGateway struct {
+	url string
+
+	mu       sync.Mutex
+	offers   []string
+	auths    []string
+	sideband []string // call_id of each sideband handshake
+	frames   []string
+}
+
+func newFarGateway(t *testing.T) *farGateway {
+	t.Helper()
+	g := &farGateway{}
+	upgrader := ws.FastHTTPUpgrader{CheckOrigin: func(*fasthttp.RequestCtx) bool { return true }, Subprotocols: []string{"realtime"}}
+	r := router.New()
+	r.POST("/v1/realtime/calls", func(ctx *fasthttp.RequestCtx) {
+		g.mu.Lock()
+		g.offers = append(g.offers, string(ctx.Request.Body()))
+		g.auths = append(g.auths, string(ctx.Request.Header.Peek("Authorization")))
+		id := "rtc_" + string(rune('a'+len(g.offers)-1))
+		g.mu.Unlock()
+		ctx.Response.Header.Set("Location", "/v1/realtime/calls/"+id)
+		ctx.SetContentType("application/sdp")
+		ctx.SetStatusCode(fasthttp.StatusCreated)
+		ctx.SetBodyString("v=0 answer")
+	})
+	r.GET("/v1/realtime", func(ctx *fasthttp.RequestCtx) {
+		callID := string(ctx.QueryArgs().Peek("call_id"))
+		_ = upgrader.Upgrade(ctx, func(conn *ws.Conn) {
+			defer conn.Close()
+			g.mu.Lock()
+			g.sideband = append(g.sideband, callID)
+			g.mu.Unlock()
+			for {
+				_, frame, err := conn.ReadMessage()
+				if err != nil {
+					return
+				}
+				g.mu.Lock()
+				g.frames = append(g.frames, string(frame))
+				g.mu.Unlock()
+				if string(frame) == `{"type":"response.create"}` {
+					_ = conn.WriteMessage(ws.TextMessage, []byte(`{"type":"response.done","response":{"id":"resp_1","status":"completed","output":[],"usage":{"total_tokens":30,"input_tokens":10,"output_tokens":20}}}`))
+				}
+			}
+		})
+	})
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := &fasthttp.Server{Handler: r.Handler, KeepHijackedConns: true}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	g.url = "http://" + ln.Addr().String()
+	return g
+}
+
+func (g *farGateway) seen() (offers, sidebands, frames int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.offers), len(g.sideband), len(g.frames)
+}
+
+// callerPlugin resolves each request's virtual key the way governance does: sk-bf-a and sk-bf-b are
+// two keys granted call_gateway/gpt-realtime only, sk-bf-all is granted every provider, and any other
+// sk-bf- key resolves to nothing. It records every realtime turn the pipeline runs.
+type callerPlugin struct {
+	*liveTurnRecorder
+}
+
+func (p callerPlugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	vk, _ := ctx.Value(schemas.BifrostContextKeyVirtualKey).(string)
+	var permit schemas.Permit
+	switch vk {
+	case "sk-bf-a", "sk-bf-b":
+		permit = modelLimitedTestPermit{provider: callGateway, model: "gpt-realtime"}
+	case "sk-bf-all":
+		permit = usableTestPermit{}
+	}
+	if permit != nil {
+		g := ctx.Grant()
+		if g == nil {
+			g = grant.New()
+			ctx.SetGrant(g)
+		}
+		g.SetIdentity(grant.NewIdentity(grant.NewCredential(grant.CredentialVirtualKey, vk), nil, &schemas.EntityRef{ID: "vk-" + strings.TrimPrefix(vk, "sk-bf-")}, nil, nil, nil, nil))
+		g.SetAccess(grant.NewAccess([]schemas.Permit{permit}, "", nil, "", nil))
+	}
+	return p.liveTurnRecorder.PreRequestHook(ctx, req)
+}
+
+type passthroughGateway struct {
+	webrtc   *WebRTCRealtimeHandler
+	ws       *WSRealtimeHandler
+	recorder *liveTurnRecorder
+	far      *farGateway
+	url      string // ws://host of the gateway's realtime routes
+}
+
+// newPassthroughGateway boots the realtime handlers over a config whose call_gateway provider opted
+// in to call passthrough and points at a far gateway; call_gateway_off is the same provider without
+// the flag, and call_gateway_azure sets the flag on another base type.
+func newPassthroughGateway(t *testing.T, enforceAuth bool, maxConns int) *passthroughGateway {
+	t.Helper()
+	SetLogger(&mockLogger{})
+	far := newFarGateway(t)
+	network := &schemas.NetworkConfig{BaseURL: far.url, DefaultRequestTimeoutInSeconds: 10}
+	custom := func(base schemas.ModelProvider, optIn bool) configstore.ProviderConfig {
+		return configstore.ProviderConfig{NetworkConfig: network, CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: base, RealtimeCallPassthrough: optIn}}
+	}
+	key := func(id string) []schemas.Key {
+		return []schemas.Key{{ID: id, Name: id, Value: *schemas.NewSecretVar("operator-" + id), Weight: 1, Models: []string{"*"}}}
+	}
+	config := libtest.FileOnly(t, libtest.WithSettings(t, &lib.Config{WebSocketConfig: &schemas.WebSocketConfig{MaxConnections: maxConns}}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: enforceAuth}}),
+		map[schemas.ModelProvider]configstore.ProviderConfig{
+			callGateway:      custom(schemas.OpenAI, true),
+			callGatewayOff:   custom(schemas.OpenAI, false),
+			callGatewayAzure: custom(schemas.Azure, true),
+		},
+		map[schemas.ModelProvider][]schemas.Key{callGateway: key("gw-key"), callGatewayOff: key("off-key"), callGatewayAzure: key("az-key")})
+	recorder := &liveTurnRecorder{}
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account:    lib.NewBaseAccount(config),
+		LLMPlugins: []schemas.LLMPlugin{callerPlugin{recorder}},
+		Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	config.SetBifrostClient(client)
+	webrtcHandler, err := NewWebRTCRealtimeHandler(client, config)
+	require.NoError(t, err)
+	pool := bfws.NewPool(nil)
+	t.Cleanup(pool.Close)
+	wsHandler, err := NewWSRealtimeHandler(client, config, pool)
+	require.NoError(t, err)
+	t.Cleanup(wsHandler.Close)
+
+	r := router.New()
+	wsHandler.RegisterRoutes(r)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := &fasthttp.Server{Handler: r.Handler, KeepHijackedConns: true}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	return &passthroughGateway{webrtc: webrtcHandler, ws: wsHandler, recorder: recorder, far: far, url: "ws://" + ln.Addr().String()}
+}
+
+// signal sends POST /v1/realtime/calls?model=<model> through handleCallsRequest with the given
+// Authorization and returns the response.
+func (g *passthroughGateway) signal(model, authorization string, contentType string, body []byte) *fasthttp.RequestCtx {
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+	ctx.Request.SetRequestURI("/v1/realtime/calls?model=" + model)
+	ctx.Request.Header.SetContentType(contentType)
+	if authorization != "" {
+		ctx.Request.Header.Set("Authorization", authorization)
+	}
+	ctx.Request.SetBody(body)
+	g.webrtc.handleCallsRequest(ctx)
+	return ctx
+}
+
+func (g *passthroughGateway) openCall(t *testing.T, vk string) string {
+	t.Helper()
+	ctx := g.signal(string(callGateway)+"/gpt-realtime", "Bearer "+vk, "application/sdp", []byte("v=0 offer"))
+	require.Equal(t, fasthttp.StatusCreated, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	location := string(ctx.Response.Header.Peek("Location"))
+	return location[strings.LastIndexByte(location, '/')+1:]
+}
+
+// dialSideband attaches a call's sideband through the registered realtime route.
+func (g *passthroughGateway) dialSideband(callID string, header http.Header) (*ws.Conn, *http.Response, error) {
+	return ws.DefaultDialer.Dial(g.url+"/v1/realtime?model="+string(callGateway)+"/gpt-realtime&call_id="+callID, header)
+}
+
+func bearer(vk string) http.Header { return http.Header{"Authorization": {"Bearer " + vk}} }
+
+// TestRealtimeCallSignalingThroughHandleCallsRequest drives POST /v1/realtime/calls through the
+// handler: an opted-in provider's offer reaches the far gateway verbatim on the operator key and its
+// 201, SDP answer and Location come back; a provider without the flag and one of another base type
+// take the regular WebRTC path and never reach the far gateway's signaling.
+func TestRealtimeCallSignalingThroughHandleCallsRequest(t *testing.T) {
+	g := newPassthroughGateway(t, true, 10)
+
+	ctx := g.signal(string(callGateway)+"/gpt-realtime", "Bearer sk-bf-a", "application/sdp", []byte("v=0 offer"))
+	require.Equal(t, fasthttp.StatusCreated, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	require.Equal(t, "v=0 answer", string(ctx.Response.Body()))
+	require.Equal(t, "application/sdp", string(ctx.Response.Header.ContentType()))
+	require.Equal(t, "/v1/realtime/calls/rtc_a", string(ctx.Response.Header.Peek("Location")))
+	g.far.mu.Lock()
+	require.Equal(t, []string{"v=0 offer"}, g.far.offers)
+	require.Equal(t, []string{"Bearer operator-gw-key"}, g.far.auths)
+	g.far.mu.Unlock()
+	requests, responses := g.recorder.turns()
+	require.Equal(t, 1, requests, "signaling runs one realtime turn")
+	require.Equal(t, 1, responses)
+
+	for _, provider := range []schemas.ModelProvider{callGatewayOff, callGatewayAzure} {
+		// sk-bf-all may use every provider, so passthrough admission would accept the call: only the
+		// dispatch keeps it on the regular path.
+		ctx := g.signal(string(provider)+"/gpt-realtime", "Bearer sk-bf-all", "application/sdp", []byte("v=0 offer"))
+		require.NotEqual(t, fasthttp.StatusCreated, ctx.Response.StatusCode(), "%s fell into passthrough", provider)
+		offers, _, _ := g.far.seen()
+		require.Equal(t, 1, offers, "%s must take the regular WebRTC path, not passthrough signaling", provider)
+	}
+}
+
+// TestRealtimeCallSignalingAdmission pins the refusals on POST /v1/realtime/calls, each before the
+// far gateway is reached: no credential with auth enforced, a client secret, a forged virtual key,
+// a model the key was not granted, and a body naming another model than the query.
+func TestRealtimeCallSignalingAdmission(t *testing.T) {
+	g := newPassthroughGateway(t, true, 10)
+	multipartBody := func(session string) (string, []byte) {
+		var buf bytes.Buffer
+		w := multipart.NewWriter(&buf)
+		require.NoError(t, w.WriteField("sdp", "v=0 offer"))
+		require.NoError(t, w.WriteField("session", session))
+		require.NoError(t, w.Close())
+		return w.FormDataContentType(), buf.Bytes()
+	}
+	otherModelType, otherModelBody := multipartBody(`{"type":"realtime","model":"openai/gpt-realtime-pro"}`)
+	sameModelType, sameModelBody := multipartBody(`{"type":"realtime","model":"` + string(callGateway) + `/gpt-realtime"}`)
+
+	for _, tc := range []struct {
+		name, model, auth, contentType string
+		body                           []byte
+		status                         int
+	}{
+		{"no credential", "gpt-realtime", "", "application/sdp", []byte("v=0 offer"), fasthttp.StatusUnauthorized},
+		{"client secret", "gpt-realtime", "Bearer ek_secret", "application/sdp", []byte("v=0 offer"), fasthttp.StatusUnauthorized},
+		{"forged virtual key", "gpt-realtime", "Bearer sk-bf-forged", "application/sdp", []byte("v=0 offer"), fasthttp.StatusUnauthorized},
+		{"model not granted", "gpt-realtime-pro", "Bearer sk-bf-a", "application/sdp", []byte("v=0 offer"), fasthttp.StatusForbidden},
+		{"body names another model", "gpt-realtime", "Bearer sk-bf-a", otherModelType, otherModelBody, fasthttp.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := g.signal(string(callGateway)+"/"+tc.model, tc.auth, tc.contentType, tc.body)
+			require.Equal(t, tc.status, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			offers, _, _ := g.far.seen()
+			require.Zero(t, offers, "a refused call never reaches the provider")
+		})
+	}
+
+	ctx := g.signal(string(callGateway)+"/gpt-realtime", "Bearer sk-bf-a", sameModelType, sameModelBody)
+	require.Equal(t, fasthttp.StatusCreated, ctx.Response.StatusCode(), "a body naming the query's model is accepted: %s", ctx.Response.Body())
+	g.far.mu.Lock()
+	require.Equal(t, []string{string(sameModelBody)}, g.far.offers, "an accepted body is forwarded as it was sent")
+	g.far.mu.Unlock()
+}
+
+// TestRealtimeCallSidebandThroughHandleUpgrade drives the call_id sideband through the registered
+// realtime route: only the key that opened the call may attach, a call the gateway never signaled is
+// refused, a model the key was not granted is refused, and an attached sideband relays frames and
+// meters each response.done through the realtime turn pipeline.
+func TestRealtimeCallSidebandThroughHandleUpgrade(t *testing.T) {
+	g := newPassthroughGateway(t, true, 10)
+	callID := g.openCall(t, "sk-bf-a")
+
+	for _, tc := range []struct {
+		name   string
+		url    string
+		header http.Header
+		status int
+	}{
+		{"another key", "", bearer("sk-bf-b"), http.StatusForbidden},
+		{"no credential", "", nil, http.StatusUnauthorized},
+		{"client secret", "", bearer("ek_secret"), http.StatusUnauthorized},
+		{"call never signaled", g.url + "/v1/realtime?model=" + string(callGateway) + "/gpt-realtime&call_id=rtc_other", bearer("sk-bf-a"), http.StatusForbidden},
+		{"model not granted", g.url + "/v1/realtime?model=" + string(callGateway) + "/gpt-realtime-pro&call_id=" + callID, bearer("sk-bf-a"), http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			url := tc.url
+			if url == "" {
+				url = g.url + "/v1/realtime?model=" + string(callGateway) + "/gpt-realtime&call_id=" + callID
+			}
+			conn, resp, err := ws.DefaultDialer.Dial(url, tc.header)
+			if conn != nil {
+				_ = conn.Close()
+			}
+			require.Error(t, err)
+			require.NotNil(t, resp)
+			require.Equal(t, tc.status, resp.StatusCode)
+			_, sidebands, _ := g.far.seen()
+			require.Zero(t, sidebands, "a refused sideband never reaches the provider")
+		})
+	}
+
+	turnsBefore, _ := g.recorder.turns()
+	conn, _, err := g.dialSideband(callID, bearer("sk-bf-a"))
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte(`{"type":"response.create"}`)))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, frame, err := conn.ReadMessage()
+	require.NoError(t, err)
+	require.Contains(t, string(frame), `"response.done"`)
+	g.far.mu.Lock()
+	require.Equal(t, []string{callID}, g.far.sideband)
+	require.Equal(t, []string{`{"type":"response.create"}`}, g.far.frames)
+	g.far.mu.Unlock()
+	require.Eventually(t, func() bool {
+		requests, responses := g.recorder.turns()
+		return requests == turnsBefore+1 && responses == turnsBefore+1
+	}, 5*time.Second, 10*time.Millisecond, "each response.done runs one metered turn")
+	g.recorder.mu.Lock()
+	usage := g.recorder.responses[len(g.recorder.responses)-1].ResponsesResponse.Usage
+	g.recorder.mu.Unlock()
+	require.NotNil(t, usage)
+	require.Equal(t, 10, usage.InputTokens)
+	require.Equal(t, 20, usage.OutputTokens)
+}
+
+// TestRealtimeCallSidebandSubprotocolCredential pins that a browser's subprotocol credential admits
+// a sideband when auth is enforced, as it admits the regular realtime socket.
+func TestRealtimeCallSidebandSubprotocolCredential(t *testing.T) {
+	g := newPassthroughGateway(t, true, 10)
+	callID := g.openCall(t, "sk-bf-a")
+	conn, resp, err := g.dialSideband(callID, http.Header{"Sec-WebSocket-Protocol": {"realtime, openai-insecure-api-key.sk-bf-a"}})
+	if resp != nil && err != nil {
+		t.Fatalf("subprotocol credential refused with %d", resp.StatusCode)
+	}
+	require.NoError(t, err)
+	_ = conn.Close()
+}
+
+// TestRealtimeCallSidebandHonorsTheConnectionLimit pins that sidebands count against the realtime
+// connection limit and close with the handler.
+func TestRealtimeCallSidebandHonorsTheConnectionLimit(t *testing.T) {
+	g := newPassthroughGateway(t, true, 1)
+	callID := g.openCall(t, "sk-bf-a")
+	first, _, err := g.dialSideband(callID, bearer("sk-bf-a"))
+	require.NoError(t, err)
+	defer first.Close()
+	require.Eventually(t, func() bool { return g.ws.sessions.Count() == 1 }, 5*time.Second, 10*time.Millisecond)
+
+	second, _, err := g.dialSideband(callID, bearer("sk-bf-a"))
+	require.NoError(t, err)
+	defer second.Close()
+	require.NoError(t, second.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, frame, err := second.ReadMessage()
+	require.NoError(t, err)
+	require.Contains(t, string(frame), "rate_limit_exceeded")
+
+	g.ws.Close()
+	require.NoError(t, first.SetReadDeadline(time.Now().Add(5*time.Second)))
+	for {
+		if _, _, err = first.ReadMessage(); err != nil {
+			break
+		}
+	}
+	require.Error(t, err, "closing the handler ends the sideband")
+}
+
+// TestRealtimeCallCloseReportsTransportFailure pins that an upstream that drops without a close frame
+// reaches the caller as 1011, not as a normal close.
+func TestRealtimeCallCloseReportsTransportFailure(t *testing.T) {
+	require.Equal(t, ws.FormatCloseMessage(ws.CloseInternalServerErr, "realtime call connection failed"), realtimeCallClose(&ws.CloseError{Code: ws.CloseAbnormalClosure}))
+	require.Equal(t, ws.FormatCloseMessage(4001, "call ended"), realtimeCallClose(&ws.CloseError{Code: 4001, Text: "call ended"}))
+	require.Equal(t, ws.FormatCloseMessage(ws.CloseNoStatusReceived, ""), realtimeCallClose(&ws.CloseError{Code: ws.CloseNoStatusReceived}))
+}
+
+// BenchmarkRealtimeCallDispatch measures what the passthrough check costs the realtime routes for a
+// provider that did not opt in: POST /v1/realtime/calls and a WebSocket upgrade with a call_id.
+func BenchmarkRealtimeCallDispatch(b *testing.B) {
+	config := libtest.FileOnly(b, &lib.Config{}, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, nil)
+	p := newRealtimeCallPassthrough(nil, config)
+	calls := &fasthttp.RequestCtx{}
+	calls.Request.SetRequestURI("/v1/realtime/calls?model=openai/gpt-realtime")
+	sideband := &fasthttp.RequestCtx{}
+	sideband.Request.SetRequestURI("/v1/realtime?model=openai/gpt-realtime&call_id=rtc_1")
+	b.Run("signaling", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			p.target(calls)
+		}
+	})
+	b.Run("sideband", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			p.sidebandTarget(sideband)
+		}
+	})
+}

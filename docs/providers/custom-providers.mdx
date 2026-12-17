@@ -424,6 +424,26 @@ Add `wait_for_usage` when your upstream ends on `finish_reason` but still sends 
 
 With `wait_for_usage` the stream ends on whichever comes first: the usage chunk, two consecutive heartbeat comments, the upstream closing the connection, or `stream_idle_timeout_in_seconds`. If your upstream may go silent without ever sending usage, set `network_config.stream_idle_timeout_in_seconds` low (`5`, say) on that provider so the last case does not hold the request for the default 120 seconds.
 
+### Realtime Call Passthrough
+
+Set `realtime_call_passthrough` on a custom provider with base type `openai` whose upstream signals WebRTC calls itself, such as another gateway that holds the upstream credential. Bifrost then terminates neither the media nor the events:
+
+- `POST /v1/realtime/calls?model=<provider>/<model>` goes to the provider's `/v1/realtime/calls` as the caller sent it, on the provider's key, and the provider's status, SDP answer and `Location` come back unchanged. The model must be in the query; a `session.model` in the body that names another model is refused.
+- The call's sideband, `GET /v1/realtime?model=<provider>/<model>&call_id=<id>`, is relayed frame for frame. Only the caller that opened the call (the same virtual key, or the same user) may attach it, and it uses the provider key the call was opened with.
+
+```json
+{
+  "custom_provider_config": {
+    "base_provider_type": "openai",
+    "realtime_call_passthrough": true
+  }
+}
+```
+
+<Note>
+Usage is metered from each `response.done` the sideband relays, so virtual key budgets and rate limits apply to the responses Bifrost relays. A call whose sideband is not attached through Bifrost is metered only for its signaling request.
+</Note>
+
 
 ### Request Path Overrides
 
