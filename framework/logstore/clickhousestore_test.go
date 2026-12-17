@@ -2936,6 +2936,12 @@ func TestClickHouseAnnotationsKeepTheExpiryTheyAreWrittenWith(t *testing.T) {
 	assertAnnotationsKeepTheExpiryTheyAreWrittenWith(t, store.RDBLogStore)
 }
 
+// TestClickHouseAnSDKScoreDoesNotReplaceAReviewersScore runs the human-score guard on ClickHouse.
+func TestClickHouseAnSDKScoreDoesNotReplaceAReviewersScore(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	assertAnSDKScoreDoesNotReplaceAReviewersScore(t, store.RDBLogStore)
+}
+
 // TestClickHouseSupersededClearRequeuesTheTrace runs the superseded-clear requeue on ClickHouse.
 func TestClickHouseSupersededClearRequeuesTheTrace(t *testing.T) {
 	store := trySetupClickHouseStore(t)
