@@ -67,7 +67,7 @@ export function WebhookDetailsSheet({ endpoint, isTesting, canManage, onTest, on
 
 	const { data, isLoading, isError } = useGetWebhookDeliveriesQuery(
 		{ endpointId: endpoint?.id ?? "", limit: PREVIEW_SIZE, offset: 0 },
-		{ skip: !open, pollingInterval: 5000 },
+		{ skip: !open, pollingInterval: 5000, skipPollingIfUnfocused: true },
 	);
 	const totalCount = data?.pagination.total_count ?? 0;
 

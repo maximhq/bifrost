@@ -639,10 +639,12 @@ export default function PprofPage() {
 	// Fetch data with 10s polling
 	const { data, isLoading, error, refetch } = useGetDevPprofQuery(undefined, {
 		pollingInterval: 10000,
+		skipPollingIfUnfocused: true,
 	});
 
 	const { data: goroutineData } = useGetDevGoroutinesQuery(undefined, {
 		pollingInterval: 10000,
+		skipPollingIfUnfocused: true,
 	});
 
 	// Memoize chart data transformation

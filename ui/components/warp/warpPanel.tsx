@@ -120,6 +120,7 @@ export default function WarpPanel() {
 	const { data: indexStatus, isError: isIndexStatusError } = useGetWarpLogIndexStatusQuery(undefined, {
 		skip: !isConfigured,
 		pollingInterval: indexPollMs,
+		skipPollingIfUnfocused: true,
 	});
 	useEffect(() => {
 		setIndexPollMs(indexStatus?.state === "indexing" ? 5000 : 30000);

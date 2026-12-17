@@ -117,6 +117,7 @@ export default function NotificationCenter() {
 	const hasBackgroundJobsAccess = useRbac(RbacResource.BackgroundJobs, RbacOperation.View);
 	const { data: jobsData, error: jobsError } = useGetSidekiqJobsQuery(undefined, {
 		pollingInterval: pollMs,
+		skipPollingIfUnfocused: true,
 		skip: !hasBackgroundJobsAccess || !shouldFetchSecondary,
 	});
 	const [cancelJob, { originalArgs: cancellingId, isLoading: isCancelling }] = useCancelSidekiqJobMutation();
@@ -140,7 +141,7 @@ export default function NotificationCenter() {
 		isLoading: isNewsLoading,
 		isError: isNewsError,
 		refetch: refetchNews,
-	} = useGetRSSItemsQuery({ limit: 50 }, { pollingInterval: RSS_POLL_MS, skip: !shouldFetchSecondary });
+	} = useGetRSSItemsQuery({ limit: 50 }, { pollingInterval: RSS_POLL_MS, skipPollingIfUnfocused: true, skip: !shouldFetchSecondary });
 	// enabled: false is the gateway-wide news switch being off: no tab for anyone,
 	// but admins keep a way back to the sources sheet to turn it on again.
 	const newsSwitchedOff = newsData?.enabled === false;

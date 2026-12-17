@@ -51,6 +51,7 @@ export default function ModelLimitsView() {
 		{
 			skip: !hasGovernanceAccess,
 			pollingInterval: POLLING_INTERVAL,
+			skipPollingIfUnfocused: true,
 		},
 	);
 

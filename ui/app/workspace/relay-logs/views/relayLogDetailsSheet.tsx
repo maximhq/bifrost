@@ -202,7 +202,11 @@ export function RelayLogDetailSheet({
 	// A row still processing (a call that outlived the plugin's sweep) or a failed read is re-read
 	// every 2s while the sheet is open, as the LLM log sheet does, so it flips in place.
 	const [pollingInterval, setPollingInterval] = useState(0);
-	const { currentData: fetched, isFetching, isError } = useGetRelayLogQuery(id, { skip: !open || !id, pollingInterval });
+	const {
+		currentData: fetched,
+		isFetching,
+		isError,
+	} = useGetRelayLogQuery(id, { skip: !open || !id, pollingInterval, skipPollingIfUnfocused: true });
 	const display = fetched ?? (log?.id === id ? log : null);
 	const shouldPoll = open && (isError || fetched?.status === "processing");
 	useEffect(() => {
@@ -238,7 +242,7 @@ export function RelayLogDetailSheet({
 			filters: { job_id: startedJobId, kinds: ["job"], relay_names: display?.relay_name ? [display.relay_name] : undefined },
 			pagination: { limit: 20, offset: 0, sort_by: "timestamp", order: "desc" },
 		},
-		{ skip: !startedJobId, pollingInterval: settlementPoll, refetchOnMountOrArgChange: true },
+		{ skip: !startedJobId, pollingInterval: settlementPoll, skipPollingIfUnfocused: true, refetchOnMountOrArgChange: true },
 	);
 	// A retried start records no job row of its own, so a job with a single row is that job's
 	// settlement too; with several (a reused id) only the row linked to this call is.

@@ -107,6 +107,7 @@ export function LogsHeaderView({
 		activeRecalcJobId ? { id: activeRecalcJobId } : undefined,
 		{
 			pollingInterval: 2000,
+			skipPollingIfUnfocused: true,
 			skip: !activeRecalcJobId,
 		},
 	);

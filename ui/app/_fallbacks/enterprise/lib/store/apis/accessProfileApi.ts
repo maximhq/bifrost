@@ -9,7 +9,7 @@ import {
 // (e.g. useVirtualKeyUsage) fall back to VK-owned budget/rate-limit values.
 export const useGetUserAccessProfilesQuery = (
 	_userId: string,
-	_opts?: { skip?: boolean; pollingInterval?: number },
+	_opts?: { skip?: boolean; pollingInterval?: number; skipPollingIfUnfocused?: boolean },
 ): {
 	data: GetUserAccessProfilesResponse | undefined;
 	isLoading: boolean;

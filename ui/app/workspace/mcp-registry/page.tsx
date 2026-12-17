@@ -113,6 +113,7 @@ export default function MCPServersPage() {
 		},
 		{
 			pollingInterval: POLLING_INTERVAL,
+			skipPollingIfUnfocused: true,
 		},
 	);
 

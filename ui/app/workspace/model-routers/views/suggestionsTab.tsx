@@ -108,7 +108,7 @@ export default function SuggestionsTab({
 		isFetchingNextPage,
 	} = useGetComplexitySuggestionPagesInfiniteQuery(
 		{ statuses: [list === "pending" ? "open" : "dismissed"], routerId },
-		{ pollingInterval: pollInterval },
+		{ pollingInterval: pollInterval, skipPollingIfUnfocused: true },
 	);
 	const data = pages?.pages[0];
 	// The rows come from the selected list only (currentData): data keeps the
