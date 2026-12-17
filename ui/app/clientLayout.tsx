@@ -25,6 +25,7 @@ import { RbacProvider, useRbacContext } from "@enterprise/lib/contexts/rbacConte
 import { useLocation, useMatches } from "@tanstack/react-router";
 import { RefreshCw, WifiOff } from "lucide-react";
 import { NuqsAdapter } from "nuqs/adapters/tanstack-router";
+import { OptionalChunk } from "@/components/ui/lazyMount";
 import { lazy, Suspense, useEffect } from "react";
 import { CookiesProvider } from "react-cookie";
 import { I18nextProvider, useTranslation } from "react-i18next";
@@ -158,9 +159,9 @@ function AppContent({ children }: { children: React.ReactNode }) {
 											{bifrostConfig?.is_db_connected &&
 												!bifrostConfig.disable_onboarding &&
 												bifrostConfig.metadata?.onboarding_dismissed !== true && (
-													<Suspense fallback={null}>
+													<OptionalChunk>
 														<OnboardingWidget />
-													</Suspense>
+													</OptionalChunk>
 												)}
 										</div>
 									</WarpDock>

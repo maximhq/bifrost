@@ -3,7 +3,7 @@ import { useIsNarrowerThan } from "@/hooks/use-mobile";
 import { useWarp } from "@/lib/contexts/warpContext";
 import { ensureNamespaces } from "@/lib/i18n";
 import { GripVerticalIcon, Loader2 } from "lucide-react";
-import { lazy, Suspense, useCallback, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 // Lazy: the dock is on every page, and the panel pulls in the markdown renderer. Loading it on
@@ -44,42 +44,61 @@ export default function WarpDock({ children }: { children: React.ReactNode }) {
 	const isOpen = !!warp?.isOpen;
 	const containerRef = useRef<HTMLDivElement>(null);
 	const [panelWidth, setPanelWidth] = useState(WARP_PANEL_DEFAULT_WIDTH);
-	const [dragging, setDragging] = useState(false);
+	// The pointer that started the current drag; only it can resize or end the drag.
+	const [dragPointer, setDragPointer] = useState<number | null>(null);
+	const dragging = dragPointer !== null;
+	const [containerWidth, setContainerWidth] = useState(0);
+	const docked = isOpen && !isMobile;
+	// The handle unmounts when the dock closes or turns into a sheet, and its pointerup or
+	// pointercancel never arrives; end the drag so the next handle starts idle.
+	if (!docked && dragging) setDragPointer(null);
 
-	const getContainerWidth = useCallback(() => containerRef.current?.getBoundingClientRect().width ?? 0, []);
+	// The stored width can exceed what the container now allows; everything (the panel, the
+	// separator's aria values, keyboard steps and resets) works from the width actually rendered.
+	useEffect(() => {
+		const el = containerRef.current;
+		if (!docked || !el) return;
+		const measure = () => setContainerWidth(el.getBoundingClientRect().width);
+		measure();
+		const observer = new ResizeObserver(measure);
+		observer.observe(el);
+		return () => observer.disconnect();
+	}, [docked]);
+	const effectiveWidth = containerWidth > 0 ? clampPanelWidth(panelWidth, containerWidth) : panelWidth;
+	const resetWidth = () => setPanelWidth(clampPanelWidth(WARP_PANEL_DEFAULT_WIDTH, containerWidth));
 
 	const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
-		if (event.button !== 0) return;
+		if (event.button !== 0 || dragging) return;
 		event.preventDefault();
 		event.currentTarget.setPointerCapture(event.pointerId);
-		setDragging(true);
+		setDragPointer(event.pointerId);
 	};
 
 	const handlePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
-		if (!dragging) return;
+		if (event.pointerId !== dragPointer) return;
 		const rect = containerRef.current?.getBoundingClientRect();
 		if (!rect) return;
 		setPanelWidth(clampPanelWidth(rect.right - event.clientX, rect.width));
 	};
 
 	const handlePointerEnd = (event: React.PointerEvent<HTMLDivElement>) => {
-		if (!dragging) return;
+		if (event.pointerId !== dragPointer) return;
 		if (event.currentTarget.hasPointerCapture(event.pointerId)) {
 			event.currentTarget.releasePointerCapture(event.pointerId);
 		}
-		setDragging(false);
+		setDragPointer(null);
 	};
 
 	const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
 		if (event.key === "Home") {
 			event.preventDefault();
-			setPanelWidth(WARP_PANEL_DEFAULT_WIDTH);
+			resetWidth();
 			return;
 		}
 		if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
 			event.preventDefault();
 			const delta = event.key === "ArrowLeft" ? WARP_KEYBOARD_STEP : -WARP_KEYBOARD_STEP;
-			setPanelWidth((prev) => clampPanelWidth(prev + delta, getContainerWidth()));
+			setPanelWidth(clampPanelWidth(effectiveWidth + delta, containerWidth));
 		}
 	};
 
@@ -89,14 +108,15 @@ export default function WarpDock({ children }: { children: React.ReactNode }) {
 		<div ref={containerRef} className="flex min-h-0 w-full min-w-0 flex-1" data-testid="warp-dock">
 			<div className="flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
 
-			{isOpen && !isMobile && (
+			{docked && (
 				<>
 					<div
 						role="separator"
 						aria-orientation="vertical"
 						aria-label={t("warp.dock.resize")}
 						aria-valuemin={WARP_PANEL_MIN_WIDTH}
-						aria-valuenow={panelWidth}
+						aria-valuemax={clampPanelWidth(Number.MAX_SAFE_INTEGER, containerWidth)}
+						aria-valuenow={effectiveWidth}
 						tabIndex={0}
 						data-dragging={dragging || undefined}
 						data-testid="warp-dock-resize-handle"
@@ -104,7 +124,8 @@ export default function WarpDock({ children }: { children: React.ReactNode }) {
 						onPointerMove={handlePointerMove}
 						onPointerUp={handlePointerEnd}
 						onPointerCancel={handlePointerEnd}
-						onDoubleClick={() => setPanelWidth(WARP_PANEL_DEFAULT_WIDTH)}
+						onLostPointerCapture={handlePointerEnd}
+						onDoubleClick={resetWidth}
 						onKeyDown={handleKeyDown}
 						className="group/resizable-handle relative flex w-px shrink-0 cursor-col-resize touch-none items-center justify-center bg-transparent outline-none after:absolute after:inset-y-0 after:left-1/2 after:w-2 after:-translate-x-1/2 md:-translate-x-1.5"
 					>
@@ -115,7 +136,7 @@ export default function WarpDock({ children }: { children: React.ReactNode }) {
 					<div
 						className="min-h-0 shrink-0 md:pb-3"
 						style={{
-							width: `${panelWidth}px`,
+							width: `${effectiveWidth}px`,
 							minWidth: `${WARP_PANEL_MIN_WIDTH}px`,
 							maxWidth: `min(50%, calc(100% - ${WARP_CONTENT_MIN_WIDTH}px))`,
 						}}

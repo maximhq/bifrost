@@ -4,7 +4,8 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Skeleton } from "@/components/ui/skeleton";
 import type { LogsHistogramResponse, MCPHistogramResponse } from "@/lib/types/logs";
 import { ChevronDown, RotateCcw } from "lucide-react";
-import { lazy, Suspense } from "react";
+import { OptionalChunk } from "@/components/ui/lazyMount";
+import { lazy } from "react";
 
 // Lazy-load the Recharts canvas so logs pages render their first paint without waiting for Recharts.
 const LogsVolumeChartCanvas = lazy(() => import("./logsVolumeChartCanvas"));
@@ -76,7 +77,7 @@ export function LogsVolumeChart({
 				<CollapsibleContent className="data-[state=closed]:animate-collapse-up data-[state=open]:animate-collapse-down overflow-hidden">
 					<div className="mt-2 h-32 select-none">
 						{isOpen && (
-							<Suspense fallback={<Skeleton className="h-full w-full" />}>
+							<OptionalChunk fallback={<Skeleton className="h-full w-full" />}>
 								<LogsVolumeChartCanvas
 									data={data}
 									loading={loading}
@@ -85,7 +86,7 @@ export function LogsVolumeChart({
 									endTime={endTime}
 									period={period}
 								/>
-							</Suspense>
+							</OptionalChunk>
 						)}
 					</div>
 				</CollapsibleContent>
