@@ -1,6 +1,6 @@
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { WarpIcon } from "@/components/ui/icons";
+import { WarpIcon } from "@/components/ui/warpIcon";
 import { ScrollArea } from "@/components/ui/scrollArea";
 import { useWarpAutoScroll } from "@/components/warp/useWarpAutoScroll";
 import { useWarpStream } from "@/components/warp/useWarpStream";
