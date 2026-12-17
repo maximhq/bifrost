@@ -1,4 +1,9 @@
 name: Release Pipeline
+run-name: >-
+  ${{ github.event_name != 'workflow_dispatch' && github.event.head_commit.message
+  || inputs.tests_only && format('[TESTS ONLY] Release Pipeline on {0}', github.ref_name)
+  || inputs.skip_tests && format('[RELEASE, NO TESTS] Release Pipeline on {0}', github.ref_name)
+  || format('[RELEASE] Release Pipeline on {0}', github.ref_name) }}
 
 # Triggers automatically on push to main when any version file changes
 on:
@@ -111,6 +116,7 @@ jobs:
             echo "::notice::tests_only: running release tests with --skip-core-test, nothing will be released"
             echo "tests-only=true" >> $GITHUB_OUTPUT
           else
+            echo "::notice::RELEASE run: this pipeline will publish a release once approved"
             echo "tests-only=false" >> $GITHUB_OUTPUT
           fi
 
