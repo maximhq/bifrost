@@ -2,12 +2,26 @@ import i18n from "@/lib/i18n";
 import type { PricingOverrideMatchType } from "@/lib/types/governance";
 
 // Match Go's strings.TrimSpace: U+0085 is whitespace but U+FEFF is literal.
+const whiteSpace = /\p{White_Space}/u;
+
 export function trimPricingPattern(pattern: string): string {
-	return pattern.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+	let start = 0;
+	let end = pattern.length;
+	while (start < end && whiteSpace.test(pattern[start])) start++;
+	while (end > start && whiteSpace.test(pattern[end - 1])) end--;
+	return pattern.slice(start, end);
+}
+
+export function validatePricingPattern(matchType: PricingOverrideMatchType, rawPattern: string) {
+	const pattern = trimPricingPattern(rawPattern);
+	return { pattern, error: trimmedPatternError(matchType, pattern) };
 }
 
 export function patternError(matchType: PricingOverrideMatchType, pattern: string): string | undefined {
-	const trimmed = trimPricingPattern(pattern);
+	return validatePricingPattern(matchType, pattern).error;
+}
+
+function trimmedPatternError(matchType: PricingOverrideMatchType, trimmed: string): string | undefined {
 	if (!trimmed) return i18n.t("customPricing.patternRequired", { ns: "models" });
 
 	if (matchType === "exact") {

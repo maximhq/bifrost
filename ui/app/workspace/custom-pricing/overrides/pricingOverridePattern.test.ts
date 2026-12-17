@@ -1,6 +1,22 @@
 import { describe, expect, it } from "vitest";
 
-import { patternError } from "./pricingOverridePattern";
+import { patternError, trimPricingPattern } from "./pricingOverridePattern";
+
+describe("trimPricingPattern", () => {
+	it.each([
+		["", ""],
+		["\t\u0085\u3000\n", ""],
+		["\u0085\uFEFFmodel\uFEFF\u3000", "\uFEFFmodel\uFEFF"],
+		["\u00A0*sonnet*\u2029", "*sonnet*"],
+	])("trims only boundary whitespace in %j", (input, expected) => {
+		expect(trimPricingPattern(input)).toBe(expected);
+	});
+
+	it("preserves long runs of interior whitespace", () => {
+		const model = `model${" ".repeat(16_000)}name`;
+		expect(trimPricingPattern(`\u0085${model}\u3000`)).toBe(model);
+	});
+});
 
 describe("patternError", () => {
 	it.each([
