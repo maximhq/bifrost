@@ -1,13 +1,15 @@
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { useToast } from "@/hooks/use-toast";
 import { getErrorMessage, useInstallBuiltinEvaluatorMutation } from "@/lib/store";
 import type { CatalogEntry, Criterion, EvalKey } from "@/lib/types/evals";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { EvalModelFields } from "./evalModelFields";
+import { EvaluatorTypeBadge } from "./evaluatorTypeBadge";
 import { catalogModelNeed } from "./evaluatorUtils";
 import { EntryCriterionField } from "./passCriteriaFields";
 
@@ -70,67 +72,81 @@ export function InstallBuiltinSheet({ entry, evalKeys, evalKeysKnown, onClose, o
 
 	return (
 		<Sheet open onOpenChange={(open) => !open && !isLoading && onClose()}>
-			<SheetContent className="flex w-full flex-col gap-0 overflow-y-auto p-8 sm:max-w-xl" data-testid="evaluator-install-sheet">
-				<SheetHeader className="flex-col items-start gap-1">
+			<SheetContent className="p-0 pt-4 sm:max-w-xl" data-testid="evaluator-install-sheet">
+				<SheetHeader className="flex flex-col items-start px-0 py-4" headerClassName="mb-0 sticky -top-4 bg-card z-10 px-4 md:px-8">
 					<SheetTitle>{t("evals.catalog.addTitle", { name: entry.name })}</SheetTitle>
-					<SheetDescription>
-						{t(need === "none" ? "evals.catalog.addDescriptionMetric" : "evals.catalog.addDescriptionModel")}
-					</SheetDescription>
+					<SheetDescription>{entry.description}</SheetDescription>
 				</SheetHeader>
-				<form onSubmit={(e) => void handleSubmit(e)} className="flex grow flex-col gap-5">
-					<div className="flex flex-col gap-1.5">
-						<Label htmlFor="evaluator-install-name">{t("evals.fields.name")}</Label>
-						<Input
-							id="evaluator-install-name"
-							value={name}
-							onChange={(e) => setName(e.target.value)}
-							maxLength={255}
-							data-testid="evaluator-install-name-input"
-						/>
-					</div>
+				<form onSubmit={(e) => void handleSubmit(e)} className="flex grow flex-col">
+					<div className="flex flex-1 flex-col gap-5 px-4 py-4 md:px-8">
+						<div className="rounded-sm border" data-testid="evaluator-install-summary">
+							<div className="flex flex-col gap-1 p-3">
+								<div className="flex flex-wrap items-center gap-2 text-sm">
+									<EvaluatorTypeBadge type={entry.type} />
+									<span>{t("evals.catalog.scoreRange", { scale: entry.scale })}</span>
+								</div>
+								<p className="text-muted-foreground text-xs">
+									{t(need === "none" ? "evals.catalog.addDescriptionMetric" : "evals.catalog.addDescriptionModel")}
+								</p>
+							</div>
+							<div className="bg-muted/40 flex flex-col gap-2 border-t p-3">
+								<span className="text-xs font-medium">{t("evals.catalog.whatItReads")}</span>
+								<div className="flex flex-wrap gap-1.5" data-testid="evaluator-install-variables">
+									{entry.variables.map((variable) => (
+										<Badge key={variable} variant="outline" className="bg-card font-mono text-[11px] font-normal">
+											{variable}
+										</Badge>
+									))}
+								</div>
+								{entry.optional_variables && entry.optional_variables.length > 0 && (
+									<p className="text-muted-foreground text-xs">
+										{t("evals.catalog.optionalVariables", { variables: entry.optional_variables.join(", ") })}
+									</p>
+								)}
+							</div>
+						</div>
 
-					{need !== "none" && (
-						<EvalModelFields
-							kind={need}
-							provider={provider}
-							model={model}
-							onChange={(next) => {
-								setProvider(next.provider);
-								setModel(next.model);
-							}}
-							evalKeys={evalKeys}
-							evalKeysKnown={evalKeysKnown}
-							noPortal
-							testIdPrefix="evaluator-install"
-						/>
-					)}
+						<div className="flex flex-col gap-2">
+							<Label htmlFor="evaluator-install-name">{t("evals.fields.name")}</Label>
+							<Input
+								id="evaluator-install-name"
+								value={name}
+								onChange={(e) => setName(e.target.value)}
+								maxLength={255}
+								data-testid="evaluator-install-name-input"
+							/>
+						</div>
 
-					<div className="flex flex-col gap-2">
-						<Label>{t(entry.lower_is_better ? "evals.catalog.passesWhenLower" : "evals.criteria.entryPassesWhen")}</Label>
-						<EntryCriterionField style="number" criterion={criterion} onChange={setCriterion} testIdPrefix="evaluator-install" />
-						<p className="text-muted-foreground text-xs">{t("evals.catalog.scoreRange", { scale: entry.scale })}</p>
-					</div>
-
-					<div className="flex flex-col gap-1.5">
-						<Label>{t("evals.catalog.whatItReads")}</Label>
-						<p className="font-mono text-xs" data-testid="evaluator-install-variables">
-							{entry.variables.join(", ")}
-						</p>
-						{entry.optional_variables && entry.optional_variables.length > 0 && (
-							<p className="text-muted-foreground font-mono text-xs">
-								{t("evals.catalog.optionalVariables", { variables: entry.optional_variables.join(", ") })}
-							</p>
+						{need !== "none" && (
+							<EvalModelFields
+								kind={need}
+								provider={provider}
+								model={model}
+								onChange={(next) => {
+									setProvider(next.provider);
+									setModel(next.model);
+								}}
+								evalKeys={evalKeys}
+								evalKeysKnown={evalKeysKnown}
+								noPortal
+								testIdPrefix="evaluator-install"
+							/>
 						)}
+
+						<div className="flex flex-col gap-2">
+							<Label>{t(entry.lower_is_better ? "evals.catalog.passesWhenLower" : "evals.criteria.entryPassesWhen")}</Label>
+							<EntryCriterionField style="number" criterion={criterion} onChange={setCriterion} testIdPrefix="evaluator-install" />
+						</div>
 					</div>
 
-					<div className="mt-auto flex justify-end gap-2 pt-4">
+					<SheetFooter className="bg-card sticky bottom-0 flex-row justify-end gap-2 border-t px-4 py-4 md:px-8">
 						<Button type="button" variant="outline" onClick={onClose} disabled={isLoading} data-testid="evaluator-install-cancel">
 							{tCommon("cancel")}
 						</Button>
 						<Button type="submit" disabled={!canSubmit} data-testid="evaluator-install-submit">
 							{isLoading ? t("evals.catalog.adding") : t("evals.catalog.addEvaluator")}
 						</Button>
-					</div>
+					</SheetFooter>
 				</form>
 			</SheetContent>
 		</Sheet>

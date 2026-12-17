@@ -1,7 +1,6 @@
 import FullPageLoader from "@/components/fullPageLoader";
 import { LoadErrorView } from "@/components/loadErrorView";
 import PageTitle from "@/components/pageTitle";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useGetEvalKeysQuery, useGetEvaluatorCatalogQuery } from "@/lib/store";
@@ -14,7 +13,6 @@ import { parseAsArrayOf, parseAsString, useQueryStates } from "nuqs";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { type CatalogFacetFilters, CatalogFilterSidebar } from "../views/catalogFilterSidebar";
-import { EvaluatorTypeBadge } from "../views/evaluatorTypeBadge";
 import { catalogModelNeed, filterCatalog, groupByCategory } from "../views/evaluatorUtils";
 import { InstallBuiltinSheet } from "../views/installBuiltinSheet";
 import { PassCriterionText } from "../views/passCriterionText";
@@ -133,37 +131,40 @@ function CatalogCard({ entry, canCreate, onAdd }: { entry: CatalogEntry; canCrea
 	const need = catalogModelNeed(entry);
 
 	return (
-		<div className="flex flex-col gap-2 rounded-sm border p-3" data-testid={`evaluator-catalog-card-${entry.key}`}>
-			<div className="flex items-start justify-between gap-2">
-				<div className="flex min-w-0 flex-wrap items-center gap-2">
-					<span className="truncate text-sm font-medium">{entry.name}</span>
-					<EvaluatorTypeBadge type={entry.type} />
+		<div className="flex flex-col overflow-hidden rounded-sm border" data-testid={`evaluator-catalog-card-${entry.key}`}>
+			<div className="flex flex-col gap-3 p-4">
+				<div className="flex items-start justify-between gap-3">
+					<div className="min-w-0">
+						<h3 className="truncate text-sm font-semibold">{entry.name}</h3>
+						<p className="text-muted-foreground text-xs">{t(`evals.types.${entry.type}`)}</p>
+					</div>
+					<Button
+						variant="outline"
+						size="sm"
+						className="h-7 shrink-0"
+						disabled={!canCreate}
+						onClick={onAdd}
+						aria-label={t("evals.catalog.addTitle", { name: entry.name })}
+						data-testid={`evaluator-catalog-add-${entry.key}`}
+					>
+						<Plus className="size-3" />
+						{t("evals.catalog.add")}
+					</Button>
 				</div>
-				<Button
-					variant="outline"
-					size="sm"
-					className="h-7 shrink-0"
-					disabled={!canCreate}
-					onClick={onAdd}
-					aria-label={t("evals.catalog.addTitle", { name: entry.name })}
-					data-testid={`evaluator-catalog-add-${entry.key}`}
-				>
-					<Plus className="size-3" />
-					{t("evals.catalog.add")}
-				</Button>
+				<p className="text-muted-foreground line-clamp-2 text-xs leading-relaxed" title={entry.description}>
+					{entry.description}
+				</p>
 			</div>
-			<p className="text-muted-foreground text-xs leading-relaxed">{entry.description}</p>
-			<p className="font-mono text-xs">{entry.variables.join(" · ")}</p>
-			<div className="mt-auto flex flex-wrap items-center gap-1.5 pt-1">
-				<Badge variant="secondary" className="font-normal">
-					{entry.lower_is_better ? t("evals.catalog.lowerIsBetter") : t("evals.catalog.scoreRange", { scale: entry.scale })}
-				</Badge>
+			<div className="bg-muted/40 text-muted-foreground mt-auto flex flex-wrap items-center gap-x-2 gap-y-1 border-t px-4 py-2 text-xs">
+				<span>{entry.lower_is_better ? t("evals.catalog.lowerIsBetter") : t("evals.catalog.scoreRange", { scale: entry.scale })}</span>
 				{need === "none" && (
-					<Badge variant="secondary" className="font-normal">
-						{t("evals.modelNeeds.none")}
-					</Badge>
+					<>
+						<span aria-hidden>·</span>
+						<span>{t("evals.modelNeeds.none")}</span>
+					</>
 				)}
-				<span className="text-muted-foreground text-xs">
+				<span aria-hidden>·</span>
+				<span>
 					{t("evals.catalog.passesAt")} <PassCriterionText criterion={entry.pass_criteria.entry_level} />
 				</span>
 			</div>

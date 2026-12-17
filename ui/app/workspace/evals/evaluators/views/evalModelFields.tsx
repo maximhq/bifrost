@@ -1,6 +1,8 @@
+import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { ModelSelector } from "@/components/ui/modelSelector";
 import { ProviderSelector } from "@/components/ui/providerSelector";
+import { useGetEvalKeysQuery } from "@/lib/store";
 import type { EvalKey } from "@/lib/types/evals";
 import { Link } from "@tanstack/react-router";
 import { KeyRound, TriangleAlert } from "lucide-react";
@@ -38,7 +40,13 @@ export function EvalModelFields({
 	testIdPrefix,
 }: EvalModelFieldsProps) {
 	const { t } = useTranslation("config");
+	const { t: tCommon } = useTranslation("common");
+	// The same request the callers read the keys from: a failure that left no keys is shown here,
+	// with a retry, instead of a model picker that is only disabled.
+	const { isError: evalKeysFailed, refetch: refetchEvalKeys } = useGetEvalKeysQuery(undefined);
 	const key = evalKeyFor(evalKeys, provider);
+	// Evaluations run only on eval keys, so the model list is what those keys serve.
+	const providerKeyIds = evalKeys.filter((evalKey) => evalKey.provider === provider).map((evalKey) => evalKey.key_id);
 	const providerLabelId = `${testIdPrefix}-provider-label`;
 	const modelLabelId = `${testIdPrefix}-model-label`;
 
@@ -61,9 +69,12 @@ export function EvalModelFields({
 					<Label id={modelLabelId}>{t(kind === "judge" ? "evals.model.judgeModel" : "evals.model.embeddingModel")}</Label>
 					<ModelSelector
 						provider={provider || undefined}
+						keys={providerKeyIds}
 						value={model}
 						onChange={(next) => onChange({ provider, model: next })}
-						disabled={disabled || !provider}
+						// With no eval key for the provider (or none loaded yet) the catalog would not be
+						// limited to eval keys, so there is nothing to pick from.
+						disabled={disabled || !provider || providerKeyIds.length === 0}
 						allowCustomModel
 						ariaLabelledBy={modelLabelId}
 						data-testid={`${testIdPrefix}-model-select`}
@@ -88,7 +99,27 @@ export function EvalModelFields({
 					</Link>
 				</p>
 			)}
-			{!provider && <p className="text-muted-foreground text-xs">{t("evals.model.onlyEvalKeys")}</p>}
+			{evalKeysFailed && !evalKeysKnown && (
+				<p
+					className="text-destructive flex flex-wrap items-center gap-1.5 text-xs"
+					role="alert"
+					data-testid={`${testIdPrefix}-eval-keys-error`}
+				>
+					<TriangleAlert className="size-3 shrink-0" />
+					{t("evals.model.evalKeysFailed")}
+					<Button
+						type="button"
+						variant="outline"
+						size="sm"
+						className="h-6 px-2 text-xs"
+						onClick={() => void refetchEvalKeys()}
+						data-testid={`${testIdPrefix}-eval-keys-retry`}
+					>
+						{tCommon("retry")}
+					</Button>
+				</p>
+			)}
+			{!provider && !(evalKeysFailed && !evalKeysKnown) && <p className="text-muted-foreground text-xs">{t("evals.model.onlyEvalKeys")}</p>}
 		</div>
 	);
 }
