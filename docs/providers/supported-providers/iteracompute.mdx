@@ -1,0 +1,84 @@
+---
+title: "IteraCompute"
+description: "IteraCompute API integration guide - unified OpenAI-compatible gateway for Claude, GPT, Gemini, DeepSeek, Qwen, Kimi, MiniMax, and GLM models"
+icon: "i"
+---
+
+## Overview
+
+[IteraCompute](https://iteracompute.com/) is a unified OpenAI-compatible AI model gateway (`https://api.iteracompute.com`) providing pay-as-you-go access to frontier LLMs under a single API key. Key characteristics:
+
+- **OpenAI Chat Completions & Responses API** — Native `/v1/chat/completions` and `/v1/responses` support with streaming (SSE) and usage reporting
+- **Dynamic model catalog** — Live model discovery via `GET /v1/models` (`Auto`, Claude 5.5 / Fable 5, GPT-6 / 6.1 / 6.2, Gemini 4 / 3.8, DeepSeek V4 / V4.1, Qwen 4 / 3.8 / 3.7, Kimi K3 / K2.x, MiniMax M3, GLM-5.3)
+- **Tool calling & reasoning** — Full function calling, structured outputs, and reasoning effort controls
+
+### Supported Operations
+
+| Operation | Non-Streaming | Streaming | Endpoint |
+|-----------|---------------|-----------|----------|
+| Chat Completions | ✅ | ✅ | `/v1/chat/completions` |
+| Responses API | ✅ | ✅ | `/v1/responses` |
+| List Models | ✅ | - | `/v1/models` |
+| Text Completions | ❌ | ❌ | - |
+| Embeddings | ❌ | - | - |
+| Image Generation | ❌ | ❌ | - |
+| Speech (TTS) | ❌ | ❌ | - |
+| Transcriptions (STT) | ❌ | ❌ | - |
+| Files / Batch | ❌ | ❌ | - |
+
+## Setup & Configuration
+
+<Note>
+**Upgrading from a custom provider named `iteracompute`:** Because `iteracompute` is now a built-in standard provider, existing `config.json` entries that define `"iteracompute"` with `custom_provider_config` will be rejected by custom-provider validation in non-authoritative config mode.
+
+- **Switch to the built-in `iteracompute` provider in place (recommended):**
+  - **Via `config.json`:** Remove `custom_provider_config` from `"iteracompute"` and set `network_config.base_url` to `https://api.iteracompute.com` (or omit `base_url` to use the built-in default). In non-authoritative (`source_of_truth: "split"`) mode with a config database, removing `custom_provider_config` changes the provider config hash and reconciles keys from `config.json`: this replaces database-rotated key values for keys declared in `config.json` with the values in `config.json`, while database-only keys remain stored and active across startups. If keys were rotated via the UI/API, update `config.json` with your current keys first, or use the `PUT /api/providers/iteracompute` path below to preserve stored keys immediately.
+  - **Via `PUT /api/providers/iteracompute`:** Send `"custom_provider_config": null` together with your complete existing `network_config`—preserving settings such as `ca_cert_pem` and `extra_headers` (using the redacted placeholders returned by `GET /api/providers/iteracompute` where applicable), because the handler replaces `network_config` rather than merging it—along with the required `concurrency_and_buffer_size` field (omitting `custom_provider_config` leaves the stored block unchanged, whereas explicit `null` clears it) to convert the stored provider in place while keeping its keys and governance records. Set `network_config.base_url` to `""` to clear any stored custom URL and select the built-in default (`https://api.iteracompute.com`); when dashboard authentication is disabled or unconfigured, changing `network_config.base_url` from a different stored URL (such as one ending in `/v1`) to the explicit `"https://api.iteracompute.com"` returns `403`, so send `""` (or enable dashboard authentication before sending an explicit non-empty `base_url`). When `source_of_truth` is `"config.json"`, you must also update `config.json` (removing `custom_provider_config` and setting `network_config.base_url` to `"https://api.iteracompute.com"` or omitting it, with your current keys); otherwise startup sync overwrites the database change with the custom provider block from `config.json`.
+  - In both paths, do not keep a `/v1` suffix in `network_config.base_url`, because the built-in provider appends `/v1/chat/completions`, `/v1/responses`, and `/v1/models` automatically.
+- **Keep a renamed custom provider or free the `iteracompute` name:** In non-authoritative mode with a config database, renaming the `config.json` entry (for example, to `iteracompute-custom`) leaves the previously stored `iteracompute` provider in the database:
+  - To keep using the renamed custom provider, give each key a new `name` (and a new `id` if one is set) or recreate the key under the renamed provider so keys do not remain attached to the old `iteracompute` row (which otherwise causes `no keys found for provider`).
+  - To create the built-in provider under the `iteracompute` name instead of converting it in place (avoiding `Provider iteracompute already exists` from `POST /api/providers`), first remove the old stored provider via `DELETE /api/providers/iteracompute` (or from the Bifrost UI). Deleting the provider also removes its dependent configuration—its keys, model configs, and virtual-key provider configs referencing `iteracompute`—so recreate any needed keys and dependent configs after adding the built-in provider.
+</Note>
+
+<Tabs>
+<Tab title="config.json">
+
+```json
+{
+  "providers": {
+    "iteracompute": {
+      "keys": [
+        {
+          "name": "iteracompute-key-1",
+          "value": "env.ITERACOMPUTE_API_KEY",
+          "models": ["*"],
+          "weight": 1.0
+        }
+      ]
+    }
+  }
+}
+```
+
+</Tab>
+<Tab title="Go SDK">
+
+```go
+case schemas.IteraCompute:
+    return []schemas.Key{
+        {
+            Value:  *schemas.NewSecretVar("env.ITERACOMPUTE_API_KEY"),
+            Models: []string{"*"},
+            Weight: 1.0,
+        },
+    }, nil
+```
+
+</Tab>
+</Tabs>
+
+## References
+
+- [IteraCompute Models & Pricing](https://iteracompute.com/models/)
+- [IteraCompute Pricing Overview](https://iteracompute.com/pricing/)
+- Live catalog: `https://api.iteracompute.com/v1/models`

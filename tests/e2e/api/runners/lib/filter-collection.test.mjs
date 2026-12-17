@@ -45,12 +45,15 @@ const scratch = mkdtempSync(join(tmpdir(), "filter-collection-"));
 const partitions = {};
 let machgenRows;
 let coreweaveRows;
+let iteracomputeRows;
 try {
   const augmented = join(scratch, "augmented.json");
   execFileSync("node", [AUGMENT, "--source", SOURCE, "--out", augmented], { stdio: "pipe" });
-  machgenRows = rowNames(JSON.parse(readFileSync(augmented, "utf8"))).filter((n) => n.includes("MachGen Provider Coverage"));
-  coreweaveRows = rowNames(JSON.parse(readFileSync(augmented, "utf8"))).filter((n) => n.includes("CoreWeave Forge provider"));
-  for (const provider of ["machgen", "minimax", "replicate", "runware", "gemini", "openai", "coreweave_forge"]) {
+  const allRows = rowNames(JSON.parse(readFileSync(augmented, "utf8")));
+  machgenRows = allRows.filter((n) => n.includes("MachGen Provider Coverage"));
+  coreweaveRows = allRows.filter((n) => n.includes("CoreWeave Forge provider"));
+  iteracomputeRows = allRows.filter((n) => n.includes("IteraCompute provider"));
+  for (const provider of ["machgen", "iteracompute", "minimax", "replicate", "runware", "gemini", "openai", "anthropic", "coreweave_forge"]) {
     const out = join(scratch, `${provider}.json`);
     execFileSync("node", [FILTER, "--source", augmented, "--out", out, "--provider", provider], { stdio: "pipe" });
     partitions[provider] = rowNames(JSON.parse(readFileSync(out, "utf8")));
@@ -90,6 +93,55 @@ test("the coreweave_forge partition selects every CoreWeave Forge row", () => {
 test("CoreWeave Forge rows stay out of the openai partition their model ids name", () => {
   const leaked = coreweaveRows.filter((n) => partitions.openai.includes(n));
   assert.deepEqual(leaked, [], "CoreWeave Forge rows claimed by the openai partition");
+});
+
+test("the harness has IteraCompute rows to route", () => {
+  assert.ok(iteracomputeRows.length > 0, "no rows found in the IteraCompute provider folder");
+});
+
+test("the iteracompute partition selects every IteraCompute row", () => {
+  const missing = iteracomputeRows.filter((n) => !partitions.iteracompute.includes(n));
+  assert.deepEqual(missing, [], "IteraCompute rows dropped from the iteracompute partition");
+});
+
+test("IteraCompute rows stay out of other provider partitions", () => {
+  for (const provider of ["openai", "anthropic", "gemini"]) {
+    const leaked = iteracomputeRows.filter((n) => partitions[provider].includes(n));
+    assert.deepEqual(leaked, [], `IteraCompute rows claimed by the ${provider} partition`);
+  }
+});
+
+test("OpenAI prompt prose mentioning iteracompute stays in the openai partition", () => {
+  const scratchProse = mkdtempSync(join(tmpdir(), "filter-collection-iteracompute-prose-"));
+  try {
+    const raw = JSON.parse(readFileSync(SOURCE, "utf8"));
+    raw.item = [
+      {
+        name: "openai chat with unrelated prompt prose",
+        request: {
+          method: "POST",
+          url: { raw: "{{base_url}}/v1/chat/completions" },
+          body: {
+            mode: "raw",
+            raw: JSON.stringify({
+              model: "openai/gpt-4o-mini",
+              messages: [{ role: "user", content: "Compare OpenAI with iteracompute routing." }],
+            }),
+          },
+        },
+      },
+    ];
+    const srcPath = join(scratchProse, "source.json");
+    const openaiOut = join(scratchProse, "openai.json");
+    const iteraOut = join(scratchProse, "iteracompute.json");
+    writeFileSync(srcPath, JSON.stringify(raw));
+    execFileSync("node", [FILTER, "--source", srcPath, "--out", openaiOut, "--provider", "openai"], { stdio: "pipe" });
+    execFileSync("node", [FILTER, "--source", srcPath, "--out", iteraOut, "--provider", "iteracompute"], { stdio: "pipe" });
+    assert.deepEqual(rowNames(JSON.parse(readFileSync(openaiOut, "utf8"))), [" / openai chat with unrelated prompt prose"]);
+    assert.deepEqual(rowNames(JSON.parse(readFileSync(iteraOut, "utf8"))), []);
+  } finally {
+    rmSync(scratchProse, { recursive: true, force: true });
+  }
 });
 
 // A Files API call on the OpenAI-compatible route names its real provider in a "provider" form

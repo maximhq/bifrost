@@ -78,6 +78,7 @@ export const ModelPlaceholders = {
 	typesafe: "e.g. jev-1.13.0, jev-latest, jev-preview",
 	soniox: "e.g. stt-async-v6, stt-rt-v6, tts-rt-v2",
 	coreweave_forge: "e.g. meta-llama/Llama-3.3-70B-Instruct",
+	iteracompute: "e.g. Auto, anthropic/claude-sonnet-5-5, openai/gpt-6.2-sol",
 };
 
 export const isKeyRequiredByProvider: Record<ProviderName, boolean> = {
@@ -123,6 +124,7 @@ export const isKeyRequiredByProvider: Record<ProviderName, boolean> = {
 	typesafe: true,
 	soniox: true,
 	coreweave_forge: true,
+	iteracompute: true,
 };
 
 export const DefaultNetworkConfig = {

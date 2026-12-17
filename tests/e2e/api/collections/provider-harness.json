@@ -380278,6 +380278,285 @@
           }
         }
       ]
+    },
+    {
+      "name": "454. IteraCompute provider (iteracompute provider)",
+      "description": "IteraCompute is reached through its OpenAI-compatible API for chat completions, Responses, and model listing. These cases pin unary and streaming chat completions, unary and streaming Responses, and /v1/models listing for the iteracompute provider.",
+      "item": [
+        {
+          "name": "/v1/models - lists available models - iteracompute",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('models listed for iteracompute', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.data, 'missing data array: ' + pm.response.text()).to.be.an('array').that.is.not.empty;",
+                  "  var ic = j.data.filter(function (m) { return typeof m.id === 'string' && m.id.indexOf('iteracompute/') === 0; });",
+                  "  pm.expect(ic, 'no iteracompute models found: ' + pm.response.text()).to.not.be.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/v1/models?provider=iteracompute",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "iteracompute"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "/v1/chat/completions - answer through the IteraCompute chat API - iteracompute/Auto",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('answer served by iteracompute with usage', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.choices[0].message.content, 'empty content: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.extra_fields.provider).to.eql('iteracompute');",
+                  "  pm.expect(j.usage.total_tokens, 'usage missing').to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"iteracompute/Auto\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 17 * 23? Answer with just the number.\"\n    }\n  ],\n  \"max_tokens\": 128\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "/v1/chat/completions stream - SSE chunks end with a finish_reason - iteracompute/Auto",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('chat stream completes with generated text', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var text = pm.response.text() || '';",
+                  "  pm.expect(text, 'no SSE data lines').to.include('data:');",
+                  "  var lines = text.split(/\\r?\\n/);",
+                  "  var generated = '';",
+                  "  var hasFinishReason = false;",
+                  "  lines.forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) return;",
+                  "    var payload = line.slice(5).trim();",
+                  "    if (!payload || payload === '[DONE]') return;",
+                  "    var chunk = JSON.parse(payload);",
+                  "    var choices = Array.isArray(chunk.choices) ? chunk.choices : [];",
+                  "    choices.forEach(function (c) {",
+                  "      if (c && (c.finish_reason === 'stop' || c.finish_reason === 'length')) {",
+                  "        hasFinishReason = true;",
+                  "      }",
+                  "      var delta = c && c.delta;",
+                  "      if (delta && typeof delta.content === 'string') {",
+                  "        generated += delta.content;",
+                  "      }",
+                  "    });",
+                  "  });",
+                  "  pm.expect(hasFinishReason, 'no finish_reason in stream').to.eql(true);",
+                  "  pm.expect(generated.trim(), 'empty generated text in chat stream').to.not.be.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"iteracompute/Auto\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in one short sentence.\"\n    }\n  ],\n  \"max_tokens\": 32,\n  \"stream\": true,\n  \"stream_options\": {\n    \"include_usage\": true\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "/v1/responses - answer through the IteraCompute responses API - iteracompute/Auto",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('responses served by iteracompute with generated text and usage', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.output, 'missing output: ' + pm.response.text()).to.be.an('array').that.is.not.empty;",
+                  "  var generated = '';",
+                  "  j.output.forEach(function (item) {",
+                  "    if (!item || item.type !== 'message' || !Array.isArray(item.content)) return;",
+                  "    item.content.forEach(function (part) {",
+                  "      if (part && typeof part.text === 'string') {",
+                  "        generated += part.text;",
+                  "      }",
+                  "    });",
+                  "  });",
+                  "  pm.expect(generated.trim(), 'empty generated text in responses output: ' + pm.response.text()).to.not.be.empty;",
+                  "  pm.expect(j.extra_fields.provider).to.eql('iteracompute');",
+                  "  pm.expect(j.usage.total_tokens, 'usage missing').to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"iteracompute/Auto\",\n  \"input\": \"Reply with the single word: ok\",\n  \"max_output_tokens\": 32\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "/v1/responses stream - SSE events end with response.completed - iteracompute/Auto",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('responses stream completes with generated text', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var text = pm.response.text() || '';",
+                  "  pm.expect(text, 'expected SSE frames').to.include('data:');",
+                  "  var lines = text.split(/\\r?\\n/);",
+                  "  var completed = false;",
+                  "  var generated = '';",
+                  "  lines.forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) return;",
+                  "    var payload = line.slice(5).trim();",
+                  "    if (!payload || payload === '[DONE]') return;",
+                  "    var ev = JSON.parse(payload);",
+                  "    if (ev.type === 'response.output_text.delta' && typeof ev.delta === 'string') {",
+                  "      generated += ev.delta;",
+                  "    } else if (ev.type === 'response.output_text.done' && typeof ev.text === 'string' && !generated) {",
+                  "      generated += ev.text;",
+                  "    } else if (ev.type === 'response.completed') {",
+                  "      completed = true;",
+                  "      var out = ev.response && Array.isArray(ev.response.output) ? ev.response.output : [];",
+                  "      if (!generated) {",
+                  "        out.forEach(function (item) {",
+                  "          if (!item || item.type !== 'message' || !Array.isArray(item.content)) return;",
+                  "          item.content.forEach(function (part) {",
+                  "            if (part && typeof part.text === 'string') generated += part.text;",
+                  "          });",
+                  "        });",
+                  "      }",
+                  "    }",
+                  "  });",
+                  "  pm.expect(completed, 'expected response.completed event').to.eql(true);",
+                  "  pm.expect(generated.trim(), 'empty generated text in responses stream').to.not.be.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"iteracompute/Auto\",\n  \"input\": \"Say hello in one short sentence.\",\n  \"max_output_tokens\": 32,\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }
