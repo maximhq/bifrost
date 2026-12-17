@@ -83,6 +83,10 @@ const (
 	DefaultWriterMaxBatchBytes            = 300 * 1024 * 1024
 	DefaultWriterQueueCapacity            = 10000
 	DefaultWriterDeferredUsageConcurrency = 5
+	// DefaultWriterQueueMaxBytes is the default limit on the charged bytes the
+	// logging writer owns: about half of it is payload, the rest the serialized
+	// copy kept next to it while a row is written.
+	DefaultWriterQueueMaxBytes int64 = 256 << 20
 )
 
 // WriterConfig controls the async logging plugin writer queue and batch flush behavior.
@@ -92,6 +96,7 @@ type WriterConfig struct {
 	MaxBatchBytes            int    `json:"max_batch_bytes,omitempty"`
 	WriteQueueCapacity       int    `json:"write_queue_capacity,omitempty"`
 	DeferredUsageConcurrency int    `json:"deferred_usage_concurrency,omitempty"`
+	WriteQueueMaxBytes       int64  `json:"write_queue_max_bytes,omitempty"` // limit on the charged bytes the writer owns
 }
 
 // WithDefaults returns a copy of WriterConfig with zero-value fields filled.
@@ -114,6 +119,9 @@ func (c *WriterConfig) WithDefaults() WriterConfig {
 	}
 	if out.DeferredUsageConcurrency == 0 {
 		out.DeferredUsageConcurrency = DefaultWriterDeferredUsageConcurrency
+	}
+	if out.WriteQueueMaxBytes == 0 {
+		out.WriteQueueMaxBytes = DefaultWriterQueueMaxBytes
 	}
 	return out
 }

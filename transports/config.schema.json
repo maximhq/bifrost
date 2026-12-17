@@ -3939,7 +3939,7 @@
             },
             "max_batch_bytes": {
               "type": "integer",
-              "description": "Approximate byte-size ceiling for a batch before flushing (default: 314572800)",
+              "description": "Ceiling on the charged bytes of one batch before flushing (default: 314572800). Batches close at the smaller of this and a quarter of write_queue_max_bytes.",
               "minimum": 1,
               "default": 314572800
             },
@@ -3954,6 +3954,13 @@
               "description": "Maximum concurrent deferred usage database updates (default: 5)",
               "minimum": 1,
               "default": 5
+            },
+            "write_queue_max_bytes": {
+              "type": "integer",
+              "description": "Limit on the charged bytes of the log rows the writer holds on this node, queued, parked for guardrail verdicts or being written (default: 268435456, 256 MiB). A row is charged about twice its payload, so the default holds about 128 MiB of payload. Once the limit is reached new rows are refused and counted until the writer catches up.",
+              "minimum": 1048576,
+              "maximum": 68719476736,
+              "default": 268435456
             }
           },
           "additionalProperties": false

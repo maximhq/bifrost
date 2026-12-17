@@ -582,6 +582,11 @@ const (
 	// concurrency ceiling equal to the parked-watcher cap it feeds.
 	maxWriterQueueCapacity            = 1000000
 	maxWriterDeferredUsageConcurrency = 2048
+	// minWriterQueueMaxBytes and maxWriterQueueMaxBytes bound write_queue_max_bytes,
+	// the limit on the charged bytes the writer owns: below 1 MiB a single
+	// ordinary row would not fit, and 64 GiB is far above any pod.
+	minWriterQueueMaxBytes int64 = 1 << 20
+	maxWriterQueueMaxBytes int64 = 64 << 30
 	// deferredUsageRetries / deferredUsageBackoff control how long we wait for the
 	// batch writer to land the row before giving up. Backoff doubles per attempt:
 	// 250ms, 500ms, 1s.
@@ -1369,6 +1374,9 @@ func validateWriterConfig(config logstore.WriterConfig) error {
 	if config.DeferredUsageConcurrency > maxWriterDeferredUsageConcurrency {
 		return fmt.Errorf("writer deferred_usage_concurrency must be at most %d, got %d", maxWriterDeferredUsageConcurrency, config.DeferredUsageConcurrency)
 	}
+	if config.WriteQueueMaxBytes < minWriterQueueMaxBytes || config.WriteQueueMaxBytes > maxWriterQueueMaxBytes {
+		return fmt.Errorf("writer write_queue_max_bytes must be between %d and %d, got %d", minWriterQueueMaxBytes, maxWriterQueueMaxBytes, config.WriteQueueMaxBytes)
+	}
 	return nil
 }
 
@@ -1431,6 +1439,9 @@ type LoggerPlugin struct {
 	sealed                    atomic.Bool                    // Set by Cleanup after its drain (sealAndSweep): every offer to the write queue is refused
 	admitting                 atomic.Int64                   // offers to the write queue between their sealed check and their return (admit)
 	chargedBytes              atomic.Int64                   // Charged bytes of every entry the writer owns: queued, parked or in a batch (see admit)
+	writerWake                chan struct{}                  // Coalesced wake: a capacity refusal asks the writer to flush what it holds
+	wakeRequested             atomic.Bool                    // A wake is waiting for the writer (see wake)
+	admissionStats            admissionStats                 // Refusal, age and callback counters reported by writerCounters
 	deferredUsageSem          chan struct{}                  // Limits concurrent deferred usage DB updates
 	deferredUsageWatchSem     chan struct{}                  // Caps goroutines parked on a deferred-usage channel (see scheduleDeferredUsageUpdate)
 	heldGuardrailRows         sync.Map                       // Maps park key (holdRow) -> *writeQueueEntry held until its output-monitor guardrail result or safeguard verdicts land
@@ -1479,12 +1490,14 @@ func Init(ctx context.Context, config *Config, logger schemas.Logger, logsStore 
 	if err := validateWriterConfig(writerConfig); err != nil {
 		return nil, err
 	}
-	logger.Info("initializing logging writer settings: max_batch_size=%d batch_interval=%s max_batch_bytes=%d write_queue_capacity=%d deferred_usage_concurrency=%d",
+	logger.Info("initializing logging writer settings: max_batch_size=%d batch_interval=%s max_batch_bytes=%d write_queue_capacity=%d deferred_usage_concurrency=%d write_queue_max_bytes=%d (about %d bytes of row payload)",
 		writerConfig.MaxBatchSize,
 		writerConfig.BatchInterval,
 		writerConfig.MaxBatchBytes,
 		writerConfig.WriteQueueCapacity,
 		writerConfig.DeferredUsageConcurrency,
+		writerConfig.WriteQueueMaxBytes,
+		writerConfig.WriteQueueMaxBytes/2,
 	)
 
 	batchCtx, batchCancel := context.WithCancel(ctx)
@@ -1501,6 +1514,7 @@ func Init(ctx context.Context, config *Config, logger schemas.Logger, logsStore 
 		logger:                logger,
 		writerConfig:          writerConfig,
 		writeQueue:            make(chan *writeQueueEntry, writerConfig.WriteQueueCapacity),
+		writerWake:            make(chan struct{}, 1),
 		deferredUsageSem:      make(chan struct{}, writerConfig.DeferredUsageConcurrency),
 		deferredUsageWatchSem: make(chan struct{}, maxDeferredUsageWatchers),
 		batchCtx:              batchCtx,
@@ -3119,11 +3133,16 @@ func (p *LoggerPlugin) drainPending() {
 			p.dropEntries(batch)
 			return
 		}
-		chunkSize := p.writerConfig.MaxBatchSize
-		if chunkSize > len(batch) {
-			chunkSize = len(batch)
+		// A chunk ends at max_batch_size entries or the batch byte target.
+		chunkSize, chunkBytes, target := 0, 0, p.batchByteTarget()
+		for chunkSize < len(batch) && chunkSize < p.writerConfig.MaxBatchSize && (chunkSize == 0 || chunkBytes < target) {
+			chunkBytes += estimateWriteQueueEntrySize(batch[chunkSize])
+			chunkSize++
 		}
 		left := p.safeProcessBatch(drainCtx, batch[:chunkSize])
+		// Clear the processed references so the written rows can be collected
+		// while the drain goes on.
+		clear(batch[:chunkSize])
 		batch = batch[chunkSize:]
 		// Rows a late verdict released go to the queue, corrections the chunk
 		// sent back to drainRequeued: take both behind the older work.

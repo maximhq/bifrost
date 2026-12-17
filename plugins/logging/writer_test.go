@@ -1411,6 +1411,146 @@ func TestEvictionGivesUpAfterRepeatedQueueFailures(t *testing.T) {
 	}
 }
 
+// defaultsLLMRow returns an LLM row with the payloads a typical request logs:
+// input history, output, parameters, tools, metadata and the raw bodies.
+func defaultsLLMRow(id string, at time.Time) *logstore.Log {
+	text := strings.Repeat("x", 4<<10)
+	temperature := 0.2
+	description := "looks up the weather"
+	return &logstore.Log{
+		ID:        id,
+		Timestamp: at,
+		CreatedAt: at,
+		Provider:  "test-provider",
+		Model:     "test-model",
+		Status:    "success",
+		Object:    "chat.completion",
+		InputHistoryParsed: []schemas.ChatMessage{
+			{Role: schemas.ChatMessageRoleSystem, Content: &schemas.ChatMessageContent{ContentStr: &text}},
+			{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &text}},
+		},
+		OutputMessageParsed: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &text}},
+		ParamsParsed:        &schemas.ChatParameters{Temperature: &temperature},
+		ToolsParsed:         []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "weather", Description: &description}}},
+		MetadataParsed:      map[string]interface{}{"team": "search", "attempt": float64(1)},
+		RawRequest:          `{"model":"test-model","messages":[]}`,
+		RawResponse:         `{"id":"resp-1","choices":[]}`,
+	}
+}
+
+// defaultsMCPRow returns an MCP row with serialized arguments and result.
+func defaultsMCPRow(id string, at time.Time) *logstore.MCPToolLog {
+	return &logstore.MCPToolLog{
+		ID:        id,
+		RequestID: "req-" + id,
+		Timestamp: at,
+		CreatedAt: at,
+		ToolName:  "weather",
+		Status:    "success",
+		Arguments: `{"city":"Paris"}`,
+		Result:    `{"forecast":"` + strings.Repeat("y", 4<<10) + `"}`,
+	}
+}
+
+// rowComparingStore checks each row the writer hands to the store against the
+// row its test enqueued, before the store's own hooks can change it.
+type rowComparingStore struct {
+	logstore.LogStore
+	mu      sync.Mutex
+	llm     func(id string) *logstore.Log
+	mcp     func(id string) *logstore.MCPToolLog
+	written map[string]bool // ID to whether every submission of the row arrived equal to what was enqueued
+	calls   map[string]int  // ID to how many times the row was submitted
+}
+
+// record notes one submission of id and whether it was equal.
+func (s *rowComparingStore) record(id string, equal bool) {
+	if s.calls == nil {
+		s.calls = map[string]int{}
+	}
+	if prev, seen := s.written[id]; seen {
+		equal = equal && prev
+	}
+	s.written[id] = equal
+	s.calls[id]++
+}
+
+// BatchCreateIfNotExists records whether each LLM row equals its enqueued row.
+func (s *rowComparingStore) BatchCreateIfNotExists(ctx context.Context, entries []*logstore.Log) error {
+	s.mu.Lock()
+	for _, entry := range entries {
+		s.record(entry.ID, reflect.DeepEqual(entry, s.llm(entry.ID)))
+	}
+	s.mu.Unlock()
+	return s.LogStore.BatchCreateIfNotExists(ctx, entries)
+}
+
+// BatchCreateMCPToolLogsIfNotExists records whether each MCP row equals its enqueued row.
+func (s *rowComparingStore) BatchCreateMCPToolLogsIfNotExists(ctx context.Context, entries []*logstore.MCPToolLog) error {
+	s.mu.Lock()
+	for _, entry := range entries {
+		s.record(entry.ID, reflect.DeepEqual(entry, s.mcp(entry.ID)))
+	}
+	s.mu.Unlock()
+	return s.LogStore.BatchCreateMCPToolLogsIfNotExists(ctx, entries)
+}
+
+// TestDefaultWriterStoresRowsAsEnqueued guards rows written at the default
+// writer settings: LLM and MCP rows with typical payloads reach the store once,
+// equal to what was enqueued, with nothing stripped or rewritten, and none is
+// counted as dropped.
+func TestDefaultWriterStoresRowsAsEnqueued(t *testing.T) {
+	at := time.Now()
+	store := &rowComparingStore{
+		LogStore: newTestStore(t),
+		llm:      func(id string) *logstore.Log { return defaultsLLMRow(id, at) },
+		mcp:      func(id string) *logstore.MCPToolLog { return defaultsMCPRow(id, at) },
+		written:  map[string]bool{},
+	}
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	ids := []string{"defaults-llm-1", "defaults-llm-2", "defaults-mcp-1", "defaults-mcp-2"}
+	for _, id := range ids[:2] {
+		plugin.enqueueLogEntry(defaultsLLMRow(id, at), nil)
+	}
+	for _, id := range ids[2:] {
+		plugin.enqueueMCPToolLogEntry(defaultsMCPRow(id, at), nil)
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.written) != len(ids) {
+		t.Fatalf("store received %d rows %v, want %d", len(store.written), store.written, len(ids))
+	}
+	for _, id := range ids {
+		if equal, ok := store.written[id]; !ok || !equal || store.calls[id] != 1 {
+			t.Fatalf("row %s: written %v (%d submissions, want 1), equal to the enqueued row %v", id, ok, store.calls[id], equal)
+		}
+	}
+	if dropped := plugin.droppedRequests.Load(); dropped != 0 {
+		t.Fatalf("dropped_requests = %d, want 0", dropped)
+	}
+}
+
+// TestEnqueueLogEntryAllocations bounds the heap allocations of enqueueing a
+// typical row at the default writer settings with the queue far from its
+// limits: the queue entry itself and nothing per payload value.
+func TestEnqueueLogEntryAllocations(t *testing.T) {
+	row := defaultsLLMRow("allocs", time.Now())
+	p := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, writerConfig: (&logstore.WriterConfig{}).WithDefaults(), writeQueue: make(chan *writeQueueEntry, 1)}
+	allocs := testing.AllocsPerRun(100, func() {
+		p.enqueueLogEntry(row, nil)
+		<-p.writeQueue
+	})
+	if allocs > 1 {
+		t.Fatalf("enqueueLogEntry allocates %.0f times per row, want at most 1", allocs)
+	}
+}
+
 // TestEvictionKeepsVirtualKeyHiddenPolicy: with retain_content_in_object_storage
 // on, a virtual key that disables content logging still has its input captured
 // (for hidden storage). Eviction must keep that decision instead of stamping the
@@ -3366,7 +3506,9 @@ func BenchmarkWriteQueueEntryCharge(b *testing.B) {
 // BenchmarkEnqueueLogEntry measures the enqueue step an untraced row takes on
 // the request goroutine: the closed check, the charge and the send, for a
 // typical row (4 messages of 4 KiB plus a 4 KiB answer) and a large one (20
-// messages of 16 KiB). The entry is taken off the queue in the same loop.
+// messages of 16 KiB). The entry is taken off the queue and settled in the
+// same loop, so the charged bytes return to zero and the byte limit never
+// refuses a later iteration.
 func BenchmarkEnqueueLogEntry(b *testing.B) {
 	for name, shape := range map[string]struct{ messages, size int }{
 		"typical 4x4KiB": {4, 4 << 10},
@@ -3386,7 +3528,7 @@ func BenchmarkEnqueueLogEntry(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				p.enqueueLogEntry(row, nil)
-				<-p.writeQueue
+				p.settle(<-p.writeQueue)
 			}
 		})
 		// A queue at its count cap refuses every row: the refusal must not
@@ -3457,7 +3599,7 @@ func writeQueueProducers() []writeQueueProducer {
 			return false, false
 		}},
 		{name: "held row release", counts: true, closing: true, send: func(p *LoggerPlugin) (bool, bool) {
-			p.writeHeldRow(p.parkRow(makeTestLog("producer-held"), nil))
+			p.writeHeldRow(heldRow(p, makeTestLog("producer-held")))
 			return false, false
 		}},
 	}
@@ -3673,13 +3815,13 @@ func TestAdmittedEntriesSettleOnce(t *testing.T) {
 	t.Run("seal sweeps and refuses", func(t *testing.T) {
 		p := newPlugin(newTestStore(t))
 		p.enqueueLogEntry(makeTestLog("settle-late-queued"), nil)
-		p.heldGuardrailRows.Store("settle-late-held", p.parkRow(makeTestLog("settle-late-held"), nil))
+		p.heldGuardrailRows.Store("settle-late-held", heldRow(p, makeTestLog("settle-late-held")))
 		p.closed.Store(true)
 		p.sealAndSweep()
 		if got := p.droppedRequests.Load(); got != 2 || p.chargedBytes.Load() != 0 {
 			t.Fatalf("dropped %d, charged %d; want the 2 late entries dropped and nothing charged", got, p.chargedBytes.Load())
 		}
-		p.writeHeldRow(p.parkRow(makeTestLog("settle-after-seal"), nil))
+		p.writeHeldRow(heldRow(p, makeTestLog("settle-after-seal")))
 		if len(p.writeQueue) != 0 || p.chargedBytes.Load() != 0 {
 			t.Fatalf("a held row after sealing must be refused and settled, queued %d charged %d", len(p.writeQueue), p.chargedBytes.Load())
 		}
@@ -3774,7 +3916,8 @@ func TestRowParkedAfterTheFinalSweepIsSettled(t *testing.T) {
 		p := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 4)}
 		p.closed.Store(true)
 		p.sealAndSweep()
-		p.holdForDeferredGuardrail(schemas.NewDeferredGuardrailResult(), p.parkRow(makeTestLog("park-after-sweep"), nil))
+		row, _ := p.parkRow(makeTestLog("park-after-sweep"), nil)
+		p.holdForDeferredGuardrail(schemas.NewDeferredGuardrailResult(), row)
 		if p.chargedBytes.Load() != 0 || p.droppedRequests.Load() != 1 {
 			t.Fatalf("charged %d, dropped %d; want the late park settled and counted once", p.chargedBytes.Load(), p.droppedRequests.Load())
 		}
@@ -3800,6 +3943,12 @@ func TestRowParkedAfterTheFinalSweepIsSettled(t *testing.T) {
 			t.Fatalf("charged %d, dropped %d; want the re-parked row settled and counted once", p.chargedBytes.Load(), p.droppedRequests.Load())
 		}
 	})
+}
+
+// heldRow parks row as a guardrail or safeguard hold would, without a callback.
+func heldRow(p *LoggerPlugin, row *logstore.Log) *writeQueueEntry {
+	entry, _ := p.parkRow(row, nil)
+	return entry
 }
 
 // panickingMCPInsertStore writes LLM rows and panics on any MCP insert.
@@ -4311,5 +4460,394 @@ func TestWriteQueueEntryChargeStopsAtTheCeiling(t *testing.T) {
 	}
 	if elapsed := time.Since(started); elapsed > time.Second {
 		t.Fatalf("stopping at the ceiling took %s", elapsed)
+	}
+}
+
+// limitedPlugin returns a plugin without a running writer whose write queue
+// holds capacity entries and whose writer owns at most limit charged bytes.
+func limitedPlugin(t *testing.T, store logstore.LogStore, limit int64, capacity int) *LoggerPlugin {
+	t.Helper()
+	cfg := (&logstore.WriterConfig{WriteQueueMaxBytes: limit}).WithDefaults()
+	return &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, store: store, live: livestoretest.Loaded(t), writerConfig: cfg, writeQueue: make(chan *writeQueueEntry, capacity)}
+}
+
+// rowCharging returns an LLM row whose charge is about 2*payload and that
+// charge.
+func rowCharging(t *testing.T, id string, payload int) (*logstore.Log, int64) {
+	t.Helper()
+	row := makeTestLog(id)
+	row.InputHistory = bigText(payload)
+	charge, sizable := chargeWriteQueueEntry(&writeQueueEntry{log: row})
+	if !sizable {
+		t.Fatalf("row %s must be sizable", id)
+	}
+	return row, int64(charge)
+}
+
+// drainAndWrite takes every queued entry and writes it through processBatch.
+func drainAndWrite(p *LoggerPlugin) {
+	var batch []*writeQueueEntry
+	for len(p.writeQueue) > 0 {
+		batch = append(batch, <-p.writeQueue)
+	}
+	p.safeProcessBatch(context.Background(), batch)
+}
+
+// TestAdmissionRefusesAtCapacityOnce: a row that does not fit under the limit
+// is refused, counted once as a capacity refusal with its bytes and once in
+// dropped_requests, and the rows already accepted stay queued.
+func TestAdmissionRefusesAtCapacityOnce(t *testing.T) {
+	first, charge := rowCharging(t, "cap-1", 300<<10)
+	p := limitedPlugin(t, newTestStore(t), charge+charge/2, 16)
+	p.enqueueLogEntry(first, nil)
+	second, _ := rowCharging(t, "cap-2", 300<<10)
+	p.enqueueLogEntry(second, nil)
+	c := p.writerCounters()
+	if len(p.writeQueue) != 1 || c.RefusedCapacity != 1 || c.RefusedCapacityBytes != charge || p.droppedRequests.Load() != 1 {
+		t.Fatalf("queued %d, counters %+v, dropped %d; want 1 queued, one capacity refusal of %d bytes, 1 dropped", len(p.writeQueue), c, p.droppedRequests.Load(), charge)
+	}
+	if c.ChargedBytes != charge {
+		t.Fatalf("charged bytes = %d, want the accepted row's %d", c.ChargedBytes, charge)
+	}
+	if !p.wakePending() {
+		t.Fatal("a capacity refusal must wake the writer so it flushes what it holds")
+	}
+}
+
+// TestAdmissionRefusesOversizeWithoutWake: a row larger than the limit itself
+// is refused and counted as oversize, and the healthy writer is not woken.
+func TestAdmissionRefusesOversizeWithoutWake(t *testing.T) {
+	row, charge := rowCharging(t, "oversize", 1<<20)
+	p := limitedPlugin(t, newTestStore(t), minWriterQueueMaxBytes, 16)
+	p.enqueueLogEntry(row, nil)
+	c := p.writerCounters()
+	if c.RefusedOversize != 1 || c.RefusedOversizeBytes != charge || p.droppedRequests.Load() != 1 || len(p.writeQueue) != 0 {
+		t.Fatalf("counters %+v, dropped %d, queued %d; want one oversize refusal of %d bytes", c, p.droppedRequests.Load(), len(p.writeQueue), charge)
+	}
+	if p.wakePending() {
+		t.Fatal("an oversize refusal must not wake the writer")
+	}
+}
+
+// TestAdmissionUnsizableRows: an LLM row with a value that cannot be sized is
+// admitted through the scalar-only salvage and counted as unsizable; an MCP row,
+// whose kind has no salvage, is refused, counted as unsizable and lost once.
+func TestAdmissionUnsizableRows(t *testing.T) {
+	cyclic := map[string]any{}
+	cyclic["self"] = cyclic
+	p := limitedPlugin(t, newTestStore(t), 256<<20, 16)
+	row := makeTestLog("unsizable-llm")
+	row.ParamsParsed = cyclic
+	p.enqueueLogEntry(row, nil)
+	if len(p.writeQueue) != 1 || p.writerCounters().RefusedUnsizable != 1 || p.droppedRequests.Load() != 0 {
+		t.Fatalf("LLM row: queued %d, counters %+v, dropped %d; want admitted and counted unsizable", len(p.writeQueue), p.writerCounters(), p.droppedRequests.Load())
+	}
+	p.enqueueMCPToolLogEntry(&logstore.MCPToolLog{ID: "unsizable-mcp", ResultParsed: cyclic}, nil)
+	if len(p.writeQueue) != 1 || p.writerCounters().RefusedUnsizable != 2 || p.droppedRequests.Load() != 1 {
+		t.Fatalf("MCP row: queued %d, counters %+v, dropped %d; want refused, counted unsizable and lost once", len(p.writeQueue), p.writerCounters(), p.droppedRequests.Load())
+	}
+}
+
+// TestHeldRowsTakenByTheDrainAreRecharged: a held row the shutdown drain takes
+// is charged for what its verdicts added before it is written.
+func TestHeldRowsTakenByTheDrainAreRecharged(t *testing.T) {
+	p := limitedPlugin(t, newTestStore(t), 256<<20, 4)
+	row := makeTestLog("held-grown")
+	row.DeferredGuardrail = schemas.NewDeferredGuardrailResult()
+	p.enqueueLogEntry(row, nil)
+	row.InputHistory = bigText(64 << 10) // content a verdict added while the row was held
+	taken := p.takeHeldRows()
+	if len(taken) != 1 {
+		t.Fatalf("took %d held rows, want 1", len(taken))
+	}
+	if want := chargeOf(&writeQueueEntry{log: row}); taken[0].charge != want || p.chargedBytes.Load() != int64(want) {
+		t.Fatalf("charge %d, reserved %d; want both %d", taken[0].charge, p.chargedBytes.Load(), want)
+	}
+}
+
+// TestHeldRowIsRechargedAfterItsFirstVerdict: a row waiting on safeguard
+// verdicts and then on its guardrail result is charged for the outcomes its
+// first verdict added while it waits for the second.
+func TestHeldRowIsRechargedAfterItsFirstVerdict(t *testing.T) {
+	p := limitedPlugin(t, newTestStore(t), 256<<20, 4)
+	var deliver func(map[string]string)
+	row := makeTestLog("held-twice")
+	row.SafeguardsParsed = &logstore.LogSafeguards{Requested: true, Await: func(cb func(map[string]string)) { deliver = cb }}
+	row.DeferredGuardrail = schemas.NewDeferredGuardrailResult()
+	p.enqueueLogEntry(row, nil)
+	outcomes := make(map[string]string, 2000)
+	for i := 0; i < 2000; i++ {
+		outcomes[fmt.Sprintf("tool-use-%04d", i)] = "not_flagged"
+	}
+	deliver(outcomes)
+	if len(p.writeQueue) != 0 {
+		t.Fatal("the row must still wait for its guardrail result")
+	}
+	if want := int64(chargeOf(&writeQueueEntry{log: row})); p.chargedBytes.Load() != want {
+		t.Fatalf("charged %d bytes while the second verdict is pending, want %d", p.chargedBytes.Load(), want)
+	}
+}
+
+// TestAdmissionThroughTryEnqueueCountsTheLossOnce: the eviction path's
+// tryEnqueue reports a capacity refusal without counting; the eviction counts
+// one loss when it gives up, in dropped_requests and in the refusal counter.
+func TestAdmissionThroughTryEnqueueCountsTheLossOnce(t *testing.T) {
+	filler, charge := rowCharging(t, "evict-filler", 600<<10)
+	p := limitedPlugin(t, newTestStore(t), charge+(64<<10), 16)
+	p.enqueueLogEntry(filler, nil)
+	pending := evictablePending("evict-full", bigText(300<<10))
+	p.pendingLogsEntries.Store("evict-full", pending)
+	for i := 0; i < maxEvictionAttempts; i++ {
+		p.persistEvictedPartial("evict-full", pending)
+	}
+	if got := p.droppedRequests.Load(); got != 1 {
+		t.Fatalf("dropped_requests = %d, want 1", got)
+	}
+	if got := p.writerCounters().RefusedCapacity; got != 1 {
+		t.Fatalf("capacity refusals counted = %d, want the one lost row", got)
+	}
+}
+
+// TestAdmissionRollsBackAFailedSend: a reservation whose send fails (the count
+// cap is full, or the channel was closed under the producer) is released.
+func TestAdmissionRollsBackAFailedSend(t *testing.T) {
+	t.Run("count cap", func(t *testing.T) {
+		p := limitedPlugin(t, newTestStore(t), 256<<20, 1)
+		p.writeQueue <- &writeQueueEntry{log: makeTestLog("uncharged")}
+		row, _ := rowCharging(t, "count-cap", 64<<10)
+		p.enqueueLogEntry(row, nil)
+		if got := p.writerCounters().ChargedBytes; got != 0 {
+			t.Fatalf("charged bytes after a refused send = %d, want 0", got)
+		}
+	})
+	t.Run("closed channel", func(t *testing.T) {
+		p := limitedPlugin(t, newTestStore(t), 256<<20, 4)
+		close(p.writeQueue)
+		row, _ := rowCharging(t, "closed-chan", 64<<10)
+		p.enqueueLogEntry(row, nil)
+		if got := p.writerCounters().ChargedBytes; got != 0 {
+			t.Fatalf("charged bytes after a send that panicked = %d, want 0", got)
+		}
+		if got := p.droppedRequests.Load(); got != 1 {
+			t.Fatalf("dropped_requests = %d, want 1", got)
+		}
+	})
+}
+
+// TestChargeReturnsToZero: every end of an accepted entry releases its charge
+// exactly once: written, dropped by the store, dropped by an expired drain,
+// requeued (a transfer) and then dropped.
+func TestChargeReturnsToZero(t *testing.T) {
+	t.Run("written", func(t *testing.T) {
+		p := limitedPlugin(t, newTestStore(t), 256<<20, 16)
+		for i := 0; i < 5; i++ {
+			row, _ := rowCharging(t, fmt.Sprintf("zero-written-%d", i), 32<<10)
+			p.enqueueLogEntry(row, nil)
+		}
+		drainAndWrite(p)
+		if got := p.writerCounters().ChargedBytes; got != 0 {
+			t.Fatalf("charged bytes after write = %d", got)
+		}
+	})
+	t.Run("dropped by the store", func(t *testing.T) {
+		store := &rowRejectingStore{LogStore: newTestStore(t), reject: map[string]bool{"zero-bad": true}}
+		p := limitedPlugin(t, store, 256<<20, 16)
+		row, _ := rowCharging(t, "zero-bad", 32<<10)
+		p.enqueueLogEntry(row, nil)
+		drainAndWrite(p)
+		if got := p.writerCounters().ChargedBytes; got != 0 || p.droppedRequests.Load() != 1 {
+			t.Fatalf("charged bytes %d, dropped %d; want 0 and 1", got, p.droppedRequests.Load())
+		}
+	})
+	t.Run("drain expired", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		p := limitedPlugin(t, newTestStore(t), 256<<20, 16)
+		p.ctx = ctx
+		for i := 0; i < 3; i++ {
+			row, _ := rowCharging(t, fmt.Sprintf("zero-drain-%d", i), 32<<10)
+			p.enqueueLogEntry(row, nil)
+		}
+		cancel()
+		p.drainPending()
+		if got := p.writerCounters().ChargedBytes; got != 0 || p.droppedRequests.Load() != 3 {
+			t.Fatalf("charged bytes %d, dropped %d; want 0 and 3", got, p.droppedRequests.Load())
+		}
+	})
+	t.Run("realtime requeue then drop", func(t *testing.T) {
+		p := limitedPlugin(t, newTestStore(t), 256<<20, 4)
+		p.enqueueRealtimeInputUpdate(&realtimeInputUpdate{sessionStartedAt: time.Now().Add(-time.Minute), connectionID: "zero-rt", itemID: "i", transcript: bigText(16 << 10)})
+		charged := p.writerCounters().ChargedBytes
+		for attempt := 1; attempt <= batchWriteAttempts; attempt++ {
+			drainAndWrite(p)
+			if attempt < batchWriteAttempts && p.writerCounters().ChargedBytes != charged {
+				t.Fatalf("a requeue keeps the charge: attempt %d charged %d, want %d", attempt, p.writerCounters().ChargedBytes, charged)
+			}
+		}
+		if got := p.writerCounters().ChargedBytes; got != 0 {
+			t.Fatalf("charged bytes after the final drop = %d", got)
+		}
+	})
+}
+
+// panickingMCPStore writes LLM rows and panics on the MCP insert that follows.
+type panickingMCPStore struct{ logstore.LogStore }
+
+// BatchCreateMCPToolLogsIfNotExists panics.
+func (s *panickingMCPStore) BatchCreateMCPToolLogsIfNotExists(context.Context, []*logstore.MCPToolLog) error {
+	panic("store panicked")
+}
+
+// TestPanicAfterPartialWriteSettlesOnlyWhatIsOwned: a recovered panic after
+// the LLM rows were written and their callbacks dispatched settles only the
+// entries still owned: the MCP rows are counted lost once and every charge is
+// released once.
+func TestPanicAfterPartialWriteSettlesOnlyWhatIsOwned(t *testing.T) {
+	p := limitedPlugin(t, &panickingMCPStore{LogStore: newTestStore(t)}, 256<<20, 16)
+	var announced atomic.Int32
+	for i := 0; i < 3; i++ {
+		row, _ := rowCharging(t, fmt.Sprintf("panic-llm-%d", i), 16<<10)
+		p.enqueueLogEntry(row, func(*logstore.Log) { announced.Add(1) })
+	}
+	for i := 0; i < 2; i++ {
+		p.enqueueMCPToolLogEntry(&logstore.MCPToolLog{ID: fmt.Sprintf("panic-mcp-%d", i), Arguments: bigText(16 << 10)}, nil)
+	}
+	drainAndWrite(p)
+	waitFor(t, "callbacks of the written rows", func() bool { return announced.Load() == 3 })
+	waitFor(t, "every charge released", func() bool { return p.writerCounters().ChargedBytes == 0 })
+	if got := p.droppedRequests.Load(); got != 2 {
+		t.Fatalf("dropped_requests = %d, want only the 2 MCP rows", got)
+	}
+}
+
+// TestParkedRowVerdictGrowthIsChargedWithoutLimitCheck: a small row parked
+// for its guardrail result is written when a large result lands, even at a
+// full limit; the growth is charged and released with the row.
+func TestParkedRowVerdictGrowthIsChargedWithoutLimitCheck(t *testing.T) {
+	p := limitedPlugin(t, newTestStore(t), minWriterQueueMaxBytes, 16)
+	_, deferred := deferredGuardrailRow(t, p)
+	parked := p.writerCounters().ChargedBytes
+	filler, _ := rowCharging(t, "verdict-filler", int(minWriterQueueMaxBytes-parked)/2-(8<<10))
+	p.enqueueLogEntry(filler, nil)
+	metadata, redaction := monitorGuardrailResult()
+	metadata.Detections = append(metadata.Detections, schemas.BifrostGuardrailDetection{Phase: "output", RuleName: bigText(512 << 10)})
+	deferred.Complete(metadata, redaction, nil)
+	if len(p.writeQueue) != 2 {
+		t.Fatalf("the parked row must be written at a full limit, queued %d", len(p.writeQueue))
+	}
+	if got := p.writerCounters().ChargedBytes; got <= minWriterQueueMaxBytes {
+		t.Fatalf("the verdict growth must be charged (past the limit), charged %d", got)
+	}
+	drainAndWrite(p)
+	if got := p.writerCounters().ChargedBytes; got != 0 {
+		t.Fatalf("charged bytes after write = %d", got)
+	}
+}
+
+// TestGuardrailResultCompletedBeforeRegistration: a result that landed before
+// the row was parked writes the row at once, charged once and released once.
+func TestGuardrailResultCompletedBeforeRegistration(t *testing.T) {
+	p := limitedPlugin(t, newTestStore(t), 256<<20, 16)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	deferred := schemas.NewDeferredGuardrailResult()
+	metadata, redaction := monitorGuardrailResult()
+	deferred.Complete(metadata, redaction, nil)
+	ctx.SetValue(schemas.BifrostContextKeyDeferredGuardrail, deferred)
+	p.storeOrEnqueueEntry(ctx, &logstore.Log{ID: "early-result"}, nil)
+	if len(p.writeQueue) != 1 {
+		t.Fatalf("expected the row queued at once, got %d", len(p.writeQueue))
+	}
+	drainAndWrite(p)
+	if got := p.writerCounters().ChargedBytes; got != 0 {
+		t.Fatalf("charged bytes after write = %d", got)
+	}
+}
+
+// TestHeldRowsReleasedAfterClosedAreWrittenAtAFullLimit: shutdown releases
+// held rows to the queue even when the limit is full; only sealing refuses.
+func TestHeldRowsReleasedAfterClosedAreWrittenAtAFullLimit(t *testing.T) {
+	p := limitedPlugin(t, newTestStore(t), minWriterQueueMaxBytes, 16)
+	deferredGuardrailRow(t, p)
+	filler, _ := rowCharging(t, "held-filler", int(minWriterQueueMaxBytes)/2-(16<<10))
+	p.enqueueLogEntry(filler, nil)
+	p.closed.Store(true)
+	p.releaseHeldGuardrailRows()
+	if len(p.writeQueue) != 2 {
+		t.Fatalf("the released row must be queued, queued %d", len(p.writeQueue))
+	}
+}
+
+// TestSealAndSweepCountsLateEntries: entries left in the channel or the
+// parked-row map after the drain are counted as dropped when Cleanup seals,
+// and their charge is released.
+func TestSealAndSweepCountsLateEntries(t *testing.T) {
+	p := limitedPlugin(t, newTestStore(t), 256<<20, 16)
+	row, _ := rowCharging(t, "late-queued", 16<<10)
+	p.enqueueLogEntry(row, nil)
+	deferredGuardrailRow(t, p)
+	p.closed.Store(true)
+	p.sealAndSweep()
+	if got := p.droppedRequests.Load(); got != 2 {
+		t.Fatalf("dropped_requests = %d, want the 2 late entries", got)
+	}
+	if got := p.writerCounters().ChargedBytes; got != 0 {
+		t.Fatalf("charged bytes after the sweep = %d", got)
+	}
+	p.enqueueLogEntry(makeTestLog("after-seal"), nil)
+	if len(p.writeQueue) != 0 {
+		t.Fatal("nothing is accepted after sealing")
+	}
+}
+
+// TestBatchByteTargetIsAQuarterOfTheLimitAtMost: batches close at
+// min(max_batch_bytes, write_queue_max_bytes/4) charged bytes.
+func TestBatchByteTargetIsAQuarterOfTheLimitAtMost(t *testing.T) {
+	for _, c := range []struct{ maxBatch, limit, want int64 }{
+		{300 << 20, 256 << 20, 64 << 20},
+		{8 << 20, 256 << 20, 8 << 20},
+		{300 << 20, 1 << 20, 256 << 10},
+	} {
+		p := limitedPlugin(t, newTestStore(t), c.limit, 1)
+		p.writerConfig.MaxBatchBytes = int(c.maxBatch)
+		if got := int64(p.batchByteTarget()); got != c.want {
+			t.Errorf("max_batch_bytes %d, limit %d: target %d, want %d", c.maxBatch, c.limit, got, c.want)
+		}
+	}
+}
+
+// TestCompetingProducersNeverExceedTheLimit: producers on many goroutines,
+// every kind, never take the charge past the limit; every refusal is counted.
+// Run with -race.
+func TestCompetingProducersNeverExceedTheLimit(t *testing.T) {
+	const limit = 4 << 20
+	p := limitedPlugin(t, newTestStore(t), limit, 100000)
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				id := fmt.Sprintf("compete-%d-%d", g, i)
+				switch i % 4 {
+				case 0:
+					row := makeTestLog(id)
+					row.InputHistory = bigText(8 << 10)
+					p.enqueueLogEntry(row, nil)
+				case 1:
+					p.enqueueMCPToolLogEntry(&logstore.MCPToolLog{ID: id, Result: bigText(8 << 10)}, nil)
+				case 2:
+					p.enqueueLogUpdate(&logstore.Log{ID: id, OutputMessage: bigText(8 << 10)}, nil)
+				default:
+					p.enqueueEndpointLogEntry(&logstore.RelayLog{ID: id, PluginLogs: bigText(8 << 10)})
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	c := p.writerCounters()
+	if c.ChargedBytesHighWater > limit || c.ChargedBytes > limit {
+		t.Fatalf("charge reached %d (high water %d), limit %d", c.ChargedBytes, c.ChargedBytesHighWater, limit)
+	}
+	if int64(len(p.writeQueue))+c.RefusedCapacity != 1600 || p.droppedRequests.Load() != c.RefusedCapacity {
+		t.Fatalf("queued %d + refused %d != 1600 sent, or dropped %d != refused", len(p.writeQueue), c.RefusedCapacity, p.droppedRequests.Load())
 	}
 }

@@ -5670,3 +5670,52 @@ func TestValidateConfigSchema_MCPClientDescription(t *testing.T) {
 		})
 	}
 }
+
+// TestSchemaLogsStoreWriterQueueMaxBytes pins write_queue_max_bytes: an
+// integer from 1 MiB to 64 GiB is accepted, and a value outside that range or
+// of another type is refused, matching the writer's own validation.
+func TestSchemaLogsStoreWriterQueueMaxBytes(t *testing.T) {
+	compiled := compileSchema(t)
+	writer := func(value string) string {
+		return fmt.Sprintf(`{
+			"logs_store": {
+				"enabled": true,
+				"type": "sqlite",
+				"config": {"path": "/tmp/logs.db"},
+				"writer": {"write_queue_max_bytes": %s}
+			}
+		}`, value)
+	}
+	for _, value := range []string{"1048576", "268435456", "68719476736"} {
+		if err := validateConfig(t, compiled, writer(value)); err != nil {
+			t.Errorf("write_queue_max_bytes = %s should be valid, got: %v", value, err)
+		}
+	}
+	for _, value := range []string{"0", "1048575", "68719476737", `"256MiB"`, "1.5"} {
+		if err := validateConfig(t, compiled, writer(value)); err == nil {
+			t.Errorf("write_queue_max_bytes = %s should be invalid", value)
+		}
+	}
+}
+
+// TestSchemaLogsStoreWriterWithoutQueueMaxBytes keeps writer blocks that set
+// none of the newer keys valid: an empty block and one with every earlier key.
+func TestSchemaLogsStoreWriterWithoutQueueMaxBytes(t *testing.T) {
+	compiled := compileSchema(t)
+	for _, writer := range []string{
+		`{}`,
+		`{"max_batch_size": 500, "batch_interval": "2s", "max_batch_bytes": 1048576, "write_queue_capacity": 2000, "deferred_usage_concurrency": 3}`,
+	} {
+		config := fmt.Sprintf(`{
+			"logs_store": {
+				"enabled": true,
+				"type": "sqlite",
+				"config": {"path": "/tmp/logs.db"},
+				"writer": %s
+			}
+		}`, writer)
+		if err := validateConfig(t, compiled, config); err != nil {
+			t.Errorf("writer %s should be valid, got: %v", writer, err)
+		}
+	}
+}

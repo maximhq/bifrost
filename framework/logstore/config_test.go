@@ -242,3 +242,23 @@ func TestNewLogStoreRejectsInvalidRoute(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "object_storage_routes")
 }
+
+// TestWriterConfigWithoutQueueMaxBytesKeepsItsDefaults guards writer blocks
+// that set none of the newer keys: they unmarshal, every earlier field keeps
+// its default value, and a config that never set the byte limit marshals
+// without it, so a stored writer block reads back unchanged.
+func TestWriterConfigWithoutQueueMaxBytesKeepsItsDefaults(t *testing.T) {
+	for raw, wantCapacity := range map[string]int{`{}`: 10000, `{"write_queue_capacity":2000}`: 2000} {
+		var cfg WriterConfig
+		require.NoError(t, json.Unmarshal([]byte(raw), &cfg))
+		got := cfg.WithDefaults()
+		assert.Equal(t, 1000, got.MaxBatchSize, raw)
+		assert.Equal(t, "5s", got.BatchInterval, raw)
+		assert.Equal(t, 300*1024*1024, got.MaxBatchBytes, raw)
+		assert.Equal(t, wantCapacity, got.WriteQueueCapacity, raw)
+		assert.Equal(t, 5, got.DeferredUsageConcurrency, raw)
+	}
+	data, err := json.Marshal(WriterConfig{MaxBatchSize: 500, WriteQueueCapacity: 2000})
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"max_batch_size":500,"write_queue_capacity":2000}`, string(data))
+}

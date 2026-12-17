@@ -17,6 +17,7 @@ func validWriterConfig() logstore.WriterConfig {
 		MaxBatchBytes:            1024,
 		WriteQueueCapacity:       100,
 		DeferredUsageConcurrency: 2,
+		WriteQueueMaxBytes:       logstore.DefaultWriterQueueMaxBytes,
 	}
 }
 
@@ -109,5 +110,26 @@ func TestWriterConfigWithoutNewKeysStillLoads(t *testing.T) {
 		if err := validateWriterConfig(cfg.WithDefaults()); err != nil {
 			t.Fatalf("writer %s with defaults: validateWriterConfig() error = %v", raw, err)
 		}
+	}
+}
+
+// TestWriteQueueMaxBytesDefaultsAndBounds: the limit defaults to 256 MiB and
+// validation accepts 1 MiB to 64 GiB.
+func TestWriteQueueMaxBytesDefaultsAndBounds(t *testing.T) {
+	if got := (&logstore.WriterConfig{}).WithDefaults().WriteQueueMaxBytes; got != 256<<20 || logstore.DefaultWriterQueueMaxBytes != 256<<20 {
+		t.Fatalf("default write_queue_max_bytes = %d, want %d", got, 256<<20)
+	}
+	for value, ok := range map[int64]bool{
+		minWriterQueueMaxBytes - 1: false, minWriterQueueMaxBytes: true, 256 << 20: true,
+		maxWriterQueueMaxBytes: true, maxWriterQueueMaxBytes + 1: false, -1: false,
+	} {
+		cfg := validWriterConfig()
+		cfg.WriteQueueMaxBytes = value
+		if err := validateWriterConfig(cfg); (err == nil) != ok {
+			t.Errorf("write_queue_max_bytes = %d: validateWriterConfig() error = %v, want ok=%v", value, err, ok)
+		}
+	}
+	if minWriterQueueMaxBytes != 1<<20 || maxWriterQueueMaxBytes != 64<<30 {
+		t.Fatalf("bounds = [%d, %d], want [1 MiB, 64 GiB]", minWriterQueueMaxBytes, maxWriterQueueMaxBytes)
 	}
 }
