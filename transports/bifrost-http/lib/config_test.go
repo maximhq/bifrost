@@ -398,6 +398,7 @@ import (
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/sjson"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
@@ -17176,6 +17177,549 @@ func TestSQLite_SourceOfTruthConfigJSON_PruneRollsBackWithTheWrites(t *testing.T
 	assert.Equal(t, []string{"old-budget"}, budgets, "the budget write survived the rollback")
 }
 
+// TestSQLite_SourceOfTruthConfigJSON_ReplacementKeyTakesTheDroppedKeysValueOrName: a key given a new id in
+// config.json while keeping its value or name replaces the stored one. v2.9.2 wrote the new key before
+// pruning the old one, so the insert hit the unique value or name and startup stopped.
+func TestSQLite_SourceOfTruthConfigJSON_ReplacementKeyTakesTheDroppedKeysValueOrName(t *testing.T) {
+	for _, tc := range []struct{ name, newName, newValue string }{
+		{"same value", "team-b", "sk-bf-same"},
+		{"same name", "team-a", "sk-bf-other"},
+		{"same value and name", "team-a", "sk-bf-same"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initTestLogger()
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+				{ID: "vk-old", Name: "team-a", Value: *schemas.NewSecretVar("sk-bf-same"), IsActive: schemas.Ptr(true)},
+			}}, nil)
+			require.Empty(t, log.Fatals())
+			config.Close(ctx)
+
+			config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+				{ID: "vk-new", Name: tc.newName, Value: *schemas.NewSecretVar(tc.newValue), IsActive: schemas.Ptr(true)},
+			}}, nil)
+			defer config.Close(ctx)
+			require.Empty(t, log.Fatals(), "the sync failed, which stops startup")
+			var stored []tables.TableVirtualKey
+			require.NoError(t, config.ConfigStore.DB().Find(&stored).Error)
+			require.Len(t, stored, 1)
+			assert.Equal(t, "vk-new", stored[0].ID)
+			assert.Equal(t, tc.newName, stored[0].Name)
+			assert.Equal(t, tc.newValue, stored[0].Value.GetValue())
+		})
+	}
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_GuardedKeyIsNotDeletedEarly: a key the prune guard protects stays,
+// as the prune leaves it.
+func TestSQLite_SourceOfTruthConfigJSON_GuardedKeyIsNotDeletedEarly(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-guarded", Name: "guarded", Value: *schemas.NewSecretVar("sk-bf-guarded"), IsActive: schemas.Ptr(true)},
+		{ID: "vk-dropped", Name: "dropped", Value: *schemas.NewSecretVar("sk-bf-dropped"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	RegisterVirtualKeyPruneGuard(func(context.Context, configstore.ConfigStore, *gorm.DB, []string) (map[string]bool, error) {
+		return map[string]bool{"vk-guarded": true}, nil
+	})
+	defer RegisterVirtualKeyPruneGuard(nil)
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-new", Name: "dropped", Value: *schemas.NewSecretVar("sk-bf-dropped"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	var ids []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Order("id").Pluck("id", &ids).Error)
+	assert.Equal(t, []string{"vk-guarded", "vk-new"}, ids)
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_DroppedKeyModelConfigMovesBeforeThePrune: a dropped key no file entry
+// collides with is pruned after the writes, so a model config the file moves off it to a kept key, still
+// linking a rate limit only the store holds, survives. Deleting the key up front cascaded to the model
+// config and its rate limit, and the write then failed on the missing rate limit.
+func TestSQLite_SourceOfTruthConfigJSON_DroppedKeyModelConfigMovesBeforeThePrune(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	key := func(id string) tables.TableVirtualKey {
+		return tables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: schemas.Ptr(true)}
+	}
+	modelConfig := func(scopeID string) tables.TableModelConfig {
+		return tables.TableModelConfig{ID: "mc-m", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeVirtualKey,
+			ScopeID: schemas.Ptr(scopeID), RateLimitID: schemas.Ptr("rl-r")}
+	}
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		RateLimits:   []tables.TableRateLimit{{ID: "rl-r", TokenMaxLimit: schemas.Ptr(int64(100)), TokenResetDuration: schemas.Ptr("1h")}},
+		VirtualKeys:  []tables.TableVirtualKey{key("vk-old"), key("vk-keep")},
+		ModelConfigs: []tables.TableModelConfig{modelConfig("vk-old")},
+	}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	// The file has no rate_limits section, so the prune leaves rl-r, which only the store holds.
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		VirtualKeys:  []tables.TableVirtualKey{key("vk-keep")},
+		ModelConfigs: []tables.TableModelConfig{modelConfig("vk-keep")},
+	}, nil, func(raw []byte) []byte {
+		out, err := sjson.DeleteBytes(raw, "governance.rate_limits")
+		require.NoError(t, err)
+		return out
+	})
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals(), "the sync failed, which stops startup")
+	var mc tables.TableModelConfig
+	require.NoError(t, config.ConfigStore.DB().First(&mc, "id = ?", "mc-m").Error)
+	require.NotNil(t, mc.ScopeID)
+	assert.Equal(t, "vk-keep", *mc.ScopeID)
+	require.NotNil(t, mc.RateLimitID)
+	assert.Equal(t, "rl-r", *mc.RateLimitID)
+	_, err := config.ConfigStore.GetRateLimit(ctx, "rl-r")
+	assert.NoError(t, err, "the model config's rate limit was deleted")
+	var ids []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Pluck("id", &ids).Error)
+	assert.Equal(t, []string{"vk-keep"}, ids, "the dropped key was not pruned")
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_SkippedRenameDoesNotDeleteTheDroppedKeyEarly: a file entry whose value
+// is a secret reference that does not resolve is not written, so its name takes nothing from the dropped key.
+// As on main, the key is pruned after the writes, and the model config the file moves off it keeps its rate
+// limit; deleting the key up front cascaded to both and failed the move.
+func TestSQLite_SourceOfTruthConfigJSON_SkippedRenameDoesNotDeleteTheDroppedKeyEarly(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	key := func(id string) tables.TableVirtualKey {
+		return tables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: schemas.Ptr(true)}
+	}
+	modelConfig := func(scopeID string) tables.TableModelConfig {
+		return tables.TableModelConfig{ID: "mc-m", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeVirtualKey,
+			ScopeID: schemas.Ptr(scopeID), RateLimitID: schemas.Ptr("rl-r")}
+	}
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		RateLimits:   []tables.TableRateLimit{{ID: "rl-r", TokenMaxLimit: schemas.Ptr(int64(100)), TokenResetDuration: schemas.Ptr("1h")}},
+		VirtualKeys:  []tables.TableVirtualKey{key("vk-old"), key("vk-keep")},
+		ModelConfigs: []tables.TableModelConfig{modelConfig("vk-old")},
+	}, nil)
+	require.Empty(t, log.Fatals())
+	require.NoError(t, config.ConfigStore.DB().Exec("UPDATE governance_rate_limits SET token_current_usage = 40 WHERE id = ?", "rl-r").Error)
+	config.Close(ctx)
+
+	// vk-keep takes vk-old's name with a value from an unset variable; rl-r is left to the store.
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		VirtualKeys:  []tables.TableVirtualKey{key("vk-keep")},
+		ModelConfigs: []tables.TableModelConfig{modelConfig("vk-keep")},
+	}, nil, func(raw []byte) []byte {
+		out, err := sjson.DeleteBytes(raw, "governance.rate_limits")
+		require.NoError(t, err)
+		out, err = sjson.SetBytes(out, "governance.virtual_keys.0.name", "vk-old")
+		require.NoError(t, err)
+		out, err = sjson.SetBytes(out, "governance.virtual_keys.0.value", "env.BIFROST_TEST_UNSET_RENAMED_VK_VALUE")
+		require.NoError(t, err)
+		return out
+	})
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals(), "the sync failed, which stops startup")
+	var mc tables.TableModelConfig
+	require.NoError(t, config.ConfigStore.DB().First(&mc, "id = ?", "mc-m").Error)
+	require.NotNil(t, mc.ScopeID)
+	assert.Equal(t, "vk-keep", *mc.ScopeID)
+	require.NotNil(t, mc.RateLimitID)
+	assert.Equal(t, "rl-r", *mc.RateLimitID)
+	rl, err := config.ConfigStore.GetRateLimit(ctx, "rl-r")
+	require.NoError(t, err, "the model config's rate limit was deleted")
+	assert.EqualValues(t, 40, rl.TokenCurrentUsage, "the moved model config's rate limit lost its usage")
+	var keys []tables.TableVirtualKey
+	require.NoError(t, config.ConfigStore.DB().Find(&keys).Error)
+	require.Len(t, keys, 1, "the dropped key was not pruned")
+	assert.Equal(t, "vk-keep", keys[0].ID)
+	assert.Equal(t, "vk-keep", keys[0].Name, "the skipped rename was written")
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_DroppedKeyBudgetMovedInlineKeepsUsage: a dropped key no file entry
+// collides with keeps its budget until the writes move it to a kept key, so the budget keeps its spend.
+// Deleting the key up front deleted the budget, which the write then created again from zero.
+func TestSQLite_SourceOfTruthConfigJSON_DroppedKeyBudgetMovedInlineKeepsUsage(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	budget := []tables.TableBudget{{ID: "moved-budget", MaxLimit: 10, ResetDuration: "1M"}}
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-old", Name: "old", Value: *schemas.NewSecretVar("sk-bf-old"), IsActive: schemas.Ptr(true), Budgets: budget},
+		{ID: "vk-keep", Name: "keep", Value: *schemas.NewSecretVar("sk-bf-keep"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	require.Empty(t, log.Fatals())
+	require.NoError(t, config.ConfigStore.DB().Exec("UPDATE governance_budgets SET current_usage = 7 WHERE id = ?", "moved-budget").Error)
+	config.Close(ctx)
+
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-keep", Name: "keep", Value: *schemas.NewSecretVar("sk-bf-keep"), IsActive: schemas.Ptr(true), Budgets: budget},
+	}}, nil)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	var got tables.TableBudget
+	require.NoError(t, config.ConfigStore.DB().First(&got, "id = ?", "moved-budget").Error)
+	assert.EqualValues(t, 7, got.CurrentUsage, "the moved budget lost its spend")
+	require.NotNil(t, got.ModelConfigID, "the moved budget has no owner")
+	var tier tables.TableModelConfig
+	require.NoError(t, config.ConfigStore.DB().First(&tier, "id = ?", *got.ModelConfigID).Error)
+	assert.Equal(t, tables.ModelConfigScopeVirtualKey, tier.Scope)
+	require.NotNil(t, tier.ScopeID)
+	assert.Equal(t, "vk-keep", *tier.ScopeID, "the moved budget is not on vk-keep's tier")
+	assert.Equal(t, tables.ModelConfigAllModels, tier.ModelName)
+	var ids []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Pluck("id", &ids).Error)
+	assert.Equal(t, []string{"vk-keep"}, ids, "the dropped key was not pruned")
+}
+
+// TestSQLite_DefaultMode_ReplacementKeyWithTheStoredValueStillFails: without source of truth the file
+// deletes nothing, so the stored key keeps its value and the new key collides, as in v2.9.2.
+func TestSQLite_DefaultMode_ReplacementKeyWithTheStoredValueStillFails(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	config, log := bootGovernance(t, tempDir, "", configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-old", Name: "team-a", Value: *schemas.NewSecretVar("sk-bf-same"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	config, log = bootGovernance(t, tempDir, "", configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-new", Name: "team-b", Value: *schemas.NewSecretVar("sk-bf-same"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	defer config.Close(ctx)
+	require.Len(t, log.Fatals(), 1)
+	assert.Contains(t, log.Fatals()[0], "failed to create virtual key vk-new")
+	var ids []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Pluck("id", &ids).Error)
+	assert.Equal(t, []string{"vk-old"}, ids)
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_EarlyKeyDeleteRollsBackWithTheSync: a failure later in the sync, after
+// the replacement key is written, rolls back the delete of the dropped key along with the replacement's create.
+func TestSQLite_SourceOfTruthConfigJSON_EarlyKeyDeleteRollsBackWithTheSync(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		VirtualKeys: []tables.TableVirtualKey{{ID: "vk-old", Name: "team-a", Value: *schemas.NewSecretVar("sk-bf-same"), IsActive: schemas.Ptr(true),
+			Budgets: []tables.TableBudget{{ID: "vk-old-budget", MaxLimit: 10, ResetDuration: "1M"}}}},
+		Budgets: []tables.TableBudget{{ID: "old-budget", MaxLimit: 10, ResetDuration: "1M"}},
+	}, nil)
+	require.Empty(t, log.Fatals())
+	require.NoError(t, config.ConfigStore.DB().Exec("UPDATE governance_budgets SET current_usage = 7 WHERE id = ?", "vk-old-budget").Error)
+	config.Close(ctx)
+
+	// A budget delete fails only once vk-new is written in the transaction: the prune's delete of the
+	// undeclared budget, not the early delete of vk-old, which runs before any key is written.
+	firedAfterReplacement := false
+	RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
+		require.NoError(t, store.DB().Callback().Delete().Before("gorm:delete").Register("test:fail_late", func(tx *gorm.DB) {
+			if tx.Statement.Table != "governance_budgets" {
+				return
+			}
+			var n int64
+			row := tx.Statement.ConnPool.QueryRowContext(tx.Statement.Context, "SELECT COUNT(*) FROM governance_virtual_keys WHERE id = ?", "vk-new")
+			if row.Scan(&n) == nil && n == 1 {
+				firedAfterReplacement = true
+				_ = tx.AddError(errors.New("injected late failure"))
+			}
+		}))
+	})
+	defer RegisterConfigStoreReadyHook(nil)
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		VirtualKeys: []tables.TableVirtualKey{{ID: "vk-new", Name: "team-a", Value: *schemas.NewSecretVar("sk-bf-same"), IsActive: schemas.Ptr(true)}},
+	}, nil)
+	defer config.Close(ctx)
+	require.True(t, firedAfterReplacement, "the failure hit before the replacement key was written")
+	require.Len(t, log.Fatals(), 1)
+	assert.Contains(t, log.Fatals()[0], "injected late failure")
+	var ids []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Pluck("id", &ids).Error)
+	assert.Equal(t, []string{"vk-old"}, ids, "the early delete or the replacement survived the rollback")
+	var budget tables.TableBudget
+	require.NoError(t, config.ConfigStore.DB().First(&budget, "id = ?", "vk-old-budget").Error, "vk-old's budget was not restored")
+	assert.EqualValues(t, 7, budget.CurrentUsage)
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_KeyMatchedByNameIsNotDeletedEarly: an entry without an id takes the
+// stored key of its name, as the sync has always done, so that key is not a dropped key and keeps its id
+// and value.
+func TestSQLite_SourceOfTruthConfigJSON_KeyMatchedByNameIsNotDeletedEarly(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-old", Name: "team-a", Value: *schemas.NewSecretVar("sk-bf-old"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{Name: "team-a", IsActive: schemas.Ptr(true)},
+	}}, nil)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	var stored []tables.TableVirtualKey
+	require.NoError(t, config.ConfigStore.DB().Find(&stored).Error)
+	require.Len(t, stored, 1)
+	assert.Equal(t, "vk-old", stored[0].ID)
+	assert.Equal(t, "sk-bf-old", stored[0].Value.GetValue(), "the key's value changed, so its credential stops working")
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_NameAdoptedKeyIsNotSentToTheGuard: a key an entry without an id
+// keeps by name is not dropped, so the guard is never asked about it, and a guard that would protect it
+// does not keep the budget, rate limit and tier the file removes from it.
+func TestSQLite_SourceOfTruthConfigJSON_NameAdoptedKeyIsNotSentToTheGuard(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	requestMax, requestDur := int64(5), "1m"
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		RateLimits: []tables.TableRateLimit{{ID: "rl-r", RequestMaxLimit: &requestMax, RequestResetDuration: &requestDur}},
+		VirtualKeys: []tables.TableVirtualKey{{ID: "vk-a", Name: "team-a", Value: *schemas.NewSecretVar("sk-bf-a"), IsActive: schemas.Ptr(true),
+			RateLimitID: schemas.Ptr("rl-r"), Budgets: []tables.TableBudget{{ID: "vk-a-budget", MaxLimit: 10, ResetDuration: "1M"}}}},
+	}, nil)
+	require.Empty(t, log.Fatals())
+	var tiers int64
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableModelConfig{}).Where("scope_id = ?", "vk-a").Count(&tiers).Error)
+	require.NotZero(t, tiers, "the key's limits were not written to a tier")
+	config.Close(ctx)
+
+	var asked []string
+	RegisterVirtualKeyPruneGuard(func(_ context.Context, _ configstore.ConfigStore, _ *gorm.DB, ids []string) (map[string]bool, error) {
+		asked = append(asked, ids...)
+		protected := make(map[string]bool, len(ids)+1)
+		for _, id := range ids {
+			protected[id] = true
+		}
+		protected["vk-a"] = true
+		return protected, nil
+	})
+	defer RegisterVirtualKeyPruneGuard(nil)
+	// The file keeps team-a by name and removes all of its limits.
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		VirtualKeys: []tables.TableVirtualKey{{Name: "team-a", IsActive: schemas.Ptr(true)}},
+	}, nil)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	assert.NotContains(t, asked, "vk-a", "the guard was asked about a key the file keeps by name")
+
+	var ids []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Pluck("id", &ids).Error)
+	assert.Equal(t, []string{"vk-a"}, ids)
+	_, err := config.ConfigStore.GetBudget(ctx, "vk-a-budget")
+	assert.ErrorIs(t, err, configstore.ErrNotFound, "the removed budget was kept")
+	_, err = config.ConfigStore.GetRateLimit(ctx, "rl-r")
+	assert.ErrorIs(t, err, configstore.ErrNotFound, "the removed rate limit was kept")
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableModelConfig{}).Where("scope_id = ?", "vk-a").Count(&tiers).Error)
+	assert.Zero(t, tiers, "the removed limits' tier was kept")
+}
+
+// TestSQLite_KeyGuardAnswerAsksOnlyNewCandidates: the prune asks the guard again only about keys the
+// start of the sync did not, and keeps the earlier answer for the rest.
+func TestSQLite_KeyGuardAnswerAsksOnlyNewCandidates(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+	store := createTestSQLiteConfigStore(t, t.TempDir())
+	var calls [][]string
+	RegisterVirtualKeyPruneGuard(func(_ context.Context, _ configstore.ConfigStore, _ *gorm.DB, ids []string) (map[string]bool, error) {
+		calls = append(calls, slices.Clone(ids))
+		return map[string]bool{"vk-a": true, "vk-c": true}, nil
+	})
+	defer RegisterVirtualKeyPruneGuard(nil)
+	answer := &virtualKeyGuardAnswer{}
+	require.NoError(t, store.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		answer.resolve(ctx, store, tx, []string{"vk-a", "vk-b"})
+		answer.resolve(ctx, store, tx, []string{"vk-a", "vk-b"})
+		answer.resolve(ctx, store, tx, []string{"vk-b", "vk-c"})
+		return nil
+	}))
+	assert.Equal(t, [][]string{{"vk-a", "vk-b"}, {"vk-c"}}, calls)
+	assert.Equal(t, map[string]bool{"vk-a": true, "vk-c": true}, answer.protected)
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_KeyGuardIsAskedOncePerSync: the early delete and the prune share one
+// guard answer, so a sync that drops keys queries the guard once, with every dropped key.
+func TestSQLite_SourceOfTruthConfigJSON_KeyGuardIsAskedOncePerSync(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-guarded", Name: "guarded", Value: *schemas.NewSecretVar("sk-bf-guarded"), IsActive: schemas.Ptr(true)},
+		{ID: "vk-dropped", Name: "dropped", Value: *schemas.NewSecretVar("sk-bf-dropped"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	var calls [][]string
+	RegisterVirtualKeyPruneGuard(func(_ context.Context, _ configstore.ConfigStore, _ *gorm.DB, ids []string) (map[string]bool, error) {
+		calls = append(calls, slices.Sorted(slices.Values(ids)))
+		return map[string]bool{"vk-guarded": true}, nil
+	})
+	defer RegisterVirtualKeyPruneGuard(nil)
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-new", Name: "dropped", Value: *schemas.NewSecretVar("sk-bf-dropped"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	assert.Equal(t, [][]string{{"vk-dropped", "vk-guarded"}}, calls)
+	var ids []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Order("id").Pluck("id", &ids).Error)
+	assert.Equal(t, []string{"vk-guarded", "vk-new"}, ids)
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_ProtectedCollidingKeyIsKept: the guard's answer reaches the early
+// delete, so a protected key whose name the file reuses is not deleted. The replacement then collides with
+// it, the sync fails and rolls back, and the protected key is kept, as on main.
+func TestSQLite_SourceOfTruthConfigJSON_ProtectedCollidingKeyIsKept(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-guarded", Name: "guarded", Value: *schemas.NewSecretVar("sk-bf-guarded"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	RegisterVirtualKeyPruneGuard(func(context.Context, configstore.ConfigStore, *gorm.DB, []string) (map[string]bool, error) {
+		return map[string]bool{"vk-guarded": true}, nil
+	})
+	defer RegisterVirtualKeyPruneGuard(nil)
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-new", Name: "guarded", Value: *schemas.NewSecretVar("sk-bf-new"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	defer config.Close(ctx)
+	require.Len(t, log.Fatals(), 1, "the replacement did not collide with the protected key")
+	assert.Contains(t, log.Fatals()[0], "failed to create virtual key vk-new")
+	var ids []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Pluck("id", &ids).Error)
+	assert.Equal(t, []string{"vk-guarded"}, ids, "the protected key was deleted or the replacement written")
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_KeyGuardErrorKeepsEveryKey: a failing guard protects every dropped key
+// in both the early delete and the prune, and its error is logged once.
+func TestSQLite_SourceOfTruthConfigJSON_KeyGuardErrorKeepsEveryKey(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-a", Name: "a", Value: *schemas.NewSecretVar("sk-bf-a"), IsActive: schemas.Ptr(true)},
+		{ID: "vk-b", Name: "b", Value: *schemas.NewSecretVar("sk-bf-b"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	calls := 0
+	RegisterVirtualKeyPruneGuard(func(context.Context, configstore.ConfigStore, *gorm.DB, []string) (map[string]bool, error) {
+		calls++
+		return nil, errors.New("guard unavailable")
+	})
+	defer RegisterVirtualKeyPruneGuard(nil)
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-c", Name: "c", Value: *schemas.NewSecretVar("sk-bf-c"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	assert.Equal(t, 1, calls)
+	guardErrors := 0
+	for _, msg := range log.Errors() {
+		if strings.Contains(msg, "failed to resolve protected virtual keys") {
+			guardErrors++
+		}
+	}
+	assert.Equal(t, 1, guardErrors, "the guard error was not logged exactly once")
+	var ids []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Order("id").Pluck("id", &ids).Error)
+	assert.Equal(t, []string{"vk-a", "vk-b", "vk-c"}, ids)
+}
+
+// TestSQLite_DeleteDroppedVirtualKeys_DeletesOnlyUnprotectedCollidingKeys: only a dropped key whose name
+// or value a file entry takes goes early. A protected colliding key is kept and nothing is locked; a dropped
+// key nothing collides with is left to the prune.
+func TestSQLite_DeleteDroppedVirtualKeys_DeletesOnlyUnprotectedCollidingKeys(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		VirtualKeys: []tables.TableVirtualKey{
+			{ID: "vk-guarded", Name: "guarded", Value: *schemas.NewSecretVar("sk-bf-guarded"), IsActive: schemas.Ptr(true),
+				Budgets: []tables.TableBudget{{ID: "vk-guarded-budget", MaxLimit: 10, ResetDuration: "1M"}}},
+			{ID: "vk-by-value", Name: "by-value", Value: *schemas.NewSecretVar("sk-bf-by-value"), IsActive: schemas.Ptr(true)},
+			{ID: "vk-unrelated", Name: "unrelated", Value: *schemas.NewSecretVar("sk-bf-unrelated"), IsActive: schemas.Ptr(true)},
+		},
+		Budgets:    []tables.TableBudget{{ID: "shared-budget", MaxLimit: 10, ResetDuration: "1M"}},
+		RateLimits: []tables.TableRateLimit{{ID: "shared-rl", TokenMaxLimit: schemas.Ptr(int64(100)), TokenResetDuration: schemas.Ptr("1h")}},
+	}, nil)
+	require.Empty(t, log.Fatals())
+	defer config.Close(ctx)
+
+	stored, err := config.ConfigStore.GetGovernanceConfig(ctx)
+	require.NoError(t, err)
+	// Replacements take vk-guarded's name and vk-by-value's value; nothing takes vk-unrelated's.
+	configData := &ConfigData{
+		Governance: &configstore.GovernanceConfig{
+			VirtualKeys: []tables.TableVirtualKey{
+				{ID: "vk-new-a", Name: "guarded", Value: *schemas.NewSecretVar("sk-bf-new-a"), IsActive: schemas.Ptr(true)},
+				{ID: "vk-new-b", Name: "new-b", Value: *schemas.NewSecretVar("sk-bf-by-value"), IsActive: schemas.Ptr(true)},
+			},
+			Budgets:    []tables.TableBudget{{ID: "shared-budget", MaxLimit: 10, ResetDuration: "1M"}},
+			RateLimits: []tables.TableRateLimit{{ID: "shared-rl", TokenMaxLimit: schemas.Ptr(int64(100)), TokenResetDuration: schemas.Ptr("1h")}},
+		},
+	}
+	dropped := droppedVirtualKeys(stored.VirtualKeys, configData)
+	require.ElementsMatch(t, []string{"vk-guarded", "vk-by-value", "vk-unrelated"}, dropped)
+	storedIDs := func() []string {
+		var ids []string
+		require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Order("id").Pluck("id", &ids).Error)
+		return ids
+	}
+
+	// Records, at each delete the store runs, whether the limits were already locked.
+	locks := newGovernanceLimitLocks()
+	var deletes, deletesBeforeLocks int
+	require.NoError(t, config.ConfigStore.DB().Callback().Delete().Before("gorm:delete").Register("test:delete_after_locks", func(*gorm.DB) {
+		deletes++
+		if !locks.budgets["shared-budget"] || !locks.rateLimits["shared-rl"] {
+			deletesBeforeLocks++
+		}
+	}))
+	t.Cleanup(func() { _ = config.ConfigStore.DB().Callback().Delete().Remove("test:delete_after_locks") })
+
+	// Both colliding keys protected: nothing goes and nothing is locked.
+	require.NoError(t, config.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		deleted, err := deleteDroppedVirtualKeys(ctx, config.ConfigStore, tx, locks, stored, configData, dropped, map[string]bool{"vk-guarded": true, "vk-by-value": true})
+		assert.False(t, deleted)
+		return err
+	}))
+	assert.Empty(t, locks.budgets, "budgets were locked with nothing to delete")
+	assert.Empty(t, locks.rateLimits, "rate limits were locked with nothing to delete")
+	assert.Zero(t, deletes, "a delete ran with every colliding key protected")
+	assert.Equal(t, []string{"vk-by-value", "vk-guarded", "vk-unrelated"}, storedIDs(), "a protected colliding key was deleted")
+
+	// With vk-guarded protected, only vk-by-value goes, after the limits are locked.
+	require.NoError(t, config.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		deleted, err := deleteDroppedVirtualKeys(ctx, config.ConfigStore, tx, locks, stored, configData, dropped, map[string]bool{"vk-guarded": true})
+		assert.True(t, deleted)
+		return err
+	}))
+	assert.Positive(t, deletes, "the colliding key was not deleted")
+	assert.Zero(t, deletesBeforeLocks, "a delete ran before the limits were locked")
+	assert.Equal(t, []string{"vk-guarded", "vk-unrelated"}, storedIDs(), "a non-colliding key was deleted early, or the colliding one was kept")
+
+	// A replica whose read still has vk-by-value, which another replica deleted, retries from a fresh read.
+	err = config.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		_, err := deleteDroppedVirtualKeys(ctx, config.ConfigStore, tx, newGovernanceLimitLocks(), stored, configData, dropped, map[string]bool{"vk-guarded": true})
+		return err
+	})
+	require.Error(t, err)
+	assert.True(t, isRetryableGovernanceSyncError(err), "a key deleted by another replica was not retryable: %v", err)
+}
+
 // TestSQLite_GovernanceSyncRetriesTransactionConflicts: a deadlock or serialization failure aborts the
 // sync's transaction on Postgres, so the sync runs again from an untouched copy of the file and a fresh
 // store read. Any other error, or the last failed attempt, stays fatal. The error is injected with a
@@ -17208,6 +17752,7 @@ func TestSQLite_GovernanceSyncRetriesTransactionConflicts(t *testing.T) {
 		{name: "deadlock retried", failures: 2, err: errors.New("ERROR: deadlock detected (SQLSTATE 40P01)")},
 		{name: "serialization failure retried", failures: 1, err: errors.New("ERROR: could not serialize access (SQLSTATE 40001)")},
 		{name: "conflict on every attempt is fatal", failures: governanceSyncAttempts, err: errors.New("ERROR: deadlock detected (SQLSTATE 40P01)"), wantFatal: true},
+		{name: "key deleted by another replica retried", failures: 1, err: fmt.Errorf("virtual key vk-x was deleted after the sync read the store: %w", errGovernanceStoreChanged)},
 		{name: "other errors are not retried", failures: 1, err: errors.New("disk full"), wantFatal: true},
 	} {
 		for _, sourceOfTruth := range []string{"", SourceOfTruthConfigJSON} {
@@ -17465,9 +18010,10 @@ func usePostgresConfigStore(t *testing.T) func(*ConfigData) {
 	}
 }
 
-// The prune guards read through the sync's transaction, so they see rows the sync wrote earlier in it,
-// and a guard whose query fails on Postgres does not abort the sync: startup succeeds and what the guard
-// would have decided is kept this boot, as when it read through its own connection.
+// The prune guards read through the sync's transaction: the limit guard sees rows the sync wrote earlier
+// in it, and the key guard, asked once at the start of the sync, sees the stored keys but none the sync
+// writes yet. A guard whose query fails on Postgres does not abort the sync: startup succeeds and what the
+// guard would have decided is kept this boot, as when it read through its own connection.
 func TestPostgres_SourceOfTruthConfigJSON_PruneGuardsRunInsideTheSync(t *testing.T) {
 	key := func(id string) tables.TableVirtualKey {
 		return tables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: schemas.Ptr(true)}
@@ -17498,13 +18044,35 @@ func TestPostgres_SourceOfTruthConfigJSON_PruneGuardsRunInsideTheSync(t *testing
 				err := tx.WithContext(ctx).Table(table).Where("id = ?", id).Count(&n).Error
 				return n == 1, err
 			}
+			// The transaction each guard and the sync's first key write ran in, by Postgres transaction id.
+			var keyGuardTx, limitGuardTx, syncTx int64
+			txid := func(tx *gorm.DB, into *int64) {
+				if !failing {
+					require.NoError(t, tx.WithContext(ctx).Raw("SELECT txid_current()").Scan(into).Error)
+				}
+			}
+			RegisterConfigStoreReadyHook(func(_ context.Context, store configstore.ConfigStore) {
+				require.NoError(t, store.DB().Callback().Create().Before("gorm:create").Register("test:sync_txid", func(tx *gorm.DB) {
+					if tx.Statement.Table == "governance_virtual_keys" && syncTx == 0 {
+						txid(tx, &syncTx)
+					}
+				}))
+			})
+			defer RegisterConfigStoreReadyHook(nil)
+			var keyGuardSawNew bool
 			RegisterVirtualKeyPruneGuard(func(_ context.Context, _ configstore.ConfigStore, tx *gorm.DB, _ []string) (map[string]bool, error) {
-				saw, err := countThrough(tx, "governance_virtual_keys", "vk-new")
+				txid(tx, &keyGuardTx)
+				saw, err := countThrough(tx, "governance_virtual_keys", "vk-old")
+				if err != nil {
+					return nil, err
+				}
 				keyGuardSaw = saw
+				keyGuardSawNew, err = countThrough(tx, "governance_virtual_keys", "vk-new")
 				return nil, err
 			})
 			defer RegisterVirtualKeyPruneGuard(nil)
 			RegisterGovernanceLimitPruneGuard(func(_ context.Context, _ configstore.ConfigStore, tx *gorm.DB, _, _ []string) (map[string]bool, map[string]bool, error) {
+				txid(tx, &limitGuardTx)
 				saw, err := countThrough(tx, "governance_budgets", "new-budget")
 				limitGuardSaw = saw
 				return nil, nil, err
@@ -17526,7 +18094,11 @@ func TestPostgres_SourceOfTruthConfigJSON_PruneGuardsRunInsideTheSync(t *testing
 				return
 			}
 			assert.True(t, keyGuardSaw, "the key guard did not read through the sync's transaction")
+			assert.False(t, keyGuardSawNew, "the key guard ran after the sync wrote keys, not at its start")
 			assert.True(t, limitGuardSaw, "the limit guard did not read through the sync's transaction")
+			require.NotZero(t, syncTx, "the sync's key write was not seen")
+			assert.Equal(t, syncTx, keyGuardTx, "the key guard ran in another transaction than the sync")
+			assert.Equal(t, syncTx, limitGuardTx, "the limit guard ran in another transaction than the sync")
 			assert.Equal(t, []string{"vk-new"}, keys)
 			assert.Equal(t, []string{"new-budget"}, budgets)
 			requireMemoryMatchesStore(t, config)
