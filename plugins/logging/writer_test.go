@@ -3084,9 +3084,9 @@ func TestWriteQueueEntryChargeCoversRetainedHeap(t *testing.T) {
 		{"decoded 60 tools of 6 properties", 40, func(i int) *logstore.Log {
 			return rowWithDecodedParams(t, i, `{"tools":`+jsonTools(60, 6)+`}`)
 		}},
-		{"128 KiB extra parameter past the first budget", 40, func(i int) *logstore.Log {
+		{"128 KiB parameter past the first budget", 40, func(i int) *logstore.Log {
 			l := rowWithDecodedParams(t, i, `{"metadata":{"v":`+jsonList(`"m"`, 5000)+`}}`)
-			l.ParamsParsed.(*schemas.ChatParameters).ExtraParams = map[string]any{"provider_option": fmt.Sprint(i) + bigText(128<<10)}
+			l.ParamsParsed.(*schemas.ChatParameters).User = schemas.Ptr(fmt.Sprint(i) + bigText(128<<10))
 			return l
 		}},
 		{"compact container of 10000 numbers", 40, func(i int) *logstore.Log {
@@ -3260,6 +3260,13 @@ func TestWriteQueueEntryChargeCoversEveryPayloadField(t *testing.T) {
 	})
 }
 
+// benchUnplannedStruct is a struct type the charge walk has no plan for.
+type benchUnplannedStruct struct {
+	Name     string
+	Enum     []string
+	Required bool
+}
+
 // BenchmarkWriteQueueEntryCharge measures the charge walk per entry kind and
 // payload shape. Every shape must report 0 allocs/op: a dynamic value of
 // 1,000 properties, and one just under the walk's ceiling of
@@ -3288,11 +3295,21 @@ func BenchmarkWriteQueueEntryCharge(b *testing.B) {
 	if _, sizable := chargeWriteQueueEntry(&writeQueueEntry{log: ceiling}); !sizable {
 		b.Fatal("the value at the ceiling must be sizable")
 	}
+	// A struct type with no charge plan, reached through an interface: every
+	// element looks its type up (paramsPlanFor misses) and is walked field by
+	// field.
+	unplanned := makeTestLog("bench-unplanned")
+	structs := make([]any, 1000)
+	for i := range structs {
+		structs[i] = &benchUnplannedStruct{Name: fmt.Sprintf("f%d", i), Enum: []string{"a", "b", "c"}, Required: i%2 == 0}
+	}
+	unplanned.MetadataParsed = map[string]any{"v": structs}
 	for name, entry := range map[string]*writeQueueEntry{
-		"typed LLM":          {log: llm},
-		"typed MCP":          {mcpLog: mcp},
-		"dynamic 1000 props": {log: dynamic},
-		"dynamic at ceiling": {log: ceiling},
+		"typed LLM":                      {log: llm},
+		"typed MCP":                      {mcpLog: mcp},
+		"dynamic 1000 props":             {log: dynamic},
+		"dynamic at ceiling":             {log: ceiling},
+		"dynamic 1000 unplanned structs": {log: unplanned},
 	} {
 		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
