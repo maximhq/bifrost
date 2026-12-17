@@ -3328,14 +3328,14 @@ ComplexityAnalyzerConfig:
 
 ComplexitySuggestionsConfig:
   type: object
-  description: Phrase suggestions for the semantic router. When enabled, a sample of the vectors the semantic classifier already computes is kept under each request's log ID (request text stays in the logs), and a run on the schedule clusters that traffic and asks the suggestion model for phrases. Vectors are captured only into the top-level vector_store, and not when that is Chromem, which keeps them in each gateway's memory; with no vector_store, or only the semantic classifier's embedded store, nothing is captured and no run has traffic to read. Captured vectors are deleted with their logs, and become due for deletion after lookback_days or the log retention, whichever is shorter; an hourly cleanup removes them, so one can remain up to an hour past that, and longer while the vector store is unavailable.
+  description: Suggestions for a model router, phrases for a semantic router. For a semantic router, when enabled, a sample of the vectors the semantic classifier already computes is kept under each request's log ID (request text stays in the logs), and a run on the schedule clusters that traffic and asks the suggestion model for phrases. A decision-model router's settings are accepted, but this gateway does not run its suggestions yet; no run is scheduled for it, a run or estimate asked through the API is refused with 409, and none of its requests are embedded. Vectors are captured only into the top-level vector_store, and not when that is Chromem, which keeps them in each gateway's memory; with no vector_store, or only the semantic classifier's embedded store, nothing is captured and no run has traffic to read. Captured vectors are deleted with their logs, and become due for deletion after lookback_days or the log retention, whichever is shorter; an hourly cleanup removes them, so one can remain up to an hour past that, and longer while the vector store is unavailable.
   additionalProperties: false
   required:
     - enabled
   properties:
     enabled:
       type: boolean
-      description: Capture a sample of classified requests and run suggestions on the schedule; default false. Runs started through the API need this block and a suggestion model (provider and model here, or an llm block), not enabled; a router left at false runs suggestions only on demand, each run first embedding the router's logged requests in its window that are not yet captured - the sample_rate share of those whose content was logged, up to max_clustered_requests per run and newest first, so a smaller backlog is embedded in full and older requests past the limit wait for later runs. A run started without a suggestion model is accepted and then fails. Estimates and impact replays need this block but not the suggestion model, which they do not call. Capture needs a top-level vector_store other than Chromem; without one, enabling captures nothing. Enabling requires the semantic classifier as the primary classifier (a semantic block, classifier not decision) and a suggestion model (provider and model here, or an llm block).
+      description: Capture a sample of classified requests and run suggestions on the schedule; default false. Runs started through the API need this block and a suggestion model (provider and model here, or an llm block), not enabled; a router left at false runs suggestions only on demand, each run first embedding the router's logged requests in its window that are not yet captured - the sample_rate share of those whose content was logged, up to max_clustered_requests per run and newest first, so a smaller backlog is embedded in full and older requests past the limit wait for later runs. A run started without a suggestion model is accepted and then fails. Estimates and impact replays need this block but not the suggestion model, which they do not call. Capture needs a top-level vector_store other than Chromem; without one, enabling captures nothing. Enabling requires a semantic block for the semantic classifier, or embedding for the decision classifier (whose runs this gateway does not start yet), and a suggestion model (provider and model here, or an llm block); the llm classifier is refused.
     sample_rate:
       type: number
       exclusiveMinimum: 0
@@ -3372,9 +3372,28 @@ ComplexitySuggestionsConfig:
       description: Replaces the shipped suggestion instructions (served as suggestion_default_instructions by the status endpoint). Tier definitions and the fixed output and safety rules are added either way.
     tier:
       $ref: '#/ComplexitySuggestionsTier'
+    embedding:
+      $ref: '#/ComplexitySuggestionsEmbedding'
   dependentRequired:
     provider: [model]
     model: [provider]
+
+ComplexitySuggestionsEmbedding:
+  type: object
+  description: Decision classifier only, and required there when suggestions are enabled. Accepted configuration only for now; this gateway does not run a decision-model router's suggestions yet, so nothing is embedded with it. Refused for the semantic classifier, which clusters in its own embedding space.
+  additionalProperties: false
+  required:
+    - provider
+    - model
+  properties:
+    provider:
+      type: string
+      minLength: 1
+      description: Provider of the embedding model.
+    model:
+      type: string
+      minLength: 1
+      description: Embedding model name.
 
 ComplexitySuggestionsTier:
   type: object
@@ -3891,8 +3910,8 @@ ModelRouter:
           then:
             required:
               - llm
-        # Enabled suggestions capture the semantic classifier's vectors, so they
-        # need it as the primary classifier.
+        # Enabled suggestions need the semantic or the decision classifier: the
+        # llm classifier has no embedding space to cluster in.
         - if:
             properties:
               suggestions:
@@ -3904,13 +3923,63 @@ ModelRouter:
             required:
               - suggestions
           then:
-            required:
-              - semantic
             not:
               required: [classifier]
               properties:
                 classifier:
-                  enum: [decision, llm]
+                  const: llm
+        # Enabled suggestions for the semantic classifier (the default) capture
+        # its vectors, so they need a semantic block.
+        - if:
+            properties:
+              suggestions:
+                properties:
+                  enabled:
+                    const: true
+                required:
+                  - enabled
+              classifier:
+                const: semantic
+            required:
+              - suggestions
+          then:
+            required:
+              - semantic
+        # Enabled suggestions for the decision classifier embed its logged
+        # requests with their own model, so they need suggestions.embedding.
+        - if:
+            properties:
+              suggestions:
+                properties:
+                  enabled:
+                    const: true
+                required:
+                  - enabled
+              classifier:
+                const: decision
+            required:
+              - suggestions
+              - classifier
+          then:
+            properties:
+              suggestions:
+                required:
+                  - embedding
+        # suggestions.embedding is for the decision classifier only, enabled or
+        # not: a semantic router clusters in its own embedding space.
+        - if:
+            properties:
+              suggestions:
+                required:
+                  - embedding
+            required:
+              - suggestions
+          then:
+            required:
+              - classifier
+            properties:
+              classifier:
+                const: decision
         # Enabled suggestions need a model: their own provider and model, or the
         # llm block's.
         - if:
@@ -4037,8 +4106,8 @@ ModelRouterUpdate:
       then:
         required:
           - llm
-    # Enabled suggestions capture the semantic classifier's vectors, so they
-    # need it as the primary classifier.
+    # Enabled suggestions need the semantic or the decision classifier: the
+    # llm classifier has no embedding space to cluster in.
     - if:
         properties:
           suggestions:
@@ -4050,13 +4119,63 @@ ModelRouterUpdate:
         required:
           - suggestions
       then:
-        required:
-          - semantic
         not:
           required: [classifier]
           properties:
             classifier:
-              enum: [decision, llm]
+              const: llm
+    # Enabled suggestions for the semantic classifier (the default) capture
+    # its vectors, so they need a semantic block.
+    - if:
+        properties:
+          suggestions:
+            properties:
+              enabled:
+                const: true
+            required:
+              - enabled
+          classifier:
+            const: semantic
+        required:
+          - suggestions
+      then:
+        required:
+          - semantic
+    # Enabled suggestions for the decision classifier embed its logged
+    # requests with their own model, so they need suggestions.embedding.
+    - if:
+        properties:
+          suggestions:
+            properties:
+              enabled:
+                const: true
+            required:
+              - enabled
+          classifier:
+            const: decision
+        required:
+          - suggestions
+          - classifier
+      then:
+        properties:
+          suggestions:
+            required:
+              - embedding
+    # suggestions.embedding is for the decision classifier only, enabled or
+    # not: a semantic router clusters in its own embedding space.
+    - if:
+        properties:
+          suggestions:
+            required:
+              - embedding
+        required:
+          - suggestions
+      then:
+        required:
+          - classifier
+        properties:
+          classifier:
+            const: decision
     # Enabled suggestions need a model: their own provider and model, or the
     # llm block's.
     - if:
