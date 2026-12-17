@@ -914,6 +914,24 @@
 		"itemCount_other": "{{count}} elementi"
 	},
 	"promptRepo": {
+		"inspector": {
+			"title": "Dettagli della richiesta",
+			"capture": "Acquisisci richiesta e risposta grezze",
+			"captureDisabled": "Attiva \"{{setting}}\" in Configurazione → Logging per acquisire richieste e risposte non elaborate.",
+			"openLogs": "Apri nei log",
+			"requested": "Provider e modello richiesti",
+			"used": "Provider e modello utilizzati",
+			"fallback": "Fallback utilizzato",
+			"key": "Chiave utilizzata",
+			"cacheHit": "Riscontro nella cache",
+			"droppedTools": "Strumenti non supportati scartati",
+			"browser": "Tempo nel browser",
+			"gateway": "Latenza del gateway",
+			"error": "Risposta di errore",
+			"body": "Corpo della richiesta del playground",
+			"rawRequest": "Richiesta grezza al provider",
+			"rawResponse": "Risposta grezza del provider"
+		},
 		"gatewayControls": {
 			"title": "Gateway",
 			"fallbacks": "Modelli di riserva",

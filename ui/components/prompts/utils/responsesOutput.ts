@@ -1,5 +1,6 @@
 import type { CompletionUsage, ResponsesOutputItem, ToolCall } from "@/lib/message";
 import type { CostBreakdown, ResponsesResponseIncompleteDetails, ResponsesResponseUsage } from "@/lib/types/logs";
+import type { RunExtraFields } from "./runDetails";
 
 import { functionOutputs } from "./mcpTools";
 
@@ -13,10 +14,8 @@ export interface ResponsesResult {
 	message?: string;
 	incomplete_details?: ResponsesResponseIncompleteDetails | null;
 	error?: ResponseError | null;
-	extra_fields?: {
-		dropped_unsupported_tools?: string[];
-		routing_info?: { provider?: string; model?: string; server_side_fallback_model?: string };
-	};
+	model?: string;
+	extra_fields?: RunExtraFields;
 }
 
 export function responseError(error: ResponsesResult["error"]): string | undefined {

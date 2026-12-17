@@ -914,6 +914,24 @@
 		"itemCount_other": "{{count}} Elemente"
 	},
 	"promptRepo": {
+		"inspector": {
+			"title": "Anfragedetails",
+			"capture": "Rohanfrage und -antwort erfassen",
+			"captureDisabled": "Aktiviere „{{setting}}“ unter Konfiguration → Logging, um rohe Anfragen und Antworten zu erfassen.",
+			"openLogs": "In Protokollen öffnen",
+			"requested": "Angeforderter Anbieter/Modell",
+			"used": "Verwendeter Anbieter/Modell",
+			"fallback": "Fallback verwendet",
+			"key": "Verwendeter Schlüssel",
+			"cacheHit": "Cache-Treffer",
+			"droppedTools": "Entfernte nicht unterstützte Tools",
+			"browser": "Zeit im Browser",
+			"gateway": "Gateway-Latenz",
+			"error": "Fehlerantwort",
+			"body": "Anfrageinhalt des Playgrounds",
+			"rawRequest": "Rohanfrage an den Anbieter",
+			"rawResponse": "Rohantwort des Anbieters"
+		},
 		"gatewayControls": {
 			"title": "Gateway",
 			"fallbacks": "Ausweichmodelle",

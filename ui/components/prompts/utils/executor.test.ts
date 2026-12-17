@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Message, type ToolCall } from "@/lib/message";
 import { buildRequestHeaders, buildResponsesBody, executePrompt, executeToolCall, MCPAuthRequiredError } from "./executor";
 import { droppedWebSearch } from "./webSearch";
-import type { ResponsesResult } from "./responsesOutput";
+import type { ExecutionCallbacks } from "./executor";
 
 vi.mock("@/lib/utils/basePath", () => ({ getBasePath: () => "/base" }));
 vi.mock("@/lib/store", () => ({ getErrorMessage: (error: Error) => error.message }));
@@ -29,9 +29,9 @@ async function run(response: Response) {
 	const callbacks = {
 		onStreamingStart: vi.fn(),
 		onStreamChunk: vi.fn(),
-		onComplete: vi.fn<(message: Message, result: ResponsesResult) => void>(),
+		onComplete: vi.fn<ExecutionCallbacks["onComplete"]>(),
 		onEmptyResponse: vi.fn(),
-		onError: vi.fn(),
+		onError: vi.fn<ExecutionCallbacks["onError"]>(),
 		onFinally: vi.fn(),
 	};
 	const signal = new AbortController().signal;
@@ -156,8 +156,81 @@ describe("playground execution", () => {
 
 	it("routes failed responses to the error callback", async () => {
 		const { callbacks } = await run(Response.json({ status: "failed", error: { message: "rejected" } }));
-		expect(callbacks.onError).toHaveBeenCalledWith("rejected");
+		expect(callbacks.onError).toHaveBeenCalledWith(
+			"rejected",
+			expect.objectContaining({
+				httpStatus: 200,
+				status: "failed",
+				errorResponse: { status: "failed", error: { message: "rejected" } },
+			}),
+		);
 		expect(callbacks.onComplete).not.toHaveBeenCalled();
+	});
+
+	it("inspects the resolved request and gateway metadata without saving them with the message", async () => {
+		const extra_fields = { latency: 7, raw_request: { private: "provider request" }, raw_response: "provider response" };
+		const { callbacks, fetch, message } = await run(
+			Response.json({ status: "completed", output: [functionItem], extra_fields }, { headers: { "x-bifrost-request-id": "log-1" } }),
+		);
+		const details = callbacks.onComplete.mock.calls[0][2];
+		expect(details).toMatchObject({
+			httpStatus: 200,
+			logId: "log-1",
+			extra_fields,
+			status: "completed",
+			request: {
+				url: fetch.mock.calls[0][0],
+				body: fetch.mock.calls[0][1].body,
+				headers: { "x-bf-api-key-id": "********", "X-Test": "test" },
+			},
+		});
+		expect(fetch.mock.calls[0][1].headers["x-bf-api-key-id"]).toBe("key");
+		expect(details.browserMs).toBeGreaterThanOrEqual(0);
+		expect(JSON.stringify(message.serialized)).not.toMatch(
+			/provider request|provider response|log-1|extra_fields|x-bf-api-key-id|browserMs/,
+		);
+	});
+
+	it("keeps the provider frames and terminal timing on a stream", async () => {
+		const events = [
+			{ type: "response.output_text.delta", delta: "ok", extra_fields: { latency: 1, raw_response: "first" } },
+			{ type: "response.completed", response: { usage: { total_tokens: 8 } }, extra_fields: { latency: 12, raw_response: "last" } },
+		];
+		const { callbacks } = await run(
+			new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""), {
+				headers: { "content-type": "text/event-stream" },
+			}),
+		);
+		expect(callbacks.onComplete.mock.calls[0][2]).toMatchObject({
+			status: "completed",
+			usage: { total_tokens: 8 },
+			extra_fields: { latency: 12, raw_response: ["first", "last"] },
+		});
+	});
+
+	it("records a gateway error frame even when the HTTP request succeeded", async () => {
+		const { callbacks } = await run(
+			new Response('event: error\ndata: {"error":{"message":"quota"},"extra_fields":{"latency":4}}\n\n', {
+				headers: { "content-type": "text/event-stream" },
+			}),
+		);
+		expect(callbacks.onError.mock.calls[0][1]).toMatchObject({
+			httpStatus: 200,
+			status: "failed",
+			extra_fields: { latency: 4 },
+			errorResponse: { error: { message: "quota" } },
+		});
+	});
+
+	it.each([
+		[
+			Response.json({ error: { message: "slow down" }, extra_fields: { latency: 0 } }, { status: 429 }),
+			{ error: { message: "slow down" } },
+		],
+		[new Response("try later", { status: 429 }), "try later"],
+	] as const)("keeps HTTP error bodies for inspection", async (response, errorResponse) => {
+		const { callbacks } = await run(response);
+		expect(callbacks.onError.mock.calls[0][1]).toMatchObject({ httpStatus: 429, status: "failed", errorResponse });
 	});
 
 	it("executes Responses MCP calls and preserves auth challenges", async () => {

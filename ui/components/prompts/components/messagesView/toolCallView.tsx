@@ -9,6 +9,7 @@ import { isJson } from "@/lib/utils/validation";
 import { Check, ExternalLink, Loader2, PencilLine, Play, RefreshCw, Send, ShieldAlert, Wrench, XIcon } from "lucide-react";
 import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { RequestInspector } from "../requestInspector";
 import { MCPAuthRequiredError } from "../../utils/executor";
 import { getReasoningParts } from "../../utils/reasoning";
 import { ReasoningView } from "./reasoningView";
@@ -268,7 +269,8 @@ export default function ToolCallMessageView({
 					</span>
 				)}
 
-				<div className="ml-auto h-6">
+				<div className="ml-auto flex h-6 items-center">
+					<RequestInspector messageId={message.id} />
 					{!disabled && onRemove && (
 						<button
 							type="button"

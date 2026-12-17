@@ -29,6 +29,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import { executePrompt, executeToolCall, MCPAuthRequiredError, type ExecutionConfig, type RequestExtra } from "./utils/executor";
+import type { RunDetails } from "./utils/runDetails";
 
 interface PromptContextValue {
 	// Data
@@ -56,6 +57,7 @@ interface PromptContextValue {
 
 	// Playground state
 	messages: Message[];
+	runDetails: ReadonlyMap<string, RunDetails>;
 	setMessages: React.Dispatch<React.SetStateAction<Message[]>>;
 	provider: string;
 	setProvider: React.Dispatch<React.SetStateAction<string>>;
@@ -178,6 +180,17 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 			return next.map((msg, i) => msg.withIndex(i));
 		});
 	}, []);
+	const [runDetails, setRunDetails] = useState<ReadonlyMap<string, RunDetails>>(() => new Map());
+	const saveDetails = useCallback((id: string, details: RunDetails) => {
+		setRunDetails((prev) => new Map(prev).set(id, details));
+	}, []);
+	const finishRun = useCallback(
+		(message: Message, details?: RunDetails) => {
+			if (details) saveDetails(message.id, details);
+			setMessages((prev) => [...prev.slice(0, -1), message]);
+		},
+		[saveDetails, setMessages],
+	);
 	const [provider, setProvider] = useState("");
 	const [model, setModel] = useState("");
 	const [modelParams, setModelParams] = useState<ModelParams>({ stream: true });
@@ -522,20 +535,16 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 							return updated;
 						});
 					},
-					onComplete: (message) => {
-						if (!isActive()) return;
-						setMessages((prev) => [...prev.slice(0, -1), message]);
+					onComplete: (message, _result, details) => {
+						if (isActive()) finishRun(message, details);
 					},
+					onCancelled: saveDetails,
 					onEmptyResponse: () => {
 						if (!isActive()) return;
 						setMessages((prev) => prev.slice(0, -1));
 					},
-					onError: (error) => {
-						if (!isActive()) return;
-						setMessages((prev) => {
-							const withoutPlaceholder = prev.slice(0, -1);
-							return [...withoutPlaceholder, Message.error(error)];
-						});
+					onError: (error, details) => {
+						if (isActive()) finishRun(Message.error(error), details);
 					},
 					onFinally: () => {
 						if (!isActive()) return;
@@ -545,7 +554,7 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 				abortController.signal,
 			);
 		},
-		[messages, setMessages, executionConfig],
+		[messages, setMessages, finishRun, saveDetails, executionConfig],
 	);
 
 	const handleSubmitToolResult = useCallback(
@@ -595,20 +604,16 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 							return updated;
 						});
 					},
-					onComplete: (message) => {
-						if (!isActive()) return;
-						setMessages((prev) => [...prev.slice(0, -1), message]);
+					onComplete: (message, _result, details) => {
+						if (isActive()) finishRun(message, details);
 					},
+					onCancelled: saveDetails,
 					onEmptyResponse: () => {
 						if (!isActive()) return;
 						setMessages((prev) => prev.slice(0, -1));
 					},
-					onError: (error) => {
-						if (!isActive()) return;
-						setMessages((prev) => {
-							const withoutPlaceholder = prev.slice(0, -1);
-							return [...withoutPlaceholder, Message.error(error)];
-						});
+					onError: (error, details) => {
+						if (isActive()) finishRun(Message.error(error), details);
 					},
 					onFinally: () => {
 						if (!isActive()) return;
@@ -618,7 +623,7 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 				abortController.signal,
 			);
 		},
-		[messages, setMessages, executionConfig],
+		[messages, setMessages, finishRun, saveDetails, executionConfig],
 	);
 
 	const handleExecuteToolCall = useCallback(
@@ -689,20 +694,16 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 							return updated;
 						});
 					},
-					onComplete: (message) => {
-						if (!isActive()) return;
-						setMessages((prev) => [...prev.slice(0, -1), message]);
+					onComplete: (message, _result, details) => {
+						if (isActive()) finishRun(message, details);
 					},
+					onCancelled: saveDetails,
 					onEmptyResponse: () => {
 						if (!isActive()) return;
 						setMessages((prev) => prev.slice(0, -1));
 					},
-					onError: (error) => {
-						if (!isActive()) return;
-						setMessages((prev) => {
-							const withoutPlaceholder = prev.slice(0, -1);
-							return [...withoutPlaceholder, Message.error(error)];
-						});
+					onError: (error, details) => {
+						if (isActive()) finishRun(Message.error(error), details);
 					},
 					onFinally: () => {
 						if (!isActive()) return;
@@ -712,7 +713,7 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 				abortController.signal,
 			);
 		},
-		[messages, setMessages, executionConfig, handleSubmitToolResult],
+		[messages, setMessages, finishRun, saveDetails, executionConfig, handleSubmitToolResult],
 	);
 
 	const handleExecuteAllToolCalls = useCallback(
@@ -795,6 +796,7 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 		selectedVersionId,
 		setUrlState,
 		messages,
+		runDetails,
 		setMessages,
 		provider,
 		setProvider,

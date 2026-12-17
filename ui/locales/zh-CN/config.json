@@ -913,6 +913,24 @@
 		"itemCount_other": "{{count}} 项"
 	},
 	"promptRepo": {
+		"inspector": {
+			"title": "请求检查器",
+			"capture": "捕获原始请求和响应",
+			"captureDisabled": "在 配置 → 日志 中开启“{{setting}}”以捕获原始请求和响应。",
+			"openLogs": "在日志中打开",
+			"requested": "请求的提供商和模型",
+			"used": "实际使用的提供商和模型",
+			"fallback": "是否使用回退",
+			"key": "使用的密钥",
+			"cacheHit": "缓存命中",
+			"droppedTools": "已移除的不受支持的工具",
+			"browser": "浏览器耗时",
+			"gateway": "网关延迟",
+			"error": "错误响应",
+			"body": "试验场请求体",
+			"rawRequest": "发送给提供商的原始请求",
+			"rawResponse": "提供商返回的原始响应"
+		},
 		"gatewayControls": {
 			"title": "网关",
 			"fallbacks": "备用模型",

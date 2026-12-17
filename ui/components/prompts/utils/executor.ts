@@ -7,6 +7,7 @@ import { reduceResponsesOutput, responseError, toCompletionUsage, type Responses
 import { toResponsesParams } from "./responsesParams";
 import { droppedWebSearch } from "./webSearch";
 import { parseResponsesSSE, reduceResponsesEvent } from "./responsesStream";
+import { RunCapture, type RunDetails } from "./runDetails";
 
 export interface ExecutionConfig {
 	provider: string;
@@ -67,14 +68,16 @@ export interface ExecutionCallbacks {
 	/** Called with the response as reduced so far, after every stream event. */
 	onStreamUpdate?: (result: ResponsesResult) => void;
 	/** `result` is the full response, including fields the saved message does not keep. */
-	onComplete: (message: Message, result: ResponsesResult) => void;
+	onComplete: (message: Message, result: ResponsesResult, details: RunDetails) => void;
 	onEmptyResponse: () => void;
-	onError: (error: string) => void;
+	onError: (error: string, details?: RunDetails) => void;
+	onCancelled?: (id: string, details: RunDetails) => void;
 	onFinally: () => void;
 }
 
 async function readResponsesStream(
 	response: Response,
+	capture: RunCapture,
 	{ onStreamChunk, onStreamUpdate }: Pick<ExecutionCallbacks, "onStreamChunk" | "onStreamUpdate">,
 ): Promise<ResponsesResult> {
 	const reader = response.body?.getReader();
@@ -89,6 +92,7 @@ async function readResponsesStream(
 		const { events, rest } = parseResponsesSSE(buffer + decoder.decode(value, { stream: !done }), done);
 		buffer = rest;
 		for (const event of events) {
+			capture.event(event);
 			result = reduceResponsesEvent(result, event);
 			if (result.status === "failed" || result.error) return result;
 			onStreamUpdate?.(result);
@@ -134,29 +138,33 @@ export async function executePrompt(
 	// Replace Jinja2 variables before sending to the API
 	const resolvedMessages = config.variables ? replaceVariablesInMessages(allMessages, config.variables) : allMessages;
 
+	let capture: RunCapture | undefined;
+	let result: ResponsesResult | undefined;
+	let errorResponse: unknown;
 	try {
-		const response = await fetch(`${getBaseUrl()}/v1/responses`, {
-			method: "POST",
-			headers: buildHeaders(config),
-			signal,
-			body: JSON.stringify(buildResponsesBody(resolvedMessages, config)),
-		});
+		const url = `${getBaseUrl()}/v1/responses`;
+		const headers = buildHeaders(config);
+		const body = JSON.stringify(buildResponsesBody(resolvedMessages, config));
+		capture = new RunCapture(url, headers, body, `${config.provider}/${config.model}`);
+		const response = await fetch(url, { method: "POST", headers, signal, body });
+		capture.response(response);
 
 		if (!response.ok) {
-			let errorMessage = `HTTP error! status: ${response.status}`;
+			const text = await response.text();
 			try {
-				const data = await response.json();
-				errorMessage = responseError(data.error) || errorMessage;
-			} catch (error) {
-				console.error("Failed to parse error response:", error);
+				result = JSON.parse(text);
+				errorResponse = result;
+			} catch {
+				errorResponse = text;
 			}
-			throw new Error(errorMessage);
+			throw new Error(responseError(result?.error) || result?.message || `HTTP error! status: ${response.status}`);
 		}
 
-		const result: ResponsesResult = response.headers.get("content-type")?.includes("text/event-stream")
-			? await readResponsesStream(response, callbacks)
-			: await response.json();
+		result = response.headers.get("content-type")?.includes("text/event-stream")
+			? await readResponsesStream(response, capture, callbacks)
+			: ((await response.json()) as ResponsesResult);
 		if (result.status === "failed" || result.status === "error" || result.error) {
+			errorResponse = result;
 			throw new Error(responseError(result.error) || result.message || i18n.t("promptRepo.responseFailed", { ns: "config" }));
 		}
 
@@ -182,12 +190,14 @@ export async function executePrompt(
 				},
 			}),
 			result,
+			capture.finish(result),
 		);
 	} catch (err) {
 		if (err instanceof DOMException && err.name === "AbortError") {
-			// User cancelled — no error to display
+			if (capture) callbacks.onCancelled?.(placeholder.id, capture.finish({ status: "cancelled" }));
 		} else {
-			callbacks.onError(getErrorMessage(err));
+			const message = getErrorMessage(err);
+			callbacks.onError(message, capture?.finish(result, errorResponse || message));
 		}
 	} finally {
 		callbacks.onFinally();

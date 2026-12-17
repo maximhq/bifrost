@@ -913,6 +913,24 @@
 		"itemCount_other": "{{count}}개 항목"
 	},
 	"promptRepo": {
+		"inspector": {
+			"title": "요청 검사기",
+			"capture": "원본 요청 및 응답 캡처",
+			"captureDisabled": "원시 요청과 응답을 캡처하려면 설정 → 로깅에서 \"{{setting}}\"을(를) 켜세요.",
+			"openLogs": "로그에서 열기",
+			"requested": "요청한 제공업체 및 모델",
+			"used": "사용된 제공업체 및 모델",
+			"fallback": "폴백 사용 여부",
+			"key": "사용된 키",
+			"cacheHit": "캐시 적중",
+			"droppedTools": "제외된 미지원 도구",
+			"browser": "브라우저 소요 시간",
+			"gateway": "게이트웨이 지연 시간",
+			"error": "오류 응답",
+			"body": "플레이그라운드 요청 본문",
+			"rawRequest": "제공업체에 보낸 원본 요청",
+			"rawResponse": "제공업체에서 받은 원본 응답"
+		},
 		"gatewayControls": {
 			"title": "게이트웨이",
 			"fallbacks": "대체 모델",

@@ -914,6 +914,24 @@
 		"itemCount_other": "{{count}} itens"
 	},
 	"promptRepo": {
+		"inspector": {
+			"title": "Inspetor de pedidos",
+			"capture": "Capturar pedido e resposta em bruto",
+			"captureDisabled": "Ative \"{{setting}}\" em Configuração → Logs para capturar solicitações e respostas brutas.",
+			"openLogs": "Abrir nos registos",
+			"requested": "Fornecedor e modelo pedidos",
+			"used": "Fornecedor e modelo utilizados",
+			"fallback": "Alternativa utilizada",
+			"key": "Chave utilizada",
+			"cacheHit": "Acerto na cache",
+			"droppedTools": "Ferramentas não suportadas descartadas",
+			"browser": "Tempo no navegador",
+			"gateway": "Latência do gateway",
+			"error": "Resposta de erro",
+			"body": "Corpo do pedido do playground",
+			"rawRequest": "Pedido em bruto ao fornecedor",
+			"rawResponse": "Resposta em bruto do fornecedor"
+		},
 		"gatewayControls": {
 			"title": "Gateway",
 			"fallbacks": "Modelos alternativos",

@@ -1,6 +1,7 @@
 import { Message } from "@/lib/message";
 import { AlertCircle, XIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { RequestInspector } from "../requestInspector";
 
 /**
  * Render a styled error message block with an optional delete control.
@@ -20,7 +21,8 @@ export default function ErrorMessageView({ message, disabled, onRemove }: { mess
 					<AlertCircle className="size-3" />
 					{tc("error")}
 				</span>
-				<div className="ml-auto">
+				<div className="ml-auto flex items-center">
+					<RequestInspector messageId={message.id} />
 					{!disabled && onRemove && (
 						<button
 							type="button"
