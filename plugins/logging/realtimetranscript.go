@@ -127,6 +127,7 @@ type realtimeInputUpdate struct {
 	transcript       string
 	raw              string
 	attempts         int
+	notBefore        time.Time // the writer makes no further call before this (a transient failure's backoff)
 }
 
 // recordRealtimeInputItems persists missing input item IDs beside their exact message positions.

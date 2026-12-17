@@ -1,6 +1,7 @@
 package logging
 
 import (
+	"context"
 	"reflect"
 	"runtime"
 	"strings"
@@ -873,17 +874,25 @@ func (p *LoggerPlugin) releaseAllowance(row *writeQueueEntry) {
 
 // dropEntries settles every entry still owned and counts each of them once as
 // dropped. Entries already settled (written, dropped, or settled by an earlier
-// path) are neither released nor counted again.
-func (p *LoggerPlugin) dropEntries(entries []*writeQueueEntry) {
-	var lost int64
+// path) are neither released nor counted again, and an agent row handed back
+// only for its reconciliation is stored, so it is released and not counted.
+// It returns the writes it counted as lost and the reconciliations of stored
+// rows it abandoned.
+func (p *LoggerPlugin) dropEntries(entries []*writeQueueEntry) (lost, abandoned int64) {
 	for _, entry := range entries {
-		if p.settle(entry) {
+		if !p.settle(entry) {
+			continue
+		}
+		if entry.reconcileOnly {
+			abandoned++
+		} else {
 			lost++
 		}
 	}
 	if lost > 0 {
 		p.droppedRequests.Add(lost)
 	}
+	return lost, abandoned
 }
 
 // parkRow charges a completed row held until its verdicts land and reserves
@@ -989,21 +998,27 @@ func (p *LoggerPlugin) fitStrippedRow(row *writeQueueEntry, held int64) {
 
 // requeue sends an entry the writer took back to the queue, keeping its
 // charge (a transfer, not a settle). An entry the queue refuses is settled
-// and counted as dropped. While drainPending runs, the entry goes to the
-// drain's own pending work instead, which no queue capacity bounds. It
-// reports whether the entry was queued.
-func (p *LoggerPlugin) requeue(entry *writeQueueEntry) bool {
+// and counted as dropped, unless ctx, the context of the batch that took it,
+// has ended by then: shutdown raced the offer, so the entry stays owned by the
+// caller, which hands it to the drain. While drainPending runs, the entry goes
+// to the drain's own pending work instead, which no queue capacity bounds. It
+// reports whether the entry was queued and, when not, whether the caller
+// still owns it.
+func (p *LoggerPlugin) requeue(ctx context.Context, entry *writeQueueEntry) (queued, owned bool) {
 	if p.drainTakesRequeues.Load() && !p.sealed.Load() {
 		p.drainRequeued = append(p.drainRequeued, entry)
-		return true
+		return true, false
 	}
 	if p.admit(entry, admitRequeue) == admitQueued {
-		return true
+		return true, false
+	}
+	if ctx.Err() != nil {
+		return false, true
 	}
 	if p.settle(entry) {
 		p.countDrop()
 	}
-	return false
+	return false, false
 }
 
 // sealAndSweep ends admission for good and settles what is left: Cleanup runs
