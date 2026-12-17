@@ -290,3 +290,32 @@ export const TIMELINE_MAX_INDENT_DEPTH = 6;
 export function rowIndent(depth: number, timeline: boolean): number {
 	return (timeline ? Math.min(depth, TIMELINE_MAX_INDENT_DEPTH) : depth) * TREE_INDENT_PX;
 }
+
+/** How a trace's cost reads: every call priced, some priced (the amount covers only those), or none priced. */
+export type TraceCostState = "priced" | "partial" | "unpriced";
+
+export function traceCostState(trace: { cost?: number; unpriced_span_count: number }): TraceCostState {
+	if (trace.unpriced_span_count === 0) return "priced";
+	// The server sets a cost once any call is priced, also when the amount is zero.
+	return trace.cost !== undefined && trace.cost !== null ? "partial" : "unpriced";
+}
+
+/**
+ * The URL change for switching tabs. It starts the view clean: it drops what a session or experiment
+ * drill-down set and any open trace, and resets paging and sort to their defaults (null). Sidebar
+ * filters and the time window are not named, so they stay, since they are visible and shared.
+ */
+export function tabSwitchParams(view: string) {
+	return {
+		view,
+		session_id: null,
+		experiment: null,
+		trace_id: null,
+		project: null,
+		trace: null,
+		span: null,
+		offset: 0,
+		sort_by: null,
+		order: null,
+	};
+}

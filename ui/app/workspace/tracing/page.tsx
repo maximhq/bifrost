@@ -35,6 +35,7 @@ import {
 	getTraceColumnLabels,
 } from "./views/tracingColumns";
 import { TraceViewer } from "./views/traceViewer";
+import { tabSwitchParams } from "./traceTree";
 
 const ALL = "all";
 const RANGE_KEYS = ["1h", "24h", "7d", "30d", ALL] as const;
@@ -288,7 +289,7 @@ export default function TracingPage() {
 								/>
 							</form>
 						)}
-						<Tabs value={url.view} onValueChange={(view) => setUrl({ view, offset: 0, sort_by: "timestamp", order: "desc" })}>
+						<Tabs value={url.view} onValueChange={(view) => setUrl(tabSwitchParams(view))}>
 							<TabsList className="h-7.5">
 								<TabsTrigger value="traces" className="text-xs" data-testid="tracing-traces-tab">
 									{t("tracing.tabs.traces")}
