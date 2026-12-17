@@ -14,10 +14,10 @@ import { DEFAULT_PAGE_SIZE_OPTIONS, useTablePageSizePreference } from "@/lib/hoo
 import { getLocale } from "@/lib/i18n";
 import type { DisplayLogEntry, LogEntry, Pagination } from "@/lib/types/logs";
 import { cn } from "@/lib/utils";
-import type { ColumnOrderState, ColumnPinningState, TableMeta, VisibilityState } from "@tanstack/react-table";
+import type { ColumnOrderState, ColumnPinningState, Row, TableMeta, VisibilityState } from "@tanstack/react-table";
 import { ColumnDef, flexRender, getCoreRowModel, SortingState, useReactTable } from "@tanstack/react-table";
 import { ChevronLeft, ChevronRight, Loader2, RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 // Fixed content height for every body cell: 32px here plus the cell's py-1.5
@@ -26,6 +26,99 @@ import { useTranslation } from "react-i18next";
 // when they were direct children of the cell — the column track is
 // minmax(0,1fr), so truncation still kicks in at the same width.
 const ROW_CONTENT_HEIGHT = "h-[32px]";
+
+interface LogsTableRowProps {
+	row: Row<LogEntry>;
+	log: LogEntry;
+	columns: ColumnDef<LogEntry>[];
+	columnOrder: ColumnOrderState;
+	columnVisibility: VisibilityState;
+	columnPinning: ColumnPinningState;
+	pinOffsets: Map<string, number>;
+	lastLeftPinId: string | undefined;
+	firstRightPinId: string | undefined;
+	tableMeta: TableMeta<LogEntry> | undefined;
+	onCellClick: (log: LogEntry, columnId: string) => void;
+}
+
+function areLogsRowPropsEqual(prev: LogsTableRowProps, next: LogsTableRowProps): boolean {
+	return (
+		prev.log === next.log &&
+		prev.columns === next.columns &&
+		prev.columnOrder === next.columnOrder &&
+		prev.columnVisibility === next.columnVisibility &&
+		prev.columnPinning === next.columnPinning &&
+		prev.pinOffsets === next.pinOffsets &&
+		prev.lastLeftPinId === next.lastLeftPinId &&
+		prev.firstRightPinId === next.firstRightPinId &&
+		prev.tableMeta === next.tableMeta &&
+		prev.onCellClick === next.onCellClick
+	);
+}
+
+const LogsTableRow = memo(function LogsTableRow({ row, log, pinOffsets, lastLeftPinId, firstRightPinId, onCellClick }: LogsTableRowProps) {
+	const display = log as DisplayLogEntry;
+	return (
+		<TableRow className={cn("hover:bg-muted/50 group/table-row min-h-[40px] cursor-pointer", display.__chainChild && "bg-muted/30")}>
+			{row.getVisibleCells().map((cell, cellIndex) => {
+				const pinned = cell.column.getIsPinned();
+				const size = cell.column.getSize();
+				// The nesting marker on a child row is an inset shadow on the
+				// leading cell rather than a border on the row: a real border
+				// takes width from the first cell and shifts the whole row's
+				// content sideways as it expands. Session members are blue and
+				// chain rows grey, so the kind reads even with the expand
+				// column scrolled away; a chain under a session member is wider.
+				const nestingMarker =
+					display.__chainChild && cellIndex === 0
+						? display.__rowKind === "session-member"
+							? "shadow-[inset_2px_0_0_0_#93c5fd] dark:shadow-[inset_2px_0_0_0_#1d4ed8]"
+							: display.__depth === 2
+								? "shadow-[inset_4px_0_0_0_#a1a1aa] dark:shadow-[inset_4px_0_0_0_#71717a]"
+								: "shadow-[inset_2px_0_0_0_#d4d4d8] dark:shadow-[inset_2px_0_0_0_#52525b]"
+						: undefined;
+				return (
+					<TableCell
+						onClick={() => onCellClick(log, cell.column.id)}
+						key={cell.id}
+						style={{
+							width: size,
+							minWidth: size,
+							maxWidth: size,
+							...buildPinStyle(cell.column, pinOffsets),
+						}}
+						className={cn(
+							"py-1.5 align-middle",
+							// The expander's control fills its cell and lays out its own
+							// padding, and the tree lines it draws are positioned against
+							// the cell's full height so they meet across rows.
+							cell.column.id === "expand" ? "relative px-0 py-0" : undefined,
+							pinned && "bg-card",
+							cell.column.id === lastLeftPinId && PIN_SHADOW_LEFT,
+							cell.column.id === firstRightPinId && PIN_SHADOW_RIGHT,
+							"group-hover/table-row:bg-[#f7f7f7] dark:group-hover/table-row:bg-[#232327]",
+							nestingMarker,
+						)}
+					>
+						{/* The status bar draws itself against the cell box and
+						    deliberately overflows the cell's padding, so it keeps
+						    rendering unwrapped. Everything else goes in a
+						    fixed-height box, so a row is the same height whatever
+						    it holds and expanding a group never pushes the table
+						    around. */}
+						{cell.column.id === "status" ? (
+							flexRender(cell.column.columnDef.cell, cell.getContext())
+						) : (
+							<div className={cn("relative grid grid-cols-[minmax(0,1fr)] items-center overflow-hidden", ROW_CONTENT_HEIGHT)}>
+								{flexRender(cell.column.columnDef.cell, cell.getContext())}
+							</div>
+						)}
+					</TableCell>
+				);
+			})}
+		</TableRow>
+	);
+}, areLogsRowPropsEqual);
 
 interface DataTableProps {
 	columns: ColumnDef<LogEntry>[];
@@ -96,11 +189,17 @@ export function LogsDataTable({
 		[columnEntries, onReorderColumns],
 	);
 
-	// Refs to avoid stale closures in the page size effect
+	// Refs to avoid stale closures in the page size effect and row click handler
 	const paginationRef = useRef(pagination);
 	const onPaginationChangeRef = useRef(onPaginationChange);
+	const onRowClickRef = useRef(onRowClick);
 	paginationRef.current = pagination;
 	onPaginationChangeRef.current = onPaginationChange;
+	onRowClickRef.current = onRowClick;
+
+	const handleCellClick = useCallback((log: LogEntry, columnId: string) => {
+		onRowClickRef.current?.(log, columnId);
+	}, []);
 
 	// Apply the page-size preference as the `limit` query param. Wait until the
 	// localStorage value has hydrated — writing the pre-hydration default would
@@ -148,6 +247,7 @@ export function LogsDataTable({
 	const table = useReactTable({
 		data,
 		columns,
+		getRowId: (row) => row.id,
 		getCoreRowModel: getCoreRowModel(),
 		manualPagination: true,
 		manualSorting: true,
@@ -242,73 +342,24 @@ export function LogsDataTable({
 							</TableCell>
 						</TableRow>
 						{table.getRowModel().rows.length ? (
-							table.getRowModel().rows.map((row) => (
-								<TableRow
-									key={row.id}
-									className={cn(
-										"hover:bg-muted/50 group/table-row min-h-[40px] cursor-pointer",
-										(row.original as DisplayLogEntry).__chainChild && "bg-muted/30",
-									)}
-								>
-									{row.getVisibleCells().map((cell, cellIndex) => {
-										const pinned = cell.column.getIsPinned();
-										const size = cell.column.getSize();
-										const display = row.original as DisplayLogEntry;
-										// The nesting marker on a child row is an inset shadow on the
-										// leading cell rather than a border on the row: a real border
-										// takes width from the first cell and shifts the whole row's
-										// content sideways as it expands. Session members are blue and
-										// chain rows grey, so the kind reads even with the expand
-										// column scrolled away; a chain under a session member is wider.
-										const nestingMarker =
-											display.__chainChild && cellIndex === 0
-												? display.__rowKind === "session-member"
-													? "shadow-[inset_2px_0_0_0_#93c5fd] dark:shadow-[inset_2px_0_0_0_#1d4ed8]"
-													: display.__depth === 2
-														? "shadow-[inset_4px_0_0_0_#a1a1aa] dark:shadow-[inset_4px_0_0_0_#71717a]"
-														: "shadow-[inset_2px_0_0_0_#d4d4d8] dark:shadow-[inset_2px_0_0_0_#52525b]"
-												: undefined;
-										return (
-											<TableCell
-												onClick={() => onRowClick?.(row.original, cell.column.id)}
-												key={cell.id}
-												style={{
-													width: size,
-													minWidth: size,
-													maxWidth: size,
-													...buildPinStyle(cell.column, pinOffsets),
-												}}
-												className={cn(
-													"py-1.5 align-middle",
-													// The expander's control fills its cell and lays out its own
-													// padding, and the tree lines it draws are positioned against
-													// the cell's full height so they meet across rows.
-													cell.column.id === "expand" ? "relative px-0 py-0" : undefined,
-													pinned && "bg-card",
-													cell.column.id === lastLeftPinId && PIN_SHADOW_LEFT,
-													cell.column.id === firstRightPinId && PIN_SHADOW_RIGHT,
-													"group-hover/table-row:bg-[#f7f7f7] dark:group-hover/table-row:bg-[#232327]",
-													nestingMarker,
-												)}
-											>
-												{/* The status bar draws itself against the cell box and
-												    deliberately overflows the cell's padding, so it keeps
-												    rendering unwrapped. Everything else goes in a
-												    fixed-height box, so a row is the same height whatever
-												    it holds and expanding a group never pushes the table
-												    around. */}
-												{cell.column.id === "status" ? (
-													flexRender(cell.column.columnDef.cell, cell.getContext())
-												) : (
-													<div className={cn("relative grid grid-cols-[minmax(0,1fr)] items-center overflow-hidden", ROW_CONTENT_HEIGHT)}>
-														{flexRender(cell.column.columnDef.cell, cell.getContext())}
-													</div>
-												)}
-											</TableCell>
-										);
-									})}
-								</TableRow>
-							))
+							table
+								.getRowModel()
+								.rows.map((row) => (
+									<LogsTableRow
+										key={row.id}
+										row={row}
+										log={row.original}
+										columns={columns}
+										columnOrder={columnOrder}
+										columnVisibility={columnVisibility}
+										columnPinning={columnPinning}
+										pinOffsets={pinOffsets}
+										lastLeftPinId={lastLeftPinId}
+										firstRightPinId={firstRightPinId}
+										tableMeta={tableMeta}
+										onCellClick={handleCellClick}
+									/>
+								))
 						) : loading ? null : (
 							<TableRow>
 								<TableCell colSpan={columns.length} className="h-24 text-center">
