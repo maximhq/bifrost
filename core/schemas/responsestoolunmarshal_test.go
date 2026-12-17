@@ -392,8 +392,9 @@ func TestResponsesToolMessageBareStringAction(t *testing.T) {
 	assert.Equal(t, "generate", *stream.Item.ResponsesToolMessage.Action.ResponsesToolCallActionStr)
 
 	require.NotNil(t, stream.Item.ResponsesToolMessage.ResponsesImageGenerationCall)
+	require.NotNil(t, stream.Item.ResponsesToolMessage.ResponsesImageGenerationCall.Result)
 	assert.Equal(t, "iVBORw0KGgoAAAANSUhEUg==",
-		stream.Item.ResponsesToolMessage.ResponsesImageGenerationCall.Result,
+		*stream.Item.ResponsesToolMessage.ResponsesImageGenerationCall.Result,
 		"the base64 image must survive the decode")
 
 	out, err := MarshalSorted(stream.Item)
@@ -463,7 +464,8 @@ func TestResponsesImageGenerationCallSettings(t *testing.T) {
 	call := msg.ResponsesToolMessage.ResponsesImageGenerationCall
 	require.NotNil(t, call)
 
-	assert.Equal(t, "iVBORw0KGgo=", call.Result)
+	require.NotNil(t, call.Result)
+	assert.Equal(t, "iVBORw0KGgo=", *call.Result)
 	for name, got := range map[string]*string{
 		"background":     call.Background,
 		"output_format":  call.OutputFormat,

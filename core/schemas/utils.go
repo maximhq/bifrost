@@ -1810,6 +1810,11 @@ func DeepCopyResponsesMessage(original ResponsesMessage) ResponsesMessage {
 			copy.ResponsesToolMessage.ResponsesMCPListTools = &copyToolList
 		}
 
+		if original.ResponsesToolMessage.ApprovalRequestID != nil {
+			approvalRequestID := *original.ResponsesToolMessage.ApprovalRequestID
+			copy.ResponsesToolMessage.ApprovalRequestID = &approvalRequestID
+		}
+
 		// Deep copy ResponsesMCPApprovalResponse.
 		if original.ResponsesToolMessage.ResponsesMCPApprovalResponse != nil {
 			copyApprovalResponse := *original.ResponsesToolMessage.ResponsesMCPApprovalResponse

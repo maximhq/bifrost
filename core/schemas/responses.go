@@ -2370,6 +2370,10 @@ type ResponsesToolMessage struct {
 	ItemCaller  *ResponsesShellCaller `json:"caller,omitempty"`
 	CreatedBy   *string               `json:"created_by,omitempty"`
 	ServerLabel *string               `json:"server_label,omitempty"` // shared by the mcp_* items; hoisted for the same reason
+	// ApprovalRequestID is shared by mcp_call and mcp_approval_response items.
+	// Hoisting avoids decoding an mcp_call into the approval response's embedded
+	// struct, which would re-emit an unrelated `approve:false` field.
+	ApprovalRequestID *string `json:"approval_request_id,omitempty"`
 
 	// Tool calls and outputs
 	*ResponsesFileSearchToolCall
@@ -3204,7 +3208,10 @@ type ResponsesReasoningSummary struct {
 
 // ResponsesImageGenerationCall represents an image generation tool call
 type ResponsesImageGenerationCall struct {
-	Result string `json:"result"`
+	// Result is null while the image is still being generated (status
+	// "in_progress"/"generating") and a base64 string once "completed".
+	// Must stay a pointer so null round-trips as null, not "".
+	Result *string `json:"result"`
 
 	// Generation settings echoed back on the completed item.
 	Background    *string `json:"background,omitempty"`
@@ -3443,9 +3450,8 @@ type ResponsesMCPApprovalRequestAction struct {
 
 // ResponsesMCPApprovalResponse represents a MCP approval response
 type ResponsesMCPApprovalResponse struct {
-	ApprovalRequestID string  `json:"approval_request_id"`
-	Approve           bool    `json:"approve"`
-	Reason            *string `json:"reason,omitempty"`
+	Approve bool    `json:"approve"`
+	Reason  *string `json:"reason,omitempty"`
 }
 
 // -----------------------------------------------------------------------------
@@ -4334,8 +4340,15 @@ type ResponsesToolFileSearchCompoundFilter struct {
 
 // ResponsesToolFileSearchRankingOptions represents a file search ranking options
 type ResponsesToolFileSearchRankingOptions struct {
-	Ranker         *string  `json:"ranker,omitempty"`          // The ranker to use
-	ScoreThreshold *float64 `json:"score_threshold,omitempty"` // Score threshold (0-1)
+	Ranker         *string                              `json:"ranker,omitempty"`          // The ranker to use
+	ScoreThreshold *float64                             `json:"score_threshold,omitempty"` // Score threshold (0-1)
+	HybridSearch   *ResponsesToolFileSearchHybridSearch `json:"hybrid_search,omitempty"`
+}
+
+// ResponsesToolFileSearchHybridSearch configures reciprocal-rank-fusion weights.
+type ResponsesToolFileSearchHybridSearch struct {
+	EmbeddingWeight float64 `json:"embedding_weight"`
+	TextWeight      float64 `json:"text_weight"`
 }
 
 // ResponsesToolComputerUsePreview represents a tool computer use preview
@@ -4687,8 +4700,9 @@ type ResponsesToolCustomFormat struct {
 
 // ResponsesToolWebSearchPreview represents a web search preview
 type ResponsesToolWebSearchPreview struct {
-	SearchContextSize *string                             `json:"search_context_size,omitempty"` // "low" | "medium" | "high"
-	UserLocation      *ResponsesToolWebSearchUserLocation `json:"user_location,omitempty"`       // The user's location
+	SearchContextSize  *string                             `json:"search_context_size,omitempty"`  // "low" | "medium" | "high"
+	SearchContentTypes []string                            `json:"search_content_types,omitempty"` // "text" | "image"
+	UserLocation       *ResponsesToolWebSearchUserLocation `json:"user_location,omitempty"`        // The user's location
 }
 
 // ResponsesToolToolSearch represents a Responses API tool_search tool.

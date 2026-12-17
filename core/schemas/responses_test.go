@@ -1239,7 +1239,7 @@ func TestDeepCopyResponsesMessagePreservesExtendedFields(t *testing.T) {
 			},
 			ServerLabel: Ptr("repo"),
 			ResponsesImageGenerationCall: &ResponsesImageGenerationCall{
-				Result:        "image",
+				Result:        Ptr("image"),
 				Background:    Ptr("transparent"),
 				OutputFormat:  Ptr("png"),
 				Quality:       Ptr("high"),
@@ -1252,8 +1252,9 @@ func TestDeepCopyResponsesMessagePreservesExtendedFields(t *testing.T) {
 				Description: Ptr("read a file"),
 				Annotations: &map[string]any{"readOnlyHint": true},
 			}}},
+			ApprovalRequestID: Ptr("approval_1"),
 			ResponsesMCPApprovalResponse: &ResponsesMCPApprovalResponse{
-				ApprovalRequestID: "approval_1", Approve: true, Reason: Ptr("allowed"),
+				Approve: true, Reason: Ptr("allowed"),
 			},
 			ResponsesAdvisorCall: &ResponsesAdvisorCall{
 				ResultType:       "advisor_result",
@@ -1285,6 +1286,9 @@ func TestDeepCopyResponsesMessagePreservesExtendedFields(t *testing.T) {
 	}
 	if original.ResponsesToolMessage.Action.ResponsesToolCallActionStr == copied.ResponsesToolMessage.Action.ResponsesToolCallActionStr {
 		t.Fatal("copy aliases bare tool action")
+	}
+	if original.ResponsesToolMessage.ApprovalRequestID == copied.ResponsesToolMessage.ApprovalRequestID {
+		t.Fatal("copy aliases approval request ID")
 	}
 
 	copied.ProviderNativeParts[0] = '['
@@ -1515,6 +1519,135 @@ func TestResponsesMessagePreservesOpenAIPhase(t *testing.T) {
 	}
 	if !strings.Contains(string(encoded), `"phase":"final_answer"`) {
 		t.Fatalf("expected encoded message to contain phase, got %s", encoded)
+	}
+}
+
+// TestResponsesMessageImageGenerationCallNullResultRoundTrip verifies that a
+// null "result" (image still generating, per OpenAI's schema) round-trips as
+// null rather than being coerced into an empty string.
+func TestResponsesMessageImageGenerationCallNullResultRoundTrip(t *testing.T) {
+	raw := []byte(`{"id":"ig_1","type":"image_generation_call","status":"in_progress","result":null}`)
+
+	var msg ResponsesMessage
+	if err := Unmarshal(raw, &msg); err != nil {
+		t.Fatalf("unmarshal responses message: %v", err)
+	}
+
+	if msg.ResponsesToolMessage == nil || msg.ResponsesToolMessage.ResponsesImageGenerationCall == nil {
+		t.Fatalf("expected ResponsesImageGenerationCall to be populated, got %#v", msg.ResponsesToolMessage)
+	}
+	if msg.ResponsesToolMessage.ResponsesImageGenerationCall.Result != nil {
+		t.Fatalf("expected result to stay nil, got %#v", msg.ResponsesToolMessage.ResponsesImageGenerationCall.Result)
+	}
+
+	encoded, err := MarshalSorted(msg)
+	if err != nil {
+		t.Fatalf("marshal responses message: %v", err)
+	}
+	if !strings.Contains(string(encoded), `"result":null`) {
+		t.Fatalf("expected encoded message to preserve null result, got %s", encoded)
+	}
+	if strings.Contains(string(encoded), `"result":""`) {
+		t.Fatalf("null result was coerced into an empty string: %s", encoded)
+	}
+}
+
+func TestResponsesMessageMCPCallApprovalRequestIDRoundTrip(t *testing.T) {
+	raw := []byte(`{"id":"mcp_1","type":"mcp_call","server_label":"my-srv","name":"tool1","arguments":"{}","status":"completed","approval_request_id":"apr_1"}`)
+
+	var msg ResponsesMessage
+	if err := Unmarshal(raw, &msg); err != nil {
+		t.Fatalf("unmarshal responses message: %v", err)
+	}
+	if msg.ResponsesToolMessage == nil {
+		t.Fatal("expected ResponsesToolMessage to be populated")
+	}
+	if msg.ResponsesToolMessage.ServerLabel == nil || *msg.ResponsesToolMessage.ServerLabel != "my-srv" {
+		t.Fatalf("expected server_label to survive unmarshal, got %#v", msg.ResponsesToolMessage.ServerLabel)
+	}
+	if msg.ResponsesToolMessage.ApprovalRequestID == nil || *msg.ResponsesToolMessage.ApprovalRequestID != "apr_1" {
+		t.Fatalf("expected approval_request_id to survive unmarshal, got %#v", msg.ResponsesToolMessage.ApprovalRequestID)
+	}
+
+	encoded, err := MarshalSorted(msg)
+	if err != nil {
+		t.Fatalf("marshal responses message: %v", err)
+	}
+	if !strings.Contains(string(encoded), `"approval_request_id":"apr_1"`) || !strings.Contains(string(encoded), `"server_label":"my-srv"`) {
+		t.Fatalf("expected both MCP fields to survive marshal, got %s", encoded)
+	}
+	if strings.Contains(string(encoded), `"approve":false`) {
+		t.Fatalf("mcp_call must not gain an approval response field, got %s", encoded)
+	}
+}
+
+func TestResponsesMessageMCPApprovalResponseRoundTrip(t *testing.T) {
+	raw := []byte(`{"id":"approval_1","type":"mcp_approval_response","approval_request_id":"apr_1","approve":true,"reason":"approved"}`)
+
+	var msg ResponsesMessage
+	if err := Unmarshal(raw, &msg); err != nil {
+		t.Fatalf("unmarshal responses message: %v", err)
+	}
+	if msg.ResponsesToolMessage == nil || msg.ResponsesToolMessage.ApprovalRequestID == nil || *msg.ResponsesToolMessage.ApprovalRequestID != "apr_1" {
+		t.Fatalf("expected approval_request_id to survive unmarshal, got %#v", msg.ResponsesToolMessage)
+	}
+	if msg.ResponsesToolMessage.ResponsesMCPApprovalResponse == nil || !msg.ResponsesToolMessage.ResponsesMCPApprovalResponse.Approve {
+		t.Fatalf("expected approve=true to survive unmarshal, got %#v", msg.ResponsesToolMessage)
+	}
+
+	encoded, err := MarshalSorted(msg)
+	if err != nil {
+		t.Fatalf("marshal responses message: %v", err)
+	}
+	for _, field := range []string{`"approval_request_id":"apr_1"`, `"approve":true`, `"reason":"approved"`} {
+		if !strings.Contains(string(encoded), field) {
+			t.Fatalf("expected %s to survive marshal, got %s", field, encoded)
+		}
+	}
+}
+
+func TestResponsesToolFileSearchHybridSearchRoundTrip(t *testing.T) {
+	raw := []byte(`{"type":"file_search","vector_store_ids":["vs_1"],"ranking_options":{"ranker":"auto","hybrid_search":{"embedding_weight":0.7,"text_weight":0.3}}}`)
+
+	var tool ResponsesTool
+	if err := Unmarshal(raw, &tool); err != nil {
+		t.Fatalf("unmarshal responses tool: %v", err)
+	}
+	if tool.ResponsesToolFileSearch == nil {
+		t.Fatal("expected file_search tool to be populated")
+	}
+	options := tool.ResponsesToolFileSearch.RankingOptions
+	if options == nil || options.HybridSearch == nil || options.HybridSearch.EmbeddingWeight != 0.7 || options.HybridSearch.TextWeight != 0.3 {
+		t.Fatalf("expected hybrid_search weights to survive unmarshal, got %#v", options)
+	}
+
+	encoded, err := MarshalSorted(tool)
+	if err != nil {
+		t.Fatalf("marshal responses tool: %v", err)
+	}
+	if !strings.Contains(string(encoded), `"hybrid_search":{"embedding_weight":0.7,"text_weight":0.3}`) {
+		t.Fatalf("expected encoded tool to preserve hybrid_search, got %s", encoded)
+	}
+}
+
+func TestResponsesToolWebSearchPreviewSearchContentTypesRoundTrip(t *testing.T) {
+	raw := []byte(`{"type":"web_search_preview","search_content_types":["text","image"]}`)
+
+	var tool ResponsesTool
+	if err := Unmarshal(raw, &tool); err != nil {
+		t.Fatalf("unmarshal responses tool: %v", err)
+	}
+	preview := tool.ResponsesToolWebSearchPreview
+	if preview == nil || !reflect.DeepEqual(preview.SearchContentTypes, []string{"text", "image"}) {
+		t.Fatalf("expected search_content_types to survive unmarshal, got %#v", preview)
+	}
+
+	encoded, err := MarshalSorted(tool)
+	if err != nil {
+		t.Fatalf("marshal responses tool: %v", err)
+	}
+	if !strings.Contains(string(encoded), `"search_content_types":["text","image"]`) {
+		t.Fatalf("expected encoded tool to preserve search_content_types, got %s", encoded)
 	}
 }
 
