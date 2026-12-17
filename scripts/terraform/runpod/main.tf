@@ -142,11 +142,15 @@ resource "random_password" "api_key" {
   special = false
 }
 
-# Any spec change replaces the pod: the provider's in-place update calls PUT /pods/{id}, which the RunPod API doesn't support.
+# Replace on spec changes so the new container starts with the full configuration.
 resource "terraform_data" "pod_spec" {
   input = local.pod_spec
 
   lifecycle {
+    precondition {
+      condition     = length(local.pod_spec.gpu_type_ids) > 0
+      error_message = "Provide at least one GPU type ID in gpu_type_ids or the selected preset."
+    }
     precondition {
       condition     = contains(["stable", "nightly"], local.channel)
       error_message = "channel must be \"stable\" or \"nightly\"."
@@ -177,21 +181,16 @@ moved {
 
 resource "runpod_pod" "server" {
   name                  = local.pod_spec.name
-  image_name            = local.pod_spec.image
-  docker_entrypoint     = local.pod_spec.entrypoint
-  docker_start_cmd      = local.pod_spec.args
+  image                 = local.pod_spec.image
+  args                  = jsonencode({ entrypoint = local.pod_spec.entrypoint, cmd = local.pod_spec.args })
   env                   = local.pod_spec.env
-  compute_type          = "GPU"
-  cloud_type            = local.pod_spec.cloud_type
-  gpu_type_ids          = local.pod_spec.gpu_type_ids
-  gpu_type_priority     = local.pod_spec.gpu_type_priority
+  cloud                 = local.pod_spec.cloud_type
+  gpu_type_id           = try(local.pod_spec.gpu_type_ids[0], null)
   gpu_count             = local.pod_spec.gpu_count
   allowed_cuda_versions = local.pod_spec.allowed_cuda_versions
   data_center_ids       = length(local.pod_spec.data_center_ids) > 0 ? local.pod_spec.data_center_ids : null
-  interruptible         = local.pod_spec.interruptible
-  container_disk_in_gb  = local.pod_spec.container_disk_gb
-  volume_in_gb          = local.pod_spec.volume_gb
-  volume_mount_path     = "/workspace"
+  disk                  = local.pod_spec.container_disk_gb
+  persistent_volume     = local.pod_spec.volume_gb == 0 ? null : { size = local.pod_spec.volume_gb, path = "/workspace" }
   ports                 = local.pod_spec.ports
 
   lifecycle {

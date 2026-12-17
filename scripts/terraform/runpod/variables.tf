@@ -213,15 +213,20 @@ variable "pod_name" {
 }
 
 variable "gpu_type_ids" {
-  description = "RunPod GPU type ids in preference order. Null uses the preset's list."
+  description = "RunPod v2 requests the first GPU type ID. Null uses the preset list."
   type        = list(string)
   default     = null
 }
 
 variable "gpu_type_priority" {
-  description = "\"custom\" rents GPU types in list order (presets order them by $/hr, lowest first); \"availability\" lets RunPod pick."
+  description = "Compatibility input. RunPod v2 supports only a single GPU type."
   type        = string
   default     = "custom"
+
+  validation {
+    condition     = var.gpu_type_priority == "custom"
+    error_message = "RunPod v2 does not support availability-based GPU selection. Use custom and set gpu_type_ids to the desired GPU."
+  }
 }
 
 variable "gpu_count" {
@@ -259,9 +264,14 @@ variable "data_center_ids" {
 }
 
 variable "interruptible" {
-  description = "Rent as a spot pod."
+  description = "Compatibility input. RunPod v2 supports on-demand pods only."
   type        = bool
   default     = false
+
+  validation {
+    condition     = var.interruptible == false
+    error_message = "The RunPod v2 provider cannot request spot pods. Set interruptible to false to use on-demand pricing."
+  }
 }
 
 variable "container_disk_gb" {
