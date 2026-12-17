@@ -1330,7 +1330,7 @@
     "openai_call_passthrough": {
       "keys": [
         {
-          "name": "OpenAI API Key",
+          "name": "OpenAI Call Passthrough Key",
           "value": "env.OPENAI_API_KEY",
           "weight": 1,
           "models": ["*"]
