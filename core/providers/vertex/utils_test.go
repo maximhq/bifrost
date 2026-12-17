@@ -267,6 +267,9 @@ func TestVertexOpenAIPublisherResponses(t *testing.T) {
 		{"us multi-region key", "gpt-6.2-sol", "us", "aiplatform.us.rep.googleapis.com", "/v1/projects/project-123/locations/us/publishers/openai/v1/responses", "gpt-6.2-sol", true},
 		{"muse on meta publisher", "muse-ember-1.1", "global", "aiplatform.googleapis.com", "/v1/projects/project-123/locations/global/publishers/meta/v1/responses", "muse-ember-1.1", false},
 		{"muse stream", "muse-ember-1.1", "global", "aiplatform.googleapis.com", "/v1/projects/project-123/locations/global/publishers/meta/v1/responses", "muse-ember-1.1", true},
+		{"muse returned model", "meta/muse-ember-1.1", "global", "aiplatform.googleapis.com", "/v1/projects/project-123/locations/global/publishers/meta/v1/responses", "muse-ember-1.1", false},
+		{"muse returned model stream", "meta/muse-ember-1.0", "global", "aiplatform.googleapis.com", "/v1/projects/project-123/locations/global/publishers/meta/v1/responses", "muse-ember-1.0", true},
+		{"xai keeps publisher", "xai/grok-4.20-non-reasoning", "global", "aiplatform.googleapis.com", "/v1beta1/projects/project-123/locations/global/endpoints/openapi/chat/completions", "xai/grok-4.20-non-reasoning", false},
 		{"muse 1.0 stream", "muse-ember-1.0", "global", "aiplatform.googleapis.com", "/v1/projects/project-123/locations/global/publishers/meta/v1/responses", "muse-ember-1.0", true},
 		{"gpt-oss stays on openapi", "openai/gpt-oss-120b-maas", "global", "aiplatform.googleapis.com", "/v1beta1/projects/project-123/locations/global/endpoints/openapi/chat/completions", "openai/gpt-oss-120b-maas", false},
 	} {

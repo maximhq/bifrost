@@ -383103,7 +383103,7 @@
     },
     {
       "name": "457. Vertex Meta Muse on the meta publisher Responses API (vertex muse)",
-      "description": "Meta Muse models (muse-ember-1.0, muse-ember-1.1) on Vertex are served only by the meta publisher's OpenAI-compatible Responses API at /v1/projects/{p}/locations/global/publishers/meta/v1/responses, with a bare model name and at global only (us-central1 404, us/eu 500 on 2026-12-09). Bifrost uses the key's region and the model as written, so every row needs the Vertex key that serves muse-ember-1.1 to be in global, as GPT-6 does. Vertex routed only GPT-6 to a publisher Responses API, so Muse fell through to ChatCompletion and /endpoints/openapi/chat/completions, which answered 400 Malformed publisher model (bare name) or 404 (meta/ name). /v1/responses and /anthropic/v1/messages both reach Vertex as Responses requests, so both are pinned.\n\nThe passthrough row pins the log classification (folder 438 covers usage and cost on the same path but not the log row's object type): PassthroughWireFormat sent /publishers/{p}/v1/... paths to the Gemini parser, which found no request type or usage. It is [PREVIEW]-tagged because {{vertexProject}} must be overridden.\n\n/v1/chat/completions is not covered: Vertex has no chat route for publisher-only models (GPT-6 has the same gap), so it still goes to the openapi endpoint. Every row sends x-bf-expect-cost so dbverify checks cost>0 and total_tokens>0 on the logs row.",
+      "description": "Meta Muse models (muse-ember-1.0, muse-ember-1.1) on Vertex are served only by the meta publisher's OpenAI-compatible Responses API at /v1/projects/{p}/locations/global/publishers/meta/v1/responses, with a bare model name and at global only (us-central1 404, us/eu 500 on 2026-12-09). Vertex returns meta/muse-ember-1.1. Bifrost accepts both spellings and removes the redundant meta/ from the publisher request body. Both spellings need a global Vertex key. Vertex routed only GPT-6 to a publisher Responses API, so Muse fell through to ChatCompletion and /endpoints/openapi/chat/completions, which answered 400 Malformed publisher model (bare name) or 404 (meta/ name). /v1/responses and /anthropic/v1/messages both reach Vertex as Responses requests, so both are pinned.\n\nThe passthrough row pins the log classification (folder 438 covers usage and cost on the same path but not the log row's object type): PassthroughWireFormat sent /publishers/{p}/v1/... paths to the Gemini parser, which found no request type or usage. It is [PREVIEW]-tagged because {{vertexProject}} must be overridden.\n\n/v1/chat/completions is not covered: Vertex has no chat route for publisher-only models (GPT-6 has the same gap), so it still goes to the openapi endpoint. Every row sends x-bf-expect-cost so dbverify checks cost>0 and total_tokens>0 on the logs row.",
       "item": [
         {
           "name": "vertex muse-ember-1.1 /v1/responses reaches the meta publisher - vertex muse",
@@ -383330,6 +383330,184 @@
                   "  pm.expect(j.type, dump).to.eql('message');",
                   "  pm.expect((j.content || []).some(function (c) { return c && c.type === 'text' && typeof c.text === 'string' && c.text.trim() !== ''; }), 'no text block with non-blank string text: ' + dump).to.be.true;",
                   "  pm.expect(Number((j.usage || {}).output_tokens), dump).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "vertex/meta/muse-ember-1.1 /v1/responses unary accepts the returned publisher prefix - vertex muse",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-request-id",
+                "value": "vertex-muse-prefix-{{$guid}}"
+              },
+              {
+                "key": "x-bf-expect-cost",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/meta/muse-ember-1.1\",\n  \"stream\": false,\n  \"input\": \"Reply exactly OK.\",\n  \"max_output_tokens\": 600,\n  \"store\": false\n}"
+            },
+            "url": "{{baseUrl}}/v1/responses"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(pm.info.requestName, function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, body).to.equal(200);",
+                  "  var result = pm.response.json();",
+                  "  pm.expect(result.model, body).to.equal('meta/muse-ember-1.1');",
+                  "  pm.expect(result.status, body).to.equal('completed');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "vertex/meta/muse-ember-1.1 /openai/v1/responses stream accepts the returned publisher prefix - vertex muse",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-request-id",
+                "value": "vertex-muse-prefix-{{$guid}}"
+              },
+              {
+                "key": "x-bf-expect-cost",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/meta/muse-ember-1.1\",\n  \"stream\": true,\n  \"input\": \"Reply exactly OK.\",\n  \"max_output_tokens\": 600,\n  \"store\": false\n}"
+            },
+            "url": "{{baseUrl}}/openai/v1/responses"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(pm.info.requestName, function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, body).to.equal(200);",
+                  "  var events = body.split(/\\r?\\n/).filter(function (line) { return line.indexOf('data: {') === 0; }).map(function (line) { return JSON.parse(line.slice(6)); });",
+                  "  var result = events.filter(function (e) { return e.type === 'response.completed'; })[0].response;",
+                  "  pm.expect(result.model, body).to.equal('meta/muse-ember-1.1');",
+                  "  pm.expect(result.status, body).to.equal('completed');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "vertex/meta/muse-ember-1.1 /anthropic/v1/messages unary accepts the returned publisher prefix - vertex muse",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-request-id",
+                "value": "vertex-muse-prefix-{{$guid}}"
+              },
+              {
+                "key": "x-bf-expect-cost",
+                "value": "true"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/meta/muse-ember-1.1\",\n  \"stream\": false,\n  \"max_tokens\": 600,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply exactly OK.\"\n    }\n  ]\n}"
+            },
+            "url": "{{baseUrl}}/anthropic/v1/messages"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(pm.info.requestName, function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, body).to.equal(200);",
+                  "  var result = pm.response.json();",
+                  "  pm.expect(result.model, body).to.equal('meta/muse-ember-1.1');",
+                  "  pm.expect(result.stop_reason, body).to.equal('end_turn');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "vertex/meta/muse-ember-1.1 /anthropic/v1/messages stream accepts the returned publisher prefix - vertex muse",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-request-id",
+                "value": "vertex-muse-prefix-{{$guid}}"
+              },
+              {
+                "key": "x-bf-expect-cost",
+                "value": "true"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/meta/muse-ember-1.1\",\n  \"stream\": true,\n  \"max_tokens\": 600,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply exactly OK.\"\n    }\n  ]\n}"
+            },
+            "url": "{{baseUrl}}/anthropic/v1/messages"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(pm.info.requestName, function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, body).to.equal(200);",
+                  "  var events = body.split(/\\r?\\n/).filter(function (line) { return line.indexOf('data: {') === 0; }).map(function (line) { return JSON.parse(line.slice(6)); });",
+                  "  pm.expect(events[events.length - 1].type, body).to.equal('message_stop');",
+                  "  var result = events.filter(function (e) { return e.type === 'message_start'; })[0].message;",
+                  "  pm.expect(result.model, body).to.equal('meta/muse-ember-1.1');",
                   "});"
                 ]
               }

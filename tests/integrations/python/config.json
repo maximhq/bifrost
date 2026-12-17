@@ -282,7 +282,9 @@
             "gpt-6.2-sol",
             "gpt-6.2-astra",
             "muse-ember-1.0",
-            "muse-ember-1.1"
+            "muse-ember-1.1",
+            "meta/muse-ember-1.0",
+            "meta/muse-ember-1.1"
           ]
         },
         {
@@ -357,7 +359,9 @@
           "weight": 1,
           "models": [
             "muse-ember-1.0",
-            "muse-ember-1.1"
+            "muse-ember-1.1",
+            "meta/muse-ember-1.0",
+            "meta/muse-ember-1.1"
           ]
         }
       ],
