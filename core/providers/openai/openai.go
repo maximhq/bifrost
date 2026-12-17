@@ -1618,6 +1618,9 @@ func HandleOpenAIChatCompletionStreaming(
 		lastChunkTime := startTime
 
 		var choiceZeroFinishReason *string // the synthetic final chunk is choice 0, so it carries only choice 0's reason
+		// Choice 0's stop metadata from its finish frame, which is usually not forwarded, so the final chunk carries it.
+		var stopSequence *string
+		var stopDetails *schemas.ResponsesStopDetails
 		var choicesFinished streamChoiceFinishTracker
 		var messageID string
 		var modelName string
@@ -1992,6 +1995,7 @@ func HandleOpenAIChatCompletionStreaming(
 						eventFinished = true
 						if choice.Index == 0 {
 							choiceZeroFinishReason = choice.FinishReason
+							stopSequence, stopDetails = choice.StopSequence, choice.StopDetails
 							choiceZeroFinishedInEvent = true
 						}
 					}
@@ -2097,6 +2101,9 @@ func HandleOpenAIChatCompletionStreaming(
 				finalFinishReason = nil
 			}
 			response := providerUtils.CreateBifrostChatCompletionChunkResponse(messageID, usage, finalFinishReason, chunkIndex, modelName, created)
+			if finalFinishReason != nil {
+				response.Choices[0].StopSequence, response.Choices[0].StopDetails = stopSequence, stopDetails
+			}
 			if postResponseConverter != nil {
 				response = postResponseConverter(response)
 			}

@@ -1376,6 +1376,46 @@ func TestChatStreamingFinishReasonOnTerminalChunk(t *testing.T) {
 	}
 }
 
+// The logged chat response is rebuilt from chunks, so it must keep the matched stop
+// sequence and refusal detail from the terminal chunk even when a usage-only tail follows.
+func TestChatStreamingKeepsStopSequenceAndStopDetails(t *testing.T) {
+	accumulator := NewAccumulator(nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	ctx.SetValue(schemas.BifrostContextKeyAccumulatorID, "stop-sequence-request")
+
+	stop := "stop"
+	details := &schemas.ResponsesStopDetails{Type: "refusal", Category: bifrost.Ptr("cyber")}
+	if _, err := accumulator.processChatStreamingResponse(ctx, newChatChunkResponse(0, "1 2 3 4 ", nil, nil), nil); err != nil {
+		t.Fatalf("chunk 0: %v", err)
+	}
+	terminal := newChatChunkResponse(1, "", &stop, nil)
+	terminal.ChatResponse.Choices[0].StopSequence = bifrost.Ptr("5")
+	terminal.ChatResponse.Choices[0].StopDetails = details
+	if _, err := accumulator.processChatStreamingResponse(ctx, terminal, nil); err != nil {
+		t.Fatalf("chunk 1: %v", err)
+	}
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	processed, err := accumulator.processChatStreamingResponse(ctx, newChatChunkResponse(2, "", nil, &schemas.BifrostLLMUsage{TotalTokens: 3}), nil)
+	if err != nil {
+		t.Fatalf("final chunk: %v", err)
+	}
+
+	resp := processed.ToBifrostResponse()
+	if resp == nil || resp.ChatResponse == nil || len(resp.ChatResponse.Choices) != 1 {
+		t.Fatal("expected one accumulated chat choice")
+	}
+	choice := resp.ChatResponse.Choices[0]
+	if choice.StopSequence == nil || *choice.StopSequence != "5" {
+		t.Fatalf("stop_sequence = %v, want 5", choice.StopSequence)
+	}
+	if choice.StopString == nil || *choice.StopString != "5" {
+		t.Fatalf("deprecated stop = %v, want 5", choice.StopString)
+	}
+	if choice.StopDetails == nil || choice.StopDetails.Category == nil || *choice.StopDetails.Category != "cyber" {
+		t.Fatalf("stop_details = %+v, want refusal/cyber", choice.StopDetails)
+	}
+}
+
 // A retried stream attempt reuses its request's accumulator, and its chunk indexes
 // restart at 0. Reset must drop the failed attempt's chunks so the retry's are not
 // discarded as duplicates, and keep the accumulator alive for the plugins that own it.
