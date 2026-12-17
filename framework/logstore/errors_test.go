@@ -136,3 +136,15 @@ func TestIsTransientWriteErrorClickHouseHTTPProtocol(t *testing.T) {
 	require.False(t, IsTransientWriteError(&clickhouse.HTTPError{StatusCode: 503, Err: errors.New("response body: \"busy\"")}),
 		"an HTTP error without a server exception is not classified by its text")
 }
+
+// TestIsTransientWriteErrorClickHouseOverloadCodes: ClickHouse 252 (too many
+// parts) and 241 (memory limit exceeded) describe the server's state, not a
+// row, so they are transient: the writer paces a whole-batch retry instead of
+// isolating rows, which would only add parts or memory pressure.
+func TestIsTransientWriteErrorClickHouseOverloadCodes(t *testing.T) {
+	for code, name := range map[int32]string{252: "TOO_MANY_PARTS", 241: "MEMORY_LIMIT_EXCEEDED"} {
+		require.True(t, IsTransientWriteError(chException(code, name)), "wrapped ClickHouse code %d %s must be transient", code, name)
+		require.True(t, IsTransientWriteError(&clickhouse.Exception{Code: code, Name: name}), "unwrapped ClickHouse code %d %s must be transient", code, name)
+		require.False(t, IsPostgresStatementTimeoutError(chException(code, name)), "code %d is not a Postgres statement timeout", code)
+	}
+}

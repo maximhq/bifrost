@@ -253,7 +253,7 @@ func TestRealtimeTranscriptMissingRowAndBackpressure(t *testing.T) {
 	p.EnqueueRealtimeTranscript("connection", time.Now().Add(-time.Hour), "missing", "text", "")
 	p.EnqueueRealtimeTranscript("connection", time.Now().Add(-time.Hour), "overflow", "text", "")
 	require.Len(t, p.writeQueue, 1)
-	for range batchWriteAttempts {
+	for range realtimeRequeueAttempts {
 		require.Empty(t, p.processBatch(context.Background(), []*writeQueueEntry{<-p.writeQueue}))
 	}
 	require.Empty(t, p.writeQueue)
