@@ -56,6 +56,8 @@ type TraceIngestHandler struct {
 	// encryption key is loaded.
 	downloadKey     []byte
 	downloadKeyOnce sync.Once
+
+	prompts TracePromptStore
 }
 
 // NewTraceIngestHandler builds the handler over the shared ingest service, which every route needs.
