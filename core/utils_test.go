@@ -2474,12 +2474,18 @@ func TestHeldCommentaryCountsAsFirstTokenOutput(t *testing.T) {
 	})
 
 	t.Run("deadline disarms on withheld commentary without releasing it", func(t *testing.T) {
-		events := append(append([]*schemas.BifrostResponsesStreamResponse{}, startup...), commentaryDelta)
-		chunks := convert(t, events)
-		err := checkConvertedChunks(t, chunks, 300*time.Millisecond)
-		if err != nil {
-			t.Fatalf("withheld commentary must disarm the first-token deadline, got %v", err)
-		}
+		// Runs in a synctest bubble: the bubble's fake clock only advances once every
+		// goroutine is blocked, and the preamble check consumes the ready delta before
+		// that, so the 300ms deadline cannot fire first however the test goroutine is
+		// scheduled.
+		synctest.Test(t, func(t *testing.T) {
+			events := append(append([]*schemas.BifrostResponsesStreamResponse{}, startup...), commentaryDelta)
+			chunks := convert(t, events)
+			err := checkConvertedChunks(t, chunks, 300*time.Millisecond)
+			if err != nil {
+				t.Fatalf("withheld commentary must disarm the first-token deadline, got %v", err)
+			}
+		})
 	})
 
 	t.Run("startup events alone still miss the deadline", func(t *testing.T) {
