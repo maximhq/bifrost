@@ -1745,7 +1745,12 @@ func fasthttpResponseToHTTPResponse(ctx *fasthttp.RequestCtx, resp *schemas.HTTP
 
 // validateSession checks if a session token is valid
 func validateSession(_ *fasthttp.RequestCtx, store configstore.ConfigStore, token string) bool {
-	session, err := store.GetSession(context.Background(), token)
+	return validateSessionContext(context.Background(), store, token)
+}
+
+// validateSessionContext is validateSession under the caller's context, so a caller can bound the lookup.
+func validateSessionContext(ctx context.Context, store configstore.ConfigStore, token string) bool {
+	session, err := store.GetSession(ctx, token)
 	if err != nil || session == nil {
 		return false
 	}
@@ -2489,6 +2494,31 @@ func (m *AuthMiddleware) validSetupSession(value string, now time.Time) bool {
 		return false
 	}
 	return hmac.Equal([]byte(sig), []byte(signSetupSession(setupSessionKey(*current), payload)))
+}
+
+// VerifyAdminCredentials reports whether username and password are the dashboard admin's. Trace
+// ingest uses it so SDKs authenticate with the same credentials as the dashboard.
+func (m *AuthMiddleware) VerifyAdminCredentials(username, password string) bool {
+	authConfig := m.authConfig.Load()
+	if authConfig == nil || authConfig.AdminUserName == nil || authConfig.AdminPassword == nil || username != authConfig.AdminUserName.GetValue() {
+		return false
+	}
+	matches, err := encrypt.CompareHash(authConfig.AdminPassword.GetValue(), password)
+	return err == nil && matches
+}
+
+// sessionVerifyTimeout bounds the session lookup VerifySessionToken makes.
+const sessionVerifyTimeout = 5 * time.Second
+
+// VerifySessionToken reports whether token is a live dashboard session. The lookup runs under
+// sessionVerifyTimeout, so a stalled database answers false instead of holding the caller.
+func (m *AuthMiddleware) VerifySessionToken(token string) bool {
+	if token == "" || m.store == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), sessionVerifyTimeout)
+	defer cancel()
+	return validateSessionContext(ctx, m.store, token)
 }
 
 // IsDashboardAuthActive reports whether an admin account exists and dashboard auth is on.

@@ -48,27 +48,13 @@ type otlpResource struct {
 	Spans      []*traceingest.OTelSpan
 }
 
-// otlpCredential reads the tracing key from the headers OTLP exporters are configured with:
-// Authorization (bare or Bearer), Arize's api_key, Phoenix's and Arize's alternatives.
-func otlpCredential(ctx *fasthttp.RequestCtx) string {
-	if credential := bearerCredential(string(ctx.Request.Header.Peek("Authorization"))); credential != "" {
-		return credential
-	}
-	for _, name := range []string{"api_key", "arize-api-key", "x-api-key", "x-bf-tracing-key"} {
-		if value := strings.TrimSpace(string(ctx.Request.Header.Peek(name))); value != "" {
-			return value
-		}
-	}
-	return ""
-}
-
 // receiveOTLP handles an OTLP/HTTP trace export, protobuf or JSON, for the given source. Every
 // failure is answered as an OTLP Status message in the request's encoding. resourceNamesProject
 // says whether a resource attribute may pick the project. It may for Arize and generic OTLP. It may
 // not for Langfuse, whose key alone decides the project.
 func (h *TraceIngestHandler) receiveOTLP(ctx *fasthttp.RequestCtx, source string, resourceNamesProject bool) {
 	isJSON := strings.HasPrefix(strings.ToLower(string(ctx.Request.Header.ContentType())), "application/json")
-	principal, err := h.authenticatePrincipal(ctx, otlpCredential(ctx))
+	principal, err := h.authenticatePrincipal(ctx)
 	if err != nil {
 		h.failOTLP(ctx, isJSON, err)
 		return
@@ -127,6 +113,9 @@ func writeOTLPTraceSuccess(ctx *fasthttp.RequestCtx, isJSON bool, rejected int) 
 // Status message.
 func (h *TraceIngestHandler) failOTLP(ctx *fasthttp.RequestCtx, isJSON bool, err error) {
 	code, message, retryAfter := h.ingestErrorStatus(err)
+	if code == fasthttp.StatusUnauthorized {
+		ctx.Response.Header.Set("WWW-Authenticate", `Basic realm="bifrost"`)
+	}
 	writeOTLPError(ctx, isJSON, code, message, retryAfter)
 }
 

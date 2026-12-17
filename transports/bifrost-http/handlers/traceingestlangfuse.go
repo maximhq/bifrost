@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"net/url"
 	"strconv"
@@ -68,7 +70,7 @@ func writeJSONStatus(ctx *fasthttp.RequestCtx, status int, payload any) {
 // langfusePrincipal authenticates a Langfuse request. The SDK sends Basic public:secret; the
 // secret key is the tracing key and the public key is not checked.
 func (h *TraceIngestHandler) langfusePrincipal(ctx *fasthttp.RequestCtx) (*traceingest.Principal, bool) {
-	return h.authenticate(ctx, bearerCredential(string(ctx.Request.Header.Peek("Authorization"))))
+	return h.authenticate(ctx)
 }
 
 // langfuseIngestion handles a legacy event batch. The answer is always 207 with a result per
@@ -138,21 +140,51 @@ func (h *TraceIngestHandler) langfuseIngestion(ctx *fasthttp.RequestCtx) {
 	writeJSONStatus(ctx, fasthttp.StatusMultiStatus, map[string]any{"successes": successes, "errors": failures})
 }
 
-// langfuseCreateScore handles POST /api/public/scores.
+// langfuseCreateScore handles POST /api/public/scores. Older SDKs post one score and get its id
+// back. Langfuse 5 posts a JSON array of scores and expects 202 when all were taken, else 207 with
+// the counts and a message per rejected score.
 func (h *TraceIngestHandler) langfuseCreateScore(ctx *fasthttp.RequestCtx) {
 	principal, ok := h.langfusePrincipal(ctx)
 	if !ok {
 		return
 	}
-	var body map[string]any
-	if err := sonic.Unmarshal(ctx.PostBody(), &body); err != nil {
-		langfuseError(ctx, fasthttp.StatusBadRequest, "invalid request body")
-		return
+	body := bytes.TrimSpace(ctx.PostBody())
+	batch := len(body) > 0 && body[0] == '['
+	// A batch is read item by item: an item that is not an object is rejected on its own, as
+	// Langfuse does, and the rest of the batch is still stored.
+	var raw []json.RawMessage
+	if batch {
+		if err := sonic.Unmarshal(body, &raw); err != nil {
+			langfuseError(ctx, fasthttp.StatusBadRequest, "invalid request body")
+			return
+		}
+	} else {
+		raw = []json.RawMessage{body}
 	}
-	_, score, err := traceingest.MapLangfuseEvent(&traceingest.LangfuseEvent{Type: "score-create", Body: body})
-	if err != nil {
-		langfuseError(ctx, fasthttp.StatusBadRequest, err.Error())
-		return
+	var scores []*logstore.TraceScore
+	var rejected []map[string]any
+	for _, itemBody := range raw {
+		var item map[string]any
+		if err := sonic.Unmarshal(itemBody, &item); err != nil || item == nil {
+			if !batch {
+				langfuseError(ctx, fasthttp.StatusBadRequest, "invalid request body")
+				return
+			}
+			rejected = append(rejected, map[string]any{"message": "a score must be a JSON object"})
+			continue
+		}
+		_, score, err := traceingest.MapLangfuseEvent(&traceingest.LangfuseEvent{Type: "score-create", Body: item})
+		if err != nil {
+			if !batch {
+				langfuseError(ctx, fasthttp.StatusBadRequest, err.Error())
+				return
+			}
+			rejected = append(rejected, map[string]any{"message": err.Error()})
+			continue
+		}
+		// A score that carries an id replaces its first copy on a retry. One sent without an id gets a
+		// fresh one (MapLangfuseEvent), so two such scores are both kept.
+		scores = append(scores, score.TraceScore(logstore.TraceAuthorSDK))
 	}
 	storeCtx, cancel := ingestContext()
 	defer cancel()
@@ -161,13 +193,19 @@ func (h *TraceIngestHandler) langfuseCreateScore(ctx *fasthttp.RequestCtx) {
 		h.fail(ctx, err)
 		return
 	}
-	stored := score.TraceScore(logstore.TraceAuthorSDK)
-	if err := h.runtime.AddScores(storeCtx, principal, project, []*logstore.TraceScore{stored}); err != nil {
+	if err := h.runtime.AddScores(storeCtx, principal, project, scores); err != nil {
 		h.fail(ctx, err)
 		return
 	}
 	h.forward(ctx, logstore.TraceSourceLangfuse, "/api/public/scores", project)
-	SendJSON(ctx, map[string]any{"id": stored.ID})
+	switch {
+	case !batch:
+		SendJSON(ctx, map[string]any{"id": scores[0].ID})
+	case len(rejected) == 0:
+		writeJSONStatus(ctx, fasthttp.StatusAccepted, map[string]any{"message": "Accepted"})
+	default:
+		writeJSONStatus(ctx, fasthttp.StatusMultiStatus, map[string]any{"accepted": len(scores), "rejected": len(rejected), "errors": rejected})
+	}
 }
 
 // langfuseCreateMedia hands the SDK an upload URL for a media file. The media id is derived from

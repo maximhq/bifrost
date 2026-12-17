@@ -269,7 +269,6 @@ func (p *SpanPart) Span(projectID, source string, stored *logstore.TraceSpan) *l
 		span.CreatedAt = stored.CreatedAt
 		// The version the fold was built from: the store stamps the write strictly after it.
 		span.UpdatedAt = stored.UpdatedAt
-		span.TracingKeyID = stored.TracingKeyID
 		span.ExpiresAt = stored.ExpiresAt
 		span.ContentHidden = stored.ContentHidden
 		span.LinkMethod, span.LinkSnapshotParsed, span.LinkedLogExpired = stored.LinkMethod, stored.LinkSnapshotParsed, stored.LinkedLogExpired

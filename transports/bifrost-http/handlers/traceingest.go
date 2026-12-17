@@ -38,10 +38,18 @@ const (
 	traceDownloadWindow = time.Hour
 )
 
-// TraceIngestAuthenticator resolves the credential on an ingest request. The default checks
-// tracing keys. Enterprise replaces it to accept scoped API keys too.
+// TraceIngestAuthenticator resolves who an ingest request acts as. Enterprise sets one to accept
+// scoped API keys. Without one, requests are checked against the dashboard's own credentials.
 type TraceIngestAuthenticator interface {
-	AuthenticateTraceIngest(ctx *fasthttp.RequestCtx, credential string) (*traceingest.Principal, error)
+	AuthenticateTraceIngest(ctx *fasthttp.RequestCtx) (*traceingest.Principal, error)
+}
+
+// TraceIngestCredentials checks the dashboard's credentials. The auth middleware implements it.
+// SDKs authenticate with what the dashboard uses: when dashboard auth is off, no credential is needed.
+type TraceIngestCredentials interface {
+	IsDashboardAuthActive() bool
+	VerifyAdminCredentials(username, password string) bool
+	VerifySessionToken(token string) bool
 }
 
 // TraceIngestHandler serves the endpoints observability SDKs push traces to. Each vendor adapter
@@ -52,6 +60,7 @@ type TraceIngestHandler struct {
 	config        *lib.Config
 	logger        schemas.Logger
 	authenticator TraceIngestAuthenticator
+	credentials   TraceIngestCredentials
 	forwarder     *traceingest.Forwarder
 	// downloadKey signs the download URLs handed to SDKs. It is set once, on first use, after the
 	// encryption key is loaded.
@@ -69,6 +78,12 @@ func NewTraceIngestHandler(service *traceingest.Service, config *lib.Config, log
 		return nil, MissingDependency("trace ingest", "service")
 	}
 	return &TraceIngestHandler{runtime: service, config: config, logger: logger}, nil
+}
+
+// SetCredentials sets the dashboard credential check. Without one every request is accepted, as
+// the dashboard accepts every request when its auth is off.
+func (h *TraceIngestHandler) SetCredentials(credentials TraceIngestCredentials) {
+	h.credentials = credentials
 }
 
 // SetAuthenticator replaces how ingest credentials are resolved.
@@ -150,9 +165,13 @@ func (h *TraceIngestHandler) resolveProject(ctx *fasthttp.RequestCtx, storeCtx c
 	return h.runtime.ResolveProject(storeCtx, principal, ref)
 }
 
-// authenticate resolves the request's credential, writing the error response when it fails.
-func (h *TraceIngestHandler) authenticate(ctx *fasthttp.RequestCtx, credential string) (*traceingest.Principal, bool) {
-	principal, err := h.authenticatePrincipal(ctx, credential)
+// ingestCredentialHeaders are the headers SDKs carry their API key in: Authorization for most,
+// api_key and arize-api-key for Arize, x-api-key for others.
+var ingestCredentialHeaders = []string{"Authorization", "api_key", "arize-api-key", "x-api-key", "x-bf-api-key"}
+
+// authenticate resolves who the request acts as, writing the error response when it cannot.
+func (h *TraceIngestHandler) authenticate(ctx *fasthttp.RequestCtx) (*traceingest.Principal, bool) {
+	principal, err := h.authenticatePrincipal(ctx)
 	if err != nil {
 		h.fail(ctx, err)
 		return nil, false
@@ -160,16 +179,75 @@ func (h *TraceIngestHandler) authenticate(ctx *fasthttp.RequestCtx, credential s
 	return principal, true
 }
 
-// authenticatePrincipal resolves a credential to its principal, through the authenticator when one
-// is set and the ingest service's tracing keys otherwise. It writes nothing, so a route with its
-// own error format answers the failure itself.
-func (h *TraceIngestHandler) authenticatePrincipal(ctx *fasthttp.RequestCtx, credential string) (*traceingest.Principal, error) {
+// authenticatePrincipal resolves who the request acts as, through the authenticator when one is
+// set and the dashboard's credentials otherwise. It writes nothing, so a route with its own error
+// format answers the failure itself.
+func (h *TraceIngestHandler) authenticatePrincipal(ctx *fasthttp.RequestCtx) (*traceingest.Principal, error) {
 	if h.authenticator != nil {
-		return h.authenticator.AuthenticateTraceIngest(ctx, credential)
+		return h.authenticator.AuthenticateTraceIngest(ctx)
 	}
-	storeCtx, cancel := ingestContext()
-	defer cancel()
-	return h.runtime.Authenticate(storeCtx, credential)
+	// A request an earlier middleware already authenticated with an API key needs nothing more.
+	if isAPIKey, _ := ctx.UserValue(schemas.IsAPIKeyAuthContextKey).(bool); isAPIKey {
+		return traceingest.AdminPrincipal(), nil
+	}
+	candidates := make([]string, 0, 2)
+	for _, name := range ingestCredentialHeaders {
+		if value := strings.TrimSpace(string(ctx.Request.Header.Peek(name))); value != "" {
+			candidates = append(candidates, value)
+		}
+	}
+	return h.authorize(candidates)
+}
+
+// authorize checks the credentials a request carried against the dashboard's. Any one that holds
+// is enough. A credential is accepted in every form SDKs send an API key in:
+//
+//   - "Basic base64(username:password)", which Langfuse sends as public key and secret key
+//   - "Bearer <session token>", a dashboard session
+//   - "username:password", bare or after "Bearer"
+//   - "base64(username:password)", bare or after "Bearer", as the dashboard API takes it
+func (h *TraceIngestHandler) authorize(candidates []string) (*traceingest.Principal, error) {
+	if h.credentials == nil || !h.credentials.IsDashboardAuthActive() {
+		return traceingest.AdminPrincipal(), nil
+	}
+	for _, candidate := range candidates {
+		if h.credentialHolds(candidate) {
+			return traceingest.AdminPrincipal(), nil
+		}
+	}
+	return nil, traceingest.ErrUnauthorized
+}
+
+func (h *TraceIngestHandler) credentialHolds(value string) bool {
+	// Only "Basic" and "Bearer" are a scheme. Anything else is a bare credential, read whole, so a
+	// password with spaces in it is not cut at its first space.
+	scheme, rest := "", strings.TrimSpace(value)
+	if prefix, remainder, found := strings.Cut(rest, " "); found && (strings.EqualFold(prefix, "basic") || strings.EqualFold(prefix, "bearer")) {
+		scheme, rest = strings.ToLower(prefix), strings.TrimSpace(remainder)
+	}
+	if scheme == "basic" {
+		username, password, ok := decodeUserPassword(rest)
+		return ok && h.credentials.VerifyAdminCredentials(username, password)
+	}
+	// A username and password is checked before the session store: it costs no database read, and a
+	// stalled store must not hold back a credential that never needed it.
+	if username, password, ok := strings.Cut(rest, ":"); ok && h.credentials.VerifyAdminCredentials(username, password) {
+		return true
+	}
+	if username, password, ok := decodeUserPassword(rest); ok && h.credentials.VerifyAdminCredentials(username, password) {
+		return true
+	}
+	return h.credentials.VerifySessionToken(rest)
+}
+
+// decodeUserPassword reads "username:password" out of its base64 form, padded or not.
+func decodeUserPassword(encoded string) (string, string, bool) {
+	for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if decoded, err := encoding.DecodeString(encoded); err == nil {
+			return strings.Cut(string(decoded), ":")
+		}
+	}
+	return "", "", false
 }
 
 // fail writes the status an SDK should see for an ingest error. A store failure is a 503, so the
@@ -178,6 +256,9 @@ func (h *TraceIngestHandler) fail(ctx *fasthttp.RequestCtx, err error) {
 	code, message, retryAfter := h.ingestErrorStatus(err)
 	if retryAfter != "" {
 		ctx.Response.Header.Set("Retry-After", retryAfter)
+	}
+	if code == fasthttp.StatusUnauthorized {
+		ctx.Response.Header.Set("WWW-Authenticate", `Basic realm="bifrost"`)
 	}
 	SendError(ctx, code, message)
 }
@@ -188,7 +269,7 @@ func (h *TraceIngestHandler) fail(ctx *fasthttp.RequestCtx, err error) {
 func (h *TraceIngestHandler) ingestErrorStatus(err error) (int, string, string) {
 	switch {
 	case errors.Is(err, traceingest.ErrUnauthorized):
-		return fasthttp.StatusUnauthorized, "A valid tracing key is required. Create one under Observability > Tracing.", ""
+		return fasthttp.StatusUnauthorized, "Send your Bifrost dashboard username and password as the SDK's API key.", ""
 	case errors.Is(err, traceingest.ErrForbidden):
 		return fasthttp.StatusForbidden, err.Error(), ""
 	case errors.Is(err, traceingest.ErrProjectGone), errors.Is(err, traceingest.ErrProjectNotFound):
@@ -209,29 +290,6 @@ func (h *TraceIngestHandler) ingestErrorStatus(err error) (int, string, string) 
 		}
 		return fasthttp.StatusServiceUnavailable, "trace ingest failed, retry", ""
 	}
-}
-
-// bearerCredential reads a key from an Authorization header in any of the forms SDKs send:
-// "Bearer <key>", "Basic base64(public:secret)" (the secret is the key), or the bare key.
-func bearerCredential(header string) string {
-	header = strings.TrimSpace(header)
-	scheme, rest, found := strings.Cut(header, " ")
-	if !found {
-		return header
-	}
-	rest = strings.TrimSpace(rest)
-	switch strings.ToLower(scheme) {
-	case "bearer":
-		return rest
-	case "basic":
-		decoded, err := base64.StdEncoding.DecodeString(rest)
-		if err != nil {
-			return ""
-		}
-		_, secret, _ := strings.Cut(string(decoded), ":")
-		return secret
-	}
-	return header
 }
 
 // publicBaseURL is the URL SDKs reach this Bifrost on, with no trailing slash. It is the configured

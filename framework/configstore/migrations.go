@@ -652,8 +652,6 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_evals_run_tables"}, run: migrationAddEvalsRunTables},
 	{IDs: []string{"add_tracing_tables"}, run: migrationAddTracingTables},
 	{IDs: []string{"add_trace_project_evaluators_column"}, run: migrationAddTraceProjectEvaluatorsColumn},
-	{IDs: []string{"add_tracing_key_can_read_prompts_column"}, run: migrationAddTracingKeyCanReadPromptsColumn},
-	{IDs: []string{"add_tracing_key_can_use_datasets_column"}, run: migrationAddTracingKeyCanUseDatasetsColumn},
 	{IDs: []string{"add_evals_dataset_row_sdk_columns"}, run: migrationAddEvalsDatasetRowSDKColumns},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
 }
@@ -19625,15 +19623,17 @@ func migrationAddCoreWeaveForgeKeyConfigColumn(ctx context.Context, db *gorm.DB,
 
 // migrationAddTracingTables creates the Tracing project and tracing key tables. Both are new, so
 // the migration takes no lock on an existing table.
+// migrationAddTracingTables creates the Tracing project table. It is new, so the migration takes no
+// lock on an existing table.
 func migrationAddTracingTables(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
 	migrationName := "add_tracing_tables"
 	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
 		ID: migrationName,
 		Migrate: func(tx *gorm.DB) error {
-			return tx.WithContext(ctx).AutoMigrate(&tables.TableTraceProject{}, &tables.TableTracingKey{})
+			return tx.WithContext(ctx).AutoMigrate(&tables.TableTraceProject{})
 		},
 		Rollback: func(*gorm.DB) error {
-			return fmt.Errorf("%s is non-rollbackable: dropping the tracing tables would permanently delete projects and revoke every tracing key", migrationName)
+			return fmt.Errorf("%s is non-rollbackable: dropping the table would permanently delete every tracing project and its settings", migrationName)
 		},
 	})
 }
@@ -19652,50 +19652,6 @@ func migrationAddTraceProjectEvaluatorsColumn(ctx context.Context, db *gorm.DB, 
 			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableTraceProject{}, "evaluators_json")
 		},
 	})
-}
-
-// migrationAddTracingKeyCanReadPromptsColumn adds can_read_prompts to tracing_keys. Existing keys
-// get false, the column's constant default, so no key gains prompt access by upgrading.
-func migrationAddTracingKeyCanReadPromptsColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
-	migrationName := "add_tracing_key_can_read_prompts_column"
-	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
-		ID: migrationName,
-		Migrate: func(tx *gorm.DB) error {
-			return addColumnIfNotExists(tx.WithContext(ctx), logger, &tables.TableTracingKey{}, "can_read_prompts")
-		},
-		Rollback: func(tx *gorm.DB) error {
-			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableTracingKey{}, "can_read_prompts")
-		},
-	})
-}
-
-// migrationAddTracingKeyCanUseDatasetsColumn adds can_use_datasets to tracing_keys. Existing keys
-// get false, the column's constant default, so no key gains dataset access by upgrading.
-func migrationAddTracingKeyCanUseDatasetsColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
-	return RunSingleMigration(ctx, nil, db, logger, tracingKeyCanUseDatasetsMigration(ctx, logger, "add_tracing_key_can_use_datasets_column"))
-}
-
-// tracingKeyCanUseDatasetsMigration builds the migration applied by
-// migrationAddTracingKeyCanUseDatasetsColumn, so tests exercise its callbacks. Both directions
-// bound their table-lock wait, as tracing_keys is read on every tracing request.
-func tracingKeyCanUseDatasetsMigration(ctx context.Context, logger schemas.Logger, migrationName string) *migrator.Migration {
-	return &migrator.Migration{
-		ID: migrationName,
-		Migrate: func(tx *gorm.DB) error {
-			tx = tx.WithContext(ctx)
-			if err := setMigrationLockTimeout(tx); err != nil {
-				return err
-			}
-			return addColumnIfNotExists(tx, logger, &tables.TableTracingKey{}, "can_use_datasets")
-		},
-		Rollback: func(tx *gorm.DB) error {
-			tx = tx.WithContext(ctx)
-			if err := setMigrationLockTimeout(tx); err != nil {
-				return err
-			}
-			return dropColumnIfExists(tx, logger, &tables.TableTracingKey{}, "can_use_datasets")
-		},
-	}
 }
 
 // evalsDatasetRowSDKIndex is the unique index that lets one current record of a dataset hold

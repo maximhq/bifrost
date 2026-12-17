@@ -59,15 +59,15 @@ func init() {
 	})
 }
 
-// datasetUser authenticates a dataset call. Using datasets is a permission a tracing key has only
-// when it was given: by default a key writes traces and does nothing else.
+// datasetUser authenticates a dataset call. A scoped principal (an enterprise API key bound to some
+// projects) does not use datasets, which belong to no project.
 func (h *TraceIngestHandler) datasetUser(ctx *fasthttp.RequestCtx) (*traceingest.Principal, bool) {
-	principal, ok := h.authenticate(ctx, bearerCredential(string(ctx.Request.Header.Peek("Authorization"))))
+	principal, ok := h.authenticate(ctx)
 	if !ok {
 		return nil, false
 	}
-	if !principal.CanUseDatasets && !principal.AllProjects {
-		SendError(ctx, fasthttp.StatusForbidden, "this tracing key may not use datasets. Turn on dataset access for the key under Observability > Tracing.")
+	if !principal.AllProjects {
+		SendError(ctx, fasthttp.StatusForbidden, "this credential may not use datasets")
 		return nil, false
 	}
 	if h.datasets == nil {
@@ -357,13 +357,16 @@ type braintrustDatasetOp struct {
 // record is a row with a dataset_id and no experiment: it writes a row, or deletes the row of that
 // id when it carries the _object_delete marker. Records are applied in the order they were sent, the
 // datasets in the order their first record appeared. A row record with tags is refused
-// (evals.InvalidError) before anything is written, since a dataset row keeps none. It
-// returns how many records it took. A key without dataset access is refused
-// (traceingest.ErrForbidden) when the flush holds a dataset record, before anything in the flush is
-// written, as the dataset routes refuse it; a flush without one is not affected. Without a dataset
-// service the records of a key with dataset access are left out.
+// (evals.InvalidError) before anything is written, since a dataset row keeps none. It returns how
+// many records it took. Each batch it writes records its change on audit as soon as it commits, so
+// rows a later batch fails after are still on record.
+//
+// Evals datasets are not scoped to a project, so only a principal that may use every project
+// stores dataset records. A flush with records from any other principal is refused as a whole
+// (ErrForbidden), as the dataset routes refuse it, rather than acknowledged for rows it dropped.
+// Without a dataset service the records are left out.
 func (h *TraceIngestHandler) addBraintrustDatasetRows(ctx context.Context, request *fasthttp.RequestCtx, principal *traceingest.Principal, rows []any) (int, error) {
-	if !principal.CanUseDatasets && !principal.AllProjects {
+	if !principal.AllProjects {
 		if hasBraintrustDatasetRecord(rows) {
 			return 0, traceingest.ErrForbidden
 		}

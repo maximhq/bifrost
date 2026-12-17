@@ -7289,6 +7289,29 @@ func (s *cookieOriginSessionStore) DeleteSession(_ context.Context, token string
 	return nil
 }
 
+// deadlineSessionStore answers every session lookup with a live session and records whether the
+// lookup's context carried a deadline.
+type deadlineSessionStore struct {
+	configstore.ConfigStore
+	hadDeadline bool
+}
+
+func (s *deadlineSessionStore) GetSession(ctx context.Context, token string) (*tables.SessionsTable, error) {
+	_, s.hadDeadline = ctx.Deadline()
+	return &tables.SessionsTable{Token: token, ExpiresAt: time.Now().Add(time.Hour)}, nil
+}
+
+// TestVerifySessionTokenBoundsTheStoreLookup pins that the session lookup trace ingest makes for
+// a bearer credential carries a deadline, so a stalled database cannot hold the request open.
+func TestVerifySessionTokenBoundsTheStoreLookup(t *testing.T) {
+	store := &deadlineSessionStore{}
+	am := newCookieOriginAuthMiddleware(&cookieOriginSessionStore{})
+	am.store = store
+	assert.True(t, am.VerifySessionToken("any-session"))
+	assert.True(t, store.hadDeadline, "the session lookup must run under a deadline")
+	assert.False(t, am.VerifySessionToken(""), "an empty token is never a session")
+}
+
 // cookieOriginCase is one row of the browser-origin decision table for requests whose
 // authority comes from a session cookie. host overrides the default gateway Host header.
 // wantUnsafe is the expected answer for a state-changing request (POST); wantUpgrade is the
