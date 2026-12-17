@@ -1,6 +1,6 @@
 // Governance types that match the Go backend structures
 
-import { ModelProviderName, RequestType } from "./config";
+import { AliasConfig, ModelProviderName, RequestType } from "./config";
 import type { RelayGrant } from "./relays";
 
 /** Window settings the reset duration cannot express. Only valid on "1Q". */
@@ -92,8 +92,8 @@ export interface DBKey {
 	provider: ModelProviderName; // Provider name
 	// Omitted by the API when unset, which the Go side reads as enabled.
 	enabled?: boolean;
-	// Map of alias name -> target model returned by GET /api/keys when configured.
-	aliases?: Record<string, string>;
+	// Map of alias name -> target model config returned by GET /api/keys when configured.
+	aliases?: Record<string, AliasConfig>;
 }
 
 export interface RedactedDBKey {
