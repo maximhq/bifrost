@@ -16,6 +16,7 @@ import {
 } from "@/components/notificationCenter.utils";
 import RSSFeedIcon from "@/components/rssFeedIcon";
 import SidekiqJobsSection from "@/components/sidekiqJobsSection";
+import { useIdleReady } from "@/hooks/useIdleReady";
 import { countAttentionNotices, useLiveNotices, type LiveNotice } from "@/lib/registries/liveNotices";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scrollArea";
@@ -100,6 +101,8 @@ export default function NotificationCenter() {
 	const dispatch = useAppDispatch();
 	const navigate = useNavigate();
 	const [open, setOpen] = useState(false);
+	const idleReady = useIdleReady();
+	const shouldFetchSecondary = idleReady || open;
 	const [tab, setTab] = useState<"notifications" | "jobs" | "news">("notifications");
 	const [sourcesOpen, setSourcesOpen] = useState(false);
 	const notifications = useAppSelector(selectVisibleNotifications);
@@ -114,7 +117,7 @@ export default function NotificationCenter() {
 	const hasBackgroundJobsAccess = useRbac(RbacResource.BackgroundJobs, RbacOperation.View);
 	const { data: jobsData, error: jobsError } = useGetSidekiqJobsQuery(undefined, {
 		pollingInterval: pollMs,
-		skip: !hasBackgroundJobsAccess,
+		skip: !hasBackgroundJobsAccess || !shouldFetchSecondary,
 	});
 	const [cancelJob, { originalArgs: cancellingId, isLoading: isCancelling }] = useCancelSidekiqJobMutation();
 	// A 403/503 means this caller never gets jobs; drop the section rather than show an error.
@@ -137,7 +140,7 @@ export default function NotificationCenter() {
 		isLoading: isNewsLoading,
 		isError: isNewsError,
 		refetch: refetchNews,
-	} = useGetRSSItemsQuery({ limit: 50 }, { pollingInterval: RSS_POLL_MS });
+	} = useGetRSSItemsQuery({ limit: 50 }, { pollingInterval: RSS_POLL_MS, skip: !shouldFetchSecondary });
 	// enabled: false is the gateway-wide news switch being off: no tab for anyone,
 	// but admins keep a way back to the sources sheet to turn it on again.
 	const newsSwitchedOff = newsData?.enabled === false;

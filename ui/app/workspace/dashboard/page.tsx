@@ -82,8 +82,6 @@ function TabViewLoading() {
 export default function DashboardPage() {
 	usePrefetchWhenIdle(loadProviderUsageTabView, loadModelRankingsTabView, loadDimensionRankingsTabView, loadMCPTabView);
 	const { t } = useTranslation("observability");
-	// MCP filter data
-	const { data: mcpFilterData } = useGetMCPAvailableFilterDataQuery();
 
 	const defaultTimeRange = useMemo(() => dateUtils.getDefaultTimeRange(), []);
 
@@ -157,6 +155,13 @@ export default function DashboardPage() {
 			shallow: false,
 		},
 	);
+
+	const activeTab = (urlState.tab || "overview") as DashboardTab;
+
+	// Only fetch MCP filter options while the MCP tab is active.
+	const { data: mcpFilterData } = useGetMCPAvailableFilterDataQuery(undefined, {
+		skip: activeTab !== "mcp",
+	});
 
 	// Parse string-backed MCP filter values from URL state
 	const selectedMcpToolNames = useMemo(() => (urlState.mcp_tool_names ? [urlState.mcp_tool_names] : []), [urlState.mcp_tool_names]);
@@ -587,8 +592,6 @@ export default function DashboardPage() {
 		setRefreshing(true);
 		dispatch(baseApi.util.invalidateTags(["Logs", "MCPLogs"]));
 	}, [dispatch]);
-
-	const activeTab = (urlState.tab || "overview") as DashboardTab;
 
 	return (
 		<div
