@@ -21,22 +21,20 @@ import { countAttentionNotices, useLiveNotices, type LiveNotice } from "@/lib/re
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scrollArea";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { getErrorMessage } from "@/lib/store/apis/baseApi";
+import { useGetNotificationsQuery } from "@/lib/store/apis/notificationsApi";
+import { useGetRSSItemsQuery } from "@/lib/store/apis/rssFeedsApi";
+import { useCancelSidekiqJobMutation, useGetSidekiqJobsQuery } from "@/lib/store/apis/sidekiqApi";
+import { useAppDispatch, useAppSelector } from "@/lib/store/hooks";
 import {
 	clearAllNotifications,
-	getErrorMessage,
 	markAllNotificationsRead,
 	markNotificationRead,
 	removeNotification,
 	selectNotificationPreferences,
 	selectUnreadNotificationsCount,
 	selectVisibleNotifications,
-	useAppDispatch,
-	useAppSelector,
-	useCancelSidekiqJobMutation,
-	useGetNotificationsQuery,
-	useGetRSSItemsQuery,
-	useGetSidekiqJobsQuery,
-} from "@/lib/store";
+} from "@/lib/store/slices/appSlice";
 import type { NotificationSeverity } from "@/lib/types/notifications";
 import type { RSSFeedError, RSSItem } from "@/lib/types/rssFeeds";
 import { cn } from "@/lib/utils";
