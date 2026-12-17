@@ -44,13 +44,13 @@ func seedAccessToken(store *testConfigStore, oauthConfigID, authMode, tokenID, a
 		OauthConfigID: oauthConfigID,
 		// Admin rows are looked up by mcp_client_id (the key every admin row
 		// carries); the tests reuse the same identifier for both lookups.
-		MCPClientID: oauthConfigID,
-		Status:      "active",
-		AccessToken:   accessToken,
-		RefreshToken:  refreshToken,
-		TokenType:     "Bearer",
-		ExpiresAt:     expiresAt,
-		Scopes:        "[]",
+		MCPClientID:  oauthConfigID,
+		Status:       "active",
+		AccessToken:  accessToken,
+		RefreshToken: refreshToken,
+		TokenType:    "Bearer",
+		ExpiresAt:    expiresAt,
+		Scopes:       "[]",
 	}
 }
 
@@ -369,7 +369,6 @@ func TestGetLastUserAccessToken(t *testing.T) {
 			json.NewEncoder(w).Encode(map[string]any{"access_token": "refreshed-token", "token_type": "bearer", "expires_in": 3600})
 		}))
 		defer server.Close()
-		defer close(release)
 		store, oauthConfigID := newAccessTokenTestStore(server.URL + "/token")
 		seedSignedInToken(store, oauthConfigID, "older", "older-stale", "older-refresh", now.Add(-time.Hour), expired)
 		seedSignedInToken(store, oauthConfigID, "newer", "newer-stale", "newer-refresh", now, expired)
@@ -385,6 +384,8 @@ func TestGetLastUserAccessToken(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 		assert.EqualValues(t, 1, refreshes.Load(), "the next sign-in must not be refreshed for a caller that stopped waiting")
 		assert.Zero(t, store.standInWrites, "a cancelled lookup leaves the stand-in record alone")
+		close(release)
+		_ = provider.RefreshAccessToken(context.Background(), "newer")
 	})
 
 	t.Run("no caller signed in", func(t *testing.T) {
