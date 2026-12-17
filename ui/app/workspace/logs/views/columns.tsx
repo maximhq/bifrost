@@ -35,7 +35,7 @@ import { showsPassthroughTag } from "../sheets/logDetailView.utils";
 import { PassthroughIcon } from "./passthroughTag";
 import { format, formatDistanceToNow } from "date-fns";
 import { ArrowUpDown, ChevronRight, Loader2, MoreHorizontal, Trash2 } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { memo, type ReactNode, useMemo, useState } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import i18n from "@/lib/i18n";
@@ -495,11 +495,29 @@ function GroupToggle({
 // Cells shared with the other log tables (relay, MCP) so a latency, cost, time or
 // app value reads the same wherever it appears. Keep them pure presentational.
 
-export function LogTimeCell({ timestamp, testId = "logs-row-open-btn" }: { timestamp?: string | null; testId?: string }) {
-	const { t } = useTranslation("observability");
-	const date = timestamp ? new Date(timestamp) : null;
-	const isValid = date && date.toString() !== "Invalid Date";
-	if (!isValid) {
+export const LogTimeCell = memo(function LogTimeCell({
+	timestamp,
+	testId = "logs-row-open-btn",
+}: {
+	timestamp?: string | null;
+	testId?: string;
+}) {
+	const { t, i18n: activeI18n } = useTranslation("observability");
+	const lang = activeI18n.resolvedLanguage;
+	const formatted = useMemo(() => {
+		if (!timestamp) return null;
+		const date = new Date(timestamp);
+		if (Number.isNaN(date.getTime())) return null;
+		const locale = dateFnsLocale(lang);
+		const displayTime = format(date, "MMM dd  HH:mm:ss", { locale });
+		return {
+			displayTime,
+			ariaTime: displayTime.replace("  ", " "),
+			relative: formatDistanceToNow(date, { addSuffix: true, locale }),
+		};
+	}, [timestamp, lang]);
+
+	if (!formatted) {
 		return <div className="truncate text-xs">{t("labels.nA")}</div>;
 	}
 	// The row opens the detail sheet on click, which a keyboard can't do. This
@@ -510,20 +528,16 @@ export function LogTimeCell({ timestamp, testId = "logs-row-open-btn" }: { times
 			type="button"
 			data-testid={testId}
 			aria-label={t("logs.tree.openLogDetails", {
-				time: format(date, "MMM dd HH:mm:ss", { locale: dateFnsLocale(i18n.resolvedLanguage) }),
-				relative: formatDistanceToNow(date, { addSuffix: true, locale: dateFnsLocale(i18n.resolvedLanguage) }),
+				time: formatted.ariaTime,
+				relative: formatted.relative,
 			})}
 			className="focus-visible:ring-ring flex cursor-pointer flex-col rounded-sm text-left leading-tight focus-visible:ring-2 focus-visible:outline-none"
 		>
-			<span className="font-mono text-xs tabular-nums">
-				{format(date, "MMM dd  HH:mm:ss", { locale: dateFnsLocale(i18n.resolvedLanguage) })}
-			</span>
-			<span className="text-muted-foreground text-[10.5px] tabular-nums">
-				{formatDistanceToNow(date, { addSuffix: true, locale: dateFnsLocale(i18n.resolvedLanguage) })}
-			</span>
+			<span className="font-mono text-xs tabular-nums">{formatted.displayTime}</span>
+			<span className="text-muted-foreground text-[10.5px] tabular-nums">{formatted.relative}</span>
 		</button>
 	);
-}
+});
 
 export function LogLatencyCell({ latency }: { latency?: number | null }) {
 	const { t } = useTranslation("observability");
