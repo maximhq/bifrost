@@ -8858,6 +8858,9 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				// postHookRunner. A provider goroutine that falls out of its read loop on EOF without a
 				// finish reason closes the stream with no final callback, so the finalizer records it.
 				var healthCommitted, healthEnded atomic.Bool
+				// The start of a passthrough stream's non-2xx body, kept for its final chunk, which
+				// carries the status but no body. Only the provider goroutine touches it.
+				var relayedFailureBody []byte
 				postHookRunner := func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 					// Populate extra fields before RunPostLLMHooks so plugins (e.g. logging)
 					// can read requestType/provider/model from the chunk or error.
@@ -8883,18 +8886,22 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					}
 					// The stream the client received ends here, on its provider goroutine: record
 					// how, before plugins can rewrite it. A startup error is the retry loop's, and
-					// the worker records the chain it ends. A final chunk that arrives after the
-					// client cancelled is no success: it must not clear a cooldown. A passthrough
-					// stream relays the upstream's status with no error, so its final chunk's
-					// non-2xx status is the failure it ended with. Reads only values fixed for this
-					// request, never the pooled req.
+					// the worker records the chain it ends. A passthrough stream relays the
+					// upstream's status with no error, so its final chunk's non-2xx status, read with
+					// the body its earlier chunks carried, is the failure it ended with. A final chunk
+					// that arrives after the client cancelled with no upstream failure is no success:
+					// it must not clear a cooldown. Reads only values fixed for this request, never
+					// the pooled req.
+					if recordHealth && result != nil && result.PassthroughResponse != nil {
+						relayedFailureBody = appendRelayedFailureBody(relayedFailureBody, result.PassthroughResponse)
+					}
 					if IsFinalChunk(ctx) {
 						healthEnded.Store(true)
-						if recordHealth && !startup.IsStartupError(err) && (err != nil || ctx.Err() == nil) {
-							outcome := err
-							if outcome == nil && result != nil {
-								outcome = passthroughUpstreamFailure(result.PassthroughResponse)
-							}
+						outcome := err
+						if outcome == nil && result != nil {
+							outcome = passthroughStreamFailure(result.PassthroughResponse, relayedFailureBody)
+						}
+						if recordHealth && !startup.IsStartupError(err) && (outcome != nil || ctx.Err() == nil) {
 							bifrost.recordUpstreamStreamEnd(provider.GetProviderKey(), originalModelRequested, attemptResolvedModel, healthGen, outcome)
 						}
 					}

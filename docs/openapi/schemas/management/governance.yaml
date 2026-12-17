@@ -1181,7 +1181,7 @@ VirtualKeyQuotaResponse:
         or stream with a non-2xx status is recorded as the failure it relays; a stream that started
         is recorded when it ends, unless the client cancelled it: a cancelled stream that ends
         without an upstream error neither counts as a failure nor clears an existing cooldown, while
-        an upstream error in its final chunk is recorded as a failure. A refusal saying the model does not
+        an upstream error in its final chunk, or a non-2xx status a passthrough stream relayed, is recorded as a failure. A refusal saying the model does not
         exist or is not served (model access, retired model) starts tracking a pair only for a
         model the model catalog knows, or for a key alias whose target model it knows (the pair keeps
         the alias name). The gateway tracks at most 4096 pairs: a new pair beyond that

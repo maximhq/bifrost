@@ -742,3 +742,30 @@ func passthroughUpstreamFailure(resp *schemas.BifrostPassthroughResponse) *schem
 	providerUtils.ApplyRetryAfterHeaders(failure, resp.Headers)
 	return failure
 }
+
+// relayedFailureBodyMax bounds how much of a passthrough stream's non-2xx body is kept to read
+// its error object; an error answer fits in far less.
+const relayedFailureBodyMax = 64 << 10
+
+// appendRelayedFailureBody keeps the start of a non-2xx passthrough stream's body, up to
+// relayedFailureBodyMax, and nothing for a 2xx stream.
+func appendRelayedFailureBody(kept []byte, resp *schemas.BifrostPassthroughResponse) []byte {
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return kept
+	}
+	if room := relayedFailureBodyMax - len(kept); room > 0 {
+		kept = append(kept, resp.Body[:min(len(resp.Body), room)]...)
+	}
+	return kept
+}
+
+// passthroughStreamFailure is the failure a passthrough stream relays, read from its final chunk
+// (status and headers, no body) and the body its earlier chunks carried.
+func passthroughStreamFailure(final *schemas.BifrostPassthroughResponse, body []byte) *schemas.BifrostError {
+	if final == nil || (final.StatusCode >= 200 && final.StatusCode < 300) {
+		return nil
+	}
+	withBody := *final
+	withBody.Body = body
+	return passthroughUpstreamFailure(&withBody)
+}

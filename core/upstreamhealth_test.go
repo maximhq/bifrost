@@ -1416,55 +1416,138 @@ func TestUpstreamHealthPassthroughRecordsRelayedRefusal(t *testing.T) {
 	}
 }
 
-// A passthrough stream relays the upstream status with no error: a stream that relays a 429
-// ends as the failure it carries, never as a success that would clear the pair.
+// A passthrough stream relays the upstream status with no error: a stream that relays a refusal
+// ends as the failure it carries, read from the body its chunks relayed (the final chunk carries
+// none), never as a success that would clear the pair; a later 2xx stream is a success.
 func TestUpstreamHealthPassthroughStreamRecordsRelayedRefusal(t *testing.T) {
-	var refuse atomic.Bool
-	account := newUpstreamHealthTestAccount(t, 0, func(w http.ResponseWriter, r *http.Request) {
-		if refuse.Load() {
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("Retry-After", "20")
-			w.WriteHeader(http.StatusTooManyRequests)
-			fmt.Fprint(w, `{"error":{"message":"Rate limit reached","type":"rate_limit_error","code":"rate_limit_exceeded"}}`)
-			return
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[]}\n\ndata: [DONE]\n\n")
-	})
-	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 100}})
-	client := newStreamTestClient(t, account)
-	send := func() int {
-		t.Helper()
-		ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second))
-		ch, bifrostErr := client.PassthroughStream(ctx, schemas.OpenAI, &schemas.BifrostPassthroughRequest{
-			Model: "gpt-4o-mini", Method: http.MethodPost, Path: "/v1/chat/completions",
-			Body: []byte(`{"model":"gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"hi"}]}`), SafeHeaders: map[string]string{},
-		})
-		if bifrostErr != nil {
-			t.Fatalf("expected the upstream stream relayed, got %+v", bifrostErr)
-		}
-		status := 0
-		for chunk := range ch {
-			if chunk != nil && chunk.BifrostPassthroughResponse != nil {
-				status = chunk.BifrostPassthroughResponse.StatusCode
+	cases := []struct {
+		name   string
+		status int
+		body   string
+		class  schemas.FailureClass
+	}{
+		{"rate limit", http.StatusTooManyRequests, `{"error":{"message":"Rate limit reached","type":"rate_limit_error","code":"rate_limit_exceeded"}}`, schemas.FailureClassRateLimit},
+		{"quota", http.StatusTooManyRequests, `{"error":{"message":"You exceeded your current quota.","type":"insufficient_quota","code":"insufficient_quota"}}`, schemas.FailureClassQuota},
+		{"gemini credential", http.StatusBadRequest, `{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}`, schemas.FailureClassCredential},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var refuse atomic.Bool
+			account := newUpstreamHealthTestAccount(t, 0, func(w http.ResponseWriter, r *http.Request) {
+				if refuse.Load() {
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("Retry-After", "20")
+					w.WriteHeader(c.status)
+					fmt.Fprint(w, c.body)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[]}\n\ndata: [DONE]\n\n")
+			})
+			account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 100}})
+			client := newStreamTestClient(t, account)
+			send := func() int {
+				t.Helper()
+				ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second))
+				ch, bifrostErr := client.PassthroughStream(ctx, schemas.OpenAI, &schemas.BifrostPassthroughRequest{
+					Model: "gpt-4o-mini", Method: http.MethodPost, Path: "/v1/chat/completions",
+					Body: []byte(`{"model":"gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"hi"}]}`), SafeHeaders: map[string]string{},
+				})
+				if bifrostErr != nil {
+					t.Fatalf("expected the upstream stream relayed, got %+v", bifrostErr)
+				}
+				status := 0
+				for chunk := range ch {
+					if chunk != nil && chunk.BifrostPassthroughResponse != nil {
+						status = chunk.BifrostPassthroughResponse.StatusCode
+					}
+				}
+				return status
 			}
+			refuse.Store(true)
+			if status := send(); status != c.status {
+				t.Fatalf("expected the caller to get the upstream %d, got %d", c.status, status)
+			}
+			h := findUpstreamHealth(t, client.UpstreamHealthSnapshot(time.Now(), nil), schemas.OpenAI, "gpt-4o-mini")
+			if h.FailureClass != c.class || h.ConsecutiveFailures != 1 || h.LastSuccessAt != nil || h.StatusCode == nil || *h.StatusCode != c.status {
+				t.Fatalf("expected the relayed %d stream recorded as a %s failure, got %+v", c.status, c.class, h)
+			}
+			refuse.Store(false)
+			if status := send(); status != http.StatusOK {
+				t.Fatalf("expected a 200 stream, got %d", status)
+			}
+			if h := findUpstreamHealth(t, client.UpstreamHealthSnapshot(time.Now(), nil), schemas.OpenAI, "gpt-4o-mini"); !h.Available || h.LastSuccessAt == nil || h.ConsecutiveFailures != 0 {
+				t.Fatalf("expected the 2xx stream recorded as a success, got %+v", h)
+			}
+		})
+	}
+}
+
+// cancelledRefusalPassthroughProvider relays a 429 passthrough stream whose final chunk arrives
+// after the client cancelled.
+type cancelledRefusalPassthroughProvider struct {
+	schemas.Provider
+	started chan struct{}
+}
+
+func (p *cancelledRefusalPassthroughProvider) PassthroughStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), _ schemas.Key, _ *schemas.BifrostPassthroughRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	stream := make(chan *schemas.BifrostStreamChunk, 1)
+	go func() {
+		defer postHookSpanFinalizer(ctx)
+		defer close(stream)
+		_, _ = postHookRunner(ctx, &schemas.BifrostResponse{PassthroughResponse: &schemas.BifrostPassthroughResponse{
+			StatusCode: http.StatusTooManyRequests,
+			Body:       []byte(`{"error":{"message":"Rate limit reached","type":"rate_limit_error","code":"rate_limit_exceeded"}}`),
+		}}, nil)
+		close(p.started)
+		<-ctx.Done()
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		_, _ = postHookRunner(ctx, &schemas.BifrostResponse{PassthroughResponse: &schemas.BifrostPassthroughResponse{StatusCode: http.StatusTooManyRequests}}, nil)
+	}()
+	return stream, nil
+}
+
+// A relayed refusal is the upstream's answer whether or not the client is still there: a
+// passthrough stream that relayed a 429 is recorded as that failure even when its final chunk
+// arrives after the client cancelled.
+func TestUpstreamHealthCancelledPassthroughStreamStillRecordsRelayedRefusal(t *testing.T) {
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 1, 1)
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{
+		ID: "k", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 100,
+	}})
+	client := newStreamTestClient(t, account)
+	cfg, _ := account.GetConfigForProvider(schemas.OpenAI)
+	cfg.NetworkConfig.MaxRetries = 0
+	realPq, err := client.getProviderQueue(schemas.OpenAI)
+	if err != nil {
+		t.Fatalf("getProviderQueue: %v", err)
+	}
+	pq := &ProviderQueue{queue: make(chan *ChannelMessage, 1), done: make(chan struct{})}
+	client.requestQueues.Store(schemas.OpenAI, pq)
+	t.Cleanup(func() { client.requestQueues.Store(schemas.OpenAI, realPq) })
+	upstream := &cancelledRefusalPassthroughProvider{Provider: openai.NewOpenAIProvider(cfg, NewNoOpLogger()), started: make(chan struct{})}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go client.requestWorker(upstream, cfg, pq, &wg)
+
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	go func() {
+		<-upstream.started
+		cancel()
+	}()
+	if stream, _ := client.PassthroughStream(ctx, schemas.OpenAI, &schemas.BifrostPassthroughRequest{
+		Model: "gpt-4o-mini", Method: http.MethodPost, Path: "/v1/chat/completions",
+		Body: []byte(`{"model":"gpt-4o-mini","stream":true}`), SafeHeaders: map[string]string{},
+	}); stream != nil {
+		for range stream {
 		}
-		return status
 	}
-	refuse.Store(true)
-	if status := send(); status != http.StatusTooManyRequests {
-		t.Fatalf("expected the caller to get the upstream 429, got %d", status)
-	}
+	pq.signalClosing()
+	wg.Wait()
 	h := findUpstreamHealth(t, client.UpstreamHealthSnapshot(time.Now(), nil), schemas.OpenAI, "gpt-4o-mini")
-	if h.FailureClass != schemas.FailureClassRateLimit || h.ConsecutiveFailures != 1 || h.LastSuccessAt != nil || h.StatusCode == nil || *h.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("expected the relayed 429 stream recorded as a rate-limit failure, got %+v", h)
-	}
-	refuse.Store(false)
-	if status := send(); status != http.StatusOK {
-		t.Fatalf("expected a 200 stream, got %d", status)
-	}
-	if h := findUpstreamHealth(t, client.UpstreamHealthSnapshot(time.Now(), nil), schemas.OpenAI, "gpt-4o-mini"); !h.Available || h.LastSuccessAt == nil || h.ConsecutiveFailures != 0 {
-		t.Fatalf("expected the 2xx stream recorded as a success, got %+v", h)
+	if h.FailureClass != schemas.FailureClassRateLimit || h.ConsecutiveFailures != 1 {
+		t.Fatalf("expected the relayed 429 recorded despite the cancellation, got %+v", h)
 	}
 }
 
