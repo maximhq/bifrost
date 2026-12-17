@@ -135,13 +135,8 @@ type writeQueueEntry struct {
 	endpointLogUpdate *relayLogUpdate
 	callback          func(entry *logstore.Log)
 	mcpCallback       func(entry *logstore.MCPToolLog)
-	charge            int // bytes the entry keeps alive, computed once when it is queued (chargeWriteQueueEntry)
-}
-
-// charged computes entry's charge once, before it is queued, and returns it.
-func charged(entry *writeQueueEntry) *writeQueueEntry {
-	entry.charge, _ = chargeWriteQueueEntry(entry)
-	return entry
+	charge            int         // bytes the entry keeps alive, computed once when it is admitted (chargeWriteQueueEntry)
+	settled           atomic.Bool // set once the entry ended (written, dropped, swept); its charge is released then
 }
 
 // batchWriter is the single writer goroutine that drains the write queue
@@ -204,9 +199,7 @@ func (p *LoggerPlugin) batchWriter() {
 			if !ok {
 				// Channel closed - flush remaining batch and exit. Nobody drains
 				// after this point, so anything the flush could not write is lost.
-				if left := p.safeProcessBatch(p.batchCtx, batch); len(left) > 0 {
-					p.droppedRequests.Add(int64(len(left)))
-				}
+				p.dropEntries(p.safeProcessBatch(p.batchCtx, batch))
 				return
 			}
 			batch = append(batch, entry)
@@ -316,12 +309,13 @@ func (p *LoggerPlugin) countDrop() {
 // retry and split inside processBatch: batchWriter passes p.batchCtx so Cleanup
 // stops them promptly, drainPending passes its own deadline context. It returns
 // the entries processBatch could not write because ctx ended; a recovered panic
-// returns none, since the batch was counted as dropped.
+// returns none: the entries of the batch still owned are settled and counted as
+// dropped, each once.
 func (p *LoggerPlugin) safeProcessBatch(ctx context.Context, batch []*writeQueueEntry) (unwritten []*writeQueueEntry) {
 	defer func() {
 		if r := recover(); r != nil {
-			p.logger.Error("panic in batch writer processBatch (recovered, %d entries dropped): %v", len(batch), r)
-			p.droppedRequests.Add(int64(len(batch)))
+			p.logger.Error("panic in batch writer processBatch (recovered, %d entries in the batch): %v", len(batch), r)
+			p.dropEntries(batch)
 			unwritten = nil
 		}
 	}()
@@ -598,6 +592,7 @@ func (p *LoggerPlugin) processBatch(ctx context.Context, batch []*writeQueueEntr
 		}
 		return nil
 	}, p.updateEndpointLogIndividually)
+	var requeued map[*writeQueueEntry]struct{} // realtime corrections sent back to the queue: still owned
 	for _, entry := range batch {
 		if entry.realtimeInput != nil {
 			if err := p.writeRealtimeInputUpdate(ctx, entry.realtimeInput); err != nil {
@@ -605,7 +600,11 @@ func (p *LoggerPlugin) processBatch(ctx context.Context, batch []*writeQueueEntr
 				// Reuse the bounded queue and normal write retry budget, with no waiter.
 				entry.realtimeInput.attempts++
 				if errors.Is(err, logstore.ErrNotFound) && entry.realtimeInput.attempts < batchWriteAttempts {
-					p.enqueueRealtimeInputUpdate(entry.realtimeInput)
+					if requeued == nil {
+						requeued = make(map[*writeQueueEntry]struct{})
+					}
+					requeued[entry] = struct{}{}
+					p.requeue(entry)
 					continue
 				}
 				p.logger.Warn("failed to update realtime transcript for log %s: %v", entry.realtimeInput.connectionID, err)
@@ -657,6 +656,16 @@ func (p *LoggerPlugin) processBatch(ctx context.Context, batch []*writeQueueEntr
 	if len(agentLogs) > 0 && len(unwrittenAgent) == 0 {
 		if err := p.store.ReconcileAgentCorrelation(ctx, agentLogs); err != nil {
 			p.logger.Warn("Agent correlation reconciliation failed for %d logs: %v", len(agentLogs), err)
+		}
+	}
+
+	// Every entry that ended here (written, or dropped and counted where it was
+	// dropped) is settled; unwritten and requeued entries stay owned.
+	for _, entry := range batch {
+		_, held := skip[entry]
+		_, back := requeued[entry]
+		if !held && !back {
+			p.settle(entry)
 		}
 	}
 
@@ -949,21 +958,23 @@ func (p *LoggerPlugin) enqueueLogEntry(entry *logstore.Log, callback func(entry 
 	if s := entry.SafeguardsParsed; s != nil && s.Await != nil {
 		subscribe := s.Await
 		s.Await = nil
-		p.heldGuardrailRows.Store(entry.ID, &writeQueueEntry{log: entry, callback: callback})
+		key := p.holdRow(p.parkRow(entry, callback))
 		subscribe(func(outcomes map[string]string) {
-			if _, held := p.heldGuardrailRows.LoadAndDelete(entry.ID); !held {
+			row := p.claimHeldRow(key)
+			if row == nil {
 				return // Cleanup already wrote the row.
 			}
+			entry := row.log
 			if outcomes != nil {
 				entry.SafeguardsParsed = addSafeguardOutcomes(entry.SafeguardsParsed, outcomes)
 			}
 			// Claimed above, so it is written here even if shutdown starts meanwhile.
 			if deferred := entry.DeferredGuardrail; deferred != nil {
 				entry.DeferredGuardrail = nil
-				p.holdForDeferredGuardrail(deferred, entry, callback)
+				p.holdForDeferredGuardrail(deferred, row)
 				return
 			}
-			p.writeHeldRow(entry, callback)
+			p.writeHeldRow(row)
 		})
 		return
 	}
@@ -972,7 +983,7 @@ func (p *LoggerPlugin) enqueueLogEntry(entry *logstore.Log, callback func(entry 
 	// the row here, so the row passes straight through when it comes back.
 	if deferred := entry.DeferredGuardrail; deferred != nil {
 		entry.DeferredGuardrail = nil
-		p.holdForDeferredGuardrail(deferred, entry, callback)
+		p.holdForDeferredGuardrail(deferred, p.parkRow(entry, callback))
 		return
 	}
 	if !p.tryEnqueueLogEntry(entry, callback) {
@@ -987,21 +998,43 @@ func (p *LoggerPlugin) enqueueLogEntry(entry *logstore.Log, callback func(entry 
 // evaluation's plugin log lines after the request's own. No
 // goroutine waits; the guardrails plugin runs the callback when its background
 // evaluation finishes, which it always does within its own timeout. Cleanup
-// writes rows still held at shutdown as they were built.
-func (p *LoggerPlugin) holdForDeferredGuardrail(deferred *schemas.DeferredGuardrailResult, entry *logstore.Log, callback func(entry *logstore.Log)) {
-	p.heldGuardrailRows.Store(entry.ID, &writeQueueEntry{log: entry, callback: callback})
+// writes rows still held at shutdown as they were built. row is already parked
+// (parkRow): it keeps its reservation while held.
+func (p *LoggerPlugin) holdForDeferredGuardrail(deferred *schemas.DeferredGuardrailResult, row *writeQueueEntry) {
+	key := p.holdRow(row)
 	deferred.OnComplete(func(metadata *schemas.BifrostGuardrailMetadata, redaction schemas.RedactionData, pluginLogs []schemas.PluginLogEntry) {
-		if _, held := p.heldGuardrailRows.LoadAndDelete(entry.ID); !held {
+		row := p.claimHeldRow(key)
+		if row == nil {
 			return // Cleanup already wrote the row.
 		}
+		entry := row.log
 		entry.GuardrailDebugParsed = metadata
 		entry.PluginLogs = appendPluginLogs(entry.PluginLogs, pluginLogs)
 		// Same rule as attachLogRedactionData: hidden content carries no mappings.
 		if !entry.ContentHidden && redaction.HasReplacements() {
 			entry.RedactionData = &redaction
 		}
-		p.writeHeldRow(entry, callback)
+		p.writeHeldRow(row)
 	})
+}
+
+// holdRow parks row in heldGuardrailRows under a key of its own, so rows that
+// share a log ID never replace each other, and returns that key. A verdict's
+// callback keeps only the key, not the row.
+func (p *LoggerPlugin) holdRow(row *writeQueueEntry) uint64 {
+	key := p.heldRowSeq.Add(1)
+	p.heldGuardrailRows.Store(key, row)
+	return key
+}
+
+// claimHeldRow takes the row parked under key, or returns nil when Cleanup
+// or the row's other verdict already took it.
+func (p *LoggerPlugin) claimHeldRow(key uint64) *writeQueueEntry {
+	value, held := p.heldGuardrailRows.LoadAndDelete(key)
+	if !held {
+		return nil
+	}
+	return value.(*writeQueueEntry)
 }
 
 // releaseHeldGuardrailRows writes every row still waiting on an output-monitor
@@ -1010,56 +1043,32 @@ func (p *LoggerPlugin) holdForDeferredGuardrail(deferred *schemas.DeferredGuardr
 func (p *LoggerPlugin) releaseHeldGuardrailRows() {
 	p.heldGuardrailRows.Range(func(key, _ any) bool {
 		if value, held := p.heldGuardrailRows.LoadAndDelete(key); held {
-			row := value.(*writeQueueEntry)
-			p.writeHeldRow(row.log, row.callback)
+			p.writeHeldRow(value.(*writeQueueEntry))
 		}
 		return true
 	})
 }
 
-// writeHeldRow queues a row that was held before Cleanup set closed. It skips
-// the closed check: the row was accepted before shutdown, and Cleanup drains
-// the queue after releasing held rows. A send racing the final channel close
-// is absorbed, as for any other producer.
-func (p *LoggerPlugin) writeHeldRow(entry *logstore.Log, callback func(entry *logstore.Log)) {
-	queued := func() (queued bool) {
-		defer func() {
-			if recover() != nil {
-				queued = false
-			}
-		}()
-		select {
-		case p.writeQueue <- charged(&writeQueueEntry{log: entry, callback: callback}):
-			return true
-		default:
-			return false
-		}
-	}()
-	if !queued {
-		p.countDrop()
-		p.logger.Warn("log write queue full, dropping log entry %s", entry.ID)
+// writeHeldRow queues a parked row, keeping its reservation. It skips the
+// closed check: the row was accepted before shutdown, and Cleanup drains the
+// queue after releasing held rows; only sealing refuses it. A refused row (a
+// full queue, sealing, or a send racing the final channel close) is settled
+// and counted as dropped.
+func (p *LoggerPlugin) writeHeldRow(row *writeQueueEntry) {
+	if p.admit(row, admitHeld) == admitQueued {
+		return
 	}
+	if p.settle(row) {
+		p.countDrop()
+	}
+	p.logger.Warn("log write queue full, dropping log entry %s", row.log.ID)
 }
 
 // tryEnqueueLogEntry pushes a log entry to the write queue without blocking and
 // reports whether it was queued. It neither counts nor logs a failure, so a
 // caller that keeps the entry for a retry does not inflate droppedRequests.
 func (p *LoggerPlugin) tryEnqueueLogEntry(entry *logstore.Log, callback func(entry *logstore.Log)) (queued bool) {
-	if p.closed.Load() {
-		return false
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			// Channel was closed between the check and send.
-			queued = false
-		}
-	}()
-	select {
-	case p.writeQueue <- charged(&writeQueueEntry{log: entry, callback: callback}):
-		return true
-	default:
-		return false
-	}
+	return p.admit(&writeQueueEntry{log: entry, callback: callback}, admitNew) == admitQueued
 }
 
 // EnqueueLogEntry pushes a complete log entry through the logging plugin's
@@ -1077,20 +1086,7 @@ func (p *LoggerPlugin) enqueueLogUpdate(entry *logstore.Log, callback func(entry
 	if p.closed.Load() {
 		return
 	}
-	defer func() {
-		if r := recover(); r != nil {
-			p.logger.Error("recovered from a panic %v. dropping log update", r)
-			// Channel was closed between the check and send; entry is dropped
-			p.droppedRequests.Add(1)
-		}
-	}()
-	select {
-	case p.writeQueue <- charged(&writeQueueEntry{logUpdate: entry, callback: callback}):
-		// enqueued successfully
-	default:
-		p.countDrop()
-		p.logger.Warn("log write queue full, dropping log update %s", entry.ID)
-	}
+	p.countRefusal(p.admit(&writeQueueEntry{logUpdate: entry, callback: callback}, admitNew), "log update", entry.ID)
 }
 
 // EnqueueMCPToolLogEntry pushes a completed MCP log through the normal async write queue.
@@ -1108,71 +1104,33 @@ func (p *LoggerPlugin) enqueueMCPToolLogEntry(entry *logstore.MCPToolLog, callba
 	if p.closed.Load() {
 		return
 	}
-	defer func() {
-		if r := recover(); r != nil {
-			p.droppedRequests.Add(1)
-		}
-	}()
-	select {
-	case p.writeQueue <- charged(&writeQueueEntry{mcpLog: entry, mcpCallback: callback}):
-	default:
-		p.countDrop()
-		p.logger.Warn("log write queue full, dropping MCP tool log entry %s", entry.ID)
-	}
+	p.countRefusal(p.admit(&writeQueueEntry{mcpLog: entry, mcpCallback: callback}, admitNew), "MCP tool log", entry.ID)
 }
 
+// enqueueAgentLogEntry pushes an agent log row to the write queue; a refusal is counted.
 func (p *LoggerPlugin) enqueueAgentLogEntry(entry *logstore.AgentLog) {
 	if entry == nil || p.closed.Load() {
 		return
 	}
-	defer func() {
-		if recover() != nil {
-			p.droppedRequests.Add(1)
-		}
-	}()
-	select {
-	case p.writeQueue <- charged(&writeQueueEntry{agentLog: entry}):
-	default:
-		p.countDrop()
-		p.logger.Warn("log write queue full, dropping A2A log entry %s", entry.ID)
-	}
+	p.countRefusal(p.admit(&writeQueueEntry{agentLog: entry}, admitNew), "A2A log", entry.ID)
 }
 
+// enqueueEndpointLogEntry pushes a relay log row to the write queue; a refusal is counted.
 func (p *LoggerPlugin) enqueueEndpointLogEntry(entry *logstore.RelayLog) {
 	if entry == nil || p.closed.Load() {
 		return
 	}
-	defer func() {
-		if recover() != nil {
-			p.droppedRequests.Add(1)
-		}
-	}()
-	select {
-	case p.writeQueue <- charged(&writeQueueEntry{endpointLog: entry}):
-	default:
-		p.countDrop()
-		p.logger.Warn("log write queue full, dropping relay log entry %s", entry.ID)
-	}
+	p.countRefusal(p.admit(&writeQueueEntry{endpointLog: entry}, admitNew), "relay log", entry.ID)
 }
 
 // tryEnqueueEndpointLogEntry pushes a relay row to the write queue without blocking and reports
 // whether it was queued, neither counting nor logging a failure, so an eviction that keeps the
 // entry for a retry does not inflate droppedRequests (see tryEnqueueLogEntry).
 func (p *LoggerPlugin) tryEnqueueEndpointLogEntry(entry *logstore.RelayLog) (queued bool) {
-	if entry == nil || p.closed.Load() {
+	if entry == nil {
 		return false
 	}
-	defer func() {
-		if r := recover(); r != nil {
-			queued = false
-		}
-	}()
-	select {
-	case p.writeQueue <- charged(&writeQueueEntry{endpointLog: entry}):
-		return true
-	default:
-		return false
-	}
+	return p.admit(&writeQueueEntry{endpointLog: entry}, admitNew) == admitQueued
 }
 
 // enqueueEndpointLogUpdate pushes a relay reconcile to the write queue. A full queue drops it,
@@ -1181,16 +1139,20 @@ func (p *LoggerPlugin) enqueueEndpointLogUpdate(update *relayLogUpdate) {
 	if update == nil || p.closed.Load() {
 		return
 	}
-	defer func() {
-		if recover() != nil {
-			p.droppedRequests.Add(1)
-		}
-	}()
-	select {
-	case p.writeQueue <- charged(&writeQueueEntry{endpointLogUpdate: update}):
-	default:
+	p.countRefusal(p.admit(&writeQueueEntry{endpointLogUpdate: update}, admitNew), "relay log update", update.id)
+}
+
+// countRefusal counts an entry the write queue refused, as the counting send
+// sites always have: a full queue is a drop (attributed to a migration pause
+// when the writer is paused) with a warning, and a send that raced the channel
+// close is a drop. A closed plugin refuses without counting.
+func (p *LoggerPlugin) countRefusal(outcome admitOutcome, kind, id string) {
+	switch outcome {
+	case admitFull:
 		p.countDrop()
-		p.logger.Warn("log write queue full, dropping relay log update %s", update.id)
+		p.logger.Warn("log write queue full, dropping %s %s", kind, id)
+	case admitSendFailed:
+		p.droppedRequests.Add(1)
 	}
 }
 
