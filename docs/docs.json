@@ -2514,6 +2514,7 @@
             "item": "Edge",
             "icon": "grip",
             "pages": [
+              "changelogs/edge-v1.1.1",
               "changelogs/edge-v1.1.0",
               {
                 "group": "November 2026",
