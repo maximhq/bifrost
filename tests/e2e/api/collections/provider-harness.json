@@ -380000,6 +380000,70 @@
           }
         }
       ]
+    },
+    {
+      "name": "590. OpenAI Responses forwards file and web search options (responses-search-options)",
+      "description": "Request-side round-trip regression for PR #4850. With the configured OpenAI vector store, OpenAI must accept and receive file_search.ranking_options.hybrid_search and web_search_preview.search_content_types. Tool choice is none so this checks forwarding without invoking either search tool. Requires openaiVectorStoreId; run as a preview harness case.",
+      "item": [
+        {
+          "name": "590.1 openai/gpt-4o-mini receives hybrid and preview search options (responses-search-options)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text() || '';",
+                  "pm.test('OpenAI accepted the Responses request with search options', function () {",
+                  "  pm.expect(pm.response.code, text.slice(0, 800)).to.eql(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var raw = (pm.response.json().extra_fields || {}).raw_request;",
+                  "if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch (e) { raw = null; } }",
+                  "pm.test('raw_request is echoed', function () { pm.expect(raw, text.slice(0, 300)).to.be.an('object'); });",
+                  "var tools = (raw && Array.isArray(raw.tools)) ? raw.tools : [];",
+                  "var fileSearch = tools.filter(function (tool) { return tool && tool.type === 'file_search'; })[0];",
+                  "var hybrid = fileSearch && fileSearch.ranking_options && fileSearch.ranking_options.hybrid_search;",
+                  "pm.test('OpenAI receives file_search hybrid_search weights', function () {",
+                  "  pm.expect(hybrid, JSON.stringify(fileSearch)).to.deep.equal({embedding_weight: 0.7, text_weight: 0.3});",
+                  "});",
+                  "var webSearch = tools.filter(function (tool) { return tool && tool.type === 'web_search_preview'; })[0];",
+                  "pm.test('OpenAI receives web_search_preview search_content_types', function () {",
+                  "  pm.expect(webSearch && webSearch.search_content_types, JSON.stringify(webSearch)).to.deep.equal(['text', 'image']);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"input\": \"Reply with exactly OK.\",\n  \"tools\": [\n    {\n      \"type\": \"file_search\",\n      \"vector_store_ids\": [\n        \"{{openaiVectorStoreId}}\"\n      ],\n      \"ranking_options\": {\n        \"ranker\": \"auto\",\n        \"hybrid_search\": {\n          \"embedding_weight\": 0.7,\n          \"text_weight\": 0.3\n        }\n      }\n    },\n    {\n      \"type\": \"web_search_preview\",\n      \"search_content_types\": [\n        \"text\",\n        \"image\"\n      ]\n    }\n  ],\n  \"tool_choice\": \"none\",\n  \"max_output_tokens\": 16\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

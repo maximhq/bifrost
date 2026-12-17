@@ -467,6 +467,10 @@ func deepCopyResponsesMessage(original schemas.ResponsesMessage) schemas.Respons
 			createdBy := *original.ResponsesToolMessage.CreatedBy
 			copy.ResponsesToolMessage.CreatedBy = &createdBy
 		}
+		if original.ResponsesToolMessage.ApprovalRequestID != nil {
+			approvalRequestID := *original.ResponsesToolMessage.ApprovalRequestID
+			copy.ResponsesToolMessage.ApprovalRequestID = &approvalRequestID
+		}
 
 		if original.ResponsesToolMessage.ResponsesShellCall != nil {
 			copy.ResponsesToolMessage.ResponsesShellCall = deepCopyShellCall(original.ResponsesToolMessage.ResponsesShellCall)
