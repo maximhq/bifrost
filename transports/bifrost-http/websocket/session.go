@@ -216,6 +216,15 @@ func (s *Session) WriteMessage(messageType int, data []byte) error {
 	return s.clientConn.WriteMessage(messageType, data)
 }
 
+// WritePing sends a WebSocket ping control frame to the client with a 5-second write deadline.
+// It acquires s.writeMu to ensure thread-safe concurrent writes on the connection.
+func (s *Session) WritePing() error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.clientConn.WriteControl(ws.PingMessage, []byte(""), time.Now().Add(5*time.Second))
+
+}
+
 // SetUpstream pins an upstream connection to this session.
 func (s *Session) SetUpstream(conn *UpstreamConn) {
 	s.mu.Lock()
