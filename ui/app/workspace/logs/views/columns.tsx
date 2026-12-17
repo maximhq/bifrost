@@ -1,3 +1,4 @@
+import { useRelativeTimeTick } from "@/lib/hooks/useRelativeTimeTick";
 import { dateFnsLocale } from "@/lib/i18n/dateLocale";
 import { formatCost, formatLatency } from "@/app/workspace/dashboard/utils/chartUtils";
 import { AttributionCell } from "@/components/logAttributionCell";
@@ -503,19 +504,22 @@ export const LogTimeCell = memo(function LogTimeCell({
 	testId?: string;
 }) {
 	const { t, i18n: activeI18n } = useTranslation("observability");
-	const lang = activeI18n.resolvedLanguage;
-	const formatted = useMemo(() => {
+	// Keyed on the resolved locale, not the language code, so the text follows the date-fns
+	// locale once its chunk arrives.
+	const locale = dateFnsLocale(activeI18n.resolvedLanguage);
+	const date = useMemo(() => {
 		if (!timestamp) return null;
-		const date = new Date(timestamp);
-		if (Number.isNaN(date.getTime())) return null;
-		const locale = dateFnsLocale(lang);
+		const d = new Date(timestamp);
+		return Number.isNaN(d.getTime()) ? null : d;
+	}, [timestamp]);
+	const absolute = useMemo(() => {
+		if (!date) return null;
 		const displayTime = format(date, "MMM dd  HH:mm:ss", { locale });
-		return {
-			displayTime,
-			ariaTime: displayTime.replace("  ", " "),
-			relative: formatDistanceToNow(date, { addSuffix: true, locale }),
-		};
-	}, [timestamp, lang]);
+		return { displayTime, ariaTime: displayTime.replace("  ", " ") };
+	}, [date, locale]);
+	// Re-renders this cell on the shared tick so the relative time stays current.
+	useRelativeTimeTick();
+	const formatted = date && absolute ? { ...absolute, relative: formatDistanceToNow(date, { addSuffix: true, locale }) } : null;
 
 	if (!formatted) {
 		return <div className="truncate text-xs">{t("labels.nA")}</div>;
