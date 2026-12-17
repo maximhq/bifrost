@@ -5294,6 +5294,16 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 	if config.ConfigStore == nil && complexityAnalyzerConfigToUpdate != nil {
 		config.GovernanceConfig.ComplexityAnalyzerConfig = complexityAnalyzerConfigToUpdate
 	}
+	// Calendar alignment the writes switch on is applied after them, prune included. Nothing can switch on
+	// when nothing is written. The ids examined are every budget and rate limit the snapshot or file names.
+	var alignmentBefore *limitAlignment
+	if config.ConfigStore != nil && hasChanges {
+		budgetIDs, rateLimitIDs := governanceLimitIDs(config.GovernanceConfig, configData.Governance)
+		var err error
+		if alignmentBefore, err = readLimitAlignmentBefore(ctx, tx, configData.Governance, budgetIDs, rateLimitIDs); err != nil {
+			return nil, err
+		}
+	}
 	var fileSync *GovernanceFileSync
 	if config.ConfigStore != nil && hasChanges {
 		// Taken before the write, which strips the customers' inline budgets in place.
@@ -5322,6 +5332,11 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 	if configData.isConfigJSONSourceOfTruth() {
 		if err := pruneGovernanceConfigToFile(ctx, config, configData, tx, locks); err != nil {
 			return nil, fmt.Errorf("failed to prune governance config: %w", err)
+		}
+	}
+	if alignmentBefore != nil {
+		if err := adoptCalendarAlignmentSwitchedOn(ctx, tx, alignmentBefore, time.Now()); err != nil {
+			return nil, err
 		}
 	}
 
@@ -7047,6 +7062,101 @@ func markLocked(locked map[string]bool, ids []string) []string {
 		}
 	}
 	return pending
+}
+
+// lockDeclaredCalendarAligned locks the owner rows config.json declares calendar-aligned, in id order,
+// before the alignment read, so an API write cannot turn one off between that read and the sync's write.
+func lockDeclaredCalendarAligned(ctx context.Context, tx *gorm.DB, gov *configstore.GovernanceConfig) error {
+	if gov == nil {
+		return nil
+	}
+	var teams, customers, keys, modelConfigs []string
+	for i := range gov.Teams {
+		if gov.Teams[i].CalendarAligned && gov.Teams[i].ID != "" {
+			teams = append(teams, gov.Teams[i].ID)
+		}
+	}
+	for i := range gov.Customers {
+		if gov.Customers[i].CalendarAligned && gov.Customers[i].ID != "" {
+			customers = append(customers, gov.Customers[i].ID)
+		}
+	}
+	for i := range gov.VirtualKeys {
+		if gov.VirtualKeys[i].CalendarAligned && gov.VirtualKeys[i].ID != "" {
+			keys = append(keys, gov.VirtualKeys[i].ID)
+		}
+	}
+	for i := range gov.ModelConfigs {
+		if gov.ModelConfigs[i].CalendarAligned && gov.ModelConfigs[i].ID != "" {
+			modelConfigs = append(modelConfigs, gov.ModelConfigs[i].ID)
+		}
+	}
+	for _, owner := range []struct {
+		table string
+		ids   []string
+	}{
+		{configstoreTables.TableTeam{}.TableName(), teams},
+		{configstoreTables.TableCustomer{}.TableName(), customers},
+		{configstoreTables.TableVirtualKey{}.TableName(), keys},
+		{configstoreTables.TableModelConfig{}.TableName(), modelConfigs},
+	} {
+		if _, err := configstore.LockRowsInIDOrder(ctx, tx, owner.table, owner.ids, configstore.LockForUpdate, nil); err != nil {
+			return fmt.Errorf("failed to lock calendar-aligned %s: %w", owner.table, err)
+		}
+	}
+	return nil
+}
+
+// limitAlignment is whether each examined budget and rate limit follows an aligned owner.
+type limitAlignment struct {
+	budgetIDs, rateLimitIDs []string
+	budgets, rateLimits     map[string]bool
+}
+
+// readLimitAlignmentBefore locks the owners the file declares aligned, then reads the alignment of the
+// given budgets and rate limits, the set later compared after the writes. Nil without a transaction.
+func readLimitAlignmentBefore(ctx context.Context, tx *gorm.DB, gov *configstore.GovernanceConfig, budgetIDs, rateLimitIDs []string) (*limitAlignment, error) {
+	if tx == nil || (len(budgetIDs) == 0 && len(rateLimitIDs) == 0) {
+		return nil, nil
+	}
+	if err := lockDeclaredCalendarAligned(ctx, tx, gov); err != nil {
+		return nil, err
+	}
+	budgets, rateLimits, err := configstore.GetLimitCalendarAlignment(ctx, tx, budgetIDs, rateLimitIDs)
+	if err != nil {
+		return nil, err
+	}
+	return &limitAlignment{budgetIDs: budgetIDs, rateLimitIDs: rateLimitIDs, budgets: budgets, rateLimits: rateLimits}, nil
+}
+
+// switchedOnIDs lists, sorted, the ids that existed before and went from rolling to aligned.
+func switchedOnIDs(before, after map[string]bool) []string {
+	var ids []string
+	for id, aligned := range after {
+		if was, existed := before[id]; aligned && existed && !was {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// adoptCalendarAlignmentSwitchedOn re-anchors the open windows that became calendar-aligned in this sync,
+// as the API does when alignment is switched on; otherwise the next reset sweep would read them as overdue
+// and clear their spend. That covers budgets and rate limits whose owner's flag went from off to on and
+// those the writes moved onto an aligned owner. Rows created in this sync start fresh and are left alone.
+func adoptCalendarAlignmentSwitchedOn(ctx context.Context, tx *gorm.DB, before *limitAlignment, now time.Time) error {
+	budgets, rateLimits, err := configstore.GetLimitCalendarAlignment(ctx, tx, before.budgetIDs, before.rateLimitIDs)
+	if err != nil {
+		return err
+	}
+	if _, err := configstore.AdoptBudgetCalendarAlignment(ctx, tx, switchedOnIDs(before.budgets, budgets), now); err != nil {
+		return fmt.Errorf("failed to re-anchor budgets on their calendar boundaries: %w", err)
+	}
+	if _, err := configstore.AdoptRateLimitCalendarAlignment(ctx, tx, switchedOnIDs(before.rateLimits, rateLimits), now); err != nil {
+		return fmt.Errorf("failed to re-anchor rate limits on their calendar boundaries: %w", err)
+	}
+	return nil
 }
 
 // lockGovernanceLimits locks the given budgets and rate limits in id order, before the sync writes any of

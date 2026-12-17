@@ -260,9 +260,15 @@ func (b *TableBudget) WindowStart(now time.Time) time.Time {
 //
 // Returns false, changing nothing, when the budget is not aligned, when its
 // duration has no calendar boundary (sub-day windows stay rolling), or when the
-// window already opened at or after the boundary and is therefore current.
+// window already opened at or after the boundary and is therefore current. Also
+// declines a window whose rolling schedule already ran out (every node was down
+// when it closed): carrying it forward would keep last period's spend, so the
+// reset sweep clears it onto the boundary instead.
 func (b *TableBudget) AdoptCalendarAlignment(now time.Time) bool {
 	if b == nil || !b.IsCalendarAligned || !IsCalendarAlignableDuration(b.ResetDuration) {
+		return false
+	}
+	if rollingWindowExpired(b.ResetDuration, b.CreatedAt, b.LastReset, now) {
 		return false
 	}
 	// Read through WindowStart rather than GetCalendarPeriodStart directly so the
