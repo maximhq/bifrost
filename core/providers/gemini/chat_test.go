@@ -614,10 +614,10 @@ func TestToGeminiChatCompletionRequest_ToolResultNamesMedia(t *testing.T) {
 				Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("plot"), Arguments: `{}`},
 			}}}},
 			{Role: schemas.ChatMessageRoleTool, ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: schemas.Ptr("c1")}, Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
-		{Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr("chart below")},
-		{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "data:image/png;base64,iVBORw0KGgo="}},
-		{Type: schemas.ChatContentBlockTypeInputAudio, InputAudio: &schemas.ChatInputAudio{Data: "SUQz", Format: schemas.Ptr("mp3")}},
-	}}},
+				{Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr("chart below")},
+				{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "data:image/png;base64,iVBORw0KGgo="}},
+				{Type: schemas.ChatContentBlockTypeInputAudio, InputAudio: &schemas.ChatInputAudio{Data: "SUQz", Format: schemas.Ptr("mp3")}},
+			}}},
 		},
 	})
 	require.NoError(t, err)
@@ -856,4 +856,54 @@ func BenchmarkToBifrostChatCompletionStreamWholeFunctionCall(b *testing.B) {
 			}
 		}
 	}
+}
+
+func TestChatCompletionRequestExtractsTranslationEnhancedCivicResponseFormat(t *testing.T) {
+	result, err := gemini.ToGeminiChatCompletionRequest(nil, &schemas.BifrostChatRequest{
+		Model: "gemini-2.5-flash",
+		Input: []schemas.ChatMessage{
+			{
+				Role:    schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hola")},
+			},
+		},
+		Params: &schemas.ChatParameters{
+			ExtraParams: map[string]interface{}{
+				"translation_config": map[string]interface{}{
+					"targetLanguageCode": "es",
+				},
+				"enable_enhanced_civic_answers": true,
+				"response_format": map[string]interface{}{
+					"text": map[string]interface{}{
+						"mimeType": "TEXT_PLAIN",
+					},
+				},
+				"unrelated_passthrough_key": "keep-me",
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, result)
+
+	require.NotNil(t, result.GenerationConfig.TranslationConfig)
+	assert.Equal(t, "es", result.GenerationConfig.TranslationConfig.TargetLanguageCode)
+
+	require.NotNil(t, result.GenerationConfig.EnableEnhancedCivicAnswers)
+	assert.True(t, *result.GenerationConfig.EnableEnhancedCivicAnswers)
+
+	require.NotNil(t, result.GenerationConfig.ResponseFormat)
+	require.NotNil(t, result.GenerationConfig.ResponseFormat.Text)
+	assert.Equal(t, "TEXT_PLAIN", result.GenerationConfig.ResponseFormat.Text.MimeType)
+
+	// Consumed keys must be removed from the passthrough ExtraParams so they aren't
+	// double-applied by the generic extra_params -> JSON merge at send time.
+	_, hasTranslation := result.ExtraParams["translation_config"]
+	assert.False(t, hasTranslation)
+	_, hasCivic := result.ExtraParams["enable_enhanced_civic_answers"]
+	assert.False(t, hasCivic)
+	_, hasResponseFormat := result.ExtraParams["response_format"]
+	assert.False(t, hasResponseFormat)
+
+	// Untouched keys must survive.
+	assert.Equal(t, "keep-me", result.ExtraParams["unrelated_passthrough_key"])
 }

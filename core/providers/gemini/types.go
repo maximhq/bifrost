@@ -1200,6 +1200,8 @@ type GenerationConfig struct {
 	CandidateCount int32 `json:"candidateCount,omitempty"`
 	// Optional. If enabled, the model will detect emotions and adapt its responses accordingly.
 	EnableAffectiveDialog *bool `json:"enableAffectiveDialog,omitempty"`
+	// Optional. Enables enhanced civic answers. It may not be available for all models.
+	EnableEnhancedCivicAnswers *bool `json:"enableEnhancedCivicAnswers,omitempty"`
 	// Optional. Frequency penalties.
 	FrequencyPenalty *float64 `json:"frequencyPenalty,omitempty"`
 	// Optional. Logit probabilities.
@@ -1211,6 +1213,9 @@ type GenerationConfig struct {
 	MediaResolution string `json:"mediaResolution,omitempty"`
 	// Optional. Positive penalties.
 	PresencePenalty *float64 `json:"presencePenalty,omitempty"`
+	// Optional. Configuration for the response output format. Allows specifying output
+	// configuration per modality (text, audio, image) in a flat structure.
+	ResponseFormat *ResponseFormatConfig `json:"responseFormat,omitempty"`
 	// Optional. Output schema of the generated response. This is an alternative to `response_schema`
 	// that accepts [JSON Schema](https://json-schema.org/). If set, `response_schema` must
 	// be omitted, but `response_mime_type` is required. While the full JSON Schema may
@@ -1256,6 +1261,8 @@ type GenerationConfig struct {
 	TopK *int `json:"topK,omitempty"`
 	// Optional. If specified, nucleus sampling will be used.
 	TopP *float64 `json:"topP,omitempty"`
+	// Optional. Config for translation features.
+	TranslationConfig *TranslationConfig `json:"translationConfig,omitempty"`
 	// Optional. Image generation configuration.
 	ImageConfig *GeminiImageConfig `json:"imageConfig,omitempty"`
 }
@@ -1277,32 +1284,45 @@ func (g *GenerationConfig) UnmarshalJSON(data []byte) error {
 	type Alias GenerationConfig
 	aux := &struct {
 		*Alias
-		AudioTimestampSnake       bool                            `json:"audio_timestamp,omitempty"`
-		CandidateCountSnake       int32                           `json:"candidate_count,omitempty"`
-		EnableAffectiveDialogSnak *bool                           `json:"enable_affective_dialog,omitempty"`
-		FrequencyPenaltySnake     *float64                        `json:"frequency_penalty,omitempty"`
-		ImageConfigSnake          *GeminiImageConfig              `json:"image_config,omitempty"`
-		MaxOutputTokensSnake      int32                           `json:"max_output_tokens,omitempty"`
-		MediaResolutionSnake      string                          `json:"media_resolution,omitempty"`
-		ModelSelectionConfigSnake *ModelSelectionConfig           `json:"model_selection_config,omitempty"`
-		PresencePenaltySnake      *float64                        `json:"presence_penalty,omitempty"`
-		ResponseJsonSchemaSnake   any                             `json:"response_json_schema,omitempty"`
-		ResponseLogprobsSnake     bool                            `json:"response_logprobs,omitempty"`
-		ResponseMIMETypeSnake     string                          `json:"response_mime_type,omitempty"`
-		ResponseModalitiesSnake   []Modality                      `json:"response_modalities,omitempty"`
-		ResponseSchemaSnake       *Schema                         `json:"response_schema,omitempty"`
-		RoutingConfigSnake        *GenerationConfigRoutingConfig  `json:"routing_config,omitempty"`
-		SpeechConfigSnake         *SpeechConfig                   `json:"speech_config,omitempty"`
-		StopSequencesSnake        []string                        `json:"stop_sequences,omitempty"`
-		ThinkingConfigSnake       *GenerationConfigThinkingConfig `json:"thinking_config,omitempty"`
-		TopKSnake                 *int                            `json:"top_k,omitempty"`
-		TopPSnake                 *float64                        `json:"top_p,omitempty"`
+		AudioTimestampSnake             bool                            `json:"audio_timestamp,omitempty"`
+		CandidateCountSnake             int32                           `json:"candidate_count,omitempty"`
+		EnableEnhancedCivicAnswersSnake *bool                           `json:"enable_enhanced_civic_answers,omitempty"`
+		ResponseFormatSnake             *ResponseFormatConfig           `json:"response_format,omitempty"`
+		TranslationConfigSnake          *TranslationConfig              `json:"translation_config,omitempty"`
+		EnableAffectiveDialogSnak       *bool                           `json:"enable_affective_dialog,omitempty"`
+		FrequencyPenaltySnake           *float64                        `json:"frequency_penalty,omitempty"`
+		ImageConfigSnake                *GeminiImageConfig              `json:"image_config,omitempty"`
+		MaxOutputTokensSnake            int32                           `json:"max_output_tokens,omitempty"`
+		MediaResolutionSnake            string                          `json:"media_resolution,omitempty"`
+		ModelSelectionConfigSnake       *ModelSelectionConfig           `json:"model_selection_config,omitempty"`
+		PresencePenaltySnake            *float64                        `json:"presence_penalty,omitempty"`
+		ResponseJsonSchemaSnake         any                             `json:"response_json_schema,omitempty"`
+		ResponseLogprobsSnake           bool                            `json:"response_logprobs,omitempty"`
+		ResponseMIMETypeSnake           string                          `json:"response_mime_type,omitempty"`
+		ResponseModalitiesSnake         []Modality                      `json:"response_modalities,omitempty"`
+		ResponseSchemaSnake             *Schema                         `json:"response_schema,omitempty"`
+		RoutingConfigSnake              *GenerationConfigRoutingConfig  `json:"routing_config,omitempty"`
+		SpeechConfigSnake               *SpeechConfig                   `json:"speech_config,omitempty"`
+		StopSequencesSnake              []string                        `json:"stop_sequences,omitempty"`
+		ThinkingConfigSnake             *GenerationConfigThinkingConfig `json:"thinking_config,omitempty"`
+		TopKSnake                       *int                            `json:"top_k,omitempty"`
+		TopPSnake                       *float64                        `json:"top_p,omitempty"`
 	}{
 		Alias: (*Alias)(g),
 	}
 
 	if err := sonic.Unmarshal(data, aux); err != nil {
 		return err
+	}
+
+	if !hasJSONKey(data, "enableEnhancedCivicAnswers") && aux.EnableEnhancedCivicAnswersSnake != nil {
+		g.EnableEnhancedCivicAnswers = aux.EnableEnhancedCivicAnswersSnake
+	}
+	if !hasJSONKey(data, "responseFormat") && aux.ResponseFormatSnake != nil {
+		g.ResponseFormat = aux.ResponseFormatSnake
+	}
+	if !hasJSONKey(data, "translationConfig") && aux.TranslationConfigSnake != nil {
+		g.TranslationConfig = aux.TranslationConfigSnake
 	}
 
 	// Use snake_case only where the camelCase KEY was absent - see hasJSONKey. Testing the decoded
@@ -1369,6 +1389,168 @@ func (g *GenerationConfig) UnmarshalJSON(data []byte) error {
 	}
 	if !hasJSONKey(data, "topP") && aux.TopPSnake != nil {
 		g.TopP = aux.TopPSnake
+	}
+
+	return nil
+}
+
+// ResponseFormatConfig configures the response output format. This is a flat object
+// where each optional sub-field configures a specific output modality.
+type ResponseFormatConfig struct {
+	// Optional. Text output format configuration.
+	Text *TextResponseFormat `json:"text,omitempty"`
+	// Optional. Image output format configuration.
+	Image *ImageResponseFormat `json:"image,omitempty"`
+	// Optional. Audio output format configuration.
+	Audio *AudioResponseFormat `json:"audio,omitempty"`
+}
+
+// TextResponseFormat configures text output format.
+type TextResponseFormat struct {
+	// Optional. The MIME type of the text output.
+	MimeType string `json:"mimeType,omitempty"`
+	// Optional. The JSON schema that the output should conform to. Only applicable when
+	// mime_type is APPLICATION_JSON.
+	Schema any `json:"schema,omitempty"`
+}
+
+// UnmarshalJSON handles both camelCase and snake_case
+func (t *TextResponseFormat) UnmarshalJSON(data []byte) error {
+	type Alias TextResponseFormat
+	aux := &struct {
+		*Alias
+		// snake_case alternatives
+		MimeTypeSnake string `json:"mime_type,omitempty"`
+	}{
+		Alias: (*Alias)(t),
+	}
+
+	if err := sonic.Unmarshal(data, aux); err != nil {
+		return err
+	}
+
+	if !hasJSONKey(data, "mimeType") {
+		t.MimeType = aux.MimeTypeSnake
+	}
+
+	return nil
+}
+
+// ImageResponseFormat configures image output format.
+type ImageResponseFormat struct {
+	MimeType  string `json:"mimeType,omitempty"`
+	ImageSize string `json:"imageSize,omitempty"`
+	// Optional. The aspect ratio for the image output.
+	AspectRatio string `json:"aspectRatio,omitempty"`
+	// Optional. The delivery mode for the image output.
+	Delivery string `json:"delivery,omitempty"`
+}
+
+// UnmarshalJSON handles both camelCase and snake_case
+func (i *ImageResponseFormat) UnmarshalJSON(data []byte) error {
+	type Alias ImageResponseFormat
+	aux := &struct {
+		*Alias
+		// snake_case alternatives
+		AspectRatioSnake string `json:"aspect_ratio,omitempty"`
+		MimeTypeSnake    string `json:"mime_type,omitempty"`
+		ImageSizeSnake   string `json:"image_size,omitempty"`
+	}{
+		Alias: (*Alias)(i),
+	}
+
+	if err := sonic.Unmarshal(data, aux); err != nil {
+		return err
+	}
+
+	if !hasJSONKey(data, "mimeType") {
+		i.MimeType = aux.MimeTypeSnake
+	}
+	if !hasJSONKey(data, "imageSize") {
+		i.ImageSize = aux.ImageSizeSnake
+	}
+	if !hasJSONKey(data, "aspectRatio") {
+		i.AspectRatio = aux.AspectRatioSnake
+	}
+
+	return nil
+}
+
+// AudioResponseFormat configures audio output format.
+type AudioResponseFormat struct {
+	// Optional. Bit rate in bits per second (bps). Only applicable for compressed formats
+	// (MP3, Opus).
+	BitRate *int32 `json:"bitRate,omitempty"`
+	// Optional. The delivery mode for the audio output.
+	Delivery string `json:"delivery,omitempty"`
+	// Optional. The MIME type of the audio output.
+	MimeType string `json:"mimeType,omitempty"`
+	// Optional. Sample rate in Hz.
+	SampleRate *int32 `json:"sampleRate,omitempty"`
+}
+
+// UnmarshalJSON handles both camelCase and snake_case
+func (a *AudioResponseFormat) UnmarshalJSON(data []byte) error {
+	type Alias AudioResponseFormat
+	aux := &struct {
+		*Alias
+		// snake_case alternatives
+		BitRateSnake    *int32 `json:"bit_rate,omitempty"`
+		MimeTypeSnake   string `json:"mime_type,omitempty"`
+		SampleRateSnake *int32 `json:"sample_rate,omitempty"`
+	}{
+		Alias: (*Alias)(a),
+	}
+
+	if err := sonic.Unmarshal(data, aux); err != nil {
+		return err
+	}
+
+	if !hasJSONKey(data, "bitRate") {
+		a.BitRate = aux.BitRateSnake
+	}
+	if !hasJSONKey(data, "mimeType") {
+		a.MimeType = aux.MimeTypeSnake
+	}
+	if !hasJSONKey(data, "sampleRate") {
+		a.SampleRate = aux.SampleRateSnake
+	}
+
+	return nil
+}
+
+// TranslationConfig configures translation features.
+type TranslationConfig struct {
+	// Optional. If true, the model will generate audio when the target language is spoken,
+	// essentially it will parrot the input. If false, we will not produce audio for the
+	// target language.
+	EchoTargetLanguage *bool `json:"echoTargetLanguage,omitempty"`
+	// Required. The target language for translation. Supported values are BCP-47 language
+	// codes (e.g. "en", "es", "fr").
+	TargetLanguageCode string `json:"targetLanguageCode,omitempty"`
+}
+
+// UnmarshalJSON handles both camelCase and snake_case
+func (t *TranslationConfig) UnmarshalJSON(data []byte) error {
+	type Alias TranslationConfig
+	aux := &struct {
+		*Alias
+		// snake_case alternatives
+		EchoTargetLanguageSnake *bool  `json:"echo_target_language,omitempty"`
+		TargetLanguageCodeSnake string `json:"target_language_code,omitempty"`
+	}{
+		Alias: (*Alias)(t),
+	}
+
+	if err := sonic.Unmarshal(data, aux); err != nil {
+		return err
+	}
+
+	if !hasJSONKey(data, "echoTargetLanguage") {
+		t.EchoTargetLanguage = aux.EchoTargetLanguageSnake
+	}
+	if !hasJSONKey(data, "targetLanguageCode") {
+		t.TargetLanguageCode = aux.TargetLanguageCodeSnake
 	}
 
 	return nil
@@ -2880,6 +3062,9 @@ type GenerateContentResponse struct {
 	CreateTime time.Time `json:"createTime,omitempty"`
 	// Output only. The model version used to generate the response.
 	ModelVersion string `json:"modelVersion,omitempty"`
+	// Output only. The status of the underlying model, indicating its lifecycle stage
+	// and retirement time if applicable.
+	ModelStatus *ModelStatus `json:"modelStatus,omitempty"`
 	// Output only. Content filter results for a prompt sent in the request. Note: Sent
 	// only in the first stream chunk. Only happens when no candidates were generated due
 	// to content violations.
@@ -2925,6 +3110,17 @@ func (g *GenerateContentResponse) MarshalJSON() ([]byte, error) {
 	}
 
 	return providerUtils.MarshalSorted(aux)
+}
+
+// ModelStatus describes the status of the underlying model. This is used to indicate
+// the stage of the underlying model and the retirement time if applicable.
+type ModelStatus struct {
+	// A message explaining the model status.
+	Message string `json:"message,omitempty"`
+	// The stage of the underlying model.
+	ModelStage string `json:"modelStage,omitempty"`
+	// The time at which the model will be retired.
+	RetirementTime *time.Time `json:"retirementTime,omitempty"`
 }
 
 type GeminiGenerationError struct {
