@@ -9,11 +9,12 @@ import (
 )
 
 // SpeechLabels returns the Content-Type and download filename of a speech response. Gemini TTS answers
-// in headerless 24 kHz PCM unless wav was asked for, so its raw PCM is labelled as PCM (the same
-// audio/L16 type the GenAI route uses) whatever format was requested; everything else follows
-// SpeechContentType and SpeechAttachmentFilename.
+// in headerless 24 kHz PCM and is wrapped in WAV only when wav was asked for, so anything else it returns
+// is labelled as PCM (the same audio/L16 type the GenAI route uses) from the requested format alone,
+// never from the samples, which can begin with any bytes; everything else follows SpeechContentType and
+// SpeechAttachmentFilename.
 func SpeechLabels(responseFormat string, resp *schemas.BifrostSpeechResponse) (contentType, filename string) {
-	if resp != nil && gemini.IsTTSPCM(resp.Audio, resp.ExtraFields.RoutingInfo) {
+	if resp != nil && responseFormat != "wav" && gemini.IsTTS(resp.ExtraFields.RoutingInfo) {
 		return gemini.PCMMimeType, "speech.pcm"
 	}
 	var audio []byte

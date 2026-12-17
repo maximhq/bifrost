@@ -190,24 +190,28 @@ func (response *GenerateContentResponse) ToBifrostSpeechResponse(ctx context.Con
 // PCMMimeType labels the headerless signed 16-bit 24 kHz PCM that Gemini TTS answers with.
 const PCMMimeType = "audio/L16;codec=pcm;rate=24000"
 
-// IsTTSPCM reports whether speech audio is Gemini TTS raw PCM. Gemini TTS answers in raw PCM or WAV, so
-// audio without a WAV header is PCM whatever its first bytes look like.
-func IsTTSPCM(audio []byte, routing schemas.RoutingInfo) bool {
+// IsTTS reports whether speech was served by a Gemini TTS model, which answers in headerless 24 kHz PCM
+// unless wav was asked for. A key alias hides the model behind its own name, and the model can carry the
+// models/ or google/ prefix the providers strip before calling upstream.
+func IsTTS(routing schemas.RoutingInfo) bool {
+	if routing.Provider != schemas.Gemini && routing.Provider != schemas.Vertex {
+		return false
+	}
 	model := routing.Model
 	if routing.ResolvedKeyAlias != nil && routing.ResolvedKeyAlias.ModelID != "" {
-		model = routing.ResolvedKeyAlias.ModelID // a key alias hides the model behind its own name
+		model = routing.ResolvedKeyAlias.ModelID
 	}
-	isGeminiTTS := (routing.Provider == schemas.Gemini || routing.Provider == schemas.Vertex) &&
-		strings.HasPrefix(strings.TrimPrefix(model, "models/"), "gemini")
-	return isGeminiTTS && utils.DetectAudioMimeType(audio) != "audio/wav"
+	return strings.HasPrefix(NormalizeModelName(strings.TrimPrefix(model, "models/")), "gemini")
 }
 
-// geminiSpeechMimeType labels speech audio for a GenAI client.
+// geminiSpeechMimeType labels speech audio for a GenAI client. The GenAI route asks for no format, so
+// Gemini TTS audio without a WAV header is PCM whatever its first bytes look like.
 func geminiSpeechMimeType(audio []byte, routing schemas.RoutingInfo) string {
-	if IsTTSPCM(audio, routing) {
+	mimeType := utils.DetectAudioMimeType(audio)
+	if mimeType != "audio/wav" && IsTTS(routing) {
 		return PCMMimeType
 	}
-	return utils.DetectAudioMimeType(audio)
+	return mimeType
 }
 
 // ToGeminiSpeechResponse converts a BifrostSpeechResponse to Gemini's GenerateContentResponse
