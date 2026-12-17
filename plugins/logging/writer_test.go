@@ -4547,18 +4547,90 @@ func TestAdmissionRefusesAtCapacityOnce(t *testing.T) {
 	}
 }
 
-// TestAdmissionRefusesOversizeWithoutWake: a row larger than the limit itself
-// is refused and counted as oversize, and the healthy writer is not woken.
+// TestOversizeParkedRowStillWaitsForItsGuardrail: a row larger than the limit
+// that waits for safeguard outcomes and a pending guardrail result is
+// stripped of its content at park, keeps the guardrail handle, and is queued
+// only once that result lands, with its detections.
+func TestOversizeParkedRowStillWaitsForItsGuardrail(t *testing.T) {
+	p := limitedPlugin(t, newTestStore(t), minWriterQueueMaxBytes, 4)
+	var deliver func(map[string]string)
+	row, _ := rowCharging(t, "oversize-guarded", 1<<20)
+	row.SafeguardsParsed = &logstore.LogSafeguards{Requested: true, Await: func(cb func(map[string]string)) { deliver = cb }}
+	deferred := schemas.NewDeferredGuardrailResult()
+	row.DeferredGuardrail = deferred
+	p.enqueueLogEntry(row, nil)
+	if deliver == nil || len(p.writeQueue) != 0 || p.writerCounters().StrippedForCapacity != 1 {
+		t.Fatalf("queued %d, counters %+v; want the row stripped and parked", len(p.writeQueue), p.writerCounters())
+	}
+	deliver(map[string]string{"tool-1": "not_flagged"})
+	if len(p.writeQueue) != 0 {
+		t.Fatal("the row was written before its guardrail result landed")
+	}
+	metadata, redaction := monitorGuardrailResult()
+	deferred.Complete(metadata, redaction, nil)
+	if len(p.writeQueue) != 1 {
+		t.Fatalf("queued %d after the guardrail result, want the row", len(p.writeQueue))
+	}
+	if g := (<-p.writeQueue).log.GuardrailDebugParsed; g == nil || len(g.Detections) == 0 {
+		t.Fatalf("the row lost its guardrail result: %+v", g)
+	}
+}
+
+// TestOversizeStrippedRowTakesNoRedactionMappingsFromItsVerdict: a row
+// stripped of its content at park because it was larger than the limit keeps
+// waiting for its guardrail result, takes that result's metadata, and stores
+// none of its redaction mappings, which hold the original values of content
+// the row no longer has.
+func TestOversizeStrippedRowTakesNoRedactionMappingsFromItsVerdict(t *testing.T) {
+	p := limitedPlugin(t, newTestStore(t), minWriterQueueMaxBytes, 4)
+	row, _ := rowCharging(t, "oversize-monitored", 1<<20)
+	deferred := schemas.NewDeferredGuardrailResult()
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyDeferredGuardrail, deferred)
+	p.storeOrEnqueueEntry(ctx, row, nil)
+	if len(p.writeQueue) != 0 || p.writerCounters().StrippedForCapacity != 1 {
+		t.Fatalf("queued %d, counters %+v; want the row stripped and parked", len(p.writeQueue), p.writerCounters())
+	}
+	metadata, redaction := monitorGuardrailResult()
+	deferred.Complete(metadata, redaction, nil)
+	entry := queuedEntry(t, p)
+	if entry.log.GuardrailDebugParsed == nil {
+		t.Fatal("the stripped row must keep its guardrail result")
+	}
+	if entry.log.RedactionData != nil {
+		t.Fatalf("the stripped row took the verdict's redaction mappings: %+v", entry.log.RedactionData)
+	}
+}
+
+// TestAdmissionRefusesOversizeWithoutWake: an LLM row larger than the limit
+// itself is stripped of its content and admitted, counted once in
+// stripped_for_capacity; a relay row whose plugin log lines alone, which no
+// strip clears, are larger than the limit is refused and counted as
+// oversize; the healthy writer is woken by neither.
 func TestAdmissionRefusesOversizeWithoutWake(t *testing.T) {
 	row, charge := rowCharging(t, "oversize", 1<<20)
 	p := limitedPlugin(t, newTestStore(t), minWriterQueueMaxBytes, 16)
 	p.enqueueLogEntry(row, nil)
 	c := p.writerCounters()
-	if c.RefusedOversize != 1 || c.RefusedOversizeBytes != charge || p.droppedRequests.Load() != 1 || len(p.writeQueue) != 0 {
-		t.Fatalf("counters %+v, dropped %d, queued %d; want one oversize refusal of %d bytes", c, p.droppedRequests.Load(), len(p.writeQueue), charge)
+	if c.RefusedOversize != 0 || c.StrippedForCapacity != 1 || p.droppedRequests.Load() != 0 || len(p.writeQueue) != 1 || row.InputHistory != "" {
+		t.Fatalf("counters %+v, dropped %d, queued %d; want the row of %d bytes stripped and queued", c, p.droppedRequests.Load(), len(p.writeQueue), charge)
+	}
+	if got := (<-p.writeQueue).charge; int64(got) != c.ChargedBytes || int64(got) >= charge {
+		t.Fatalf("queued charge %d, charged %d; want the stripped row's charge", got, c.ChargedBytes)
+	}
+	mcp := &logstore.MCPToolLog{ID: "oversize-mcp", ToolName: "lookup", Status: "success", Result: bigText(int(minWriterQueueMaxBytes)), Arguments: "{}"}
+	p.enqueueMCPToolLogEntry(mcp, nil)
+	if c := p.writerCounters(); c.StrippedForCapacity != 2 || len(p.writeQueue) != 1 || mcp.Result != "" || mcp.Arguments != "" || mcp.ToolName != "lookup" {
+		t.Fatalf("counters %+v, queued %d; want the MCP row stripped of its arguments and result and queued", c, len(p.writeQueue))
+	}
+	<-p.writeQueue
+	relay := &logstore.RelayLog{ID: "oversize-relay", PluginLogs: bigText(int(minWriterQueueMaxBytes))}
+	p.enqueueEndpointLogEntry(relay)
+	if c := p.writerCounters(); c.RefusedOversize != 1 || p.droppedRequests.Load() != 1 {
+		t.Fatalf("counters %+v, dropped %d; want the relay row refused as oversize", c, p.droppedRequests.Load())
 	}
 	if p.wakePending() {
-		t.Fatal("an oversize refusal must not wake the writer")
+		t.Fatal("an oversize row must not wake the writer")
 	}
 }
 
