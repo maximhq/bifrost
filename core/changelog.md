@@ -1,3 +1,4 @@
+- [fix]: Ollama model listings read the native `/api/tags` catalog, preserving context length, capabilities, modification time, and owner metadata with a `/v1/models` fallback for compatible proxies [@sanketpatel32](https://github.com/sanketpatel32)
 - fix: vLLM - filter discovered models by the served name configured on each key
 - fix: vLLM - share the configured model and alias check between routing and model listing
 - [fix]: bedrock - PartiallyCompleted batch jobs report completed, unreached records count as failed [@kasyap1234](https://github.com/kasyap1234)
