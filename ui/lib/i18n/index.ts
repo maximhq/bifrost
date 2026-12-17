@@ -1,8 +1,11 @@
-import i18n, { type BackendModule } from "i18next";
+import { createInstance, type BackendModule } from "i18next";
 import LanguageDetector from "i18next-browser-languagedetector";
 import { initReactI18next } from "react-i18next";
 
-import { NAMESPACES, loadCatalog, resources } from "./resources";
+import { boundedWait } from "./boundedWait";
+import { EAGER_NAMESPACES, type I18nNamespace, NAMESPACES, loadCatalog, resources } from "./resources";
+
+const i18n = createInstance();
 
 export const LOCALE_STORAGE_KEY = "bifrost.locale";
 
@@ -67,9 +70,9 @@ if (!i18n.isInitialized) {
 		.use(initReactI18next)
 		.init({
 			resources,
-			// English is bundled; other languages come from lazyCatalogBackend.
+			// Common and shell English catalogs are bundled; remaining English namespaces and all other languages come from lazyCatalogBackend.
 			partialBundledLanguages: true,
-			ns: [...NAMESPACES],
+			ns: [...EAGER_NAMESPACES],
 			defaultNS: "common",
 			// Namespaces are chosen via useTranslation(ns) or { ns }, never a "ns:key" prefix.
 			// Keep in sync with CustomTypeOptions in i18next.d.ts.
@@ -92,9 +95,29 @@ if (!i18n.isInitialized) {
 		});
 }
 
-// Resolves once the detected language's catalogs are loaded, so the first render is not English.
+// Resolves once the detected language's eager catalogs are loaded, so the first render is not English.
 export const i18nReady = ready.catch(() => undefined);
 
-export { NAMESPACES };
+const NAMESPACE_LOAD_TIMEOUT_MS = 3000;
+
+// Loads any namespaces not already available for the active language, bounded so a stalled chunk cannot hang navigation.
+export function ensureNamespaces(namespaces: readonly I18nNamespace[]): Promise<void> | void {
+	if (namespaces.length === 0) return;
+	if (i18n.isInitialized) {
+		const missing = namespaces.filter((ns) => !i18n.hasLoadedNamespace(ns));
+		if (missing.length === 0) return;
+		return boundedWait(i18n.loadNamespaces(missing), NAMESPACE_LOAD_TIMEOUT_MS);
+	}
+	return boundedWait(
+		i18nReady.then(() => {
+			const missing = namespaces.filter((ns) => !i18n.hasLoadedNamespace(ns));
+			if (missing.length === 0) return;
+			return i18n.loadNamespaces(missing);
+		}),
+		NAMESPACE_LOAD_TIMEOUT_MS,
+	);
+}
+
+export { EAGER_NAMESPACES, NAMESPACES };
 export type { I18nNamespace } from "./resources";
 export default i18n;

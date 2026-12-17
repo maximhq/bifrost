@@ -1,3 +1,5 @@
+import { ensureNamespaces } from "@/lib/i18n";
+import { routeNamespaces } from "@/lib/i18n/routeNamespaces";
 import { Outlet, createRootRoute, redirect } from "@tanstack/react-router";
 
 /**
@@ -14,6 +16,7 @@ export const Route = createRootRoute({
 		if (location.pathname === "/" || location.pathname === "") {
 			throw redirect({ to: "/login" });
 		}
+		return ensureNamespaces(routeNamespaces(location.pathname));
 	},
 	component: RootComponent,
 });
