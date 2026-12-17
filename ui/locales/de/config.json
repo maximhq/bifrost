@@ -914,6 +914,11 @@
 		"itemCount_other": "{{count}} Elemente"
 	},
 	"promptRepo": {
+		"tokenCount": {
+			"estimate": "≈ {{value}} Eingabetoken",
+			"estimate_other": "≈ {{value}} Eingabetokens",
+			"limit": "{{value}} / {{limit}}"
+		},
 		"structuredOutput": {
 			"label": "Ausgabeformat",
 			"text": "Text",

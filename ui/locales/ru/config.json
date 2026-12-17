@@ -924,6 +924,13 @@
 		"itemCount_many": "{{count}} элементов"
 	},
 	"promptRepo": {
+		"tokenCount": {
+			"estimate": "≈ {{value}} входной токен",
+			"estimate_other": "≈ {{value}} входных токенов",
+			"estimate_few": "≈ {{value}} входных токена",
+			"estimate_many": "≈ {{value}} входных токенов",
+			"limit": "{{value}} / {{limit}}"
+		},
 		"structuredOutput": {
 			"label": "Формат вывода",
 			"text": "Текст",
