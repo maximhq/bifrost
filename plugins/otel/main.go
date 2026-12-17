@@ -1111,6 +1111,8 @@ func (p *OtelPlugin) Inject(ctx context.Context, trace *schemas.Trace) error {
 				exportRawPayloads:                t.exportRawPayloads,
 				groupTracesBySession:             t.groupTracesBySession,
 				disableRootSpanContent:           t.disableRootSpanContent,
+				// Read on the trace as received: excluded_attributes can drop the origin from the copy.
+				sdkTrace: schemas.GetStringAttr(trace.Attributes, schemas.TraceAttrOrigin) == schemas.TraceOriginSDK,
 			})
 			// Again after conversion: it adds root-span attributes of its own
 			// (session.id, request id, instance attrs, captured headers).
@@ -1635,6 +1637,11 @@ func hasRelaySpan(trace *schemas.Trace) bool {
 // TTFT) are recorded once, keyed off the final (latest) attempt span.
 func (p *OtelPlugin) recordMetricsFromTrace(ctx context.Context, exporter *MetricsExporter, trace *schemas.Trace, recordOverheadBreakdown bool, custom []attribute.KeyValue) {
 	if trace == nil || exporter == nil {
+		return
+	}
+	// A trace from an observability SDK is not gateway traffic: a call this gateway served is
+	// counted by its own gateway trace, and one it did not serve is not a gateway request.
+	if schemas.GetStringAttr(trace.Attributes, schemas.TraceAttrOrigin) == schemas.TraceOriginSDK {
 		return
 	}
 

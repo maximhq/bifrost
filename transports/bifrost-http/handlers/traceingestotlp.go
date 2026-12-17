@@ -73,12 +73,10 @@ func (h *TraceIngestHandler) receiveOTLP(ctx *fasthttp.RequestCtx, source string
 	if resourceNamesProject {
 		projectHeader = string(ctx.Request.Header.Peek("x-project-name"))
 	}
-	projects, err := h.ingestOTLP(ctx, principal, source, resources, projectHeader, resourceNamesProject)
-	if err != nil {
+	if err := h.ingestOTLP(ctx, principal, source, resources, projectHeader, resourceNamesProject); err != nil {
 		h.failOTLP(ctx, isJSON, err)
 		return
 	}
-	h.forward(ctx, source, otlpForwardPath(source), projects...)
 	writeOTLPTraceSuccess(ctx, isJSON, rejected)
 }
 
@@ -170,15 +168,6 @@ func otlpGRPCCode(httpStatus int) codes.Code {
 	}
 }
 
-// otlpForwardPath is the path an OTLP export of this source is replayed to, below the upstream's
-// base URL: the path the vendor's own SDK posts to.
-func otlpForwardPath(source string) string {
-	if source == logstore.TraceSourceLangfuse {
-		return "/api/public/otel/v1/traces"
-	}
-	return "/v1/traces"
-}
-
 // otlpProjectAttributes are the resource attributes that name a project, strongest first.
 var otlpProjectAttributes = []string{"openinference.project.name", "arize.project.name", "model_id", "service.name"}
 
@@ -191,7 +180,7 @@ var otlpProjectAttributes = []string{"openinference.project.name", "arize.projec
 // created; with ExistingOnly set the lookup matches the project's exact id only. Its trace and
 // span ids, when it names an existing span, move every span of the export into that span's trace
 // and its root spans under that span.
-func (h *TraceIngestHandler) ingestOTLP(ctx *fasthttp.RequestCtx, principal *traceingest.Principal, source string, resources []otlpResource, explicitProject string, resourceNamesProject bool, attachTo ...otlpAttach) ([]*tables.TableTraceProject, error) {
+func (h *TraceIngestHandler) ingestOTLP(ctx *fasthttp.RequestCtx, principal *traceingest.Principal, source string, resources []otlpResource, explicitProject string, resourceNamesProject bool, attachTo ...otlpAttach) error {
 	var attach otlpAttach
 	if len(attachTo) > 0 {
 		attach = attachTo[0]
@@ -243,12 +232,12 @@ func (h *TraceIngestHandler) ingestOTLP(ctx *fasthttp.RequestCtx, principal *tra
 			if !errors.Is(err, traceingest.ErrForbidden) {
 				// An operational failure, not a project this key cannot use: the exporter retries
 				// instead of the spans landing in the next candidate project.
-				return nil, err
+				return err
 			}
 			lastErr = err
 		}
 		if projectID == "" {
-			return nil, lastErr
+			return lastErr
 		}
 		attach.applyTo(resource.Spans, moved)
 		for _, span := range resource.Spans {
@@ -266,23 +255,21 @@ func (h *TraceIngestHandler) ingestOTLP(ctx *fasthttp.RequestCtx, principal *tra
 		for _, part := range parts {
 			// A part the store cannot hold is refused before it is charged to the key's cap.
 			if err := part.Validate(); err != nil {
-				return nil, err
+				return err
 			}
 		}
 		total += len(parts)
 	}
 	if err := h.runtime.Admit(principal, total); err != nil {
-		return nil, err
+		return err
 	}
-	projects := make([]*tables.TableTraceProject, 0, len(byProject))
 	for projectID, parts := range byProject {
 		project := admitted[projectID]
 		if err := h.runtime.IngestAdmitted(storeCtx, principal, project, source, parts); err != nil {
-			return nil, err
+			return err
 		}
-		projects = append(projects, project)
 	}
-	return projects, nil
+	return nil
 }
 
 // otlpAttach says where an OTLP export attaches, from a Braintrust x-bt-parent. The header is set
@@ -363,12 +350,16 @@ func otlpResourcesOf(request *collectortrace.ExportTraceServiceRequest) ([]otlpR
 		for _, scopeSpans := range resourceSpans.ScopeSpans {
 			scope, scopeVersion := scopeSpans.GetScope().GetName(), scopeSpans.GetScope().GetVersion()
 			for _, span := range scopeSpans.Spans {
-				if len(span.TraceId) == 0 || len(span.SpanId) == 0 {
+				if otlpIDInvalid(span.TraceId) || otlpIDInvalid(span.SpanId) {
 					rejected++
 					continue
 				}
+				parent := ""
+				if !otlpIDInvalid(span.ParentSpanId) {
+					parent = hex.EncodeToString(span.ParentSpanId)
+				}
 				decoded := &traceingest.OTelSpan{
-					TraceID: hex.EncodeToString(span.TraceId), SpanID: hex.EncodeToString(span.SpanId), ParentSpanID: hex.EncodeToString(span.ParentSpanId),
+					TraceID: hex.EncodeToString(span.TraceId), SpanID: hex.EncodeToString(span.SpanId), ParentSpanID: parent,
 					Name: span.Name, Kind: otlpSpanKind(int(span.Kind)), Scope: scope, ScopeVersion: scopeVersion, Attributes: otlpAttributes(span.Attributes),
 					StartTime: otlpTime(span.StartTimeUnixNano), EndTime: otlpTime(span.EndTimeUnixNano),
 					StatusError: span.GetStatus().GetCode() == tracepb.Status_STATUS_CODE_ERROR, StatusMessage: span.GetStatus().GetMessage(),
@@ -711,6 +702,21 @@ func otlpJSONID(id string) string {
 	return id
 }
 
+// otlpIDInvalid reports an ID OTLP defines as invalid: empty, or every byte zero.
+func otlpIDInvalid(id []byte) bool {
+	for _, b := range id {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// otlpZeroHexID reports a hex ID of only zeros, the all-zero ID OTLP defines as invalid.
+func otlpZeroHexID(id string) bool {
+	return id != "" && strings.Trim(id, "0") == ""
+}
+
 func isHex(s string) bool {
 	_, err := hex.DecodeString(s)
 	return err == nil
@@ -730,12 +736,16 @@ func decodeOTLPJSON(body []byte) ([]otlpResource, int, error) {
 		for _, scopeSpans := range resourceSpans.ScopeSpans {
 			for _, span := range scopeSpans.Spans {
 				traceID, spanID := otlpJSONID(span.TraceID), otlpJSONID(span.SpanID)
-				if traceID == "" || spanID == "" {
+				if traceID == "" || spanID == "" || otlpZeroHexID(traceID) || otlpZeroHexID(spanID) {
 					rejected++
 					continue
 				}
+				parentID := otlpJSONID(span.ParentSpanID)
+				if otlpZeroHexID(parentID) {
+					parentID = ""
+				}
 				decoded := &traceingest.OTelSpan{
-					TraceID: traceID, SpanID: spanID, ParentSpanID: otlpJSONID(span.ParentSpanID), Name: span.Name, Scope: scopeSpans.Scope.Name, ScopeVersion: scopeSpans.Scope.Version,
+					TraceID: traceID, SpanID: spanID, ParentSpanID: parentID, Name: span.Name, Scope: scopeSpans.Scope.Name, ScopeVersion: scopeSpans.Scope.Version,
 					Kind: otlpSpanKind(otlpJSONEnum(span.Kind, otlpJSONSpanKindNames)), Attributes: otlpJSONAttributes(span.Attributes),
 					StartTime: otlpTime(otlpJSONUint(span.StartTimeUnixNano)), EndTime: otlpTime(otlpJSONUint(span.EndTimeUnixNano)),
 					StatusError: otlpJSONEnum(span.Status.Code, otlpJSONStatusCodeNames) == 2, StatusMessage: span.Status.Message,

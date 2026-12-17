@@ -120,6 +120,7 @@ lockedmap	framework/streaming	StreamAccumulator.ResponsesChunksSeen	inflight: st
 lockedmap	framework/streaming	StreamAccumulator.TranscriptionChunksSeen	inflight: stream accumulators, removed when the stream ends
 lockedmap	framework/temptoken	Registry.scopes	registry: temporary token scopes registered at boot
 lockedmap	framework/traceingest	Service.retries	inflight: the match passes still due for a trace, removed when its calls are linked, its last pass runs or a pass for it fails (its dirty mark then brings it back)
+lockedmap	framework/traceingest	exportState.sent	decided: this gateway's own record of which spans of each trace it handed to the connectors, kept an hour, so a later rollup does not send them again; it is per gateway by design (export is best-effort and at most once per gateway, see TraceExporter), so it is not shared through the live store
 syncmap	framework/tracing	TraceStore.deferredSpans	inflight: traces and spans being built
 syncmap	framework/tracing	TraceStore.traces	inflight: traces and spans being built
 syncmap	framework/tracing	Tracer.deferredCompletions	inflight: traces and spans being built

@@ -175,6 +175,34 @@ func TestOTLPJSONExportUsesHexIDs(t *testing.T) {
 	assert.Equal(t, logstore.TraceSourceOTel, span.Source)
 }
 
+// TestOTLPSkipsSpansWithAllZeroIDs pins that an all-zero trace or span ID, which OTLP defines as
+// invalid, is dropped like an empty one in both decoders, and that an all-zero parent is no parent.
+func TestOTLPSkipsSpansWithAllZeroIDs(t *testing.T) {
+	zeroTrace, zeroSpan := make([]byte, 16), make([]byte, 8)
+	request := &collectortrace.ExportTraceServiceRequest{ResourceSpans: []*tracepb.ResourceSpans{{ScopeSpans: []*tracepb.ScopeSpans{{Spans: []*tracepb.Span{
+		{TraceId: zeroTrace, SpanId: hexBytes(t, otlpTestRoot), Name: "zero trace"},
+		{TraceId: hexBytes(t, otlpTestTrace), SpanId: zeroSpan, Name: "zero span"},
+		{TraceId: hexBytes(t, otlpTestTrace), SpanId: hexBytes(t, otlpTestLLM), ParentSpanId: zeroSpan, Name: "kept"},
+	}}}}}}
+	resources, rejected := otlpResourcesOf(request)
+	spans := resources[0].Spans
+	require.Len(t, spans, 1)
+	assert.Equal(t, 2, rejected, "spans with an all-zero trace or span id are counted as rejected")
+	assert.Equal(t, "kept", spans[0].Name)
+	assert.Empty(t, spans[0].ParentSpanID, "an all-zero parent is not a parent")
+
+	body := `{"resourceSpans":[{"scopeSpans":[{"spans":[
+		{"traceId":"00000000000000000000000000000000","spanId":"` + otlpTestRoot + `","name":"zero trace"},
+		{"traceId":"` + otlpTestTrace + `","spanId":"0000000000000000","name":"zero span"},
+		{"traceId":"` + otlpTestTrace + `","spanId":"` + otlpTestLLM + `","parentSpanId":"0000000000000000","name":"kept"}]}]}]}`
+	resources, rejected, err := decodeOTLPJSON([]byte(body))
+	require.NoError(t, err)
+	require.Len(t, resources[0].Spans, 1)
+	assert.Equal(t, 2, rejected)
+	assert.Equal(t, "kept", resources[0].Spans[0].Name)
+	assert.Empty(t, resources[0].Spans[0].ParentSpanID)
+}
+
 // TestOTLPAuthAndProjectRouting pins auth and project routing: no credential is a 401, the
 // dashboard credentials in any header SDKs use are accepted, a malformed body is a 400, and the
 // project comes from the request header, then the resource, then the default project.

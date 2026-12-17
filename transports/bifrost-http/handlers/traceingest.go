@@ -61,7 +61,6 @@ type TraceIngestHandler struct {
 	logger        schemas.Logger
 	authenticator TraceIngestAuthenticator
 	credentials   TraceIngestCredentials
-	forwarder     *traceingest.Forwarder
 	// downloadKey signs the download URLs handed to SDKs. It is set once, on first use, after the
 	// encryption key is loaded.
 	downloadKey     []byte
@@ -89,44 +88,6 @@ func (h *TraceIngestHandler) SetCredentials(credentials TraceIngestCredentials) 
 // SetAuthenticator replaces how ingest credentials are resolved.
 func (h *TraceIngestHandler) SetAuthenticator(authenticator TraceIngestAuthenticator) {
 	h.authenticator = authenticator
-}
-
-// SetForwarder sets the worker that replays received requests to a project's upstream vendor.
-func (h *TraceIngestHandler) SetForwarder(forwarder *traceingest.Forwarder) {
-	h.forwarder = forwarder
-}
-
-// forward queues the request for replay to the upstream of the project it was stored under, when it
-// has one. It is called after the request was stored, and cannot change the answer the SDK gets.
-// path is the path below the adapter's base.
-//
-// The body is replayed whole, so it is replayed only when every span in it went to one project: an
-// upstream must not receive the spans of another project. A request stored under several projects
-// (one export that names several, one Braintrust flush for several) is not forwarded.
-func (h *TraceIngestHandler) forward(ctx *fasthttp.RequestCtx, source, path string, projects ...*tables.TableTraceProject) {
-	if h.forwarder == nil {
-		return
-	}
-	var target *tables.TableTraceProject
-	for _, project := range projects {
-		if project == nil {
-			continue
-		}
-		if target != nil && target.ID != project.ID {
-			return
-		}
-		target = project
-	}
-	if target == nil || target.Forward == nil || !target.Forward.Enabled {
-		return
-	}
-	// A copy: fasthttp reuses the request buffer after the handler returns.
-	body := append([]byte{}, ctx.PostBody()...)
-	request := traceingest.ForwardRequest{Source: source, Path: path, ContentType: string(ctx.Request.Header.ContentType()), Body: body}
-	if parent := string(ctx.Request.Header.Peek("x-bt-parent")); parent != "" {
-		request.Headers = map[string]string{"x-bt-parent": parent}
-	}
-	h.forwarder.Enqueue(target, request)
 }
 
 // RegisterRoutes mounts every tracing ingest route.

@@ -2,6 +2,7 @@ package otel
 
 import (
 	"bytes"
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -327,6 +328,71 @@ func TestSessionGroupingOverridesTraceID(t *testing.T) {
 		}
 		if got := attrString(root, "session.id"); got != sess {
 			t.Errorf("root session.id = %q, want %q", got, sess)
+		}
+	}
+}
+
+// TestSessionGroupingSkipsSDKTraces asserts that a trace received from an observability SDK keeps
+// its own trace id with grouping on: a session id that reaches the trace after its root was first
+// exported must not move the later batches to the session trace.
+func TestSessionGroupingSkipsSDKTraces(t *testing.T) {
+	p := &OtelPlugin{}
+	const original = "0000000000000000000000000000000b"
+	tr := makeSessionTrace(original, "user-42", "")
+	tr.Attributes[schemas.TraceAttrOrigin] = schemas.TraceOriginSDK
+	rs := p.convertTraceToResourceSpan("svc", tr, convertOptions{groupTracesBySession: true})
+	spans := rs.ScopeSpans[0].Spans
+
+	wantTrace := hexToBytes(original, 16)
+	for _, s := range spans {
+		if !bytes.Equal(s.TraceId, wantTrace) {
+			t.Errorf("span %q TraceId = %x, want original %x", s.Name, s.TraceId, wantTrace)
+		}
+	}
+	root := findRoot(spans)
+	if root == nil {
+		t.Fatal("root span not found")
+	}
+	if root.ParentSpanId != nil {
+		t.Errorf("root ParentSpanId = %x, want nil (an SDK trace is not grouped)", root.ParentSpanId)
+	}
+	if got := attrString(root, "session.id"); got != "user-42" {
+		t.Errorf("root session.id = %q, want %q (still tagged)", got, "user-42")
+	}
+}
+
+// recordingOtelClient keeps what a target emits.
+type recordingOtelClient struct{ emitted []*ResourceSpan }
+
+func (c *recordingOtelClient) Emit(_ context.Context, rs []*ResourceSpan) error {
+	c.emitted = append(c.emitted, rs...)
+	return nil
+}
+
+func (c *recordingOtelClient) Close() error { return nil }
+
+// TestSessionGroupingSkipsSDKTracesWhenTheOriginIsExcluded asserts that excluding the origin
+// attribute from the export does not make an SDK trace look like gateway traffic: whether a trace
+// is grouped by session is decided on the trace as received, before the exclusion.
+func TestSessionGroupingSkipsSDKTracesWhenTheOriginIsExcluded(t *testing.T) {
+	const original = "0000000000000000000000000000000c"
+	client := &recordingOtelClient{}
+	p := &OtelPlugin{targets: []*otelTarget{{
+		client: client, serviceName: "svc", exportTimeout: time.Second, groupTracesBySession: true,
+		excludedAttributes: []string{schemas.TraceAttrOrigin},
+	}}}
+	tr := makeSessionTrace(original, "user-42", "")
+	tr.Attributes[schemas.TraceAttrOrigin] = schemas.TraceOriginSDK
+	if err := p.Inject(context.Background(), tr); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.emitted) != 1 {
+		t.Fatalf("emitted %d resource spans, want 1", len(client.emitted))
+	}
+	wantTrace := hexToBytes(original, 16)
+	for _, s := range client.emitted[0].ScopeSpans[0].Spans {
+		if !bytes.Equal(s.TraceId, wantTrace) {
+			t.Errorf("span %q TraceId = %x, want original %x", s.Name, s.TraceId, wantTrace)
 		}
 	}
 }
