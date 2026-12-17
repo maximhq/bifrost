@@ -22,6 +22,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	bifrost "github.com/maximhq/bifrost/core"
 	mcputils "github.com/maximhq/bifrost/core/mcp/utils"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -593,6 +594,22 @@ func (s *RDBConfigStore) parseGormError(err error) error {
 	// For other errors, return the original error
 	// Future: add handling for foreign key violations, not null constraints, etc.
 	return err
+}
+
+// IsRetryableTransactionError reports whether err is a Postgres deadlock (40P01) or serialization
+// failure (40001). Postgres rolls the whole transaction back on either, so the caller can run it again.
+func IsRetryableTransactionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == "40P01" || pgErr.Code == "40001"
+	}
+	// Some drivers and wrappers flatten the error to text.
+	msg := err.Error()
+	return strings.Contains(msg, "SQLSTATE 40P01") || strings.Contains(msg, "SQLSTATE 40001") ||
+		strings.Contains(msg, "deadlock detected")
 }
 
 // UpdateFrameworkConfig updates the framework configuration in the database.
@@ -6463,6 +6480,54 @@ func (s *RDBConfigStore) DeleteBudget(ctx context.Context, id string, tx ...*gor
 		return s.parseGormError(err)
 	}
 	return nil
+}
+
+// RowLockStrength is the row lock LockRowsInIDOrder takes.
+type RowLockStrength string
+
+const (
+	// LockForUpdate is for writers that may delete the rows.
+	LockForUpdate RowLockStrength = "UPDATE"
+	// LockForNoKeyUpdate leaves FK checks (FOR KEY SHARE) on the rows unblocked.
+	LockForNoKeyUpdate RowLockStrength = "NO KEY UPDATE"
+)
+
+// rowLockChunk bounds the ids one locking statement binds.
+const rowLockChunk = 1000
+
+// LockRowsInIDOrder locks the rows of table whose id is in ids, in byte order of id and in chunks, and
+// returns the ids it locked. Every writer that locks governance rows through it takes them in the same
+// order, so two transactions locking overlapping sets wait instead of deadlocking. COLLATE "C" makes the
+// database order match Go's string order whatever the database collation.
+//
+// match, when set, narrows each chunk to the rows the caller will write: it gets the chunk's ids and
+// returns a condition on the row (aliased t) with its args. A no-op returning nil outside Postgres, where
+// the transaction already holds the database write lock, and for a nil tx or no ids.
+func LockRowsInIDOrder(ctx context.Context, tx *gorm.DB, table string, ids []string, strength RowLockStrength, match func(chunk []string) (string, []any)) ([]string, error) {
+	if tx == nil || tx.Dialector.Name() != "postgres" || len(ids) == 0 {
+		return nil, nil
+	}
+	sorted := slices.Clone(ids)
+	slices.Sort(sorted)
+	sorted = slices.Compact(sorted)
+	var locked []string
+	for start := 0; start < len(sorted); start += rowLockChunk {
+		chunk := sorted[start:min(start+rowLockChunk, len(sorted))]
+		query := "SELECT t.id FROM " + table + " AS t WHERE t.id IN ?"
+		args := []any{chunk}
+		if match != nil {
+			cond, condArgs := match(chunk)
+			query += " AND (" + cond + ")"
+			args = append(args, condArgs...)
+		}
+		query += ` ORDER BY t.id COLLATE "C" FOR ` + string(strength) + " OF t"
+		var chunkLocked []string
+		if err := tx.WithContext(ctx).Raw(query, args...).Scan(&chunkLocked).Error; err != nil {
+			return nil, fmt.Errorf("failed to lock %d rows of %s: %w", len(chunk), table, err)
+		}
+		locked = append(locked, chunkLocked...)
+	}
+	return locked, nil
 }
 
 // UpdateBudgetUsage updates only the current_usage field of a budget.
