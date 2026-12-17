@@ -34,11 +34,12 @@ import { ColumnDef } from "@tanstack/react-table";
 import { showsPassthroughTag } from "../sheets/logDetailView.utils";
 import { PassthroughIcon } from "./passthroughTag";
 import { format, formatDistanceToNow } from "date-fns";
-import { ArrowUpDown, ChevronRight, Loader2, MoreHorizontal, Trash2 } from "lucide-react";
+import { ArrowUpDown, ChevronRight, Database, Loader2, MoreHorizontal, Trash2 } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import i18n from "@/lib/i18n";
+import { AddToDatasetDialog, useCanAddToDataset } from "@/app/workspace/evals/datasets/views/addToDatasetDialog";
 
 // Passed to useReactTable({ meta }) by the logs page so the expander column can
 // read/toggle chain expansion without threading props through column factories.
@@ -73,33 +74,83 @@ function batchAccountingDisplay(log: LogEntry): { model: string; usage: LLMUsage
 	return { model, usage };
 }
 
-function LogActionsMenu({ log, onDelete }: { log: LogEntry; onDelete: (log: LogEntry) => void }) {
+/**
+ * The session "Add to dataset" imports from a row. In grouped view a collapsed row stands
+ * for its whole session only when it shows other requests of it (session_child_count); a
+ * lone survivor of a filter, a nested row (a session member or a fallback attempt) and an
+ * ungrouped row are one request, so they import only themselves.
+ */
+export function addToDatasetSessionId(log: LogEntry, grouped: boolean): string | undefined {
+	return grouped && !(log as DisplayLogEntry).__chainChild && (log.session_child_count ?? 0) > 0 ? log.session_id : undefined;
+}
+
+function LogActionsMenu({
+	log,
+	onDelete,
+	canDelete,
+	grouped,
+}: {
+	log: LogEntry;
+	onDelete: (log: LogEntry) => void;
+	canDelete: boolean;
+	grouped: boolean;
+}) {
 	const { t } = useTranslation("observability");
+	const { t: tConfig } = useTranslation("config");
 	const [isOpen, setIsOpen] = useState(false);
+	// What "Add to dataset" adds is taken when the menu item is chosen: polling can put
+	// another log in this row while the dialog is open.
+	const [addOpen, setAddOpen] = useState(false);
+	const [addTarget, setAddTarget] = useState<{ logIds?: string[]; sessionIds?: string[] }>({});
+	const sessionId = addToDatasetSessionId(log, grouped);
+	const canCurate = useCanAddToDataset();
+	if (!canCurate && !canDelete) return null;
 
 	return (
-		<DropdownMenu open={isOpen} onOpenChange={setIsOpen}>
-			<DropdownMenuTrigger asChild onClick={(event) => event.stopPropagation()}>
-				<Button variant="ghost" size="icon" data-testid="log-actions-btn" aria-label={t("logs.logActions")} className="h-7 w-7">
-					<MoreHorizontal className="h-4 w-4" />
-				</Button>
-			</DropdownMenuTrigger>
-			<DropdownMenuContent align="end">
-				<DropdownMenuItem
-					variant="destructive"
-					className="cursor-pointer"
-					data-testid="log-delete-btn"
-					onSelect={(e) => {
-						e.preventDefault();
-						onDelete(log);
-						setIsOpen(false);
-					}}
-				>
-					<Trash2 className="h-4 w-4" />
-					{t("labels.delete")}
-				</DropdownMenuItem>
-			</DropdownMenuContent>
-		</DropdownMenu>
+		<>
+			<DropdownMenu open={isOpen} onOpenChange={setIsOpen}>
+				<DropdownMenuTrigger asChild onClick={(event) => event.stopPropagation()}>
+					<Button variant="ghost" size="icon" data-testid="log-actions-btn" aria-label={t("logs.logActions")} className="h-7 w-7">
+						<MoreHorizontal className="h-4 w-4" />
+					</Button>
+				</DropdownMenuTrigger>
+				<DropdownMenuContent align="end" onClick={(event) => event.stopPropagation()}>
+					{canCurate && (
+						<DropdownMenuItem
+							className="cursor-pointer"
+							data-testid="log-add-to-dataset-menu-item"
+							onSelect={() => {
+								setIsOpen(false);
+								setAddTarget(sessionId ? { sessionIds: [sessionId] } : { logIds: [log.id] });
+								setAddOpen(true);
+							}}
+						>
+							<Database className="h-4 w-4" />
+							{sessionId ? tConfig("evals.datasets.addTo.buttonSession") : tConfig("evals.datasets.addTo.button")}
+						</DropdownMenuItem>
+					)}
+					{canDelete && (
+						<DropdownMenuItem
+							variant="destructive"
+							className="cursor-pointer"
+							data-testid="log-delete-btn"
+							onSelect={(e) => {
+								e.preventDefault();
+								onDelete(log);
+								setIsOpen(false);
+							}}
+						>
+							<Trash2 className="h-4 w-4" />
+							{t("labels.delete")}
+						</DropdownMenuItem>
+					)}
+				</DropdownMenuContent>
+			</DropdownMenu>
+			{/* The dialog is outside the row's click target, so using it does not open the log. */}
+			<span onClick={(event) => event.stopPropagation()}>
+				<AddToDatasetDialog open={addOpen} onOpenChange={setAddOpen} logIds={addTarget.logIds} sessionIds={addTarget.sessionIds} />
+			</span>
+		</>
 	);
 }
 
@@ -600,6 +651,7 @@ export const createColumns = (
 	groupedView = false,
 	onFilterBySessionId?: (sessionId: string) => void,
 	t: TFunction<"observability"> = i18n.getFixedT(null, "observability"),
+	canCurate = true,
 ): ColumnDef<LogEntry>[] => {
 	// Expander for the grouped view. The control fills the cell, and the cell
 	// itself toggles rather than opening the sheet (see the logs page's
@@ -1078,23 +1130,26 @@ export const createColumns = (
 		},
 	}));
 
-	const actionsColumn: ColumnDef<LogEntry>[] = hasDeleteAccess
-		? [
-				{
-					id: "actions",
-					header: "",
-					size: 56,
-					cell: ({ row }) => {
-						const log = row.original;
-						return (
-							<div className="flex justify-center">
-								<LogActionsMenu log={log} onDelete={onDelete} />
-							</div>
-						);
+	// The menu holds "Add to dataset" as well as delete, so the column is there when the user
+	// can do either; with neither it would be an empty cell that swallows row clicks.
+	const actionsColumn: ColumnDef<LogEntry>[] =
+		hasDeleteAccess || canCurate
+			? [
+					{
+						id: "actions",
+						header: "",
+						size: 56,
+						cell: ({ row }) => {
+							const log = row.original;
+							return (
+								<div className="flex justify-center">
+									<LogActionsMenu log={log} onDelete={onDelete} canDelete={hasDeleteAccess} grouped={groupedView} />
+								</div>
+							);
+						},
 					},
-				},
-			]
-		: [];
+				]
+			: [];
 
 	return [...expandColumn, ...baseColumns, ...attributionColumns, ...metadataColumns, ...actionsColumn];
 };

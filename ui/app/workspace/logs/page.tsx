@@ -1,4 +1,5 @@
 import { LogDetailSheet } from "@/app/workspace/logs/sheets/logDetailsSheet";
+import { useCanAddToDataset } from "@/app/workspace/evals/datasets/views/addToDatasetDialog";
 import { SessionDetailsSheet } from "@/app/workspace/logs/sheets/sessionDetailsSheet";
 import { createColumns } from "@/app/workspace/logs/views/columns";
 import { EmptyState } from "@/app/workspace/logs/views/emptyState";
@@ -703,10 +704,11 @@ export default function LogsPage() {
 	}, [filterData?.metadata_keys]);
 
 	const customAppIcons = useCustomAppIcons();
+	const canCurate = useCanAddToDataset();
 
 	const columns = useMemo(
-		() => createColumns(handleDelete, hasDeleteAccess, metadataKeys, customAppIcons, grouped, handleFilterBySessionId, t),
-		[customAppIcons, handleDelete, hasDeleteAccess, metadataKeys, grouped, handleFilterBySessionId, t],
+		() => createColumns(handleDelete, hasDeleteAccess, metadataKeys, customAppIcons, grouped, handleFilterBySessionId, t, canCurate),
+		[customAppIcons, handleDelete, hasDeleteAccess, metadataKeys, grouped, handleFilterBySessionId, t, canCurate],
 	);
 
 	const columnIds = useMemo(

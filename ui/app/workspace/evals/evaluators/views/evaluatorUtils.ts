@@ -198,6 +198,74 @@ export function executionOutcome(result: EvaluationResult): ExecutionOutcome {
 	return result.pass ? "passed" : "failed";
 }
 
+/** Whether the evaluator reads any variable, which is when a test can load from a dataset. */
+export function readsVariables(variables: string[], optionalVariables: string[]): boolean {
+	return variables.length > 0 || optionalVariables.length > 0;
+}
+
+/**
+ * The dataset batch a test runs on. The dataset control is shown only while the
+ * evaluator reads a variable, so a batch chosen before the variables went away is
+ * not used: Run then makes a single call.
+ */
+export function testBatch<T>(batch: T | null, variables: string[], optionalVariables: string[]): T | null {
+	return readsVariables(variables, optionalVariables) ? batch : null;
+}
+
+/**
+ * The variables a test sends: every required variable, empty or not, since an empty
+ * value is still a value the evaluator can check, and every other variable that holds
+ * a value, so an empty optional one reads as not given. Variables the evaluator does
+ * not declare are kept too, since a template in its config can name them (a
+ * placeholder in a tool call evaluator's expected calls).
+ */
+export function sentVariables(source: Record<string, string>, required: string[] = []): Record<string, string> {
+	// No prototype, so a variable named __proto__ is an ordinary key and a required name such
+	// as constructor reads as absent from the row instead of picking up Object's own.
+	const sent: Record<string, string> = Object.create(null);
+	for (const name of required) sent[name] = Object.prototype.hasOwnProperty.call(source, name) ? (source[name] ?? "") : "";
+	for (const [name, value] of Object.entries(source)) {
+		if (value) sent[name] = value;
+	}
+	return sent;
+}
+
+/** The typed values for the names the evaluator declares now; an input the config dropped is not sent. */
+export function typedVariables(values: Record<string, string>, required: string[], optional: string[]): Record<string, string> {
+	const declared = new Set([...required, ...optional]);
+	return Object.fromEntries(Object.entries(values).filter(([name]) => declared.has(name)));
+}
+
+/**
+ * The variables a single test run sends: the typed values for the names the evaluator
+ * declares, and the loaded dataset row's other variables, which a template in its config
+ * can name, as a batch run over the same row sends them. Undeclared names come only from
+ * the loaded row, so a value typed for an input the config dropped is still left out.
+ */
+export function singleRunVariables(
+	values: Record<string, string>,
+	loadedRow: Record<string, string>,
+	required: string[],
+	optional: string[],
+): Record<string, string> {
+	const declared = new Set([...required, ...optional]);
+	// An evaluator that reads no variables has no dataset loader, so a row loaded before it
+	// changed is not sent.
+	const extra = readsVariables(required, optional)
+		? Object.fromEntries(Object.entries(loadedRow).filter(([name]) => !declared.has(name)))
+		: {};
+	return sentVariables({ ...extra, ...typedVariables(values, required, optional) }, required);
+}
+
+/**
+ * The variables a batch run sends for one dataset row: the row as read, with no required
+ * variable filled in, so a row that lacks one is answered as not applicable instead of
+ * scored on an empty value.
+ */
+export function rowVariables(row: Record<string, string>): Record<string, string> {
+	return sentVariables(row);
+}
+
 /** A score as text. Empty when the evaluator produced none. */
 export function scoreText(score: EvaluationScore): string {
 	if (score.status !== "ok") return "";
@@ -252,22 +320,6 @@ export function groupByCategory(entries: CatalogEntry[]): [string, CatalogEntry[
 export function pageOffset(value: number): number {
 	return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
 }
-// testVariables builds the variables a test run sends: every required variable, empty or
-// not, since an empty value is still a value the evaluator can check, and each optional
-// variable only when it has a value, so an empty one reads as not given.
-export function testVariables(values: Record<string, string>, variables: string[], optionalVariables: string[]): Record<string, string> {
-	// No prototype and own-property reads, so a variable named __proto__ or constructor is
-	// sent like any other.
-	const sent: Record<string, string> = Object.create(null);
-	const own = (name: string) => (Object.hasOwn(values, name) ? values[name] : undefined);
-	for (const name of variables) sent[name] = own(name) ?? "";
-	for (const name of optionalVariables) {
-		const value = own(name);
-		if (value) sent[name] = value;
-	}
-	return sent;
-}
-
 // numberInputChange reads a number field's text. "keep" means the text is half typed (a
 // lone "-" or "1e") and the held value stays; an empty field clears the value.
 export function numberInputChange(text: string): { value: number | undefined } | "keep" {
@@ -291,4 +343,28 @@ export function executionStatusKey(
 	execution: Pick<EvaluationExecution, "status" | "key_id">,
 ): "evals.test.queued" | "evals.test.stillRunning" {
 	return execution.status === "queued" && execution.key_id ? "evals.test.queued" : "evals.test.stillRunning";
+}
+// withDeadline waits for a request, or for `ms` milliseconds to pass, whichever comes
+// first. On the deadline it aborts the request and rejects with `timeout()`, so a status
+// call that never settles cannot hold a poll loop past its limit.
+export async function withDeadline<T>(
+	request: { unwrap: () => Promise<T>; abort: () => void },
+	ms: number,
+	timeout: () => Error,
+): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const expired = new Promise<never>((_, reject) => {
+		timer = setTimeout(
+			() => {
+				request.abort();
+				reject(timeout());
+			},
+			Math.max(ms, 0),
+		);
+	});
+	try {
+		return await Promise.race([request.unwrap(), expired]);
+	} finally {
+		clearTimeout(timer);
+	}
 }

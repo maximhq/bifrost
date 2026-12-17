@@ -228,6 +228,24 @@ func TestEvalsHandler_Catalog(t *testing.T) {
 	assert.True(t, gjson.GetBytes(body, "execution.result.pass").Bool(), "0.517 clears BLEU's default threshold of 0.5")
 }
 
+// The Tool Call Accuracy built-in installs from the catalog and runs through the execute
+// route: the expected call scores 1 and passes, the same call with another argument 0.
+func TestEvalsHandler_ToolCallAccuracyFromTheCatalog(t *testing.T) {
+	api := newEvalsTestAPI(t, nil, nil)
+	status, body := api.do("POST", "/api/evals/catalog/tool_call_accuracy/install", `{"name":"Tool calls"}`)
+	require.Equal(t, fasthttp.StatusOK, status, string(body))
+	id := gjson.GetBytes(body, "evaluator.id").String()
+	expected := `[{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}]`
+	for city, score := range map[string]float64{"Paris": 1, "Rome": 0} {
+		actual := `[{\"name\":\"get_weather\",\"arguments\":{\"city\":\"` + city + `\"}}]`
+		status, body = api.do("POST", "/api/evals/evaluators/"+id+"/execute", `{"variables":{"expected_tool_calls":"`+expected+`","tool_calls":"`+actual+`"}}`)
+		require.Equal(t, fasthttp.StatusOK, status, string(body))
+		assert.Equal(t, "completed", gjson.GetBytes(body, "execution.status").String(), string(body))
+		assert.Equal(t, score, gjson.GetBytes(body, "execution.result.score.number").Float(), string(body))
+		assert.Equal(t, score == 1, gjson.GetBytes(body, "execution.result.pass").Bool(), string(body))
+	}
+}
+
 func TestEvalsHandler_Execute(t *testing.T) {
 	api := newEvalsTestAPI(t, nil, nil)
 	_, body := api.do("POST", "/api/evals/evaluators", evalsLengthEvaluator)

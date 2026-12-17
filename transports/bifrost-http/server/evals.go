@@ -8,6 +8,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/evals"
+	"github.com/maximhq/bifrost/framework/evals/datasets"
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
@@ -207,4 +208,26 @@ func (s *BifrostHTTPServer) shutdownEvals() {
 		logger.Warn("evals: queue did not shut down cleanly: %v", err)
 	}
 	s.evals = nil
+}
+
+// evalDatasetsService builds the service behind the dataset API. Datasets live in the
+// config store, so there is nothing to serve without one and it returns nil. The log store
+// is optional: without it rows cannot be added from logs or sessions, and everything else
+// works.
+func (s *BifrostHTTPServer) evalDatasetsService() *datasets.Service {
+	if s.Config.ConfigStore == nil {
+		return nil
+	}
+	var logs datasets.LogReader
+	if s.Config.LogsStore != nil {
+		logs = s.Config.LogsStore
+	}
+	service := datasets.NewService(s.Config.ConfigStore, logs)
+	service.SetLogger(logger)
+	// Uploaded files go to the object store when the gateway has one. Without it
+	// they are kept in the config database, with a size cap.
+	if s.Config.ObjectStore != nil {
+		service.SetFileStore(s.Config.ObjectStore)
+	}
+	return service
 }
