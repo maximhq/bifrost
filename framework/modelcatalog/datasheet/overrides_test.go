@@ -102,8 +102,10 @@ func TestGetPricing_WildcardBoundaryMatching(t *testing.T) {
 		{name: "prefix matches", pattern: "gpt-4*", model: "gpt-4o-mini", shouldMatch: true},
 		{name: "prefix does not match", pattern: "gpt-4*", model: "openai/gpt-4o", shouldMatch: false},
 		{name: "suffix matches", pattern: "*-free", model: "nvidia/llama-free", shouldMatch: true},
+		{name: "suffix matches case-insensitively", pattern: "*-FREE", model: "llama-Free", shouldMatch: true},
 		{name: "suffix does not match", pattern: "*-free", model: "nvidia/llama-free-preview", shouldMatch: false},
 		{name: "contains matches", pattern: "*sonnet*", model: "anthropic/claude-sonnet-4", shouldMatch: true},
+		{name: "contains matches case-insensitively", pattern: "*Sonnet*", model: "Claude-SONNET-4", shouldMatch: true},
 		{name: "contains does not match", pattern: "*sonnet*", model: "anthropic/claude-opus-4", shouldMatch: false},
 		{name: "all matches", pattern: "*", model: "any/model", shouldMatch: true},
 	}
@@ -135,6 +137,31 @@ func TestGetPricing_WildcardBoundaryMatching(t *testing.T) {
 				assert.Equal(t, 9.0, *pricing.InputCostPerToken)
 			} else {
 				assert.Equal(t, 1.0, *pricing.InputCostPerToken)
+			}
+		})
+	}
+}
+
+func BenchmarkResolvePricingWildcards(b *testing.B) {
+	for _, tc := range []struct {
+		name    string
+		pattern string
+		count   int
+	}{
+		{"none", "", 0},
+		{"prefix", "gpt-4*", 100},
+		{"suffix", "*-free", 100},
+		{"contains", "*sonnet*", 100},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			overrides := make([]Override, tc.count)
+			for i := range overrides {
+				overrides[i] = Override{ScopeKind: ScopeKindGlobal, MatchType: MatchTypeWildcard, Pattern: tc.pattern}
+			}
+			data := buildCustomPricingData(overrides)
+			b.ReportAllocs()
+			for b.Loop() {
+				data.resolve("llama-3.1-8b", "chat", LookupScopes{})
 			}
 		})
 	}
@@ -1507,8 +1534,8 @@ func TestPatchPricing_VoiceLiveRates(t *testing.T) {
 		OutputCostPerStandardSpeechAudioTokenVoiceLive: bifrost.Ptr(0.000031),
 		InputCostPerCustomSpeechAudioTokenVoiceLive:    bifrost.Ptr(0.00004),
 		OutputCostPerCustomSpeechAudioTokenVoiceLive:   bifrost.Ptr(0.000055),
-		OutputCostPerAvatarSecond:             bifrost.Ptr(0.50 / 60),
-		OutputCostPerCustomAvatarSecond:       bifrost.Ptr(0.60 / 60),
+		OutputCostPerAvatarSecond:                      bifrost.Ptr(0.50 / 60),
+		OutputCostPerCustomAvatarSecond:                bifrost.Ptr(0.60 / 60),
 	})
 
 	require.NotNil(t, patched.InputCostPerTokenVoiceLive)

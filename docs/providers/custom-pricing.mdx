@@ -113,10 +113,10 @@ The `pattern` field controls which model names the override applies to. The `mat
 | `wildcard` | Boundary wildcard match | `gpt-4*` matches by prefix, `*-free` by suffix, and `*sonnet*` by containment |
 
 <Info>
-Wildcard patterns support `*` at the beginning, end, or both ends. A standalone `*` matches every model. Interior wildcards such as `gpt-*-mini` and general regular expressions are not supported.
+Matching ignores case and trims leading and trailing whitespace from the pattern. Wildcard patterns support `*` at the beginning, end, or both ends. A standalone `*` matches every model. Interior wildcards such as `gpt-*-mini` and general regular expressions are not supported.
 </Info>
 
-Within the same scope, exact matches take precedence over wildcard matches. When multiple wildcard patterns match, the pattern with the longest literal portion wins; if the literal lengths are equal, an edge-anchored prefix or suffix wins over a contains pattern. Remaining ties preserve creation or configuration order.
+Within the same scope, exact matches take precedence over wildcard matches. When multiple wildcard patterns match, the pattern with the longest literal portion wins; if the literal lengths are equal, an edge-anchored prefix or suffix wins over a contains pattern. If there is still a tie, the Model Catalog chooses the earliest creation time, then the lexicographically smallest ID. When creation times are missing, the ID decides the tie, not the order in `config.json`.
 
 ---
 

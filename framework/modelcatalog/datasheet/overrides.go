@@ -332,8 +332,7 @@ func scopePriorityOrder(scopes LookupScopes) []ScopeKind {
 
 // buildCustomPricingData constructs the lookup structure from a raw override
 // slice. Wildcards are sorted by longest literal first, then by anchoring, so
-// more specific patterns win while equal-specificity entries retain their
-// creation/configuration order.
+// more specific patterns win while equal-specificity entries retain input order.
 func buildCustomPricingData(overrides []Override) *customPricingData {
 	data := &customPricingData{
 		exact: make(map[string][]customPricingEntry, len(overrides)),
