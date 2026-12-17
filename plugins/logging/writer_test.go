@@ -4445,6 +4445,31 @@ func TestStoredAgentRowsAreReleasedBeforeCorrections(t *testing.T) {
 	}
 }
 
+// TestReleasedAgentRowsAreCollectableDuringCorrections: once a batch's
+// stored agent rows are released, nothing in the writer keeps them while a
+// correction lookup of the same batch is still running.
+func TestReleasedAgentRowsAreCollectableDuringCorrections(t *testing.T) {
+	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	store := &correctionLookupStore{LogStore: newTestStore(t), lookup: func(context.Context) error {
+		close(entered)
+		<-release
+		return errors.New("lookup rejected by the store")
+	}}
+	p := limitedPlugin(t, store, 256<<20, 4)
+	row := makeTestAgentLog("agent-collectable")
+	collected := make(chan struct{})
+	runtime.SetFinalizer(row, func(*logstore.AgentLog) { close(collected) })
+	batch := []*writeQueueEntry{{agentLog: row, charge: 4096}, testCorrection("rt-during-collect", 0)}
+	p.reserve(4096)
+	row = nil
+	go func() {
+		defer close(done)
+		p.processBatch(context.Background(), batch)
+	}()
+	awaitEntered(t, entered, release, done)
+	awaitCollected(t, "the released agent row", collected, release, done)
+}
+
 // TestDrainDeadlineDuringReconciliationReleasesTheRow: a reconciliation-only
 // row whose reconciliation runs in the drain until the drain's deadline
 // passes is released and not counted as a lost write, since the row is stored.
@@ -9831,6 +9856,11 @@ func TestFailingCorrectionDoesNotHoldTheWriter(t *testing.T) {
 		p.enqueueLogEntry(makeTestLog(id), nil)
 		clock.advance(time.Second) // past the correction's own backoff; the writer does not wait for it
 		drainAndWrite(p)
+		// Checked before the next batch's ordinary write could reset it: the
+		// batch writes its row before its correction.
+		if p.pacer.step != 0 {
+			t.Fatalf("round %d: the correction moved the writer-wide backoff to %s", round, p.pacer.step)
+		}
 		if _, err := store.FindByID(context.Background(), id); err != nil {
 			t.Fatalf("round %d: the row behind the correction was not written: %v", round, err)
 		}

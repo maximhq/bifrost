@@ -1051,12 +1051,15 @@ func (p *LoggerPlugin) processBatch(ctx context.Context, batch []*writeQueueEntr
 		reconciledRows = append(reconciledRows, group...)
 	}
 	// The reconciled rows end now, before the corrections: a correction call
-	// that stalls must not keep finished rows charged against the queue.
+	// that stalls must not keep finished rows charged against the queue, nor
+	// their memory reachable from the batch. Rows handed back for their
+	// reconciliation stay in the batch for the drain.
 	agentDone.persisted = reconciledRows
 	for _, entry := range reconciledRows {
 		p.endEntry(entry)
 	}
 	agentDone.persisted = nil
+	forgetSettled(batch, reconciledRows)
 
 	capped := false // a correction's call in this batch ran out writeStoreCallLimit
 	for i, entry := range batch {
