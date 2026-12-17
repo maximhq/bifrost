@@ -19,6 +19,7 @@ import SuggestionGroupsTable, { GroupList } from "./suggestionGroupsTable";
 import SuggestionImpactView from "./suggestionImpactView";
 import SuggestionRunCard from "./suggestionRunCard";
 import { runInProgress, StagedSuggestion } from "./suggestions.utils";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 interface Props {
 	// The router these suggestions belong to.
@@ -108,7 +109,7 @@ export default function SuggestionsTab({
 		isFetchingNextPage,
 	} = useGetComplexitySuggestionPagesInfiniteQuery(
 		{ statuses: [list === "pending" ? "open" : "dismissed"], routerId },
-		{ pollingInterval: pollInterval, skipPollingIfUnfocused: true },
+		pollWhileVisible(pollInterval),
 	);
 	const data = pages?.pages[0];
 	// The rows come from the selected list only (currentData): data keeps the

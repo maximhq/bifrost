@@ -89,12 +89,13 @@ function TruncatedLabel({
 		[onPointerEnter, measureAndOpen],
 	);
 
+	// Leaving the label does not close the tooltip here: Radix keeps it open while the pointer
+	// crosses into the content and closes it (through onOpenChange) once the pointer leaves both.
 	const handlePointerLeave = useCallback(
 		(e: React.PointerEvent<HTMLSpanElement>) => {
 			onPointerLeave?.(e);
-			if (open) setOpen(false);
 		},
-		[onPointerLeave, open],
+		[onPointerLeave],
 	);
 
 	const handleFocus = useCallback(

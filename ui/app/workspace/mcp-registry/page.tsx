@@ -9,6 +9,7 @@ import { useCallback, useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { MCPClientsFilterSidebar, type MCPClientFilters } from "./views/mcpClientsFilterSidebar";
 import MCPClientsTable from "./views/mcpClientsTable";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 const POLLING_INTERVAL = 5000;
 const PAGE_SIZE = 25;
@@ -112,8 +113,7 @@ export default function MCPServersPage() {
 			disabled: resolveBooleanFacet(filters.status),
 		},
 		{
-			pollingInterval: POLLING_INTERVAL,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(POLLING_INTERVAL),
 		},
 	);
 

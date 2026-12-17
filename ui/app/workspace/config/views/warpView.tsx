@@ -64,6 +64,7 @@ import {
 	warpSavedSpaceKey,
 	type RetainedWarpBackfill,
 } from "./warpView.utils";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 /**
  * Sentinel for "any key". Radix rejects an empty-string SelectItem value, so the
@@ -241,8 +242,7 @@ export default function WarpView() {
 		// and cancel endpoints need admin access and the backfill stores, not a
 		// currently-configured Warp.
 		skip: !hasWarpUpdateAccess,
-		pollingInterval: activeBackfillID ? 2000 : 10000,
-		skipPollingIfUnfocused: true,
+		...pollWhileVisible(activeBackfillID ? 2000 : 10000),
 	});
 	const isBackfillActive =
 		backfillStatus?.status === "pending" || backfillStatus?.status === "running" || backfillStatus?.status === "cancelling";

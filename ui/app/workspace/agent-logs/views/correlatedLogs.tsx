@@ -32,6 +32,7 @@ import type { ParseKeys } from "i18next";
 import { ChevronLeft, ChevronRight, ExternalLink, Loader2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 const PAGE_SIZE = 10;
 type HeaderKey = ParseKeys<"observability"> | "";
@@ -299,12 +300,9 @@ export function CorrelatedLogsContent({
 		isError: mcpError,
 	} = useGetMCPLogsQuery(
 		{ filters: mcpFilters, pagination: { limit: PAGE_SIZE, offset: page * PAGE_SIZE, sort_by: "timestamp", order: sortOrder } },
-		{ skip: !active || isLLM, pollingInterval, skipPollingIfUnfocused: true },
+		{ skip: !active || isLLM, ...pollWhileVisible(pollingInterval) },
 	);
-	const { data: mcpStats } = useGetMCPLogsStatsQuery(
-		{ filters: mcpFilters },
-		{ skip: isLLM, pollingInterval, skipPollingIfUnfocused: true },
-	);
+	const { data: mcpStats } = useGetMCPLogsStatsQuery({ filters: mcpFilters }, { skip: isLLM, ...pollWhileVisible(pollingInterval) });
 
 	const total = isLLM ? (llmStats?.total_requests ?? 0) : (mcpStats?.total_executions ?? 0);
 	const loading = isLLM ? llmLoading : mcpLoading;

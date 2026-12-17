@@ -501,6 +501,7 @@
 			"messageCount_one": "{{count}} 條訊息",
 			"messageCount_other": "{{count}} 條訊息",
 			"loadingDetails": "正在載入日誌詳情",
+			"refreshStopped": "由於多次發生錯誤，已停止重新整理此日誌。",
 			"viewSession": "檢視會話",
 			"entityLog": "日誌",
 			"assessments": "評估",

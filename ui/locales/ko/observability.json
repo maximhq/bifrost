@@ -498,6 +498,7 @@
 			"messageCount_one": "{{count}} 메시지",
 			"messageCount_other": "{{count}} 메시지",
 			"loadingDetails": "로그 세부정보 로드 중",
+			"refreshStopped": "오류가 반복되어 이 로그의 새로 고침을 중지했습니다.",
 			"viewSession": "세션 보기",
 			"entityLog": "로그",
 			"assessments": "평가",

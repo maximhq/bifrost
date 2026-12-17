@@ -20,6 +20,8 @@ function dispatchPointerEnter(el: HTMLElement) {
 function dispatchPointerLeave(el: HTMLElement) {
 	el.dispatchEvent(new MouseEvent("mouseout", { bubbles: true }));
 	el.dispatchEvent(new MouseEvent("pointerout", { bubbles: true }));
+	// What a browser sends on the element itself; Radix tracks hoverable content from it.
+	el.dispatchEvent(new MouseEvent("pointerleave", { bubbles: false, clientX: 0, clientY: 0 }));
 }
 
 describe("TruncatedLabel", () => {
@@ -109,6 +111,12 @@ describe("TruncatedLabel", () => {
 		const currentEl = container.querySelector('[data-testid="long-label"]') as HTMLSpanElement;
 		await act(async () => {
 			dispatchPointerLeave(currentEl);
+		});
+		// Leaving the label alone keeps the tooltip: the pointer may be on its way into the content.
+		expect(document.querySelector('[data-slot="tooltip-content"]')).not.toBeNull();
+		// Moving away from both the label and the content closes it.
+		await act(async () => {
+			document.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 900, clientY: 900 }));
 		});
 		expect(document.querySelector('[data-slot="tooltip-content"]')).toBeNull();
 

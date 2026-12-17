@@ -9,6 +9,7 @@ import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import ModelLimitsTable from "./modelLimitsTable";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 const POLLING_INTERVAL = 5000;
 const PAGE_SIZE = 25;
@@ -50,8 +51,7 @@ export default function ModelLimitsView() {
 		},
 		{
 			skip: !hasGovernanceAccess,
-			pollingInterval: POLLING_INTERVAL,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(POLLING_INTERVAL),
 		},
 	);
 

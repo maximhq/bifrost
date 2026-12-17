@@ -27,6 +27,15 @@ describe("readSidebarOpenCookie", () => {
 });
 
 describe("mergeExpandedItems", () => {
+	it("adds every id from a one-shot iterable such as a generator", () => {
+		function* ids() {
+			yield "observability";
+			yield "governance";
+		}
+		const next = mergeExpandedItems(new Set(["models"]), ids());
+		expect([...next].sort()).toEqual(["governance", "models", "observability"]);
+	});
+
 	it("returns the exact same Set instance when all ids are already expanded", () => {
 		const prev = new Set(["observability", "governance"]);
 		const next = mergeExpandedItems(prev, ["observability"]);

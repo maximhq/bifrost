@@ -29,6 +29,7 @@ import { useTranslation } from "react-i18next";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { cn } from "@/lib/utils";
 import i18n from "@/lib/i18n";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 const loadLogsExportDialog = () => import("./logsExportDialog");
 const loadRecalculateCostDialog = () => import("./recalculateCostDialog");
@@ -106,8 +107,7 @@ export function LogsHeaderView({
 	const { data: recalcJobStatus, isError: recalcJobStatusError } = useGetRecalculateCostStatusQuery(
 		activeRecalcJobId ? { id: activeRecalcJobId } : undefined,
 		{
-			pollingInterval: 2000,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(2000),
 			skip: !activeRecalcJobId,
 		},
 	);

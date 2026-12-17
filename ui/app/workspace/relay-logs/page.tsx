@@ -31,6 +31,7 @@ import { RelayHeaderView } from "./views/relayHeaderView";
 import { RelayLogDetailSheet } from "./views/relayLogDetailsSheet";
 import { RelayLogsDataTable } from "./views/relayLogsTable";
 import { RelayMetricStrip } from "./views/relayMetricStrip";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 const arr = parseAsSafeArrayOf.withDefault([]);
 
@@ -135,7 +136,7 @@ export default function RelayLogsPage() {
 		[urlState.limit, urlState.offset, urlState.sort_by, urlState.order],
 	);
 
-	const pollingOptions = { pollingInterval: polling ? 10000 : 0, skipPollingIfUnfocused: true };
+	const pollingOptions = pollWhileVisible(polling ? 10000 : 0);
 	// The empty state keeps polling with live updates off, as the LLM page's does, so the first
 	// relay call replaces it without a reload.
 	const [showEmptyState, setShowEmptyState] = useState(false);

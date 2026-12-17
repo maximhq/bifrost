@@ -27,6 +27,7 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { z } from "zod";
 import i18n, { getLocale } from "@/lib/i18n";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 interface GovernanceFormFragmentProps {
 	provider: ModelProvider;
@@ -88,8 +89,7 @@ export function GovernanceFormFragment({ provider }: GovernanceFormFragmentProps
 
 	const { data: providerGovernanceData } = useGetProviderGovernanceQuery(undefined, {
 		skip: !hasViewAccess,
-		pollingInterval: 5000,
-		skipPollingIfUnfocused: true,
+		...pollWhileVisible(5000),
 	});
 	const [updateProviderGovernance, { isLoading: isUpdating }] = useUpdateProviderGovernanceMutation();
 	const [deleteProviderGovernance, { isLoading: isDeleting }] = useDeleteProviderGovernanceMutation();

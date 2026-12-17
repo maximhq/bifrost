@@ -19,6 +19,7 @@ import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import { LogMessageCell } from "../views/columns";
 import { getLocale } from "@/lib/i18n";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 const SESSION_LOG_PAGE_SIZE = 500;
 
@@ -78,8 +79,7 @@ export function SessionDetailsSheet({
 	const [sortOrder, setSortOrder] = useState<"asc" | "desc">("asc");
 	const { data: sessionSummary } = useGetLogSessionSummaryByIdQuery(sessionId || "", {
 		skip: !open || !sessionId,
-		pollingInterval: 5000,
-		skipPollingIfUnfocused: true,
+		...pollWhileVisible(5000),
 		refetchOnMountOrArgChange: true,
 	});
 

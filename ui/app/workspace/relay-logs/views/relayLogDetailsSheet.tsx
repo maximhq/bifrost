@@ -53,6 +53,7 @@ import {
 	relayJobStatusLabel,
 	relayJobUntracked,
 } from "../relayJob";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 interface RelayLogDetailSheetProps {
 	log: RelayLog | null;
@@ -206,7 +207,7 @@ export function RelayLogDetailSheet({
 		currentData: fetched,
 		isFetching,
 		isError,
-	} = useGetRelayLogQuery(id, { skip: !open || !id, pollingInterval, skipPollingIfUnfocused: true });
+	} = useGetRelayLogQuery(id, { skip: !open || !id, ...pollWhileVisible(pollingInterval) });
 	const display = fetched ?? (log?.id === id ? log : null);
 	const shouldPoll = open && (isError || fetched?.status === "processing");
 	useEffect(() => {
@@ -242,7 +243,11 @@ export function RelayLogDetailSheet({
 			filters: { job_id: startedJobId, kinds: ["job"], relay_names: display?.relay_name ? [display.relay_name] : undefined },
 			pagination: { limit: 20, offset: 0, sort_by: "timestamp", order: "desc" },
 		},
-		{ skip: !startedJobId, pollingInterval: settlementPoll, skipPollingIfUnfocused: true, refetchOnMountOrArgChange: true },
+		{
+			skip: !startedJobId,
+			...pollWhileVisible(settlementPoll),
+			refetchOnMountOrArgChange: true,
+		},
 	);
 	// A retried start records no job row of its own, so a job with a single row is that job's
 	// settlement too; with several (a reused id) only the row linked to this call is.

@@ -43,6 +43,7 @@ import { WebhooksEmptyState } from "./webhooksEmptyState";
 import WebhooksFilterBar from "./webhooksFilterBar";
 import { useActionParam } from "@/hooks/useActionParam";
 import { getLocale } from "@/lib/i18n";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 const POLLING_INTERVAL = 5000;
 const PAGE_SIZE = 25;
@@ -215,7 +216,7 @@ export default function WebhooksView() {
 			limit: PAGE_SIZE,
 			offset,
 		},
-		{ pollingInterval: POLLING_INTERVAL, skipPollingIfUnfocused: true },
+		pollWhileVisible(POLLING_INTERVAL),
 	);
 	const [updateWebhookEndpoint] = useUpdateWebhookEndpointMutation();
 	const [deleteWebhookEndpoint, { isLoading: isDeleting }] = useDeleteWebhookEndpointMutation();
