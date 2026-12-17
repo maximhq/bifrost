@@ -314,6 +314,10 @@ func TestListToolFilesCollidingToolsReadTheirOwnFiles(t *testing.T) {
 // A reference that names one tool exactly wins over another tool that only
 // matches when case is ignored. Case is ignored as file lookup ignores it, by
 // lowercasing: ſ (U+017F) does not stand for s, as EqualFold would have it.
+// A reference resolves as readToolFile and executeToolCode resolve it: the
+// server named in the query's case first, then the tool within that server,
+// an identifier the sandbox binds (crm.GetUser calls GetUser, listed as
+// getuser_2) before a callable name with case ignored.
 func TestListToolFilesExactReferencePrefersExactCase(t *testing.T) {
 	mode := newDiscoveryCodeMode(schemas.CodeModeBindingLevelTool)
 	manager := mode.clientManager.(*testClientManager)
@@ -336,6 +340,13 @@ func TestListToolFilesExactReferencePrefersExactCase(t *testing.T) {
 		"servers/crm/getuser.pyi": "servers/crm/getuser.pyi",
 		"crm.ſEARCH":              "servers/crm/ſearch.pyi",
 		"crm.SEARCH":              "servers/crm/search.pyi",
+		"crm.GetUser":             "servers/crm/getuser_2.pyi",
+		"crm.getuser":             "servers/crm/getuser.pyi",
+		"crm.getuser_2":           "servers/crm/getuser_2.pyi",
+		"crm.LOOKUP":              "servers/crm/lookup.pyi",
+		"CRM.LOOKUP":              "servers/CRM/lookup.pyi",
+		"servers/crm/LOOKUP.pyi":  "servers/crm/lookup.pyi",
+		"SERVERS/CRM/LOOKUP.pyi":  "servers/CRM/lookup.pyi",
 	} {
 		out := listToolFiles(t, mode, fmt.Sprintf(`{"query":%q}`, query))
 		if paths := shortlistPaths(out); len(paths) != 1 || paths[0] != want {

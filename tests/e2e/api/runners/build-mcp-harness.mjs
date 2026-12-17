@@ -6061,6 +6061,26 @@ const LOG10 = folder("LOG-10 Code mode inside agent mode", `Setup: ${AGENT_TEXT(
 
 // INF-89: listToolFiles(query=...) returns a ranked shortlist of the code-mode tool files the caller can see, instead
 // of the complete listing.
+// INF89_QUERY ranks dsa's then dsb's send_message first; the shortlist is cut to those two.
+const INF89_QUERY = { query: "post a message to a chat channel", limit: 2 };
+const INF89_SHORTLIST = ["servers/dsa/send_message.pyi", "servers/dsb/send_message.pyi"];
+const INF89_SHORTLIST_TEXT = `\n\n${INF89_SHORTLIST.join("\n")}`;
+// INF89_RPC_SHORTLIST asserts a tools/call result is not an error, starts with header (null: the lexical header
+// for any count) and lists exactly files.
+const INF89_RPC_SHORTLIST = (header, files) => A.custom(`the result lists exactly ${displayLit(files)}`, [
+  "var r = pm.response.json().result || {}; var text = (r.content && r.content[0] && r.content[0].text) || '';",
+  "pm.expect(r.isError === true, 'body: ' + pm.response.text()).to.equal(false);",
+  header === null
+    ? "pm.expect(text).to.match(/^# Ranked shortlist for this query \\(lexical match\\): \\d+ of \\d+ tools visible to this caller matched\\./);"
+    : `pm.expect(text.indexOf(${lit(header)}), text).to.equal(0);`,
+  "var files = text.split('\\n').filter(function (l) { return l.indexOf('servers/') === 0; }).map(function (l) { return l.split('  #')[0]; });",
+  `pm.expect(files, text).to.eql(${lit(files)});`,
+]);
+const INF89_DSC = [
+  { name: "lookup", description: "Fetch a user by email" },
+  { name: "GetUser", description: "Look up a user record" },
+  { name: "getuser", description: "Fetch a user by id" },
+];
 const INF89_DSA = [
   { name: "send_message", description: "Post a message to a chat channel" },
   { name: "search_messages", description: "Search past chat messages" },
@@ -6074,13 +6094,52 @@ const shortlistIs = (header, files) => A.custom(`the shortlist starts ${lit(head
   `pm.expect(text.indexOf(${lit(header)}), 'body: ' + pm.response.text()).to.equal(0);`,
   `pm.expect(files).to.eql(${lit(files)});`,
 ]);
-const INF89 = folder("INF-89 Ranked listToolFiles discovery", `Setup: dsa (send_message "Post a message to a chat channel", search_messages "Search past chat messages", create_issue "Open an issue in the tracker") and dsb (send_message "Send a message") registered as code-mode clients dsa and dsb, auth none, per call, tools_to_execute ["*"]; mcp_code_mode_binding_level "tool", then "server".`, [
+const INF89 = folder("INF-89 Ranked listToolFiles discovery", `Setup: dsa (send_message "Post a message to a chat channel", search_messages "Search past chat messages", create_issue "Open an issue in the tracker") and dsb (send_message "Send a message") registered as code-mode clients dsa and dsb; dsc (lookup "Fetch a user by email", GetUser "Look up a user record", getuser "Fetch a user by id") and DSC (lookup "Look up an account") registered as code-mode clients dsc and DSC (endpoint slug dsc-upper); auth none, per call, tools_to_execute ["*"]; mcp_code_mode_binding_level "tool", then "server". Queries go through /v1/mcp/tool/execute, tools/call on /mcp and /mcp/dsb, and the agent loop of /v1/chat/completions and /v1/responses.`, [
   ...serveTools("INF-89", "dsa", INF89_DSA, "send_message, search_messages and create_issue"),
   ...serveTools("INF-89", "dsb", [{ name: "send_message", description: "Send a message" }], "send_message"),
+  ...serveTools("INF-89", "dsc", INF89_DSC, "lookup, GetUser and getuser"),
+  ...serveTools("INF-89", "dscu", [{ name: "lookup", description: "Look up an account" }], "lookup"),
   createClient("INF-89", httpClient("inf-89-dsa", "dsa", "dsa", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: register dsa as a code-mode client"),
   createClient("INF-89", httpClient("inf-89-dsb", "dsb", "dsb", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: register dsb as a code-mode client"),
+  createClient("INF-89", httpClient("inf-89-dsc", "dsc", "dsc", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: register dsc as a code-mode client"),
+  createClient("INF-89", httpClient("inf-89-dscu", "DSC", "dscu", { tools_to_execute: ["*"], is_code_mode_client: true, endpoint_slug: "dsc-upper" }), "setup: register DSC as a code-mode client"),
   readConfig("INF-89"),
   putConfig("INF-89", "setup: set mcp_code_mode_binding_level \"tool\"", ["cc.mcp_code_mode_binding_level = 'tool';"], [A.status(200)]),
+  // An exact reference resolves as readToolFile and executeToolCode resolve it: the server in the query's case
+  // first, then the tool within it. dsc's GetUser is listed as getuser_2, getuser holding getuser.
+  ...[
+    ["dsc.GetUser", "servers/dsc/getuser_2.pyi", "Look up a user record"],
+    ["dsc.getuser", "servers/dsc/getuser.pyi", "Fetch a user by id"],
+    ["dsc.LOOKUP", "servers/dsc/lookup.pyi", "Fetch a user by email"],
+    ["DSC.LOOKUP", "servers/DSC/lookup.pyi", "Look up an account"],
+  ].flatMap(([query, file, description]) => [
+    listQuery("INF-89", `exact reference ${query} returns ${file}`, { query }, [shortlistIs("# Exact match for this query: 1 of 8 tools visible to this caller.", [file])]),
+    meta("INF-89", `readToolFile ${file} documents ${query}'s tool`, "readToolFile", { fileName: file }, [A.status(200), noIsError(), contentHas(description)]),
+  ]),
+  code("INF-89", "executeToolCode dsc.GetUser() runs GetUser", "result = dsc.GetUser()", [A.status(200), noIsError(), contentHas("GetUser:")]),
+  // The same query through the other surfaces that reach listToolFiles: MCP tools/call on /mcp and on a client
+  // slug, and the agent loop of chat and Responses, which runs listToolFiles without approval.
+  rpc("INF-89", "on /mcp: listToolFiles with a query returns the ranked shortlist", call("listToolFiles", INF89_QUERY), { asserts: [A.status(200), INF89_RPC_SHORTLIST(null, INF89_SHORTLIST)] }),
+  rpc("INF-89", "on /mcp/dsb: the shortlist covers only dsb", call("listToolFiles", { query: "send a message" }), { path: "/mcp/dsb", asserts: [A.status(200), INF89_RPC_SHORTLIST("# Ranked shortlist for this query (lexical match): 1 of 1 tools visible to this caller matched.", ["servers/dsb/send_message.pyi"])] }),
+  llmScript("INF-89", "inf89-chat", { turns: [{ tool_calls: [llmCall("q1", "listToolFiles", INF89_QUERY)] }, { text: "done" }] }),
+  infPost("INF-89", "chat: the model calls listToolFiles with a query", "/v1/chat/completions", chatBody("inf89-chat"), [A.status(200), chatContent("done")]),
+  llmCaptured("INF-89", "chat: turn 2 has q1's ranked shortlist", "inf89-chat", [reqCount(2), A.custom("the tool message for q1 is the shortlist", [REQS, TOOL_MSGS(1),
+    `pm.expect(tm.q1, JSON.stringify(reqs[1].json.messages)).to.include(${lit(INF89_SHORTLIST_TEXT)});`,
+  ])]),
+  llmScript("INF-89", "inf89-chat-dsb", { turns: [{ tool_calls: [llmCall("q2", "listToolFiles", { query: "send a message" })] }, { text: "done" }] }),
+  infPost("INF-89", "chat with include-clients dsb: the model calls listToolFiles with a query", "/v1/chat/completions", chatBody("inf89-chat-dsb"), [A.status(200), chatContent("done")], { headers: [inc("clients", "dsb")] }),
+  llmCaptured("INF-89", "chat with include-clients dsb: turn 2's shortlist covers only dsb", "inf89-chat-dsb", [reqCount(2), A.custom("the tool message for q2 lists dsb's send_message only", [REQS, TOOL_MSGS(1),
+    "pm.expect(tm.q2, JSON.stringify(reqs[1].json.messages)).to.include('# Ranked shortlist for this query (lexical match): 1 of 1 tools visible to this caller matched.');",
+    "pm.expect(tm.q2).to.include('servers/dsb/send_message.pyi');",
+    "pm.expect(tm.q2).to.not.include('servers/dsa/');",
+  ])]),
+  llmScript("INF-89", "inf89-resp", { turns: [{ tool_calls: [llmCall("q3", "listToolFiles", INF89_QUERY)] }, { text: "done" }] }),
+  infResponses("INF-89", "Responses: the model calls listToolFiles with a query", "inf89-resp", [A.status(200)]),
+  llmCaptured("INF-89", "Responses: turn 2 has q3's ranked shortlist", "inf89-resp", [reqCount(2), A.custom("the function_call_output for q3 is the shortlist", [REQS,
+    "var outs = (reqs[1].json.input || []).filter(function (i) { return i.type === 'function_call_output' && i.call_id === 'q3'; });",
+    "pm.expect(outs.length, JSON.stringify(reqs[1].json.input)).to.equal(1);",
+    `pm.expect(typeof outs[0].output === 'string' ? outs[0].output : JSON.stringify(outs[0].output)).to.include(${lit(INF89_SHORTLIST_TEXT)});`,
+  ])]),
   listQuery("INF-89", "a query ranks the matching tools first, at most limit files", { query: "post a message to a chat channel", limit: 2 }, [A.custom("a lexical shortlist of exactly dsa's then dsb's send_message", [
     SHORTLIST,
     "pm.expect(text, 'body: ' + pm.response.text()).to.match(/^# Ranked shortlist for this query \\(lexical match\\): \\d+ of \\d+ tools visible to this caller matched\\./);",
@@ -6104,6 +6163,8 @@ const INF89 = folder("INF-89 Ranked listToolFiles discovery", `Setup: dsa (send_
   restoreConfig("INF-89"),
   deleteClient("INF-89", "inf-89-dsa"),
   deleteClient("INF-89", "inf-89-dsb"),
+  deleteClient("INF-89", "inf-89-dsc"),
+  deleteClient("INF-89", "inf-89-dscu"),
 ]);
 
 // ================================================================ provider-injected tools on the mock LLM
@@ -14138,6 +14199,8 @@ const INF85 = folder("INF-85 Code mode catalogue follows x-bf-mcp-include-tools 
 // result names the upstream tool that ran.
 const INF86_TOOLS = [{ name: "get-user", description: "Fetch a user by email" }, { name: "get_user", description: "Look up a user record" }];
 const INF86_RUNS = (raw) => contentHas(`${raw}:`);
+// INF86_RETURN_ONE is how executeToolCode reports the built-in-only script's result, [1].
+const INF86_RETURN_ONE = "Execution completed successfully.\nReturn value: [\n  1\n]";
 const INF86_RESP_DONE = A.custom("the output is the final message \"done\" and no function_call", [
   "var out = pm.response.json().output || [];",
   "pm.expect(out.map(function (o) { return o.type; }), 'body: ' + pm.response.text()).to.eql(['message']);",
@@ -14172,14 +14235,18 @@ const INF86 = folder("INF-86 Colliding tool names get distinct callable names", 
   llmScript("INF-86", "inf86-get-user", { turns: [{ tool_calls: [llmCall("c1", "executeToolCode", { code: "result = crm.get_user_2()" })] }, { text: "done" }] }),
   infPost("INF-86", "chat: crm.get_user_2() (get-user, auto-executable) runs without approval", "/v1/chat/completions", chatBody("inf86-get-user"), [A.status(200), chatContent("done")]),
   mockCalls("INF-86", "crm", "get-user", 1),
+  llmCaptured("INF-86", "turn 2 has c1's result from get-user", "inf86-get-user", [reqCount(2), A.custom("the tool message for c1 is get-user's successful result", [REQS, TOOL_MSGS(1),
+    "pm.expect(tm.c1, JSON.stringify(reqs[1].json.messages)).to.include('Execution completed successfully.');",
+    "pm.expect(tm.c1).to.include('get-user:');",
+  ])]),
   llmScript("INF-86", "inf86-get_user", { then: { tool_calls: [llmCall("c2", "executeToolCode", { code: "result = crm.get_user()" })] } }),
   infPost("INF-86", "chat: crm.get_user() (get_user, not auto-executable) comes back for approval", "/v1/chat/completions", chatBody("inf86-get_user"), [A.status(200), finishIs("tool_calls"), toolCallNames(["executeToolCode"])]),
   llmCaptured("INF-86", "one model request for the get_user chat", "inf86-get_user", [reqCount(1)]),
   mockCalls("INF-86", "crm", "get_user", 0),
   llmScript("INF-86", "inf86-builtin", { turns: [{ tool_calls: [llmCall("c3", "executeToolCode", { code: "x = []\nx.append(1)\nresult = x" })] }, { text: "done" }] }),
   infPost("INF-86", "chat: a script calling only built-ins (x.append) runs without approval", "/v1/chat/completions", chatBody("inf86-builtin"), [A.status(200), chatContent("done")]),
-  llmCaptured("INF-86", "turn 2 has c3's script result", "inf86-builtin", [reqCount(2), A.custom("the tool message for c3 has a return value", [REQS, TOOL_MSGS(1),
-    "pm.expect(tm.c3, JSON.stringify(reqs[1].json.messages)).to.include('Return value:');",
+  llmCaptured("INF-86", "turn 2 has c3's script result [1]", "inf86-builtin", [reqCount(2), A.custom("the tool message for c3 returns [1]", [REQS, TOOL_MSGS(1),
+    `pm.expect(tm.c3, JSON.stringify(reqs[1].json.messages)).to.include(${lit(INF86_RETURN_ONE)});`,
   ])]),
   llmScript("INF-86", "inf86-hint", { turns: [{ tool_calls: [llmCall("h1", "crm.get-user", {})] }, { text: "done" }] }),
   infPost("INF-86", "chat: the model calls crm.get-user as a plain tool", "/v1/chat/completions", chatBody("inf86-hint"), [A.status(200), chatContent("done")]),
@@ -14202,7 +14269,7 @@ const INF86 = folder("INF-86 Colliding tool names get distinct callable names", 
   mockCalls("INF-86", "crm", "get_user", 0),
   llmScript("INF-86", "inf86-r-builtin", { turns: [{ tool_calls: [llmCall("r3", "executeToolCode", { code: "x = []\nx.append(1)\nresult = x" })] }, { text: "done" }] }),
   infResponses("INF-86", "Responses: a script calling only built-ins (x.append) runs without approval", "inf86-r-builtin", [A.status(200), INF86_RESP_DONE]),
-  llmCaptured("INF-86", "Responses: turn 2 has r3's script result", "inf86-r-builtin", [reqCount(2), INF86_RESP_OUT("r3", "Return value:")]),
+  llmCaptured("INF-86", "Responses: turn 2 has r3's script result [1]", "inf86-r-builtin", [reqCount(2), INF86_RESP_OUT("r3", INF86_RETURN_ONE)]),
   llmScript("INF-86", "inf86-r-hint", { turns: [{ tool_calls: [llmCall("r4", "crm.get-user", {})] }, { text: "done" }] }),
   infResponses("INF-86", "Responses: the model calls crm.get-user as a plain tool", "inf86-r-hint", [A.status(200), INF86_RESP_DONE]),
   llmCaptured("INF-86", "Responses: turn 2's hint names crm.get_user_2", "inf86-r-hint", [reqCount(2), INF86_RESP_OUT("r4", "result = crm.get_user_2(...)")]),
