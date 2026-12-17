@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { NAMESPACES } from "./resources";
 import { routeNamespaces } from "./routeNamespaces";
 
 const documentElement = { lang: "" };
@@ -117,7 +118,10 @@ describe("lazy namespace loading", () => {
 		expect(routeNamespaces("/workspace/config/mcp-gateway")).toContain("mcp");
 		expect(routeNamespaces("/workspace/config/mcp-gateway")).toContain("config");
 		expect(routeNamespaces("/workspace/logs")).toContain("observability");
-		expect(routeNamespaces("/workspace/plugins")).toEqual(["governance"]);
+		expect(routeNamespaces("/workspace/logs")).toContain("config");
+		expect(routeNamespaces("/workspace/plugins")).toEqual(NAMESPACES);
+		expect(routeNamespaces("/workspace/home")).toEqual(NAMESPACES);
+		expect(routeNamespaces("/workspace/")).toEqual([]);
 		expect(routeNamespaces("/pprof")).toEqual([]);
 	});
 });

@@ -1,4 +1,4 @@
-import type { I18nNamespace } from "./resources";
+import { NAMESPACES, type I18nNamespace } from "./resources";
 
 // Maps route prefixes to the lazy namespaces their screens render. Most specific prefix wins.
 // `common` and `shell` are always loaded at boot; workspace routes also include `governance`
@@ -16,7 +16,7 @@ const ROUTE_NAMESPACE_RULES: ReadonlyArray<readonly [string, readonly I18nNamesp
 
 	// Observability / logs / agent / webhook routes
 	["/workspace/dashboard", ["governance", "models", "observability"]],
-	["/workspace/logs", ["governance", "models", "observability"]],
+	["/workspace/logs", ["config", "governance", "models", "observability"]],
 	["/workspace/observability", ["governance", "observability"]],
 	["/workspace/relay-logs", ["governance", "models", "observability"]],
 	["/workspace/agent-logs", ["config", "governance", "models", "observability"]],
@@ -55,8 +55,8 @@ const ROUTE_NAMESPACE_RULES: ReadonlyArray<readonly [string, readonly I18nNamesp
 	// Virtual keys (top-level alias)
 	["/workspace/virtual-keys", ["governance", "mcp", "models", "observability"]],
 
-	// Default for remaining workspace routes (governance, plugins, alerting, audit-logs, finops, guardrails, home, rbac, ...)
-	["/workspace", ["governance"]],
+	// The dev profiler renders untranslated text.
+	["/pprof", []],
 ];
 
 function matchesPrefix(pathname: string, prefix: string): boolean {
@@ -65,8 +65,12 @@ function matchesPrefix(pathname: string, prefix: string): boolean {
 
 export function routeNamespaces(pathname: string): readonly I18nNamespace[] {
 	const normalized = pathname.length > 1 && pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
+	// Bare /workspace only redirects to its landing page, which loads its own namespaces.
+	if (normalized === "/workspace") return [];
 	for (const [prefix, namespaces] of ROUTE_NAMESPACE_RULES) {
 		if (matchesPrefix(normalized, prefix)) return namespaces;
 	}
-	return [];
+	// A route no rule lists (including the enterprise pages) waits for every namespace, as every
+	// route did before catalogs loaded per route, so it never renders a key for a missing catalog.
+	return NAMESPACES;
 }
