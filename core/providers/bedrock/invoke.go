@@ -231,11 +231,16 @@ func (b *BedrockContentBlock) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		if len(aux.Citations) > 0 && string(aux.Citations) != "null" {
-			var citations BedrockCitationsConfig
+			var citations struct {
+				Enabled *bool `json:"enabled"`
+			}
 			if err := sonic.Unmarshal(aux.Citations, &citations); err != nil {
 				return err
 			}
-			document.Citations = &citations
+			// An absent or null "enabled" stays unset instead of becoming false.
+			if citations.Enabled != nil {
+				document.Citations = &BedrockCitationsConfig{Enabled: *citations.Enabled}
+			}
 		}
 		b.Document = document
 	case "tool_use":
