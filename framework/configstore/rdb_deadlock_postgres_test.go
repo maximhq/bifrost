@@ -95,9 +95,14 @@ func TestPostgresDeleteOrphanedSessions(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 
-	orphaned := &tables.SessionsTable{Token: "pg-orphaned-session", ExpiresAt: now.Add(-31 * 24 * time.Hour)}
-	recentlyExpired := &tables.SessionsTable{Token: "pg-recently-expired-session", ExpiresAt: now.Add(-time.Minute)}
-	active := &tables.SessionsTable{Token: "pg-active-session", ExpiresAt: now.Add(time.Minute)}
+	const (
+		orphanedToken        = "pg-orphaned-session"
+		recentlyExpiredToken = "pg-recently-expired-session"
+		activeToken          = "pg-active-session"
+	)
+	orphaned := &tables.SessionsTable{Token: orphanedToken, ExpiresAt: now.Add(-31 * 24 * time.Hour)}
+	recentlyExpired := &tables.SessionsTable{Token: recentlyExpiredToken, ExpiresAt: now.Add(-time.Minute)}
+	active := &tables.SessionsTable{Token: activeToken, ExpiresAt: now.Add(time.Minute)}
 	require.NoError(t, store.CreateSession(ctx, orphaned))
 	require.NoError(t, store.CreateSession(ctx, recentlyExpired))
 	require.NoError(t, store.CreateSession(ctx, active))
@@ -106,13 +111,13 @@ func TestPostgresDeleteOrphanedSessions(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 1, deleted)
 
-	gotOrphaned, err := store.GetSession(ctx, orphaned.Token)
+	gotOrphaned, err := store.GetSession(ctx, orphanedToken)
 	require.NoError(t, err)
 	require.Nil(t, gotOrphaned)
-	gotRecentlyExpired, err := store.GetSession(ctx, recentlyExpired.Token)
+	gotRecentlyExpired, err := store.GetSession(ctx, recentlyExpiredToken)
 	require.NoError(t, err)
 	require.NotNil(t, gotRecentlyExpired)
-	gotActive, err := store.GetSession(ctx, active.Token)
+	gotActive, err := store.GetSession(ctx, activeToken)
 	require.NoError(t, err)
 	require.NotNil(t, gotActive)
 }

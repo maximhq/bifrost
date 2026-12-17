@@ -23,6 +23,9 @@ type SessionSweepWorker struct {
 	orphanRetention time.Duration
 	stopCh          chan struct{}
 	stopOnce        sync.Once
+	lifecycleMu     sync.Mutex
+	started         bool
+	stopped         bool
 	cancel          context.CancelFunc
 	logger          schemas.Logger
 }
@@ -55,8 +58,15 @@ func NewSessionSweepWorker(store sessionExpiryStore, sweepInterval, orphanRetent
 
 // Start begins an immediate sweep followed by periodic cleanup passes.
 func (w *SessionSweepWorker) Start(ctx context.Context) {
+	w.lifecycleMu.Lock()
+	if w.started || w.stopped {
+		w.lifecycleMu.Unlock()
+		return
+	}
+	w.started = true
 	runCtx, cancel := context.WithCancel(ctx)
 	w.cancel = cancel
+	w.lifecycleMu.Unlock()
 	go w.run(runCtx)
 	if w.logger != nil {
 		w.logger.Info("session sweep worker started (interval=%s, orphan_retention=%s)", w.sweepInterval, w.orphanRetention)
@@ -66,10 +76,13 @@ func (w *SessionSweepWorker) Start(ctx context.Context) {
 // Stop cancels any active database call and makes shutdown idempotent.
 func (w *SessionSweepWorker) Stop() {
 	w.stopOnce.Do(func() {
+		w.lifecycleMu.Lock()
+		w.stopped = true
 		if w.cancel != nil {
 			w.cancel()
 		}
 		close(w.stopCh)
+		w.lifecycleMu.Unlock()
 		if w.logger != nil {
 			w.logger.Info("session sweep worker stopped")
 		}
@@ -80,6 +93,9 @@ func (w *SessionSweepWorker) run(ctx context.Context) {
 	ticker := time.NewTicker(w.sweepInterval)
 	defer ticker.Stop()
 
+	if ctx.Err() != nil {
+		return
+	}
 	w.sweep(ctx)
 	for {
 		select {
@@ -93,6 +109,7 @@ func (w *SessionSweepWorker) run(ctx context.Context) {
 	}
 }
 
+// sweep deletes one bounded batch of expired sessions when retention is enabled.
 func (w *SessionSweepWorker) sweep(ctx context.Context) {
 	if w.orphanRetention <= 0 {
 		return

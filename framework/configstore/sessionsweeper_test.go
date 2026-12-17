@@ -56,3 +56,26 @@ func TestSessionSweepWorkerRejectsNonPositiveInterval(t *testing.T) {
 	worker := NewSessionSweepWorker(&recordingSessionExpiryStore{seen: make(chan time.Duration, 1)}, 0, 30*24*time.Hour, nil)
 	require.Nil(t, worker)
 }
+
+func TestSessionSweepWorkerStopBeforeStart(t *testing.T) {
+	store := &recordingSessionExpiryStore{seen: make(chan time.Duration, 1)}
+	worker := NewSessionSweepWorker(store, time.Hour, 30*24*time.Hour, nil)
+	worker.Stop()
+	worker.Start(context.Background())
+	require.Equal(t, 0, store.callCount())
+}
+
+func TestSessionSweepWorkerConcurrentStartStop(t *testing.T) {
+	store := &recordingSessionExpiryStore{seen: make(chan time.Duration, 10)}
+	worker := NewSessionSweepWorker(store, time.Hour, 30*24*time.Hour, nil)
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(2)
+		go func() { defer wg.Done(); worker.Start(context.Background()) }()
+		go func() { defer wg.Done(); worker.Stop() }()
+	}
+	wg.Wait()
+	worker.Stop()
+	worker.Start(context.Background())
+	require.LessOrEqual(t, store.callCount(), 1)
+}

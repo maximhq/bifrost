@@ -1459,6 +1459,9 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 		return nil, err
 	}
 	config.MCPSharedDiscoveryStore = sharedDiscoveries
+	if config.SessionSweepWorker != nil {
+		config.SessionSweepWorker.Start(ctx)
+	}
 	return config, nil
 }
 
@@ -8006,9 +8009,6 @@ func initFrameworkConfig(ctx context.Context, config *Config, configData *Config
 	// rejected by the request path immediately after expiry; this worker reclaims
 	// rows only after that retention window.
 	config.SessionSweepWorker = configstore.NewSessionSweepWorker(config.ConfigStore, 24*time.Hour, 30*24*time.Hour, logger)
-	if config.SessionSweepWorker != nil {
-		config.SessionSweepWorker.Start(ctx)
-	}
 	// Initialize per-user-headers credential provider. Storage parallel of
 	// OAuthProvider for MCPAuthTypePerUserHeaders clients.
 	if config.MCPHeadersProvider, err = mcp_headers.NewProvider(config.ConfigStore, config.LiveStore, logger); err != nil {

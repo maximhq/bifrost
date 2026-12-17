@@ -169,6 +169,28 @@ func TestRDBConfigStore_DeleteOrphanedSessions(t *testing.T) {
 	require.NotNil(t, gotActive)
 }
 
+func TestRDBConfigStore_DeleteOrphanedSessionsIsBounded(t *testing.T) {
+	store := setupRDBTestStore(t)
+	require.NoError(t, store.DB().AutoMigrate(&tables.SessionsTable{}))
+	ctx := context.Background()
+	const batchSize = 500
+	for i := 0; i < batchSize+1; i++ {
+		session := &tables.SessionsTable{
+			Token:     fmt.Sprintf("orphaned-session-batch-%d", i),
+			ExpiresAt: time.Now().Add(-31 * 24 * time.Hour),
+		}
+		require.NoError(t, store.CreateSession(ctx, session))
+	}
+
+	deleted, err := store.DeleteOrphanedSessions(ctx, 30*24*time.Hour)
+	require.NoError(t, err)
+	assert.EqualValues(t, batchSize, deleted)
+
+	var remaining int64
+	require.NoError(t, store.DB().Model(&tables.SessionsTable{}).Where("expires_at <= ?", time.Now().Add(-30*24*time.Hour)).Count(&remaining).Error)
+	assert.EqualValues(t, 1, remaining)
+}
+
 func TestRDBConfigStore_ComplexityAnalyzerConfigRoundTrip(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()

@@ -7720,8 +7720,15 @@ func (s *RDBConfigStore) DeleteOrphanedSessions(ctx context.Context, olderThan t
 		return 0, nil
 	}
 	cutoff := time.Now().Add(-olderThan)
-	result := s.DB().WithContext(ctx).
+	const batchSize = 500
+	eligibleSessions := s.DB().WithContext(ctx).
+		Model(&tables.SessionsTable{}).
+		Select("id").
 		Where("expires_at <= ?", cutoff).
+		Order("expires_at ASC, id ASC").
+		Limit(batchSize)
+	result := s.DB().WithContext(ctx).
+		Where("id IN (?)", eligibleSessions).
 		Delete(&tables.SessionsTable{})
 	return result.RowsAffected, result.Error
 }
