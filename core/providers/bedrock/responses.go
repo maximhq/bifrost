@@ -2659,7 +2659,11 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 						// Mirror the effort arm below: without an explicit display these
 						// models emit no visible thinking blocks, so a caller who asked
 						// for a reasoning budget would get a 200 carrying no reasoning.
-						if bifrostReq.Params.Reasoning.Summary != nil {
+						if display, native := anthropic.NativeThinkingDisplay(ctx); native {
+							if display != nil {
+								thinkingConfig["display"] = *display
+							}
+						} else if bifrostReq.Params.Reasoning.Summary != nil {
 							if *bifrostReq.Params.Reasoning.Summary == "none" {
 								thinkingConfig["display"] = "omitted"
 							} else {
@@ -2766,7 +2770,11 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 								"type": "adaptive",
 							}
 							// default to "summarized" for Opus 4.7+ where omitting is the provider default.
-							if bifrostReq.Params.Reasoning.Summary != nil {
+							if display, native := anthropic.NativeThinkingDisplay(ctx); native {
+								if display != nil {
+									thinkingConfig["display"] = *display
+								}
+							} else if bifrostReq.Params.Reasoning.Summary != nil {
 								if *bifrostReq.Params.Reasoning.Summary == "none" {
 									thinkingConfig["display"] = "omitted"
 								} else {

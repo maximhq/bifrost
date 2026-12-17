@@ -723,6 +723,7 @@ func anthropicNativeEffortFrom(ctx *schemas.BifrostContext) (anthropicNativeEffo
 // behaviour exactly -- which is what makes the preservation below narrow rather
 // than a general change to this provider.
 type anthropicNativeRequestSurface struct {
+	Display *string
 	// Thinking is set only for the closed preservable set; nil otherwise.
 	Thinking *AnthropicThinking
 	// BlockBinding is the caller's thinking.block_binding, kept for every thinking type.
@@ -812,6 +813,9 @@ func setAnthropicNativeRequestSurface(ctx *schemas.BifrostContext, req *Anthropi
 		surface.Thinking = &recorded
 	}
 	if req.Thinking != nil {
+		if req.Thinking.Display != nil {
+			surface.Display = schemas.Ptr(*req.Thinking.Display)
+		}
 		surface.BlockBinding = copyThinkingBlockBinding(req.Thinking.BlockBinding)
 	}
 	surface.MaxTokens = req.MaxTokens
@@ -920,6 +924,13 @@ func anthropicNativeRequestSurfaceFrom(ctx *schemas.BifrostContext) (anthropicNa
 	}
 	surface, ok := ctx.Value(anthropicNativeRequestSurfaceKey).(anthropicNativeRequestSurface)
 	return surface, ok
+}
+
+// NativeThinkingDisplay returns the caller's display and whether the request
+// originated as an Anthropic Messages request. The pointer is nil when omitted.
+func NativeThinkingDisplay(ctx *schemas.BifrostContext) (*string, bool) {
+	surface, ok := anthropicNativeRequestSurfaceFrom(ctx)
+	return surface.Display, ok
 }
 
 // NativeThinkingBlockBinding returns a copy of the caller's thinking.block_binding when the
@@ -5261,7 +5272,9 @@ func ToAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schema
 			}
 			// between_tools takes no display field.
 			if anthropicReq.Thinking != nil && anthropicReq.Thinking.Type != "disabled" && anthropicReq.Thinking.Type != "between_tools" {
-				if bifrostReq.Params.Reasoning != nil &&
+				if display, native := NativeThinkingDisplay(ctx); native {
+					anthropicReq.Thinking.Display = display
+				} else if bifrostReq.Params.Reasoning != nil &&
 					bifrostReq.Params.Reasoning.Summary != nil {
 					if *bifrostReq.Params.Reasoning.Summary == "none" {
 						anthropicReq.Thinking.Display = schemas.Ptr("omitted")

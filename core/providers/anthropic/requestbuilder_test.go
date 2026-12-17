@@ -2275,7 +2275,7 @@ func TestExplicitNeutralReasoningChangesWin(t *testing.T) {
 					p.Reasoning = &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("low")}
 				},
 			},
-			`thinking={"type":"adaptive","display":"summarized"} effort="low" temperature=- top_p=- top_k=-`,
+			`thinking={"type":"adaptive"} effort="low" temperature=- top_p=- top_k=-`,
 		},
 		{
 			// An effort ADDED downstream must survive. The restore clears an
@@ -2538,7 +2538,7 @@ func TestAdaptiveAndDisabledKeepUpstreamBehaviour(t *testing.T) {
 		{
 			"adaptive typed",
 			surfaceProbe{model: "claude-sonnet-5-5", thinking: &AnthropicThinking{Type: "adaptive"}},
-			`thinking={"type":"adaptive","display":"summarized"} effort="high" temperature=- top_p=- top_k=-`,
+			`thinking={"type":"adaptive"} effort="high" temperature=- top_p=- top_k=-`,
 		},
 		{
 			"adaptive raw",
@@ -2589,8 +2589,8 @@ const (
 	wAbsent    = `thinking=- effort=- temperature=- top_p=- top_k=-`
 	wEnabled   = `thinking={"type":"enabled","budget_tokens":4096} effort=- temperature=- top_p=- top_k=-`
 	wAdaptBare = `thinking={"type":"adaptive"} effort=- temperature=- top_p=- top_k=-`
-	wAdaptLow  = `thinking={"type":"adaptive","display":"summarized"} effort="low" temperature=- top_p=- top_k=-`
-	wAdaptHigh = `thinking={"type":"adaptive","display":"summarized"} effort="high" temperature=- top_p=- top_k=-`
+	wAdaptLow  = `thinking={"type":"adaptive"} effort="low" temperature=- top_p=- top_k=-`
+	wAdaptHigh = `thinking={"type":"adaptive"} effort="high" temperature=- top_p=- top_k=-`
 	wSampleAll = `thinking=- effort=- temperature=0.7 top_p=0.9 top_k=40`
 	wSampleTyp = `thinking=- effort=- temperature=0.7 top_p=- top_k=40`
 )
@@ -3063,7 +3063,7 @@ func TestSonnet55StockVersusPatchedSurface(t *testing.T) {
 			"adaptive typed",
 			surfaceProbe{model: "claude-sonnet-5-5", thinking: &AnthropicThinking{Type: "adaptive"}},
 			`thinking={"type":"adaptive","display":"summarized"} effort="high" temperature=- top_p=- top_k=-` + noBeta,
-			`thinking={"type":"adaptive","display":"summarized"} effort="high" temperature=- top_p=- top_k=-` + noBeta, false,
+			`thinking={"type":"adaptive"} effort="high" temperature=- top_p=- top_k=-` + noBeta, true,
 		},
 		{
 			// Sonnet 5.5 is always-on since PR #7665, so an explicit "disabled"
@@ -3085,7 +3085,7 @@ func TestSonnet55StockVersusPatchedSurface(t *testing.T) {
 			"neighbour model enabled+budget typed",
 			surfaceProbe{model: "claude-sonnet-5", thinking: enabledWithBudget()},
 			`thinking={"type":"adaptive","display":"summarized"} effort="low" temperature=- top_p=- top_k=-` + noBeta,
-			`thinking={"type":"adaptive","display":"summarized"} effort="low" temperature=- top_p=- top_k=-` + noBeta, false,
+			`thinking={"type":"adaptive"} effort="low" temperature=- top_p=- top_k=-` + noBeta, true,
 		},
 		{
 			"neighbour model between_tools typed",
@@ -3138,7 +3138,7 @@ func TestSonnet55StockVersusPatchedSurface(t *testing.T) {
 	// this family, because it is adaptive-only and upstream records the provider
 	// rejecting temperature/top_p/top_k for it. The raw sampling rows stay as
 	// controls showing the divergence this change deliberately leaves alone.
-	if want := 10; fixes != want {
+	if want := 12; fixes != want {
 		t.Errorf("table declares %d fixes, want %d", fixes, want)
 	}
 }

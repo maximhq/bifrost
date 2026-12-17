@@ -380000,6 +380000,61 @@
           }
         }
       ]
+    },
+    {
+      "name": "590. Anthropic native adaptive thinking display (#5185)",
+      "item": [
+        {
+          "name": "590.1 Claude Code native adaptive thinking omits visible reasoning",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Native adaptive thinking without display has no visible thinking text', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.content).to.be.an('array');",
+                  "  body.content.forEach(function (block) {",
+                  "    if (block.type === 'thinking') pm.expect(block.thinking || '').to.equal('');",
+                  "  });",
+                  "  pm.expect(body.content.some(function (block) { return block.type === 'text'; })).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.1.0 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-opus-4-7\",\"max_tokens\":2048,\"thinking\":{\"type\":\"adaptive\"},\"messages\":[{\"role\":\"user\",\"content\":\"What is 19 times 23? Answer briefly.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

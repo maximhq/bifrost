@@ -5163,3 +5163,33 @@ func reasoningFieldValue(t *testing.T, field reflect.StructField, variant int) r
 	t.Fatalf("cannot fill %s (%s): add it here, to copyResponsesReasoning and to neutralReasoningUnchanged", field.Name, field.Type)
 	return reflect.Value{}
 }
+
+func TestNativeClaudeCodeThinkingDisplay(t *testing.T) {
+	for _, display := range []string{"", "omitted", "summarized"} {
+		t.Run(display, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-cli/2.1.0 (external, cli)")
+			in := &AnthropicMessageRequest{Model: "claude-opus-4-7", MaxTokens: 4096, Thinking: &AnthropicThinking{Type: "adaptive"}}
+			if display != "" {
+				in.Thinking.Display = schemas.Ptr(display)
+			}
+			neutral := in.ToBifrostResponsesRequest(ctx)
+			if neutral.Params.Reasoning.Summary == nil {
+				t.Fatal("Claude Code summary was not derived")
+			}
+			out, err := ToAnthropicResponsesRequest(ctx, neutral)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out.Thinking == nil {
+				t.Fatal("missing thinking")
+			}
+			if display == "" && out.Thinking.Display != nil {
+				t.Fatalf("unexpected display: %s", *out.Thinking.Display)
+			}
+			if display != "" && (out.Thinking.Display == nil || *out.Thinking.Display != display) {
+				t.Fatalf("display = %v, want %s", out.Thinking.Display, display)
+			}
+		})
+	}
+}

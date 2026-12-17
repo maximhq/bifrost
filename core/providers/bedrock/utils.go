@@ -786,7 +786,7 @@ func convertChatParameters(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifr
 					// for a reasoning budget would get a 200 carrying no reasoning.
 					if bifrostReq.Params.Reasoning.Display != nil {
 						thinkingConfig["display"] = *bifrostReq.Params.Reasoning.Display
-					} else {
+					} else if _, native := anthropic.NativeThinkingDisplay(ctx); !native {
 						thinkingConfig["display"] = "summarized"
 					}
 					applyBedrockThinkingDisplayUpdates(bedrockReq, caps, thinkingConfig)
@@ -912,7 +912,7 @@ func convertChatParameters(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifr
 					}
 					if bifrostReq.Params.Reasoning.Display != nil {
 						thinkingConfig["display"] = *bifrostReq.Params.Reasoning.Display
-					} else if caps.AdaptiveOnlyThinking(anthropic.DefaultAdaptiveOnlyThinking(caps.Model())) {
+					} else if _, native := anthropic.NativeThinkingDisplay(ctx); !native && caps.AdaptiveOnlyThinking(anthropic.DefaultAdaptiveOnlyThinking(caps.Model())) {
 						thinkingConfig["display"] = "summarized"
 					}
 					applyBedrockThinkingDisplayUpdates(bedrockReq, caps, thinkingConfig)
