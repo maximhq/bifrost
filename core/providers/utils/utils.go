@@ -4903,6 +4903,37 @@ func SendStreamTruncatedError(
 	ProcessAndSendBifrostError(ctx, postHookRunner, truncatedErr, responseChan, logger, postHookSpanFinalizer)
 }
 
+// SendStreamChunkUndecodableError ends a stream whose upstream sent a chunk that
+// does not decode. Skipping the chunk and going on would hand the caller an
+// answer with a part missing (text, or a whole tool call) and a clean finish.
+// The usual cause is a body that ends mid-line, so the error has the same
+// retryable upstream-connection shape as SendStreamTruncatedError: when nothing
+// has been forwarded yet, the request can still be retried or fall back.
+func SendStreamChunkUndecodableError(
+	ctx *schemas.BifrostContext,
+	postHookRunner schemas.PostHookRunner,
+	responseChan chan *schemas.BifrostStreamChunk,
+	logger schemas.Logger,
+	postHookSpanFinalizer func(context.Context),
+	jsonBody []byte,
+	decodeErr error,
+) {
+	if logger != nil {
+		logger.Warn("Stream chunk could not be decoded; ending the stream: %v", decodeErr)
+	}
+
+	undecodableErr := NewBifrostUpstreamConnectionError(schemas.ErrProviderStreamChunkUndecodable, decodeErr)
+
+	if ShouldCaptureRawRequestOnError(ctx, false) && len(jsonBody) > 0 {
+		undecodableErr.ExtraFields.RawRequest = compactRawJSON(jsonBody)
+	}
+
+	// As for a truncated stream, the turn did not complete, so the usage it reported is not billed.
+	attachStoredRunFromContext(ctx, undecodableErr)
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	ProcessAndSendBifrostError(ctx, postHookRunner, undecodableErr, responseChan, logger, postHookSpanFinalizer)
+}
+
 // CreateBifrostTextCompletionChunkResponse creates a bifrost text completion chunk response.
 func CreateBifrostTextCompletionChunkResponse(
 	id string,

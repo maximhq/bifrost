@@ -380278,6 +380278,75 @@
           }
         }
       ]
+    },
+    {
+      "name": "593. OpenAI stream chunk that does not decode ends the stream with an error (stream undecodable chunk fixture) - #8418 / PR #11431",
+      "description": "Local fixture regression. Run tests/e2e/api/runners/stream-undecodable-chunk-fixture.mjs, start an isolated gateway with tests/e2e/api/provider_config/stream-undecodable-chunk.config.json (OpenAI base_url pointing at the fixture, max_retries=0), and set streamUndecodableChunkFixture=1 to enable these cases. The fixture streams a good chunk, then a data line cut mid-JSON, then more content and a normal finish. Before the fix Bifrost skipped the bad chunk and finished with HTTP 200 and the content after it, so the caller got an answer with a part missing and no sign of it. Now the stream ends with an error event at the bad chunk, and nothing after it is forwarded. One case per handler route: Chat Completions and Responses.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.variables.get('streamUndecodableChunkFixture') !== '1') {",
+              "  pm.execution.skipRequest();",
+              "}"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('the stream ends with an error at the chunk that does not decode - #8418', function () {",
+              "  var body = pm.response.text();",
+              "  pm.expect(pm.response.code, body).to.equal(200);",
+              "  pm.expect(pm.response.headers.get('Content-Type'), body).to.include('text/event-stream');",
+              "  pm.expect(body, 'the content before the bad chunk was not forwarded: ' + body).to.include('before-bad-chunk');",
+              "  pm.expect(body, 'the content after the bad chunk was forwarded: ' + body).not.to.include('after-bad-chunk');",
+              "  pm.expect(body, 'the stream did not end with the undecodable chunk error: ' + body).to.include('provider sent a stream chunk that could not be decoded');",
+              "});"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "OpenAI stream chunk that does not decode ends the stream - Chat Completions - openai/undecodable-chunk - #8418",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/undecodable-chunk\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"
+            },
+            "url": "{{baseUrl}}/v1/chat/completions"
+          }
+        },
+        {
+          "name": "OpenAI stream chunk that does not decode ends the stream - Responses - openai/undecodable-chunk - #8418",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/undecodable-chunk\",\"input\":\"hi\",\"stream\":true}"
+            },
+            "url": "{{baseUrl}}/v1/responses"
+          }
+        }
+      ]
     }
   ]
 }
