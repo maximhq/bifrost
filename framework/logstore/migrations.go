@@ -367,6 +367,7 @@ var logstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"logs_add_model_router_timestamp_index"}, run: migrationAddModelRouterTimestampIndex},
 	{IDs: []string{"add_trace_tables"}, run: migrationAddTraceTables},
 	{IDs: []string{"logs_add_trace_link_columns"}, run: migrationAddTraceLinkColumns},
+	{IDs: []string{"trace_spans_add_total_reported"}, run: migrationAddTraceSpanTotalReported},
 }
 
 // areThereAnyPendingMigrations returns true if there are any pending migrations to be applied.
@@ -6950,4 +6951,91 @@ func safeguardsColumnMigration(ctx context.Context, logger schemas.Logger) *migr
 			return dropColumnIfExists(tx, logger, &Log{}, "safeguards")
 		},
 	}
+}
+
+// migrationAddTraceSpanTotalReported adds trace_spans.total_reported, which tells a token total an
+// SDK sent from one derived from prompt plus completion, to a database that created trace_spans
+// before the column existed. A new column with a default, so it takes no long lock.
+func migrationAddTraceSpanTotalReported(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "trace_spans_add_total_reported"
+	logger.Info("[logstore] starting migration %s", migrationName)
+	defer logger.Info("[logstore] finished migration %s", migrationName)
+	opts := *migrator.DefaultOptions
+	opts.UseTransaction = true
+	m := migrator.New(db, &opts, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			return addColumnIfNotExists(tx, logger, &TraceSpan{}, "total_reported")
+		},
+		Rollback: func(tx *gorm.DB) error { return traceSpanTotalReportedRollback(ctx, tx, logger) },
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error while running db migration %s: %w", migrationName, err)
+	}
+	return nil
+}
+
+// traceSpanTotalReportedRollback drops trace_spans.total_reported unless a span records an explicit
+// total. Once a span's parts have expired the flag is the only record that its total was sent, and
+// a span read back without it would add its prompt and completion tokens to the total again.
+func traceSpanTotalReportedRollback(ctx context.Context, tx *gorm.DB, logger schemas.Logger) error {
+	tx = tx.WithContext(ctx)
+	if tx.Migrator().HasColumn(&TraceSpan{}, "total_reported") {
+		// The probe's own ACCESS SHARE lock lets a writer commit total_reported=true after it
+		// returns empty, and the drop would then lose that flag. Take the lock first and hold it
+		// through the drop; a populated trace_spans is an outage for the length of the probe, which
+		// is an existence check for that reason.
+		if tx.Dialector.Name() == "postgres" {
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			if err := tx.Exec("LOCK TABLE trace_spans IN ACCESS EXCLUSIVE MODE").Error; err != nil {
+				return fmt.Errorf("could not lock trace_spans before rolling back trace_spans_add_total_reported: %w", err)
+			}
+			// The lock wait is bounded above; this bounds the probe that runs under the lock, since
+			// the column has no index and an empty answer reads the whole table.
+			if err := tx.Exec("SET LOCAL statement_timeout = '30s'").Error; err != nil {
+				return fmt.Errorf("could not bound the total_reported check before rolling back trace_spans_add_total_reported: %w", err)
+			}
+		}
+		var present []struct{ One int }
+		if err := tx.Model(&TraceSpan{}).Select("1 AS one").Where("total_reported = ?", true).Limit(1).Find(&present).Error; err != nil {
+			return fmt.Errorf("could not check trace_spans.total_reported before rolling back trace_spans_add_total_reported: %w", err)
+		}
+		if len(present) > 0 {
+			return fmt.Errorf("trace_spans_add_total_reported is non-rollbackable: trace_spans.total_reported records which spans carry an explicit total, and dropping it would lose that; clear the column first if the rollback is genuinely intended")
+		}
+	}
+	if err := dropColumnIfExists(tx, logger, &TraceSpan{}, "total_reported"); err != nil {
+		return err
+	}
+	return restoreTraceSpanIndexes(tx)
+}
+
+// restoreTraceSpanIndexes recreates any index the model declares that trace_spans lost. On
+// SQLite, dropping a column rebuilds the table and leaves its standalone indexes behind, and a
+// later upgrade does not recreate them because the migration that made them stays recorded.
+// PostgreSQL and MySQL keep the indexes of the other columns, and a build there would run under
+// the table lock of the rollback transaction, so only SQLite repairs here.
+func restoreTraceSpanIndexes(tx *gorm.DB) error {
+	if tx.Dialector.Name() != "sqlite" {
+		return nil
+	}
+	stmt := &gorm.Statement{DB: tx}
+	if err := stmt.Parse(&TraceSpan{}); err != nil {
+		return err
+	}
+	for _, index := range stmt.Schema.ParseIndexes() {
+		if tx.Migrator().HasIndex(&TraceSpan{}, index.Name) {
+			continue
+		}
+		if err := tx.Migrator().CreateIndex(&TraceSpan{}, index.Name); err != nil {
+			return fmt.Errorf("could not recreate index %s on trace_spans: %w", index.Name, err)
+		}
+	}
+	return nil
 }

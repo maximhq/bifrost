@@ -658,6 +658,12 @@ Restart after changing storage configuration or credentials; identity tokens ref
 }
 ```
 
+#### Trace attachment objects
+
+When tracing is on, files that SDKs upload beside their spans (attachments and overflow bodies) are stored under `<prefix>/trace-uploads/<project>/<upload>/<attempt>`. Bifrost deletes the database row of an upload when its retention expires but does not delete the object. Add a lifecycle rule that expires the `<prefix>/trace-uploads/` prefix after your longest trace retention period, or the objects stay in the bucket.
+
+Each upload URL takes one file. With a PostgreSQL or SQLite logs store, the first upload to finish claims the URL and any other upload to the same URL is refused and the object it wrote is deleted. A ClickHouse logs store has no conditional update, so two uploads to the same URL that run at the same time can both succeed: the upload that finishes last is the one the span shows, and the other object stays in the bucket until the lifecycle rule above removes it. An upload that starts after another has finished is still refused. SDKs use each upload URL once, so this matters only when a client reuses one URL for two files.
+
 #### Object tags
 
 Every log object Bifrost uploads carries tags. On S3 they are object tags, so lifecycle rules, replication filters, IAM conditions and S3 Metadata Tables can select objects by them without listing keys. GCS stores the same pairs as object metadata and Azure as blob metadata. Neither service filters lifecycle rules on custom metadata, so there the pairs describe an object you already hold rather than select objects for a rule.

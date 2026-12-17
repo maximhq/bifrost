@@ -6461,3 +6461,236 @@ func TestHybrid_VideoPromptSummaryFromSerializedInput(t *testing.T) {
 		})
 	}
 }
+
+// TestHybridTraceUploadBytesGoToTheObjectStore pins upload bytes with an object store: the bytes
+// are stored as an object, the row keeps only the key, and a read fetches the object.
+func TestHybridTraceUploadBytesGoToTheObjectStore(t *testing.T) {
+	ctx := context.Background()
+	hybrid, inner, objects := newTestHybrid(t)
+	t.Cleanup(func() { _ = hybrid.Close(context.Background()) })
+	assert.True(t, hybrid.TraceUploadsAvailable())
+	require.NoError(t, hybrid.CreateTraceUpload(ctx, &TraceUpload{ID: "u1", ProjectID: "p1", Source: TraceSourceBraintrust}))
+	require.NoError(t, hybrid.SaveTraceUploadBytes(ctx, "u1", []byte("attachment")))
+
+	row, err := inner.FindTraceUpload(ctx, "u1")
+	require.NoError(t, err)
+	assert.Empty(t, row.Data, "the row holds no bytes")
+	require.NotEmpty(t, row.ObjectKey)
+	stored, err := objects.Get(ctx, row.ObjectKey)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("attachment"), stored)
+
+	upload, data, err := hybrid.ReadTraceUploadBytes(ctx, "u1")
+	require.NoError(t, err)
+	assert.Equal(t, []byte("attachment"), data)
+	assert.Equal(t, int64(10), upload.SizeBytes)
+}
+
+// TestHybridTraceUploadTakesOneFile pins the single-use upload URL with an object store: a second
+// file for the same upload is refused, the row keeps the first file's object and size, and the
+// refused file's object is removed.
+func TestHybridTraceUploadTakesOneFile(t *testing.T) {
+	ctx := context.Background()
+	hybrid, inner, objects := newTestHybrid(t)
+	t.Cleanup(func() { _ = hybrid.Close(context.Background()) })
+	require.NoError(t, hybrid.CreateTraceUpload(ctx, &TraceUpload{ID: "u1", ProjectID: "p1", Source: TraceSourceBraintrust}))
+	require.NoError(t, hybrid.SaveTraceUploadBytes(ctx, "u1", []byte("first")))
+	assert.ErrorIs(t, hybrid.SaveTraceUploadBytes(ctx, "u1", []byte("second file")), ErrTraceUploadClosed)
+
+	upload, data, err := hybrid.ReadTraceUploadBytes(ctx, "u1")
+	require.NoError(t, err)
+	assert.Equal(t, []byte("first"), data, "the first file stays")
+	assert.Equal(t, int64(len(data)), upload.SizeBytes, "the size is the stored object's")
+	row, err := inner.FindTraceUpload(ctx, "u1")
+	require.NoError(t, err)
+	listed, err := objects.ListByPrefix(ctx, "test/trace-uploads/")
+	require.NoError(t, err)
+	require.Len(t, listed, 1, "the refused file leaves no object")
+	assert.Equal(t, row.ObjectKey, listed[0].Key)
+}
+
+// barrierObjectStore holds every Put until both saves are waiting, so both are past their
+// pending-status check before either completes.
+type barrierObjectStore struct {
+	objectstore.ObjectStore
+	arrived chan struct{}
+	release chan struct{}
+}
+
+func (s *barrierObjectStore) Put(ctx context.Context, key string, data []byte, tags map[string]string) error {
+	s.arrived <- struct{}{}
+	<-s.release
+	return s.ObjectStore.Put(ctx, key, data, tags)
+}
+
+// TestHybridTraceUploadRacingFilesLeaveOneObject pins that two saves for one upload that both pass
+// the pending check settle on one winner: the other is refused with ErrTraceUploadClosed, and the
+// object it stored is removed, so the surviving object is the completed row's.
+func TestHybridTraceUploadRacingFilesLeaveOneObject(t *testing.T) {
+	ctx := context.Background()
+	mem := objectstore.NewInMemoryObjectStore()
+	inner, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "hybrid.db")}, hybridTestLogger{})
+	require.NoError(t, err)
+	barrier := &barrierObjectStore{ObjectStore: mem, arrived: make(chan struct{}, 2), release: make(chan struct{})}
+	hybrid := newHybridLogStore(inner, barrier, "test", hybridTestLogger{}, nil, nil)
+	t.Cleanup(func() { _ = hybrid.Close(context.Background()) })
+	require.NoError(t, hybrid.CreateTraceUpload(ctx, &TraceUpload{ID: "u1", ProjectID: "p1", Source: TraceSourceBraintrust}))
+
+	errs := make(chan error, 2)
+	for _, body := range []string{"first file", "second file!"} {
+		go func() { errs <- hybrid.SaveTraceUploadBytes(ctx, "u1", []byte(body)) }()
+	}
+	for range 2 {
+		select {
+		case <-barrier.arrived:
+		case <-time.After(5 * time.Second):
+			t.Fatal("both saves must pass the pending check before either completes")
+		}
+	}
+	close(barrier.release)
+	var refused, saved int
+	for range 2 {
+		switch err := <-errs; {
+		case err == nil:
+			saved++
+		case errors.Is(err, ErrTraceUploadClosed):
+			refused++
+		default:
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+	assert.Equal(t, 1, saved)
+	assert.Equal(t, 1, refused)
+
+	row, err := inner.FindTraceUpload(ctx, "u1")
+	require.NoError(t, err)
+	listed, err := mem.ListByPrefix(ctx, "test/trace-uploads/")
+	require.NoError(t, err)
+	require.Len(t, listed, 1, "the refused file leaves no object")
+	assert.Equal(t, row.ObjectKey, listed[0].Key)
+	stored, err := mem.Get(ctx, row.ObjectKey)
+	require.NoError(t, err)
+	assert.Equal(t, int64(len(stored)), row.SizeBytes, "the row describes the surviving object")
+}
+
+// rowDeletingObjectStore removes an upload's row right after its bytes are stored, as an expiry
+// that lands between the upload's lookup and its completion would.
+type rowDeletingObjectStore struct {
+	objectstore.ObjectStore
+	inner *RDBLogStore
+}
+
+func (s *rowDeletingObjectStore) Put(ctx context.Context, key string, data []byte, tags map[string]string) error {
+	if err := s.ObjectStore.Put(ctx, key, data, tags); err != nil {
+		return err
+	}
+	return s.inner.db.WithContext(ctx).Exec("DELETE FROM trace_uploads").Error
+}
+
+// TestHybridTraceUploadRemovesTheObjectOfAGoneRow pins that bytes stored for an upload whose row
+// expired before completion are removed, since no row will ever name them.
+func TestHybridTraceUploadRemovesTheObjectOfAGoneRow(t *testing.T) {
+	ctx := context.Background()
+	mem := objectstore.NewInMemoryObjectStore()
+	inner, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "hybrid.db")}, hybridTestLogger{})
+	require.NoError(t, err)
+	hybrid := newHybridLogStore(inner, &rowDeletingObjectStore{ObjectStore: mem, inner: inner}, "test", hybridTestLogger{}, nil, nil)
+	t.Cleanup(func() { _ = hybrid.Close(context.Background()) })
+	require.NoError(t, hybrid.CreateTraceUpload(ctx, &TraceUpload{ID: "u1", ProjectID: "p1", Source: TraceSourceBraintrust}))
+	assert.ErrorIs(t, hybrid.SaveTraceUploadBytes(ctx, "u1", []byte("orphan")), ErrNotFound)
+	listed, err := mem.ListByPrefix(ctx, "test/trace-uploads/")
+	require.NoError(t, err)
+	assert.Empty(t, listed, "no object outlives its row")
+}
+
+// failingCompletionStore fails the completion of an upload row; with commit set, the row is saved
+// first, as a connection lost after the commit would leave it.
+type failingCompletionStore struct {
+	LogStore
+	commit bool
+}
+
+func (s *failingCompletionStore) CompleteTraceUploadRow(ctx context.Context, upload *TraceUpload) error {
+	if s.commit {
+		if err := s.LogStore.CompleteTraceUploadRow(ctx, upload); err != nil {
+			return err
+		}
+	}
+	return errors.New("connection reset")
+}
+
+// TestHybridTraceUploadRemovesTheObjectOfAFailedCompletion pins that bytes whose completion failed
+// without committing are removed, and that a completion whose commit is ambiguous keeps the object
+// when the row turns out to name it.
+func TestHybridTraceUploadRemovesTheObjectOfAFailedCompletion(t *testing.T) {
+	for _, commit := range []bool{false, true} {
+		ctx := context.Background()
+		mem := objectstore.NewInMemoryObjectStore()
+		inner, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "hybrid.db")}, hybridTestLogger{})
+		require.NoError(t, err)
+		hybrid := newHybridLogStore(&failingCompletionStore{LogStore: inner, commit: commit}, mem, "test", hybridTestLogger{}, nil, nil)
+		t.Cleanup(func() { _ = hybrid.Close(context.Background()) })
+		require.NoError(t, hybrid.CreateTraceUpload(ctx, &TraceUpload{ID: "u1", ProjectID: "p1", Source: TraceSourceBraintrust}))
+		require.Error(t, hybrid.SaveTraceUploadBytes(ctx, "u1", []byte("bytes")))
+		listed, err := mem.ListByPrefix(ctx, "test/trace-uploads/")
+		require.NoError(t, err)
+		if commit {
+			assert.Len(t, listed, 1, "a committed row keeps the object it names")
+		} else {
+			assert.Empty(t, listed, "a failed completion leaves no object")
+		}
+	}
+}
+
+// expiredCompletionStore cancels the request's context as the completion fails, as an upload that
+// outlives its deadline does, and records the deadline of the reads that follow.
+type expiredCompletionStore struct {
+	LogStore
+	cancel    context.CancelFunc
+	deadlines []bool
+}
+
+func (s *expiredCompletionStore) CompleteTraceUploadRow(ctx context.Context, upload *TraceUpload) error {
+	s.cancel()
+	return ctx.Err()
+}
+
+func (s *expiredCompletionStore) FindTraceUpload(ctx context.Context, id string) (*TraceUpload, error) {
+	_, hasDeadline := ctx.Deadline()
+	s.deadlines = append(s.deadlines, hasDeadline)
+	return s.LogStore.FindTraceUpload(ctx, id)
+}
+
+// expiredContextObjectStore fails every Delete made with a finished context, as the object-store
+// clients do.
+type expiredContextObjectStore struct {
+	objectstore.ObjectStore
+}
+
+func (s *expiredContextObjectStore) Delete(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.ObjectStore.Delete(ctx, key)
+}
+
+// TestHybridTraceUploadCleanupOutlivesTheRequestContext pins that when the completion fails because
+// the request's context ended, the reconciliation read has a deadline of its own and the object is
+// still removed, since the delete cannot ride on the finished context.
+func TestHybridTraceUploadCleanupOutlivesTheRequestContext(t *testing.T) {
+	mem := objectstore.NewInMemoryObjectStore()
+	inner, err := newSqliteLogStore(context.Background(), &SQLiteConfig{Path: filepath.Join(t.TempDir(), "hybrid.db")}, hybridTestLogger{})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := &expiredCompletionStore{LogStore: inner, cancel: cancel}
+	hybrid := newHybridLogStore(store, &expiredContextObjectStore{ObjectStore: mem}, "test", hybridTestLogger{}, nil, nil)
+	t.Cleanup(func() { _ = hybrid.Close(context.Background()) })
+	require.NoError(t, hybrid.CreateTraceUpload(context.Background(), &TraceUpload{ID: "u1", ProjectID: "p1", Source: TraceSourceBraintrust}))
+	require.ErrorIs(t, hybrid.SaveTraceUploadBytes(ctx, "u1", []byte("bytes")), context.Canceled)
+	require.Len(t, store.deadlines, 2, "the lookup, then the reconciliation read")
+	assert.True(t, store.deadlines[1], "the reconciliation read must be bounded")
+	listed, err := mem.ListByPrefix(context.Background(), "test/trace-uploads/")
+	require.NoError(t, err)
+	assert.Empty(t, listed, "the object of an upload no row names is removed")
+}
