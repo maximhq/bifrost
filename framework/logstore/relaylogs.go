@@ -18,6 +18,7 @@ import (
 // endpoint's pricing formula, recorded here broken down.
 type RelayLog struct {
 	ID        string    `gorm:"primaryKey;type:varchar(255)" json:"id"`
+	IncNumber *int64    `gorm:"column:inc_number;default:(-);<-:create" json:"inc_number,omitempty"` // Insert-order number from the table's own sequence on PostgreSQL; NULL on rows from before the column existed
 	Timestamp time.Time `gorm:"index:idx_relay_logs_timestamp;not null" json:"timestamp"`
 	CreatedAt time.Time `gorm:"index:idx_relay_logs_created_at;not null;autoCreateTime:false;default:CURRENT_TIMESTAMP" json:"created_at"`
 
@@ -162,6 +163,9 @@ const (
 func (RelayLog) TableName() string { return "relay_logs" }
 
 func (l *RelayLog) BeforeCreate(_ *gorm.DB) error {
+	// The database assigns inc_number. A number left on the entry by an insert that rolled back would be
+	// written as is on a retry, below a usage cut that may have passed it, so it is never sent.
+	l.IncNumber = nil
 	if l.Timestamp.IsZero() {
 		l.Timestamp = time.Now().UTC()
 	}

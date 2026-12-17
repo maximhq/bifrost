@@ -274,6 +274,10 @@ func newPostgresLogStore(ctx context.Context, config *PostgresConfig, logger sch
 	storehooks.PoolOpened(storehooks.RoleLogs, db)
 	refreshInterval := resolveMatViewRefreshInterval(config.MatViewRefreshInterval, logger)
 	d := &RDBLogStore{db: db, logger: logger, matViewMaintenanceDisabled: refreshInterval <= 0}
+	// Set before the store is shared: refreshMatViewsOnce reads it from other goroutines without a lock.
+	if refreshInterval > 0 {
+		d.matViewRefreshTimeout = resolveMatViewRefreshTimeout(config.MatViewRefreshTimeout, refreshInterval, logger)
+	}
 	d.maintenanceCtx, d.maintenanceCancel = context.WithCancel(context.Background())
 	d.matViewLimits = matViewSessionLimits{
 		tempFileLimit:     resolveMatViewTempFileLimit(config.MatViewRefreshTempFileLimit, logger),
@@ -300,8 +304,7 @@ func newPostgresLogStore(ctx context.Context, config *PostgresConfig, logger sch
 			logger.Warn(fmt.Sprintf("logstore: matview creation failed: %s (dashboard queries will use raw tables)", err))
 			return
 		}
-		refreshTimeout := resolveMatViewRefreshTimeout(config.MatViewRefreshTimeout, refreshInterval, logger)
-		d.matViewRefreshTimeout = refreshTimeout
+		refreshTimeout := d.matViewRefreshTimeout
 
 		// The initial refresh gets the same budget as a periodic tick; on a large
 		// logs table it can be slow, and it must not hold the advisory lock forever.

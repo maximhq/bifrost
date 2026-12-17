@@ -11,6 +11,7 @@ import (
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/usageticket"
 
 	"gorm.io/gorm"
 )
@@ -395,7 +396,7 @@ type LogSafeguards struct {
 // This is the GORM model with appropriate tags
 type Log struct {
 	ID                      string    `gorm:"primaryKey;type:varchar(255)" json:"id"`
-	IncNumber               *int64    `gorm:"column:inc_number" json:"inc_number,omitempty"`
+	IncNumber               *int64    `gorm:"column:inc_number;default:(-);<-:create" json:"inc_number,omitempty"`
 	ParentRequestID         *string   `gorm:"type:varchar(255);index" json:"parent_request_id"`
 	Timestamp               time.Time `gorm:"index;index:idx_logs_ts_provider_status,priority:1;index:idx_logs_session_id_timestamp,priority:2;index:idx_logs_vk_ts,priority:2;index:idx_logs_user_ts,priority:2;index:idx_logs_team_ts,priority:2;not null;index:idx_logs_selected_key_ts,priority:2;index:idx_logs_routing_rule_ts,priority:2;index:idx_logs_customer_ts,priority:2;index:idx_logs_business_unit_ts,priority:2;index:idx_logs_project_ts,priority:2" json:"timestamp"`
 	Object                  string    `gorm:"type:varchar(255);index;not null;column:object_type" json:"object"` // text.completion, chat.completion, or embedding
@@ -533,6 +534,7 @@ type Log struct {
 	SessionTotalTokens int64   `gorm:"-" json:"session_total_tokens,omitempty"`
 
 	DeferredGuardrail       *schemas.DeferredGuardrailResult `gorm:"-" json:"-"` // Transient: pending output-monitor guardrail result; the writer holds the row until it completes
+	UsageClaim              *usageticket.Claim               `gorm:"-" json:"-"` // Transient: set while the row is parked; the logging plugin releases the usage sync's hold on the request when the row reaches the writer queue or is dropped unwritten
 	RealtimeInputCorrection *RealtimeInputCorrection         `gorm:"-" json:"-"` // Transient: merge one late transcript into the latest offloaded payload
 	ContentDropped          bool                             `gorm:"-" json:"-"` // Transient: with ContentHidden, content logging is off and not retained, so the hybrid store uploads nothing for this entry (content_hidden alone means retained in object storage)
 
@@ -621,6 +623,8 @@ type Log struct {
 	RoutingMetadataParsed       *schemas.BifrostRoutingMetadata         `gorm:"-" json:"routing_metadata,omitempty"`
 	ListModelsOutputParsed      []schemas.Model                         `gorm:"-" json:"list_models_output,omitempty"`
 	MetadataParsed              map[string]interface{}                  `gorm:"-" json:"metadata,omitempty"`
+	GovernanceSkipRequests      bool                                    `gorm:"-" json:"-"` // usage sync marker, stored in metadata but never shown (see metadataWithMarkers)
+	GovernanceSkipTokens        bool                                    `gorm:"-" json:"-"` // usage sync marker, stored in metadata but never shown (see metadataWithMarkers)
 	SafeguardsParsed            *LogSafeguards                          `gorm:"-" json:"safeguards,omitempty"`
 	VideoGenerationInputParsed  *schemas.VideoGenerationInput           `gorm:"-" json:"video_generation_input,omitempty"`
 	VideoEditInputParsed        *schemas.VideoEditInput                 `gorm:"-" json:"video_edit_input,omitempty"`
@@ -694,6 +698,9 @@ func (Log) TableName() string {
 
 // BeforeCreate GORM hook to set created_at and serialize JSON fields
 func (l *Log) BeforeCreate(tx *gorm.DB) error {
+	// The database assigns inc_number. A number left on the entry by an insert that rolled back would be
+	// written as is on a retry, below a usage cut that may have passed it, so it is never sent.
+	l.IncNumber = nil
 	if l.CreatedAt.IsZero() {
 		l.CreatedAt = time.Now().UTC()
 	}
@@ -1090,14 +1097,16 @@ func (l *Log) SerializeFields() error {
 		l.OverheadBreakdown = ""
 	}
 
-	if l.MetadataParsed != nil {
-		data, err := sonic.Marshal(l.MetadataParsed)
+	if l.MetadataParsed != nil || l.GovernanceSkipRequests || l.GovernanceSkipTokens {
+		data, err := sonic.Marshal(metadataWithMarkers(l.MetadataParsed, l.GovernanceSkipRequests, l.GovernanceSkipTokens))
 		if err != nil {
 			// Metadata is supplementary — null it out rather than aborting the log write.
 			l.Metadata = nil
 			l.MetadataParsed = nil
 		} else {
-			metadata := string(data)
+			// A NUL or lone surrogate escape in a caller's value would make PostgreSQL's JSON operators reject
+			// the whole column, and the usage read could no longer see the markers beside it.
+			metadata := sanitizeJSONForJSONB(string(data))
 			l.Metadata = &metadata
 		}
 	}
@@ -1467,6 +1476,8 @@ func (l *Log) DeserializeFields() error {
 		if err := sonic.Unmarshal([]byte(*l.Metadata), &l.MetadataParsed); err != nil {
 			l.MetadataParsed = nil
 		}
+		l.GovernanceSkipRequests = takeMetadataMarker(l.MetadataParsed, MetadataSkipRequests)
+		l.GovernanceSkipTokens = takeMetadataMarker(l.MetadataParsed, MetadataSkipTokens)
 	}
 
 	if l.Safeguards != nil && *l.Safeguards != "" {
@@ -1871,6 +1882,7 @@ type AgentLogOperationResult struct {
 // request and response bodies.
 type AgentLog struct {
 	ID        string    `gorm:"primaryKey;type:varchar(255)" json:"id"`
+	IncNumber *int64    `gorm:"column:inc_number;default:(-);<-:create" json:"inc_number,omitempty"` // Insert-order number from the table's own sequence on PostgreSQL; NULL on rows from before the column existed
 	Timestamp time.Time `gorm:"index:idx_agent_logs_timestamp;not null" json:"timestamp"`
 	CreatedAt time.Time `gorm:"index:idx_agent_logs_created_at;not null;autoCreateTime:false;default:CURRENT_TIMESTAMP" json:"created_at"`
 
@@ -1957,6 +1969,9 @@ type AgentLog struct {
 func (AgentLog) TableName() string { return "agent_logs" }
 
 func (l *AgentLog) BeforeCreate(_ *gorm.DB) error {
+	// The database assigns inc_number. A number left on the entry by an insert that rolled back would be
+	// written as is on a retry, below a usage cut that may have passed it, so it is never sent.
+	l.IncNumber = nil
 	if l.Timestamp.IsZero() {
 		l.Timestamp = time.Now().UTC()
 	}
@@ -2069,6 +2084,7 @@ type MCPToolLog struct {
 	RateLimitIDs      *string `gorm:"type:text" json:"-"` // JSON serialized []string
 
 	ID                 string    `gorm:"primaryKey;type:varchar(255)" json:"id"`
+	IncNumber          *int64    `gorm:"column:inc_number;default:(-);<-:create" json:"inc_number,omitempty"`                                       // Insert-order number from the table's own sequence on PostgreSQL; NULL on rows from before the column existed
 	RequestID          string    `gorm:"type:varchar(255);column:request_id;index:idx_mcp_logs_request_id" json:"request_id,omitempty"`             // The original request ID from context
 	LLMRequestID       *string   `gorm:"type:varchar(255);column:llm_request_id;index:idx_mcp_logs_llm_request_id" json:"llm_request_id,omitempty"` // Links to the LLM request that triggered this tool call
 	SessionID          *string   `gorm:"type:varchar(255);index:idx_mcp_logs_session_id,where:session_id IS NOT NULL" json:"session_id,omitempty"`
@@ -2141,6 +2157,9 @@ func (MCPToolLog) TableName() string {
 
 // BeforeCreate GORM hook to set created_at and serialize JSON fields
 func (l *MCPToolLog) BeforeCreate(tx *gorm.DB) error {
+	// The database assigns inc_number. A number left on the entry by an insert that rolled back would be
+	// written as is on a retry, below a usage cut that may have passed it, so it is never sent.
+	l.IncNumber = nil
 	if l.CreatedAt.IsZero() {
 		l.CreatedAt = time.Now().UTC()
 	}
