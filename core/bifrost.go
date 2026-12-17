@@ -7231,6 +7231,10 @@ var errAllKeysDead = errors.New("all configured keys returned permanent per-key 
 // errAllKeysFiltered is returned by a keyProvider closure when healthy (non-dead) keys exist but
 // the KeyPoolFilter hook suppressed all of them. Unlike errAllKeysDead this is a transient
 // condition (the filter/circuit breaker self-heals), so it surfaces as a 503 rather than a 502.
+// billingFailedKeysCtxKey holds, on the request context, the IDs of the keys that failed this
+// request with a retryable per-key billing error (#11287).
+type billingFailedKeysCtxKey struct{}
+
 var errAllKeysFiltered = errors.New("all eligible keys are temporarily suppressed by the key pool filter")
 
 // pickFromRotatingPool picks a key for one attempt of a request whose key can rotate: a weighted
@@ -7474,6 +7478,14 @@ func executeRequestWithRetries[T any](
 	// reasoning strip: subtracting them from extraAttempts gives the budget the loop
 	// would have had without any key walk.
 	permanentGrants := 0
+	// billingGrants counts the attempts granted to walk away from a key that failed with a
+	// retryable per-key billing error (#11287), once per key per request. billingKeyIDs holds those
+	// keys and, unlike usedKeyIDs, is never reset, so a grant cannot repeat when the pool starts a
+	// new round.
+	billingGrants := 0
+	billingKeyIDs := make(map[string]bool)
+	// The keyProvider of a session's key reads the set, to move off a key that failed this way.
+	ctx.SetValue(billingFailedKeysCtxKey{}, billingKeyIDs)
 	lastWasPerKeyFailure := false
 	// True iff the previous attempt failed with a *permanent* per-key error. Used to
 	// suppress backoff on the next attempt only when we genuinely rotated to a different
@@ -7647,6 +7659,14 @@ func executeRequestWithRetries[T any](
 						ErrorType: schemas.ErrorTypeBifrostInternal,
 					},
 				}
+			}
+			// An attempt granted to walk away from a billing-failed key exists only to reach
+			// another key. When the selection hands back a key that already failed that way,
+			// there is no such key, and retries against it stay bounded by max_retries: the
+			// last upstream error is the answer.
+			if billingGrants > 0 && attempts > config.NetworkConfig.MaxRetries+extraAttempts-billingGrants && billingKeyIDs[selectedKey.ID] {
+				ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, attempts-1)
+				break
 			}
 			currentKey = selectedKey
 			ctx.SetValue(schemas.BifrostContextKeySelectedKeyID, currentKey.ID)
@@ -8137,6 +8157,14 @@ func executeRequestWithRetries[T any](
 					usedKeyIDs = make(map[string]bool)
 				}
 				usedKeyIDs[currentKey.ID] = true
+				// A billing failure under a transient 5xx gets the walk to the next key even
+				// when max_retries is 0, as a permanent per-key failure does; the walk ends at
+				// the first selection that finds no key outside billingKeyIDs.
+				if isRetryableQuotaFailure(bifrostError, class) && !billingKeyIDs[currentKey.ID] {
+					billingKeyIDs[currentKey.ID] = true
+					extraAttempts++
+					billingGrants++
+				}
 			}
 		}
 		lastWasPerKeyFailure = isPerKeyFailure
@@ -8684,10 +8712,21 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 						provKey := provider.GetProviderKey()
 						mdl := model
 						keyProvider = func(usedKeyIDs, deadKeyIDs map[string]bool) (schemas.Key, error) {
-							if !deadKeyIDs[fixedKey.ID] {
-								return fixedKey, nil
+							if deadKeyIDs[fixedKey.ID] {
+								return bifrost.pickFromRotatingPool(req.Context, rest, provKey, mdl, usedKeyIDs, deadKeyIDs)
 							}
-							return bifrost.pickFromRotatingPool(req.Context, rest, provKey, mdl, usedKeyIDs, deadKeyIDs)
+							// A session's key that failed with a billing 5xx this request (#11287)
+							// moves to a key of the session's pool the request has not tried yet,
+							// when there is one; otherwise the key is retried. A rate limit keeps
+							// the bound key, as before.
+							if billing, _ := req.Context.Value(billingFailedKeysCtxKey{}).(map[string]bool); billing[fixedKey.ID] {
+								for _, k := range rest {
+									if !deadKeyIDs[k.ID] && !usedKeyIDs[k.ID] {
+										return bifrost.pickFromRotatingPool(req.Context, rest, provKey, mdl, usedKeyIDs, deadKeyIDs)
+									}
+								}
+							}
+							return fixedKey, nil
 						}
 					} else {
 						// Rotating pool: weighted selection with per-cycle exclusion.

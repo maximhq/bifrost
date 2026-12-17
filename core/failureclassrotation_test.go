@@ -1253,3 +1253,64 @@ func TestExecuteRequestWithRetries_SingleKeyBillingServiceErrorStillRetries(t *t
 		t.Errorf("class=%q, want quota", trail[0].FailureClass)
 	}
 }
+
+// With max_retries 0 a 503 billing_service_error still walks to the next key: the walk is
+// granted once per billing-failed key, as it is for a permanent per-key failure. A pool whose
+// every key answers it ends with the upstream error after one attempt on each key.
+func TestExecuteRequestWithRetries_BillingServiceError503WalksPoolWithZeroRetries(t *testing.T) {
+	billing := func() *schemas.BifrostError {
+		return providerError(503, "billing_service_error", "", "Billing service temporarily unavailable. Please retry later.")
+	}
+	t.Run("the second key serves", func(t *testing.T) {
+		ctx := rotationTestContext()
+		calls := map[string]int{}
+		handler := func(k schemas.Key) (string, *schemas.BifrostError) {
+			calls[k.ID]++
+			if k.ID == rotationKeyA.ID {
+				return "", billing()
+			}
+			return "ok", nil
+		}
+		// poolKeyProvider picks in order, so A is tried first and the walk has to reach B.
+		result, err := executeRequestWithRetries(ctx, createTestConfig(0, 0, 0), handler,
+			poolKeyProvider([]schemas.Key{rotationKeyA, rotationKeyB}),
+			schemas.ChatCompletionRequest, schemas.OpenAI, "gpt-4o", nil, NewDefaultLogger(schemas.LogLevelError))
+		if err != nil || result != "ok" {
+			t.Fatalf("result=%q err=%v calls=%v, want ok from the second key", result, err, calls)
+		}
+		if calls[rotationKeyA.ID] != 1 || calls[rotationKeyB.ID] != 1 {
+			t.Errorf("calls=%v, want one attempt on each key", calls)
+		}
+	})
+	t.Run("every key fails", func(t *testing.T) {
+		ctx := rotationTestContext()
+		calls := map[string]int{}
+		handler := func(k schemas.Key) (string, *schemas.BifrostError) {
+			calls[k.ID]++
+			return "", billing()
+		}
+		_, err := executeRequestWithRetries(ctx, createTestConfig(0, 0, 0), handler,
+			poolKeyProvider([]schemas.Key{rotationKeyA, rotationKeyB}),
+			schemas.ChatCompletionRequest, schemas.OpenAI, "gpt-4o", nil, NewDefaultLogger(schemas.LogLevelError))
+		if err == nil || err.StatusCode == nil || *err.StatusCode != 503 {
+			t.Fatalf("err=%+v, want the upstream 503", err)
+		}
+		if calls[rotationKeyA.ID] != 1 || calls[rotationKeyB.ID] != 1 {
+			t.Errorf("calls=%v, want one attempt on each key and no same-key retry past max_retries 0", calls)
+		}
+	})
+	t.Run("a single key is not retried past max_retries", func(t *testing.T) {
+		ctx := rotationTestContext()
+		calls := 0
+		handler := func(k schemas.Key) (string, *schemas.BifrostError) {
+			calls++
+			return "", billing()
+		}
+		_, err := executeRequestWithRetries(ctx, createTestConfig(0, 0, 0), handler,
+			poolKeyProvider([]schemas.Key{rotationKeyA}),
+			schemas.ChatCompletionRequest, schemas.OpenAI, "gpt-4o", nil, NewDefaultLogger(schemas.LogLevelError))
+		if err == nil || calls != 1 {
+			t.Fatalf("calls=%d err=%v, want one attempt and the upstream error", calls, err)
+		}
+	})
+}

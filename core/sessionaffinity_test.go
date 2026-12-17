@@ -2582,3 +2582,72 @@ func TestScenarioAffinityOffTurnsLeaveTheSession(t *testing.T) {
 	requireSessionState(t, kv, "off", SessionStateKindRoute, "", "m", "")
 	requireSessionState(t, kv, "off", SessionStateKindKey, provB, "m", "")
 }
+
+// A session's bound key that answers 503 billing_service_error moves to another key of the
+// session's pool, unlike a rate limit, which keeps the bound key; a caller pin, with no pool
+// behind it, retries the pinned key (#11287).
+func TestSessionKeyMovesOffABillingServiceError(t *testing.T) {
+	for _, hold := range []string{"caller pin", "session binding"} {
+		t.Run(hold, func(t *testing.T) {
+			var mu sync.Mutex
+			var used []string
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				used = append(used, r.Header.Get("Authorization"))
+				first := len(used) == 1
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				if first {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(`{"error":{"message":"Billing service temporarily unavailable. Please retry later.","type":"billing_service_error"}}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","created":1,"model":"gpt-4","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
+			}))
+			defer upstream.Close()
+
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(schemas.OpenAI, 5, 1000, upstream.URL)
+			account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 1
+			account.configs[schemas.OpenAI].NetworkConfig.RetryBackoffInitial = time.Millisecond
+			account.configs[schemas.OpenAI].NetworkConfig.RetryBackoffMax = time.Millisecond
+			account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{
+				{ID: "key-a", Name: "Key A", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1},
+				{ID: "key-b", Name: "Key B", Value: *schemas.NewSecretVar("sk-b"), Models: schemas.WhiteList{"*"}, Weight: 1},
+			})
+			client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewDefaultLogger(schemas.LogLevelError), SessionAffinity: storeAffinity(newMockKVStore())})
+			if err != nil {
+				t.Fatalf("Init: %v", err)
+			}
+			t.Cleanup(client.Shutdown)
+
+			ctx := sessionCtx("s")
+			route := schemas.Route{Provider: schemas.OpenAI, Model: "gpt-4"}
+			wantKey, wantUsed := "Key B", []string{"Bearer sk-a", "Bearer sk-b"}
+			if hold == "caller pin" {
+				ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, "key-a")
+				wantKey, wantUsed = "Key A", []string{"Bearer sk-a", "Bearer sk-a"}
+			} else {
+				bind := sessionCtx("s")
+				bind.SetValue(schemas.BifrostContextKeySelectedKeyID, "key-a")
+				client.observeSessionOutcome(bind, route, &route, false, false, nil)
+			}
+			resp, bifrostErr := client.ChatCompletionRequest(ctx, &schemas.BifrostChatRequest{
+				Provider: schemas.OpenAI,
+				Model:    "gpt-4",
+				Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+			})
+			if bifrostErr != nil {
+				t.Fatalf("the request should have served, got %v", bifrostErr.Error.Message)
+			}
+			if key := resp.ExtraFields.RoutingInfo.Key; key != wantKey {
+				t.Fatalf("served by %q, want %s", key, wantKey)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(used, wantUsed) {
+				t.Fatalf("upstream saw %v, want %v", used, wantUsed)
+			}
+		})
+	}
+}

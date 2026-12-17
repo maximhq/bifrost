@@ -91,3 +91,45 @@ test("every generated script parses", () => {
     assert.doesNotThrow(() => new Function(script.source), `${script.name} (${script.listen})`);
   }
 });
+
+test("a hits read with since: last judges only the attempts after the previous read", () => {
+  const folder = scenarios.find((f) => f.id === "billing-503-rotation");
+  assert.ok(folder, "the billing-503-rotation scenario is generated");
+  const script = (name) => {
+    const item = folder.item.find((i) => i.name.startsWith(name));
+    assert.ok(item, `an item named ${name}`);
+    return item.event.find((e) => e.listen === "test").script.exec.join("\n");
+  };
+  const baseline = script("read the fixture's counts before the first request");
+  const perRequest = script("chat request 1: k3 served once");
+  const runID = "r1";
+  const model = (kind, key) => `upstream-${kind}~billing-503-rotation-${key}-${runID}`;
+  const vars = new Map();
+  // Runs one read against the fixture's cumulative counts and reports its outcome.
+  const read = (source, hits) => {
+    const results = [];
+    let next = null;
+    const pm = {
+      response: { json: () => ({ data: [{ hits }] }) },
+      collectionVariables: { get: (k) => vars.get(k), set: (k, v) => vars.set(k, v) },
+      variables: { get: (k) => (k === "run_id" ? runID : undefined), replaceIn: (s) => s.replaceAll("{{run_id}}", runID) },
+      test: (name, fn) => { try { fn(); results.push(true); } catch { results.push(false); } },
+      execution: { setNextRequest: (n) => { next = n; } },
+    };
+    new Function("pm", source)(pm);
+    return { passed: results.every(Boolean), next };
+  };
+
+  // Counts left by earlier requests are the baseline, not this request's attempts.
+  assert.deepEqual(read(baseline, { [model("billing-503", "a-k1")]: 7 }), { passed: true, next: null });
+  // One request: k1 tried once, k2 never (an absent count is 0), k3 served once.
+  let r = read(perRequest, { [model("billing-503", "a-k1")]: 8, [model("ok", "a-k3")]: 1 });
+  assert.deepEqual(r, { passed: true, next: null }, "a valid request passes");
+  // The next read compares with the previous one, not with the baseline: k1 at 9 is one more attempt.
+  r = read(perRequest, { [model("billing-503", "a-k1")]: 9, [model("billing-503", "a-k2")]: 1, [model("ok", "a-k3")]: 2 });
+  assert.deepEqual(r, { passed: true, next: null }, "consecutive reads take differences");
+  // A request that tried k1 twice fails and goes to cleanup, though the totals stay small.
+  r = read(perRequest, { [model("billing-503", "a-k1")]: 11, [model("billing-503", "a-k2")]: 1, [model("ok", "a-k3")]: 3 });
+  assert.equal(r.passed, false, "one billing key tried twice in a request fails");
+  assert.match(r.next || "", /^cleanup/, "a failed read selects cleanup");
+});
