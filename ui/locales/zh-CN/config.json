@@ -913,6 +913,17 @@
 		"itemCount_other": "{{count}} 项"
 	},
 	"promptRepo": {
+		"structuredOutput": {
+			"label": "输出格式",
+			"text": "文本",
+			"json_object": "JSON 对象",
+			"json_schema": "JSON 架构",
+			"strict": "严格模式",
+			"invalidName": "请输入 1–64 个字符，仅限 A–Z、a–z、0–9、_ 或 -。",
+			"invalidJson": "请输入有效的 JSON。",
+			"invalidRoot": "架构的根必须是对象。",
+			"warning": "响应不是有效的 JSON。"
+		},
 		"loadFailed": "加载提示词仓库失败",
 		"noPromptSelected": "未选择提示词",
 		"selectOrCreate": "从侧边栏选择提示词，或",

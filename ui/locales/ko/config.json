@@ -913,6 +913,17 @@
 		"itemCount_other": "{{count}}개 항목"
 	},
 	"promptRepo": {
+		"structuredOutput": {
+			"label": "출력 형식",
+			"text": "텍스트",
+			"json_object": "JSON 객체",
+			"json_schema": "JSON 스키마",
+			"strict": "엄격 모드",
+			"invalidName": "A–Z, a–z, 0–9, _, - 중 1~64자를 사용하세요.",
+			"invalidJson": "유효한 JSON을 입력하세요.",
+			"invalidRoot": "스키마 루트는 객체여야 합니다.",
+			"warning": "응답이 유효한 JSON이 아닙니다."
+		},
 		"loadFailed": "프롬프트 저장소를 로드하지 못했어요.",
 		"noPromptSelected": "선택한 프롬프트가 없어요.",
 		"selectOrCreate": "사이드바에서 프롬프트를 선택하거나",

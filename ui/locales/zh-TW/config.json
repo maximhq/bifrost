@@ -913,6 +913,17 @@
 		"itemCount_other": "{{count}} 項"
 	},
 	"promptRepo": {
+		"structuredOutput": {
+			"label": "輸出格式",
+			"text": "文字",
+			"json_object": "JSON 物件",
+			"json_schema": "JSON 結構描述",
+			"strict": "嚴格模式",
+			"invalidName": "請輸入 1–64 個字元，僅限 A–Z、a–z、0–9、_ 或 -。",
+			"invalidJson": "請輸入有效的 JSON。",
+			"invalidRoot": "結構描述的根必須是物件。",
+			"warning": "回應不是有效的 JSON。"
+		},
 		"loadFailed": "載入提示詞倉庫失敗",
 		"noPromptSelected": "未選擇提示詞",
 		"selectOrCreate": "從側邊欄選擇提示詞，或",

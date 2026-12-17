@@ -7,7 +7,9 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ComponentPro
 import { useTranslation } from "react-i18next";
 import IncompleteNotice from "./incompleteNotice";
 import MessageRoleSwitcher from "./messageRoleSwitcher";
-import { isJson } from "@/lib/utils/validation";
+import { usePromptContext } from "../../context";
+import { outputType, prettyJson } from "../../utils/structuredOutput";
+import { SchemaMismatchNotice } from "./schemaMismatchNotice";
 import { CodeEditor } from "@/components/ui/codeEditor";
 
 const LazyMarkdown = lazy(() => import("@/components/ui/markdown").then((m) => ({ default: m.Markdown })));
@@ -49,15 +51,9 @@ export function AssistantMessageView({
 	const isEmpty = !content;
 	const usage = message.usage;
 	const jsonBufferRef = useRef<string | null>(null);
-	const contentIsJson = useMemo(() => !isEmpty && !isStreaming && isJson(content), [content, isEmpty, isStreaming]);
-	const formattedJson = useMemo(() => {
-		if (!contentIsJson) return "";
-		try {
-			return JSON.stringify(JSON.parse(content), null, 2);
-		} catch {
-			return content;
-		}
-	}, [content, contentIsJson]);
+	const { modelParams } = usePromptContext();
+	const format = outputType(modelParams);
+	const formattedJson = useMemo(() => (!isEmpty && !isStreaming ? prettyJson(content) : undefined), [content, isEmpty, isStreaming]);
 
 	const flushJsonBuffer = () => {
 		if (jsonBufferRef.current !== null) {
@@ -182,7 +178,7 @@ export function AssistantMessageView({
 					!message.incompleteReason && (
 						<div className="text-muted-foreground min-h-[20px] text-sm italic">{t("promptRepo.enterAssistantMessage")}</div>
 					)
-				) : contentIsJson ? (
+				) : formattedJson !== undefined ? (
 					<CodeEditor
 						wrap
 						code={formattedJson}
@@ -209,6 +205,7 @@ export function AssistantMessageView({
 							setEditMode(true);
 						}}
 					>
+						{!isStreaming && format === "json_schema" && <SchemaMismatchNotice />}
 						<Markdown content={content} isStreaming={isStreaming} className="text-muted-foreground" />
 					</div>
 				)}

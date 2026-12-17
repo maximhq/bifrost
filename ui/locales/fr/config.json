@@ -914,6 +914,17 @@
 		"itemCount_other": "{{count}} éléments"
 	},
 	"promptRepo": {
+		"structuredOutput": {
+			"label": "Format de sortie",
+			"text": "Texte",
+			"json_object": "Objet JSON",
+			"json_schema": "Schéma JSON",
+			"strict": "Strict",
+			"invalidName": "Utilisez 1 à 64 caractères parmi A–Z, a–z, 0–9, _ ou -.",
+			"invalidJson": "Saisissez du JSON valide.",
+			"invalidRoot": "La racine du schéma doit être un objet.",
+			"warning": "La réponse ne contient pas de JSON valide."
+		},
 		"loadFailed": "Échec du chargement du dépôt d’invites",
 		"noPromptSelected": "Aucune invite sélectionnée",
 		"selectOrCreate": "Sélectionnez une invite dans la barre latérale ou",

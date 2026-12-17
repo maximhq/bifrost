@@ -924,6 +924,17 @@
 		"itemCount_many": "{{count}} элементов"
 	},
 	"promptRepo": {
+		"structuredOutput": {
+			"label": "Формат вывода",
+			"text": "Текст",
+			"json_object": "Объект JSON",
+			"json_schema": "Схема JSON",
+			"strict": "Строгий режим",
+			"invalidName": "Используйте от 1 до 64 символов из набора A–Z, a–z, 0–9, _ или -.",
+			"invalidJson": "Введите корректный JSON.",
+			"invalidRoot": "Корневым элементом схемы должен быть объект.",
+			"warning": "Ответ не является корректным JSON."
+		},
 		"loadFailed": "Не удалось загрузить репозиторий промптов",
 		"noPromptSelected": "Промпт не выбран",
 		"selectOrCreate": "Выберите промпт на боковой панели или",
