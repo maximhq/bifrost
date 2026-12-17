@@ -869,6 +869,27 @@ func TestEvalsRunGenerationShipsWithTheRunTables(t *testing.T) {
 	assert.True(t, db.Migrator().HasColumn(&tables.TableEvalRun{}, "review_seq"))
 }
 
+// The registered tracing migration creates its tables, and running it again after its
+// record is gone does nothing harmful.
+func TestMigrationAddTracingTables(t *testing.T) {
+	registered := false
+	for _, step := range configstoreMigrationSteps {
+		if slices.Contains(step.IDs, "add_tracing_tables") {
+			registered = true
+		}
+	}
+	require.True(t, registered, "the tracing migration runs on startup")
+
+	ctx := context.Background()
+	db := setupRDBTestStore(t).DB()
+	require.NoError(t, migrationAddTracingTables(ctx, db, testMigrationLogger))
+	for _, table := range []any{&tables.TableTraceProject{}, &tables.TableTracingKey{}} {
+		assert.True(t, db.Migrator().HasTable(table))
+	}
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_tracing_tables").Error)
+	require.NoError(t, migrationAddTracingTables(ctx, db, testMigrationLogger), "a re-run over existing tables is a no-op")
+}
+
 func TestMigrationAddVKRotationCooldownColumns_CreatesIndex(t *testing.T) {
 	db := setupVKTestDBWithoutRotationColumns(t)
 	ctx := context.Background()
@@ -7987,4 +8008,92 @@ func TestEvalConfigStoreMigrationsRoutingRulesIsLast(t *testing.T) {
 	require.NotEmpty(t, configstoreMigrationSteps)
 	last := configstoreMigrationSteps[len(configstoreMigrationSteps)-1]
 	assert.Equal(t, []string{RoutingRulesMigrationName}, last.IDs)
+}
+
+// TestConfigStoreEvalsAndTracingMigrationsPostgres runs the full configstore migration
+// chain on an empty Postgres schema in the dedicated evalsqa_configstore database, and
+// exercises the evals column migrations and rollbacks on Postgres.
+func TestConfigStoreEvalsAndTracingMigrationsPostgres(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("full_migrations_on_empty_postgres", func(t *testing.T) {
+		store := trySetupEvalQAPostgresStore(t, "evalsqa_mig_fresh")
+		if store == nil {
+			t.Skip("Postgres not available")
+		}
+		db := store.DB()
+		require.NoError(t, triggerMigrations(ctx, db, testMigrationLogger))
+
+		mg := db.Migrator()
+		for _, model := range []any{
+			&tables.TableEvaluator{}, &tables.TableEvaluatorVersion{}, &tables.TableEvalExecution{},
+			&tables.TableEvalDataset{}, &tables.TableEvalDatasetColumn{}, &tables.TableEvalDatasetVersion{},
+			&tables.TableEvalDatasetRow{}, &tables.TableEvalDatasetSplit{}, &tables.TableEvalDatasetSplitRow{},
+			&tables.TableEvalDatasetFolder{}, &tables.TableEvalDatasetFile{},
+			&tables.TableEvalRun{}, &tables.TableEvalRunEntry{}, &tables.TableEvalRunResult{},
+			&tables.TableTraceProject{},
+		} {
+			assert.True(t, mg.HasTable(model), "table for %T must exist", model)
+		}
+		assert.True(t, mg.HasColumn(&tables.TableKey{}, "use_for_evals"))
+		assert.True(t, mg.HasColumn(&tables.TableKey{}, "eval_concurrency"))
+		assert.True(t, mg.HasColumn(&tables.TableEvalExecution{}, "claim_id"))
+		assert.True(t, mg.HasColumn(&tables.TableEvalExecution{}, "routed_at"))
+		assert.True(t, mg.HasColumn(&tables.TableEvaluatorVersion{}, "model_provider"))
+		assert.True(t, mg.HasColumn(&tables.TableEvalRun{}, "generation"))
+		assert.True(t, mg.HasColumn(&tables.TableEvalRun{}, "review_seq"))
+		assert.True(t, mg.HasColumn(&tables.TableEvalRunResult{}, "score_number"))
+
+		// Second run must be a no-op.
+		require.NoError(t, triggerMigrations(ctx, db, testMigrationLogger))
+	})
+
+	t.Run("evaluator_version_model_provider_migrate_and_rollback_postgres", func(t *testing.T) {
+		store := trySetupEvalQAPostgresStore(t, "evalsqa_mig_ev_mp")
+		if store == nil {
+			t.Skip("Postgres not available")
+		}
+		db := store.DB()
+		require.NoError(t, db.AutoMigrate(&legacyEvaluatorVersion{}))
+		require.NoError(t, db.Exec(
+			"INSERT INTO evals_evaluator_versions (id, evaluator_id, version, config_json, created_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)",
+			"v1", "ev-1", 1, `{"provider":"openai"}`).Error)
+		require.NoError(t, db.Exec(
+			"INSERT INTO evals_evaluator_versions (id, evaluator_id, version, config_json, created_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)",
+			"v2", "ev-1", 2, `{"embedding_provider":"cohere"}`).Error)
+
+		m := evaluatorVersionModelProviderMigration(ctx, testMigrationLogger)
+		require.NoError(t, m.Migrate(db))
+		assert.True(t, db.Migrator().HasColumn(&tables.TableEvaluatorVersion{}, "model_provider"))
+		assert.True(t, db.Migrator().HasIndex(&tables.TableEvaluatorVersion{}, "ModelProvider"))
+
+		var got []tables.TableEvaluatorVersion
+		require.NoError(t, db.Order("version ASC").Find(&got).Error)
+		require.Len(t, got, 2)
+		assert.Equal(t, "openai", got[0].ModelProvider)
+		assert.Equal(t, "cohere", got[1].ModelProvider)
+
+		require.NoError(t, m.Rollback(db))
+		assert.False(t, db.Migrator().HasColumn(&tables.TableEvaluatorVersion{}, "model_provider"))
+		assert.True(t, db.Migrator().HasIndex(&tables.TableEvaluatorVersion{}, "idx_evals_evaluator_version"))
+	})
+
+	t.Run("eval_execution_claim_columns_postgres", func(t *testing.T) {
+		store := trySetupEvalQAPostgresStore(t, "evalsqa_mig_exec_claim")
+		if store == nil {
+			t.Skip("Postgres not available")
+		}
+		db := store.DB()
+		require.NoError(t, db.AutoMigrate(&tables.TableEvalExecution{}))
+		mg := db.Migrator()
+		for _, col := range []string{"claim_id", "routed_at"} {
+			require.NoError(t, mg.DropColumn(&tables.TableEvalExecution{}, col))
+			require.False(t, mg.HasColumn(&tables.TableEvalExecution{}, col))
+		}
+		require.NoError(t, migrationAddEvalExecutionClaimColumns(ctx, db, testMigrationLogger))
+		for _, col := range []string{"claim_id", "routed_at"} {
+			assert.True(t, mg.HasColumn(&tables.TableEvalExecution{}, col), col)
+		}
+		require.NoError(t, migrationAddEvalExecutionClaimColumns(ctx, db, testMigrationLogger))
+	})
 }

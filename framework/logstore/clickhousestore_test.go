@@ -2708,3 +2708,445 @@ func TestClickHouseHybridReadsPeerStore(t *testing.T) {
 	assert.Equal(t, 0, euBucket.Len())
 	assert.Equal(t, 0, usBucket.Len())
 }
+
+// TestClickHouseTraceStore runs the trace store's write rules against ClickHouse, where an upsert is
+// a plain insert into a ReplacingMergeTree and a delete is a lightweight delete.
+func TestClickHouseTraceStore(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	for _, table := range []string{"trace_span_parts", "trace_spans", "trace_span_links", "traces", "trace_scores", "trace_comments", "trace_uploads", "trace_dirty_marks"} {
+		require.NoError(t, store.db.Exec("TRUNCATE TABLE "+table).Error)
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	end := now.Add(2 * time.Second)
+
+	part := &TraceSpanPart{ProjectID: "p1", TraceID: "t1", SpanID: "llm", Source: TraceSourceBraintrust, Payload: `{"a":1}`, ReceivedAt: now}
+	_, err := store.BatchCreateTraceSpanParts(ctx, []*TraceSpanPart{part})
+	require.NoError(t, err)
+	_, err = store.BatchCreateTraceSpanParts(ctx, []*TraceSpanPart{{ProjectID: "p1", TraceID: "t1", SpanID: "llm", Source: TraceSourceBraintrust, Payload: `{"a":1}`, ReceivedAt: now}})
+	require.NoError(t, err)
+	parts, err := store.ListTraceSpanParts(ctx, "p1", "t1", "llm")
+	require.NoError(t, err)
+	assert.Len(t, parts, 1, "a resent part replaces its stored copy")
+
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{
+		{ProjectID: "p1", TraceID: "t1", SpanID: "root", Source: TraceSourceBraintrust, Name: "first name", Kind: TraceSpanKindTask, StartTime: now},
+		{ProjectID: "p1", TraceID: "t1", SpanID: "llm", ParentSpanIDsParsed: []string{"root"}, Source: TraceSourceBraintrust, Name: "chat", Kind: TraceSpanKindLLM, StartTime: now, EndTime: &end, TotalTokens: 30, PromptTokens: 20, CompletionTokens: 10, Cost: new(0.002), MetadataParsed: map[string]any{"k": "v"}},
+	}))
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{{ProjectID: "p1", TraceID: "t1", SpanID: "root", Source: TraceSourceBraintrust, Name: "agent", Kind: TraceSpanKindTask, StartTime: now, EndTime: &end, TagsParsed: []string{"prod"}}}))
+	spans, err := store.ListTraceSpans(ctx, "p1", "t1")
+	require.NoError(t, err)
+	require.Len(t, spans, 2, "the refolded root replaced its first row")
+	found, err := store.FindTraceSpans(ctx, "p1", []TraceSpanKey{{TraceID: "t1", SpanID: "llm"}, {TraceID: "t1", SpanID: "absent"}})
+	require.NoError(t, err)
+	require.Len(t, found, 1)
+	assert.Equal(t, map[string]any{"k": "v"}, found[0].MetadataParsed)
+	assert.Equal(t, "root", found[0].ParentSpanID)
+
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{{ID: "sc1", ProjectID: "p1", TraceID: "t1", Name: "accuracy", Value: new(0.25), Source: TraceAuthorSDK}}))
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{{ID: "sc1", ProjectID: "p1", TraceID: "t1", Name: "accuracy", Value: new(0.75), Source: TraceAuthorSDK}}))
+	trace, err := store.RecomputeTraceRollup(ctx, "p1", "t1")
+	require.NoError(t, err)
+	assert.Equal(t, "agent", trace.Name)
+	assert.False(t, trace.InProgress)
+	stored, err := store.FindTrace(ctx, "p1", "t1")
+	require.NoError(t, err)
+	assert.Equal(t, 30, stored.TotalTokens)
+	assert.Equal(t, map[string]float64{"accuracy": 0.75}, stored.ScoresParsed)
+	assert.Equal(t, []string{"prod"}, stored.TagsParsed)
+	_, err = store.FindTrace(ctx, "p1", "absent")
+	assert.ErrorIs(t, err, ErrNotFound)
+
+	keys := []TraceKey{{ProjectID: "p1", TraceID: "t1"}, {ProjectID: "p1", TraceID: "t2"}}
+	require.NoError(t, store.MarkTracesDirty(ctx, keys))
+	dirty, err := store.ListDirtyTraces(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, dirty, 2)
+	stale := dirty[0]
+	stale.MarkedAt = stale.MarkedAt.Add(-time.Minute)
+	require.NoError(t, store.ClearTraceDirty(ctx, stale))
+	require.NoError(t, store.ClearTraceDirty(ctx, dirty[1]))
+	remaining, err := store.ListDirtyTraces(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, remaining, 1, "only the clear that named the stored mark took effect")
+	assert.Equal(t, dirty[0].TraceKey, remaining[0].TraceKey)
+
+	link := &TraceSpanLink{ProjectID: "p1", TraceID: "t1", SpanID: "llm", LogKind: TraceLinkedLogKindLLM, LogID: "log-1", Method: "header"}
+	require.NoError(t, store.CreateTraceSpanLinks(ctx, []*TraceSpanLink{link}))
+	require.NoError(t, store.CreateTraceSpanLinks(ctx, []*TraceSpanLink{{ProjectID: "p1", TraceID: "t1", SpanID: "llm", LogKind: TraceLinkedLogKindLLM, LogID: "log-1", Method: "header"}}))
+	links, err := store.FindTraceSpanLinksByLog(ctx, TraceLinkedLogKindLLM, []string{"log-1"})
+	require.NoError(t, err)
+	assert.Len(t, links, 1)
+
+	require.NoError(t, store.CreateTraceComment(ctx, &TraceComment{ID: "c1", ProjectID: "p1", TraceID: "t1", Text: "note", Source: TraceAuthorHuman}))
+	require.NoError(t, store.CreateTraceUpload(ctx, &TraceUpload{ID: "u1", ProjectID: "p1", Source: TraceSourceBraintrust}))
+	require.NoError(t, store.CompleteTraceUpload(ctx, "u1", TraceUploadStatusDone, "traces/u1", nil))
+	upload, err := store.FindTraceUpload(ctx, "u1")
+	require.NoError(t, err)
+	assert.Equal(t, TraceUploadStatusDone, upload.Status)
+	assert.Equal(t, "traces/u1", upload.ObjectKey)
+
+	require.NoError(t, store.DeleteTraceScore(ctx, "p1", "sc1"))
+	scores, err := store.ListTraceScores(ctx, "p1", "t1")
+	require.NoError(t, err)
+	assert.Empty(t, scores)
+
+	require.NoError(t, store.DeleteTraces(ctx, []TraceKey{{ProjectID: "p1", TraceID: "t1"}}))
+	_, err = store.FindTrace(ctx, "p1", "t1")
+	assert.ErrorIs(t, err, ErrNotFound)
+	spans, err = store.ListTraceSpans(ctx, "p1", "t1")
+	require.NoError(t, err)
+	assert.Empty(t, spans)
+
+	// A row past its own expires_at is removed by the table TTL, not by the cleaner.
+	past := now.Add(-time.Hour)
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{
+		{ProjectID: "p1", TraceID: "ttl", SpanID: "old", Source: TraceSourceOTel, StartTime: now, ExpiresAt: &past},
+		{ProjectID: "p1", TraceID: "ttl", SpanID: "kept", Source: TraceSourceOTel, StartTime: now},
+	}))
+	deleted, err := store.DeleteExpiredTraceRowsBatch(ctx, now, 100)
+	require.NoError(t, err)
+	assert.Zero(t, deleted)
+	require.NoError(t, store.db.Exec("OPTIMIZE TABLE trace_spans FINAL").Error)
+	spans, err = store.ListTraceSpans(ctx, "p1", "ttl")
+	require.NoError(t, err)
+	require.Len(t, spans, 1)
+	assert.Equal(t, "kept", spans[0].SpanID)
+}
+
+// TestClickHouseAnnotationsKeepTheExpiryTheyAreWrittenWith runs the annotation expiry rule on
+// ClickHouse, where a rewrite of a row is a second version the TTL and FINAL choose between.
+func TestClickHouseAnnotationsKeepTheExpiryTheyAreWrittenWith(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	assertAnnotationsKeepTheExpiryTheyAreWrittenWith(t, store.RDBLogStore)
+}
+
+// TestClickHouseSupersededClearRequeuesTheTrace runs the superseded-clear requeue on ClickHouse.
+func TestClickHouseSupersededClearRequeuesTheTrace(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	assertSupersededClearRequeuesTheTrace(t, store.RDBLogStore)
+}
+
+// TestClickHouseMarkFromASlowerClockSurvivesTheClearOfAnEarlierMark pins that dirty marks written
+// by nodes whose clocks disagree are ordered by the order they were written in: a mark written
+// after the worker listed the trace stays queued through the worker's clear, even when the node
+// that wrote it runs an hour behind the node that wrote the listed mark.
+func TestClickHouseMarkFromASlowerClockSurvivesTheClearOfAnEarlierMark(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	key := TraceKey{ProjectID: "p1", TraceID: fmt.Sprintf("skew-%d", time.Now().UnixNano())}
+	t.Cleanup(func() { traceMarkClock = time.Now })
+	listed := func() DirtyTrace {
+		marks, err := store.ListDirtyTraces(ctx, 1000)
+		require.NoError(t, err)
+		for _, mark := range marks {
+			if mark.TraceKey == key {
+				return mark
+			}
+		}
+		return DirtyTrace{}
+	}
+	traceMarkClock = func() time.Time { return time.Now().Add(time.Hour) } // a node an hour ahead
+	require.NoError(t, store.MarkTracesDirty(ctx, []TraceKey{key}))
+	first := listed()
+	require.Equal(t, key, first.TraceKey, "the trace is queued")
+	time.Sleep(2 * time.Millisecond)
+	traceMarkClock = time.Now // a node on time stores a span of the trace after the worker's read
+	require.NoError(t, store.MarkTracesDirty(ctx, []TraceKey{key}))
+	require.NoError(t, store.ClearTraceDirty(ctx, first))
+	assert.Equal(t, key, listed().TraceKey, "the mark written after the listing keeps the trace queued")
+}
+
+// TestClickHouseRecomputeRemovesAnOrphanRollup runs the orphan rollup repair on ClickHouse.
+func TestClickHouseRecomputeRemovesAnOrphanRollup(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	assertRecomputeRemovesAnOrphanRollup(t, store.RDBLogStore)
+}
+
+// TestClickHouseRepeatedSpanLinkIsANoOp pins that a link written again for the same gateway row
+// keeps the first link, as the SQL stores do, instead of replacing its method.
+func TestClickHouseRepeatedSpanLinkIsANoOp(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	traceID := fmt.Sprintf("repeat-link-%d", time.Now().UnixNano())
+	link := func(method string) *TraceSpanLink {
+		return &TraceSpanLink{ProjectID: "p1", TraceID: traceID, SpanID: "s1", LogKind: TraceLinkedLogKindLLM, LogID: "log-1", Method: method}
+	}
+	require.NoError(t, store.CreateTraceSpanLinks(ctx, []*TraceSpanLink{link("header")}))
+	require.NoError(t, store.CreateTraceSpanLinks(ctx, []*TraceSpanLink{link("fingerprint")}))
+	links, err := store.ListTraceSpanLinks(ctx, "p1", traceID)
+	require.NoError(t, err)
+	require.Len(t, links, 1)
+	assert.Equal(t, "header", links[0].Method, "the first link stays")
+}
+
+// TestClickHouseRepeatedTraceCommentKeepsTheFirst pins that a comment created again under the
+// same project and id keeps the first row, as the SQL stores do, while distinct ids and the same
+// id in another project stay separate rows.
+func TestClickHouseRepeatedTraceCommentKeepsTheFirst(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	traceID := fmt.Sprintf("repeat-comment-%d", time.Now().UnixNano())
+	comment := func(project, id, text string) *TraceComment {
+		return &TraceComment{ID: id, ProjectID: project, TraceID: traceID, Text: text, Source: TraceAuthorHuman}
+	}
+	// The ids carry the trace's, so a second run against the same database creates new comments.
+	c1, c2 := traceID+"-c1", traceID+"-c2"
+	require.NoError(t, store.CreateTraceComment(ctx, comment("p1", c1, "first")))
+	require.NoError(t, store.CreateTraceComment(ctx, comment("p1", c1, "second")))
+	require.NoError(t, store.CreateTraceComment(ctx, comment("p1", c2, "other id")))
+	require.NoError(t, store.CreateTraceComment(ctx, comment("p2", c1, "other project")))
+
+	byProject := func(project string) map[string]string {
+		comments, err := store.ListTraceComments(ctx, project, traceID)
+		require.NoError(t, err)
+		texts := map[string]string{}
+		for _, c := range comments {
+			texts[c.ID] = c.Text
+		}
+		return texts
+	}
+	assert.Equal(t, map[string]string{c1: "first", c2: "other id"}, byProject("p1"), "the first create of an id stays")
+	assert.Equal(t, map[string]string{c1: "other project"}, byProject("p2"))
+}
+
+// A score's version is the ClickHouse insert time, so the latest insert of an id wins whatever
+// the writing nodes' clocks say.
+func TestClickHouseTraceScoreRewriteWinsOverAFutureUpdatedAt(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.db.Exec("TRUNCATE TABLE trace_scores").Error)
+	now := time.Now().UTC()
+	// A node an hour ahead wrote the first version.
+	require.NoError(t, store.db.Create(&TraceScore{ID: "sc", ProjectID: "p1", TraceID: "t1", Name: "accuracy", Value: new(0.25), Source: TraceAuthorSDK, CreatedAt: now, UpdatedAt: now.Add(time.Hour)}).Error)
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{{ID: "sc", ProjectID: "p1", TraceID: "t1", Name: "accuracy", Value: new(0.75), Source: TraceAuthorSDK}}))
+	scores, err := store.ListTraceScores(ctx, "p1", "t1")
+	require.NoError(t, err)
+	require.Len(t, scores, 1)
+	require.NotNil(t, scores[0].Value)
+	assert.InDelta(t, 0.75, *scores[0].Value, 1e-9, "the rewrite is the latest insert")
+}
+
+// A score moved to another trace leaves its older version stored under the first one. Deleting
+// the trace it moved to removes every version of the ids it owns, so the older one does not show
+// again.
+func TestClickHouseDeleteTracesRemovesTheOlderVersionOfAMovedScore(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.db.Exec("TRUNCATE TABLE trace_scores").Error)
+	score := func(id, traceID string) *TraceScore {
+		return &TraceScore{ID: id, ProjectID: "p1", TraceID: traceID, Name: "accuracy", Value: new(0.5), Source: TraceAuthorSDK}
+	}
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{score("moved", "trace-a")}))
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{score("moved", "trace-b"), score("unmoved", "trace-b")}))
+	require.NoError(t, store.DeleteTraces(ctx, []TraceKey{{ProjectID: "p1", TraceID: "trace-b"}}))
+	require.NoError(t, store.db.Exec("OPTIMIZE TABLE trace_scores FINAL").Error)
+	for _, traceID := range []string{"trace-a", "trace-b"} {
+		scores, err := store.ListTraceScores(ctx, "p1", traceID)
+		require.NoError(t, err)
+		assert.Empty(t, scores, "no score is left on %s", traceID)
+	}
+}
+
+// TestClickHouseMarkTracesPastNextExpiryPages runs the paged next-expiry sweep on ClickHouse.
+func TestClickHouseMarkTracesPastNextExpiryPages(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	assertPastNextExpiryMarksPage(t, store.RDBLogStore)
+}
+
+// TestClickHouseOverdueCutoffKeepsItsMilliseconds pins that the overdue sweep compares next_expiry
+// with the cutoff to the millisecond: a rollup due earlier in the cutoff's second is queued, and
+// one due exactly at the cutoff is not.
+func TestClickHouseOverdueCutoffKeepsItsMilliseconds(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.db.Exec("TRUNCATE TABLE trace_dirty_marks").Error)
+	base := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	prefix := fmt.Sprintf("cutoff-%d-", time.Now().UnixNano())
+	for _, row := range []struct {
+		id string
+		at time.Duration
+	}{{"due-early", 100 * time.Millisecond}, {"due-equal", 900 * time.Millisecond}} {
+		require.NoError(t, store.db.Create(&Trace{ProjectID: "p1", TraceID: prefix + row.id, StartTime: base, NextExpiry: new(base.Add(row.at))}).Error)
+	}
+	require.NoError(t, store.MarkOverdueTraces(ctx, base.Add(900*time.Millisecond), 100))
+	marks, err := store.ListDirtyTraces(ctx, 1000)
+	require.NoError(t, err)
+	queued := map[string]bool{}
+	for _, mark := range marks {
+		queued[strings.TrimPrefix(mark.TraceID, prefix)] = true
+	}
+	assert.True(t, queued["due-early"], "a rollup due earlier in the cutoff's second is queued")
+	assert.False(t, queued["due-equal"], "a rollup due at the cutoff is not overdue yet")
+}
+
+// ClickHouse keeps the row with the highest version of each key. Two trace tables need a
+// version other than "the latest insert": a resent span part must not replace the first
+// copy and its receive time, and a clean mark must not replace a newer dirty mark.
+func TestClickHouseTraceRowVersions(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	for _, table := range []string{"trace_span_parts", "trace_dirty_marks"} {
+		require.NoError(t, store.db.Exec("TRUNCATE TABLE "+table).Error)
+	}
+	t1 := time.Now().UTC().Truncate(time.Millisecond)
+	t2, t3 := t1.Add(time.Second), t1.Add(2*time.Second)
+
+	t.Run("a resent part keeps its first receive time", func(t *testing.T) {
+		m1 := func(at time.Time) *TraceSpanPart {
+			return &TraceSpanPart{ProjectID: "p1", TraceID: "versions", SpanID: "s", Source: TraceSourceBraintrust, Payload: `{"m":1}`, IsMerge: true, ReceivedAt: at}
+		}
+		m2 := &TraceSpanPart{ProjectID: "p1", TraceID: "versions", SpanID: "s", Source: TraceSourceBraintrust, Payload: `{"m":2}`, IsMerge: true, ReceivedAt: t2}
+		for _, part := range []*TraceSpanPart{m1(t1), m2, m1(t3)} {
+			_, err := store.BatchCreateTraceSpanParts(ctx, []*TraceSpanPart{part})
+			require.NoError(t, err)
+		}
+		parts, err := store.ListTraceSpanParts(ctx, "p1", "versions", "s")
+		require.NoError(t, err)
+		require.Len(t, parts, 2)
+		assert.Equal(t, []string{`{"m":1}`, `{"m":2}`}, []string{parts[0].Payload, parts[1].Payload}, "one copy of each part, in receive order")
+		assert.True(t, parts[0].ReceivedAt.Equal(t1), "the first copy wins: received %s, want %s", parts[0].ReceivedAt, t1)
+	})
+
+	t.Run("a part repeated in one insert keeps its first receive time", func(t *testing.T) {
+		part := func(at time.Time) *TraceSpanPart {
+			return &TraceSpanPart{ProjectID: "p1", TraceID: "same-insert", SpanID: "s", Source: TraceSourceBraintrust, Payload: `{"m":1}`, IsMerge: true, ReceivedAt: at}
+		}
+		_, err := store.BatchCreateTraceSpanParts(ctx, []*TraceSpanPart{part(t1), part(t3)})
+		require.NoError(t, err)
+		parts, err := store.ListTraceSpanParts(ctx, "p1", "same-insert", "s")
+		require.NoError(t, err)
+		require.Len(t, parts, 1)
+		assert.True(t, parts[0].ReceivedAt.Equal(t1), "the first copy in the insert wins: received %s, want %s", parts[0].ReceivedAt, t1)
+	})
+
+	t.Run("parts received in one millisecond keep receive order", func(t *testing.T) {
+		base := time.Now().UTC().Truncate(time.Millisecond)
+		first := &TraceSpanPart{ID: "z", ProjectID: "p1", TraceID: "same-ms-parts", SpanID: "s", Source: TraceSourceBraintrust, Payload: `{"m":1}`, IsMerge: true, ReceivedAt: base.Add(100 * time.Microsecond)}
+		second := &TraceSpanPart{ID: "a", ProjectID: "p1", TraceID: "same-ms-parts", SpanID: "s", Source: TraceSourceBraintrust, Payload: `{"m":2}`, IsMerge: true, ReceivedAt: base.Add(900 * time.Microsecond)}
+		for _, part := range []*TraceSpanPart{first, second} {
+			_, err := store.BatchCreateTraceSpanParts(ctx, []*TraceSpanPart{part})
+			require.NoError(t, err)
+		}
+		parts, err := store.ListTraceSpanParts(ctx, "p1", "same-ms-parts", "s")
+		require.NoError(t, err)
+		require.Len(t, parts, 2)
+		assert.Equal(t, []string{`{"m":1}`, `{"m":2}`}, []string{parts[0].Payload, parts[1].Payload}, "receive order, not id order")
+	})
+
+	t.Run("a clean mark does not replace a dirty mark from the same millisecond", func(t *testing.T) {
+		base := time.Now().UTC().Truncate(time.Millisecond)
+		require.NoError(t, store.db.Create(&TraceDirtyMark{ProjectID: "p1", TraceID: "same-ms", Dirty: true, MarkedAt: base.Add(100 * time.Microsecond)}).Error)
+		listed, err := store.ListDirtyTraces(ctx, 100)
+		require.NoError(t, err)
+		var mark DirtyTrace
+		for _, d := range listed {
+			if d.TraceID == "same-ms" {
+				mark = d
+			}
+		}
+		require.Equal(t, "same-ms", mark.TraceID)
+		require.NoError(t, store.db.Create(&TraceDirtyMark{ProjectID: "p1", TraceID: "same-ms", Dirty: true, MarkedAt: base.Add(900 * time.Microsecond)}).Error)
+		require.NoError(t, store.ClearTraceDirty(ctx, mark))
+		again, err := store.ListDirtyTraces(ctx, 100)
+		require.NoError(t, err)
+		found := false
+		for _, d := range again {
+			found = found || d.TraceID == "same-ms"
+		}
+		assert.True(t, found, "the later mark in the same millisecond survives the clear")
+	})
+
+	t.Run("a span past its expiry is not counted before the TTL removes it", func(t *testing.T) {
+		// TTL merges are stopped so the expired span is still stored when the recompute reads it.
+		require.NoError(t, store.db.Exec("SYSTEM STOP TTL MERGES trace_spans").Error)
+		t.Cleanup(func() { _ = store.db.Exec("SYSTEM START TTL MERGES trace_spans").Error })
+		past := time.Now().UTC().Add(-time.Second)
+		start := time.Now().UTC().Add(-time.Minute)
+		require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{
+			{ProjectID: "p1", TraceID: "overdue", SpanID: "gone", Source: TraceSourceOTel, Kind: TraceSpanKindLLM, StartTime: start, TotalTokens: 100, ExpiresAt: &past},
+			{ProjectID: "p1", TraceID: "overdue", SpanID: "kept", Source: TraceSourceOTel, Kind: TraceSpanKindLLM, StartTime: start, TotalTokens: 50},
+		}))
+		stored, err := store.ListTraceSpans(ctx, "p1", "overdue")
+		require.NoError(t, err)
+		require.Len(t, stored, 2, "the expired span reaches the recompute")
+		trace, err := store.RecomputeTraceRollup(ctx, "p1", "overdue")
+		require.NoError(t, err)
+		assert.Equal(t, 50, trace.TotalTokens, "the expired span is left out")
+		assert.Nil(t, trace.NextExpiry, "no overdue expiry re-queues the trace on every pass")
+	})
+
+	t.Run("a span the TTL removes queues its trace for a recompute", func(t *testing.T) {
+		require.NoError(t, store.db.Exec("TRUNCATE TABLE trace_dirty_marks").Error)
+		t.Cleanup(func() { _ = store.db.Exec("TRUNCATE TABLE trace_dirty_marks").Error })
+		// The span is stored with an expiry an hour away, so the first recompute counts it however
+		// slow the runner is: an insert that is already expired can be dropped by a TTL merge before
+		// the rollup ever records its expiry. The span and the rollup are then made overdue by a
+		// newer version of each, written once the rollup is built.
+		later := time.Now().UTC().Add(time.Hour)
+		start := time.Now().UTC().Add(-time.Minute)
+		require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{
+			{ProjectID: "p1", TraceID: "ttl", SpanID: "gone", Source: TraceSourceOTel, Kind: TraceSpanKindLLM, StartTime: start, TotalTokens: 100, ExpiresAt: &later},
+			{ProjectID: "p1", TraceID: "ttl", SpanID: "kept", Source: TraceSourceOTel, Kind: TraceSpanKindLLM, StartTime: start, TotalTokens: 50},
+		}))
+		trace, err := store.RecomputeTraceRollup(ctx, "p1", "ttl")
+		require.NoError(t, err)
+		require.Equal(t, 150, trace.TotalTokens)
+		require.NotNil(t, trace.NextExpiry, "the rollup records the span's expiry")
+		// TTL merges are stopped while the expired revision is written and started again just
+		// before the OPTIMIZE: a background merge that picked only the newer, already expired
+		// revision would drop it and leave the older one, which the OPTIMIZE does not remove.
+		// The OPTIMIZE does not apply the TTL while merges are stopped.
+		require.NoError(t, store.db.Exec("SYSTEM STOP TTL MERGES trace_spans").Error)
+		t.Cleanup(func() { _ = store.db.Exec("SYSTEM START TTL MERGES trace_spans").Error })
+		past := time.Now().UTC().Add(-time.Second)
+		require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{{ProjectID: "p1", TraceID: "ttl", SpanID: "gone", Source: TraceSourceOTel, Kind: TraceSpanKindLLM, StartTime: start, TotalTokens: 100, ExpiresAt: &past}}))
+		trace.NextExpiry = &past
+		require.NoError(t, store.db.Create(trace).Error) // on ClickHouse an insert with the same key is the update
+		require.NoError(t, store.db.Exec("TRUNCATE TABLE trace_dirty_marks").Error)
+		require.NoError(t, store.db.Exec("SYSTEM START TTL MERGES trace_spans").Error)
+		require.NoError(t, store.db.Exec("OPTIMIZE TABLE trace_spans FINAL").Error)
+		left, err := store.ListTraceSpans(ctx, "p1", "ttl")
+		require.NoError(t, err)
+		require.Len(t, left, 1, "the TTL removed the expired span")
+		require.Equal(t, "kept", left[0].SpanID)
+		require.NoError(t, store.MarkOverdueTraces(ctx, time.Now().UTC(), 100))
+		marks, err := store.ListDirtyTraces(ctx, 100)
+		require.NoError(t, err)
+		found := false
+		for _, d := range marks {
+			found = found || d.TraceID == "ttl"
+		}
+		assert.True(t, found, "the rollup still counts the expired span until it is recomputed")
+	})
+
+	t.Run("an old clean mark expires and an old dirty mark stays", func(t *testing.T) {
+		old := time.Now().UTC().Add(-8 * 24 * time.Hour)
+		require.NoError(t, store.db.Create(&TraceDirtyMark{ProjectID: "p1", TraceID: "old-clean", Dirty: false, MarkedAt: old}).Error)
+		require.NoError(t, store.db.Create(&TraceDirtyMark{ProjectID: "p1", TraceID: "old-dirty", Dirty: true, MarkedAt: old}).Error)
+		require.NoError(t, store.db.Exec("OPTIMIZE TABLE trace_dirty_marks FINAL").Error)
+		var clean int64
+		require.NoError(t, store.db.Raw("SELECT count() FROM trace_dirty_marks WHERE trace_id = 'old-clean'").Scan(&clean).Error)
+		assert.Zero(t, clean, "a processed trace's clean mark does not stay forever")
+		marks, err := store.ListDirtyTraces(ctx, 100)
+		require.NoError(t, err)
+		found := false
+		for _, d := range marks {
+			found = found || d.TraceID == "old-dirty"
+		}
+		assert.True(t, found, "a pending mark never expires")
+		require.NoError(t, store.db.Exec("TRUNCATE TABLE trace_dirty_marks").Error)
+	})
+
+	t.Run("a clean mark does not replace a newer dirty mark", func(t *testing.T) {
+		require.NoError(t, store.db.Create(&TraceDirtyMark{ProjectID: "p1", TraceID: "dirty", Dirty: true, MarkedAt: t1}).Error)
+		require.NoError(t, store.db.Create(&TraceDirtyMark{ProjectID: "p1", TraceID: "dirty", Dirty: true, MarkedAt: t2}).Error)
+		// The clean row a ClearTraceDirty writes for the t1 mark it listed, landing after t2.
+		require.NoError(t, store.db.Create(&TraceDirtyMark{ProjectID: "p1", TraceID: "dirty", Dirty: false, MarkedAt: t1}).Error)
+
+		dirty, err := store.ListDirtyTraces(ctx, 10)
+		require.NoError(t, err)
+		require.Len(t, dirty, 1, "the newer mark still asks for a recompute")
+		assert.True(t, dirty[0].MarkedAt.Equal(t2))
+	})
+}
