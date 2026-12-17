@@ -78,6 +78,8 @@
 		"agent": "에이전트",
 		"relay": "릴레이",
 		"relays": "릴레이",
+		"dataset": "데이터셋",
+		"datasets": "데이터셋",
 		"modelRouters": "라우터"
 	},
 	"aboutField": "{{field}} 정보",

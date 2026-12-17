@@ -78,6 +78,8 @@
 		"agent": "agent",
 		"relay": "relais",
 		"relays": "relais",
+		"dataset": "jeu de données",
+		"datasets": "jeux de données",
 		"modelRouters": "routeurs"
 	},
 	"aboutField": "À propos de {{field}}",

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/evals"
+	"github.com/maximhq/bifrost/framework/evals/datasets"
 )
 
 const (
@@ -214,11 +216,21 @@ func compilePrompt(target Target) (*compiledPrompt, error) {
 // render builds the conversation sent to the model for one row: the prompt's
 // messages with their variables filled in (or the system message of a model target),
 // then the row's conversation history, then the row's input as the user message. The
-// input is left out when the prompt already reads {{input}}.
+// input is left out when the prompt already reads {{input}}. A history that holds the
+// input slot (datasets.HistoryInputSlot) places the input there instead, so the
+// messages logged after the input, such as tool calls and their replies, follow it. A prompt
+// that reads {{history}} receives the history text with the slot already filled the same way.
 //
 // Each message is decoded again from its stored form, so a row's request shares
 // nothing with another row's that a provider could change under it.
 func (p *compiledPrompt) render(variables map[string]string) ([]schemas.ChatMessage, error) {
+	inputPlaced := false
+	if history := variables[VariableHistory]; history != "" && p.usesHistory {
+		if filled, placed := fillHistoryInputSlot(history, variables[VariableInput], p.usesInput); placed {
+			variables = maps.Clone(variables)
+			variables[VariableHistory], inputPlaced = filled, true
+		}
+	}
 	messages := make([]schemas.ChatMessage, 0, len(p.messages)+2)
 	for i := range p.messages {
 		compiled := &p.messages[i]
@@ -242,12 +254,10 @@ func (p *compiledPrompt) render(variables map[string]string) ([]schemas.ChatMess
 		messages = append(messages, textMessage(schemas.ChatMessageRoleSystem, p.system))
 	}
 	if history := variables[VariableHistory]; history != "" && !p.usesHistory {
-		var turns []schemas.ChatMessage
-		if err := json.Unmarshal([]byte(history), &turns); err == nil {
-			messages = append(messages, turns...)
-		}
+		turns, placed := historyTurns(history, variables[VariableInput], p.usesInput)
+		messages, inputPlaced = append(messages, turns...), placed
 	}
-	if !p.usesInput {
+	if !p.usesInput && !inputPlaced {
 		if variables[VariableInput] == "" && len(messages) == 0 {
 			return nil, errors.New("the row has no input to send")
 		}
@@ -259,4 +269,65 @@ func (p *compiledPrompt) render(variables map[string]string) ([]schemas.ChatMess
 		return nil, errors.New("there is nothing to send to the model for this row")
 	}
 	return messages, nil
+}
+
+// fillHistoryInputSlot returns the history cell with its input slot replaced by the input as a
+// user message, or with the slot removed when the prompt already reads {{input}} or the row has no
+// input. placed reports that the cell held the slot; a cell without one, or that does not decode as
+// a list, is returned as it is. The other messages keep their stored form.
+func fillHistoryInputSlot(history, input string, promptReadsInput bool) (filled string, placed bool) {
+	var raws []json.RawMessage
+	if err := json.Unmarshal([]byte(history), &raws); err != nil {
+		return history, false
+	}
+	out := make([]json.RawMessage, 0, len(raws))
+	for _, raw := range raws {
+		if !datasets.IsHistoryInputSlot(raw) {
+			out = append(out, raw)
+			continue
+		}
+		placed = true
+		if !promptReadsInput && input != "" {
+			turn, err := json.Marshal(textMessage(schemas.ChatMessageRoleUser, input))
+			if err != nil {
+				return history, false
+			}
+			out = append(out, turn)
+		}
+	}
+	if !placed {
+		return history, false
+	}
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		return history, false
+	}
+	return string(encoded), true
+}
+
+// historyTurns decodes a row's conversation history. The input slot is replaced by the input
+// as a user message, or dropped when the prompt already reads {{input}} or the row has no input,
+// and placed reports that the slot was found. A history that does not decode as a message list
+// adds nothing.
+func historyTurns(history, input string, promptReadsInput bool) (turns []schemas.ChatMessage, placed bool) {
+	var raws []json.RawMessage
+	if err := json.Unmarshal([]byte(history), &raws); err != nil {
+		return nil, false
+	}
+	turns = make([]schemas.ChatMessage, 0, len(raws))
+	for _, raw := range raws {
+		if datasets.IsHistoryInputSlot(raw) {
+			placed = true
+			if !promptReadsInput && input != "" {
+				turns = append(turns, textMessage(schemas.ChatMessageRoleUser, input))
+			}
+			continue
+		}
+		var turn schemas.ChatMessage
+		if err := json.Unmarshal(raw, &turn); err != nil {
+			return nil, false
+		}
+		turns = append(turns, turn)
+	}
+	return turns, placed
 }

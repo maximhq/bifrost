@@ -1,9 +1,11 @@
+import { DatasetSelector } from "@/components/entitySelectors/datasetSelector";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import {
 	getErrorMessage,
+	useAddEvalDatasetRowsFromSpansMutation,
 	useAddTraceCommentMutation,
 	useDeleteTraceCommentMutation,
 	useDeleteTraceScoreMutation,
@@ -15,6 +17,40 @@ import { Trash2 } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+
+/** Copies one span into an evals dataset as a row: its input, output, history and expected value. */
+function AddToDataset({ span }: { span: TraceSpan }) {
+	const { t } = useTranslation("observability");
+	const [addRows, { isLoading }] = useAddEvalDatasetRowsFromSpansMutation();
+	const [datasetId, setDatasetId] = useState("");
+
+	const submit = async () => {
+		try {
+			const result = await addRows({
+				id: datasetId,
+				spans: [{ project_id: span.project_id, trace_id: span.trace_id, span_id: span.span_id }],
+			}).unwrap();
+			if (result.rows_added > 0) toast.success(t("tracing.evals.addedToDataset", { count: result.rows_added }));
+			else toast.error(t("tracing.evals.skippedFromDataset", { reason: result.skipped?.[0]?.reason ?? "" }));
+		} catch (error) {
+			toast.error(getErrorMessage(error));
+		}
+	};
+
+	return (
+		<div className="flex items-center gap-2" data-testid="trace-add-to-dataset">
+			<DatasetSelector value={datasetId} onChange={setDatasetId} triggerClassName="w-64" data-testid="trace-add-to-dataset-select" />
+			<Button
+				variant="outline"
+				data-testid="trace-add-to-dataset-button"
+				disabled={!datasetId || isLoading || span.content_hidden}
+				onClick={submit}
+			>
+				{t("tracing.evals.addToDataset")}
+			</Button>
+		</div>
+	);
+}
 
 /** Scores on one span: what SDKs and evaluators sent, and what reviewers added. A reviewer can add and remove their own. */
 function ReviewTab({ detail, span }: { detail: TraceDetail; span: TraceSpan }) {
@@ -56,6 +92,7 @@ function ReviewTab({ detail, span }: { detail: TraceDetail; span: TraceSpan }) {
 
 	return (
 		<div className="space-y-4" data-testid="trace-review-tab">
+			<AddToDataset span={span} />
 			{scores.length === 0 && <p className="text-muted-foreground text-sm">{t("tracing.review.noScores")}</p>}
 			<div className="divide-y rounded-md border empty:hidden">
 				{scores.map((score) => (

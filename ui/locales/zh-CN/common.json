@@ -78,6 +78,8 @@
 		"agent": "Agent",
 		"relay": "中继",
 		"relays": "中继",
+		"dataset": "数据集",
+		"datasets": "数据集",
 		"modelRouters": "路由器"
 	},
 	"aboutField": "关于{{field}}",

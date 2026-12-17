@@ -14,6 +14,7 @@ import (
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/queue"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"gorm.io/gorm"
 )
 
@@ -99,7 +100,11 @@ func (s *BifrostHTTPServer) setupEvals(ctx context.Context) (*evals.Service, *ru
 		return evals.NewService(s.Config.ConfigStore, engine, nil), runService
 	}
 	s.evals = &evalsRuntime{runner: runner, queue: q}
-	return evals.NewService(s.Config.ConfigStore, engine, runner), runService
+	evaluators := evals.NewService(s.Config.ConfigStore, engine, runner)
+	// Tracing projects can run evaluators on their traces as they complete.
+	s.traceEvaluator = handlers.NewTraceEvaluator(evaluators)
+	s.wireTraceEvaluator()
+	return evaluators, runService
 }
 
 // newEvalsQueue returns the queue evaluations run on: backed by the log store when one
@@ -247,6 +252,10 @@ func (s *BifrostHTTPServer) evalDatasetsService() *datasets.Service {
 	}
 	service := datasets.NewService(s.Config.ConfigStore, logs)
 	service.SetLogger(logger)
+	if s.Config.LogsStore != nil {
+		// Rows can be curated from spans of pushed traces too.
+		service.SetSpanReader(s.Config.LogsStore)
+	}
 	// Uploaded files go to the object store when the gateway has one. Without it
 	// they are kept in the config database, with a size cap.
 	if s.Config.ObjectStore != nil {
