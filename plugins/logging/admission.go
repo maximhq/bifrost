@@ -180,7 +180,8 @@ func chargeOwnedRow(entry *writeQueueEntry) (sizable bool) {
 }
 
 // clearLogContent clears capacityClearedLogFields from row, keeps only the
-// judge calls' pricing fields, and appends cleared names to a non-nil names.
+// judge calls' pricing fields and the usage's numbers (its truncated questions,
+// provider text, go), and appends cleared names to a non-nil names.
 func clearLogContent(row reflect.Value, names *[]string) {
 	if !row.IsValid() {
 		return
@@ -197,17 +198,32 @@ func clearLogContent(row reflect.Value, names *[]string) {
 	}
 	log := row.Addr().Interface().(*logstore.Log)
 	log.GuardrailDebugParsed = guardrailPricingOnly(log.GuardrailDebugParsed)
+	if u := log.TokenUsageParsed; u != nil && u.TruncatedQuestions != nil {
+		numbers := *u // a copy: the usage may be shared with the response
+		numbers.TruncatedQuestions = nil
+		log.TokenUsageParsed = &numbers
+	}
 }
 
 // guardrailPricingOnly returns g's judge calls with only what repricing reads
-// (provider, model, request type, tokens), or nil: no judge or detection text.
+// (provider, model, request type, tokens), one record per call, so each
+// reprices as the call did: tiered rates and per-request fees apply per call.
+// Calls with no judge model price to zero and are dropped. It returns nil when
+// no record is left, keeps no judge or detection text, and leaves g unchanged.
 func guardrailPricingOnly(g *schemas.BifrostGuardrailMetadata) *schemas.BifrostGuardrailMetadata {
-	if g == nil || len(g.JudgeCalls) == 0 {
+	if g == nil {
 		return nil
 	}
-	calls := make([]schemas.BifrostGuardrailJudgeCall, len(g.JudgeCalls))
-	for i, c := range g.JudgeCalls {
-		calls[i] = schemas.BifrostGuardrailJudgeCall{JudgeProvider: c.JudgeProvider, JudgeModel: c.JudgeModel, JudgeRequestType: c.JudgeRequestType, PromptTokens: c.PromptTokens, PromptTokensDetails: c.PromptTokensDetails, CompletionTokens: c.CompletionTokens, CompletionTokensDetails: c.CompletionTokensDetails, TotalTokens: c.TotalTokens}
+	var calls []schemas.BifrostGuardrailJudgeCall
+	for _, c := range g.JudgeCalls {
+		if c.JudgeProvider == "" || c.JudgeModel == "" {
+			continue
+		}
+		calls = append(calls, schemas.BifrostGuardrailJudgeCall{JudgeProvider: c.JudgeProvider, JudgeModel: c.JudgeModel, JudgeRequestType: c.JudgeRequestType,
+			PromptTokens: c.PromptTokens, PromptTokensDetails: c.PromptTokensDetails, CompletionTokens: c.CompletionTokens, CompletionTokensDetails: c.CompletionTokensDetails, TotalTokens: c.TotalTokens})
+	}
+	if len(calls) == 0 {
+		return nil
 	}
 	return &schemas.BifrostGuardrailMetadata{JudgeCalls: calls}
 }
@@ -665,8 +681,17 @@ func (p *LoggerPlugin) settle(entry *writeQueueEntry) bool {
 	if entry == nil || !entry.settled.CompareAndSwap(false, true) {
 		return false
 	}
-	p.release(int64(entry.charge))
+	p.release(int64(entry.charge + entry.allowance))
 	return true
+}
+
+// releaseAllowance releases what is left of a parked row's verdict allowance
+// when the row leaves parking, so the row is queued with its charge alone.
+func (p *LoggerPlugin) releaseAllowance(row *writeQueueEntry) {
+	if row.allowance > 0 {
+		p.release(int64(row.allowance))
+		row.allowance = 0
+	}
 }
 
 // dropEntries settles every entry still owned and counts each of them once as
@@ -694,42 +719,95 @@ func (p *LoggerPlugin) parkRow(entry *logstore.Log, callback func(entry *logstor
 	if !chargeOwnedRow(row) {
 		return row, admitUnsizable
 	}
-	outcome := p.reserve(int64(row.charge))
+	outcome := p.reserve(int64(row.charge + verdictGrowthAllowance))
 	if outcome == admitQueued {
+		row.allowance = verdictGrowthAllowance
 		p.admitStripped(row)
 	}
 	return row, outcome
 }
 
+// verdictGrowthAllowance is reserved with every parked row, next to its
+// charge, for what its verdicts add: enough for one judge call's pricing
+// record (guardrailPricingOnly), which charges 686 bytes with an 11-character
+// model name and 920 with a 128-character one, so a stripped row keeps one
+// judge call's pricing within what it reserved when it was parked. A row keeps
+// at most this much reserved past its charge (keepAllowance).
+const verdictGrowthAllowance = 1 << 10
+
 // regrowHeldRow recharges a parked row whose verdicts may have added content
-// (metadata, redaction data, plugin log lines) and reserves the growth under
-// the byte limit. Growth that fits is reserved and the row is unchanged.
-// Growth that does not fit strips the row (stripForCapacity): the row was
-// accepted before, so it is kept and written without its content and what its
-// verdicts added, and any growth left after the strip must win a reservation
-// too, so charged bytes never pass the limit for it. A value its verdicts added that cannot be
-// sized is stripped as at admission (chargeOwnedRow) and counted once as
-// unsizable. The new charge is released with the row. It reports whether the
-// row is sizable now; one that is not must not be queued with a partial charge.
+// (metadata, redaction data, plugin log lines, judge calls) and reserves the
+// growth: first from what the row reserved (its charge and what is left of
+// verdictGrowthAllowance), then under the byte limit. Growth that does not fit
+// strips the row (stripForCapacity, which keeps one pricing record per judge
+// call), and fitStrippedRow drops the judge records
+// that still do not fit, so verdict growth never passes the limit. A value its
+// verdicts added that cannot be sized is stripped as at admission
+// (chargeOwnedRow) and counted once as unsizable. The new charge is released
+// with the row. It reports whether the row is sizable now; one that is not
+// must not be queued with a partial charge.
 func (p *LoggerPlugin) regrowHeldRow(row *writeQueueEntry) bool {
-	before := row.charge
-	sizable := chargeOwnedRow(row)
-	delta := int64(row.charge - before)
-	if delta > 0 && sizable && !p.reserveGrowth(delta) {
+	held := int64(row.charge + row.allowance)
+	if !chargeOwnedRow(row) {
+		row.allowance = 0
+		p.forceReserve(int64(row.charge) - held) // settled by the caller with this charge
+		return false
+	}
+	need := int64(row.charge) - held
+	switch {
+	case need <= 0:
+		p.keepAllowance(row, -need)
+	case p.reserveGrowth(need):
+		row.allowance = 0
+	default:
 		p.stripForCapacity(row)
-		delta = int64(row.charge - before)
-		// Growth left is of kept columns only: reserved when it fits, else charged
-		// anyway (the one case past the limit), so the charge equals the row.
-		if delta <= 0 || !p.reserveGrowth(delta) {
-			p.forceReserve(delta)
+		p.fitStrippedRow(row, held)
+	}
+	p.admitStripped(row)
+	return true
+}
+
+// keepAllowance keeps up to verdictGrowthAllowance of what a parked row holds
+// reserved past its charge (spare) as its allowance and releases the rest, so
+// a strip that shrinks a row does not leave other rows refused for bytes it no
+// longer holds.
+func (p *LoggerPlugin) keepAllowance(row *writeQueueEntry, spare int64) {
+	keep := min(spare, int64(verdictGrowthAllowance))
+	p.release(spare - keep)
+	row.allowance = int(keep)
+}
+
+// fitStrippedRow reserves what a row stripped for capacity holds now from what
+// it held before (held) plus what reserveGrowth grants. Judge records that do
+// not fit are dropped, last first. Growth left once none is left is of columns
+// no verdict writes (an identifier a caller set on the row while it was held):
+// it is charged anyway, the one case past the limit, so the recorded charge
+// always equals what the row holds.
+func (p *LoggerPlugin) fitStrippedRow(row *writeQueueEntry, held int64) {
+	row.allowance = 0
+	for {
+		need := int64(row.charge) - held
+		if need <= 0 {
+			p.keepAllowance(row, -need)
+			return
 		}
-	} else if delta < 0 || (delta > 0 && !sizable) {
-		p.forceReserve(delta)
+		if p.reserveGrowth(need) {
+			return
+		}
+		var calls []schemas.BifrostGuardrailJudgeCall
+		if g := row.log.GuardrailDebugParsed; g != nil {
+			calls = g.JudgeCalls
+		}
+		if len(calls) == 0 {
+			p.forceReserve(need)
+			return
+		}
+		row.log.GuardrailDebugParsed = nil
+		if len(calls) > 1 {
+			row.log.GuardrailDebugParsed = &schemas.BifrostGuardrailMetadata{JudgeCalls: append([]schemas.BifrostGuardrailJudgeCall(nil), calls[:len(calls)-1]...)}
+		}
+		row.charge, _ = chargeWriteQueueEntry(row)
 	}
-	if sizable {
-		p.admitStripped(row)
-	}
-	return sizable
 }
 
 // requeue sends an entry the writer took back to the queue, keeping its

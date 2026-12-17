@@ -142,6 +142,7 @@ type writeQueueEntry struct {
 	stripped          string      // names of the fields cleared at admission because they could not be sized; counted once it is queued
 	strippedCounted   bool        // the row is already counted as unsizable (countStripped)
 	capacityStripped  bool        // a parked row already stripped and counted for capacity (stripForCapacity)
+	allowance         int         // bytes reserved for a parked row's verdict growth beyond its charge (verdictGrowthAllowance)
 	settled           atomic.Bool // set once the entry ended (written, dropped, swept); its charge is released then
 }
 
@@ -1194,6 +1195,7 @@ func (p *LoggerPlugin) takeHeldRows() []*writeQueueEntry {
 				p.dropUnsizableHeldRow(row)
 				return true
 			}
+			p.releaseAllowance(row)
 			rows = append(rows, row)
 		}
 		return true
@@ -1219,6 +1221,7 @@ func (p *LoggerPlugin) writeHeldRow(row *writeQueueEntry) {
 		p.dropUnsizableHeldRow(row)
 		return
 	}
+	p.releaseAllowance(row)
 	outcome := p.admit(row, admitHeld)
 	if outcome == admitQueued {
 		return
