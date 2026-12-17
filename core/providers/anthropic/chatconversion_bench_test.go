@@ -156,6 +156,27 @@ func BenchmarkToAnthropicChatRequest(b *testing.B) {
 	}
 }
 
+// BenchmarkToAnthropicChatRequestDroppedServerTool is BenchmarkToAnthropicChatRequest
+// routed to Vertex with a web_fetch tool the host strips, so the drop is recorded on
+// ctx each iteration (the path #11447 adds).
+func BenchmarkToAnthropicChatRequestDroppedServerTool(b *testing.B) {
+	ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+	bifrostReq := benchBifrostChatRequest(b, ctx)
+	bifrostReq.Provider = schemas.Vertex
+	bifrostReq.Params.Tools = append(bifrostReq.Params.Tools, schemas.ChatTool{Type: schemas.ChatToolType("web_fetch_20250910"), Name: "web_fetch"})
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx.ClearValue(schemas.BifrostContextKeyDroppedUnsupportedTools)
+		out, err := ToAnthropicChatRequest(ctx, bifrostReq)
+		if err != nil {
+			b.Fatalf("convert to Anthropic request: %v", err)
+		}
+		if out == nil {
+			b.Fatal("nil Anthropic request")
+		}
+	}
+}
+
 // BenchmarkAnthropicRequestCrossAPI measures the whole outbound path a
 // caller-facing OpenAI request pays for when Anthropic serves it: parse,
 // lower to neutral, raise to Messages, serialize.

@@ -282,6 +282,22 @@ func TestApplyBifrostStreamResponseHeaders(t *testing.T) {
 		assert.Equal(t, "us.anthropic.claude-sonnet-4-6", string(ctx.Response.Header.Peek(HeaderBifrostResolvedModel)))
 	})
 
+	t.Run("dropped unsupported tools recorded before dispatch go out with the stream headers in headers mode only", func(t *testing.T) {
+		bifrostCtx := newBifrostCtx()
+		bifrostCtx.SetValue(schemas.BifrostContextKeyDroppedUnsupportedTools, []string{"web_fetch_20250910", "code_execution_20250825"})
+
+		// Headers mode: the chunks lose extra_fields, so the header is the stream's report (#11447).
+		headersCtx := &fasthttp.RequestCtx{}
+		headersCtx.SetUserValue(FastHTTPUserValueExtraFieldsInHeaders, true)
+		ApplyBifrostStreamResponseHeaders(headersCtx, bifrostCtx, schemas.ChatCompletionStreamRequest)
+		assert.Equal(t, "web_fetch_20250910,code_execution_20250825", string(headersCtx.Response.Header.Peek(HeaderBifrostDroppedUnsupportedTools)))
+
+		// Body mode: the chunks' extra_fields carry it, same as the compat dropped params.
+		bodyCtx := &fasthttp.RequestCtx{}
+		ApplyBifrostStreamResponseHeaders(bodyCtx, bifrostCtx, schemas.ChatCompletionStreamRequest)
+		assert.Empty(t, string(bodyCtx.Response.Header.Peek(HeaderBifrostDroppedUnsupportedTools)))
+	})
+
 	t.Run("fallback-layered snapshot emits fallback headers", func(t *testing.T) {
 		ctx := &fasthttp.RequestCtx{}
 		bifrostCtx := newBifrostCtx()

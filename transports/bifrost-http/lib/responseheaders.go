@@ -221,10 +221,12 @@ func ApplyBifrostStreamResponseHeaders(ctx *fasthttp.RequestCtx, bifrostCtx *sch
 	if lookup, ok := schemas.CacheLookupFromContext(bifrostCtx); ok {
 		extra.CacheDebug = lookup
 	}
-	// In headers mode the chunks lose extra_fields, so the compat plugin's dropped params,
-	// known before dispatch, go out with the stream headers.
+	// In headers mode the chunks lose extra_fields, so the compat plugin's dropped params
+	// and the tools the request builder dropped, both known before dispatch, go out with
+	// the stream headers. In body mode every chunk's extra_fields carries them instead.
 	if ExtraFieldsInHeaders(ctx) {
 		extra.DroppedCompatPluginParams, _ = bifrostCtx.Value(schemas.BifrostContextKeyCompatDroppedParams).([]string)
+		extra.DroppedUnsupportedTools, _ = bifrostCtx.Value(schemas.BifrostContextKeyDroppedUnsupportedTools).([]string)
 	}
 	// Latency does not exist yet when stream headers go out.
 	applyBifrostResponseHeaders(ctx, bifrostCtx, extra, false)

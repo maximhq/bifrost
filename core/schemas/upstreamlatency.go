@@ -279,6 +279,24 @@ func (r *BifrostResponse) PopulateUpstreamLatency(ctx context.Context) {
 	}
 }
 
+// PopulateDroppedUnsupportedTools copies the tools a provider's request builder left
+// out (BifrostContextKeyDroppedUnsupportedTools) onto the response's ExtraFields, so a
+// 200 that was served without a requested server tool says so in
+// dropped_unsupported_tools instead of looking like a served request. A provider that
+// already filled the field keeps its own list.
+func (r *BifrostResponse) PopulateDroppedUnsupportedTools(ctx context.Context) {
+	if r == nil || ctx == nil {
+		return
+	}
+	dropped, ok := ctx.Value(BifrostContextKeyDroppedUnsupportedTools).([]string)
+	if !ok || len(dropped) == 0 {
+		return
+	}
+	if ef := r.GetExtraFields(); ef != nil && len(ef.DroppedUnsupportedTools) == 0 {
+		ef.DroppedUnsupportedTools = dropped
+	}
+}
+
 // PopulateOverheadLatency copies Bifrost's own cost onto the response's ExtraFields,
 // derived from total via CalculateOverhead. Left nil when no accumulator is present,
 // so absent stays distinct from zero.

@@ -1,6 +1,7 @@
 package schemas
 
 import (
+	"context"
 	"sync"
 	"testing"
 )
@@ -54,4 +55,39 @@ func BenchmarkPopulateExtraFieldsUnchanged(b *testing.B) {
 	for b.Loop() {
 		resp.PopulateExtraFields(ChatCompletionRequest, OpenAI, "gpt-6", "gpt-6")
 	}
+}
+
+// TestPopulateDroppedUnsupportedTools pins that the drop a request builder recorded on
+// ctx reaches the response's extra_fields, and that a provider's own list wins (#11447).
+func TestPopulateDroppedUnsupportedTools(t *testing.T) {
+	t.Run("copies the context list onto an empty field", func(t *testing.T) {
+		ctx := NewBifrostContext(context.Background(), NoDeadline)
+		ctx.SetValue(BifrostContextKeyDroppedUnsupportedTools, []string{"web_fetch_20250910"})
+		resp := &BifrostResponse{ChatResponse: &BifrostChatResponse{}}
+		resp.PopulateDroppedUnsupportedTools(ctx)
+		if got := resp.ChatResponse.ExtraFields.DroppedUnsupportedTools; len(got) != 1 || got[0] != "web_fetch_20250910" {
+			t.Fatalf("dropped_unsupported_tools = %v, want [web_fetch_20250910]", got)
+		}
+	})
+	t.Run("keeps a list the provider already set", func(t *testing.T) {
+		ctx := NewBifrostContext(context.Background(), NoDeadline)
+		ctx.SetValue(BifrostContextKeyDroppedUnsupportedTools, []string{"from-ctx"})
+		resp := &BifrostResponse{ResponsesResponse: &BifrostResponsesResponse{}}
+		resp.ResponsesResponse.ExtraFields.DroppedUnsupportedTools = []string{"from-provider"}
+		resp.PopulateDroppedUnsupportedTools(ctx)
+		if got := resp.ResponsesResponse.ExtraFields.DroppedUnsupportedTools; len(got) != 1 || got[0] != "from-provider" {
+			t.Fatalf("dropped_unsupported_tools = %v, want [from-provider]", got)
+		}
+	})
+	t.Run("no list, nil response and nil ctx are no-ops", func(t *testing.T) {
+		ctx := NewBifrostContext(context.Background(), NoDeadline)
+		resp := &BifrostResponse{ChatResponse: &BifrostChatResponse{}}
+		resp.PopulateDroppedUnsupportedTools(ctx)
+		if got := resp.ChatResponse.ExtraFields.DroppedUnsupportedTools; got != nil {
+			t.Fatalf("dropped_unsupported_tools = %v, want nil", got)
+		}
+		var nilResp *BifrostResponse
+		nilResp.PopulateDroppedUnsupportedTools(ctx)
+		resp.PopulateDroppedUnsupportedTools(nil)
+	})
 }
