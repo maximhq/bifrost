@@ -715,7 +715,7 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 	// dropped and the effort in effect becomes reasoning.effort.
 	bifrostReq = bifrostReq.HoistPerMessageEffort()
 
-	// Canonical model for capability gating only; wire model is untouched.
+	// Canonical model for capability gating only.
 	capModel := schemas.ResolveCanonicalModel(ctx, bifrostReq.Model)
 	baseProvider := schemas.ResolveBaseProvider(ctx, bifrostReq.Provider)
 	caps := schemas.ResolveModelCaps(baseProvider, capModel)
@@ -1202,6 +1202,11 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 		Input: OpenAIResponsesRequestInput{
 			OpenAIResponsesRequestInputArray: messages,
 		},
+	}
+	// Vertex returns meta/muse-* but its /publishers/meta/ endpoint rejects
+	// the redundant publisher in the request body. Keep the caller's ID intact.
+	if baseProvider == schemas.Vertex && strings.HasPrefix(req.Model, "meta/muse-") {
+		req.Model = strings.TrimPrefix(req.Model, "meta/")
 	}
 
 	if params != nil {
