@@ -110,6 +110,17 @@ func langfuseParts(t *testing.T, events ...*LangfuseEvent) []*SpanPart {
 	return parts
 }
 
+// TestLangfuseContentDecodesOnlyObjectsAndArrays pins which string content is decoded: object and
+// array text is, and any other string is kept as sent, quotes of a JSON scalar included.
+func TestLangfuseContentDecodesOnlyObjectsAndArrays(t *testing.T) {
+	assert.Equal(t, map[string]any{"q": "hi"}, jsonContent(`{"q":"hi"}`))
+	assert.Equal(t, []any{"a"}, jsonContent(`["a"]`))
+	assert.Equal(t, `"hello"`, jsonContent(`"hello"`), "a JSON-encoded string is content as sent")
+	assert.Equal(t, "42", jsonContent("42"))
+	assert.Equal(t, "plain text", jsonContent("plain text"))
+	assert.Equal(t, 42.0, jsonContent(42.0), "a JSON value that is not a string passes through")
+}
+
 // A Langfuse trace-create is an upsert: an update that arrives after the first event's part
 // expired lays its fields over the stored root instead of rebuilding it from the update alone,
 // and an update with no timestamp keeps the trace's start.

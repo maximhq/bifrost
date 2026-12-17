@@ -14,6 +14,8 @@ import type {
 	TraceSpanSearchResponse,
 	TraceStatsResponse,
 } from "@/lib/types/traces";
+import { serverClockOffset } from "@/lib/utils/date";
+import type { FetchBaseQueryMeta } from "@reduxjs/toolkit/query";
 import { buildTraceQuery } from "@/lib/utils/traceQuery";
 import { baseApi } from "./baseApi";
 
@@ -45,6 +47,11 @@ export const tracesApi = baseApi.injectEndpoints({
 		}),
 		getTrace: builder.query<TraceDetail, { projectId: string; traceId: string }>({
 			query: ({ projectId, traceId }) => ({ url: `/traces/trace/${encodeURIComponent(projectId)}/${encodeURIComponent(traceId)}` }),
+			// The viewer stops polling a settled trace by its age on the gateway's clock.
+			transformResponse: (response: TraceDetail, meta) => ({
+				...response,
+				clockOffsetMs: serverClockOffset((meta as FetchBaseQueryMeta | undefined)?.response?.headers.get("Date"), Date.now()),
+			}),
 			providesTags: (_r, _e, { projectId, traceId }) => [{ type: "Traces", id: `${projectId}/${traceId}` }],
 		}),
 		// A file an SDK uploaded beside its spans (a Braintrust attachment, Langfuse media), as an object

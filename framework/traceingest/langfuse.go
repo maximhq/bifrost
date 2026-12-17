@@ -158,8 +158,9 @@ func MapLangfuseEvent(event *LangfuseEvent) (*SpanPart, *LangfuseScore, error) {
 	return nil, nil, nil
 }
 
-// jsonContent passes a JSON value through as span content. A string holding JSON is decoded, as
-// the SDKs sometimes serialise content before sending it.
+// jsonContent passes a JSON value through as span content. A string holding a JSON object or array
+// is decoded, as the SDKs sometimes serialise content before sending it. Any other string, a quoted
+// JSON scalar included, is content as sent and kept as it is.
 func jsonContent(value any) any {
 	if text, ok := value.(string); ok {
 		return decodeValue(text)
@@ -202,10 +203,21 @@ func (s *Service) AddScores(ctx context.Context, principal *Principal, project *
 	if len(scores) == 0 {
 		return nil
 	}
-	projectID := project.ID
-	if !principal.allows(projectID) {
+	if !principal.allows(project.ID) {
 		return ErrForbidden
 	}
+	unique, keys := s.prepareScores(project, scores)
+	if err := s.store.UpsertTraceScores(ctx, unique); err != nil {
+		return fmt.Errorf("failed to store scores: %w", err)
+	}
+	return s.store.MarkTracesDirty(ctx, keys)
+}
+
+// prepareScores stamps the scores with the project and an expiry, gives one sent without an id a
+// fresh one, and collapses a repeated id to its last copy. It returns the scores to write and the
+// trace of each, for the rollup.
+func (s *Service) prepareScores(project *tables.TableTraceProject, scores []*logstore.TraceScore) ([]*logstore.TraceScore, []logstore.TraceKey) {
+	projectID := project.ID
 	// A batch can name one score id more than once. It is written once, as its last copy: PostgreSQL
 	// refuses a multi-row upsert that touches the same row twice. Only scores that share an id they
 	// were sent with collapse; one sent without an id gets a fresh one.
@@ -230,10 +242,7 @@ func (s *Service) AddScores(ctx context.Context, principal *Principal, project *
 		index[score.ID] = len(unique)
 		unique = append(unique, score)
 	}
-	if err := s.store.UpsertTraceScores(ctx, unique); err != nil {
-		return fmt.Errorf("failed to store scores: %w", err)
-	}
-	return s.store.MarkTracesDirty(ctx, keys)
+	return unique, keys
 }
 
 // AddComments stores comments that arrive on their own, apart from a span row. A comment with no

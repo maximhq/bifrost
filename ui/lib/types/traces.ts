@@ -86,6 +86,8 @@ export interface Trace {
 	in_progress: boolean;
 	start_time: string;
 	end_time?: string;
+	/** When the trace's rollup was last rebuilt: a part arrived, or a gateway link or price landed. */
+	updated_at?: string;
 	duration_ms?: number;
 	input?: string;
 	output?: string;
@@ -145,6 +147,8 @@ export interface TraceDetail {
 	links: TraceSpanLink[] | null;
 	scores: TraceScore[] | null;
 	comments: TraceComment[] | null;
+	/** Set by the client, not sent: how far the gateway's clock was ahead of the browser's at this response. */
+	clockOffsetMs?: number;
 }
 
 export interface TraceFilters {

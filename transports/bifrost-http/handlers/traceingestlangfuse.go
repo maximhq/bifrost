@@ -121,10 +121,8 @@ func (h *TraceIngestHandler) langfuseIngestion(ctx *fasthttp.RequestCtx) {
 		}
 		accepted = append(accepted, event.ID)
 	}
-	err = h.runtime.Ingest(storeCtx, principal, project, logstore.TraceSourceLangfuse, parts)
-	if err == nil {
-		err = h.runtime.AddScores(storeCtx, principal, project, scores)
-	}
+	// Spans and scores are one commit, so a delete that waits for queued commits sees both.
+	err = h.runtime.IngestWithScores(storeCtx, principal, project, logstore.TraceSourceLangfuse, parts, scores)
 	if err != nil {
 		if errors.Is(err, traceingest.ErrRateLimited) || errors.Is(err, traceingest.ErrForbidden) {
 			h.fail(ctx, err)
