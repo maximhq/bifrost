@@ -2,6 +2,7 @@
 
 - **Code Mode Server Catalogue** - With code mode on, the model is told which code mode servers it can reach and how to call them. listToolFiles lists each server with its description, or its tool count and first tool names. Calling a code mode server as a direct tool returns guidance instead of ending the request. MCP clients get a new optional one-line `description` (up to 200 characters) in the UI, API and config.json.
 - **Relays Follow the Global Header Filter** - The relay gateway now applies `client.header_filter_config` to caller headers. Allowlists and denylists work as on inference routes. Request-describing headers (content-type, accept, user-agent, range and similar) always pass, and credentials and `x-bf-*` headers are always dropped. With no filter set, relays forward headers as before.
+- **Canonical Model Names on Histograms** - `/api/logs/histogram/models` and `/api/logs/histogram/cost` return `canonical_model_names`, a map from each model key to the `model_name` set on the alias it resolved through. Clients can label provider-specific IDs, such as Bedrock model IDs, without their own mapping.
 
 ## 🐞 Fixed
 

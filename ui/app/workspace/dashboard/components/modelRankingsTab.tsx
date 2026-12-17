@@ -388,12 +388,13 @@ function ModelRankingsTabImpl({
 	const providerWidth = useMemo(() => providerStackWidth(rankingsData?.rankings ?? []), [rankingsData]);
 
 	const modelLabels = useMemo(() => {
-		const labels: Record<string, string> = {};
+		// The histogram names models that fall outside the ranked rows.
+		const labels: Record<string, string> = { ...modelData?.canonical_model_names };
 		for (const r of rankingsData?.rankings ?? []) {
 			if (r.canonical_model_name) labels[r.model] = r.canonical_model_name;
 		}
 		return labels;
-	}, [rankingsData]);
+	}, [rankingsData, modelData]);
 
 	return (
 		<div className="flex flex-col gap-4">

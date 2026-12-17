@@ -2781,6 +2781,8 @@ type CostHistogramResult struct {
 	Buckets           []CostHistogramBucket `json:"buckets"`
 	BucketSizeSeconds int64                 `json:"bucket_size_seconds"`
 	Models            []string              `json:"models"`
+	// CanonicalModelNames maps a model key to the model name configured on the alias it resolved through.
+	CanonicalModelNames map[string]string `json:"canonical_model_names,omitempty"`
 }
 
 // ModelUsageStats represents usage statistics for a single model
@@ -2802,6 +2804,8 @@ type ModelHistogramResult struct {
 	Buckets           []ModelHistogramBucket `json:"buckets"`
 	BucketSizeSeconds int64                  `json:"bucket_size_seconds"`
 	Models            []string               `json:"models"`
+	// CanonicalModelNames maps a model key to the model name configured on the alias it resolved through.
+	CanonicalModelNames map[string]string `json:"canonical_model_names,omitempty"`
 }
 
 // LatencyHistogramBucket represents a single time bucket for latency data

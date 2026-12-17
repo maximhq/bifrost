@@ -1,3 +1,4 @@
+- feat: model and cost histogram results carry canonical_model_names, read from canonical_model_name in the existing raw and mv_logs_hourly queries
 - feat: MCP clients accept a description, stored in a new config_mcp_clients.description column (migration add_mcp_client_description_column)
 - fix: log rows are serialized when queued and drop their parsed payloads, so the logging write queue holds only serialized bytes
 - fix: passthrough log parsing reads Vertex meta and openai publisher Responses bodies as OpenAI Responses
