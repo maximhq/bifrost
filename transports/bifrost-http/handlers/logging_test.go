@@ -2205,6 +2205,24 @@ func TestGetDroppedRequestsMaintenanceSubsetNeverExceedsTotal(t *testing.T) {
 	}
 }
 
+// writerCountingManager reports the log writer's admission and recovery
+// counters through the optional GetWriterCounters extension.
+type writerCountingManager struct {
+	dashboardLogManager
+	counters map[string]int64
+}
+
+// GetDroppedRequests returns the total of lost rows.
+func (m *writerCountingManager) GetDroppedRequests(context.Context) int64 { return 7 }
+
+// GetDroppedDuringMaintenance returns the maintenance subset of the total.
+func (m *writerCountingManager) GetDroppedDuringMaintenance(context.Context) int64 { return 2 }
+
+// GetWriterCounters returns the writer's counters keyed by response field.
+func (m *writerCountingManager) GetWriterCounters(context.Context) map[string]int64 {
+	return m.counters
+}
+
 func TestFindRedactedKeyDeletedSuffix(t *testing.T) {
 	existing := []schemas.Key{{ID: "k1", Name: "current-name"}}
 	tests := []struct {

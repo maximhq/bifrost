@@ -2833,3 +2833,738 @@ func TestRelayEvictionRetryLeavesPendingEntryIntact(t *testing.T) {
 		t.Fatal("CreatedAt must not be reset on the kept entry")
 	}
 }
+
+// chargeOf returns the bytes the writer charges for entry, through
+// estimateWriteQueueEntrySize, the size batching compares with max_batch_bytes.
+func chargeOf(entry *writeQueueEntry) int {
+	return estimateWriteQueueEntrySize(entry)
+}
+
+// bigText returns a string of n bytes that does not share a backing array
+// with any other call.
+func bigText(n int) string {
+	return strings.Repeat("x", n)
+}
+
+// TestWriteQueueEntryChargeCoversParsedOnlyRows: a completed LLM row keeps its
+// content in the parsed fields until the store serializes it, and an MCP row
+// keeps its result in ResultParsed. The charge covers those bytes, twice (the
+// serialized copy sits next to its parsed source during retries).
+func TestWriteQueueEntryChargeCoversParsedOnlyRows(t *testing.T) {
+	const payload = 256 << 10
+	text := bigText(payload)
+
+	t.Run("LLM input, tools and output", func(t *testing.T) {
+		row := makeTestLog("charge-llm")
+		row.InputHistoryParsed = []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &text}}}
+		out := bigText(payload)
+		row.OutputMessageParsed = &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &out}}
+		desc := bigText(payload)
+		row.ToolsParsed = []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "lookup", Description: &desc}}}
+		if got, want := chargeOf(&writeQueueEntry{log: row}), 2*3*payload; got < want {
+			t.Fatalf("charge for a parsed-only LLM row holding %d payload bytes = %d, want at least %d", 3*payload, got, want)
+		}
+		if got, want := chargeOf(&writeQueueEntry{logUpdate: row}), 2*3*payload; got < want {
+			t.Fatalf("charge for the same row as a log update = %d, want at least %d", got, want)
+		}
+	})
+
+	t.Run("MCP result and arguments", func(t *testing.T) {
+		row := &logstore.MCPToolLog{ID: "charge-mcp", ToolName: "search"}
+		row.ResultParsed = map[string]any{"content": []any{map[string]any{"type": "text", "text": text}}}
+		row.ArgumentsParsed = map[string]any{"query": bigText(payload)}
+		if got, want := chargeOf(&writeQueueEntry{mcpLog: row}), 2*2*payload; got < want {
+			t.Fatalf("charge for a parsed-only MCP row holding %d payload bytes = %d, want at least %d", 2*payload, got, want)
+		}
+	})
+}
+
+// TestWriteQueueEntryChargeCoversMediaAndEmbeddings: audio bytes, generated
+// images and dense embedding vectors are charged by their size (a vector by its
+// capacity times the element width).
+func TestWriteQueueEntryChargeCoversMediaAndEmbeddings(t *testing.T) {
+	t.Run("speech audio", func(t *testing.T) {
+		row := makeTestLog("charge-audio")
+		row.SpeechOutputParsed = &schemas.BifrostSpeechResponse{Audio: make([]byte, 1<<20)}
+		if got, want := chargeOf(&writeQueueEntry{log: row}), 2<<20; got < want {
+			t.Fatalf("charge for 1 MiB of audio = %d, want at least %d", got, want)
+		}
+	})
+	t.Run("generated image", func(t *testing.T) {
+		row := makeTestLog("charge-image")
+		b64 := bigText(1 << 20)
+		row.ImageGenerationOutputParsed = &schemas.BifrostImageGenerationResponse{Data: []schemas.ImageData{{B64JSON: b64}}}
+		if got, want := chargeOf(&writeQueueEntry{log: row}), 2<<20; got < want {
+			t.Fatalf("charge for a 1 MiB base64 image = %d, want at least %d", got, want)
+		}
+	})
+	t.Run("dense embeddings", func(t *testing.T) {
+		row := makeTestLog("charge-embedding")
+		const dims, vectors = 3072, 32
+		for i := 0; i < vectors; i++ {
+			row.EmbeddingOutputParsed = append(row.EmbeddingOutputParsed, schemas.EmbeddingData{Index: i, Object: "embedding", Embedding: schemas.EmbeddingStruct{EmbeddingArray: make([]float64, dims)}})
+		}
+		if got, want := chargeOf(&writeQueueEntry{log: row}), 2*dims*vectors*8; got < want {
+			t.Fatalf("charge for %d vectors of %d float64 = %d, want at least %d", vectors, dims, got, want)
+		}
+	})
+}
+
+// TestWriteQueueEntryChargeCoversUpdateMaps: a relay reconcile's update map is
+// charged twice for the string values it holds, and an entry kind the typed
+// walk does not cover (relay updates, agent rows) gets the 4 KiB floor.
+func TestWriteQueueEntryChargeCoversUpdateMaps(t *testing.T) {
+	const payload = 128 << 10
+	details := bigText(payload)
+	update := &relayLogUpdate{id: "charge-relay-update", updates: map[string]any{
+		"response_body": bigText(payload),
+		"error_details": &details,
+	}}
+	if got, want := chargeOf(&writeQueueEntry{endpointLogUpdate: update}), 2*2*payload; got < want {
+		t.Fatalf("charge for a relay update holding %d payload bytes = %d, want at least %d", 2*payload, got, want)
+	}
+	if got := chargeOf(&writeQueueEntry{endpointLogUpdate: &relayLogUpdate{id: "small"}}); got < 4<<10 {
+		t.Fatalf("charge for a small relay update = %d, want at least the 4 KiB floor", got)
+	}
+	if got := chargeOf(&writeQueueEntry{agentLog: makeTestAgentLog("small-agent")}); got < 4<<10 {
+		t.Fatalf("charge for a small agent row = %d, want at least the 4 KiB floor", got)
+	}
+}
+
+// TestWriteQueueEntryChargeCountsRepeatedReferences: the walk sums every
+// reference it visits, so a message referenced several times is charged each
+// time, so shared bytes are charged more than once rather than less.
+func TestWriteQueueEntryChargeCountsRepeatedReferences(t *testing.T) {
+	const payload, copies = 64 << 10, 10
+	text := bigText(payload)
+	message := schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &text}}
+	row := makeTestLog("charge-repeated")
+	for i := 0; i < copies; i++ {
+		row.InputHistoryParsed = append(row.InputHistoryParsed, message)
+	}
+	if got, want := chargeOf(&writeQueueEntry{log: row}), 2*copies*payload; got < want {
+		t.Fatalf("charge for %d references to one %d-byte message = %d, want at least %d", copies, payload, got, want)
+	}
+}
+
+// TestWriteQueueEntryChargeSizesLargeDynamicValues: a response_format schema
+// with 1,000 properties and 200 tools exceed the walk's node budget and are
+// sized by marshaling them once; the charge covers at least twice the
+// marshaled bytes.
+func TestWriteQueueEntryChargeSizesLargeDynamicValues(t *testing.T) {
+	properties := make(map[string]any, 1000)
+	for i := 0; i < 1000; i++ {
+		properties[fmt.Sprintf("field_%04d", i)] = map[string]any{
+			"type":        "string",
+			"description": "a property of the response schema with a description",
+			"enum":        []any{"alpha", "beta", "gamma"},
+		}
+	}
+	var responseFormat any = map[string]any{
+		"type":        "json_schema",
+		"json_schema": map[string]any{"name": "large", "schema": map[string]any{"type": "object", "properties": properties}},
+	}
+	params := &schemas.ChatParameters{ResponseFormat: &responseFormat}
+	tools := make([]schemas.ChatTool, 0, 200)
+	for i := 0; i < 200; i++ {
+		props := schemas.NewOrderedMap()
+		for j := 0; j < 10; j++ {
+			props.Set(fmt.Sprintf("arg_%d", j), map[string]any{"type": "string", "description": "an argument of the tool"})
+		}
+		desc := fmt.Sprintf("tool number %d with a description", i)
+		tools = append(tools, schemas.ChatTool{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{
+			Name: fmt.Sprintf("tool_%03d", i), Description: &desc,
+			Parameters: &schemas.ToolFunctionParameters{Type: "object", Properties: props},
+		}})
+	}
+	row := makeTestLog("charge-dynamic")
+	row.ParamsParsed = params
+	row.ToolsParsed = tools
+	paramsJSON, err := json.Marshal(params)
+	if err != nil {
+		t.Fatalf("marshal params: %v", err)
+	}
+	toolsJSON, err := json.Marshal(tools)
+	if err != nil {
+		t.Fatalf("marshal tools: %v", err)
+	}
+	if got, want := chargeOf(&writeQueueEntry{log: row}), 2*(len(paramsJSON)+len(toolsJSON)); got < want {
+		t.Fatalf("charge for %d bytes of params and %d bytes of tools = %d, want at least %d", len(paramsJSON), len(toolsJSON), got, want)
+	}
+}
+
+// TestWriteQueueEntryChargeIsTwicePayloadPlusOverhead: a row whose only payload
+// is one serialized string is charged twice that payload plus a fixed
+// overhead, no less and not much more.
+func TestWriteQueueEntryChargeIsTwicePayloadPlusOverhead(t *testing.T) {
+	const payload = 1 << 20
+	row := makeTestLog("charge-exact")
+	row.InputHistory = bigText(payload)
+	got := chargeOf(&writeQueueEntry{log: row})
+	if got < 2*payload || got > 2*payload+(64<<10) {
+		t.Fatalf("charge for a %d-byte serialized payload = %d, want between %d and %d", payload, got, 2*payload, 2*payload+(64<<10))
+	}
+}
+
+// fillPayload sets every string reachable from v (exported fields, slices of
+// length one, maps with one key, allocated pointers, interfaces holding a map)
+// to a fresh string of size bytes, up to depth levels, and returns the bytes it
+// placed. Functions, channels and the deferred guardrail result are skipped.
+func fillPayload(v reflect.Value, size, depth int) int {
+	if depth == 0 || !v.CanSet() {
+		return 0
+	}
+	switch v.Kind() {
+	case reflect.String:
+		v.SetString(bigText(size))
+		return size
+	case reflect.Slice:
+		if v.Type().Elem().Kind() == reflect.Uint8 {
+			v.SetBytes(make([]byte, size))
+			return size
+		}
+		s := reflect.MakeSlice(v.Type(), 1, 1)
+		placed := fillPayload(s.Index(0), size, depth-1)
+		if placed > 0 {
+			v.Set(s)
+		}
+		return placed
+	case reflect.Map:
+		if v.Type().Key().Kind() != reflect.String {
+			return 0
+		}
+		m := reflect.MakeMap(v.Type())
+		elem := reflect.New(v.Type().Elem()).Elem()
+		placed := fillPayload(elem, size, depth-1)
+		if elem.Kind() == reflect.Interface || placed > 0 {
+			if placed == 0 {
+				elem.Set(reflect.ValueOf(bigText(size)))
+				placed = size
+			}
+			m.SetMapIndex(reflect.ValueOf("k"), elem)
+			v.Set(m)
+		}
+		return placed
+	case reflect.Interface:
+		if v.NumMethod() != 0 {
+			return 0
+		}
+		v.Set(reflect.ValueOf(map[string]any{"k": bigText(size)}))
+		return size
+	case reflect.Pointer:
+		if v.Type() == reflect.TypeOf((*schemas.DeferredGuardrailResult)(nil)) {
+			return 0
+		}
+		p := reflect.New(v.Type().Elem())
+		placed := fillPayload(p.Elem(), size, depth-1)
+		if placed > 0 {
+			v.Set(p)
+		}
+		return placed
+	case reflect.Struct:
+		placed := 0
+		for i := 0; i < v.NumField(); i++ {
+			if v.Type().Field(i).IsExported() {
+				placed += fillPayload(v.Field(i), size, depth-1)
+			}
+		}
+		return placed
+	}
+	return 0
+}
+
+// requireEveryPayloadFieldCharged fills each exported field of a zero row of
+// type T, one field at a time, and fails for every field whose bytes the charge
+// does not cover twice.
+func requireEveryPayloadFieldCharged[T any](t *testing.T, wrap func(*T) *writeQueueEntry) {
+	t.Helper()
+	const size = 2048
+	var zero T
+	base := chargeOf(wrap(&zero))
+	typ := reflect.TypeOf(zero)
+	var uncovered []string
+	for i := 0; i < typ.NumField(); i++ {
+		if !typ.Field(i).IsExported() {
+			continue
+		}
+		var row T
+		placed := fillPayload(reflect.ValueOf(&row).Elem().Field(i), size, 4)
+		if placed == 0 {
+			continue
+		}
+		if delta := chargeOf(wrap(&row)) - base; delta < 2*placed {
+			uncovered = append(uncovered, fmt.Sprintf("%s (placed %d, charged %d)", typ.Field(i).Name, placed, delta))
+		}
+	}
+	if len(uncovered) > 0 {
+		t.Fatalf("%s fields whose payload the charge does not cover twice:\n  %s", typ.Name(), strings.Join(uncovered, "\n  "))
+	}
+}
+
+// TestWriteQueueEntryChargeCoversEveryPayloadField fails when a payload field
+// of Log or MCPToolLog is not charged, so a field added to either row type
+// must be added to the charge in the same change.
+func TestWriteQueueEntryChargeCoversEveryPayloadField(t *testing.T) {
+	t.Run("Log", func(t *testing.T) {
+		requireEveryPayloadFieldCharged(t, func(l *logstore.Log) *writeQueueEntry { return &writeQueueEntry{log: l} })
+	})
+	t.Run("MCPToolLog", func(t *testing.T) {
+		requireEveryPayloadFieldCharged(t, func(l *logstore.MCPToolLog) *writeQueueEntry { return &writeQueueEntry{mcpLog: l} })
+	})
+}
+
+// BenchmarkWriteQueueEntryCharge measures the charge walk per entry kind and
+// payload shape. The typed shapes must report 0 allocs/op; the dynamic shape
+// takes the marshal fallback and may allocate. Not gated.
+func BenchmarkWriteQueueEntryCharge(b *testing.B) {
+	text := bigText(16 << 10)
+	llm := makeTestLog("bench-llm")
+	for i := 0; i < 20; i++ {
+		llm.InputHistoryParsed = append(llm.InputHistoryParsed, schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &text}})
+	}
+	llm.OutputMessageParsed = &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &text}}
+	mcp := &logstore.MCPToolLog{ID: "bench-mcp", Arguments: text, Result: text}
+	dynamic := makeTestLog("bench-dynamic")
+	properties := make(map[string]any, 1000)
+	for i := 0; i < 1000; i++ {
+		properties[fmt.Sprintf("f%d", i)] = map[string]any{"type": "string", "enum": []any{"a", "b", "c"}}
+	}
+	var rf any = map[string]any{"schema": map[string]any{"properties": properties}}
+	dynamic.ParamsParsed = &schemas.ChatParameters{ResponseFormat: &rf}
+	for name, entry := range map[string]*writeQueueEntry{
+		"typed LLM":                {log: llm},
+		"typed MCP":                {mcpLog: mcp},
+		"dynamic marshal fallback": {log: dynamic},
+	} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_ = chargeOf(entry)
+			}
+		})
+	}
+}
+
+// BenchmarkEnqueueLogEntry measures the enqueue step an untraced row takes on
+// the request goroutine: the closed check, the charge and the send, for a
+// typical row (4 messages of 4 KiB plus a 4 KiB answer) and a large one (20
+// messages of 16 KiB). The entry is taken off the queue in the same loop.
+func BenchmarkEnqueueLogEntry(b *testing.B) {
+	for name, shape := range map[string]struct{ messages, size int }{
+		"typical 4x4KiB": {4, 4 << 10},
+		"large 20x16KiB": {20, 16 << 10},
+	} {
+		b.Run(name, func(b *testing.B) {
+			text := bigText(shape.size)
+			row := makeTestLog("bench-enqueue")
+			for i := 0; i < shape.messages; i++ {
+				row.InputHistoryParsed = append(row.InputHistoryParsed, schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &text}})
+			}
+			row.OutputMessageParsed = &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &text}}
+			temperature := 0.2
+			row.ParamsParsed = &schemas.ChatParameters{Temperature: &temperature}
+			p := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, writerConfig: (&logstore.WriterConfig{}).WithDefaults(), writeQueue: make(chan *writeQueueEntry, 1)}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				p.enqueueLogEntry(row, nil)
+				<-p.writeQueue
+			}
+		})
+	}
+}
+
+// writeQueueProducer is one send site of the write queue, for the producer
+// regression tests: send pushes one entry, counts says whether a refusal is
+// counted as a drop (the tryEnqueue variants report instead), and reports says
+// whether send returns whether it queued.
+type writeQueueProducer struct {
+	name    string
+	send    func(p *LoggerPlugin) (queued, reported bool)
+	counts  bool
+	closing bool // still sends after closed: a row accepted before shutdown
+}
+
+// writeQueueProducers lists every send site of the write queue.
+func writeQueueProducers() []writeQueueProducer {
+	return []writeQueueProducer{
+		{name: "log", counts: true, send: func(p *LoggerPlugin) (bool, bool) {
+			p.enqueueLogEntry(makeTestLog("producer-log"), nil)
+			return false, false
+		}},
+		{name: "log via tryEnqueue", send: func(p *LoggerPlugin) (bool, bool) {
+			return p.tryEnqueueLogEntry(makeTestLog("producer-try"), nil), true
+		}},
+		{name: "log update", counts: true, send: func(p *LoggerPlugin) (bool, bool) {
+			p.enqueueLogUpdate(&logstore.Log{ID: "producer-update"}, nil)
+			return false, false
+		}},
+		{name: "MCP tool log", counts: true, send: func(p *LoggerPlugin) (bool, bool) {
+			p.enqueueMCPToolLogEntry(&logstore.MCPToolLog{ID: "producer-mcp"}, nil)
+			return false, false
+		}},
+		{name: "agent log", counts: true, send: func(p *LoggerPlugin) (bool, bool) {
+			p.enqueueAgentLogEntry(makeTestAgentLog("producer-agent"))
+			return false, false
+		}},
+		{name: "relay log", counts: true, send: func(p *LoggerPlugin) (bool, bool) {
+			p.enqueueEndpointLogEntry(&logstore.RelayLog{ID: "producer-relay"})
+			return false, false
+		}},
+		{name: "relay log via tryEnqueue", send: func(p *LoggerPlugin) (bool, bool) {
+			return p.tryEnqueueEndpointLogEntry(&logstore.RelayLog{ID: "producer-relay-try"}), true
+		}},
+		{name: "relay update", counts: true, send: func(p *LoggerPlugin) (bool, bool) {
+			p.enqueueEndpointLogUpdate(&relayLogUpdate{id: "producer-relay-update"})
+			return false, false
+		}},
+		{name: "realtime transcript", counts: true, send: func(p *LoggerPlugin) (bool, bool) {
+			p.enqueueRealtimeInputUpdate(&realtimeInputUpdate{connectionID: "producer-realtime"})
+			return false, false
+		}},
+		{name: "held row release", counts: true, closing: true, send: func(p *LoggerPlugin) (bool, bool) {
+			p.writeHeldRow(makeTestLog("producer-held"), nil)
+			return false, false
+		}},
+	}
+}
+
+// TestWriteQueueProducersDropNewestAtTheCountCap pins admission at every send
+// site: a full queue keeps the entry already queued and refuses
+// the new one; the counting producers count it once (also as a maintenance
+// drop while the writer is paused), and the tryEnqueue variants report it and
+// count nothing, so a caller that retries does not inflate the total.
+func TestWriteQueueProducersDropNewestAtTheCountCap(t *testing.T) {
+	for _, producer := range writeQueueProducers() {
+		for _, paused := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/paused=%v", producer.name, paused), func(t *testing.T) {
+				plugin := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 1)}
+				oldest := &writeQueueEntry{log: makeTestLog("oldest")}
+				plugin.writeQueue <- oldest
+				plugin.writerPaused.Store(paused)
+
+				queued, reported := producer.send(plugin)
+
+				if reported && queued {
+					t.Fatal("a full queue reported the entry as queued")
+				}
+				if len(plugin.writeQueue) != 1 || <-plugin.writeQueue != oldest {
+					t.Fatal("a full queue must keep the entry already queued and refuse the new one")
+				}
+				wantDropped, wantMaintenance := int64(0), int64(0)
+				if producer.counts {
+					wantDropped = 1
+					if paused {
+						wantMaintenance = 1
+					}
+				}
+				if got := plugin.droppedRequests.Load(); got != wantDropped {
+					t.Fatalf("droppedRequests = %d, want %d", got, wantDropped)
+				}
+				if got := plugin.droppedDuringMaintenance.Load(); got != wantMaintenance {
+					t.Fatalf("droppedDuringMaintenance = %d, want %d", got, wantMaintenance)
+				}
+			})
+		}
+	}
+}
+
+// TestWriteQueueProducersStoreACharge: every send site, the release of a held
+// row included, queues its entry with the charge of what it holds, so
+// batching reuses that charge instead of walking the entry again. The stored
+// charge must equal a fresh charge of the same content.
+func TestWriteQueueProducersStoreACharge(t *testing.T) {
+	for _, producer := range writeQueueProducers() {
+		t.Run(producer.name, func(t *testing.T) {
+			plugin := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 1)}
+			producer.send(plugin)
+			if len(plugin.writeQueue) != 1 {
+				t.Fatal("the producer queued nothing")
+			}
+			entry := <-plugin.writeQueue
+			fresh := &writeQueueEntry{
+				realtimeInput: entry.realtimeInput, log: entry.log, logUpdate: entry.logUpdate, mcpLog: entry.mcpLog,
+				agentLog: entry.agentLog, endpointLog: entry.endpointLog, endpointLogUpdate: entry.endpointLogUpdate,
+			}
+			if want, _ := chargeWriteQueueEntry(fresh); entry.charge <= 0 || entry.charge != want {
+				t.Fatalf("queued with charge %d, want %d, the charge of what the entry holds", entry.charge, want)
+			}
+		})
+	}
+}
+
+// TestWriteQueueProducersAfterClosed pins shutdown admission: once closed is
+// set every producer refuses without counting, except the release of a row
+// held before shutdown, which is still queued.
+func TestWriteQueueProducersAfterClosed(t *testing.T) {
+	for _, producer := range writeQueueProducers() {
+		t.Run(producer.name, func(t *testing.T) {
+			plugin := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 1)}
+			plugin.closed.Store(true)
+			queued, reported := producer.send(plugin)
+			if producer.closing {
+				if len(plugin.writeQueue) != 1 {
+					t.Fatal("a row held before shutdown must still be queued after closed")
+				}
+				return
+			}
+			if reported && queued {
+				t.Fatal("a closed writer reported the entry as queued")
+			}
+			if len(plugin.writeQueue) != 0 {
+				t.Fatal("a closed writer queued a new entry")
+			}
+			if got := plugin.droppedRequests.Load(); got != 0 {
+				t.Fatalf("a refusal after closed is not counted, got %d", got)
+			}
+		})
+	}
+}
+
+// TestWriteQueueProducersKeepFIFOOrder: accepted entries leave the queue in
+// the order they were sent.
+func TestWriteQueueProducersKeepFIFOOrder(t *testing.T) {
+	plugin := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 8)}
+	for i := 0; i < 8; i++ {
+		plugin.enqueueLogEntry(makeTestLog(fmt.Sprintf("fifo-%d", i)), nil)
+	}
+	for i := 0; i < 8; i++ {
+		if got := (<-plugin.writeQueue).log.ID; got != fmt.Sprintf("fifo-%d", i) {
+			t.Fatalf("entry %d left the queue as %s", i, got)
+		}
+	}
+}
+
+// TestSafeguardHeldRowWrittenAfterClosed: a row held for gateway safeguard
+// verdicts is queued when its verdicts land after Cleanup set closed, since it
+// was accepted before shutdown.
+func TestSafeguardHeldRowWrittenAfterClosed(t *testing.T) {
+	plugin := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
+	var deliver func(map[string]string)
+	row := makeTestLog("safeguard-held")
+	row.SafeguardsParsed = &logstore.LogSafeguards{Requested: true, Await: func(cb func(map[string]string)) { deliver = cb }}
+	plugin.enqueueLogEntry(row, nil)
+	if len(plugin.writeQueue) != 0 || deliver == nil {
+		t.Fatal("a row awaiting verdicts must be held, not queued")
+	}
+	plugin.closed.Store(true)
+	deliver(map[string]string{"tool-1": "not_flagged"})
+	if len(plugin.writeQueue) != 1 {
+		t.Fatalf("the held row must be queued after closed, got %d entries", len(plugin.writeQueue))
+	}
+	if got := plugin.droppedRequests.Load(); got != 0 {
+		t.Fatalf("nothing is dropped, got %d", got)
+	}
+}
+
+// TestRealtimeTranscriptRequeuedUntilAttemptsRunOut: a transcript correction
+// whose turn is not written yet goes back to the queue (the same entry, one
+// more attempt) and is dropped and counted once after batchWriteAttempts.
+func TestRealtimeTranscriptRequeuedUntilAttemptsRunOut(t *testing.T) {
+	plugin := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, store: newTestStore(t), writeQueue: make(chan *writeQueueEntry, 2)}
+	update := &realtimeInputUpdate{sessionStartedAt: time.Now().Add(-time.Minute), connectionID: "rt-missing", itemID: "item-1", transcript: "hello"}
+	entry := &writeQueueEntry{realtimeInput: update}
+	for attempt := 1; attempt < batchWriteAttempts; attempt++ {
+		plugin.processBatch(context.Background(), []*writeQueueEntry{entry})
+		if len(plugin.writeQueue) != 1 {
+			t.Fatalf("attempt %d: expected the correction requeued, got %d entries", attempt, len(plugin.writeQueue))
+		}
+		entry = <-plugin.writeQueue
+		if entry.realtimeInput != update || update.attempts != attempt {
+			t.Fatalf("attempt %d: requeued %+v with %d attempts", attempt, entry.realtimeInput, update.attempts)
+		}
+		if got := plugin.droppedRequests.Load(); got != 0 {
+			t.Fatalf("a requeued correction is not a drop, got %d", got)
+		}
+	}
+	plugin.processBatch(context.Background(), []*writeQueueEntry{entry})
+	if len(plugin.writeQueue) != 0 {
+		t.Fatal("the correction must not be requeued after its last attempt")
+	}
+	if got := plugin.droppedRequests.Load(); got != 1 {
+		t.Fatalf("the correction is dropped and counted once, got %d", got)
+	}
+}
+
+// rowRejectingStore wraps a store and rejects, with a row-level error, every
+// LLM or agent batch that contains one of the rejected IDs, so the per-row
+// fallback writes the other rows and drops the rejected ones. It records the
+// agent rows passed to ReconcileAgentCorrelation.
+type rowRejectingStore struct {
+	logstore.LogStore
+	reject     map[string]bool
+	mu         sync.Mutex
+	reconciled []string
+}
+
+// BatchCreateIfNotExists rejects a batch holding a rejected ID.
+func (s *rowRejectingStore) BatchCreateIfNotExists(ctx context.Context, entries []*logstore.Log) error {
+	for _, e := range entries {
+		if s.reject[e.ID] {
+			return errors.New("row rejected by the store")
+		}
+	}
+	return s.LogStore.BatchCreateIfNotExists(ctx, entries)
+}
+
+// BatchCreateAgentLogsIfNotExists rejects a batch holding a rejected ID.
+func (s *rowRejectingStore) BatchCreateAgentLogsIfNotExists(ctx context.Context, entries []*logstore.AgentLog) ([]string, error) {
+	for _, e := range entries {
+		if s.reject[e.ID] {
+			return nil, errors.New("row rejected by the store")
+		}
+	}
+	return s.LogStore.BatchCreateAgentLogsIfNotExists(ctx, entries)
+}
+
+// ReconcileAgentCorrelation records the rows it is asked to reconcile.
+func (s *rowRejectingStore) ReconcileAgentCorrelation(ctx context.Context, logs []*logstore.AgentLog) error {
+	s.mu.Lock()
+	for _, l := range logs {
+		s.reconciled = append(s.reconciled, l.ID)
+	}
+	s.mu.Unlock()
+	return s.LogStore.ReconcileAgentCorrelation(ctx, logs)
+}
+
+// relayUpdateCountingStore counts UpdateRelayLog calls per row and fails the
+// first call for failOnce with a transient error.
+type relayUpdateCountingStore struct {
+	logstore.LogStore
+	mu       sync.Mutex
+	calls    map[string]int
+	failOnce string
+}
+
+// UpdateRelayLog counts the call and fails the first one for failOnce.
+func (s *relayUpdateCountingStore) UpdateRelayLog(ctx context.Context, id string, updates map[string]any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls[id]++
+	if id == s.failOnce && s.calls[id] == 1 {
+		return fmt.Errorf("update relay log: %w", &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET})
+	}
+	return nil
+}
+
+// TestProcessBatchPostgresLockTimeoutRetriedWhole guards lock_not_available
+// (SQLSTATE 55P03): the batch is retried whole and lands once the lock clears,
+// never fanned out per row.
+func TestProcessBatchPostgresLockTimeoutRetriedWhole(t *testing.T) {
+	var calls atomic.Int32
+	store := &failingBatchStore{
+		LogStore: newTestStore(t),
+		fail: func(int) error {
+			if calls.Add(1) <= 2 {
+				return fmt.Errorf("write logs: %w", sqlStateErr("55P03"))
+			}
+			return nil
+		},
+	}
+	plugin := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, store: store, writeQueue: make(chan *writeQueueEntry, 1)}
+	const N = 10
+	batch := make([]*writeQueueEntry, 0, N)
+	for i := 0; i < N; i++ {
+		batch = append(batch, &writeQueueEntry{log: makeTestLog(fmt.Sprintf("lock-%d", i))})
+	}
+	plugin.processBatch(context.Background(), batch)
+	if sizes := store.sizes(); !reflect.DeepEqual(sizes, []int{N, N, N}) {
+		t.Fatalf("expected three whole-batch attempts, got %v", sizes)
+	}
+	if got := plugin.droppedRequests.Load(); got != 0 {
+		t.Fatalf("expected no drop, got %d", got)
+	}
+}
+
+// TestProcessBatchUnserializableParamsSalvagedPerRow guards the scalar-only
+// salvage: a row whose parsed params cannot be serialized fails its batch, the
+// per-row fallback writes its neighbours as they are and the row itself with
+// the value that failed zeroed, and nothing is dropped.
+func TestProcessBatchUnserializableParamsSalvagedPerRow(t *testing.T) {
+	store := newTestStore(t)
+	plugin := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, store: store, writeQueue: make(chan *writeQueueEntry, 1)}
+	bad := makeTestLog("salvage-bad")
+	bad.ParamsParsed = map[string]any{"stream": make(chan int)}
+	plugin.processBatch(context.Background(), []*writeQueueEntry{
+		{log: makeTestLog("salvage-good-1")}, {log: bad}, {log: makeTestLog("salvage-good-2")},
+	})
+	if got := countLogs(t, store); got != 3 {
+		t.Fatalf("expected all 3 rows persisted, got %d", got)
+	}
+	if got := plugin.droppedRequests.Load(); got != 0 {
+		t.Fatalf("a salvaged row is not a drop, got %d", got)
+	}
+	row, err := store.FindByID(context.Background(), "salvage-bad")
+	if err != nil {
+		t.Fatalf("FindByID: %v", err)
+	}
+	if row.Params != "" && !json.Valid([]byte(row.Params)) {
+		t.Fatalf("the salvaged row must carry serializable params only, got %q", row.Params)
+	}
+}
+
+// TestDrainKeepsThreeAttempts: the shutdown drain has its own deadline and
+// keeps the short policy, three whole-batch attempts, so Cleanup never waits
+// on paced recovery.
+func TestDrainKeepsThreeAttempts(t *testing.T) {
+	connRefused := &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+	store := &failingBatchStore{LogStore: newTestStore(t), fail: func(int) error { return fmt.Errorf("write logs: %w", connRefused) }}
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	const N = 5
+	for i := 0; i < N; i++ {
+		plugin.enqueueLogEntry(makeTestLog(fmt.Sprintf("drain-%d", i)), nil)
+	}
+	started := time.Now()
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+	if sizes := store.sizes(); len(sizes) != 3 {
+		t.Fatalf("expected the drain to make 3 attempts, got %v", sizes)
+	}
+	if got := plugin.droppedRequests.Load(); got != N {
+		t.Fatalf("expected %d rows dropped by the drain, got %d", N, got)
+	}
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Fatalf("the drain took %s; it must keep its short policy", elapsed)
+	}
+}
+
+// TestWriteQueueEntryChargeCyclicValueIsUnsizable: a value that cannot be
+// marshaled (a cycle) is reported unsizable, quickly and without a panic, and
+// the rest of the row is still charged.
+func TestWriteQueueEntryChargeCyclicValueIsUnsizable(t *testing.T) {
+	cyclic := map[string]any{}
+	cyclic["self"] = cyclic
+	row := makeTestLog("charge-cycle")
+	row.InputHistory = bigText(64 << 10)
+	row.ParamsParsed = cyclic
+	started := time.Now()
+	charge, sizable := chargeWriteQueueEntry(&writeQueueEntry{log: row})
+	if sizable {
+		t.Fatal("a cyclic value must be reported unsizable")
+	}
+	if charge < 2*(64<<10) {
+		t.Fatalf("the rest of the row must still be charged, got %d", charge)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("sizing a cyclic value took %s; the walk budget must bound it", elapsed)
+	}
+}
+
+// TestWriteQueueEntryChargeLargeDynamicValuesAreSizable: values over the walk
+// budget are sized by the marshal fallback, so they are sizable and admitted.
+func TestWriteQueueEntryChargeLargeDynamicValuesAreSizable(t *testing.T) {
+	properties := make(map[string]any, 1000)
+	for i := 0; i < 1000; i++ {
+		properties[fmt.Sprintf("field_%04d", i)] = map[string]any{"type": "string", "enum": []any{"a", "b", "c"}}
+	}
+	var rf any = map[string]any{"json_schema": map[string]any{"schema": map[string]any{"properties": properties}}}
+	row := makeTestLog("charge-dynamic-sizable")
+	row.ParamsParsed = &schemas.ChatParameters{ResponseFormat: &rf}
+	if _, sizable := chargeWriteQueueEntry(&writeQueueEntry{log: row}); !sizable {
+		t.Fatal("a value over the walk budget must be sized by the marshal fallback")
+	}
+}

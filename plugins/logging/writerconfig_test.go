@@ -1,6 +1,7 @@
 package logging
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -93,5 +94,20 @@ func TestValidateWriterConfigBounds(t *testing.T) {
 				t.Fatalf("validateWriterConfig() error = %q, want it to contain %q", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+// TestWriterConfigWithoutNewKeysStillLoads guards existing config files: a
+// writer block that sets only today's keys, or none, unmarshals, takes the
+// defaults for the rest and validates.
+func TestWriterConfigWithoutNewKeysStillLoads(t *testing.T) {
+	for _, raw := range []string{`{}`, `{"write_queue_capacity": 2000}`, `{"max_batch_size": 500, "batch_interval": "2s", "max_batch_bytes": 1048576, "write_queue_capacity": 2000, "deferred_usage_concurrency": 3}`} {
+		var cfg logstore.WriterConfig
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			t.Fatalf("unmarshal %s: %v", raw, err)
+		}
+		if err := validateWriterConfig(cfg.WithDefaults()); err != nil {
+			t.Fatalf("writer %s with defaults: validateWriterConfig() error = %v", raw, err)
+		}
 	}
 }

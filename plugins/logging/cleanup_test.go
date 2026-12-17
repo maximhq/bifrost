@@ -308,3 +308,35 @@ func TestCleanupTickSkipsFlushWhileMigrating(t *testing.T) {
 		t.Fatalf("expected the LLM, MCP, A2A and relay flushes once the lock cleared, got %d", got)
 	}
 }
+
+// TestBlockedSubscriberDoesNotStopWritesOrCleanup guards completion callbacks:
+// a callback that never returns does not stop later rows being written, and
+// Cleanup still returns well within its drain deadline.
+func TestBlockedSubscriberDoesNotStopWritesOrCleanup(t *testing.T) {
+	rec := &recordingStore{LogStore: newTestStore(t)}
+	plugin, err := Init(context.Background(), &Config{Writer: &logstore.WriterConfig{MaxBatchSize: 1, BatchInterval: "10ms"}}, testLogger{}, rec, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	block := make(chan struct{})
+	defer close(block)
+	callback := func(*logstore.Log) { <-block }
+	const N = 20
+	for i := 0; i < N; i++ {
+		plugin.enqueueLogEntry(makeTestLog(fmt.Sprintf("blocked-sub-%d", i)), callback)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for len(rec.uniqueIDs()) < N && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := len(rec.uniqueIDs()); got != N {
+		t.Fatalf("rows written with a blocked subscriber = %d, want %d", got, N)
+	}
+	done := make(chan struct{})
+	go func() { _ = plugin.Cleanup(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Cleanup did not return with a blocked subscriber")
+	}
+}
