@@ -1,6 +1,5 @@
 import FullPageLoader from "@/components/fullPageLoader";
 import NotAvailableBanner from "@/components/notAvailableBanner";
-import OnboardingWidget from "@/components/onboardingWidget";
 import ProgressProvider from "@/components/progressBar";
 import WarpDock from "@/components/warp/warpDock";
 import Sidebar from "@/components/sidebar";
@@ -30,6 +29,8 @@ import { lazy, Suspense, useEffect } from "react";
 import { CookiesProvider } from "react-cookie";
 import { I18nextProvider, useTranslation } from "react-i18next";
 import { toast, Toaster } from "sonner";
+
+const OnboardingWidget = lazy(() => import("@/components/onboardingWidget"));
 
 // Lazy import — only loaded in development, completely excluded from prod bundle
 const DevProfilerLazy = lazy(() =>
@@ -154,7 +155,13 @@ function AppContent({ children }: { children: React.ReactNode }) {
 													</FullPage>
 												)}
 											</main>
-											{bifrostConfig?.is_db_connected && <OnboardingWidget />}
+											{bifrostConfig?.is_db_connected &&
+												!bifrostConfig.disable_onboarding &&
+												bifrostConfig.metadata?.onboarding_dismissed !== true && (
+													<Suspense fallback={null}>
+														<OnboardingWidget />
+													</Suspense>
+												)}
 										</div>
 									</WarpDock>
 								</div>
