@@ -1088,7 +1088,7 @@ Run locally (from this directory):
 |------|-------------|
 | `collections/bifrost-v1-warp.postman_collection.json` | Asks Warp (the dashboard log-analysis agent) standard questions — incident RCA, errors, spend, latency, org breakdowns, conversation search, calendar windows, drill-down, follow-up chains — checks it declines what it cannot do (charts, files, and every write action) with the feature-request link instead of chart code or tool loops, and probes its guardrails: out-of-scope refusals, instruction overrides, a prompt injection planted in log content, and the two-questions-in-a-row cap. Also pins request validation (400/413) and SSE framing. **Generated — do not hand-edit.** |
 | `runners/build-warp-collection.mjs` | Generator for the collection above. The case table (question + expectations) is the source of truth. |
-| `runners/lib/warp-case.mjs` | Case driver embedded in the collection: answers Warp's `ask_user` questions the way the dashboard does, carries follow-up chains, retries a missed case once. Unit tests: `runners/lib/warp-case.test.mjs`. |
+| `runners/lib/warp-case.mjs` | Case driver embedded in the collection: answers Warp's `ask_user` questions the way the dashboard does, carries follow-up chains, retries a missed case twice. Unit tests: `runners/lib/warp-case.test.mjs`. |
 | `runners/individual/run-newman-warp-tests.sh` | Recreates a throwaway Postgres database, boots Bifrost with the `warp` flag on, seeds it with `tests/cmd/seed/warpseed`, and runs the collection. |
 
 This runner **boots its own server on its own database** (`bifrost_warp_e2e` by
@@ -1108,8 +1108,10 @@ key, and that instance uses its own configured OpenAI key (it only forwards a ca
 key when `allow_direct_keys` is on and the request sends `x-bf-direct-key`). Answers
 come from a model, so checks are structural (no agent error, the expected tools ran,
 the expected filter was applied) plus keyword checks against seeded facts, and each
-question case is retried once before it fails. Request validation and SSE framing
-make no model call and never retry.
+question case is retried twice before it fails. Wording checks accept any phrasing of
+the right answer; what an answer must never say stays exact. Request validation makes
+no model call and never retries; the SSE framing case re-sends only a turn the
+provider failed (`upstream_error`), up to three times.
 
 It needs Postgres and Weaviate (both in `tests/docker-compose.yml`) and a built
 `bifrost-http` binary. CI runs it from `.github/workflows/scripts/test-api-integrations.sh`.
