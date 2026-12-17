@@ -10,6 +10,7 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 
 ### Upcoming
 
+- Added `httpRoute` to expose Bifrost with a Gateway API `HTTPRoute` instead of an `Ingress`: `parentRefs` (required when enabled), `hostnames`, `labels`, `annotations` and `rules`, each rule taking `name`, `matches`, `filters` and `timeouts`. With no rules, one `PathPrefix /` rule is rendered. Builds on #3649.
 - Added `bifrost.client.disableBifrostUserAgent` (`client.disable_bifrost_user_agent`) to stop sending the `bifrost/<version>` User-Agent on provider API calls and relay requests. Takes effect on restart.
 - Deprecated `bifrost.plugins.governance.config.is_vk_mandatory`: the chart no longer renders it, since the governance plugin never read it. To require a virtual key or another credential on inference requests, use `bifrost.client.enforceAuthOnInference`.
 - **Breaking:** `bifrost.circuitBreakerConfig.policies[].primary_key_ids` covers no key when it is empty or missing, so the policy never opens. Set `["*"]` for every key, which is what an empty list meant before.
@@ -1337,6 +1338,36 @@ ingress:
     - secretName: bifrost-tls
       hosts:
         - bifrost.example.com
+```
+
+### Gateway API (HTTPRoute) Configuration
+
+An alternative to the Ingress, for clusters running a Gateway API implementation
+(Envoy Gateway, Istio, Cilium, Traefik, ...). TLS is terminated by the Gateway
+listener. Every rule is sent to the Bifrost service, except a rule with a
+`RequestRedirect` filter, which redirects and has no backend; with no `rules`, the
+route matches every path. Use `matches` to expose only some paths (for example the UI and
+management API, not inference or `/metrics`), and `timeouts` for streamed responses.
+`timeouts` needs the Gateway API CRDs at v1.2 or later (standard channel) and a
+controller that supports the extended HTTPRoute timeouts feature; otherwise the
+route can be refused, or streamed responses stay subject to the controller's timeout.
+
+```yaml
+httpRoute:
+  enabled: true
+  parentRefs:
+    - name: shared-gateway
+      namespace: gateway-system
+      sectionName: https
+  hostnames:
+    - bifrost.example.com
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      timeouts:
+        request: "0s"
 ```
 
 ### Auto-scaling Configuration
