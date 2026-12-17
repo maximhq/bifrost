@@ -38,7 +38,7 @@ func TestSarvam(t *testing.T) {
 			ToolCalls:             true,
 			StructuredOutputs:     true,
 			ListModels:            true,
-			Decision: true,
+			Decision:              true,
 			// CompletionStream also gates RunResponsesStreamTest. Sarvam's chat
 			// models are reasoning models with verbose default-on reasoning
 			// (~1400 chunks observed live for the harness's own long-form prompt) -
@@ -46,7 +46,6 @@ func TestSarvam(t *testing.T) {
 			// schemas.Sarvam in chat_completion_stream.go/responses_stream.go
 			// instead of skipping these scenarios.
 			CompletionStream:      true,
-			ToolCalls:             true,
 			ToolCallsStreaming:    true,
 			AutomaticFunctionCall: true,
 			// MultipleToolCalls/MultipleToolCallsStreaming are left off: Sarvam

@@ -6,64 +6,12 @@ import (
 	schemas "github.com/maximhq/bifrost/core/schemas"
 )
 
-// unsupportedReasoningEfforts are reasoning_effort values real OpenAI accepts
-// (as ways to disable reasoning) that Sarvam's API rejects outright
-// ("Input should be 'low', 'medium' or 'high'"), verified live against the
-// real API. Sarvam has no way to disable reasoning at all, so the closest
-// available behavior is to drop the field (leaving Sarvam's reasoning-on-by-
-// default behavior) rather than surface a 400 for a value real OpenAI itself
-// would accept.
-//
-// Deliberately excludes "minimal": that value already has a real Sarvam-
-// compatible mapping - core/providers/openai/chat.go's generic
-// filterOpenAISpecificParameters (which Sarvam goes through via its
-// `default:` case, same as any other non-special-cased provider) already
-// normalizes "minimal" -> "low" before the request is built, and "low" is
-// one of Sarvam's three accepted values. Dropping "minimal" here instead of
-// letting the generic mapping run would silently downgrade an explicit
-// low-effort request to Sarvam's full-reasoning default. Mirrors the same
-// none-only distinction core/providers/openai/chat.go's Vertex case makes.
-var unsupportedReasoningEfforts = map[string]struct{}{
-	"none": {},
-}
-
-// normalizeRequest applies every Sarvam-specific wire-compatibility fixup to a
-// chat request in one pass, each individually a no-op (same pointer, no copy)
-// when it doesn't apply. Order doesn't matter between these three - they each
-// touch disjoint parts of the request (message content, message role,
-// reasoning params).
+// normalizeRequest normalizes message shapes for Sarvam chat requests.
 func normalizeRequest(request *schemas.BifrostChatRequest) *schemas.BifrostChatRequest {
 	if request == nil {
-		return request
+		return nil
 	}
-	return normalizeReasoningEffort(normalizeDeveloperRole(flattenMultiPartMessageContent(request)))
-}
-
-// normalizeReasoningEffort returns a shallow copy of request with an
-// unsupported reasoning_effort value (see unsupportedReasoningEfforts) cleared
-// so the request doesn't get rejected outright.
-func normalizeReasoningEffort(request *schemas.BifrostChatRequest) *schemas.BifrostChatRequest {
-	if request.Params == nil || request.Params.Reasoning == nil || request.Params.Reasoning.Effort == nil {
-		return request
-	}
-	if _, unsupported := unsupportedReasoningEfforts[strings.ToLower(strings.TrimSpace(*request.Params.Reasoning.Effort))]; !unsupported {
-		return request
-	}
-
-	normalized := *request
-	normalizedParams := *request.Params
-	normalizedReasoning := *request.Params.Reasoning
-	normalizedReasoning.Effort = nil
-	// Also clear MaxTokens: core/providers/openai/chat.go's
-	// normalizeReasoningEffort infers a fresh Effort from MaxTokens whenever
-	// Effort is nil, so leaving a caller-supplied MaxTokens budget in place
-	// would silently recreate the exact effort this function just dropped.
-	// Sarvam doesn't support a token-budget style reasoning control anyway.
-	normalizedReasoning.MaxTokens = nil
-	normalizedParams.Reasoning = &normalizedReasoning
-	normalized.Params = &normalizedParams
-
-	return &normalized
+	return normalizeDeveloperRole(flattenMultiPartMessageContent(request))
 }
 
 // isTextOnlyContentBlocks reports whether every block is a plain text block
@@ -95,9 +43,7 @@ func isTextOnlyContentBlocks(blocks []schemas.ChatContentBlock) bool {
 // even a single-element one - with "Input should be a valid string", on any
 // role (system and user both verified live against the real API). A plain
 // string always succeeds. Messages containing non-text blocks (images/audio/
-// files) are left untouched - Sarvam's text-only chat models don't support
-// those anyway and should surface their own clear rejection rather than have
-// this silently drop content.
+// files) are left untouched - some /v2 models support these inputs, and they must pass through intact.
 //
 // Scope: only rewrites request.Input, so it has no effect when the caller
 // uses raw-request-body or large-payload passthrough (both bypass Input

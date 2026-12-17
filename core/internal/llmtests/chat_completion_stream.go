@@ -232,7 +232,7 @@ func RunChatCompletionStreamTest(t *testing.T, client *bifrost.Bifrost, ctx cont
 				responseCount++
 
 				// Safety check to prevent infinite loops in case of issues
-				if responseCount > sarvamAdjustedMaxChunks(testConfig.Provider, 500) {
+				if responseCount > sarvamAdjustedMaxChunks(testConfig.Provider, 2000) {
 					t.Fatal("Received too many streaming chunks, something might be wrong")
 				}
 

@@ -179,110 +179,6 @@ func TestNormalizeDeveloperRole(t *testing.T) {
 	})
 }
 
-func TestNormalizeReasoningEffort(t *testing.T) {
-	newReq := func(effort *string) *schemas.BifrostChatRequest {
-		req := &schemas.BifrostChatRequest{Input: []schemas.ChatMessage{}}
-		if effort != nil {
-			req.Params = &schemas.ChatParameters{Reasoning: &schemas.ChatReasoning{Effort: effort}}
-		}
-		return req
-	}
-	strPtr := func(s string) *string { return &s }
-
-	t.Run("no params - request returned unchanged (same pointer)", func(t *testing.T) {
-		req := newReq(nil)
-		got := normalizeReasoningEffort(req)
-		if got != req {
-			t.Errorf("expected the same request pointer back when there's no reasoning param")
-		}
-	})
-
-	t.Run("supported effort values pass through untouched", func(t *testing.T) {
-		for _, effort := range []string{"low", "medium", "high"} {
-			req := newReq(strPtr(effort))
-			got := normalizeReasoningEffort(req)
-			if got != req {
-				t.Errorf("effort %q: expected the same request pointer back, got a copy", effort)
-			}
-			if *got.Params.Reasoning.Effort != effort {
-				t.Errorf("effort %q: expected it left untouched, got %q", effort, *got.Params.Reasoning.Effort)
-			}
-		}
-	})
-
-	t.Run(`"none" is cleared - Sarvam rejects it outright and has no equivalent`, func(t *testing.T) {
-		req := newReq(strPtr("none"))
-		got := normalizeReasoningEffort(req)
-		if got == req {
-			t.Fatalf("expected a new request copy, got the same pointer")
-		}
-		if got.Params.Reasoning.Effort != nil {
-			t.Errorf("expected Effort to be cleared, got %v", *got.Params.Reasoning.Effort)
-		}
-	})
-
-	t.Run(`"none" with MaxTokens also clears MaxTokens, not just Effort`, func(t *testing.T) {
-		// Regression test: core/providers/openai/chat.go's own
-		// normalizeReasoningEffort infers a fresh Effort from MaxTokens
-		// whenever Effort is nil - clearing only Effort here and leaving a
-		// caller-supplied MaxTokens budget in place would let that generic
-		// mapping silently recreate the exact effort this function is
-		// supposed to drop. Caught in review before merge.
-		effort := "none"
-		maxTokens := 2048
-		req := &schemas.BifrostChatRequest{
-			Input: []schemas.ChatMessage{},
-			Params: &schemas.ChatParameters{
-				Reasoning: &schemas.ChatReasoning{Effort: &effort, MaxTokens: &maxTokens},
-			},
-		}
-		got := normalizeReasoningEffort(req)
-		if got.Params.Reasoning.Effort != nil {
-			t.Errorf("expected Effort to be cleared, got %v", *got.Params.Reasoning.Effort)
-		}
-		if got.Params.Reasoning.MaxTokens != nil {
-			t.Errorf("expected MaxTokens to also be cleared, got %v", *got.Params.Reasoning.MaxTokens)
-		}
-	})
-
-	t.Run(`"None" (mixed case) is also cleared`, func(t *testing.T) {
-		req := newReq(strPtr("None"))
-		got := normalizeReasoningEffort(req)
-		if got.Params.Reasoning.Effort != nil {
-			t.Errorf("expected Effort to be cleared, got %v", *got.Params.Reasoning.Effort)
-		}
-	})
-
-	t.Run(`"minimal" is left for the generic openai mapping to translate to "low", not dropped here`, func(t *testing.T) {
-		// Regression test: an earlier version of this function treated "minimal"
-		// the same as "none" and cleared it, silently downgrading an explicit
-		// low-effort request to Sarvam's full-reasoning default. "minimal" has a
-		// real Sarvam-compatible mapping via core/providers/openai/chat.go's
-		// generic filterOpenAISpecificParameters ("minimal" -> "low"), so this
-		// function must leave it alone and let that generic mapping run.
-		req := newReq(strPtr("minimal"))
-		got := normalizeReasoningEffort(req)
-		if got != req {
-			t.Fatalf(`expected the same request pointer back for "minimal" (not this function's concern), got a copy`)
-		}
-		if got.Params.Reasoning.Effort == nil || *got.Params.Reasoning.Effort != "minimal" {
-			t.Errorf(`expected "minimal" left untouched, got %v`, got.Params.Reasoning.Effort)
-		}
-	})
-
-	t.Run("original request is not mutated", func(t *testing.T) {
-		req := newReq(strPtr("none"))
-		original := req.Params
-		_ = normalizeReasoningEffort(req)
-		if req.Params != original {
-			t.Errorf("original request's Params pointer was replaced in place")
-		}
-		if req.Params.Reasoning.Effort == nil || *req.Params.Reasoning.Effort != "none" {
-			t.Errorf("original request's Reasoning.Effort was mutated in place, got %v", req.Params.Reasoning.Effort)
-		}
-	})
-}
-
 func TestNormalizeRequest(t *testing.T) {
 	t.Run("nil request is a no-op", func(t *testing.T) {
 		if got := normalizeRequest(nil); got != nil {
@@ -290,7 +186,7 @@ func TestNormalizeRequest(t *testing.T) {
 		}
 	})
 
-	t.Run("composes all three normalizations", func(t *testing.T) {
+	t.Run("normalizes messages while preserving reasoning effort", func(t *testing.T) {
 		part1, part2 := "Part one.", "Part two."
 		noneEffort := "none"
 		req := &schemas.BifrostChatRequest{
@@ -309,8 +205,8 @@ func TestNormalizeRequest(t *testing.T) {
 		if got.Input[0].Content.ContentBlocks != nil || *got.Input[0].Content.ContentStr != "Part one.\nPart two." {
 			t.Errorf("expected content flattened, got %+v", got.Input[0].Content)
 		}
-		if got.Params.Reasoning.Effort != nil {
-			t.Errorf("expected reasoning effort cleared, got %v", *got.Params.Reasoning.Effort)
+		if got.Params.Reasoning.Effort == nil || *got.Params.Reasoning.Effort != "none" {
+			t.Error("expected reasoning effort to remain none")
 		}
 	})
 }

@@ -380000,6 +380000,63 @@
           }
         }
       ]
+    },
+    {
+      "name": "Sarvam v2 wire compatibility (sarvam-wire-compat)",
+      "item": [
+        {
+          "name": "Sarvam v2 developer role and multipart text compatibility",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.environment.get('sarvamWireCompat') !== '1') pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Sarvam accepts normalized chat request', function () {",
+                  "  pm.response.to.have.status(200);",
+                  "  var response = pm.response.json();",
+                  "  pm.expect(response.choices[0].message.content).to.be.a('string').and.not.empty;",
+                  "  pm.expect(response.usage.completion_tokens_details.reasoning_tokens || 0).to.eql(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"sarvam/sarvam-105b\",\n  \"max_tokens\": 32,\n  \"reasoning_effort\": \"none\",\n  \"messages\": [\n    {\n      \"role\": \"developer\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"Reply briefly.\"\n        },\n        {\n          \"type\": \"text\",\n          \"text\": \"Use one word.\"\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"Say hello.\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
