@@ -860,6 +860,22 @@
         "default_request_timeout_in_seconds": 300
       }
     },
+    "sarvam": {
+      "send_back_raw_request": true,
+      "send_back_raw_response": true,
+      "store_raw_request_response": true,
+      "keys": [
+        {
+          "name": "Sarvam API Key",
+          "value": "env.SARVAM_API_KEY",
+          "weight": 1,
+          "models": ["*"]
+        }
+      ],
+      "network_config": {
+        "default_request_timeout_in_seconds": 300
+      }
+    },
     "runway": {
       "send_back_raw_request": true,
       "send_back_raw_response": true,
