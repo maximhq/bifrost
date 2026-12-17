@@ -1177,7 +1177,7 @@
 			"optional": "(선택사항)",
 			"requestHeadersHelp": "범위 속성으로 캡처하고 내보낼 요청 헤더의 쉼표로 구분된 목록이에요. 정확한 이름과 와일드카드 패턴을 지원합니다(예: x-custom-*는 해당 접두사가 있는 모든 헤더를 캡처하고, *는 모든 헤더를 캡처해요. *는 인증과 같은 민감한 헤더를 캡처합니다).",
 			"includedAttributes": "포함할 속성",
-			"includedAttributesHelp": "내보낼 스팬 속성을 쉼표로 구분한 목록입니다. 여기에 지정한 속성만 내보냅니다. 정확한 이름과 접두사 와일드카드(예: gen_ai.request.*)를 지원합니다. 모델 및 사용량 속성은 항상 내보냅니다. 비워 두면 모든 속성을 내보냅니다.",
+			"includedAttributesHelp": "내보낼 스팬 속성과 스팬 이벤트 속성을 쉼표로 구분한 목록입니다. 여기에 지정한 속성만 내보냅니다. 정확한 이름과 접두사 와일드카드(예: gen_ai.request.*)를 지원합니다. gen_ai.request.model, gen_ai.response.model, gen_ai.usage.*는 제외할 속성에 지정하지 않는 한 항상 내보냅니다. 비워 두면 모든 속성을 내보냅니다.",
 			"excludedAttributes": "제외할 속성",
 			"excludedAttributesHelp": "내보내기에서 제외할 스팬 속성을 쉼표로 구분한 목록이며 정확한 이름으로 일치시킵니다. 포함할 속성보다 우선합니다.",
 			"disableContentLogging": "콘텐츠 로깅 비활성화",

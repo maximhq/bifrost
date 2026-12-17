@@ -1183,7 +1183,7 @@
 			"optional": "(optional)",
 			"requestHeadersHelp": "Kommagetrennte Liste von Request-Headern, die erfasst und als Span-Attribute ausgegeben werden sollen. Unterstützt exakte Namen und Wildcard-Muster (z. B. erfasst x-custom-* alle Header mit diesem Präfix, * erfasst alle Header; beachte, dass * auch sensible Header wie Authorization erfasst).",
 			"includedAttributes": "Eingeschlossene Attribute",
-			"includedAttributesHelp": "Kommagetrennte Liste der Span-Attribute, die ausschließlich exportiert werden. Unterstützt exakte Namen und Präfix-Wildcards (z. B. gen_ai.request.*). Modell- und Nutzungsattribute werden immer exportiert. Leer lassen, um alle Attribute zu exportieren.",
+			"includedAttributesHelp": "Kommagetrennte Liste der Span- und Span-Event-Attribute, die ausschließlich exportiert werden. Unterstützt exakte Namen und Präfix-Wildcards (z. B. gen_ai.request.*). gen_ai.request.model, gen_ai.response.model und gen_ai.usage.* werden immer exportiert, außer sie stehen unter „Ausgeschlossene Attribute“. Leer lassen, um alle Attribute zu exportieren.",
 			"excludedAttributes": "Ausgeschlossene Attribute",
 			"excludedAttributesHelp": "Kommagetrennte Liste von Span-Attributen, die nicht exportiert werden, nach exaktem Namen. Hat Vorrang vor den eingeschlossenen Attributen.",
 			"disableContentLogging": "Inhaltsprotokollierung deaktivieren",

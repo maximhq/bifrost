@@ -1183,7 +1183,7 @@
 			"optional": "(Facultatif)",
 			"requestHeadersHelp": "Liste d’en-têtes de requête séparés par des virgules à capturer et émettre en tant qu’attributs de span. Prend en charge les noms exacts et les motifs génériques (par ex. x-custom-* capture tous les en-têtes avec ce préfixe, * capture tous les en-têtes ; notez que * capturera des en-têtes sensibles comme Authorization).",
 			"includedAttributes": "Attributs inclus",
-			"includedAttributesHelp": "Liste des seuls attributs de span à exporter, séparés par des virgules. Prend en charge les noms exacts et les préfixes avec joker (par ex. gen_ai.request.*). Les attributs de modèle et d’utilisation sont toujours exportés. Laissez vide pour exporter tous les attributs.",
+			"includedAttributesHelp": "Liste des seuls attributs de span et d’événements de span à exporter, séparés par des virgules. Prend en charge les noms exacts et les préfixes avec joker (par ex. gen_ai.request.*). gen_ai.request.model, gen_ai.response.model et gen_ai.usage.* sont toujours exportés, sauf s’ils figurent dans Attributs exclus. Laissez vide pour exporter tous les attributs.",
 			"excludedAttributes": "Attributs exclus",
 			"excludedAttributesHelp": "Liste d’attributs de span à ne pas exporter, séparés par des virgules et désignés par leur nom exact. Prioritaire sur les attributs inclus.",
 			"disableContentLogging": "Désactiver la journalisation du contenu",

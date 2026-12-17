@@ -1183,7 +1183,7 @@
 			"optional": "(Facoltativo)",
 			"requestHeadersHelp": "Elenco separato da virgole di intestazioni di richiesta da acquisire ed emettere come attributi dello span. Supporta nomi esatti e pattern con caratteri jolly (ad es. x-custom-* acquisisce tutte le intestazioni con quel prefisso, * acquisisce tutte le intestazioni; nota che * acquisirà intestazioni sensibili come Authorization).",
 			"includedAttributes": "Attributi inclusi",
-			"includedAttributesHelp": "Elenco separato da virgole dei soli attributi dello span da esportare. Supporta nomi esatti e prefissi con carattere jolly (ad es. gen_ai.request.*). Gli attributi di modello e di utilizzo vengono sempre esportati. Lascia vuoto per esportare tutti gli attributi.",
+			"includedAttributesHelp": "Elenco separato da virgole dei soli attributi dello span e dei suoi eventi da esportare. Supporta nomi esatti e prefissi con carattere jolly (ad es. gen_ai.request.*). gen_ai.request.model, gen_ai.response.model e gen_ai.usage.* vengono sempre esportati, a meno che non siano elencati in Attributi esclusi. Lascia vuoto per esportare tutti gli attributi.",
 			"excludedAttributes": "Attributi esclusi",
 			"excludedAttributesHelp": "Elenco separato da virgole degli attributi dello span da non esportare, per nome esatto. Ha la precedenza sugli attributi inclusi.",
 			"disableContentLogging": "Disabilita la registrazione dei contenuti",

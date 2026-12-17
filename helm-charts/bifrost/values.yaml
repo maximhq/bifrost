@@ -1113,7 +1113,7 @@ bifrost:
         #     apply_trace_dimensions_to_child_spans: false # Merge x-bf-dim-* onto child spans as well as the root
         #     request_headers: []     # Header name patterns (exact or wildcard like "x-custom-*") captured as span attributes; "*" includes sensitive headers like Authorization
         #     excluded_attributes: []     # Span attribute names to drop before export, matched exactly (e.g. "gen_ai.request.tools")
-        #     included_attributes: []     # Export only these span attributes, exact or prefix wildcard (e.g. "gen_ai.request.*"); model and usage attributes always stay
+        #     included_attributes: []     # Export only these span attributes, exact or prefix wildcard (e.g. "gen_ai.request.*"); gen_ai.request.model, gen_ai.response.model and gen_ai.usage.* stay unless excluded
         #     export_raw_payloads: false  # Raw provider request/response bodies on spans; needs raw storage on the provider
         #     overhead_breakdown_enabled: false # Export the per-component overhead histogram bifrost_overhead_component_microseconds (requires metrics_enabled and an active trace)
         #     virtual_key_labels_enabled: false # Add virtual_key_id / virtual_key_name to the metrics; label sets then grow with the number of virtual keys
@@ -1155,7 +1155,7 @@ bifrost:
         # Note: "*" captures all headers including sensitive ones like Authorization.
         # request_headers: []
         # excluded_attributes: []     # Span attribute names to drop before export, matched exactly (e.g. "gen_ai.request.tools")
-        # included_attributes: []     # Export only these span attributes, exact or prefix wildcard (e.g. "gen_ai.request.*"); model and usage attributes always stay
+        # included_attributes: []     # Export only these span attributes, exact or prefix wildcard (e.g. "gen_ai.request.*"); gen_ai.request.model, gen_ai.response.model and gen_ai.usage.* stay unless excluded
         # Export the per-component overhead histogram bifrost_overhead_component_microseconds
         # (overhead latency split by the overhead_component attribute). Requires metrics_enabled
         # and an active trace, since the breakdown is computed from completed spans (default: false)
