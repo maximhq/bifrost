@@ -692,9 +692,10 @@ func TestMCPClientHashMatchesLegacy(t *testing.T) {
 		require.NoError(t, err)
 		return h
 	}
-	match := func(m tables.TableMCPClient, stored string, storedCodeMode bool) bool {
+	match := func(m tables.TableMCPClient, stored string, storedCodeMode bool, storedHasTLS ...bool) bool {
 		t.Helper()
-		ok, err := MCPClientHashMatchesLegacy(m, stored, storedCodeMode)
+		hasTLS := len(storedHasTLS) > 0 && storedHasTLS[0]
+		ok, err := MCPClientHashMatchesLegacy(m, stored, storedCodeMode, hasTLS)
 		require.NoError(t, err)
 		return ok
 	}
@@ -733,6 +734,36 @@ func TestMCPClientHashMatchesLegacy(t *testing.T) {
 	pricedEdit.ToolsToExecute = []string{"echo"}
 	assert.False(t, match(pricedEdit, prePricing, true), "adding prices together with another edit is a file edit")
 	assert.Equal(t, prices, priced.ToolPricing, "the caller's row keeps its prices")
+
+	// TLS config, alone and combined with older omitted fields.
+	tlsCfg := &schemas.MCPTLSConfig{CACertPEM: schemas.NewSecretVar("-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----")}
+	withTLS := func(codeMode bool, prices map[string]float64, tls *schemas.MCPTLSConfig) tables.TableMCPClient {
+		m := without(codeMode, prices)
+		m.TLSConfig = tls
+		return m
+	}
+	tlsOnly := withTLS(false, nil, tlsCfg)
+	tlsPricedCode := withTLS(true, prices, tlsCfg)
+	preTLSOnly := hash(without(false, nil))
+	preTLSPricedCode := hash(priced)
+	require.NotEqual(t, preTLSOnly, hash(tlsOnly), "fixture check: TLS config participates in the hash")
+	require.NotEqual(t, preTLSPricedCode, hash(tlsPricedCode), "fixture check: TLS config participates in the priced code-mode hash")
+
+	assert.True(t, match(tlsOnly, preTLSOnly, false, true), "an unchanged TLS client hashed before TLS joined file hashing")
+	assert.True(t, match(tlsPricedCode, preTLSPricedCode, true, true), "a priced code-mode TLS client hashed without TLS")
+	assert.True(t, match(tlsPricedCode, prePricing, true, true), "a priced code-mode TLS client hashed without TLS or prices")
+	assert.True(t, match(tlsPricedCode, preCodeMode, true, true), "a priced code-mode TLS client hashed without TLS, prices, or code mode")
+	assert.False(t, match(tlsOnly, preTLSOnly, false, false), "adding tls_config to a stored client without TLS is a file edit")
+	assert.False(t, match(tlsPricedCode, preTLSPricedCode, true, false), "adding tls_config to a priced code-mode client without TLS is a file edit")
+	assert.False(t, match(tlsOnly, hash(tlsOnly), false, true), "a current TLS hash is not a legacy one")
+	tlsUpdated := withTLS(false, nil, &schemas.MCPTLSConfig{CACertPEM: schemas.NewSecretVar("-----BEGIN CERTIFICATE-----\nother\n-----END CERTIFICATE-----")})
+	assert.False(t, match(tlsUpdated, hash(tlsOnly), false, true), "a later TLS edit does not match a current hash as legacy")
+	tlsRemoved := without(false, nil)
+	assert.False(t, match(tlsRemoved, hash(tlsOnly), false, true), "removing tls_config after upgrade is a file edit")
+	tlsWithOtherEdit := withTLS(false, nil, tlsCfg)
+	tlsWithOtherEdit.ToolsToExecute = []string{"echo"}
+	assert.False(t, match(tlsWithOtherEdit, preTLSOnly, false, true), "editing another field together with upgrade is a file edit")
+	assert.Equal(t, tlsCfg, tlsOnly.TLSConfig, "the caller's row keeps its TLS config")
 }
 
 // TestGenerateMCPClientHash_ToolPricing: tool prices drift the hash, so a price edited in config.json is a

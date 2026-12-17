@@ -1,3 +1,4 @@
+- fix: apply MCP TLS settings to OAuth discovery, registration, token refresh, client credentials and upstream ID-JAG leg, scoping insecure_skip_verify to the MCP host [@wsj040303](https://github.com/wsj040303)
 - fix: model catalog - keep configured vLLM names routable during partial model discovery
 - fix: model catalog - match vLLM names and aliases to the key that contributed each model
 - feat: configstore - nullable `coreweave_forge_project` column on `config_keys` (`add_coreweave_forge_key_config_column`) for optional per-key CoreWeave Forge billing project

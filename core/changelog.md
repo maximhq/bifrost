@@ -1,3 +1,4 @@
+- [fix]: share `network.BuildMCPTLSConfig` across MCP connections and OAuth flows [@wsj040303](https://github.com/wsj040303)
 - fix: vLLM - filter discovered models by the served name configured on each key
 - fix: vLLM - share the configured model and alias check between routing and model listing
 - [fix]: bedrock - PartiallyCompleted batch jobs report completed, unreached records count as failed [@kasyap1234](https://github.com/kasyap1234)
