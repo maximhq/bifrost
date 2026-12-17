@@ -121,13 +121,20 @@ func (p *LoggerPlugin) admit(entry *writeQueueEntry, mode admitMode) admitOutcom
 			return outcome
 		}
 	}
+	// What a strip needs counted and named is taken before the send: once
+	// queued, the entry is the writer's, which can clear its row
+	// (dropPayload), so admit reads nothing of it afterwards.
+	var note stripNote
+	if mode == admitNew {
+		note = takeStripNote(entry)
+	}
 	outcome := p.publish(entry)
 	if outcome != admitQueued && mode == admitNew {
 		p.release(int64(entry.charge))
+		note.undo(entry)
 	}
 	if outcome == admitQueued && mode == admitNew {
-		p.admitStripped(entry)
-		p.countOversizeStrip(entry)
+		p.countStripNote(note)
 	}
 	return outcome
 }
@@ -140,7 +147,7 @@ func (p *LoggerPlugin) admit(entry *writeQueueEntry, mode admitMode) admitOutcom
 // arguments, result and error details with their redaction data, so content
 // and redaction data go together. A relay row, relay update or agent row
 // loses its bodies (reserveWithoutBodies). Only a row that is still larger
-// than the limit is admitOversize. countOversizeStrip counts it once admitted.
+// than the limit is admitOversize. countStripNote counts it once admitted.
 func (p *LoggerPlugin) reserveOrStrip(entry *writeQueueEntry, extra int) admitOutcome {
 	outcome := p.reserve(int64(entry.charge + extra))
 	if outcome == admitOversize && (entry.endpointLog != nil || entry.endpointLogUpdate != nil || entry.agentLog != nil) {
@@ -240,20 +247,6 @@ func stripRowBodies(entry *writeQueueEntry, withErrors bool) []string {
 		}
 	}
 	return names
-}
-
-// countOversizeStrip counts an admitted row reserveOrStrip stripped once in
-// stripped_for_capacity, with a warning at most every refusalWarnInterval.
-func (p *LoggerPlugin) countOversizeStrip(entry *writeQueueEntry) {
-	if entry.oversizeStripped == "" || entry.capacityStripped {
-		return
-	}
-	entry.capacityStripped = true
-	p.admissionStats.strippedForCapacity.Add(1)
-	if p.claimCapacityStripWarn() {
-		kind, id := entryKindAndID(entry)
-		p.logger.Warn("%s %s is larger than the log writer byte limit (%d); it is stored without %s; further rows are counted in stripped_for_capacity", kind, id, p.writerConfig.WriteQueueMaxBytes, entry.oversizeStripped)
-	}
 }
 
 // publish sends entry to the write queue unless Cleanup sealed it. Only the
@@ -604,23 +597,69 @@ func (p *LoggerPlugin) countStripped(entry *writeQueueEntry) {
 	p.admissionStats.refusedUnsizableBytes.Add(int64(entry.charge))
 }
 
-// admitStripped counts a row accepted without the values that could not be
-// sized (countStripped) and warns, at most once per refusalWarnInterval,
-// naming the row and the fields it is stored without.
-func (p *LoggerPlugin) admitStripped(entry *writeQueueEntry) {
-	fields := entry.stripped
-	if fields == "" {
-		return
+// stripNote is what an accepted row's strips leave to count and warn about:
+// the fields it is stored without because they could not be sized, and the
+// content reserveOrStrip cleared from a row larger than the limit, with the
+// row's kind, ID and charge, taken while the caller still owns the entry.
+type stripNote struct {
+	kind, id, stripped, oversize string
+	charge                       int64
+	firstStripped, firstOversize bool // not counted before for this entry
+}
+
+// takeStripNote takes entry's strips into a note and marks them counted on the
+// entry, so a later loss does not count them again (countStripped); undo
+// puts them back if the entry is not accepted.
+func takeStripNote(entry *writeQueueEntry) stripNote {
+	n := stripNote{stripped: entry.stripped, charge: int64(entry.charge)}
+	if !entry.capacityStripped {
+		n.oversize = entry.oversizeStripped
 	}
-	p.countStripped(entry)
+	if n.stripped == "" && n.oversize == "" {
+		return n
+	}
+	n.kind, n.id = entryKindAndID(entry)
+	if n.stripped != "" {
+		n.firstStripped, entry.stripped, entry.strippedCounted = !entry.strippedCounted, "", true
+	}
+	if n.oversize != "" {
+		n.firstOversize, entry.capacityStripped = true, true
+	}
+	return n
+}
+
+// undo restores the marks takeStripNote set on an entry that was not accepted.
+func (n stripNote) undo(entry *writeQueueEntry) {
+	if n.stripped != "" {
+		entry.stripped = n.stripped
+		entry.strippedCounted = !n.firstStripped
+	}
+	if n.firstOversize {
+		entry.capacityStripped = false
+	}
+}
+
+// countStripNote counts an accepted row's strips once each, in
+// refused_unsizable and stripped_for_capacity, and warns about each at most
+// once per refusalWarnInterval, naming the row and what it is stored without.
+func (p *LoggerPlugin) countStripNote(n stripNote) {
 	s := &p.admissionStats
-	now := time.Now().UnixNano()
-	last := s.lastStripWarn.Load()
-	if now-last < int64(refusalWarnInterval) || !s.lastStripWarn.CompareAndSwap(last, now) {
-		return
+	if n.firstStripped {
+		s.refusedUnsizable.Add(1)
+		s.refusedUnsizableBytes.Add(n.charge)
 	}
-	kind, id := entryKindAndID(entry)
-	p.logger.Warn("%s %s holds a value that cannot be sized or stored; it is stored without %s; further stripped rows are counted in refused_unsizable", kind, id, fields)
+	if n.stripped != "" {
+		now := time.Now().UnixNano()
+		if last := s.lastStripWarn.Load(); now-last >= int64(refusalWarnInterval) && s.lastStripWarn.CompareAndSwap(last, now) {
+			p.logger.Warn("%s %s holds a value that cannot be sized or stored; it is stored without %s; further stripped rows are counted in refused_unsizable", n.kind, n.id, n.stripped)
+		}
+	}
+	if n.firstOversize {
+		s.strippedForCapacity.Add(1)
+		if p.claimCapacityStripWarn() {
+			p.logger.Warn("%s %s is larger than the log writer byte limit (%d); it is stored without %s; further rows are counted in stripped_for_capacity", n.kind, n.id, p.writerConfig.WriteQueueMaxBytes, n.oversize)
+		}
+	}
 }
 
 // entryKindAndID names entry's row kind and ID for a warning.
@@ -860,8 +899,7 @@ func (p *LoggerPlugin) parkRow(entry *logstore.Log, callback func(entry *logstor
 	outcome := p.reserveOrStrip(row, verdictGrowthAllowance)
 	if outcome == admitQueued {
 		row.allowance = verdictGrowthAllowance
-		p.admitStripped(row)
-		p.countOversizeStrip(row)
+		p.countStripNote(takeStripNote(row))
 	}
 	return row, outcome
 }
@@ -902,7 +940,7 @@ func (p *LoggerPlugin) regrowHeldRow(row *writeQueueEntry) bool {
 		p.stripForCapacity(row)
 		p.fitStrippedRow(row, held)
 	}
-	p.admitStripped(row)
+	p.countStripNote(takeStripNote(row))
 	return true
 }
 

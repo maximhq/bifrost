@@ -7424,6 +7424,30 @@ func (s *agentTimeoutRelayStore) BatchCreateRelayLogsIfNotExists(ctx context.Con
 	return s.LogStore.BatchCreateRelayLogsIfNotExists(ctx, logs)
 }
 
+// TestAdmitReadsNothingOfAQueuedEntry: once a stripped row is queued, admit
+// counts and names it from what it took before the send, so a writer that
+// takes the entry at once and clears it (dropPayload) races with nothing
+// (run with -race).
+func TestAdmitReadsNothingOfAQueuedEntry(t *testing.T) {
+	p := limitedPlugin(t, newTestStore(t), 256<<20, 1)
+	taken := make(chan struct{})
+	go func() {
+		defer close(taken)
+		entry := <-p.writeQueue
+		entry.dropPayload()
+		entry.stripped, entry.capacityStripped = "", true
+	}()
+	cyclic := map[string]any{}
+	cyclic["self"] = cyclic
+	row := makeTestLog("raced")
+	row.ParamsParsed = cyclic
+	p.enqueueLogEntry(row, nil)
+	<-taken
+	if c := p.writerCounters(); c.RefusedUnsizable != 1 || p.droppedRequests.Load() != 0 {
+		t.Fatalf("counters %+v, dropped %d; want the stripped row counted once", c, p.droppedRequests.Load())
+	}
+}
+
 // TestDroppedAgentRowsAreForgottenBeforeTheNextKind: an agent row dropped by
 // its write is cleared from the batch before the relay rows are written, as
 // the earlier kinds are.
