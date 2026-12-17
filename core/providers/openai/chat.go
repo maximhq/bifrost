@@ -52,10 +52,13 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 
 	capModel := schemas.ResolveCanonicalModel(ctx, bifrostReq.Model)
 	caps := schemas.ResolveModelCaps(schemas.ResolveBaseProvider(ctx, bifrostReq.Provider), capModel)
+	vertexEndpoint := bifrostReq.Provider == schemas.Vertex && schemas.GetVertexEndpoint(ctx) != nil
+	mistral := bifrostReq.Provider == schemas.Mistral ||
+		(bifrostReq.Provider == schemas.Vertex && !vertexEndpoint && schemas.IsMistralModel(bifrostReq.Model))
 
 	openaiReq := &OpenAIChatRequest{
 		Model:    bifrostReq.Model,
-		Messages: convertBifrostMessagesToOpenAIMessages(bifrostReq.Input, chatToolImagesSupported(ctx, caps, bifrostReq.Provider)),
+		Messages: convertBifrostMessagesToOpenAIMessages(bifrostReq.Input, chatToolImagesSupported(ctx, caps, bifrostReq.Provider), mistral),
 		Provider: bifrostReq.Provider,
 	}
 
@@ -285,12 +288,12 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 		openaiReq.filterOpenAISpecificParameters(caps)
 		// A custom container's OpenAI contract is independent of the model name.
 		// Publisher-specific Mistral/MaaS rewrites do not apply to these endpoints.
-		if schemas.GetVertexEndpoint(ctx) != nil {
+		if vertexEndpoint {
 			return openaiReq
 		}
 
 		// Apply Mistral-specific transformations for Vertex Mistral models
-		if schemas.IsMistralModel(bifrostReq.Model) {
+		if mistral {
 			openaiReq.applyMistralCompatibility(caps)
 		} else if openaiReq.Reasoning != nil && openaiReq.Reasoning.Effort != nil &&
 			*openaiReq.Reasoning.Effort == "none" {
@@ -456,12 +459,46 @@ func (req *OpenAIChatRequest) applyMistralCompatibility(caps schemas.ModelCaps) 
 		req.Reasoning.Effort = schemas.Ptr(caps.NormalizeReasoningEffort(*req.Reasoning.Effort, mistralLegacyEffortControl))
 	}
 
-	// Mistral rejects unknown assistant fields with 422 extra_forbidden, reasoning_content included
+	// Mistral accepts assistant reasoning in content, but rejects the flat
+	// reasoning_content field with 422 extra_forbidden.
 	for i := range req.Messages {
-		if assistantMessage := req.Messages[i].OpenAIChatAssistantMessage; assistantMessage != nil {
-			assistantMessage.Reasoning = nil
+		msg := &req.Messages[i]
+		if msg.OpenAIChatAssistantMessage == nil || msg.Reasoning == nil {
+			continue
+		}
+		reasoning := msg.Reasoning
+		msg.Reasoning = nil
+		if msg.Role == schemas.ChatMessageRoleAssistant && *reasoning != "" {
+			msg.Content = mistralThinkingContent(msg.Content, reasoning)
 		}
 	}
+}
+
+// mistralThinkingContent prepends a ThinkChunk without editing shared history.
+// A native chunk already contains the original reasoning and takes precedence.
+func mistralThinkingContent(content *schemas.ChatMessageContent, reasoning *string) *schemas.ChatMessageContent {
+	var answer []schemas.ChatContentBlock
+	if content != nil {
+		if content.ContentStr != nil && *content.ContentStr != "" {
+			answer = []schemas.ChatContentBlock{{Type: schemas.ChatContentBlockTypeText, Text: content.ContentStr}}
+		} else {
+			answer = content.ContentBlocks
+			for i := range answer {
+				if answer[i].Type == schemas.ChatContentBlockTypeThinking {
+					return content
+				}
+			}
+		}
+	}
+	// The generated chunk contains only strings.
+	thinking, _ := utils.MarshalSorted([]schemas.ChatContentBlock{{Type: schemas.ChatContentBlockTypeText, Text: reasoning}})
+	blocks := make([]schemas.ChatContentBlock, len(answer)+1)
+	blocks[0] = schemas.ChatContentBlock{
+		Type:              schemas.ChatContentBlockTypeThinking,
+		MistralThinkChunk: &schemas.MistralThinkChunk{Thinking: thinking},
+	}
+	copy(blocks[1:], answer)
+	return &schemas.ChatMessageContent{ContentBlocks: blocks}
 }
 
 // applyMiniMaxCompatibility turns reasoning effort "none", which MiniMax rejects, into thinking:disabled.

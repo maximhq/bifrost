@@ -337,15 +337,16 @@ func ConvertOpenAIMessagesToBifrostMessages(messages []OpenAIMessage) []schemas.
 // instead when the destination model accepts images.
 // The caller's messages are never mutated: shared pointers are cloned before edit.
 func ConvertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage) []OpenAIMessage {
-	return convertBifrostMessagesToOpenAIMessages(messages, false)
+	return convertBifrostMessagesToOpenAIMessages(messages, false, false)
 }
 
 // convertBifrostMessagesToOpenAIMessages is ConvertBifrostMessagesToOpenAIMessages
 // with hoistToolImages choosing what happens to a tool's images. When it is
 // true they move into user content after the run of tool results; when false
 // they become placeholders, because a model without image input rejects an
-// image_url part outright and the placeholder keeps the request valid.
-func convertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage, hoistToolImages bool) []OpenAIMessage {
+// image_url part outright and the placeholder keeps the request valid. Only
+// Mistral destinations can receive native thinking chunks in assistant history.
+func convertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage, hoistToolImages, mistral bool) []OpenAIMessage {
 	hasToolImages := false
 	keepToolImage := func(block schemas.ChatContentBlock) bool {
 		if !hoistToolImages || !schemas.IsImageBlock(block) || block.ImageURLStruct.URL == "" {
@@ -366,6 +367,8 @@ func convertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage, hois
 		// Other media still becomes a text placeholder.
 		if message.Role == schemas.ChatMessageRoleTool {
 			openaiMessages[i].Content = schemas.FlattenToolResultMedia(message.Content, keepToolImage)
+		} else if message.Content != nil && len(message.Content.ContentBlocks) > 0 {
+			openaiMessages[i].Content = filterMistralThinking(message.Content, mistral && message.Role == schemas.ChatMessageRoleAssistant)
 		}
 		// Strip provider reasoning signatures (e.g. Gemini thoughtSignatures embedded in
 		// call_id as "<baseID>_ts_<sig>") from the tool result's tool_call_id, but only when it
@@ -422,6 +425,22 @@ func convertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage, hois
 		return hoistChatToolResultImages(openaiMessages)
 	}
 	return openaiMessages
+}
+
+// filterMistralThinking removes whole chunks on other routes. A bare thinking
+// marker cannot carry reasoning and must not suppress a valid flat trace.
+func filterMistralThinking(content *schemas.ChatMessageContent, keep bool) *schemas.ChatMessageContent {
+	drop := func(block schemas.ChatContentBlock) bool {
+		return block.Type == schemas.ChatContentBlockTypeThinking && (!keep || block.MistralThinkChunk == nil)
+	}
+	if !slices.ContainsFunc(content.ContentBlocks, drop) {
+		return content
+	}
+	blocks := slices.DeleteFunc(slices.Clone(content.ContentBlocks), drop)
+	if len(blocks) == 0 {
+		return nil
+	}
+	return &schemas.ChatMessageContent{ContentBlocks: blocks}
 }
 
 // hoistChatToolResultImages moves images after each complete run of tool results.

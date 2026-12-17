@@ -17,8 +17,10 @@ import (
 	"github.com/maximhq/bifrost/core/internal/llmtests"
 	"github.com/maximhq/bifrost/core/providers/anthropic"
 	"github.com/maximhq/bifrost/core/providers/mistral"
+	"github.com/maximhq/bifrost/core/providers/openai"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -73,6 +75,56 @@ func TestMistral(t *testing.T) {
 	t.Run("MistralTests", func(t *testing.T) {
 		llmtests.RunAllComprehensiveTests(t, client, ctx, testConfig)
 	})
+}
+
+func TestMistralReasoningReplayThroughResponses(t *testing.T) {
+	ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	var responses openai.OpenAIResponsesRequest
+	require.NoError(t, schemas.Unmarshal([]byte(`{"model":"mistral/zai-glm-5-3","input":[
+		{"role":"user","content":"hi"},
+		{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"check"}]},
+		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]},
+		{"role":"user","content":"next"}
+	]}`), &responses))
+	var messages anthropic.AnthropicMessageRequest
+	require.NoError(t, schemas.Unmarshal([]byte(`{"model":"mistral/zai-glm-5-3","max_tokens":512,"messages":[
+		{"role":"user","content":"hi"},
+		{"role":"assistant","content":[{"type":"thinking","thinking":"check","signature":""},{"type":"text","text":"answer"}]},
+		{"role":"user","content":"next"}
+	]}`), &messages))
+	for _, tc := range []struct {
+		name  string
+		req   *schemas.BifrostResponsesRequest
+		alias bool
+	}{
+		{"responses", responses.ToBifrostResponsesRequest(ctx), false},
+		{"anthropic on custom Mistral", messages.ToBifrostResponsesRequest(ctx), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body struct {
+					Messages []json.RawMessage `json:"messages"`
+				}
+				if assert.NoError(t, json.NewDecoder(r.Body).Decode(&body)) && assert.Len(t, body.Messages, 3) {
+					assert.JSONEq(t, `{"role":"assistant","content":[
+						{"type":"thinking","thinking":[{"type":"text","text":"check"}]},
+						{"type":"text","text":"answer"}
+					]}`, string(body.Messages[1]))
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"id":"local","model":"zai-glm-5-3","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+			}))
+			defer server.Close()
+			config := &schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, AllowPrivateNetwork: true}}
+			if tc.alias {
+				tc.req.Provider = "offline-mistral-alias"
+				config.CustomProviderConfig = &schemas.CustomProviderConfig{CustomProviderKey: string(tc.req.Provider), BaseProviderType: schemas.Mistral}
+			}
+			provider := mistral.NewMistralProvider(config, mistralContentArrayLogger{t})
+			_, err := provider.Responses(ctx, schemas.Key{Value: *schemas.NewSecretVar("local")}, tc.req)
+			require.Nil(t, err)
+		})
+	}
 }
 
 // These SSE fixtures are synthesized from the official Mistral SDK's

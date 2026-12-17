@@ -1439,7 +1439,120 @@ func TestToOpenAIChatRequest_StripsAssistantReasoningContentForCompatibleProvide
 			if _, ok := assistantMessage["reasoning_content"]; ok {
 				t.Fatalf("expected reasoning_content to be absent from %s assistant payload, got %#v", tt.provider, assistantMessage["reasoning_content"])
 			}
+			if tt.provider == schemas.Mistral || tt.provider == schemas.Vertex {
+				require.JSONEq(t, `[
+					{"type":"thinking","thinking":[{"type":"text","text":"step by step"}]},
+					{"type":"text","text":"The weather in Paris is mild today."}
+				]`, gjson.GetBytes(wireBody, "messages.1.content").Raw)
+			}
 		})
+	}
+}
+
+func TestToOpenAIChatRequest_MistralReasoningReplay(t *testing.T) {
+	const native = `[{"type":"thinking","thinking":[{"type":"text","text":"first"},{"type":"reference","reference_ids":[1,"doc"]}],"closed":true,"signature":"sig"},{"type":"text","text":"answer"}]`
+	const call = `[{"index":0,"id":"abcdef123","type":"function","function":{"name":"weather","arguments":"{}"}}]`
+	for _, tt := range []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "answer blocks stay in order",
+			in:   `{"role":"assistant","reasoning":" first\n","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}`,
+			want: `{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":" first\n"}]},{"type":"text","text":"a"},{"type":"text","text":"b"}]}`,
+		},
+		{
+			name: "tool call without answer text",
+			in:   `{"role":"assistant","reasoning_content":"check","content":null,"tool_calls":` + call + `}`,
+			want: `{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"check"}]}],"tool_calls":` + call + `}`,
+		},
+		{
+			name: "native thinking without flat reasoning",
+			in:   `{"role":"assistant","content":` + native + `}`,
+			want: `{"role":"assistant","content":` + native + `}`,
+		},
+		{
+			name: "native thinking takes precedence over flat reasoning",
+			in:   `{"role":"assistant","reasoning_content":"duplicate","content":` + native + `}`,
+			want: `{"role":"assistant","content":` + native + `}`,
+		},
+		{
+			name: "empty thinking blocks do not hide flat reasoning",
+			in:   `{"role":"assistant","reasoning_content":"check","content":[{"type":"thinking"},{"type":"thinking","thinking":[]},{"type":"text","text":"answer"}]}`,
+			want: `{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"check"}]},{"type":"text","text":"answer"}]}`,
+		},
+		{
+			name: "unrelated text extensions stay ignored",
+			in:   `{"role":"assistant","content":[{"type":"text","text":"answer","signature":{"id":1},"closed":"unknown"}]}`,
+			want: `{"role":"assistant","content":[{"type":"text","text":"answer"}]}`,
+		},
+		{
+			name: "empty reasoning leaves string content alone",
+			in:   `{"role":"assistant","reasoning_content":"","content":"answer"}`,
+			want: `{"role":"assistant","content":"answer"}`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+			var msg OpenAIMessage
+			require.NoError(t, schemas.Unmarshal([]byte(tt.in), &msg))
+			in := &OpenAIChatRequest{Model: "mistral/zai-glm-5-3", Messages: []OpenAIMessage{msg}}
+			req := in.ToBifrostChatRequest(ctx)
+			before, err := schemas.MarshalSorted(req.Input)
+			require.NoError(t, err)
+			wire, err := providerUtils.MarshalSorted(ToOpenAIChatRequest(ctx, req))
+			require.NoError(t, err)
+			require.JSONEq(t, tt.want, gjson.GetBytes(wire, "messages.0").Raw)
+			after, err := schemas.MarshalSorted(req.Input)
+			require.NoError(t, err)
+			require.Equal(t, before, after, "shared history changed")
+		})
+	}
+}
+
+func TestMistralThinkingStaysOnMistralRoutes(t *testing.T) {
+	const chunk = `{"type":"thinking","thinking":[{"type":"text","text":"check"}],"signature":"sig"}`
+	const call = `[{"index":0,"id":"abcdef123","type":"function","function":{"name":"weather","arguments":"{}"}}]`
+	const native = `[
+		{"role":"assistant","content":[` + chunk + `,{"type":"text","text":"answer"}]},
+		{"role":"assistant","content":[` + chunk + `],"tool_calls":` + call + `}
+	]`
+	const plain = `[
+		{"role":"assistant","content":[{"type":"text","text":"answer"}]},
+		{"role":"assistant","tool_calls":` + call + `}
+	]`
+	var history []schemas.ChatMessage
+	require.NoError(t, schemas.Unmarshal([]byte(native), &history))
+	for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Vertex, schemas.Mistral} {
+		t.Run(string(provider), func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+			if provider == schemas.Vertex {
+				ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Config: &schemas.AliasConfig{VertexAliasCfg: &schemas.VertexAliasCfg{
+					VertexEndpoint: &schemas.VertexEndpoint{EndpointID: "2222", Format: schemas.VertexEndpointOpenAIChat},
+				}}})
+			}
+			req := &schemas.BifrostChatRequest{Provider: provider, Model: "mistral-custom", Input: history}
+			body, err := providerUtils.MarshalSorted(ToOpenAIChatRequest(ctx, req))
+			require.NoError(t, err)
+			want := plain
+			if provider == schemas.Mistral {
+				want = native
+			}
+			require.JSONEq(t, want, gjson.GetBytes(body, "messages").Raw)
+		})
+	}
+}
+
+func BenchmarkToOpenAIChatRequestMistralReplay(b *testing.B) {
+	ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+	req := benchOpenAIChatRequest(b).ToBifrostChatRequest(ctx)
+	req.Provider = schemas.Mistral
+	req.Model = "zai-glm-5-3"
+	req.Input[2].Reasoning = schemas.Ptr("Check the weather.")
+	b.ReportAllocs()
+	for b.Loop() {
+		ToOpenAIChatRequest(ctx, req)
 	}
 }
 
@@ -4123,7 +4236,7 @@ func TestOpenRouterReasoningDetails_HoistedToolImages(t *testing.T) {
 				Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("draw me a cat")},
 			},
 			{
-				Role: schemas.ChatMessageRoleAssistant,
+				Role:    schemas.ChatMessageRoleAssistant,
 				Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("calling tool")},
 				ChatAssistantMessage: &schemas.ChatAssistantMessage{
 					ReasoningDetails: []schemas.ChatReasoningDetails{{

@@ -1422,7 +1422,16 @@ const (
 	ChatContentBlockTypeInputAudio ChatContentBlockType = "input_audio"
 	ChatContentBlockTypeFile       ChatContentBlockType = "file"
 	ChatContentBlockTypeRefusal    ChatContentBlockType = "refusal"
+	ChatContentBlockTypeThinking   ChatContentBlockType = "thinking"
 )
+
+// MistralThinkChunk keeps the original sequence of text, reference and tool
+// reference chunks intact, including the metadata required for signed replay.
+type MistralThinkChunk struct {
+	Thinking  json.RawMessage `json:"thinking"`
+	Signature json.RawMessage `json:"signature,omitempty"`
+	Closed    json.RawMessage `json:"closed,omitempty"`
+}
 
 // ChatContentBlock represents a content block in a message.
 type ChatContentBlock struct {
@@ -1446,6 +1455,8 @@ type ChatContentBlock struct {
 
 	// GuardContent marks this text or image block for selective guardrail evaluation (Bedrock).
 	GuardContent *GuardContent `json:"guard_content,omitempty"`
+
+	*MistralThinkChunk
 }
 
 // UnmarshalJSON normalizes Anthropic-style document content blocks
@@ -1478,6 +1489,15 @@ func (c *ChatContentBlock) UnmarshalJSON(data []byte) error {
 	var a alias
 	if err := Unmarshal(data, &a); err != nil {
 		return err
+	}
+	if a.MistralThinkChunk != nil {
+		if a.Type != ChatContentBlockTypeThinking || !gjson.ParseBytes(a.Thinking).IsArray() || !gjson.GetBytes(a.Thinking, "0.type").Exists() {
+			a.MistralThinkChunk = nil
+		} else {
+			a.Thinking = bytes.Clone(a.Thinking)
+			a.Signature = bytes.Clone(a.Signature)
+			a.Closed = bytes.Clone(a.Closed)
+		}
 	}
 	*c = ChatContentBlock(a)
 	return nil
