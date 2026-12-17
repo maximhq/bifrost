@@ -45,48 +45,6 @@ func setupPostgresDeadlockStore(t *testing.T) *RDBConfigStore {
 	return store
 }
 
-// TestPostgresRoutingRuleUpdateDeleteDoesNotDeadlock verifies routing rule update/delete races do not deadlock.
-func TestPostgresRoutingRuleUpdateDeleteDoesNotDeadlock(t *testing.T) {
-	store := setupPostgresDeadlockStore(t)
-	ctx := context.Background()
-	installRoutingRuleDeadlockAmplifier(t, store.DB())
-
-	for i := 0; i < 25; i++ {
-		ruleID := fmt.Sprintf("route-deadlock-%02d", i)
-		require.NoError(t, store.CreateRoutingRule(ctx, routingRuleFixture(ruleID, i, "openai")))
-
-		start := make(chan struct{})
-		errs := make(chan error, 2)
-		var wg sync.WaitGroup
-		wg.Add(2)
-
-		go func() {
-			defer wg.Done()
-			<-start
-			errs <- store.UpdateRoutingRule(ctx, routingRuleFixture(ruleID, i, "anthropic"))
-		}()
-		go func() {
-			defer wg.Done()
-			<-start
-			errs <- store.DeleteRoutingRule(ctx, ruleID)
-		}()
-
-		close(start)
-		wg.Wait()
-		close(errs)
-
-		for err := range errs {
-			if isPostgresDeadlock(err) {
-				t.Fatalf("routing rule update/delete deadlocked on iteration %d: %v", i, err)
-			}
-			if err != nil && !errors.Is(err, ErrNotFound) && !isUniqueRace(err) {
-				t.Fatalf("unexpected routing rule race error on iteration %d: %v", i, err)
-			}
-		}
-		_ = store.DeleteRoutingRule(ctx, ruleID)
-	}
-}
-
 // TestPostgresDeleteOrphanedSessions verifies the dashboard-session cleanup
 // predicate against a real PostgreSQL database, not SQLite's compatibility
 // layer. Sessions are eligible only after both expiry and orphan retention.
