@@ -1,3 +1,4 @@
+import { usePrefetchWhenIdle } from "@/components/ui/lazyMount";
 import {
 	AlertDialog,
 	AlertDialogAction,
@@ -101,6 +102,7 @@ function ProviderKeyActionsMenu({
 }
 
 export default function ModelProviderKeysTableView({ provider, className, headerActions, isKeyless }: Props) {
+	usePrefetchWhenIdle(loadAddNewKeySheet);
 	const { t } = useTranslation("models");
 	const { t: tc } = useTranslation("common");
 	const providerName = provider.name?.toLowerCase() ?? "";

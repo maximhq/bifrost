@@ -11,7 +11,7 @@ import {
 	DropdownMenuTrigger,
 } from "@/components/ui/dropdownMenu";
 import { Input } from "@/components/ui/input";
-import { LazyMount } from "@/components/ui/lazyMount";
+import { LazyMount, usePrefetchWhenIdle } from "@/components/ui/lazyMount";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useTimezonePreference } from "@/lib/hooks/useTimezonePreference";
 import { getErrorMessage } from "@/lib/store";
@@ -92,6 +92,7 @@ export function LogsHeaderView({
 	sortBy = "timestamp",
 	order = "desc",
 }: LogsHeaderViewProps) {
+	usePrefetchWhenIdle(loadLogsExportDialog, loadRecalculateCostDialog);
 	const { t } = useTranslation("observability");
 	const [recalcDialogOpen, setRecalcDialogOpen] = useState(false);
 	const [exportDialogOpen, setExportDialogOpen] = useState(false);

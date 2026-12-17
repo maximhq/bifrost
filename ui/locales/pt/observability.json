@@ -95,7 +95,8 @@
 			"allTabs": "Todas as abas",
 			"currentTab": "Página Actual",
 			"poweredBy": "Alimentado por",
-			"mcpUsage": "Utilização"
+			"mcpUsage": "Utilização",
+			"failed": "Falha na exportação. Tente novamente."
 		},
 		"charts": {
 			"requestVolume": "Volume de Pedido",

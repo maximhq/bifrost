@@ -3,7 +3,7 @@ import FullPageLoader from "@/components/fullPageLoader";
 import { LoadErrorView } from "@/components/loadErrorView";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { LazyMount } from "@/components/ui/lazyMount";
+import { LazyMount, usePrefetchWhenIdle } from "@/components/ui/lazyMount";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { TruncatedLabel } from "@/components/ui/truncatedLabel";
 import { useIsMobile } from "@/hooks/use-mobile";
@@ -52,6 +52,14 @@ const DatabricksMigrationDialog = lazy(loadDatabricksMigrationDialog);
 const FirstPartyProviderAvailableDialog = lazy(loadFirstPartyProviderAvailableDialog);
 
 export default function Providers() {
+	usePrefetchWhenIdle(
+		loadAddCustomProviderSheet,
+		loadConfirmDeleteProviderDialog,
+		loadConfirmRedirectionDialog,
+		loadCloudflareMigrationDialog,
+		loadDatabricksMigrationDialog,
+		loadFirstPartyProviderAvailableDialog,
+	);
 	const isMobile = useIsMobile();
 	const dispatch = useAppDispatch();
 	const navigate = useNavigate();

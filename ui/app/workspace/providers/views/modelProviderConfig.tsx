@@ -1,5 +1,5 @@
 import { Button } from "@/components/ui/button";
-import { LazyMount } from "@/components/ui/lazyMount";
+import { LazyMount, usePrefetchWhenIdle } from "@/components/ui/lazyMount";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ModelProvider } from "@/lib/types/config";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
@@ -18,6 +18,7 @@ interface Props {
 }
 
 export default function ModelProviderConfig({ provider, onRequestDelete, onDeletePrefetch }: Props) {
+	usePrefetchWhenIdle(loadProviderConfigSheet);
 	const { t } = useTranslation("models");
 	const [showConfigSheet, setShowConfigSheet] = useState(false);
 	const hasDeleteProviderAccess = useRbac(RbacResource.ModelProvider, RbacOperation.Delete);

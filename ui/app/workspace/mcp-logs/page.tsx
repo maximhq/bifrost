@@ -4,7 +4,7 @@ import { MCPFilterSidebar } from "@/components/filters/mcpFilterSidebar";
 import FullPageLoader from "@/components/fullPageLoader";
 import { useColumnConfig } from "@/components/table";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { LazyMount } from "@/components/ui/lazyMount";
+import { LazyMount, usePrefetchWhenIdle } from "@/components/ui/lazyMount";
 import { useCustomAppIcons } from "@/hooks/useCustomAppIcons";
 import {
 	getErrorMessage,
@@ -37,6 +37,7 @@ const loadMCPLogDetailSheet = () => import("./views/mcpLogDetailsSheet");
 const MCPLogDetailSheet = lazy(() => loadMCPLogDetailSheet().then((mod) => ({ default: mod.MCPLogDetailSheet })));
 
 export default function MCPLogsPage() {
+	usePrefetchWhenIdle(loadMCPLogDetailSheet);
 	const { t } = useTranslation("observability");
 	const [error, setError] = useState<string | null>(null);
 	const [showEmptyState, setShowEmptyState] = useState(false);
