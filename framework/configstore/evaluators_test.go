@@ -1039,3 +1039,201 @@ func TestEvalExecutionSweepCursorBoundsLostRows(t *testing.T) {
 	require.Len(t, page, 1, "the lost row before the cursor is not read again")
 	assert.Equal(t, queued.ID, page[0].ID)
 }
+
+func evaluatorBackends(schema string) []evalQABackend {
+	models := []any{&tables.TableEvaluator{}, &tables.TableEvaluatorVersion{}, &tables.TableEvalExecution{}}
+	return []evalQABackend{
+		{
+			name: "sqlite",
+			setup: func(t *testing.T) *RDBConfigStore {
+				t.Helper()
+				s := setupRDBTestStore(t)
+				require.NoError(t, s.DB().AutoMigrate(models...))
+				return s
+			},
+		},
+		{
+			name: "postgres",
+			setup: func(t *testing.T) *RDBConfigStore {
+				t.Helper()
+				s := trySetupEvalQAPostgresStore(t, schema, models...)
+				if s == nil {
+					t.Skip("Postgres not available")
+				}
+				return s
+			},
+		},
+	}
+}
+
+// TestEvaluatorAndExecutionBackends runs evaluator CRUD, version fencing/concurrency,
+// tag/key-status filtering, and execution claim/recovery writes on SQLite and Postgres.
+func TestEvaluatorAndExecutionBackends(t *testing.T) {
+	for _, backend := range evaluatorBackends("evalsqa_evaluators") {
+		t.Run(backend.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := backend.setup(t)
+
+			ev1, v1 := testEvaluator("judge-openai")
+			ev1.Tags = []string{"prod", `x"qa`}
+			v1.ModelProvider = "openai"
+			require.NoError(t, store.CreateEvaluator(ctx, ev1, v1))
+
+			dup, dupV := testEvaluator("judge-openai")
+			require.ErrorIs(t, store.CreateEvaluator(ctx, dup, dupV), ErrEvaluatorNameExists)
+
+			ev2, v2 := testEvaluator("local-regex")
+			ev2.Type = "programmatic"
+			ev2.Tags = []string{"qa"}
+			require.NoError(t, store.CreateEvaluator(ctx, ev2, v2))
+
+			// Tag filtering via jsonb_array_elements_text on Postgres / json_each on SQLite.
+			tagged, total, err := store.ListEvaluators(ctx, EvaluatorListParams{Tag: "qa"})
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, total)
+			require.Len(t, tagged, 1)
+			assert.Equal(t, ev2.ID, tagged[0].ID)
+
+			// KeyStatus filtering (EXISTS / NOT EXISTS subquery).
+			ready, readyTotal, err := store.ListEvaluators(ctx, EvaluatorListParams{KeyStatus: EvaluatorKeyStatusReady, KeyProviders: []string{"anthropic"}})
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, readyTotal)
+			require.Len(t, ready, 1)
+			assert.Equal(t, ev2.ID, ready[0].ID)
+
+			missing, missingTotal, err := store.ListEvaluators(ctx, EvaluatorListParams{KeyStatus: EvaluatorKeyStatusMissing, KeyProviders: []string{"anthropic"}})
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, missingTotal)
+			require.Len(t, missing, 1)
+			assert.Equal(t, ev1.ID, missing[0].ID)
+
+			// UpdateEvaluatorAndAddVersion with baseVersion check (no-op UPDATE row lock).
+			ev1.Description = "updated"
+			v1Next := &tables.TableEvaluatorVersion{Config: json.RawMessage(`{"provider":"openai"}`), ModelProvider: "openai", CommitMessage: "v2"}
+			require.ErrorIs(t, store.UpdateEvaluatorAndAddVersion(ctx, ev1, v1Next, 99), ErrEvaluatorVersionConflict)
+			require.NoError(t, store.UpdateEvaluatorAndAddVersion(ctx, ev1, v1Next, 1))
+			assert.Equal(t, 2, v1Next.Version)
+
+			// Concurrent CreateEvaluatorVersion numbering.
+			if backend.name == "sqlite" {
+				sqlDB, err := store.DB().DB()
+				require.NoError(t, err)
+				sqlDB.SetMaxOpenConns(1)
+			}
+			var wg sync.WaitGroup
+			verErrs := make([]error, 5)
+			for i := range verErrs {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					verErrs[idx] = store.CreateEvaluatorVersion(ctx, &tables.TableEvaluatorVersion{
+						EvaluatorID: ev1.ID,
+						Config:      json.RawMessage(fmt.Sprintf(`{"n":%d}`, idx)),
+					})
+				}(i)
+			}
+			wg.Wait()
+			for i, e := range verErrs {
+				require.NoError(t, e, "concurrent version %d", i)
+			}
+			versions, err := store.ListEvaluatorVersions(ctx, ev1.ID)
+			require.NoError(t, err)
+			assert.Len(t, versions, 7)
+
+			// GetEvaluatorVersionsAt batch lookup.
+			at, err := store.GetEvaluatorVersionsAt(ctx, map[string]int{ev1.ID: 2, ev2.ID: 1})
+			require.NoError(t, err)
+			assert.Len(t, at, 2)
+
+			// Execution claim, recovery claim (exact started_at match on Postgres), complete, delete.
+			exec := &tables.TableEvalExecution{EvaluatorID: &ev1.ID, EvaluatorVersion: 2, Definition: json.RawMessage(`{}`), Variables: json.RawMessage(`{}`)}
+			require.NoError(t, store.CreateEvalExecution(ctx, exec))
+			claimed, err := store.StartEvalExecution(ctx, exec.ID, "", "d1", time.Time{}, time.Time{})
+			require.NoError(t, err)
+			require.True(t, claimed)
+			storedExec, err := store.GetEvalExecution(ctx, exec.ID)
+			require.NoError(t, err)
+			require.NotNil(t, storedExec.StartedAt)
+
+			// Recovery claim with exact started_at read back from DB.
+			recovered, err := store.StartEvalExecution(ctx, exec.ID, "", "d1", time.Time{}, *storedExec.StartedAt)
+			require.NoError(t, err)
+			assert.True(t, recovered, "recovery claim with stored started_at must match")
+
+			// Complete and delete.
+			require.NoError(t, store.CompleteEvalExecution(ctx, exec.ID, json.RawMessage(`{"ok":true}`)))
+			deleted, err := store.DeleteCompletedEvalExecutions(ctx, time.Now().Add(time.Minute))
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, deleted)
+		})
+	}
+}
+
+// TestEvaluatorPaginationStableOnTimestampTies checks ListEvaluators, ListQueuedEvalExecutions,
+// and ListUnfinishedEvalExecutions when multiple rows share the exact same created_at timestamp.
+func TestEvaluatorPaginationStableOnTimestampTies(t *testing.T) {
+	for _, backend := range evaluatorBackends("evalsqa_evaluator_ties") {
+		t.Run(backend.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := backend.setup(t)
+
+			tiedAt := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+			evIDs := []string{"ev-a", "ev-b", "ev-c", "ev-d", "ev-e"}
+			for _, id := range evIDs {
+				ev, v := testEvaluator("name-" + id)
+				ev.ID = id
+				require.NoError(t, store.CreateEvaluator(ctx, ev, v))
+				require.NoError(t, store.DB().Model(&tables.TableEvaluator{}).Where("id = ?", id).UpdateColumn("created_at", tiedAt).Error)
+			}
+			var gotEvs []string
+			for offset := 0; offset < len(evIDs); offset++ {
+				page, total, err := store.ListEvaluators(ctx, EvaluatorListParams{Limit: 1, Offset: offset})
+				require.NoError(t, err)
+				assert.EqualValues(t, len(evIDs), total)
+				require.Len(t, page, 1)
+				gotEvs = append(gotEvs, page[0].ID)
+			}
+			assert.Equal(t, []string{"ev-e", "ev-d", "ev-c", "ev-b", "ev-a"}, gotEvs)
+
+			execIDs := []string{"ex-a", "ex-b", "ex-c", "ex-d", "ex-e"}
+			for _, id := range execIDs {
+				exec := &tables.TableEvalExecution{ID: id, Definition: json.RawMessage(`{}`), Variables: json.RawMessage(`{}`)}
+				require.NoError(t, store.CreateEvalExecution(ctx, exec))
+				require.NoError(t, store.DB().Model(&tables.TableEvalExecution{}).Where("id = ?", id).UpdateColumn("created_at", tiedAt).Error)
+			}
+
+			// Cursor pagination on ListQueuedEvalExecutions with all tied timestamps.
+			future := tiedAt.Add(time.Hour)
+			var gotQueued []string
+			var afterAt time.Time
+			afterID := ""
+			for range len(execIDs) + 2 {
+				page, err := store.ListQueuedEvalExecutions(ctx, future, future, nil, afterAt, afterID, 1)
+				require.NoError(t, err)
+				if len(page) == 0 {
+					break
+				}
+				require.Len(t, page, 1)
+				gotQueued = append(gotQueued, page[0].ID)
+				afterAt, afterID = page[0].CreatedAt, page[0].ID
+			}
+			assert.Equal(t, execIDs, gotQueued)
+
+			// Cursor pagination on ListUnfinishedEvalExecutions with all tied timestamps.
+			var gotUnfinished []string
+			afterAt = time.Time{}
+			afterID = ""
+			for range len(execIDs) + 2 {
+				page, err := store.ListUnfinishedEvalExecutions(ctx, afterAt, afterID, 1)
+				require.NoError(t, err)
+				if len(page) == 0 {
+					break
+				}
+				require.Len(t, page, 1)
+				gotUnfinished = append(gotUnfinished, page[0].ID)
+				afterAt, afterID = page[0].CreatedAt, page[0].ID
+			}
+			assert.Equal(t, execIDs, gotUnfinished)
+		})
+	}
+}

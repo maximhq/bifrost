@@ -74,6 +74,7 @@ lockedmap	framework/evals	Runner.eligible	decided: the runner's last read of its
 lockedmap	framework/evals	Runner.subs	handle: the queue subscription of each eval key's topic
 lockedmap	framework/evals	Runner.waiters	inflight: channels of callers watching a job, removed when the job completes or the watch is canceled
 lockedmap	framework/evals	apiLimiter.slots	handle: the in-flight slots of each API evaluator, dropped when no call holds or waits for one
+lockedmap	framework/evals/runs	JobStore.cursors	decided: where each of the sweep's few run passes stopped, one entry per pass name; this runner's own position, lost on restart by design, so the sweep starts a lap again
 pkgmap	framework/evals	builtinAIEvaluators	registry: the LLM-judged built-ins, filled from init functions, then only read
 pkgmap	framework/evals	promptCache	handle: compiled templates of the embedded judge prompts, built from code and bounded by the prompt files
 pkgmap	framework/featureflags	registry	registry: flag definitions registered at boot

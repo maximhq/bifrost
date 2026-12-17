@@ -379898,6 +379898,383 @@
       ]
     },
     {
+      "name": "450. Test runs API: draft check, listing and a missing dataset (evals test runs)",
+      "description": "The test runs management API (/api/evals/runs) had no harness case. These cases need no provider spend and no evaluation queue: the draft check answers 200 with valid false and each missing field as a problem (its body requires nothing), the run list answers 200 with its page fields, and starting a run on a dataset that does not exist is refused with 400 before the runner is consulted.",
+      "item": [
+        {
+          "name": "openai evals test runs: POST /api/evals/runs/validate with an empty draft answers valid false with problems",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// validateEvalRun reports each missing field as a problem in a 200, it does not refuse the draft.",
+                  "pm.test('evals test runs: an empty draft is checked, not refused', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.valid, 'valid: ' + pm.response.text()).to.equal(false);",
+                  "  pm.expect(body.problems, 'problems: ' + pm.response.text()).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(body.problems.join('; '), 'the missing dataset is a problem: ' + pm.response.text()).to.include('the dataset does not exist');",
+                  "  pm.expect(body.variables, 'variables: ' + pm.response.text()).to.be.an('array');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{}"
+            },
+            "url": "{{baseUrl}}/api/evals/runs/validate"
+          }
+        },
+        {
+          "name": "openai evals test runs: GET /api/evals/runs answers its page fields",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// listEvalRuns: limit 0 or absent means 50, and the page carries runs, total, limit and offset.",
+                  "pm.test('evals test runs: the run list is a page', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.runs, 'runs: ' + pm.response.text()).to.be.an('array');",
+                  "  pm.expect(body.total, 'total: ' + pm.response.text()).to.be.a('number');",
+                  "  pm.expect(body.limit, 'limit: ' + pm.response.text()).to.equal(50);",
+                  "  pm.expect(body.offset, 'offset: ' + pm.response.text()).to.equal(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/evals/runs"
+          }
+        },
+        {
+          "name": "[EXPECT-400] openai evals test runs: POST /api/evals/runs on a dataset that does not exist is refused",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// createEvalRun refuses a run whose settings have problems with 400, before it needs a runner.",
+                  "pm.test('evals test runs: a run on a missing dataset is refused', function () {",
+                  "  pm.expect(pm.response.code, 'expected 400: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'the reason names the dataset').to.include('the dataset does not exist');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"name\":\"harness missing dataset\",\"target\":{\"type\":\"dataset\"},\"dataset_id\":\"harness-no-such-dataset\",\"evaluators\":[{\"id\":\"harness-no-such-evaluator\"}]}"
+            },
+            "url": "{{baseUrl}}/api/evals/runs"
+          }
+        },
+        {
+          "name": "openai evals test runs: POST /api/evals/datasets creates dataset for stop idempotency check",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Store dataset ID before assertions so cleanup runs even if a later check fails.",
+                  "var created = null; try { created = pm.response.json().dataset; } catch (e) { created = null; }",
+                  "if (created && typeof created.id === 'string' && created.id) { pm.collectionVariables.set('evalsStopDatasetId', created.id); }",
+                  "pm.test('evals test runs: dataset for stop check is created', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(created && created.id, 'dataset.id: ' + pm.response.text()).to.be.a('string').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"name\":\"harness stop run {{$guid}}\",\"template\":\"qa\",\"columns\":[{\"name\":\"output\",\"type\":\"output\"}]}"
+            },
+            "url": "{{baseUrl}}/api/evals/datasets"
+          }
+        },
+        {
+          "name": "openai evals test runs: POST /api/evals/datasets/{id}/rows adds row for stop idempotency check",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('evals test runs: dataset row is added', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.json().count, 'count: ' + pm.response.text()).to.equal(1);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"rows\":[{\"input\":\"2+2\",\"expected_output\":\"4\",\"output\":\"4\"}]}"
+            },
+            "url": "{{baseUrl}}/api/evals/datasets/{{evalsStopDatasetId}}/rows"
+          }
+        },
+        {
+          "name": "openai evals test runs: POST /api/evals/evaluators creates programmatic evaluator for stop idempotency check",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var created = null; try { created = pm.response.json().evaluator; } catch (e) { created = null; }",
+                  "if (created && typeof created.id === 'string' && created.id) { pm.collectionVariables.set('evalsStopEvaluatorId', created.id); }",
+                  "pm.test('evals test runs: evaluator for stop check is created', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(created && created.id, 'evaluator.id: ' + pm.response.text()).to.be.a('string').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"name\":\"harness stop exact {{$guid}}\",\"type\":\"programmatic\",\"config\":{\"code\":\"def validate(output, expected_output):\\n    return output == expected_output\\n\",\"response_type\":\"yes_no\"}}"
+            },
+            "url": "{{baseUrl}}/api/evals/evaluators"
+          }
+        },
+        {
+          "name": "openai evals test runs: POST /api/evals/runs starts a dataset run and waits for completion",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var created = null; try { created = pm.response.json().run; } catch (e) { created = null; }",
+                  "if (created && typeof created.id === 'string' && created.id) { pm.collectionVariables.set('evalsStopRunId', created.id); }",
+                  "pm.test('evals test runs: dataset run is created', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(created && created.id, 'run.id: ' + pm.response.text()).to.be.a('string').that.is.not.empty;",
+                  "});",
+                  "if (created && created.id && created.status !== 'completed') {",
+                  "  var runId = created.id;",
+                  "  function waitDone(attempt) {",
+                  "    pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/evals/runs/' + runId, method: 'GET' }, function (err, res) {",
+                  "      if (err || res.code !== 200) {",
+                  "        pm.test('evals test runs: dataset run reached completed', function () { pm.expect.fail('polling run ' + runId + ' answered ' + (err ? String(err) : (res.code + ' ' + res.text()))); });",
+                  "        return;",
+                  "      }",
+                  "      var r = res.json().run;",
+                  "      if (r && (r.status === 'failed' || r.status === 'stopped')) {",
+                  "        pm.test('evals test runs: dataset run reached completed', function () { pm.expect.fail('run ' + runId + ' ended ' + r.status + ': ' + res.text()); });",
+                  "        return;",
+                  "      }",
+                  "      if (r && r.status === 'completed') {",
+                  "        pm.test('evals test runs: dataset run reached completed', function () { pm.expect(r.status).to.equal('completed'); });",
+                  "        return;",
+                  "      }",
+                  "      if (attempt < 30) { setTimeout(function () { waitDone(attempt + 1); }, 500); return; }",
+                  "      pm.test('evals test runs: dataset run reached completed', function () { pm.expect.fail('run ' + runId + ' did not complete: ' + (err ? String(err) : (res.code + ' ' + res.text()))); });",
+                  "    });",
+                  "  }",
+                  "  waitDone(0);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"name\":\"harness stop finished run\",\"dataset_id\":\"{{evalsStopDatasetId}}\",\"target\":{\"type\":\"dataset\"},\"evaluators\":[{\"id\":\"{{evalsStopEvaluatorId}}\"}]}"
+            },
+            "url": "{{baseUrl}}/api/evals/runs"
+          }
+        },
+        {
+          "name": "openai evals test runs: POST /api/evals/runs/{id}/stop on a finished run answers 200 with status completed",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Stopping a run that has already completed is idempotent and returns the completed run view.",
+                  "pm.test('evals test runs: stopping a completed run answers 200 completed', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var run = pm.response.json().run;",
+                  "  pm.expect(run, 'run: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(run.id, 'run.id: ' + pm.response.text()).to.equal(pm.collectionVariables.get('evalsStopRunId'));",
+                  "  pm.expect(run.status, 'run.status: ' + pm.response.text()).to.equal('completed');",
+                  "  pm.expect(run.ended_at, 'run.ended_at: ' + pm.response.text()).to.be.a('string').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/evals/runs/{{evalsStopRunId}}/stop"
+          }
+        },
+        {
+          "name": "openai evals test runs: DELETE /api/evals/runs/{id} cleans up finished run",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('evals test runs: run is deleted', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.json().deleted, 'deleted: ' + pm.response.text()).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/evals/runs/{{evalsStopRunId}}"
+          }
+        },
+        {
+          "name": "openai evals test runs: DELETE /api/evals/datasets/{id} cleans up stop check dataset",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('evals test runs: dataset is deleted', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.json().deleted, 'deleted: ' + pm.response.text()).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/evals/datasets/{{evalsStopDatasetId}}"
+          }
+        },
+        {
+          "name": "openai evals test runs: DELETE /api/evals/evaluators/{id} cleans up stop check evaluator",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('evals test runs: evaluator is deleted', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/evals/evaluators/{{evalsStopEvaluatorId}}"
+          }
+        }
+      ]
+    },
+    {
       "name": "455. Datasets CSV import and export, and rows from logs and sessions (evals datasets curation) [SERIAL]",
       "description": "The dataset CSV import and export routes and the two curation routes (rows from logs, rows from sessions) had no harness case. A dataset with an input and an expected_output column is created; a two-line CSV is imported and the dataset is exported as CSV with the imported cell in it. One gpt-4o-mini request is sent under a fresh session and waited for in the log listing; its log is then added as a row, its session is added as a row, and an unknown session is skipped with its reason. The draft then holds three rows. The seeded log and the dataset are deleted at the end.",
       "item": [
