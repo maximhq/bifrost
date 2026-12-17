@@ -49,6 +49,29 @@ describe("document language", () => {
 	});
 });
 
+describe("prefetchRemainingNamespaces", () => {
+	it("loads every namespace once the delay passes and the browser is idle", async () => {
+		vi.useFakeTimers();
+		try {
+			const idle: Array<() => void> = [];
+			vi.stubGlobal("window", { setTimeout, requestIdleCallback: (cb: () => void) => idle.push(cb) });
+			const { default: i18n, NAMESPACES, i18nReady, prefetchRemainingNamespaces } = await loadI18n();
+			await i18nReady;
+
+			prefetchRemainingNamespaces();
+			expect(loadedRequests).toEqual([]);
+			await vi.advanceTimersByTimeAsync(3000);
+			expect(idle).toHaveLength(1);
+			idle[0]();
+			await vi.runAllTimersAsync();
+
+			for (const ns of NAMESPACES) expect(i18n.hasLoadedNamespace(ns), ns).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+});
+
 describe("lazy namespace loading", () => {
 	it("boots English without fetching lazy catalogs and loads only eager namespaces on non-English switch", async () => {
 		const { changeLocale, i18nReady } = await loadI18n();
