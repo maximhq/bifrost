@@ -70,16 +70,19 @@ import {
 	X,
 } from "lucide-react";
 import { useQueryState } from "nuqs";
-import { useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { useVirtualKeyUsage } from "../hooks/useVirtualKeyUsage";
 import { sharedBudgetNote, summarizeProfileBudgets } from "../hooks/useVirtualKeyUsage.utils";
 import { ProfileBudgetSummary } from "./profileBudgetSummary";
 import { compactIconButtonClass, SecretKeyActionButton } from "./secretKeyActionButton";
-import VirtualKeyDetailSheet from "./virtualKeyDetailsSheet";
 import { VirtualKeysEmptyState } from "./virtualKeysEmptyState";
-import VirtualKeySheet from "./virtualKeySheet";
 import { assignedToLabel, csvAssignedToCell, latestGraceDeadline } from "./virtualKeysTable.utils";
+
+const loadVirtualKeyDetailSheet = () => import("./virtualKeyDetailsSheet");
+const loadVirtualKeySheet = () => import("./virtualKeySheet");
+const VirtualKeyDetailSheet = lazy(loadVirtualKeyDetailSheet);
+const VirtualKeySheet = lazy(loadVirtualKeySheet);
 
 // Registers the enterprise user picker as a side effect; a no-op in OSS builds,
 // where the user filter stays hidden because no picker is registered.
@@ -396,6 +399,8 @@ function VKActionsMenu({
 						reason={actionDisabledReason(hasUpdateAccess, "edit", "virtual keys")}
 						className="cursor-pointer"
 						data-testid={`vk-edit-btn-${vk.name}`}
+						onMouseEnter={() => void loadVirtualKeySheet()}
+						onFocus={() => void loadVirtualKeySheet()}
 						onSelect={(e) => {
 							e.preventDefault();
 							onEdit(vk);
@@ -847,9 +852,15 @@ export default function VirtualKeysTable({
 		return (
 			<>
 				{showVirtualKeySheet && (
-					<VirtualKeySheet virtualKey={editingVirtualKey} onSave={handleVirtualKeySaved} onCancel={() => setShowVirtualKeySheet(false)} />
+					<Suspense fallback={null}>
+						<VirtualKeySheet virtualKey={editingVirtualKey} onSave={handleVirtualKeySaved} onCancel={() => setShowVirtualKeySheet(false)} />
+					</Suspense>
 				)}
-				<VirtualKeysEmptyState onAddClick={handleAddVirtualKey} canCreate={hasCreateAccess} />
+				<VirtualKeysEmptyState
+					onAddClick={handleAddVirtualKey}
+					onAddPrefetch={() => void loadVirtualKeySheet()}
+					canCreate={hasCreateAccess}
+				/>
 			</>
 		);
 	}
@@ -857,17 +868,21 @@ export default function VirtualKeysTable({
 	return (
 		<>
 			{showVirtualKeySheet && (
-				<VirtualKeySheet virtualKey={editingVirtualKey} onSave={handleVirtualKeySaved} onCancel={() => setShowVirtualKeySheet(false)} />
+				<Suspense fallback={null}>
+					<VirtualKeySheet virtualKey={editingVirtualKey} onSave={handleVirtualKeySaved} onCancel={() => setShowVirtualKeySheet(false)} />
+				</Suspense>
 			)}
 
 			{!!selectedVkId && selectedVirtualKey && (
-				<VirtualKeyDetailSheet
-					virtualKey={selectedVirtualKey}
-					onClose={handleDetailSheetClose}
-					onNavigate={handleDetailNavigate}
-					hasPrev={selectedVirtualKeyIndex > 0 || (selectedVirtualKeyIndex !== -1 && offset > 0)}
-					hasNext={selectedVirtualKeyIndex !== -1 && (selectedVirtualKeyIndex < virtualKeys.length - 1 || offset + limit < totalCount)}
-				/>
+				<Suspense fallback={null}>
+					<VirtualKeyDetailSheet
+						virtualKey={selectedVirtualKey}
+						onClose={handleDetailSheetClose}
+						onNavigate={handleDetailNavigate}
+						hasPrev={selectedVirtualKeyIndex > 0 || (selectedVirtualKeyIndex !== -1 && offset > 0)}
+						hasNext={selectedVirtualKeyIndex !== -1 && (selectedVirtualKeyIndex < virtualKeys.length - 1 || offset + limit < totalCount)}
+					/>
+				</Suspense>
 			)}
 
 			{/* Export Dialog */}
@@ -1121,6 +1136,8 @@ export default function VirtualKeysTable({
 									<Button
 										className="size-9 px-0 @5xl/vk-toolbar:w-auto @5xl/vk-toolbar:px-4"
 										onClick={handleAddVirtualKey}
+										onMouseEnter={() => void loadVirtualKeySheet()}
+										onFocus={() => void loadVirtualKeySheet()}
 										disabled={!hasCreateAccess}
 										aria-label={t("virtualKeys.addVirtualKey")}
 										data-testid="create-vk-btn"
@@ -1212,6 +1229,7 @@ export default function VirtualKeysTable({
 											key={vk.id}
 											data-testid={`vk-row-${vk.name}`}
 											className="group hover:bg-muted/50 cursor-pointer transition-colors"
+											onMouseEnter={() => void loadVirtualKeyDetailSheet()}
 											onClick={() => handleRowClick(vk)}
 										>
 											<TableCell onClick={(e) => e.stopPropagation()}>
