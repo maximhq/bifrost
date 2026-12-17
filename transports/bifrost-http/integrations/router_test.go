@@ -1012,7 +1012,7 @@ func TestCreateHandler_JSONSchemaMismatchDistinctFromSyntaxError(t *testing.T) {
 		},
 	}
 
-	router := NewGenericRouter(nil, handlerStore, nil, nil, nil)
+	router := NewGenericRouter(nil, handlerStore, nil, nil, nil, nil)
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
 	// Valid JSON, but "model" must decode into a string.
@@ -1024,6 +1024,26 @@ func TestCreateHandler_JSONSchemaMismatchDistinctFromSyntaxError(t *testing.T) {
 	body := string(ctx.Response.Body())
 	assert.Contains(t, body, "does not match the expected schema")
 	assert.NotContains(t, body, "invalid JSON request body")
+}
+
+func TestGenAIRoute_JSONSchemaMismatchIncludesDecodeError(t *testing.T) {
+	var route RouteConfig
+	for _, candidate := range CreateGenAIRouteConfigs("") {
+		if candidate.Path == "/v1beta/models/{model:*}" && candidate.Method == "POST" {
+			route = candidate
+			break
+		}
+	}
+	require.NotNil(t, route.GetRequestTypeInstance)
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+	ctx.SetUserValue("model", "gemini-2.5-flash:generateContent")
+	ctx.Request.SetBodyString(`{"model":123}`)
+	NewGenericRouter(nil, &mockHandlerStore{}, nil, nil, nil, nil).createHandler(route)(ctx)
+	require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode())
+	message := gjson.GetBytes(ctx.Response.Body(), "error.message").String()
+	assert.Contains(t, message, "does not match the expected schema")
+	assert.Contains(t, message, "model")
 }
 
 // TestCreateHandler_JSONSchemaMismatchFromCustomUnmarshaller verifies that a body which is
@@ -1052,7 +1072,7 @@ func TestCreateHandler_JSONSchemaMismatchFromCustomUnmarshaller(t *testing.T) {
 		},
 	}
 
-	router := NewGenericRouter(nil, handlerStore, nil, nil, nil)
+	router := NewGenericRouter(nil, handlerStore, nil, nil, nil, nil)
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
 	// Valid JSON; "content" is an object, which ChatMessageContent.UnmarshalJSON rejects

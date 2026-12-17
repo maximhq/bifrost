@@ -405,6 +405,7 @@ func rawBodyForRequest(ctx *fasthttp.RequestCtx, rawBody []byte) []byte {
 	}
 	return bytes.Clone(rawBody)
 }
+
 // errJSONSchemaMismatch marks a request body that was syntactically valid JSON
 // but failed to decode into the target request type (wrong field type, etc.),
 // as distinct from genuinely malformed JSON. Use errors.Is to check for it.
@@ -849,7 +850,7 @@ func (g *GenericRouter) createHandler(route RouteConfig) fasthttp.RequestHandler
 						ctx.SetConnectionClose()
 						message := "Invalid JSON"
 						if errors.Is(err, errJSONSchemaMismatch) {
-							message = "request body is valid JSON but does not match the expected schema for this endpoint"
+							message = fmt.Sprintf("request body is valid JSON but does not match the expected schema for this endpoint: %v", err)
 						}
 						g.sendError(ctx, bifrostCtx, config.ErrorConverter, newBifrostErrorWithCode(err, message, fasthttp.StatusBadRequest))
 						return
