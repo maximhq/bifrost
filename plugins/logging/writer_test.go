@@ -3528,7 +3528,27 @@ func BenchmarkEnqueueLogEntry(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				p.enqueueLogEntry(row, nil)
-				p.settle(<-p.writeQueue)
+				p.settle(queuedEntry(b, p))
+			}
+		})
+		// A row whose parameters hold a value the walk cannot size: the
+		// value is put back before every offer, so each one takes the strip
+		// path (a walk per top-level field and a second charge).
+		b.Run(name+" unsizable params", func(b *testing.B) {
+			text := bigText(shape.size)
+			row := makeTestLog("bench-enqueue-strip")
+			for i := 0; i < shape.messages; i++ {
+				row.InputHistoryParsed = append(row.InputHistoryParsed, schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &text}})
+			}
+			row.OutputMessageParsed = &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &text}}
+			params := map[string]any{"temperature": 0.2, "callback": func() {}}
+			p := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, writerConfig: (&logstore.WriterConfig{}).WithDefaults(), writeQueue: make(chan *writeQueueEntry, 1)}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				row.ParamsParsed = params
+				p.enqueueLogEntry(row, nil)
+				p.settle(queuedEntry(b, p))
 			}
 		})
 		// A queue at its count cap refuses every row: the refusal must not
@@ -4471,6 +4491,19 @@ func limitedPlugin(t *testing.T, store logstore.LogStore, limit int64, capacity 
 	return &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, store: store, live: livestoretest.Loaded(t), writerConfig: cfg, writeQueue: make(chan *writeQueueEntry, capacity)}
 }
 
+// queuedEntry takes the entry the test expects in p's queue, or fails at
+// once instead of waiting on an empty queue.
+func queuedEntry(tb testing.TB, p *LoggerPlugin) *writeQueueEntry {
+	tb.Helper()
+	select {
+	case entry := <-p.writeQueue:
+		return entry
+	default:
+		tb.Fatal("no entry queued")
+		return nil
+	}
+}
+
 // rowCharging returns an LLM row whose charge is about 2*payload and that
 // charge.
 func rowCharging(t *testing.T, id string, payload int) (*logstore.Log, int64) {
@@ -4529,9 +4562,9 @@ func TestAdmissionRefusesOversizeWithoutWake(t *testing.T) {
 	}
 }
 
-// TestAdmissionUnsizableRows: an LLM row with a value that cannot be sized is
-// admitted through the scalar-only salvage and counted as unsizable; an MCP row,
-// whose kind has no salvage, is refused, counted as unsizable and lost once.
+// TestAdmissionUnsizableRows: an LLM row or an MCP row with a value that
+// cannot be sized is admitted without that value and counted as unsizable;
+// neither is lost.
 func TestAdmissionUnsizableRows(t *testing.T) {
 	cyclic := map[string]any{}
 	cyclic["self"] = cyclic
@@ -4542,9 +4575,10 @@ func TestAdmissionUnsizableRows(t *testing.T) {
 	if len(p.writeQueue) != 1 || p.writerCounters().RefusedUnsizable != 1 || p.droppedRequests.Load() != 0 {
 		t.Fatalf("LLM row: queued %d, counters %+v, dropped %d; want admitted and counted unsizable", len(p.writeQueue), p.writerCounters(), p.droppedRequests.Load())
 	}
-	p.enqueueMCPToolLogEntry(&logstore.MCPToolLog{ID: "unsizable-mcp", ResultParsed: cyclic}, nil)
-	if len(p.writeQueue) != 1 || p.writerCounters().RefusedUnsizable != 2 || p.droppedRequests.Load() != 1 {
-		t.Fatalf("MCP row: queued %d, counters %+v, dropped %d; want refused, counted unsizable and lost once", len(p.writeQueue), p.writerCounters(), p.droppedRequests.Load())
+	mcp := &logstore.MCPToolLog{ID: "unsizable-mcp", ResultParsed: cyclic}
+	p.enqueueMCPToolLogEntry(mcp, nil)
+	if len(p.writeQueue) != 2 || mcp.ResultParsed != nil || p.writerCounters().RefusedUnsizable != 2 || p.droppedRequests.Load() != 0 {
+		t.Fatalf("MCP row: queued %d, counters %+v, dropped %d; want admitted without its result and counted unsizable", len(p.writeQueue), p.writerCounters(), p.droppedRequests.Load())
 	}
 }
 
@@ -4856,24 +4890,315 @@ func TestHeldRowIsRechargedAfterItsFirstVerdict(t *testing.T) {
 	}
 }
 
+// unsizableRow returns an LLM row whose parameters hold a cycle next to a
+// large string, so the value can neither be sized nor stored.
+func unsizableRow(id string) *logstore.Log {
+	cyclic := map[string]any{"big": bigText(4 << 10)}
+	cyclic["self"] = cyclic
+	row := makeTestLog(id)
+	row.ParamsParsed = cyclic
+	return row
+}
+
+// TestAdmissionStripsUnsizableValues: an LLM row with a value that cannot be
+// sized is queued or parked without that value, charged for what it still
+// holds, and counted as unsizable once, when it is queued; refusals for
+// capacity before that do not count it as unsizable.
+func TestAdmissionStripsUnsizableValues(t *testing.T) {
+	t.Run("queued", func(t *testing.T) {
+		p := limitedPlugin(t, newTestStore(t), 256<<20, 16)
+		p.enqueueLogEntry(unsizableRow("strip-queued"), nil)
+		entry := queuedEntry(t, p)
+		if entry.log.ParamsParsed != nil {
+			t.Fatal("the queued row still holds the value that cannot be sized")
+		}
+		if want := chargeOf(&writeQueueEntry{log: entry.log}); entry.charge != want || p.chargedBytes.Load() != int64(want) {
+			t.Fatalf("charge %d, reserved %d; want both %d", entry.charge, p.chargedBytes.Load(), want)
+		}
+		if got := p.writerCounters().RefusedUnsizable; got != 1 {
+			t.Fatalf("refused_unsizable = %d, want 1", got)
+		}
+	})
+	t.Run("parked", func(t *testing.T) {
+		p := limitedPlugin(t, newTestStore(t), 256<<20, 16)
+		entry, outcome := p.parkRow(unsizableRow("strip-parked"), nil)
+		if outcome != admitQueued || entry.log.ParamsParsed != nil {
+			t.Fatalf("parked outcome %v, params %v; want parked without the value", outcome, entry.log.ParamsParsed != nil)
+		}
+		if want := chargeOf(&writeQueueEntry{log: entry.log}); entry.charge != want || p.chargedBytes.Load() != int64(want) {
+			t.Fatalf("charge %d, reserved %d; want both %d", entry.charge, p.chargedBytes.Load(), want)
+		}
+	})
+	// A verdict can add a value that cannot be sized to a parked row after it
+	// was charged: the row is stripped of it when it is recharged, as at
+	// admission, on both release paths.
+	for _, release := range []string{"verdict", "drain"} {
+		t.Run("parked row grown unsizable/"+release, func(t *testing.T) {
+			p := limitedPlugin(t, newTestStore(t), 256<<20, 16)
+			row := unsizableRow("strip-regrow-" + release) // stripped and counted once when parked
+			entry, outcome := p.parkRow(row, nil)
+			if outcome != admitQueued {
+				t.Fatalf("parked outcome %v", outcome)
+			}
+			cyclic := map[string]any{"big": bigText(64 << 10)}
+			cyclic["self"] = cyclic
+			row.MetadataParsed = cyclic
+			if release == "verdict" {
+				p.writeHeldRow(entry)
+				entry = queuedEntry(t, p)
+			} else {
+				p.holdRow(entry)
+				taken := p.takeHeldRows()
+				if len(taken) != 1 {
+					t.Fatalf("took %d rows", len(taken))
+				}
+				entry = taken[0]
+			}
+			if entry.log.MetadataParsed != nil || entry.log.ParamsParsed != nil {
+				t.Fatal("the released row still holds a value that cannot be sized")
+			}
+			want, sizable := chargeWriteQueueEntry(&writeQueueEntry{log: entry.log})
+			if !sizable || entry.charge != want || p.chargedBytes.Load() != int64(want) {
+				t.Fatalf("charge %d, reserved %d, sizable %v; want both %d", entry.charge, p.chargedBytes.Load(), sizable, want)
+			}
+			if got := p.writerCounters().RefusedUnsizable; got != 1 {
+				t.Fatalf("refused_unsizable = %d, want the row counted once", got)
+			}
+		})
+	}
+	t.Run("counted once across capacity refusals", func(t *testing.T) {
+		filler, charge := rowCharging(t, "strip-filler", 600<<10)
+		p := limitedPlugin(t, newTestStore(t), charge+(1<<10), 16)
+		p.enqueueLogEntry(filler, nil)
+		entry := &writeQueueEntry{log: unsizableRow("strip-retry")}
+		for i := 0; i < 3; i++ {
+			if outcome := p.admit(entry, admitNew); outcome != admitCapacity {
+				t.Fatalf("attempt %d: outcome %v, want a capacity refusal", i, outcome)
+			}
+		}
+		if got := p.writerCounters().RefusedUnsizable; got != 0 {
+			t.Fatalf("refused_unsizable = %d after capacity refusals, want 0", got)
+		}
+		p.settle(queuedEntry(t, p))
+		if outcome := p.admit(entry, admitNew); outcome != admitQueued {
+			t.Fatalf("outcome %v, want queued once room is free", outcome)
+		}
+		if got := p.writerCounters().RefusedUnsizable; got != 1 {
+			t.Fatalf("refused_unsizable = %d, want 1", got)
+		}
+	})
+	t.Run("counted once when finally lost", func(t *testing.T) {
+		filler, charge := rowCharging(t, "strip-lost-filler", 600<<10)
+		p := limitedPlugin(t, newTestStore(t), charge+(1<<10), 16)
+		p.enqueueLogEntry(filler, nil)
+		p.enqueueLogEntry(unsizableRow("strip-lost"), nil)
+		c := p.writerCounters()
+		if c.RefusedUnsizable != 1 || c.RefusedCapacity != 1 || p.droppedRequests.Load() != 1 {
+			t.Fatalf("unsizable %d, capacity %d, dropped %d; want 1, 1, 1", c.RefusedUnsizable, c.RefusedCapacity, p.droppedRequests.Load())
+		}
+	})
+	t.Run("counted once when an eviction gives up", func(t *testing.T) {
+		filler, charge := rowCharging(t, "strip-evict-filler", 600<<10)
+		p := limitedPlugin(t, newTestStore(t), charge+(1<<10), 16)
+		p.enqueueLogEntry(filler, nil)
+		pending := evictablePending("strip-evict", "input")
+		cyclic := map[string]any{}
+		cyclic["self"] = cyclic
+		pending.InitialData.Params = cyclic
+		p.pendingLogsEntries.Store("strip-evict", pending)
+		for i := 0; i < maxEvictionAttempts; i++ {
+			p.persistEvictedPartial("strip-evict", pending)
+		}
+		c := p.writerCounters()
+		if c.RefusedUnsizable != 1 || c.RefusedCapacity != 1 || p.droppedRequests.Load() != 1 {
+			t.Fatalf("unsizable %d, capacity %d, dropped %d; want 1, 1, 1", c.RefusedUnsizable, c.RefusedCapacity, p.droppedRequests.Load())
+		}
+	})
+	t.Run("a value past the node ceiling", func(t *testing.T) {
+		values := make([]any, chargeDynamicNodes)
+		for i := range values {
+			values[i] = "v"
+		}
+		row := makeTestLog("strip-ceiling")
+		row.InputHistory = bigText(64 << 10)
+		row.MetadataParsed = map[string]any{"v": values}
+		p := limitedPlugin(t, newTestStore(t), 64<<20, 4)
+		p.enqueueLogEntry(row, nil)
+		entry := queuedEntry(t, p)
+		if entry.log.MetadataParsed != nil || entry.log.InputHistory == "" {
+			t.Fatal("the value past the ceiling must be stripped and the rest kept")
+		}
+		if got := p.writerCounters().RefusedUnsizable; got != 1 {
+			t.Fatalf("refused_unsizable = %d, want 1", got)
+		}
+		if want := chargeOf(&writeQueueEntry{log: entry.log}); entry.charge != want || p.chargedBytes.Load() != int64(want) {
+			t.Fatalf("charge %d, reserved %d; want both %d", entry.charge, p.chargedBytes.Load(), want)
+		}
+	})
+	t.Run("an MCP row past the node ceiling", func(t *testing.T) {
+		values := make([]any, chargeDynamicNodes)
+		for i := range values {
+			values[i] = 1.0
+		}
+		p := limitedPlugin(t, newTestStore(t), 64<<20, 4)
+		p.enqueueMCPToolLogEntry(&logstore.MCPToolLog{ID: "strip-mcp", ToolName: "t", ArgumentsParsed: map[string]any{"q": "x"}, ResultParsed: values}, nil)
+		if len(p.writeQueue) != 1 {
+			t.Fatalf("the MCP row was refused (dropped %d); it must be queued without its result", p.droppedRequests.Load())
+		}
+		entry := <-p.writeQueue
+		if entry.mcpLog.ResultParsed != nil || entry.mcpLog.ArgumentsParsed == nil || entry.mcpLog.ToolName != "t" {
+			t.Fatal("only the value past the ceiling must be stripped")
+		}
+		if got := p.writerCounters().RefusedUnsizable; got != 1 || p.droppedRequests.Load() != 0 {
+			t.Fatalf("refused_unsizable = %d, dropped %d; want 1, 0", got, p.droppedRequests.Load())
+		}
+		if want := chargeOf(&writeQueueEntry{mcpLog: entry.mcpLog}); entry.charge != want || p.chargedBytes.Load() != int64(want) {
+			t.Fatalf("charge %d, reserved %d; want both %d", entry.charge, p.chargedBytes.Load(), want)
+		}
+	})
+	t.Run("a log update past the node ceiling", func(t *testing.T) {
+		values := make([]any, chargeDynamicNodes)
+		for i := range values {
+			values[i] = "v"
+		}
+		update := makeTestLog("strip-update")
+		update.OutputMessage = "done"
+		update.MetadataParsed = map[string]any{"v": values}
+		p := limitedPlugin(t, newTestStore(t), 64<<20, 4)
+		p.enqueueLogUpdate(update, nil)
+		if len(p.writeQueue) != 1 {
+			t.Fatalf("the log update was refused (dropped %d); it must be queued without the value", p.droppedRequests.Load())
+		}
+		entry := <-p.writeQueue
+		if entry.logUpdate.MetadataParsed != nil || entry.logUpdate.OutputMessage != "done" {
+			t.Fatal("only the value past the ceiling must be stripped")
+		}
+		if got := p.writerCounters().RefusedUnsizable; got != 1 || p.droppedRequests.Load() != 0 {
+			t.Fatalf("refused_unsizable = %d, dropped %d; want 1, 0", got, p.droppedRequests.Load())
+		}
+	})
+	t.Run("a stripped row warns once per interval, naming the field", func(t *testing.T) {
+		p := limitedPlugin(t, newTestStore(t), 256<<20, 16)
+		warnings := &warningLogger{}
+		p.logger = warnings
+		p.enqueueLogEntry(unsizableRow("strip-warn-1"), nil)
+		p.enqueueLogEntry(unsizableRow("strip-warn-2"), nil)
+		got := warnings.all()
+		if len(got) != 1 || !strings.Contains(got[0], "ParamsParsed") || !strings.Contains(got[0], "strip-warn-1") {
+			t.Fatalf("warnings = %q, want one naming ParamsParsed and the row", got)
+		}
+	})
+}
+
+// TestNestedToolSchemasAreStoredWithTheirParameters: chat and Responses
+// requests whose tool schema nests object properties several levels deep
+// (with and without anyOf) are admitted whole and stored with their
+// parameters, read back from the store.
+func TestNestedToolSchemasAreStoredWithTheirParameters(t *testing.T) {
+	for _, withAnyOf := range []bool{false, true} {
+		schema := nestedToolSchema(6, withAnyOf)
+		bodies := map[string]string{
+			"chat":      `{"temperature":0.2,"tools":[{"type":"function","function":{"name":"create_page","parameters":` + schema + `}}]}`,
+			"responses": `{"temperature":0.2,"tools":[{"type":"function","name":"create_page","parameters":` + schema + `}]}`,
+		}
+		for name, body := range bodies {
+			var params any
+			if name == "chat" {
+				params = &schemas.ChatParameters{}
+			} else {
+				params = &schemas.ResponsesParameters{}
+			}
+			if err := sonic.Unmarshal([]byte(body), params); err != nil {
+				t.Fatal(err)
+			}
+			store := newTestStore(t)
+			p := limitedPlugin(t, store, 256<<20, 16)
+			id := fmt.Sprintf("nested-%s-%v", name, withAnyOf)
+			row := makeTestLog(id)
+			row.ParamsParsed = params
+			p.enqueueLogEntry(row, nil)
+			p.processBatch(context.Background(), p.takeQueued(nil))
+			got, err := store.FindByID(context.Background(), id)
+			if err != nil {
+				t.Fatalf("%s (anyOf %v): %v", name, withAnyOf, err)
+			}
+			if !strings.Contains(got.Params, "create_page") || !strings.Contains(got.Params, `"temperature":0.2`) || strings.Count(got.Params, `"properties"`) != 6 {
+				t.Fatalf("%s (anyOf %v): stored params %q, want the whole tool schema", name, withAnyOf, got.Params)
+			}
+			// The stored tool's parameters equal the input schema, every anyOf branch included.
+			var stored struct {
+				Tools []struct {
+					Parameters any `json:"parameters"`
+					Function   struct {
+						Parameters any `json:"parameters"`
+					} `json:"function"`
+				} `json:"tools"`
+			}
+			var want any
+			if err := json.Unmarshal([]byte(got.Params), &stored); err != nil || len(stored.Tools) != 1 || json.Unmarshal([]byte(schema), &want) != nil {
+				t.Fatalf("%s (anyOf %v): stored params %q do not decode to one tool (%v)", name, withAnyOf, got.Params, err)
+			}
+			storedSchema := stored.Tools[0].Parameters // Responses keeps it on the tool
+			if name == "chat" {
+				storedSchema = stored.Tools[0].Function.Parameters
+			}
+			if !reflect.DeepEqual(storedSchema, want) {
+				t.Fatalf("%s (anyOf %v): stored tool schema differs from the input: %q", name, withAnyOf, got.Params)
+			}
+			if c := p.writerCounters(); c.RefusedUnsizable != 0 {
+				t.Fatalf("%s (anyOf %v): refused_unsizable = %d, want 0", name, withAnyOf, c.RefusedUnsizable)
+			}
+		}
+	}
+}
+
 // TestAdmissionThroughTryEnqueueCountsTheLossOnce: the eviction path's
 // tryEnqueue reports a capacity refusal without counting; the eviction counts
 // one loss when it gives up, in dropped_requests and in the refusal counter.
 func TestAdmissionThroughTryEnqueueCountsTheLossOnce(t *testing.T) {
 	filler, charge := rowCharging(t, "evict-filler", 600<<10)
 	p := limitedPlugin(t, newTestStore(t), charge+(64<<10), 16)
+	warnings := &warningLogger{}
+	p.logger = warnings
 	p.enqueueLogEntry(filler, nil)
-	pending := evictablePending("evict-full", bigText(300<<10))
-	p.pendingLogsEntries.Store("evict-full", pending)
-	for i := 0; i < maxEvictionAttempts; i++ {
-		p.persistEvictedPartial("evict-full", pending)
+	for _, id := range []string{"evict-full", "evict-full-2"} {
+		pending := evictablePending(id, bigText(300<<10))
+		p.pendingLogsEntries.Store(id, pending)
+		for i := 0; i < maxEvictionAttempts; i++ {
+			p.persistEvictedPartial(id, pending)
+		}
 	}
-	if got := p.droppedRequests.Load(); got != 1 {
-		t.Fatalf("dropped_requests = %d, want 1", got)
+	if got := p.droppedRequests.Load(); got != 2 {
+		t.Fatalf("dropped_requests = %d, want 2", got)
 	}
-	if got := p.writerCounters().RefusedCapacity; got != 1 {
-		t.Fatalf("capacity refusals counted = %d, want the one lost row", got)
+	if got := p.writerCounters().RefusedCapacity; got != 2 {
+		t.Fatalf("capacity refusals counted = %d, want the two lost rows", got)
 	}
+	// Both losses fall in one warning interval: one warning, naming the byte limit.
+	if got := warnings.all(); len(got) != 1 || !strings.Contains(got[0], "log writer holds its byte limit") {
+		t.Fatalf("warnings = %q, want one capacity warning", got)
+	}
+}
+
+// warningLogger records the warnings it is given.
+type warningLogger struct {
+	testLogger
+	mu       sync.Mutex
+	warnings []string
+}
+
+// Warn records the formatted warning.
+func (l *warningLogger) Warn(format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.warnings = append(l.warnings, fmt.Sprintf(format, args...))
+}
+
+// all returns the warnings recorded so far.
+func (l *warningLogger) all() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.warnings...)
 }
 
 // TestAdmissionRollsBackAFailedSend: a reservation whose send fails (the count
@@ -4987,12 +5312,14 @@ func TestPanicAfterPartialWriteSettlesOnlyWhatIsOwned(t *testing.T) {
 	}
 }
 
-// TestParkedRowVerdictGrowthIsChargedWithoutLimitCheck: a small row parked
-// for its guardrail result is written when a large result lands, even at a
-// full limit; the growth is charged and released with the row.
-func TestParkedRowVerdictGrowthIsChargedWithoutLimitCheck(t *testing.T) {
+// TestParkedRowVerdictGrowthStaysWithinTheLimit: a small row parked for its
+// guardrail result is still written when a large result lands at a full
+// limit, but as its scalar row: the growth that does not fit is not charged
+// past the limit, the row is counted once in stripped_for_capacity, and its
+// charge is released with it.
+func TestParkedRowVerdictGrowthStaysWithinTheLimit(t *testing.T) {
 	p := limitedPlugin(t, newTestStore(t), minWriterQueueMaxBytes, 16)
-	_, deferred := deferredGuardrailRow(t, p)
+	entry, deferred := deferredGuardrailRow(t, p)
 	parked := p.writerCounters().ChargedBytes
 	filler, _ := rowCharging(t, "verdict-filler", int(minWriterQueueMaxBytes-parked)/2-(8<<10))
 	p.enqueueLogEntry(filler, nil)
@@ -5000,14 +5327,480 @@ func TestParkedRowVerdictGrowthIsChargedWithoutLimitCheck(t *testing.T) {
 	metadata.Detections = append(metadata.Detections, schemas.BifrostGuardrailDetection{Phase: "output", RuleName: bigText(512 << 10)})
 	deferred.Complete(metadata, redaction, nil)
 	if len(p.writeQueue) != 2 {
-		t.Fatalf("the parked row must be written at a full limit, queued %d", len(p.writeQueue))
+		t.Fatalf("the parked row must still be written at a full limit, queued %d", len(p.writeQueue))
 	}
-	if got := p.writerCounters().ChargedBytes; got <= minWriterQueueMaxBytes {
-		t.Fatalf("the verdict growth must be charged (past the limit), charged %d", got)
+	c := p.writerCounters()
+	if c.ChargedBytesHighWater > minWriterQueueMaxBytes {
+		t.Fatalf("charged bytes reached %d, past the limit %d: growth that does not fit must not be reserved", c.ChargedBytesHighWater, minWriterQueueMaxBytes)
+	}
+	if c.StrippedForCapacity != 1 || p.droppedRequests.Load() != 0 {
+		t.Fatalf("stripped_for_capacity %d, dropped %d; want the row stripped once and kept", c.StrippedForCapacity, p.droppedRequests.Load())
+	}
+	if entry.GuardrailDebugParsed != nil {
+		t.Fatal("the row must be stored without the content that did not fit")
 	}
 	drainAndWrite(p)
 	if got := p.writerCounters().ChargedBytes; got != 0 {
 		t.Fatalf("charged bytes after write = %d", got)
+	}
+}
+
+// TestParkedRowsGrowingWhileTheStoreStallsStayWithinTheLimit: many small
+// rows parked for verdicts, each gaining a large verdict while nothing is
+// written, are all queued; growth is reserved while it fits, and the rows
+// whose growth does not fit are kept as their scalar rows, so the charged
+// bytes never pass the limit by more than one scalar row. Rows whose growth
+// fit keep their content.
+func TestParkedRowsGrowingWhileTheStoreStallsStayWithinTheLimit(t *testing.T) {
+	const rows = 12
+	p := limitedPlugin(t, newTestStore(t), minWriterQueueMaxBytes, rows+1)
+	type parkedRow struct {
+		entry    *logstore.Log
+		deferred *schemas.DeferredGuardrailResult
+	}
+	var parked []parkedRow
+	for i := 0; i < rows; i++ {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		deferred := schemas.NewDeferredGuardrailResult()
+		ctx.SetValue(schemas.BifrostContextKeyDeferredGuardrail, deferred)
+		entry := &logstore.Log{ID: fmt.Sprintf("stall-parked-%d", i), GuardrailDebugParsed: &schemas.BifrostGuardrailMetadata{Detections: []schemas.BifrostGuardrailDetection{{Phase: "input"}}}}
+		p.storeOrEnqueueEntry(ctx, entry, nil)
+		parked = append(parked, parkedRow{entry, deferred})
+	}
+	if len(p.writeQueue) != 0 {
+		t.Fatalf("the rows must be parked, queued %d", len(p.writeQueue))
+	}
+	for _, r := range parked {
+		metadata, redaction := monitorGuardrailResult()
+		metadata.Detections = append(metadata.Detections, schemas.BifrostGuardrailDetection{Phase: "output", RuleName: bigText(200 << 10)})
+		r.deferred.Complete(metadata, redaction, testPluginLogs())
+	}
+	if len(p.writeQueue) != rows || p.droppedRequests.Load() != 0 {
+		t.Fatalf("queued %d, dropped %d; every parked row must be written", len(p.writeQueue), p.droppedRequests.Load())
+	}
+	scalar, kept, stripped := 0, 0, 0
+	for _, r := range parked {
+		if r.entry.GuardrailDebugParsed == nil {
+			stripped++
+			scalar = max(scalar, chargeOf(&writeQueueEntry{log: r.entry}))
+		} else {
+			kept++
+		}
+	}
+	c := p.writerCounters()
+	if c.ChargedBytesHighWater > minWriterQueueMaxBytes {
+		t.Fatalf("charged bytes reached %d, past the limit %d (scalar rows up to %d)", c.ChargedBytesHighWater, minWriterQueueMaxBytes, scalar)
+	}
+	if stripped == 0 || kept == 0 || c.StrippedForCapacity != int64(stripped) {
+		t.Fatalf("kept %d, stripped %d, stripped_for_capacity %d; want growth kept while it fits and the rest stripped once each", kept, stripped, c.StrippedForCapacity)
+	}
+	drainAndWrite(p)
+	if got := p.writerCounters().ChargedBytes; got != 0 {
+		t.Fatalf("charged bytes after write = %d", got)
+	}
+}
+
+// parkVerdictRow parks a row with the given ID for its guardrail result and
+// returns the row and the deferred result that releases it.
+func parkVerdictRow(p *LoggerPlugin, id string) (*logstore.Log, *schemas.DeferredGuardrailResult) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	deferred := schemas.NewDeferredGuardrailResult()
+	ctx.SetValue(schemas.BifrostContextKeyDeferredGuardrail, deferred)
+	entry := &logstore.Log{ID: id, GuardrailDebugParsed: &schemas.BifrostGuardrailMetadata{Detections: []schemas.BifrostGuardrailDetection{{Phase: "input"}}}}
+	p.storeOrEnqueueEntry(ctx, entry, nil)
+	return entry, deferred
+}
+
+// TestSmallVerdictsAtAFullLimitStayWithinIt: rows parked while there is room
+// and released with small verdicts (each field well under 1 KiB) once the
+// limit is full are stored as their scalar rows: what the verdicts added is
+// not reserved past the limit, however small, and the rows are not dropped.
+func TestSmallVerdictsAtAFullLimitStayWithinIt(t *testing.T) {
+	const rows = 40
+	p := limitedPlugin(t, newTestStore(t), minWriterQueueMaxBytes, rows+2)
+	parked := make([]*logstore.Log, rows)
+	results := make([]*schemas.DeferredGuardrailResult, rows)
+	for i := range parked {
+		parked[i], results[i] = parkVerdictRow(p, fmt.Sprintf("small-verdict-%d", i))
+	}
+	// The filler leaves about 16 KiB, so the first verdicts fit and the rest do not.
+	filler, _ := rowCharging(t, "small-verdict-filler", int(minWriterQueueMaxBytes-p.writerCounters().ChargedBytes)/2-(8<<10))
+	p.enqueueLogEntry(filler, nil)
+	if len(p.writeQueue) != 1 {
+		t.Fatal("the filler must be admitted")
+	}
+	for _, deferred := range results {
+		metadata, redaction := monitorGuardrailResult()
+		metadata.Detections = append(metadata.Detections, schemas.BifrostGuardrailDetection{Phase: "output", RuleName: strings.Repeat("r", 300)})
+		deferred.Complete(metadata, redaction, testPluginLogs())
+	}
+	if len(p.writeQueue) != rows+1 || p.droppedRequests.Load() != 0 {
+		t.Fatalf("queued %d, dropped %d; every parked row must be written", len(p.writeQueue), p.droppedRequests.Load())
+	}
+	scalar := 0
+	for _, row := range parked {
+		scalar = max(scalar, chargeOf(&writeQueueEntry{log: row}))
+	}
+	c := p.writerCounters()
+	if c.ChargedBytesHighWater > minWriterQueueMaxBytes {
+		t.Fatalf("charged bytes reached %d, past the limit %d (scalar rows up to %d)", c.ChargedBytesHighWater, minWriterQueueMaxBytes, scalar)
+	}
+	if c.StrippedForCapacity == 0 {
+		t.Fatal("rows whose small growth did not fit must be stripped")
+	}
+	// The first verdict fits and keeps its content; a later one is stored
+	// without it.
+	monitor := false
+	if g := parked[0].GuardrailDebugParsed; g != nil {
+		for _, d := range g.Detections {
+			monitor = monitor || d.RuleName == "monitor"
+		}
+	}
+	if !monitor {
+		t.Fatalf("the first verdict fits and must keep the output detection it added: %+v", parked[0].GuardrailDebugParsed)
+	}
+	stripped := 0
+	for _, row := range parked[1:] {
+		if row.GuardrailDebugParsed == nil {
+			stripped++
+		}
+	}
+	if stripped == 0 {
+		t.Fatal("a later verdict that does not fit must be stripped")
+	}
+}
+
+// TestCapacityStripKeepsTheRowIdentifiers: a row stripped for capacity keeps
+// its ID however long the caller made it, and its other identifiers, so it can
+// still be found by the request ID the caller received.
+func TestCapacityStripKeepsTheRowIdentifiers(t *testing.T) {
+	p := limitedPlugin(t, newTestStore(t), minWriterQueueMaxBytes, 4)
+	id := strings.Repeat("i", 2000)
+	entry, deferred := parkVerdictRow(p, id)
+	session := "session-" + strings.Repeat("s", 1500)
+	entry.SessionID = &session
+	filler, _ := rowCharging(t, "id-strip-filler", int(minWriterQueueMaxBytes-p.writerCounters().ChargedBytes)/2-(8<<10))
+	p.enqueueLogEntry(filler, nil)
+	if len(p.writeQueue) != 1 {
+		t.Fatal("the filler must be admitted")
+	}
+	metadata, redaction := monitorGuardrailResult()
+	metadata.Detections = append(metadata.Detections, schemas.BifrostGuardrailDetection{Phase: "output", RuleName: bigText(256 << 10)})
+	deferred.Complete(metadata, redaction, nil)
+	if p.writerCounters().StrippedForCapacity != 1 {
+		t.Fatal("the row must be stripped for capacity")
+	}
+	if entry.ID != id || entry.SessionID == nil || *entry.SessionID != session {
+		t.Fatal("the stripped row lost an identifier")
+	}
+	if entry.GuardrailDebugParsed != nil {
+		t.Fatal("the stripped row must be stored without its verdict content")
+	}
+}
+
+// testPluginLogs is one short plugin log line, as a guardrail evaluation adds
+// to the row it releases.
+func testPluginLogs() []schemas.PluginLogEntry {
+	return []schemas.PluginLogEntry{{PluginName: "guardrails", Level: schemas.LogLevelInfo, Message: strings.Repeat("m", 400), Timestamp: 1}}
+}
+
+// TestPluginLogVerdictsAtAFullLimitNeverPassIt: nearly empty rows parked
+// while there is room, each released with only a plugin log line once the
+// limit is full, never take the charged bytes past the limit: the line is a
+// verdict's content and goes with the strip. The charge returns to zero.
+func TestPluginLogVerdictsAtAFullLimitNeverPassIt(t *testing.T) {
+	p := limitedPlugin(t, newTestStore(t), minWriterQueueMaxBytes, 1000)
+	var results []*schemas.DeferredGuardrailResult
+	for i := 0; ; i++ {
+		row, outcome := p.parkRow(&logstore.Log{ID: fmt.Sprintf("log-line-%d", i)}, nil)
+		if outcome != admitQueued {
+			break // refused: nothing was reserved for it
+		}
+		deferred := schemas.NewDeferredGuardrailResult()
+		p.holdForDeferredGuardrail(deferred, row)
+		results = append(results, deferred)
+	}
+	if len(results) < 100 {
+		t.Fatalf("parked %d rows, want the limit filled with small rows", len(results))
+	}
+	for _, deferred := range results {
+		deferred.Complete(nil, schemas.RedactionData{}, testPluginLogs())
+	}
+	c := p.writerCounters()
+	if c.ChargedBytesHighWater > minWriterQueueMaxBytes {
+		t.Fatalf("charged bytes reached %d, past the limit %d", c.ChargedBytesHighWater, minWriterQueueMaxBytes)
+	}
+	if c.StrippedForCapacity == 0 || p.droppedRequests.Load() != 0 {
+		t.Fatalf("stripped %d, dropped %d; want the rows that did not fit stripped and none dropped", c.StrippedForCapacity, p.droppedRequests.Load())
+	}
+	drainAndWrite(p)
+	if got := p.writerCounters().ChargedBytes; got != 0 {
+		t.Fatalf("charged bytes after write = %d", got)
+	}
+}
+
+// TestCapacityStripClassifiesEveryLogField: every logstore.Log field is either
+// kept or cleared by a capacity strip, and none is both, so a new column must
+// be classified before the strip can run with it.
+func TestCapacityStripClassifiesEveryLogField(t *testing.T) {
+	kept, cleared := map[string]bool{}, map[string]bool{}
+	for _, name := range capacityKeptLogFields {
+		kept[name] = true
+	}
+	for _, name := range capacityClearedLogFields {
+		if kept[name] {
+			t.Errorf("%s is both kept and cleared", name)
+		}
+		cleared[name] = true
+	}
+	logType := reflect.TypeOf(logstore.Log{})
+	for i := 0; i < logType.NumField(); i++ {
+		if name := logType.Field(i).Name; !kept[name] && !cleared[name] {
+			t.Errorf("logstore.Log.%s is not classified for the capacity strip (capacityKeptLogFields or capacityClearedLogFields)", name)
+		}
+	}
+	if got, want := len(kept)+len(cleared), logType.NumField(); got != want {
+		t.Errorf("%d fields classified, logstore.Log has %d", got, want)
+	}
+}
+
+// stripAtAFullLimit parks entry, fills the limit and writes the row after
+// redaction-carrying growth that does not fit, so it is stripped for capacity.
+func stripAtAFullLimit(t *testing.T, p *LoggerPlugin, entry *logstore.Log) {
+	t.Helper()
+	row, outcome := p.parkRow(entry, nil)
+	if outcome != admitQueued {
+		t.Fatalf("parked outcome %v", outcome)
+	}
+	filler, _ := rowCharging(t, entry.ID+"-filler", int(minWriterQueueMaxBytes-p.writerCounters().ChargedBytes)/2-(3<<10))
+	p.enqueueLogEntry(filler, nil)
+	if len(p.writeQueue) != 1 {
+		t.Fatal("the filler must be admitted")
+	}
+	entry.RedactionData = &schemas.RedactionData{LiteralReplacements: schemas.RedactionMapsByPhase{Input: map[string]string{"alex@example.com": "[EMAIL]" + strings.Repeat("x", 9000)}}}
+	p.writeHeldRow(row)
+	if p.writerCounters().StrippedForCapacity != 1 {
+		t.Fatal("the row must be stripped for capacity")
+	}
+	drainAndWrite(p)
+}
+
+// TestCapacityStripStoresNoUnredactedContent: a guardrail-held row stripped for
+// capacity loses its redaction data with every content column, short ones
+// included, so nothing the redaction would have changed reaches the store.
+func TestCapacityStripStoresNoUnredactedContent(t *testing.T) {
+	p := limitedPlugin(t, newTestStore(t), minWriterQueueMaxBytes, 4)
+	entry := makeTestLog("strip-redaction")
+	entry.RawRequest = "short secret alex@example.com"
+	entry.ContentSummary = "alex@example.com asked"
+	in, out := "input from alex@example.com", "output to alex@example.com"
+	entry.InputHistoryParsed = []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &in}}}
+	entry.OutputMessageParsed = &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &out}}
+	entry.InputHistory, entry.OutputMessage = in, out
+	entry.Provider, entry.Model = "openai", "gpt-4o"
+	stripAtAFullLimit(t, p, entry)
+	got, err := p.store.FindByID(context.Background(), "strip-redaction")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(stored), "alex@example.com") {
+		t.Errorf("the stored row holds unredacted content after the strip: %s", stored)
+	}
+	// The JSON encoding omits these columns (json:"-").
+	for name, value := range map[string]string{"InputHistory": got.InputHistory, "OutputMessage": got.OutputMessage, "RawRequest": got.RawRequest, "ContentSummary": got.ContentSummary} {
+		if strings.Contains(value, "alex@example.com") {
+			t.Errorf("the stored %s holds unredacted content after the strip: %q", name, value)
+		}
+	}
+	if got.ID != "strip-redaction" || got.Provider != "openai" || got.Model != "gpt-4o" {
+		t.Errorf("the strip lost the row's identity: %q %q %q", got.ID, got.Provider, got.Model)
+	}
+}
+
+// TestCapacityStrippedRowKeepsDerivedColumns: a row stripped for capacity is
+// stored with the columns SerializeFields derives from its small parsed
+// sources: governance memberships, tool call names, routing engines, cached
+// tokens, the cost split and batch debug.
+func TestCapacityStrippedRowKeepsDerivedColumns(t *testing.T) {
+	p := limitedPlugin(t, newTestStore(t), minWriterQueueMaxBytes, 4)
+	entry := makeTestLog("strip-derived")
+	entry.Status = "success"
+	entry.BudgetIDsParsed = []string{"budget-1"}
+	entry.RateLimitIDsParsed = []string{"limit-1"}
+	entry.TeamIDsParsed, entry.TeamNamesParsed = []string{"team-1"}, []string{"Team"}
+	entry.CustomerIDsParsed, entry.CustomerNamesParsed = []string{"customer-1"}, []string{"Customer"}
+	entry.BusinessUnitIDsParsed, entry.BusinessUnitNamesParsed = []string{"unit-1"}, []string{"Unit"}
+	entry.ToolCallNames = []string{"lookup"}
+	entry.RoutingEnginesUsed = []string{"governance"}
+	entry.BatchDebugParsed = &schemas.BifrostBatchDebug{BatchID: "batch_1", Status: "completed"}
+	cost := 3.0
+	entry.Cost = &cost
+	entry.PromptTokens, entry.CompletionTokens, entry.TotalTokens = 100, 50, 150
+	entry.TokenUsageParsed = &schemas.BifrostLLMUsage{PromptTokens: 100, CompletionTokens: 50, TotalTokens: 150,
+		PromptTokensDetails: &schemas.ChatPromptTokensDetails{CachedReadTokens: 90},
+		Cost:                &schemas.BifrostCost{InputCost: 1, OutputCost: 1.5, AdditionalCost: 0.5, TotalCost: 3}}
+	stripAtAFullLimit(t, p, entry)
+	got, err := p.store.FindByID(context.Background(), "strip-derived")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for column, ok := range map[string]bool{
+		"budget_ids":            got.BudgetIDs != nil && strings.Contains(*got.BudgetIDs, "budget-1"),
+		"rate_limit_ids":        got.RateLimitIDs != nil && strings.Contains(*got.RateLimitIDs, "limit-1"),
+		"team_ids":              got.TeamIDs != nil && strings.Contains(*got.TeamIDs, "team-1"),
+		"customer_ids":          got.CustomerIDs != nil && strings.Contains(*got.CustomerIDs, "customer-1"),
+		"business_unit_ids":     got.BusinessUnitIDs != nil && strings.Contains(*got.BusinessUnitIDs, "unit-1"),
+		"tool_call_names":       got.ToolCallNamesStr != nil && strings.Contains(*got.ToolCallNamesStr, "lookup"),
+		"routing_engines_used":  got.RoutingEnginesUsedStr != nil && strings.Contains(*got.RoutingEnginesUsedStr, "governance"),
+		"cached_read_tokens":    got.CachedReadTokens == 90,
+		"input/output/add cost": got.InputCost == 1 && got.OutputCost == 1.5 && got.AdditionalCost == 0.5,
+		"batch_debug":           strings.Contains(got.BatchDebug, "batch_1"),
+	} {
+		if !ok {
+			t.Errorf("%s was lost by the strip", column)
+		}
+	}
+}
+
+// blockingWarnLogger blocks its first Warn until release is closed, after
+// signalling entered; later warnings return at once.
+type blockingWarnLogger struct {
+	testLogger
+	once             sync.Once
+	entered, release chan struct{}
+}
+
+// Warn blocks the first call until release.
+func (l *blockingWarnLogger) Warn(string, ...any) {
+	first := false
+	l.once.Do(func() { first = true; close(l.entered) })
+	if first {
+		<-l.release
+	}
+}
+
+// TestSealDoesNotWaitForALoggerInsideAnOffer: an offer whose warning blocks
+// (a stripped row's warning, written by a slow log sink) has already left the
+// region the final sweep waits for, so Cleanup's seal and sweep return.
+func TestSealDoesNotWaitForALoggerInsideAnOffer(t *testing.T) {
+	logger := &blockingWarnLogger{entered: make(chan struct{}), release: make(chan struct{})}
+	p := limitedPlugin(t, newTestStore(t), 256<<20, 4)
+	p.logger = logger
+	offered := make(chan struct{})
+	go func() { defer close(offered); p.enqueueLogEntry(unsizableRow("seal-blocked-warn"), nil) }()
+	t.Cleanup(func() { close(logger.release); <-offered })
+	select {
+	case <-logger.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stripped row's warning never ran")
+	}
+	p.closed.Store(true)
+	swept := make(chan struct{})
+	go func() { defer close(swept); p.sealAndSweep() }()
+	select {
+	case <-swept:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the seal waited for a warning inside an offer")
+	}
+}
+
+// TestCapacityStripKeepsPricingInputs: a row stripped for capacity is repriced
+// to the same cost as before the strip, a direct cache hit and a row with a
+// guardrail judge call alike, and a stripped cache hit stays known as free, so
+// the missing-cost pass does not charge it.
+func TestCapacityStripKeepsPricingInputs(t *testing.T) {
+	for _, kind := range []string{"direct cache hit", "guardrail judge call"} {
+		t.Run(kind, func(t *testing.T) {
+			var costs [2]float64
+			for i, strip := range []bool{false, true} {
+				p := limitedPlugin(t, newTestStore(t), minWriterQueueMaxBytes, 4)
+				p.pricingManager = newTestPricingManager(t)
+				e := makeTestLog("pricing-inputs")
+				e.Status, e.Object, e.Provider, e.Model = "success", "chat.completion", "openai", "gpt-4o"
+				e.TokenUsageParsed = &schemas.BifrostLLMUsage{PromptTokens: 1000, CompletionTokens: 500, TotalTokens: 1500}
+				if kind == "direct cache hit" {
+					e.CacheDebugParsed = &schemas.BifrostCacheMetadata{CacheHit: true, HitType: schemas.Ptr("direct")}
+				} else {
+					e.GuardrailDebugParsed = &schemas.BifrostGuardrailMetadata{
+						JudgeCalls: []schemas.BifrostGuardrailJudgeCall{{JudgeProvider: "openai", JudgeModel: "gpt-4o", PromptTokens: 1000, CompletionTokens: 500, TotalTokens: 1500, Reason: "judge said alex@example.com"}},
+						Detections: []schemas.BifrostGuardrailDetection{{Phase: "input", RuleName: "pii"}},
+					}
+				}
+				if strip {
+					stripAtAFullLimit(t, p, e)
+				} else {
+					p.enqueueLogEntry(e, nil)
+					drainAndWrite(p)
+				}
+				got, err := p.store.FindByID(context.Background(), "pricing-inputs")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if costs[i], err = p.calculateCostForLog(got); err != nil {
+					t.Fatal(err)
+				}
+				if !strip && kind == "guardrail judge call" {
+					// Control: the same row without its judge call must price lower.
+					control := *got
+					control.GuardrailDebugParsed, control.GuardrailDebug = nil, ""
+					base, err := p.calculateCostForLog(&control)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if costs[i] <= base {
+						t.Fatalf("the judge call adds nothing to the price: %v with it, %v without", costs[i], base)
+					}
+				}
+				if strip && kind == "direct cache hit" && !isKnownZeroCostLog(got) {
+					t.Fatal("a stripped direct cache hit must stay known as free")
+				}
+				if strip && kind == "guardrail judge call" {
+					if g := got.GuardrailDebugParsed; g == nil || len(g.Detections) != 0 || len(g.JudgeCalls) != 1 || g.JudgeCalls[0].Reason != "" {
+						t.Fatalf("the stripped row must keep only the judge calls' pricing fields: %+v", g)
+					}
+				}
+			}
+			if costs[0] != costs[1] {
+				t.Fatalf("repriced %v before the strip and %v after it", costs[0], costs[1])
+			}
+		})
+	}
+}
+
+// TestKeptColumnGrowthAtAFullLimitIsCharged: when kept columns of a parked row
+// grow and no room is left after the strip, the growth is charged anyway, so
+// the recorded charge always equals a fresh walk of what the row holds.
+func TestKeptColumnGrowthAtAFullLimitIsCharged(t *testing.T) {
+	p := limitedPlugin(t, newTestStore(t), minWriterQueueMaxBytes, 4)
+	entry := makeTestLog("kept-growth")
+	row, outcome := p.parkRow(entry, nil)
+	if outcome != admitQueued {
+		t.Fatalf("parked outcome %v", outcome)
+	}
+	filler, fillerCharge := rowCharging(t, "kept-growth-filler", int(minWriterQueueMaxBytes-p.writerCounters().ChargedBytes)/2-(8<<10))
+	p.enqueueLogEntry(filler, nil)
+	if len(p.writeQueue) != 1 {
+		t.Fatal("the filler must be admitted")
+	}
+	session := strings.Repeat("s", 64<<10) // a kept column that grew past the room left
+	entry.SessionID = &session
+	entry.PluginLogs = strings.Repeat("l", 64<<10)
+	p.writeHeldRow(row)
+	if len(p.writeQueue) != 2 || p.droppedRequests.Load() != 0 {
+		t.Fatalf("queued %d, dropped %d; the parked row must be written", len(p.writeQueue), p.droppedRequests.Load())
+	}
+	if entry.PluginLogs != "" || entry.SessionID == nil {
+		t.Fatal("the strip must clear the plugin log lines and keep the session ID")
+	}
+	if want, _ := chargeWriteQueueEntry(&writeQueueEntry{log: entry}); row.charge != want {
+		t.Fatalf("recorded charge %d, a fresh walk charges %d", row.charge, want)
+	}
+	if got := p.chargedBytes.Load(); got != int64(row.charge)+fillerCharge {
+		t.Fatalf("charged %d, want the two rows' %d", got, int64(row.charge)+fillerCharge)
 	}
 }
 
@@ -5118,4 +5911,169 @@ func TestCompetingProducersNeverExceedTheLimit(t *testing.T) {
 	if int64(len(p.writeQueue))+c.RefusedCapacity != 1600 || p.droppedRequests.Load() != c.RefusedCapacity {
 		t.Fatalf("queued %d + refused %d != 1600 sent, or dropped %d != refused", len(p.writeQueue), c.RefusedCapacity, p.droppedRequests.Load())
 	}
+}
+
+// nestedObjectSchema returns a JSON schema whose properties nest levels object
+// levels deep; with anyOf, the innermost object is one branch of an anyOf.
+func nestedObjectSchema(levels int, anyOf bool) string {
+	schema := `{"type":"string","description":"leaf"}`
+	for i := levels; i > 0; i-- {
+		inner := schema
+		if anyOf && i == levels {
+			inner = `{"anyOf":[` + schema + `,{"type":"null"}]}`
+		}
+		schema = fmt.Sprintf(`{"type":"object","properties":{"level_%d":%s},"required":["level_%d"]}`, i, inner, i)
+	}
+	return schema
+}
+
+// nestedResult returns a tool result of depth pairs of nested objects and
+// arrays, as a JSON document.
+func nestedResult(depth int) string {
+	result := `"leaf"`
+	for i := depth; i > 0; i-- {
+		result = fmt.Sprintf(`{"depth":%d,"children":[%s]}`, i, result)
+	}
+	return result
+}
+
+// assertNestedSchemasSurviveTheHooks sends a chat request and a Responses
+// request whose tools carry nested schemas, and an MCP call whose result nests
+// deeply, through the plugin hooks and the batch writer into store, and checks
+// that parameters, tools, content and the tool result read back whole.
+func assertNestedSchemasSurviveTheHooks(t *testing.T, store logstore.LogStore) {
+	t.Helper()
+	p, err := Init(context.Background(), &Config{Writer: &logstore.WriterConfig{BatchInterval: "10ms"}}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	t.Cleanup(func() { _ = p.Cleanup() }) // a failure below still stops the writer; Cleanup runs once
+	const levels = 4
+	schemaPlain, schemaAnyOf := nestedObjectSchema(levels, false), nestedObjectSchema(levels, true)
+	newCtx := func(id string) *schemas.BifrostContext {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyRequestID, id)
+		return ctx
+	}
+	decode := func(body string, into any) {
+		t.Helper()
+		if err := sonic.Unmarshal([]byte(body), into); err != nil {
+			t.Fatalf("decode %s: %v", body, err)
+		}
+	}
+
+	chatCtx := newCtx("nested-hooks-chat")
+	var chatBody struct {
+		Messages []schemas.ChatMessage `json:"messages"`
+	}
+	decode(`{"messages":[{"role":"user","content":"create the chat page"}]}`, &chatBody)
+	chatParams := &schemas.ChatParameters{}
+	decode(`{"temperature":0.2,"tools":[{"type":"function","function":{"name":"create_page","parameters":`+schemaPlain+`}},{"type":"function","function":{"name":"update_page","parameters":`+schemaAnyOf+`}}]}`, chatParams)
+	if _, _, err := p.PreLLMHook(chatCtx, &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{
+		Provider: schemas.OpenAI, Model: "gpt-4o", Input: chatBody.Messages, Params: chatParams,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	var chatResp schemas.BifrostChatResponse
+	decode(`{"id":"r1","model":"gpt-4o","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"chat page created"}}]}`, &chatResp)
+	chatResp.ExtraFields.RequestType = schemas.ChatCompletionRequest
+	chatResp.ExtraFields.Provider = schemas.OpenAI
+	chatResp.ExtraFields.OriginalModelRequested = "gpt-4o"
+	if _, _, err := p.PostLLMHook(chatCtx, &schemas.BifrostResponse{ChatResponse: &chatResp}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	respCtx := newCtx("nested-hooks-responses")
+	var respBody struct {
+		Input []schemas.ResponsesMessage `json:"input"`
+	}
+	decode(`{"input":[{"type":"message","role":"user","content":"create the responses page"}]}`, &respBody)
+	respParams := &schemas.ResponsesParameters{}
+	decode(`{"temperature":0.2,"tools":[{"type":"function","name":"create_page","parameters":`+schemaPlain+`},{"type":"function","name":"update_page","parameters":`+schemaAnyOf+`}]}`, respParams)
+	if _, _, err := p.PreLLMHook(respCtx, &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{
+		Provider: schemas.OpenAI, Model: "gpt-4o", Input: respBody.Input, Params: respParams,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	var responsesResp schemas.BifrostResponsesResponse
+	decode(`{"id":"r2","model":"gpt-4o","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"responses page created"}]}]}`, &responsesResp)
+	responsesResp.ExtraFields.RequestType = schemas.ResponsesRequest
+	responsesResp.ExtraFields.Provider = schemas.OpenAI
+	responsesResp.ExtraFields.OriginalModelRequested = "gpt-4o"
+	if _, _, err := p.PostLLMHook(respCtx, &schemas.BifrostResponse{ResponsesResponse: &responsesResp}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	const resultDepth = 40
+	mcpCtx := newCtx("nested-hooks-mcp-request")
+	mcpCtx.SetValue(schemas.BifrostContextKeyMCPLogID, "nested-hooks-mcp")
+	toolName := "fetch_tree"
+	arguments := `{"filter":` + nestedResult(8) + `}`
+	if _, _, err := p.PreMCPHook(mcpCtx, &schemas.BifrostMCPRequest{RequestType: schemas.MCPRequestTypeChatToolCall, ChatAssistantMessageToolCall: &schemas.ChatAssistantMessageToolCall{
+		Function: schemas.ChatAssistantMessageToolCallFunction{Name: &toolName, Arguments: arguments},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	result := nestedResult(resultDepth)
+	if _, _, err := p.PostMCPHook(mcpCtx, &schemas.BifrostMCPResponse{
+		ChatMessage: &schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: &schemas.ChatMessageContent{ContentStr: &result}},
+		ExtraFields: schemas.BifrostMCPResponseExtraFields{MCPRequestType: schemas.MCPRequestTypeChatToolCall, ClientName: "tree", ToolName: "fetch_tree"},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+	if c := p.writerCounters(); c.RefusedUnsizable != 0 || p.droppedRequests.Load() != 0 {
+		t.Fatalf("refused_unsizable %d, dropped %d; want every row stored whole", c.RefusedUnsizable, p.droppedRequests.Load())
+	}
+
+	ctx := context.Background()
+	for _, want := range []struct{ id, input, output string }{
+		{"nested-hooks-chat", "create the chat page", "chat page created"},
+		{"nested-hooks-responses", "create the responses page", "responses page created"},
+	} {
+		got, err := store.FindByID(ctx, want.id)
+		if err != nil {
+			t.Fatalf("FindByID(%s): %v", want.id, err)
+		}
+		for column, value := range map[string]string{"params": got.Params, "tools": got.Tools} {
+			if !strings.Contains(value, "create_page") || !strings.Contains(value, "update_page") || !strings.Contains(value, "anyOf") ||
+				strings.Count(value, `"properties"`) != 2*levels || !strings.Contains(value, "level_4") {
+				t.Fatalf("%s: stored %s %q, want both tool schemas with every level", want.id, column, value)
+			}
+		}
+		if !strings.Contains(got.Params, `"temperature":0.2`) {
+			t.Fatalf("%s: stored params %q, want the temperature", want.id, got.Params)
+		}
+		content := got.InputHistory + got.ResponsesInputHistory + got.OutputMessage + got.ResponsesOutput
+		if !strings.Contains(content, want.input) || !strings.Contains(content, want.output) {
+			t.Fatalf("%s: stored content %q, want the request and the reply", want.id, content)
+		}
+	}
+
+	mcpRow, err := store.FindMCPToolLog(ctx, "nested-hooks-mcp")
+	if err != nil {
+		t.Fatalf("FindMCPToolLog: %v", err)
+	}
+	var wantResult, wantArguments any
+	decode(result, &wantResult)
+	decode(arguments, &wantArguments)
+	if !reflect.DeepEqual(mcpRow.ResultParsed, wantResult) {
+		t.Fatalf("stored tool result %#v, want the %d-level result", mcpRow.ResultParsed, resultDepth)
+	}
+	gotArguments := mcpRow.ArgumentsParsed
+	if raw, ok := gotArguments.(string); ok {
+		decode(raw, &gotArguments)
+	}
+	if !reflect.DeepEqual(gotArguments, wantArguments) {
+		t.Fatalf("stored tool arguments %#v, want the nested arguments", mcpRow.ArgumentsParsed)
+	}
+}
+
+// TestNestedToolSchemasSurviveTheHooksIntoTheStore: requests whose tools nest
+// object schemas, and a tool result that nests deeply, are stored whole when
+// they go through the hooks and the batch writer into SQLite.
+func TestNestedToolSchemasSurviveTheHooksIntoTheStore(t *testing.T) {
+	assertNestedSchemasSurviveTheHooks(t, newTestStore(t))
 }

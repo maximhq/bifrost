@@ -454,7 +454,6 @@ func (p *LoggerPlugin) persistEvictedRelayPartial(key any, pending *pendingRelay
 			return
 		}
 		p.countRefusal(outcome, row, "evicted relay log entry", id)
-		p.logger.Warn("log write queue full, dropping evicted relay request %s after %d attempts to persist its partial row", id, pending.evictionAttempts)
 		return
 	}
 	// Queued before the marker is visible, so a finish that sees the marker enqueues its update
