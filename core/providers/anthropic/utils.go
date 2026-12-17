@@ -4202,6 +4202,50 @@ func ConvertAnthropicFinishReasonToBifrost(providerReason AnthropicStopReason) s
 	return string(providerReason)
 }
 
+// anthropicChatFinishReason maps Anthropic-only reasons to OpenAI chat values.
+// The shared conversion must keep these reasons intact for Responses and native egress.
+func anthropicChatFinishReason(reason AnthropicStopReason) string {
+	switch reason {
+	case AnthropicStopReasonRefusal:
+		return "content_filter"
+	case AnthropicStopReasonPauseTurn:
+		return "stop"
+	case AnthropicStopReasonModelContextWindowExceeded:
+		return "length"
+	default:
+		return ConvertAnthropicFinishReasonToBifrost(reason)
+	}
+}
+
+func anthropicChatOriginalReason(reason AnthropicStopReason) *string {
+	switch reason {
+	case AnthropicStopReasonRefusal, AnthropicStopReasonPauseTurn, AnthropicStopReasonModelContextWindowExceeded:
+		return schemas.Ptr(string(reason))
+	default:
+		return nil
+	}
+}
+
+func anthropicChatEgressReason(choice schemas.BifrostResponseChoice) AnthropicStopReason {
+	if choice.FinishReason == nil {
+		return ""
+	}
+	if choice.OriginalFinishReason != nil {
+		original := AnthropicStopReason(*choice.OriginalFinishReason)
+		if anthropicChatOriginalReason(original) != nil && anthropicChatFinishReason(original) == *choice.FinishReason {
+			return original
+		}
+	}
+	return ConvertBifrostFinishReasonToAnthropic(*choice.FinishReason)
+}
+
+func anthropicRefusalExplanation(reason AnthropicStopReason, details *AnthropicStopDetails) *string {
+	if reason == AnthropicStopReasonRefusal && details != nil && details.Explanation != nil && *details.Explanation != "" {
+		return details.Explanation
+	}
+	return nil
+}
+
 // ConvertBifrostFinishReasonToAnthropic converts Bifrost finish reasons to provider format.
 // The result is always a stop_reason Anthropic defines (or empty for an unset reason).
 // A policy block (content_filter, Bedrock's guardrail_intervened) is refusal, so a client
