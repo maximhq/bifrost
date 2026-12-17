@@ -6,9 +6,9 @@ import { useBranding } from "@/lib/hooks/useBranding";
 import { getErrorMessage } from "@/lib/store/apis/baseApi";
 import { useLoginMutation } from "@/lib/store/apis/sessionApi";
 import { DEFAULT_POST_LOGIN_PATH, getLoginGotoFromSearch } from "@/lib/utils/loginGoto";
-import { BooksIcon, DiscordLogoIcon, GithubLogoIcon } from "@phosphor-icons/react";
+import { DiscordIcon, GithubIcon } from "@/components/ui/socialIcons";
 import { useNavigate } from "@tanstack/react-router";
-import { Eye, EyeOff } from "lucide-react";
+import { BookOpen, Eye, EyeOff } from "lucide-react";
 import { useTheme } from "next-themes";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -34,18 +34,18 @@ export default function LoginView() {
 			{
 				title: t("discord"),
 				url: "https://discord.gg/exN5KAydbU",
-				icon: DiscordLogoIcon,
+				icon: DiscordIcon,
 			},
 			{
 				title: t("github"),
 				url: "https://github.com/maximhq/bifrost",
-				icon: GithubLogoIcon,
+				icon: GithubIcon,
 			},
 			{
 				title: t("docs"),
 				url: "https://docs.getbifrost.ai",
-				icon: BooksIcon,
-				strokeWidth: 1,
+				icon: BookOpen,
+				strokeWidth: 1.5,
 			},
 		],
 		[t],
@@ -146,7 +146,7 @@ export default function LoginView() {
 								className="text-muted-foreground hover:text-primary transition-colors"
 								title={item.title}
 							>
-								<item.icon className="h-5 w-5" size={20} weight="regular" strokeWidth={item.strokeWidth} />
+								<item.icon className="h-5 w-5" size={20} strokeWidth={item.strokeWidth} />
 							</a>
 						))}
 					</div>
