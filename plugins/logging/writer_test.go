@@ -8680,7 +8680,8 @@ func TestSalvageWriteRetriesTransientFailures(t *testing.T) {
 type rowCountingRejectStore struct {
 	logstore.LogStore
 	onReject func()
-	onRow    func(id string) // called on each one-row insert, before it is written
+	onRow    func(id string)       // called on each one-row insert, before it is written
+	rowErr   func(id string) error // when set and non-nil for a row, its one-row insert fails with it
 	mu       sync.Mutex
 	calls    map[string]int
 }
@@ -8698,6 +8699,11 @@ func (s *rowCountingRejectStore) BatchCreateIfNotExists(ctx context.Context, ent
 	s.mu.Unlock()
 	if s.onRow != nil {
 		s.onRow(entries[0].ID)
+	}
+	if s.rowErr != nil {
+		if err := s.rowErr(entries[0].ID); err != nil {
+			return err
+		}
 	}
 	return s.LogStore.BatchCreateIfNotExists(ctx, entries)
 }
@@ -8743,6 +8749,37 @@ func TestDrainChecksAgeBeforeEachRowAttempt(t *testing.T) {
 		}
 		if _, err := store.FindByID(context.Background(), "drain-row-first"); err != nil {
 			t.Fatalf("the first row was not written: %v", err)
+		}
+		if got := p.writerCounters().DroppedByAge; got != 1 {
+			t.Fatalf("dropped_by_age = %d, want 1", got)
+		}
+	})
+	// A fresh row crosses its retention during its own one-row attempt, which
+	// fails transiently: the age check before the retry stops it.
+	t.Run("crossing during its own failed attempt", func(t *testing.T) {
+		store := &rowCountingRejectStore{LogStore: newTestStore(t), calls: map[string]int{}}
+		p, clock := pacedPlugin(t, store)
+		p.enqueueLogEntry(makeTestLog("drain-row-retried"), nil)
+		clock.advance(writeRowRetention - time.Second)
+		p.enqueueLogEntry(makeTestLog("drain-row-later"), nil)
+		store.onRow = func(id string) {
+			if id == "drain-row-retried" {
+				clock.advance(2 * time.Second)
+			}
+		}
+		store.rowErr = func(id string) error {
+			if id == "drain-row-retried" {
+				return fmt.Errorf("insert: %w", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED})
+			}
+			return nil
+		}
+		p.draining.Store(true)
+		drainAndWrite(p)
+		if got := store.calls["drain-row-retried"]; got != 1 {
+			t.Fatalf("the row that expired during its failed attempt was sent %d times, want 1", got)
+		}
+		if _, err := store.FindByID(context.Background(), "drain-row-later"); err != nil {
+			t.Fatalf("the later row was not written: %v", err)
 		}
 		if got := p.writerCounters().DroppedByAge; got != 1 {
 			t.Fatalf("dropped_by_age = %d, want 1", got)
@@ -9074,12 +9111,14 @@ type lastResortTransientStore struct {
 	clock   *fakeWriterClock // when set, unpaced counts retry rounds whose write no pause preceded
 	paused  int              // pauses seen at the previous call
 	unpaced int
+	seen    [][]time.Duration // with clock, the pauses recorded when each call entered
 }
 
 // BatchCreateIfNotExists refuses as described on the type.
 func (s *lastResortTransientStore) BatchCreateIfNotExists(ctx context.Context, entries []*logstore.Log) error {
 	s.calls++
 	if s.clock != nil {
+		s.seen = append(s.seen, s.clock.pauses())
 		paused := len(s.clock.pauses())
 		if s.calls >= 4 && s.calls%2 == 0 && paused == s.paused {
 			s.unpaced++ // a retry round's own write, sent with no pause since the round before
@@ -9122,6 +9161,38 @@ func TestDrainRoundSendsNothingAfterItsContextEnds(t *testing.T) {
 	left := p.safeProcessBatch(ctx, p.takeQueued(nil))
 	if store.calls != 3 {
 		t.Fatalf("%d calls, want 3: nothing is sent after the drain's context ended", store.calls)
+	}
+	if len(left) != 1 || p.droppedRequests.Load() != 0 {
+		t.Fatalf("handed back %d, dropped %d; want the row kept by the drain", len(left), p.droppedRequests.Load())
+	}
+}
+
+// transientBatchStore fails every insert transiently and counts the calls.
+type transientBatchStore struct {
+	logstore.LogStore
+	calls int
+}
+
+// BatchCreateIfNotExists counts the call and fails it transiently.
+func (s *transientBatchStore) BatchCreateIfNotExists(context.Context, []*logstore.Log) error {
+	s.calls++
+	return fmt.Errorf("insert: %w", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED})
+}
+
+// TestDrainRetrySendsNothingAfterItsContextEnds: a drain retry whose wait
+// returns as the drain's context ends sends no further store call; the rows
+// stay owned by the drain.
+func TestDrainRetrySendsNothingAfterItsContextEnds(t *testing.T) {
+	store := &transientBatchStore{LogStore: newTestStore(t)}
+	p, _ := pacedPlugin(t, store)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p.setWriterClock(&endingClock{fakeWriterClock: fakeWriterClock{now: time.Unix(1_800_000_000, 0)}, end: cancel})
+	p.enqueueLogEntry(makeTestLog("drain-retry-ended"), nil)
+	p.draining.Store(true)
+	left := p.safeProcessBatch(ctx, p.takeQueued(nil))
+	if store.calls != 1 {
+		t.Fatalf("%d calls, want 1: nothing is sent after the drain's context ended", store.calls)
 	}
 	if len(left) != 1 || p.droppedRequests.Load() != 0 {
 		t.Fatalf("handed back %d, dropped %d; want the row kept by the drain", len(left), p.droppedRequests.Load())
@@ -9175,11 +9246,23 @@ func TestLastResortRoundsArePacedAndBoundedInTheDrain(t *testing.T) {
 	t.Run("drain", func(t *testing.T) {
 		store := &lastResortTransientStore{LogStore: newTestStore(t)}
 		p, clock := pacedPlugin(t, store)
+		store.clock = clock
 		p.enqueueLogEntry(makeTestLog("last-resort-rounds"), nil)
 		p.draining.Store(true)
 		drainAndWrite(p)
 		if want := 1 + 2*drainWriteAttempts; store.calls != want {
 			t.Fatalf("%d calls, want %d: the drain gives up after %d last-resort rounds", store.calls, want, drainWriteAttempts)
+		}
+		// Each round after the first starts (its own write, calls 4 and 6)
+		// only after that round's wait.
+		for round := 2; round <= drainWriteAttempts; round++ {
+			var want []time.Duration
+			for r := 1; r < round; r++ {
+				want = append(want, drainWriteBackoff<<(r-1))
+			}
+			if call := 2 * round; !slices.Equal(store.seen[call-1], want) {
+				t.Fatalf("pauses before call %d (round %d) %v, want %v", call, round, store.seen[call-1], want)
+			}
 		}
 		var want []time.Duration
 		for round := 1; round < drainWriteAttempts; round++ {

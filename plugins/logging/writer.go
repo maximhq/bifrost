@@ -416,7 +416,8 @@ func (p *LoggerPlugin) safeProcessBatch(ctx context.Context, batch []*writeQueue
 // statement timeout is returned at once without retrying, because the same
 // statement under the same statement_timeout will time out again and the caller
 // recovers by splitting instead. Any non-transient error is also returned at once so
-// the caller can isolate the offending row. Backoff aborts when ctx is done.
+// the caller can isolate the offending row. The wait runs on the writer clock
+// and aborts when ctx is done; no attempt starts once ctx has ended.
 func (p *LoggerPlugin) retryTransientBatch(ctx context.Context, size int, kind string, write func() error) error {
 	backoff := drainWriteBackoff
 	var err error
@@ -429,11 +430,9 @@ func (p *LoggerPlugin) retryTransientBatch(ctx context.Context, size int, kind s
 			break
 		}
 		p.logger.Warn("batch insert of %d %s entries failed transiently (attempt %d/%d), retrying whole batch in %s: %v", size, kind, attempt, drainWriteAttempts, backoff, err)
-		timer := time.NewTimer(backoff)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
+		// A wait that returns as ctx ends sends nothing more: the wait and
+		// the cancellation can be ready together.
+		if p.writerSleep(ctx, backoff) != nil || ctx.Err() != nil {
 			p.logger.Warn("batch insert of %d %s entries abandoned, batch writer context done: %v", size, kind, err)
 			return err
 		}
