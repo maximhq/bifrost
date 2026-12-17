@@ -568,6 +568,55 @@ func TestTraceScoresFeedTheRollup(t *testing.T) {
 	assert.Equal(t, map[string]float64{"accuracy": 0}, stored.ScoresParsed, "a score that drops to zero is still stored")
 }
 
+// An expired score is left out of the score means as it is out of the trace rollup, before
+// retention deletes it, so an experiment's summary agrees with its traces.
+func TestTraceScoreMeansLeaveOutExpiredScores(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	end := now.Add(time.Second)
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{{ProjectID: "p1", TraceID: "t1", SpanID: "root", Source: TraceSourceBraintrust, Name: "root", Kind: TraceSpanKindTask, StartTime: now, EndTime: &end}}))
+	past, future := now.Add(-time.Hour), now.Add(time.Hour)
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{
+		{ID: "live", ProjectID: "p1", TraceID: "t1", Name: "acc", Value: new(1.0), Source: "sdk"},
+		{ID: "later", ProjectID: "p1", TraceID: "t1", Name: "acc", Value: new(1.0), Source: "sdk", ExpiresAt: &future},
+		{ID: "expired", ProjectID: "p1", TraceID: "t1", Name: "acc", Value: new(0.0), Source: "sdk", ExpiresAt: &past},
+	}))
+	trace, err := store.RecomputeTraceRollup(ctx, "p1", "t1")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]float64{"acc": 1}, trace.ScoresParsed)
+	means, err := store.GetTraceScoreMeans(ctx, TraceFilters{ProjectIDs: []string{"p1"}})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]float64{"acc": 1}, means, "the expired score is left out; one with no expiry or a later one is kept")
+}
+
+// TestTraceScoreMeansKeepProjectsApart pins that a trace is identified by its project and its id:
+// the same trace id in two projects is two traces, for the scores a trace admits and for the mean
+// of each trace's own mean.
+func TestTraceScoreMeansKeepProjectsApart(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	end := now.Add(time.Second)
+	for project, experiment := range map[string]string{"p1": "e1", "p2": "e2"} {
+		require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{{ProjectID: project, TraceID: "shared", SpanID: "root", Source: TraceSourceBraintrust, Name: "root", Kind: TraceSpanKindTask, StartTime: now, EndTime: &end, ExperimentID: experiment}}))
+		_, err := store.RecomputeTraceRollup(ctx, project, "shared")
+		require.NoError(t, err)
+	}
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{
+		{ID: "a", ProjectID: "p1", TraceID: "shared", Name: "acc", Value: new(0.0), Source: "sdk"},
+		{ID: "b", ProjectID: "p1", TraceID: "shared", Name: "acc", Value: new(0.0), Source: "sdk"},
+		{ID: "c", ProjectID: "p1", TraceID: "shared", Name: "acc", Value: new(0.0), Source: "sdk"},
+		{ID: "d", ProjectID: "p2", TraceID: "shared", Name: "acc", Value: new(1.0), Source: "sdk"},
+	}))
+	means, err := store.GetTraceScoreMeans(ctx, TraceFilters{ProjectIDs: []string{"p1", "p2"}, ExperimentID: "e1"})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]float64{"acc": 0}, means, "p2/shared fails the experiment filter, so its score is not admitted through p1/shared")
+	means, err = store.GetTraceScoreMeans(ctx, TraceFilters{ProjectIDs: []string{"p1", "p2"}})
+	require.NoError(t, err)
+	assert.InDelta(t, 0.5, means["acc"], 1e-9, "the mean of the two traces' means, not of the four scores")
+}
+
 // TestTraceCommentsRoundTrip pins comments: listed oldest first, removed by id.
 func TestTraceCommentsRoundTrip(t *testing.T) {
 	ctx := context.Background()
@@ -2435,6 +2484,41 @@ func TestCompletedUploadRowKeepsTheStoredToken(t *testing.T) {
 	assert.EqualValues(t, 7, row.SizeBytes)
 }
 
+// TestTraceExperimentsAreRegisteredOnce pins experiments: registering one again keeps the first
+// row, and experiments are listed newest first for the projects asked for.
+func TestTraceExperimentsAreRegisteredOnce(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	first := time.Now().UTC().Add(-time.Hour).Truncate(time.Millisecond)
+	require.NoError(t, store.RegisterTraceExperiment(ctx, &TraceExperiment{ProjectID: "p1", ID: "exp-1", Name: "baseline", Source: TraceSourceBraintrust, CreatedAt: first}))
+	require.NoError(t, store.RegisterTraceExperiment(ctx, &TraceExperiment{ProjectID: "p1", ID: "exp-1", Name: "renamed", Source: TraceSourceBraintrust}))
+	require.NoError(t, store.RegisterTraceExperiment(ctx, &TraceExperiment{ProjectID: "p1", ID: "exp-2", Name: "candidate", Source: TraceSourceLangfuse, DatasetName: "golden"}))
+	require.NoError(t, store.RegisterTraceExperiment(ctx, &TraceExperiment{ProjectID: "p2", ID: "exp-1", Name: "other project", Source: TraceSourceBraintrust}))
+
+	found, err := store.FindTraceExperiment(ctx, "p1", "exp-1")
+	require.NoError(t, err)
+	assert.Equal(t, "baseline", found.Name, "a repeat registration keeps the stored row")
+	assert.Equal(t, first, found.CreatedAt.UTC())
+	_, err = store.FindTraceExperiment(ctx, "p1", "absent")
+	assert.ErrorIs(t, err, ErrNotFound)
+	listed, err := store.ListTraceExperiments(ctx, []string{"p1"}, 10, 0)
+	require.NoError(t, err)
+	require.Len(t, listed, 2)
+	assert.Equal(t, "candidate", listed[0].Name, "newest first")
+	everywhere, err := store.ListTraceExperiments(ctx, nil, 10, 0)
+	require.NoError(t, err)
+	assert.Len(t, everywhere, 3)
+
+	// A deleted project's experiments go with it; another project's stay.
+	require.NoError(t, store.DeleteTraceExperiments(ctx, "p1"))
+	listed, err = store.ListTraceExperiments(ctx, []string{"p1"}, 10, 0)
+	require.NoError(t, err)
+	assert.Empty(t, listed)
+	everywhere, err = store.ListTraceExperiments(ctx, nil, 10, 0)
+	require.NoError(t, err)
+	assert.Len(t, everywhere, 1)
+}
+
 const evalQALogStoreDB = "evalsqa_logstore"
 
 // trySetupEvalQAPostgresLogDB opens a fresh schema in the dedicated evalsqa_logstore Postgres database.
@@ -2497,7 +2581,7 @@ func traceQABackends(schema string) []traceQABackend {
 				if db == nil {
 					t.Skip("Postgres not available")
 				}
-				require.NoError(t, db.AutoMigrate(traceModels()...))
+				require.NoError(t, db.AutoMigrate(append(traceModels(), &TraceExperiment{})...))
 				return &RDBLogStore{db: db, logger: testLogger{}}
 			},
 		},
@@ -2508,7 +2592,7 @@ func traceQABackends(schema string) []traceQABackend {
 				ch := trySetupClickHouseStore(t)
 				for _, table := range []string{
 					"trace_span_parts", "trace_spans", "trace_span_links", "traces",
-					"trace_scores", "trace_comments", "trace_uploads", "trace_dirty_marks",
+					"trace_scores", "trace_comments", "trace_uploads", "trace_dirty_marks", "trace_experiments",
 				} {
 					require.NoError(t, ch.db.Exec("TRUNCATE TABLE "+table).Error)
 				}
@@ -2814,4 +2898,133 @@ func TestTraceHistogramPreEpochBackends(t *testing.T) {
 			assert.EqualValues(t, 0, hist.Buckets[1].Count)
 		})
 	}
+}
+
+// TestTracePaginationStableOnTimestampTies checks pagination stability across SQLite,
+// Postgres, and ClickHouse when rows share the exact same timestamp.
+func TestTracePaginationStableOnTimestampTies(t *testing.T) {
+	for _, backend := range traceQABackends("evalsqa_trace_ties") {
+		t.Run(backend.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := backend.setup(t)
+			tiedAt := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+			// 1. SearchTraces + SearchTraceSpans + SearchTraceSessions with tied start_time across projects.
+			keys := []TraceKey{
+				{ProjectID: "p1", TraceID: "t-a"},
+				{ProjectID: "p1", TraceID: "t-b"},
+				{ProjectID: "p2", TraceID: "t-a"},
+				{ProjectID: "p2", TraceID: "t-b"},
+			}
+			for _, k := range keys {
+				require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{
+					{ProjectID: k.ProjectID, TraceID: k.TraceID, SpanID: "s1", Source: TraceSourceOTel, StartTime: tiedAt, SessionID: "sess-tie"},
+					{ProjectID: k.ProjectID, TraceID: k.TraceID, SpanID: "s2", Source: TraceSourceOTel, StartTime: tiedAt, SessionID: "sess-tie"},
+				}))
+				_, err := store.RecomputeTraceRollup(ctx, k.ProjectID, k.TraceID)
+				require.NoError(t, err)
+			}
+
+			seenTraces := map[TraceKey]int{}
+			for offset := 0; offset < len(keys); offset++ {
+				page, err := store.SearchTraces(ctx, TraceFilters{}, PaginationOptions{Limit: 1, Offset: offset})
+				require.NoError(t, err)
+				assert.EqualValues(t, len(keys), page.Pagination.TotalCount)
+				require.Len(t, page.Traces, 1)
+				seenTraces[TraceKey{ProjectID: page.Traces[0].ProjectID, TraceID: page.Traces[0].TraceID}]++
+			}
+			assert.Len(t, seenTraces, len(keys), "SearchTraces must return every tied trace once")
+
+			seenSpans := map[string]int{}
+			for offset := 0; offset < len(keys)*2; offset++ {
+				page, err := store.SearchTraceSpans(ctx, TraceFilters{}, PaginationOptions{Limit: 1, Offset: offset})
+				require.NoError(t, err)
+				assert.EqualValues(t, len(keys)*2, page.Pagination.TotalCount)
+				require.Len(t, page.Spans, 1)
+				sp := page.Spans[0]
+				seenSpans[sp.ProjectID+"/"+sp.TraceID+"/"+sp.SpanID]++
+			}
+			assert.Len(t, seenSpans, len(keys)*2, "SearchTraceSpans must return every tied span once")
+
+			seenSessions := map[string]int{}
+			for offset := 0; offset < 2; offset++ {
+				page, err := store.SearchTraceSessions(ctx, TraceFilters{}, PaginationOptions{Limit: 1, Offset: offset})
+				require.NoError(t, err)
+				assert.EqualValues(t, 2, page.Pagination.TotalCount)
+				require.Len(t, page.Sessions, 1)
+				seenSessions[page.Sessions[0].ProjectID+"/"+page.Sessions[0].SessionID]++
+			}
+			assert.Len(t, seenSessions, 2, "SearchTraceSessions must return every tied session once")
+
+			// 2. SearchTraceScores with tied created_at.
+			scoreIDs := []string{"sc-a", "sc-b", "sc-c", "sc-d"}
+			scores := make([]*TraceScore, len(scoreIDs))
+			for i, id := range scoreIDs {
+				scores[i] = &TraceScore{ID: id, ProjectID: "p1", TraceID: "t-a", Name: "acc", Value: new(1.0), Source: TraceAuthorSDK, CreatedAt: tiedAt}
+			}
+			require.NoError(t, store.UpsertTraceScores(ctx, scores))
+			seenScores := map[string]int{}
+			for offset := 0; offset < len(scoreIDs); offset++ {
+				page, err := store.SearchTraceScores(ctx, TraceScoreFilters{ProjectID: "p1"}, 1, offset)
+				require.NoError(t, err)
+				require.Len(t, page, 1)
+				seenScores[page[0].ID]++
+			}
+			assert.Len(t, seenScores, len(scoreIDs), "SearchTraceScores must return every tied score once")
+
+			// 3. ListTraceExperiments across two projects with tied created_at AND identical experiment ID.
+			expPairs := []struct{ projectID, id string }{
+				{"p1", "exp-same"},
+				{"p2", "exp-same"},
+				{"p3", "exp-same"},
+				{"p4", "exp-same"},
+			}
+			for _, ep := range expPairs {
+				require.NoError(t, store.RegisterTraceExperiment(ctx, &TraceExperiment{
+					ProjectID: ep.projectID, ID: ep.id, Name: ep.projectID, Source: TraceSourceBraintrust, CreatedAt: tiedAt,
+				}))
+			}
+			// Check the SQL ORDER BY includes project_id tiebreaker and paging returns all 4 distinct rows.
+			// On Postgres, an unrelated UPDATE on the first returned row moves its heap tuple to the end;
+			// without project_id in ORDER BY, subsequent pages can duplicate that row and skip another.
+			seenExps := map[string]int{}
+			for offset := 0; offset < len(expPairs); offset++ {
+				page, err := store.ListTraceExperiments(ctx, nil, 1, offset)
+				require.NoError(t, err)
+				require.Len(t, page, 1)
+				key := page[0].ProjectID + "/" + page[0].ID
+				seenExps[key]++
+				if offset == 0 && backend.name == "postgres" {
+					require.NoError(t, store.db.WithContext(ctx).Model(&TraceExperiment{}).
+						Where("project_id = ? AND id = ?", page[0].ProjectID, page[0].ID).
+						UpdateColumn("description", "touched-between-pages").Error)
+				}
+			}
+			assert.Len(t, seenExps, len(expPairs), "ListTraceExperiments must return every tied cross-project experiment once (got %v)", seenExps)
+		})
+	}
+}
+
+// TestFindTraceExperimentByNameReturnsTheNewestOfTheProjectAndSource pins that a name lookup
+// returns the newest experiment of that name in the project and source, and ErrNotFound for a name
+// only another project or source holds.
+func TestFindTraceExperimentByNameReturnsTheNewestOfTheProjectAndSource(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	now := time.Now().UTC()
+	for _, experiment := range []*TraceExperiment{
+		{ProjectID: "p1", ID: "exp-old", Name: "nightly", Source: TraceSourceBraintrust, CreatedAt: now.Add(-2 * time.Hour)},
+		{ProjectID: "p1", ID: "exp-new", Name: "nightly", Source: TraceSourceBraintrust, CreatedAt: now.Add(-time.Hour)},
+		{ProjectID: "p1", ID: "run-newest", Name: "nightly", Source: TraceSourceLangfuse, CreatedAt: now},
+		{ProjectID: "p2", ID: "exp-other", Name: "only-elsewhere", Source: TraceSourceBraintrust, CreatedAt: now},
+	} {
+		require.NoError(t, store.RegisterTraceExperiment(ctx, experiment))
+	}
+	found, err := store.FindTraceExperimentByName(ctx, "p1", "nightly", TraceSourceBraintrust)
+	require.NoError(t, err)
+	assert.Equal(t, "exp-new", found.ID)
+	_, err = store.FindTraceExperimentByName(ctx, "p1", "only-elsewhere", TraceSourceBraintrust)
+	assert.ErrorIs(t, err, ErrNotFound, "another project's experiment is not found")
+	_, err = store.FindTraceExperimentByName(ctx, "p1", "missing", TraceSourceBraintrust)
+	assert.ErrorIs(t, err, ErrNotFound)
 }

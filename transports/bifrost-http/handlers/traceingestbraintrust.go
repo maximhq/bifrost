@@ -219,8 +219,9 @@ func (h *TraceIngestHandler) braintrustListProjects(ctx *fasthttp.RequestCtx) {
 // braintrustExperiment issues the experiment a register call names. An experiment is an id that
 // carries its project: its rows are spans of that project, tagged with the experiment. A call that
 // asks for a new experiment (ensure_new, which the SDK sends for every new run) gets a fresh id
-// even when the name was used before; one that does not, or that sets update, gets the id the name
-// always maps to, so it adds to that experiment. ensureNewByDefault is what an absent ensure_new
+// even when the name was used before; one that does not, or that sets update, gets the newest
+// experiment the project holds under the name, else the id the name maps to, so it adds to that
+// experiment. ensureNewByDefault is what an absent ensure_new
 // means on the calling route.
 func (h *TraceIngestHandler) braintrustExperiment(ctx *fasthttp.RequestCtx, ensureNewByDefault bool) (map[string]any, *tables.TableTraceProject, bool) {
 	body, ok := braintrustBody(ctx)
@@ -251,8 +252,27 @@ func (h *TraceIngestHandler) braintrustExperiment(ctx *fasthttp.RequestCtx, ensu
 		}
 		seed = name + "\x00" + hex.EncodeToString(nonce)
 	}
+	experimentID := traceingest.BraintrustObjectID("exp", project.ID, seed)
+	storeCtx, cancel := ingestContext()
+	defer cancel()
+	if !ensureNew {
+		// A run an ensure_new registration issued has an id the name does not map to, so the
+		// name is looked up among the registered experiments first.
+		existing, err := h.runtime.Store().FindTraceExperimentByName(storeCtx, project.ID, name, logstore.TraceSourceBraintrust)
+		switch {
+		case err == nil:
+			experimentID = existing.ID
+		case !errors.Is(err, logstore.ErrNotFound):
+			h.fail(ctx, err)
+			return nil, nil, false
+		}
+	}
+	if err := h.registerExperiment(storeCtx, project.ID, experimentID, name, logstore.TraceSourceBraintrust, stringField(body, "dataset_id"), stringField(body, "description")); err != nil {
+		h.fail(ctx, err)
+		return nil, nil, false
+	}
 	return map[string]any{
-		"id": traceingest.BraintrustObjectID("exp", project.ID, seed), "name": name, "project_id": project.ID,
+		"id": experimentID, "name": name, "project_id": project.ID,
 		"created": time.Now().UTC().Format(time.RFC3339Nano), "public": false,
 	}, project, true
 }
@@ -774,17 +794,58 @@ func (h *TraceIngestHandler) braintrustProjectRedirect(ctx *fasthttp.RequestCtx)
 	ctx.Redirect(target, fasthttp.StatusFound)
 }
 
-// braintrustSummarize answers the Python SDK's end-of-eval summary with an empty one.
+// braintrustSummarize answers the Python SDK's end-of-eval summary from the experiment's own traces:
+// the mean of each score, and the duration, token and cost metrics. There is no comparison, since
+// Bifrost keeps no base experiment.
 func (h *TraceIngestHandler) braintrustSummarize(ctx *fasthttp.RequestCtx) {
-	if _, ok := h.braintrustPrincipal(ctx); !ok {
+	principal, ok := h.braintrustPrincipal(ctx)
+	if !ok {
 		return
 	}
 	id, _ := ctx.UserValue("id").(string)
 	projectID, _ := traceingest.BraintrustObjectProject("exp", id)
-	base := h.publicBaseURL(ctx) + braintrustPrefix + "/app/" + braintrustOrg + "/p/" + url.PathEscape(projectID)
+	if !principal.Allows(projectID) {
+		h.fail(ctx, traceingest.ErrForbidden)
+		return
+	}
+	storeCtx, cancel := ingestContext()
+	defer cancel()
+	projectName, experimentName := projectID, id
+	if project, err := h.runtime.Store().FindTraceExperiment(storeCtx, projectID, id); err == nil {
+		experimentName = project.Name
+	}
+	if h.config != nil && h.config.ConfigStore != nil {
+		if project, err := h.config.ConfigStore.GetTraceProject(storeCtx, projectID); err == nil {
+			projectName = project.Name
+		}
+	}
+	// The SDK asks for the summary right after its last flush: roll the experiment's traces up first.
+	if err := h.runtime.FlushRollups(storeCtx); err != nil {
+		h.fail(ctx, err)
+		return
+	}
+	summary, err := summarizeTraceExperiment(storeCtx, h.runtime.Store(), projectID, id)
+	if err != nil {
+		h.fail(ctx, err)
+		return
+	}
+	scores := make(map[string]any, len(summary.Scores))
+	for name, mean := range summary.Scores {
+		scores[name] = map[string]any{"name": name, "score": mean, "diff": nil, "improvements": 0, "regressions": 0}
+	}
+	metric := func(name string, value float64, unit string) map[string]any {
+		return map[string]any{"name": name, "metric": value, "unit": unit, "diff": nil, "improvements": 0, "regressions": 0}
+	}
+	metrics := map[string]any{}
+	if summary.TraceCount > 0 {
+		metrics["duration"] = metric("duration", summary.AvgDurationMs/1000, "s")
+		metrics["total_tokens"] = metric("total_tokens", float64(summary.TotalTokens)/float64(summary.TraceCount), "tok")
+		metrics["estimated_cost"] = metric("estimated_cost", summary.TotalCost/float64(summary.TraceCount), "$")
+	}
+	base := h.publicBaseURL(ctx) + braintrustPrefix + "/app/" + braintrustOrg + "/p/" + url.PathEscape(projectName)
 	SendJSON(ctx, map[string]any{
-		"project_name": projectID, "experiment_name": id, "project_url": base, "experiment_url": base + "/experiments/" + url.PathEscape(id),
-		"comparison_experiment_name": nil, "scores": map[string]any{}, "metrics": map[string]any{},
+		"project_name": projectName, "experiment_name": experimentName, "project_url": base, "experiment_url": base + "/experiments/" + url.PathEscape(id),
+		"comparison_experiment_name": nil, "scores": scores, "metrics": metrics,
 	})
 }
 

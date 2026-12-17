@@ -106,6 +106,9 @@ type Principal struct {
 	AllProjects bool
 }
 
+// Allows reports whether the principal may read and write the project.
+func (p *Principal) Allows(projectID string) bool { return p.allows(projectID) }
+
 func (p *Principal) allows(projectID string) bool {
 	if p.AllProjects {
 		return true
@@ -427,6 +430,21 @@ func (s *Service) touch(keyID string, now time.Time) {
 // projects, which is how the Braintrust and Langfuse SDKs register a project on first use.
 func (s *Service) ResolveProject(ctx context.Context, principal *Principal, ref string) (*tables.TableTraceProject, error) {
 	return s.resolveProject(ctx, principal, ref, true)
+}
+
+// CheckProjectLive returns ErrProjectGone when the project's row is gone. It reads the config store,
+// not the project cache, so a write that must not outlive a project delete can confirm after it
+// wrote. A failed lookup is not read as gone, as in liveProjects.
+func (s *Service) CheckProjectLive(ctx context.Context, projectID string) error {
+	_, err := s.config.GetTraceProject(ctx, projectID)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, configstore.ErrNotFound):
+		return ErrProjectGone
+	default:
+		return fmt.Errorf("failed to look up trace project: %w", err)
+	}
 }
 
 // FindProject is ResolveProject for a read: it creates nothing and binds the key to nothing, and a
