@@ -380305,16 +380305,18 @@
                   "var kinds = JSON.stringify(content.map(function (b) { return b.type + (b.name ? ':' + b.name : ''); }));",
                   "var call = content.filter(function (b) { return b.type === 'tool_use' && b.name === 'get_weather' && !(b.caller && b.caller.tool_id); })[0];",
                   "var use = content.filter(function (b) { return b.type === 'server_tool_use' && b.name === 'code_execution'; })[0];",
+                  "var ids = !!(call && call.id && use && use.id);",
+                  "var results = content.filter(function (b) { return b.type === 'code_execution_tool_result' && use && b.tool_use_id === use.id; });",
                   "pm.test('anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution turn 1: get_weather and a code_execution search in one turn (model-dependent)', function () {",
                   "  pm.expect(call, 'no tool_use named get_weather: ' + kinds).to.be.an('object');",
                   "  pm.expect(use, 'no code_execution server_tool_use: ' + kinds).to.be.an('object');",
                   "  pm.expect(body.stop_reason, kinds).to.eql('tool_use');",
+                  "  pm.expect(ids, 'a call has no id: ' + JSON.stringify([call, use])).to.eql(true);",
                   "});",
                   "pm.test('anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution turn 1: the pending call has no result block', function () {",
-                  "  var results = content.filter(function (b) { return b.type === 'code_execution_tool_result' && use && b.tool_use_id === use.id; });",
                   "  pm.expect(results, 'result made up by the gateway: ' + JSON.stringify(results)).to.have.lengthOf(0);",
                   "});",
-                  "if (pm.response.code === 200 && call && use) {",
+                  "if (pm.response.code === 200 && ids && body.stop_reason === 'tool_use' && results.length === 0) {",
                   "  pm.collectionVariables.set('deferredCodeExecContent', JSON.stringify(content));",
                   "  pm.collectionVariables.set('deferredCodeExecUseId', use.id);",
                   "  pm.collectionVariables.set('deferredCodeExecCallId', call.id);",
@@ -380388,11 +380390,20 @@
                   "var content = body.content || [];",
                   "var useId = pm.collectionVariables.get('deferredCodeExecUseId');",
                   "var kinds = JSON.stringify(content.map(function (b) { return b.type; }));",
+                  "var late = content.filter(function (b) { return b.type === 'code_execution_tool_result' && b.tool_use_id === useId; });",
+                  "var again = content.filter(function (b) { return b.type === 'server_tool_use' && b.id === useId; });",
+                  "function hasPayload(c) {",
+                  "  if (!c || !/code_execution_(tool_result_error|result)$/.test(c.type || '')) { return false; }",
+                  "  if (/error$/.test(c.type)) { return !!c.error_code; }",
+                  "  return ['stdout', 'encrypted_stdout', 'return_code'].some(function (k) { return c[k] !== undefined && c[k] !== null; });",
+                  "}",
+                  "var withPayload = late.length === 1 && hasPayload(late[0].content);",
                   "pm.test('anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution turn 2: the late result comes back without a second server_tool_use', function () {",
-                  "  pm.expect(content.filter(function (b) { return b.type === 'code_execution_tool_result' && b.tool_use_id === useId; }), kinds).to.have.lengthOf(1);",
-                  "  pm.expect(content.filter(function (b) { return b.type === 'server_tool_use' && b.id === useId; }), kinds).to.have.lengthOf(0);",
+                  "  pm.expect(late, kinds).to.have.lengthOf(1);",
+                  "  pm.expect(again, kinds).to.have.lengthOf(0);",
+                  "  pm.expect(withPayload, 'late result has no payload: ' + JSON.stringify(late[0])).to.eql(true);",
                   "});",
-                  "if (pm.response.code === 200 && content.filter(function (b) { return b.type === 'code_execution_tool_result' && b.tool_use_id === useId; }).length === 1 && !content.some(function (b) { return b.type === 'server_tool_use' && b.id === useId; })) { pm.collectionVariables.set('deferredCodeExecContent2', JSON.stringify(content)); }"
+                  "if (pm.response.code === 200 && again.length === 0 && withPayload) { pm.collectionVariables.set('deferredCodeExecContent2', JSON.stringify(content)); }"
                 ]
               }
             }
@@ -380476,6 +380487,15 @@
                   "  pm.expect(answer, 'client tool_result turn not found: ' + shape).to.be.above(0);",
                   "  pm.expect(turnsWith('server_tool_use', 'id', useId), shape + ' ' + wire.slice(0, 1500)).to.eql([answer - 1]);",
                   "  pm.expect(turnsWith('code_execution_tool_result', 'tool_use_id', useId), shape + ' ' + wire.slice(0, 1500)).to.eql([answer + 1]);",
+                  "});",
+                  "function resultOf(blocks) { return blocks.filter(function (b) { return b.type === 'code_execution_tool_result' && b.tool_use_id === useId; }).map(function (b) { return b.content || {}; })[0]; }",
+                  "function payload(c) { return ['type', 'stdout', 'stderr', 'return_code', 'encrypted_stdout', 'error_code'].map(function (k) { return c[k] !== undefined && c[k] !== null ? c[k] : ''; }); }",
+                  "pm.test('anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution turn 3: the late result is replayed with its payload', function () {",
+                  "  var sent = resultOf(JSON.parse(pm.collectionVariables.get('deferredCodeExecContent2') || '[]'));",
+                  "  var replayed = resultOf([].concat.apply([], turns.map(function (t) { return t.blocks; })));",
+                  "  pm.expect(sent, 'no captured result').to.be.an('object');",
+                  "  pm.expect(replayed, shape).to.be.an('object');",
+                  "  pm.expect(payload(replayed)).to.eql(payload(sent));",
                   "});"
                 ]
               }
@@ -380532,14 +380552,16 @@
                   "var kinds = JSON.stringify(output.map(function (o) { return o.type + (o.name ? ':' + o.name : ''); }));",
                   "var call = output.filter(function (o) { return o.type === 'function_call' && o.name === 'get_weather'; })[0];",
                   "var use = output.filter(function (o) { return o.type === 'code_interpreter_call'; })[0];",
+                  "var ids = !!(call && call.call_id && use && use.id);",
                   "pm.test('anthropic/claude-opus-5-5 /v1/responses deferred code execution turn 1: get_weather and a code_execution search in one turn (model-dependent)', function () {",
                   "  pm.expect(call, 'no function_call named get_weather: ' + kinds).to.be.an('object');",
                   "  pm.expect(use, 'no code_interpreter_call: ' + kinds).to.be.an('object');",
+                  "  pm.expect(ids, 'a call has no id: ' + JSON.stringify([call, use])).to.eql(true);",
                   "});",
                   "pm.test('anthropic/claude-opus-5-5 /v1/responses deferred code execution turn 1: the deferred call is in_progress', function () {",
                   "  pm.expect(use && use.status, JSON.stringify(use)).to.eql('in_progress');",
                   "});",
-                  "if (pm.response.code === 200 && call && use) {",
+                  "if (pm.response.code === 200 && ids && use.status === 'in_progress') {",
                   "  pm.collectionVariables.set('deferredCodeExecResponsesItems', output.map(function (o) { return JSON.stringify(o); }).join(','));",
                   "  pm.collectionVariables.set('deferredCodeExecResponsesUseId', use.id);",
                   "  pm.collectionVariables.set('deferredCodeExecResponsesCallId', call.call_id);",
@@ -380576,6 +380598,15 @@
           "name": "anthropic/claude-opus-5-5 /v1/responses deferred code execution turn 2: in_progress call reaches Anthropic bare and the late result is returned - #10424",
           "event": [
             {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('deferredCodeExecResponsesItems') || !pm.collectionVariables.get('deferredCodeExecResponsesCallId')) { pm.execution.skipRequest(); return; }"
+                ]
+              }
+            },
+            {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
@@ -380601,11 +380632,21 @@
                   "});",
                   "var output = body.output || [];",
                   "var mine = output.filter(function (o) { return o.type === 'code_interpreter_call' && o.id === useId; });",
+                  "function hasPayload(o) {",
+                  "  var type = o.code_execution_result_type || '';",
+                  "  if (!/code_execution_(tool_result_error|result)$/.test(type)) { return false; }",
+                  "  if (/error$/.test(type)) { return !!o.code_execution_error_code; }",
+                  "  return ['stdout', 'encrypted_stdout', 'return_code'].some(function (k) { var v = o['code_execution_' + k]; return v !== undefined && v !== null; });",
+                  "}",
+                  "var finished = mine.length === 1 && mine[0].status === 'completed' && mine[0].code_execution_result_only === true && hasPayload(mine[0]);",
+                  "var bare = !!rr && turnsWith('server_tool_use', 'id', useId).length === 1 && turnsWith('code_execution_tool_result', 'tool_use_id', useId).length === 0;",
                   "pm.test('anthropic/claude-opus-5-5 /v1/responses deferred code execution turn 2: the late result is one finished code_interpreter_call with the same id', function () {",
                   "  pm.expect(mine, JSON.stringify(output).slice(0, 1500)).to.have.lengthOf(1);",
                   "  pm.expect(mine[0].status, JSON.stringify(mine[0])).to.eql('completed');",
+                  "  pm.expect(mine[0].code_execution_result_only, JSON.stringify(mine[0])).to.eql(true);",
+                  "  pm.expect(hasPayload(mine[0]), 'late result has no payload: ' + JSON.stringify(mine[0])).to.eql(true);",
                   "});",
-                  "if (pm.response.code === 200 && mine.length === 1 && mine[0].status === 'completed') { pm.collectionVariables.set('deferredCodeExecResponsesItems2', output.map(function (o) { return JSON.stringify(o); }).join(',')); }"
+                  "if (pm.response.code === 200 && bare && finished) { pm.collectionVariables.set('deferredCodeExecResponsesItems2', output.map(function (o) { return JSON.stringify(o); }).join(',')); }"
                 ]
               }
             }
@@ -380642,6 +380683,15 @@
           "name": "anthropic/claude-opus-5-5 /v1/responses deferred code execution turn 3: replayed output items keep the late result in its own turn - #10424",
           "event": [
             {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('deferredCodeExecResponsesItems') || !pm.collectionVariables.get('deferredCodeExecResponsesCallId') || !pm.collectionVariables.get('deferredCodeExecResponsesItems2')) { pm.execution.skipRequest(); return; }"
+                ]
+              }
+            },
+            {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
@@ -380667,6 +380717,17 @@
                   "  pm.expect(answer, 'client tool_result turn not found: ' + shape).to.be.above(0);",
                   "  pm.expect(turnsWith('server_tool_use', 'id', useId), shape + ' ' + wire.slice(0, 1500)).to.eql([answer - 1]);",
                   "  pm.expect(turnsWith('code_execution_tool_result', 'tool_use_id', useId), shape + ' ' + wire.slice(0, 1500)).to.eql([answer + 1]);",
+                  "});",
+                  "pm.test('anthropic/claude-opus-5-5 /v1/responses deferred code execution turn 3: the late result is replayed with its payload', function () {",
+                  "  var items = JSON.parse('[' + (pm.collectionVariables.get('deferredCodeExecResponsesItems2') || '') + ']');",
+                  "  var sent = items.filter(function (o) { return o.type === 'code_interpreter_call' && o.id === useId; })[0];",
+                  "  pm.expect(sent, 'no captured result').to.be.an('object');",
+                  "  var replayed = [].concat.apply([], turns.map(function (t) { return t.blocks; })).filter(function (b) { return b.type === 'code_execution_tool_result' && b.tool_use_id === useId; })[0];",
+                  "  pm.expect(replayed, shape).to.be.an('object');",
+                  "  var keys = ['stdout', 'stderr', 'return_code', 'encrypted_stdout', 'error_code'];",
+                  "  var val = function (v) { return v !== undefined && v !== null ? v : ''; };",
+                  "  var c = replayed.content || {};",
+                  "  pm.expect([c.type].concat(keys.map(function (k) { return val(c[k]); }))).to.eql([sent.code_execution_result_type].concat(keys.map(function (k) { return val(sent['code_execution_' + k]); })));",
                   "});"
                 ]
               }
@@ -380722,14 +380783,16 @@
                   "var kinds = JSON.stringify(output.map(function (o) { return o.type + (o.name ? ':' + o.name : ''); }));",
                   "var call = output.filter(function (o) { return o.type === 'function_call' && o.name === 'get_weather'; })[0];",
                   "var use = output.filter(function (o) { return o.type === 'code_interpreter_call'; })[0];",
+                  "var ids = !!(call && call.call_id && use && use.id);",
                   "pm.test('anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution turn 1: get_weather and a code_execution search in one turn (model-dependent)', function () {",
                   "  pm.expect(call, 'no function_call named get_weather: ' + kinds).to.be.an('object');",
                   "  pm.expect(use, 'no code_interpreter_call: ' + kinds).to.be.an('object');",
+                  "  pm.expect(ids, 'a call has no id: ' + JSON.stringify([call, use])).to.eql(true);",
                   "});",
                   "pm.test('anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution turn 1: the deferred call is in_progress', function () {",
                   "  pm.expect(use && use.status, JSON.stringify(use)).to.eql('in_progress');",
                   "});",
-                  "if (pm.response.code === 200 && call && use) {",
+                  "if (pm.response.code === 200 && ids && use.status === 'in_progress') {",
                   "  pm.collectionVariables.set('deferredCodeExecOpenAIItems', output.map(function (o) { return JSON.stringify(o); }).join(','));",
                   "  pm.collectionVariables.set('deferredCodeExecOpenAIUseId', use.id);",
                   "  pm.collectionVariables.set('deferredCodeExecOpenAICallId', call.call_id);",
@@ -380766,6 +380829,15 @@
         {
           "name": "anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution turn 2: replayed pending call is accepted - #10424",
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('deferredCodeExecOpenAIItems') || !pm.collectionVariables.get('deferredCodeExecOpenAICallId')) { pm.execution.skipRequest(); return; }"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -380835,16 +380907,18 @@
                   "var kinds = JSON.stringify(content.map(function (b) { return b.type + (b.name ? ':' + b.name : ''); }));",
                   "var call = content.filter(function (b) { return b.type === 'tool_use' && b.name === 'get_weather' && !(b.caller && b.caller.tool_id); })[0];",
                   "var use = content.filter(function (b) { return b.type === 'server_tool_use' && b.name === 'code_execution'; })[0];",
+                  "var ids = !!(call && call.id && use && use.id);",
+                  "var results = content.filter(function (b) { return b.type === 'code_execution_tool_result' && use && b.tool_use_id === use.id; });",
                   "pm.test('azure/claude-opus-5 /anthropic/v1/messages deferred code execution turn 1: get_weather and a code_execution search in one turn (model-dependent)', function () {",
                   "  pm.expect(call, 'no tool_use named get_weather: ' + kinds).to.be.an('object');",
                   "  pm.expect(use, 'no code_execution server_tool_use: ' + kinds).to.be.an('object');",
                   "  pm.expect(body.stop_reason, kinds).to.eql('tool_use');",
+                  "  pm.expect(ids, 'a call has no id: ' + JSON.stringify([call, use])).to.eql(true);",
                   "});",
                   "pm.test('azure/claude-opus-5 /anthropic/v1/messages deferred code execution turn 1: the pending call has no result block', function () {",
-                  "  var results = content.filter(function (b) { return b.type === 'code_execution_tool_result' && use && b.tool_use_id === use.id; });",
                   "  pm.expect(results, 'result made up by the gateway: ' + JSON.stringify(results)).to.have.lengthOf(0);",
                   "});",
-                  "if (pm.response.code === 200 && call && use) {",
+                  "if (pm.response.code === 200 && ids && body.stop_reason === 'tool_use' && results.length === 0) {",
                   "  pm.collectionVariables.set('deferredCodeExecAzureContent', JSON.stringify(content));",
                   "  pm.collectionVariables.set('deferredCodeExecAzureUseId', use.id);",
                   "  pm.collectionVariables.set('deferredCodeExecAzureCallId', call.id);",
@@ -380918,11 +380992,20 @@
                   "var content = body.content || [];",
                   "var useId = pm.collectionVariables.get('deferredCodeExecAzureUseId');",
                   "var kinds = JSON.stringify(content.map(function (b) { return b.type; }));",
+                  "var late = content.filter(function (b) { return b.type === 'code_execution_tool_result' && b.tool_use_id === useId; });",
+                  "var again = content.filter(function (b) { return b.type === 'server_tool_use' && b.id === useId; });",
+                  "function hasPayload(c) {",
+                  "  if (!c || !/code_execution_(tool_result_error|result)$/.test(c.type || '')) { return false; }",
+                  "  if (/error$/.test(c.type)) { return !!c.error_code; }",
+                  "  return ['stdout', 'encrypted_stdout', 'return_code'].some(function (k) { return c[k] !== undefined && c[k] !== null; });",
+                  "}",
+                  "var withPayload = late.length === 1 && hasPayload(late[0].content);",
                   "pm.test('azure/claude-opus-5 /anthropic/v1/messages deferred code execution turn 2: the late result comes back without a second server_tool_use', function () {",
-                  "  pm.expect(content.filter(function (b) { return b.type === 'code_execution_tool_result' && b.tool_use_id === useId; }), kinds).to.have.lengthOf(1);",
-                  "  pm.expect(content.filter(function (b) { return b.type === 'server_tool_use' && b.id === useId; }), kinds).to.have.lengthOf(0);",
+                  "  pm.expect(late, kinds).to.have.lengthOf(1);",
+                  "  pm.expect(again, kinds).to.have.lengthOf(0);",
+                  "  pm.expect(withPayload, 'late result has no payload: ' + JSON.stringify(late[0])).to.eql(true);",
                   "});",
-                  "if (pm.response.code === 200) { pm.collectionVariables.set('deferredCodeExecAzureContent2', JSON.stringify(content)); }"
+                  "if (pm.response.code === 200 && again.length === 0 && withPayload) { pm.collectionVariables.set('deferredCodeExecAzureContent2', JSON.stringify(content)); }"
                 ]
               }
             }
@@ -380981,6 +381064,20 @@
                   "  pm.expect(added, 'no code_interpreter_call: ' + txt.slice(-1500)).to.have.lengthOf.at.least(1);",
                   "  pm.expect(slots(done), 'output_item.done').to.eql(slots(added));",
                   "  pm.expect(slots(placed), 'response.completed output').to.eql(slots(added));",
+                  "});",
+                  "pm.test('anthropic/claude-opus-5-5 /v1/responses deferred code execution streaming: two pending calls are both closed: each pending call is closed once, as in_progress and before response.completed', function () {",
+                  "  var end = events.indexOf(completed);",
+                  "  pm.expect(end, 'no response.completed: ' + txt.slice(-600)).to.be.at.least(0);",
+                  "  placed.filter(function (p) { return p.item.status === 'in_progress'; }).forEach(function (p) {",
+                  "    var same = function (e) { return e.output_index === p.output_index && e.item.id === p.item.id; };",
+                  "    var opened = added.filter(same);",
+                  "    var closed = done.filter(same);",
+                  "    pm.expect(opened, 'output_item.added for ' + p.item.id).to.have.lengthOf(1);",
+                  "    pm.expect(closed, 'output_item.done for ' + p.item.id).to.have.lengthOf(1);",
+                  "    pm.expect(closed[0].item.status, p.item.id).to.eql('in_progress');",
+                  "    pm.expect(events.indexOf(closed[0]), p.item.id).to.be.above(events.indexOf(opened[0]));",
+                  "    pm.expect(events.indexOf(closed[0]), p.item.id).to.be.below(end);",
+                  "  });",
                   "});"
                 ]
               }
@@ -381039,6 +381136,20 @@
                   "  pm.expect(added, 'no code_interpreter_call: ' + txt.slice(-1500)).to.have.lengthOf.at.least(1);",
                   "  pm.expect(slots(done), 'output_item.done').to.eql(slots(added));",
                   "  pm.expect(slots(placed), 'response.completed output').to.eql(slots(added));",
+                  "});",
+                  "pm.test('anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution streaming: two pending calls are both closed: each pending call is closed once, as in_progress and before response.completed', function () {",
+                  "  var end = events.indexOf(completed);",
+                  "  pm.expect(end, 'no response.completed: ' + txt.slice(-600)).to.be.at.least(0);",
+                  "  placed.filter(function (p) { return p.item.status === 'in_progress'; }).forEach(function (p) {",
+                  "    var same = function (e) { return e.output_index === p.output_index && e.item.id === p.item.id; };",
+                  "    var opened = added.filter(same);",
+                  "    var closed = done.filter(same);",
+                  "    pm.expect(opened, 'output_item.added for ' + p.item.id).to.have.lengthOf(1);",
+                  "    pm.expect(closed, 'output_item.done for ' + p.item.id).to.have.lengthOf(1);",
+                  "    pm.expect(closed[0].item.status, p.item.id).to.eql('in_progress');",
+                  "    pm.expect(events.indexOf(closed[0]), p.item.id).to.be.above(events.indexOf(opened[0]));",
+                  "    pm.expect(events.indexOf(closed[0]), p.item.id).to.be.below(end);",
+                  "  });",
                   "});"
                 ]
               }
@@ -381098,6 +381209,20 @@
                   "  pm.expect(added, 'no code_interpreter_call: ' + txt.slice(-1500)).to.have.lengthOf.at.least(1);",
                   "  pm.expect(slots(done), 'output_item.done').to.eql(slots(added));",
                   "  pm.expect(slots(placed), 'response.completed output').to.eql(slots(added));",
+                  "});",
+                  "pm.test('azure/claude-opus-5 /v1/responses deferred code execution streaming: two pending calls are both closed: each pending call is closed once, as in_progress and before response.completed', function () {",
+                  "  var end = events.indexOf(completed);",
+                  "  pm.expect(end, 'no response.completed: ' + txt.slice(-600)).to.be.at.least(0);",
+                  "  placed.filter(function (p) { return p.item.status === 'in_progress'; }).forEach(function (p) {",
+                  "    var same = function (e) { return e.output_index === p.output_index && e.item.id === p.item.id; };",
+                  "    var opened = added.filter(same);",
+                  "    var closed = done.filter(same);",
+                  "    pm.expect(opened, 'output_item.added for ' + p.item.id).to.have.lengthOf(1);",
+                  "    pm.expect(closed, 'output_item.done for ' + p.item.id).to.have.lengthOf(1);",
+                  "    pm.expect(closed[0].item.status, p.item.id).to.eql('in_progress');",
+                  "    pm.expect(events.indexOf(closed[0]), p.item.id).to.be.above(events.indexOf(opened[0]));",
+                  "    pm.expect(events.indexOf(closed[0]), p.item.id).to.be.below(end);",
+                  "  });",
                   "});"
                 ]
               }
@@ -381150,10 +381275,17 @@
                   "  pm.expect(clientCalls, txt.slice(-1500)).to.have.lengthOf.at.least(1);",
                   "});",
                   "pm.test('anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution streaming: two pending calls close without results: every call block is closed and the message stops', function () {",
+                  "  var stopped = events.filter(function (e) { return e.type === 'message_stop'; });",
+                  "  pm.expect(stopped, txt.slice(-600)).to.have.lengthOf(1);",
+                  "  var end = events.indexOf(stopped[0]);",
+                  "  var indexes = calls.map(function (c) { return c.index; });",
+                  "  pm.expect(indexes.filter(function (x, n) { return indexes.indexOf(x) === n; }), 'two calls share a block index').to.have.lengthOf(calls.length);",
                   "  calls.forEach(function (c) {",
-                  "    pm.expect(events.filter(function (e) { return e.type === 'content_block_stop' && e.index === c.index; }), 'block ' + c.index).to.have.lengthOf(1);",
+                  "    var stops = events.filter(function (e) { return e.type === 'content_block_stop' && e.index === c.index; });",
+                  "    pm.expect(stops, 'block ' + c.index).to.have.lengthOf(1);",
+                  "    pm.expect(events.indexOf(stops[0]), 'block ' + c.index).to.be.above(events.indexOf(c));",
+                  "    pm.expect(events.indexOf(stops[0]), 'block ' + c.index).to.be.below(end);",
                   "  });",
-                  "  pm.expect(events.filter(function (e) { return e.type === 'message_stop'; }), txt.slice(-600)).to.have.lengthOf(1);",
                   "});"
                 ]
               }
