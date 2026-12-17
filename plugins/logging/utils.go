@@ -728,15 +728,15 @@ func retryOnNotFound(ctx context.Context, operation func() error) error {
 func textRequestParamsAndTools(request *schemas.BifrostRequest) (interface{}, []schemas.ChatTool) {
 	switch request.RequestType {
 	case schemas.TextCompletionRequest, schemas.TextCompletionStreamRequest:
-		return request.TextCompletionRequest.Params, nil
+		return ownedParams(request.TextCompletionRequest.Params, func(p *schemas.TextCompletionParameters) *map[string]any { return &p.ExtraParams }), nil
 	case schemas.ChatCompletionRequest, schemas.ChatCompletionStreamRequest:
-		return request.ChatRequest.Params, request.ChatRequest.Params.Tools
+		return ownedParams(request.ChatRequest.Params, func(p *schemas.ChatParameters) *map[string]any { return &p.ExtraParams }), request.ChatRequest.Params.Tools
 	case schemas.ResponsesRequest, schemas.ResponsesStreamRequest, schemas.WebSocketResponsesRequest:
 		var tools []schemas.ChatTool
 		for _, tool := range request.ResponsesRequest.Params.Tools {
 			tools = append(tools, *tool.ToChatTool())
 		}
-		return request.ResponsesRequest.Params, tools
+		return ownedParams(request.ResponsesRequest.Params, func(p *schemas.ResponsesParameters) *map[string]any { return &p.ExtraParams }), tools
 	}
 	return nil, nil
 }
@@ -1176,14 +1176,23 @@ func mergeLoadBalancerMetadata(metadata map[string]interface{}, ctx *schemas.Bif
 	if !ok || len(attempt) == 0 {
 		return metadata
 	}
+	if metadata == nil {
+		// Sized for the keys kept, not for every key of the attempt.
+		kept := 0
+		for key := range attempt {
+			if strings.HasPrefix(key, schemas.LoadBalancerMetadataPrefix) {
+				kept++
+			}
+		}
+		if kept == 0 {
+			return nil
+		}
+		metadata = make(map[string]interface{}, kept)
+	}
 	for key, value := range attempt {
-		if !strings.HasPrefix(key, schemas.LoadBalancerMetadataPrefix) {
-			continue
+		if strings.HasPrefix(key, schemas.LoadBalancerMetadataPrefix) {
+			metadata[key] = value
 		}
-		if metadata == nil {
-			metadata = make(map[string]interface{}, len(attempt))
-		}
-		metadata[key] = value
 	}
 	return metadata
 }

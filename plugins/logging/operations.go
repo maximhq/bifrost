@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -332,7 +333,7 @@ func (p *LoggerPlugin) updateLogEntry(
 
 	// Handle cache metadata.
 	if cacheMetadata != nil {
-		tempEntry.CacheDebugParsed = cacheMetadata
+		tempEntry.CacheDebugParsed = ownedCacheMetadata(cacheMetadata)
 		needsSerialization = true
 	}
 
@@ -425,7 +426,7 @@ func (p *LoggerPlugin) applyStreamingOutputToEntry(entry *logstore.Log, streamRe
 
 	// Token usage
 	if streamResponse.Data.TokenUsage != nil {
-		usage := streamResponse.Data.TokenUsage.DeepCopy()
+		usage := ownUsageStrings(streamResponse.Data.TokenUsage.DeepCopy())
 		entry.TokenUsageParsed = usage
 		p.dropIgnoredProviderCost(entry)
 		entry.PromptTokens = usage.PromptTokens
@@ -433,7 +434,7 @@ func (p *LoggerPlugin) applyStreamingOutputToEntry(entry *logstore.Log, streamRe
 		entry.TotalTokens = usage.TotalTokens
 	}
 	if streamResponse.Data.ServiceTier != nil {
-		entry.ServiceTier = new(string(*streamResponse.Data.ServiceTier))
+		entry.ServiceTier = new(strings.Clone(string(*streamResponse.Data.ServiceTier)))
 	}
 	// Speed/InferenceGeo come off the usage struct (the provider sets them there for
 	// exactly this reason). ServiceTier is accumulated separately from the streamed
@@ -447,7 +448,7 @@ func (p *LoggerPlugin) applyStreamingOutputToEntry(entry *logstore.Log, streamRe
 
 	// Cache
 	if streamResponse.Data.CacheDebug != nil {
-		entry.CacheDebugParsed = streamResponse.Data.CacheDebug
+		entry.CacheDebugParsed = ownedCacheMetadata(streamResponse.Data.CacheDebug)
 	}
 	if streamResponse.Data.GuardrailDebug != nil {
 		entry.GuardrailDebugParsed = streamResponse.Data.GuardrailDebug
@@ -455,7 +456,7 @@ func (p *LoggerPlugin) applyStreamingOutputToEntry(entry *logstore.Log, streamRe
 
 	// Finish/stop reason - always persist regardless of content logging settings
 	if streamResponse.Data.FinishReason != nil {
-		entry.StopReason = streamResponse.Data.FinishReason
+		entry.StopReason = ownedString(streamResponse.Data.FinishReason, nil)
 	}
 
 	// Passthrough status code
@@ -567,14 +568,145 @@ func applyServedTierToEntry(entry *logstore.Log, result *schemas.BifrostResponse
 	// chunks and the tier arrives on whichever chunk carries the response envelope;
 	// a later usage-only chunk must not blank what an earlier one established.
 	if serviceTier != nil {
-		entry.ServiceTier = new(string(*serviceTier))
+		entry.ServiceTier = new(strings.Clone(string(*serviceTier)))
+	}
+	// Speed and inference geography can point into the decoded response body:
+	// the row keeps copies, shared with its own token usage when they agree.
+	var ownedSpeed, ownedGeo *string
+	if u := entry.TokenUsageParsed; u != nil {
+		ownedSpeed, ownedGeo = u.Speed, u.InferenceGeo
 	}
 	if speed != nil {
-		entry.Speed = speed
+		entry.Speed = ownedString(speed, ownedSpeed)
 	}
 	if inferenceGeo != nil {
-		entry.InferenceGeo = inferenceGeo
+		entry.InferenceGeo = ownedString(inferenceGeo, ownedGeo)
 	}
+}
+
+// ownedString returns owned when it holds the same text as v, else a pointer
+// to a copy of *v, so a row never points into a decoded request or response
+// body; nil for a nil v.
+func ownedString(v, owned *string) *string {
+	if v == nil {
+		return nil
+	}
+	if owned != nil && *owned == *v {
+		return owned
+	}
+	return new(strings.Clone(*v))
+}
+
+// ownUsageStrings replaces the strings of u, a usage the row owns (a deep copy
+// or a conversion), with copies: speed, inference geography, the server-side
+// fallback model, truncated questions, each pass's type and model, and the
+// tool usage's model and container names can point into the decoded response
+// body. Structs and slices it shares with the response (the tool usage after a
+// conversion, the passes) are copied before they change.
+// It returns u.
+func ownUsageStrings(u *schemas.BifrostLLMUsage) *schemas.BifrostLLMUsage {
+	if u == nil {
+		return nil
+	}
+	u.Speed = ownedString(u.Speed, nil)
+	u.InferenceGeo = ownedString(u.InferenceGeo, nil)
+	u.ServerSideFallbackModel = ownedString(u.ServerSideFallbackModel, nil)
+	if len(u.TruncatedQuestions) > 0 {
+		questions := make([]string, len(u.TruncatedQuestions))
+		for i, q := range u.TruncatedQuestions {
+			questions[i] = strings.Clone(q)
+		}
+		u.TruncatedQuestions = questions
+	}
+	budget := maxOwnedIterationElements
+	u.Iterations = ownedIterations(u.Iterations, 0, &budget)
+	u.Estimation, u.Avatar = ownedEstimation(u.Estimation), ownedAvatar(u.Avatar)
+	u.ToolUsage = ownedToolUsage(u.ToolUsage)
+	return u
+}
+
+// ownedEstimation returns a copy of e with its tokenizer name copied, or nil.
+func ownedEstimation(e *schemas.TokenUsageEstimation) *schemas.TokenUsageEstimation {
+	if e == nil {
+		return nil
+	}
+	estimation := *e
+	estimation.Tokenizer = strings.Clone(e.Tokenizer)
+	return &estimation
+}
+
+// ownedAvatar returns a copy of a with its tier copied, or nil.
+func ownedAvatar(a *schemas.AvatarUsage) *schemas.AvatarUsage {
+	if a == nil {
+		return nil
+	}
+	avatar := *a
+	avatar.Tier = schemas.AvatarTier(strings.Clone(string(a.Tier)))
+	return &avatar
+}
+
+// maxOwnedIterationDepth bounds how deep ownedIterations follows nested
+// passes: decoded usage nests one or two levels, and a deeper (or cyclic)
+// in-process value is cut there rather than walked without end.
+const maxOwnedIterationDepth = 4
+
+// maxOwnedIterationElements bounds how many passes one usage copy holds, at
+// every depth together: decoded usage has a handful, and an in-process value
+// whose levels share one slice cannot multiply the copy past it.
+const maxOwnedIterationElements = 64
+
+// ownedIterations returns a copy of iterations whose strings are copies too:
+// each pass's type and model, its own nested passes and its tool usage, all of
+// which can point into the decoded response body. nil for none. Passes nested
+// deeper than maxOwnedIterationDepth, and those past the budget the whole copy
+// shares (budget, from maxOwnedIterationElements), are dropped; the row's own
+// token counts, which pricing uses, are kept.
+func ownedIterations(iterations []schemas.ResponsesResponseUsage, depth int, budget *int) []schemas.ResponsesResponseUsage {
+	n := min(len(iterations), *budget)
+	if n == 0 || depth >= maxOwnedIterationDepth {
+		return nil
+	}
+	*budget -= n
+	owned := slices.Clone(iterations[:n])
+	for i := range owned {
+		owned[i].Type = ownedString(owned[i].Type, nil)
+		owned[i].Model = ownedString(owned[i].Model, nil)
+		owned[i].Iterations = ownedIterations(owned[i].Iterations, depth+1, budget)
+		owned[i].ToolUsage = ownedToolUsage(owned[i].ToolUsage)
+		owned[i].Estimation, owned[i].Avatar = ownedEstimation(owned[i].Estimation), ownedAvatar(owned[i].Avatar)
+	}
+	return owned
+}
+
+// ownedCacheMetadata returns a copy of m whose strings are copies too (the
+// cache ID, hit type and the requested and used providers and models, which
+// can point into a decoded request or response body), or nil.
+func ownedCacheMetadata(m *schemas.BifrostCacheMetadata) *schemas.BifrostCacheMetadata {
+	if m == nil {
+		return nil
+	}
+	c := *m
+	c.CacheID, c.HitType = ownedString(m.CacheID, nil), ownedString(m.HitType, nil)
+	c.RequestedProvider, c.RequestedModel = ownedString(m.RequestedProvider, nil), ownedString(m.RequestedModel, nil)
+	c.ProviderUsed, c.ModelUsed = ownedString(m.ProviderUsed, nil), ownedString(m.ModelUsed, nil)
+	return &c
+}
+
+// ownedToolUsage returns t, or a copy of it whose image model and container
+// names are copies when it holds any.
+func ownedToolUsage(t *schemas.ToolUsage) *schemas.ToolUsage {
+	if t == nil || (t.ImageGenModel == "" && len(t.ContainerSessions) == 0) {
+		return t
+	}
+	tools := *t
+	tools.ImageGenModel = strings.Clone(t.ImageGenModel)
+	if len(t.ContainerSessions) > 0 {
+		tools.ContainerSessions = make(map[string]int, len(t.ContainerSessions))
+		for name, n := range t.ContainerSessions {
+			tools.ContainerSessions[strings.Clone(name)] = n
+		}
+	}
+	return &tools
 }
 
 // isPassthroughErrorResponse returns true when the result is a passthrough
@@ -702,7 +834,7 @@ func (p *LoggerPlugin) applyNonStreamingOutputToEntry(entry *logstore.Log, resul
 	// the span for the same request cannot report different token counts.
 	usage := result.NormalizedUsage()
 	if usage != nil {
-		usage = usage.DeepCopy()
+		usage = ownUsageStrings(usage.DeepCopy())
 		entry.TokenUsageParsed = usage
 		p.dropIgnoredProviderCost(entry)
 		entry.PromptTokens = usage.PromptTokens
@@ -716,7 +848,7 @@ func (p *LoggerPlugin) applyNonStreamingOutputToEntry(entry *logstore.Log, resul
 
 	// Extract stop_reason - always persist regardless of content logging settings
 	if stopReason := responseStopReason(result); stopReason != nil {
-		entry.StopReason = stopReason
+		entry.StopReason = ownedString(stopReason, nil)
 	}
 
 	if contentLoggingEnabled {
@@ -778,11 +910,11 @@ func (p *LoggerPlugin) applyRealtimeOutputToEntry(entry *logstore.Log, result *s
 
 	// Stop reason - always persist regardless of content logging settings
 	if result.ResponsesResponse.StopReason != nil {
-		entry.StopReason = result.ResponsesResponse.StopReason
+		entry.StopReason = ownedString(result.ResponsesResponse.StopReason, nil)
 	}
 
 	if usage := result.ResponsesResponse.Usage; usage != nil {
-		bifrostUsage := usage.ToBifrostLLMUsage()
+		bifrostUsage := ownUsageStrings(usage.ToBifrostLLMUsage())
 		entry.TokenUsageParsed = bifrostUsage
 		p.dropIgnoredProviderCost(entry)
 		entry.PromptTokens = bifrostUsage.PromptTokens

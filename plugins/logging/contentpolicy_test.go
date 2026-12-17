@@ -629,3 +629,56 @@ func TestRelayAndAgentCallsLargerThanTheLimitAreStoredWithoutBodies(t *testing.T
 	assert.Zero(t, plugin.droppedRequests.Load())
 	assert.Zero(t, c.ChargedBytes)
 }
+
+// TestUnknownRequestFieldsDoNotHideTheRequest: a request whose body carries a
+// large or deeply nested unknown top-level field (ExtraParams, never stored)
+// is logged through the real hooks with its instructions and parameters, and
+// its charge does not count the field.
+func TestUnknownRequestFieldsDoNotHideTheRequest(t *testing.T) {
+	var deep any = "leaf"
+	for i := 0; i < 520; i++ {
+		deep = []any{deep}
+	}
+	for name, extra := range map[string]any{"large string": strings.Repeat("p", 8<<20), "deep nesting": deep} {
+		t.Run(name, func(t *testing.T) {
+			store := newTestStore(t)
+			t.Cleanup(func() { _ = store.Close(context.Background()) })
+			plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+			require.NoError(t, err)
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-extra-params")
+			instructions, temperature, input := "answer briefly", 0.25, "hello"
+			req := &schemas.BifrostRequest{
+				RequestType: schemas.ResponsesRequest,
+				ResponsesRequest: &schemas.BifrostResponsesRequest{
+					Provider: schemas.OpenAI, Model: "gpt-4o",
+					Input:  []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: &input}}},
+					Params: &schemas.ResponsesParameters{Instructions: &instructions, Temperature: &temperature, ExtraParams: map[string]any{"pad": extra}},
+				},
+			}
+			// The row's copy of the parameters keeps no unknown field; the request keeps its own.
+			copied, _ := textRequestParamsAndTools(req)
+			require.Nil(t, copied.(*schemas.ResponsesParameters).ExtraParams)
+			require.Len(t, req.ResponsesRequest.Params.ExtraParams, 1)
+			_, _, err = plugin.PreLLMHook(ctx, req)
+			require.NoError(t, err)
+			_, _, err = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{
+				Object: "response", Model: "gpt-4o",
+				ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.ResponsesRequest, Provider: schemas.OpenAI, OriginalModelRequested: "gpt-4o"},
+			}}, nil)
+			require.NoError(t, err)
+			highWater := plugin.writerCounters().ChargedBytesHighWater
+			require.NoError(t, plugin.Cleanup())
+
+			row, err := store.FindByID(context.Background(), "req-extra-params")
+			require.NoError(t, err)
+			params, err := json.Marshal(row.ParamsParsed)
+			require.NoError(t, err)
+			assert.Contains(t, string(params), `"instructions":"answer briefly"`)
+			assert.Contains(t, string(params), `"temperature":0.25`)
+			assert.Less(t, highWater, int64(1<<20), "the charge counted the unknown field")
+			assert.Zero(t, plugin.droppedRequests.Load())
+			assert.Zero(t, plugin.writerCounters().RefusedUnsizable)
+		})
+	}
+}
