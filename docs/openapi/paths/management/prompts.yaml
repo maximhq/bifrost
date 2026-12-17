@@ -219,7 +219,7 @@ folders-by-id:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -304,7 +304,7 @@ prompts:
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -398,8 +398,14 @@ prompts-by-id:
                   $ref: '../../schemas/management/prompts.yaml#/Prompt'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '404':
+        description: Prompt not found
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -442,7 +448,7 @@ prompts-by-id:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -534,8 +540,14 @@ prompt-versions:
                   $ref: '../../schemas/management/prompts.yaml#/PromptVersion'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '404':
+        description: Prompt not found
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -627,7 +639,7 @@ versions-by-id:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -719,8 +731,14 @@ prompt-sessions:
                   $ref: '../../schemas/management/prompts.yaml#/PromptSession'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '404':
+        description: Prompt not found
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -816,8 +834,14 @@ sessions-by-id:
                   $ref: '../../schemas/management/prompts.yaml#/PromptSession'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '404':
+        description: Session not found
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -861,7 +885,7 @@ sessions-by-id:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -910,8 +934,14 @@ sessions-rename:
                   $ref: '../../schemas/management/prompts.yaml#/PromptSession'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '404':
+        description: Session not found
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -960,7 +990,13 @@ sessions-commit:
                   $ref: '../../schemas/management/prompts.yaml#/PromptVersion'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '404':
+        description: Session not found
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
