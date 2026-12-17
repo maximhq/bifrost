@@ -242,6 +242,7 @@ export default function WarpView() {
 		// currently-configured Warp.
 		skip: !hasWarpUpdateAccess,
 		pollingInterval: activeBackfillID ? 2000 : 10000,
+		skipPollingIfUnfocused: true,
 	});
 	const isBackfillActive =
 		backfillStatus?.status === "pending" || backfillStatus?.status === "running" || backfillStatus?.status === "cancelling";

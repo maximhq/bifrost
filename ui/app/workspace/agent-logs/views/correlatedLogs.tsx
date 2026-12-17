@@ -299,9 +299,12 @@ export function CorrelatedLogsContent({
 		isError: mcpError,
 	} = useGetMCPLogsQuery(
 		{ filters: mcpFilters, pagination: { limit: PAGE_SIZE, offset: page * PAGE_SIZE, sort_by: "timestamp", order: sortOrder } },
-		{ skip: !active || isLLM, pollingInterval },
+		{ skip: !active || isLLM, pollingInterval, skipPollingIfUnfocused: true },
 	);
-	const { data: mcpStats } = useGetMCPLogsStatsQuery({ filters: mcpFilters }, { skip: isLLM, pollingInterval });
+	const { data: mcpStats } = useGetMCPLogsStatsQuery(
+		{ filters: mcpFilters },
+		{ skip: isLLM, pollingInterval, skipPollingIfUnfocused: true },
+	);
 
 	const total = isLLM ? (llmStats?.total_requests ?? 0) : (mcpStats?.total_executions ?? 0);
 	const loading = isLLM ? llmLoading : mcpLoading;

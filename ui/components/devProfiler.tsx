@@ -354,11 +354,13 @@ export function DevProfiler(): React.ReactNode {
 
 	const { data, isLoading, error } = useGetDevPprofQuery(undefined, {
 		pollingInterval: shouldFetch ? 10000 : 0, // Poll every 10 seconds
+		skipPollingIfUnfocused: true,
 		skip: !shouldFetch,
 	});
 
 	const { data: goroutineData } = useGetDevGoroutinesQuery(undefined, {
 		pollingInterval: shouldFetch ? 10000 : 0, // Poll every 10 seconds
+		skipPollingIfUnfocused: true,
 		skip: !shouldFetch,
 	});
 

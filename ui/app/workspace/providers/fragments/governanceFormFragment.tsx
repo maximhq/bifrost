@@ -89,6 +89,7 @@ export function GovernanceFormFragment({ provider }: GovernanceFormFragmentProps
 	const { data: providerGovernanceData } = useGetProviderGovernanceQuery(undefined, {
 		skip: !hasViewAccess,
 		pollingInterval: 5000,
+		skipPollingIfUnfocused: true,
 	});
 	const [updateProviderGovernance, { isLoading: isUpdating }] = useUpdateProviderGovernanceMutation();
 	const [deleteProviderGovernance, { isLoading: isDeleting }] = useDeleteProviderGovernanceMutation();

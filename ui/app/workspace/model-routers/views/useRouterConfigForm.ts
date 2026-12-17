@@ -241,6 +241,7 @@ export function useRouterConfigForm({ saved, routerId, canUpdate, createDefaults
 				!savedRouter?.suggestions &&
 				!liveSuggestions?.enabled),
 		pollingInterval: statusPollInterval,
+		skipPollingIfUnfocused: true,
 	});
 	useEffect(() => {
 		setStatusPollInterval(semanticStatus?.state === "warming" ? 2000 : semanticStatus?.state === "failed" ? 10000 : 0);

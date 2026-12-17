@@ -79,6 +79,7 @@ export function SessionDetailsSheet({
 	const { data: sessionSummary } = useGetLogSessionSummaryByIdQuery(sessionId || "", {
 		skip: !open || !sessionId,
 		pollingInterval: 5000,
+		skipPollingIfUnfocused: true,
 		refetchOnMountOrArgChange: true,
 	});
 

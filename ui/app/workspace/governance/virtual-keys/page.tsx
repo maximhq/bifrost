@@ -68,6 +68,7 @@ export default function GovernanceVirtualKeysPage() {
 		{
 			skip: !hasVirtualKeysAccess,
 			pollingInterval: POLLING_INTERVAL,
+			skipPollingIfUnfocused: true,
 		},
 	);
 

@@ -287,7 +287,7 @@ export function MCPLogDetailView({
 	const roundsPolling = open && displayLog?.status === "input_required" ? 10000 : 0;
 	const { data: roundsStats } = useGetMCPLogsStatsQuery(
 		{ filters: roundsCorrelation ?? {} },
-		{ skip: !open || !roundsCorrelation, pollingInterval: roundsPolling, refetchOnMountOrArgChange: true },
+		{ skip: !open || !roundsCorrelation, pollingInterval: roundsPolling, skipPollingIfUnfocused: true, refetchOnMountOrArgChange: true },
 	);
 	const roundsCount = roundsStats?.total_executions ?? 0;
 	const [activeTab, setActiveTab] = useState("execution");

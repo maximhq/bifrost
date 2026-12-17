@@ -215,7 +215,7 @@ export default function WebhooksView() {
 			limit: PAGE_SIZE,
 			offset,
 		},
-		{ pollingInterval: POLLING_INTERVAL },
+		{ pollingInterval: POLLING_INTERVAL, skipPollingIfUnfocused: true },
 	);
 	const [updateWebhookEndpoint] = useUpdateWebhookEndpointMutation();
 	const [deleteWebhookEndpoint, { isLoading: isDeleting }] = useDeleteWebhookEndpointMutation();

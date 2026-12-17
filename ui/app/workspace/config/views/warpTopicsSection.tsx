@@ -68,6 +68,7 @@ export default function WarpTopicsSection({
 		// Polled faster while waiting on a backfill, so the seed run unlocks soon
 		// after it lands rather than up to a minute later.
 		pollingInterval: needsBackfillPoll ? 10000 : 60000,
+		skipPollingIfUnfocused: true,
 	});
 	const health = indexStatus?.topics;
 	const needsBackfill = indexStatus?.has_indexed_requests === false;
@@ -85,6 +86,7 @@ export default function WarpTopicsSection({
 		// running job or its cancel action after a reload.
 		skip: !hasSettingsUpdateAccess,
 		pollingInterval: activeID ? 2000 : 10000,
+		skipPollingIfUnfocused: true,
 	});
 	const statusActive = status?.status === "pending" || status?.status === "running" || status?.status === "cancelling";
 	// Releasing the pinned id switches to the id-less query, whose cache can
