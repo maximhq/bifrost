@@ -1363,6 +1363,7 @@ false
 {{- with .Values.storage.logsStore.writer.maxBatchBytes }}{{- $_ := set $writer "max_batch_bytes" (. | int) }}{{- end }}
 {{- with .Values.storage.logsStore.writer.writeQueueCapacity }}{{- $_ := set $writer "write_queue_capacity" (. | int) }}{{- end }}
 {{- with .Values.storage.logsStore.writer.deferredUsageConcurrency }}{{- $_ := set $writer "deferred_usage_concurrency" (. | int) }}{{- end }}
+{{- with .Values.storage.logsStore.writer.writeQueueMaxBytes }}{{- $_ := set $writer "write_queue_max_bytes" (. | int64) }}{{- end }}
 {{- if $writer }}{{- $_ := set $logsStore "writer" $writer }}{{- end }}
 {{- end }}
 {{- $_ := set $config "logs_store" $logsStore }}
@@ -1388,6 +1389,7 @@ false
 {{- with .Values.storage.logsStore.writer.maxBatchBytes }}{{- $_ := set $writer "max_batch_bytes" (. | int) }}{{- end }}
 {{- with .Values.storage.logsStore.writer.writeQueueCapacity }}{{- $_ := set $writer "write_queue_capacity" (. | int) }}{{- end }}
 {{- with .Values.storage.logsStore.writer.deferredUsageConcurrency }}{{- $_ := set $writer "deferred_usage_concurrency" (. | int) }}{{- end }}
+{{- with .Values.storage.logsStore.writer.writeQueueMaxBytes }}{{- $_ := set $writer "write_queue_max_bytes" (. | int64) }}{{- end }}
 {{- if $writer }}{{- $_ := set $clickhouseLogsStore "writer" $writer }}{{- end }}
 {{- end }}
 {{- $_ := set $config "logs_store" $clickhouseLogsStore }}
@@ -1400,6 +1402,7 @@ false
 {{- with .Values.storage.logsStore.writer.maxBatchBytes }}{{- $_ := set $writer "max_batch_bytes" (. | int) }}{{- end }}
 {{- with .Values.storage.logsStore.writer.writeQueueCapacity }}{{- $_ := set $writer "write_queue_capacity" (. | int) }}{{- end }}
 {{- with .Values.storage.logsStore.writer.deferredUsageConcurrency }}{{- $_ := set $writer "deferred_usage_concurrency" (. | int) }}{{- end }}
+{{- with .Values.storage.logsStore.writer.writeQueueMaxBytes }}{{- $_ := set $writer "write_queue_max_bytes" (. | int64) }}{{- end }}
 {{- if $writer }}{{- $_ := set $sqliteLogsStore "writer" $writer }}{{- end }}
 {{- end }}
 {{- $_ := set $config "logs_store" $sqliteLogsStore }}

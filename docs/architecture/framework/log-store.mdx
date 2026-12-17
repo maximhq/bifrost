@@ -130,6 +130,108 @@ For PostgreSQL backends, you can configure the database connection pool to optim
 
 These parameters help manage database connection resources effectively. Increase them for high-traffic deployments or decrease them for resource-constrained environments.
 
+### Write Queue and Memory Limit
+
+Completed requests reach the log store through an asynchronous writer on each node. The writer holds rows in a queue, writes them in batches, and keeps a row in memory until a store call confirms it. Two limits bound what it holds:
+
+- **`write_queue_capacity`**: the number of queued entries (default: 10000).
+- **`write_queue_max_bytes`**: the charged bytes of every row the writer holds: queued, parked while guardrail or safeguard verdicts are pending, in a batch being written, or waiting for its completion callback (default: 268435456, 256 MiB; allowed range 1 MiB to 64 GiB).
+
+Both are set in `config.json` under `logs_store.writer`, or through the Helm chart (`storage.logsStore.writer.writeQueueCapacity` and `writeQueueMaxBytes`). The Web UI and the API do not expose the writer settings; a change takes effect when Bifrost restarts.
+
+```json
+{
+  "logs_store": {
+    "enabled": true,
+    "type": "postgres",
+    "config": {
+      "host": "localhost",
+      "port": "5432",
+      "user": "bifrost",
+      "password": "env.POSTGRES_PASSWORD",
+      "db_name": "bifrost",
+      "ssl_mode": "disable"
+    },
+    "writer": {
+      "write_queue_capacity": 10000,
+      "write_queue_max_bytes": 268435456
+    }
+  }
+}
+```
+
+**What a row is charged.** An LLM row, a log update or an MCP row is charged when it is accepted, by a walk over everything it holds. Every string, byte slice and parsed payload (message history, tools, media, embeddings, MCP arguments and results) is counted twice, because the writer keeps the serialized copy next to its parsed source until the row is written. The Go memory of the values themselves (the row struct, every allocated pointer, every slice backing array by its capacity, every map with its header and slots, and boxed values) is counted once.
+
+Fields that are never serialized are counted like any other, except a request's unknown top-level fields (its extra parameters): a row's copy of the parameters does not keep them and the charge never counts them, so a caller cannot grow its row with them. A video row keeps at most 16 of them, short scalars only (a bool, a number, or a string of at most 128 bytes), copied and charged, because the video job's pricing records them after the response.
+
+Parameters, metadata, tool schemas and MCP arguments and results are walked up to 250,000 values each, which bounds a value of any shape, a cycle included. The walk also stops at 1,000 levels of its own recursion, only so it cannot exhaust its stack; it counts every Go value it follows (a slice, an interface, a pointer) as a level, so a JSON value nested far fewer than 1,000 levels deep can reach it. Real tool schemas nest far less.
+
+The walk never encodes a value. It allocates nothing for the values a decoded request or response holds and the plugin's own types; a map of another type (a plugin or SDK caller's `map[string]int`, for example) is walked through reflection, which can allocate copies of its keys and values.
+
+A value past either bound, or holding a kind the walk knows JSON cannot encode (a channel, a function, an unsafe pointer or a complex number), is not sized. The row is accepted without that field and keeps its other columns, whether it is an LLM row, a log update or an MCP row, and it is counted once in `refused_unsizable`. Redaction data is never dropped alone: when the field is redaction data, an MCP row also loses its arguments, result and error details, and an LLM row or log update loses the same content list a row stripped for capacity loses (below), every source a content summary is built from included; a warning names the row and the field, at most once every 10 seconds. The walk does not detect every value JSON rejects: a floating-point NaN or infinity, for example, is sized like any number, so the row is neither stripped nor counted, and its serialization fails when it is written, like a row the store rejects (see below).
+
+A map is charged by its entries: maps decoded from a request are sized to them, but a plugin or SDK caller that hands in a map created with room for far more entries than it holds keeps that room uncharged. Short values a row takes from a request or response are copied when the row is built: provider and model names (the served and fallback models included), stop reason, service tier, speed, inference geography, tool call names, MCP tool names and server labels, the provider's error fields (its type, code, message and a string param, and the provider, model, type and message of each fallback attempt), the agent name, the key attempt trail with its fail reasons, video and batch IDs and statuses, and the usage the row keeps, its per-pass and nested-pass models (followed four levels deep), tool usage names, estimation tokenizer and avatar tier included.
+
+The request's parameters struct is copied too. So a row whose content is discarded (content logging off, and content not retained for object storage) keeps neither the decoded body nor the decoded request alive. A row that stores its content, with content logging on or with `retain_content_in_object_storage` keeping hidden content for object storage, holds that content and is charged for it.
+
+Agent, relay and realtime correction rows are charged an estimate instead: twice the size of their serialized fields, at least 4 KiB.
+
+The charge is an estimate of the memory a row keeps alive, not an exact measure. In the benchmarks of the plugin, rows waiting in the queue kept 0.6 to 1.06 times their charge: rows built in Go with chat messages, tool calls, media and parameter maps, and rows whose parameters or metadata were decoded from a request body (tens of thousands of small objects, tool lists, large extra parameters).
+
+Rows built from a decoded request and a decoded response kept 0.9 to 1.03 times their charge, with content logging on or off; Responses rows with content, decoded the way the handler decodes them (parameters embedded in the decoded request), kept 1.03 times. A row whose content comes straight from a request the HTTP handler decoded can keep about 1.5 times its charge, because the handler decodes the messages and the parameters from separate copies of the body.
+
+The rows of the batch being written, once serialized, keep about 1.7 times their charge (the parsed value, its serialized column and the content summary are all alive then). `max_batch_bytes` is compared with the same charged bytes, and a batch closes before the row that would carry it past the smaller of `max_batch_bytes` and a quarter of `write_queue_max_bytes`, so about a quarter of the limit is in that state at once. The exception is a single row larger than that target, which is written in a batch of its own and can be most of the limit.
+
+**What it does not cover.** Request and stream state before a row is complete, rows parked until their trace completes, the object storage upload queue and route mirrors (which have their own limits), deferred usage updates, database driver buffers, and the working memory of a completion callback that reads its row back from the store.
+
+A row held for guardrail or safeguard verdicts is accepted within the limit, and what its verdicts add (outcomes, detections, plugin log lines) is charged under the limit when it lands. When that growth does not fit, the row is stripped and the strip is counted once per row in `stripped_for_capacity`, with a warning at most every 10 seconds.
+
+A stripped row keeps a fixed list of columns: identity, governance with the team, customer, business unit, budget and rate limit lists, status, routing with tool call names and routing engines, usage with the token breakdown, cost with its split, times, batch and video debug, the usage's numbers without its truncated questions, and the cache and guardrail pricing inputs. Those are the cache debug and, of the guardrail metadata, the judge calls' pricing fields: one record per call (provider, model, request type and tokens), so tiered rates and per-request fees apply per call as before, and calls with no judge model, which price to zero, dropped. It loses every other column whatever its size: its content (messages, bodies, summaries, error details), what its verdicts added (guardrail detections and judge text, plugin log lines, safeguard outcomes), metadata, and the redaction data of the content it no longer holds.
+
+A stripped row priced from its tokens, a cache hit and the row's guardrail judge calls are repriced to the same cost as before the strip, as long as the row kept all its judge records; a record dropped because it did not fit (below) is missing from a recalculation, while the cost stored with the row is unchanged. A row priced from its output (image count, video seconds, OCR pages, transcription duration, character-billed speech) is not repriced correctly after a strip, as with content logging off; the cost stored with it is right. A row that carries its guardrail metadata only as the serialized string, with no parsed value, loses its judge calls in the strip.
+
+Each parked row reserves 1 KiB next to its charge for what its verdicts add, enough for one judge call's pricing record, and keeps at most that much reserved past its charge: what a strip frees is released at once. Growth that fits what the row reserved, or a reservation under the limit, is kept as it is. Growth that does not fit strips the row; judge records that still do not fit are dropped, last first, so verdict growth never passes the limit.
+
+Growth left once no judge record is left is of columns no verdict writes (an identifier a caller set on the row while it was held). It is charged anyway, so the recorded charge always equals what the row holds. That is the one case where charged bytes can pass the limit.
+
+**Sizing.** About one eighth of the pod's memory limit is a reasonable starting point, leaving room for the batch being written, for rows that keep more than their charge (above), and for what the limit does not cover. A busy gateway with large rows fills the limit within seconds when the database stalls: at 1,000 requests per second of 100 KB rows, the default holds about one second of traffic.
+
+**When the limit is reached.** A new row that does not fit is refused and counted; rows already accepted are kept (the newest is dropped, never an older accepted row, at the byte limit). A row larger than the whole limit is not refused for its size alone: an LLM row or log update is stripped of its content (the columns a strip clears, below), an MCP row of its arguments, result and error details, each with the redaction data of what it lost.
+
+A relay row or relay update loses its request and response bodies, and an agent row its request, response and event bodies and raw transport bodies; if one is still too large, its error details go too. The stripped row then goes through admission as any other row: it can still be refused when the limit is full, and is counted in `stripped_for_capacity` once accepted. Only a row still larger than the limit after the strip is refused and counted in `refused_oversize`.
+
+A row refused because the limit is full also wakes the writer, which takes what is already queued, up to a full batch, and writes it; the row that closed that batch starts the next one. A row refused as larger than the whole limit, or a row refused because the queue holds `write_queue_capacity` entries, does not wake it.
+
+The entry count cap applies to rows that go back to the queue too: a row released after its guardrail or safeguard verdicts, and a realtime transcript correction sent to the back of the queue between attempts, are dropped and counted if the queue is full at that moment. The shutdown drain keeps two of them out of the queue: corrections sent back while it runs, and rows still parked for a verdict when it sweeps them (below). A row whose verdict released it before that sweep still goes through the queue, and is dropped and counted if the queue is full, also while the drain runs.
+
+Completion callbacks, which announce written rows to live subscribers, share one eighth of the limit; when a subscriber falls behind, further callbacks are shed and counted, and the rows are still written. A row charged more than that share cannot notify live subscribers at all, even when the callback worker is idle; it is still written. At shutdown, rows still held for a verdict go straight into the final drain with their charge, and callbacks still waiting after a short grace are shed and counted.
+
+**When the database fails.** A batch that fails for a reason that is not specific to a row (connection lost, overload, a locked SQLite database, ClickHouse timeout, too many parts or memory limit exceeded) is retried whole. Retries are paced by one backoff for the whole writer: 250 ms doubling up to 30 s, each step varied by up to 20%, kept across batches while the store keeps failing and reset by the first write that lands. A PostgreSQL statement timeout splits the batch in half, down to single rows; a single row that still times out is dropped.
+
+A batch rejected because of one row is written row by row, and each of those writes goes through the same paced retries, so a store that fails meanwhile loses no row. Only a row the store rejects on its own is dropped, after a last try without its parsed payload for an LLM row. That last try is retried the same way when it fails transiently or reaches its cap.
+
+Every store call of the writer is capped at 60 s, including row-by-row writes, realtime transcript corrections and agent reconciliation. A call that reaches the cap is a failed attempt and its rows stay queued, so a batch whose every attempt needs more than 60 s is retried until its rows age out.
+
+A realtime transcript correction is best effort: it gets three attempts in all, one per batch, going to the back of the queue between them, and its failures do not move the writer's shared backoff. After a transient failure the writer makes no further call for it before 250 ms, then 500 ms, have passed; a batch before that sends it back without a call, and the writer goes on with other rows meanwhile. A correction whose turn is not stored yet, or whose call reached the 60 s cap or a PostgreSQL statement timeout, can be tried again in the next batch with no pause.
+
+A call that shutdown cuts short counts as one of them. Its store call still runs on the writer, so a stalled call delays the next batches by up to the 60 s cap; once one correction's call in a batch reaches that cap, or a PostgreSQL statement timeout ends it first, the batch's other corrections go to the back of the queue without a call, and that correction goes back as one more failed attempt.
+
+Outcomes are tracked per accepted row: a row written before a later part of its batch fails is released at once, and is not counted as lost. With finite memory, a database that stays unavailable loses rows: the newest at admission once the limit is reached, and accepted rows once they are 10 minutes old.
+
+Rows are dropped by age 10 minutes after they were accepted. The writer checks the age right before every attempt, after any wait (the row-by-row write, its last try and the try without its payload included), and keeps no reference to a dropped row. A row is not checked during a store call, so a call that starts just before the 10 minutes keeps it in memory until the call ends, at most the 60 s cap later.
+
+At shutdown, one 30 s deadline covers the writer's handoff and the drain; only that deadline ends the drain, not the host cancelling the context the plugin was started with. Rows and corrections the writer had not finished when shutdown ended its batch go to the drain.
+
+The drain keeps its own short policy, with the same age check before every attempt. A batch failing transiently is retried whole up to three times, spaced 250 ms then 500 ms; a PostgreSQL statement timeout splits it instead. A batch rejected because of one row goes row by row, and each row's own write gets the same three transient retries; a row the store rejects then gets its individual insert and, for an LLM row, the try without its payload. A transient failure there sends the row back for up to three such rounds, 250 ms then 500 ms apart, so one row can take several store calls in the drain, each bounded by the 60 s cap and the drain's deadline.
+
+A correction has three attempts in all, counting those the writer made. After a failed attempt the drain puts it behind its other pending work, with the age check before the next attempt; a transient failure first waits 250 ms, then 500 ms, within the drain's deadline. A correction whose turn is not stored yet, or whose call reached the 60 s cap or a PostgreSQL statement timeout, goes back with no pause, so a missing turn can use its attempts up quickly.
+
+It keeps taking corrections and rows queued while it runs, and it reconciles agent rows the writer wrote but could not reconcile, whether shutdown came before that reconciliation or during it. Those rows are already stored: the drain does not insert them again, does not drop them by age, and does not count them as lost if its deadline ends first.
+
+**Counters.** `GET /api/logs/dropped` reports, per node since the process started, `dropped_requests` (every lost row) and `dropped_during_maintenance`, and the writer's counters: `refused_capacity`, `refused_oversize` and `refused_unsizable` with their charged bytes (`*_bytes`), `dropped_by_age`, `shed_callbacks`, `stripped_for_capacity` (strips of held rows whose verdicts did not fit, counted when the strip happens whatever the row's outcome, and of new rows larger than the whole limit, counted only once the stripped row is accepted, above; a stripped row lost later is counted in `dropped_requests` too), `charged_bytes` and `charged_bytes_high_water`. Each row lost after it was accepted is counted once in `dropped_requests`; a row that arrives after shutdown has sealed the writer is not counted. A lost row is counted in `dropped_requests` before its class, so one response never shows `refused_capacity`, `refused_oversize` or `dropped_by_age` above it.
+
+A row holding a value the walk finds it cannot size or store (above) is counted once in `refused_unsizable`. An LLM row, a log update or an MCP row is accepted without that value, and is counted there once even if it is lost later; other rows are refused. The startup log line states the limit and the payload it holds, and refusal warnings are logged at most once per reason every 10 seconds.
+
 ## Data Model
 
 The core of the LogStore is the `Log` struct, which represents a single log entry in the `logs` table.

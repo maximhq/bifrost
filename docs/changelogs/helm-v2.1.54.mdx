@@ -1,0 +1,13 @@
+---
+title: "v2.1.54"
+description: "Helm v2.1.54 changelog - 2026-12-11"
+---
+
+<Update label="Bifrost Helm" description="v2.1.54">
+
+## Changelog
+
+- Added `rbac.licenseCheck.create` (default `true`): a ClusterRole and ClusterRoleBinding (`<release>-license-check-<hash>`, unique per namespace and release) that let the pod `get` the `kube-system` namespace and the OpenShift `ClusterVersion` `version`. Bifrost Enterprise licenses bound to a Kubernetes or OpenShift cluster need them. **Upgrade note:** these are the chart's first cluster-scoped objects, so `helm upgrade` now needs rights to create ClusterRoles. If the deploying account cannot, set `rbac.licenseCheck.create=false`; a cluster-bound license then needs the same rule applied by hand, or it reports a mismatch.
+- Added `storage.logsStore.writer.writeQueueMaxBytes` (`logs_store.writer.write_queue_max_bytes`, 1 MiB to 64 GiB, Bifrost default 256 MiB): the limit on the charged bytes of log rows each pod's writer holds. Rows past it are refused and counted; omitted, the key is not rendered.
+
+</Update>

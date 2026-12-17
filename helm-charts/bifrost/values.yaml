@@ -2376,6 +2376,7 @@ storage:
     #   maxBatchBytes: 314572800
     #   writeQueueCapacity: 10000   # also buffers writes while another pod runs a log store migration
     #   deferredUsageConcurrency: 5
+    #   writeQueueMaxBytes: 268435456  # limit on the charged bytes of log rows the writer holds per pod (1 MiB to 64 GiB); about half is payload
     # Keep selected payload fields in DB instead of offloading to object storage.
     # Uses log payload DB column names (e.g., input_history, output_message, raw_request, raw_response).
     objectStorageExcludeFields: []
