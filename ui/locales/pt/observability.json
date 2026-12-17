@@ -2055,6 +2055,25 @@
 			"deleteTraceConfirm": "Excluir este trace? Isso não pode ser desfeito.",
 			"noProjects": "Ainda não há nenhum projeto. Crie primeiro uma chave de tracing."
 		},
+		"attachments": {
+			"heading": "Attachments ({{count}})",
+			"missing": "The file was not uploaded",
+			"unknownType": "Unknown type",
+			"open": "Open",
+			"download": "Download",
+			"loadOutside": "Carregar pré-visualização",
+			"name": {
+				"image": "Imagem {{index}}",
+				"audio": "Áudio {{index}}",
+				"video": "Vídeo {{index}}",
+				"file": "Arquivo {{index}}"
+			},
+			"kind": {
+				"upload": "uploaded",
+				"inline": "inline",
+				"url": "link"
+			}
+		},
 		"review": {
 			"tab": "Review",
 			"activityTab": "Activity",
@@ -2161,6 +2180,7 @@
 			"threadTab": "Thread",
 			"showHTTP": "Show {{count}} HTTP spans",
 			"noThread": "This trace holds no model conversation.",
+			"openSpan": "Open span",
 			"noSpans": "No spans have arrived yet.",
 			"error": "Error",
 			"partial": "Still arriving",

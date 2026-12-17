@@ -2491,6 +2491,26 @@ func TestCompletedUploadRowKeepsTheStoredToken(t *testing.T) {
 	assert.EqualValues(t, 7, row.SizeBytes)
 }
 
+// Two issues of one stale pending upload renew it once: the later issue finds a fresh window and
+// is handed the token the first stored, so the URL the first caller returned keeps working.
+func TestCreateTraceUploadRenewsAStaleUploadOnce(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	stale := time.Now().UTC().Add(-2 * TraceUploadWindow).Truncate(time.Second)
+	require.NoError(t, store.CreateTraceUpload(ctx, &TraceUpload{ID: "lf-p1-media", ProjectID: "p1", Source: TraceSourceLangfuse, Token: "expired", CreatedAt: stale}))
+
+	first := &TraceUpload{ID: "lf-p1-media", ProjectID: "p1", Source: TraceSourceLangfuse, Token: "first"}
+	second := &TraceUpload{ID: "lf-p1-media", ProjectID: "p1", Source: TraceSourceLangfuse, Token: "second"}
+	require.NoError(t, store.CreateTraceUpload(ctx, first))
+	require.NoError(t, store.CreateTraceUpload(ctx, second))
+	assert.Equal(t, "first", first.Token)
+	assert.Equal(t, "first", second.Token, "the later issue gets the token that holds")
+	stored, err := store.FindTraceUpload(ctx, "lf-p1-media")
+	require.NoError(t, err)
+	assert.Equal(t, "first", stored.Token)
+	assert.True(t, stored.CreatedAt.After(stale), "the window was renewed")
+}
+
 // TestTraceExperimentsAreRegisteredOnce pins experiments: registering one again keeps the first
 // row, and experiments are listed newest first for the projects asked for.
 func TestTraceExperimentsAreRegisteredOnce(t *testing.T) {
@@ -3034,4 +3054,131 @@ func TestFindTraceExperimentByNameReturnsTheNewestOfTheProjectAndSource(t *testi
 	assert.ErrorIs(t, err, ErrNotFound, "another project's experiment is not found")
 	_, err = store.FindTraceExperimentByName(ctx, "p1", "missing", TraceSourceBraintrust)
 	assert.ErrorIs(t, err, ErrNotFound)
+}
+
+// TestTraceSearchAndScoreQueriesBackends runs trace search, score means, score search,
+// histogram, unicode folding, and tag escaping across SQLite, Postgres, and ClickHouse.
+func TestTraceSearchAndScoreQueriesBackends(t *testing.T) {
+	for _, backend := range traceQABackends("evalsqa_trace_search") {
+		t.Run(backend.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := backend.setup(t)
+			base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+			end := base.Add(500 * time.Millisecond)
+
+			require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{
+				{
+					ProjectID: "p1", TraceID: "t1", SpanID: "s1", Source: TraceSourceOTel,
+					Name: "Café Agent", Kind: TraceSpanKindLLM, Model: "gpt-4o",
+					StartTime: base, EndTime: &end, TotalTokens: 100, Cost: new(0.01),
+					TagsParsed: []string{`quote"tag`, `slash\tag`, "prod"}, SessionID: "sess-1", UserID: "u1",
+					Input: `"Über input"`, Output: `"result"`,
+				},
+				{
+					ProjectID: "p1", TraceID: "t2", SpanID: "s1", Source: TraceSourceOTel,
+					Name: "other", Kind: TraceSpanKindTask, StartTime: base.Add(time.Minute), EndTime: &end,
+					TagsParsed: []string{"xprod"}, SessionID: "sess-2",
+				},
+			}))
+			_, err := store.RecomputeTraceRollup(ctx, "p1", "t1")
+			require.NoError(t, err)
+			_, err = store.RecomputeTraceRollup(ctx, "p1", "t2")
+			require.NoError(t, err)
+
+			// Whole-tag matching and quotes/backslashes inside tags.
+			for _, tc := range []struct {
+				tag  string
+				want int
+			}{
+				{`quote"tag`, 1},
+				{`slash\tag`, 1},
+				{"prod", 1}, // must not match "xprod"
+			} {
+				res, err := store.SearchTraces(ctx, TraceFilters{ProjectIDs: []string{"p1"}, Tags: []string{tc.tag}}, PaginationOptions{})
+				require.NoError(t, err, "tag=%s", tc.tag)
+				assert.Len(t, res.Traces, tc.want, "tag=%s", tc.tag)
+			}
+
+			// Unicode case folding on search.
+			res, err := store.SearchTraces(ctx, TraceFilters{ProjectIDs: []string{"p1"}, Search: "café"}, PaginationOptions{})
+			require.NoError(t, err)
+			assert.Len(t, res.Traces, 1, "unicode case fold on name")
+			res, err = store.SearchTraces(ctx, TraceFilters{ProjectIDs: []string{"p1"}, Search: "über"}, PaginationOptions{})
+			require.NoError(t, err)
+			assert.Len(t, res.Traces, 1, "unicode case fold on input")
+
+			// Scores: UpsertTraceScores, GetTraceScoreMeans, SearchTraceScores.
+			require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{
+				{ID: "sc-1", ProjectID: "p1", TraceID: "t1", Name: "accuracy", Value: new(0.8), DataType: "NUMERIC", Source: TraceAuthorSDK, CreatedAt: base},
+				{ID: "sc-2", ProjectID: "p1", TraceID: "t1", Name: "accuracy", Value: new(0.4), DataType: "NUMERIC", Source: TraceAuthorSDK, CreatedAt: base.Add(time.Second)},
+				{ID: "sc-3", ProjectID: "p1", TraceID: "t2", Name: "accuracy", Value: new(1.0), DataType: "NUMERIC", Source: TraceAuthorHuman, CreatedAt: base.Add(2 * time.Second)},
+				{ID: "sc-bool", ProjectID: "p1", TraceID: "t1", Name: "ok", Value: new(1.0), DataType: "BOOLEAN", Source: TraceAuthorSDK, CreatedAt: base.Add(3 * time.Second)},
+				{ID: "sc-cat", ProjectID: "p1", TraceID: "t1", Name: "label", StringValue: "good", DataType: "CATEGORICAL", Source: TraceAuthorSDK, CreatedAt: base.Add(4 * time.Second)},
+			}))
+
+			means, err := store.GetTraceScoreMeans(ctx, TraceFilters{ProjectIDs: []string{"p1"}})
+			require.NoError(t, err)
+			// t1 mean = (0.8+0.4)/2 = 0.6, t2 mean = 1.0 -> overall mean = 0.8.
+			assert.InDelta(t, 0.8, means["accuracy"], 1e-6)
+			assert.InDelta(t, 1.0, means["ok"], 1e-6)
+
+			scores, err := store.SearchTraceScores(ctx, TraceScoreFilters{
+				ProjectID: "p1",
+				Names:     []string{"accuracy"},
+				DataTypes: []string{TraceScoreTypeNumeric},
+				ValueMin:  new(0.5),
+			}, 10, 0)
+			require.NoError(t, err)
+			assert.Len(t, scores, 2)
+
+			boolScores, err := store.SearchTraceScores(ctx, TraceScoreFilters{
+				ProjectID:  "p1",
+				DataTypes:  []string{TraceScoreTypeBoolean},
+				BoolValues: []bool{true},
+			}, 10, 0)
+			require.NoError(t, err)
+			assert.Len(t, boolScores, 1)
+
+			catScores, err := store.SearchTraceScores(ctx, TraceScoreFilters{
+				ProjectID:    "p1",
+				DataTypes:    []string{TraceScoreTypeCategorical},
+				StringValues: []string{"good"},
+			}, 10, 0)
+			require.NoError(t, err)
+			assert.Len(t, catScores, 1)
+
+			// Score moving from t1 to t2 marks t1 dirty (without FOR UPDATE failure on ClickHouse).
+			require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{
+				{ID: "sc-2", ProjectID: "p1", TraceID: "t2", Name: "accuracy", Value: new(0.4), DataType: "NUMERIC", Source: TraceAuthorSDK, CreatedAt: base.Add(time.Second)},
+			}))
+			dirty, err := store.ListDirtyTraces(ctx, 10)
+			require.NoError(t, err)
+			var dirtyIDs []string
+			for _, d := range dirty {
+				dirtyIDs = append(dirtyIDs, d.TraceID)
+			}
+			assert.Contains(t, dirtyIDs, "t1", "moving a score away from t1 must mark t1 dirty")
+
+			// Trace upload create/refresh/stale-renewal across backends.
+			u1 := &TraceUpload{ID: "up-1", ProjectID: "p1", Source: TraceSourceBraintrust, Token: "tok-1", CreatedAt: base.Add(-2 * TraceUploadWindow)}
+			require.NoError(t, store.CreateTraceUpload(ctx, u1))
+			u1Renew := &TraceUpload{ID: "up-1", ProjectID: "p1", Source: TraceSourceBraintrust, Token: "tok-2", CreatedAt: base}
+			require.NoError(t, store.CreateTraceUpload(ctx, u1Renew))
+			assert.Equal(t, "tok-2", u1Renew.Token, "stale pending upload is renewed")
+			u1Fresh := &TraceUpload{ID: "up-1", ProjectID: "p1", Source: TraceSourceBraintrust, Token: "tok-3", CreatedAt: base.Add(time.Second)}
+			require.NoError(t, store.CreateTraceUpload(ctx, u1Fresh))
+			assert.Equal(t, "tok-2", u1Fresh.Token, "fresh pending upload keeps its token")
+
+			// Histogram on regular timestamps.
+			from := base.Add(-time.Hour)
+			to := base.Add(time.Hour)
+			hist, err := store.GetTraceHistogram(ctx, TraceFilters{ProjectIDs: []string{"p1"}, StartTime: &from, EndTime: &to}, 3600)
+			require.NoError(t, err)
+			var histCount int64
+			for _, b := range hist.Buckets {
+				histCount += b.Count
+			}
+			assert.EqualValues(t, 2, histCount)
+		})
+	}
 }

@@ -2123,6 +2123,25 @@
 			"deleteTraceConfirm": "Удалить эту трассу? Это действие нельзя отменить.",
 			"noProjects": "Проектов пока нет. Сначала создайте ключ трассировки."
 		},
+		"attachments": {
+			"heading": "Attachments ({{count}})",
+			"missing": "The file was not uploaded",
+			"unknownType": "Unknown type",
+			"open": "Open",
+			"download": "Download",
+			"loadOutside": "Загрузить предпросмотр",
+			"name": {
+				"image": "Изображение {{index}}",
+				"audio": "Аудио {{index}}",
+				"video": "Видео {{index}}",
+				"file": "Файл {{index}}"
+			},
+			"kind": {
+				"upload": "uploaded",
+				"inline": "inline",
+				"url": "link"
+			}
+		},
 		"review": {
 			"tab": "Review",
 			"activityTab": "Activity",
@@ -2229,6 +2248,7 @@
 			"threadTab": "Thread",
 			"showHTTP": "Show {{count}} HTTP spans",
 			"noThread": "This trace holds no model conversation.",
+			"openSpan": "Open span",
 			"noSpans": "No spans have arrived yet.",
 			"error": "Error",
 			"partial": "Still arriving",

@@ -2055,6 +2055,25 @@
 			"deleteTraceConfirm": "Diesen Trace löschen? Das kann nicht rückgängig gemacht werden.",
 			"noProjects": "Es gibt noch kein Projekt. Erstellen Sie zuerst einen Tracing-Schlüssel."
 		},
+		"attachments": {
+			"heading": "Attachments ({{count}})",
+			"missing": "The file was not uploaded",
+			"unknownType": "Unknown type",
+			"open": "Open",
+			"download": "Download",
+			"loadOutside": "Vorschau laden",
+			"name": {
+				"image": "Bild {{index}}",
+				"audio": "Audio {{index}}",
+				"video": "Video {{index}}",
+				"file": "Datei {{index}}"
+			},
+			"kind": {
+				"upload": "uploaded",
+				"inline": "inline",
+				"url": "link"
+			}
+		},
 		"review": {
 			"tab": "Review",
 			"activityTab": "Activity",
@@ -2161,6 +2180,7 @@
 			"threadTab": "Thread",
 			"showHTTP": "Show {{count}} HTTP spans",
 			"noThread": "This trace holds no model conversation.",
+			"openSpan": "Open span",
 			"noSpans": "No spans have arrived yet.",
 			"error": "Error",
 			"partial": "Still arriving",
