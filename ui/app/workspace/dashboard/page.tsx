@@ -58,6 +58,27 @@ const preloadTabChunks = async (scope: ExportTab) => {
 
 const toChartType = (value: string): ChartType => (value === "line" ? "line" : "bar");
 
+const DASHBOARD_QUERY_ENDPOINTS = new Set([
+	"getLogsHistogram",
+	"getLogsTokenHistogram",
+	"getLogsCostHistogram",
+	"getLogsModelHistogram",
+	"getLogsLatencyHistogram",
+	"getLogsThroughputHistogram",
+	"getLogsStats",
+	"getLogsProviderCostHistogram",
+	"getLogsProviderTokenHistogram",
+	"getLogsProviderLatencyHistogram",
+	"getLogsProviderThroughputHistogram",
+	"getModelRankings",
+	"getDimensionRankings",
+	"getMCPHistogram",
+	"getMCPCostHistogram",
+	"getMCPTopTools",
+	"getMCPAvailableFilterData",
+	"getAvailableFilterData",
+]);
+
 /** Wait two frames: one for React to commit, one for the browser to lay the result out. */
 const nextFrames = () =>
 	new Promise<void>((resolve) => {
@@ -579,8 +600,13 @@ export default function DashboardPage() {
 	}, []);
 
 	const dispatch = useAppDispatch();
-	const queriesPending = useAppSelector((state) => Object.values(state[baseApi.reducerPath].queries).some((q) => q?.status === "pending"));
 	const [refreshing, setRefreshing] = useState(false);
+	const queriesPending = useAppSelector((state) => {
+		if (!refreshing) return false;
+		return Object.values(state[baseApi.reducerPath].queries).some(
+			(q) => q?.status === "pending" && q.endpointName !== undefined && DASHBOARD_QUERY_ENDPOINTS.has(q.endpointName),
+		);
+	});
 	// Spins from the click until the refetches settle, with a short floor so a fast reply still shows feedback.
 	useEffect(() => {
 		if (!refreshing || queriesPending) return;
