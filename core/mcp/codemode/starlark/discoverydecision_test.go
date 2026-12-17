@@ -132,7 +132,7 @@ func TestListToolFilesDecisionRanker(t *testing.T) {
 		}
 		ids = append(ids, id)
 	}
-	catalogue := mode.discoveryCatalogue(t.Context())
+	catalogue, _ := mode.discoveryCatalogue(t.Context())
 	scoreDiscovery(catalogue, "tell the team the deploy finished")
 	var visible []string
 	for _, item := range catalogue {

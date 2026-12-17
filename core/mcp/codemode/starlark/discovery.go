@@ -87,9 +87,9 @@ func parseListToolFilesArgs(raw string) (string, int, error) {
 // discoveryCatalogue collects the code mode tools visible to this caller, the
 // same set the complete listing shows, sorted by path. Callable names do not
 // depend on the order the tools were listed in, so neither does the result.
-func (s *StarlarkCodeMode) discoveryCatalogue(ctx context.Context) []discoveryTool {
-	toolsPerClient := s.clientManager.GetToolPerClient(codemcp.WithModelToolsOnly(ctx))
-	var items []discoveryTool
+// toolsPerClient holds every server's tools the catalogue was built from.
+func (s *StarlarkCodeMode) discoveryCatalogue(ctx context.Context) (items []discoveryTool, toolsPerClient map[string][]schemas.ChatTool) {
+	toolsPerClient = s.clientManager.GetToolPerClient(codemcp.WithModelToolsOnly(ctx))
 	for clientName, tools := range toolsPerClient {
 		client := s.clientManager.GetClientByName(clientName)
 		if client == nil || client.ExecutionConfig == nil || !client.ExecutionConfig.CodeModeFor(ctx) {
@@ -114,7 +114,89 @@ func (s *StarlarkCodeMode) discoveryCatalogue(ctx context.Context) []discoveryTo
 		}
 	}
 	slices.SortFunc(items, func(a, b discoveryTool) int { return strings.Compare(a.path, b.path) })
-	return items
+	return items, toolsPerClient
+}
+
+// exactDiscoveryMatch returns the tool a query names outright, as its file
+// path or its "server.tool" reference, resolved as readToolFile and
+// executeToolCode resolve that reference. A query equal to a listed path or
+// reference wins. Otherwise the server is resolved first, a server named in
+// the query's exact case before one matching only when case is ignored, and
+// then the tool within that server by findToolReference: an identifier
+// executeToolCode binds (crm.GetUser calls GetUser even when getuser holds
+// the callable name), then a raw name, then a callable name with case
+// ignored. Client names are ASCII, so the server part compares with ASCII
+// case folding; the tool part is lowercased, as findToolReference does.
+func exactDiscoveryMatch(catalogue []discoveryTool, toolsPerClient map[string][]schemas.ChatTool, query string) (discoveryTool, bool) {
+	for _, item := range catalogue {
+		if query == item.path || query == item.ref {
+			return item, true
+		}
+	}
+	type split struct {
+		server, tool string
+		exactCase    bool
+	}
+	var splits []split
+	seen := map[string]bool{}
+	for _, item := range catalogue {
+		server := item.server
+		if seen[server] {
+			continue
+		}
+		seen[server] = true
+		if tool, exactCase, ok := cutDiscoveryServer(query, "servers/", server, "/", ".pyi"); ok {
+			splits = append(splits, split{server, tool, exactCase})
+		} else if tool, exactCase, ok := cutDiscoveryServer(query, "", server, ".", ""); ok {
+			splits = append(splits, split{server, tool, exactCase})
+		}
+	}
+	if len(splits) == 0 {
+		return discoveryTool{}, false
+	}
+	// An exact server first; then the longest server name, as dotted
+	// references split at the longest known server (splitDottedToolReference).
+	slices.SortStableFunc(splits, func(a, b split) int {
+		if a.exactCase != b.exactCase {
+			if a.exactCase {
+				return -1
+			}
+			return 1
+		}
+		return len(b.server) - len(a.server)
+	})
+	if !splits[0].exactCase && len(splits) > 1 && !splits[1].exactCase && len(splits[1].server) == len(splits[0].server) {
+		// Servers that differ only by case, none in the query's case: as
+		// readToolFile does, name none of them.
+		return discoveryTool{}, false
+	}
+	names := toolNameCache{}
+	for _, sp := range splits {
+		tools := toolsPerClient[sp.server]
+		i := findToolReference(tools, names.of(sp.server, tools), sp.tool, sp.server)
+		if i < 0 {
+			continue
+		}
+		for _, item := range catalogue {
+			if item.server == sp.server && item.function.Name == tools[i].Function.Name {
+				return item, true
+			}
+		}
+	}
+	return discoveryTool{}, false
+}
+
+// cutDiscoveryServer cuts lead+server+sep and suffix from query and returns
+// the non-empty rest. As in readToolFile, lead and server ignore case and the
+// suffix does not. exactCase reports whether the server matched in its exact
+// case. Client names are ASCII, so a byte-length cut covers every spelling
+// that matches.
+func cutDiscoveryServer(query, lead, server, sep, suffix string) (rest string, exactCase, ok bool) {
+	prefix := len(lead) + len(server) + len(sep)
+	if len(query) <= prefix+len(suffix) || !strings.EqualFold(query[:prefix], lead+server+sep) || !strings.HasSuffix(query, suffix) {
+		return "", false, false
+	}
+	return query[prefix : len(query)-len(suffix)], query[len(lead):len(lead)+len(server)] == server, true
 }
 
 // containsDiscoveryReference reports whether text holds ref as a whole
@@ -215,30 +297,17 @@ func (s *StarlarkCodeMode) handleRankedToolFiles(ctx context.Context, toolCall s
 	// One binding level for the whole call, so the shortlist layout cannot
 	// change while it is built.
 	bindingLevel := s.GetBindingLevel()
-	catalogue := s.discoveryCatalogue(ctx)
+	catalogue, toolsPerClient := s.discoveryCatalogue(ctx)
 	if len(catalogue) == 0 {
 		// Nothing to rank: the complete listing explains why.
 		return s.handleCompleteToolFiles(ctx, toolCall)
 	}
 	visible := len(catalogue)
 
-	// A query that is exactly a tool reference needs no ranking. A reference
-	// that matches one tool exactly wins over one matching another tool only
-	// when case is ignored. Case is ignored by lowercasing, as file lookup
-	// does (findToolReference): EqualFold would also fold ſ (U+017F) to s.
-	lowerQuery := strings.ToLower(query)
-	for _, equal := range []func(item discoveryTool) bool{
-		func(item discoveryTool) bool { return query == item.path || query == item.ref },
-		func(item discoveryTool) bool {
-			return lowerQuery == strings.ToLower(item.path) || lowerQuery == strings.ToLower(item.ref)
-		},
-	} {
-		for _, item := range catalogue {
-			if equal(item) {
-				return createToolResponseMessage(toolCall, s.discoveryShortlist(ctx, bindingLevel, []discoveryTool{item}, false, limit,
-					fmt.Sprintf("# Exact match for this query: 1 of %d tools visible to this caller.", visible)), false), nil
-			}
-		}
+	// A query that is exactly a tool reference needs no ranking.
+	if item, ok := exactDiscoveryMatch(catalogue, toolsPerClient, query); ok {
+		return createToolResponseMessage(toolCall, s.discoveryShortlist(ctx, bindingLevel, []discoveryTool{item}, false, limit,
+			fmt.Sprintf("# Exact match for this query: 1 of %d tools visible to this caller.", visible)), false), nil
 	}
 
 	// scoreDiscovery leaves the whole catalogue in lexical order, matched first.
