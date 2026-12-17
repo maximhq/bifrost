@@ -3988,6 +3988,10 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	tracer := tracing.NewTracer(traceStore, s.Config.ModelCatalog, logger)
 	tracer.SetObservabilityPlugins(s.CollectObservabilityPlugins(), s.CollectObservabilityLimits())
 	s.TracingMiddleware = handlers.NewTracingMiddleware(tracer)
+	var codeModeDiscoveryRanker *schemas.MCPCodeModeDiscoveryRanker
+	if s.Config.ServerConfig != nil {
+		codeModeDiscoveryRanker = s.Config.ServerConfig.CodeModeDiscoveryRanker
+	}
 	s.Client, err = bifrost.Init(ctx, schemas.BifrostConfig{
 		Account:            account,
 		Tracer:             tracer,
@@ -4008,6 +4012,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 
 		MCPSharedDiscoveryStore:  sharedDiscoveryStore,
 		MCPPerUserDiscoveryStore: perUserDiscoveryStore,
+		CodeModeDiscoveryRanker:  codeModeDiscoveryRanker,
 
 		UsageEstimationTokenizers: clientSettings.UsageEstimationTokenizers,
 	})

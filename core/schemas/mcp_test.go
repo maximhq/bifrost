@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"testing"
 )
 
@@ -85,6 +86,39 @@ func TestMCPCodeModeLimitsValidate(t *testing.T) {
 				t.Fatalf("Validate() err=%v, wantErr=%v", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestMCPCodeModeDiscoveryRankerValidate(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ranker  MCPCodeModeDiscoveryRanker
+		wantErr bool
+	}{
+		{"empty disables the ranker", MCPCodeModeDiscoveryRanker{}, false},
+		{"decision model", MCPCodeModeDiscoveryRanker{DecisionModel: "openai/gpt-5-nano"}, false},
+		{"decision model with fallbacks", MCPCodeModeDiscoveryRanker{DecisionModel: "typesafe/system-one", Fallbacks: []string{"openai/gpt-5-nano", "my-custom/org/model"}}, false},
+		{"nested model path", MCPCodeModeDiscoveryRanker{DecisionModel: "vertex/publishers/google/models/gemini"}, false},
+		{"maximum timeout", MCPCodeModeDiscoveryRanker{DecisionModel: "openai/gpt-5-nano", TimeoutSeconds: 30}, false},
+		{"decision model without provider", MCPCodeModeDiscoveryRanker{DecisionModel: "gpt-5-nano"}, true},
+		{"decision model with empty provider", MCPCodeModeDiscoveryRanker{DecisionModel: "/gpt-5-nano"}, true},
+		{"decision model with empty model", MCPCodeModeDiscoveryRanker{DecisionModel: "openai/"}, true},
+		{"decision model with padding", MCPCodeModeDiscoveryRanker{DecisionModel: " openai/gpt-5-nano"}, true},
+		{"decision model with a space after the slash", MCPCodeModeDiscoveryRanker{DecisionModel: "openai/ gpt-5-nano"}, true},
+		{"fallback with a space after the slash", MCPCodeModeDiscoveryRanker{DecisionModel: "openai/gpt-5-nano", Fallbacks: []string{"openai/\tgpt-5-mini"}}, true},
+		{"decision model with trailing padding", MCPCodeModeDiscoveryRanker{DecisionModel: "openai/gpt-5-nano "}, true},
+		{"one-character model", MCPCodeModeDiscoveryRanker{DecisionModel: "openai/m"}, false},
+		{"fallback without provider", MCPCodeModeDiscoveryRanker{DecisionModel: "openai/gpt-5-nano", Fallbacks: []string{"gpt-5-mini"}}, true},
+		{"fallbacks without decision model", MCPCodeModeDiscoveryRanker{Fallbacks: []string{"openai/gpt-5-nano"}}, true},
+		{"timeout above maximum", MCPCodeModeDiscoveryRanker{DecisionModel: "openai/gpt-5-nano", TimeoutSeconds: 31}, true},
+		{"negative timeout", MCPCodeModeDiscoveryRanker{DecisionModel: "openai/gpt-5-nano", TimeoutSeconds: -1}, true},
+	} {
+		if err := tc.ranker.Validate(); (err != nil) != tc.wantErr {
+			t.Fatalf("%s: Validate() = %v, wantErr %v", tc.name, err, tc.wantErr)
+		}
+	}
+	if got := (MCPCodeModeDiscoveryRanker{}).Timeout(); got != DefaultCodeModeDiscoveryRankerTimeout {
+		t.Fatalf("default timeout = %v", got)
 	}
 }
 
@@ -534,5 +568,27 @@ func TestMCPClientCredentialsConfigResourceFor(t *testing.T) {
 	cfg.Resource = &empty
 	if got := cfg.ResourceFor("https://mcp.example.com/mcp"); got != "" {
 		t.Fatalf("an empty resource is omitted, got %q", got)
+	}
+}
+
+// Ranker calls recorded concurrently on one context are all kept: the logging
+// plugin writes a row for each, so a lost append is a billed call with no row.
+func TestAppendMCPDiscoveryRankerCallOnContextConcurrent(t *testing.T) {
+	ctx := NewBifrostContext(context.Background(), NoDeadline)
+	const n = 64
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			AppendMCPDiscoveryRankerCallOnContext(ctx, MCPDiscoveryRankerCall{Model: fmt.Sprintf("m%d", i)})
+		})
+	}
+	wg.Wait()
+	calls := TakeMCPDiscoveryRankerCallsFromContext(ctx)
+	seen := map[string]bool{}
+	for _, call := range calls {
+		seen[call.Model] = true
+	}
+	if len(calls) != n || len(seen) != n {
+		t.Fatalf("expected %d distinct recorded calls, got %d (%d distinct)", n, len(calls), len(seen))
 	}
 }

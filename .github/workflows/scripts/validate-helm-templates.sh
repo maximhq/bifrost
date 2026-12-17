@@ -1729,6 +1729,25 @@ expect_render_failure "pgvector: refused when the external database has no host"
   --set vectorStore.pgvector.external.enabled=true --set vectorStore.pgvector.external.user=u \
   --set vectorStore.pgvector.external.database=d
 
+# Code mode discovery ranker (bifrost.server.codeModeDiscoveryRanker). decision_model may come from
+# BIFROST_CODE_MODE_DISCOVERY_RANKER_DECISION_MODEL, so a timeout set without a model must still render.
+echo ""
+echo -e "${CYAN}🧭 Validating Code Mode Discovery Ranker Rendering...${NC}"
+echo "----------------------------------------------"
+check_config "discovery ranker: timeout-only configuration renders its timeout" \
+  'r = cfg["server"]["code_mode_discovery_ranker"]
+assert r == {"timeout_seconds": 20}, "ranker: %r" % r' \
+  --set bifrost.server.codeModeDiscoveryRanker.timeoutSeconds=20
+check_config "discovery ranker: model, fallbacks and timeout render" \
+  'r = cfg["server"]["code_mode_discovery_ranker"]
+assert r == {"decision_model": "openai/gpt-5-nano", "fallbacks": ["anthropic/claude-haiku"], "timeout_seconds": 10}, "ranker: %r" % r' \
+  --set bifrost.server.codeModeDiscoveryRanker.decisionModel=openai/gpt-5-nano \
+  --set "bifrost.server.codeModeDiscoveryRanker.fallbacks={anthropic/claude-haiku}" \
+  --set bifrost.server.codeModeDiscoveryRanker.timeoutSeconds=10
+check_config "discovery ranker: an empty ranker renders no block" \
+  'assert "code_mode_discovery_ranker" not in cfg.get("server", {}), "server: %r" % cfg.get("server")' \
+  --set bifrost.server.codeModeDiscoveryRanker.decisionModel=
+
 # License-check RBAC (rbac.licenseCheck.create). These are the chart's only
 # cluster-scoped objects, so the tests pin both the switch and the exact grant.
 echo ""
