@@ -27,10 +27,16 @@ func (req *OpenAIChatRequest) ToBifrostChatRequest(ctx *schemas.BifrostContext) 
 	return &schemas.BifrostChatRequest{
 		Provider:  provider,
 		Model:     model,
-		Input:     ConvertOpenAIMessagesToBifrostMessages(req.Messages),
+		Input:     convertOpenAIMessagesToBifrostMessages(req.Messages, usesMistralChat(ctx, provider, model)),
 		Params:    &params,
 		Fallbacks: schemas.ParseFallbacks(req.Fallbacks),
 	}
+}
+
+// Vertex custom containers use their own OpenAI contract, independent of the model family.
+func usesMistralChat(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string) bool {
+	return provider == schemas.Mistral || (provider == schemas.Vertex &&
+		schemas.GetVertexEndpoint(ctx) == nil && schemas.IsMistralModelFamily(ctx, model))
 }
 
 // chatToolImagesSupported reports whether a tool's images may move into user
@@ -52,9 +58,7 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 
 	capModel := schemas.ResolveCanonicalModel(ctx, bifrostReq.Model)
 	caps := schemas.ResolveModelCaps(schemas.ResolveBaseProvider(ctx, bifrostReq.Provider), capModel)
-	vertexEndpoint := bifrostReq.Provider == schemas.Vertex && schemas.GetVertexEndpoint(ctx) != nil
-	mistral := bifrostReq.Provider == schemas.Mistral ||
-		(bifrostReq.Provider == schemas.Vertex && !vertexEndpoint && schemas.IsMistralModelFamily(ctx, bifrostReq.Model))
+	mistral := usesMistralChat(ctx, bifrostReq.Provider, bifrostReq.Model)
 
 	openaiReq := &OpenAIChatRequest{
 		Model:    bifrostReq.Model,
@@ -289,7 +293,7 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 		openaiReq.filterOpenAISpecificParameters(caps)
 		// A custom container's OpenAI contract is independent of the model name.
 		// Publisher-specific Mistral/MaaS rewrites do not apply to these endpoints.
-		if vertexEndpoint {
+		if schemas.GetVertexEndpoint(ctx) != nil {
 			return openaiReq
 		}
 
@@ -461,17 +465,14 @@ func (req *OpenAIChatRequest) applyMistralCompatibility(caps schemas.ModelCaps) 
 	}
 }
 
-// OpenAI ingress promotes the first detail's text to Reasoning when no flat
-// field was supplied. Prefer an independent flat trace, otherwise replay the
-// original text parts in order. Other providers' signatures and data stay out.
+// An explicit trace wins even when a detail has the same text. On fallback
+// from another provider, ignore its flat projection and replay only text parts.
 func mistralThinkingParts(assistant *schemas.ChatAssistantMessage) []schemas.ChatContentBlock {
 	if assistant == nil {
 		return nil
 	}
-	if trace := assistant.Reasoning; trace != nil && *trace != "" {
-		if first := firstReasoningDetailText(assistant.ReasoningDetails); first == nil || *first != *trace {
-			return []schemas.ChatContentBlock{{Type: schemas.ChatContentBlockTypeText, Text: trace}}
-		}
+	if trace := assistant.Reasoning; trace != nil && *trace != "" && !assistant.HasProjectedReasoning() {
+		return []schemas.ChatContentBlock{{Type: schemas.ChatContentBlockTypeText, Text: trace}}
 	}
 	var parts []schemas.ChatContentBlock
 	for _, d := range assistant.ReasoningDetails {

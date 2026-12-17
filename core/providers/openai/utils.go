@@ -290,6 +290,10 @@ func bareModelLower(model string) string {
 }
 
 func ConvertOpenAIMessagesToBifrostMessages(messages []OpenAIMessage) []schemas.ChatMessage {
+	return convertOpenAIMessagesToBifrostMessages(messages, false)
+}
+
+func convertOpenAIMessagesToBifrostMessages(messages []OpenAIMessage, mistral bool) []schemas.ChatMessage {
 	bifrostMessages := make([]schemas.ChatMessage, len(messages))
 	for i, message := range messages {
 		bifrostMessages[i] = schemas.ChatMessage{
@@ -299,36 +303,25 @@ func ConvertOpenAIMessagesToBifrostMessages(messages []OpenAIMessage) []schemas.
 			ChatToolMessage: message.ChatToolMessage,
 		}
 		if message.OpenAIChatAssistantMessage != nil {
-			// Callers replay assistant reasoning under any of three keys. Normalize them
-			// onto Reasoning so downstream provider logic sees replayed reasoning
-			// regardless of spelling — DeepSeek in particular gates thinking on it.
-			reasoning := message.OpenAIChatAssistantMessage.Reasoning
+			// Both flat spellings represent an explicit assistant trace.
+			reasoning := message.Reasoning
 			if reasoning == nil {
-				reasoning = message.OpenAIChatAssistantMessage.ReasoningAlias
-			}
-			if reasoning == nil {
-				reasoning = firstReasoningDetailText(message.ReasoningDetails)
+				reasoning = message.ReasoningAlias
 			}
 			bifrostMessages[i].ChatAssistantMessage = &schemas.ChatAssistantMessage{
-				Refusal:          message.OpenAIChatAssistantMessage.Refusal,
+				Refusal:          message.Refusal,
 				Reasoning:        reasoning,
-				ReasoningDetails: message.OpenAIChatAssistantMessage.ReasoningDetails,
-				Annotations:      message.OpenAIChatAssistantMessage.Annotations,
-				ToolCalls:        message.OpenAIChatAssistantMessage.ToolCalls,
+				ReasoningDetails: message.ReasoningDetails,
+				Annotations:      message.Annotations,
+				ToolCalls:        message.ToolCalls,
 			}
+			// A fallback can need the flat field (notably DeepSeek) even when
+			// Mistral is the original destination.
+			bifrostMessages[i].ProjectReasoningFromDetails(mistral)
 		}
 		bifrostMessages[i].AttachMessageCacheControl(message.CacheControl)
 	}
 	return bifrostMessages
-}
-
-func firstReasoningDetailText(details []schemas.ChatReasoningDetails) *string {
-	for _, detail := range details {
-		if detail.Text != nil {
-			return detail.Text
-		}
-	}
-	return nil
 }
 
 // ConvertBifrostMessagesToOpenAIMessages converts Bifrost chat messages to the

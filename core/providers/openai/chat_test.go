@@ -1504,6 +1504,16 @@ func TestToOpenAIChatRequest_MistralReasoningReplay(t *testing.T) {
 			want: `{"role":"assistant","content":"answer"}`,
 		},
 		{
+			name: "explicit trace matches ignored detail text",
+			in:   `{"role":"assistant","reasoning_content":"check","reasoning_details":[{"type":"reasoning.encrypted","text":"check","data":"opaque"}],"content":"answer"}`,
+			want: `{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"check"}]},{"type":"text","text":"answer"}]}`,
+		},
+		{
+			name: "explicit alias is not a projection of the first detail",
+			in:   `{"role":"assistant","reasoning":"check","reasoning_details":[{"type":"reasoning.text","text":"check"},{"type":"reasoning.text","text":"other"}],"content":"answer"}`,
+			want: `{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"check"}]},{"type":"text","text":"answer"}]}`,
+		},
+		{
 			name: "explicit reasoning wins over details",
 			in:   `{"role":"assistant","reasoning_content":"full trace","reasoning_details":[{"type":"reasoning.text","text":"partial"}],"content":"answer"}`,
 			want: `{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"full trace"}]},{"type":"text","text":"answer"}]}`,
@@ -1583,6 +1593,84 @@ func TestToOpenAIChatRequest_MistralSDKReplay(t *testing.T) {
 		require.NoError(t, err)
 		require.JSONEq(t, `{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"check"}]},{"type":"text","text":"answer"}]}`, gjson.GetBytes(wire, "messages.0").Raw)
 	})
+	t.Run("explicit reasoning and ignored detail share a pointer", func(t *testing.T) {
+		text := schemas.Ptr("check")
+		req := &schemas.BifrostChatRequest{Provider: schemas.Mistral, Model: "zai-glm-5-3", Input: []schemas.ChatMessage{{
+			Role: schemas.ChatMessageRoleAssistant,
+			ChatAssistantMessage: &schemas.ChatAssistantMessage{
+				Reasoning:        text,
+				ReasoningDetails: []schemas.ChatReasoningDetails{{Type: schemas.BifrostReasoningDetailsTypeEncrypted, Text: text}},
+			},
+		}}}
+		wire, err := providerUtils.MarshalSorted(ToOpenAIChatRequest(ctx, req))
+		require.NoError(t, err)
+		require.JSONEq(t, `[{"type":"thinking","thinking":[{"type":"text","text":"check"}]}]`, gjson.GetBytes(wire, "messages.0.content").Raw)
+	})
+}
+
+func TestMistralReplayAfterProviderChange(t *testing.T) {
+	ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	var in OpenAIChatRequest
+	require.NoError(t, schemas.Unmarshal([]byte(`{"model":"openai/gpt-4o","messages":[
+		{"role":"assistant","content":"first","reasoning_details":[{"type":"reasoning.encrypted","text":"check","data":"opaque"}]},
+		{"role":"assistant","content":"second","reasoning_content":"check","reasoning_details":[{"type":"reasoning.encrypted","text":"check","data":"opaque"}]}
+	]}`), &in))
+	primary := in.ToBifrostChatRequest(ctx)
+	// Core reuses the same history when selecting a fallback.
+	fallback := *primary
+	fallback.Provider, fallback.Model = schemas.Mistral, "zai-glm-5-3"
+	wire, err := providerUtils.MarshalSorted(ToOpenAIChatRequest(ctx, &fallback))
+	require.NoError(t, err)
+	require.JSONEq(t, `[
+		{"role":"assistant","content":"first"},
+		{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"check"}]},{"type":"text","text":"second"}]}
+	]`, gjson.GetBytes(wire, "messages").Raw)
+	// A Vertex alias can be resolved after the SDK request is decoded.
+	ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Config: &schemas.AliasConfig{
+		ModelFamily: schemas.Ptr(schemas.ModelFamilyMistral),
+	}})
+	fallback.Provider, fallback.Model = schemas.Vertex, "deployment"
+	vertex, err := providerUtils.MarshalSorted(ToOpenAIChatRequest(ctx, &fallback))
+	require.NoError(t, err)
+	require.JSONEq(t, gjson.GetBytes(wire, "messages").Raw, gjson.GetBytes(vertex, "messages").Raw)
+
+	// OpenAI keeps its normal projection even if the original target was Mistral.
+	ctx = schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	in.Model = "mistral/zai-glm-5-3"
+	reverse := in.ToBifrostChatRequest(ctx)
+	require.Equal(t, schemas.Ptr("check"), reverse.Input[0].Reasoning, "fallback checks run before wire conversion")
+	reverse.Provider, reverse.Model = primary.Provider, primary.Model
+	for _, req := range []*schemas.BifrostChatRequest{primary, reverse} {
+		for _, msg := range ToOpenAIChatRequest(ctx, req).Messages {
+			require.Equal(t, schemas.Ptr("check"), msg.Reasoning)
+		}
+	}
+}
+
+func TestMistralReplayPreservesReplacedProjection(t *testing.T) {
+	ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	for _, replace := range []string{"same text", "edited in place"} {
+		t.Run(replace, func(t *testing.T) {
+			var in OpenAIChatRequest
+			require.NoError(t, schemas.Unmarshal([]byte(`{"model":"mistral/zai-glm-5-3","messages":[
+				{"role":"assistant","reasoning_details":[{"type":"reasoning.encrypted","text":"check","data":"opaque"}]}
+			]}`), &in))
+			req := in.ToBifrostChatRequest(ctx)
+			msg := &req.Input[0]
+			require.NotNil(t, msg.Reasoning)
+			if replace == "same text" {
+				msg.Reasoning = schemas.Ptr("check")
+			} else {
+				*msg.Reasoning = "revised"
+			}
+			stored, err := schemas.MarshalSorted(msg)
+			require.NoError(t, err)
+			require.Equal(t, *msg.Reasoning, gjson.GetBytes(stored, "reasoning_content").String())
+			wire, err := providerUtils.MarshalSorted(ToOpenAIChatRequest(ctx, req))
+			require.NoError(t, err)
+			require.Equal(t, *msg.Reasoning, gjson.GetBytes(wire, "messages.0.content.0.thinking.0.text").String())
+		})
+	}
 }
 
 func TestMistralThinkingStaysOnMistralRoutes(t *testing.T) {

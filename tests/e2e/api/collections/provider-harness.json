@@ -268205,7 +268205,7 @@
     },
     {
       "name": "252. Mistral assistant reasoning replay (mistral-reasoning-replay)",
-      "description": "Mistral rejects flat assistant reasoning fields with 422 extra_forbidden. Inspect raw_request for native thinking and the original answer on Chat, the OpenAI drop-in, Responses and Anthropic Messages. Anthropic SSE checks message_stop; only the unary response echoes raw_request. Vertex Mistral shares the converter and is covered in Go (no reasoning-capable Vertex Mistral model in this profile).",
+      "description": "Mistral rejects flat assistant reasoning fields with 422 extra_forbidden. Inspect raw_request for native thinking before the answer on Chat, the OpenAI drop-in, Responses and Anthropic Messages. Unary Chat includes an explicit trace matching an encrypted detail. Anthropic SSE checks message_stop. The Vertex preview requires access to the Mistral Medium 3 publisher model.",
       "item": [
         {
           "name": "mistral/zai-glm-5-3 /v1/chat/completions assistant reasoning_content replay - mistral-reasoning-replay",
@@ -268251,7 +268251,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"mistral/zai-glm-5-3\",\"max_tokens\":512,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"Hi! What can I help you with today?\",\"reasoning_content\":\"Simple greeting. Respond briefly.\"},{\"role\":\"user\",\"content\":\"Reply with just the word ok.\"}]}"
+              "raw": "{\"model\":\"mistral/zai-glm-5-3\",\"max_tokens\":512,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"Hi! What can I help you with today?\",\"reasoning_content\":\"Simple greeting. Respond briefly.\",\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"text\":\"Simple greeting. Respond briefly.\",\"data\":\"opaque\"}]},{\"role\":\"user\",\"content\":\"Reply with just the word ok.\"}]}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/chat/completions",
@@ -268568,6 +268568,71 @@
               ]
             }
           }
+        },
+        {
+          "name": "Vertex publisher",
+          "item": [
+            {
+              "name": "[PREVIEW] vertex/mistral-medium-3 /v1/chat/completions assistant reasoning_content replay - mistral-reasoning-replay - #11397",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "var body = pm.response.text() || '';",
+                      "pm.test('replayed assistant reasoning is not rejected by Mistral', function () {",
+                      "  pm.expect(body, 'Mistral rejected a replayed reasoning field (extra_forbidden): ' + body).to.not.include('extra_forbidden');",
+                      "  pm.expect(pm.response.code, 'request failed: ' + body).to.equal(200);",
+                      "});",
+                      "pm.test('Mistral receives thinking before the answer, without flat reasoning fields', function () {",
+                      "  var raw = pm.response.json().extra_fields.raw_request;",
+                      "  var parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;",
+                      "  pm.expect(parsed, 'missing raw_request: ' + body).to.be.an('object');",
+                      "  pm.expect(parsed.model, 'unexpected Vertex publisher model: ' + body).to.equal('mistral-medium-3');",
+                      "  var assistant = (parsed.messages || []).filter(function (m) { return m.role === 'assistant'; })[0];",
+                      "  pm.expect(assistant, 'no assistant message in raw_request: ' + JSON.stringify(raw)).to.not.equal(undefined);",
+                      "  pm.expect(assistant, 'unexpected flat reasoning field: ' + JSON.stringify(assistant)).to.not.have.any.keys('reasoning_content', 'reasoning', 'reasoning_details');",
+                      "  pm.expect(assistant.content, 'assistant history: ' + JSON.stringify(assistant)).to.deep.equal([",
+                      "    { type: 'thinking', thinking: [{ type: 'text', text: 'Simple greeting. Respond briefly.' }] },",
+                      "    { type: 'text', text: 'Hi! What can I help you with today?' }",
+                      "  ]);",
+                      "  pm.expect(pm.response.json().choices, 'no choices returned: ' + body).to.be.an('array').that.is.not.empty;",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-send-back-raw-request",
+                    "value": "true"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\"model\":\"vertex/mistral-medium-3\",\"max_tokens\":512,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"Hi! What can I help you with today?\",\"reasoning_content\":\"Simple greeting. Respond briefly.\"},{\"role\":\"user\",\"content\":\"Reply with just the word ok.\"}]}"
+                },
+                "url": {
+                  "raw": "{{baseUrl}}/v1/chat/completions",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "v1",
+                    "chat",
+                    "completions"
+                  ]
+                }
+              }
+            }
+          ]
         }
       ]
     },

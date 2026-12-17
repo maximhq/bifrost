@@ -1770,6 +1770,39 @@ type ChatAssistantMessage struct {
 	Annotations      []ChatAssistantMessageAnnotation `json:"annotations,omitempty"`
 	ToolCalls        []ChatAssistantMessageToolCall   `json:"tool_calls,omitempty"`
 	Context          json.RawMessage                  `json:"context,omitempty"` // Azure On Your Data citations and intent, passed through untouched
+
+	reasoningProjection *chatReasoningProjection
+}
+
+type chatReasoningProjection struct {
+	source      *string
+	original    string
+	detailsOnly bool
+}
+
+// ProjectReasoningFromDetails exposes the first detail to consumers of the
+// flat field, including provider checks that run before request conversion.
+// detailsOnly keeps the original details-only shape when storing history.
+func (cm *ChatAssistantMessage) ProjectReasoningFromDetails(detailsOnly bool) {
+	if cm.Reasoning != nil {
+		return
+	}
+	for _, detail := range cm.ReasoningDetails {
+		if detail.Text != nil {
+			cm.Reasoning = detail.Text
+			cm.reasoningProjection = &chatReasoningProjection{
+				source: detail.Text, original: *detail.Text, detailsOnly: detailsOnly,
+			}
+			return
+		}
+	}
+}
+
+// HasProjectedReasoning is false after the caller replaces the flat field
+// (even with equal text) or edits its value in place.
+func (cm *ChatAssistantMessage) HasProjectedReasoning() bool {
+	p := cm.reasoningProjection
+	return p != nil && cm.Reasoning == p.source && *cm.Reasoning == p.original
 }
 
 // MarshalJSON emits reasoning under both spellings the ecosystem uses.
@@ -1796,6 +1829,9 @@ type ChatAssistantMessage struct {
 // MarshalJSON to stop this one swallowing role/content/name. Same reason
 // ChatMessage.UnmarshalJSON exists. Do not remove one without the other.
 func (cm ChatAssistantMessage) MarshalJSON() ([]byte, error) {
+	if cm.HasProjectedReasoning() && cm.reasoningProjection.detailsOnly {
+		cm.Reasoning = nil
+	}
 	type Alias ChatAssistantMessage
 	if wire := customToolCallsWire(cm.ToolCalls); wire != nil {
 		return Marshal(struct {
