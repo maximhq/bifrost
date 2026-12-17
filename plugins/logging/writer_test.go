@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/bytedance/sonic"
@@ -3656,6 +3657,19 @@ func TestAdmittedEntriesSettleOnce(t *testing.T) {
 			t.Fatalf("charged bytes after the panic = %d, want 0", got)
 		}
 	})
+	t.Run("rows written before a panic are settled and announced", func(t *testing.T) {
+		p := newPlugin(&panickingMCPInsertStore{LogStore: newTestStore(t)})
+		var announced atomic.Int32
+		for i := 0; i < 3; i++ {
+			p.enqueueLogEntry(makeTestLog(fmt.Sprintf("settle-before-panic-%d", i)), func(*logstore.Log) { announced.Add(1) })
+		}
+		p.enqueueMCPToolLogEntry(&logstore.MCPToolLog{ID: "settle-before-panic-mcp", Result: "r"}, nil)
+		p.safeProcessBatch(context.Background(), take(p))
+		waitFor(t, "callbacks of the rows written before the panic", func() bool { return announced.Load() == 3 })
+		if got := p.droppedRequests.Load(); got != 1 || p.chargedBytes.Load() != 0 {
+			t.Fatalf("dropped %d, charged %d; want only the MCP row lost and nothing charged", got, p.chargedBytes.Load())
+		}
+	})
 	t.Run("seal sweeps and refuses", func(t *testing.T) {
 		p := newPlugin(newTestStore(t))
 		p.enqueueLogEntry(makeTestLog("settle-late-queued"), nil)
@@ -3880,40 +3894,74 @@ func TestDrainWritesCorrectionsRequeuedDuringIt(t *testing.T) {
 	}
 }
 
-// reconcilePanicStore panics on agent reconciliation and counts the lookups
-// transcript corrections make.
-type reconcilePanicStore struct {
-	logstore.LogStore
-	lookups atomic.Int32
-}
-
-// SearchLogs counts a correction's lookup.
-func (s *reconcilePanicStore) SearchLogs(ctx context.Context, filters logstore.SearchFilters, opts logstore.PaginationOptions) (*logstore.SearchResult, error) {
-	s.lookups.Add(1)
-	return s.LogStore.SearchLogs(ctx, filters, opts)
-}
+// reconcilePanickingStore panics in agent reconciliation.
+type reconcilePanickingStore struct{ logstore.LogStore }
 
 // ReconcileAgentCorrelation panics.
-func (s *reconcilePanicStore) ReconcileAgentCorrelation(context.Context, []*logstore.AgentLog) error {
-	panic("reconcile panicked")
+func (reconcilePanickingStore) ReconcileAgentCorrelation(context.Context, []*logstore.AgentLog) error {
+	panic("reconcile failed")
 }
 
-// TestDrainSkipsRequeuedEntriesSettledByARecoveredPanic: a correction the
-// drain sent back is settled and counted once when a later store call of the
-// same chunk panics; the drain does not take it again, so it is neither
-// looked up again nor counted twice.
-func TestDrainSkipsRequeuedEntriesSettledByARecoveredPanic(t *testing.T) {
-	store := &reconcilePanicStore{LogStore: newTestStore(t)}
-	p := &LoggerPlugin{live: livestoretest.Loaded(t), ctx: context.Background(), logger: testLogger{}, store: store, writeQueue: make(chan *writeQueueEntry, 4)}
-	p.writerConfig = (&logstore.WriterConfig{MaxBatchSize: 2}).WithDefaults()
-	correction := &writeQueueEntry{realtimeInput: &realtimeInputUpdate{sessionStartedAt: time.Now().Add(-time.Minute), connectionID: "rt-drain-panic", itemID: "item-1", transcript: "words"}}
-	p.recoveredBatch = []*writeQueueEntry{correction, {agentLog: makeTestAgentLog("agent-drain-panic")}}
-	p.drainPending()
-	if got := store.lookups.Load(); got != 1 {
-		t.Fatalf("the correction was looked up %d times, want once: the panic settled it", got)
+// TestRequeuedCorrectionLeavesItsBatch: a transcript correction sent back to
+// the queue belongs to the queue, so a panic later in the same batch neither
+// settles nor counts it.
+func TestRequeuedCorrectionLeavesItsBatch(t *testing.T) {
+	plugin := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, store: reconcilePanickingStore{newTestStore(t)}, writeQueue: make(chan *writeQueueEntry, 2)}
+	correction := &writeQueueEntry{realtimeInput: &realtimeInputUpdate{sessionStartedAt: time.Now().Add(-time.Minute), connectionID: "rt-requeue", itemID: "item-1", transcript: "hello"}, charge: 100}
+	agent := &writeQueueEntry{agentLog: &logstore.AgentLog{ID: "agent-requeue", Timestamp: time.Now()}, charge: 100}
+	plugin.chargedBytes.Store(200)
+	plugin.safeProcessBatch(context.Background(), []*writeQueueEntry{correction, agent})
+	if len(plugin.writeQueue) != 1 {
+		t.Fatalf("expected the correction requeued, got %d entries", len(plugin.writeQueue))
 	}
-	if got := p.droppedRequests.Load(); got != 2 {
-		t.Fatalf("dropped_requests = %d, want 2 (the correction and the agent row, once each)", got)
+	if queued := <-plugin.writeQueue; queued != correction || queued.settled.Load() {
+		t.Fatal("the requeued correction was settled by the panic of its old batch")
+	}
+	if got := plugin.droppedRequests.Load(); got != 0 {
+		t.Fatalf("dropped %d, want 0: the agent row was written and the correction is queued", got)
+	}
+	if got := plugin.chargedBytes.Load(); got != 100 {
+		t.Fatalf("charged %d, want the correction's 100 still owned", got)
+	}
+}
+
+// blockingMCPStore blocks MCP inserts until release is closed.
+type blockingMCPStore struct {
+	logstore.LogStore
+	entered chan struct{}
+	release chan struct{}
+}
+
+// BatchCreateMCPToolLogsIfNotExists signals entered, then waits for release.
+func (s *blockingMCPStore) BatchCreateMCPToolLogsIfNotExists(ctx context.Context, entries []*logstore.MCPToolLog) error {
+	close(s.entered)
+	<-s.release
+	return s.LogStore.BatchCreateMCPToolLogsIfNotExists(ctx, entries)
+}
+
+// TestSettledRowsAreCollectableWhileTheBatchGoesOn: once a kind of a batch
+// settles, the batch no longer keeps its rows alive, so their memory can be
+// reused while a later kind is still being written.
+func TestSettledRowsAreCollectableWhileTheBatchGoesOn(t *testing.T) {
+	store := &blockingMCPStore{LogStore: newTestStore(t), entered: make(chan struct{}), release: make(chan struct{})}
+	plugin := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, store: store, writeQueue: make(chan *writeQueueEntry, 2)}
+	row := makeTestLog("collectable")
+	row.InputHistory = bigText(4 << 20)
+	ref := weak.Make(row) // nil once the row is collected, with no finalizer to wait for
+	batch := []*writeQueueEntry{{log: row}, {mcpLog: &logstore.MCPToolLog{ID: "mcp-after", Timestamp: time.Now(), CreatedAt: time.Now()}}}
+	row = nil
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		plugin.processBatch(context.Background(), batch)
+	}()
+	<-store.entered
+	runtime.GC()
+	collected := ref.Value() == nil
+	close(store.release)
+	<-done
+	if !collected {
+		t.Fatal("the written LLM row is still reachable while the batch writes its MCP rows")
 	}
 }
 

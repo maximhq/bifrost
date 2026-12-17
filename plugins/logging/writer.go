@@ -529,52 +529,95 @@ func (p *LoggerPlugin) processBatch(ctx context.Context, batch []*writeQueueEntr
 		return nil
 	}
 
-	// Collect all log entries, separating inserts from partial updates
-	logs := make([]*logstore.Log, 0, len(batch))
-	logUpdates := make([]*logstore.Log, 0, len(batch))
-	mcpLogs := make([]*logstore.MCPToolLog, 0, len(batch))
-	agentLogs := make([]*logstore.AgentLog, 0, len(batch))
-	endpointLogs := make([]*logstore.RelayLog, 0)
-	endpointLogUpdates := make([]*relayLogUpdate, 0)
+	// Callbacks of the rows written are collected as each kind settles and run
+	// in a single goroutine when processBatch returns, also when a later write
+	// panics. This avoids blocking the batch writer (synchronous was causing 1+
+	// second stalls during WebSocket broadcast) without creating a goroutine per
+	// entry (which caused goroutine explosion to 13K+).
+	var callbacks []cbPair
+	var mcpCallbacks []mcpCbPair
+	defer func() {
+		if len(callbacks) > 0 || len(mcpCallbacks) > 0 {
+			go p.runCallbacks(callbacks, mcpCallbacks)
+		}
+	}()
+
+	// Collect all log entries, separating inserts from partial updates. Each
+	// row list has a parallel list of the entries that carry its rows.
+	logs, logEntries := make([]*logstore.Log, 0, len(batch)), make([]*writeQueueEntry, 0, len(batch))
+	var logUpdates []*logstore.Log
+	var updateEntries, mcpEntries, agentEntries, endpointEntries, endpointUpdateEntries []*writeQueueEntry
+	var mcpRows []*logstore.MCPToolLog
+	var agentLogs []*logstore.AgentLog
+	var endpointLogs []*logstore.RelayLog
+	var endpointLogUpdates []*relayLogUpdate
 	for _, entry := range batch {
-		if entry.log != nil {
+		switch {
+		case entry.log != nil:
 			p.applyParsedPassthrough(entry.log)
 			omitBinaryBodies(entry.log)
-			logs = append(logs, entry.log)
-		}
-		if entry.logUpdate != nil {
+			logs, logEntries = append(logs, entry.log), append(logEntries, entry)
+		case entry.logUpdate != nil:
 			p.applyParsedPassthrough(entry.logUpdate)
 			omitBinaryBodies(entry.logUpdate)
-			logUpdates = append(logUpdates, entry.logUpdate)
-		}
-		if entry.mcpLog != nil {
-			mcpLogs = append(mcpLogs, entry.mcpLog)
-		}
-		if entry.agentLog != nil {
-			agentLogs = append(agentLogs, entry.agentLog)
-		}
-		if entry.endpointLog != nil {
-			endpointLogs = append(endpointLogs, entry.endpointLog)
-		}
-		if entry.endpointLogUpdate != nil {
-			endpointLogUpdates = append(endpointLogUpdates, entry.endpointLogUpdate)
+			logUpdates, updateEntries = append(logUpdates, entry.logUpdate), append(updateEntries, entry)
+		case entry.mcpLog != nil:
+			mcpRows, mcpEntries = append(mcpRows, entry.mcpLog), append(mcpEntries, entry)
+		case entry.agentLog != nil:
+			agentLogs, agentEntries = append(agentLogs, entry.agentLog), append(agentEntries, entry)
+		case entry.endpointLog != nil:
+			endpointLogs, endpointEntries = append(endpointLogs, entry.endpointLog), append(endpointEntries, entry)
+		case entry.endpointLogUpdate != nil:
+			endpointLogUpdates, endpointUpdateEntries = append(endpointLogUpdates, entry.endpointLogUpdate), append(endpointUpdateEntries, entry)
 		}
 	}
 
+	// held collects the entries whose rows were not written because ctx ended;
+	// they stay owned and are handed back. Every other entry of a kind is
+	// settled as soon as that kind's write ends (written, or dropped and counted
+	// where it was dropped), so a panic in a later write settles only the
+	// entries still owned.
+	held := make(map[*writeQueueEntry]struct{})
 	unwrittenLogs := writeWithRecovery(p, ctx, "log", logs, func(ctx context.Context, chunk []*logstore.Log) error {
 		return p.store.BatchCreateIfNotExists(ctx, chunk)
 	}, p.insertLogIndividually)
-	unwrittenMCP := writeWithRecovery(p, ctx, "MCP tool log", mcpLogs, func(ctx context.Context, chunk []*logstore.MCPToolLog) error {
+	for _, entry := range settleWritten(p, logEntries, logs, unwrittenLogs, held) {
+		if entry.callback != nil {
+			callbacks = append(callbacks, cbPair{cb: entry.callback, log: entry.log})
+		}
+	}
+	clear(logs)
+	forgetSettled(batch, logEntries)
+	unwrittenMCP := writeWithRecovery(p, ctx, "MCP tool log", mcpRows, func(ctx context.Context, chunk []*logstore.MCPToolLog) error {
 		return p.store.BatchCreateMCPToolLogsIfNotExists(ctx, chunk)
 	}, p.insertMCPLogIndividually)
+	for _, entry := range settleWritten(p, mcpEntries, mcpRows, unwrittenMCP, held) {
+		if entry.mcpCallback != nil {
+			mcpCallbacks = append(mcpCallbacks, mcpCbPair{cb: entry.mcpCallback, log: entry.mcpLog})
+		}
+	}
+	clear(mcpRows)
+	forgetSettled(batch, mcpEntries)
 	unwrittenAgent := writeWithRecovery(p, ctx, "Agent log", agentLogs, func(ctx context.Context, chunk []*logstore.AgentLog) error {
 		_, err := p.store.BatchCreateAgentLogsIfNotExists(ctx, chunk)
 		return err
 	}, p.insertAgentLogIndividually)
+	// Written agent rows stay owned and charged until their reconciliation
+	// below has read them; the deferred settle also runs if a later step
+	// panics, since the rows were written.
+	agentWritten := takeWritten(agentEntries, agentLogs, unwrittenAgent, held)
+	defer func() {
+		for _, entry := range agentWritten {
+			p.settle(entry)
+		}
+	}()
 	unwrittenEndpoint := writeWithRecovery(p, ctx, "relay log", endpointLogs, func(ctx context.Context, chunk []*logstore.RelayLog) error {
 		_, err := p.store.BatchCreateRelayLogsIfNotExists(ctx, chunk)
 		return err
 	}, p.insertEndpointLogIndividually)
+	settleWritten(p, endpointEntries, endpointLogs, unwrittenEndpoint, held)
+	clear(endpointLogs)
+	forgetSettled(batch, endpointEntries)
 	// Updates run after the inserts so a partial-row insert and its reconciling
 	// update landing in the same batch resolve correctly: the row exists by the
 	// time the update runs. The queue is FIFO and the insert is always enqueued
@@ -582,6 +625,13 @@ func (p *LoggerPlugin) processBatch(ctx context.Context, batch []*writeQueueEntr
 	unwrittenUpdates := writeWithRecovery(p, ctx, "log update", logUpdates, func(ctx context.Context, chunk []*logstore.Log) error {
 		return p.store.BatchUpdate(ctx, chunk)
 	}, p.updateLogIndividually)
+	for _, entry := range settleWritten(p, updateEntries, logUpdates, unwrittenUpdates, held) {
+		if entry.callback != nil {
+			callbacks = append(callbacks, cbPair{cb: entry.callback, log: entry.logUpdate})
+		}
+	}
+	clear(logUpdates)
+	forgetSettled(batch, updateEntries)
 	// Relay reconciles run after the relay inserts for the same reason. A row the processing-row
 	// flush already reaped is skipped, not retried.
 	unwrittenEndpointUpdates := writeWithRecovery(p, ctx, "relay log update", endpointLogUpdates, func(ctx context.Context, chunk []*relayLogUpdate) error {
@@ -592,65 +642,28 @@ func (p *LoggerPlugin) processBatch(ctx context.Context, batch []*writeQueueEntr
 		}
 		return nil
 	}, p.updateEndpointLogIndividually)
-	var requeued map[*writeQueueEntry]struct{} // realtime corrections sent back to the queue: still owned
-	for _, entry := range batch {
-		if entry.realtimeInput != nil {
-			if err := p.writeRealtimeInputUpdate(ctx, entry.realtimeInput); err != nil {
-				// Trace injection may enqueue the original turn after its transcript.
-				// Reuse the bounded queue and normal write retry budget, with no waiter.
-				entry.realtimeInput.attempts++
-				if errors.Is(err, logstore.ErrNotFound) && entry.realtimeInput.attempts < batchWriteAttempts {
-					if requeued == nil {
-						requeued = make(map[*writeQueueEntry]struct{})
-					}
-					requeued[entry] = struct{}{}
-					p.requeue(entry)
-					continue
+	settleWritten(p, endpointUpdateEntries, endpointLogUpdates, unwrittenEndpointUpdates, held)
+	clear(endpointLogUpdates)
+	forgetSettled(batch, endpointUpdateEntries)
+	for i, entry := range batch {
+		if entry == nil || entry.realtimeInput == nil {
+			continue
+		}
+		if err := p.writeRealtimeInputUpdate(ctx, entry.realtimeInput); err != nil {
+			// Trace injection may enqueue the original turn after its transcript.
+			// Reuse the bounded queue and normal write retry budget, with no waiter:
+			// the requeued entry keeps its charge (requeue).
+			entry.realtimeInput.attempts++
+			if errors.Is(err, logstore.ErrNotFound) && entry.realtimeInput.attempts < batchWriteAttempts {
+				if p.requeue(entry) {
+					batch[i] = nil // the queue owns it now: a panic later in this batch must not settle it
 				}
-				p.logger.Warn("failed to update realtime transcript for log %s: %v", entry.realtimeInput.connectionID, err)
-				p.countDrop()
+				continue
 			}
+			p.logger.Warn("failed to update realtime transcript for log %s: %v", entry.realtimeInput.connectionID, err)
+			p.countDrop()
 		}
-	}
-
-	// Map unwritten rows back to their queue entries. An entry carrying more
-	// than one log type is handed back whole if any part is unwritten; persisted
-	// parts are re-inserted as no-ops by conflict-safe insertion.
-	var unwritten []*writeQueueEntry
-	unwrittenCount := len(unwrittenLogs) + len(unwrittenUpdates) + len(unwrittenMCP) + len(unwrittenAgent) + len(unwrittenEndpoint) + len(unwrittenEndpointUpdates)
-	skip := make(map[*writeQueueEntry]struct{}, unwrittenCount)
-	if unwrittenCount > 0 {
-		pending := make(map[any]struct{}, unwrittenCount)
-		for _, l := range unwrittenLogs {
-			pending[l] = struct{}{}
-		}
-		for _, u := range unwrittenUpdates {
-			pending[u] = struct{}{}
-		}
-		for _, m := range unwrittenMCP {
-			pending[m] = struct{}{}
-		}
-		for _, a := range unwrittenAgent {
-			pending[a] = struct{}{}
-		}
-		for _, e := range unwrittenEndpoint {
-			pending[e] = struct{}{}
-		}
-		for _, u := range unwrittenEndpointUpdates {
-			pending[u] = struct{}{}
-		}
-		for _, entry := range batch {
-			_, logPending := pending[entry.log]
-			_, updatePending := pending[entry.logUpdate]
-			_, mcpPending := pending[entry.mcpLog]
-			_, agentPending := pending[entry.agentLog]
-			_, endpointPending := pending[entry.endpointLog]
-			_, endpointUpdatePending := pending[entry.endpointLogUpdate]
-			if (entry.log != nil && logPending) || (entry.logUpdate != nil && updatePending) || (entry.mcpLog != nil && mcpPending) || (entry.agentLog != nil && agentPending) || (entry.endpointLog != nil && endpointPending) || (entry.endpointLogUpdate != nil && endpointUpdatePending) {
-				skip[entry] = struct{}{}
-				unwritten = append(unwritten, entry)
-			}
-		}
+		p.settle(entry)
 	}
 
 	if len(agentLogs) > 0 && len(unwrittenAgent) == 0 {
@@ -659,62 +672,96 @@ func (p *LoggerPlugin) processBatch(ctx context.Context, batch []*writeQueueEntr
 		}
 	}
 
-	// Every entry that ended here (written, or dropped and counted where it was
-	// dropped) is settled; unwritten and requeued entries stay owned.
+	// Hand back the entries not written because ctx ended, in batch order;
+	// persisted parts of an entry are re-inserted as no-ops by conflict-safe
+	// insertion.
+	if len(held) == 0 {
+		return nil
+	}
+	unwritten := make([]*writeQueueEntry, 0, len(held))
 	for _, entry := range batch {
-		_, held := skip[entry]
-		_, back := requeued[entry]
-		if !held && !back {
-			p.settle(entry)
+		if _, ok := held[entry]; ok {
+			unwritten = append(unwritten, entry)
 		}
-	}
-
-	// Collect callbacks that need to fire, then run them in a single goroutine.
-	// This avoids blocking the batch writer (synchronous was causing 1+ second stalls
-	// during WebSocket broadcast) without creating a goroutine per entry (which caused
-	// goroutine explosion to 13K+).
-	type cbPair struct {
-		cb  func(*logstore.Log)
-		log *logstore.Log
-	}
-	type mcpCbPair struct {
-		cb  func(*logstore.MCPToolLog)
-		log *logstore.MCPToolLog
-	}
-	var callbacks []cbPair
-	var mcpCallbacks []mcpCbPair
-	for _, entry := range batch {
-		if _, held := skip[entry]; held {
-			continue
-		}
-		if entry.callback != nil {
-			// Insert entries carry log; update entries carry logUpdate.
-			cbLog := entry.log
-			if cbLog == nil {
-				cbLog = entry.logUpdate
-			}
-			callbacks = append(callbacks, cbPair{cb: entry.callback, log: cbLog})
-		}
-		if entry.mcpCallback != nil {
-			mcpCallbacks = append(mcpCallbacks, mcpCbPair{cb: entry.mcpCallback, log: entry.mcpLog})
-		}
-	}
-	if len(callbacks) > 0 || len(mcpCallbacks) > 0 {
-		go func(callbacks []cbPair, mcpCallbacks []mcpCbPair) {
-			defer func() {
-				if r := recover(); r != nil {
-					p.logger.Warn("log callback panicked: %v", r)
-				}
-			}()
-			for _, pair := range callbacks {
-				pair.cb(pair.log)
-			}
-			for _, pair := range mcpCallbacks {
-				pair.cb(pair.log)
-			}
-		}(callbacks, mcpCallbacks)
 	}
 	return unwritten
+}
+
+// cbPair is a log callback and the row it announces.
+type cbPair struct {
+	cb  func(*logstore.Log)
+	log *logstore.Log
+}
+
+// mcpCbPair is an MCP tool log callback and the row it announces.
+type mcpCbPair struct {
+	cb  func(*logstore.MCPToolLog)
+	log *logstore.MCPToolLog
+}
+
+// runCallbacks runs the callbacks of one batch in order, log callbacks first,
+// recovering a panicking subscriber.
+func (p *LoggerPlugin) runCallbacks(callbacks []cbPair, mcpCallbacks []mcpCbPair) {
+	defer func() {
+		if r := recover(); r != nil {
+			p.logger.Warn("log callback panicked: %v", r)
+		}
+	}()
+	for _, pair := range callbacks {
+		pair.cb(pair.log)
+	}
+	for _, pair := range mcpCallbacks {
+		pair.cb(pair.log)
+	}
+}
+
+// settleWritten ends one kind's write: entries carries rows (parallel slices),
+// and unwritten is the subset of rows not written because ctx ended. Those
+// rows' entries are added to held and stay owned; every other entry is
+// settled, and the ones this call settled are returned (for their callbacks).
+func settleWritten[T comparable](p *LoggerPlugin, entries []*writeQueueEntry, rows []T, unwritten []T, held map[*writeQueueEntry]struct{}) []*writeQueueEntry {
+	written := takeWritten(entries, rows, unwritten, held)
+	settled := written[:0]
+	for _, entry := range written {
+		if p.settle(entry) {
+			settled = append(settled, entry)
+		}
+	}
+	return settled
+}
+
+// forgetSettled drops the batch's references to its settled entries and
+// clears entries, one kind's list, so the rows of a kind that ended can be
+// collected while later kinds of the batch are still being written. The
+// caller's batch shares the backing array and loses them too.
+func forgetSettled(batch, entries []*writeQueueEntry) {
+	clear(entries)
+	for i, entry := range batch {
+		if entry != nil && entry.settled.Load() {
+			batch[i] = nil
+		}
+	}
+}
+
+// takeWritten adds the entries of the unwritten rows to held and returns the
+// other entries, the ones whose rows were written or dropped, unsettled.
+func takeWritten[T comparable](entries []*writeQueueEntry, rows []T, unwritten []T, held map[*writeQueueEntry]struct{}) []*writeQueueEntry {
+	var pending map[T]struct{}
+	if len(unwritten) > 0 {
+		pending = make(map[T]struct{}, len(unwritten))
+		for _, row := range unwritten {
+			pending[row] = struct{}{}
+		}
+	}
+	written := make([]*writeQueueEntry, 0, max(len(entries)-len(unwritten), 0))
+	for i, entry := range entries {
+		if _, ok := pending[rows[i]]; ok {
+			held[entry] = struct{}{}
+			continue
+		}
+		written = append(written, entry)
+	}
+	return written
 }
 
 // cleanupStalePendingLogs removes stale in-memory pending log state.
