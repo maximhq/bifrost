@@ -8323,7 +8323,7 @@ func TestConfirmedSubsetIsCollectableWhileItsSiblingIsWritten(t *testing.T) {
 		defer close(done)
 		drainAndWrite(p)
 	}()
-	<-store.entered
+	awaitEntered(t, store.entered, store.release, done)
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		runtime.GC()
@@ -8588,6 +8588,24 @@ func (s *relayBlockingStore) UpdateRelayLog(ctx context.Context, id string, u ma
 	return nil
 }
 
+// awaitEntered waits for a blocking store fixture to enter its held call. It
+// fails the test when the write ends without entering it, or when it has not
+// entered within ten seconds; release is closed first then, so a fixture
+// that enters later is not left blocked.
+func awaitEntered(t *testing.T, entered, release, done chan struct{}) {
+	t.Helper()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-entered:
+	case <-done:
+		t.Fatal("the write ended without entering the held store call")
+	case <-timer.C:
+		close(release)
+		t.Fatal("the held store call was not entered within 10s")
+	}
+}
+
 // awaitCollected runs GC until collected is closed, then releases the store
 // and waits for the write to end; it fails the test when the value stays
 // reachable for two seconds.
@@ -8633,7 +8651,7 @@ func TestSettledRowsAreCollectableWhileTheirSiblingIsWritten(t *testing.T) {
 			defer close(done)
 			drainAndWrite(p)
 		}()
-		<-store.entered
+		awaitEntered(t, store.entered, store.release, done)
 		awaitCollected(t, "the expired row", collected, store.release, done)
 		if got := p.writerCounters().DroppedByAge; got != 1 || p.chargedBytes.Load() != 0 {
 			t.Fatalf("dropped_by_age %d, charged %d; want 1, 0", got, p.chargedBytes.Load())
@@ -8653,7 +8671,7 @@ func TestSettledRowsAreCollectableWhileTheirSiblingIsWritten(t *testing.T) {
 			defer close(done)
 			drainAndWrite(p)
 		}()
-		<-store.entered
+		awaitEntered(t, store.entered, store.release, done)
 		awaitCollected(t, "the confirmed relay update", collected, store.release, done)
 		if p.droppedRequests.Load() != 0 || p.chargedBytes.Load() != 0 {
 			t.Fatalf("dropped %d, charged %d; want 0, 0", p.droppedRequests.Load(), p.chargedBytes.Load())
