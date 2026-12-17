@@ -3,6 +3,7 @@ package logging
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -511,5 +512,99 @@ func TestOwnedIterationsSharesOneBudget(t *testing.T) {
 	}
 	if pass.Estimation == level[0].Estimation || pointsInto(pass.Estimation.Tokenizer, body) || pass.Avatar == level[0].Avatar || pointsInto(string(pass.Avatar.Tier), body) {
 		t.Fatal("a pass's estimation and avatar must be copies")
+	}
+}
+
+// TestVideoRowKeepsOnlyBoundedPricingExtras: a video request's unknown
+// top-level fields reach its row through the real hooks only as the short
+// scalars its job's pricing dimensions record, cloned: a large or nested
+// field is not kept, the pricing dimensions are those of the request without
+// it, and the row's charge counts what it keeps.
+func TestVideoRowKeepsOnlyBoundedPricingExtras(t *testing.T) {
+	body := "medium " + strings.Repeat("p", 4<<20)
+	queued := func(t *testing.T, extra map[string]any) *writeQueueEntry {
+		t.Helper()
+		p := policyTestPlugin(t, boolPtr(false), nil, false)
+		p.writerConfig = (&logstore.WriterConfig{}).WithDefaults()
+		p.writeQueue = make(chan *writeQueueEntry, 4)
+		p.ctx = context.Background()
+		ctx := policyCtx(false, nil)
+		ctx.SetValue(schemas.BifrostContextKeyRequestID, "video-extras")
+		seconds, prompt := "8", "a cat"
+		if _, _, err := p.PreLLMHook(ctx, &schemas.BifrostRequest{RequestType: schemas.VideoGenerationRequest, VideoGenerationRequest: &schemas.BifrostVideoGenerationRequest{
+			Provider: schemas.OpenAI, Model: "sora-2", Input: &schemas.VideoGenerationInput{Prompt: prompt},
+			Params: &schemas.VideoGenerationParameters{Seconds: &seconds, Size: "1280x720", ExtraParams: extra},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		resp := &schemas.BifrostVideoGenerationResponse{ID: "vid_1", Status: schemas.VideoStatusQueued}
+		resp.ExtraFields.RequestType, resp.ExtraFields.Provider = schemas.VideoGenerationRequest, schemas.OpenAI
+		if _, _, err := p.PostLLMHook(ctx, &schemas.BifrostResponse{VideoGenerationResponse: resp}, nil); err != nil {
+			t.Fatal(err)
+		}
+		return <-p.writeQueue
+	}
+	quality := body[:6]
+	padded := queued(t, map[string]any{"quality": quality, "loop": true, "pad": body, "nested": map[string]any{"x": body}})
+	plain := queued(t, map[string]any{"quality": "medium", "loop": true})
+	params := padded.log.ParamsParsed.(*schemas.VideoGenerationParameters)
+	if len(params.ExtraParams) != 2 || params.ExtraParams["quality"] != "medium" || params.ExtraParams["loop"] != true {
+		t.Fatalf("kept %v, want only the short scalars", params.ExtraParams)
+	}
+	if pointsInto(params.ExtraParams["quality"].(string), body) {
+		t.Fatal("a kept string points into the request body")
+	}
+	got := videoDimensionsFromEntryParams(padded.log, schemas.VideoGenerationRequest)
+	want := videoDimensionsFromEntryParams(plain.log, schemas.VideoGenerationRequest)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("pricing dimensions %+v, want %+v as without the padding", got, want)
+	}
+	bare := *padded.log
+	bareParams := *params
+	bareParams.ExtraParams = nil
+	bare.ParamsParsed = &bareParams
+	without, _ := chargeWriteQueueEntry(&writeQueueEntry{log: &bare})
+	if padded.charge <= without || padded.charge > without+(1<<10) || padded.charge != plain.charge {
+		t.Fatalf("charged %d, %d without the kept fields, %d for the same fields unpadded: want the kept fields charged and nothing of the padding", padded.charge, without, plain.charge)
+	}
+}
+
+// TestVideoPricingExtrasKeepTheSameEntries: with more eligible extras than it
+// keeps, videoPricingExtras keeps the first ones in key order, so identical
+// requests store identical extras whatever the map's iteration order.
+func TestVideoPricingExtrasKeepTheSameEntries(t *testing.T) {
+	extra := map[string]any{}
+	for i := 0; i < 3*maxVideoPricingExtras; i++ {
+		extra[fmt.Sprintf("k%02d", i)] = float64(i)
+	}
+	first := videoPricingExtras(extra)
+	for i := 0; i < 20; i++ {
+		if got := videoPricingExtras(extra); !reflect.DeepEqual(got, first) {
+			t.Fatalf("kept %v, then %v", first, got)
+		}
+	}
+	if len(first) != maxVideoPricingExtras || first["k00"] == nil || first[fmt.Sprintf("k%02d", maxVideoPricingExtras-1)] == nil {
+		t.Fatalf("kept %v, want the first %d keys in order", first, maxVideoPricingExtras)
+	}
+}
+
+// BenchmarkVideoPricingExtras measures the bounded copy a video row keeps of
+// its request's unknown fields: none, sixteen kept short scalars, and a large
+// map whose values are all rejected.
+func BenchmarkVideoPricingExtras(b *testing.B) {
+	sixteen, rejected := map[string]any{}, map[string]any{}
+	for i := 0; i < maxVideoPricingExtras; i++ {
+		sixteen[fmt.Sprintf("quality_%02d", i)] = "medium"
+	}
+	for i := 0; i < 1000; i++ {
+		rejected[fmt.Sprintf("nested_%04d", i)] = map[string]any{"x": i}
+	}
+	for name, extra := range map[string]map[string]any{"empty": nil, "sixteen kept": sixteen, "1000 rejected": rejected} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = videoPricingExtras(extra)
+			}
+		})
 	}
 }
