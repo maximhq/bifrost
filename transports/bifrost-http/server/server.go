@@ -3071,12 +3071,24 @@ func (s *BifrostHTTPServer) AgentsConfig() *schemas.AgentsConfig {
 // RegisterTraceIngestRoutes starts the trace ingest service and mounts the /tracing routes. It is a
 // no-op without a logs store and a config store: there is nowhere to keep traces or tracing keys.
 func (s *BifrostHTTPServer) RegisterTraceIngestRoutes(middlewares ...schemas.BifrostHTTPMiddleware) {
-	if s.Config.LogsStore == nil || s.Config.ConfigStore == nil {
+	if !s.ensureTraceIngest() {
 		return
+	}
+	s.TraceIngestHandler.RegisterRoutes(s.Router, middlewares...)
+}
+
+// ensureTraceIngest builds the trace ingest service and its handler once. It reports false when
+// tracing cannot run: there is no logs store or no config store.
+func (s *BifrostHTTPServer) ensureTraceIngest() bool {
+	if s.Config.LogsStore == nil || s.Config.ConfigStore == nil {
+		return false
+	}
+	if s.TraceIngest != nil {
+		return true
 	}
 	if s.Config.LiveStore == nil || s.Config.LiveStore.Singletons.ClientSettings.Get() == nil {
 		logger.Error("trace ingest not started: %v", livestore.ErrNoClientSettings)
-		return
+		return false
 	}
 	ingestConfig := traceingest.Config{Live: s.Config.LiveStore}
 	if s.Config.ModelCatalog != nil {
@@ -3090,21 +3102,21 @@ func (s *BifrostHTTPServer) RegisterTraceIngestRoutes(middlewares ...schemas.Bif
 		// No route reaches the service, so its workers are stopped.
 		s.TraceIngest.Close()
 		s.TraceIngest = nil
-		return
+		return false
 	}
 	s.TraceIngestHandler = h
-	h.RegisterRoutes(s.Router, middlewares...)
+	return true
 }
 
-// closeTraceIngest stops the trace ingest service when one runs, after the batches it queued are
-// written, and drops it. Every path that abandons a started server calls it, so the committer and
-// rollup workers do not outlive a boot or serve that failed.
-func (s *BifrostHTTPServer) closeTraceIngest() {
-	if s.TraceIngest == nil {
-		return
+// stopTraceIngest stops the trace ingest service, after the batches it queued are written, and
+// drops it with its handler. Every path that abandons a started server calls it, so the committer
+// and rollup workers do not outlive a boot or serve that failed. It is safe to call with no service.
+func (s *BifrostHTTPServer) stopTraceIngest() {
+	if s.TraceIngest != nil {
+		s.TraceIngest.Close()
+		s.TraceIngest = nil
 	}
-	s.TraceIngest.Close()
-	s.TraceIngest = nil
+	s.TraceIngestHandler = nil
 }
 
 // RegisterAgentGatewayRoutes builds the Agent Gateway handler over managers, which reach the agent
@@ -3534,6 +3546,12 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 			if loggingHandler != nil {
 				h.RegisterLogRoutes(s.Router, middlewares...)
 			}
+		}
+	}
+	if s.ensureTraceIngest() {
+		// The Tracing dashboard API: trace list and detail, overview, projects and tracing keys.
+		if h, ok := CreateHandler(handlers.NewTracesHandler(s.Config.LogsStore, s.Config.ConfigStore, s.TraceIngestHandler, logger)); ok {
+			h.RegisterRoutes(s.Router, middlewares...)
 		}
 	}
 	// Going ahead with API handlers
@@ -4215,6 +4233,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 			s.TempTokenSweepWorker = nil
 		}
 		s.stopOAuth2Background()
+		s.stopTraceIngest()
 		return fmt.Errorf("failed to initialize routes: %v", err)
 	}
 	s.setSettlementTracer()
@@ -4250,7 +4269,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 		err = s.RegisterAgentGatewayRoutes(s, apiChain, inferenceMiddlewares)
 	}
 	if err != nil {
-		s.closeTraceIngest()
+		s.stopTraceIngest()
 		s.CloseAgentGateway()
 		if s.WSTicketStore != nil {
 			s.WSTicketStore.Stop()
@@ -4261,6 +4280,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 			s.TempTokenSweepWorker = nil
 		}
 		s.stopOAuth2Background()
+		s.stopTraceIngest()
 		return fmt.Errorf("failed to initialize inference routes: %v", err)
 	}
 	// Registered before ConnectConfiguredMCPClients so even the very first
@@ -4283,7 +4303,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	// Register UI handler
 	s.RegisterUIRoutes()
 	if err := lib.CheckBasePathCollision(s.BasePath, s.Router.List(), s.UIContent); err != nil {
-		s.closeTraceIngest()
+		s.stopTraceIngest()
 		return err
 	}
 
@@ -4416,7 +4436,7 @@ func (s *BifrostHTTPServer) Start() error {
 	serverAddr := net.JoinHostPort(s.Host, s.Port)
 	ln, err := net.Listen("tcp", serverAddr)
 	if err != nil {
-		s.closeTraceIngest()
+		s.stopTraceIngest()
 		return fmt.Errorf("failed to create listener on %s: %v", serverAddr, err)
 	}
 	go func() {
@@ -4578,7 +4598,7 @@ func (s *BifrostHTTPServer) cleanupAfterServeError() {
 	if s.skillsServingHandler != nil {
 		s.skillsServingHandler.Close()
 	}
-	s.closeTraceIngest()
+	s.stopTraceIngest()
 	s.stopClientGateways()
 }
 

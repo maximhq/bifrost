@@ -380275,6 +380275,516 @@
       ]
     },
     {
+      "name": "457. Tracing dashboard API: project management and dashboard reads (tracing)",
+      "description": "The Tracing dashboard API (/api/traces) had no harness case. These cases need no provider spend and no ingest key: the project workflow (create, a taken name answers 409, list, rename, delete, a second delete answers 404) and the dashboard reads on an empty project (traces, spans, sessions, stats, filterdata, a zero-filled histogram on its bucket boundaries, the 400 answers for a bad bucket size or status, and an unknown trace answering 404). The tracing key routes are not covered here.",
+      "item": [
+        {
+          "name": "openai tracing: POST /api/traces/projects creates a project",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set('tracingHarnessRunId', pm.variables.replaceIn('{{$guid}}'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var created = null; try { created = pm.response.json().project; } catch (e) { created = null; }",
+                  "if (created && typeof created.id === 'string' && created.id) { pm.collectionVariables.set('tracingHarnessProjectId', created.id); }",
+                  "pm.test('tracing: a project is created', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(created && created.id, 'project.id: ' + pm.response.text()).to.be.a('string').that.is.not.empty;",
+                  "  pm.expect(created.name, 'project.name: ' + pm.response.text()).to.equal('harness tracing project ' + pm.collectionVariables.get('tracingHarnessRunId'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/traces/projects",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"name\":\"harness tracing project {{tracingHarnessRunId}}\",\"description\":\"created by the provider harness\"}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-409] openai tracing: POST /api/traces/projects with a taken name is refused",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: a project name is unique', function () {",
+                  "  pm.expect(pm.response.code, 'expected 409: ' + pm.response.text()).to.equal(409);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/traces/projects",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"name\":\"harness tracing project {{tracingHarnessRunId}}\"}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] openai tracing: POST /api/traces/projects without a name is refused",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: a project needs a name', function () {",
+                  "  pm.expect(pm.response.code, 'expected 400: ' + pm.response.text()).to.equal(400);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/traces/projects",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"name\":\"  \"}"
+            }
+          }
+        },
+        {
+          "name": "openai tracing: GET /api/traces/projects lists the project",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: the project list holds the new project', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.projects, 'projects: ' + pm.response.text()).to.be.an('array');",
+                  "  var id = pm.collectionVariables.get('tracingHarnessProjectId');",
+                  "  var found = body.projects.filter(function (p) { return p.id === id; });",
+                  "  pm.expect(found.length, 'the created project is listed: ' + pm.response.text()).to.equal(1);",
+                  "  pm.expect(found[0].name).to.equal('harness tracing project ' + pm.collectionVariables.get('tracingHarnessRunId'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/traces/projects"
+          }
+        },
+        {
+          "name": "openai tracing: PUT /api/traces/projects/{id} renames the project",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: a project is renamed', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var project = pm.response.json().project;",
+                  "  pm.expect(project.id, 'project.id: ' + pm.response.text()).to.equal(pm.collectionVariables.get('tracingHarnessProjectId'));",
+                  "  pm.expect(project.name, 'project.name: ' + pm.response.text()).to.equal('harness tracing renamed ' + pm.collectionVariables.get('tracingHarnessRunId'));",
+                  "  pm.expect(project.retention_days, 'retention_days: ' + pm.response.text()).to.equal(30);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/traces/projects/{{tracingHarnessProjectId}}",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"name\":\"harness tracing renamed {{tracingHarnessRunId}}\",\"retention_days\":30}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-404] openai tracing: PUT /api/traces/projects/{id} on an unknown project answers 404",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: an unknown project is not found', function () {",
+                  "  pm.expect(pm.response.code, 'expected 404: ' + pm.response.text()).to.equal(404);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/traces/projects/harness-no-such-project",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"name\":\"harness tracing missing\"}"
+            }
+          }
+        },
+        {
+          "name": "openai tracing: GET /api/traces on an empty project answers its page fields",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: the trace list is an empty page', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.traces || [], 'traces: ' + pm.response.text()).to.be.an('array').that.is.empty;",
+                  "  pm.expect(body.pagination, 'pagination: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(body.pagination.limit, 'limit: ' + pm.response.text()).to.equal(10);",
+                  "  pm.expect(body.pagination.offset, 'offset: ' + pm.response.text()).to.equal(0);",
+                  "  pm.expect(body.pagination.total_count, 'total_count: ' + pm.response.text()).to.equal(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/traces?project_ids={{tracingHarnessProjectId}}&limit=10"
+          }
+        },
+        {
+          "name": "openai tracing: GET /api/traces/spans on an empty project answers its page fields",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: the span list is an empty page', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.spans || [], 'spans: ' + pm.response.text()).to.be.an('array').that.is.empty;",
+                  "  pm.expect(body.pagination.limit, 'limit: ' + pm.response.text()).to.equal(50);",
+                  "  pm.expect(body.pagination.total_count, 'total_count: ' + pm.response.text()).to.equal(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/traces/spans?project_ids={{tracingHarnessProjectId}}"
+          }
+        },
+        {
+          "name": "openai tracing: GET /api/traces/sessions on an empty project answers its page fields",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: the session list is an empty page', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.sessions || [], 'sessions: ' + pm.response.text()).to.be.an('array').that.is.empty;",
+                  "  pm.expect(body.pagination.total_count, 'total_count: ' + pm.response.text()).to.equal(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/traces/sessions?project_ids={{tracingHarnessProjectId}}"
+          }
+        },
+        {
+          "name": "openai tracing: GET /api/traces/stats on an empty project answers zero totals",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: the overview of an empty project is zero', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.stats, 'stats: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(body.stats.trace_count, 'trace_count: ' + pm.response.text()).to.equal(0);",
+                  "  pm.expect(body.stats.span_count, 'span_count: ' + pm.response.text()).to.equal(0);",
+                  "  pm.expect(body.stats.total_cost, 'total_cost: ' + pm.response.text()).to.equal(0);",
+                  "  pm.expect(body, 'by_project: ' + pm.response.text()).to.have.property('by_project');",
+                  "  pm.expect(body, 'by_source: ' + pm.response.text()).to.have.property('by_source');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/traces/stats?project_ids={{tracingHarnessProjectId}}"
+          }
+        },
+        {
+          "name": "openai tracing: GET /api/traces/histogram fills every bucket of a bounded range",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: a bounded histogram is zero-filled on the bucket boundaries', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.bucket_size_seconds, 'bucket_size_seconds: ' + pm.response.text()).to.equal(3600);",
+                  "  pm.expect(body.buckets, 'buckets: ' + pm.response.text()).to.be.an('array').with.lengthOf(3);",
+                  "  var stamps = body.buckets.map(function (b) { return b.timestamp; });",
+                  "  pm.expect(stamps, 'bucket timestamps: ' + pm.response.text()).to.deep.equal(['2024-01-01T00:00:00Z', '2024-01-01T01:00:00Z', '2024-01-01T02:00:00Z']);",
+                  "  body.buckets.forEach(function (b) { pm.expect(b.count, 'count: ' + pm.response.text()).to.equal(0); pm.expect(b.errors).to.equal(0); });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/traces/histogram?project_ids={{tracingHarnessProjectId}}&start_time=2024-01-01T00:00:00Z&end_time=2024-01-01T02:59:59Z&bucket_size_seconds=3600"
+          }
+        },
+        {
+          "name": "[EXPECT-400] openai tracing: GET /api/traces/histogram with a zero bucket size is refused",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: the bucket size must be positive', function () {",
+                  "  pm.expect(pm.response.code, 'expected 400: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'the reason names the field').to.include('bucket_size_seconds');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/traces/histogram?bucket_size_seconds=0"
+          }
+        },
+        {
+          "name": "[EXPECT-400] openai tracing: GET /api/traces/histogram with a bucket too small for the range is refused",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: a range split into too many buckets is refused', function () {",
+                  "  pm.expect(pm.response.code, 'expected 400: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'the reason names the field').to.include('bucket_size_seconds');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/traces/histogram?start_time=2024-01-01T00:00:00Z&end_time=2025-01-01T00:00:00Z&bucket_size_seconds=1"
+          }
+        },
+        {
+          "name": "[EXPECT-400] openai tracing: GET /api/traces with an unknown status is refused",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: the status filter is checked', function () {",
+                  "  pm.expect(pm.response.code, 'expected 400: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'the reason names the filter').to.include('invalid status');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/traces?status=bogus"
+          }
+        },
+        {
+          "name": "openai tracing: GET /api/traces/filterdata answers the filter bar values",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: the filter data has every list', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body, 'filter data: ' + pm.response.text()).to.include.all.keys('sources', 'environments', 'models', 'kinds');",
+                  "  ['sources', 'environments', 'models', 'kinds'].forEach(function (k) { pm.expect(body[k] || [], k + ': ' + pm.response.text()).to.be.an('array').that.is.empty; });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/traces/filterdata?project_ids={{tracingHarnessProjectId}}"
+          }
+        },
+        {
+          "name": "[EXPECT-404] openai tracing: GET /api/traces/trace/{project}/{trace} on an unknown trace answers 404",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: an unknown trace is not found', function () {",
+                  "  pm.expect(pm.response.code, 'expected 404: ' + pm.response.text()).to.equal(404);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/traces/trace/{{tracingHarnessProjectId}}/harness-no-such-trace"
+          }
+        },
+        {
+          "name": "openai tracing: DELETE /api/traces/projects/{id} removes the project",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: a project is deleted', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.json().deleted, 'deleted: ' + pm.response.text()).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/traces/projects/{{tracingHarnessProjectId}}"
+          }
+        },
+        {
+          "name": "[EXPECT-404] openai tracing: a second DELETE of the same project answers 404",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: a deleted project is gone', function () {",
+                  "  pm.expect(pm.response.code, 'expected 404: ' + pm.response.text()).to.equal(404);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/traces/projects/{{tracingHarnessProjectId}}"
+          }
+        }
+      ]
+    },
+    {
       "name": "455. Datasets CSV import and export, and rows from logs and sessions (evals datasets curation) [SERIAL]",
       "description": "The dataset CSV import and export routes and the two curation routes (rows from logs, rows from sessions) had no harness case. A dataset with an input and an expected_output column is created; a two-line CSV is imported and the dataset is exported as CSV with the imported cell in it. One gpt-4o-mini request is sent under a fresh session and waited for in the log listing; its log is then added as a row, its session is added as a row, and an unknown session is skipped with its reason. The draft then holds three rows. The seeded log and the dataset are deleted at the end.",
       "item": [

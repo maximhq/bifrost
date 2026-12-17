@@ -4633,14 +4633,14 @@ func TestAFailedBuildKeepsThePreviousRuntime(t *testing.T) {
 	}
 }
 
-// TestCloseTraceIngestStopsTheServiceOnEveryFailurePath pins that a failed boot or serve stops the
+// TestStopTraceIngestStopsTheServiceOnEveryFailurePath pins that a failed boot or serve stops the
 // trace ingest workers: the helper every failure path calls closes the service and drops it, and a
 // second call is harmless.
-func TestCloseTraceIngestStopsTheServiceOnEveryFailurePath(t *testing.T) {
+func TestStopTraceIngestStopsTheServiceOnEveryFailurePath(t *testing.T) {
 	cases := map[string]func(*BifrostHTTPServer){
 		"failed serve": func(s *BifrostHTTPServer) { s.cleanupAfterServeError() },
-		"failed boot":  func(s *BifrostHTTPServer) { s.closeTraceIngest() },
-		"closed twice": func(s *BifrostHTTPServer) { s.closeTraceIngest(); s.closeTraceIngest() },
+		"failed boot":  func(s *BifrostHTTPServer) { s.stopTraceIngest() },
+		"closed twice": func(s *BifrostHTTPServer) { s.stopTraceIngest(); s.stopTraceIngest() },
 	}
 	for name, fail := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -4653,4 +4653,14 @@ func TestCloseTraceIngestStopsTheServiceOnEveryFailurePath(t *testing.T) {
 			assert.ErrorIs(t, err, traceingest.ErrClosed, "the workers are stopped")
 		})
 	}
+}
+
+// A boot that fails after the trace ingest routes were built stops the service, and a second stop
+// has nothing left to do.
+func TestStopTraceIngestStopsTheServiceAndDropsIt(t *testing.T) {
+	s := &BifrostHTTPServer{TraceIngest: traceingest.NewService(nil, nil, traceingest.Config{}, noopTestLogger{}), TraceIngestHandler: &handlers.TraceIngestHandler{}}
+	s.stopTraceIngest()
+	assert.Nil(t, s.TraceIngest)
+	assert.Nil(t, s.TraceIngestHandler)
+	assert.NotPanics(t, s.stopTraceIngest)
 }

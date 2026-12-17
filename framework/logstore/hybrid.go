@@ -4614,6 +4614,49 @@ func (h *HybridLogStore) completionLeftNoReference(ctx context.Context, id, key 
 	return readErr == nil && row.ObjectKey != key
 }
 
+// DeleteProjectTraceUploads removes a project's upload rows, then its upload objects. The rows go
+// first, so an upload still in flight is refused when it completes and removes its own object,
+// and the listing below holds every object that can outlive the rows. A failed object delete
+// leaves objects a retry finds by prefix, which HasProjectTraceUploads reports.
+func (h *HybridLogStore) DeleteProjectTraceUploads(ctx context.Context, projectID string) error {
+	if err := h.TraceStore.DeleteProjectTraceUploads(ctx, projectID); err != nil {
+		return err
+	}
+	listed, err := h.objects.ListByPrefix(ctx, h.projectUploadPrefix(projectID))
+	if err != nil {
+		return fmt.Errorf("objectstore: failed to list the trace uploads of project %s: %w", projectID, err)
+	}
+	if len(listed) == 0 {
+		return nil
+	}
+	keys := make([]string, len(listed))
+	for i, object := range listed {
+		keys[i] = object.Key
+	}
+	if err := h.objects.DeleteBatch(ctx, keys); err != nil {
+		return fmt.Errorf("objectstore: failed to delete the trace uploads of project %s: %w", projectID, err)
+	}
+	return nil
+}
+
+// HasProjectTraceUploads reports whether a project still has an upload row or an upload object.
+func (h *HybridLogStore) HasProjectTraceUploads(ctx context.Context, projectID string) (bool, error) {
+	has, err := h.TraceStore.HasProjectTraceUploads(ctx, projectID)
+	if err != nil || has {
+		return has, err
+	}
+	listed, err := h.objects.ListByPrefix(ctx, h.projectUploadPrefix(projectID))
+	if err != nil {
+		return false, fmt.Errorf("objectstore: failed to list the trace uploads of project %s: %w", projectID, err)
+	}
+	return len(listed) > 0, nil
+}
+
+// projectUploadPrefix is the object key prefix of a project's trace uploads.
+func (h *HybridLogStore) projectUploadPrefix(projectID string) string {
+	return h.prefix + "/trace-uploads/" + projectID + "/"
+}
+
 // ReadTraceUploadBytes loads an upload and its bytes, from the object store when they live there.
 func (h *HybridLogStore) ReadTraceUploadBytes(ctx context.Context, id string) (*TraceUpload, []byte, error) {
 	upload, data, err := h.inner.ReadTraceUploadBytes(ctx, id)
