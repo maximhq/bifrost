@@ -3718,7 +3718,7 @@ func (h *GovernanceHandler) updateTeam(ctx *fasthttp.RequestCtx) {
 	// keys, and one that is invisible in the profile's editor. Every other field here, and every edit
 	// to a team that holds no profile, is untouched.
 	if teamUpdateSetsOwnLimits(&req) {
-		governedBy, err := governance.LegacyLimitsGovernedBy(ctx, governance.LegacyLimitHolderTeam, teamID)
+		governedBy, err := governance.LegacyLimitsGovernedBy(ctx, nil, governance.LegacyLimitHolderTeam, teamID)
 		if err != nil {
 			// Fail closed: without knowing whether something else governs this team, accepting a budget
 			// could put a second cap on its keys.
@@ -4142,7 +4142,7 @@ func (h *GovernanceHandler) updateCustomer(ctx *fasthttp.RequestCtx) {
 	// that is invisible in the profile's editor. Editing a customer that holds no profile is
 	// untouched, and so is every field here but these two.
 	if customerUpdateSetsOwnLimits(&req) {
-		governedBy, err := governance.LegacyLimitsGovernedBy(ctx, governance.LegacyLimitHolderCustomer, customerID)
+		governedBy, err := governance.LegacyLimitsGovernedBy(ctx, nil, governance.LegacyLimitHolderCustomer, customerID)
 		if err != nil {
 			// Fail closed: without knowing whether something else governs this customer, accepting a
 			// budget could put a second cap on its keys.

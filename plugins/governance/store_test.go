@@ -17,6 +17,7 @@ import (
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestLocalGovernanceStore_GetGovernanceUsageDataExcludesUnrelatedState(t *testing.T) {
@@ -2121,7 +2122,7 @@ func TestModelConfigScopesForIgnoresExtraScopedIDsResolvers(t *testing.T) {
 // With no guard registered - every OSS build - nothing is governed and nothing is refused, whatever
 // is asked about.
 func TestLegacyLimitsGovernedByAnswersNothingWhenUnregistered(t *testing.T) {
-	governedBy, err := LegacyLimitsGovernedBy(context.Background(), LegacyLimitHolderTeam, "team-1")
+	governedBy, err := LegacyLimitsGovernedBy(context.Background(), nil, LegacyLimitHolderTeam, "team-1")
 	require.NoError(t, err)
 	assert.Empty(t, governedBy)
 }
@@ -2132,7 +2133,7 @@ func TestLegacyLimitsGovernedByUsesTheRegisteredGuard(t *testing.T) {
 	t.Cleanup(func() { RegisterLegacyLimitGuard(nil) })
 
 	var askedKind, askedID string
-	RegisterLegacyLimitGuard(func(_ context.Context, holderKind, holderID string) (string, error) {
+	RegisterLegacyLimitGuard(func(_ context.Context, _ *gorm.DB, holderKind, holderID string) (string, error) {
 		askedKind, askedID = holderKind, holderID
 		if holderID == "customer-governed" {
 			return "platform-access", nil
@@ -2143,25 +2144,61 @@ func TestLegacyLimitsGovernedByUsesTheRegisteredGuard(t *testing.T) {
 		return "", nil
 	})
 
-	governedBy, err := LegacyLimitsGovernedBy(context.Background(), LegacyLimitHolderCustomer, "customer-governed")
+	governedBy, err := LegacyLimitsGovernedBy(context.Background(), nil, LegacyLimitHolderCustomer, "customer-governed")
 	require.NoError(t, err)
 	assert.Equal(t, "platform-access", governedBy)
 	assert.Equal(t, LegacyLimitHolderCustomer, askedKind)
 	assert.Equal(t, "customer-governed", askedID)
 
-	governedBy, err = LegacyLimitsGovernedBy(context.Background(), LegacyLimitHolderTeam, "team-free")
+	governedBy, err = LegacyLimitsGovernedBy(context.Background(), nil, LegacyLimitHolderTeam, "team-free")
 	require.NoError(t, err)
 	assert.Empty(t, governedBy, "an entity nothing governs keeps its own budgets")
 
-	_, err = LegacyLimitsGovernedBy(context.Background(), LegacyLimitHolderCustomer, "customer-unknowable")
+	_, err = LegacyLimitsGovernedBy(context.Background(), nil, LegacyLimitHolderCustomer, "customer-unknowable")
 	require.Error(t, err, "an unanswerable question is an error, not a silent yes")
 
 	// An empty id is nobody: the guard is not asked, so a caller with no owner in hand writes as usual.
 	askedID = ""
-	governedBy, err = LegacyLimitsGovernedBy(context.Background(), LegacyLimitHolderTeam, "")
+	governedBy, err = LegacyLimitsGovernedBy(context.Background(), nil, LegacyLimitHolderTeam, "")
 	require.NoError(t, err)
 	assert.Empty(t, governedBy)
 	assert.Empty(t, askedID, "the guard must not be asked about an entity with no id")
+}
+
+// With a transaction the guard reads through it, so it sees rows the caller wrote, and a guard whose
+// query fails on Postgres returns its error without aborting the caller's transaction.
+func TestLegacyLimitsGovernedByRunsTheGuardInsideTheCallersTransaction(t *testing.T) {
+	db := openDumpGuardPostgres(t)
+	t.Cleanup(func() { RegisterLegacyLimitGuard(nil) })
+	ctx := context.Background()
+	tx := db.Begin()
+	require.NoError(t, tx.Error)
+	defer tx.Rollback()
+	require.NoError(t, tx.Create(buildRateLimitWithUsage("rl-in-tx", 1_000, 0, 10, 0)).Error)
+
+	RegisterLegacyLimitGuard(func(ctx context.Context, tx *gorm.DB, _, holderID string) (string, error) {
+		if holderID == "broken" {
+			return "", tx.WithContext(ctx).Exec("SELECT * FROM no_such_table").Error
+		}
+		var n int64
+		if err := tx.WithContext(ctx).Table("governance_rate_limits").Where("id = ?", "rl-in-tx").Count(&n).Error; err != nil {
+			return "", err
+		}
+		if n == 1 {
+			return "profile-sees-tx", nil
+		}
+		return "", nil
+	})
+
+	governedBy, err := LegacyLimitsGovernedBy(ctx, tx, LegacyLimitHolderTeam, "team-1")
+	require.NoError(t, err)
+	assert.Equal(t, "profile-sees-tx", governedBy, "the guard did not read through the caller's transaction")
+
+	_, err = LegacyLimitsGovernedBy(ctx, tx, LegacyLimitHolderTeam, "broken")
+	require.Error(t, err)
+	var n int64
+	require.NoError(t, tx.Table("governance_rate_limits").Count(&n).Error, "the failed guard aborted the caller's transaction")
+	assert.Equal(t, int64(1), n)
 }
 
 // modelKeyStore builds a store over the given model configs with the offline pricing catalog, so

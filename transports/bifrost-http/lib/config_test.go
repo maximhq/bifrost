@@ -369,6 +369,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -389,6 +390,7 @@ import (
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 	"github.com/maximhq/bifrost/framework/oauth2"
 	"github.com/maximhq/bifrost/framework/objectstore"
+	"github.com/maximhq/bifrost/framework/postgresconn"
 	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/maximhq/bifrost/plugins/governance"
 	otelPlugin "github.com/maximhq/bifrost/plugins/otel"
@@ -397,6 +399,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 	"sync/atomic"
 )
 
@@ -1111,7 +1114,7 @@ func (m *MockConfigStore) DeleteMCPClientConfig(ctx context.Context, id string) 
 }
 
 // Governance config
-func (m *MockConfigStore) GetGovernanceConfig(ctx context.Context) (*configstore.GovernanceConfig, error) {
+func (m *MockConfigStore) GetGovernanceConfig(ctx context.Context, tx ...*gorm.DB) (*configstore.GovernanceConfig, error) {
 	return m.governanceConfig, nil
 }
 
@@ -1448,7 +1451,7 @@ func (m *MockConfigStore) GetVirtualKeyMCPConfigsByMCPClientStringIDs(ctx contex
 }
 
 // Virtual key provider config
-func (m *MockConfigStore) GetVirtualKeyProviderConfigs(ctx context.Context, virtualKeyID string) ([]tables.TableVirtualKeyProviderConfig, error) {
+func (m *MockConfigStore) GetVirtualKeyProviderConfigs(ctx context.Context, virtualKeyID string, tx ...*gorm.DB) ([]tables.TableVirtualKeyProviderConfig, error) {
 	return nil, nil
 }
 
@@ -1469,7 +1472,7 @@ func (m *MockConfigStore) DeleteVirtualKeyProviderConfig(ctx context.Context, id
 }
 
 // Virtual key MCP config
-func (m *MockConfigStore) GetVirtualKeyMCPConfigs(ctx context.Context, virtualKeyID string) ([]tables.TableVirtualKeyMCPConfig, error) {
+func (m *MockConfigStore) GetVirtualKeyMCPConfigs(ctx context.Context, virtualKeyID string, tx ...*gorm.DB) ([]tables.TableVirtualKeyMCPConfig, error) {
 	return nil, nil
 }
 
@@ -3383,23 +3386,65 @@ func makeMCPClientConfig(id, name string) schemas.MCPClientConfig {
 // SQLite Integration Test Helpers
 // =============================================================================
 
-// testLogger is a minimal logger implementation for testing
-type testLogger struct{}
+// testLogger is a minimal logger for tests. It records Fatal, Error and Warn so a test can see a
+// startup crash or a missing warning instead of a silent no-op.
+type testLogger struct {
+	mu       sync.Mutex
+	fatals   []string
+	errors   []string
+	warnings []string
+}
 
-func (l *testLogger) Debug(msg string, args ...any)                     {}
-func (l *testLogger) Info(msg string, args ...any)                      {}
-func (l *testLogger) Warn(msg string, args ...any)                      {}
-func (l *testLogger) Error(msg string, args ...any)                     {}
-func (l *testLogger) Fatal(msg string, args ...any)                     {}
+func (l *testLogger) Debug(msg string, args ...any) {}
+func (l *testLogger) Info(msg string, args ...any)  {}
+
+// Warn records the formatted message.
+func (l *testLogger) Warn(msg string, args ...any) { l.record(&l.warnings, msg, args...) }
+
+// Error records the formatted message.
+func (l *testLogger) Error(msg string, args ...any) { l.record(&l.errors, msg, args...) }
+
+// Fatal records the formatted message instead of exiting.
+func (l *testLogger) Fatal(msg string, args ...any)                     { l.record(&l.fatals, msg, args...) }
 func (l *testLogger) SetLevel(level schemas.LogLevel)                   {}
 func (l *testLogger) SetOutputType(outputType schemas.LoggerOutputType) {}
 func (l *testLogger) LogHTTPRequest(level schemas.LogLevel, msg string) schemas.LogEventBuilder {
 	return schemas.NoopLogEvent
 }
 
-// initTestLogger initializes the global logger for SQLite integration tests
-func initTestLogger() {
-	SetLogger(&testLogger{})
+// record appends one formatted message under the lock; the sync logs from goroutines in some paths.
+func (l *testLogger) record(into *[]string, msg string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	*into = append(*into, fmt.Sprintf(msg, args...))
+}
+
+// Fatals returns the Fatal messages logged so far.
+func (l *testLogger) Fatals() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.fatals)
+}
+
+// Warnings returns the Warn messages logged so far.
+func (l *testLogger) Warnings() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.warnings)
+}
+
+// Errors returns the Error messages logged so far.
+func (l *testLogger) Errors() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.errors)
+}
+
+// initTestLogger installs a fresh recording logger for SQLite integration tests and returns it.
+func initTestLogger() *testLogger {
+	l := &testLogger{}
+	SetLogger(l)
+	return l
 }
 
 // createTestSQLiteConfigStore creates a real SQLite-backed config store for integration tests.
@@ -14333,7 +14378,7 @@ func TestSQLite_Customer_GovernedByProfileKeepsItsStoredBudgets(t *testing.T) {
 	config1.Close(ctx)
 
 	// From here on an access profile governs the customer, the way the enterprise build reports it.
-	governance.RegisterLegacyLimitGuard(func(_ context.Context, holderKind, holderID string) (string, error) {
+	governance.RegisterLegacyLimitGuard(func(_ context.Context, _ *gorm.DB, holderKind, holderID string) (string, error) {
 		if holderKind == governance.LegacyLimitHolderCustomer && holderID == "customer-1" {
 			return "Finance Cap", nil
 		}
@@ -14387,7 +14432,7 @@ func TestSQLite_Customer_GovernedByProfileKeepsItsStoredRateLimit(t *testing.T) 
 	require.NoError(t, err)
 	config1.Close(ctx)
 
-	governance.RegisterLegacyLimitGuard(func(_ context.Context, holderKind, holderID string) (string, error) {
+	governance.RegisterLegacyLimitGuard(func(_ context.Context, _ *gorm.DB, holderKind, holderID string) (string, error) {
 		if holderKind == governance.LegacyLimitHolderCustomer && holderID == "customer-1" {
 			return "Finance Cap", nil
 		}
@@ -14412,7 +14457,7 @@ func TestSQLite_Customer_GovernedByProfileKeepsItsStoredRateLimit(t *testing.T) 
 
 // migratedTeamGuard answers the way the enterprise build does once team-1 has been migrated onto an
 // access profile, and nothing else is governed.
-func migratedTeamGuard(_ context.Context, holderKind, holderID string) (string, error) {
+func migratedTeamGuard(_ context.Context, _ *gorm.DB, holderKind, holderID string) (string, error) {
 	if holderKind == governance.LegacyLimitHolderTeam && holderID == "team-1" {
 		return "Engineering Baseline", nil
 	}
@@ -15181,7 +15226,7 @@ func TestSQLite_VirtualKey_OwnerGuardFails_EditedEntryLeftAsStored(t *testing.T)
 	edited.Governance.VirtualKeys[0].Description = "edited"
 	edited.Governance.Budgets[0].MaxLimit = 9
 	createConfigFile(t, tempDir, edited)
-	governance.RegisterLegacyLimitGuard(func(context.Context, string, string) (string, error) {
+	governance.RegisterLegacyLimitGuard(func(context.Context, *gorm.DB, string, string) (string, error) {
 		return "", errors.New("guard unavailable")
 	})
 	defer governance.RegisterLegacyLimitGuard(nil)
@@ -15202,7 +15247,7 @@ func TestSQLite_VirtualKey_OwnerGuardFails_EditedEntryLeftAsStored(t *testing.T)
 	assert.Equal(t, before.ConfigHash, vk.ConfigHash, "the stored hash must still differ from the file's so the next boot retries")
 	config2.Close(ctx)
 
-	governance.RegisterLegacyLimitGuard(func(context.Context, string, string) (string, error) { return "", nil })
+	governance.RegisterLegacyLimitGuard(func(context.Context, *gorm.DB, string, string) (string, error) { return "", nil })
 	config3, err := LoadConfig(ctx, tempDir)
 	require.NoError(t, err)
 	defer config3.Close(ctx)
@@ -15227,7 +15272,7 @@ func TestSQLite_Team_GuardLookupFails_SkipsItsLimitsAndBoots(t *testing.T) {
 	require.NoError(t, err)
 	config1.Close(ctx)
 
-	governance.RegisterLegacyLimitGuard(func(context.Context, string, string) (string, error) {
+	governance.RegisterLegacyLimitGuard(func(context.Context, *gorm.DB, string, string) (string, error) {
 		return "", errors.New("connection reset")
 	})
 	defer governance.RegisterLegacyLimitGuard(nil)
@@ -15246,7 +15291,7 @@ func TestSQLite_Team_GuardLookupFails_SkipsItsLimitsAndBoots(t *testing.T) {
 	config2.Close(ctx)
 
 	// The next boot, on the same file, can tell again: nothing governs the team, so its limits apply.
-	governance.RegisterLegacyLimitGuard(func(context.Context, string, string) (string, error) { return "", nil })
+	governance.RegisterLegacyLimitGuard(func(context.Context, *gorm.DB, string, string) (string, error) { return "", nil })
 	config3, err := LoadConfig(ctx, tempDir)
 	require.NoError(t, err)
 	defer config3.Close(ctx)
@@ -15260,7 +15305,7 @@ func TestSQLite_Team_GuardLookupFails_SkipsItsLimitsAndBoots(t *testing.T) {
 // is how an entity looked up twice in one load could get two different answers.
 func flakyGuard(first, later func() (string, error)) governance.LegacyLimitGuard {
 	calls := map[string]int{}
-	return func(_ context.Context, holderKind, holderID string) (string, error) {
+	return func(_ context.Context, _ *gorm.DB, holderKind, holderID string) (string, error) {
 		calls[holderKind+":"+holderID]++
 		if calls[holderKind+":"+holderID] == 1 {
 			return first()
@@ -15293,7 +15338,7 @@ func TestSQLite_Customer_InlineBudgetFollowsTheCustomersOwnLookup(t *testing.T) 
 	require.NoError(t, err)
 	config1.Close(ctx)
 
-	governance.RegisterLegacyLimitGuard(func(context.Context, string, string) (string, error) { return "", nil })
+	governance.RegisterLegacyLimitGuard(func(context.Context, *gorm.DB, string, string) (string, error) { return "", nil })
 	config2, err := LoadConfig(ctx, tempDir)
 	require.NoError(t, err)
 	defer config2.Close(ctx)
@@ -15321,7 +15366,7 @@ func TestSQLite_Team_BudgetStaysSkippedWhileTheTeamsLookupFailed(t *testing.T) {
 	assert.False(t, exists, "the team's lookup failed, so its budget waits for one that answers")
 	config1.Close(ctx)
 
-	governance.RegisterLegacyLimitGuard(func(context.Context, string, string) (string, error) { return "", nil })
+	governance.RegisterLegacyLimitGuard(func(context.Context, *gorm.DB, string, string) (string, error) { return "", nil })
 	config2, err := LoadConfig(ctx, tempDir)
 	require.NoError(t, err)
 	defer config2.Close(ctx)
@@ -15341,7 +15386,7 @@ func TestSQLite_Team_NotMigrated_SplitAppliesAnEditedBudget(t *testing.T) {
 	require.NoError(t, err)
 	config1.Close(ctx)
 
-	governance.RegisterLegacyLimitGuard(func(context.Context, string, string) (string, error) { return "", nil })
+	governance.RegisterLegacyLimitGuard(func(context.Context, *gorm.DB, string, string) (string, error) { return "", nil })
 	defer governance.RegisterLegacyLimitGuard(nil)
 	createConfigFile(t, tempDir, teamBudgetConfig(tempDir, 999))
 
@@ -16856,7 +16901,7 @@ func TestSQLite_SourceOfTruthConfigJSON_LimitPruneGuardKeepsWhatItProtects(t *te
 	config1.Close(ctx)
 
 	var askedBudgets, askedRateLimits []string
-	RegisterGovernanceLimitPruneGuard(func(_ context.Context, _ configstore.ConfigStore, budgetIDs, rateLimitIDs []string) (map[string]bool, map[string]bool, error) {
+	RegisterGovernanceLimitPruneGuard(func(_ context.Context, _ configstore.ConfigStore, _ *gorm.DB, budgetIDs, rateLimitIDs []string) (map[string]bool, map[string]bool, error) {
 		askedBudgets, askedRateLimits = budgetIDs, rateLimitIDs
 		return map[string]bool{"guarded-budget": true}, map[string]bool{"guarded-rl": true}, nil
 	})
@@ -16893,6 +16938,241 @@ type fatalRecordingLogger struct {
 // Fatal records the message instead of exiting.
 func (l *fatalRecordingLogger) Fatal(msg string, args ...any) {
 	l.fatals = append(l.fatals, fmt.Sprintf(msg, args...))
+}
+
+// bootGovernance writes config.json with this governance section and loads it, returning the config and
+// the boot's logger, which records the Fatal a failed sync reports.
+func bootGovernance(t *testing.T, dir, sourceOfTruth string, governance configstore.GovernanceConfig, edit func(*ConfigData), rewrite ...func([]byte) []byte) (*Config, *testLogger) {
+	t.Helper()
+	log := initTestLogger()
+	configData := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+		"openai":    {Keys: []schemas.Key{{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Weight: 1}}},
+		"anthropic": {Keys: []schemas.Key{{ID: "key-2", Name: "key-2", Value: *schemas.NewSecretVar("sk-test-2"), Weight: 1}}},
+	}, dir)
+	configData.SourceOfTruth = sourceOfTruth
+	configData.Governance = &governance
+	if edit != nil {
+		edit(configData)
+	}
+	createConfigFile(t, dir, configData)
+	for _, fn := range rewrite {
+		path := filepath.Join(dir, "config.json")
+		raw, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path, fn(raw), 0644))
+	}
+	config, err := LoadConfig(context.Background(), dir)
+	require.NoError(t, err)
+	// A boot a failed assertion aborts never reaches the test's own Close. Close is not safe to repeat,
+	// and it always closes the store, so a store that still answers was never closed.
+	t.Cleanup(func() {
+		if config.ConfigStore == nil {
+			return
+		}
+		if sqlDB, err := config.ConfigStore.DB().DB(); err == nil && sqlDB.Ping() == nil {
+			config.Close(context.Background())
+		}
+	})
+	return config, log
+}
+
+// requireMemoryMatchesStore fails when the governance config in memory is not what the store holds.
+func requireMemoryMatchesStore(t *testing.T, config *Config) {
+	t.Helper()
+	stored, err := config.ConfigStore.GetGovernanceConfig(context.Background())
+	require.NoError(t, err)
+	if stored == nil {
+		stored = &configstore.GovernanceConfig{}
+	}
+	memory := *config.GovernanceConfig
+	want := *stored
+	memory.AuthConfig, want.AuthConfig = nil, nil
+	require.Equal(t, want, memory, "memory differs from the store")
+}
+
+// governanceRowsWithUpdatedAt lists every governance row as "table/id@updated_at" so two boots can be
+// compared row for row, timestamps included.
+func governanceRowsWithUpdatedAt(t *testing.T, config *Config) []string {
+	t.Helper()
+	db := config.ConfigStore.DB()
+	var rows []string
+	for _, table := range []string{"governance_virtual_keys", "governance_teams", "governance_customers", "governance_budgets",
+		"governance_rate_limits", "governance_model_configs", "governance_virtual_key_provider_configs"} {
+		var got []struct {
+			ID        string
+			UpdatedAt time.Time
+		}
+		q := db.Table(table).Select("CAST(id AS TEXT) AS id, updated_at")
+		if table == "governance_virtual_key_provider_configs" {
+			q = db.Table(table).Select("CAST(id AS TEXT) AS id, virtual_key_id || '/' || provider AS updated_at_key")
+			var pcs []struct{ ID, UpdatedAtKey string }
+			require.NoError(t, q.Order("id").Scan(&pcs).Error)
+			for _, pc := range pcs {
+				rows = append(rows, table+"/"+pc.ID+"@"+pc.UpdatedAtKey)
+			}
+			continue
+		}
+		require.NoError(t, q.Order("id").Scan(&got).Error)
+		for _, row := range got {
+			rows = append(rows, table+"/"+row.ID+"@"+row.UpdatedAt.UTC().Format(time.RFC3339Nano))
+		}
+	}
+	return rows
+}
+
+// TestSQLite_GovernanceMemoryComesFromTheStore: after the sync commits, memory is read back from the
+// store, so it carries what the writer derives (the tiers holding a key's inline limits) and nothing a
+// prune removed. It used to be assembled from the file and drift from the database.
+func TestSQLite_GovernanceMemoryComesFromTheStore(t *testing.T) {
+	requestMax := int64(5)
+	requestDur := "1m"
+	governance := func(withOldKey bool) configstore.GovernanceConfig {
+		g := configstore.GovernanceConfig{
+			Budgets:    []tables.TableBudget{{ID: "file-budget", MaxLimit: 100, ResetDuration: "1d"}},
+			RateLimits: []tables.TableRateLimit{{ID: "file-rl", RequestMaxLimit: &requestMax, RequestResetDuration: &requestDur}},
+			Teams:      []tables.TableTeam{{ID: "team-1", Name: "Team One", Budgets: []tables.TableBudget{{ID: "team-budget", MaxLimit: 10, ResetDuration: "1M"}}}},
+			Customers:  []tables.TableCustomer{{ID: "customer-1", Name: "Customer One", RateLimitID: schemas.Ptr("file-rl")}},
+			VirtualKeys: []tables.TableVirtualKey{{ID: "vk-1", Name: "vk-1", Value: *schemas.NewSecretVar("sk-bf-vk-1"), IsActive: schemas.Ptr(true),
+				Budgets: []tables.TableBudget{{ID: "vk-budget", MaxLimit: 10, ResetDuration: "1M"}},
+				ProviderConfigs: []tables.TableVirtualKeyProviderConfig{{Provider: "openai", Weight: ptrFloat64(1), AllowedModels: []string{"*"},
+					Budgets: []tables.TableBudget{{ID: "pc-budget", MaxLimit: 10, ResetDuration: "1M"}}}}}},
+		}
+		if withOldKey {
+			g.VirtualKeys = append(g.VirtualKeys, tables.TableVirtualKey{ID: "vk-old", Name: "vk-old", Value: *schemas.NewSecretVar("sk-bf-vk-old"), IsActive: schemas.Ptr(true),
+				Budgets: []tables.TableBudget{{ID: "vk-old-budget", MaxLimit: 10, ResetDuration: "1M"}}})
+		}
+		return g
+	}
+	for _, sourceOfTruth := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+sourceOfTruth, func(t *testing.T) {
+			initTestLogger()
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			var previous []string
+			for boot, withOldKey := range []bool{true, false, false} {
+				config, log := bootGovernance(t, tempDir, sourceOfTruth, governance(withOldKey), nil)
+				require.Empty(t, log.Fatals(), "boot %d", boot+1)
+				requireMemoryMatchesStore(t, config)
+				ids := governanceRowIDs(config.GovernanceConfig)
+				assert.Contains(t, ids["virtual keys"], "vk-1")
+				// The key's tiers are rows the writer derived; memory has them because it is the store's.
+				var tiers int64
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableModelConfig{}).Where("scope = ? AND scope_id = ?", tables.ModelConfigScopeVirtualKey, "vk-1").Count(&tiers).Error)
+				assert.EqualValues(t, 2, tiers)
+				assert.Len(t, ids["model configs"], 2+boolToInt(withOldKey || sourceOfTruth == ""))
+				if sourceOfTruth == SourceOfTruthConfigJSON && !withOldKey {
+					assert.NotContains(t, ids["virtual keys"], "vk-old", "boot %d", boot+1)
+				}
+				rows := governanceRowsWithUpdatedAt(t, config)
+				if boot == 2 && sourceOfTruth == "" {
+					assert.Equal(t, previous, rows, "the same file again changed rows")
+				}
+				previous = rows
+				config.Close(ctx)
+			}
+		})
+	}
+}
+
+// boolToInt is 1 for true.
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// governanceRowIDs lists the ids of the virtual keys, model configs, budgets (top level and inline) and
+// rate limits in a governance config, each sorted, for comparing one snapshot with another.
+func governanceRowIDs(governance *configstore.GovernanceConfig) map[string][]string {
+	ids := map[string][]string{"virtual keys": {}, "model configs": {}, "budgets": {}, "rate limits": {}}
+	if governance == nil {
+		return ids
+	}
+	for _, vk := range governance.VirtualKeys {
+		ids["virtual keys"] = append(ids["virtual keys"], vk.ID)
+	}
+	for _, mc := range governance.ModelConfigs {
+		ids["model configs"] = append(ids["model configs"], mc.ID)
+	}
+	// Budgets inline on a key or provider config count too: a boot can hold them there instead.
+	budgets := map[string]bool{}
+	addBudgets := func(list []tables.TableBudget) {
+		for _, budget := range list {
+			if !budgets[budget.ID] {
+				budgets[budget.ID] = true
+				ids["budgets"] = append(ids["budgets"], budget.ID)
+			}
+		}
+	}
+	addBudgets(governance.Budgets)
+	for _, vk := range governance.VirtualKeys {
+		addBudgets(vk.Budgets)
+		for _, pc := range vk.ProviderConfigs {
+			addBudgets(pc.Budgets)
+		}
+	}
+	for _, rateLimit := range governance.RateLimits {
+		ids["rate limits"] = append(ids["rate limits"], rateLimit.ID)
+	}
+	for kind := range ids {
+		sort.Strings(ids[kind])
+	}
+	return ids
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_PruneRollsBackWithTheWrites: the prune runs in the sync's
+// transaction, so when it fails, the writes made before it are rolled back with its deletes. They used
+// to be committed already, leaving the store half synced.
+func TestSQLite_SourceOfTruthConfigJSON_PruneRollsBackWithTheWrites(t *testing.T) {
+	key := func(id string) tables.TableVirtualKey {
+		return tables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: schemas.Ptr(true)}
+	}
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		VirtualKeys: []tables.TableVirtualKey{key("vk-old"), key("vk-kept")},
+		Budgets:     []tables.TableBudget{{ID: "old-budget", MaxLimit: 10, ResetDuration: "1M"}},
+	}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	// The last statement of the prune, deleting the undeclared old-budget, fails with a non-retryable
+	// error. Only that delete fails, so vk-old's own cleanup goes through and its delete is really made.
+	var injected bool
+	oldKeyRows := int64(-1)
+	RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
+		require.NoError(t, store.DB().Callback().Delete().After("gorm:delete").Register("test:fail_prune", func(tx *gorm.DB) {
+			if tx.Statement.Table != "governance_budgets" || !slices.Contains(tx.Statement.Vars, any("old-budget")) {
+				return
+			}
+			injected = true
+			// Read through the sync's own transaction: the key delete must already be made, or the
+			// rollback assertion below proves nothing.
+			if err := tx.Session(&gorm.Session{NewDB: true}).Model(&tables.TableVirtualKey{}).Where("id = ?", "vk-old").Count(&oldKeyRows).Error; err != nil {
+				_ = tx.AddError(err)
+				return
+			}
+			_ = tx.AddError(errors.New("injected prune failure"))
+		}))
+	})
+	defer RegisterConfigStoreReadyHook(nil)
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		VirtualKeys: []tables.TableVirtualKey{key("vk-kept"), key("vk-new")},
+		Budgets:     []tables.TableBudget{{ID: "new-budget", MaxLimit: 10, ResetDuration: "1M"}},
+	}, nil)
+	require.Len(t, log.Fatals(), 1)
+	assert.Contains(t, log.Fatals()[0], "injected prune failure")
+	require.True(t, injected, "the old-budget delete was never reached")
+	assert.Zero(t, oldKeyRows, "vk-old was not deleted before the failing budget delete")
+
+	var keys []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Order("id").Pluck("id", &keys).Error)
+	assert.Equal(t, []string{"vk-kept", "vk-old"}, keys, "the key delete or the key create survived the rollback")
+	var budgets []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Order("id").Pluck("id", &budgets).Error)
+	assert.Equal(t, []string{"old-budget"}, budgets, "the budget write survived the rollback")
 }
 
 // TestSQLite_GovernanceSyncRetriesTransactionConflicts: a deadlock or serialization failure aborts the
@@ -17144,6 +17424,281 @@ func governanceSummary(gov *configstore.GovernanceConfig) []string {
 	return out
 }
 
+// usePostgresConfigStore points a boot at a fresh database on local Postgres
+// (docker compose -f tests/docker-compose.yml up -d postgres), dropped when the test ends, or skips the
+// test when no server is reachable.
+func usePostgresConfigStore(t *testing.T) func(*ConfigData) {
+	t.Helper()
+	env := func(key, fallback string) string {
+		if v := os.Getenv(key); v != "" {
+			return v
+		}
+		return fallback
+	}
+	pgConfig := func(db string) *configstore.PostgresConfig {
+		return &configstore.PostgresConfig{
+			Host:     schemas.NewSecretVar(env("BIFROST_TEST_PG_HOST", "localhost")),
+			Port:     schemas.NewSecretVar(env("BIFROST_TEST_PG_PORT", "5432")),
+			User:     schemas.NewSecretVar(env("BIFROST_TEST_PG_USER", "bifrost")),
+			Password: schemas.NewSecretVar(env("BIFROST_TEST_PG_PASSWORD", "bifrost_password")),
+			DBName:   schemas.NewSecretVar(db),
+			SSLMode:  schemas.NewSecretVar("disable"),
+		}
+	}
+	adminConfig := pgConfig(env("BIFROST_TEST_PG_DB", "bifrost"))
+	admin, err := postgresconn.Open(postgresconn.BuildDSN(adminConfig)+" connect_timeout=2", adminConfig, gormlogger.Discard)
+	if err == nil {
+		err = admin.Exec("SELECT 1").Error
+	}
+	if err != nil {
+		t.Skipf("local Postgres unavailable: %v", err)
+	}
+	dbName := fmt.Sprintf("lib_governance_%d", time.Now().UnixNano())
+	require.NoError(t, admin.Exec("CREATE DATABASE "+dbName).Error)
+	t.Cleanup(func() {
+		_ = admin.Exec("DROP DATABASE IF EXISTS " + dbName + " WITH (FORCE)").Error
+		postgresconn.Close(admin, nil)
+	})
+	return func(configData *ConfigData) {
+		configData.ConfigStoreConfig = &configstore.Config{Enabled: true, Type: configstore.ConfigStoreTypePostgres, Config: pgConfig(dbName)}
+	}
+}
+
+// The prune guards read through the sync's transaction, so they see rows the sync wrote earlier in it,
+// and a guard whose query fails on Postgres does not abort the sync: startup succeeds and what the guard
+// would have decided is kept this boot, as when it read through its own connection.
+func TestPostgres_SourceOfTruthConfigJSON_PruneGuardsRunInsideTheSync(t *testing.T) {
+	key := func(id string) tables.TableVirtualKey {
+		return tables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: schemas.Ptr(true)}
+	}
+	budget := func(id string) tables.TableBudget {
+		return tables.TableBudget{ID: id, MaxLimit: 10, ResetDuration: "1M"}
+	}
+	for _, failing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failing=%v", failing), func(t *testing.T) {
+			initTestLogger()
+			usePostgres := usePostgresConfigStore(t)
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			config, log := bootGovernance(t, tempDir, "", configstore.GovernanceConfig{
+				VirtualKeys: []tables.TableVirtualKey{key("vk-old")},
+				Budgets:     []tables.TableBudget{budget("old-budget")},
+			}, usePostgres)
+			require.Empty(t, log.Fatals())
+			config.Close(ctx)
+
+			// Each guard reports whether the row this sync adds is visible to it.
+			var keyGuardSaw, limitGuardSaw bool
+			countThrough := func(tx *gorm.DB, table, id string) (bool, error) {
+				if failing {
+					return false, tx.WithContext(ctx).Exec("SELECT * FROM no_such_table").Error
+				}
+				var n int64
+				err := tx.WithContext(ctx).Table(table).Where("id = ?", id).Count(&n).Error
+				return n == 1, err
+			}
+			RegisterVirtualKeyPruneGuard(func(_ context.Context, _ configstore.ConfigStore, tx *gorm.DB, _ []string) (map[string]bool, error) {
+				saw, err := countThrough(tx, "governance_virtual_keys", "vk-new")
+				keyGuardSaw = saw
+				return nil, err
+			})
+			defer RegisterVirtualKeyPruneGuard(nil)
+			RegisterGovernanceLimitPruneGuard(func(_ context.Context, _ configstore.ConfigStore, tx *gorm.DB, _, _ []string) (map[string]bool, map[string]bool, error) {
+				saw, err := countThrough(tx, "governance_budgets", "new-budget")
+				limitGuardSaw = saw
+				return nil, nil, err
+			})
+			defer RegisterGovernanceLimitPruneGuard(nil)
+
+			config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+				VirtualKeys: []tables.TableVirtualKey{key("vk-new")},
+				Budgets:     []tables.TableBudget{budget("new-budget")},
+			}, usePostgres)
+			defer config.Close(ctx)
+			require.Empty(t, log.Fatals())
+			var keys, budgets []string
+			require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Order("id").Pluck("id", &keys).Error)
+			require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Order("id").Pluck("id", &budgets).Error)
+			if failing {
+				assert.Equal(t, []string{"vk-new", "vk-old"}, keys, "a failed key guard must skip key pruning")
+				assert.Equal(t, []string{"new-budget", "old-budget"}, budgets, "a failed limit guard must skip limit pruning")
+				return
+			}
+			assert.True(t, keyGuardSaw, "the key guard did not read through the sync's transaction")
+			assert.True(t, limitGuardSaw, "the limit guard did not read through the sync's transaction")
+			assert.Equal(t, []string{"vk-new"}, keys)
+			assert.Equal(t, []string{"new-budget"}, budgets)
+			requireMemoryMatchesStore(t, config)
+		})
+	}
+}
+
+// TestPostgres_SourceOfTruthConfigJSON_SyncLocksEachLimitOnce: the write pass and the prune run in one
+// transaction, so each budget and rate limit is locked by the first of them and not again.
+func TestPostgres_SourceOfTruthConfigJSON_SyncLocksEachLimitOnce(t *testing.T) {
+	rateLimit := func(id string) tables.TableRateLimit {
+		return tables.TableRateLimit{ID: id, RequestMaxLimit: schemas.Ptr(int64(5)), RequestResetDuration: schemas.Ptr("1m")}
+	}
+	governanceFile := func(budgetLimit float64) configstore.GovernanceConfig {
+		return configstore.GovernanceConfig{
+			Budgets:    []tables.TableBudget{{ID: "budget-1", MaxLimit: budgetLimit, ResetDuration: "1M"}, {ID: "budget-2", MaxLimit: 20, ResetDuration: "1M"}},
+			RateLimits: []tables.TableRateLimit{rateLimit("rl-1"), rateLimit("rl-2")},
+		}
+	}
+	for _, sourceOfTruth := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+sourceOfTruth, func(t *testing.T) {
+			initTestLogger()
+			usePostgres := usePostgresConfigStore(t)
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			config, log := bootGovernance(t, tempDir, sourceOfTruth, governanceFile(10), usePostgres)
+			require.Empty(t, log.Fatals())
+			config.Close(ctx)
+
+			// The edited budget makes both modes write, and so lock.
+			var mu sync.Mutex
+			locks := map[string]int{}
+			RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
+				require.NoError(t, store.DB().Callback().Row().Before("gorm:row").Register("test:count_locks", func(tx *gorm.DB) {
+					sql := tx.Statement.SQL.String()
+					if !strings.Contains(sql, "FOR UPDATE OF t") {
+						return
+					}
+					table := strings.Fields(strings.SplitN(sql, " FROM ", 2)[1])[0]
+					mu.Lock()
+					// gorm expands the IN list, so each id is its own var.
+					for _, v := range tx.Statement.Vars {
+						if id, ok := v.(string); ok {
+							locks[table+"/"+id]++
+						}
+					}
+					mu.Unlock()
+				}))
+			})
+			defer RegisterConfigStoreReadyHook(nil)
+			config, log = bootGovernance(t, tempDir, sourceOfTruth, governanceFile(11), usePostgres)
+			defer config.Close(ctx)
+			require.Empty(t, log.Fatals())
+			assert.Equal(t, map[string]int{
+				"governance_budgets/budget-1": 1, "governance_budgets/budget-2": 1,
+				"governance_rate_limits/rl-1": 1, "governance_rate_limits/rl-2": 1,
+			}, locks)
+		})
+	}
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_PruneKeepsALimitAModelConfigAddedInTheSameSync: the prune's
+// keep-set reads the snapshot plus this sync's adds, so a rate limit the file no longer declares but a
+// model config it adds now still links is kept, and later boots keep the link.
+func TestSQLite_SourceOfTruthConfigJSON_PruneKeepsALimitAModelConfigAddedInTheSameSync(t *testing.T) {
+	rateLimit := func(id string) tables.TableRateLimit {
+		return tables.TableRateLimit{ID: id, RequestMaxLimit: schemas.Ptr(int64(5)), RequestResetDuration: schemas.Ptr("1m")}
+	}
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	config, log := bootGovernance(t, tempDir, "", configstore.GovernanceConfig{
+		RateLimits: []tables.TableRateLimit{rateLimit("rl-1"), rateLimit("rl-2")},
+	}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	declared := configstore.GovernanceConfig{
+		RateLimits: []tables.TableRateLimit{rateLimit("rl-2")},
+		ModelConfigs: []tables.TableModelConfig{{ID: "mc-project", Scope: tables.ModelConfigScopeProject, ScopeID: schemas.Ptr("project-1"),
+			ModelName: "gpt-4o", RateLimitID: schemas.Ptr("rl-1")}},
+	}
+	for boot := 2; boot <= 3; boot++ {
+		config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, declared, nil)
+		require.Empty(t, log.Fatals(), "boot %d failed", boot)
+		var rateLimits []string
+		require.NoError(t, config.ConfigStore.DB().Model(&tables.TableRateLimit{}).Order("id").Pluck("id", &rateLimits).Error)
+		assert.Equal(t, []string{"rl-1", "rl-2"}, rateLimits, "boot %d pruned the rate limit the added model config links", boot)
+		var modelConfig tables.TableModelConfig
+		require.NoError(t, config.ConfigStore.DB().First(&modelConfig, "id = ?", "mc-project").Error)
+		require.NotNil(t, modelConfig.RateLimitID, "boot %d left the model config without its rate limit", boot)
+		assert.Equal(t, "rl-1", *modelConfig.RateLimitID)
+		requireMemoryMatchesStore(t, config)
+		config.Close(ctx)
+	}
+}
+
+// TestSQLite_GovernanceReadBackIsRetriedWithoutTheSync: a read of memory that fails after the sync has
+// committed retries only the read, so the sync's writes run once, what it publishes after commit is
+// kept, and memory still ends up as the store holds it. A read that keeps failing is fatal, not retried
+// as a sync.
+func TestSQLite_GovernanceReadBackIsRetriedWithoutTheSync(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failures  int
+		wantFatal bool
+	}{
+		{name: "read retried", failures: 2},
+		{name: "read failing every attempt is fatal", failures: governanceSyncAttempts, wantFatal: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := &fatalRecordingLogger{}
+			SetLogger(recorder)
+			defer initTestLogger()
+			tempDir := createTempDir(t)
+			configData := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+				"openai": {Keys: []schemas.Key{{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Weight: 1}}},
+			}, tempDir)
+			configData.Governance = &configstore.GovernanceConfig{
+				Teams:     []tables.TableTeam{{ID: "team-1", Name: "Team One"}},
+				Customers: []tables.TableCustomer{{ID: "customer-1", Name: "Customer One"}},
+			}
+			createConfigFile(t, tempDir, configData)
+
+			// Fails reads of teams outside a transaction once the sync has written one, and counts the
+			// transactions that read teams, one per sync attempt.
+			teamWrites, failedReads := 0, 0
+			syncTransactions := map[gorm.ConnPool]bool{}
+			RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
+				require.NoError(t, store.DB().Callback().Create().After("gorm:create").Register("test:team_written", func(tx *gorm.DB) {
+					if tx.Statement.Table == "governance_teams" {
+						teamWrites++
+					}
+				}))
+				require.NoError(t, store.DB().Callback().Query().Before("gorm:query").Register("test:fail_read", func(tx *gorm.DB) {
+					if tx.Statement.Table != "governance_teams" {
+						return
+					}
+					if _, inTx := tx.Statement.ConnPool.(gorm.TxCommitter); inTx {
+						syncTransactions[tx.Statement.ConnPool] = true
+						return
+					}
+					if teamWrites == 0 || failedReads >= tc.failures {
+						return
+					}
+					failedReads++
+					_ = tx.AddError(errors.New("ERROR: deadlock detected (SQLSTATE 40P01)"))
+				}))
+			})
+			defer RegisterConfigStoreReadyHook(nil)
+
+			ctx := context.Background()
+			config, err := LoadConfig(ctx, tempDir)
+			require.NoError(t, err)
+			defer config.Close(ctx)
+			assert.Equal(t, 1, teamWrites)
+			assert.Len(t, syncTransactions, 1, "the committed sync ran again")
+			assert.Equal(t, tc.failures, failedReads)
+			if tc.wantFatal {
+				require.Len(t, recorder.fatals, 1)
+				assert.Contains(t, recorder.fatals[0], "after the sync")
+				return
+			}
+			require.Empty(t, recorder.fatals)
+			require.Len(t, config.GovernanceFileSync.Teams, 1)
+			assert.Equal(t, "team-1", config.GovernanceFileSync.Teams[0].ID)
+			require.Len(t, config.GovernanceFileSync.Customers, 1)
+			assert.Equal(t, "customer-1", config.GovernanceFileSync.Customers[0].ID)
+			requireMemoryMatchesStore(t, config)
+		})
+	}
+}
+
 // TestSQLite_SourceOfTruthConfigJSON_CustomerBudgetLinkSurvivesRestarts: a customer with inline budgets
 // that also links a governance.budgets entry by budget_id keeps that budget on every restart. Written in id
 // order after the customers, the linked budget looked stale to the customer's inline reconcile and was
@@ -17363,6 +17918,28 @@ func TestFileGovernanceInputsFollowFieldBinding(t *testing.T) {
 	assert.Equal(t, lower, upper)
 	assert.Equal(t, lowerAgain, upperAgain)
 	assert.Equal(t, upper, upperAgain, "a retry must re-prepare the section the same way")
+}
+
+// TestSQLite_GovernanceMemoryAuthConfigFollowsTheStore: once the store holds governance, the in-memory auth
+// config is the stored one, as in v2.9.2; the file's is used only on the first import. An incomplete file
+// auth config, which loadAuthConfig does not save, must not reach memory.
+func TestSQLite_GovernanceMemoryAuthConfigFollowsTheStore(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
+	configData.Governance = &configstore.GovernanceConfig{Budgets: []tables.TableBudget{{ID: "b", MaxLimit: 50, ResetDuration: "1M"}}}
+	createConfigFile(t, tempDir, configData)
+	config, err := LoadConfig(ctx, tempDir)
+	require.NoError(t, err)
+	config.Close(ctx)
+
+	configData.Governance.AuthConfig = &configstore.AuthConfig{AdminUserName: schemas.NewSecretVar("admin")}
+	createConfigFile(t, tempDir, configData)
+	config, err = LoadConfig(ctx, tempDir)
+	require.NoError(t, err)
+	defer config.Close(ctx)
+	assert.Nil(t, config.GovernanceConfig.AuthConfig, "an auth config the store does not hold reached memory")
 }
 
 // TestGovernanceSyncRetryDelayIsJittered: 100ms doubling per attempt, within ±50%.
@@ -17851,7 +18428,7 @@ func TestSQLite_SourceOfTruthConfigJSON_LimitPruneGuardFailureKeepsEveryCandidat
 	require.NoError(t, config1.ConfigStore.CreateRateLimit(ctx, &tables.TableRateLimit{ID: "stale-rl", TokenMaxLimit: &tokenMax, TokenResetDuration: &tokenDur}))
 	config1.Close(ctx)
 
-	RegisterGovernanceLimitPruneGuard(func(context.Context, configstore.ConfigStore, []string, []string) (map[string]bool, map[string]bool, error) {
+	RegisterGovernanceLimitPruneGuard(func(context.Context, configstore.ConfigStore, *gorm.DB, []string, []string) (map[string]bool, map[string]bool, error) {
 		return nil, nil, errors.New("connection reset")
 	})
 	defer RegisterGovernanceLimitPruneGuard(nil)
@@ -17870,7 +18447,7 @@ func TestSQLite_SourceOfTruthConfigJSON_LimitPruneGuardFailureKeepsEveryCandidat
 	assert.Equal(t, 2, rateLimits)
 	config2.Close(ctx)
 
-	RegisterGovernanceLimitPruneGuard(func(context.Context, configstore.ConfigStore, []string, []string) (map[string]bool, map[string]bool, error) {
+	RegisterGovernanceLimitPruneGuard(func(context.Context, configstore.ConfigStore, *gorm.DB, []string, []string) (map[string]bool, map[string]bool, error) {
 		return nil, nil, nil
 	})
 	config3, err := LoadConfig(ctx, tempDir)
@@ -17986,23 +18563,27 @@ func TestUpdateGovernanceConfigInStore_RejectsSharedGovernanceIDs(t *testing.T) 
 		providerAdds []tables.TableProvider,
 		providerUpdates []tables.TableProvider,
 	) error {
-		return updateGovernanceConfigInStore(
-			ctx,
-			cfg,
-			nil, nil, // budgets
-			nil, nil, // rate limits
-			nil, nil, // customers
-			nil, nil, // teams
-			nil, nil, // virtual keys
-			nil, nil, nil, // routing rules (add, update, delete)
-			nil, nil, // pricing overrides
-			modelAdds, modelUpdates,
-			providerAdds, providerUpdates,
-			nil,
-			false,
-			nil,
-			nil,
-		)
+		return cfg.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+			return updateGovernanceConfigInStore(
+				ctx,
+				cfg,
+				tx,
+				nil,
+				nil, nil, // budgets
+				nil, nil, // rate limits
+				nil, nil, // customers
+				nil, nil, // teams
+				nil, nil, // virtual keys
+				nil, nil, nil, // routing rules (add, update, delete)
+				nil, nil, // pricing overrides
+				modelAdds, modelUpdates,
+				providerAdds, providerUpdates,
+				nil,
+				false,
+				nil,
+				nil,
+			)
+		})
 	}
 
 	setupConfig := func(t *testing.T) (*Config, string, string) {
@@ -26984,11 +27565,11 @@ func TestSQLite_SourceOfTruthConfigJSON_KeepsTiersOfGuardedVirtualKeys(t *testin
 	first.Close(ctx)
 
 	// The file drops the key and everything it declared; the guard keeps the key.
-	RegisterVirtualKeyPruneGuard(func(context.Context, configstore.ConfigStore, []string) (map[string]bool, error) {
+	RegisterVirtualKeyPruneGuard(func(context.Context, configstore.ConfigStore, *gorm.DB, []string) (map[string]bool, error) {
 		return map[string]bool{"vk-guarded": true}, nil
 	})
 	defer RegisterVirtualKeyPruneGuard(nil)
-	RegisterGovernanceLimitPruneGuard(func(_ context.Context, _ configstore.ConfigStore, budgetIDs, rateLimitIDs []string) (map[string]bool, map[string]bool, error) {
+	RegisterGovernanceLimitPruneGuard(func(_ context.Context, _ configstore.ConfigStore, _ *gorm.DB, budgetIDs, rateLimitIDs []string) (map[string]bool, map[string]bool, error) {
 		keep := map[string]bool{}
 		for _, id := range budgetIDs {
 			keep[id] = true
