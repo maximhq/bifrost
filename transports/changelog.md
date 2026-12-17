@@ -1,5 +1,6 @@
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 [fix]: WebSocket Responses, Realtime, Live and speech sessions resolve the session id from their setup headers (`x-bf-session-id`, then a harness session header) and honour `x-bf-session-affinity` and `x-bf-session-ttl` as HTTP requests do, so they get session-based key stickiness, the same opt-out and TTL override, and the session id in logs. Existing WebSocket clients that already send `x-bf-session-id` or a harness session header (Codex sends `session-id`) are now pinned to one key per session unless they send `x-bf-session-affinity: off` [@Xytronix](https://github.com/Xytronix)
+[fix]: a WebSocket Responses turn served on the native WebSocket upstream now binds the session to its key the way an HTTP request does, so a second WebSocket connection with the same `x-bf-session-id` lands on the same key; `x-bf-session-affinity: off` still records nothing [@Xytronix](https://github.com/Xytronix)
 
 ## 🔒 Security
 

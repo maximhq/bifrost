@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -624,13 +625,24 @@ func (f *fakeOpenAIResponses) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 // opens a client session whose relayed messages arrive on the returned channel.
 func newTwoKeyWSResponsesHarness(t *testing.T, fake *fakeOpenAIResponses) (*WSResponsesHandler, *bfws.Session, <-chan string) {
 	t.Helper()
+	h, connect := newTwoKeyWSResponsesHandler(t, fake, schemas.BifrostConfig{})
+	session, relayed := connect()
+	return h, session, relayed
+}
+
+// newTwoKeyWSResponsesHandler wires a WSResponsesHandler to fake over a two-key OpenAI account,
+// with base supplying the client's other settings, and returns it with a function that opens one
+// more client connection, each with its own session and channel of relayed messages.
+func newTwoKeyWSResponsesHandler(t testing.TB, fake *fakeOpenAIResponses, base schemas.BifrostConfig) (*WSResponsesHandler, func() (*bfws.Session, <-chan string)) {
+	t.Helper()
 	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
 
 	upstreamSrv := httptest.NewServer(fake)
 	t.Cleanup(upstreamSrv.Close)
 
-	relayed := make(chan string, 256)
+	relays := make(chan chan string, 16)
 	clientSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		relayed := <-relays
 		up := newWSTestUpgrader()
 		c, err := up.Upgrade(w, r, nil)
 		if err != nil {
@@ -647,10 +659,9 @@ func newTwoKeyWSResponsesHarness(t *testing.T, fake *fakeOpenAIResponses) (*WSRe
 	}))
 	t.Cleanup(clientSrv.Close)
 
-	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
-		Account: wsTwoKeyAccount{baseURL: upstreamSrv.URL},
-		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
-	})
+	base.Account = wsTwoKeyAccount{baseURL: upstreamSrv.URL}
+	base.Logger = bifrost.NewDefaultLogger(schemas.LogLevelError)
+	client, err := bifrost.Init(context.Background(), base)
 	require.NoError(t, err)
 	t.Cleanup(client.Shutdown)
 
@@ -665,15 +676,81 @@ func newTwoKeyWSResponsesHarness(t *testing.T, fake *fakeOpenAIResponses) (*WSRe
 		sessions:     bfws.NewSessionManager(10),
 	}
 
-	clientConn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(clientSrv.URL, "http"), nil)
-	require.NoError(t, err)
-	session := bfws.NewSession(clientConn)
-	t.Cleanup(session.Close)
-	return h, session, relayed
+	connect := func() (*bfws.Session, <-chan string) {
+		relayed := make(chan string, 256)
+		relays <- relayed
+		clientConn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(clientSrv.URL, "http"), nil)
+		require.NoError(t, err)
+		session := bfws.NewSession(clientConn)
+		t.Cleanup(session.Close)
+		return session, relayed
+	}
+	return h, connect
+}
+
+// alternatingKeySelector picks the pool's keys in turn, so two picks the session does not settle
+// land on different keys every time.
+func alternatingKeySelector() schemas.KeySelector {
+	var next atomic.Uint64
+	return func(_ *schemas.BifrostContext, keys []schemas.Key, _ schemas.ModelProvider, _ string) (schemas.Key, error) {
+		return keys[int(next.Add(1)-1)%len(keys)], nil
+	}
+}
+
+// sessionTurnKey sends one turn on session with setupHeaders and returns the Authorization header
+// the fake upstream saw for it.
+func sessionTurnKey(t testing.TB, h *WSResponsesHandler, fake *fakeOpenAIResponses, session *bfws.Session, relayed <-chan string, setupHeaders *sessionHeaders) string {
+	t.Helper()
+	h.handleResponseCreate(session, setupHeaders, []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"hello"}`))
+	msg := awaitTerminalWSMessage(t, relayed)
+	require.Contains(t, msg, `"response.completed"`, "the turn did not complete: %s", msg)
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.NotEmpty(t, fake.wsAuth, "the turn should take the native WS path")
+	return fake.wsAuth[len(fake.wsAuth)-1]
+}
+
+// TestResponsesWSSessionSticksAcrossConnections: Codex opens a new WebSocket for a new process or
+// after a reconnect, and its replayed reasoning only decrypts on the key that minted it, so a
+// second connection carrying the same x-bf-session-id must land on the key the first one served
+// on. The native path records each served turn in the session affinity, as HTTP requests do; with
+// x-bf-session-affinity off nothing is recorded and each connection picks a key of its own.
+func TestResponsesWSSessionSticksAcrossConnections(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		headers  map[string][]string
+		wantSame bool
+	}{
+		{name: "affinity on", headers: map[string][]string{"x-bf-session-id": {"codex-session"}}, wantSame: true},
+		{name: "affinity off", headers: map[string][]string{"x-bf-session-id": {"codex-session"}, "x-bf-session-affinity": {"off"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeOpenAIResponses{}
+			sessions := libtest.Config(t, nil, nil).SharedTables.Sessions
+			h, connect := newTwoKeyWSResponsesHandler(t, fake, schemas.BifrostConfig{
+				KeySelector:     alternatingKeySelector(),
+				SessionAffinity: bifrost.NewSessionAffinity(sessions, bifrost.NewDefaultLogger(schemas.LogLevelError)),
+			})
+			setupHeaders := &sessionHeaders{headers: tc.headers}
+
+			first, firstRelayed := connect()
+			firstKey := sessionTurnKey(t, h, fake, first, firstRelayed, setupHeaders)
+			second, secondRelayed := connect()
+			secondKey := sessionTurnKey(t, h, fake, second, secondRelayed, setupHeaders)
+
+			if tc.wantSame {
+				assert.Equal(t, firstKey, secondKey, "the second connection of the session should land on the first one's key")
+				assert.Equal(t, 1, sessions.Len(), "the session's key binding should be recorded")
+			} else {
+				assert.NotEqual(t, firstKey, secondKey, "with affinity off each connection should pick its own key")
+				assert.Zero(t, sessions.Len(), "with affinity off nothing should be recorded")
+			}
+		})
+	}
 }
 
 // awaitTerminalWSMessage returns the first relayed message that ends a turn.
-func awaitTerminalWSMessage(t *testing.T, relayed <-chan string) string {
+func awaitTerminalWSMessage(t testing.TB, relayed <-chan string) string {
 	t.Helper()
 	for {
 		select {
@@ -685,6 +762,25 @@ func awaitTerminalWSMessage(t *testing.T, relayed <-chan string) string {
 			t.Fatal("timed out waiting for the turn's terminal message")
 			return ""
 		}
+	}
+}
+
+// BenchmarkResponsesWSNativeSessionTurn measures one native WS turn of a session that carries
+// x-bf-session-id, with the session affinity installed, from response.create to the relayed
+// response.completed.
+func BenchmarkResponsesWSNativeSessionTurn(b *testing.B) {
+	fake := &fakeOpenAIResponses{}
+	sessions := libtest.Config(b, nil, nil).SharedTables.Sessions
+	h, connect := newTwoKeyWSResponsesHandler(b, fake, schemas.BifrostConfig{
+		SessionAffinity: bifrost.NewSessionAffinity(sessions, bifrost.NewDefaultLogger(schemas.LogLevelError)),
+	})
+	session, relayed := connect()
+	setupHeaders := &sessionHeaders{headers: map[string][]string{"x-bf-session-id": {"codex-session"}}}
+	message := []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"hello"}`)
+	b.ReportAllocs()
+	for b.Loop() {
+		h.handleResponseCreate(session, setupHeaders, message)
+		awaitTerminalWSMessage(b, relayed)
 	}
 }
 

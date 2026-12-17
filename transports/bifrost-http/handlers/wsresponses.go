@@ -475,6 +475,14 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		}
 	}
 
+	// The turn runs outside the request pipeline, so it tells the session affinity how it ended
+	// the way a pipeline request does: a served turn binds the session to this key, so a second
+	// connection of the same session lands on it too, and a failed one drops a binding it
+	// followed. A turn the client walked away from says nothing about the key and is not reported.
+	observeTurn := func(bifrostErr *schemas.BifrostError) {
+		h.client.ObserveSessionTurn(ctx, req.Provider, req.Model, key.ID, bifrostErr)
+	}
+
 	// Forward the raw event to upstream
 	if err := upstream.WriteMessage(ws.TextMessage, rawEvent); err != nil {
 		logger.Warn("upstream WS write failed for %s: %v, falling back to HTTP bridge", req.Provider, err)
@@ -491,7 +499,9 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 			// Fail closed: if we can't arm the idle timeout, don't risk hanging forever.
 			logger.Warn("failed to set upstream WS read deadline for %s: %v, treating as terminal", req.Provider, err)
 			closeUpstream()
-			finalizeTerminalPostHooks(newBifrostError(502, "upstream_connection_error", "failed to arm upstream read deadline"))
+			deadlineErr := newBifrostError(502, "upstream_connection_error", "failed to arm upstream read deadline")
+			finalizeTerminalPostHooks(deadlineErr)
+			observeTurn(deadlineErr)
 			writeWSError(session, 502, "upstream_connection_error", "upstream websocket connection error")
 			return true
 		}
@@ -501,7 +511,9 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 			if isWSReadTimeout(readErr) {
 				logger.Warn("upstream WS idle timeout for %s after %s", req.Provider, streamIdleTimeout)
 				closeUpstream()
-				finalizeTerminalPostHooks(newBifrostError(504, "upstream_timeout", "upstream websocket stream timed out"))
+				timeoutErr := newBifrostError(504, "upstream_timeout", "upstream websocket stream timed out")
+				finalizeTerminalPostHooks(timeoutErr)
+				observeTurn(timeoutErr)
 				writeWSError(session, 504, "upstream_timeout", "upstream websocket stream timed out")
 				return true
 			}
@@ -511,7 +523,9 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 			if !forwardedAny {
 				return false
 			}
-			finalizeTerminalPostHooks(newBifrostError(502, "upstream_connection_error", "upstream websocket stream interrupted"))
+			interruptedErr := newBifrostError(502, "upstream_connection_error", "upstream websocket stream interrupted")
+			finalizeTerminalPostHooks(interruptedErr)
+			observeTurn(interruptedErr)
 			writeWSError(session, 502, "upstream_connection_error", "upstream websocket stream interrupted")
 			return true
 		}
@@ -530,6 +544,7 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 
 		streamResp := parseUpstreamWSEvent(data, req.Provider, req.Model)
 		isTerminal := streamResp != nil && isTerminalStreamType(streamResp.Type)
+		var terminalErr *schemas.BifrostError
 
 		if isTerminal {
 			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
@@ -549,7 +564,6 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 			// exported trace carries provider/model/usage for this turn. Failed
 			// terminal events (response.failed/error/incomplete) end the span with
 			// error status carrying the provider's error, not as a success.
-			var terminalErr *schemas.BifrostError
 			if isTerminal {
 				terminalErr = buildWSTurnSpanError(streamResp)
 				endLLMSpan(buildWSTurnSpanResponse(streamResp, req), terminalErr)
@@ -578,6 +592,9 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 			h.trackResponseID(session, data)
 			if isServedResponsesTurn(streamResp.Type) {
 				session.SetResponsesKey(req.Provider, key.ID)
+				observeTurn(nil)
+			} else {
+				observeTurn(terminalErr)
 			}
 			return true
 		}

@@ -8759,8 +8759,8 @@ func batchOnlyA2() []schemas.Key {
 // A one-key pool that does not hold the session's key leaves the binding alone when the pool says
 // nothing about the session's own requests, each case on its own guard: a pool a second model
 // narrowed, or a batch or file pool cut to its batch-enabled keys, where the bound key still serves
-// the session's HTTP turns, and a realtime or WebSocket Responses pick, which never writes the
-// session's bindings, though there the bound key is gone (plan rows KS-20 and KS-22).
+// the session's HTTP turns, and a realtime pick, which never writes the session's bindings, though
+// there the bound key is gone (plan rows KS-20 and KS-22).
 func TestScenarioOneKeyPoolKeepsTheSessionKeyWhenItSaysNothing(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -8781,11 +8781,6 @@ func TestScenarioOneKeyPoolKeepsTheSessionKeyWhenItSaysNothing(t *testing.T) {
 		{
 			name:        "a realtime pick",
 			requestType: schemas.RealtimeRequest,
-			keys:        func() []schemas.Key { return []schemas.Key{scenarioKey("a2", 1)} },
-		},
-		{
-			name:        "a WebSocket Responses pick",
-			requestType: schemas.WebSocketResponsesRequest,
 			keys:        func() []schemas.Key { return []schemas.Key{scenarioKey("a2", 1)} },
 		},
 		{
@@ -8957,11 +8952,12 @@ func TestScenarioUnpinnedRuleFallbackSpreadsWithoutASession(t *testing.T) {
 	}
 }
 
-// A session's key is read, never written, by the realtime and WebSocket Responses paths: HTTP turns
-// bind a2, a realtime or WebSocket Responses key pick for the same session returns a2 though a free
-// pick would land on a1, and the binding is unchanged afterwards, as the next HTTP turn's reuse of a2
-// shows. A pick for a session with no binding writes nothing. When an HTTP turn moves the binding,
-// the next realtime pick follows it (plan row KS-20).
+// A session's key is read by the realtime and WebSocket Responses key picks, and never written by
+// the pick itself: HTTP turns bind a2, a realtime or WebSocket Responses key pick for the same
+// session returns a2 though a free pick would land on a1, and the binding is unchanged afterwards,
+// as the next HTTP turn's reuse of a2 shows. A pick for a session with no binding writes nothing.
+// When an HTTP turn moves the binding, the next realtime pick follows it (plan row KS-20). A
+// WebSocket Responses turn writes once it has served, through ObserveSessionTurn.
 func TestScenarioRealtimeReadsTheSessionKeyButNeverWritesIt(t *testing.T) {
 	u := newScenarioUpstream(t)
 	kv := newMockKVStore()
@@ -9013,6 +9009,58 @@ func TestScenarioRealtimeReadsTheSessionKeyButNeverWritesIt(t *testing.T) {
 		}
 	}
 	requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", moved)
+}
+
+// A WebSocket Responses turn the handler relays itself binds the session like a pipeline request:
+// a served turn binds the key it served on, so the next connection of the session follows it; a
+// one-key pool drops a binding to a key that left it, so the turn's key binds instead; a failed
+// turn drops the binding it followed; and a turn with affinity off or on a direct key binds no key.
+func TestScenarioWebSocketResponsesTurnBindsTheSessionKey(t *testing.T) {
+	u := newScenarioUpstream(t)
+	kv := newMockKVStore()
+	account := scenarioAccount(u, map[schemas.ModelProvider][]schemas.Key{provA: {scenarioKey("a1", 1), scenarioKey("a2", 1)}})
+	client := scenarioClient(t, account, nil, kv)
+	turn := func(ctx *schemas.BifrostContext, err *schemas.BifrostError) string {
+		t.Helper()
+		key, selectErr := client.SelectKeyForProviderRequestType(ctx, schemas.WebSocketResponsesRequest, provA, "m")
+		if selectErr != nil {
+			t.Fatalf("key pick: %v", selectErr)
+		}
+		client.ObserveSessionTurn(ctx, provA, "m", key.ID, err)
+		return key.ID
+	}
+
+	first := turn(sessionCtx("s"), nil)
+	requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", first)
+	for range 10 {
+		if got := turn(sessionCtx("s"), nil); got != first {
+			t.Fatalf("a later turn of the session picked %q, want the bound %q", got, first)
+		}
+	}
+
+	turn(sessionCtx("s"), newBifrostErrorFromMsg("upstream websocket stream timed out"))
+	requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", "")
+
+	other := "a1"
+	if first == "a1" {
+		other = "a2"
+	}
+	bindSession(t, kv, "s", SessionStateKindKey, provA, "m", first)
+	account.SetKeysForProvider(provA, []schemas.Key{scenarioKey(other, 1)})
+	ctx := sessionCtx("s")
+	turn(ctx, nil)
+	if !strings.Contains(routingLogs(ctx), "no longer eligible") {
+		t.Fatalf("the removed key's binding should be reported as dropped:\n%s", routingLogs(ctx))
+	}
+	requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", other)
+
+	off := sessionCtx("off")
+	off.SetValue(schemas.BifrostContextKeySessionAffinity, false)
+	turn(off, nil)
+	requireSessionState(t, kv, "off", SessionStateKindKey, provA, "m", "")
+
+	turn(directKeyCtx("direct"), nil)
+	requireSessionState(t, kv, "direct", SessionStateKindKey, provA, "m", "")
 }
 
 // A direct key the provider refuses is the caller's own failure at every retry budget: with pool

@@ -442,6 +442,27 @@ func (bifrost *Bifrost) observeSessionOutcome(ctx *schemas.BifrostContext, reque
 	bifrost.sessionAffinity.Observe(ctx, requested, outcome)
 }
 
+// ObserveSessionTurn tells the session affinity how a turn ended that its caller dispatched to
+// the provider itself, outside the request pipeline, such as a turn the native Responses
+// WebSocket path relays: served on keyID when err is nil, or failed with err. The turn's
+// provider and model are both what it asked for and what served it, since such a path has no
+// fallbacks. A turn on the caller's direct key binds no key, as on the pipeline.
+func (bifrost *Bifrost) ObserveSessionTurn(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model, keyID string, err *schemas.BifrostError) {
+	if bifrost.sessionAffinity == nil || !schemas.IsSessionAffinityActive(ctx) {
+		return
+	}
+	route := schemas.Route{Provider: provider, Model: model}
+	_, directKey := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key)
+	outcome := schemas.RouteOutcome{DirectKey: directKey, Err: err}
+	if err == nil {
+		outcome.Served = &route
+		if !directKey {
+			outcome.KeyID = keyID
+		}
+	}
+	bifrost.sessionAffinity.Observe(ctx, route, outcome)
+}
+
 // SessionStateKey builds the store key for one piece of session state: its kind, the request's
 // session, who that session belongs to, and whatever further parts tell instances of that kind
 // apart (a provider and model for a key binding). The session and its owner come from ctx: the
