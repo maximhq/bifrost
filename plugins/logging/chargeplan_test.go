@@ -28,6 +28,7 @@ func reflectCharge(entry *writeQueueEntry) (int, bool) {
 	default:
 		return chargeWriteQueueEntry(entry)
 	}
+	w.chargeVideoPricingExtras(entry)
 	root := reflect.TypeOf(logstore.Log{})
 	if entry.mcpLog != nil {
 		root = reflect.TypeOf(logstore.MCPToolLog{})

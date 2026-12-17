@@ -4245,8 +4245,9 @@ func (p *LoggerPlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schemas.Bi
 // row captures parameters. extra, when given, points to the copy's
 // ExtraParams, which the copy does not keep: a request's unknown top-level
 // fields are never stored (json:"-"), so a caller cannot grow its row with
-// them. Video parameters keep theirs, since the video job's pricing
-// dimensions read them after the response (videoDimensionsFromEntryParams).
+// them. Video parameters keep a bounded copy instead (videoPricingExtras),
+// since the video job's pricing dimensions read them after the response
+// (videoDimensionsFromEntryParams).
 func ownedParams[T any](params *T, extra func(*T) *map[string]any) *T {
 	if params == nil {
 		return nil
@@ -4256,6 +4257,70 @@ func ownedParams[T any](params *T, extra func(*T) *map[string]any) *T {
 		*extra(&owned) = nil
 	}
 	return &owned
+}
+
+// Bounds of the unknown request fields a video row keeps for its job's
+// pricing dimensions (videoPricingExtras).
+const (
+	maxVideoPricingExtras      = 16  // entries kept
+	maxVideoPricingExtraString = 128 // bytes of a kept key or string value
+)
+
+// videoPricingExtras returns the entries of a video request's unknown
+// top-level fields that videoDimensionsFromEntryParams records: at most
+// maxVideoPricingExtras of them, the first in key order, so the same request
+// keeps the same entries. Each is a short scalar (a bool, a number, or a
+// string of at most maxVideoPricingExtraString bytes under a key no longer
+// than that), with keys and strings cloned so the row keeps no part of the
+// request body; any other value is dropped. It returns nil when nothing is
+// kept. The row's charge counts what it keeps (chargeVideoPricingExtras),
+// since the walk skips ExtraParams. O(n) in the entries, with at most
+// maxVideoPricingExtras steps to place each kept key; it allocates the kept
+// map and its strings only.
+func videoPricingExtras(extra map[string]any) map[string]any {
+	if len(extra) == 0 {
+		return nil
+	}
+	// The first maxVideoPricingExtras eligible keys in key order, kept sorted
+	// while scanning: no list of every eligible key is built.
+	var smallest [maxVideoPricingExtras]string
+	n := 0
+	for key, value := range extra {
+		if len(key) > maxVideoPricingExtraString {
+			continue
+		}
+		switch v := value.(type) {
+		case string:
+			if len(v) > maxVideoPricingExtraString {
+				continue
+			}
+		case bool, float64, float32, int, int64, int32:
+		default:
+			continue
+		}
+		if n == len(smallest) && key >= smallest[n-1] {
+			continue
+		}
+		i := min(n, len(smallest)-1)
+		for i > 0 && smallest[i-1] > key {
+			smallest[i] = smallest[i-1]
+			i--
+		}
+		smallest[i] = key
+		n = min(n+1, len(smallest))
+	}
+	if n == 0 {
+		return nil
+	}
+	kept := make(map[string]any, n)
+	for _, key := range smallest[:n] {
+		value := extra[key]
+		if v, ok := value.(string); ok {
+			value = strings.Clone(v)
+		}
+		kept[strings.Clone(key)] = value
+	}
+	return kept
 }
 
 // captureRequestInput records a request's loggable input on data: the conversation (input history
@@ -4365,10 +4430,18 @@ func (p *LoggerPlugin) captureRequestInput(ctx *schemas.BifrostContext, req *sch
 			}
 		}
 	case schemas.VideoGenerationRequest:
-		initialData.Params = ownedParams(req.VideoGenerationRequest.Params, nil)
+		params := ownedParams(req.VideoGenerationRequest.Params, nil)
+		if params != nil {
+			params.ExtraParams = videoPricingExtras(params.ExtraParams)
+		}
+		initialData.Params = params
 		initialData.VideoGenerationInput = req.VideoGenerationRequest.Input
 	case schemas.VideoEditRequest:
-		initialData.Params = ownedParams(req.VideoEditRequest.Params, nil)
+		params := ownedParams(req.VideoEditRequest.Params, nil)
+		if params != nil {
+			params.ExtraParams = videoPricingExtras(params.ExtraParams)
+		}
+		initialData.Params = params
 		input := req.VideoEditRequest.Input
 		if input != nil {
 			// An uploaded source video is the largest thing in the request by far, so drop the

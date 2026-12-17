@@ -84,7 +84,36 @@ func chargeWriteQueueEntry(entry *writeQueueEntry) (charge int, sizable bool) {
 	}
 	w := chargeWalk{sizable: true}
 	w.planned(root, ptr, 0)
+	w.chargeVideoPricingExtras(entry)
 	return 2*w.bytes + w.heap + int(root.typ.Size()) + chargeOverhead, w.sizable
+}
+
+// chargeVideoPricingExtras charges the unknown request fields a video row
+// keeps for its job's pricing (videoPricingExtras) as the walk charges any
+// map, since the walk skips ExtraParams. Other rows keep none.
+func (w *chargeWalk) chargeVideoPricingExtras(entry *writeQueueEntry) {
+	row := entry.log
+	if row == nil {
+		row = entry.logUpdate
+	}
+	if row == nil {
+		return
+	}
+	var extra map[string]any
+	switch params := row.ParamsParsed.(type) {
+	case *schemas.VideoGenerationParameters:
+		if params != nil {
+			extra = params.ExtraParams
+		}
+	case *schemas.VideoEditParameters:
+		if params != nil {
+			extra = params.ExtraParams
+		}
+	}
+	if len(extra) > 0 {
+		w.typed(reflect.ValueOf(extra), 1)
+		w.bytes += chargeFieldSyntax
+	}
 }
 
 // chargeSkipsField reports whether field i of struct v is a request's
