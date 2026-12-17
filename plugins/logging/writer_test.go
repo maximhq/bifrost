@@ -9,6 +9,7 @@ import (
 	"net"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -8329,6 +8330,64 @@ func (s *splitBlockingStore) BatchCreateIfNotExists(ctx context.Context, entries
 	return s.LogStore.BatchCreateIfNotExists(ctx, entries)
 }
 
+// lastResortAgingStore rejects every multi-row insert and every insert of
+// agedID with a row-level error, advancing the writer clock two minutes on
+// agedID's last-resort call, and blocks siblingID's insert until release is
+// closed.
+type lastResortAgingStore struct {
+	logstore.LogStore
+	clock            *fakeWriterClock
+	agedID           string
+	siblingID        string
+	agedCalls        int
+	entered, release chan struct{}
+}
+
+// BatchCreateIfNotExists applies the rules above.
+func (s *lastResortAgingStore) BatchCreateIfNotExists(ctx context.Context, entries []*logstore.Log) error {
+	if len(entries) > 1 {
+		return errors.New("row rejected by the store")
+	}
+	switch entries[0].ID {
+	case s.agedID:
+		if s.agedCalls++; s.agedCalls == 2 {
+			s.clock.advance(2 * time.Minute) // the last-resort call outlives the row's retention
+		}
+		return errors.New("row rejected by the store")
+	case s.siblingID:
+		close(s.entered)
+		<-s.release
+	}
+	return s.LogStore.BatchCreateIfNotExists(ctx, entries)
+}
+
+// TestLastResortAgedRowIsCollectableWhileItsSiblingIsWritten: a row dropped by
+// age before its last-resort salvage is no longer reachable from the writer
+// while the next row of its batch is written.
+func TestLastResortAgedRowIsCollectableWhileItsSiblingIsWritten(t *testing.T) {
+	store := &lastResortAgingStore{LogStore: newTestStore(t), agedID: "aged-last-resort", siblingID: "aged-sibling", entered: make(chan struct{}), release: make(chan struct{})}
+	p, clock := pacedPlugin(t, store)
+	store.clock = clock
+	row := makeTestLog("aged-last-resort")
+	row.InputHistory = bigText(4 << 20)
+	collected := make(chan struct{})
+	runtime.SetFinalizer(row, func(*logstore.Log) { close(collected) })
+	p.enqueueLogEntry(row, nil)
+	row = nil
+	clock.advance(writeRowRetention - time.Minute) // the sibling is admitted nine minutes later
+	p.enqueueLogEntry(makeTestLog("aged-sibling"), nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		drainAndWrite(p)
+	}()
+	waitForSignal(t, store.entered, "the sibling's insert")
+	awaitCollected(t, "the row dropped by age before its last resort", collected, store.release, done)
+	if got := p.writerCounters().DroppedByAge; got != 1 {
+		t.Fatalf("dropped_by_age = %d, want 1", got)
+	}
+}
+
 // TestConfirmedSubsetIsCollectableWhileItsSiblingIsWritten: once the first
 // half of a split batch is confirmed, nothing in the writer keeps its rows
 // while the second half of the same kind is still being written.
@@ -8474,6 +8533,260 @@ func TestAgedRowIsCountedOnceWhenTheBatchPanics(t *testing.T) {
 	}
 }
 
+// agingSingleRowStore refuses every insert of more than one row with a
+// row-level error and every single-row insert with a transient error, and
+// moves clock past the row retention during the third single-row call.
+type agingSingleRowStore struct {
+	logstore.LogStore
+	clock  *fakeWriterClock
+	single int
+}
+
+// BatchCreateIfNotExists answers as described on the type.
+func (s *agingSingleRowStore) BatchCreateIfNotExists(_ context.Context, entries []*logstore.Log) error {
+	if len(entries) > 1 {
+		return errors.New("row rejected by the store")
+	}
+	if s.single++; s.single == 3 {
+		s.clock.advance(writeRowRetention + time.Second)
+	}
+	return fmt.Errorf("insert: %w", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED})
+}
+
+// TestRowThatAgesDuringItsLastFailedCallIsAnAgeDrop: in the drain, a row
+// whose last single-row attempt fails transiently after the row passed its
+// retention is counted as dropped by age, not as a generic drop.
+func TestRowThatAgesDuringItsLastFailedCallIsAnAgeDrop(t *testing.T) {
+	store := &agingSingleRowStore{LogStore: newTestStore(t)}
+	p, clock := pacedPlugin(t, store)
+	store.clock = clock
+	p.draining.Store(true)
+	p.enqueueLogEntry(makeTestLog("aging-a"), nil)
+	p.enqueueLogEntry(makeTestLog("aging-b"), nil)
+	p.safeProcessBatch(context.Background(), p.takeQueued(nil))
+	if c := p.writerCounters(); c.DroppedByAge != 2 || p.droppedRequests.Load() != 2 {
+		t.Fatalf("dropped_by_age %d, dropped %d; want both rows dropped by age", c.DroppedByAge, p.droppedRequests.Load())
+	}
+}
+
+// agingWarnLogger moves clock past the row retention when the writer warns
+// that it retries a row without its payload, as a slow strip would.
+type agingWarnLogger struct {
+	testLogger
+	clock *fakeWriterClock
+}
+
+// Warn ages the row at the salvage warning.
+func (l agingWarnLogger) Warn(format string, _ ...any) {
+	if strings.Contains(format, "retrying without payload fields") {
+		l.clock.advance(writeRowRetention + time.Second)
+	}
+}
+
+// TestSalvageChecksRetentionBeforeItsStoreCall: a row that passes its
+// retention while its stripped salvage is prepared is dropped by age, and the
+// stripped insert is not sent.
+func TestSalvageChecksRetentionBeforeItsStoreCall(t *testing.T) {
+	store := &lastResortStore{LogStore: newTestStore(t)}
+	p, clock := pacedPlugin(t, store)
+	p.logger = agingWarnLogger{clock: clock}
+	store.failThird = true
+	p.enqueueLogEntry(makeTestLog("aging-salvage"), nil)
+	drainAndWrite(p)
+	if store.calls != 3 {
+		t.Fatalf("%d store calls, want the batch, the paced row and the first last-resort insert, not the stripped one", store.calls)
+	}
+	if c := p.writerCounters(); c.DroppedByAge != 1 || p.droppedRequests.Load() != 1 {
+		t.Fatalf("dropped_by_age %d, dropped %d; want the row dropped by age once", c.DroppedByAge, p.droppedRequests.Load())
+	}
+}
+
+// unencodableParam is a parameter value the charge walk can size but JSON
+// refuses to encode.
+type unencodableParam struct{ Text string }
+
+// MarshalJSON always fails.
+func (unencodableParam) MarshalJSON() ([]byte, error) { return nil, errors.New("cannot encode") }
+
+// salvageStore refuses every insert whose poisoned row still holds a value
+// that cannot be serialized, fails the first insert of that row once salvage
+// has stripped it with failure, and writes everything else.
+type salvageStore struct {
+	logstore.LogStore
+	poisoned string
+	failure  error
+	mu       sync.Mutex
+	failed   bool
+}
+
+// BatchCreateIfNotExists refuses the unstripped row, then its stripped row once.
+func (s *salvageStore) BatchCreateIfNotExists(ctx context.Context, entries []*logstore.Log) error {
+	for _, e := range entries {
+		if e.ID != s.poisoned {
+			continue
+		}
+		if _, err := json.Marshal(e.ParamsParsed); err != nil {
+			return errors.New("row cannot be serialized")
+		}
+		s.mu.Lock()
+		first := !s.failed
+		s.failed = true
+		s.mu.Unlock()
+		if first {
+			return s.failure
+		}
+	}
+	return s.LogStore.BatchCreateIfNotExists(ctx, entries)
+}
+
+// TestSalvageWriteRetriesTransientFailures: the last-resort write of a row
+// stripped of its payload goes through the writer's recovery, so a transient
+// failure or its own deadline there is retried and the row is written, not
+// dropped.
+func TestSalvageWriteRetriesTransientFailures(t *testing.T) {
+	for name, failure := range map[string]error{
+		"transient": fmt.Errorf("insert: %w", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}),
+		"deadline":  context.DeadlineExceeded,
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := &salvageStore{LogStore: newTestStore(t), poisoned: "salvage-poisoned", failure: failure}
+			p, _ := pacedPlugin(t, store)
+			poisoned := makeTestLog("salvage-poisoned")
+			// Sizable, so admission keeps it; JSON refuses it, so only salvage's strip makes the row writable.
+			poisoned.ParamsParsed = map[string]any{"stream": unencodableParam{Text: "kept until salvage"}}
+			p.enqueueLogEntry(poisoned, nil)
+			p.enqueueLogEntry(makeTestLog("salvage-neighbor"), nil)
+			drainAndWrite(p)
+			for _, id := range []string{"salvage-poisoned", "salvage-neighbor"} {
+				if _, err := store.FindByID(context.Background(), id); err != nil {
+					t.Errorf("row %s not written: %v", id, err)
+				}
+			}
+			if !store.failed {
+				t.Fatal("the stripped row's first insert never ran: the retry did not follow the strip")
+			}
+			if row, err := store.FindByID(context.Background(), "salvage-poisoned"); err != nil || strings.Contains(row.Params, "kept until salvage") {
+				t.Fatalf("the poisoned row must be stored stripped (err %v)", err)
+			}
+			if got := p.droppedRequests.Load(); got != 0 {
+				t.Fatalf("dropped %d, want 0", got)
+			}
+		})
+	}
+}
+
+// rowCountingRejectStore refuses every insert of more than one row with a
+// row-level error and counts the one-row calls per ID.
+type rowCountingRejectStore struct {
+	logstore.LogStore
+	onReject func()
+	onRow    func(id string)       // called on each one-row insert, before it is written
+	rowErr   func(id string) error // when set and non-nil for a row, its one-row insert fails with it
+	mu       sync.Mutex
+	calls    map[string]int
+}
+
+// BatchCreateIfNotExists refuses batches and counts single rows.
+func (s *rowCountingRejectStore) BatchCreateIfNotExists(ctx context.Context, entries []*logstore.Log) error {
+	if len(entries) > 1 {
+		if s.onReject != nil {
+			s.onReject()
+		}
+		return errors.New("row rejected by the store")
+	}
+	s.mu.Lock()
+	s.calls[entries[0].ID]++
+	s.mu.Unlock()
+	if s.onRow != nil {
+		s.onRow(entries[0].ID)
+	}
+	if s.rowErr != nil {
+		if err := s.rowErr(entries[0].ID); err != nil {
+			return err
+		}
+	}
+	return s.LogStore.BatchCreateIfNotExists(ctx, entries)
+}
+
+// TestDrainChecksAgeBeforeEachRowAttempt: in the drain, a row the per-row
+// fallback reaches after its retention is dropped by age, not sent.
+func TestDrainChecksAgeBeforeEachRowAttempt(t *testing.T) {
+	store := &rowCountingRejectStore{LogStore: newTestStore(t), calls: map[string]int{}}
+	p, clock := pacedPlugin(t, store)
+	store.onReject = func() { clock.advance(2 * time.Second) } // the first row crosses its retention during the batch call
+	p.enqueueLogEntry(makeTestLog("drain-row-old"), nil)
+	clock.advance(writeRowRetention - time.Second)
+	p.enqueueLogEntry(makeTestLog("drain-row-new"), nil)
+	p.draining.Store(true)
+	drainAndWrite(p)
+	if store.calls["drain-row-old"] != 0 {
+		t.Fatalf("the expired row was sent %d times", store.calls["drain-row-old"])
+	}
+	if _, err := store.FindByID(context.Background(), "drain-row-new"); err != nil {
+		t.Fatalf("the fresh row was not written: %v", err)
+	}
+	if got := p.writerCounters().DroppedByAge; got != 1 {
+		t.Fatalf("dropped_by_age = %d, want 1", got)
+	}
+	// The next row crosses its retention during the row before it, after the
+	// batch call checked its age: only the per-row check stops it.
+	t.Run("crossing during the previous row", func(t *testing.T) {
+		store := &rowCountingRejectStore{LogStore: newTestStore(t), calls: map[string]int{}}
+		p, clock := pacedPlugin(t, store)
+		p.enqueueLogEntry(makeTestLog("drain-row-first"), nil)
+		clock.advance(time.Second)
+		p.enqueueLogEntry(makeTestLog("drain-row-next"), nil)
+		clock.advance(writeRowRetention - 1500*time.Millisecond) // both fresh when the batch call fails
+		store.onRow = func(id string) {
+			if id == "drain-row-first" {
+				clock.advance(2 * time.Second)
+			}
+		}
+		p.draining.Store(true)
+		drainAndWrite(p)
+		if store.calls["drain-row-next"] != 0 {
+			t.Fatalf("the row that expired during the previous row was sent %d times", store.calls["drain-row-next"])
+		}
+		if _, err := store.FindByID(context.Background(), "drain-row-first"); err != nil {
+			t.Fatalf("the first row was not written: %v", err)
+		}
+		if got := p.writerCounters().DroppedByAge; got != 1 {
+			t.Fatalf("dropped_by_age = %d, want 1", got)
+		}
+	})
+	// A fresh row crosses its retention during its own one-row attempt, which
+	// fails transiently: the age check before the retry stops it.
+	t.Run("crossing during its own failed attempt", func(t *testing.T) {
+		store := &rowCountingRejectStore{LogStore: newTestStore(t), calls: map[string]int{}}
+		p, clock := pacedPlugin(t, store)
+		p.enqueueLogEntry(makeTestLog("drain-row-retried"), nil)
+		clock.advance(writeRowRetention - time.Second)
+		p.enqueueLogEntry(makeTestLog("drain-row-later"), nil)
+		store.onRow = func(id string) {
+			if id == "drain-row-retried" {
+				clock.advance(2 * time.Second)
+			}
+		}
+		store.rowErr = func(id string) error {
+			if id == "drain-row-retried" {
+				return fmt.Errorf("insert: %w", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED})
+			}
+			return nil
+		}
+		p.draining.Store(true)
+		drainAndWrite(p)
+		if got := store.calls["drain-row-retried"]; got != 1 {
+			t.Fatalf("the row that expired during its failed attempt was sent %d times, want 1", got)
+		}
+		if _, err := store.FindByID(context.Background(), "drain-row-later"); err != nil {
+			t.Fatalf("the later row was not written: %v", err)
+		}
+		if got := p.writerCounters().DroppedByAge; got != 1 {
+			t.Fatalf("dropped_by_age = %d, want 1", got)
+		}
+	})
+}
+
 // lastResortStore refuses the first two inserts (the batch and the row's own
 // paced write) with a row-level error and records the deadline of the third,
 // the last-resort individual insert, which it writes.
@@ -8481,13 +8794,14 @@ type lastResortStore struct {
 	logstore.LogStore
 	calls       int
 	budget      time.Duration // time left to the third call's deadline when it entered
+	failThird   bool          // refuse the third call too (the last resort's first insert)
 	hasDeadline bool
 }
 
 // BatchCreateIfNotExists refuses twice, then records and writes.
 func (s *lastResortStore) BatchCreateIfNotExists(ctx context.Context, entries []*logstore.Log) error {
 	s.calls++
-	if s.calls <= 2 {
+	if s.calls <= 2 || (s.failThird && s.calls == 3) {
 		return errors.New("row rejected by the store")
 	}
 	var deadline time.Time
@@ -8699,6 +9013,266 @@ func TestSettledRowsAreCollectableWhileTheirSiblingIsWritten(t *testing.T) {
 		awaitCollected(t, "the confirmed relay update", collected, store.release, done)
 		if p.droppedRequests.Load() != 0 || p.chargedBytes.Load() != 0 {
 			t.Fatalf("dropped %d, charged %d; want 0, 0", p.droppedRequests.Load(), p.chargedBytes.Load())
+		}
+	})
+}
+
+// agingRejectStore refuses every insert with a row-level error, counting the
+// calls, and runs onCall with the number of each call.
+type agingRejectStore struct {
+	logstore.LogStore
+	calls  int
+	onCall func(n int)
+}
+
+// BatchCreateIfNotExists counts the call and refuses it.
+func (s *agingRejectStore) BatchCreateIfNotExists(ctx context.Context, entries []*logstore.Log) error {
+	s.calls++
+	s.onCall(s.calls)
+	return errors.New("row rejected by the store")
+}
+
+// lastResortPanicStore rejects every insert with a row-level error and panics
+// on the third call, the last-resort write of a row whose batch and lone
+// attempt were rejected.
+type lastResortPanicStore struct {
+	logstore.LogStore
+	calls   int
+	callCtx context.Context // the context of the call that panicked
+}
+
+// BatchCreateIfNotExists rejects inserts and panics on the third call.
+func (s *lastResortPanicStore) BatchCreateIfNotExists(ctx context.Context, _ []*logstore.Log) error {
+	s.calls++
+	if s.calls == 3 {
+		s.callCtx = ctx
+		panic("store failure")
+	}
+	return errors.New("bad row")
+}
+
+// TestLastResortPanicLeavesNoEntryReferenced: a last-resort write that panics
+// is recovered with its batch, and the writer keeps no reference to the entry
+// it was writing.
+func TestLastResortPanicLeavesNoEntryReferenced(t *testing.T) {
+	store := &lastResortPanicStore{LogStore: newTestStore(t)}
+	p, _ := pacedPlugin(t, store)
+	p.enqueueLogEntry(makeTestLog("last-resort-panic"), nil)
+	p.safeProcessBatch(context.Background(), []*writeQueueEntry{<-p.writeQueue})
+	if store.calls != 3 {
+		t.Fatalf("%d store calls, want the batch, the lone attempt and the last resort", store.calls)
+	}
+	if p.lastResort != nil {
+		t.Fatal("the entry of a last-resort write that panicked is still referenced")
+	}
+	if store.callCtx == nil || store.callCtx.Err() == nil {
+		t.Fatal("the capped context of a last-resort write that panicked is still running")
+	}
+}
+
+// TestLastResortChecksAgeBeforeEachCall: a row that reaches its retention
+// during one of its last-resort calls (its own write, then the individual
+// insert) is dropped by age, once, before the next call is sent: the
+// individual insert and the stripped salvage are not tried for it.
+func TestLastResortChecksAgeBeforeEachCall(t *testing.T) {
+	// Calls for one rejected row: 1 the batch, 2 its own write, 3 the
+	// individual insert, 4 the stripped salvage.
+	for _, drain := range []bool{false, true} {
+		for _, expiresDuring := range []int{2, 3} {
+			t.Run(fmt.Sprintf("drain %v expires during call %d", drain, expiresDuring), func(t *testing.T) {
+				store := &agingRejectStore{LogStore: newTestStore(t)}
+				p, clock := pacedPlugin(t, store)
+				store.onCall = func(n int) {
+					if n == expiresDuring {
+						clock.advance(writeRowRetention + time.Minute)
+					}
+				}
+				p.enqueueLogEntry(makeTestLog("last-resort-aging"), nil)
+				p.draining.Store(drain)
+				drainAndWrite(p)
+				if store.calls != expiresDuring {
+					t.Errorf("%d calls, want %d: nothing is sent after the row expired", store.calls, expiresDuring)
+				}
+				if c := p.writerCounters(); c.DroppedByAge != 1 || p.droppedRequests.Load() != 1 || p.chargedBytes.Load() != 0 {
+					t.Errorf("dropped_by_age %d, dropped %d, charged %d; want 1, 1, 0", c.DroppedByAge, p.droppedRequests.Load(), p.chargedBytes.Load())
+				}
+			})
+		}
+	}
+}
+
+// lastResortTransientStore refuses the batch and each of the row's own
+// writes with a row-level error and fails each last-resort individual insert
+// transiently: calls alternate between the two from the second on. It writes
+// the row after 100 calls, so a recovery that never gives up still ends.
+type lastResortTransientStore struct {
+	logstore.LogStore
+	calls   int
+	clock   *fakeWriterClock // when set, unpaced counts retry rounds whose write no pause preceded
+	paused  int              // pauses seen at the previous call
+	unpaced int
+	seen    [][]time.Duration // with clock, the pauses recorded when each call entered
+}
+
+// BatchCreateIfNotExists refuses as described on the type.
+func (s *lastResortTransientStore) BatchCreateIfNotExists(ctx context.Context, entries []*logstore.Log) error {
+	s.calls++
+	if s.clock != nil {
+		s.seen = append(s.seen, s.clock.pauses())
+		paused := len(s.clock.pauses())
+		if s.calls >= 4 && s.calls%2 == 0 && paused == s.paused {
+			s.unpaced++ // a retry round's own write, sent with no pause since the round before
+		}
+		s.paused = paused
+	}
+	switch {
+	case s.calls > 100:
+		return s.LogStore.BatchCreateIfNotExists(ctx, entries)
+	case s.calls == 1 || s.calls%2 == 0:
+		return errors.New("row rejected by the store")
+	}
+	return fmt.Errorf("insert: %w", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED})
+}
+
+// endingClock ends the drain's context during a wait and still reports the
+// wait finished, as a timer and a cancellation that are ready together can.
+type endingClock struct {
+	fakeWriterClock
+	end context.CancelFunc
+}
+
+// Sleep ends the context and returns nil.
+func (c *endingClock) Sleep(context.Context, time.Duration) error {
+	c.end()
+	return nil
+}
+
+// TestDrainRoundSendsNothingAfterItsContextEnds: a drain round whose wait
+// returns as the drain's context ends sends no further store call; the row
+// stays owned by the drain.
+func TestDrainRoundSendsNothingAfterItsContextEnds(t *testing.T) {
+	store := &lastResortTransientStore{LogStore: newTestStore(t)}
+	p, _ := pacedPlugin(t, store)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p.setWriterClock(&endingClock{fakeWriterClock: fakeWriterClock{now: time.Unix(1_800_000_000, 0)}, end: cancel})
+	p.enqueueLogEntry(makeTestLog("drain-ended"), nil)
+	p.draining.Store(true)
+	left := p.safeProcessBatch(ctx, p.takeQueued(nil))
+	if store.calls != 3 {
+		t.Fatalf("%d calls, want 3: nothing is sent after the drain's context ended", store.calls)
+	}
+	if len(left) != 1 || p.droppedRequests.Load() != 0 {
+		t.Fatalf("handed back %d, dropped %d; want the row kept by the drain", len(left), p.droppedRequests.Load())
+	}
+}
+
+// transientBatchStore fails every insert transiently and counts the calls.
+type transientBatchStore struct {
+	logstore.LogStore
+	calls int
+}
+
+// BatchCreateIfNotExists counts the call and fails it transiently.
+func (s *transientBatchStore) BatchCreateIfNotExists(context.Context, []*logstore.Log) error {
+	s.calls++
+	return fmt.Errorf("insert: %w", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED})
+}
+
+// TestDrainRetrySendsNothingAfterItsContextEnds: a drain retry whose wait
+// returns as the drain's context ends sends no further store call; the rows
+// stay owned by the drain.
+func TestDrainRetrySendsNothingAfterItsContextEnds(t *testing.T) {
+	store := &transientBatchStore{LogStore: newTestStore(t)}
+	p, _ := pacedPlugin(t, store)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p.setWriterClock(&endingClock{fakeWriterClock: fakeWriterClock{now: time.Unix(1_800_000_000, 0)}, end: cancel})
+	p.enqueueLogEntry(makeTestLog("drain-retry-ended"), nil)
+	p.draining.Store(true)
+	left := p.safeProcessBatch(ctx, p.takeQueued(nil))
+	if store.calls != 1 {
+		t.Fatalf("%d calls, want 1: nothing is sent after the drain's context ended", store.calls)
+	}
+	if len(left) != 1 || p.droppedRequests.Load() != 0 {
+		t.Fatalf("handed back %d, dropped %d; want the row kept by the drain", len(left), p.droppedRequests.Load())
+	}
+}
+
+// TestIndividualOutcomeRetriesAPlainErrorOfAnEndedCall: a plain store error
+// from a call whose own context ended, cancelled or past its own deadline
+// under a live parent, is retried; the same error from a live call is final.
+func TestIndividualOutcomeRetriesAPlainErrorOfAnEndedCall(t *testing.T) {
+	plain := errors.New("row rejected by the store")
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := individualOutcome(ended, plain); got != rowRetry {
+		t.Fatalf("an ended call's plain error gives %v, want a retry", got)
+	}
+	parent, cancelParent := context.WithCancel(context.Background())
+	defer cancelParent()
+	expired, cancelExpired := context.WithDeadline(parent, time.Now().Add(-time.Second))
+	defer cancelExpired()
+	if parent.Err() != nil || !errors.Is(expired.Err(), context.DeadlineExceeded) {
+		t.Fatalf("parent %v, child %v; want a live parent and an expired child", parent.Err(), expired.Err())
+	}
+	if got := individualOutcome(expired, plain); got != rowRetry {
+		t.Fatalf("a plain error of a call past its own deadline gives %v, want a retry", got)
+	}
+	if got := individualOutcome(context.Background(), plain); got != rowDropped {
+		t.Fatalf("a live call's plain error gives %v, want a drop", got)
+	}
+}
+
+// TestLastResortRoundsArePacedAndBoundedInTheDrain: a row whose last-resort
+// insert keeps failing transiently goes back through recovery: in the writer
+// each round waits for the pacer and the row ends by age; in the drain it
+// ends after drainWriteAttempts rounds, each after the first waiting
+// drainWriteBackoff, doubled every round.
+func TestLastResortRoundsArePacedAndBoundedInTheDrain(t *testing.T) {
+	t.Run("writer", func(t *testing.T) {
+		store := &lastResortTransientStore{LogStore: newTestStore(t)}
+		p, clock := pacedPlugin(t, store)
+		store.clock = clock
+		p.enqueueLogEntry(makeTestLog("last-resort-rounds"), nil)
+		drainAndWrite(p)
+		if rounds := (store.calls - 1) / 2; rounds < 2 || store.unpaced != 0 {
+			t.Fatalf("%d last-resort rounds, %d of them written with no pause; every round after the first waits for the pacer", rounds, store.unpaced)
+		}
+		if c := p.writerCounters(); c.DroppedByAge != 1 || p.droppedRequests.Load() != 1 {
+			t.Fatalf("dropped_by_age %d, dropped %d; want the row to end by age", c.DroppedByAge, p.droppedRequests.Load())
+		}
+	})
+	t.Run("drain", func(t *testing.T) {
+		store := &lastResortTransientStore{LogStore: newTestStore(t)}
+		p, clock := pacedPlugin(t, store)
+		store.clock = clock
+		p.enqueueLogEntry(makeTestLog("last-resort-rounds"), nil)
+		p.draining.Store(true)
+		drainAndWrite(p)
+		if want := 1 + 2*drainWriteAttempts; store.calls != want {
+			t.Fatalf("%d calls, want %d: the drain gives up after %d last-resort rounds", store.calls, want, drainWriteAttempts)
+		}
+		// Each round after the first starts (its own write, calls 4 and 6)
+		// only after that round's wait.
+		for round := 2; round <= drainWriteAttempts; round++ {
+			var want []time.Duration
+			for r := 1; r < round; r++ {
+				want = append(want, drainWriteBackoff<<(r-1))
+			}
+			if call := 2 * round; !slices.Equal(store.seen[call-1], want) {
+				t.Fatalf("pauses before call %d (round %d) %v, want %v", call, round, store.seen[call-1], want)
+			}
+		}
+		var want []time.Duration
+		for round := 1; round < drainWriteAttempts; round++ {
+			want = append(want, drainWriteBackoff<<(round-1))
+		}
+		if got := clock.pauses(); !slices.Equal(got, want) {
+			t.Fatalf("pauses between last-resort rounds %v, want %v", got, want)
+		}
+		if got := p.droppedRequests.Load(); got != 1 {
+			t.Fatalf("dropped %d, want 1", got)
 		}
 	})
 }

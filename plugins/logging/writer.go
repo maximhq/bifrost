@@ -416,7 +416,8 @@ func (p *LoggerPlugin) safeProcessBatch(ctx context.Context, batch []*writeQueue
 // statement timeout is returned at once without retrying, because the same
 // statement under the same statement_timeout will time out again and the caller
 // recovers by splitting instead. Any non-transient error is also returned at once so
-// the caller can isolate the offending row. Backoff aborts when ctx is done.
+// the caller can isolate the offending row. The wait runs on the writer clock
+// and aborts when ctx is done; no attempt starts once ctx has ended.
 func (p *LoggerPlugin) retryTransientBatch(ctx context.Context, size int, kind string, write func() error) error {
 	backoff := drainWriteBackoff
 	var err error
@@ -429,11 +430,9 @@ func (p *LoggerPlugin) retryTransientBatch(ctx context.Context, size int, kind s
 			break
 		}
 		p.logger.Warn("batch insert of %d %s entries failed transiently (attempt %d/%d), retrying whole batch in %s: %v", size, kind, attempt, drainWriteAttempts, backoff, err)
-		timer := time.NewTimer(backoff)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
+		// A wait that returns as ctx ends sends nothing more: the wait and
+		// the cancellation can be ready together.
+		if p.writerSleep(ctx, backoff) != nil || ctx.Err() != nil {
 			p.logger.Warn("batch insert of %d %s entries abandoned, batch writer context done: %v", size, kind, err)
 			return err
 		}
@@ -540,41 +539,86 @@ func writeWithRecovery[T any](p *LoggerPlugin, ctx context.Context, kind string,
 
 // writeRow writes one row of a batch that failed with a row-level error,
 // through the same path as a batch: paced, capped and age-checked
-// (pacedWrite) in the writer, retried drainWriteAttempts times in the drain.
-// A transient failure is retried, never a reason to drop the row, and a
-// written row resets the backoff. Only an error that is not transient hands
-// the row to perRow, which isolates it (and may strip its payload) under
-// writeStoreCallLimit; a call cap expiring there drops the row.
+// (pacedWrite) in the writer, retried drainWriteAttempts times with an age
+// check before each attempt in the drain. A transient failure is retried,
+// never a reason to drop the row in the writer, and a written row resets the
+// backoff. Only an error that is not transient hands the row to perRow, the
+// last resort, which isolates it (and may strip its payload) under
+// writeStoreCallLimit. The row's age is checked again right before perRow and
+// before its stripped salvage (lastResortAged), so a row that aged out during
+// the call before is dropped by age once and nothing more is sent for it. A transient failure there, or the call cap expiring,
+// sends the row back through the same recovery; the drain waits
+// drainWriteBackoff before the next round, doubled each round, and gives up
+// after drainWriteAttempts rounds.
 func writeRow[T any](p *LoggerPlugin, ctx context.Context, kind string, row []T, queued []*writeQueueEntry, write func(context.Context, []T) error, perRow func(context.Context, T) rowOutcome) rowOutcome {
 	entry, target := queued[0], row[0]
-	var err error
-	if p.draining.Load() {
-		err = p.retryTransientBatch(ctx, 1, kind, func() error { return write(ctx, row) })
-	} else {
-		_, _, err = pacedWrite(p, ctx, kind, row, queued, write)
-	}
-	switch {
-	case entry.settled.Load():
-		return rowDropped // aged out: settled and counted by dropAged
-	case err == nil:
-		return rowPersisted
-	case ctx.Err() != nil:
-		return rowInterrupted
-	case logstore.IsTransientWriteError(err) && !logstore.IsPostgresStatementTimeoutError(err):
-		p.logger.Warn("individual insert of a %s entry dropped after transient store failures: %v", kind, err)
+	// A row given up on after a failed call may have aged out during it: it
+	// is dropped by age then (dropAged settles and counts it), otherwise the
+	// caller counts a generic drop.
+	dropped := func() rowOutcome {
+		dropAged(p, row, queued, p.writerNow())
 		return rowDropped
 	}
-	callCtx, cancel := context.WithTimeout(ctx, writeStoreCallLimit)
-	defer cancel()
-	outcome := perRow(callCtx, target)
-	switch {
-	case outcome == rowPersisted:
-		p.pacer.succeeded()
-	case outcome == rowInterrupted && ctx.Err() == nil:
-		p.logger.Warn("individual insert of a %s entry exceeded the %s store call limit, dropping it", kind, writeStoreCallLimit)
-		return rowDropped
+	for round := 1; ; round++ {
+		var err error
+		if p.draining.Load() {
+			err = p.retryTransientBatch(ctx, 1, kind, func() error {
+				row, queued = dropAged(p, row, queued, p.writerNow())
+				if len(row) == 0 {
+					return nil
+				}
+				return write(ctx, row)
+			})
+		} else {
+			row, queued, err = pacedWrite(p, ctx, kind, row, queued, write)
+		}
+		switch {
+		case entry.settled.Load():
+			return rowDropped // aged out: settled and counted by dropAged
+		case err == nil:
+			return rowPersisted
+		case ctx.Err() != nil:
+			return rowInterrupted
+		case logstore.IsTransientWriteError(err) && !logstore.IsPostgresStatementTimeoutError(err):
+			p.logger.Warn("individual insert of a %s entry dropped after transient store failures: %v", kind, err)
+			return dropped()
+		}
+		// The row may have aged out during the call that failed.
+		if row, queued = dropAged(p, row, queued, p.writerNow()); entry.settled.Load() {
+			return rowDropped
+		}
+		outcome := func() rowOutcome {
+			// Cleared and cancelled on every exit, a panic in perRow
+			// included, so the writer keeps no reference to the entry and
+			// no capped context once the call ends.
+			callCtx, cancel := context.WithTimeout(ctx, writeStoreCallLimit)
+			defer cancel()
+			p.lastResort = entry
+			defer func() { p.lastResort = nil }()
+			return perRow(callCtx, target)
+		}()
+		switch {
+		case outcome == rowPersisted:
+			p.pacer.succeeded()
+			return outcome
+		case outcome == rowDropped:
+			return dropped()
+		case outcome != rowRetry:
+			return outcome
+		case ctx.Err() != nil:
+			return rowInterrupted
+		case p.draining.Load() && round >= drainWriteAttempts:
+			p.logger.Warn("individual insert of a %s entry kept failing transiently in the drain, dropping it", kind)
+			return dropped()
+		}
+		p.pacer.failed(p.writerNow())
+		// The drain spaces its rounds as retryTransientBatch spaces its
+		// attempts; a wait the drain's context ends leaves the row owned, also
+		// when the wait returned as the context ended.
+		if p.draining.Load() && (p.writerSleep(ctx, drainWriteBackoff<<(round-1)) != nil || ctx.Err() != nil) {
+			return rowInterrupted
+		}
 	}
-	return outcome
 }
 
 // rowSettler ends one kind's queue entries as their outcomes become known,
@@ -608,17 +652,20 @@ func (k *rowSettler[T]) done(rows []T, queued []*writeQueueEntry, outcome rowOut
 		if entry == nil {
 			continue // cleared once settled
 		}
-		if _, held := k.held[entry]; held || entry.settled.Load() {
+		if _, held := k.held[entry]; held {
 			continue
 		}
-		switch outcome {
-		case rowPersisted:
+		switch {
+		case entry.settled.Load():
+			// Ended by another path (dropped by age before its last resort):
+			// only its slot is left to clear.
+		case outcome == rowPersisted:
 			if k.keep {
 				k.persisted = append(k.persisted, entry)
 			} else {
 				k.p.endEntry(entry)
 			}
-		case rowDropped:
+		case outcome == rowDropped:
 			if k.p.settle(entry) {
 				lost++
 			}
@@ -680,75 +727,83 @@ const (
 	rowPersisted   rowOutcome = iota // a store call confirmed the row
 	rowDropped                       // the row was dropped and counted
 	rowInterrupted                   // ctx ended before the row was settled; it is handed back
+	rowRetry                         // a last-resort write failed transiently or ran out of time; the row goes back through recovery
 )
+
+// individualOutcome classifies the result of a last-resort single-row call:
+// nil is persisted; a transient error, or a call whose context ended (its
+// cap or the parent's), is retried; anything else is final.
+func individualOutcome(ctx context.Context, err error) rowOutcome {
+	switch {
+	case err == nil:
+		return rowPersisted
+	case ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded),
+		logstore.IsTransientWriteError(err) && !logstore.IsPostgresStatementTimeoutError(err):
+		return rowRetry
+	}
+	return rowDropped
+}
+
+// lastResortAged drops the entry writeRow is writing through its per-row
+// fallback by age when it outlived its retention (dropAged), and reports
+// whether that entry is settled, so the fallback sends nothing more for it.
+func (p *LoggerPlugin) lastResortAged() bool {
+	entry := p.lastResort
+	if entry == nil {
+		return false
+	}
+	one := [1]*writeQueueEntry{entry}
+	dropAged(p, one[:], one[:], p.writerNow())
+	return entry.settled.Load()
+}
 
 // insertLogIndividually is the per-row fallback for a log entry whose batch
 // failed with a row-level error. It isolates the bad entry instead of losing
 // the whole batch, and as a last resort strips the parsed payload fields (one
 // of them failed serialization) and keeps the scalar row: a log without
-// content beats a silently dropped request. It reports rowInterrupted when ctx
-// ended before the row was written or dropped, so the caller can hand it back.
+// content beats a silently dropped request. A transient failure or an ended
+// call, before or after stripping, is reported rowRetry (individualOutcome):
+// the caller sends the row, stripped if it was, back through recovery.
 func (p *LoggerPlugin) insertLogIndividually(ctx context.Context, log *logstore.Log) rowOutcome {
 	err := p.store.BatchCreateIfNotExists(ctx, []*logstore.Log{log})
-	if err == nil {
-		return rowPersisted
+	if outcome := individualOutcome(ctx, err); outcome != rowDropped {
+		return outcome
 	}
-	if ctx.Err() != nil {
-		return rowInterrupted
+	if p.lastResortAged() {
+		return rowDropped // settled and counted by dropAged
 	}
 	p.logger.Warn("individual insert failed for log %s, retrying without payload fields: %v", log.ID, err)
 	stripUnserializablePayloads(log)
+	if p.lastResortAged() {
+		return rowDropped // aged while the salvage was prepared: settled and counted by dropAged
+	}
 	err = p.store.BatchCreateIfNotExists(ctx, []*logstore.Log{log})
-	if err == nil {
-		return rowPersisted
+	outcome := individualOutcome(ctx, err)
+	if outcome == rowDropped {
+		p.logger.Warn("payload-stripped insert failed for log %s: %v", log.ID, err)
 	}
-	if ctx.Err() != nil {
-		return rowInterrupted
-	}
-	p.logger.Warn("payload-stripped insert failed for log %s: %v", log.ID, err)
-	return rowDropped
+	return outcome
 }
 
-// insertMCPLogIndividually is the per-row fallback for an MCP tool log entry.
-// It reports rowInterrupted when ctx ended before the row was written or dropped.
+// insertMCPLogIndividually is the per-row fallback for an MCP tool log entry;
+// see individualOutcome for what it reports.
 func (p *LoggerPlugin) insertMCPLogIndividually(ctx context.Context, log *logstore.MCPToolLog) rowOutcome {
 	err := p.store.BatchCreateMCPToolLogsIfNotExists(ctx, []*logstore.MCPToolLog{log})
-	if err == nil {
-		return rowPersisted
-	}
-	if ctx.Err() != nil {
-		return rowInterrupted
-	}
-	p.logger.Warn("individual insert failed for MCP tool log %s: %v", log.ID, err)
-	return rowDropped
+	return p.individualResult(ctx, err, "MCP tool log", log.ID)
 }
 
-// insertAgentLogIndividually is the per-row fallback for an Agent log entry.
-// It reports rowInterrupted when ctx ended before the row was written or dropped.
+// insertAgentLogIndividually is the per-row fallback for an Agent log entry;
+// see individualOutcome for what it reports.
 func (p *LoggerPlugin) insertAgentLogIndividually(ctx context.Context, log *logstore.AgentLog) rowOutcome {
 	_, err := p.store.BatchCreateAgentLogsIfNotExists(ctx, []*logstore.AgentLog{log})
-	if err == nil {
-		return rowPersisted
-	}
-	if ctx.Err() != nil {
-		return rowInterrupted
-	}
-	p.logger.Warn("individual insert failed for Agent log %s: %v", log.ID, err)
-	return rowDropped
+	return p.individualResult(ctx, err, "Agent log", log.ID)
 }
 
-// insertEndpointLogIndividually is the per-row fallback for a Relay Logs entry. It reports
-// rowInterrupted when ctx ended before the row was written or dropped.
+// insertEndpointLogIndividually is the per-row fallback for a Relay Logs
+// entry; see individualOutcome for what it reports.
 func (p *LoggerPlugin) insertEndpointLogIndividually(ctx context.Context, log *logstore.RelayLog) rowOutcome {
 	_, err := p.store.BatchCreateRelayLogsIfNotExists(ctx, []*logstore.RelayLog{log})
-	if err == nil {
-		return rowPersisted
-	}
-	if ctx.Err() != nil {
-		return rowInterrupted
-	}
-	p.logger.Warn("individual insert failed for relay log %s: %v", log.ID, err)
-	return rowDropped
+	return p.individualResult(ctx, err, "relay log", log.ID)
 }
 
 // updateEndpointLogIndividually is the per-row fallback for a relay reconcile whose batch failed.
@@ -758,29 +813,28 @@ func (p *LoggerPlugin) updateEndpointLogIndividually(ctx context.Context, update
 	if err == nil {
 		*wrote = true
 	}
-	if err == nil || errors.Is(err, logstore.ErrNotFound) {
-		return rowPersisted
+	if errors.Is(err, logstore.ErrNotFound) {
+		err = nil
 	}
-	if ctx.Err() != nil {
-		return rowInterrupted
-	}
-	p.logger.Warn("individual update failed for relay log %s: %v", update.id, err)
-	return rowDropped
+	return p.individualResult(ctx, err, "relay log update", update.id)
 }
 
 // updateLogIndividually is the per-row fallback for a partial log update whose
-// batch failed with a row-level error. It reports rowInterrupted when ctx ended
-// before the row was written or dropped.
+// batch failed with a row-level error; see individualOutcome for what it
+// reports.
 func (p *LoggerPlugin) updateLogIndividually(ctx context.Context, log *logstore.Log) rowOutcome {
 	err := p.store.BatchUpdate(ctx, []*logstore.Log{log})
-	if err == nil {
-		return rowPersisted
+	return p.individualResult(ctx, err, "log update", log.ID)
+}
+
+// individualResult classifies a last-resort call (individualOutcome) and
+// logs a final failure; the settler counts the dropped row.
+func (p *LoggerPlugin) individualResult(ctx context.Context, err error, kind, id string) rowOutcome {
+	outcome := individualOutcome(ctx, err)
+	if outcome == rowDropped {
+		p.logger.Warn("individual write failed for %s %s: %v", kind, id, err)
 	}
-	if ctx.Err() != nil {
-		return rowInterrupted
-	}
-	p.logger.Warn("individual update failed for log %s: %v", log.ID, err)
-	return rowDropped
+	return outcome
 }
 
 // processBatch writes a batch of log entries, chunked by the store, and
