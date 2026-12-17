@@ -231,6 +231,49 @@ describe("LogsDataTable & MCPLogsDataTable row memoization and getRowId", () => 
 		expect(previewSpy).toHaveBeenCalledTimes(11);
 	});
 
+	it("renders a log that is both a top-level row and an expanded chain child as two rows", async () => {
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		const columns: ColumnDef<LogEntry>[] = [
+			{
+				id: "model",
+				accessorKey: "model",
+				header: "Model",
+				cell: ({ row }) => <span data-row-id={row.original.id}>{row.original.model}</span>,
+			},
+		];
+		const pagination: Pagination = { limit: 25, offset: 0, sort_by: "timestamp", order: "desc" };
+		const noop = () => {};
+		const log = makeLog("log-dup");
+		const data = [log, { ...log, __rowKind: "chain-child", __chainChild: true, __depth: 1 } as LogEntry];
+		await act(async () => {
+			root.render(
+				<I18nextProvider i18n={i18n}>
+					<LogsDataTable
+						columns={columns}
+						data={data}
+						totalItems={data.length}
+						pagination={pagination}
+						onPaginationChange={noop}
+						onRowClick={() => {}}
+						polling
+						loading={false}
+						onRefresh={noop}
+						columnEntries={[{ id: "model", visible: true, pinned: false }]}
+						columnOrder={["model"]}
+						columnVisibility={{}}
+						columnPinning={{}}
+						onToggleColumnVisibility={noop}
+						onTogglePin={noop}
+						onReorderColumns={noop}
+					/>
+				</I18nextProvider>,
+			);
+		});
+		expect(container.querySelectorAll('[data-row-id="log-dup"]')).toHaveLength(2);
+		expect(errorSpy.mock.calls.some((c) => String(c[0]).includes("same key"))).toBe(false);
+		errorSpy.mockRestore();
+	});
+
 	it("renders LogTimeCell with formatted timestamp and aria-label", async () => {
 		await act(async () => {
 			root.render(

@@ -16,6 +16,7 @@ import { Fragment, useMemo, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { attemptSequence, groupDeliveries, outcomeBadge } from "./deliveries.utils";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 // The sheet shows only a preview; the dedicated deliveries page owns the
 // full, filterable, paginated history.
@@ -67,7 +68,7 @@ export function WebhookDetailsSheet({ endpoint, isTesting, canManage, onTest, on
 
 	const { data, isLoading, isError } = useGetWebhookDeliveriesQuery(
 		{ endpointId: endpoint?.id ?? "", limit: PREVIEW_SIZE, offset: 0 },
-		{ skip: !open, pollingInterval: 5000, skipPollingIfUnfocused: true },
+		{ skip: !open, ...pollWhileVisible(5000) },
 	);
 	const totalCount = data?.pagination.total_count ?? 0;
 

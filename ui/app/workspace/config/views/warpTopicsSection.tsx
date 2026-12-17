@@ -14,6 +14,7 @@ import { Info, Loader2 } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 const DEFAULT_TOPICS_PERIOD = "30d";
 
@@ -67,8 +68,7 @@ export default function WarpTopicsSection({
 	const { data: indexStatus } = useGetWarpLogIndexStatusQuery(undefined, {
 		// Polled faster while waiting on a backfill, so the seed run unlocks soon
 		// after it lands rather than up to a minute later.
-		pollingInterval: needsBackfillPoll ? 10000 : 60000,
-		skipPollingIfUnfocused: true,
+		...pollWhileVisible(needsBackfillPoll ? 10000 : 60000),
 	});
 	const health = indexStatus?.topics;
 	const needsBackfill = indexStatus?.has_indexed_requests === false;
@@ -85,8 +85,7 @@ export default function WarpTopicsSection({
 		// Not gated on configured: disabling Warp mid-run must not hide the
 		// running job or its cancel action after a reload.
 		skip: !hasSettingsUpdateAccess,
-		pollingInterval: activeID ? 2000 : 10000,
-		skipPollingIfUnfocused: true,
+		...pollWhileVisible(activeID ? 2000 : 10000),
 	});
 	const statusActive = status?.status === "pending" || status?.status === "running" || status?.status === "cancelling";
 	// Releasing the pinned id switches to the id-less query, whose cache can

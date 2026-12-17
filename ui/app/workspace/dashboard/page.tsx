@@ -27,6 +27,7 @@ import type { ModelRankingsTabViewHandle } from "./components/tabViews/modelRank
 import { type OverviewTabViewHandle, OverviewTabView } from "./components/tabViews/overviewTabView";
 import type { ProviderUsageTabViewHandle } from "./components/tabViews/providerUsageTabView";
 import { type DashboardData, type DashboardTab, type ExportTab, DASHBOARD_EXPORT_TABS } from "./utils/exportUtils";
+import { refreshStillRunning } from "./utils/refreshState";
 import { waitForAttachedRefs } from "./utils/waitForRefs";
 import { Skeleton } from "@/components/ui/skeleton";
 
@@ -601,18 +602,28 @@ export default function DashboardPage() {
 
 	const dispatch = useAppDispatch();
 	const [refreshing, setRefreshing] = useState(false);
-	const queriesPending = useAppSelector((state) => {
+	const [sawDashboardPending, setSawDashboardPending] = useState(false);
+	const dashboardPending = useAppSelector((state) => {
 		if (!refreshing) return false;
 		return Object.values(state[baseApi.reducerPath].queries).some(
 			(q) => q?.status === "pending" && q.endpointName !== undefined && DASHBOARD_QUERY_ENDPOINTS.has(q.endpointName),
 		);
 	});
+	const anyPending = useAppSelector((state) => {
+		if (!refreshing) return false;
+		return Object.values(state[baseApi.reducerPath].queries).some((q) => q?.status === "pending");
+	});
+	if (dashboardPending && !sawDashboardPending) setSawDashboardPending(true);
+	const stillRunning = refreshing && refreshStillRunning({ dashboardPending, anyPending, sawDashboardPending });
 	// Spins from the click until the refetches settle, with a short floor so a fast reply still shows feedback.
 	useEffect(() => {
-		if (!refreshing || queriesPending) return;
-		const id = setTimeout(() => setRefreshing(false), 400);
+		if (!refreshing || stillRunning) return;
+		const id = setTimeout(() => {
+			setRefreshing(false);
+			setSawDashboardPending(false);
+		}, 400);
 		return () => clearTimeout(id);
-	}, [refreshing, queriesPending]);
+	}, [refreshing, stillRunning]);
 
 	const handleRefresh = useCallback(() => {
 		setRefreshing(true);

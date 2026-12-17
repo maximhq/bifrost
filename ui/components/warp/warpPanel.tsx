@@ -28,6 +28,7 @@ import { Link } from "@tanstack/react-router";
 import { ArrowDown, Clock, Database, History, Loader2, SquarePen, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 const STARTERS = [
 	"What did I spend on each provider in the last 7 days?",
@@ -119,8 +120,7 @@ export default function WarpPanel() {
 	const [indexPollMs, setIndexPollMs] = useState(30000);
 	const { data: indexStatus, isError: isIndexStatusError } = useGetWarpLogIndexStatusQuery(undefined, {
 		skip: !isConfigured,
-		pollingInterval: indexPollMs,
-		skipPollingIfUnfocused: true,
+		...pollWhileVisible(indexPollMs),
 	});
 	useEffect(() => {
 		setIndexPollMs(indexStatus?.state === "indexing" ? 5000 : 30000);

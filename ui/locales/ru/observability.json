@@ -525,6 +525,7 @@
 			"messageCount_many": "{{count}} сообщений",
 			"messageCount_other": "{{count}} сообщения",
 			"loadingDetails": "Загрузка сведений журнала",
+			"refreshStopped": "Обновление этого лога остановлено из-за повторяющихся ошибок.",
 			"viewSession": "Смотреть сеанс",
 			"entityLog": "журнал",
 			"assessments": "Оценки",

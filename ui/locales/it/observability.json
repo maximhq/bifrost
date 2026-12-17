@@ -503,6 +503,7 @@
 			"messageCount_one": "{{count}} messaggio",
 			"messageCount_other": "{{count}} messaggi",
 			"loadingDetails": "Caricamento dei dettagli del log",
+			"refreshStopped": "L’aggiornamento di questo log è stato interrotto dopo errori ripetuti.",
 			"viewSession": "Visualizza sessione",
 			"entityLog": "log",
 			"assessments": "Valutazioni",

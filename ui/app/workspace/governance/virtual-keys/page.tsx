@@ -14,6 +14,7 @@ import { parseAsInteger, parseAsString, useQueryStates } from "nuqs";
 import { useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 const POLLING_INTERVAL = 5000;
 const PAGE_SIZE = 25;
@@ -67,8 +68,7 @@ export default function GovernanceVirtualKeysPage() {
 		},
 		{
 			skip: !hasVirtualKeysAccess,
-			pollingInterval: POLLING_INTERVAL,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(POLLING_INTERVAL),
 		},
 	);
 

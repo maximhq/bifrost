@@ -26,6 +26,7 @@ import { normalizeDeliveriesPagination } from "./deliveries.page.utils";
 import { createColumns, getWebhookDeliveryColumnLabels } from "./views/columns";
 import { DeliveriesTable, type DeliveriesPagination } from "./views/deliveriesTable";
 import { DeliveriesHeaderView } from "./views/deliveriesHeaderView";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 const COLUMN_IDS = ["expand", "time", "webhook", "delivery_id", "request_id", "event", "status", "responses", "actions"];
 
@@ -102,7 +103,7 @@ export default function WebhookDeliveriesPage() {
 
 	const { data, isLoading, isFetching, error, refetch } = useSearchWebhookDeliveriesQuery(
 		{ ...filters, limit: pagination.limit, offset: pagination.offset },
-		{ pollingInterval: polling ? 10000 : 0, skipPollingIfUnfocused: true },
+		pollWhileVisible(polling ? 10000 : 0),
 	);
 
 	// Endpoint names for the Webhook column. History outlives its endpoint, so

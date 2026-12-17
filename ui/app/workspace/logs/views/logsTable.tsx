@@ -247,7 +247,12 @@ export function LogsDataTable({
 	const table = useReactTable({
 		data,
 		columns,
-		getRowId: (row) => row.id,
+		// A log can appear both as its own row and inside an expanded chain or session, so the
+		// expansion kind is part of the row id.
+		getRowId: (row) => {
+			const kind = (row as DisplayLogEntry).__rowKind;
+			return kind ? `${kind}:${row.id}` : row.id;
+		},
 		getCoreRowModel: getCoreRowModel(),
 		manualPagination: true,
 		manualSorting: true,

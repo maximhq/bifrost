@@ -60,6 +60,7 @@ import type { TFunction } from "i18next";
 import { toast } from "sonner";
 import { dateFnsLocale } from "@/lib/i18n/dateLocale";
 import { getLocale } from "@/lib/i18n";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 interface MCPLogDetailSheetProps {
 	log: MCPToolLogEntry | null;
@@ -287,7 +288,11 @@ export function MCPLogDetailView({
 	const roundsPolling = open && displayLog?.status === "input_required" ? 10000 : 0;
 	const { data: roundsStats } = useGetMCPLogsStatsQuery(
 		{ filters: roundsCorrelation ?? {} },
-		{ skip: !open || !roundsCorrelation, pollingInterval: roundsPolling, skipPollingIfUnfocused: true, refetchOnMountOrArgChange: true },
+		{
+			skip: !open || !roundsCorrelation,
+			...pollWhileVisible(roundsPolling),
+			refetchOnMountOrArgChange: true,
+		},
 	);
 	const roundsCount = roundsStats?.total_executions ?? 0;
 	const [activeTab, setActiveTab] = useState("execution");

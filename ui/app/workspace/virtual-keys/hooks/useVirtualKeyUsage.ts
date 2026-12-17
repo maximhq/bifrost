@@ -14,6 +14,7 @@ import {
 	resolveDisplayRateLimit,
 	virtualKeyManagement,
 } from "./useVirtualKeyUsage.utils";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 /**
  * The assignee fields every caller actually reads. Narrower than User on purpose: the
@@ -69,8 +70,7 @@ export function useVirtualKeyUsage(vk: VirtualKey | null | undefined): {
 	const shouldFetchUserAPs = !!managingUserId && hasAccessProfilesAccess;
 	const { data: userAPsData } = useGetUserAccessProfilesQuery(managingUserId ?? "", {
 		skip: !shouldFetchUserAPs,
-		pollingInterval: shouldFetchUserAPs ? 5000 : 0,
-		skipPollingIfUnfocused: true,
+		...pollWhileVisible(shouldFetchUserAPs ? 5000 : 0),
 	});
 	const userAPs = userAPsData?.access_profiles ?? [];
 
