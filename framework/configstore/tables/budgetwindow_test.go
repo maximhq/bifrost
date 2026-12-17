@@ -644,6 +644,15 @@ func TestAdoptCalendarAlignmentPreservesTheOpenWindow(t *testing.T) {
 			"and the budget must no longer read as due, which is the whole point")
 	})
 
+	t.Run("an anchor later than now does not read as an expired window", func(t *testing.T) {
+		budget := newBudget("1M", time.Date(2026, time.January, 10, 9, 0, 0, 0, time.UTC))
+		budget.CreatedAt = now.Add(time.Hour)
+
+		assert.True(t, budget.AdoptCalendarAlignment(now), "a creation time ahead of this clock is not a window that ran out")
+		assert.True(t, budget.LastReset.Equal(monthStart))
+		assert.Equal(t, 42.0, budget.CurrentUsage)
+	})
+
 	t.Run("a window opened after the boundary is left alone", func(t *testing.T) {
 		lastReset := time.Date(2026, time.February, 3, 9, 0, 0, 0, time.UTC)
 		budget := newBudget("1M", lastReset)
@@ -718,6 +727,8 @@ func TestAdoptCalendarAlignmentOnRateLimits(t *testing.T) {
 
 	t.Run("each counter adopts its own boundary", func(t *testing.T) {
 		rl := newRateLimit("1M", "1d")
+		// Inside its rolling day, so the daily counter is not already overdue.
+		rl.RequestLastReset = time.Date(2026, time.February, 4, 18, 0, 0, 0, time.UTC)
 
 		assert.True(t, rl.AdoptCalendarAlignment(now), "both counters moved")
 		assert.True(t, rl.TokenLastReset.Equal(monthStart), "the monthly counter adopts the month boundary")
@@ -749,5 +760,67 @@ func TestAdoptCalendarAlignmentOnRateLimits(t *testing.T) {
 
 		assert.False(t, rl.AdoptCalendarAlignment(now))
 		assert.True(t, rl.TokenLastReset.Equal(stale))
+	})
+}
+
+// TestAdoptCalendarAlignmentDeclinesAnOverdueWindow: a window whose rolling schedule already ran out is
+// not carried into the calendar period, so the reset sweep clears it instead of keeping last period's spend.
+// A budget last reset Nov 16 on a rolling month closed Dec 16; switching alignment on Dec 17 must not
+// carry November's spend into December.
+func TestAdoptCalendarAlignmentDeclinesAnOverdueWindow(t *testing.T) {
+	now := time.Date(2026, time.December, 17, 12, 0, 0, 0, time.UTC)
+	monthStart := time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)
+	weekStart := time.Date(2026, time.December, 14, 0, 0, 0, 0, time.UTC)
+
+	budget := func(lastReset time.Time) *TableBudget {
+		return &TableBudget{ID: "b", MaxLimit: 100, CurrentUsage: 42, ResetDuration: "1M",
+			IsCalendarAligned: true, CreatedAt: lastReset, LastReset: lastReset}
+	}
+
+	t.Run("an overdue budget is not adopted", func(t *testing.T) {
+		lastReset := time.Date(2026, time.November, 16, 0, 0, 0, 0, time.UTC)
+		b := budget(lastReset)
+		assert.False(t, b.AdoptCalendarAlignment(now), "the rolling window closed Dec 16")
+		assert.True(t, b.LastReset.Equal(lastReset))
+		assert.True(t, b.WindowStart(now).After(b.LastReset), "so the reset sweep clears it")
+	})
+
+	t.Run("an open budget is adopted keeping usage", func(t *testing.T) {
+		b := budget(time.Date(2026, time.November, 20, 0, 0, 0, 0, time.UTC))
+		assert.True(t, b.AdoptCalendarAlignment(now), "the rolling window runs to Dec 20")
+		assert.True(t, b.LastReset.Equal(monthStart))
+		assert.Equal(t, 42.0, b.CurrentUsage)
+	})
+
+	tokenOverdue := time.Date(2026, time.November, 16, 0, 0, 0, 0, time.UTC)
+	month, week, day := "1M", "1w", "1d"
+
+	t.Run("an overdue token counter declines while the request counter adopts", func(t *testing.T) {
+		requestOpen := time.Date(2026, time.December, 13, 12, 0, 0, 0, time.UTC)
+		rl := &TableRateLimit{ID: "rl", IsCalendarAligned: true,
+			TokenResetDuration: &month, TokenLastReset: tokenOverdue, TokenCurrentUsage: 900,
+			RequestResetDuration: &week, RequestLastReset: requestOpen, RequestCurrentUsage: 17}
+		assert.True(t, rl.AdoptCalendarAlignment(now))
+		assert.True(t, rl.TokenLastReset.Equal(tokenOverdue), "the token window closed Dec 16")
+		assert.True(t, rl.RequestLastReset.Equal(weekStart), "the request window runs to Dec 20")
+		assert.Equal(t, int64(17), rl.RequestCurrentUsage)
+	})
+
+	t.Run("an overdue request counter declines while the token counter adopts", func(t *testing.T) {
+		tokenOpen := time.Date(2026, time.November, 20, 0, 0, 0, 0, time.UTC)
+		requestOverdue := time.Date(2026, time.December, 15, 12, 0, 0, 0, time.UTC)
+		rl := &TableRateLimit{ID: "rl", IsCalendarAligned: true,
+			TokenResetDuration: &month, TokenLastReset: tokenOpen, TokenCurrentUsage: 900,
+			RequestResetDuration: &day, RequestLastReset: requestOverdue, RequestCurrentUsage: 17}
+		assert.True(t, rl.AdoptCalendarAlignment(now))
+		assert.True(t, rl.TokenLastReset.Equal(monthStart))
+		assert.True(t, rl.RequestLastReset.Equal(requestOverdue), "the request window closed Dec 16 12:00")
+	})
+
+	t.Run("both counters overdue adopt nothing", func(t *testing.T) {
+		rl := &TableRateLimit{ID: "rl", IsCalendarAligned: true,
+			TokenResetDuration: &month, TokenLastReset: tokenOverdue,
+			RequestResetDuration: &day, RequestLastReset: tokenOverdue}
+		assert.False(t, rl.AdoptCalendarAlignment(now))
 	})
 }

@@ -355,6 +355,7 @@ EXPECTED BEHAVIORS SUMMARY
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -30099,4 +30100,466 @@ func BenchmarkGetMCPHeaderCombinedAllowlist(b *testing.B) {
 			}
 		})
 	}
+}
+
+// bootCalendarGovernance boots once from the given governance section and returns the loaded config.
+func bootCalendarGovernance(t *testing.T, dir, sourceOfTruth string, gov configstore.GovernanceConfig) *Config {
+	t.Helper()
+	log := initTestLogger()
+	configData := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+		"openai": {Keys: []schemas.Key{{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Weight: 1}}},
+	}, dir)
+	configData.SourceOfTruth = sourceOfTruth
+	configData.Governance = &gov
+	createConfigFile(t, dir, configData)
+	config, err := LoadConfig(context.Background(), dir)
+	require.NoError(t, err)
+	require.Empty(t, log.Fatals(), "the governance sync failed")
+	return config
+}
+
+// calendarMonthStart is the UTC start of the month t falls in, the boundary a monthly aligned window adopts.
+func calendarMonthStart(t time.Time) time.Time {
+	t = t.UTC()
+	return time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, time.UTC)
+}
+
+// calendarWeekStart is the UTC Monday t falls in, the boundary a weekly aligned window adopts.
+func calendarWeekStart(t time.Time) time.Time {
+	return tables.GetCalendarPeriodStart("1w", t, tables.QuarterStartNotApplicable)
+}
+
+// openedBefore is a rolling week opened just before boundary and still open now, so switching alignment
+// on re-anchors it rather than leaving an overdue window to the reset sweep. The boot reads the wall
+// clock, so these fixtures are weekly: the gap back to Monday is always shorter than the rolling week,
+// where a 30-day month cannot reach back to the 1st on the 31st.
+func openedBefore(t *testing.T, boundary time.Time) time.Time {
+	t.Helper()
+	opened := boundary.Add(-time.Second)
+	skipIfWindowMoved(t, boundary, opened)
+	return opened
+}
+
+// skipIfWindowMoved skips when the run reached the next Monday or the fixture's rolling week ran out,
+// which can only happen in the last second before the boundary.
+func skipIfWindowMoved(t *testing.T, boundary, opened time.Time) {
+	t.Helper()
+	if now := time.Now(); !calendarWeekStart(now).Equal(boundary) || now.Sub(opened) >= 7*24*time.Hour {
+		t.Skip("the run reached the next week boundary")
+	}
+}
+
+// TestSQLite_CalendarAlignedSwitchedOnKeepsSpend: config.json switching calendar_aligned on moves each
+// open window onto the calendar boundary, as the API does, so the next reset sweep keeps its spend. v2.9.2
+// flipped the flag only, and a window opened before this month's boundary was cleared by the first sweep.
+func TestSQLite_CalendarAlignedSwitchedOnKeepsSpend(t *testing.T) {
+	week := "1w"
+	tokenMax := int64(1000)
+	weekly := func(id string) tables.TableBudget {
+		return tables.TableBudget{ID: id, MaxLimit: 100, ResetDuration: week}
+	}
+	rateLimit := tables.TableRateLimit{ID: "rl", TokenMaxLimit: &tokenMax, TokenResetDuration: &week}
+	cases := []struct {
+		name    string
+		declare func(aligned bool, suffix string) configstore.GovernanceConfig
+		budgets []string
+	}{
+		{"team", func(aligned bool, suffix string) configstore.GovernanceConfig {
+			return configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{rateLimit},
+				Teams: []tables.TableTeam{{ID: "t", Name: "t" + suffix, CalendarAligned: aligned, RateLimitID: schemas.Ptr("rl"), Budgets: []tables.TableBudget{weekly("b")}}}}
+		}, []string{"b"}},
+		{"customer", func(aligned bool, suffix string) configstore.GovernanceConfig {
+			return configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{rateLimit},
+				Customers: []tables.TableCustomer{{ID: "c", Name: "c" + suffix, CalendarAligned: aligned, RateLimitID: schemas.Ptr("rl"), Budgets: []tables.TableBudget{weekly("b")}}}}
+		}, []string{"b"}},
+		{"virtual key", func(aligned bool, suffix string) configstore.GovernanceConfig {
+			return configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{rateLimit},
+				VirtualKeys: []tables.TableVirtualKey{{ID: "k", Name: "k", Description: suffix, Value: *schemas.NewSecretVar("sk-bf-k"), IsActive: schemas.Ptr(true),
+					CalendarAligned: aligned, RateLimitID: schemas.Ptr("rl"), Budgets: []tables.TableBudget{weekly("b-key")},
+					ProviderConfigs: []tables.TableVirtualKeyProviderConfig{{Provider: "openai", Weight: ptrFloat64(1), AllowedModels: []string{"*"}, Budgets: []tables.TableBudget{weekly("b-pc")}}}}}}
+		}, []string{"b-key", "b-pc"}},
+		{"model config", func(aligned bool, suffix string) configstore.GovernanceConfig {
+			model := "gpt-4o"
+			if suffix != "" {
+				model = "gpt-4o-mini"
+			}
+			return configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{rateLimit}, Budgets: []tables.TableBudget{weekly("b")},
+				ModelConfigs: []tables.TableModelConfig{{ID: "mc", ModelName: model, CalendarAligned: aligned, RateLimitID: schemas.Ptr("rl"), BudgetIDs: []string{"b"}}}}
+		}, []string{"b"}},
+	}
+	for _, tc := range cases {
+		for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+			for _, alignedBefore := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/source_of_truth=%s/aligned_before=%t", tc.name, mode, alignedBefore), func(t *testing.T) {
+					initTestLogger()
+					dir := createTempDir(t)
+					ctx := context.Background()
+					boundary := calendarWeekStart(time.Now())
+					opened := openedBefore(t, boundary)
+					config := bootCalendarGovernance(t, dir, mode, tc.declare(alignedBefore, ""))
+					db := config.ConfigStore.DB()
+					for _, id := range tc.budgets {
+						require.NoError(t, db.Exec("UPDATE governance_budgets SET current_usage = 7, last_reset = ?, created_at = ? WHERE id = ?", opened, opened, id).Error)
+					}
+					require.NoError(t, db.Exec("UPDATE governance_rate_limits SET token_current_usage = 7, token_last_reset = ?, created_at = ? WHERE id = 'rl'", opened, opened).Error)
+					config.Close(ctx)
+
+					// Another field changes too, so default mode rewrites the owner from the file.
+					config = bootCalendarGovernance(t, dir, mode, tc.declare(true, "-edited"))
+					defer config.Close(ctx)
+					skipIfWindowMoved(t, boundary, opened)
+					want := boundary
+					if alignedBefore {
+						// Already aligned: nothing switched on, so the windows are left as they were.
+						want = opened
+					}
+					for _, id := range tc.budgets {
+						var budget tables.TableBudget
+						require.NoError(t, config.ConfigStore.DB().First(&budget, "id = ?", id).Error)
+						assert.EqualValues(t, 7, budget.CurrentUsage, "%s lost its usage", id)
+						assert.True(t, budget.LastReset.Equal(want), "%s: last_reset %s, want %s", id, budget.LastReset, want)
+					}
+					var rl tables.TableRateLimit
+					require.NoError(t, config.ConfigStore.DB().First(&rl, "id = ?", "rl").Error)
+					assert.EqualValues(t, 7, rl.TokenCurrentUsage)
+					assert.True(t, rl.TokenLastReset.Equal(want), "rate limit: token_last_reset %s, want %s", rl.TokenLastReset, want)
+					if alignedBefore {
+						return
+					}
+					// The governance store loads from the database at boot; its sweep must find nothing due.
+					store, err := governance.NewLocalGovernanceStore(ctx, governance.NewMockLogger(), config.ConfigStore, config.GovernanceConfig, nil, nil)
+					require.NoError(t, err)
+					resets := store.ResetExpiredBudgetsInMemory(ctx, false, tc.budgets...)
+					skipIfWindowMoved(t, boundary, opened)
+					assert.Empty(t, resets, "the reset sweep cleared the budgets")
+				})
+			}
+		}
+	}
+}
+
+// TestSQLite_CalendarAlignedLimitsMovedOntoAlignedOwnersKeepSpend: a budget or rate limit the sync moves
+// onto an aligned owner becomes calendar-aligned without that owner's flag switching, so it is re-anchored
+// too: an old-style key limit moved onto the key's new limits model config, a stored rate limit declared
+// onto a key switched on, and a budget listed by an already-aligned model config.
+func TestSQLite_CalendarAlignedLimitsMovedOntoAlignedOwnersKeepSpend(t *testing.T) {
+	week := "1w"
+	tokenMax := int64(1000)
+	rateLimit := func(id string) tables.TableRateLimit {
+		return tables.TableRateLimit{ID: id, TokenMaxLimit: &tokenMax, TokenResetDuration: &week}
+	}
+	weekly := func(id string) tables.TableBudget {
+		return tables.TableBudget{ID: id, MaxLimit: 100, ResetDuration: week}
+	}
+	key := func(aligned bool, rateLimitID *string, budgets []tables.TableBudget, pcs []tables.TableVirtualKeyProviderConfig) tables.TableVirtualKey {
+		return tables.TableVirtualKey{ID: "k", Name: "k", Value: *schemas.NewSecretVar("sk-bf-k"), IsActive: schemas.Ptr(true),
+			CalendarAligned: aligned, RateLimitID: rateLimitID, Budgets: budgets, ProviderConfigs: pcs}
+	}
+	openai := func(rateLimitID *string, budgets []tables.TableBudget) []tables.TableVirtualKeyProviderConfig {
+		return []tables.TableVirtualKeyProviderConfig{{Provider: "openai", Weight: ptrFloat64(1), AllowedModels: []string{"*"}, RateLimitID: rateLimitID, Budgets: budgets}}
+	}
+	cases := []struct {
+		name       string
+		before     configstore.GovernanceConfig
+		seed       func(t *testing.T, db *gorm.DB)
+		after      configstore.GovernanceConfig
+		budgets    []string
+		rateLimits []string
+	}{
+		{
+			// Rows from before key limits lived on model configs: the budget names the key directly.
+			name:   "old-style key budget and rate limit",
+			before: configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{rateLimit("rl")}, VirtualKeys: []tables.TableVirtualKey{key(false, nil, nil, nil)}},
+			seed: func(t *testing.T, db *gorm.DB) {
+				require.NoError(t, db.Exec("DELETE FROM governance_model_configs WHERE scope_id = 'k'").Error)
+				require.NoError(t, db.Exec("INSERT INTO governance_budgets (id, max_limit, reset_duration, current_usage, last_reset, created_at, updated_at, virtual_key_id) VALUES ('b', 100, '1w', 0, ?, ?, ?, 'k')", time.Now(), time.Now(), time.Now()).Error)
+				require.NoError(t, db.Exec("UPDATE governance_virtual_keys SET rate_limit_id = 'rl' WHERE id = 'k'").Error)
+			},
+			after:      configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{rateLimit("rl")}, VirtualKeys: []tables.TableVirtualKey{key(true, schemas.Ptr("rl"), []tables.TableBudget{weekly("b")}, nil)}},
+			budgets:    []string{"b"},
+			rateLimits: []string{"rl"},
+		},
+		{
+			name:   "old-style provider config budget and rate limit",
+			before: configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{rateLimit("rl")}, VirtualKeys: []tables.TableVirtualKey{key(false, nil, nil, openai(nil, nil))}},
+			seed: func(t *testing.T, db *gorm.DB) {
+				require.NoError(t, db.Exec("DELETE FROM governance_model_configs WHERE scope_id = 'k'").Error)
+				var pcID uint
+				require.NoError(t, db.Raw("SELECT id FROM governance_virtual_key_provider_configs WHERE virtual_key_id = 'k' AND provider = 'openai'").Scan(&pcID).Error)
+				require.NoError(t, db.Exec("INSERT INTO governance_budgets (id, max_limit, reset_duration, current_usage, last_reset, created_at, updated_at, provider_config_id) VALUES ('b', 100, '1w', 0, ?, ?, ?, ?)", time.Now(), time.Now(), time.Now(), pcID).Error)
+				require.NoError(t, db.Exec("UPDATE governance_virtual_key_provider_configs SET rate_limit_id = 'rl' WHERE id = ?", pcID).Error)
+			},
+			after:      configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{rateLimit("rl")}, VirtualKeys: []tables.TableVirtualKey{key(true, nil, nil, openai(schemas.Ptr("rl"), []tables.TableBudget{weekly("b")}))}},
+			budgets:    []string{"b"},
+			rateLimits: []string{"rl"},
+		},
+		{
+			name:       "stored rate limit declared onto a key switched on",
+			before:     configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{rateLimit("rl")}, VirtualKeys: []tables.TableVirtualKey{key(false, nil, nil, nil)}},
+			after:      configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{rateLimit("rl")}, VirtualKeys: []tables.TableVirtualKey{key(true, schemas.Ptr("rl"), nil, nil)}},
+			rateLimits: []string{"rl"},
+		},
+		{
+			name: "budget listed by an already-aligned model config",
+			before: configstore.GovernanceConfig{Budgets: []tables.TableBudget{weekly("b")},
+				ModelConfigs: []tables.TableModelConfig{{ID: "mc", ModelName: "gpt-4o", CalendarAligned: true}}},
+			after: configstore.GovernanceConfig{Budgets: []tables.TableBudget{weekly("b")},
+				ModelConfigs: []tables.TableModelConfig{{ID: "mc", ModelName: "gpt-4o", CalendarAligned: true, BudgetIDs: []string{"b"}}}},
+			budgets: []string{"b"},
+		},
+	}
+	for _, tc := range cases {
+		for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+			t.Run(tc.name+"/source_of_truth="+mode, func(t *testing.T) {
+				initTestLogger()
+				dir := createTempDir(t)
+				ctx := context.Background()
+				boundary := calendarWeekStart(time.Now())
+				opened := openedBefore(t, boundary)
+				config := bootCalendarGovernance(t, dir, mode, tc.before)
+				db := config.ConfigStore.DB()
+				if tc.seed != nil {
+					tc.seed(t, db)
+				}
+				for _, id := range tc.budgets {
+					require.NoError(t, db.Exec("UPDATE governance_budgets SET current_usage = 7, last_reset = ?, created_at = ? WHERE id = ?", opened, opened, id).Error)
+				}
+				for _, id := range tc.rateLimits {
+					require.NoError(t, db.Exec("UPDATE governance_rate_limits SET token_current_usage = 7, token_last_reset = ?, created_at = ? WHERE id = ?", opened, opened, id).Error)
+				}
+				config.Close(ctx)
+
+				config = bootCalendarGovernance(t, dir, mode, tc.after)
+				defer config.Close(ctx)
+				skipIfWindowMoved(t, boundary, opened)
+				for _, id := range tc.budgets {
+					var budget tables.TableBudget
+					require.NoError(t, config.ConfigStore.DB().First(&budget, "id = ?", id).Error)
+					assert.EqualValues(t, 7, budget.CurrentUsage, "%s lost its usage", id)
+					assert.True(t, budget.LastReset.Equal(boundary), "%s: last_reset %s, want %s", id, budget.LastReset, boundary)
+				}
+				for _, id := range tc.rateLimits {
+					var rl tables.TableRateLimit
+					require.NoError(t, config.ConfigStore.DB().First(&rl, "id = ?", id).Error)
+					assert.EqualValues(t, 7, rl.TokenCurrentUsage, "%s lost its usage", id)
+					assert.True(t, rl.TokenLastReset.Equal(boundary), "%s: token_last_reset %s, want %s", id, rl.TokenLastReset, boundary)
+				}
+			})
+		}
+	}
+}
+
+// TestSQLite_CalendarAlignedLimitPassLeavesOthersAlone: the per-limit check re-anchors only what became
+// aligned: a rate limit shared with a rolling team is re-anchored once, a limit the prune deletes is skipped,
+// a limit that stays rolling and a budget created in this sync keep their windows.
+func TestSQLite_CalendarAlignedLimitPassLeavesOthersAlone(t *testing.T) {
+	week := "1w"
+	tokenMax := int64(1000)
+	weekly := func(id string) tables.TableBudget {
+		return tables.TableBudget{ID: id, MaxLimit: 100, ResetDuration: week}
+	}
+	declare := func(alignedOn bool, extra bool) configstore.GovernanceConfig {
+		suffix := ""
+		if alignedOn {
+			suffix = "-edited"
+		}
+		gov := configstore.GovernanceConfig{
+			RateLimits: []tables.TableRateLimit{{ID: "shared", TokenMaxLimit: &tokenMax, TokenResetDuration: &week}},
+			Teams: []tables.TableTeam{
+				{ID: "t-on", Name: "t-on" + suffix, CalendarAligned: alignedOn, RateLimitID: schemas.Ptr("shared"), Budgets: []tables.TableBudget{weekly("b-on")}},
+				{ID: "t-rolling", Name: "t-rolling" + suffix, RateLimitID: schemas.Ptr("shared"), Budgets: []tables.TableBudget{weekly("b-rolling")}},
+			},
+		}
+		if !alignedOn {
+			gov.Teams[0].Budgets = append(gov.Teams[0].Budgets, weekly("b-dropped"))
+		}
+		if extra {
+			// On the rolling team, so its window is the creation time, not a calendar start.
+			gov.Teams[1].Budgets = append(gov.Teams[1].Budgets, weekly("b-new"))
+		}
+		return gov
+	}
+	for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+mode, func(t *testing.T) {
+			initTestLogger()
+			dir := createTempDir(t)
+			ctx := context.Background()
+			boundary := calendarWeekStart(time.Now())
+			opened := openedBefore(t, boundary)
+			config := bootCalendarGovernance(t, dir, mode, declare(false, false))
+			db := config.ConfigStore.DB()
+			for _, id := range []string{"b-on", "b-rolling", "b-dropped"} {
+				require.NoError(t, db.Exec("UPDATE governance_budgets SET current_usage = 7, last_reset = ?, created_at = ? WHERE id = ?", opened, opened, id).Error)
+			}
+			require.NoError(t, db.Exec("UPDATE governance_rate_limits SET token_current_usage = 7, token_last_reset = ?, created_at = ? WHERE id = 'shared'", opened, opened).Error)
+			config.Close(ctx)
+
+			startedAt := time.Now()
+			config = bootCalendarGovernance(t, dir, mode, declare(true, true))
+			defer config.Close(ctx)
+			skipIfWindowMoved(t, boundary, opened)
+			read := func(id string) tables.TableBudget {
+				var b tables.TableBudget
+				require.NoError(t, config.ConfigStore.DB().First(&b, "id = ?", id).Error)
+				return b
+			}
+			assert.True(t, read("b-on").LastReset.Equal(boundary), "the switched-on team's budget was not re-anchored")
+			assert.True(t, read("b-rolling").LastReset.Equal(opened), "a budget that stays rolling was moved")
+			created := read("b-new")
+			assert.True(t, created.CreatedAt.After(startedAt.Add(-time.Minute)), "b-new was not created in this sync")
+			assert.False(t, created.LastReset.Equal(boundary), "a budget created this sync was re-anchored")
+			var shared tables.TableRateLimit
+			require.NoError(t, config.ConfigStore.DB().First(&shared, "id = ?", "shared").Error)
+			assert.EqualValues(t, 7, shared.TokenCurrentUsage)
+			assert.True(t, shared.TokenLastReset.Equal(boundary), "the shared rate limit: token_last_reset %s, want %s", shared.TokenLastReset, boundary)
+			if mode == SourceOfTruthConfigJSON {
+				var count int64
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Where("id = ?", "b-dropped").Count(&count).Error)
+				assert.Zero(t, count, "the prune kept the dropped budget")
+			}
+		})
+	}
+}
+
+// TestSQLite_CalendarAlignedSwitchedOnAfterAnAPIWriteBeforeTheLockIsReAnchored: the sync decides what
+// switched on from the rows it locks, not from its snapshot, so an API write turning the team off between
+// the snapshot read and the locked alignment read still ends with the file's switch re-anchored. A write
+// after the locked read cannot happen on Postgres: the row stays locked until commit.
+func TestSQLite_CalendarAlignedSwitchedOnAfterAnAPIWriteBeforeTheLockIsReAnchored(t *testing.T) {
+	initTestLogger()
+	dir := createTempDir(t)
+	ctx := context.Background()
+	team := func(aligned bool) configstore.GovernanceConfig {
+		return configstore.GovernanceConfig{Teams: []tables.TableTeam{{ID: "t", Name: "t", CalendarAligned: aligned,
+			Budgets: []tables.TableBudget{{ID: "b", MaxLimit: 100, ResetDuration: "1w"}}}}}
+	}
+	config := bootCalendarGovernance(t, dir, SourceOfTruthConfigJSON, team(true))
+	config.Close(ctx)
+
+	boundary := calendarWeekStart(time.Now())
+	opened := openedBefore(t, boundary)
+	injected, alignmentReadAfterInjection := false, false
+	alignmentRead := func(tx *gorm.DB) bool {
+		return len(tx.Statement.Selects) == 2 && tx.Statement.Selects[0] == "id" && tx.Statement.Selects[1] == "calendar_aligned"
+	}
+	RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
+		require.NoError(t, store.DB().Callback().Query().After("gorm:query").Register("test:api_turns_alignment_off", func(tx *gorm.DB) {
+			if tx.Statement.Table != "governance_teams" {
+				return
+			}
+			if _, inTx := tx.Statement.ConnPool.(*sql.Tx); !inTx {
+				return
+			}
+			if alignmentRead(tx) {
+				alignmentReadAfterInjection = alignmentReadAfterInjection || injected
+				return
+			}
+			if injected {
+				return
+			}
+			// Right after the sync's snapshot read, an API write turns the team rolling.
+			injected = true
+			_, err := tx.Statement.ConnPool.ExecContext(tx.Statement.Context, "UPDATE governance_teams SET calendar_aligned = ? WHERE id = ?", false, "t")
+			require.NoError(t, err)
+			_, err = tx.Statement.ConnPool.ExecContext(tx.Statement.Context, "UPDATE governance_budgets SET current_usage = 7, last_reset = ?, created_at = ? WHERE id = ?", opened, opened, "b")
+			require.NoError(t, err)
+		}))
+	})
+	defer RegisterConfigStoreReadyHook(nil)
+	config = bootCalendarGovernance(t, dir, SourceOfTruthConfigJSON, team(true))
+	defer config.Close(ctx)
+	require.True(t, injected, "the snapshot read was not seen")
+	require.True(t, alignmentReadAfterInjection, "the locked alignment read did not run after the API write")
+	skipIfWindowMoved(t, boundary, opened)
+	var budget tables.TableBudget
+	require.NoError(t, config.ConfigStore.DB().First(&budget, "id = ?", "b").Error)
+	assert.EqualValues(t, 7, budget.CurrentUsage)
+	assert.True(t, budget.LastReset.Equal(boundary), "last_reset %s, want %s", budget.LastReset, boundary)
+}
+
+// TestSQLite_CalendarAlignedSwitchedOnLeavesAnOverdueWindowToTheSweep: a rolling window that already ran
+// out before the calendar boundary (every node down when it closed) is not carried into the new period
+// when the same boot switches alignment on. The reset sweep clears it onto the boundary instead.
+func TestSQLite_CalendarAlignedSwitchedOnLeavesAnOverdueWindowToTheSweep(t *testing.T) {
+	month := "1M"
+	tokenMax := int64(1000)
+	declare := func(aligned bool, suffix string) configstore.GovernanceConfig {
+		return configstore.GovernanceConfig{
+			RateLimits: []tables.TableRateLimit{{ID: "rl", TokenMaxLimit: &tokenMax, TokenResetDuration: &month}},
+			Teams: []tables.TableTeam{{ID: "t", Name: "t" + suffix, CalendarAligned: aligned, RateLimitID: schemas.Ptr("rl"),
+				Budgets: []tables.TableBudget{{ID: "b", MaxLimit: 100, ResetDuration: month}}}},
+		}
+	}
+	for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+mode, func(t *testing.T) {
+			initTestLogger()
+			dir := createTempDir(t)
+			ctx := context.Background()
+			boundary := calendarMonthStart(time.Now())
+			// Its rolling month closed ten days before the boundary.
+			overdue := boundary.Add(-40 * 24 * time.Hour)
+			config := bootCalendarGovernance(t, dir, mode, declare(false, ""))
+			db := config.ConfigStore.DB()
+			require.NoError(t, db.Exec("UPDATE governance_budgets SET current_usage = 7, last_reset = ?, created_at = ? WHERE id = 'b'", overdue, overdue).Error)
+			require.NoError(t, db.Exec("UPDATE governance_rate_limits SET token_current_usage = 7, token_last_reset = ?, created_at = ? WHERE id = 'rl'", overdue, overdue).Error)
+			config.Close(ctx)
+
+			// Another field changes too, so default mode rewrites the team from the file.
+			config = bootCalendarGovernance(t, dir, mode, declare(true, "-edited"))
+			defer config.Close(ctx)
+			var budget tables.TableBudget
+			require.NoError(t, config.ConfigStore.DB().First(&budget, "id = ?", "b").Error)
+			assert.True(t, budget.LastReset.Equal(overdue), "an overdue budget was re-anchored: last_reset %s", budget.LastReset)
+			var rl tables.TableRateLimit
+			require.NoError(t, config.ConfigStore.DB().First(&rl, "id = ?", "rl").Error)
+			assert.True(t, rl.TokenLastReset.Equal(overdue), "an overdue rate limit was re-anchored: token_last_reset %s", rl.TokenLastReset)
+
+			store, err := governance.NewLocalGovernanceStore(ctx, governance.NewMockLogger(), config.ConfigStore, config.GovernanceConfig, nil, nil)
+			require.NoError(t, err)
+			resets := store.ResetExpiredBudgetsInMemory(ctx, false, "b")
+			if !calendarMonthStart(time.Now()).Equal(boundary) {
+				t.Skip("the run crossed a month boundary")
+			}
+			require.Len(t, resets, 1, "the reset sweep left last period's spend in place")
+			assert.Zero(t, resets[0].CurrentUsage)
+			assert.True(t, resets[0].LastReset.Equal(boundary), "reset onto %s, want %s", resets[0].LastReset, boundary)
+		})
+	}
+}
+
+// TestSQLite_CalendarAlignmentReadOnlyWhenGovernanceChanges: a boot whose governance matches the store
+// writes nothing, so nothing can switch on and the calendar pass runs no query. A changed boot does.
+func TestSQLite_CalendarAlignmentReadOnlyWhenGovernanceChanges(t *testing.T) {
+	initTestLogger()
+	dir := createTempDir(t)
+	ctx := context.Background()
+	month := "1M"
+	tokenMax := int64(1000)
+	declare := func(name string) configstore.GovernanceConfig {
+		return configstore.GovernanceConfig{
+			RateLimits: []tables.TableRateLimit{{ID: "rl", TokenMaxLimit: &tokenMax, TokenResetDuration: &month}},
+			Teams: []tables.TableTeam{{ID: "t", Name: name, CalendarAligned: true, RateLimitID: schemas.Ptr("rl"),
+				Budgets: []tables.TableBudget{{ID: "b", MaxLimit: 100, ResetDuration: month}}}},
+		}
+	}
+	config := bootCalendarGovernance(t, dir, "", declare("t"))
+	config.Close(ctx)
+
+	queries := 0
+	RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
+		require.NoError(t, store.DB().Callback().Query().After("gorm:query").Register("test:count_calendar_reads", func(tx *gorm.DB) {
+			if _, inTx := tx.Statement.ConnPool.(*sql.Tx); inTx && strings.Contains(tx.Statement.SQL.String(), "calendar_aligned") {
+				queries++
+			}
+		}))
+	})
+	defer RegisterConfigStoreReadyHook(nil)
+
+	config = bootCalendarGovernance(t, dir, "", declare("t"))
+	config.Close(ctx)
+	assert.Zero(t, queries, "an unchanged boot read calendar alignment")
+
+	config = bootCalendarGovernance(t, dir, "", declare("t-edited"))
+	config.Close(ctx)
+	assert.NotZero(t, queries, "a changed boot did not read calendar alignment, so the count proves nothing")
 }
