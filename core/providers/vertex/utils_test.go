@@ -3307,6 +3307,31 @@ func TestVertexListModelsOAuthKeyListsModelGarden(t *testing.T) {
 	}
 }
 
+func TestVertexListModelsQuotaProjectHeader(t *testing.T) {
+	for _, tc := range []struct{ name, project, want string }{
+		{"configured", " project-123 ", "project-123"},
+		{"absent", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits atomic.Int32
+			garden := vertexModelGarden(&hits, "gemini-2.5-flash")
+			provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if got := r.Header.Get("X-Goog-User-Project"); got != tc.want {
+					t.Errorf("quota project header = %q, want %q", got, tc.want)
+				}
+				garden.ServeHTTP(w, r)
+			}))
+			key.VertexKeyConfig.ProjectID = *schemas.NewSecretVar(tc.project)
+			provider.tokenSources.Store(getClientKey(vertexCredentialIdentity(key)), oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "test-token"}))
+			key.Models = schemas.WhiteList{"*"}
+			listedVertexModels(t, provider, key)
+			if hits.Load() == 0 {
+				t.Fatal("Model Garden was never called")
+			}
+		})
+	}
+}
+
 // A us/eu key lists Model Garden on its rep host, the one its inference uses, so an org policy
 // that allows only that endpoint (constraints/gcp.restrictEndpointUsage) does not fail listing.
 func TestVertexListModelsMultiRegionUsesRepHost(t *testing.T) {
@@ -3974,7 +3999,7 @@ func TestVertexBatchLocationsFollowTheKeyBucketList(t *testing.T) {
 			manifestFile string
 			wantStatus   int // 0: created
 		}{
-			"a replacement manifest inside the list is checked and nothing is uploaded": {manifestFile: "gs://team-files/uploads/doc.pdf"},
+			"a replacement manifest inside the list is checked and nothing is uploaded":              {manifestFile: "gs://team-files/uploads/doc.pdf"},
 			"a replacement manifest that names a file outside the list is refused before any upload": {manifestFile: "gs://other-bucket/doc.pdf", wantStatus: http.StatusForbidden},
 		} {
 			t.Run(name, func(t *testing.T) {
