@@ -2,7 +2,9 @@ package handlers
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -18,6 +20,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/evals/datasets"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/traceingest"
 	"github.com/stretchr/testify/assert"
@@ -1287,4 +1290,934 @@ func TestSDKPromptFetchOfAVersionDeletedMidReadIsNotFound(t *testing.T) {
 	status, loaded := sdkPromptGet(env, "/tracing/braintrust/v1/prompt?slug=gone", reader)
 	require.Equal(t, fasthttp.StatusOK, status)
 	assert.Empty(t, loaded["objects"])
+}
+
+// TestSDKDatasetCallsFillEvalsDatasets pins the SDK dataset routes: a key uses datasets only when
+// given that permission, Braintrust's init_dataset() and its rows land in an evals dataset, and
+// Langfuse's create_dataset(), create_dataset_item() and get_dataset() read and write the same kind.
+func TestSDKDatasetCallsFillEvalsDatasets(t *testing.T) {
+	ctx := context.Background()
+	env := newTracesAPITestEnv(t)
+	service := datasets.NewService(env.config, nil)
+	env.ingest.SetDatasetService(service)
+	var project struct {
+		Project tables.TableTraceProject `json:"project"`
+	}
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/projects", map[string]any{"name": "agent"}, &project))
+	newKey := func(allowed bool) string {
+		var key struct {
+			Value string `json:"value"`
+		}
+		require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/keys", map[string]any{"name": "k", "project_ids": []string{project.Project.ID}, "default_project_id": project.Project.ID, "can_use_datasets": allowed}, &key))
+		return key.Value
+	}
+	send := func(method, uri, auth, body string) (int, map[string]any) {
+		reqCtx := &fasthttp.RequestCtx{}
+		reqCtx.Request.Header.SetMethod(method)
+		reqCtx.Request.SetRequestURI(uri)
+		reqCtx.Request.Header.Set("Authorization", auth)
+		reqCtx.Request.SetBody([]byte(body))
+		env.router.Handler(reqCtx)
+		var decoded map[string]any
+		_ = sonic.Unmarshal(reqCtx.Response.Body(), &decoded)
+		return reqCtx.Response.StatusCode(), decoded
+	}
+
+	status, _ := send("POST", "/tracing/braintrust/api/dataset/register", "Bearer "+newKey(false), `{"project_name":"agent","dataset_name":"golden"}`)
+	assert.Equal(t, fasthttp.StatusForbidden, status, "a tracing key uses datasets only when given that permission")
+
+	auth := "Bearer " + newKey(true)
+	status, registered := send("POST", "/tracing/braintrust/api/dataset/register", auth, `{"project_name":"agent","dataset_name":"golden","description":"regression set"}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	datasetID := registered["dataset"].(map[string]any)["id"].(string)
+	_, again := send("POST", "/tracing/braintrust/api/dataset/register", auth, `{"project_name":"agent","dataset_name":"golden"}`)
+	assert.Equal(t, datasetID, again["dataset"].(map[string]any)["id"], "registering the same name returns the same dataset")
+
+	flush := `{"rows":[
+		{"id":"rec-1","dataset_id":"` + datasetID + `","project_id":"` + project.Project.ID + `","span_id":"rec-1","root_span_id":"rec-1","input":{"question":"2+2"},"expected":"4","metadata":{"difficulty":"easy"},"created":"2026-11-12T10:00:00Z"},
+		{"id":"rec-2","dataset_id":"` + datasetID + `","span_id":"rec-2","root_span_id":"rec-2","input":"capital of France?","expected":"Paris"}
+	],"api_version":2}`
+	status, _ = send("POST", "/tracing/braintrust/logs3", auth, flush)
+	require.Equal(t, fasthttp.StatusOK, status)
+	page, err := service.Rows(ctx, datasetID, datasets.RowQuery{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), page.Total)
+	spans, err := env.store.ListTraceSpans(ctx, project.Project.ID, "rec-1")
+	require.NoError(t, err)
+	assert.Empty(t, spans, "a dataset record is not stored as a trace")
+
+	lf := "Basic " + base64.StdEncoding.EncodeToString([]byte("pk:"+strings.TrimPrefix(auth, "Bearer ")))
+	status, created := send("POST", "/tracing/langfuse/api/public/v2/datasets", lf, `{"name":"support cases","description":"from tickets"}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	for _, required := range []string{"id", "name", "projectId", "createdAt", "updatedAt"} {
+		assert.Contains(t, created, required)
+	}
+	time.Sleep(20 * time.Millisecond) // the item is created later than its dataset
+	status, item := send("POST", "/tracing/langfuse/api/public/dataset-items", lf, `{"datasetName":"support cases","input":{"ticket":"refund"},"expectedOutput":"Refund issued","metadata":{"tier":"gold"}}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	assert.NotEmpty(t, item["id"])
+	assert.Equal(t, map[string]any{"ticket": "refund"}, item["input"], "structured input comes back as the JSON it was sent as")
+	status, fetched := send("GET", "/tracing/langfuse/api/public/v2/datasets/support%20cases", lf, "")
+	require.Equal(t, fasthttp.StatusOK, status)
+	assert.Equal(t, created["id"], fetched["id"])
+	status, items := send("GET", "/tracing/langfuse/api/public/dataset-items?datasetName=support%20cases&page=1&limit=10", lf, "")
+	require.Equal(t, fasthttp.StatusOK, status)
+	require.Len(t, items["data"].([]any), 1)
+	listed := items["data"].([]any)[0].(map[string]any)
+	assert.Equal(t, "Refund issued", listed["expectedOutput"])
+	assert.Equal(t, map[string]any{"tier": "gold"}, listed["metadata"])
+	assert.Equal(t, "ACTIVE", listed["status"])
+	assert.EqualValues(t, 1, items["meta"].(map[string]any)["totalItems"])
+	assert.NotEqual(t, created["createdAt"], item["createdAt"], "an item reports its own creation time, not its dataset's")
+	assert.Equal(t, item["createdAt"], listed["createdAt"], "create and list report the same time")
+	status, _ = send("GET", "/tracing/langfuse/api/public/dataset-items?datasetName=support%20cases&version=2026-11-12T10:00:00Z", lf, "")
+	assert.Equal(t, fasthttp.StatusBadRequest, status, "a historical version is refused, not answered with the current rows")
+	status, _ = send("GET", "/tracing/langfuse/api/public/v2/datasets/absent", lf, "")
+	assert.Equal(t, fasthttp.StatusNotFound, status)
+	status, all := send("GET", "/tracing/langfuse/api/public/v2/datasets", lf, "")
+	require.Equal(t, fasthttp.StatusOK, status)
+	assert.Len(t, all["data"].([]any), 2)
+}
+
+// An SDK names a dataset exactly, so the lookup finds it however many newer datasets share its text.
+func TestSDKDatasetLookupMatchesTheExactName(t *testing.T) {
+	ctx := context.Background()
+	env := newTracesAPITestEnv(t)
+	service := datasets.NewService(env.config, nil)
+	env.ingest.SetDatasetService(service)
+	golden, err := service.Create(ctx, datasets.DatasetInput{Name: "golden", Template: "qa"})
+	require.NoError(t, err)
+	for i := range 201 {
+		_, err := service.Create(ctx, datasets.DatasetInput{Name: fmt.Sprintf("golden copy %d", i), Template: "qa"})
+		require.NoError(t, err)
+	}
+	found, err := env.ingest.findDataset(ctx, "golden")
+	require.NoError(t, err)
+	require.NotNil(t, found, "the exact name is found past a page of newer near-matches")
+	assert.Equal(t, golden.ID, found.ID)
+}
+
+// The SDK dataset routes refuse what they cannot serve whole: an items list without a dataset
+// name, an existing dataset without the SDK columns (named in the answer), and a page larger than
+// a rows page, whose offset and count follow the size actually read. A flush larger than one row
+// write is written in batches, and a dataset an SDK creates is recorded as the dashboard's are.
+func TestSDKDatasetCallsRefuseWhatTheyCannotServeWhole(t *testing.T) {
+	ctx := context.Background()
+	env := newTracesAPITestEnv(t)
+	service := datasets.NewService(env.config, nil)
+	env.ingest.SetDatasetService(service)
+	var project struct {
+		Project tables.TableTraceProject `json:"project"`
+	}
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/projects", map[string]any{"name": "agent"}, &project))
+	var key struct {
+		Value string `json:"value"`
+	}
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/keys", map[string]any{"name": "k", "project_ids": []string{project.Project.ID}, "default_project_id": project.Project.ID, "can_use_datasets": true}, &key))
+	auth := "Bearer " + key.Value
+	lf := "Basic " + base64.StdEncoding.EncodeToString([]byte("pk:"+key.Value))
+	send := func(method, uri, auth, body string) (int, map[string]any, *fasthttp.RequestCtx) {
+		reqCtx := &fasthttp.RequestCtx{}
+		reqCtx.Request.Header.SetMethod(method)
+		reqCtx.Request.SetRequestURI(uri)
+		reqCtx.Request.Header.Set("Authorization", auth)
+		reqCtx.Request.SetBody([]byte(body))
+		env.router.Handler(reqCtx)
+		var decoded map[string]any
+		_ = sonic.Unmarshal(reqCtx.Response.Body(), &decoded)
+		return reqCtx.Response.StatusCode(), decoded, reqCtx
+	}
+
+	status, _, _ := send("GET", "/tracing/langfuse/api/public/dataset-items", lf, "")
+	assert.Equal(t, fasthttp.StatusBadRequest, status, "no dataset name names no dataset")
+
+	_, err := service.Create(ctx, datasets.DatasetInput{Name: "dashboard set", Template: "qa"})
+	require.NoError(t, err)
+	status, refused, _ := send("POST", "/tracing/braintrust/api/dataset/register", auth, `{"project_name":"agent","dataset_name":"dashboard set"}`)
+	assert.Equal(t, fasthttp.StatusBadRequest, status)
+	assert.Contains(t, fmt.Sprint(refused), "sdk_row_id", "the answer names the missing columns")
+	status, _, _ = send("POST", "/tracing/langfuse/api/public/dataset-items", lf, `{"datasetName":"dashboard set","input":"q"}`)
+	assert.Equal(t, fasthttp.StatusBadRequest, status)
+
+	status, registered, registerCtx := send("POST", "/tracing/braintrust/api/dataset/register", auth, `{"project_name":"agent","dataset_name":" golden "}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	changes := liveAuditChanges(registerCtx)
+	require.Len(t, changes, 1)
+	assert.Equal(t, "dataset.created", changes[0].EventName)
+	datasetID := registered["dataset"].(map[string]any)["id"].(string)
+	_, _, againCtx := send("POST", "/tracing/braintrust/api/dataset/register", auth, `{"project_name":"agent","dataset_name":"golden"}`)
+	assert.Empty(t, liveAuditChanges(againCtx), "registering an existing dataset writes nothing")
+	found, err := env.ingest.findDataset(ctx, "  golden ")
+	require.NoError(t, err)
+	require.NotNil(t, found, "a lookup trims the name as creation does")
+	assert.Equal(t, datasetID, found.ID)
+
+	var rows strings.Builder
+	rows.WriteString(`{"rows":[`)
+	for i := range datasets.MaxRowsPerRequest + 1 {
+		if i > 0 {
+			rows.WriteByte(',')
+		}
+		fmt.Fprintf(&rows, `{"id":"rec-%d","dataset_id":"%s","span_id":"rec-%d","root_span_id":"rec-%d","input":"q%d","expected":"a"}`, i, datasetID, i, i, i)
+	}
+	rows.WriteString(`],"api_version":2}`)
+	status, _, _ = send("POST", "/tracing/braintrust/logs3", auth, rows.String())
+	require.Equal(t, fasthttp.StatusOK, status, "a flush larger than one row write is written in batches")
+	page, err := service.Rows(ctx, datasetID, datasets.RowQuery{})
+	require.NoError(t, err)
+	assert.EqualValues(t, datasets.MaxRowsPerRequest+1, page.Total)
+
+	status, items, _ := send("GET", "/tracing/langfuse/api/public/dataset-items?datasetName=golden&page=2&limit=500", lf, "")
+	require.Equal(t, fasthttp.StatusOK, status)
+	meta := items["meta"].(map[string]any)
+	assert.EqualValues(t, datasets.MaxRowPageSize, meta["limit"], "the page size is the size read")
+	assert.EqualValues(t, (datasets.MaxRowsPerRequest+1+datasets.MaxRowPageSize-1)/datasets.MaxRowPageSize, meta["totalPages"])
+	require.Len(t, items["data"].([]any), datasets.MaxRowPageSize)
+	assert.Equal(t, fmt.Sprintf("q%d", datasets.MaxRowPageSize), items["data"].([]any)[0].(map[string]any)["input"], "page 2 starts right after page 1")
+}
+
+// sdkDatasetHarness is a tracing key with dataset access and a raw request sender, for the SDK
+// dataset route tests.
+type sdkDatasetHarness struct {
+	env     *tracesAPITestEnv
+	service *datasets.Service
+	project tables.TableTraceProject
+	auth    string
+	lf      string
+}
+
+func newSDKDatasetHarness(t *testing.T, keyBody map[string]any) *sdkDatasetHarness {
+	t.Helper()
+	env := newTracesAPITestEnv(t)
+	service := datasets.NewService(env.config, nil)
+	env.ingest.SetDatasetService(service)
+	h := &sdkDatasetHarness{env: env, service: service}
+	var project struct {
+		Project tables.TableTraceProject `json:"project"`
+	}
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/projects", map[string]any{"name": "agent"}, &project))
+	h.project = project.Project
+	if keyBody == nil {
+		keyBody = map[string]any{"name": "k", "project_ids": []string{h.project.ID}, "default_project_id": h.project.ID, "can_use_datasets": true}
+	}
+	var key struct {
+		Value string `json:"value"`
+	}
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/keys", keyBody, &key))
+	h.auth = "Bearer " + key.Value
+	h.lf = "Basic " + base64.StdEncoding.EncodeToString([]byte("pk:"+key.Value))
+	return h
+}
+
+func (h *sdkDatasetHarness) send(method, uri, auth, body string) (int, map[string]any, *fasthttp.RequestCtx) {
+	reqCtx := &fasthttp.RequestCtx{}
+	reqCtx.Request.Header.SetMethod(method)
+	reqCtx.Request.SetRequestURI(uri)
+	reqCtx.Request.Header.Set("Authorization", auth)
+	reqCtx.Request.SetBody([]byte(body))
+	h.env.router.Handler(reqCtx)
+	var decoded map[string]any
+	_ = sonic.Unmarshal(reqCtx.Response.Body(), &decoded)
+	return reqCtx.Response.StatusCode(), decoded, reqCtx
+}
+
+// An SDK write is recorded as the dashboard's is: the rows a Langfuse item or a Braintrust flush
+// add are recorded once they commit, and a project an SDK call creates is recorded with its
+// dataset.
+func TestSDKDatasetWritesAreAudited(t *testing.T) {
+	h := newSDKDatasetHarness(t, nil)
+	status, created, _ := h.send("POST", "/tracing/langfuse/api/public/v2/datasets", h.lf, `{"name":"audited"}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	_ = created
+	status, _, itemCtx := h.send("POST", "/tracing/langfuse/api/public/dataset-items", h.lf, `{"datasetName":"audited","input":"q"}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	changes := liveAuditChanges(itemCtx)
+	require.Len(t, changes, 1)
+	assert.Equal(t, "dataset.rows_added", changes[0].EventName)
+
+	status, registered, _ := h.send("POST", "/tracing/braintrust/api/dataset/register", h.auth, `{"project_name":"agent","dataset_name":"flushed"}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	datasetID := registered["dataset"].(map[string]any)["id"].(string)
+	flush := `{"rows":[{"id":"r1","dataset_id":"` + datasetID + `","span_id":"r1","root_span_id":"r1","input":"q","expected":"a"}],"api_version":2}`
+	status, _, flushCtx := h.send("POST", "/tracing/braintrust/logs3", h.auth, flush)
+	require.Equal(t, fasthttp.StatusOK, status)
+	changes = liveAuditChanges(flushCtx)
+	require.Len(t, changes, 1)
+	assert.Equal(t, "dataset.rows_added", changes[0].EventName)
+	assert.Equal(t, datasetID, changes[0].TargetID)
+}
+
+// An exact replay of an SDK write adds nothing, so it records no row addition, and the SDK still
+// gets the row it already holds.
+func TestSDKDatasetReplayIsNotAuditedAsRowsAdded(t *testing.T) {
+	h := newSDKDatasetHarness(t, nil)
+	status, _, _ := h.send("POST", "/tracing/langfuse/api/public/v2/datasets", h.lf, `{"name":"replayed"}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	item := `{"datasetName":"replayed","id":"item-1","input":"q","expectedOutput":"a"}`
+	status, _, firstCtx := h.send("POST", "/tracing/langfuse/api/public/dataset-items", h.lf, item)
+	require.Equal(t, fasthttp.StatusOK, status)
+	require.Len(t, liveAuditChanges(firstCtx), 1)
+	status, replayed, replayCtx := h.send("POST", "/tracing/langfuse/api/public/dataset-items", h.lf, item)
+	require.Equal(t, fasthttp.StatusOK, status)
+	assert.Equal(t, "item-1", replayed["id"], "the SDK gets the row it already holds")
+	assert.Empty(t, liveAuditChanges(replayCtx), "an unchanged replay records no row addition")
+
+	status, registered, _ := h.send("POST", "/tracing/braintrust/api/dataset/register", h.auth, `{"project_name":"agent","dataset_name":"flushed"}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	datasetID := registered["dataset"].(map[string]any)["id"].(string)
+	flush := `{"rows":[{"id":"r1","dataset_id":"` + datasetID + `","span_id":"r1","root_span_id":"r1","input":"q","expected":"a"}],"api_version":2}`
+	status, _, firstFlush := h.send("POST", "/tracing/braintrust/logs3", h.auth, flush)
+	require.Equal(t, fasthttp.StatusOK, status)
+	require.Len(t, liveAuditChanges(firstFlush), 1)
+	status, _, replayFlush := h.send("POST", "/tracing/braintrust/logs3", h.auth, flush)
+	require.Equal(t, fasthttp.StatusOK, status)
+	assert.Empty(t, liveAuditChanges(replayFlush), "a resent flush records no row addition")
+}
+
+// A project_id in a dataset registration names a project by its id only: an id that is no
+// project's id is not matched against project names.
+func TestSDKDatasetRegistrationResolvesProjectIDByID(t *testing.T) {
+	h := newSDKDatasetHarness(t, nil)
+	for _, route := range []string{"/tracing/braintrust/api/dataset/register", "/tracing/braintrust/v1/dataset"} {
+		field := "dataset_name"
+		if route == "/tracing/braintrust/v1/dataset" {
+			field = "name"
+		}
+		status, _, _ := h.send("POST", route, h.auth, `{"project_id":"agent","`+field+`":"by-name"}`)
+		assert.Equal(t, fasthttp.StatusNotFound, status, route+": the project's name is not an id")
+		status, _, _ = h.send("POST", route, h.auth, `{"project_id":"`+h.project.ID+`","`+field+`":"by-id"}`)
+		assert.Equal(t, fasthttp.StatusOK, status, route+": the project's id resolves")
+	}
+}
+
+func TestSDKDatasetProjectCreationIsAudited(t *testing.T) {
+	h := newSDKDatasetHarness(t, map[string]any{"name": "maker", "can_create_projects": true, "can_use_datasets": true})
+	status, _, ctx := h.send("POST", "/tracing/braintrust/api/dataset/register", h.auth, `{"project_name":"brand-new","dataset_name":"fresh"}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	var events []string
+	for _, change := range liveAuditChanges(ctx) {
+		events = append(events, change.EventName)
+	}
+	assert.Contains(t, events, "trace_project.created", "a project the call creates is recorded")
+	assert.Contains(t, events, "dataset.created")
+}
+
+// A permanent validation failure of a flush is a 400, not a 503 the SDK retries forever.
+func TestSDKDatasetFlushValidationFailureIsNotRetryable(t *testing.T) {
+	h := newSDKDatasetHarness(t, nil)
+	_, registered, _ := h.send("POST", "/tracing/braintrust/api/dataset/register", h.auth, `{"project_name":"agent","dataset_name":"nul"}`)
+	datasetID := registered["dataset"].(map[string]any)["id"].(string)
+	flush := `{"rows":[{"id":"r1","dataset_id":"` + datasetID + `","span_id":"r1","root_span_id":"r1","input":"a\u0000b","expected":"a"}],"api_version":2}`
+	status, _, _ := h.send("POST", "/tracing/braintrust/logs3", h.auth, flush)
+	assert.Equal(t, fasthttp.StatusBadRequest, status)
+}
+
+// An existing dataset is reused only when each SDK column has the type the evaluator reads it by.
+func TestSDKDatasetColumnTypesMustMatch(t *testing.T) {
+	h := newSDKDatasetHarness(t, nil)
+	_, err := h.service.Create(context.Background(), datasets.DatasetInput{Name: "swapped", Columns: []datasets.ColumnSpec{
+		{Name: "input", Type: datasets.ColumnExpectedOutput}, {Name: "expected_output", Type: datasets.ColumnInput},
+		{Name: "metadata", Type: datasets.ColumnVariable}, {Name: "sdk_row_id", Type: datasets.ColumnVariable},
+	}})
+	require.NoError(t, err)
+	status, refused, _ := h.send("POST", "/tracing/braintrust/api/dataset/register", h.auth, `{"project_name":"agent","dataset_name":"swapped"}`)
+	assert.Equal(t, fasthttp.StatusBadRequest, status)
+	assert.Contains(t, fmt.Sprint(refused), "input")
+	status, _, _ = h.send("POST", "/tracing/langfuse/api/public/dataset-items", h.lf, `{"datasetName":"swapped","input":"q"}`)
+	assert.Equal(t, fasthttp.StatusBadRequest, status)
+
+	// A Braintrust flush names the dataset by id and is checked the same way: its rows are refused
+	// rather than stored with the expected answer as the input.
+	swapped, _, err := h.service.List(context.Background(), configstore.EvalDatasetListParams{Name: "swapped", Limit: 1})
+	require.NoError(t, err)
+	require.Len(t, swapped, 1)
+	flush := `{"rows":[{"id":"r1","dataset_id":"` + swapped[0].ID + `","span_id":"r1","root_span_id":"r1","input":"q","expected":"a"}],"api_version":2}`
+	status, _, _ = h.send("POST", "/tracing/braintrust/logs3", h.auth, flush)
+	assert.Equal(t, fasthttp.StatusBadRequest, status)
+	rows, err := h.service.Rows(context.Background(), swapped[0].ID, datasets.RowQuery{Limit: 10})
+	require.NoError(t, err)
+	assert.Empty(t, rows.Rows, "nothing was written to the swapped dataset")
+}
+
+// An explicit expected value is kept as sent, empty or null included; the legacy output field is
+// the expected answer only when expected is absent.
+func TestSDKDatasetFlushKeepsAnExplicitExpectedValue(t *testing.T) {
+	h := newSDKDatasetHarness(t, nil)
+	_, registered, _ := h.send("POST", "/tracing/braintrust/api/dataset/register", h.auth, `{"project_name":"agent","dataset_name":"expected"}`)
+	datasetID := registered["dataset"].(map[string]any)["id"].(string)
+	flush := `{"rows":[
+		{"id":"empty","dataset_id":"` + datasetID + `","span_id":"a","root_span_id":"a","input":"q1","expected":"","output":"legacy"},
+		{"id":"null","dataset_id":"` + datasetID + `","span_id":"b","root_span_id":"b","input":"q2","expected":null,"output":"legacy"},
+		{"id":"old","dataset_id":"` + datasetID + `","span_id":"c","root_span_id":"c","input":"q3","output":"legacy"}
+	],"api_version":2}`
+	status, _, _ := h.send("POST", "/tracing/braintrust/logs3", h.auth, flush)
+	require.Equal(t, fasthttp.StatusOK, status)
+	dataset, err := h.service.Get(context.Background(), datasetID)
+	require.NoError(t, err)
+	ids := map[string]string{}
+	for _, column := range dataset.Columns {
+		ids[column.Name] = column.ID
+	}
+	rows, err := h.service.Rows(context.Background(), datasetID, datasets.RowQuery{Limit: 10})
+	require.NoError(t, err)
+	expected := map[string]string{}
+	for _, row := range rows.Rows {
+		expected[row.Cells[ids[sdkDatasetRowIDColumn]]] = row.Cells[ids[sdkDatasetExpectedColumn]]
+	}
+	assert.Equal(t, map[string]string{"empty": "", "null": "", "old": "legacy"}, expected)
+
+	// Listed through Langfuse, an explicit empty string stays distinct from null.
+	status, listed, _ := h.send("GET", "/tracing/langfuse/api/public/dataset-items?datasetName=expected&limit=50", h.lf, "")
+	require.Equal(t, fasthttp.StatusOK, status)
+	byID := map[string]any{}
+	for _, raw := range listed["data"].([]any) {
+		item := raw.(map[string]any)
+		byID[item["id"].(string)] = item["expectedOutput"]
+	}
+	assert.Equal(t, map[string]any{"empty": "", "null": nil, "old": "legacy"}, byID)
+}
+
+// A flush that only deletes rows is not refused because a dashboard edit retyped an SDK column
+// since the rows were written: a delete reads no column role, only the row id.
+func TestSDKDatasetDeleteOnlyFlushIgnoresRetypedColumns(t *testing.T) {
+	ctx := context.Background()
+	h := newSDKDatasetHarness(t, nil)
+	_, registered, _ := h.send("POST", "/tracing/braintrust/api/dataset/register", h.auth, `{"project_name":"agent","dataset_name":"retyped"}`)
+	datasetID := registered["dataset"].(map[string]any)["id"].(string)
+	row := `{"id":"r1","dataset_id":"` + datasetID + `","span_id":"r1","root_span_id":"r1","input":"q","expected":"a"}`
+	status, _, _ := h.send("POST", "/tracing/braintrust/logs3", h.auth, `{"rows":[`+row+`],"api_version":2}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+
+	dataset, err := h.service.Get(ctx, datasetID)
+	require.NoError(t, err)
+	for _, column := range dataset.Columns {
+		if column.Name == sdkDatasetMetadataColumn {
+			_, err = h.service.UpdateColumn(ctx, datasetID, column.ID, datasets.ColumnSpec{Name: column.Name, Type: datasets.ColumnOutput}, "tester")
+			require.NoError(t, err)
+		}
+	}
+	remove := `{"id":"r1","dataset_id":"` + datasetID + `","_object_delete":true}`
+	status, _, _ = h.send("POST", "/tracing/braintrust/logs3", h.auth, `{"rows":[`+remove+`],"api_version":2}`)
+	assert.Equal(t, fasthttp.StatusOK, status)
+	page, err := h.service.Rows(ctx, datasetID, datasets.RowQuery{Limit: 10})
+	require.NoError(t, err)
+	assert.Empty(t, page.Rows, "the row is deleted")
+
+	status, _, _ = h.send("POST", "/tracing/braintrust/logs3", h.auth, `{"rows":[`+row+`],"api_version":2}`)
+	assert.Equal(t, fasthttp.StatusBadRequest, status, "an upsert still checks the column roles")
+}
+
+// What a dataset cannot keep is refused before anything is written, never dropped after a 200:
+// dataset metadata, an archived item status, and a source trace or observation.
+func TestSDKDatasetRefusesWhatItCannotKeep(t *testing.T) {
+	h := newSDKDatasetHarness(t, nil)
+	status, _, _ := h.send("POST", "/tracing/langfuse/api/public/v2/datasets", h.lf, `{"name":"meta","metadata":{"suite":"smoke"}}`)
+	assert.Equal(t, fasthttp.StatusBadRequest, status)
+	status, _, _ = h.send("POST", "/tracing/langfuse/api/public/v2/datasets", h.lf, `{"name":"meta","metadata":{}}`)
+	assert.Equal(t, fasthttp.StatusOK, status, "empty metadata is nothing to keep")
+
+	for _, extra := range []string{`"status":"ARCHIVED"`, `"sourceTraceId":"t1"`, `"sourceObservationId":"o1"`} {
+		status, _, _ = h.send("POST", "/tracing/langfuse/api/public/dataset-items", h.lf, `{"datasetName":"meta","input":"q",`+extra+`}`)
+		assert.Equal(t, fasthttp.StatusBadRequest, status, extra)
+	}
+	status, _, _ = h.send("POST", "/tracing/langfuse/api/public/dataset-items", h.lf, `{"datasetName":"meta","input":"q","status":"ACTIVE","sourceTraceId":null}`)
+	assert.Equal(t, fasthttp.StatusOK, status)
+	page, err := h.service.Rows(context.Background(), mustFindDatasetID(t, h, "meta"), datasets.RowQuery{})
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, page.Total, "a refused item writes no row")
+}
+
+func mustFindDatasetID(t *testing.T, h *sdkDatasetHarness, name string) string {
+	t.Helper()
+	found, err := h.env.ingest.findDataset(context.Background(), name)
+	require.NoError(t, err)
+	require.NotNil(t, found)
+	return found.ID
+}
+
+// A page whose offset does not fit an int is refused instead of wrapping around to the first page.
+func TestSDKDatasetPagesRefuseAnOffsetThatOverflows(t *testing.T) {
+	h := newSDKDatasetHarness(t, nil)
+	_, _, _ = h.send("POST", "/tracing/langfuse/api/public/v2/datasets", h.lf, `{"name":"paged"}`)
+	for _, uri := range []string{
+		"/tracing/langfuse/api/public/v2/datasets?page=2305843009213693953&limit=200",
+		"/tracing/langfuse/api/public/dataset-items?datasetName=paged&page=2305843009213693953&limit=200",
+	} {
+		status, _, _ := h.send("GET", uri, h.lf, "")
+		assert.Equal(t, fasthttp.StatusBadRequest, status, uri)
+	}
+}
+
+// A key update from a client that does not send can_use_datasets leaves the permission as it was.
+func TestTracingKeyUpdateKeepsDatasetAccessWhenOmitted(t *testing.T) {
+	h := newSDKDatasetHarness(t, nil)
+	var listed struct {
+		Keys []tables.TableTracingKey `json:"keys"`
+	}
+	require.Equal(t, fasthttp.StatusOK, h.env.call(t, "GET", "/api/traces/keys", nil, &listed))
+	require.Len(t, listed.Keys, 1)
+	id := listed.Keys[0].ID
+	require.True(t, listed.Keys[0].CanUseDatasets)
+	require.Equal(t, fasthttp.StatusOK, h.env.call(t, "PUT", "/api/traces/keys/"+id, map[string]any{"name": "renamed", "project_ids": []string{h.project.ID}}, nil))
+	require.Equal(t, fasthttp.StatusOK, h.env.call(t, "GET", "/api/traces/keys", nil, &listed))
+	assert.True(t, listed.Keys[0].CanUseDatasets, "an omitted field keeps the permission")
+	require.Equal(t, fasthttp.StatusOK, h.env.call(t, "PUT", "/api/traces/keys/"+id, map[string]any{"name": "renamed", "project_ids": []string{h.project.ID}, "can_use_datasets": false}, nil))
+	require.Equal(t, fasthttp.StatusOK, h.env.call(t, "GET", "/api/traces/keys", nil, &listed))
+	assert.False(t, listed.Keys[0].CanUseDatasets, "an explicit false turns it off")
+}
+
+// A Langfuse dataset item reads back with the JSON type each value was sent with: null and an
+// empty string, a number and its text, a boolean, a string that reads as JSON, and an object and
+// a list stay what they were, on create and on listing. A cell edited in the dashboard since is
+// read from its text.
+func TestSDKDatasetItemsKeepTheJSONTypeOfTheirValues(t *testing.T) {
+	ctx := context.Background()
+	h := newSDKDatasetHarness(t, nil)
+	status, _, _ := h.send("POST", "/tracing/langfuse/api/public/v2/datasets", h.lf, `{"name":"typed"}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	cases := []struct {
+		name string
+		json string
+		want any
+	}{
+		{"null", `null`, nil},
+		{"empty string", `""`, ""},
+		{"numeric string", `"42"`, "42"},
+		{"number", `42`, float64(42)},
+		{"boolean", `true`, true},
+		{"JSON-looking string", `"{\"a\":1}"`, `{"a":1}`},
+		{"object", `{"a":1}`, map[string]any{"a": float64(1)}},
+		{"list", `[1,"x"]`, []any{float64(1), "x"}},
+		{"plain string", `"hello"`, "hello"},
+	}
+	ids := make(map[string]string, len(cases))
+	for _, c := range cases {
+		status, item, _ := h.send("POST", "/tracing/langfuse/api/public/dataset-items", h.lf, `{"datasetName":"typed","id":"`+c.name+`","input":`+c.json+`,"expectedOutput":`+c.json+`,"metadata":{"case":"`+c.name+`"}}`)
+		require.Equal(t, fasthttp.StatusOK, status, c.name)
+		assert.Equal(t, c.want, item["input"], "%s: create answers the input as sent", c.name)
+		assert.Equal(t, c.want, item["expectedOutput"], "%s: create answers the expected output as sent", c.name)
+		ids[c.name] = item["id"].(string)
+	}
+	status, listed, _ := h.send("GET", "/tracing/langfuse/api/public/dataset-items?datasetName=typed&limit=50", h.lf, "")
+	require.Equal(t, fasthttp.StatusOK, status)
+	byID := map[string]map[string]any{}
+	for _, raw := range listed["data"].([]any) {
+		item := raw.(map[string]any)
+		byID[item["id"].(string)] = item
+	}
+	for _, c := range cases {
+		item := byID[ids[c.name]]
+		require.NotNil(t, item, c.name)
+		assert.Equal(t, c.want, item["input"], "%s: listing reads the input back as sent", c.name)
+		assert.Equal(t, c.want, item["expectedOutput"], "%s: listing reads the expected output back as sent", c.name)
+	}
+
+	found, err := h.env.ingest.findDataset(ctx, "typed")
+	require.NoError(t, err)
+	assert.Equal(t, "number", ids["number"], "an item answers the id it was sent with")
+	page, err := h.service.Rows(ctx, found.ID, datasets.RowQuery{Limit: 50})
+	require.NoError(t, err)
+	var numberRow string
+	for _, row := range page.Rows {
+		if row.SDKRowID != nil && *row.SDKRowID == "number" {
+			numberRow = row.RowID
+		}
+	}
+	require.NotEmpty(t, numberRow)
+	_, err = h.service.UpdateRow(ctx, found.ID, numberRow, map[string]string{"input": "forty-two"}, "tester")
+	require.NoError(t, err)
+	status, listed, _ = h.send("GET", "/tracing/langfuse/api/public/dataset-items?datasetName=typed&limit=50", h.lf, "")
+	require.Equal(t, fasthttp.StatusOK, status)
+	foundEdited := false
+	for _, raw := range listed["data"].([]any) {
+		item := raw.(map[string]any)
+		if item["id"] == ids["number"] {
+			foundEdited = true
+			assert.Equal(t, "forty-two", item["input"], "a cell edited since is read from its text")
+			assert.Equal(t, float64(42), item["expectedOutput"], "an unedited cell keeps its type")
+		}
+	}
+	require.True(t, foundEdited, "the edited item is in the second listing")
+}
+
+// A row an SDK sends again with its id replaces the row it wrote: a retried Braintrust flush and
+// a Langfuse item created again with its id leave one row each, holding the later values, and a
+// Langfuse item answers the same item id both times.
+func TestSDKDatasetRowsSentAgainReplaceTheirRow(t *testing.T) {
+	ctx := context.Background()
+	h := newSDKDatasetHarness(t, nil)
+	status, registered, _ := h.send("POST", "/tracing/braintrust/api/dataset/register", h.auth, `{"project_name":"agent","dataset_name":"golden"}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	datasetID := registered["dataset"].(map[string]any)["id"].(string)
+	flush := func(expected string) string {
+		return `{"rows":[
+			{"id":"rec-1","dataset_id":"` + datasetID + `","span_id":"rec-1","root_span_id":"rec-1","input":"q1","expected":"` + expected + `"},
+			{"id":"rec-2","dataset_id":"` + datasetID + `","span_id":"rec-2","root_span_id":"rec-2","input":"q2","expected":"a2"}
+		],"api_version":2}`
+	}
+	status, _, _ = h.send("POST", "/tracing/braintrust/logs3", h.auth, flush("a1"))
+	require.Equal(t, fasthttp.StatusOK, status)
+	status, _, _ = h.send("POST", "/tracing/braintrust/logs3", h.auth, flush("a1 retried"))
+	require.Equal(t, fasthttp.StatusOK, status)
+	page, err := h.service.Rows(ctx, datasetID, datasets.RowQuery{})
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, page.Total, "a retried flush adds no row")
+	dataset, err := h.service.Get(ctx, datasetID)
+	require.NoError(t, err)
+	var expectedColumn string
+	for _, column := range dataset.Columns {
+		if column.Name == sdkDatasetExpectedColumn {
+			expectedColumn = column.ID
+		}
+	}
+	values := []string{page.Rows[0].Cells[expectedColumn], page.Rows[1].Cells[expectedColumn]}
+	assert.ElementsMatch(t, []string{"a1 retried", "a2"}, values, "the retried row holds the later values")
+
+	status, _, _ = h.send("POST", "/tracing/langfuse/api/public/v2/datasets", h.lf, `{"name":"support"}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	status, first, _ := h.send("POST", "/tracing/langfuse/api/public/dataset-items", h.lf, `{"datasetName":"support","id":"item-1","input":"refund?","expectedOutput":"yes"}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	status, second, _ := h.send("POST", "/tracing/langfuse/api/public/dataset-items", h.lf, `{"datasetName":"support","id":"item-1","input":"refund?","expectedOutput":"no"}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	assert.Equal(t, first["id"], second["id"], "an item created again with its id is the same item")
+	assert.Equal(t, "no", second["expectedOutput"])
+	status, items, _ := h.send("GET", "/tracing/langfuse/api/public/dataset-items?datasetName=support", h.lf, "")
+	require.Equal(t, fasthttp.StatusOK, status)
+	require.Len(t, items["data"].([]any), 1)
+	assert.Equal(t, "no", items["data"].([]any)[0].(map[string]any)["expectedOutput"])
+}
+
+// A logs3 flush that holds a dataset record is refused with 403 for a key without dataset access,
+// before anything is written, so the SDK does not take the record as stored. A flush of spans only
+// is still taken.
+func TestBraintrustFlushRefusesDatasetRecordsWithoutDatasetAccess(t *testing.T) {
+	ctx := context.Background()
+	h := newSDKDatasetHarness(t, nil)
+	_, registered, _ := h.send("POST", "/tracing/braintrust/api/dataset/register", h.auth, `{"project_name":"agent","dataset_name":"guarded"}`)
+	datasetID := registered["dataset"].(map[string]any)["id"].(string)
+	var plain struct {
+		Value string `json:"value"`
+	}
+	require.Equal(t, fasthttp.StatusOK, h.env.call(t, "POST", "/api/traces/keys", map[string]any{"name": "plain", "project_ids": []string{h.project.ID}, "default_project_id": h.project.ID}, &plain))
+	auth := "Bearer " + plain.Value
+
+	record := `{"id":"rec-1","dataset_id":"` + datasetID + `","span_id":"rec-1","root_span_id":"rec-1","input":"q","expected":"a"}`
+	span := `{"id":"span-row","span_id":"span-1","root_span_id":"trace-guarded","project_id":"` + h.project.ID + `","span_attributes":{"name":"run","type":"task"},"metrics":{"start":1700000000}}`
+	for name, rows := range map[string]string{"dataset only": record, "mixed with spans": span + "," + record} {
+		status, _, _ := h.send("POST", "/tracing/braintrust/logs3", auth, `{"rows":[`+rows+`],"api_version":2}`)
+		assert.Equal(t, fasthttp.StatusForbidden, status, name)
+	}
+	page, err := h.service.Rows(ctx, datasetID, datasets.RowQuery{Limit: 10})
+	require.NoError(t, err)
+	assert.Empty(t, page.Rows, "no dataset record was written")
+	stored, err := h.env.store.ListTraceSpans(ctx, h.project.ID, "trace-guarded")
+	require.NoError(t, err)
+	assert.Empty(t, stored, "the spans of a refused flush were not written")
+
+	status, _, _ := h.send("POST", "/tracing/braintrust/logs3", auth, `{"rows":[`+span+`],"api_version":2}`)
+	assert.Equal(t, fasthttp.StatusOK, status, "a flush of spans only is taken")
+}
+
+// Without a dataset service a flush that holds a dataset record is still refused for a key without
+// dataset access, while a key with access has the record left out and a flush of spans only is taken.
+func TestBraintrustFlushChecksDatasetPermissionWithoutService(t *testing.T) {
+	h := newSDKDatasetHarness(t, nil)
+	var plain struct {
+		Value string `json:"value"`
+	}
+	require.Equal(t, fasthttp.StatusOK, h.env.call(t, "POST", "/api/traces/keys", map[string]any{"name": "plain", "project_ids": []string{h.project.ID}, "default_project_id": h.project.ID}, &plain))
+	plainAuth := "Bearer " + plain.Value
+	h.env.ingest.SetDatasetService(nil)
+
+	record := `{"id":"rec-1","dataset_id":"some-dataset","span_id":"rec-1","root_span_id":"rec-1","input":"q","expected":"a"}`
+	span := `{"id":"span-row","span_id":"span-1","root_span_id":"trace-noservice","project_id":"` + h.project.ID + `","span_attributes":{"name":"run","type":"task"},"metrics":{"start":1700000000}}`
+	flush := func(auth string, rows ...string) int {
+		status, _, _ := h.send("POST", "/tracing/braintrust/logs3", auth, `{"rows":[`+strings.Join(rows, ",")+`],"api_version":2}`)
+		return status
+	}
+	assert.Equal(t, fasthttp.StatusForbidden, flush(plainAuth, record), "a key without dataset access is refused")
+	assert.Equal(t, fasthttp.StatusOK, flush(h.auth, record), "a key with dataset access has the record left out")
+	assert.Equal(t, fasthttp.StatusOK, flush(plainAuth, span), "a flush of spans only is taken")
+}
+
+// An item or record id longer than the stored id column is a 400 the SDK does not retry, on both
+// SDK routes, and an id of the longest length is stored.
+func TestSDKDatasetRefusesAnOverlongRowID(t *testing.T) {
+	h := newSDKDatasetHarness(t, nil)
+	status, _, _ := h.send("POST", "/tracing/langfuse/api/public/v2/datasets", h.lf, `{"name":"longids"}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	longest := strings.Repeat("a", datasets.MaxSDKRowIDLength)
+	item := func(id string) int {
+		status, _, _ := h.send("POST", "/tracing/langfuse/api/public/dataset-items", h.lf, `{"datasetName":"longids","id":"`+id+`","input":"q"}`)
+		return status
+	}
+	assert.Equal(t, fasthttp.StatusBadRequest, item(longest+"a"))
+	assert.Equal(t, fasthttp.StatusOK, item(longest))
+
+	_, registered, _ := h.send("POST", "/tracing/braintrust/api/dataset/register", h.auth, `{"project_name":"agent","dataset_name":"longids"}`)
+	datasetID := registered["dataset"].(map[string]any)["id"].(string)
+	flush := `{"rows":[{"id":"` + longest + `a","dataset_id":"` + datasetID + `","span_id":"r","root_span_id":"r","input":"q"}],"api_version":2}`
+	status, _, _ = h.send("POST", "/tracing/braintrust/logs3", h.auth, flush)
+	assert.Equal(t, fasthttp.StatusBadRequest, status)
+}
+
+// A row added in the dashboard is listed to a Langfuse client under its row id, and creating an item
+// with that id replaces the row instead of adding a second one.
+func TestLangfuseItemListedForADashboardRowCanBeUpserted(t *testing.T) {
+	ctx := context.Background()
+	h := newSDKDatasetHarness(t, nil)
+	status, _, _ := h.send("POST", "/tracing/langfuse/api/public/v2/datasets", h.lf, `{"name":"mixed"}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	found, err := h.env.ingest.findDataset(ctx, "mixed")
+	require.NoError(t, err)
+	_, err = h.service.AddRows(ctx, found.ID, []map[string]string{{"input": "q", "expected_output": "a"}}, "", "tester")
+	require.NoError(t, err)
+
+	status, listed, _ := h.send("GET", "/tracing/langfuse/api/public/dataset-items?datasetName=mixed", h.lf, "")
+	require.Equal(t, fasthttp.StatusOK, status)
+	items := listed["data"].([]any)
+	require.Len(t, items, 1)
+	id := items[0].(map[string]any)["id"].(string)
+
+	status, _, _ = h.send("POST", "/tracing/langfuse/api/public/dataset-items", h.lf, `{"datasetName":"mixed","id":"`+id+`","input":"q edited"}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	_, listed, _ = h.send("GET", "/tracing/langfuse/api/public/dataset-items?datasetName=mixed", h.lf, "")
+	items = listed["data"].([]any)
+	require.Len(t, items, 1, "the listed id addressed the existing row")
+	assert.Equal(t, "q edited", items[0].(map[string]any)["input"])
+	assert.Equal(t, id, items[0].(map[string]any)["id"])
+}
+
+// A Braintrust dataset delete marker removes the row of that id from the current rows, a saved
+// version keeps it, an unknown id is skipped, a delete is audited, and a key without dataset access
+// is refused.
+func TestBraintrustDatasetDeleteRemovesTheRow(t *testing.T) {
+	ctx := context.Background()
+	h := newSDKDatasetHarness(t, nil)
+	_, registered, _ := h.send("POST", "/tracing/braintrust/api/dataset/register", h.auth, `{"project_name":"agent","dataset_name":"removals"}`)
+	datasetID := registered["dataset"].(map[string]any)["id"].(string)
+	record := func(id string) string {
+		return `{"id":"` + id + `","dataset_id":"` + datasetID + `","span_id":"` + id + `","root_span_id":"` + id + `","input":"q-` + id + `","expected":"a"}`
+	}
+	status, _, _ := h.send("POST", "/tracing/braintrust/logs3", h.auth, `{"rows":[`+record("r1")+`,`+record("r2")+`],"api_version":2}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	saved, err := h.service.SaveVersion(ctx, datasetID, "v1", "", "tester")
+	require.NoError(t, err)
+
+	remove := func(auth string, ids ...string) int {
+		var rows []string
+		for _, id := range ids {
+			rows = append(rows, `{"id":"`+id+`","dataset_id":"`+datasetID+`","_object_delete":true}`)
+		}
+		status, _, _ := h.send("POST", "/tracing/braintrust/logs3", auth, `{"rows":[`+strings.Join(rows, ",")+`],"api_version":2}`)
+		return status
+	}
+	require.Equal(t, fasthttp.StatusOK, remove(h.auth, "r1", "never-written"))
+	page, err := h.service.Rows(ctx, datasetID, datasets.RowQuery{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, page.Rows, 1)
+	assert.Equal(t, "r2", *page.Rows[0].SDKRowID, "only the deleted row is gone")
+	old, err := h.service.Rows(ctx, datasetID, datasets.RowQuery{Limit: 10, Version: saved.Number})
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, old.Total, "the saved version keeps the deleted row")
+
+	// A flush can delete a row and write its id again, in that order.
+	status, _, _ = h.send("POST", "/tracing/braintrust/logs3", h.auth, `{"rows":[{"id":"r2","dataset_id":"`+datasetID+`","_object_delete":true},`+record("r2")+`],"api_version":2}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	page, err = h.service.Rows(ctx, datasetID, datasets.RowQuery{Limit: 10})
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, page.Total, "the id written after its delete is current")
+
+	var plain struct {
+		Value string `json:"value"`
+	}
+	require.Equal(t, fasthttp.StatusOK, h.env.call(t, "POST", "/api/traces/keys", map[string]any{"name": "plain", "project_ids": []string{h.project.ID}, "default_project_id": h.project.ID}, &plain))
+	assert.Equal(t, fasthttp.StatusForbidden, remove("Bearer "+plain.Value, "r2"), "a key without dataset access cannot delete rows")
+	page, err = h.service.Rows(ctx, datasetID, datasets.RowQuery{Limit: 10})
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, page.Total)
+}
+
+// Integers above 2^53 in a dataset item or record are stored and answered with every digit, on the
+// Langfuse and Braintrust routes. The raw response bytes are searched, since decoding them as
+// float64 would round both sides alike.
+func TestSDKDatasetValuesKeepLargeIntegersExact(t *testing.T) {
+	ctx := context.Background()
+	const big = "9007199254740993"
+	h := newSDKDatasetHarness(t, nil)
+	status, _, _ := h.send("POST", "/tracing/langfuse/api/public/v2/datasets", h.lf, `{"name":"bignums"}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	raw := func(method, uri, auth, body string) string {
+		_, _, reqCtx := h.send(method, uri, auth, body)
+		return string(reqCtx.Response.Body())
+	}
+
+	created := raw("POST", "/tracing/langfuse/api/public/dataset-items", h.lf, `{"datasetName":"bignums","id":"lf","input":`+big+`,"expectedOutput":{"id":`+big+`,"ids":[`+big+`]},"metadata":{"n":`+big+`}}`)
+	assert.Contains(t, created, `"input":`+big+`,`)
+	assert.Contains(t, created, `"expectedOutput":{"id":`+big+`,"ids":[`+big+`]}`)
+	assert.Contains(t, created, `"metadata":{"n":`+big+`}`)
+
+	_, registered, _ := h.send("POST", "/tracing/braintrust/api/dataset/register", h.auth, `{"project_name":"agent","dataset_name":"bignums"}`)
+	datasetID := registered["dataset"].(map[string]any)["id"].(string)
+	flush := `{"rows":[{"id":"bt","dataset_id":"` + datasetID + `","span_id":"bt","root_span_id":"bt","input":` + big + `,"expected":{"id":` + big + `},"metadata":{"n":` + big + `}}],"api_version":2}`
+	status, _, _ = h.send("POST", "/tracing/braintrust/logs3", h.auth, flush)
+	require.Equal(t, fasthttp.StatusOK, status)
+
+	listed := raw("GET", "/tracing/langfuse/api/public/dataset-items?datasetName=bignums", h.lf, "")
+	assert.Equal(t, 2, strings.Count(listed, `"input":`+big+`,`), "both routes' items list the input exactly")
+	assert.Contains(t, listed, `"expectedOutput":{"id":`+big+`}`)
+	assert.Contains(t, listed, `"metadata":{"n":`+big+`}`)
+
+	page, err := h.service.Rows(ctx, datasetID, datasets.RowQuery{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, page.Rows, 2)
+	for _, row := range page.Rows {
+		assert.Contains(t, row.SDKValuesJSON, big, "the sidecar keeps the integer")
+	}
+}
+
+// A Langfuse item created without an id answers with the id the dataset gave it, and creating the
+// item again with that id replaces it instead of adding a second one.
+func TestLangfuseCreateDatasetItemReplayedWithReturnedIDReplacesIt(t *testing.T) {
+	h := newSDKDatasetHarness(t, nil)
+	status, _, _ := h.send("POST", "/tracing/langfuse/api/public/v2/datasets", h.lf, `{"name":"replay"}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	status, created, _ := h.send("POST", "/tracing/langfuse/api/public/dataset-items", h.lf, `{"datasetName":"replay","input":"q"}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	id, _ := created["id"].(string)
+	require.NotEmpty(t, id)
+
+	status, replayed, _ := h.send("POST", "/tracing/langfuse/api/public/dataset-items", h.lf, `{"datasetName":"replay","id":"`+id+`","input":"q changed"}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	assert.Equal(t, id, replayed["id"], "the item keeps its id")
+	page, err := h.service.Rows(context.Background(), mustFindDatasetID(t, h, "replay"), datasets.RowQuery{})
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, page.Total, "the replayed item replaced the first")
+}
+
+// init_dataset() registers through POST /v1/dataset after creating its project: the route finds or
+// creates the dataset by name, answers the dataset object, and refuses what the dataset cannot keep.
+func TestBraintrustV1DatasetRegistersLikeTheSDK(t *testing.T) {
+	h := newSDKDatasetHarness(t, nil)
+	status, _, _ := h.send("POST", "/tracing/braintrust/v1/dataset", "Bearer wrong", `{"project_id":"x","name":"golden"}`)
+	assert.Equal(t, fasthttp.StatusUnauthorized, status, "the route needs a tracing key")
+
+	var plain struct {
+		Value string `json:"value"`
+	}
+	require.Equal(t, fasthttp.StatusOK, h.env.call(t, "POST", "/api/traces/keys", map[string]any{"name": "plain", "project_ids": []string{h.project.ID}, "default_project_id": h.project.ID}, &plain))
+	status, _, _ = h.send("POST", "/tracing/braintrust/v1/dataset", "Bearer "+plain.Value, `{"project_id":"`+h.project.ID+`","name":"golden"}`)
+	assert.Equal(t, fasthttp.StatusForbidden, status, "a key without dataset access is refused")
+
+	body := `{"project_id":"` + h.project.ID + `","name":"golden","description":"regression set"}`
+	status, created, ctx := h.send("POST", "/tracing/braintrust/v1/dataset", h.auth, body)
+	require.Equal(t, fasthttp.StatusOK, status)
+	assert.NotEmpty(t, created["id"])
+	assert.Equal(t, "golden", created["name"])
+	assert.Equal(t, h.project.ID, created["project_id"])
+	assert.Equal(t, "regression set", created["description"])
+	require.Len(t, liveAuditChanges(ctx), 1)
+	assert.Equal(t, "dataset.created", liveAuditChanges(ctx)[0].EventName)
+
+	status, again, againCtx := h.send("POST", "/tracing/braintrust/v1/dataset", h.auth, body)
+	require.Equal(t, fasthttp.StatusOK, status)
+	assert.Equal(t, created["id"], again["id"], "an existing name returns the existing dataset")
+	assert.Empty(t, liveAuditChanges(againCtx))
+
+	status, _, _ = h.send("POST", "/tracing/braintrust/v1/dataset", h.auth, `{"project_id":"`+h.project.ID+`"}`)
+	assert.Equal(t, fasthttp.StatusBadRequest, status, "a dataset needs a name")
+	status, _, _ = h.send("POST", "/tracing/braintrust/v1/dataset", h.auth, `{"project_id":"`+h.project.ID+`","name":"meta","metadata":{"owner":"qa"}}`)
+	assert.Equal(t, fasthttp.StatusBadRequest, status, "metadata an evals dataset cannot keep is refused")
+	status, _, _ = h.send("POST", "/tracing/braintrust/v1/dataset", h.auth, `{"project_id":"`+h.project.ID+`","name":"meta","metadata":{}}`)
+	assert.Equal(t, fasthttp.StatusOK, status, "empty metadata is nothing to keep")
+
+	flush := `{"rows":[{"id":"r1","dataset_id":"` + created["id"].(string) + `","span_id":"r1","root_span_id":"r1","input":"q","expected":"a"}],"api_version":2}`
+	status, _, _ = h.send("POST", "/tracing/braintrust/logs3", h.auth, flush)
+	require.Equal(t, fasthttp.StatusOK, status)
+	page, err := h.service.Rows(context.Background(), created["id"].(string), datasets.RowQuery{})
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, page.Total, "rows flushed with the registered id land in the dataset")
+}
+
+// A dataset row keeps no tags, so a Braintrust record that sets some is refused before any of the
+// flush is written, instead of losing them.
+func TestBraintrustDatasetRecordWithTagsIsRefused(t *testing.T) {
+	h := newSDKDatasetHarness(t, nil)
+	register := func(name string) string {
+		status, registered, _ := h.send("POST", "/tracing/braintrust/api/dataset/register", h.auth, `{"project_name":"agent","dataset_name":"`+name+`"}`)
+		require.Equal(t, fasthttp.StatusOK, status)
+		return registered["dataset"].(map[string]any)["id"].(string)
+	}
+	a, b := register("tagged"), register("other")
+	valid := `{"id":"ok","dataset_id":"` + b + `","span_id":"ok","root_span_id":"ok","input":"q","expected":"a"}`
+	tagged := `{"id":"t1","dataset_id":"` + a + `","span_id":"t1","root_span_id":"t1","input":"q","expected":"a","tags":["gold"]}`
+	status, refused, _ := h.send("POST", "/tracing/braintrust/logs3", h.auth, `{"rows":[`+valid+`,`+tagged+`],"api_version":2}`)
+	assert.Equal(t, fasthttp.StatusBadRequest, status)
+	assert.Contains(t, fmt.Sprint(refused), "tags")
+	for _, id := range []string{a, b} {
+		page, err := h.service.Rows(context.Background(), id, datasets.RowQuery{})
+		require.NoError(t, err)
+		assert.EqualValues(t, 0, page.Total, "a refused flush writes nothing")
+	}
+
+	untagged := `{"id":"t2","dataset_id":"` + a + `","span_id":"t2","root_span_id":"t2","input":"q","expected":"a","tags":[]}`
+	status, _, _ = h.send("POST", "/tracing/braintrust/logs3", h.auth, `{"rows":[`+valid+`,`+untagged+`],"api_version":2}`)
+	assert.Equal(t, fasthttp.StatusOK, status, "empty tags are nothing to lose")
+	page, err := h.service.Rows(context.Background(), a, datasets.RowQuery{})
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, page.Total)
+}
+
+// The datasets of a flush are written in the order their first record appeared, so the same flush
+// leaves the same rows behind when a later write fails.
+func TestBraintrustFlushWritesDatasetsInRequestOrder(t *testing.T) {
+	h := newSDKDatasetHarness(t, nil)
+	register := func(name string) string {
+		status, registered, _ := h.send("POST", "/tracing/braintrust/api/dataset/register", h.auth, `{"project_name":"agent","dataset_name":"`+name+`"}`)
+		require.Equal(t, fasthttp.StatusOK, status)
+		return registered["dataset"].(map[string]any)["id"].(string)
+	}
+	a, b := register("first"), register("second")
+	long := strings.Repeat("x", datasets.MaxSDKRowIDLength+1)
+	record := func(id, dataset string) string {
+		return `{"id":"` + id + `","dataset_id":"` + dataset + `","span_id":"s","root_span_id":"s","input":"q","expected":"a"}`
+	}
+	count := func(id string) int64 {
+		page, err := h.service.Rows(context.Background(), id, datasets.RowQuery{})
+		require.NoError(t, err)
+		return page.Total
+	}
+	for range 20 {
+		h.send("POST", "/tracing/braintrust/logs3", h.auth, `{"rows":[`+record(long, a)+`,`+record("ok", b)+`],"api_version":2}`)
+		require.EqualValues(t, 0, count(b), "a failing first dataset stops the flush before the second is written")
+	}
+	for i := range 20 {
+		h.send("POST", "/tracing/braintrust/logs3", h.auth, `{"rows":[`+record(fmt.Sprintf("good-%d", i), a)+`,`+record(long, b)+`],"api_version":2}`)
+		require.EqualValues(t, i+1, count(a), "the first dataset is written before the second one fails")
+	}
+}
+
+// The Langfuse item routes name a dataset and no project, so a key with several projects and no
+// default can use them; the routes that answer a project id still need one.
+func TestLangfuseDatasetItemsNeedNoDefaultProject(t *testing.T) {
+	h := newSDKDatasetHarness(t, nil)
+	var other struct {
+		Project tables.TableTraceProject `json:"project"`
+	}
+	require.Equal(t, fasthttp.StatusOK, h.env.call(t, "POST", "/api/traces/projects", map[string]any{"name": "second"}, &other))
+	var key struct {
+		Value string `json:"value"`
+	}
+	require.Equal(t, fasthttp.StatusOK, h.env.call(t, "POST", "/api/traces/keys", map[string]any{"name": "multi", "project_ids": []string{h.project.ID, other.Project.ID}, "can_use_datasets": true}, &key))
+	lf := "Basic " + base64.StdEncoding.EncodeToString([]byte("pk:"+key.Value))
+	_, err := h.service.Create(context.Background(), datasets.DatasetInput{Name: "cases", Columns: sdkDatasetColumns})
+	require.NoError(t, err)
+
+	status, _, _ := h.send("POST", "/tracing/langfuse/api/public/dataset-items", lf, `{"datasetName":"cases","input":"q"}`)
+	assert.Equal(t, fasthttp.StatusOK, status)
+	status, items, _ := h.send("GET", "/tracing/langfuse/api/public/dataset-items?datasetName=cases", lf, "")
+	require.Equal(t, fasthttp.StatusOK, status)
+	assert.Len(t, items["data"].([]any), 1)
+	status, _, _ = h.send("GET", "/tracing/langfuse/api/public/v2/datasets", lf, "")
+	assert.Equal(t, fasthttp.StatusForbidden, status, "a route that answers a project id still needs a default project")
 }

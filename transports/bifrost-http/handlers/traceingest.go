@@ -19,6 +19,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/evals/datasets"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/traceingest"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
@@ -57,7 +58,8 @@ type TraceIngestHandler struct {
 	downloadKey     []byte
 	downloadKeyOnce sync.Once
 
-	prompts TracePromptStore
+	prompts  TracePromptStore
+	datasets *datasets.Service
 }
 
 // NewTraceIngestHandler builds the handler over the shared ingest service, which every route needs.

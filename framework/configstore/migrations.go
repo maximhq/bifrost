@@ -653,6 +653,8 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_tracing_tables"}, run: migrationAddTracingTables},
 	{IDs: []string{"add_trace_project_evaluators_column"}, run: migrationAddTraceProjectEvaluatorsColumn},
 	{IDs: []string{"add_tracing_key_can_read_prompts_column"}, run: migrationAddTracingKeyCanReadPromptsColumn},
+	{IDs: []string{"add_tracing_key_can_use_datasets_column"}, run: migrationAddTracingKeyCanUseDatasetsColumn},
+	{IDs: []string{"add_evals_dataset_row_sdk_columns"}, run: migrationAddEvalsDatasetRowSDKColumns},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
 }
 
@@ -19664,5 +19666,106 @@ func migrationAddTracingKeyCanReadPromptsColumn(ctx context.Context, db *gorm.DB
 		Rollback: func(tx *gorm.DB) error {
 			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableTracingKey{}, "can_read_prompts")
 		},
+	})
+}
+
+// migrationAddTracingKeyCanUseDatasetsColumn adds can_use_datasets to tracing_keys. Existing keys
+// get false, the column's constant default, so no key gains dataset access by upgrading.
+func migrationAddTracingKeyCanUseDatasetsColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	return RunSingleMigration(ctx, nil, db, logger, tracingKeyCanUseDatasetsMigration(ctx, logger, "add_tracing_key_can_use_datasets_column"))
+}
+
+// tracingKeyCanUseDatasetsMigration builds the migration applied by
+// migrationAddTracingKeyCanUseDatasetsColumn, so tests exercise its callbacks. Both directions
+// bound their table-lock wait, as tracing_keys is read on every tracing request.
+func tracingKeyCanUseDatasetsMigration(ctx context.Context, logger schemas.Logger, migrationName string) *migrator.Migration {
+	return &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			return addColumnIfNotExists(tx, logger, &tables.TableTracingKey{}, "can_use_datasets")
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			return dropColumnIfExists(tx, logger, &tables.TableTracingKey{}, "can_use_datasets")
+		},
+	}
+}
+
+// evalsDatasetRowSDKIndex is the unique index that lets one current record of a dataset hold
+// an SDK row id. Retired records and rows written without an id are outside it.
+const (
+	evalsDatasetRowSDKIndex      = "idx_evals_dataset_row_sdk"
+	evalsDatasetRowSDKIndexWhere = "removed_in IS NULL AND sdk_row_id IS NOT NULL"
+)
+
+// migrationAddEvalsDatasetRowSDKColumns adds sdk_row_id and sdk_values_json to
+// evals_dataset_rows, with the partial unique index on (dataset_id, sdk_row_id) over current
+// records. Existing rows get NULL and an empty sidecar, so they stay outside the index. The
+// index is built concurrently on Postgres, which needs the migration to run outside a
+// transaction.
+func migrationAddEvalsDatasetRowSDKColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_evals_dataset_row_sdk_columns"
+	noTxOpts := *migrator.DefaultOptions
+	noTxOpts.UseTransaction = false
+	return RunSingleMigration(ctx, &noTxOpts, db, logger, evalsDatasetRowSDKColumnsMigration(ctx, logger, migrationName))
+}
+
+// evalsDatasetRowSDKColumnsMigration builds the migration applied by
+// migrationAddEvalsDatasetRowSDKColumns, so tests exercise its callbacks.
+func evalsDatasetRowSDKColumnsMigration(ctx context.Context, logger schemas.Logger, migrationName string) *migrator.Migration {
+	return &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			for _, column := range []string{"sdk_row_id", "sdk_values_json"} {
+				if err := withBoundedColumnLock(tx, func(t *gorm.DB) error {
+					return addColumnIfNotExists(t, logger, &tables.TableEvalDatasetRow{}, column)
+				}); err != nil {
+					return err
+				}
+			}
+			return ensurePartialIndexConcurrently(tx, "evals_dataset_rows", evalsDatasetRowSDKIndex,
+				"dataset_id, sdk_row_id", evalsDatasetRowSDKIndexWhere, true)
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := withBoundedColumnLock(tx, func(t *gorm.DB) error {
+				return t.Exec("DROP INDEX IF EXISTS " + evalsDatasetRowSDKIndex).Error
+			}); err != nil {
+				return err
+			}
+			for _, column := range []string{"sdk_values_json", "sdk_row_id"} {
+				if err := withBoundedColumnLock(tx, func(t *gorm.DB) error {
+					return dropColumnIfExists(t, logger, &tables.TableEvalDatasetRow{}, column)
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+}
+
+// withBoundedColumnLock runs a column change for a migration that runs outside a transaction. On
+// postgres it opens a short transaction of its own with the table-lock wait bounded
+// (setMigrationLockTimeout), so the change fails with lock_not_available instead of queueing behind
+// a long transaction and blocking every later query on the table; the migration step retries it.
+// Other dialects run fn directly.
+func withBoundedColumnLock(tx *gorm.DB, fn func(*gorm.DB) error) error {
+	if tx.Dialector.Name() != "postgres" {
+		return fn(tx)
+	}
+	return tx.Transaction(func(t *gorm.DB) error {
+		if err := setMigrationLockTimeout(t); err != nil {
+			return err
+		}
+		return fn(t)
 	})
 }

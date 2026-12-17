@@ -300,6 +300,7 @@ func (h *TraceIngestHandler) braintrustLogs3(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "invalid request body")
 		return
 	}
+	logs3Body := ctx.PostBody()
 	reference, isOverflow := request.Rows.(map[string]any)
 	if isOverflow {
 		key := stringField(reference, "key")
@@ -314,6 +315,7 @@ func (h *TraceIngestHandler) braintrustLogs3(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		request.Rows = nil
+		logs3Body = data
 		if err := sonic.Unmarshal(data, &request); err != nil {
 			SendError(ctx, fasthttp.StatusBadRequest, "overflow payload is not a logs3 body")
 			return
@@ -322,6 +324,22 @@ func (h *TraceIngestHandler) braintrustLogs3(ctx *fasthttp.RequestCtx) {
 	rows, isList := request.Rows.([]any)
 	if !isList {
 		SendError(ctx, fasthttp.StatusBadRequest, "rows must be a list")
+		return
+	}
+	// Dataset records go to their evals dataset. The rest of the flush is spans. The records are read
+	// again with their numbers as written, since a cell must keep an integer a float64 would round;
+	// the spans keep the decoder they were mapped with.
+	datasetRows := rows
+	if hasBraintrustDatasetRecord(rows) {
+		var exact struct {
+			Rows []any `json:"rows"`
+		}
+		if datasetJSON.Unmarshal(logs3Body, &exact) == nil && len(exact.Rows) == len(rows) {
+			datasetRows = exact.Rows
+		}
+	}
+	if _, err := h.addBraintrustDatasetRows(storeCtx, ctx, principal, datasetRows); err != nil {
+		h.failDataset(ctx, err)
 		return
 	}
 	rowIDs, projects, err := h.ingestBraintrustRows(ctx, principal, rows)
@@ -371,9 +389,9 @@ func (h *TraceIngestHandler) ingestBraintrustRows(ctx *fasthttp.RequestCtx, prin
 			// it; here the row is skipped rather than filed under the key's default project.
 			continue
 		}
-		if mapped.DatasetID != "" && mapped.ExperimentID == "" && mapped.ProjectID == "" {
+		if mapped.DatasetID != "" && mapped.ExperimentID == "" {
 			rowIDs = append(rowIDs, mapped.RowID)
-			continue // a dataset record, not a span
+			continue // a dataset record, not a span: it went to its evals dataset
 		}
 		projectRef := mapped.ProjectID
 		if projectRef == "" {
