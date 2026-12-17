@@ -2186,6 +2186,55 @@ bifrost:
     disabled: false
     hmacKey: ""
     # omitIpAddresses: false  # Don't record client IPs (e.g. for works council requirements); IPs already stored are hidden, not deleted
+    # retentionDays: 365      # Delete audit events older than this; 0 keeps them forever
+    # includeReads: false     # Audit every GET; by default only secret reveals, exports and tagged reads are audited
+    # Key rotation: activeKeyId signs new events, the other keys still verify older ones.
+    # hmacKey, when also set, is the key named "default".
+    # hmacKeys:
+    #   - id: "2026-q4"
+    #     key: "env.AUDIT_HMAC_KEY_2026Q4"  # at least 32 bytes
+    # activeKeyId: "2026-q4"
+    #
+    # Connectors stream every audit event to an external platform, one entry per type.
+    # An entry is applied when it is new or changed here, so a dashboard edit is kept until the
+    # entry changes. With sourceOfTruth "config.json", an explicit list (including []) removes
+    # connectors it does not name. Secrets accept a literal, "env.VAR_NAME" or a secret reference;
+    # inject env vars with bifrost.providerSecrets or extraEnv.
+    # connectors:
+    #   - type: splunk
+    #     enabled: true
+    #     config:
+    #       endpoint: "https://splunk.example.com:8088"  # HEC base URL or full /services/collector/event URL
+    #       token: "env.SPLUNK_HEC_TOKEN"
+    #       index: ""                     # empty uses the token's default index
+    #       source: "bifrost"
+    #       sourcetype: "bifrost:audit"
+    #       # host: ""
+    #       # ca_cert: "env.SPLUNK_CA_PEM"  # PEM CA for a self-signed or private-CA endpoint
+    #       # insecure_skip_verify: false
+    #       # allow_http: false             # required for an http:// endpoint
+    #       # indexer_ack: false            # token must have indexer acknowledgement enabled
+    #       # high_severity_only: false
+    #   - type: sumologic
+    #     enabled: false
+    #     config:
+    #       url: "env.SUMO_HTTP_SOURCE_URL"  # the URL embeds the collector token; https only
+    #       # source_category: "security/bifrost"
+    #       # source_name: "bifrost-audit"
+    #       # source_host: ""
+    #       # high_severity_only: false
+    #   - type: securitylake
+    #     enabled: false
+    #     config:
+    #       location: "s3://aws-security-data-lake-us-east-1-abc/ext/bifrost/"
+    #       region: "us-east-1"
+    #       account_id: "123456789012"
+    #       role_arn: "arn:aws:iam::123456789012:role/AmazonSecurityLake-Provider-bifrost"
+    #       external_id: "env.SECURITY_LAKE_EXTERNAL_ID"
+    #       # access_key_id: ""             # omit both keys to use the default AWS credential chain
+    #       # secret_access_key: ""
+    #       # flush_interval_seconds: 300   # 60-86400, or 0 for the default
+    #       # high_severity_only: false
     # Object storage archival for audit events (optional). A background job copies events to
     # object storage one closed time window at a time as JSONL parts plus a manifest:
     #   {prefix}/audit-logs/YYYY/MM/DD/<start>-<end>/part-00000.jsonl[.gz] (+ manifest.json[.gz])
