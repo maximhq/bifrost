@@ -101,7 +101,7 @@ test.describe('Datasets', () => {
     await datasetsPage.versionPicker.click()
     await page.getByTestId('dataset-version-option-1').click()
     await expect(page.getByTestId('dataset-readonly-banner')).toBeVisible()
-    await expect(datasetsPage.saveVersionBtn).toHaveCount(0)
+    await expect(datasetsPage.saveVersionBtn).toBeDisabled()
   })
 
   const csvFile = (name: string, csv: string) => ({ name, mimeType: 'text/csv', buffer: Buffer.from(csv) })
@@ -109,7 +109,7 @@ test.describe('Datasets', () => {
 
   test('should keep Import disabled when the replacement file fails to preview', async ({ datasetsPage, page }) => {
     const id = await datasetsPage.create(uniqueName('import-preview-fails'), 'qa', (created) => createdIds.push(created))
-    await page.getByTestId('dataset-import-btn').click()
+    await datasetsPage.openImport()
     const fileInput = page.getByTestId('dataset-import-file-input')
     await fileInput.setInputFiles(csvFile('first.csv', 'input,expected_output\na,b\n'))
     await expect(page.getByTestId('dataset-import-submit-btn')).toBeEnabled()
@@ -123,7 +123,7 @@ test.describe('Datasets', () => {
 
   test('should map a file from the preview of the file that is still selected', async ({ datasetsPage, page }) => {
     const id = await datasetsPage.create(uniqueName('import-stale-preview'), 'qa', (created) => createdIds.push(created))
-    await page.getByTestId('dataset-import-btn').click()
+    await datasetsPage.openImport()
 
     let release: () => void = () => undefined
     const gate = new Promise<void>((resolve) => {
@@ -147,7 +147,7 @@ test.describe('Datasets', () => {
 
   test('should map a file with no header row by position and offer every field of its widest record', async ({ datasetsPage, page, request }) => {
     const id = await datasetsPage.create(uniqueName('import-headerless'), 'qa', (created) => createdIds.push(created))
-    await page.getByTestId('dataset-import-btn').click()
+    await datasetsPage.openImport()
     const fileInput = page.getByTestId('dataset-import-file-input')
     await fileInput.setInputFiles(csvFile('first.csv', 'input,expected_output\na,b\n'))
     await expect(page.getByTestId('dataset-import-target-0')).toBeVisible()
@@ -178,6 +178,32 @@ test.describe('Datasets', () => {
     expect(second.cells[byIndex.get(0)!.column_id!]).toBe('b')
   })
 
+  test('should import a CSV dropped on the drop zone', async ({ datasetsPage, page, request }) => {
+    const id = await datasetsPage.create(uniqueName('import-drop'), 'qa', (created) => createdIds.push(created))
+    await datasetsPage.openImport()
+    const dataTransfer = await page.evaluateHandle((csv) => {
+      const transfer = new DataTransfer()
+      transfer.items.add(new File([csv], 'dropped.csv', { type: 'text/csv' }))
+      return transfer
+    }, CSV)
+    await page.getByTestId('dataset-import-dropzone').dispatchEvent('drop', { dataTransfer })
+    await expect(page.getByTestId('dataset-import-target-0')).toBeVisible()
+    await page.getByTestId('dataset-import-submit-btn').click()
+    await expect(page.getByTestId('dataset-import-dialog')).toBeHidden()
+    const dropped = await DatasetsPage.rowsViaApi(request, id)
+    expect(dropped.total).toBe(2)
+    const columns: { id: string; name: string }[] = (await DatasetsPage.getViaApi(request, id)).columns
+    const columnId = (name: string) => columns.find((column) => column.name === name)?.id ?? ''
+    const read = (row: { cells: Record<string, string> }) => [row.cells[columnId('input')], row.cells[columnId('expected_output')], row.cells[columnId('persona')]]
+    expect(columnId('persona')).not.toBe('')
+    expect(dropped.rows.map(read)).toEqual(
+      expect.arrayContaining([
+        ['hello, world', 'hi', 'admin'],
+        ['second question', 'second answer', 'guest'],
+      ]),
+    )
+  })
+
   test('should restore an earlier version from the history', async ({ datasetsPage, page, request }) => {
     const id = await datasetsPage.create(uniqueName('restore'), 'csv', (created) => createdIds.push(created))
     await datasetsPage.importCsv(CSV)
@@ -187,6 +213,7 @@ test.describe('Datasets', () => {
     expect((await DatasetsPage.rowsViaApi(request, id)).total).toBe(0)
 
     await datasetsPage.gotoDataset(id)
+    await datasetsPage.openActions()
     await page.getByTestId('dataset-history-btn').click()
     await page.getByTestId('dataset-history-version-1').click()
     await page.getByTestId('dataset-version-restore-btn').click()
@@ -275,7 +302,7 @@ test.describe('Datasets', () => {
     expect((await DatasetsPage.getViaApi(request, id)).splits).toHaveLength(1)
 
     const downloadPromise = page.waitForEvent('download')
-    await page.getByTestId('dataset-export-btn').click()
+    await datasetsPage.openActions()
     await page.getByTestId('dataset-export-csv').click()
     const download = await downloadPromise
     expect(download.suggestedFilename()).toMatch(/\.csv$/)

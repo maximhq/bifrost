@@ -68,6 +68,9 @@ export default function DatasetsPage() {
 
 	const [datasetForm, setDatasetForm] = useState<{ folderId?: string } | null>(null);
 	const [folderSheet, setFolderSheet] = useState<{ folder?: DatasetFolder; parentId?: string } | null>(null);
+	const [datasetToEdit, setDatasetToEdit] = useState<DatasetSummary | null>(null);
+	// Kept apart from the dataset, so the sheet still shows it while closing.
+	const [editOpen, setEditOpen] = useState(false);
 	const [datasetToDelete, setDatasetToDelete] = useState<DatasetSummary | null>(null);
 	const [folderToDelete, setFolderToDelete] = useState<DatasetFolder | null>(null);
 
@@ -129,6 +132,7 @@ export default function DatasetsPage() {
 				folderId={datasetForm?.folderId}
 				onCreated={(dataset, importNext) => select(dataset.id, importNext)}
 			/>
+			<DatasetFormSheet open={editOpen} onOpenChange={setEditOpen} dataset={datasetToEdit ?? undefined} />
 			<DatasetFolderSheet
 				open={folderSheet !== null}
 				onOpenChange={(open) => !open && setFolderSheet(null)}
@@ -187,6 +191,10 @@ export default function DatasetsPage() {
 								toast({ title: t("evals.datasets.list.duplicated", { name: copy.dataset.name }) });
 							})
 						}
+						onEdit={(dataset) => {
+							setDatasetToEdit(dataset);
+							setEditOpen(true);
+						}}
 						onDelete={setDatasetToDelete}
 						onMove={(dataset, folderId) => void attempt(() => moveDataset({ id: dataset.id, folderId }).unwrap())}
 						onMoveFolder={(folder, parentId) => void attempt(() => moveFolder({ id: folder.id, parentId }).unwrap())}
