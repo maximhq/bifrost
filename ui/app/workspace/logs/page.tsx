@@ -8,7 +8,7 @@ import { MetricStrip } from "@/app/workspace/logs/views/metricStrip";
 import { LogsFilterSidebar } from "@/components/filters/logsFilterSidebar";
 import { useColumnConfig } from "@/components/table";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { LazyMount } from "@/components/ui/lazyMount";
+import { LazyMount, usePrefetchWhenIdle } from "@/components/ui/lazyMount";
 import { useCustomAppIcons } from "@/hooks/useCustomAppIcons";
 import {
 	getErrorMessage,
@@ -44,6 +44,7 @@ const SessionDetailsSheet = lazy(() => loadSessionDetailsSheet().then((mod) => (
 const chainChildrenPageLimit = 1000;
 
 export default function LogsPage() {
+	usePrefetchWhenIdle(loadLogDetailSheet, loadSessionDetailsSheet);
 	const { t } = useTranslation("observability");
 	const [error, setError] = useState<string | null>(null);
 	const [showEmptyState, setShowEmptyState] = useState(false);

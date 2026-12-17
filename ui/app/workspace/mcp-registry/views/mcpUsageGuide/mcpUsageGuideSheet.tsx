@@ -34,9 +34,11 @@ const AUTH_METHOD_ICONS: Record<AuthMethod, typeof KeyRound> = {
 interface MCPUsageGuideSheetContentProps {
 	open: boolean;
 	onOpenChange: (open: boolean) => void;
+	/** Called when the sheet closes, to move focus back to whatever opened it. */
+	onCloseAutoFocus?: (event: Event) => void;
 }
 
-export function MCPUsageGuideSheetContent({ open, onOpenChange }: MCPUsageGuideSheetContentProps) {
+export function MCPUsageGuideSheetContent({ open, onOpenChange, onCloseAutoFocus }: MCPUsageGuideSheetContentProps) {
 	const { t } = useTranslation("mcp");
 	// ── URL-persisted settings (survive refresh) ─────────────────────────
 	// All user-facing selections live in query params so the install wizard
@@ -203,7 +205,11 @@ export function MCPUsageGuideSheetContent({ open, onOpenChange }: MCPUsageGuideS
 	// ── Render ───────────────────────────────────────────────────────────
 	return (
 		<Sheet open={open} onOpenChange={onOpenChange}>
-			<SheetContent resizeKey="mcp-usage-guide" className="flex w-full flex-col overflow-y-auto p-0 pt-4 sm:max-w-2xl">
+			<SheetContent
+				resizeKey="mcp-usage-guide"
+				onCloseAutoFocus={onCloseAutoFocus}
+				className="flex w-full flex-col overflow-y-auto p-0 pt-4 sm:max-w-2xl"
+			>
 				<SheetHeader className="flex flex-col items-start px-0 py-4" headerClassName="mb-0 sticky px-4 md:px-8 -top-4 bg-card z-10">
 					<div className="flex items-center gap-2">
 						<div>

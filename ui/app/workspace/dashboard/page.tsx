@@ -1,4 +1,5 @@
 import { LogsFilterSidebar } from "@/components/filters/logsFilterSidebar";
+import { usePrefetchWhenIdle } from "@/components/ui/lazyMount";
 import { Button } from "@/components/ui/button";
 import { DateTimePickerWithRange } from "@/components/ui/datePickerWithRange";
 import { ScrollArea } from "@/components/ui/scrollArea";
@@ -26,6 +27,8 @@ import type { ModelRankingsTabViewHandle } from "./components/tabViews/modelRank
 import { type OverviewTabViewHandle, OverviewTabView } from "./components/tabViews/overviewTabView";
 import type { ProviderUsageTabViewHandle } from "./components/tabViews/providerUsageTabView";
 import { type DashboardData, type DashboardTab, type ExportTab, DASHBOARD_EXPORT_TABS } from "./utils/exportUtils";
+import { waitForAttachedRefs } from "./utils/waitForRefs";
+import { Skeleton } from "@/components/ui/skeleton";
 
 const loadProviderUsageTabView = () => import("./components/tabViews/providerUsageTabView");
 const loadModelRankingsTabView = () => import("./components/tabViews/modelRankingsTabView");
@@ -63,7 +66,21 @@ const nextFrames = () =>
 		});
 	});
 
+/** Shown while a tab's code loads, so a cold tab never renders as an empty panel. */
+function TabViewLoading() {
+	return (
+		<div className="space-y-4" aria-busy="true" data-testid="dashboard-tab-loading">
+			<Skeleton className="h-24 w-full" />
+			<div className="grid gap-4 md:grid-cols-2">
+				<Skeleton className="h-64 w-full" />
+				<Skeleton className="h-64 w-full" />
+			</div>
+		</div>
+	);
+}
+
 export default function DashboardPage() {
+	usePrefetchWhenIdle(loadProviderUsageTabView, loadModelRankingsTabView, loadDimensionRankingsTabView, loadMCPTabView);
 	const { t } = useTranslation("observability");
 	// MCP filter data
 	const { data: mcpFilterData } = useGetMCPAvailableFilterDataQuery();
@@ -362,11 +379,10 @@ export default function DashboardPage() {
 			"app-rankings": appRankingsRef,
 		};
 
-		const refs = scope === "all" ? allRefs : [refsByTab[scope]];
-		if (refs.some((r) => r.current === null)) {
-			await nextFrames();
-		}
-		await Promise.all(refs.map((r) => r.current?.loadData()));
+		const selected: Partial<Record<DashboardTab, RefObject<{ loadData: () => Promise<void> } | null>>> =
+			scope === "all" ? refsByTab : { [scope]: refsByTab[scope] };
+		await waitForAttachedRefs(selected);
+		await Promise.all(Object.values(selected).map((r) => r?.current?.loadData()));
 
 		// Let the loaded snapshots commit before the caller reads getData() or
 		// captures the DOM.
@@ -798,7 +814,7 @@ export default function DashboardPage() {
 						{/* Provider Usage Tab */}
 						<TabsContent value="provider-usage" {...(exportingAll && { forceMount: true })}>
 							<div id="dashboard-section-provider-usage">
-								<Suspense fallback={null}>
+								<Suspense fallback={<TabViewLoading />}>
 									<ProviderUsageTabView
 										ref={providerRef}
 										filters={filters}
@@ -829,7 +845,7 @@ export default function DashboardPage() {
 						{/* Model Rankings Tab */}
 						<TabsContent value="rankings" {...(exportingAll && { forceMount: true })}>
 							<div id="dashboard-section-rankings">
-								<Suspense fallback={null}>
+								<Suspense fallback={<TabViewLoading />}>
 									<ModelRankingsTabView
 										ref={modelRankingsRef}
 										filters={filters}
@@ -847,7 +863,7 @@ export default function DashboardPage() {
 						{/* MCP Tab */}
 						<TabsContent value="mcp" {...(exportingAll && { forceMount: true })}>
 							<div id="dashboard-section-mcp">
-								<Suspense fallback={null}>
+								<Suspense fallback={<TabViewLoading />}>
 									<MCPTabView
 										ref={mcpRef}
 										filters={mcpFilters}
@@ -866,7 +882,7 @@ export default function DashboardPage() {
 						{/* Team Rankings Tab */}
 						<TabsContent value="team-rankings" {...(exportingAll && { forceMount: true })}>
 							<div id="dashboard-section-team-rankings">
-								<Suspense fallback={null}>
+								<Suspense fallback={<TabViewLoading />}>
 									<DimensionRankingsTabView
 										ref={teamRankingsRef}
 										filters={filters}
@@ -884,7 +900,7 @@ export default function DashboardPage() {
 						{/* Customer Rankings Tab */}
 						<TabsContent value="customer-rankings" {...(exportingAll && { forceMount: true })}>
 							<div id="dashboard-section-customer-rankings">
-								<Suspense fallback={null}>
+								<Suspense fallback={<TabViewLoading />}>
 									<DimensionRankingsTabView
 										ref={customerRankingsRef}
 										filters={filters}
@@ -902,7 +918,7 @@ export default function DashboardPage() {
 						{/* Business Unit Rankings Tab */}
 						<TabsContent value="bu-rankings" {...(exportingAll && { forceMount: true })}>
 							<div id="dashboard-section-bu-rankings">
-								<Suspense fallback={null}>
+								<Suspense fallback={<TabViewLoading />}>
 									<DimensionRankingsTabView
 										ref={buRankingsRef}
 										filters={filters}
@@ -920,7 +936,7 @@ export default function DashboardPage() {
 						{/* Project Rankings Tab */}
 						<TabsContent value="project-rankings" {...(exportingAll && { forceMount: true })}>
 							<div id="dashboard-section-project-rankings">
-								<Suspense fallback={null}>
+								<Suspense fallback={<TabViewLoading />}>
 									<DimensionRankingsTabView
 										ref={projectRankingsRef}
 										filters={filters}
@@ -938,7 +954,7 @@ export default function DashboardPage() {
 						{/* User Rankings Tab */}
 						<TabsContent value="user-rankings" {...(exportingAll && { forceMount: true })}>
 							<div id="dashboard-section-user-rankings">
-								<Suspense fallback={null}>
+								<Suspense fallback={<TabViewLoading />}>
 									<DimensionRankingsTabView
 										ref={userRankingsRef}
 										filters={filters}
@@ -956,7 +972,7 @@ export default function DashboardPage() {
 						{/* Virtual Key Rankings Tab */}
 						<TabsContent value="virtual-key-rankings" {...(exportingAll && { forceMount: true })}>
 							<div id="dashboard-section-virtual-key-rankings">
-								<Suspense fallback={null}>
+								<Suspense fallback={<TabViewLoading />}>
 									<DimensionRankingsTabView
 										ref={virtualKeyRankingsRef}
 										filters={filters}
@@ -973,7 +989,7 @@ export default function DashboardPage() {
 						{/* App Rankings Tab */}
 						<TabsContent value="app-rankings" {...(isExportingTab("app-rankings") && { forceMount: true })}>
 							<div id="dashboard-section-app-rankings">
-								<Suspense fallback={null}>
+								<Suspense fallback={<TabViewLoading />}>
 									<DimensionRankingsTabView
 										ref={appRankingsRef}
 										filters={filters}

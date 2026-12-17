@@ -1,4 +1,5 @@
 import PageTitle from "@/components/pageTitle";
+import { usePrefetchWhenIdle } from "@/components/ui/lazyMount";
 import { DisabledReasonMenuItem } from "@/components/ui/disabledReason";
 import { BudgetDisplay } from "@/components/budgetDisplay";
 import { CustomerSelector } from "@/components/entitySelectors/customerSelector";
@@ -513,6 +514,7 @@ export default function VirtualKeysTable({
 	selectedVkId,
 	onSelectedVkChange,
 }: VirtualKeysTableProps) {
+	usePrefetchWhenIdle(loadVirtualKeyDetailSheet, loadVirtualKeySheet);
 	const { t } = useTranslation("models");
 	const { t: tc } = useTranslation("common");
 	// The metadata filter as the list endpoint takes it; one key/value pair in this UI.

@@ -95,7 +95,8 @@
 			"allTabs": "Alle Tabs",
 			"currentTab": "Aktueller Tab",
 			"poweredBy": "Bereitgestellt von",
-			"mcpUsage": "MCP-Nutzung"
+			"mcpUsage": "MCP-Nutzung",
+			"failed": "Export fehlgeschlagen. Bitte erneut versuchen."
 		},
 		"charts": {
 			"requestVolume": "Anfragevolumen",

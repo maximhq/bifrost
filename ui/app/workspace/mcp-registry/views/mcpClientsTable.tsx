@@ -1,4 +1,5 @@
 import PageTitle from "@/components/pageTitle";
+import { usePrefetchWhenIdle } from "@/components/ui/lazyMount";
 import { PIN_SHADOW_RIGHT } from "@/components/table/columnPinning";
 import {
 	AlertDialog,
@@ -400,6 +401,7 @@ export default function MCPClientsTable({
 	limit,
 	onOffsetChange,
 }: MCPClientsTableProps) {
+	usePrefetchWhenIdle(loadClientForm, loadMCPClientDetailsSheet, loadMCPClientSheet, loadMCPHeadersAuthorizer, loadOAuth2Authorizer);
 	const { t } = useTranslation("mcp");
 	const { t: tCommon } = useTranslation("common");
 	const [formOpen, setFormOpen] = useState(false);
