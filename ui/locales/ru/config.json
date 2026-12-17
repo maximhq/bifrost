@@ -2443,6 +2443,7 @@
 				"searchPlaceholder": "Поиск запусков",
 				"anyStatus": "Любой статус",
 				"compare": "Сравнить",
+				"compareDifferentDatasets": "Выберите запуски из одного набора данных для сравнения.",
 				"selected": "Выбрано: {{count}}",
 				"selectRun": "Выбрать {{name}}",
 				"actionsFor": "Действия для {{name}}",

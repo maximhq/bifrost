@@ -1,6 +1,6 @@
 import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { useTranslation } from "react-i18next";
-import { RUN_SERIES_COLORS, type RunTrendPoint, type RunTrendSeries } from "./runUtils";
+import { RUN_SERIES_COLORS, type RunTrendPoint, type RunTrendSlot } from "./runUtils";
 
 // The key of the "rows passed" line among a point's values.
 const ROWS = "rows";
@@ -38,14 +38,14 @@ function TrendTooltip({ active, payload, lines }: { active?: boolean; payload?: 
 
 // RunsTrend draws how pass rates moved across the runs on the page, oldest on the
 // left: one line for rows passed, and one for each of the most used evaluators.
-export function RunsTrend({ points, series }: { points: RunTrendPoint[]; series: RunTrendSeries[] }) {
+export function RunsTrend({ points, series }: { points: RunTrendPoint[]; series: RunTrendSlot[] }) {
 	const { t } = useTranslation("config");
 	const lines: Line[] = [
 		{ key: ROWS, name: t("evals.runs.list.columns.passed"), color: trendColor(0) },
 		...series.map((item, index) => ({ key: item.id, name: item.name, color: trendColor(index + 1) })),
 	];
 	const rowRates = points.map((point) => point.rows).filter((value): value is number => value !== null);
-	const averages = new Map<string, number>(series.map((item) => [item.id, item.average]));
+	const averages = new Map<string, number>(series.flatMap((item) => (item.average === undefined ? [] : [[item.id, item.average]])));
 	if (rowRates.length > 0) averages.set(ROWS, rowRates.reduce((sum, value) => sum + value, 0) / rowRates.length);
 	return (
 		<div className="flex shrink-0 flex-wrap items-stretch gap-4 rounded-sm border px-4 py-3" data-testid="runs-trend">

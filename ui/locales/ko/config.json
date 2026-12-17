@@ -2382,6 +2382,7 @@
 				"searchPlaceholder": "실행 검색",
 				"anyStatus": "모든 상태",
 				"compare": "비교",
+				"compareDifferentDatasets": "비교하려면 같은 데이터셋의 실행을 선택하세요.",
 				"selected": "선택됨: {{count}}",
 				"selectRun": "{{name}} 선택",
 				"actionsFor": "{{name}} 작업",

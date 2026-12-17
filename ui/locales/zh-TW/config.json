@@ -2382,6 +2382,7 @@
 				"searchPlaceholder": "搜尋執行",
 				"anyStatus": "任何狀態",
 				"compare": "比較",
+				"compareDifferentDatasets": "請選取同一資料集的執行進行比較。",
 				"selected": "已選取:{{count}}",
 				"selectRun": "選取 {{name}}",
 				"actionsFor": "{{name}} 的操作",

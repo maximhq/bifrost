@@ -2387,6 +2387,7 @@
 				"searchPlaceholder": "Search runs",
 				"anyStatus": "Any status",
 				"compare": "Compare",
+				"compareDifferentDatasets": "Select runs from the same dataset to compare.",
 				"selected": "Selected: {{count}}",
 				"selectRun": "Select {{name}}",
 				"actionsFor": "Actions for {{name}}",
