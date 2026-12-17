@@ -914,6 +914,16 @@
 		"itemCount_other": "{{count}} items"
 	},
 	"promptRepo": {
+		"webSearch": {
+			"label": "Web search",
+			"size": "Search context size",
+			"default": "Default",
+			"low": "Low",
+			"medium": "Medium",
+			"high": "High",
+			"sources": "Sources",
+			"unsupported": "This provider or model does not support web search through the gateway."
+		},
 		"reasoning": {
 			"title": "Reasoning",
 			"encrypted": "The provider returned encrypted reasoning without readable text.",

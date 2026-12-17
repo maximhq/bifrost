@@ -913,6 +913,16 @@
 		"itemCount_other": "{{count}} 项"
 	},
 	"promptRepo": {
+		"webSearch": {
+			"label": "网络搜索",
+			"size": "搜索上下文大小",
+			"default": "默认",
+			"low": "低",
+			"medium": "中",
+			"high": "高",
+			"sources": "来源",
+			"unsupported": "此提供商或模型不支持通过网关进行网络搜索。"
+		},
 		"reasoning": {
 			"title": "推理",
 			"encrypted": "提供商返回了加密的推理内容，没有可读文本。",

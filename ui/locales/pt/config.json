@@ -914,6 +914,16 @@
 		"itemCount_other": "{{count}} itens"
 	},
 	"promptRepo": {
+		"webSearch": {
+			"label": "Pesquisa na web",
+			"size": "Tamanho do contexto de pesquisa",
+			"default": "Padrão",
+			"low": "Baixo",
+			"medium": "Médio",
+			"high": "Alto",
+			"sources": "Fontes",
+			"unsupported": "Este provedor ou modelo não oferece suporte à pesquisa na web pelo gateway."
+		},
 		"reasoning": {
 			"title": "Raciocínio",
 			"encrypted": "O provedor retornou um raciocínio criptografado sem texto legível.",

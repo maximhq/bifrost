@@ -1,5 +1,5 @@
 import * as React from "react";
-import { Streamdown, type StreamdownProps, type CodeHighlighterPlugin } from "streamdown";
+import { defaultRehypePlugins, Streamdown, type StreamdownProps, type CodeHighlighterPlugin } from "streamdown";
 import { code as bifrostCode } from "@/lib/markdown/codePlugin";
 import "streamdown/styles.css";
 
@@ -23,6 +23,7 @@ interface MarkdownProps {
 	/** Shiki themes for code highlighting [light, dark] */
 	shikiTheme?: StreamdownProps["shikiTheme"];
 	/** Custom component overrides */
+	rehypePlugin?: NonNullable<StreamdownProps["rehypePlugins"]>[number];
 	components?: StreamdownProps["components"];
 }
 
@@ -34,6 +35,7 @@ function Markdown({
 	caret,
 	controls = true,
 	shikiTheme = ["github-light", "github-dark"],
+	rehypePlugin,
 	components,
 }: MarkdownProps) {
 	return (
@@ -46,6 +48,7 @@ function Markdown({
 				controls={controls}
 				shikiTheme={shikiTheme}
 				plugins={{ code }}
+				rehypePlugins={rehypePlugin ? [...Object.values(defaultRehypePlugins), rehypePlugin] : undefined}
 				components={components}
 			>
 				{content}

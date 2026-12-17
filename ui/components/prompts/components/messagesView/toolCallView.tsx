@@ -10,6 +10,7 @@ import { useTranslation } from "react-i18next";
 import { MCPAuthRequiredError } from "../../utils/executor";
 import { getReasoningParts } from "../../utils/reasoning";
 import { ReasoningView } from "./reasoningView";
+import { ToolSearchAnswer, WebSearchCalls } from "./webSearchView";
 import IncompleteNotice from "./incompleteNotice";
 import MessageRoleSwitcher from "./messageRoleSwitcher";
 
@@ -279,6 +280,8 @@ export default function ToolCallMessageView({
 			</div>
 
 			<ReasoningView {...getReasoningParts(message.responses?.items)} />
+			<WebSearchCalls responses={message.responses} />
+			<ToolSearchAnswer responses={message.responses} content={message.content} />
 			<IncompleteNotice reason={message.incompleteReason} />
 			<div className="space-y-2.5">
 				{toolCalls.map((tc, i) => {

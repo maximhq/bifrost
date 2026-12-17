@@ -22,6 +22,7 @@ import { useTranslation } from "react-i18next";
 import { ApiKeySelectorView } from "../components/apiKeySelectorView";
 import { OutputFormat } from "../components/outputFormat";
 import { ReasoningControls } from "../components/reasoningControls";
+import { WebSearchSettings } from "../components/webSearchSettings";
 import { VariablesTableView } from "../components/variablesTableView";
 import { usePromptContext } from "../context";
 
@@ -293,11 +294,12 @@ export function SettingsPanel() {
 										<div className="flex flex-col gap-4">
 											<OutputFormat />
 											<ReasoningControls />
+											<WebSearchSettings />
 											<ModelParameters
 												model={model}
 												config={modelParams}
 												onChange={handleModelParamsChange}
-												hideFields={["promptTools", "response_format", "reasoning_effort"]}
+												hideFields={["promptTools", "response_format", "reasoning_effort", "web_search", "web_search_options"]}
 											/>
 										</div>
 									</>

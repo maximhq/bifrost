@@ -914,6 +914,16 @@
 		"itemCount_other": "{{count}} éléments"
 	},
 	"promptRepo": {
+		"webSearch": {
+			"label": "Recherche web",
+			"size": "Taille du contexte de recherche",
+			"default": "Par défaut",
+			"low": "Faible",
+			"medium": "Moyenne",
+			"high": "Élevée",
+			"sources": "Sources",
+			"unsupported": "Ce fournisseur ou modèle ne prend pas en charge la recherche web via la passerelle."
+		},
 		"reasoning": {
 			"title": "Raisonnement",
 			"encrypted": "Le fournisseur a renvoyé un raisonnement chiffré sans texte lisible.",

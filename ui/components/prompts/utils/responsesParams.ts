@@ -32,8 +32,16 @@ export function toResponsesParams(params: ModelParams): Record<string, unknown> 
 	}
 	if (reasoning_effort != null) body.reasoning = { ...body.reasoning, effort: reasoning_effort };
 	if (logprobs === true) body.include = [...new Set([...(body.include ?? []), "message.output_text.logprobs"])];
-	if (web_search === true && !body.tools?.some((tool: { type: string }) => tool.type === "web_search")) {
-		body.tools = [...(body.tools ?? []), { type: "web_search" }];
+	if (web_search === true) {
+		const size = body.web_search_options?.search_context_size;
+		delete body.web_search_options;
+		const options = ["low", "medium", "high"].includes(size) ? { search_context_size: size } : {};
+		const tools = [...(body.tools ?? [])];
+		const index = tools.findIndex((tool) => tool.type === "web_search");
+		if (index < 0) tools.push({ type: "web_search", ...options });
+		else tools[index] = { ...tools[index], ...options };
+		body.tools = tools;
+		body.include = [...new Set([...(body.include ?? []), "web_search_call.action.sources"])];
 	}
 	return body;
 }
