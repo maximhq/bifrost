@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/bytedance/sonic"
 	"github.com/mattn/go-sqlite3"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -3006,6 +3008,151 @@ func TestWriteQueueEntryChargeIsTwicePayloadPlusOverhead(t *testing.T) {
 	}
 }
 
+// retainedHeap returns the live heap after two collections.
+func retainedHeap() uint64 {
+	runtime.GC()
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return m.HeapAlloc
+}
+
+// TestWriteQueueEntryChargeCoversRetainedHeap builds rows of many small values,
+// whose struct headers, pointers and slice backing arrays outweigh their text,
+// and checks that the heap they retain while queued stays within 1.5 times
+// their charge.
+func TestWriteQueueEntryChargeCoversRetainedHeap(t *testing.T) {
+	shapes := []struct {
+		name string
+		rows int
+		make func(i int) *logstore.Log
+	}{
+		{"row without payload", 2000, func(i int) *logstore.Log { return makeTestLog(fmt.Sprint(i)) }},
+		{"200 chat messages of 20 bytes", 200, func(i int) *logstore.Log {
+			l := makeTestLog(fmt.Sprint(i))
+			for j := 0; j < 200; j++ {
+				s := fmt.Sprintf("message %012d", i*1000+j)
+				l.InputHistoryParsed = append(l.InputHistoryParsed, schemas.ChatMessage{Role: "user", Content: &schemas.ChatMessageContent{ContentStr: &s}})
+			}
+			return l
+		}},
+		{"200 responses function calls", 200, func(i int) *logstore.Log {
+			l := makeTestLog(fmt.Sprint(i))
+			for j := 0; j < 200; j++ {
+				s, n, a := fmt.Sprintf("call_%012d", i*1000+j), "f", "{}"
+				typ := schemas.ResponsesMessageType("function_call")
+				l.ResponsesInputHistoryParsed = append(l.ResponsesInputHistoryParsed, schemas.ResponsesMessage{Type: &typ, ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: &s, Name: &n, Arguments: &a}})
+			}
+			return l
+		}},
+		{"10000 empty responses items", 20, func(i int) *logstore.Log {
+			l := makeTestLog(fmt.Sprint(i))
+			l.ResponsesInputHistoryParsed = make([]schemas.ResponsesMessage, 10000)
+			return l
+		}},
+		{"empty slice with large capacity", 20, func(i int) *logstore.Log {
+			l := makeTestLog(fmt.Sprint(i))
+			l.InputHistoryParsed = make([]schemas.ChatMessage, 0, 10000)
+			return l
+		}},
+		{"20 chat messages of 4 KiB", 100, func(i int) *logstore.Log {
+			l := makeTestLog(fmt.Sprint(i))
+			for j := 0; j < 20; j++ {
+				s := fmt.Sprint(i, j) + bigText(4<<10)
+				l.InputHistoryParsed = append(l.InputHistoryParsed, schemas.ChatMessage{Role: "user", Content: &schemas.ChatMessageContent{ContentStr: &s}})
+			}
+			return l
+		}},
+		{"map parameters", 200, func(i int) *logstore.Log {
+			l := makeTestLog(fmt.Sprint(i))
+			m := make(map[string]any, 200)
+			for j := 0; j < 200; j++ {
+				m[fmt.Sprintf("k%d-%d", i, j)] = float64(j)
+			}
+			l.ParamsParsed = m
+			return l
+		}},
+		{"decoded metadata of 50000 small objects", 4, func(i int) *logstore.Log {
+			return rowWithDecodedParams(t, i, `{"metadata":{"type":"x","v":`+jsonList(`{"a":1}`, 50000)+`}}`)
+		}},
+		{"decoded metadata of 100000 empty objects", 4, func(i int) *logstore.Log {
+			return rowWithDecodedParams(t, i, `{"metadata":{"type":"x","v":`+jsonList(`{}`, 100000)+`}}`)
+		}},
+		{"decoded metadata of 1000 small objects", 40, func(i int) *logstore.Log {
+			return rowWithDecodedParams(t, i, `{"metadata":{"v":`+jsonList(`{"a":1}`, 1000)+`}}`)
+		}},
+		{"decoded 60 tools of 6 properties", 40, func(i int) *logstore.Log {
+			return rowWithDecodedParams(t, i, `{"tools":`+jsonTools(60, 6)+`}`)
+		}},
+		{"128 KiB extra parameter past the first budget", 40, func(i int) *logstore.Log {
+			l := rowWithDecodedParams(t, i, `{"metadata":{"v":`+jsonList(`"m"`, 5000)+`}}`)
+			l.ParamsParsed.(*schemas.ChatParameters).ExtraParams = map[string]any{"provider_option": fmt.Sprint(i) + bigText(128<<10)}
+			return l
+		}},
+		{"compact container of 10000 numbers", 40, func(i int) *logstore.Log {
+			l := makeTestLog(fmt.Sprint(i))
+			values := make([]any, 10000)
+			for j := range values {
+				values[j] = float64(i*100000 + j + 1000)
+			}
+			l.MetadataParsed = map[string]any{"v": values}
+			return l
+		}},
+	}
+	for _, shape := range shapes {
+		t.Run(shape.name, func(t *testing.T) {
+			before := retainedHeap()
+			rows := make([]*writeQueueEntry, shape.rows)
+			for i := range rows {
+				rows[i] = &writeQueueEntry{log: shape.make(i)}
+			}
+			heap := int64(retainedHeap()) - int64(before)
+			charge := 0
+			for _, e := range rows {
+				charge += chargeOf(e)
+			}
+			runtime.KeepAlive(rows)
+			t.Logf("heap/row=%d charge/row=%d heap/charge=%.2f", heap/int64(shape.rows), charge/shape.rows, float64(heap)/float64(charge))
+			if float64(heap) > 1.5*float64(charge) {
+				t.Fatalf("rows retain %d bytes of heap, charged %d: more than 1.5 times the charge", heap, charge)
+			}
+		})
+	}
+}
+
+// jsonList returns a JSON array of n copies of item.
+func jsonList(item string, n int) string {
+	return "[" + strings.TrimSuffix(strings.Repeat(item+",", n), ",") + "]"
+}
+
+// jsonTools returns a JSON array of n function tools of props string
+// properties each, as a client sends them.
+func jsonTools(n, props int) string {
+	ps := make([]string, props)
+	for i := range ps {
+		ps[i] = fmt.Sprintf(`"param_%d":{"type":"string","description":"The value number %d of this tool call, as text"}`, i, i)
+	}
+	ts := make([]string, n)
+	for i := range ts {
+		ts[i] = fmt.Sprintf(`{"type":"function","function":{"name":"tool_%d","description":"Runs the tool number %d and returns what it found as text.","parameters":{"type":"object","properties":{%s},"required":["param_0"]}}}`, i, i, strings.Join(ps, ","))
+	}
+	return "[" + strings.Join(ts, ",") + "]"
+}
+
+// rowWithDecodedParams returns a row whose ParamsParsed is body decoded into
+// chat parameters with the decoder the HTTP handlers use, so its maps and
+// boxed values have the layout a request gives them.
+func rowWithDecodedParams(t *testing.T, i int, body string) *logstore.Log {
+	t.Helper()
+	params := &schemas.ChatParameters{}
+	if err := sonic.Unmarshal([]byte(body), params); err != nil {
+		t.Fatalf("decode parameters: %v", err)
+	}
+	l := makeTestLog(fmt.Sprint(i))
+	l.ParamsParsed = params
+	return l
+}
+
 // fillPayload sets every string reachable from v (exported fields, slices of
 // length one, maps with one key, allocated pointers, interfaces holding a map)
 // to a fresh string of size bytes, up to depth levels, and returns the bytes it
@@ -3114,8 +3261,9 @@ func TestWriteQueueEntryChargeCoversEveryPayloadField(t *testing.T) {
 }
 
 // BenchmarkWriteQueueEntryCharge measures the charge walk per entry kind and
-// payload shape. The typed shapes must report 0 allocs/op; the dynamic shape
-// takes the marshal fallback and may allocate. Not gated.
+// payload shape. Every shape must report 0 allocs/op: a dynamic value of
+// 1,000 properties, and one just under the walk's ceiling of
+// chargeDynamicNodes nodes, the most the walk visits in one value. Not gated.
 func BenchmarkWriteQueueEntryCharge(b *testing.B) {
 	text := bigText(16 << 10)
 	llm := makeTestLog("bench-llm")
@@ -3131,10 +3279,20 @@ func BenchmarkWriteQueueEntryCharge(b *testing.B) {
 	}
 	var rf any = map[string]any{"schema": map[string]any{"properties": properties}}
 	dynamic.ParamsParsed = &schemas.ChatParameters{ResponseFormat: &rf}
+	ceiling := makeTestLog("bench-ceiling")
+	values := make([]any, (chargeDynamicNodes-8)/2) // two nodes each: the interface and its string
+	for i := range values {
+		values[i] = "v"
+	}
+	ceiling.MetadataParsed = map[string]any{"v": values}
+	if _, sizable := chargeWriteQueueEntry(&writeQueueEntry{log: ceiling}); !sizable {
+		b.Fatal("the value at the ceiling must be sizable")
+	}
 	for name, entry := range map[string]*writeQueueEntry{
-		"typed LLM":                {log: llm},
-		"typed MCP":                {mcpLog: mcp},
-		"dynamic marshal fallback": {log: dynamic},
+		"typed LLM":          {log: llm},
+		"typed MCP":          {mcpLog: mcp},
+		"dynamic 1000 props": {log: dynamic},
+		"dynamic at ceiling": {log: ceiling},
 	} {
 		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
@@ -3552,10 +3710,85 @@ func TestWriteQueueEntryChargeCyclicValueIsUnsizable(t *testing.T) {
 	if elapsed := time.Since(started); elapsed > time.Second {
 		t.Fatalf("sizing a cyclic value took %s; the walk budget must bound it", elapsed)
 	}
+	// A chain nested past the stack guard is unsizable too, as quickly.
+	var deep any = "leaf"
+	for i := 0; i < 2*chargeDepthGuard; i++ {
+		deep = map[string]any{"c": deep}
+	}
+	row.ParamsParsed = deep
+	started = time.Now()
+	if _, sizable := chargeWriteQueueEntry(&writeQueueEntry{log: row}); sizable {
+		t.Fatal("a value nested past the stack guard must be reported unsizable")
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("stopping at the stack guard took %s", elapsed)
+	}
 }
 
-// TestWriteQueueEntryChargeLargeDynamicValuesAreSizable: values over the walk
-// budget are sized by the marshal fallback, so they are sizable and admitted.
+// TestWriteQueueEntryChargeChannelsAndFunctionsAreUnsizable: a channel, a
+// function, complex numbers or a map key JSON cannot encode inside a dynamic
+// value cannot be serialized, so the row is not sizable, whether it sits in an
+// MCP result or in LLM parameters. Maps keyed by integers stay sizable.
+func TestWriteQueueEntryChargeChannelsAndFunctionsAreUnsizable(t *testing.T) {
+	type pair struct{ a, b int }
+	for name, result := range map[string]any{
+		"channel":        map[string]any{"c": make(chan int, 1024)},
+		"complex slice":  map[string]any{"c": []complex128{1, 2}},
+		"complex value":  []any{complex(1, 2)},
+		"struct map key": map[string]any{"m": map[pair]string{{1, 2}: "x"}},
+		"float map key":  map[float64]string{1.5: "x"},
+	} {
+		mcp := &logstore.MCPToolLog{ID: "charge-chan", ResultParsed: result}
+		if _, sizable := chargeWriteQueueEntry(&writeQueueEntry{mcpLog: mcp}); sizable {
+			t.Errorf("an MCP result holding a %s must be reported unsizable", name)
+		}
+	}
+	mcp := &logstore.MCPToolLog{ID: "charge-int-keys", ResultParsed: map[int]string{1: "x"}}
+	if _, sizable := chargeWriteQueueEntry(&writeQueueEntry{mcpLog: mcp}); !sizable {
+		t.Error("an MCP result keyed by integers must be sizable")
+	}
+	row := makeTestLog("charge-func")
+	row.ParamsParsed = map[string]any{"f": func() {}}
+	if _, sizable := chargeWriteQueueEntry(&writeQueueEntry{log: row}); sizable {
+		t.Fatal("LLM parameters holding a function must be reported unsizable")
+	}
+}
+
+// TestWriteQueueEntryChargeNodeBudgetStopsTheWalk: once a dynamic value runs
+// out of nodes the walk stops, whatever container it is in, instead of
+// visiting every remaining element. Map entries with a nil value spend a node
+// too. The budget is set small here; the ceiling itself is
+// TestWriteQueueEntryChargeStopsAtTheCeiling's.
+func TestWriteQueueEntryChargeNodeBudgetStopsTheWalk(t *testing.T) {
+	const wide, budget = 10_000, 4096
+	strs := make(map[string]string, wide)
+	lists := make(map[string][]string, wide)
+	anys := make(map[string]any, wide)
+	nils := make(map[string]any, wide)
+	inner := make([]string, wide)
+	seq := make([]any, wide)
+	for i := 0; i < wide; i++ {
+		k := fmt.Sprint(i)
+		strs[k], lists[k], anys[k], nils[k], inner[i], seq[i] = k, []string{k}, k, nil, k, k
+	}
+	for name, value := range map[string]any{
+		"string map": strs, "string list map": lists, "any map": anys, "nil valued map": nils,
+		"inner string slice": map[string][]string{"k": inner}, "sequence": seq,
+	} {
+		w := chargeWalk{sizable: true, inDynamic: true, nodes: budget}
+		w.anyValue(reflect.ValueOf(value), 0)
+		if !w.exhausted {
+			t.Errorf("%s: a value of %d elements must exhaust the budget of %d nodes", name, wide, budget)
+		}
+		if w.nodes < -1 {
+			t.Errorf("%s: the walk went on for %d nodes past the budget", name, -w.nodes)
+		}
+	}
+}
+
+// TestWriteQueueEntryChargeLargeDynamicValuesAreSizable: a value of a few
+// thousand nodes (a response_format schema of 1,000 properties) is walked to
+// the end, so it is sizable and admitted.
 func TestWriteQueueEntryChargeLargeDynamicValuesAreSizable(t *testing.T) {
 	properties := make(map[string]any, 1000)
 	for i := 0; i < 1000; i++ {
@@ -3565,6 +3798,66 @@ func TestWriteQueueEntryChargeLargeDynamicValuesAreSizable(t *testing.T) {
 	row := makeTestLog("charge-dynamic-sizable")
 	row.ParamsParsed = &schemas.ChatParameters{ResponseFormat: &rf}
 	if _, sizable := chargeWriteQueueEntry(&writeQueueEntry{log: row}); !sizable {
-		t.Fatal("a value over the walk budget must be sized by the marshal fallback")
+		t.Fatal("a value of a few thousand nodes must be sized by the walk")
+	}
+}
+
+// nestedToolSchema returns a JSON schema of levels nested object properties,
+// each property wrapped in an anyOf with null when withAnyOf is set, as agent
+// tool definitions commonly are.
+func nestedToolSchema(levels int, withAnyOf bool) string {
+	s := `{"type":"string"}`
+	for i := 0; i < levels; i++ {
+		if withAnyOf {
+			s = `{"type":"object","properties":{"c":{"anyOf":[` + s + `,{"type":"null"}]}}}`
+		} else {
+			s = `{"type":"object","properties":{"c":` + s + `}}`
+		}
+	}
+	return s
+}
+
+// TestWriteQueueEntryChargeSizesNestedToolSchemas: tool schemas nested as
+// deep as real tool definitions go (ten object levels, with and without
+// anyOf), decoded into chat and Responses parameters, are sized. The depth
+// limit is only a stack guard; a cycle is ended by the node ceiling.
+func TestWriteQueueEntryChargeSizesNestedToolSchemas(t *testing.T) {
+	for _, withAnyOf := range []bool{false, true} {
+		schema := nestedToolSchema(10, withAnyOf)
+		var chat schemas.ChatParameters
+		if err := sonic.Unmarshal([]byte(`{"temperature":0.2,"tools":[{"type":"function","function":{"name":"f","parameters":`+schema+`}}]}`), &chat); err != nil {
+			t.Fatal(err)
+		}
+		var responses schemas.ResponsesParameters
+		if err := sonic.Unmarshal([]byte(`{"temperature":0.2,"tools":[{"type":"function","name":"f","parameters":`+schema+`}]}`), &responses); err != nil {
+			t.Fatal(err)
+		}
+		for name, params := range map[string]any{"chat": &chat, "responses": &responses} {
+			row := makeTestLog("charge-nested-schema")
+			row.ParamsParsed = params
+			if _, sizable := chargeWriteQueueEntry(&writeQueueEntry{log: row}); !sizable {
+				t.Errorf("%s parameters with a tool schema of 10 nested levels (anyOf %v) must be sizable", name, withAnyOf)
+			}
+		}
+	}
+}
+
+// TestWriteQueueEntryChargeStopsAtTheCeiling: a dynamic value of more
+// nodes than chargeDynamicNodes is not sized or encoded: the walk stops at the
+// ceiling and the entry is unsizable.
+func TestWriteQueueEntryChargeStopsAtTheCeiling(t *testing.T) {
+	values := make([]any, chargeDynamicNodes)
+	for i := range values {
+		values[i] = "v"
+	}
+	row := makeTestLog("charge-ceiling")
+	row.InputHistory = bigText(64 << 10)
+	row.MetadataParsed = map[string]any{"v": values}
+	started := time.Now()
+	if _, sizable := chargeWriteQueueEntry(&writeQueueEntry{log: row}); sizable {
+		t.Fatalf("a value of more than %d nodes must be unsizable", chargeDynamicNodes)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("stopping at the ceiling took %s", elapsed)
 	}
 }
