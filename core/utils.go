@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unsafe"
 
 	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/network"
@@ -1135,17 +1134,16 @@ func reusableCommentaryText(buf []byte) []byte {
 	return buf[:0]
 }
 
-// takeCommentaryText returns a hold's text buffer as a chunk's text. A buffer
-// within the pooling cap stays with the hold for the next stream, so its bytes
-// are copied. A larger one would be dropped on release anyway, so the chunk
-// takes it over without a copy and the hold lets go of it. Every caller releases
-// the hold right after writing the chunk, so nothing appends to it afterwards.
+// takeCommentaryText returns a hold's text buffer as a chunk's text. The bytes
+// are always copied into a new string, so the chunk never aliases a buffer the
+// hold may reuse. A buffer within the pooling cap stays with the hold for the
+// next stream; a larger one would be dropped on release anyway, so the hold
+// lets go of it here. The copy of a larger buffer is rare.
 func takeCommentaryText(buf *[]byte) string {
-	if cap(*buf) <= maxPooledCommentaryTextBytes {
-		return string(*buf)
+	text := string(*buf)
+	if cap(*buf) > maxPooledCommentaryTextBytes {
+		*buf = nil
 	}
-	text := unsafe.String(unsafe.SliceData(*buf), len(*buf))
-	*buf = nil
 	return text
 }
 

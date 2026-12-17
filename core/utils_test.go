@@ -2180,7 +2180,7 @@ func TestCommentaryHoldPoolReuse(t *testing.T) {
 	}
 
 	t.Run("settled chunks keep their text and logprobs", func(t *testing.T) {
-		// A text past the pooling cap is handed to the chunk instead of copied.
+		// A text past the pooling cap is copied too, and its buffer is dropped instead of pooled.
 		long := strings.Repeat("long commentary ", maxPooledCommentaryTextBytes/8)
 		for _, a := range []string{"Hello there", long} {
 			first := map[string][]*schemas.BifrostChatResponse{}
