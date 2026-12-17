@@ -390332,6 +390332,595 @@
           ]
         }
       ]
+    },
+    {
+      "name": "472. Chat completions and Responses report the matched stop sequence (stop-sequence-metadata)",
+      "description": "Pins issue #11088: when a model stops on a requested stop sequence, /v1/chat/completions reports the matched string on the choice as stop_sequence (non-streaming and on the terminal streamed chunk), /v1/responses keeps stop_sequence on the response and on response.completed, and the Bedrock InvokeModel drop-in route reports stop_reason stop_sequence with the matched string.\n\nBefore the change, chat choices had no stop_sequence field (only an undocumented \"stop\" key on non-streaming Anthropic chat), and /bedrock/model/{modelId}/invoke and invoke-with-response-stream answered a stop hit with stop_reason end_turn and a null stop_sequence. The deprecated \"stop\" key is asserted to mirror stop_sequence for one release. Chat rows also check that stop_reason stays absent: on chat completions it only carries vLLM's matched stop string or token id, never a provider's reason.\n\nThe /v1/responses rows pin the native route, which serializes the response as-is and already carried stop_sequence before the change. The OpenAI drop-in /openai/v1/responses shapes the response through WithDefaults, which leaves Anthropic's stop_sequence and stop_details out, so it has no row here.\n\nThe invoke rows name a provider-prefixed Claude model (anthropic/claude-haiku-4-5), so Anthropic's response, which always names the matched sequence, reaches the InvokeModel egress. A Bedrock-served Claude model without thinking is answered through Converse, which returns no matched string unless the request asks for it, so it has no invoke row.\n\nBedrock Converse only returns the matched string when the request asks for additionalModelResponseFieldPaths [\"/stop_sequence\"], so the Bedrock chat and Responses rows send it as a top-level extra param. Bedrock ConverseStream ignores that path and never returns the matched string (verified against AWS directly), so those routes have no Bedrock streaming rows. The OpenAI row first checks that the stop sequence fired, then pins that Bifrost does not invent a stop_sequence the upstream never reported. Refusal stop_details has no live row because a refusal cannot be triggered reliably; Go unit tests cover it.",
+      "item": [
+        {
+          "name": "472.1 anthropic/claude-haiku-4-5 /v1/chat/completions non-streaming stop hit reports choices[0].stop_sequence",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('anthropic claude: non-streaming choice reports stop_sequence 5 and the deprecated stop mirror', function () {",
+                  "  var raw = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw.slice(0, 400)).to.equal(200);",
+                  "  var j; try { j = pm.response.json(); } catch (e) { pm.expect.fail('response was not JSON: ' + raw.slice(0, 300)); return; }",
+                  "  var c = (j.choices || [])[0] || {};",
+                  "  var text = (c.message && typeof c.message.content === 'string') ? c.message.content : '';",
+                  "  // Model-dependent precondition, reported apart from the conversion: the prompt pins the output to '1 2 3 4 5 ...' at temperature 0, so the upstream stops right after '4'.",
+                  "  pm.expect(text, 'precondition (model output, not the conversion): expected the text to end on the digit 4, got ' + JSON.stringify(text)).to.match(/(^|\\D)4\\D*$/);",
+                  "  pm.expect(c.finish_reason, 'finish_reason: ' + raw.slice(0, 400)).to.equal('stop');",
+                  "  pm.expect(c.stop_sequence, 'the choice must carry the matched stop_sequence: ' + raw.slice(0, 400)).to.equal('5');",
+                  "  pm.expect(c, 'stop_reason is reserved for the vLLM matched string, so a Claude reason must not fill it: ' + raw.slice(0, 400)).to.not.have.property('stop_reason');",
+                  "  pm.expect(c.stop, 'the deprecated stop key must mirror stop_sequence for one release: ' + raw.slice(0, 400)).to.equal('5');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-haiku-4-5\",\"max_tokens\":30,\"temperature\":0,\"stop\":[\"5\"],\"messages\":[{\"role\":\"system\",\"content\":\"Reply with exactly the requested characters and nothing else.\"},{\"role\":\"user\",\"content\":\"Output exactly this line and nothing else: 1 2 3 4 5 6 7 8 9 10\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "472.2 anthropic/claude-haiku-4-5 /v1/chat/completions streaming stop hit terminal chunk reports stop_sequence",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('anthropic claude: streaming terminal chunk reports stop_sequence 5', function () {",
+                  "  var raw = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw.slice(0, 400)).to.equal(200);",
+                  "  var frames = [];",
+                  "  raw.split('\\n').forEach(function (line) {",
+                  "    var t = line.trim();",
+                  "    if (t.indexOf('data:') !== 0) { return; }",
+                  "    var p = t.slice(5).trim();",
+                  "    if (p === '[DONE]') { return; }",
+                  "    try { frames.push(JSON.parse(p)); } catch (e) { /* non-JSON keepalive */ }",
+                  "  });",
+                  "  pm.expect(frames.length, 'expected SSE data frames: ' + raw.slice(0, 300)).to.be.above(0);",
+                  "  var text = '';",
+                  "  var terminal = null;",
+                  "  frames.forEach(function (f) {",
+                  "    var c = (f.choices || [])[0];",
+                  "    if (!c) { return; }",
+                  "    if (c.delta && typeof c.delta.content === 'string') { text += c.delta.content; }",
+                  "    if (c.finish_reason) { terminal = c; }",
+                  "  });",
+                  "  // Model-dependent precondition, reported apart from the conversion: the prompt pins the output to '1 2 3 4 5 ...' at temperature 0, so the upstream stops right after '4'.",
+                  "  pm.expect(text, 'precondition (model output, not the conversion): expected the streamed text to end on the digit 4, got ' + JSON.stringify(text)).to.match(/(^|\\D)4\\D*$/);",
+                  "  pm.expect(terminal, 'stream must emit a chunk with finish_reason: ' + raw.slice(-600)).to.not.equal(null);",
+                  "  pm.expect(terminal.finish_reason, 'finish_reason: ' + JSON.stringify(terminal)).to.equal('stop');",
+                  "  pm.expect(terminal.stop_sequence, 'the terminal chunk must carry the matched stop_sequence: ' + JSON.stringify(terminal)).to.equal('5');",
+                  "  pm.expect(terminal, 'stop_reason is reserved for the vLLM matched string, so a Claude reason must not fill it: ' + JSON.stringify(terminal)).to.not.have.property('stop_reason');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-haiku-4-5\",\"max_tokens\":30,\"temperature\":0,\"stream\":true,\"stop\":[\"5\"],\"messages\":[{\"role\":\"system\",\"content\":\"Reply with exactly the requested characters and nothing else.\"},{\"role\":\"user\",\"content\":\"Output exactly this line and nothing else: 1 2 3 4 5 6 7 8 9 10\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "472.3 vertex/claude-sonnet-4-6 /v1/chat/completions non-streaming stop hit reports choices[0].stop_sequence",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex claude: non-streaming choice reports stop_sequence 5 and the deprecated stop mirror', function () {",
+                  "  var raw = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw.slice(0, 400)).to.equal(200);",
+                  "  var j; try { j = pm.response.json(); } catch (e) { pm.expect.fail('response was not JSON: ' + raw.slice(0, 300)); return; }",
+                  "  var c = (j.choices || [])[0] || {};",
+                  "  var text = (c.message && typeof c.message.content === 'string') ? c.message.content : '';",
+                  "  // Model-dependent precondition, reported apart from the conversion: the prompt pins the output to '1 2 3 4 5 ...' at temperature 0, so the upstream stops right after '4'.",
+                  "  pm.expect(text, 'precondition (model output, not the conversion): expected the text to end on the digit 4, got ' + JSON.stringify(text)).to.match(/(^|\\D)4\\D*$/);",
+                  "  pm.expect(c.finish_reason, 'finish_reason: ' + raw.slice(0, 400)).to.equal('stop');",
+                  "  pm.expect(c.stop_sequence, 'the choice must carry the matched stop_sequence: ' + raw.slice(0, 400)).to.equal('5');",
+                  "  pm.expect(c, 'stop_reason is reserved for the vLLM matched string, so a Claude reason must not fill it: ' + raw.slice(0, 400)).to.not.have.property('stop_reason');",
+                  "  pm.expect(c.stop, 'the deprecated stop key must mirror stop_sequence for one release: ' + raw.slice(0, 400)).to.equal('5');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/claude-sonnet-4-6\",\"max_tokens\":30,\"temperature\":0,\"stop\":[\"5\"],\"messages\":[{\"role\":\"system\",\"content\":\"Reply with exactly the requested characters and nothing else.\"},{\"role\":\"user\",\"content\":\"Output exactly this line and nothing else: 1 2 3 4 5 6 7 8 9 10\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "472.4 vertex/claude-sonnet-4-6 /v1/chat/completions streaming stop hit terminal chunk reports stop_sequence",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex claude: streaming terminal chunk reports stop_sequence 5', function () {",
+                  "  var raw = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw.slice(0, 400)).to.equal(200);",
+                  "  var frames = [];",
+                  "  raw.split('\\n').forEach(function (line) {",
+                  "    var t = line.trim();",
+                  "    if (t.indexOf('data:') !== 0) { return; }",
+                  "    var p = t.slice(5).trim();",
+                  "    if (p === '[DONE]') { return; }",
+                  "    try { frames.push(JSON.parse(p)); } catch (e) { /* non-JSON keepalive */ }",
+                  "  });",
+                  "  pm.expect(frames.length, 'expected SSE data frames: ' + raw.slice(0, 300)).to.be.above(0);",
+                  "  var text = '';",
+                  "  var terminal = null;",
+                  "  frames.forEach(function (f) {",
+                  "    var c = (f.choices || [])[0];",
+                  "    if (!c) { return; }",
+                  "    if (c.delta && typeof c.delta.content === 'string') { text += c.delta.content; }",
+                  "    if (c.finish_reason) { terminal = c; }",
+                  "  });",
+                  "  // Model-dependent precondition, reported apart from the conversion: the prompt pins the output to '1 2 3 4 5 ...' at temperature 0, so the upstream stops right after '4'.",
+                  "  pm.expect(text, 'precondition (model output, not the conversion): expected the streamed text to end on the digit 4, got ' + JSON.stringify(text)).to.match(/(^|\\D)4\\D*$/);",
+                  "  pm.expect(terminal, 'stream must emit a chunk with finish_reason: ' + raw.slice(-600)).to.not.equal(null);",
+                  "  pm.expect(terminal.finish_reason, 'finish_reason: ' + JSON.stringify(terminal)).to.equal('stop');",
+                  "  pm.expect(terminal.stop_sequence, 'the terminal chunk must carry the matched stop_sequence: ' + JSON.stringify(terminal)).to.equal('5');",
+                  "  pm.expect(terminal, 'stop_reason is reserved for the vLLM matched string, so a Claude reason must not fill it: ' + JSON.stringify(terminal)).to.not.have.property('stop_reason');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/claude-sonnet-4-6\",\"max_tokens\":30,\"temperature\":0,\"stream\":true,\"stop\":[\"5\"],\"messages\":[{\"role\":\"system\",\"content\":\"Reply with exactly the requested characters and nothing else.\"},{\"role\":\"user\",\"content\":\"Output exactly this line and nothing else: 1 2 3 4 5 6 7 8 9 10\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "472.5 bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /v1/chat/completions non-streaming stop hit reports choices[0].stop_sequence",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('bedrock claude: non-streaming choice reports stop_sequence 5 and the deprecated stop mirror', function () {",
+                  "  var raw = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw.slice(0, 400)).to.equal(200);",
+                  "  var j; try { j = pm.response.json(); } catch (e) { pm.expect.fail('response was not JSON: ' + raw.slice(0, 300)); return; }",
+                  "  var c = (j.choices || [])[0] || {};",
+                  "  var text = (c.message && typeof c.message.content === 'string') ? c.message.content : '';",
+                  "  // Model-dependent precondition, reported apart from the conversion: the prompt pins the output to '1 2 3 4 5 ...' at temperature 0, so the upstream stops right after '4'.",
+                  "  pm.expect(text, 'precondition (model output, not the conversion): expected the text to end on the digit 4, got ' + JSON.stringify(text)).to.match(/(^|\\D)4\\D*$/);",
+                  "  pm.expect(c.finish_reason, 'finish_reason: ' + raw.slice(0, 400)).to.equal('stop');",
+                  "  pm.expect(c.stop_sequence, 'the choice must carry the matched stop_sequence: ' + raw.slice(0, 400)).to.equal('5');",
+                  "  pm.expect(c, 'stop_reason is reserved for the vLLM matched string, so a Claude reason must not fill it: ' + raw.slice(0, 400)).to.not.have.property('stop_reason');",
+                  "  pm.expect(c.stop, 'the deprecated stop key must mirror stop_sequence for one release: ' + raw.slice(0, 400)).to.equal('5');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0\",\"max_tokens\":30,\"temperature\":0,\"stop\":[\"5\"],\"additionalModelResponseFieldPaths\":[\"/stop_sequence\"],\"messages\":[{\"role\":\"system\",\"content\":\"Reply with exactly the requested characters and nothing else.\"},{\"role\":\"user\",\"content\":\"Output exactly this line and nothing else: 1 2 3 4 5 6 7 8 9 10\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "472.6 anthropic/claude-haiku-4-5 /v1/responses non-streaming stop hit keeps stop_sequence",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('anthropic claude: /v1/responses reports stop_sequence 5', function () {",
+                  "  var raw = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw.slice(0, 400)).to.equal(200);",
+                  "  var j; try { j = pm.response.json(); } catch (e) { pm.expect.fail('response was not JSON: ' + raw.slice(0, 300)); return; }",
+                  "  var text = '';",
+                  "  (j.output || []).forEach(function (o) { (o.content || []).forEach(function (b) { if (b && b.type === 'output_text') { text += b.text || ''; } }); });",
+                  "  // Model-dependent precondition, reported apart from the conversion: the prompt pins the output to '1 2 3 4 5 ...' at temperature 0, so the upstream stops right after '4'.",
+                  "  pm.expect(text, 'precondition (model output, not the conversion): expected the text to end on the digit 4, got ' + JSON.stringify(text)).to.match(/(^|\\D)4\\D*$/);",
+                  "  pm.expect(j.stop_reason, 'stop_reason: ' + raw.slice(0, 400)).to.equal('stop');",
+                  "  pm.expect(j.stop_sequence, '/v1/responses must not drop the matched stop_sequence: ' + raw.slice(0, 400)).to.equal('5');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-haiku-4-5\",\"max_output_tokens\":30,\"temperature\":0,\"stop\":[\"5\"],\"instructions\":\"Reply with exactly the requested characters and nothing else.\",\"input\":\"Output exactly this line and nothing else: 1 2 3 4 5 6 7 8 9 10\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "472.7 anthropic/claude-haiku-4-5 /v1/responses streaming stop hit response.completed keeps stop_sequence",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('anthropic claude: /v1/responses streaming response.completed reports stop_sequence 5', function () {",
+                  "  var raw = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw.slice(0, 400)).to.equal(200);",
+                  "  var frames = [];",
+                  "  raw.split('\\n').forEach(function (line) {",
+                  "    var t = line.trim();",
+                  "    if (t.indexOf('data:') !== 0) { return; }",
+                  "    var p = t.slice(5).trim();",
+                  "    if (p === '[DONE]') { return; }",
+                  "    try { frames.push(JSON.parse(p)); } catch (e) { /* non-JSON keepalive */ }",
+                  "  });",
+                  "  var text = frames.filter(function (f) { return f.type === 'response.output_text.delta'; }).map(function (f) { return f.delta || ''; }).join('');",
+                  "  var done = frames.filter(function (f) { return f.type === 'response.completed'; });",
+                  "  pm.expect(done.length, 'stream must emit response.completed: ' + raw.slice(-600)).to.be.above(0);",
+                  "  var r = done[done.length - 1].response || {};",
+                  "  // Model-dependent precondition, reported apart from the conversion: the prompt pins the output to '1 2 3 4 5 ...' at temperature 0, so the upstream stops right after '4'.",
+                  "  pm.expect(text, 'precondition (model output, not the conversion): expected the streamed text to end on the digit 4, got ' + JSON.stringify(text)).to.match(/(^|\\D)4\\D*$/);",
+                  "  pm.expect(r.stop_reason, 'stop_reason: ' + JSON.stringify(r).slice(0, 400)).to.equal('stop');",
+                  "  pm.expect(r.stop_sequence, 'response.completed must not drop the matched stop_sequence: ' + JSON.stringify(r).slice(0, 400)).to.equal('5');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-haiku-4-5\",\"max_output_tokens\":30,\"temperature\":0,\"stream\":true,\"stop\":[\"5\"],\"instructions\":\"Reply with exactly the requested characters and nothing else.\",\"input\":\"Output exactly this line and nothing else: 1 2 3 4 5 6 7 8 9 10\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "472.8 bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /v1/responses non-streaming stop hit keeps stop_sequence",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('bedrock claude: /v1/responses reports stop_sequence 5', function () {",
+                  "  var raw = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw.slice(0, 400)).to.equal(200);",
+                  "  var j; try { j = pm.response.json(); } catch (e) { pm.expect.fail('response was not JSON: ' + raw.slice(0, 300)); return; }",
+                  "  var text = '';",
+                  "  (j.output || []).forEach(function (o) { (o.content || []).forEach(function (b) { if (b && b.type === 'output_text') { text += b.text || ''; } }); });",
+                  "  // Model-dependent precondition, reported apart from the conversion: the prompt pins the output to '1 2 3 4 5 ...' at temperature 0, so the upstream stops right after '4'.",
+                  "  pm.expect(text, 'precondition (model output, not the conversion): expected the text to end on the digit 4, got ' + JSON.stringify(text)).to.match(/(^|\\D)4\\D*$/);",
+                  "  pm.expect(j.stop_reason, 'stop_reason: ' + raw.slice(0, 400)).to.equal('stop');",
+                  "  pm.expect(j.stop_sequence, '/v1/responses must not drop the matched stop_sequence: ' + raw.slice(0, 400)).to.equal('5');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0\",\"max_output_tokens\":30,\"temperature\":0,\"stop\":[\"5\"],\"additionalModelResponseFieldPaths\":[\"/stop_sequence\"],\"instructions\":\"Reply with exactly the requested characters and nothing else.\",\"input\":\"Output exactly this line and nothing else: 1 2 3 4 5 6 7 8 9 10\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "472.9 openai/gpt-4o-mini /v1/chat/completions stop hit reports no stop_sequence",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('openai: a stop sequence hit reports no stop_sequence, because OpenAI does not return the matched string', function () {",
+                  "  var raw = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw.slice(0, 400)).to.equal(200);",
+                  "  var j; try { j = pm.response.json(); } catch (e) { pm.expect.fail('response was not JSON: ' + raw.slice(0, 300)); return; }",
+                  "  var c = (j.choices || [])[0] || {};",
+                  "  var text = (c.message && typeof c.message.content === 'string') ? c.message.content : '';",
+                  "  // Model-dependent precondition, reported apart from the conversion: OpenAI returns the text before the stop sequence, so it ends on the digit 4.",
+                  "  pm.expect(text, 'precondition (model output, not the conversion): expected the text to end on the digit 4, got ' + JSON.stringify(text)).to.match(/(^|\\D)4\\D*$/);",
+                  "  pm.expect(c.finish_reason, 'finish_reason: ' + raw.slice(0, 400)).to.equal('stop');",
+                  "  pm.expect(c, 'Bifrost must not invent a stop_sequence the upstream never reported: ' + raw.slice(0, 400)).to.not.have.property('stop_sequence');",
+                  "  pm.expect(c, 'OpenAI sends no stop_reason, so none may appear: ' + raw.slice(0, 400)).to.not.have.property('stop_reason');",
+                  "  pm.expect(c, 'no stop_details on a non-refusal: ' + raw.slice(0, 400)).to.not.have.property('stop_details');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"max_tokens\":30,\"temperature\":0,\"stop\":[\"5\"],\"messages\":[{\"role\":\"system\",\"content\":\"Reply with exactly the requested characters and nothing else.\"},{\"role\":\"user\",\"content\":\"Output exactly this line and nothing else: 1 2 3 4 5 6 7 8 9 10\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "472.10 anthropic/claude-haiku-4-5 /bedrock/model/{modelId}/invoke non-streaming stop hit reports stop_reason stop_sequence and the matched string",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('bedrock invoke route, anthropic claude: a stop hit reports stop_reason stop_sequence and stop_sequence 5', function () {",
+                  "  var raw = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw.slice(0, 400)).to.equal(200);",
+                  "  var j; try { j = pm.response.json(); } catch (e) { pm.expect.fail('response was not JSON: ' + raw.slice(0, 300)); return; }",
+                  "  var text = '';",
+                  "  (j.content || []).forEach(function (b) { if (b && b.type === 'text') { text += b.text || ''; } });",
+                  "  // Model-dependent precondition, reported apart from the conversion: the prompt pins the output to '1 2 3 4 5 ...' at temperature 0, so the upstream stops right after '4'.",
+                  "  pm.expect(text, 'precondition (model output, not the conversion): expected the text to end on the digit 4, got ' + JSON.stringify(text)).to.match(/(^|\\D)4\\D*$/);",
+                  "  pm.expect(j.stop_reason, 'InvokeModel reports a stop sequence hit as stop_sequence, not end_turn: ' + raw.slice(0, 400)).to.equal('stop_sequence');",
+                  "  pm.expect(j.stop_sequence, 'InvokeModel names the matched sequence: ' + raw.slice(0, 400)).to.equal('5');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"anthropic_version\":\"bedrock-2023-05-31\",\"max_tokens\":30,\"temperature\":0,\"stop_sequences\":[\"5\"],\"system\":\"Reply with exactly the requested characters and nothing else.\",\"messages\":[{\"role\":\"user\",\"content\":\"Output exactly this line and nothing else: 1 2 3 4 5 6 7 8 9 10\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/anthropic%2Fclaude-haiku-4-5/invoke",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "anthropic%2Fclaude-haiku-4-5",
+                "invoke"
+              ]
+            }
+          }
+        },
+        {
+          "name": "472.11 anthropic/claude-haiku-4-5 /bedrock/model/{modelId}/invoke-with-response-stream stop hit message_delta reports stop_reason stop_sequence and the matched string",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('bedrock invoke-with-response-stream route, anthropic claude: message_delta reports stop_reason stop_sequence and stop_sequence 5', function () {",
+                  "  var raw = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw.slice(0, 400)).to.equal(200);",
+                  "  var chunks = raw.match(/\"bytes\":\"([A-Za-z0-9+\\/=]+)\"/g) || [];",
+                  "  pm.expect(chunks.length, 'expected invoke-stream chunk events: ' + raw.slice(0, 300)).to.be.above(0);",
+                  "  var events = chunks.map(function (m) {",
+                  "    var b64 = m.match(/\"bytes\":\"([A-Za-z0-9+\\/=]+)\"/)[1];",
+                  "    try { return JSON.parse(Buffer.from(b64, 'base64').toString('utf8')); } catch (e) { return null; }",
+                  "  }).filter(function (e) { return e; });",
+                  "  var text = events.filter(function (e) { return e.type === 'content_block_delta' && e.delta && e.delta.type === 'text_delta'; }).map(function (e) { return e.delta.text || ''; }).join('');",
+                  "  var deltas = events.filter(function (e) { return e.type === 'message_delta'; });",
+                  "  pm.expect(deltas.length, 'expected a message_delta event: ' + JSON.stringify(events).slice(-600)).to.be.above(0);",
+                  "  var d = deltas[deltas.length - 1].delta || {};",
+                  "  // Model-dependent precondition, reported apart from the conversion: the prompt pins the output to '1 2 3 4 5 ...' at temperature 0, so the upstream stops right after '4'.",
+                  "  pm.expect(text, 'precondition (model output, not the conversion): expected the streamed text to end on the digit 4, got ' + JSON.stringify(text)).to.match(/(^|\\D)4\\D*$/);",
+                  "  pm.expect(d.stop_reason, 'message_delta reports a stop sequence hit as stop_sequence, not end_turn: ' + JSON.stringify(d)).to.equal('stop_sequence');",
+                  "  pm.expect(d.stop_sequence, 'message_delta names the matched sequence instead of null: ' + JSON.stringify(d)).to.equal('5');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"anthropic_version\":\"bedrock-2023-05-31\",\"max_tokens\":30,\"temperature\":0,\"stop_sequences\":[\"5\"],\"system\":\"Reply with exactly the requested characters and nothing else.\",\"messages\":[{\"role\":\"user\",\"content\":\"Output exactly this line and nothing else: 1 2 3 4 5 6 7 8 9 10\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/anthropic%2Fclaude-haiku-4-5/invoke-with-response-stream",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "anthropic%2Fclaude-haiku-4-5",
+                "invoke-with-response-stream"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

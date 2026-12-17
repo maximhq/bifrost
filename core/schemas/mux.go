@@ -1848,11 +1848,13 @@ func (cr *BifrostChatResponse) ToBifrostResponsesResponse() *BifrostResponsesRes
 			responsesResp.Status = Ptr(status)
 			responsesResp.IncompleteDetails = incompleteDetails
 			responsesResp.StopReason = responsesStopReasonFromChatFinishReason(choice.FinishReason)
+			responsesResp.StopSequence, responsesResp.StopDetails = choice.StopSequence, choice.StopDetails
 			hasCompletedFinishReason = false
 			break
 		}
 		if responsesResp.StopReason == nil {
 			responsesResp.StopReason = responsesStopReasonFromChatFinishReason(choice.FinishReason)
+			responsesResp.StopSequence, responsesResp.StopDetails = choice.StopSequence, choice.StopDetails
 		}
 		hasCompletedFinishReason = true
 	}
@@ -1940,8 +1942,11 @@ func (responsesResp *BifrostResponsesResponse) ToBifrostChatResponse() *BifrostC
 			choice := BifrostResponseChoice{
 				Index:        i,
 				FinishReason: finishReason,
+				StopSequence: responsesResp.StopSequence,
+				StopDetails:  responsesResp.StopDetails,
 				ChatNonStreamResponseChoice: &ChatNonStreamResponseChoice{
-					Message: &chatMsg,
+					Message:    &chatMsg,
+					StopString: responsesResp.StopSequence,
 				},
 			}
 			if src := sources[i]; src >= 0 {
@@ -2708,6 +2713,8 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 			Usage:             usage,
 			Status:            &responseStatus,
 			StopReason:        responsesStopReasonFromChatFinishReason(choice.FinishReason),
+			StopSequence:      choice.StopSequence,
+			StopDetails:       choice.StopDetails,
 			IncompleteDetails: terminalIncompleteDetails,
 			ServiceTier:       state.ServiceTier,
 			Speed:             state.Speed,
@@ -3065,11 +3072,14 @@ func (rsr *BifrostResponsesStreamResponse) ToBifrostChatResponse() *BifrostChatR
 		var (
 			incompleteDetails *ResponsesResponseIncompleteDetails
 			stopReason        *string
+			stopSequence      *string
+			stopDetails       *ResponsesStopDetails
 			output            []ResponsesMessage
 		)
 		if rsr.Response != nil {
 			incompleteDetails = rsr.Response.IncompleteDetails
 			stopReason = rsr.Response.StopReason
+			stopSequence, stopDetails = rsr.Response.StopSequence, rsr.Response.StopDetails
 			output = rsr.Response.Output
 			if rsr.Response.Usage != nil {
 				resp.Usage = rsr.Response.Usage.ToBifrostLLMUsage()
@@ -3086,6 +3096,8 @@ func (rsr *BifrostResponsesStreamResponse) ToBifrostChatResponse() *BifrostChatR
 			{
 				Index:        0,
 				FinishReason: finishReason,
+				StopSequence: stopSequence,
+				StopDetails:  stopDetails,
 				ChatStreamResponseChoice: &ChatStreamResponseChoice{
 					Delta: &ChatStreamResponseChoiceDelta{},
 				},

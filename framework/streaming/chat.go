@@ -631,10 +631,16 @@ func (a *Accumulator) processAccumulatedChatStreamingChunks(requestID string, re
 	// chunk, so retain the newest non-nil value rather than reading only the
 	// highest-index chunk.
 	tierChunkIndex := -1
+	stopChunkIndex := -1
 	for _, streamChunk := range accumulator.ChatStreamChunks {
 		if streamChunk.ServiceTier != nil && streamChunk.ChunkIndex > tierChunkIndex {
 			data.ServiceTier = streamChunk.ServiceTier
 			tierChunkIndex = streamChunk.ChunkIndex
+		}
+		// Stop metadata rides the terminal chunk, which a usage-only tail can follow.
+		if (streamChunk.StopSequence != nil || streamChunk.StopDetails != nil) && streamChunk.ChunkIndex > stopChunkIndex {
+			data.StopSequence, data.StopDetails = streamChunk.StopSequence, streamChunk.StopDetails
+			stopChunkIndex = streamChunk.ChunkIndex
 		}
 	}
 	// The highest-index chunk can carry a nil finish_reason (a usage-only chunk,
@@ -737,6 +743,9 @@ func (a *Accumulator) processChatStreamingResponse(ctx *schemas.BifrostContext, 
 		for _, choice := range result.ChatResponse.Choices {
 			if choice.ChatStreamResponseChoice == nil {
 				continue
+			}
+			if choice.Index == 0 {
+				chunk.StopSequence, chunk.StopDetails = choice.StopSequence, choice.StopDetails
 			}
 			// Deep copy delta to prevent shared data mutation between chunks
 			delta := deepCopyChatStreamDelta(choice.ChatStreamResponseChoice.Delta)

@@ -1,12 +1,15 @@
 package bedrock
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/require"
 )
 
 // encodeConverseStream runs each Bifrost stream event through the Converse stream
@@ -522,5 +525,52 @@ func TestConverseStreamEmptySummarySignatureReasoningItemEmitsStop(t *testing.T)
 	want := []string{"contentBlockDelta", "contentBlockStop", "messageStop", "metadata"}
 	if got := encodedEventTypes(events); !reflect.DeepEqual(got, want) {
 		t.Fatalf("event sequence mismatch:\n  want %v\n  got  %v", want, got)
+	}
+}
+
+// The Converse chat stream passes the native stopReason through and puts the matched sequence
+// from messageStop's additionalModelResponseFields on the final chunk. Real ConverseStream omits
+// those fields even when asked, so that case must report the reason without a sequence.
+func TestConverseChatStreamCarriesStopSequence(t *testing.T) {
+	tests := []struct {
+		name        string
+		messageStop string
+		wantSeq     *string
+	}{
+		{"documented fields", `{"stopReason":"stop_sequence","additionalModelResponseFields":{"stop_sequence":"5"}}`, schemas.Ptr("5")},
+		{"fields omitted as AWS sends today", `{"stopReason":"stop_sequence"}`, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
+				w.WriteHeader(http.StatusOK)
+				writeEventStreamEvent(t, w, "messageStart", []byte(`{"role":"assistant"}`))
+				writeEventStreamEvent(t, w, "contentBlockDelta", []byte(`{"delta":{"text":"1 2 3 4 "},"contentBlockIndex":0}`))
+				writeEventStreamEvent(t, w, "contentBlockStop", []byte(`{"contentBlockIndex":0}`))
+				writeEventStreamEvent(t, w, "messageStop", []byte(tt.messageStop))
+				writeEventStreamEvent(t, w, "metadata", []byte(`{"usage":{"inputTokens":5,"outputTokens":4,"totalTokens":9},"metrics":{"latencyMs":10}}`))
+			}))
+			defer ts.Close()
+
+			provider := newTestProviderWithServer(t, ts)
+			req := testChatRequest()
+			req.Model = testConverseStreamModel
+			stream, bifrostErr := provider.ChatCompletionStream(testBedrockCtx(), noopPostHookRunner, nil, testBedrockKey(), req)
+			require.Nil(t, bifrostErr)
+
+			var final *schemas.BifrostChatResponse
+			for chunk := range stream {
+				require.Nil(t, chunk.BifrostError)
+				if chunk.BifrostChatResponse != nil {
+					final = chunk.BifrostChatResponse
+				}
+			}
+			require.NotNil(t, final)
+			require.Len(t, final.Choices, 1)
+			require.NotNil(t, final.Choices[0].FinishReason)
+			require.Equal(t, "stop", *final.Choices[0].FinishReason)
+			require.Equal(t, tt.wantSeq, final.Choices[0].StopSequence)
+		})
 	}
 }
