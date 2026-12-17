@@ -125,8 +125,9 @@ export function CELRuleBuilder({
 	const onChangeRef = useRef(onChange);
 	const convertToCELRef = useRef(convertToCEL);
 	const onModeChangeRef = useRef(onModeChange);
-	/** Skip notifying parent on the first run so opening the editor does not clear an existing CEL from the form when query is empty or invalid. */
-	const skipOnChangeOnMount = useRef(true);
+	// A remount can replay the effect with the initial empty query while the
+	// form holds hand-written CEL. Only a changed query should replace it.
+	const previousQuery = useRef(query);
 	const { copy, copied } = useCopyToClipboard();
 
 	useEffect(() => {
@@ -152,10 +153,8 @@ export function CELRuleBuilder({
 	useEffect(() => {
 		const expression = convertToCELRef.current(query);
 		setCelExpression(expression);
-		if (skipOnChangeOnMount.current) {
-			skipOnChangeOnMount.current = false;
-			return;
-		}
+		if (previousQuery.current === query) return;
+		previousQuery.current = query;
 		onChangeRef.current?.(expression, query);
 	}, [query]);
 

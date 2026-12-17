@@ -789,6 +789,8 @@
 			"sessionRouting": "세션 라우팅",
 			"sessionRoutingHelp": "각 요청의 prompt_cache_key를 Gemini 모델에 session_id로 전달합니다. Vertex는 같은 세션 ID의 요청을 동일한 복제본으로 라우팅해 해당 복제본의 암시적 캐시를 재사용합니다. 이 키의 프로젝트에서 Google이 세션 라우팅을 활성화한 경우에만 사용하세요.",
 			"cloudflareAccountIdHelp": "Workers AI를 실행하는 Cloudflare 계정입니다.",
+			"coreweaveForgeProject": "프로젝트",
+			"coreweaveForgeProjectHelp": "<team>/<project> 형식의 CoreWeave 청구 프로젝트입니다(OpenAI-Project 헤더로 전송). 비워 두면 기본 팀의 \"inference\" 프로젝트로 청구됩니다.",
 			"oauthTab": "OAuth (발급된 토큰)",
 			"oauthHelp": "Bifrost가 토큰 엔드포인트에서 액세스 토큰을 요청해 bearer 토큰으로 전송하고, 자격 증명별로 캐시한 뒤 만료 전에 갱신합니다. 고정 키 대신 수명이 짧은 토큰을 발급하는 업스트림에 사용하세요.",
 			"oauthGrantType": "권한 부여 유형",

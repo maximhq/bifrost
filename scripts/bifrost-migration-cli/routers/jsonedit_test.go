@@ -149,3 +149,16 @@ func TestJSONDocumentAddsAnOmittedPriority(t *testing.T) {
 	assert.Contains(t, string(out), "        \"scope\": \"global\",\n        \"priority\": 5\n      }")
 	assert.Contains(t, string(out), `{"id": "empty", "routing": {"priority": 6}}`)
 }
+
+// TestJSONDocumentMergesMigration checks the raw keys too, since a JSON decoder
+// can silently discard all but the last occurrence of a duplicate key.
+func TestJSONDocumentMergesMigration(t *testing.T) {
+	for _, migration := range []string{`{"chain_group":"split"}`, `{"chain_group":"split","previous_priority":9}`} {
+		in := `{"model_routers":[{"id":"old","migration":` + migration + `,"routing":{"priority":2}}]}`
+		doc, err := parseJSONDocument([]byte(in))
+		require.NoError(t, err)
+		out, err := doc.apply(&plan{moved: map[int]int{0: 4}, previousPriority: map[int]int{0: 2}})
+		require.NoError(t, err)
+		assert.Equal(t, `{"model_routers":[{"id":"old","migration":{"chain_group":"split","previous_priority":2},"routing":{"priority":4}}]}`, string(out))
+	}
+}

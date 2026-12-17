@@ -3247,7 +3247,7 @@ func TestSchemaClassifierRulesApplyToClassifierRoutersOnly(t *testing.T) {
 }
 
 // The schema refuses governance.routing_rules and governance.complexity_analyzer_config, which
-// v3.0.0 removed: the loader refuses a file that declares either (refuseRemovedRoutingConfig), so
+// v3.0.0 removed: the loader refuses a file that declares either (validateRoutingConfig), so
 // the schema does not declare them. A model router's tier_boundaries is refused with the other
 // retired classifier fields (TestSchemaModelRouterRefusesRetiredClassifierFields).
 func TestSchemaRefusesRemovedRoutingKeys(t *testing.T) {

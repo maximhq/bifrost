@@ -891,6 +891,16 @@ export const cloudflareKeyConfigSchema = z
 		path: ["account_id"],
 	});
 
+// CoreWeave Forge key config schema
+export const coreweaveForgeKeyConfigSchema = z
+	.object({
+		project: z.string().optional(),
+	})
+	.transform((data) => {
+		const project = data.project?.trim();
+		return project ? { project } : undefined;
+	});
+
 // Databricks key config schema
 export const databricksKeyConfigSchema = z
 	.object({
@@ -1029,6 +1039,7 @@ export const modelProviderKeySchema = z
 		sgl_key_config: sglKeyConfigSchema.optional(),
 		databricks_key_config: databricksKeyConfigSchema.optional(),
 		cloudflare_key_config: cloudflareKeyConfigSchema.optional(),
+		coreweave_forge_key_config: coreweaveForgeKeyConfigSchema.optional(),
 		oauth_key_config: oauthKeyConfigSchema.optional(),
 		anthropic_key_config: anthropicKeyConfigSchema.optional(),
 		use_for_batch_api: z.boolean().optional(),
@@ -1948,10 +1959,15 @@ export const otelConfigSchema = z
 		// TLS configuration
 		tls_ca_cert: z.string().optional(),
 		insecure: z.boolean().default(true),
-		// Bounds a single trace export. gRPC exports have no other timeout, so an
-		// endpoint that accepts the connection but never replies would otherwise block
-		// an export goroutine indefinitely.
-		export_timeout: z.number().int().min(1).max(60).default(5),
+		// A blank input is sent as omission so traces and HTTP metrics keep their own defaults.
+		export_timeout: z
+			.number()
+			.int()
+			.min(1)
+			.max(60)
+			.nullable()
+			.transform((value) => value ?? undefined)
+			.optional(),
 		// Metrics push configuration
 		metrics_enabled: z.boolean().default(false),
 		// Export per-component Bifrost overhead latency as a histogram.
