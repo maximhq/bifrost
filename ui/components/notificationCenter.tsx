@@ -56,7 +56,8 @@ import {
 	TriangleAlert,
 	X,
 } from "lucide-react";
-import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { LazyMount, OptionalChunk } from "@/components/ui/lazyMount";
+import { lazy, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 // Side-effect import: registers downstream live-notice sources (enterprise
 // cluster health). A no-op in OSS builds.
@@ -77,6 +78,21 @@ const severityIcons = {
 	warning: TriangleAlert,
 	error: CircleAlert,
 };
+
+/**
+ * Loads the RSS sources sheet on first open and keeps it mounted afterwards, so a delete still in
+ * flight keeps its pending state (and its disabled button) when the sheet is closed and reopened.
+ * If its code fails to load, the sheet stays hidden and the page stays up.
+ */
+export function RSSSourcesSheetHost({ open, onClose }: { open: boolean; onClose: () => void }) {
+	return (
+		<LazyMount open={open}>
+			<OptionalChunk>
+				<RSSSourcesSheet open={open} onClose={onClose} />
+			</OptionalChunk>
+		</LazyMount>
+	);
+}
 
 export default function NotificationCenter() {
 	const { t, i18n } = useTranslation("governance");
@@ -462,11 +478,7 @@ export default function NotificationCenter() {
 					</Tabs>
 				</PopoverContent>
 			</Popover>
-			{sourcesOpen && (
-				<Suspense fallback={null}>
-					<RSSSourcesSheet open={sourcesOpen} onClose={() => setSourcesOpen(false)} />
-				</Suspense>
-			)}
+			<RSSSourcesSheetHost open={sourcesOpen} onClose={() => setSourcesOpen(false)} />
 		</>
 	);
 }

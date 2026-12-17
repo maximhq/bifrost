@@ -181,13 +181,17 @@ describe("dateFnsLocale", () => {
 	});
 
 	it("preloads the date-fns locale when the UI language changes", async () => {
-		const { changeLocale, i18nReady } = await loadI18n();
-		const { dateFnsLocale, loadDateFnsLocale } = await import("./dateLocale");
+		const { default: i18n, changeLocale, i18nReady } = await loadI18n();
+		await import("./dateLocale");
 		await i18nReady;
+		const changes: string[] = [];
+		i18n.on("languageChanged", (language: string) => changes.push(language));
 
 		await changeLocale("fr");
-		const locale = await loadDateFnsLocale("fr");
-		expect(locale?.code).toBe("fr");
-		expect(dateFnsLocale("fr")).toBe(locale);
+		// Nothing here asks for the locale: the second "fr" is dateLocale announcing it finished
+		// the load the language switch started, so date cells can re-render in French.
+		await vi.waitFor(() => expect(changes.filter((l) => l === "fr")).toHaveLength(2));
+		const { dateFnsLocale } = await import("./dateLocale");
+		expect(dateFnsLocale("fr")?.code).toBe("fr");
 	});
 });

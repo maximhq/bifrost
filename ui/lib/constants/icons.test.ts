@@ -1,7 +1,15 @@
-import { existsSync } from "node:fs";
+// @vitest-environment jsdom
+import { statSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ProviderIcons, type ProviderIconType, providerIconUrl, resolveProviderIconKey } from "./icons";
+import { ProviderIcons, type ProviderIconType, providerIconUrl, RenderProviderIcon, resolveProviderIconKey } from "./icons";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const theme = vi.hoisted(() => ({ resolvedTheme: "light" as string | undefined }));
+vi.mock("next-themes", () => ({ useTheme: () => ({ resolvedTheme: theme.resolvedTheme }) }));
 
 afterEach(() => {
 	vi.unstubAllGlobals();
@@ -58,8 +66,89 @@ describe("providerIconUrl", () => {
 			for (const theme of ["light", "dark"] as const) {
 				const url = providerIconUrl(provider, theme);
 				const diskPath = join(publicDir, url);
-				expect(existsSync(diskPath), `${provider} (${theme}) -> ${url}`).toBe(true);
+				expect(statSync(diskPath, { throwIfNoEntry: false })?.isFile(), `${provider} (${theme}) -> ${url}`).toBe(true);
 			}
 		}
+	});
+});
+
+describe("RenderProviderIcon", () => {
+	afterEach(() => {
+		vi.unstubAllGlobals();
+		theme.resolvedTheme = "light";
+	});
+
+	function renderedSrc(): string | null {
+		const container = document.createElement("div");
+		const root = createRoot(container);
+		act(() => root.render(createElement(RenderProviderIcon, { provider: "openai" })));
+		const src = container.querySelector("img")?.getAttribute("src") ?? null;
+		act(() => root.unmount());
+		return src;
+	}
+
+	it("renders the dark asset under the base path in dark mode", () => {
+		vi.stubGlobal("__BIFROST_BASE_PATH__", "/bifrost");
+		theme.resolvedTheme = "dark";
+		expect(renderedSrc()).toBe("/bifrost/images/providers/openai-dark.svg");
+	});
+
+	it("renders the light asset under the base path in light mode", () => {
+		vi.stubGlobal("__BIFROST_BASE_PATH__", "/bifrost");
+		theme.resolvedTheme = "light";
+		expect(renderedSrc()).toBe("/bifrost/images/providers/openai.svg");
+	});
+});
+describe("provider icons", () => {
+	const providers = Object.keys(ProviderIcons) as ProviderIconType[];
+
+	function render(provider: ProviderIconType) {
+		const container = document.createElement("div");
+		const root = createRoot(container);
+		act(() => root.render(createElement(RenderProviderIcon, { provider })));
+		return { container, unmount: () => act(() => root.unmount()) };
+	}
+
+	it.each(providers)("keeps the %s logo out of the accessible name of the control it sits in", (provider) => {
+		const { container, unmount } = render(provider);
+		const img = container.querySelector("img")!;
+		expect(img.getAttribute("alt")).toBe("");
+		expect(img.getAttribute("aria-hidden")).toBe("true");
+		unmount();
+	});
+
+	it.each(providers)("shows the %s initial in place of a logo that fails to load", (provider) => {
+		const { container, unmount } = render(provider);
+		act(() => {
+			container.querySelector("img")!.dispatchEvent(new Event("error"));
+		});
+		expect(container.querySelector("img")).toBeNull();
+		const fallback = container.querySelector('[data-testid="provider-icon-fallback"]')!;
+		expect(fallback.textContent).toMatch(/^\S$/);
+		expect(fallback.getAttribute("aria-hidden")).toBe("true");
+		unmount();
+	});
+
+	it.each(["h-4 w-4", "size-3.5", "h-5 w-5"])("keeps a failed logo inside the caller's %s slot", (slot) => {
+		const container = document.createElement("div");
+		const root = createRoot(container);
+		act(() => root.render(createElement(RenderProviderIcon, { provider: "openai", className: slot })));
+		const img = container.querySelector("img")!;
+		const sizeClasses = (el: Element) =>
+			el
+				.getAttribute("class")!
+				.split(" ")
+				.filter((c) => /^(w|h|size)-/.test(c))
+				.sort();
+		const imgSize = sizeClasses(img);
+		act(() => {
+			img.dispatchEvent(new Event("error"));
+		});
+		const fallback = container.querySelector<HTMLElement>('[data-testid="provider-icon-fallback"]')!;
+		// Inline sizes would override the caller's classes, so the box takes its size from classes only.
+		expect(fallback.style.width).toBe("");
+		expect(fallback.style.height).toBe("");
+		expect(sizeClasses(fallback)).toEqual(imgSize);
+		act(() => root.unmount());
 	});
 });
