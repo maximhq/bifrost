@@ -4,6 +4,7 @@ package starlark
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -662,6 +663,54 @@ func TestListToolFilesDecisionRankerCachesUsableAnswers(t *testing.T) {
 	listToolFiles(t, mode, `{"query":"close a ticket"}`)
 	if len(fake.calls()) != 5 {
 		t.Fatalf("a failed ranking must not be cached, got %d calls", len(fake.calls()))
+	}
+}
+
+// A caller that gives up while the ranker runs gets its context's error even
+// when the answer arrives, and that answer is cached for the next caller.
+func TestListToolFilesDecisionRankerCancelledCallerGetsError(t *testing.T) {
+	ctx, cancel := schemas.NewBifrostContextWithCancel(t.Context())
+	fake := &fakeDecisions{answer: func(*schemas.BifrostContext, *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+		cancel()
+		return decisionAnswers(map[string]float64{"servers/jira/create_issue.pyi": 0.9}, nil), nil
+	}}
+	mode := newDiscoveryCodeMode(schemas.CodeModeBindingLevelTool)
+	useDecisionRanker(t, mode, schemas.MCPCodeModeDiscoveryRanker{DecisionModel: "openai/gpt-5-nano"}, fake)
+	call := schemas.ChatAssistantMessageToolCall{
+		ID:       schemas.Ptr("call-1"),
+		Function: schemas.ChatAssistantMessageToolCallFunction{Arguments: `{"query":"open a ticket"}`},
+	}
+	if msg, err := mode.handleListToolFiles(ctx, call); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled caller must get context.Canceled, got %v %+v", err, msg)
+	}
+	out := listToolFiles(t, mode, `{"query":"open a ticket"}`)
+	if paths := shortlistPaths(out); len(fake.calls()) != 1 || len(paths) == 0 || paths[0] != "servers/jira/create_issue.pyi" {
+		t.Fatalf("the next caller must get the cached ranking without a call, %d calls:\n%s", len(fake.calls()), out)
+	}
+}
+
+// A query may hold NUL, so it must not be able to spell out another request's
+// choice fields: a cached ranking for one choice would then answer a request
+// with none, whose candidates its relevance vector does not fit.
+func TestDiscoveryRankKeySeparatesFields(t *testing.T) {
+	choice := func(path, text string) schemas.DecisionChoice {
+		return schemas.DecisionChoice{Value: schemas.DecisionScalar{Str: schemas.Ptr(path)}, Description: schemas.NewDecisionText(text)}
+	}
+	request := func(choices ...schemas.DecisionChoice) *schemas.BifrostDecisionRequest {
+		return &schemas.BifrostDecisionRequest{Questions: []schemas.DecisionQuestion{{Choices: choices}}}
+	}
+	oneChoice := discoveryRankKey("open a ticket", request(choice("servers/jira/create_issue.pyi", "jira/create_issue")))
+	noChoice := discoveryRankKey("open a ticket\x00servers/jira/create_issue.pyi\x00jira/create_issue", request())
+	if oneChoice == noChoice {
+		t.Fatal("a query holding NUL hashes like a request with one more choice")
+	}
+	split := discoveryRankKey("q", request(choice("a", "b\x00c"), choice("d", "e")))
+	joined := discoveryRankKey("q", request(choice("a", "b"), choice("c\x00d", "e")))
+	if split == joined {
+		t.Fatal("choices whose fields hold NUL hash like a different split of the same bytes")
+	}
+	if discoveryRankKey("q", request(choice("a", "b"))) != discoveryRankKey("q", request(choice("a", "b"))) {
+		t.Fatal("identical requests must share a key")
 	}
 }
 

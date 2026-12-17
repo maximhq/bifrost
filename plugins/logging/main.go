@@ -4429,7 +4429,16 @@ func (p *LoggerPlugin) logDiscoveryRankerCalls(ctx *schemas.BifrostContext) {
 						RoutingInfo: schemas.RoutingInfo{Provider: call.Provider, Model: model, ResolvedKeyAlias: call.KeyAlias},
 					},
 				}}
-				cost := p.pricingManager.CalculateCost(priced, &modelcatalog.PricingLookupScopes{Provider: provider, BilledAt: call.StartedAt})
+				// The split is kept on the row's usage, as on an ordinary row, so
+				// the input and output cost columns add up to the cost. A split
+				// the provider reported is kept.
+				var cost float64
+				if breakdown := p.pricingManager.CalculateCostBreakdown(priced, &modelcatalog.PricingLookupScopes{Provider: provider, BilledAt: call.StartedAt}); breakdown != nil {
+					cost = breakdown.TotalCost
+					if usage.Cost == nil {
+						usage.Cost = breakdown
+					}
+				}
 				entry.Cost = &cost
 			}
 		}

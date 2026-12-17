@@ -2231,6 +2231,11 @@ func TestPostMCPHookLogsDiscoveryRankerCalls(t *testing.T) {
 	if answered.Cost == nil || math.Abs(*answered.Cost-wantCost) > 1e-12 {
 		t.Fatalf("cost = %v, want %v", answered.Cost, wantCost)
 	}
+	// The split columns add up to the cost, as on an ordinary row: the whole
+	// total on the input side would misreport what the output tokens cost.
+	if math.Abs(answered.InputCost-412*1.5e-07) > 1e-12 || math.Abs(answered.OutputCost-9*6e-07) > 1e-12 {
+		t.Fatalf("input cost = %v, output cost = %v, want %v and %v", answered.InputCost, answered.OutputCost, 412*1.5e-07, 9*6e-07)
+	}
 
 	failed := rows[1]
 	if failed.Status != logStatusError || failed.ErrorDetailsParsed == nil || failed.ErrorDetailsParsed.Error.Message != "context deadline exceeded" {

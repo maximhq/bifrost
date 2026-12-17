@@ -571,7 +571,8 @@ func (r MCPCodeModeDiscoveryRanker) Validate() error {
 // custom provider can serve the ranker.
 func ParseCodeModeDiscoveryRankerModel(value string) (ModelProvider, string, error) {
 	provider, model, ok := strings.Cut(value, "/")
-	if !ok || provider == "" || model == "" || strings.TrimSpace(value) != value || strings.ContainsAny(provider, " \t\r\n") {
+	// The model part must start and end with a non-space, as the config schema requires.
+	if !ok || provider == "" || model == "" || strings.TrimSpace(model) != model || strings.ContainsAny(provider, " \t\r\n") {
 		return "", "", fmt.Errorf("%q must be provider/model", value)
 	}
 	return ModelProvider(provider), model, nil
@@ -597,8 +598,12 @@ func AppendMCPDiscoveryRankerCallOnContext(ctx *BifrostContext, call MCPDiscover
 	if ctx == nil {
 		return
 	}
-	calls, _ := ctx.Value(BifrostContextKeyMCPDiscoveryRankerCalls).([]MCPDiscoveryRankerCall)
-	ctx.SetValue(BifrostContextKeyMCPDiscoveryRankerCalls, append(slices.Clip(calls), call))
+	// One locked read-modify-write: overlapping listToolFiles calls on one
+	// context would otherwise both append to the same slice and drop a call.
+	ctx.updateValue(BifrostContextKeyMCPDiscoveryRankerCalls, func(current any) any {
+		calls, _ := current.([]MCPDiscoveryRankerCall)
+		return append(slices.Clip(calls), call)
+	})
 }
 
 // TakeMCPDiscoveryRankerCallsFromContext returns the discovery ranker calls

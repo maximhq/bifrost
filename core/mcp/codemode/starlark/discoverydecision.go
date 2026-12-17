@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -100,15 +101,21 @@ func (c *discoveryRankCache) put(key [sha256.Size]byte, ranking discoveryRanking
 	c.order = append(c.order, key)
 }
 
-// discoveryRankKey hashes the query and the choices of req.
+// discoveryRankKey hashes the query and the choices of req. Every field is
+// written after its length, so no two field sequences hash the same bytes: a
+// query or description holding a NUL cannot pass for a different number of
+// choices, whose cached relevance vector would not fit the candidates.
 func discoveryRankKey(query string, req *schemas.BifrostDecisionRequest) [sha256.Size]byte {
 	h := sha256.New()
-	h.Write([]byte(query))
+	var length [binary.MaxVarintLen64]byte
+	field := func(s string) {
+		h.Write(binary.AppendUvarint(length[:0], uint64(len(s))))
+		h.Write([]byte(s))
+	}
+	field(query)
 	for _, choice := range req.Questions[0].Choices {
-		h.Write([]byte{0})
-		h.Write([]byte(*choice.Value.Str))
-		h.Write([]byte{0})
-		h.Write([]byte(*choice.Description.Text))
+		field(*choice.Value.Str)
+		field(*choice.Description.Text)
 	}
 	var key [sha256.Size]byte
 	h.Sum(key[:0])

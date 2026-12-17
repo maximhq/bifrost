@@ -316,10 +316,12 @@ func (s *StarlarkCodeMode) handleRankedToolFiles(ctx context.Context, toolCall s
 	if ranker := s.discoveryRanker.Load(); ranker != nil {
 		candidates := rankCandidates(catalogue, discoveryMaxDecisionChoices)
 		ranking, err := ranker.rank(ctx, query, candidates)
+		// A caller that gave up while the ranker ran gets its error, whether or
+		// not an answer arrived; a usable answer stays cached for the next call.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
-			}
 			s.logger.Warn("%s discovery ranker failed, using lexical ranking: %v", codemcp.CodeModeLogPrefix, err)
 			notRanked = "it did not return a usable answer"
 		} else if selected := rankedByRelevance(candidates, ranking.relevance); len(selected) == 0 {
