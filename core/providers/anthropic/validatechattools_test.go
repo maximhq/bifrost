@@ -1,7 +1,10 @@
 package anthropic
 
 import (
+	"context"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 )
@@ -204,6 +207,83 @@ func TestServerToolGatesHostFlagBoundsCatalog(t *testing.T) {
 			}
 			if keep, dropped := ValidateResponsesToolsForProvider(responsesTools, caps); len(keep) != tc.wantKeep {
 				t.Errorf("responses: kept %d, want %d (dropped %v)", len(keep), tc.wantKeep, dropped)
+			}
+		})
+	}
+}
+
+// TestChatRequestRecordsDroppedUnsupportedTools pins that the typed chat path, which
+// strips a server tool the host cannot run and lets the request go on, records the
+// drop on ctx (BifrostContextKeyDroppedUnsupportedTools) so the response can say so
+// in extra_fields.dropped_unsupported_tools, the way Bedrock does. Before this a
+// Vertex request declaring web_fetch returned 200 with no trace of the drop (#11447).
+func TestChatRequestRecordsDroppedUnsupportedTools(t *testing.T) {
+	serverTool := func(tpe, name string) schemas.ChatTool {
+		return schemas.ChatTool{Type: schemas.ChatToolType(tpe), Name: name}
+	}
+	fnTool := schemas.ChatTool{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "get_weather"}}
+	input := []schemas.ChatMessage{{
+		Role:    schemas.ChatMessageRoleUser,
+		Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")},
+	}}
+	cases := []struct {
+		name        string
+		provider    schemas.ModelProvider
+		tools       []schemas.ChatTool
+		wantWire    int
+		wantDropped []string
+	}{
+		{
+			name:        "vertex strips web_fetch and code_execution and records both",
+			provider:    schemas.Vertex,
+			tools:       []schemas.ChatTool{fnTool, serverTool("web_fetch_20250910", "web_fetch"), serverTool("code_execution_20250825", "code_execution")},
+			wantWire:    1,
+			wantDropped: []string{"web_fetch_20250910", "code_execution_20250825"},
+		},
+		{
+			name:        "vertex strips mcp_toolset and records it",
+			provider:    schemas.Vertex,
+			tools:       []schemas.ChatTool{serverTool("mcp_toolset", "mcp_toolset")},
+			wantWire:    0,
+			wantDropped: []string{"mcp_toolset"},
+		},
+		{
+			name:     "anthropic keeps web_fetch and records nothing",
+			provider: schemas.Anthropic,
+			tools:    []schemas.ChatTool{serverTool("web_fetch_20250910", "web_fetch")},
+			wantWire: 1,
+		},
+		{
+			name:     "vertex keeps web_search and records nothing",
+			provider: schemas.Vertex,
+			tools:    []schemas.ChatTool{serverTool("web_search_20250305", "web_search")},
+			wantWire: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+			req, err := ToAnthropicChatRequest(ctx, &schemas.BifrostChatRequest{
+				Provider: tc.provider,
+				Model:    "claude-opus-4-5",
+				Input:    input,
+				Params:   &schemas.ChatParameters{Tools: tc.tools},
+			})
+			if err != nil {
+				t.Fatalf("convert: %v", err)
+			}
+			if got := len(req.Tools); got != tc.wantWire {
+				t.Fatalf("tools on the wire = %d, want %d", got, tc.wantWire)
+			}
+			got, _ := ctx.Value(schemas.BifrostContextKeyDroppedUnsupportedTools).([]string)
+			if len(tc.wantDropped) == 0 {
+				if len(got) != 0 {
+					t.Fatalf("recorded drops = %v, want none", got)
+				}
+				return
+			}
+			if !slices.Equal(got, tc.wantDropped) {
+				t.Fatalf("recorded drops = %v, want %v", got, tc.wantDropped)
 			}
 		})
 	}

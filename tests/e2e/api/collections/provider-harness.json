@@ -380278,6 +380278,244 @@
           }
         }
       ]
+    },
+    {
+      "name": "593. Anthropic-family typed path reports dropped server tools (dropped unsupported tools vertex claude) - #11447",
+      "description": "Issue #11447: on the typed (non-Claude-Code) path, the Anthropic-family converters strip a server tool the host cannot run (web_fetch / code_execution on Vertex) and send the request on, by design. Before the fix nothing reported the drop: the Bedrock and Vertex-OpenAI builders fill extra_fields.dropped_unsupported_tools, the Anthropic family did not, so a Vertex Claude request declaring web_fetch returned a plain 200 the client could not tell from a served request. The fix records the drop in ToAnthropicChatRequest and BuildAnthropicResponsesRequestBody and core copies it onto every response (schemas.BifrostResponse.PopulateDroppedUnsupportedTools); streams carry it on every chunk's extra_fields in body mode and in the x-bifrost-dropped-unsupported-tools header in headers mode. Each row pins: 200 (the strip policy is unchanged), the dropped type listed in extra_fields.dropped_unsupported_tools and the header, and (raw rows) the type absent from the upstream body. Red before the fix: the list and the header are empty.",
+      "item": [
+        {
+          "name": "vertex/claude-opus-4-7 /v1/responses web_fetch is dropped and listed in dropped_unsupported_tools - #11447",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/claude-opus-4-7\",\n  \"max_output_tokens\": 32,\n  \"input\": \"Reply with the single word ok.\",\n  \"tools\": [\n    {\n      \"type\": \"web_fetch\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var hdr = pm.response.headers.get('x-bifrost-dropped-unsupported-tools') || '';",
+                  "var listed = ((body.extra_fields || {}).dropped_unsupported_tools) || [];",
+                  "pm.test('vertex claude responses web_fetch drop: 200, the strip policy is unchanged - #11447', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 600)).to.equal(200);",
+                  "});",
+                  "pm.test('vertex claude responses web_fetch drop: listed in extra_fields.dropped_unsupported_tools and the header - #11447', function () {",
+                  "  pm.expect(listed, 'extra_fields: ' + JSON.stringify(body.extra_fields || {}).slice(0, 400)).to.include('web_fetch');",
+                  "  pm.expect(hdr, 'x-bifrost-dropped-unsupported-tools header: ' + JSON.stringify(hdr)).to.include('web_fetch');",
+                  "});",
+                  "pm.test('vertex claude responses web_fetch drop: no web_fetch tool reached Vertex - #11447', function () {",
+                  "  var rr = (body.extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "  pm.expect(rr, 'raw_request missing: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  var types = (rr.tools || []).map(function (t) { return String(t.type || ''); });",
+                  "  pm.expect(types.filter(function (t) { return /^web_fetch/.test(t); }), 'wire tools: ' + JSON.stringify(types)).to.be.empty;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "vertex/claude-opus-4-7 /v1/chat/completions code_execution_20250825 is dropped and listed in dropped_unsupported_tools - #11447",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/claude-opus-4-7\",\n  \"max_tokens\": 32,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word ok.\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"code_execution_20250825\",\n      \"name\": \"code_execution\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var hdr = pm.response.headers.get('x-bifrost-dropped-unsupported-tools') || '';",
+                  "var listed = ((body.extra_fields || {}).dropped_unsupported_tools) || [];",
+                  "pm.test('vertex claude chat code_execution drop: 200, the strip policy is unchanged - #11447', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 600)).to.equal(200);",
+                  "});",
+                  "pm.test('vertex claude chat code_execution drop: listed in extra_fields.dropped_unsupported_tools and the header - #11447', function () {",
+                  "  pm.expect(listed, 'extra_fields: ' + JSON.stringify(body.extra_fields || {}).slice(0, 400)).to.include('code_execution_20250825');",
+                  "  pm.expect(hdr, 'x-bifrost-dropped-unsupported-tools header: ' + JSON.stringify(hdr)).to.include('code_execution_20250825');",
+                  "});",
+                  "pm.test('vertex claude chat code_execution drop: no code_execution tool reached Vertex - #11447', function () {",
+                  "  var rr = (body.extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "  pm.expect(rr, 'raw_request missing: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  var types = (rr.tools || []).map(function (t) { return String(t.type || ''); });",
+                  "  pm.expect(types.filter(function (t) { return /^code_execution/.test(t); }), 'wire tools: ' + JSON.stringify(types)).to.be.empty;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "vertex/claude-opus-4-7 /anthropic/v1/messages web_fetch_20250910 is dropped and reported in extra_fields and the header (Anthropic SDK route) - #11447",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/claude-opus-4-7\",\n  \"max_tokens\": 32,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word ok.\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"web_fetch_20250910\",\n      \"name\": \"web_fetch\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var hdr = pm.response.headers.get('x-bifrost-dropped-unsupported-tools') || '';",
+                  "var listed = ((body.extra_fields || {}).dropped_unsupported_tools) || [];",
+                  "pm.test('vertex claude /anthropic web_fetch drop: 200, the strip policy is unchanged - #11447', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 600)).to.equal(200);",
+                  "});",
+                  "pm.test('vertex claude /anthropic web_fetch drop: reported in the header and in extra_fields (attached because raw capture was requested) - #11447', function () {",
+                  "  pm.expect(hdr, 'x-bifrost-dropped-unsupported-tools header: ' + JSON.stringify(hdr)).to.include('web_fetch_20250910');",
+                  "  pm.expect(listed, 'extra_fields: ' + JSON.stringify(body.extra_fields || {}).slice(0, 400)).to.include('web_fetch_20250910');",
+                  "});",
+                  "pm.test('vertex claude /anthropic web_fetch drop: no web_fetch tool reached Vertex - #11447', function () {",
+                  "  var rr = (body.extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "  pm.expect(rr, 'raw_request missing: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  var types = (rr.tools || []).map(function (t) { return String(t.type || ''); });",
+                  "  pm.expect(types.filter(function (t) { return /^web_fetch/.test(t); }), 'wire tools: ' + JSON.stringify(types)).to.be.empty;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "vertex/claude-opus-4-7 /anthropic/v1/messages stream web_fetch_20250910 drop is reported on the chunks or in the x-bifrost-dropped-unsupported-tools header - #11447",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/claude-opus-4-7\",\n  \"max_tokens\": 32,\n  \"stream\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word ok.\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"web_fetch_20250910\",\n      \"name\": \"web_fetch\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var hdr = pm.response.headers.get('x-bifrost-dropped-unsupported-tools') || '';",
+                  "pm.test('vertex claude /anthropic stream web_fetch drop: 200 SSE that completes - #11447', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 600)).to.equal(200);",
+                  "  pm.expect(txt, 'stream carried an error event: ' + txt.slice(0, 400)).to.not.include('event: error');",
+                  "  pm.expect(txt, 'stream never finished: ' + txt.slice(0, 400)).to.include('message_stop');",
+                  "});",
+                  "pm.test('vertex claude /anthropic stream web_fetch drop: reported on a chunk extra_fields (body mode) or in the header (headers mode) - #11447', function () {",
+                  "  var onChunk = false;",
+                  "  txt.split('\\n').forEach(function (line) {",
+                  "    var t = line.trim();",
+                  "    if (t.indexOf('data:') !== 0) { return; }",
+                  "    try { var ev = JSON.parse(t.slice(5).trim()); var d = ((ev.extra_fields || {}).dropped_unsupported_tools) || []; if (d.indexOf('web_fetch_20250910') !== -1) { onChunk = true; } } catch (e) { /* keepalive */ }",
+                  "  });",
+                  "  pm.expect(onChunk || hdr.indexOf('web_fetch_20250910') !== -1, 'neither a chunk extra_fields nor the x-bifrost-dropped-unsupported-tools header (' + JSON.stringify(hdr) + ') reports the drop: ' + txt.slice(0, 400)).to.be.true;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

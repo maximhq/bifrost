@@ -6056,6 +6056,9 @@ func populateLatencyExtraFields(ctx *schemas.BifrostContext, resp *schemas.Bifro
 	if start, ok := ctx.Value(schemas.BifrostContextKeyRequestStartTime).(time.Time); ok {
 		resp.PopulateOverheadLatency(ctx, time.Since(start))
 	}
+	// Same spot for the same reason: the request builder recorded the drop on ctx,
+	// and logging reads the response after this.
+	resp.PopulateDroppedUnsupportedTools(ctx)
 }
 
 // shutdownCancelContext forwards cancellation and deadline from bifrost.ctx

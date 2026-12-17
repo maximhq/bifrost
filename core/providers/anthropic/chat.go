@@ -686,10 +686,16 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 			// ProviderFeatures (e.g. web_search on Vertex's non-supporting
 			// model variants, or MCP on Bedrock when this converter is used
 			// by non-Bedrock providers). Function/custom tools are always
-			// kept. The dropped set is discarded — "silent strip + continue"
-			// policy per user direction. See Bedrock's convertToolConfig for
-			// the direct-Bedrock-path equivalent.
-			filtered, _ := ValidateChatToolsForProvider(bifrostReq.Params.Tools, caps)
+			// kept. "Silent strip + continue" policy per user direction: the
+			// request still goes out without the tool. The dropped set is
+			// recorded on ctx so the response reports it in
+			// extra_fields.dropped_unsupported_tools, as Bedrock does (#11447).
+			// See Bedrock's convertToolConfig for the direct-Bedrock-path
+			// equivalent.
+			filtered, dropped := ValidateChatToolsForProvider(bifrostReq.Params.Tools, caps)
+			for _, toolType := range dropped {
+				schemas.AppendToContextList(ctx, schemas.BifrostContextKeyDroppedUnsupportedTools, toolType)
+			}
 			// Chat has no OpenAI counterpart for allowed_callers, but the neutral
 			// ChatTool carries it, so a "programmatic" caller still has to be renamed
 			// to the request's code execution version (see the Responses path).

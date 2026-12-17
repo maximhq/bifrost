@@ -1,7 +1,10 @@
 package anthropic
 
 import (
+	"context"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 )
@@ -209,5 +212,68 @@ func BenchmarkValidateResponsesToolsForProviderBedrockClaude(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		ValidateResponsesToolsForProvider(tools, caps)
+	}
+}
+
+// TestResponsesRequestBuilderRecordsDroppedUnsupportedTools is the Responses-path twin
+// of TestChatRequestRecordsDroppedUnsupportedTools: the typed builder (ValidateTools)
+// strips a server tool the host cannot run, builds the request anyway, and records the
+// drop on ctx for extra_fields.dropped_unsupported_tools (#11447).
+func TestResponsesRequestBuilderRecordsDroppedUnsupportedTools(t *testing.T) {
+	cases := []struct {
+		name        string
+		provider    schemas.ModelProvider
+		tools       []schemas.ResponsesTool
+		wantDropped []string
+	}{
+		{
+			name:        "vertex strips web_fetch and code_interpreter and records both",
+			provider:    schemas.Vertex,
+			tools:       []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeFunction}, {Type: schemas.ResponsesToolTypeWebFetch}, {Type: schemas.ResponsesToolTypeCodeInterpreter}},
+			wantDropped: []string{"web_fetch", "code_interpreter"},
+		},
+		{
+			name:        "vertex strips mcp and records it",
+			provider:    schemas.Vertex,
+			tools:       []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeMCP}},
+			wantDropped: []string{"mcp"},
+		},
+		{
+			name:     "anthropic keeps web_fetch and records nothing",
+			provider: schemas.Anthropic,
+			tools:    []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeWebFetch}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+			req := &schemas.BifrostResponsesRequest{
+				Provider: tc.provider,
+				Model:    "claude-opus-4-8",
+				Input:    makeSimpleInput("hi"),
+				Params:   &schemas.ResponsesParameters{Tools: tc.tools},
+			}
+			cfg := AnthropicRequestBuildConfig{Provider: tc.provider, Model: "claude-opus-4-8", ValidateTools: true}
+			out, err := BuildAnthropicResponsesRequestBody(ctx, req, cfg)
+			if err != nil {
+				t.Fatalf("build: %v", err)
+			}
+			if len(out) == 0 {
+				t.Fatal("empty body")
+			}
+			if len(req.Params.Tools) != len(tc.tools) {
+				t.Fatalf("the shared request's tools were mutated: %d, want %d", len(req.Params.Tools), len(tc.tools))
+			}
+			got, _ := ctx.Value(schemas.BifrostContextKeyDroppedUnsupportedTools).([]string)
+			if len(tc.wantDropped) == 0 {
+				if len(got) != 0 {
+					t.Fatalf("recorded drops = %v, want none", got)
+				}
+				return
+			}
+			if !slices.Equal(got, tc.wantDropped) {
+				t.Fatalf("recorded drops = %v, want %v", got, tc.wantDropped)
+			}
+		})
 	}
 }

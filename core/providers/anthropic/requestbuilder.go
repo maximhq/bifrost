@@ -377,6 +377,11 @@ func BuildAnthropicResponsesRequestBody(ctx *schemas.BifrostContext, request *sc
 			// and the Bedrock Responses path. Use a shallow copy so the shared
 			// (possibly pooled) request and its Params are never mutated.
 			if keep, dropped := ValidateResponsesToolsForProvider(request.Params.Tools, schemas.ResolveModelCaps(cfg.Provider, capModel)); len(dropped) > 0 {
+				// Recorded on ctx so the response reports the drop in
+				// extra_fields.dropped_unsupported_tools, as Bedrock does (#11447).
+				for _, toolType := range dropped {
+					schemas.AppendToContextList(ctx, schemas.BifrostContextKeyDroppedUnsupportedTools, toolType)
+				}
 				reqCopy := *request
 				paramsCopy := *request.Params
 				paramsCopy.Tools = keep
