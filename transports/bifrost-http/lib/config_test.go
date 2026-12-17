@@ -16895,6 +16895,491 @@ func (l *fatalRecordingLogger) Fatal(msg string, args ...any) {
 	l.fatals = append(l.fatals, fmt.Sprintf(msg, args...))
 }
 
+// TestSQLite_GovernanceSyncRetriesTransactionConflicts: a deadlock or serialization failure aborts the
+// sync's transaction on Postgres, so the sync runs again from an untouched copy of the file and a fresh
+// store read. Any other error, or the last failed attempt, stays fatal. The error is injected with a
+// gorm callback because SQLite never raises one.
+func TestSQLite_GovernanceSyncRetriesTransactionConflicts(t *testing.T) {
+	inlineBudget := func(id string) []tables.TableBudget {
+		return []tables.TableBudget{{ID: id, MaxLimit: 10, ResetDuration: "1M"}}
+	}
+	governanceFile := func() *configstore.GovernanceConfig {
+		return &configstore.GovernanceConfig{
+			Budgets: []tables.TableBudget{{ID: "file-budget", MaxLimit: 100, ResetDuration: "1d"}},
+			// An id-less team is given an id by the merge, and its hash must still be the file's as written. A
+			// legacy calendar flag is promoted to its team at parse time, so a retry must promote it again.
+			Teams: []tables.TableTeam{{ID: "team-1", Name: "Team One", Budgets: []tables.TableBudget{{ID: "team-budget", MaxLimit: 10, ResetDuration: "1M",
+				CalendarAlignedInput: schemas.Ptr(true)}}}, {Name: "Team Two"}},
+			Customers: []tables.TableCustomer{{ID: "customer-1", Name: "Customer One", Budgets: inlineBudget("customer-budget")}},
+			VirtualKeys: []tables.TableVirtualKey{{ID: "vk-1", Name: "vk-1", Value: *schemas.NewSecretVar("sk-bf-vk-1"), IsActive: schemas.Ptr(true),
+				Budgets: inlineBudget("vk-budget"),
+				ProviderConfigs: []tables.TableVirtualKeyProviderConfig{{Provider: "openai", Weight: ptrFloat64(1), AllowedModels: []string{"*"},
+					Budgets: inlineBudget("pc-budget")}}}},
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		failures  int
+		err       error
+		wantFatal bool
+	}{
+		{name: "clean import", failures: 0},
+		{name: "deadlock retried", failures: 2, err: errors.New("ERROR: deadlock detected (SQLSTATE 40P01)")},
+		{name: "serialization failure retried", failures: 1, err: errors.New("ERROR: could not serialize access (SQLSTATE 40001)")},
+		{name: "conflict on every attempt is fatal", failures: governanceSyncAttempts, err: errors.New("ERROR: deadlock detected (SQLSTATE 40P01)"), wantFatal: true},
+		{name: "other errors are not retried", failures: 1, err: errors.New("disk full"), wantFatal: true},
+	} {
+		for _, sourceOfTruth := range []string{"", SourceOfTruthConfigJSON} {
+			t.Run(tc.name+"/source_of_truth="+sourceOfTruth, func(t *testing.T) {
+				recorder := &fatalRecordingLogger{}
+				SetLogger(recorder)
+				defer initTestLogger()
+				tempDir := createTempDir(t)
+				configData := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+					"openai": {Keys: []schemas.Key{{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Weight: 1}}},
+				}, tempDir)
+				configData.SourceOfTruth = sourceOfTruth
+				configData.Governance = governanceFile()
+				createConfigFile(t, tempDir, configData)
+
+				ctx := context.Background()
+				// The same file synced on its first attempt, for the retried sync to match.
+				var baselineStore, baselineMemory []string
+				if !tc.wantFatal {
+					baselineDir := createTempDir(t)
+					baselineData := makeConfigDataWithProvidersAndDir(configData.Providers, baselineDir)
+					baselineData.SourceOfTruth = sourceOfTruth
+					baselineData.Governance = governanceFile()
+					createConfigFile(t, baselineDir, baselineData)
+					baseline, err := LoadConfig(ctx, baselineDir)
+					require.NoError(t, err)
+					require.Empty(t, recorder.fatals)
+					stored, err := baseline.ConfigStore.GetGovernanceConfig(ctx)
+					require.NoError(t, err)
+					baselineStore, baselineMemory = governanceSummary(stored), governanceSummary(baseline.GovernanceConfig)
+					baseline.Close(ctx)
+				}
+
+				// Installed only after the baseline closed, so the baseline cannot use up the injected failures.
+				// Fails the last budget insert of each attempt, after the attempt has edited its copy of the file;
+				// creates counts every attempt at it, failed or not.
+				creates, failures := 0, 0
+				RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
+					require.NoError(t, store.DB().Callback().Create().Before("gorm:create").Register("test:fail_sync", func(tx *gorm.DB) {
+						if tx.Statement.Table != "governance_budgets" || tx.Statement.Schema == nil {
+							return
+						}
+						if budget, ok := tx.Statement.Dest.(*tables.TableBudget); ok && budget.ID == "pc-budget" {
+							creates++
+							if failures < tc.failures {
+								failures++
+								_ = tx.AddError(tc.err)
+							}
+						}
+					}))
+				})
+				defer RegisterConfigStoreReadyHook(nil)
+
+				config, err := LoadConfig(ctx, tempDir)
+				require.NoError(t, err)
+				if tc.wantFatal {
+					config.Close(ctx)
+					require.Len(t, recorder.fatals, 1)
+					assert.Contains(t, recorder.fatals[0], tc.err.Error())
+					// A conflict on every attempt uses all of them; any other error is not retried.
+					assert.Equal(t, tc.failures, failures)
+					if configstore.IsRetryableTransactionError(tc.err) {
+						assert.Equal(t, governanceSyncAttempts, creates, "a conflict on every attempt must use every attempt")
+					} else {
+						assert.Equal(t, 1, creates, "a non-retryable error must not be retried")
+					}
+					return
+				}
+				assert.Empty(t, recorder.fatals)
+				assert.Equal(t, tc.failures, failures)
+				// One create per attempt: the clean import succeeds first time, a recovery once after its failures.
+				assert.Equal(t, tc.failures+1, creates)
+				for _, id := range []string{"file-budget", "team-budget", "customer-budget", "vk-budget", "pc-budget"} {
+					exists, _ := countBudget(t, config, id)
+					assert.True(t, exists, "budget %s was not written by the retry", id)
+				}
+				stored, err := config.ConfigStore.GetGovernanceConfig(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, baselineStore, governanceSummary(stored), "the retried sync stored something a first-attempt sync does not")
+				assert.Equal(t, baselineMemory, governanceSummary(config.GovernanceConfig), "the retried sync left memory unlike a first-attempt sync")
+				assert.Contains(t, baselineStore, "team Team One hash-set=true calendar=true budgets=0", "the legacy calendar flag was not promoted")
+				var before tables.TableTeam
+				require.NoError(t, config.ConfigStore.DB().Where("name = ?", "Team Two").First(&before).Error)
+				config.Close(ctx)
+
+				// The same file again changes nothing.
+				config, err = LoadConfig(ctx, tempDir)
+				require.NoError(t, err)
+				defer config.Close(ctx)
+				var after tables.TableTeam
+				require.NoError(t, config.ConfigStore.DB().Where("name = ?", "Team Two").First(&after).Error)
+				assert.Equal(t, before.ID, after.ID)
+				assert.Equal(t, before.ConfigHash, after.ConfigHash)
+				// Source of truth rewrites every declared row on each boot, as in v2.9.2.
+				if sourceOfTruth == "" {
+					assert.True(t, before.UpdatedAt.Equal(after.UpdatedAt), "the retried sync stored a hash the next boot does not match")
+				}
+				assert.Empty(t, recorder.fatals)
+			})
+		}
+	}
+}
+
+// TestSQLite_GovernanceKeyReferenceConflictsAreRetried: the provider_key_name lookup runs on every attempt,
+// so a serialization failure there is retried like one in the merge, while a missing key stays fatal at once.
+func TestSQLite_GovernanceKeyReferenceConflictsAreRetried(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		keyName   string
+		wantFatal string
+		lookups   int
+	}{
+		{name: "conflict in the lookup is retried", keyName: "key-1", lookups: 2},
+		{name: "missing key is fatal", keyName: "missing-key", wantFatal: "provider key not found", lookups: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := &fatalRecordingLogger{}
+			SetLogger(recorder)
+			defer initTestLogger()
+			tempDir := createTempDir(t)
+			configData := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+				"openai": {Keys: []schemas.Key{{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Weight: 1}}},
+			}, tempDir)
+			configData.Governance = &configstore.GovernanceConfig{RoutingRules: []tables.TableRoutingRule{{
+				ID: "rr-1", Name: "rr", CelExpression: "true", Scope: "global",
+				Targets: []tables.TableRoutingTarget{{Provider: schemas.Ptr("openai"), ProviderKeyName: schemas.Ptr(tc.keyName), Weight: 1}},
+			}}}
+			createConfigFile(t, tempDir, configData)
+
+			// Only the name lookup selects key_id alone; its first run fails as Postgres would under contention.
+			lookups := 0
+			RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
+				require.NoError(t, store.DB().Callback().Query().Before("gorm:query").Register("test:fail_key_lookup", func(tx *gorm.DB) {
+					if _, ok := tx.Statement.Dest.(*tables.TableKey); !ok || !slices.Equal(tx.Statement.Selects, []string{"key_id"}) {
+						return
+					}
+					lookups++
+					if lookups == 1 && tc.wantFatal == "" {
+						_ = tx.AddError(errors.New("ERROR: could not serialize access (SQLSTATE 40001)"))
+					}
+				}))
+			})
+			defer RegisterConfigStoreReadyHook(nil)
+
+			ctx := context.Background()
+			config, err := LoadConfig(ctx, tempDir)
+			require.NoError(t, err)
+			defer config.Close(ctx)
+			assert.Equal(t, tc.lookups, lookups)
+			if tc.wantFatal != "" {
+				require.Len(t, recorder.fatals, 1)
+				assert.Contains(t, recorder.fatals[0], tc.wantFatal)
+				return
+			}
+			assert.Empty(t, recorder.fatals)
+			stored, err := config.ConfigStore.GetGovernanceConfig(ctx)
+			require.NoError(t, err)
+			require.Len(t, stored.RoutingRules, 1)
+			require.Len(t, stored.RoutingRules[0].Targets, 1)
+			require.NotNil(t, stored.RoutingRules[0].Targets[0].KeyID)
+			assert.Equal(t, "key-1", *stored.RoutingRules[0].Targets[0].KeyID)
+		})
+	}
+}
+
+// governanceSummary renders what a governance sync writes, leaving out generated team ids and timestamps
+// so two syncs of the same file compare equal.
+func governanceSummary(gov *configstore.GovernanceConfig) []string {
+	if gov == nil {
+		return nil
+	}
+	teamNames := map[string]string{}
+	for _, team := range gov.Teams {
+		teamNames[team.ID] = team.Name
+	}
+	owner := func(id *string) string {
+		if id == nil {
+			return "-"
+		}
+		if name, ok := teamNames[*id]; ok {
+			return name
+		}
+		return *id
+	}
+	budgets := func(rows []tables.TableBudget) []string {
+		out := make([]string, 0, len(rows))
+		for _, b := range rows {
+			out = append(out, fmt.Sprintf("%s max=%v reset=%s usage=%v hash=%s team=%s customer=%s vk=%s pc=%v",
+				b.ID, b.MaxLimit, b.ResetDuration, b.CurrentUsage, b.ConfigHash, owner(b.TeamID), owner(b.CustomerID), owner(b.VirtualKeyID), b.ProviderConfigID != nil))
+		}
+		slices.Sort(out)
+		return out
+	}
+	var out []string
+	for _, line := range budgets(gov.Budgets) {
+		out = append(out, "budget "+line)
+	}
+	for _, team := range gov.Teams {
+		out = append(out, fmt.Sprintf("team %s hash-set=%v calendar=%v budgets=%d", team.Name, team.ConfigHash != "", team.CalendarAligned, len(team.Budgets)))
+		out = append(out, fmt.Sprintf("team %s hash=%s customer=%s budgets=%v", team.Name, team.ConfigHash, owner(team.CustomerID), budgets(team.Budgets)))
+	}
+	for _, customer := range gov.Customers {
+		out = append(out, fmt.Sprintf("customer %s name=%s hash=%s calendar=%v budgets=%v", customer.ID, customer.Name, customer.ConfigHash, customer.CalendarAligned, budgets(customer.Budgets)))
+	}
+	for _, vk := range gov.VirtualKeys {
+		providers := make([]string, 0, len(vk.ProviderConfigs))
+		for _, pc := range vk.ProviderConfigs {
+			providers = append(providers, fmt.Sprintf("%s models=%v budgets=%v", pc.Provider, pc.AllowedModels, budgets(pc.Budgets)))
+		}
+		slices.Sort(providers)
+		out = append(out, fmt.Sprintf("vk %s name=%s hash=%s team=%s calendar=%v budgets=%v providers=%v mcp=%d",
+			vk.ID, vk.Name, vk.ConfigHash, owner(vk.TeamID), vk.CalendarAligned, budgets(vk.Budgets), providers, len(vk.MCPConfigs)))
+	}
+	slices.Sort(out)
+	return out
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_CustomerBudgetLinkSurvivesRestarts: a customer with inline budgets
+// that also links a governance.budgets entry by budget_id keeps that budget on every restart. Written in id
+// order after the customers, the linked budget looked stale to the customer's inline reconcile and was
+// deleted before the budget pass rewrote it, which failed the sync.
+func TestSQLite_SourceOfTruthConfigJSON_CustomerBudgetLinkSurvivesRestarts(t *testing.T) {
+	for _, sourceOfTruth := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+sourceOfTruth, func(t *testing.T) {
+			recorder := &fatalRecordingLogger{}
+			SetLogger(recorder)
+			defer initTestLogger()
+			tempDir := createTempDir(t)
+			configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
+			configData.SourceOfTruth = sourceOfTruth
+			configData.Governance = &configstore.GovernanceConfig{
+				Budgets: []tables.TableBudget{{ID: "cust-linked", MaxLimit: 50, ResetDuration: "1M"}},
+				Customers: []tables.TableCustomer{{ID: "cust-1", Name: "Cust 1", BudgetID: schemas.Ptr("cust-linked"),
+					Budgets: []tables.TableBudget{{ID: "cust-inline", MaxLimit: 50, ResetDuration: "1M"}}}},
+			}
+			createConfigFile(t, tempDir, configData)
+			ctx := context.Background()
+			for boot := 1; boot <= 3; boot++ {
+				config, err := LoadConfig(ctx, tempDir)
+				require.NoError(t, err)
+				assert.Empty(t, recorder.fatals, "boot %d", boot)
+				for _, id := range []string{"cust-linked", "cust-inline"} {
+					var budget tables.TableBudget
+					require.NoError(t, config.ConfigStore.DB().First(&budget, "id = ?", id).Error, "boot %d: budget %s", boot, id)
+					if assert.NotNil(t, budget.CustomerID, "boot %d: budget %s lost its customer", boot, id) {
+						assert.Equal(t, "cust-1", *budget.CustomerID)
+					}
+				}
+				config.Close(ctx)
+			}
+		})
+	}
+}
+
+// TestSQLite_CustomerEditKeepsItsBudgets: editing a customer keeps every budget the file gives it, inline,
+// by budget_id or by customer_id on a governance.budgets entry, with its spend, on every later boot too.
+// Rewriting the customer used to delete or unlink the governance.budgets entry naming it.
+func TestSQLite_CustomerEditKeepsItsBudgets(t *testing.T) {
+	for _, sourceOfTruth := range []string{"", SourceOfTruthConfigJSON} {
+		for _, linked := range []bool{false, true} {
+			t.Run(fmt.Sprintf("source_of_truth=%s/budget_id=%v", sourceOfTruth, linked), func(t *testing.T) {
+				recorder := &fatalRecordingLogger{}
+				SetLogger(recorder)
+				defer initTestLogger()
+				tempDir := createTempDir(t)
+				ctx := context.Background()
+				ids := []string{"cust-inline", "cust-top"}
+				declare := func(name string) {
+					configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
+					configData.SourceOfTruth = sourceOfTruth
+					customer := tables.TableCustomer{ID: "cust-1", Name: name,
+						Budgets: []tables.TableBudget{{ID: "cust-inline", MaxLimit: 50, ResetDuration: "1M"}}}
+					budgets := []tables.TableBudget{{ID: "cust-top", MaxLimit: 50, ResetDuration: "1M", CustomerID: schemas.Ptr("cust-1")}}
+					if linked {
+						customer.BudgetID = schemas.Ptr("cust-linked")
+						budgets = append(budgets, tables.TableBudget{ID: "cust-linked", MaxLimit: 50, ResetDuration: "1M"})
+					}
+					configData.Governance = &configstore.GovernanceConfig{Budgets: budgets, Customers: []tables.TableCustomer{customer}}
+					createConfigFile(t, tempDir, configData)
+				}
+				if linked {
+					ids = append(ids, "cust-linked")
+				}
+				declare("Cust 1")
+				config, err := LoadConfig(ctx, tempDir)
+				require.NoError(t, err)
+				require.Empty(t, recorder.fatals)
+				require.NoError(t, config.ConfigStore.DB().Exec("UPDATE governance_budgets SET current_usage = 7").Error)
+				config.Close(ctx)
+
+				declare("Cust 1 renamed")
+				for boot := 2; boot <= 3; boot++ {
+					config, err := LoadConfig(ctx, tempDir)
+					require.NoError(t, err)
+					assert.Empty(t, recorder.fatals, "boot %d", boot)
+					for _, id := range ids {
+						var budget tables.TableBudget
+						require.NoError(t, config.ConfigStore.DB().First(&budget, "id = ?", id).Error, "boot %d: budget %s", boot, id)
+						if assert.NotNil(t, budget.CustomerID, "boot %d: budget %s lost its customer", boot, id) {
+							assert.Equal(t, "cust-1", *budget.CustomerID)
+						}
+						assert.EqualValues(t, 7, budget.CurrentUsage, "boot %d: budget %s lost its spend", boot, id)
+					}
+					config.Close(ctx)
+				}
+			})
+		}
+	}
+}
+
+// TestReparseFileGovernanceMatchesFirstParse: a retried sync re-parses config.json's governance section
+// and gets what the first attempt started from, though loading has since rewritten what the first parse
+// read: the MCP client a version 1 key is backfilled with was rejected, the provider map was rebuilt, the
+// admin password was hashed in place and the failed attempt edited its copy.
+func TestReparseFileGovernanceMatchesFirstParse(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+	store := createTestSQLiteConfigStore(t, t.TempDir())
+	require.NoError(t, store.AddProvider(ctx, schemas.OpenAI, configstore.ProviderConfig{Keys: []schemas.Key{
+		{ID: "k-openai-prod", Name: "OpenAI Prod", Value: *schemas.NewSecretVar("sk-o"), Models: schemas.WhiteList{"*"}, Weight: 1},
+	}}))
+	config := &Config{ConfigStore: store}
+	raw := []byte(`{"version":1,
+		"providers":{"openai":{"keys":[{"name":"OpenAI Prod","value":"sk-o","weight":1}]}},
+		"mcp":{"client_configs":[{"name":"rejected-client","connection_type":"http"}]},
+		"governance":{
+			"auth_config":{"is_enabled":true,"admin_username":"admin","admin_password":"plain-secret"},
+			"budgets":[{"id":"linked","max_limit":10,"reset_duration":"1M","calendar_aligned":true,"business_unit_id":"bu-1"}],
+			"customers":[{"id":"cust-1","name":"Cust","budget_id":"linked"}],
+			"teams":[{"id":"team-1","name":"Team","budgets":[{"id":"team-b","max_limit":5,"reset_duration":"1d","calendar_aligned":true}]}],
+			"virtual_keys":[{"id":"vk-1","name":"vk-1","value":"sk-bf-vk-1"}],
+			"routing_rules":[{"id":"rr-1","name":"rr","cel_expression":"true","scope":"global",
+				"targets":[{"provider":"openai","provider_key_name":"OpenAI Prod","weight":1}]}]}}`)
+
+	var configData ConfigData
+	require.NoError(t, json.Unmarshal(raw, &configData))
+	var warnings []string
+	prepareGovernance(&configData, func(format string, args ...any) {
+		warnings = append(warnings, fmt.Sprintf(format, args...))
+	})
+	require.Len(t, warnings, 1, "business_unit_id on governance.budgets warns once")
+	require.NoError(t, resolveGovernanceKeyReferences(ctx, config, configData.Governance))
+	first := configData.Governance
+
+	// What the first parse and a correct re-parse both give.
+	vk := first.VirtualKeys[0]
+	require.Len(t, vk.ProviderConfigs, 1)
+	assert.Equal(t, "openai", vk.ProviderConfigs[0].Provider)
+	require.Len(t, vk.MCPConfigs, 1)
+	assert.Equal(t, "rejected-client", vk.MCPConfigs[0].MCPClientName)
+	assert.True(t, first.Teams[0].CalendarAligned)
+	assert.True(t, first.Customers[0].CalendarAligned)
+	assert.Nil(t, first.Budgets[0].BusinessUnitID)
+	assert.Equal(t, "k-openai-prod", *first.RoutingRules[0].Targets[0].KeyID)
+	expected, err := reparseFileGovernance(configData.governanceInputs, first.AuthConfig)
+	require.NoError(t, err)
+	require.NoError(t, resolveGovernanceKeyReferences(ctx, config, expected))
+	require.Equal(t, first, expected)
+
+	// Loading moves on: the admin password is hashed in place, the MCP client is rejected, the providers
+	// are rebuilt, and a failed sync attempt edits the section.
+	hashed, err := encrypt.Hash("plain-secret")
+	require.NoError(t, err)
+	first.AuthConfig.AdminPassword = preserveSecretVar(first.AuthConfig.AdminPassword, hashed)
+	configData.MCP.ClientConfigs = nil
+	configData.Providers = map[string]configstore.ProviderConfig{"anthropic": {}}
+	first.Teams[0].ConfigHash = "edited"
+	first.Budgets[0].CurrentUsage = 3
+	first.VirtualKeys[0].ProviderConfigs = nil
+
+	again, err := reparseFileGovernance(configData.governanceInputs, first.AuthConfig)
+	require.NoError(t, err)
+	require.NoError(t, resolveGovernanceKeyReferences(ctx, config, again))
+	assert.Same(t, first.AuthConfig, again.AuthConfig, "the retry must keep the hashed auth config")
+	assert.True(t, isPasswordHash(again.AuthConfig.AdminPassword.GetValue()), "the retry brought back the plaintext password")
+	expected.AuthConfig = first.AuthConfig
+	assert.Equal(t, expected, again)
+	assert.Len(t, warnings, 1, "a retry must not warn again")
+
+	none, err := reparseFileGovernance(newFileGovernanceInputs([]byte(`{"governance":null}`), 2, nil, nil), nil)
+	require.NoError(t, err)
+	assert.Nil(t, none)
+}
+
+// TestReparseFileGovernanceMergesDuplicateSections: encoding/json merges two "governance" objects into
+// the one field, so a retry must re-parse to both sections' entries, not only the last object's.
+func TestReparseFileGovernanceMergesDuplicateSections(t *testing.T) {
+	initTestLogger()
+	raw := []byte(`{"version":2,
+		"governance":{"budgets":[{"id":"b-1","max_limit":10,"reset_duration":"1d"}]},
+		"governance":{"rate_limits":[{"id":"rl-1","request_max_limit":5,"request_reset_duration":"1m"}],
+			"routing_rules":[{"id":"rr-1","name":"rr","cel_expression":"true","scope":"global","targets":[{"provider":"openai","weight":1}]}]}}`)
+	var configData ConfigData
+	require.NoError(t, json.Unmarshal(raw, &configData))
+	prepareGovernance(&configData, func(string, ...any) {})
+	first := configData.Governance
+	require.Len(t, first.Budgets, 1, "the first object's budgets were not merged")
+	require.Len(t, first.RateLimits, 1)
+	require.Len(t, first.RoutingRules, 1)
+
+	again, err := reparseFileGovernance(configData.governanceInputs, first.AuthConfig)
+	require.NoError(t, err)
+	assert.Equal(t, first, again, "a retry must re-parse both governance objects")
+}
+
+// TestFileGovernanceInputsFollowFieldBinding: encoding/json binds "Governance" to the governance field, so
+// that spelling must be prepared on the first parse and kept for retries exactly like the lowercase key.
+func TestFileGovernanceInputsFollowFieldBinding(t *testing.T) {
+	initTestLogger()
+	prepared := func(key string) (*configstore.GovernanceConfig, *configstore.GovernanceConfig) {
+		raw := []byte(`{"version":1,
+			"providers":{"openai":{"keys":[{"name":"OpenAI Prod","value":"sk-o","weight":1}]}},
+			"` + key + `":{
+				"teams":[{"id":"team-1","name":"Team","budgets":[{"id":"team-b","max_limit":5,"reset_duration":"1d","calendar_aligned":true}]}],
+				"virtual_keys":[{"id":"vk-1","name":"vk-1","value":"sk-bf-vk-1","provider_configs":[]}]}}`)
+		var configData ConfigData
+		require.NoError(t, json.Unmarshal(raw, &configData))
+		require.NotNil(t, configData.Governance, key)
+		inputs := configData.governanceInputs
+		require.NotNil(t, inputs, "%s: the file was not kept for retries", key)
+		// The first parse is prepared from the decoded config alone, never from the kept bytes.
+		configData.governanceInputs = nil
+		prepareGovernance(&configData, func(string, ...any) {})
+		again, err := reparseFileGovernance(inputs, configData.Governance.AuthConfig)
+		require.NoError(t, err)
+		return configData.Governance, again
+	}
+	lower, lowerAgain := prepared("governance")
+	upper, upperAgain := prepared("Governance")
+
+	assert.True(t, upper.Teams[0].CalendarAligned, "the legacy calendar flag was not promoted")
+	require.Len(t, upper.VirtualKeys[0].ProviderConfigs, 1, "the version 1 key was not backfilled")
+	assert.Equal(t, "openai", upper.VirtualKeys[0].ProviderConfigs[0].Provider)
+	assert.Equal(t, lower, upper)
+	assert.Equal(t, lowerAgain, upperAgain)
+	assert.Equal(t, upper, upperAgain, "a retry must re-prepare the section the same way")
+}
+
+// TestGovernanceSyncRetryDelayIsJittered: 100ms doubling per attempt, within ±50%.
+func TestGovernanceSyncRetryDelayIsJittered(t *testing.T) {
+	for attempt := 1; attempt < governanceSyncAttempts; attempt++ {
+		base := 100 * time.Millisecond << (attempt - 1)
+		seen := map[time.Duration]bool{}
+		for range 50 {
+			delay := governanceSyncRetryDelay(attempt)
+			assert.GreaterOrEqual(t, delay, base/2)
+			assert.Less(t, delay, base+base/2)
+			seen[delay] = true
+		}
+		assert.Greater(t, len(seen), 1, "attempt %d: every delay was the same, so there is no jitter", attempt)
+	}
+}
+
 // TestSQLite_SourceOfTruthConfigJSON_KeepsInlineLimitsAcrossRestarts: budgets and rate limits declared
 // inline on a team, customer, virtual key or provider config are the file's, so the prune of
 // governance.budgets and governance.rate_limits keeps them. Pruned, a budget was deleted on one boot and

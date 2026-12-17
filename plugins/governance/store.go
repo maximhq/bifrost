@@ -3,6 +3,7 @@ package governance
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -3390,15 +3392,22 @@ type budgetDumpRow struct {
 	OverrideAnchorReset     *time.Time
 }
 
-// isDumpDeadlock reports whether a dump error is a database deadlock. In a
+// isDumpDeadlock reports whether a dump error is a Postgres deadlock (40P01). In a
 // multi-node setup that simply means another node wrote the same rows first;
 // this node's usage is still held in memory and in the gossip baselines, so the
-// next cycle persists it.
+// next cycle persists it. Serialization failures (40001) are not matched, since the
+// final dump at shutdown has no next cycle and must report them.
 func isDumpDeadlock(err error) bool {
-	errStr := err.Error()
-	return strings.Contains(errStr, "deadlock") ||
-		strings.Contains(errStr, "40P01") ||
-		strings.Contains(errStr, "1213")
+	if err == nil {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == "40P01"
+	}
+	// Some wrappers flatten the driver error to text.
+	msg := err.Error()
+	return strings.Contains(msg, "SQLSTATE 40P01") || strings.Contains(msg, "deadlock detected")
 }
 
 // supportsBatchedDump reports whether the dialect supports the
@@ -3413,6 +3422,61 @@ func isDumpDeadlock(err error) bool {
 // at millisecond precision, instead.
 func supportsBatchedDump(tx *gorm.DB) bool {
 	return tx.Dialector.Name() == "postgres"
+}
+
+// dumpValues renders rows as the body of a VALUES list, one tuple per row, with its args.
+func dumpValues[T any](rows []T, tuple string, args func(T) []any) (string, []any) {
+	var sb strings.Builder
+	out := make([]any, 0, len(rows)*strings.Count(tuple, "?"))
+	for i, row := range rows {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		sb.WriteString(tuple)
+		out = append(out, args(row)...)
+	}
+	return sb.String(), out
+}
+
+// lockChangedDumpRows locks, in byte order of id and FOR NO KEY UPDATE, the rows of a batch that
+// currently match changed, the batch UPDATE's condition over t (the row) and v (the batch values, with
+// the given columns). The startup config sync locks in the same order, so the common case cannot deadlock
+// with it, idle rows stay unlocked and FK checks on them are not blocked. Callers still run their UPDATE
+// over the whole batch with its own filter, so a row that changed after the lock is written as before
+// (the final dump at shutdown must not leave stale usage); only that row is locked out of id order, and a
+// deadlock there is retryable: the dump retries next tick and the sync retries.
+func lockChangedDumpRows[T any](ctx context.Context, tx *gorm.DB, table string, batch []T, id func(T) string, tuple, columns string, args func(T) []any, changed string) error {
+	byID := make(map[string]T, len(batch))
+	ids := make([]string, 0, len(batch))
+	for _, row := range batch {
+		byID[id(row)] = row
+		ids = append(ids, id(row))
+	}
+	_, err := configstore.LockRowsInIDOrder(ctx, tx, table, ids, configstore.LockForNoKeyUpdate, func(chunk []string) (string, []any) {
+		rows := make([]T, 0, len(chunk))
+		for _, rowID := range chunk {
+			rows = append(rows, byID[rowID])
+		}
+		values, valueArgs := dumpValues(rows, tuple, args)
+		return "EXISTS (SELECT 1 FROM (VALUES " + values + ") AS v(" + columns + ") WHERE v.id = t.id AND (" + changed + "))", valueArgs
+	})
+	return err
+}
+
+// rateLimitDumpChanged matches a rate limit when some pair the dump may write would change: an UPDATE
+// that matches writes a new row version even when nothing changes, and every dump sends every row. The
+// last_reset bounds keep a pair captured in an older window, here or on another node, from rolling a
+// persisted reset back.
+const rateLimitDumpChanged = "(t.token_last_reset <= v.tlr AND (t.token_current_usage, t.token_last_reset) IS DISTINCT FROM (v.tcu, v.tlr))" +
+	" OR (t.request_last_reset <= v.rlr AND (t.request_current_usage, t.request_last_reset) IS DISTINCT FROM (v.rcu, v.rlr))"
+
+const (
+	rateLimitDumpTuple   = "(?::varchar,?::bigint,?::timestamptz,?::bigint,?::timestamptz)"
+	rateLimitDumpColumns = "id, tcu, tlr, rcu, rlr"
+)
+
+func rateLimitDumpArgs(row rateLimitDumpRow) []any {
+	return []any{row.ID, row.TokenCurrentUsage, row.TokenLastReset, row.RequestCurrentUsage, row.RequestLastReset}
 }
 
 // dumpRateLimitBatch persists one batch of rate-limit counters, as a single
@@ -3444,28 +3508,19 @@ func (gs *LocalGovernanceStore) dumpRateLimitBatch(ctx context.Context, tx *gorm
 		return nil
 	}
 
-	var sb strings.Builder
-	args := make([]any, 0, len(batch)*5)
-	sb.WriteString("UPDATE " + configstoreTables.TableRateLimit{}.TableName() + " AS t SET " +
+	table := configstoreTables.TableRateLimit{}.TableName()
+	if err := lockChangedDumpRows(ctx, tx, table, batch, func(row rateLimitDumpRow) string { return row.ID },
+		rateLimitDumpTuple, rateLimitDumpColumns, rateLimitDumpArgs, rateLimitDumpChanged); err != nil {
+		return err
+	}
+	values, args := dumpValues(batch, rateLimitDumpTuple, rateLimitDumpArgs)
+	query := "UPDATE " + table + " AS t SET " +
 		"token_current_usage = CASE WHEN t.token_last_reset <= v.tlr THEN v.tcu ELSE t.token_current_usage END, " +
 		"token_last_reset = CASE WHEN t.token_last_reset <= v.tlr THEN v.tlr ELSE t.token_last_reset END, " +
 		"request_current_usage = CASE WHEN t.request_last_reset <= v.rlr THEN v.rcu ELSE t.request_current_usage END, " +
-		"request_last_reset = CASE WHEN t.request_last_reset <= v.rlr THEN v.rlr ELSE t.request_last_reset END FROM (VALUES ")
-	for i, row := range batch {
-		if i > 0 {
-			sb.WriteString(",")
-		}
-		sb.WriteString("(?::varchar,?::bigint,?::timestamptz,?::bigint,?::timestamptz)")
-		args = append(args, row.ID, row.TokenCurrentUsage, row.TokenLastReset, row.RequestCurrentUsage, row.RequestLastReset)
-	}
-	// A row is matched only when some pair it may write would change: an UPDATE
-	// that matches writes a new row version even when nothing changes, and every
-	// dump sends every row. The last_reset bounds keep a pair captured in an
-	// older window, here or on another node, from rolling a persisted reset back.
-	sb.WriteString(") AS v(id, tcu, tlr, rcu, rlr) WHERE t.id = v.id AND (" +
-		"(t.token_last_reset <= v.tlr AND (t.token_current_usage, t.token_last_reset) IS DISTINCT FROM (v.tcu, v.tlr))" +
-		" OR (t.request_last_reset <= v.rlr AND (t.request_current_usage, t.request_last_reset) IS DISTINCT FROM (v.rcu, v.rlr)))")
-	if err := tx.WithContext(ctx).Exec(sb.String(), args...).Error; err != nil {
+		"request_last_reset = CASE WHEN t.request_last_reset <= v.rlr THEN v.rlr ELSE t.request_last_reset END " +
+		"FROM (VALUES " + values + ") AS v(" + rateLimitDumpColumns + ") WHERE t.id = v.id AND (" + rateLimitDumpChanged + ")"
+	if err := tx.WithContext(ctx).Exec(query, args...).Error; err != nil {
 		return fmt.Errorf("failed to dump %d rate limits: %w", len(batch), err)
 	}
 	return nil
@@ -3516,41 +3571,31 @@ func (gs *LocalGovernanceStore) writeBudgetBatch(ctx context.Context, tx *gorm.D
 	}
 
 	table := configstoreTables.TableBudget{}.TableName()
-
-	var overrideSQL strings.Builder
-	overrideArgs := make([]any, 0, len(batch)*7)
-	overrideSQL.WriteString("UPDATE " + table + " AS t SET " +
-		"override_amount = v.oa, override_mode = v.om, override_cycles_remaining = v.ocr, " +
-		"override_cycles_total = v.oct, override_anchor_reset = v.oar FROM (VALUES ")
-	for i, row := range batch {
-		if i > 0 {
-			overrideSQL.WriteString(",")
-		}
-		overrideSQL.WriteString("(?::varchar,?::double precision,?::varchar,?::integer,?::integer,?::timestamptz,?::timestamptz)")
-		overrideArgs = append(overrideArgs, row.ID, row.OverrideAmount, string(row.OverrideMode),
-			row.OverrideCyclesRemaining, row.OverrideCyclesTotal, row.OverrideAnchorReset, row.LastReset)
+	// The override write needs a strictly older last_reset; IS DISTINCT FROM keeps an unchanged row from
+	// getting a new row version.
+	overrideChanged := "t.last_reset < v.lr AND (t.override_amount, t.override_mode, t.override_cycles_remaining," +
+		" t.override_cycles_total, t.override_anchor_reset) IS DISTINCT FROM (v.oa, v.om, v.ocr, v.oct, v.oar)"
+	usageChanged := "t.last_reset " + usageGuard + " v.lr AND (t.current_usage, t.last_reset) IS DISTINCT FROM (v.cu, v.lr)"
+	const tuple = "(?::varchar,?::double precision,?::timestamptz,?::double precision,?::varchar,?::integer,?::integer,?::timestamptz)"
+	const columns = "id, cu, lr, oa, om, ocr, oct, oar"
+	args := func(row budgetDumpRow) []any {
+		return []any{row.ID, row.CurrentUsage, row.LastReset, row.OverrideAmount, string(row.OverrideMode),
+			row.OverrideCyclesRemaining, row.OverrideCyclesTotal, row.OverrideAnchorReset}
 	}
-	// IS DISTINCT FROM keeps an unchanged row from getting a new row version.
-	overrideSQL.WriteString(") AS v(id, oa, om, ocr, oct, oar, lr) WHERE t.id = v.id AND t.last_reset < v.lr" +
-		" AND (t.override_amount, t.override_mode, t.override_cycles_remaining, t.override_cycles_total, t.override_anchor_reset)" +
-		" IS DISTINCT FROM (v.oa, v.om, v.ocr, v.oct, v.oar)")
-	if err := tx.WithContext(ctx).Exec(overrideSQL.String(), overrideArgs...).Error; err != nil {
+	if err := lockChangedDumpRows(ctx, tx, table, batch, func(row budgetDumpRow) string { return row.ID },
+		tuple, columns, args, "("+overrideChanged+") OR ("+usageChanged+")"); err != nil {
+		return err
+	}
+	values, valueArgs := dumpValues(batch, tuple, args)
+
+	if err := tx.WithContext(ctx).Exec("UPDATE "+table+" AS t SET "+
+		"override_amount = v.oa, override_mode = v.om, override_cycles_remaining = v.ocr, "+
+		"override_cycles_total = v.oct, override_anchor_reset = v.oar "+
+		"FROM (VALUES "+values+") AS v("+columns+") WHERE t.id = v.id AND "+overrideChanged, valueArgs...).Error; err != nil {
 		return fmt.Errorf("failed to update budget override lifecycle for %d budgets: %w", len(batch), err)
 	}
-
-	var usageSQL strings.Builder
-	usageArgs := make([]any, 0, len(batch)*3)
-	usageSQL.WriteString("UPDATE " + table + " AS t SET current_usage = v.cu, last_reset = v.lr FROM (VALUES ")
-	for i, row := range batch {
-		if i > 0 {
-			usageSQL.WriteString(",")
-		}
-		usageSQL.WriteString("(?::varchar,?::double precision,?::timestamptz)")
-		usageArgs = append(usageArgs, row.ID, row.CurrentUsage, row.LastReset)
-	}
-	usageSQL.WriteString(") AS v(id, cu, lr) WHERE t.id = v.id AND t.last_reset " + usageGuard + " v.lr" +
-		" AND (t.current_usage, t.last_reset) IS DISTINCT FROM (v.cu, v.lr)")
-	if err := tx.WithContext(ctx).Exec(usageSQL.String(), usageArgs...).Error; err != nil {
+	if err := tx.WithContext(ctx).Exec("UPDATE "+table+" AS t SET current_usage = v.cu, last_reset = v.lr "+
+		"FROM (VALUES "+values+") AS v("+columns+") WHERE t.id = v.id AND "+usageChanged, valueArgs...).Error; err != nil {
 		return fmt.Errorf("failed to update %d budgets: %w", len(batch), err)
 	}
 	return nil
@@ -3592,19 +3637,17 @@ func (gs *LocalGovernanceStore) resetRateLimitDimensionBatch(ctx context.Context
 		return nil
 	}
 
-	var sb strings.Builder
-	args := make([]any, 0, len(batch)*2)
-	sb.WriteString("UPDATE " + configstoreTables.TableRateLimit{}.TableName() + " AS t SET " +
-		usageColumn + " = 0, " + boundaryColumn + " = v.b FROM (VALUES ")
-	for i, row := range batch {
-		if i > 0 {
-			sb.WriteString(",")
-		}
-		sb.WriteString("(?::varchar,?::timestamptz)")
-		args = append(args, row.ID, row.Boundary)
+	table := configstoreTables.TableRateLimit{}.TableName()
+	const tuple = "(?::varchar,?::timestamptz)"
+	changed := "t." + boundaryColumn + " < v.b"
+	args := func(row rateLimitBoundaryRow) []any { return []any{row.ID, row.Boundary} }
+	if err := lockChangedDumpRows(ctx, tx, table, batch, func(row rateLimitBoundaryRow) string { return row.ID },
+		tuple, "id, b", args, changed); err != nil {
+		return err
 	}
-	sb.WriteString(") AS v(id, b) WHERE t.id = v.id AND t." + boundaryColumn + " < v.b")
-	if err := tx.WithContext(ctx).Exec(sb.String(), args...).Error; err != nil {
+	values, valueArgs := dumpValues(batch, tuple, args)
+	if err := tx.WithContext(ctx).Exec("UPDATE "+table+" AS t SET "+usageColumn+" = 0, "+boundaryColumn+" = v.b "+
+		"FROM (VALUES "+values+") AS v(id, b) WHERE t.id = v.id AND "+changed, valueArgs...).Error; err != nil {
 		return fmt.Errorf("failed to reset %s for %d rate limits: %w", boundaryColumn, len(batch), err)
 	}
 	return nil

@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
@@ -606,4 +608,88 @@ func TestPostgresRelayRoutePruneAndKeyGrantSaveDoNotDeadlock(t *testing.T) {
 		require.NoError(t, store.DB().First(&grant, "virtual_key_id = ? AND relay_name = ?", vkID, relayName).Error)
 		require.Equal(t, schemas.WhiteList{"*"}, grant.Routes, "iteration %d: the saved routes survive the prune", i)
 	}
+}
+
+// TestIsRetryableTransactionError covers the typed Postgres codes and the flattened-text fallback.
+func TestIsRetryableTransactionError(t *testing.T) {
+	require.True(t, IsRetryableTransactionError(&pgconn.PgError{Code: "40P01"}))
+	require.True(t, IsRetryableTransactionError(fmt.Errorf("wrapped: %w", &pgconn.PgError{Code: "40001"})))
+	require.True(t, IsRetryableTransactionError(errors.New("ERROR: deadlock detected (SQLSTATE 40P01)")))
+	require.False(t, IsRetryableTransactionError(&pgconn.PgError{Code: "23505"}))
+	require.False(t, IsRetryableTransactionError(errors.New("disk full")))
+	require.False(t, IsRetryableTransactionError(nil))
+}
+
+// TestLockRowsInIDOrderNoOps: a nil tx (the mock store's transactions) and an empty id list lock nothing.
+func TestLockRowsInIDOrderNoOps(t *testing.T) {
+	locked, err := LockRowsInIDOrder(context.Background(), nil, tables.TableBudget{}.TableName(), []string{"b"}, LockForUpdate, nil)
+	require.NoError(t, err)
+	require.Nil(t, locked)
+	store := setupPostgresDeadlockStore(t)
+	locked, err = LockRowsInIDOrder(context.Background(), store.DB(), tables.TableBudget{}.TableName(), nil, LockForUpdate, nil)
+	require.NoError(t, err)
+	require.Nil(t, locked)
+}
+
+// TestPostgresLockGovernanceLimitsHoldsEveryRow: LockRowsInIDOrder holds each listed budget and rate
+// limit until commit, so no later statement in the sync takes one of them out of id order. Unknown ids
+// are ignored, since the sync also lists rows it is about to create, and duplicates are locked once.
+func TestPostgresLockGovernanceLimitsHoldsEveryRow(t *testing.T) {
+	store := setupPostgresDeadlockStore(t)
+	ctx := context.Background()
+	for _, id := range []string{"lock-b1", "lock-b2", "lock-b3"} {
+		require.NoError(t, store.CreateBudget(ctx, &tables.TableBudget{ID: id, MaxLimit: 10, ResetDuration: "1d"}))
+	}
+	requestMax := int64(5)
+	requestDur := "1m"
+	for _, id := range []string{"lock-r1", "lock-r2"} {
+		require.NoError(t, store.CreateRateLimit(ctx, &tables.TableRateLimit{ID: id, RequestMaxLimit: &requestMax, RequestResetDuration: &requestDur}))
+	}
+
+	locked := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- store.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+			budgets, err := LockRowsInIDOrder(ctx, tx, tables.TableBudget{}.TableName(), []string{"lock-b3", "lock-b1", "missing", "lock-b2", "lock-b1"}, LockForUpdate, nil)
+			if err != nil {
+				return err
+			}
+			if !slices.Equal(budgets, []string{"lock-b1", "lock-b2", "lock-b3"}) {
+				return fmt.Errorf("locked budgets %v, want them once each in id order", budgets)
+			}
+			if _, err := LockRowsInIDOrder(ctx, tx, tables.TableRateLimit{}.TableName(), []string{"lock-r2", "lock-r1"}, LockForUpdate, nil); err != nil {
+				return err
+			}
+			close(locked)
+			<-release
+			return nil
+		})
+	}()
+	// Released exactly once, also when an assertion fails, so the open transaction never blocks cleanup.
+	var releaseOnce sync.Once
+	releaseTx := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseTx)
+	select {
+	case <-locked:
+	case err := <-done:
+		require.NoError(t, err)
+		t.Fatal("the transaction ended before it held the locks")
+	}
+
+	tryLock := func(table, id string) error {
+		return store.DB().Transaction(func(tx *gorm.DB) error {
+			var ids []string
+			return tx.Raw("SELECT id FROM "+table+" WHERE id = ? FOR UPDATE NOWAIT", id).Scan(&ids).Error
+		})
+	}
+	for _, id := range []string{"lock-b1", "lock-b2", "lock-b3"} {
+		require.ErrorContains(t, tryLock("governance_budgets", id), "55P03", "budget %s is not locked", id)
+	}
+	for _, id := range []string{"lock-r1", "lock-r2"} {
+		require.ErrorContains(t, tryLock("governance_rate_limits", id), "55P03", "rate limit %s is not locked", id)
+	}
+	releaseTx()
+	require.NoError(t, <-done)
+	require.NoError(t, tryLock("governance_budgets", "lock-b1"), "the lock outlived the transaction")
 }
