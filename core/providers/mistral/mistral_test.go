@@ -112,17 +112,23 @@ func TestMistralReasoningReplayThroughResponses(t *testing.T) {
 					]}`, string(body.Messages[1]))
 				}
 				w.Header().Set("Content-Type", "application/json")
-				fmt.Fprint(w, `{"id":"local","model":"zai-glm-5-3","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+				_, err := fmt.Fprint(w, `{"id":"local","model":"zai-glm-5-3","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+				assert.NoError(t, err)
 			}))
 			defer server.Close()
-			config := &schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, AllowPrivateNetwork: true}}
+			config := &schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, AllowPrivateNetwork: true}, SendBackRawRequest: true}
 			if tc.alias {
 				tc.req.Provider = "offline-mistral-alias"
 				config.CustomProviderConfig = &schemas.CustomProviderConfig{CustomProviderKey: string(tc.req.Provider), BaseProviderType: schemas.Mistral}
 			}
 			provider := mistral.NewMistralProvider(config, mistralContentArrayLogger{t})
-			_, err := provider.Responses(ctx, schemas.Key{Value: *schemas.NewSecretVar("local")}, tc.req)
+			resp, err := provider.Responses(ctx, schemas.Key{Value: *schemas.NewSecretVar("local")}, tc.req)
 			require.Nil(t, err)
+			if tc.alias {
+				out := anthropic.ToAnthropicResponsesResponse(ctx, resp)
+				require.NotNil(t, out.ExtraFields)
+				require.NotNil(t, out.ExtraFields.RawRequest)
+			}
 		})
 	}
 }

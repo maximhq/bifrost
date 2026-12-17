@@ -1451,6 +1451,7 @@ func TestToOpenAIChatRequest_StripsAssistantReasoningContentForCompatibleProvide
 
 func TestToOpenAIChatRequest_MistralReasoningReplay(t *testing.T) {
 	const native = `[{"type":"thinking","thinking":[{"type":"text","text":"first"},{"type":"reference","reference_ids":[1,"doc"]}],"closed":true,"signature":"sig"},{"type":"text","text":"answer"}]`
+	const reference = `[{"type":"thinking","thinking":[{"type":"reference","reference_ids":[7,"doc"]}],"closed":false,"signature":"sig"}]`
 	const call = `[{"index":0,"id":"abcdef123","type":"function","function":{"name":"weather","arguments":"{}"}}]`
 	for _, tt := range []struct {
 		name string
@@ -1478,9 +1479,34 @@ func TestToOpenAIChatRequest_MistralReasoningReplay(t *testing.T) {
 			want: `{"role":"assistant","content":` + native + `}`,
 		},
 		{
+			name: "signed reference with integer and string IDs",
+			in:   `{"role":"assistant","reasoning_content":"duplicate","content":` + reference + `}`,
+			want: `{"role":"assistant","content":` + reference + `}`,
+		},
+		{
+			name: "signed tool reference survives beside an empty marker",
+			in:   `{"role":"assistant","reasoning":"duplicate","content":[{"type":"thinking","thinking":[]},{"type":"thinking","thinking":[{"type":"tool_reference","tool":"web_search","title":"source"}],"closed":false,"signature":"sig"}],"tool_calls":` + call + `}`,
+			want: `{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"tool_reference","tool":"web_search","title":"source"}],"closed":false,"signature":"sig"}],"tool_calls":` + call + `}`,
+		},
+		{
 			name: "empty thinking blocks do not hide flat reasoning",
 			in:   `{"role":"assistant","reasoning_content":"check","content":[{"type":"thinking"},{"type":"thinking","thinking":[]},{"type":"text","text":"answer"}]}`,
 			want: `{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"check"}]},{"type":"text","text":"answer"}]}`,
+		},
+		{
+			name: "only text details are replayed in order",
+			in:   `{"role":"assistant","reasoning_details":[{"type":"reasoning.encrypted","data":"opaque"},{"type":"reasoning.text","text":"first","signature":"foreign"},{"type":"reasoning.summary","summary":"summary"},{"type":"reasoning.text","text":" second"}],"content":"answer"}`,
+			want: `{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"first"},{"type":"text","text":" second"}]},{"type":"text","text":"answer"}]}`,
+		},
+		{
+			name: "non-text details do not become a trace",
+			in:   `{"role":"assistant","reasoning_details":[{"type":"reasoning.encrypted","text":"opaque","data":"opaque"},{"type":"reasoning.content_blocks","text":"private"}],"content":"answer"}`,
+			want: `{"role":"assistant","content":"answer"}`,
+		},
+		{
+			name: "explicit reasoning wins over details",
+			in:   `{"role":"assistant","reasoning_content":"full trace","reasoning_details":[{"type":"reasoning.text","text":"partial"}],"content":"answer"}`,
+			want: `{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"full trace"}]},{"type":"text","text":"answer"}]}`,
 		},
 		{
 			name: "unrelated text extensions stay ignored",
@@ -1494,7 +1520,7 @@ func TestToOpenAIChatRequest_MistralReasoningReplay(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
 			var msg OpenAIMessage
 			require.NoError(t, schemas.Unmarshal([]byte(tt.in), &msg))
 			in := &OpenAIChatRequest{Model: "mistral/zai-glm-5-3", Messages: []OpenAIMessage{msg}}
@@ -1507,8 +1533,56 @@ func TestToOpenAIChatRequest_MistralReasoningReplay(t *testing.T) {
 			after, err := schemas.MarshalSorted(req.Input)
 			require.NoError(t, err)
 			require.Equal(t, before, after, "shared history changed")
+
+			// Replay after storing and reloading the neutral history.
+			req.Input = nil
+			require.NoError(t, schemas.Unmarshal(before, &req.Input))
+			wire, err = providerUtils.MarshalSorted(ToOpenAIChatRequest(ctx, req))
+			require.NoError(t, err)
+			require.JSONEq(t, tt.want, gjson.GetBytes(wire, "messages.0").Raw)
 		})
 	}
+}
+
+func TestToOpenAIChatRequest_MistralSDKReplay(t *testing.T) {
+	ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	for _, thinking := range []string{
+		`[]`, `null`, `[{}]`, `[{"type":"text","text":""}]`, `[{"type":"text"}]`, `[{"type":"text","text":"broken"}`,
+		`[{"type":"reference","reference_ids":[]}]`,
+		`[{"type":"reference","reference_ids":[null]}]`,
+		`[{"type":"reference","reference_ids":[{}]}]`,
+		`[{"type":"reference","reference_ids":[7,null]}]`,
+		`[{"type":"reference","reference_ids":[1.5]}]`,
+	} {
+		t.Run(thinking, func(t *testing.T) {
+			req := &schemas.BifrostChatRequest{Provider: schemas.Mistral, Model: "zai-glm-5-3", Input: []schemas.ChatMessage{{
+				Role:                 schemas.ChatMessageRoleAssistant,
+				ChatAssistantMessage: &schemas.ChatAssistantMessage{Reasoning: schemas.Ptr("check")},
+				Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+					{Type: schemas.ChatContentBlockTypeThinking, MistralThinkChunk: &schemas.MistralThinkChunk{Thinking: json.RawMessage(thinking)}},
+					{Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr("answer")},
+				}},
+			}}}
+			wire, err := providerUtils.MarshalSorted(ToOpenAIChatRequest(ctx, req))
+			require.NoError(t, err)
+			require.JSONEq(t, `{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"check"}]},{"type":"text","text":"answer"}]}`, gjson.GetBytes(wire, "messages.0").Raw)
+			require.Equal(t, thinking, string(req.Input[0].Content.ContentBlocks[0].Thinking))
+		})
+	}
+
+	t.Run("details without flat reasoning", func(t *testing.T) {
+		req := &schemas.BifrostChatRequest{Provider: schemas.Mistral, Model: "zai-glm-5-3", Input: []schemas.ChatMessage{{
+			Role: schemas.ChatMessageRoleAssistant,
+			ChatAssistantMessage: &schemas.ChatAssistantMessage{ReasoningDetails: []schemas.ChatReasoningDetails{
+				{Type: schemas.BifrostReasoningDetailsTypeText, Text: schemas.Ptr("check")},
+				{Type: schemas.BifrostReasoningDetailsTypeEncrypted, Data: schemas.Ptr("opaque")},
+			}},
+			Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("answer")},
+		}}}
+		wire, err := providerUtils.MarshalSorted(ToOpenAIChatRequest(ctx, req))
+		require.NoError(t, err)
+		require.JSONEq(t, `{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"check"}]},{"type":"text","text":"answer"}]}`, gjson.GetBytes(wire, "messages.0").Raw)
+	})
 }
 
 func TestMistralThinkingStaysOnMistralRoutes(t *testing.T) {
@@ -1524,32 +1598,72 @@ func TestMistralThinkingStaysOnMistralRoutes(t *testing.T) {
 	]`
 	var history []schemas.ChatMessage
 	require.NoError(t, schemas.Unmarshal([]byte(native), &history))
-	for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Vertex, schemas.Mistral} {
-		t.Run(string(provider), func(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		provider schemas.ModelProvider
+		model    string
+		alias    *schemas.AliasConfig
+		want     string
+	}{
+		{"OpenAI", schemas.OpenAI, "mistral-custom", nil, plain},
+		{"Mistral", schemas.Mistral, "zai-glm-5-3", nil, native},
+		{"Vertex Mistral alias", schemas.Vertex, "deployment", &schemas.AliasConfig{ModelFamily: schemas.Ptr(schemas.ModelFamilyMistral)}, native},
+		{"Vertex other family", schemas.Vertex, "mistral-custom", &schemas.AliasConfig{ModelFamily: schemas.Ptr(schemas.ModelFamilyOpenAI)}, plain},
+		{"Vertex custom endpoint", schemas.Vertex, "mistral-custom", &schemas.AliasConfig{VertexAliasCfg: &schemas.VertexAliasCfg{
+			VertexEndpoint: &schemas.VertexEndpoint{EndpointID: "2222", Format: schemas.VertexEndpointOpenAIChat},
+		}}, plain},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
-			if provider == schemas.Vertex {
-				ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Config: &schemas.AliasConfig{VertexAliasCfg: &schemas.VertexAliasCfg{
-					VertexEndpoint: &schemas.VertexEndpoint{EndpointID: "2222", Format: schemas.VertexEndpointOpenAIChat},
-				}}})
+			if tc.alias != nil {
+				ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Config: tc.alias})
 			}
-			req := &schemas.BifrostChatRequest{Provider: provider, Model: "mistral-custom", Input: history}
+			req := &schemas.BifrostChatRequest{Provider: tc.provider, Model: tc.model, Input: history}
 			body, err := providerUtils.MarshalSorted(ToOpenAIChatRequest(ctx, req))
 			require.NoError(t, err)
-			want := plain
-			if provider == schemas.Mistral {
-				want = native
-			}
-			require.JSONEq(t, want, gjson.GetBytes(body, "messages").Raw)
+			require.JSONEq(t, tc.want, gjson.GetBytes(body, "messages").Raw)
 		})
 	}
 }
 
+func BenchmarkToOpenAIChatRequestMultiBlock(b *testing.B) {
+	ctx := schemas.NewBifrostContext(b.Context(), schemas.NoDeadline)
+	blocks := make([]schemas.ChatContentBlock, 1024)
+	for i := range blocks {
+		blocks[i] = schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr("part")}
+	}
+	req := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4o", Input: []schemas.ChatMessage{{
+		Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentBlocks: blocks},
+	}}}
+	b.ReportAllocs()
+	for b.Loop() {
+		ToOpenAIChatRequest(ctx, req)
+	}
+}
+
 func BenchmarkToOpenAIChatRequestMistralReplay(b *testing.B) {
-	ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+	ctx := schemas.NewBifrostContext(b.Context(), schemas.NoDeadline)
 	req := benchOpenAIChatRequest(b).ToBifrostChatRequest(ctx)
 	req.Provider = schemas.Mistral
 	req.Model = "zai-glm-5-3"
 	req.Input[2].Reasoning = schemas.Ptr("Check the weather.")
+	b.ReportAllocs()
+	for b.Loop() {
+		ToOpenAIChatRequest(ctx, req)
+	}
+}
+
+func BenchmarkToOpenAIChatRequestMistralNative(b *testing.B) {
+	ctx := schemas.NewBifrostContext(b.Context(), schemas.NoDeadline)
+	thinking := json.RawMessage(`[{"type":"text","text":"` + strings.Repeat("x", 16<<10) + `"}]`)
+	req := &schemas.BifrostChatRequest{Provider: schemas.Mistral, Model: "zai-glm-5-3", Input: []schemas.ChatMessage{{
+		Role: schemas.ChatMessageRoleAssistant,
+		Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+			{Type: schemas.ChatContentBlockTypeThinking, MistralThinkChunk: &schemas.MistralThinkChunk{Thinking: thinking}},
+			{Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr("answer")},
+		}},
+		ChatAssistantMessage: &schemas.ChatAssistantMessage{Reasoning: schemas.Ptr("check")},
+	}}}
 	b.ReportAllocs()
 	for b.Loop() {
 		ToOpenAIChatRequest(ctx, req)

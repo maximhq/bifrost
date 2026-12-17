@@ -1433,6 +1433,46 @@ type MistralThinkChunk struct {
 	Closed    json.RawMessage `json:"closed,omitempty"`
 }
 
+// HasMistralThinking reports whether the chunk carries replayable text or
+// references. SDK callers can supply raw bytes without going through UnmarshalJSON.
+func (c *MistralThinkChunk) HasMistralThinking() bool {
+	if c == nil || !gjson.ValidBytes(c.Thinking) {
+		return false
+	}
+	// ParseBytes copies the entire trace. This read-only view and every
+	// result derived from it live only for this check.
+	parts := gjson.Parse(unsafe.String(unsafe.SliceData(c.Thinking), len(c.Thinking)))
+	if !parts.IsArray() {
+		return false
+	}
+	valid, nonempty := true, false
+	parts.ForEach(func(_, part gjson.Result) bool {
+		switch part.Get("type").Str {
+		case "text":
+			text := part.Get("text")
+			valid = text.Type == gjson.String
+			nonempty = nonempty || text.Str != ""
+		case "reference":
+			ids := part.Get("reference_ids")
+			valid = ids.IsArray()
+			if valid {
+				ids.ForEach(func(_, id gjson.Result) bool {
+					valid = id.Type == gjson.String || (id.Type == gjson.Number && !strings.ContainsAny(id.Raw, ".eE"))
+					nonempty = true
+					return valid
+				})
+			}
+		case "tool_reference":
+			valid = part.Get("tool").Type == gjson.String && part.Get("title").Type == gjson.String
+			nonempty = true
+		default:
+			valid = false
+		}
+		return valid
+	})
+	return valid && nonempty
+}
+
 // ChatContentBlock represents a content block in a message.
 type ChatContentBlock struct {
 	Type           ChatContentBlockType `json:"type"`
@@ -1491,7 +1531,7 @@ func (c *ChatContentBlock) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	if a.MistralThinkChunk != nil {
-		if a.Type != ChatContentBlockTypeThinking || !gjson.ParseBytes(a.Thinking).IsArray() || !gjson.GetBytes(a.Thinking, "0.type").Exists() {
+		if a.Type != ChatContentBlockTypeThinking || !a.HasMistralThinking() {
 			a.MistralThinkChunk = nil
 		} else {
 			a.Thinking = bytes.Clone(a.Thinking)

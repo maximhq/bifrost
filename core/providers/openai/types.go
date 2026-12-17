@@ -462,6 +462,7 @@ type OpenAIChatRequest struct {
 	// Provider is the originating provider, used for provider-specific marshalling
 	// (e.g. preserving cache_control for OpenRouter). Not serialized to wire.
 	Provider schemas.ModelProvider `json:"-"`
+	mistral  bool                  // Mistral or Vertex's Mistral publisher, not a custom container
 
 	// Bifrost specific field (only parsed when converting from Provider -> Bifrost request)
 	Fallbacks   []string               `json:"fallbacks,omitempty"`
@@ -537,7 +538,7 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 	// First pass: check if we need to modify any messages
 	needsCopy := false
 	for _, msg := range req.Messages {
-		if hasFieldsToStripInChatMessage(msg, keepCacheControl, keepThoughtSignature) {
+		if req.hasFieldsToStripInChatMessage(msg, keepCacheControl, keepThoughtSignature) {
 			needsCopy = true
 			break
 		}
@@ -548,7 +549,7 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 	if needsCopy {
 		processedMessages = make([]OpenAIMessage, len(req.Messages))
 		for i, msg := range req.Messages {
-			if !hasFieldsToStripInChatMessage(msg, keepCacheControl, keepThoughtSignature) {
+			if !req.hasFieldsToStripInChatMessage(msg, keepCacheControl, keepThoughtSignature) {
 				// No modification needed, use original
 				processedMessages[i] = msg
 				continue
@@ -606,6 +607,12 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 				contentCopy.ContentBlocks = make([]schemas.ChatContentBlock, 0, len(msg.Content.ContentBlocks))
 				dropEmptyTextFiles := chatEmptyTextFilesToDrop(msg.Content.ContentBlocks)
 				for _, block := range msg.Content.ContentBlocks {
+					if block.Type == schemas.ChatContentBlockTypeThinking && (!req.mistral || msg.Role != schemas.ChatMessageRoleAssistant) {
+						continue
+					}
+					if block.Type != schemas.ChatContentBlockTypeThinking {
+						block.MistralThinkChunk = nil
+					}
 					if dropEmptyTextFiles && isEmptyChatTextFile(block.File) {
 						continue
 					}
@@ -639,6 +646,9 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 					}
 				}
 				processedMessages[i].Content = &contentCopy
+				if len(contentCopy.ContentBlocks) == 0 && len(msg.Content.ContentBlocks) != 0 {
+					processedMessages[i].Content = nil
+				}
 			}
 		}
 	} else {
@@ -1283,9 +1293,16 @@ func isAnthropicOnlyResponsesToolType(t schemas.ResponsesTool) bool {
 		t.Type == schemas.ResponsesToolTypeMemory
 }
 
-func hasFieldsToStripInChatMessage(msg OpenAIMessage, keepCacheControl, keepThoughtSignature bool) bool {
+func (req *OpenAIChatRequest) hasFieldsToStripInChatMessage(msg OpenAIMessage, keepCacheControl, keepThoughtSignature bool) bool {
 	if msg.Content != nil && msg.Content.ContentBlocks != nil {
 		for _, block := range msg.Content.ContentBlocks {
+			if block.Type == schemas.ChatContentBlockTypeThinking {
+				if !req.mistral || msg.Role != schemas.ChatMessageRoleAssistant {
+					return true
+				}
+			} else if block.MistralThinkChunk != nil {
+				return true
+			}
 			if block.CacheControl != nil && !keepCacheControl {
 				return true
 			}

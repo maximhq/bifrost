@@ -307,12 +307,7 @@ func ConvertOpenAIMessagesToBifrostMessages(messages []OpenAIMessage) []schemas.
 				reasoning = message.OpenAIChatAssistantMessage.ReasoningAlias
 			}
 			if reasoning == nil {
-				for _, detail := range message.OpenAIChatAssistantMessage.ReasoningDetails {
-					if detail.Text != nil {
-						reasoning = detail.Text
-						break
-					}
-				}
+				reasoning = firstReasoningDetailText(message.ReasoningDetails)
 			}
 			bifrostMessages[i].ChatAssistantMessage = &schemas.ChatAssistantMessage{
 				Refusal:          message.OpenAIChatAssistantMessage.Refusal,
@@ -325,6 +320,15 @@ func ConvertOpenAIMessagesToBifrostMessages(messages []OpenAIMessage) []schemas.
 		bifrostMessages[i].AttachMessageCacheControl(message.CacheControl)
 	}
 	return bifrostMessages
+}
+
+func firstReasoningDetailText(details []schemas.ChatReasoningDetails) *string {
+	for _, detail := range details {
+		if detail.Text != nil {
+			return detail.Text
+		}
+	}
+	return nil
 }
 
 // ConvertBifrostMessagesToOpenAIMessages converts Bifrost chat messages to the
@@ -367,8 +371,8 @@ func convertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage, hois
 		// Other media still becomes a text placeholder.
 		if message.Role == schemas.ChatMessageRoleTool {
 			openaiMessages[i].Content = schemas.FlattenToolResultMedia(message.Content, keepToolImage)
-		} else if message.Content != nil && len(message.Content.ContentBlocks) > 0 {
-			openaiMessages[i].Content = filterMistralThinking(message.Content, mistral && message.Role == schemas.ChatMessageRoleAssistant)
+		} else if mistral && message.Role == schemas.ChatMessageRoleAssistant {
+			openaiMessages[i].Content = mistralThinkingContent(message.Content, message.ChatAssistantMessage)
 		}
 		// Strip provider reasoning signatures (e.g. Gemini thoughtSignatures embedded in
 		// call_id as "<baseID>_ts_<sig>") from the tool result's tool_call_id, but only when it
@@ -415,9 +419,12 @@ func convertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage, hois
 			}
 			openaiMessages[i].OpenAIChatAssistantMessage = &OpenAIChatAssistantMessage{
 				Refusal:     message.ChatAssistantMessage.Refusal,
-				Reasoning:   message.ChatAssistantMessage.Reasoning,
 				Annotations: message.ChatAssistantMessage.Annotations,
 				ToolCalls:   toolCalls,
+			}
+			// Mistral accepts a thinking content part but rejects reasoning_content with 422.
+			if !mistral {
+				openaiMessages[i].Reasoning = message.Reasoning
 			}
 		}
 	}
@@ -425,22 +432,6 @@ func convertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage, hois
 		return hoistChatToolResultImages(openaiMessages)
 	}
 	return openaiMessages
-}
-
-// filterMistralThinking removes whole chunks on other routes. A bare thinking
-// marker cannot carry reasoning and must not suppress a valid flat trace.
-func filterMistralThinking(content *schemas.ChatMessageContent, keep bool) *schemas.ChatMessageContent {
-	drop := func(block schemas.ChatContentBlock) bool {
-		return block.Type == schemas.ChatContentBlockTypeThinking && (!keep || block.MistralThinkChunk == nil)
-	}
-	if !slices.ContainsFunc(content.ContentBlocks, drop) {
-		return content
-	}
-	blocks := slices.DeleteFunc(slices.Clone(content.ContentBlocks), drop)
-	if len(blocks) == 0 {
-		return nil
-	}
-	return &schemas.ChatMessageContent{ContentBlocks: blocks}
 }
 
 // hoistChatToolResultImages moves images after each complete run of tool results.

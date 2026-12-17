@@ -54,12 +54,13 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 	caps := schemas.ResolveModelCaps(schemas.ResolveBaseProvider(ctx, bifrostReq.Provider), capModel)
 	vertexEndpoint := bifrostReq.Provider == schemas.Vertex && schemas.GetVertexEndpoint(ctx) != nil
 	mistral := bifrostReq.Provider == schemas.Mistral ||
-		(bifrostReq.Provider == schemas.Vertex && !vertexEndpoint && schemas.IsMistralModel(bifrostReq.Model))
+		(bifrostReq.Provider == schemas.Vertex && !vertexEndpoint && schemas.IsMistralModelFamily(ctx, bifrostReq.Model))
 
 	openaiReq := &OpenAIChatRequest{
 		Model:    bifrostReq.Model,
 		Messages: convertBifrostMessagesToOpenAIMessages(bifrostReq.Input, chatToolImagesSupported(ctx, caps, bifrostReq.Provider), mistral),
 		Provider: bifrostReq.Provider,
+		mistral:  mistral,
 	}
 
 	// OpenRouter replays reasoning_details (signed thinking, redacted blocks) to the underlying
@@ -458,40 +459,60 @@ func (req *OpenAIChatRequest) applyMistralCompatibility(caps schemas.ModelCaps) 
 	if req.Reasoning != nil && req.Reasoning.Effort != nil {
 		req.Reasoning.Effort = schemas.Ptr(caps.NormalizeReasoningEffort(*req.Reasoning.Effort, mistralLegacyEffortControl))
 	}
+}
 
-	// Mistral accepts assistant reasoning in content, but rejects the flat
-	// reasoning_content field with 422 extra_forbidden.
-	for i := range req.Messages {
-		msg := &req.Messages[i]
-		if msg.OpenAIChatAssistantMessage == nil || msg.Reasoning == nil {
-			continue
-		}
-		reasoning := msg.Reasoning
-		msg.Reasoning = nil
-		if msg.Role == schemas.ChatMessageRoleAssistant && *reasoning != "" {
-			msg.Content = mistralThinkingContent(msg.Content, reasoning)
+// OpenAI ingress promotes the first detail's text to Reasoning when no flat
+// field was supplied. Prefer an independent flat trace, otherwise replay the
+// original text parts in order. Other providers' signatures and data stay out.
+func mistralThinkingParts(assistant *schemas.ChatAssistantMessage) []schemas.ChatContentBlock {
+	if assistant == nil {
+		return nil
+	}
+	if trace := assistant.Reasoning; trace != nil && *trace != "" {
+		if first := firstReasoningDetailText(assistant.ReasoningDetails); first == nil || *first != *trace {
+			return []schemas.ChatContentBlock{{Type: schemas.ChatContentBlockTypeText, Text: trace}}
 		}
 	}
+	var parts []schemas.ChatContentBlock
+	for _, d := range assistant.ReasoningDetails {
+		if d.Type == schemas.BifrostReasoningDetailsTypeText && d.Text != nil && *d.Text != "" {
+			parts = append(parts, schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeText, Text: d.Text})
+		}
+	}
+	return parts
 }
 
 // mistralThinkingContent prepends a ThinkChunk without editing shared history.
 // A native chunk already contains the original reasoning and takes precedence.
-func mistralThinkingContent(content *schemas.ChatMessageContent, reasoning *string) *schemas.ChatMessageContent {
+func mistralThinkingContent(content *schemas.ChatMessageContent, assistant *schemas.ChatAssistantMessage) *schemas.ChatMessageContent {
 	var answer []schemas.ChatContentBlock
-	if content != nil {
-		if content.ContentStr != nil && *content.ContentStr != "" {
-			answer = []schemas.ChatContentBlock{{Type: schemas.ChatContentBlockTypeText, Text: content.ContentStr}}
-		} else {
-			answer = content.ContentBlocks
-			for i := range answer {
-				if answer[i].Type == schemas.ChatContentBlockTypeThinking {
-					return content
-				}
+	if content != nil && len(content.ContentBlocks) != 0 {
+		answer = content.ContentBlocks
+		invalid := func(block schemas.ChatContentBlock) bool {
+			return block.Type == schemas.ChatContentBlockTypeThinking && !block.HasMistralThinking()
+		}
+		if slices.ContainsFunc(answer, invalid) {
+			answer = slices.DeleteFunc(slices.Clone(answer), invalid)
+			content = nil
+			if len(answer) != 0 {
+				content = &schemas.ChatMessageContent{ContentBlocks: answer}
+			}
+		}
+		for i := range answer {
+			if answer[i].Type == schemas.ChatContentBlockTypeThinking {
+				return content
 			}
 		}
 	}
+	parts := mistralThinkingParts(assistant)
+	if len(parts) == 0 {
+		return content
+	}
+	if content != nil && content.ContentStr != nil && *content.ContentStr != "" {
+		answer = []schemas.ChatContentBlock{{Type: schemas.ChatContentBlockTypeText, Text: content.ContentStr}}
+	}
 	// The generated chunk contains only strings.
-	thinking, _ := utils.MarshalSorted([]schemas.ChatContentBlock{{Type: schemas.ChatContentBlockTypeText, Text: reasoning}})
+	thinking, _ := utils.MarshalSorted(parts)
 	blocks := make([]schemas.ChatContentBlock, len(answer)+1)
 	blocks[0] = schemas.ChatContentBlock{
 		Type:              schemas.ChatContentBlockTypeThinking,
