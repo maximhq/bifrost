@@ -12,8 +12,8 @@ import {
 	useOnboardingChecklist,
 	type OnboardingStep as Step,
 } from "@/hooks/useOnboardingChecklist";
-import { getErrorMessage, useLazyGetCoreConfigQuery } from "@/lib/store";
-import { useUpdateClientMetadataMutation } from "@/lib/store/apis/configApi";
+import { getErrorMessage } from "@/lib/store/apis/baseApi";
+import { useLazyGetCoreConfigQuery, useUpdateClientMetadataMutation } from "@/lib/store/apis/configApi";
 import { cn } from "@/lib/utils";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import type confetti from "canvas-confetti";
