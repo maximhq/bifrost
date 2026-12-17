@@ -90,6 +90,9 @@
           "        var cohereContent = j.message.content;",
           "        var cohereHasText = typeof cohereContent === 'string' ? cohereContent.length > 0 : Array.isArray(cohereContent) && cohereContent.some(function (c) { return c && ((c.type === 'text' && c.text) || (c.type === 'thinking' && c.thinking)); });",
           "        hasContent = cohereHasText || (Array.isArray(j.message.tool_calls) && j.message.tool_calls.length > 0);",
+          "    } else if (j.object === 'text_completion' && j.choices && j.choices[0] && typeof j.choices[0].text === 'string') {",
+          "        shape = 'openai-text-completion';",
+          "        hasContent = j.choices[0].text.length > 0;",
           "    } else if (j.choices && j.choices[0] && j.choices[0].message) {",
           "        shape = 'openai-chat-completion';",
           "        hasContent = !!(j.choices[0].message.content || (j.choices[0].message.tool_calls && j.choices[0].message.tool_calls.length));",
@@ -22995,6 +22998,22 @@
             },
             {
               "name": "OpenAI: list models",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('OpenAI model listing returns a list envelope', function () {",
+                      "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                      "  var body = pm.response.json();",
+                      "  pm.expect(body.object).to.equal('list');",
+                      "  pm.expect(body.data).to.be.an('array');",
+                      "});"
+                    ]
+                  }
+                }
+              ],
               "request": {
                 "method": "GET",
                 "header": [
@@ -259519,7 +259538,7 @@
     },
     {
       "name": "232. parallel_tool_calls=false reaches Claude as disable_parallel_tool_use (parallel tool use)",
-      "description": "Customer report: parallel_tool_calls: false (and Anthropic tool_choice.disable_parallel_tool_use) was dropped on the way to Claude on Bedrock, so Claude still answered with several tool calls in one turn. Bedrock Converse has no typed field for it: the only spelling it accepts is a typeless additionalModelRequestFields.tool_choice.disable_parallel_tool_use next to toolConfig.toolChoice (a type there is a ValidationException); with server tools only it carries its own type, and a pinned server tool carries it on the tunneled choice. Per Anthropic, the flag with auto means at most one tool call and with any/tool exactly one, so auto rows assert at most one plus the wire, and forced rows assert exactly one. Native /bedrock routes echo no raw_request, so their forced rows carry the proof. 232.1-232.5 replay the customer report (Sonnet 5 / Opus 5 on /v1/responses and /anthropic). The rest cover every route that reaches Claude: Bedrock Converse on chat, chat stream, Responses, Responses stream and /anthropic; tool_choice omitted/auto/required/pinned/none; reasoning; tools rebuilt from history; server tools; the InvokeModel path a deferred tool takes; native /bedrock InvokeModel and Converse; Nova (no flag); and Anthropic direct.",
+      "description": "Customer report: parallel_tool_calls: false (and Anthropic tool_choice.disable_parallel_tool_use) was dropped on the way to Claude on Bedrock, so Claude still answered with several tool calls in one turn. Bedrock Converse has no typed field for it: the only spelling it accepts is a typeless additionalModelRequestFields.tool_choice.disable_parallel_tool_use next to toolConfig.toolChoice (a type there is a ValidationException); with server tools only it carries its own type, and a pinned server tool carries it on the tunneled choice. Per Anthropic, the flag with auto means at most one tool call and with any/tool exactly one, so auto rows assert at most one plus the wire, and forced rows assert exactly one. Native /bedrock routes echo no raw_request, so their forced rows carry the proof. 232.1-232.5 replay the customer report (Sonnet 5 / Opus 5 on /v1/responses and /anthropic). The rest cover every route that reaches Claude: Bedrock Converse on chat, chat stream, Responses, Responses stream and /anthropic; tool_choice omitted/auto/required/pinned (the plain none rows live in 592); reasoning; tools rebuilt from history; server tools; the InvokeModel path a deferred tool takes; native /bedrock InvokeModel and Converse; Nova (no flag); and Anthropic direct.",
       "item": [
         {
           "name": "232.1 [customer report] bedrock/global.anthropic.claude-sonnet-5 /v1/responses parallel_tool_calls=false sends the flag, at most one function_call (parallel tool use)",
@@ -379740,6 +379759,481 @@
       ]
     },
     {
+      "name": "453. CoreWeave Forge provider (coreweave_forge provider)",
+      "description": "CoreWeave Forge is reached through its OpenAI-compatible serverless inference API for chat completions (sync, streaming, tools, structured outputs, vision, reasoning), text completions (sync and streaming), Responses (through chat completions), and list models. Keys support optional non-secret coreweave_forge_key_config.project routing metadata, and flat-shaped upstream errors surface their provider message. These cases pin chat completions, streaming, text completions, reasoning, flat upstream 404 error messaging, and provider key project config round-tripping.",
+      "item": [
+        {
+          "name": "/v1/chat/completions - answer through the CoreWeave Forge chat API - coreweave_forge/meta-llama/Llama-3.3-70B-Instruct",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('answer served by coreweave_forge with usage', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.choices[0].message.content, 'empty content: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.extra_fields.provider).to.eql('coreweave_forge');",
+                  "  pm.expect(j.usage.total_tokens, 'usage missing').to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"coreweave_forge/meta-llama/Llama-3.3-70B-Instruct\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 17 * 23? Answer with just the number.\"\n    }\n  ],\n  \"max_tokens\": 64\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/chat/completions stream - SSE chunks end with a finish_reason - coreweave_forge/meta-llama/Llama-3.3-70B-Instruct",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('stream completes', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(text, 'no SSE data lines').to.include('data:');",
+                  "  pm.expect(text, 'no finish_reason in stream').to.match(/\"finish_reason\":\"(stop|length)\"/);",
+                  "  var answer = text.split('\\n').filter(function (l) { return l.indexOf('data: {') === 0; }).map(function (l) {",
+                  "    try { var c = JSON.parse(l.slice(6)).choices; c = c && c[0]; return (c && c.delta && typeof c.delta.content === 'string') ? c.delta.content : ''; } catch (e) { return ''; }",
+                  "  }).join('');",
+                  "  pm.expect(answer.trim(), 'no streamed answer text: ' + text).to.not.be.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"coreweave_forge/meta-llama/Llama-3.3-70B-Instruct\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in one short sentence.\"\n    }\n  ],\n  \"max_tokens\": 32,\n  \"stream\": true,\n  \"stream_options\": {\n    \"include_usage\": true\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/completions - text completion served by CoreWeave Forge - coreweave_forge/meta-llama/Llama-3.3-70B-Instruct",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('text completion served by coreweave_forge', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.choices[0].text, 'empty text: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.extra_fields.provider).to.eql('coreweave_forge');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"coreweave_forge/meta-llama/Llama-3.3-70B-Instruct\",\n  \"prompt\": \"The capital of France is\",\n  \"max_tokens\": 16\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/chat/completions reasoning - reasoning effort populates reasoning field - coreweave_forge/openai/gpt-oss-120b",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('reasoning served by coreweave_forge', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.extra_fields.provider).to.eql('coreweave_forge');",
+                  "  pm.expect(j.choices[0].message.reasoning, 'missing reasoning: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.choices[0].message.content, 'empty content: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"coreweave_forge/openai/gpt-oss-120b\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 13 + 29? Answer concisely.\"\n    }\n  ],\n  \"reasoning_effort\": \"low\",\n  \"max_tokens\": 256\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/responses reasoning - reasoning effort returns a reasoning output item - coreweave_forge/openai/gpt-oss-120b",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('reasoning served by coreweave_forge on the Responses route', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.extra_fields.provider).to.eql('coreweave_forge');",
+                  "  var out = j.output || [];",
+                  "  var reasoning = out.filter(function (o) { return o.type === 'reasoning'; });",
+                  "  pm.expect(reasoning.length, 'missing reasoning output item: ' + pm.response.text()).to.be.above(0);",
+                  "  var parts = (reasoning[0].summary || []).concat(reasoning[0].content || []);",
+                  "  var text = parts.map(function (p) { return (p && typeof p.text === 'string') ? p.text : ''; }).join('').trim();",
+                  "  pm.expect(text, 'empty reasoning text: ' + pm.response.text()).to.not.be.empty;",
+                  "  var msg = out.filter(function (o) { return o.type === 'message'; });",
+                  "  pm.expect(msg.length, 'missing message output item: ' + pm.response.text()).to.be.above(0);",
+                  "  var answer = msg.map(function (o) { return (o.content || []).filter(function (c) { return c && c.type === 'output_text' && typeof c.text === 'string'; }).map(function (c) { return c.text; }).join(''); }).join('').trim();",
+                  "  pm.expect(answer, 'empty answer text: ' + pm.response.text()).to.not.be.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"coreweave_forge/openai/gpt-oss-120b\",\n  \"input\": \"What is 13 + 29? Answer concisely.\",\n  \"reasoning\": {\n    \"effort\": \"low\"\n  },\n  \"max_output_tokens\": 256\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-404] /v1/chat/completions - flat upstream error surfaces provider message - coreweave_forge/nope/nope",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('flat upstream 404 surfaces the provider error message', function () {",
+                  "  pm.expect(pm.response.code, 'expected 404: ' + pm.response.text()).to.eql(404);",
+                  "  var j = pm.response.json();",
+                  "  var msg = j && j.error && j.error.message;",
+                  "  pm.expect(msg, 'wrong error.message: ' + pm.response.text()).to.eql('The requested resource was not found');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"coreweave_forge/nope/nope\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ],\n  \"max_tokens\": 8\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "POST /api/providers/coreweave_forge/keys - create key with coreweave_forge_key_config.project - coreweave_forge",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('cwForgeKeyId');",
+                  "pm.collectionVariables.set('cwForgeKeyName', 'harness-cw-forge-project-' + Date.now() + '-' + pm.variables.replaceIn('{{$guid}}'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('coreweave_forge key created with unredacted project config', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.id, 'missing key id: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.collectionVariables.set('cwForgeKeyId', j.id);",
+                  "  pm.expect(j.coreweave_forge_key_config && j.coreweave_forge_key_config.project, 'project missing on create: ' + pm.response.text()).to.eql('acme-team/forge-proj');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"{{cwForgeKeyName}}\",\n  \"value\": \"cw-forge-roundtrip-test-key\",\n  \"models\": [],\n  \"weight\": 1,\n  \"enabled\": false,\n  \"coreweave_forge_key_config\": {\n    \"project\": \"acme-team/forge-proj\"\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/coreweave_forge/keys",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "coreweave_forge",
+                "keys"
+              ]
+            }
+          }
+        },
+        {
+          "name": "GET /api/providers/coreweave_forge/keys - shows coreweave_forge_key_config.project unredacted - coreweave_forge",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('GET key returns coreweave_forge_key_config.project unredacted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.coreweave_forge_key_config && j.coreweave_forge_key_config.project, 'project missing or redacted on GET: ' + pm.response.text()).to.eql('acme-team/forge-proj');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/coreweave_forge/keys/{{cwForgeKeyId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "coreweave_forge",
+                "keys",
+                "{{cwForgeKeyId}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "PUT /api/providers/coreweave_forge/keys - partial update preserves coreweave_forge_key_config.project - coreweave_forge",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('partial update keeps coreweave_forge_key_config.project', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.weight, 'weight not updated: ' + pm.response.text()).to.eql(0.5);",
+                  "  pm.expect(j.coreweave_forge_key_config && j.coreweave_forge_key_config.project, 'project dropped on partial update: ' + pm.response.text()).to.eql('acme-team/forge-proj');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"{{cwForgeKeyName}}\",\n  \"weight\": 0.5\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/coreweave_forge/keys/{{cwForgeKeyId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "coreweave_forge",
+                "keys",
+                "{{cwForgeKeyId}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "DELETE /api/providers/coreweave_forge/keys - cleanup coreweave_forge_key_config test key - coreweave_forge",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('cwForgeKeyId')) {",
+                  "  // A create that committed the row but failed afterwards returns no id. Find the key by its unique",
+                  "  // name so this row deletes it; skip only when no such key exists.",
+                  "  var name = pm.collectionVariables.get('cwForgeKeyName');",
+                  "  if (!name) {",
+                  "    pm.execution.skipRequest();",
+                  "  } else {",
+                  "    pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/providers/coreweave_forge/keys', method: 'GET' }, function (err, res) {",
+                  "      var j = null; try { j = res.json(); } catch (e) { j = null; }",
+                  "      if (err || !res || res.code !== 200 || !j || !Array.isArray(j.keys)) {",
+                  "        var why = err ? String(err) : (res ? res.code + ' ' + res.text() : 'no response');",
+                  "        pm.test('cleanup finds the coreweave_forge test key by name', function () { throw new Error('key lookup failed, key ' + name + ' may be left behind: ' + why); });",
+                  "        pm.execution.skipRequest();",
+                  "        return;",
+                  "      }",
+                  "      var key = j.keys.filter(function (k) { return k.name === name; })[0];",
+                  "      if (key) { pm.collectionVariables.set('cwForgeKeyId', key.id); } else { pm.execution.skipRequest(); }",
+                  "    });",
+                  "  }",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('cleanup deletes coreweave_forge test key', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  pm.collectionVariables.unset('cwForgeKeyId');",
+                  "  pm.collectionVariables.unset('cwForgeKeyName');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/coreweave_forge/keys/{{cwForgeKeyId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "coreweave_forge",
+                "keys",
+                "{{cwForgeKeyId}}"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "589. Rotating a switched-off virtual key leaves it switched off (vk-rotation-keeps-inactive)",
       "description": "Pins what a rotation leaves alone. POST /api/governance/virtual-keys/{vk_id}/rotate replaces the key's value and its rotation fields only: a key switched off with PUT /api/governance/virtual-keys/{vk_id} {\"is_active\": false} is still switched off after it is rotated, and keeps the description that update set.\n\nThe bug this belongs to is a race: the rotation read the key, another request switched it off, and the rotation wrote its earlier copy back, is_active included. Requests here run one after another, so no case can put the update between the rotation's read and its write; the Go tests (TestRotateVirtualKeyKeepsAConcurrentDeactivation, TestRotateVirtualKeyAnswersWithTheStoredRowWhenTheReloadFails, TestRotateVirtualKeyValue_WritesOnlyRotationColumns) pin that. This case passes with or without the fix and pins the sequential behaviour on the route.\n\nThe case creates a run-scoped virtual key, switches it off, rotates it, reads it back and deletes it. No inference request is sent. The case name carries openai only so the openai provider filter selects it. Run with FEATURE=\"vk-rotation-keeps-inactive\".",
       "item": [
@@ -379849,6 +380343,284 @@
                 "virtual-keys",
                 "{{vkRotationKeepsInactiveId}}",
                 "rotate"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "591. Bedrock Responses tool_choice none reaches Claude with the tools kept (bedrock tool choice none mock) - #11064 / PR #11163",
+      "description": "Bedrock Converse has no typed toolChoice \"none\", so a Responses request that asks for tool_choice none used to keep its tools and lose the instruction, leaving Claude on the default auto and free to call a tool again on a turn meant to summarize earlier results. The fix carries {\"type\":\"none\"} through additionalModelRequestFields for Anthropic models and leaves toolConfig.tools in place, since replaying earlier toolUse/toolResult blocks needs those definitions. The typed toolConfig.toolChoice has no \"none\" member and must stay unset. Local fixture only: run tests/e2e/api/runners/bedrock-endpoint-fixture.mjs --app-dir <dir>, start Bifrost against that directory, and set bedrockEndpointFixture=1; every case is skipped otherwise. The cases read the Converse body the gateway built from extra_fields.raw_request, so they need no live AWS call. Case 591.1 pins a plain tools plus tool_choice none request; case 591.2 pins the replay shape with an earlier function_call and function_call_output in the history.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.variables.get('bedrockEndpointFixture') !== '1') { pm.execution.skipRequest(); }",
+              "pm.request.headers.upsert({key: 'Content-Type', value: 'application/json'});"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var txt = pm.response.text();",
+              "var sent = JSON.parse(pm.request.body.raw);",
+              "var response = pm.response.json();",
+              "var rr = (response.extra_fields || {}).raw_request;",
+              "if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+              "pm.test('Converse carries tool_choice none and keeps the tools', function () {",
+              "  pm.expect(pm.response.code, 'failed: ' + txt).to.equal(200);",
+              "  pm.expect(rr, 'missing raw_request: ' + txt).to.be.an('object');",
+              "  var fields = rr.additionalModelRequestFields || {};",
+              "  var choice = fields.tool_choice;",
+              "  if (typeof choice === 'string') { choice = JSON.parse(choice); }",
+              "  pm.expect(choice, 'tool_choice not forwarded, outbound request: ' + JSON.stringify(rr)).to.be.an('object');",
+              "  pm.expect(choice.type, 'tool_choice not forwarded, outbound request: ' + JSON.stringify(rr)).to.equal('none');",
+              "  var tools = (rr.toolConfig || {}).tools || [];",
+              "  pm.expect(tools.some(function (t) { return t.toolSpec && t.toolSpec.name === 'get_weather'; }), 'tools dropped from toolConfig: ' + JSON.stringify(rr)).to.equal(true);",
+              "  pm.expect(rr.toolConfig || {}, 'typed toolChoice must stay unset: ' + JSON.stringify(rr)).not.to.have.property('toolChoice');",
+              "});",
+              "pm.test('mock completion returns through Bifrost', function () {",
+              "  var answered = (response.output || []).some(function (item) {",
+              "    return (item.content || []).some(function (block) { return block.text === 'OK'; });",
+              "  });",
+              "  pm.expect(answered, 'missing mock completion: ' + txt).to.equal(true);",
+              "});"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "591.1 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice none keeps the tool spec - #11064",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/v1/responses",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"input\":\"What is 2+2? Answer in one word.\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for a city.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"City name\"}},\"required\":[\"city\"],\"additionalProperties\":false},\"strict\":false}],\"tool_choice\":\"none\",\"max_output_tokens\":64}"
+            }
+          }
+        },
+        {
+          "name": "591.2 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool history replay with tool_choice none - #11064",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/v1/responses",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"What is the weather in Paris?\"}]},{\"type\":\"function_call\",\"call_id\":\"call_weather_1\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_weather_1\",\"output\":\"{\\\"temperature_c\\\":18,\\\"sky\\\":\\\"clear\\\"}\"},{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Summarize that result in one sentence. Do not call any tool.\"}]}],\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for a city.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"City name\"}},\"required\":[\"city\"],\"additionalProperties\":false},\"strict\":false}],\"tool_choice\":\"none\",\"max_output_tokens\":256}"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "592. Bedrock Responses tool_choice none reaches the live Claude model with the tools kept (bedrock tool choice none live) - #11064 / PR #11163",
+      "description": "Bedrock Converse has no typed toolChoice \"none\", so a Responses request that asks for tool_choice none used to keep its tools and lose the instruction, leaving Claude on the default auto and free to call a tool again on a turn meant to summarize earlier results. The fix carries {\"type\":\"none\"} through additionalModelRequestFields for Anthropic models and leaves toolConfig.tools in place, since replaying earlier toolUse/toolResult blocks needs those definitions; the typed toolConfig.toolChoice has no \"none\" member and stays unset. The live counterpart of folder 591, which reads the Converse body from a local fixture: these rows hit the production /v1/responses path against the real model and assert both the wire and what came back. 592.1 pins the non-streaming turn, 592.2 the streamed turn (response.completed, no function_call delta), and 592.3 a turn replayed after a tool round trip, where the rebuilt tool history has to survive tool_choice none.",
+      "item": [
+        {
+          "name": "592.1 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice=none sends native none, keeps the tools, no function_call (bedrock tool choice none live) - #11064",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('592.1 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.json() || {};",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('592.1 native none reaches Converse and the tools stay', function () {",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 500)).to.be.an('object');",
+                  "  pm.expect((rr.additionalModelRequestFields || {}).tool_choice, 'additionalModelRequestFields.tool_choice: ' + wire.slice(0, 1500)).to.eql({\"type\":\"none\"});",
+                  "  pm.expect((rr.toolConfig || {}).toolChoice, 'toolConfig.toolChoice: ' + wire.slice(0, 1500)).to.eql(undefined);",
+                  "  pm.expect(((rr.toolConfig || {}).tools || []).length, 'toolConfig.tools: ' + wire.slice(0, 1500)).to.equal(1);",
+                  "});",
+                  "var calls = (body.output || []).filter(function (o) { return o && o.type === 'function_call'; }).length;",
+                  "var text = (body.output || []).filter(function (o) { return o && o.type === 'message'; }).map(function (m) {",
+                  "  return (m.content || []).map(function (c) { return c.text || ''; }).join('');",
+                  "}).join('');",
+                  "pm.test('592.1 answer is text and no function_call comes back', function () {",
+                  "  pm.expect(calls, 'tool call despite tool_choice none: ' + pm.response.text().slice(0, 1500)).to.equal(0);",
+                  "  pm.expect(text.length, 'empty text: ' + pm.response.text().slice(0, 1500)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"max_output_tokens\":64,\"input\":\"What is 2 + 2? Answer with the number only.\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for one city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}],\"tool_choice\":\"none\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "592.2 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses stream tool_choice=none sends native none, keeps the tools, no function_call (bedrock tool choice none live) - #11064",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('592.2 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var text = pm.response.text();",
+                  "var frames = [];",
+                  "text.split(/\\r?\\n/).forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data || data === '[DONE]') { return; }",
+                  "  try { frames.push(JSON.parse(data)); } catch (e) {}",
+                  "});",
+                  "var rr = null;",
+                  "frames.forEach(function (f) {",
+                  "  var ef = f.extra_fields || (f.response || {}).extra_fields || {};",
+                  "  if (ef.raw_request) { rr = ef.raw_request; }",
+                  "});",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('592.2 native none reaches Converse and the tools stay', function () {",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 500)).to.be.an('object');",
+                  "  pm.expect((rr.additionalModelRequestFields || {}).tool_choice, 'additionalModelRequestFields.tool_choice: ' + wire.slice(0, 1500)).to.eql({\"type\":\"none\"});",
+                  "  pm.expect((rr.toolConfig || {}).toolChoice, 'toolConfig.toolChoice: ' + wire.slice(0, 1500)).to.eql(undefined);",
+                  "  pm.expect(((rr.toolConfig || {}).tools || []).length, 'toolConfig.tools: ' + wire.slice(0, 1500)).to.equal(1);",
+                  "});",
+                  "var calls = frames.filter(function (f) { return f.type === 'response.output_item.done' && (f.item || {}).type === 'function_call'; }).length;",
+                  "var textOut = frames.filter(function (f) { return f.type === 'response.output_text.delta'; }).map(function (f) { return f.delta || ''; }).join('');",
+                  "pm.test('592.2 stream reaches response.completed', function () {",
+                  "  pm.expect(frames.some(function (f) { return f.type === 'response.completed'; }), 'missing response.completed: ' + text.slice(-800)).to.equal(true);",
+                  "});",
+                  "pm.test('592.2 answer is text and no function_call streams back', function () {",
+                  "  pm.expect(calls, 'tool call despite tool_choice none: ' + text.slice(0, 1500)).to.equal(0);",
+                  "  pm.expect(textOut.length, 'empty text: ' + text.slice(0, 1500)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"max_output_tokens\":64,\"input\":\"What is 2 + 2? Answer with the number only.\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for one city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}],\"tool_choice\":\"none\",\"stream\":true}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "592.3 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice=none after a tool turn keeps the rebuilt tools, no function_call (bedrock tool choice none live) - #11064",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('592.3 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.json() || {};",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('592.3 replayed tool history reaches Converse', function () {",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 500)).to.be.an('object');",
+                  "  pm.expect(wire.indexOf('toolResult') !== -1, 'no toolResult in the replayed messages: ' + wire.slice(0, 1500)).to.equal(true);",
+                  "});",
+                  "pm.test('592.3 native none survives the replay and the rebuilt tools stay', function () {",
+                  "  pm.expect((rr.additionalModelRequestFields || {}).tool_choice, 'additionalModelRequestFields.tool_choice: ' + wire.slice(0, 1500)).to.eql({\"type\":\"none\"});",
+                  "  pm.expect((rr.toolConfig || {}).toolChoice, 'toolConfig.toolChoice: ' + wire.slice(0, 1500)).to.eql(undefined);",
+                  "  pm.expect(((rr.toolConfig || {}).tools || []).length, 'toolConfig.tools: ' + wire.slice(0, 1500)).to.equal(1);",
+                  "});",
+                  "var calls = (body.output || []).filter(function (o) { return o && o.type === 'function_call'; }).length;",
+                  "var text = (body.output || []).filter(function (o) { return o && o.type === 'message'; }).map(function (m) {",
+                  "  return (m.content || []).map(function (c) { return c.text || ''; }).join('');",
+                  "}).join('');",
+                  "pm.test('592.3 answer is text and no function_call comes back', function () {",
+                  "  pm.expect(calls, 'tool call despite tool_choice none: ' + pm.response.text().slice(0, 1500)).to.equal(0);",
+                  "  pm.expect(text.length, 'empty text: ' + pm.response.text().slice(0, 1500)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"max_output_tokens\":64,\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":\"What is the weather in Paris? Answer with the temperature only.\"},{\"type\":\"function_call\",\"call_id\":\"call_replay_23240\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_replay_23240\",\"output\":\"{\\\"temperature\\\":\\\"18\\\",\\\"unit\\\":\\\"celsius\\\"}\"}],\"tool_choice\":\"none\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
               ]
             }
           }
