@@ -65,6 +65,24 @@ func TestSessionSweepWorkerStopBeforeStart(t *testing.T) {
 	require.Equal(t, 0, store.callCount())
 }
 
+func TestSessionSweepWorkerSweepGate(t *testing.T) {
+	store := &recordingSessionExpiryStore{seen: make(chan time.Duration, 1)}
+	worker := NewSessionSweepWorker(store, time.Hour, 30*24*time.Hour, nil)
+	gateCalled := make(chan struct{}, 1)
+	worker.SetShouldSweepGate(func(context.Context) bool {
+		gateCalled <- struct{}{}
+		return false
+	})
+	worker.Start(context.Background())
+	select {
+	case <-gateCalled:
+	case <-time.After(time.Second):
+		t.Fatal("expected sweep gate to be checked")
+	}
+	worker.Stop()
+	require.Equal(t, 0, store.callCount())
+}
+
 func TestSessionSweepWorkerConcurrentStartStop(t *testing.T) {
 	store := &recordingSessionExpiryStore{seen: make(chan time.Duration, 10)}
 	worker := NewSessionSweepWorker(store, time.Hour, 30*24*time.Hour, nil)

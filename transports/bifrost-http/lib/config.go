@@ -1538,9 +1538,6 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 		return nil, err
 	}
 	config.MCPSharedDiscoveryStore = sharedDiscoveries
-	if config.SessionSweepWorker != nil {
-		config.SessionSweepWorker.Start(ctx)
-	}
 	return config, nil
 }
 

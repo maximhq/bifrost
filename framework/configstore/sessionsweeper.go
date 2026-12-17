@@ -3,6 +3,7 @@ package configstore
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -28,6 +29,21 @@ type SessionSweepWorker struct {
 	stopped         bool
 	cancel          context.CancelFunc
 	logger          schemas.Logger
+	shouldSweep     atomic.Pointer[func(context.Context) bool]
+}
+
+// SetShouldSweepGate installs a predicate checked before each sweep pass.
+// Returning false skips that pass, which lets deployments sharing a config
+// store elect one instance to perform cleanup. Passing nil restores the default.
+func (w *SessionSweepWorker) SetShouldSweepGate(gate func(context.Context) bool) {
+	if w == nil {
+		return
+	}
+	if gate == nil {
+		w.shouldSweep.Store(nil)
+		return
+	}
+	w.shouldSweep.Store(&gate)
 }
 
 // NewSessionSweepWorker constructs the dashboard-session janitor. The worker
@@ -89,6 +105,7 @@ func (w *SessionSweepWorker) Stop() {
 	})
 }
 
+// run performs an immediate sweep, then checks for work on every interval.
 func (w *SessionSweepWorker) run(ctx context.Context) {
 	ticker := time.NewTicker(w.sweepInterval)
 	defer ticker.Stop()
@@ -112,6 +129,9 @@ func (w *SessionSweepWorker) run(ctx context.Context) {
 // sweep deletes one bounded batch of expired sessions when retention is enabled.
 func (w *SessionSweepWorker) sweep(ctx context.Context) {
 	if w.orphanRetention <= 0 {
+		return
+	}
+	if gate := w.shouldSweep.Load(); gate != nil && !(*gate)(ctx) {
 		return
 	}
 	n, err := w.store.DeleteOrphanedSessions(ctx, w.orphanRetention)
