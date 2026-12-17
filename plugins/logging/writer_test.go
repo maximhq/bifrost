@@ -9129,14 +9129,24 @@ func TestDrainRoundSendsNothingAfterItsContextEnds(t *testing.T) {
 }
 
 // TestIndividualOutcomeRetriesAPlainErrorOfAnEndedCall: a plain store error
-// from a call whose own context ended is retried; the same error from a live
-// call is final.
+// from a call whose own context ended, cancelled or past its own deadline
+// under a live parent, is retried; the same error from a live call is final.
 func TestIndividualOutcomeRetriesAPlainErrorOfAnEndedCall(t *testing.T) {
 	plain := errors.New("row rejected by the store")
 	ended, cancel := context.WithCancel(context.Background())
 	cancel()
 	if got := individualOutcome(ended, plain); got != rowRetry {
 		t.Fatalf("an ended call's plain error gives %v, want a retry", got)
+	}
+	parent, cancelParent := context.WithCancel(context.Background())
+	defer cancelParent()
+	expired, cancelExpired := context.WithDeadline(parent, time.Now().Add(-time.Second))
+	defer cancelExpired()
+	if parent.Err() != nil || !errors.Is(expired.Err(), context.DeadlineExceeded) {
+		t.Fatalf("parent %v, child %v; want a live parent and an expired child", parent.Err(), expired.Err())
+	}
+	if got := individualOutcome(expired, plain); got != rowRetry {
+		t.Fatalf("a plain error of a call past its own deadline gives %v, want a retry", got)
 	}
 	if got := individualOutcome(context.Background(), plain); got != rowDropped {
 		t.Fatalf("a live call's plain error gives %v, want a drop", got)
