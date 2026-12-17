@@ -125,3 +125,69 @@ describe("lazy namespace loading", () => {
 		expect(routeNamespaces("/pprof")).toEqual([]);
 	});
 });
+
+describe("dateFnsLocale", () => {
+	it("resolves locale keys and ignores English and inherited properties", async () => {
+		await loadI18n();
+		const { resolveDateLocaleKey } = await import("./dateLocale");
+
+		expect(resolveDateLocaleKey(undefined)).toBeUndefined();
+		expect(resolveDateLocaleKey(null)).toBeUndefined();
+		expect(resolveDateLocaleKey("")).toBeUndefined();
+		expect(resolveDateLocaleKey("en")).toBeUndefined();
+		expect(resolveDateLocaleKey("en-US")).toBeUndefined();
+		expect(resolveDateLocaleKey("xx-YY")).toBeUndefined();
+		expect(resolveDateLocaleKey("toString")).toBeUndefined();
+		expect(resolveDateLocaleKey("constructor")).toBeUndefined();
+
+		expect(resolveDateLocaleKey("ja")).toBe("ja");
+		expect(resolveDateLocaleKey("fr-CA")).toBe("fr");
+		expect(resolveDateLocaleKey("zh")).toBe("zh-CN");
+		expect(resolveDateLocaleKey("zh-Hans")).toBe("zh-CN");
+		expect(resolveDateLocaleKey("zh-CN")).toBe("zh-CN");
+		expect(resolveDateLocaleKey("zh-TW")).toBe("zh-TW");
+		expect(resolveDateLocaleKey("zh-Hant")).toBe("zh-TW");
+		expect(resolveDateLocaleKey("zh-Hant-HK")).toBe("zh-TW");
+	});
+
+	it("returns undefined for English without loading a locale", async () => {
+		await loadI18n();
+		const { dateFnsLocale, loadDateFnsLocale } = await import("./dateLocale");
+
+		expect(dateFnsLocale("en")).toBeUndefined();
+		await expect(loadDateFnsLocale("en")).resolves.toBeUndefined();
+	});
+
+	it("falls back to English synchronously until loaded, then returns the cached locale", async () => {
+		await loadI18n();
+		const { dateFnsLocale, loadDateFnsLocale } = await import("./dateLocale");
+
+		// First synchronous call before loading falls back to undefined (English) and triggers the load.
+		expect(dateFnsLocale("ja")).toBeUndefined();
+		const loaded = await loadDateFnsLocale("ja");
+		expect(loaded?.code).toBe("ja");
+		expect(dateFnsLocale("ja")).toBe(loaded);
+	});
+
+	it("deduplicates concurrent loads for the same language", async () => {
+		await loadI18n();
+		const { loadDateFnsLocale } = await import("./dateLocale");
+
+		const first = loadDateFnsLocale("es");
+		const second = loadDateFnsLocale("es-MX");
+		expect(first).toBe(second);
+		const locale = await first;
+		expect(locale?.code).toBe("es");
+	});
+
+	it("preloads the date-fns locale when the UI language changes", async () => {
+		const { changeLocale, i18nReady } = await loadI18n();
+		const { dateFnsLocale, loadDateFnsLocale } = await import("./dateLocale");
+		await i18nReady;
+
+		await changeLocale("fr");
+		const locale = await loadDateFnsLocale("fr");
+		expect(locale?.code).toBe("fr");
+		expect(dateFnsLocale("fr")).toBe(locale);
+	});
+});
