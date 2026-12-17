@@ -13,6 +13,8 @@ export {
 	type MessageImageURL,
 	type MessageInputAudio,
 	type SerializedMessage,
+	type ResponsesOutputItem,
+	type SavedResponses,
 	type ToolCall,
 	type ToolCallFunction,
 	type ToolResult,
@@ -25,3 +27,4 @@ export {
 	mergeVariables,
 	type VariableMap,
 } from "./variables";
+export { toResponsesInput, toFunctionCall } from "./responsesInput";

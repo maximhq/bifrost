@@ -8,6 +8,7 @@ import { Check, ExternalLink, Loader2, PencilLine, Play, RefreshCw, Send, Shield
 import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { MCPAuthRequiredError } from "../../utils/executor";
+import IncompleteNotice from "./incompleteNotice";
 import MessageRoleSwitcher from "./messageRoleSwitcher";
 
 export default function ToolCallMessageView({
@@ -61,10 +62,7 @@ export default function ToolCallMessageView({
 		if (keys.length === 0) return msg;
 		const clone = msg.clone();
 		for (const toolCallId of keys) {
-			const tc = clone.toolCalls?.find((t) => t.id === toolCallId);
-			if (tc) {
-				tc.function.arguments = jsonBufferRef.current[toolCallId];
-			}
+			clone.setToolArguments(toolCallId, jsonBufferRef.current[toolCallId]);
 		}
 		jsonBufferRef.current = {};
 		return clone;
@@ -73,11 +71,7 @@ export default function ToolCallMessageView({
 	const flushJsonBuffer = (toolCallId: string) => {
 		if (jsonBufferRef.current[toolCallId] !== undefined) {
 			const clone = messageRef.current.clone();
-			const tc = clone.toolCalls?.find((t) => t.id === toolCallId);
-			if (tc) {
-				tc.function.arguments = jsonBufferRef.current[toolCallId];
-				onChange(clone.serialized);
-			}
+			if (clone.setToolArguments(toolCallId, jsonBufferRef.current[toolCallId])) onChange(clone.serialized);
 			delete jsonBufferRef.current[toolCallId];
 		}
 	};
@@ -88,11 +82,7 @@ export default function ToolCallMessageView({
 		const clone = messageRef.current.clone();
 		let changed = false;
 		for (const toolCallId of keys) {
-			const tc = clone.toolCalls?.find((t) => t.id === toolCallId);
-			if (tc) {
-				tc.function.arguments = jsonBufferRef.current[toolCallId];
-				changed = true;
-			}
+			if (clone.setToolArguments(toolCallId, jsonBufferRef.current[toolCallId])) changed = true;
 		}
 		jsonBufferRef.current = {};
 		if (changed) onChange(clone.serialized);
@@ -286,6 +276,7 @@ export default function ToolCallMessageView({
 				</div>
 			</div>
 
+			<IncompleteNotice reason={message.incompleteReason} />
 			<div className="space-y-2.5">
 				{toolCalls.map((tc, i) => {
 					const argsIsJson = isJson(tc.function.arguments);

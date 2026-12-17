@@ -4,6 +4,7 @@ import {
 	Message,
 	MessageRole,
 	MessageType,
+	type SerializedMessage,
 	type ToolCall,
 	type VariableMap,
 } from "@/lib/message";
@@ -26,7 +27,7 @@ import { parseAsInteger, parseAsString, useQueryStates } from "nuqs";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
-import { executePrompt, executeToolCall, MCPAuthRequiredError } from "./utils/executor";
+import { executePrompt, executeToolCall, MCPAuthRequiredError, type ExecutionConfig, type RequestExtra } from "./utils/executor";
 
 interface PromptContextValue {
 	// Data
@@ -70,6 +71,11 @@ interface PromptContextValue {
 	// Custom request headers (used to satisfy server-configured required headers)
 	customHeaders: Record<string, string>;
 	setCustomHeaders: React.Dispatch<React.SetStateAction<Record<string, string>>>;
+	/** Headers and body fields playground features add to each run, keyed by feature. Not saved. */
+	requestExtras: Record<string, RequestExtra>;
+	setRequestExtra: (key: string, extra: RequestExtra | undefined) => void;
+	/** Everything a run is sent with, as of the current render. */
+	executionConfig: ExecutionConfig;
 	requiredHeaders: string[];
 
 	// Sheet states
@@ -179,6 +185,20 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 	const abortRef = useRef<AbortController | null>(null);
 	const [variables, setVariables] = useState<VariableMap>({});
 	const [customHeaders, setCustomHeaders] = useState<Record<string, string>>({});
+	const [requestExtras, setRequestExtras] = useState<Record<string, RequestExtra>>({});
+	const setRequestExtra = useCallback((key: string, extra: RequestExtra | undefined) => {
+		setRequestExtras((prev) => {
+			if (!extra && !(key in prev)) return prev;
+			const next = { ...prev };
+			if (extra) next[key] = extra;
+			else delete next[key];
+			return next;
+		});
+	}, []);
+	const executionConfig = useMemo<ExecutionConfig>(
+		() => ({ provider, model, modelParams, apiKeyId, variables, customHeaders, requestExtras }),
+		[provider, model, modelParams, apiKeyId, variables, customHeaders, requestExtras],
+	);
 
 	// Sync customHeaders keys with the server-configured required_headers list.
 	// Adds new keys (empty), removes keys no longer required, preserves user-entered values.
@@ -316,6 +336,7 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 		selectedSessionId,
 		selectedVersionId,
 		setUrlState,
+		setMessages,
 		isSessionsLoading,
 		sessions.length,
 	]);
@@ -330,7 +351,7 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 
 	// Diff detection helper — compares current playground state against a reference config
 	const diffAgainst = useCallback(
-		(ref: { messages?: any[]; model_params?: ModelParams; provider?: string; model?: string } | undefined) => {
+		(ref: { messages?: SerializedMessage[]; model_params?: ModelParams; provider?: string; model?: string } | undefined) => {
 			if (!ref) return true; // No reference — treat as changed
 			const refMessages = ref.messages ?? [];
 			const refProvider = ref.provider;
@@ -425,7 +446,7 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 			setApiKeyId("__auto__");
 			setUrlState({ promptId: id, sessionId: null, versionId: null });
 		},
-		[setUrlState],
+		[setUrlState, setMessages],
 	);
 
 	const handleMovePrompt = useCallback(
@@ -482,7 +503,7 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 			await executePrompt(
 				messages,
 				pendingMessage,
-				{ provider, model, modelParams, apiKeyId, variables, customHeaders },
+				executionConfig,
 				{
 					onStreamingStart: (allMessages, placeholder) => {
 						if (!isActive()) return;
@@ -499,21 +520,9 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 							return updated;
 						});
 					},
-					onComplete: (content, usage) => {
+					onComplete: (message) => {
 						if (!isActive()) return;
-						setMessages((prev) => {
-							const updated = [...prev];
-							updated[updated.length - 1] = Message.response(content, 0, usage);
-							return updated;
-						});
-					},
-					onToolCallComplete: (content, toolCalls, usage) => {
-						if (!isActive()) return;
-						setMessages((prev) => {
-							const updated = [...prev];
-							updated[updated.length - 1] = Message.toolCallResponse(content, toolCalls, 0, usage);
-							return updated;
-						});
+						setMessages((prev) => [...prev.slice(0, -1), message]);
 					},
 					onEmptyResponse: () => {
 						if (!isActive()) return;
@@ -534,7 +543,7 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 				abortController.signal,
 			);
 		},
-		[messages, provider, model, modelParams, apiKeyId, variables, customHeaders],
+		[messages, setMessages, executionConfig],
 	);
 
 	const handleSubmitToolResult = useCallback(
@@ -564,7 +573,7 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 			await executePrompt(
 				newMessages,
 				undefined,
-				{ provider, model, modelParams, apiKeyId, variables, customHeaders },
+				executionConfig,
 				{
 					onStreamingStart: (allMessages, placeholder) => {
 						if (!isActive()) return;
@@ -581,21 +590,9 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 							return updated;
 						});
 					},
-					onComplete: (content, usage) => {
+					onComplete: (message) => {
 						if (!isActive()) return;
-						setMessages((prev) => {
-							const updated = [...prev];
-							updated[updated.length - 1] = Message.response(content, 0, usage);
-							return updated;
-						});
-					},
-					onToolCallComplete: (content, toolCalls, usage) => {
-						if (!isActive()) return;
-						setMessages((prev) => {
-							const updated = [...prev];
-							updated[updated.length - 1] = Message.toolCallResponse(content, toolCalls, 0, usage);
-							return updated;
-						});
+						setMessages((prev) => [...prev.slice(0, -1), message]);
 					},
 					onEmptyResponse: () => {
 						if (!isActive()) return;
@@ -616,13 +613,13 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 				abortController.signal,
 			);
 		},
-		[messages, provider, model, modelParams, apiKeyId, variables, customHeaders],
+		[messages, setMessages, executionConfig],
 	);
 
 	const handleExecuteToolCall = useCallback(
 		async (afterIndex: number, toolCall: ToolCall) => {
 			try {
-				const content = await executeToolCall(toolCall, { apiKeyId, customHeaders });
+				const content = await executeToolCall(toolCall, executionConfig);
 				await handleSubmitToolResult(afterIndex, toolCall.id, content);
 			} catch (err) {
 				if (err instanceof MCPAuthRequiredError) throw err;
@@ -631,7 +628,7 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 				});
 			}
 		},
-		[apiKeyId, customHeaders, handleSubmitToolResult, t],
+		[executionConfig, handleSubmitToolResult, t],
 	);
 
 	const handleSubmitAllToolResults = useCallback(
@@ -667,7 +664,7 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 			await executePrompt(
 				newMessages,
 				undefined,
-				{ provider, model, modelParams, apiKeyId, variables, customHeaders },
+				executionConfig,
 				{
 					onStreamingStart: (allMessages, placeholder) => {
 						if (!isActive()) return;
@@ -684,21 +681,9 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 							return updated;
 						});
 					},
-					onComplete: (content, usage) => {
+					onComplete: (message) => {
 						if (!isActive()) return;
-						setMessages((prev) => {
-							const updated = [...prev];
-							updated[updated.length - 1] = Message.response(content, 0, usage);
-							return updated;
-						});
-					},
-					onToolCallComplete: (content, toolCalls, usage) => {
-						if (!isActive()) return;
-						setMessages((prev) => {
-							const updated = [...prev];
-							updated[updated.length - 1] = Message.toolCallResponse(content, toolCalls, 0, usage);
-							return updated;
-						});
+						setMessages((prev) => [...prev.slice(0, -1), message]);
 					},
 					onEmptyResponse: () => {
 						if (!isActive()) return;
@@ -719,7 +704,7 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 				abortController.signal,
 			);
 		},
-		[messages, provider, model, modelParams, apiKeyId, variables, customHeaders, handleSubmitToolResult],
+		[messages, setMessages, executionConfig, handleSubmitToolResult],
 	);
 
 	const handleExecuteAllToolCalls = useCallback(
@@ -732,7 +717,7 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 
 			const settled = await Promise.allSettled(
 				toolCalls.map(async (tc) => {
-					const content = await executeToolCall(tc, { apiKeyId, customHeaders });
+					const content = await executeToolCall(tc, executionConfig);
 					return { toolCallId: tc.id, content };
 				}),
 			);
@@ -766,7 +751,7 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 
 			return successes.length > 0 ? successes : undefined;
 		},
-		[apiKeyId, customHeaders, handleExecuteToolCall, handleSubmitAllToolResults, t],
+		[executionConfig, handleExecuteToolCall, handleSubmitAllToolResults, t],
 	);
 
 	const handleStopStreaming = useCallback(() => {
@@ -778,9 +763,9 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 
 	const fetchToolResult = useCallback(
 		async (toolCall: ToolCall): Promise<string> => {
-			return executeToolCall(toolCall, { apiKeyId, customHeaders });
+			return executeToolCall(toolCall, executionConfig);
 		},
-		[apiKeyId, customHeaders],
+		[executionConfig],
 	);
 
 	const value: PromptContextValue = {
@@ -814,6 +799,9 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 		setVariables,
 		customHeaders,
 		setCustomHeaders,
+		requestExtras,
+		setRequestExtra,
+		executionConfig,
 		requiredHeaders,
 		folderSheet,
 		setFolderSheet,

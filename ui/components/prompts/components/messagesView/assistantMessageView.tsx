@@ -1,9 +1,11 @@
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { Message, SerializedMessage } from "@/lib/message";
+import { getLocale } from "@/lib/i18n";
+import { Message, MessageRole, SerializedMessage } from "@/lib/message";
 import { InfoIcon, PencilIcon, XIcon } from "lucide-react";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import { useTranslation } from "react-i18next";
+import IncompleteNotice from "./incompleteNotice";
 import MessageRoleSwitcher from "./messageRoleSwitcher";
 import { isJson } from "@/lib/utils/validation";
 import { CodeEditor } from "@/components/ui/codeEditor";
@@ -78,7 +80,7 @@ export function AssistantMessageView({
 
 	const handleRoleChange = (role: string) => {
 		const clone = message.clone();
-		clone.role = role as any;
+		clone.role = role as MessageRole;
 		onChange(clone.serialized);
 	};
 
@@ -107,6 +109,17 @@ export function AssistantMessageView({
 									<span>
 										<span className="inline-block w-12">{t("promptRepo.totalColon")}</span> {usage.total_tokens} {t("promptRepo.tokens")}
 									</span>
+									{usage.reasoning_tokens != null && (
+										<span>
+											{t("promptRepo.reasoningColon")} {usage.reasoning_tokens.toLocaleString(getLocale())} {t("promptRepo.tokens")}
+										</span>
+									)}
+									{typeof usage.cost === "number" && (
+										<span>
+											{t("promptRepo.costColon")}{" "}
+											{usage.cost.toLocaleString(getLocale(), { style: "currency", currency: "USD", maximumFractionDigits: 10 })}
+										</span>
+									)}
 								</div>
 							</TooltipContent>
 						</Tooltip>
@@ -166,7 +179,9 @@ export function AssistantMessageView({
 						}}
 					/>
 				) : isEmpty ? (
-					<div className="text-muted-foreground min-h-[20px] text-sm italic">{t("promptRepo.enterAssistantMessage")}</div>
+					!message.incompleteReason && (
+						<div className="text-muted-foreground min-h-[20px] text-sm italic">{t("promptRepo.enterAssistantMessage")}</div>
+					)
 				) : contentIsJson ? (
 					<CodeEditor
 						wrap
@@ -198,6 +213,7 @@ export function AssistantMessageView({
 					</div>
 				)}
 			</div>
+			<IncompleteNotice reason={message.incompleteReason} />
 		</div>
 	);
 }

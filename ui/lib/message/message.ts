@@ -3,15 +3,27 @@ import {
 	APIMessage,
 	CompletionRequest,
 	CompletionResult,
+	CompletionResultChoice,
 	CompletionUsage,
 	MessageContent,
 	MessageError,
 	MessageRole,
 	MessageType,
 	SerializedMessage,
+	SavedResponses,
 	ToolCall,
 	ToolResult,
 } from "./types";
+
+type LegacyMessage = { role: string; content: string | MessageContent[] | null; tool_calls?: ToolCall[]; tool_call_id?: string };
+
+interface AssistantResult {
+	content: string;
+	toolCalls?: ToolCall[];
+	usage?: CompletionUsage;
+	responses?: SavedResponses;
+	incompleteReason?: string;
+}
 
 export class Message {
 	readonly id: string;
@@ -27,6 +39,7 @@ export class Message {
 		type: MessageType,
 		payload?: CompletionRequest | CompletionResult | ToolResult,
 		error?: MessageError,
+		public responses?: SavedResponses,
 	) {
 		this.id = id;
 		this.index = index;
@@ -60,19 +73,32 @@ export class Message {
 	}
 
 	static response(content: string, index = 0, usage?: CompletionUsage): Message {
-		return new Message(uuidv4(), index, MessageType.CompletionResult, {
-			id: uuidv4(),
-			choices: [{ index: 0, message: { role: MessageRole.ASSISTANT, content } }],
-			usage,
-		} as CompletionResult);
+		return Message.assistantResult({ content, usage }, index);
 	}
 
 	static toolCallResponse(content: string, toolCalls: ToolCall[], index = 0, usage?: CompletionUsage): Message {
-		return new Message(uuidv4(), index, MessageType.CompletionResult, {
-			id: uuidv4(),
-			choices: [{ index: 0, message: { role: MessageRole.ASSISTANT, content, tool_calls: toolCalls }, finish_reason: "tool_calls" }],
-			usage,
-		} as CompletionResult);
+		return Message.assistantResult({ content, toolCalls, usage }, index);
+	}
+
+	static assistantResult({ content, toolCalls, usage, responses, incompleteReason }: AssistantResult, index = 0): Message {
+		const choice: CompletionResultChoice = { index: 0, message: { role: MessageRole.ASSISTANT, content } };
+		if (toolCalls?.length) {
+			choice.message.tool_calls = toolCalls;
+			choice.finish_reason = "tool_calls";
+		}
+		if (incompleteReason) choice.finish_reason = incompleteReason === "max_output_tokens" ? "length" : incompleteReason;
+		return new Message(
+			uuidv4(),
+			index,
+			MessageType.CompletionResult,
+			{
+				id: uuidv4(),
+				choices: [choice],
+				usage,
+			},
+			undefined,
+			responses,
+		);
 	}
 
 	static error(content: string, index = 0): Message {
@@ -100,6 +126,7 @@ export class Message {
 			currentType: this.currentType,
 			payload: this._payload ? JSON.parse(JSON.stringify(this._payload)) : undefined,
 		};
+		if (this.responses) s.responses = structuredClone(this.responses);
 		if (this.error) {
 			s.error = this.error;
 		}
@@ -113,6 +140,7 @@ export class Message {
 			serialized.originalType,
 			serialized.payload ? JSON.parse(JSON.stringify(serialized.payload)) : undefined,
 			serialized.error,
+			structuredClone(serialized.responses),
 		);
 		message.currentType = serialized.currentType;
 		return message;
@@ -120,7 +148,7 @@ export class Message {
 
 	public withIndex(index: number): Message {
 		if (this.index === index) return this;
-		const m = new Message(this.id, index, this.originalType, this._payload, this.error);
+		const m = new Message(this.id, index, this.originalType, this._payload, this.error, this.responses);
 		m.currentType = this.currentType;
 		return m;
 	}
@@ -147,6 +175,7 @@ export class Message {
 	}
 
 	public set role(role: MessageRole) {
+		if (this.role !== role) this.responses = undefined;
 		switch (this.originalType) {
 			case MessageType.CompletionRequest:
 				(this._payload as CompletionRequest).role = role;
@@ -157,7 +186,7 @@ export class Message {
 				});
 				break;
 			case MessageType.ToolResult:
-				(this._payload as any).role = role;
+				(this._payload as CompletionRequest).role = role;
 				break;
 		}
 		switch (role) {
@@ -199,6 +228,8 @@ export class Message {
 	}
 
 	public set content(content: string) {
+		// Edited messages must replay the new chat content, not stale provider output.
+		if (this.content !== content) this.responses = undefined;
 		switch (this.originalType) {
 			case MessageType.CompletionRequest: {
 				const payload = this._payload as CompletionRequest;
@@ -267,6 +298,14 @@ export class Message {
 		return undefined;
 	}
 
+	public setToolArguments(id: string, args: string): boolean {
+		const call = this.toolCalls?.find((tc) => tc.id === id);
+		if (!call || call.function.arguments === args) return false;
+		call.function.arguments = args;
+		this.responses = undefined;
+		return true;
+	}
+
 	public get toolCallId(): string | undefined {
 		if (this.originalType === MessageType.ToolResult || this.currentType === MessageType.ToolResult) {
 			return (this._payload as ToolResult)?.tool_call_id;
@@ -296,6 +335,12 @@ export class Message {
 		if (this.originalType === MessageType.ToolResult || this.currentType === MessageType.ToolResult) {
 			this._payload = { ...this._payload, isError } as ToolResult;
 		}
+	}
+
+	public get incompleteReason(): string | undefined {
+		const reason = this.finishReasons;
+		if (!this.responses || !reason || reason === "tool_calls" || reason === "stop") return;
+		return reason === "length" ? "max_output_tokens" : reason;
 	}
 
 	public get finishReasons(): string | undefined {
@@ -384,17 +429,20 @@ export class Message {
 	 * Backward-compatible deserialization for old { role, content } format.
 	 * Detects whether data is the new serialized format or old flat format.
 	 */
-	static fromLegacy(
-		data: SerializedMessage | { role: string; content: string | null; tool_calls?: ToolCall[]; tool_call_id?: string },
-		index: number,
-	): Message {
+	static fromLegacy(data: SerializedMessage | LegacyMessage, index: number): Message {
 		// New format has originalType
 		if ("originalType" in data && data.originalType) {
 			return Message.deserialize(data as SerializedMessage);
 		}
 
 		// Legacy { role, content } format
-		const legacy = data as { role: string; content: string | null; tool_calls?: ToolCall[]; tool_call_id?: string };
+		const legacy = data as LegacyMessage;
+		const text = Array.isArray(legacy.content)
+			? legacy.content
+					.filter((part) => part.type === "text")
+					.map((part) => part.text)
+					.join("")
+			: (legacy.content ?? "");
 
 		if (legacy.tool_calls && legacy.tool_calls.length > 0) {
 			return new Message(uuidv4(), index, MessageType.CompletionResult, {
@@ -404,7 +452,7 @@ export class Message {
 						index: 0,
 						message: {
 							role: MessageRole.ASSISTANT,
-							content: (legacy.content as string) ?? "",
+							content: text,
 							tool_calls: legacy.tool_calls,
 						},
 					},
@@ -415,7 +463,7 @@ export class Message {
 		if (legacy.role === "tool" && legacy.tool_call_id) {
 			return new Message(uuidv4(), index, MessageType.ToolResult, {
 				role: MessageRole.TOOL,
-				content: (legacy.content as string) ?? "",
+				content: text,
 				tool_call_id: legacy.tool_call_id,
 			});
 		}
@@ -424,7 +472,7 @@ export class Message {
 		if (role === MessageRole.ASSISTANT) {
 			return new Message(uuidv4(), index, MessageType.CompletionResult, {
 				id: uuidv4(),
-				choices: [{ index: 0, message: { role: MessageRole.ASSISTANT, content: (legacy.content as string) ?? "" } }],
+				choices: [{ index: 0, message: { role: MessageRole.ASSISTANT, content: text } }],
 			});
 		}
 
@@ -434,7 +482,7 @@ export class Message {
 		} as CompletionRequest);
 	}
 
-	static fromLegacyAll(data: any[]): Message[] {
+	static fromLegacyAll(data: (SerializedMessage | LegacyMessage)[]): Message[] {
 		return data.map((d, i) => Message.fromLegacy(d, i));
 	}
 }
