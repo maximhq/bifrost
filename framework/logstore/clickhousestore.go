@@ -47,11 +47,12 @@ type ClickHouseLogStore struct {
 	cluster string
 	// rmwLocks serializes read-modify-write cycles per row key within this
 	// process. Because updates re-insert the whole row, two concurrent updaters
-	// of the same id (e.g. object offload setting has_object while the
-	// completion writer sets status/cost) would otherwise both read the same
-	// base row and the higher `ver` would silently drop the other's patch.
-	// Cross-pod races are not covered, but a given request id is only mutated
-	// by the pod that processed it.
+	// of the same id (e.g. the completion writer setting status/cost while a
+	// reconcile patches the output) would otherwise both read the same base
+	// row and the higher `ver` would silently drop the other's patch. The
+	// has_object flip is a mutation, not a re-insert, and takes no lock (see
+	// MarkHasObject). Cross-pod races are not covered, but a given request id
+	// is only mutated by the pod that processed it.
 	rmwLocks [chRMWShards]sync.Mutex
 	// warpQuorumMu is this process's half of warpQuorumWrite.
 	warpQuorumMu sync.Mutex
@@ -1024,139 +1025,231 @@ type HasObjectMark struct {
 	StoreID   string    // object store the key was written to; "" leaves object_store_id unset
 }
 
-// HasObjectMarkResult reports the marks MarkHasObject did not apply.
+// HasObjectMarkResult reports the marks MarkHasObject did not apply. The
+// ClickHouse store does not read the rows it flags, so it leaves Missing and
+// Superseded empty and reports in Skipped the marks it could not send.
 type HasObjectMarkResult struct {
 	Missing    []string // ids with no row
 	Superseded []string // keys of marks whose row now references a different object
+	Skipped    int      // marks not sent: no timestamp, an agent mark without a key, or too large for one statement
 }
 
-// MarkHasObject sets has_object on many rows of one offloaded table. Each chunk
-// costs one read and at most one re-insert, where flipping rows one Update at a
-// time costs a read and a single-row insert (a new part) per row. The read is
-// bounded by the chunk's timestamp range, so it prunes on the (timestamp, id)
-// sort key; ids it misses there (a wrong or zero timestamp) are read by id
-// alone. Rows already flagged are not re-inserted.
+// Limits of one has_object statement. Rows are matched by
+// (toUnixTimestamp64Milli(timestamp), id) against literal tuples, which the
+// server parses as one constant set, so the statement's AST does not grow with
+// its tuples and max_ast_elements does not bind. What binds is the statement
+// text: on a replicated table it is stored in a Keeper node (1 MB by default),
+// so a statement never renders longer than chMarkStatementMaxBytes, counted
+// with chMarkHeaderBytes and chMarkTupleBytes.
+const (
+	chMarkStatementCap      = 4096
+	chMarkStatementMaxBytes = 256 << 10
+	chMarkTimeout           = 30 * time.Second // the longest one MarkHasObject call runs
+	chCodeAccessDenied      = 497
+	// chMarkTupleOverhead bounds a tuple's text besides its quoted values:
+	// brackets, separators, quotes and a millisecond value of at most 20 characters.
+	chMarkTupleOverhead = 32
+	// chMarkInt64Width bounds the rendered width of one bound int64.
+	chMarkInt64Width = 20
+)
+
+// chMarkTupleBytes returns an upper bound on the rendered bytes one mark adds
+// to a has_object statement: its id, and its key when the statement matches on
+// it, each as the driver escapes it, plus chMarkTupleOverhead. O(len(id)+len(key)).
+func chMarkTupleBytes(id, key string, matchKey bool) int {
+	n := chMarkTupleOverhead + chEscapedLen(id)
+	if matchKey {
+		n += chEscapedLen(key)
+	}
+	return n
+}
+
+// chMarkHeaderBytes returns an upper bound on the rendered bytes of a
+// has_object statement on table besides its tuples, with storeID bound twice.
+// O(len(storeID)).
+func chMarkHeaderBytes(table, storeID string) int {
+	header, _ := chMarkStatementHeader(table, storeID != "", table == "agent_logs")
+	n := len(header) - strings.Count(header, "?") + len(")")
+	if storeID != "" {
+		n += 2 * (chEscapedLen(storeID) + 2)
+	}
+	return n + 2*chMarkInt64Width
+}
+
+// chEscapedLen is the length of s once the driver quotes it as a string
+// literal without its quotes: backslash, quote and NUL each take one more byte.
+func chEscapedLen(s string) int {
+	return len(s) + strings.Count(s, `\`) + strings.Count(s, "'") + strings.Count(s, "\x00")
+}
+
+// chMarkStatementHeader returns the text of a has_object statement on table
+// up to its first tuple, and the tuple's placeholder text. table comes from
+// MarkHasObject's fixed list. The statement binds, in order: the store id
+// twice (when withStore), the lowest and highest timestamp millis of its
+// marks, then each tuple's values.
+func chMarkStatementHeader(table string, withStore, matchKey bool) (header, tuple string) {
+	var q strings.Builder
+	q.WriteString("ALTER TABLE `" + table + "` UPDATE has_object = 1")
+	if withStore {
+		q.WriteString(", object_store_id = ? WHERE (has_object = 0 OR ifNull(object_store_id, '') != ?)")
+	} else {
+		q.WriteString(" WHERE has_object = 0")
+	}
+	q.WriteString(" AND timestamp >= fromUnixTimestamp64Milli(?) AND timestamp <= fromUnixTimestamp64Milli(?)")
+	if matchKey {
+		q.WriteString(" AND (toUnixTimestamp64Milli(timestamp), id, payload_reference) IN (")
+		return q.String(), "(?, ?, ?)"
+	}
+	q.WriteString(" AND (toUnixTimestamp64Milli(timestamp), id) IN (")
+	return q.String(), "(?, ?)"
+}
+
+// MarkHasObject sets has_object on many rows of one offloaded table, and
+// object_store_id to each mark's StoreID when it has one. It sends one
+// ALTER TABLE ... UPDATE per store id (split further at chMarkStatementCap
+// marks or chMarkStatementMaxBytes of rendered SQL) and reads nothing: a row
+// is matched by its exact (timestamp, id), and on agent_logs also by the mark's
+// key, so a mark for an object the row no longer references matches nothing.
+// The statement also bounds timestamp by its marks' lowest and highest
+// millisecond, so the server skips partitions and parts outside that range.
+// A row already flagged with the same store id (or with none asked) is left as
+// it is; one flagged with another store id is rewritten. Marks with a zero
+// timestamp, agent marks without a key, and a mark too large for a statement
+// on its own are not sent, never applied by id alone, and are counted in the
+// result's Skipped. A mark whose row is absent is not an error.
 //
-// agent_logs rows name their object in payload_reference, and an update moves
-// the row to a new object. A mark for any other key is superseded: the row's
-// current object may not exist, so the flag is left alone and the mark's key
-// is reported for the caller to delete.
+// The update is a mutation, not a read-modify-write re-insert, so it is not
+// serialized with rmwLocks: a re-insert from an older read that lands while
+// the mutation runs can write the flag back to false. Each statement is sent
+// once, on a connection checked out for it, so database/sql cannot send it
+// again after a broken connection; a mutation the server accepted stays queued
+// there. The DSN's mutations_sync=1 makes it wait for the local replica. The
+// whole call runs at most chMarkTimeout, less when ctx ends sooner, and sends
+// no further statement once that time is up. A refused ALTER (code 497) is
+// logged here as an error, once per statement.
 func (s *ClickHouseLogStore) MarkHasObject(ctx context.Context, table string, marks []HasObjectMark) (HasObjectMarkResult, error) {
+	var matchKey bool
 	switch table {
-	case "logs":
-		return chMarkHasObject(ctx, s, table, marks, func(r *Log) (string, *bool, *string, **string) { return r.ID, &r.HasObject, nil, &r.ObjectStoreID })
-	case "mcp_tool_logs":
-		return chMarkHasObject(ctx, s, table, marks, func(r *MCPToolLog) (string, *bool, *string, **string) {
-			return r.ID, &r.HasObject, nil, &r.ObjectStoreID
-		})
+	case "logs", "mcp_tool_logs", "relay_logs":
 	case "agent_logs":
-		return chMarkHasObject(ctx, s, table, marks, func(r *AgentLog) (string, *bool, *string, **string) {
-			return r.ID, &r.HasObject, r.PayloadReference, &r.ObjectStoreID
-		})
-	case "relay_logs":
-		return chMarkHasObject(ctx, s, table, marks, func(r *RelayLog) (string, *bool, *string, **string) { return r.ID, &r.HasObject, nil, &r.ObjectStoreID })
+		matchKey = true
 	default:
 		return HasObjectMarkResult{}, fmt.Errorf("clickhouse: MarkHasObject: unsupported table %q", table)
 	}
+	ctx, cancel := context.WithTimeout(ctx, chMarkTimeout)
+	defer cancel()
+	var result HasObjectMarkResult
+	var errs []error
+	// expired returns the result so far and ctx's error once; nothing more is sent.
+	expired := func() (HasObjectMarkResult, error) {
+		if len(errs) == 0 || !errors.Is(errs[len(errs)-1], ctx.Err()) {
+			errs = append(errs, fmt.Errorf("clickhouse: set has_object on %s rows: %w", table, ctx.Err()))
+		}
+		return result, errors.Join(errs...)
+	}
+	if ctx.Err() != nil {
+		return expired()
+	}
+	for _, group := range chGroupMarksByStore(marks) {
+		header := chMarkHeaderBytes(table, group[0].StoreID)
+		var batch []HasObjectMark
+		size := header
+		for _, m := range group {
+			if ctx.Err() != nil {
+				return expired()
+			}
+			next := chMarkTupleBytes(m.ID, m.Key, matchKey)
+			if m.Timestamp.IsZero() || (matchKey && m.Key == "") || header+next > chMarkStatementMaxBytes {
+				result.Skipped++
+				continue
+			}
+			if len(batch) == chMarkStatementCap || size+next > chMarkStatementMaxBytes {
+				if err := s.chExecMark(ctx, table, matchKey, batch); err != nil {
+					errs = append(errs, err)
+				}
+				batch, size = nil, header
+			}
+			batch = append(batch, m)
+			size += next
+		}
+		if len(batch) > 0 {
+			if err := s.chExecMark(ctx, table, matchKey, batch); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	if result.Skipped > 0 && s.logger != nil {
+		s.logger.Warn(fmt.Sprintf("logstore: skipped %d %s has_object marks without a timestamp or key, or too large for one statement; they cannot be applied exactly", result.Skipped, table))
+	}
+	return result, errors.Join(errs...)
 }
 
-// chMarkHasObject is MarkHasObject for one table. fields returns a row's id,
-// its has_object flag, the object it references (nil when the table does
-// not track one, so every mark for the row applies) and its object_store_id.
-func chMarkHasObject[T any](ctx context.Context, s *ClickHouseLogStore, table string, marks []HasObjectMark, fields func(*T) (string, *bool, *string, **string)) (HasObjectMarkResult, error) {
-	var result HasObjectMarkResult
-	err := forEachRMWChunk(marks, func(chunk []HasObjectMark) error {
-		ids := make([]string, 0, len(chunk))
-		var lo, hi time.Time
-		bounded := true
-		for _, m := range chunk {
-			ids = append(ids, m.ID)
-			if m.Timestamp.IsZero() {
-				bounded = false
-				continue
-			}
-			if lo.IsZero() || m.Timestamp.Before(lo) {
-				lo = m.Timestamp
-			}
-			if hi.IsZero() || m.Timestamp.After(hi) {
-				hi = m.Timestamp
-			}
+// chGroupMarksByStore splits marks by StoreID, keeping each group in mark
+// order and the groups in order of first appearance. O(marks x store ids); a
+// hybrid store marks with one store id.
+func chGroupMarksByStore(marks []HasObjectMark) [][]HasObjectMark {
+	var groups [][]HasObjectMark
+	for _, m := range marks {
+		i := slices.IndexFunc(groups, func(g []HasObjectMark) bool { return g[0].StoreID == m.StoreID })
+		if i < 0 {
+			groups = append(groups, nil)
+			i = len(groups) - 1
 		}
-		defer s.lockRMWBatch(table, ids)()
-		var rows []*T
-		if bounded {
-			// Epoch millis, not time.Time: the driver binds time args at second precision (see chFilterMissing).
-			if err := s.db.WithContext(s.idLookupContext(ctx)).Where("id IN ?", ids).
-				Where("timestamp BETWEEN fromUnixTimestamp64Milli(?) AND fromUnixTimestamp64Milli(?)",
-					lo.Add(-chLogTimestampWindow).UnixMilli(), hi.Add(chLogTimestampWindow).UnixMilli()).
-				Find(&rows).Error; err != nil {
-				return err
-			}
+		groups[i] = append(groups[i], m)
+	}
+	return groups
+}
+
+// chExecMark sends one has_object mutation for marks, which share a StoreID,
+// on a connection checked out for it. table comes from MarkHasObject's fixed
+// list; every value is a bound parameter.
+func (s *ClickHouseLogStore) chExecMark(ctx context.Context, table string, matchKey bool, marks []HasObjectMark) error {
+	storeID := marks[0].StoreID
+	header, tuple := chMarkStatementHeader(table, storeID != "", matchKey)
+	lo, hi := marks[0].Timestamp.UnixMilli(), marks[0].Timestamp.UnixMilli()
+	for _, m := range marks[1:] {
+		lo, hi = min(lo, m.Timestamp.UnixMilli()), max(hi, m.Timestamp.UnixMilli())
+	}
+	args := make([]any, 0, 4+3*len(marks))
+	if storeID != "" {
+		args = append(args, storeID, storeID)
+	}
+	args = append(args, lo, hi)
+	var q strings.Builder
+	q.WriteString(header)
+	for i, m := range marks {
+		if i > 0 {
+			q.WriteString(", ")
 		}
-		found := make(map[string]struct{}, len(rows))
-		for _, r := range rows {
-			id, _, _, _ := fields(r)
-			found[id] = struct{}{}
+		q.WriteString(tuple)
+		args = append(args, m.Timestamp.UnixMilli(), m.ID)
+		if matchKey {
+			args = append(args, m.Key)
 		}
-		var rest []string
-		for _, id := range ids {
-			if _, ok := found[id]; !ok {
-				rest = append(rest, id)
-			}
+	}
+	q.WriteString(")")
+	sqlDB, err := s.db.DB()
+	if err != nil {
+		return err
+	}
+	conn, err := sqlDB.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, q.String(), args...); err != nil {
+		if isClickHouseAccessDenied(err) && s.logger != nil {
+			s.logger.Error(fmt.Sprintf("logstore: ClickHouse refused ALTER on %s (code %d) for %d has_object marks; grant ALTER UPDATE on that table to the Bifrost user, or offloaded payloads are not read back", table, chCodeAccessDenied, len(marks)))
 		}
-		if len(rest) > 0 {
-			var more []*T
-			if err := s.db.WithContext(s.idLookupContext(ctx)).Where("id IN ?", rest).Find(&more).Error; err != nil {
-				return err
-			}
-			for _, r := range more {
-				id, _, _, _ := fields(r)
-				found[id] = struct{}{}
-			}
-			rows = append(rows, more...)
-		}
-		byID := make(map[string]*T, len(rows))
-		for _, r := range rows {
-			id, _, _, _ := fields(r)
-			byID[id] = r
-		}
-		applies := make(map[string]string, len(rows))
-		reported := make(map[string]struct{})
-		for _, m := range chunk {
-			r, ok := byID[m.ID]
-			if !ok {
-				if _, seen := reported[m.ID]; !seen {
-					result.Missing = append(result.Missing, m.ID)
-					reported[m.ID] = struct{}{}
-				}
-				continue
-			}
-			if _, _, ref, _ := fields(r); ref != nil && *ref != "" && m.Key != "" && *ref != m.Key {
-				result.Superseded = append(result.Superseded, m.Key)
-				continue
-			}
-			applies[m.ID] = m.StoreID
-		}
-		write := make([]*T, 0, len(applies))
-		for id, storeID := range applies {
-			r := byID[id]
-			_, flag, _, rowStore := fields(r)
-			storeChanged := storeID != "" && (*rowStore == nil || **rowStore != storeID)
-			if *flag && !storeChanged {
-				continue
-			}
-			*flag = true
-			if storeChanged {
-				*rowStore = &storeID
-			}
-			write = append(write, r)
-		}
-		if len(write) == 0 {
-			return nil
-		}
-		return s.chReinsert(ctx, &write)
-	})
-	return result, err
+		return fmt.Errorf("clickhouse: set has_object on %d %s rows: %w", len(marks), table, err)
+	}
+	return nil
+}
+
+// isClickHouseAccessDenied reports whether err carries ClickHouse code 497.
+func isClickHouseAccessDenied(err error) bool {
+	var exc *clickhouse.Exception
+	return errors.As(err, &exc) && exc.Code == chCodeAccessDenied
 }
 
 // BulkUpdateCost backfills costs by reading each chunk of rows, patching cost,
