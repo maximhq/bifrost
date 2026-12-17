@@ -54,7 +54,7 @@ import {
 	pricingFieldError,
 } from "./pricingFields";
 import type { FieldErrors, FormState, PricingFieldKey, ScopeRoot } from "./pricingFields";
-import { patternError } from "./pricingOverridePattern";
+import { patternError, trimPricingPattern } from "./pricingOverridePattern";
 export { patternError } from "./pricingOverridePattern";
 
 function toFormState(override: PricingOverride): FormState {
@@ -554,7 +554,7 @@ export default function PricingOverrideSheet({ open, onOpenChange, editingOverri
 			provider_id: scopedProviderID,
 			provider_key_id: scopedProviderKeyID,
 			match_type: data.matchType,
-			pattern: data.pattern.trim(),
+			pattern: trimPricingPattern(data.pattern),
 			request_types: data.requestTypes,
 			patch,
 		};

@@ -42,6 +42,8 @@ func TestCompilePricingPattern(t *testing.T) {
 		wantError string
 	}{
 		{name: "exact", matchType: MatchTypeExact, pattern: " gpt-4o ", wantKind: pricingPatternExact, wantValue: "gpt-4o"},
+		{name: "next line is whitespace", matchType: MatchTypeExact, pattern: "\u0085", wantError: "pattern is required"},
+		{name: "byte order mark is literal", matchType: MatchTypeExact, pattern: "\ufeff", wantKind: pricingPatternExact, wantValue: "\ufeff"},
 		{name: "prefix", matchType: MatchTypeWildcard, pattern: "gpt-4*", wantKind: pricingPatternPrefix, wantValue: "gpt-4"},
 		{name: "suffix", matchType: MatchTypeWildcard, pattern: "*-free", wantKind: pricingPatternSuffix, wantValue: "-free"},
 		{name: "contains", matchType: MatchTypeWildcard, pattern: "*sonnet*", wantKind: pricingPatternContains, wantValue: "sonnet"},
@@ -1534,8 +1536,8 @@ func TestPatchPricing_VoiceLiveRates(t *testing.T) {
 		OutputCostPerStandardSpeechAudioTokenVoiceLive: bifrost.Ptr(0.000031),
 		InputCostPerCustomSpeechAudioTokenVoiceLive:    bifrost.Ptr(0.00004),
 		OutputCostPerCustomSpeechAudioTokenVoiceLive:   bifrost.Ptr(0.000055),
-		OutputCostPerAvatarSecond:                      bifrost.Ptr(0.50 / 60),
-		OutputCostPerCustomAvatarSecond:                bifrost.Ptr(0.60 / 60),
+		OutputCostPerAvatarSecond:             bifrost.Ptr(0.50 / 60),
+		OutputCostPerCustomAvatarSecond:       bifrost.Ptr(0.60 / 60),
 	})
 
 	require.NotNil(t, patched.InputCostPerTokenVoiceLive)

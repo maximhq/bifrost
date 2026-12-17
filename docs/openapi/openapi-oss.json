@@ -112700,11 +112700,6 @@
                 "default": false,
                 "description": "Dump error details in console logs."
               },
-              "disable_bifrost_user_agent": {
-                "type": "boolean",
-                "default": false,
-                "description": "Send the HTTP library's default User-Agent to providers and relays instead of bifrost/<version>. Takes a restart."
-              },
               "dual_credential_conflict_behavior": {
                 "type": "string",
                 "enum": [
@@ -114270,11 +114265,6 @@
                 "type": "boolean",
                 "default": false,
                 "description": "Dump error details in console logs."
-              },
-              "disable_bifrost_user_agent": {
-                "type": "boolean",
-                "default": false,
-                "description": "Send the HTTP library's default User-Agent to providers and relays instead of bifrost/<version>. Takes a restart."
               },
               "dual_credential_conflict_behavior": {
                 "type": "string",
@@ -128426,7 +128416,7 @@
           "pattern": {
             "type": "string",
             "description": "Model name or boundary wildcard pattern (e.g. \"gpt-4o\", \"claude-3*\", \"*-free\", or \"*sonnet*\")",
-            "pattern": "^(?:\\s*[^*\\s][^*]*|[^*]*\\*\\s*|\\s*\\*[^*]+(?:\\*\\s*)?)$"
+            "pattern": "^(?:[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?:[^*\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000][^*]*|\\*[^*]+(?:\\*[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*)?)|[^*]*\\*[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*)$"
           },
           "request_types": {
             "type": "array",
@@ -128545,7 +128535,7 @@
           "pattern": {
             "type": "string",
             "description": "Model name or wildcard pattern with * at the beginning, end, or both ends (e.g. \"claude-3*\", \"*-free\", or \"*sonnet*\")",
-            "pattern": "^(?:\\s*[^*\\s][^*]*|[^*]*\\*\\s*|\\s*\\*[^*]+(?:\\*\\s*)?)$"
+            "pattern": "^(?:[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?:[^*\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000][^*]*|\\*[^*]+(?:\\*[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*)?)|[^*]*\\*[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*)$"
           },
           "request_types": {
             "type": "array",
@@ -128649,7 +128639,7 @@
           "pattern": {
             "type": "string",
             "description": "Model name or wildcard pattern with * at the beginning, end, or both ends (e.g. \"claude-3*\", \"*-free\", or \"*sonnet*\")",
-            "pattern": "^(?:\\s*[^*\\s][^*]*|[^*]*\\*\\s*|\\s*\\*[^*]+(?:\\*\\s*)?)$"
+            "pattern": "^(?:[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?:[^*\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000][^*]*|\\*[^*]+(?:\\*[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*)?)|[^*]*\\*[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*)$"
           },
           "request_types": {
             "type": "array",

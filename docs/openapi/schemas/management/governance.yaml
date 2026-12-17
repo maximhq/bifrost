@@ -2806,7 +2806,8 @@ PricingOverride:
     pattern:
       type: string
       description: Model name or boundary wildcard pattern (e.g. "gpt-4o", "claude-3*", "*-free", or "*sonnet*")
-      pattern: '^(?:\s*[^*\s][^*]*|[^*]*\*\s*|\s*\*[^*]+(?:\*\s*)?)$'
+      # Go strings.TrimSpace uses Unicode White_Space, not the regex engine's \s.
+      pattern: &pricingOverridePattern '^(?:[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*(?:[^*\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000][^*]*|\*[^*]+(?:\*[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*)?)|[^*]*\*[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*)$'
     request_types:
       type: array
       minItems: 1
@@ -2885,7 +2886,7 @@ CreatePricingOverrideRequest:
     pattern:
       type: string
       description: Model name or wildcard pattern with * at the beginning, end, or both ends (e.g. "claude-3*", "*-free", or "*sonnet*")
-      pattern: '^(?:\s*[^*\s][^*]*|[^*]*\*\s*|\s*\*[^*]+(?:\*\s*)?)$'
+      pattern: *pricingOverridePattern
     request_types:
       type: array
       minItems: 1
@@ -2948,7 +2949,7 @@ UpdatePricingOverrideRequest:
     pattern:
       type: string
       description: Model name or wildcard pattern with * at the beginning, end, or both ends (e.g. "claude-3*", "*-free", or "*sonnet*")
-      pattern: '^(?:\s*[^*\s][^*]*|[^*]*\*\s*|\s*\*[^*]+(?:\*\s*)?)$'
+      pattern: *pricingOverridePattern
     request_types:
       type: array
       minItems: 1

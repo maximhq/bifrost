@@ -1286,6 +1286,11 @@ def test_pricing_override_patterns():
     cases = [
         ("exact", " gpt-4o ", True),
         ("exact", "   ", False),
+        ("exact", "\u0085", False),
+        ("exact", "\ufeff", True),
+        ("exact", "\u001c", True),  # Python's \s includes this separator, Go's TrimSpace does not.
+        ("wildcard", "\u0085*sonnet*\u3000", True),
+        ("wildcard", "gpt-4*\ufeff", False),
         ("exact", " gpt-4* ", False),
         ("wildcard", "gpt-4* ", True),
         ("wildcard", " *-free", True),
