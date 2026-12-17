@@ -27,6 +27,7 @@ type OTelSpan struct {
 	Attributes    map[string]any
 	Resource      map[string]any
 	Scope         string
+	ScopeVersion  string
 	Events        []OTelEvent
 	Links         []OTelLink
 }
@@ -78,7 +79,7 @@ func MapOTelSpan(span *OTelSpan) *SpanPart {
 		part.Error = span.StatusMessage
 	}
 
-	mapLangfuse(part, attrs)
+	mapLangfuse(part, attrs, langfuseEncodesMetadata(span))
 	mapOpenInference(part, attrs)
 	mapGenAI(part, attrs, span.Events)
 	mapTraceloop(part, attrs)
@@ -273,6 +274,18 @@ func (a *attrs) str(keys ...string) string {
 	return ""
 }
 
+// langfuseEncodesMetadata reports whether the exporting SDK JSON-encodes string metadata values,
+// which Langfuse SDKs do from v5. A span from the langfuse-sdk scope with an older major version
+// does not. Any other scope or an unparsable version is read as v5.
+func langfuseEncodesMetadata(span *OTelSpan) bool {
+	if span.Scope != "langfuse-sdk" {
+		return true
+	}
+	major, _, _ := strings.Cut(strings.TrimPrefix(span.ScopeVersion, "v"), ".")
+	n, err := strconv.Atoi(major)
+	return err != nil || n >= 5
+}
+
 // num returns the first of keys that holds a number.
 func (a *attrs) num(keys ...string) (float64, bool) {
 	for _, key := range keys {
@@ -335,7 +348,7 @@ func (a *attrs) object(key string) map[string]any {
 // "p.0.message.role" and "p.0.message.content" become [{"message":{"role":..,"content":..}}].
 // It marks the folded keys consumed. nil when no key has the prefix.
 func (a *attrs) family(prefix string) any {
-	root, found := a.familyTree(prefix)
+	root, found := a.familyTree(prefix, decodeValue)
 	if !found {
 		return nil
 	}
@@ -345,7 +358,31 @@ func (a *attrs) family(prefix string) any {
 // familyObject is family for a family that is an object at its root, such as metadata: keys under
 // it that are numbers stay object keys at the root and become a list only below it.
 func (a *attrs) familyObject(prefix string) map[string]any {
-	root, found := a.familyTree(prefix)
+	return a.familyObjectOf(prefix, decodeValue)
+}
+
+// metadataObject is familyObject for Langfuse metadata. Langfuse v5 SDKs JSON-encode each metadata
+// value, strings included ("\"growth\"" becomes "growth"), so a quoted string attribute is decoded.
+// Only the attribute's own text is: a string inside an object it held is the user's value and keeps
+// its quotes. A number or boolean attribute from a v5 SDK is decoded too, since the SDK encodes the
+// string "123" as "\"123\"" and a bare 123 is the number. With encoded false (an SDK older than v5
+// sends strings as they are) nothing is decoded and a bare "123" stays the string it was sent as.
+func (a *attrs) metadataObject(prefix string, encoded bool) map[string]any {
+	return a.familyObjectOf(prefix, func(text string) any {
+		if encoded && len(text) >= 1 && text[0] != '{' && text[0] != '[' {
+			// A JSON scalar: a quoted string, a number or a boolean. Anything else is not v5's
+			// encoding of a value and stays as received.
+			var decoded any
+			if err := sonic.UnmarshalString(text, &decoded); err == nil && decoded != nil {
+				return decoded
+			}
+		}
+		return decodeValue(text)
+	})
+}
+
+func (a *attrs) familyObjectOf(prefix string, leaf func(string) any) map[string]any {
+	root, found := a.familyTree(prefix, leaf)
 	if !found {
 		return nil
 	}
@@ -359,7 +396,7 @@ func (a *attrs) familyObject(prefix string) map[string]any {
 // so a key that is both a leaf and the parent of others keeps its children; the leaf, which has no
 // place in the tree, is left in the attributes as received and classified as content. Values are
 // copied, so the tree never shares a map with the decoded span.
-func (a *attrs) familyTree(prefix string) (map[string]any, bool) {
+func (a *attrs) familyTree(prefix string, leaf func(string) any) (map[string]any, bool) {
 	var keys []string
 	for key := range a.values {
 		if strings.HasPrefix(key, prefix+".") {
@@ -389,7 +426,7 @@ func (a *attrs) familyTree(prefix string) (map[string]any, bool) {
 				}
 				value := a.values[key]
 				if text, isString := value.(string); isString {
-					value = decodeValue(text)
+					value = leaf(text)
 				}
 				node[segment] = copyValue(value)
 				break
@@ -490,6 +527,8 @@ var kindNames = map[string]string{
 	"function": logstore.TraceSpanKindFunction, "score": logstore.TraceSpanKindScore, "eval": logstore.TraceSpanKindEval,
 	"automation": logstore.TraceSpanKindTask, "facet": logstore.TraceSpanKindTask, "preprocessor": logstore.TraceSpanKindFunction,
 	"classifier": logstore.TraceSpanKindFunction, "review": logstore.TraceSpanKindScore,
+	// A routing step (Braintrust and OpenInference "decision"), a question put to a person, and a plain log row.
+	"decision": logstore.TraceSpanKindFunction, "question": logstore.TraceSpanKindTask, "log": logstore.TraceSpanKindEvent,
 }
 
 // KindFor maps a vendor's span type name onto a Bifrost kind, empty when the name is not known.
@@ -497,7 +536,7 @@ func KindFor(name string) string {
 	return kindNames[strings.ToLower(strings.TrimSpace(name))]
 }
 
-func mapLangfuse(part *SpanPart, a *attrs) {
+func mapLangfuse(part *SpanPart, a *attrs, encoded bool) {
 	setIfEmpty(&part.Kind, KindFor(a.str("langfuse.observation.type")))
 	a.fill(&part.Input, "langfuse.observation.input", "langfuse.trace.input")
 	a.fill(&part.Output, "langfuse.observation.output", "langfuse.trace.output")
@@ -523,10 +562,10 @@ func mapLangfuse(part *SpanPart, a *attrs) {
 		part.Status = logstore.TraceSpanStatusError
 		setIfEmpty(&part.Error, a.str("langfuse.observation.status_message"))
 	}
-	if metadata := a.familyObject("langfuse.observation.metadata"); metadata != nil {
+	if metadata := a.metadataObject("langfuse.observation.metadata", encoded); metadata != nil {
 		part.Metadata = mergeMap(part.Metadata, metadata)
 	}
-	if metadata := a.familyObject("langfuse.trace.metadata"); metadata != nil {
+	if metadata := a.metadataObject("langfuse.trace.metadata", encoded); metadata != nil {
 		part.Metadata = mergeMap(metadata, part.Metadata)
 	}
 	part.Tags = appendTags(part.Tags, a.values["langfuse.trace.tags"])
@@ -642,7 +681,15 @@ func mapGenAI(part *SpanPart, a *attrs, events []OTelEvent) {
 		part.Output = choices
 	}
 	if part.Kind == logstore.TraceSpanKindTool {
-		setIfEmpty(&part.Name, a.str("gen_ai.tool.name"))
+		nameAfterTool(part, "execute_tool", a.str("gen_ai.tool.name"))
+	}
+}
+
+// nameAfterTool gives a tool span its tool's name when the span is named only after its operation,
+// so every tool in the tree does not read the same word. A name the instrumentation chose is kept.
+func nameAfterTool(part *SpanPart, operation, tool string) {
+	if tool != "" && (part.Name == "" || part.Name == operation) {
+		part.Name = tool
 	}
 }
 
@@ -679,7 +726,7 @@ func mapVercelAI(part *SpanPart, a *attrs) {
 		setIfEmpty(&part.Kind, logstore.TraceSpanKindLLM)
 	case operation == "ai.toolCall":
 		setIfEmpty(&part.Kind, logstore.TraceSpanKindTool)
-		setIfEmpty(&part.Name, a.str("ai.toolCall.name"))
+		nameAfterTool(part, "ai.toolCall", a.str("ai.toolCall.name"))
 	case strings.HasSuffix(operation, ".doEmbed"):
 		setIfEmpty(&part.Kind, logstore.TraceSpanKindEmbedding)
 		// Only the provider call counts its input; the outer ai.embed span repeats it.
