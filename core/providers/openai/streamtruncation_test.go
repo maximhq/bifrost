@@ -2,6 +2,7 @@ package openai
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -3294,6 +3295,29 @@ func assertEndsWithUndecodableChunkError(t *testing.T, chunks []*schemas.Bifrost
 	}
 }
 
+// assertOnlyChunkBeforeTheError checks that exactly one chunk came before the error,
+// carrying want, which only what the upstream sent before the bad chunk has, and none
+// of after, which only what it sent after the bad chunk has. A stream that went on past
+// the bad chunk and reported the error only at its end fails this.
+func assertOnlyChunkBeforeTheError(t *testing.T, chunks []*schemas.BifrostStreamChunk, want string, after ...string) {
+	t.Helper()
+	if len(chunks) != 2 {
+		t.Fatalf("expected one chunk before the error, got %d chunks: %+v", len(chunks), chunks)
+	}
+	first, err := json.Marshal(chunks[0])
+	if err != nil {
+		t.Fatalf("marshal the first chunk: %v", err)
+	}
+	if !strings.Contains(string(first), want) {
+		t.Errorf("expected the first chunk to carry %q, got %s", want, first)
+	}
+	for _, marker := range after {
+		if strings.Contains(string(first), marker) {
+			t.Errorf("the first chunk carries %q, sent after the bad chunk: %s", marker, first)
+		}
+	}
+}
+
 func TestChatStreamUndecodableChunkEndsTheStream(t *testing.T) {
 	stop := "stop"
 	server := completeSSEServer(t, chatChunk("Hel", nil)+undecodableLine+
@@ -3353,7 +3377,9 @@ func TestTextCompletionStreamUndecodableChunkEndsTheStream(t *testing.T) {
 		t.Fatalf("stream setup failed: %v", bifrostErr)
 	}
 
-	assertEndsWithUndecodableChunkError(t, collectChunks(t, stream))
+	chunks := collectChunks(t, stream)
+	assertEndsWithUndecodableChunkError(t, chunks)
+	assertOnlyChunkBeforeTheError(t, chunks, `"Hel"`, `"ld"`, `"stop"`)
 }
 
 func TestResponsesStreamUndecodableChunkEndsTheStream(t *testing.T) {
@@ -3381,7 +3407,9 @@ func TestResponsesStreamUndecodableChunkEndsTheStream(t *testing.T) {
 		t.Fatalf("stream setup failed: %v", bifrostErr)
 	}
 
-	assertEndsWithUndecodableChunkError(t, collectChunks(t, stream))
+	chunks := collectChunks(t, stream)
+	assertEndsWithUndecodableChunkError(t, chunks)
+	assertOnlyChunkBeforeTheError(t, chunks, `"Hel"`, `"ld"`, "response.completed")
 }
 
 func TestSpeechStreamUndecodableChunkEndsTheStream(t *testing.T) {
@@ -3402,7 +3430,9 @@ func TestSpeechStreamUndecodableChunkEndsTheStream(t *testing.T) {
 		t.Fatalf("stream setup failed: %v", bifrostErr)
 	}
 
-	assertEndsWithUndecodableChunkError(t, collectChunks(t, stream))
+	chunks := collectChunks(t, stream)
+	assertEndsWithUndecodableChunkError(t, chunks)
+	assertOnlyChunkBeforeTheError(t, chunks, "speech.audio.delta", "speech.audio.done")
 }
 
 func TestTranscriptionStreamUndecodableChunkEndsTheStream(t *testing.T) {
@@ -3447,7 +3477,9 @@ func TestImageGenerationStreamUndecodableChunkEndsTheStream(t *testing.T) {
 		t.Fatalf("stream setup failed: %v", bifrostErr)
 	}
 
-	assertEndsWithUndecodableChunkError(t, collectChunks(t, stream))
+	chunks := collectChunks(t, stream)
+	assertEndsWithUndecodableChunkError(t, chunks)
+	assertOnlyChunkBeforeTheError(t, chunks, "partial_image", "completed")
 }
 
 func TestImageEditStreamUndecodableChunkEndsTheStream(t *testing.T) {
@@ -3469,5 +3501,7 @@ func TestImageEditStreamUndecodableChunkEndsTheStream(t *testing.T) {
 		t.Fatalf("stream setup failed: %v", bifrostErr)
 	}
 
-	assertEndsWithUndecodableChunkError(t, collectChunks(t, stream))
+	chunks := collectChunks(t, stream)
+	assertEndsWithUndecodableChunkError(t, chunks)
+	assertOnlyChunkBeforeTheError(t, chunks, "partial_image", "completed")
 }
