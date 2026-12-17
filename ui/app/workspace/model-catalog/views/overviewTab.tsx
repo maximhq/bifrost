@@ -1,11 +1,11 @@
 import FullPageLoader from "@/components/fullPageLoader";
 import { ProviderNames } from "@/lib/constants/logs";
 import {
+	useGetAllKeysQuery,
 	useGetModelsQuery,
 	useGetProvidersQuery,
-	useLazyGetLogsModelHistogramQuery,
 	useLazyGetLogsStatsQuery,
-	useLazyGetProviderKeysQuery,
+	useLazyGetModelRankingsQuery,
 } from "@/lib/store";
 import { KnownProvider, ModelProviderKey } from "@/lib/types/config";
 import { LogStats } from "@/lib/types/logs";
@@ -18,7 +18,7 @@ interface OverviewTabProps {
 	hasAccess: boolean;
 }
 
-function buildAliasDisplayMap(keys: ModelProviderKey[]) {
+function buildAliasDisplayMap(keys: Pick<ModelProviderKey, "aliases">[]) {
 	const displayByValue = new Map<string, string[]>();
 
 	for (const key of keys) {
@@ -53,8 +53,8 @@ export default function OverviewTab({ hasAccess }: OverviewTabProps) {
 	const { t } = useTranslation("models");
 	const [providerFilter, setProviderFilter] = useState("");
 	const [statsMap, setStatsMap] = useState<Map<string, LogStats>>(new Map());
-	const [modelsUsedMap, setModelsUsedMap] = useState<Map<string, string[]>>(new Map());
-	const [isLoadingModels, setIsLoadingModels] = useState(true);
+	const [rawModelsByProvider, setRawModelsByProvider] = useState<Map<string, string[]>>(new Map());
+	const [isLoadingRankings, setIsLoadingRankings] = useState(true);
 
 	const {
 		data: providers,
@@ -62,12 +62,14 @@ export default function OverviewTab({ hasAccess }: OverviewTabProps) {
 		error: providersError,
 		refetch: refetchProviders,
 	} = useGetProvidersQuery(undefined, { skip: !hasAccess });
-	const { data: modelsData } = useGetModelsQuery({ unfiltered: true }, { skip: !hasAccess });
+	// Only the total count is shown in the overview summary, so request a single row.
+	const { data: modelsData } = useGetModelsQuery({ unfiltered: true, limit: 1 }, { skip: !hasAccess });
+	// Single batched fetch of every provider's keys (including aliases) instead of 1 request per provider.
+	const { data: allKeys, isLoading: isLoadingKeys } = useGetAllKeysQuery(undefined, { skip: !hasAccess });
 
 	const [triggerGlobalStats, { data: globalStats }] = useLazyGetLogsStatsQuery();
 	const [triggerStats] = useLazyGetLogsStatsQuery();
-	const [triggerModelHistogram] = useLazyGetLogsModelHistogramQuery();
-	const [triggerProviderKeys] = useLazyGetProviderKeysQuery();
+	const [triggerModelRankings] = useLazyGetModelRankingsQuery();
 
 	useEffect(() => {
 		if (!hasAccess) return;
@@ -113,37 +115,63 @@ export default function OverviewTab({ hasAccess }: OverviewTabProps) {
 		};
 	}, [providers, triggerStats]);
 
+	// Fetch all (provider, model) pairs used over the last 30 days in a single
+	// batched rankings request instead of one model-histogram query per provider.
 	useEffect(() => {
 		if (!providers || providers.length === 0) return;
 		let cancelled = false;
-		setIsLoadingModels(true);
+		setIsLoadingRankings(true);
 		const now = new Date().toISOString();
 		const monthAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
 
-		Promise.all(
-			providers.map(async (p): Promise<[string, string[]]> => {
-				const [models, keys] = await Promise.all([
-					triggerModelHistogram({ filters: { providers: [p.name], start_time: monthAgo, end_time: now } })
-						.unwrap()
-						.then((data) => data.models ?? [])
-						.catch(() => []),
-					triggerProviderKeys(p.name)
-						.unwrap()
-						.catch(() => []),
-				]);
-
-				return [p.name, getDisplayModels(models, buildAliasDisplayMap(keys))];
-			}),
-		).then((results) => {
-			if (!cancelled) {
-				setModelsUsedMap(new Map(results));
-				setIsLoadingModels(false);
-			}
-		});
+		triggerModelRankings({ filters: { start_time: monthAgo, end_time: now }, all: true })
+			.unwrap()
+			.then((data) => {
+				if (cancelled) return;
+				const byProvider = new Map<string, string[]>();
+				for (const entry of data.rankings ?? []) {
+					if (!entry.provider || !entry.model) continue;
+					const list = byProvider.get(entry.provider);
+					if (list) {
+						if (!list.includes(entry.model)) list.push(entry.model);
+					} else {
+						byProvider.set(entry.provider, [entry.model]);
+					}
+				}
+				setRawModelsByProvider(byProvider);
+				setIsLoadingRankings(false);
+			})
+			.catch(() => {
+				if (!cancelled) {
+					setRawModelsByProvider(new Map());
+					setIsLoadingRankings(false);
+				}
+			});
 		return () => {
 			cancelled = true;
 		};
-	}, [providers, triggerModelHistogram, triggerProviderKeys]);
+	}, [providers, triggerModelRankings]);
+
+	const modelsUsedMap = useMemo(() => {
+		const keysByProvider = new Map<string, Pick<ModelProviderKey, "aliases">[]>();
+		for (const key of allKeys ?? []) {
+			const list = keysByProvider.get(key.provider);
+			if (list) {
+				list.push(key);
+			} else {
+				keysByProvider.set(key.provider, [key]);
+			}
+		}
+		const result = new Map<string, string[]>();
+		for (const p of providers ?? []) {
+			const models = rawModelsByProvider.get(p.name) ?? [];
+			const keys = keysByProvider.get(p.name) ?? [];
+			result.set(p.name, getDisplayModels(models, buildAliasDisplayMap(keys)));
+		}
+		return result;
+	}, [providers, rawModelsByProvider, allKeys]);
+
+	const isLoadingModels = isLoadingRankings || isLoadingKeys;
 
 	const rows: ModelCatalogRow[] = useMemo(() => {
 		if (!providers) return [];

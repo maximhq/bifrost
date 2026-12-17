@@ -92,6 +92,8 @@ export interface DBKey {
 	provider: ModelProviderName; // Provider name
 	// Omitted by the API when unset, which the Go side reads as enabled.
 	enabled?: boolean;
+	// Map of alias name -> target model returned by GET /api/keys when configured.
+	aliases?: Record<string, string>;
 }
 
 export interface RedactedDBKey {
