@@ -4925,8 +4925,8 @@ func TestAdmissionStripsUnsizableValues(t *testing.T) {
 		if outcome != admitQueued || entry.log.ParamsParsed != nil {
 			t.Fatalf("parked outcome %v, params %v; want parked without the value", outcome, entry.log.ParamsParsed != nil)
 		}
-		if want := chargeOf(&writeQueueEntry{log: entry.log}); entry.charge != want || p.chargedBytes.Load() != int64(want) {
-			t.Fatalf("charge %d, reserved %d; want both %d", entry.charge, p.chargedBytes.Load(), want)
+		if want := chargeOf(&writeQueueEntry{log: entry.log}); entry.charge != want || p.chargedBytes.Load() != int64(want+verdictGrowthAllowance) {
+			t.Fatalf("charge %d, reserved %d; want %d and that plus the verdict allowance", entry.charge, p.chargedBytes.Load(), want)
 		}
 	})
 	// A verdict can add a value that cannot be sized to a parked row after it
@@ -5501,7 +5501,8 @@ func TestCapacityStripKeepsTheRowIdentifiers(t *testing.T) {
 // testPluginLogs is one short plugin log line, as a guardrail evaluation adds
 // to the row it releases.
 func testPluginLogs() []schemas.PluginLogEntry {
-	return []schemas.PluginLogEntry{{PluginName: "guardrails", Level: schemas.LogLevelInfo, Message: strings.Repeat("m", 400), Timestamp: 1}}
+	// Larger than verdictGrowthAllowance, so at a full limit it does not fit what the row reserved.
+	return []schemas.PluginLogEntry{{PluginName: "guardrails", Level: schemas.LogLevelInfo, Message: strings.Repeat("m", 2*verdictGrowthAllowance), Timestamp: 1}}
 }
 
 // TestPluginLogVerdictsAtAFullLimitNeverPassIt: nearly empty rows parked
@@ -5536,6 +5537,173 @@ func TestPluginLogVerdictsAtAFullLimitNeverPassIt(t *testing.T) {
 	drainAndWrite(p)
 	if got := p.writerCounters().ChargedBytes; got != 0 {
 		t.Fatalf("charged bytes after write = %d", got)
+	}
+}
+
+// TestJudgeCallVerdictsAtAFullLimitNeverPassIt: rows without content parked
+// until the limit is full, each released by a verdict with one or three judge
+// calls, never take the charged bytes past the limit: each call keeps one
+// pricing record, one fits what the row reserved when it was parked, and the
+// records that do not fit are dropped and counted. Each queued row's charge
+// equals a fresh walk, a kept record prices the same as its call, and the
+// charge returns to zero once the rows are written.
+func TestJudgeCallVerdictsAtAFullLimitNeverPassIt(t *testing.T) {
+	for _, tc := range []struct{ calls, models int }{{1, 1}, {3, 1}, {3, 3}} {
+		t.Run(fmt.Sprintf("%d judge calls %d models", tc.calls, tc.models), func(t *testing.T) {
+			p := limitedPlugin(t, newTestStore(t), minWriterQueueMaxBytes, 2000)
+			p.pricingManager = newTestPricingManager(t)
+			var results []*schemas.DeferredGuardrailResult
+			for i := 0; ; i++ {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				deferred := schemas.NewDeferredGuardrailResult()
+				ctx.SetValue(schemas.BifrostContextKeyDeferredGuardrail, deferred)
+				before := p.droppedRequests.Load()
+				p.storeOrEnqueueEntry(ctx, &logstore.Log{ID: fmt.Sprintf("judge-%d", i)}, nil)
+				if p.droppedRequests.Load() != before {
+					break // refused at the full limit: nothing was reserved for it
+				}
+				results = append(results, deferred)
+			}
+			if len(results) < 100 {
+				t.Fatalf("parked %d rows, want the limit filled with small rows", len(results))
+			}
+			refused := p.droppedRequests.Load() // the row that found the limit full
+			verdict := &schemas.BifrostGuardrailMetadata{Detections: []schemas.BifrostGuardrailDetection{{Phase: "output", RuleName: "pii"}}}
+			for c := 0; c < tc.calls; c++ {
+				verdict.JudgeCalls = append(verdict.JudgeCalls, schemas.BifrostGuardrailJudgeCall{Phase: "output", RuleName: "pii", Reason: "judge reasoning",
+					JudgeProvider: "openai", JudgeModel: []string{"gpt-4o-mini", "gpt-4o", "gpt-4.1-mini"}[c%tc.models], JudgeRequestType: schemas.ChatCompletionRequest, PromptTokens: 100, CompletionTokens: 5, TotalTokens: 105,
+					PromptTokensDetails: &schemas.ChatPromptTokensDetails{CachedReadTokens: 10}, CompletionTokensDetails: &schemas.ChatCompletionTokensDetails{}})
+			}
+			for _, deferred := range results {
+				deferred.Complete(verdict, schemas.RedactionData{}, nil)
+			}
+			c := p.writerCounters()
+			if c.ChargedBytesHighWater > minWriterQueueMaxBytes {
+				t.Fatalf("charged bytes reached %d, past the limit %d (%.0f%%)", c.ChargedBytesHighWater, minWriterQueueMaxBytes, 100*(float64(c.ChargedBytesHighWater)/float64(minWriterQueueMaxBytes)-1))
+			}
+			if p.droppedRequests.Load() != refused {
+				t.Fatalf("dropped %d; want every parked row kept", p.droppedRequests.Load()-refused)
+			}
+			queued := p.takeQueued(nil)
+			if len(queued) != len(results) {
+				t.Fatalf("queued %d of %d parked rows: every parked row must reach the queue", len(queued), len(results))
+			}
+			var total int64
+			for _, entry := range queued {
+				if want, _ := chargeWriteQueueEntry(&writeQueueEntry{log: entry.log}); entry.charge != want {
+					t.Fatalf("row %s recorded %d, a fresh walk charges %d", entry.log.ID, entry.charge, want)
+				}
+				total += int64(entry.charge)
+			}
+			if got := p.chargedBytes.Load(); got != total {
+				t.Fatalf("charged %d, the queued rows hold %d", got, total)
+			}
+			want := p.pricingManager.CalculateGuardrailCost(verdict, nil)
+			for _, entry := range queued {
+				if tc.calls > 1 {
+					// Three judge records do not fit one row's allowance at a full
+					// limit: the records that do not fit are dropped and counted.
+					if g := entry.log.GuardrailDebugParsed; g != nil && len(g.JudgeCalls) >= tc.calls {
+						t.Fatalf("row %s kept %d judge records at a full limit", entry.log.ID, len(g.JudgeCalls))
+					}
+					continue
+				}
+				if got := p.pricingManager.CalculateGuardrailCost(entry.log.GuardrailDebugParsed, nil); got != want || want == 0 {
+					t.Fatalf("row %s prices its judge calls at %v, the verdict at %v", entry.log.ID, got, want)
+				}
+			}
+			if tc.calls > 1 && c.StrippedForCapacity == 0 {
+				t.Fatal("rows that dropped judge records must be counted in stripped_for_capacity")
+			}
+			p.safeProcessBatch(context.Background(), queued)
+			if got := p.chargedBytes.Load(); got != 0 {
+				t.Fatalf("charged bytes after write = %d", got)
+			}
+		})
+	}
+}
+
+// TestStrippedParkedRowKeepsAtMostItsAllowance: a parked row stripped for
+// capacity while it waits for another verdict keeps at most
+// verdictGrowthAllowance reserved past its new charge, so the bytes its strip
+// freed are released for other rows at once.
+func TestStrippedParkedRowKeepsAtMostItsAllowance(t *testing.T) {
+	p := limitedPlugin(t, newTestStore(t), minWriterQueueMaxBytes, 8)
+	var deliver func(map[string]string)
+	row := makeTestLog("shrinking")
+	row.InputHistory = bigText(200 << 10)
+	row.SafeguardsParsed = &logstore.LogSafeguards{Requested: true, Await: func(cb func(map[string]string)) { deliver = cb }}
+	row.DeferredGuardrail = schemas.NewDeferredGuardrailResult()
+	p.enqueueLogEntry(row, nil)
+	filler, _ := rowCharging(t, "shrinking-filler", int(minWriterQueueMaxBytes-p.chargedBytes.Load())/2-(8<<10))
+	p.enqueueLogEntry(filler, nil)
+	if len(p.writeQueue) != 1 || deliver == nil {
+		t.Fatalf("queued %d, parked %v, counters %+v: the row must be parked and the filler queued", len(p.writeQueue), deliver != nil, p.writerCounters())
+	}
+	deliver(map[string]string{"tool-1": bigText(64 << 10)}) // growth that does not fit: the row is stripped and waits again
+	if row.InputHistory != "" || p.writerCounters().StrippedForCapacity != 1 {
+		t.Fatal("the parked row must be stripped for capacity")
+	}
+	held := p.chargedBytes.Load() - int64((<-p.writeQueue).charge)
+	if spare := held - int64(chargeOf(&writeQueueEntry{log: row})); spare < 0 || spare > verdictGrowthAllowance {
+		t.Fatalf("the stripped row holds %d bytes past its charge, want at most %d", spare, verdictGrowthAllowance)
+	}
+}
+
+// TestGuardrailPricingOnlyKeepsEachJudgeCall: every judge call keeps its own
+// pricing record (provider, model, request type, tokens), so per-call tiers
+// and per-request fees reprice as they did; calls with no judge model are
+// dropped and no judge text is kept; the verdict is left unchanged.
+func TestGuardrailPricingOnlyKeepsEachJudgeCall(t *testing.T) {
+	details := &schemas.ChatPromptTokensDetails{CachedReadTokens: 4}
+	g := &schemas.BifrostGuardrailMetadata{JudgeCalls: []schemas.BifrostGuardrailJudgeCall{
+		{JudgeProvider: "openai", JudgeModel: "a", PromptTokens: 10, TotalTokens: 10, PromptTokensDetails: details, Reason: "text"},
+		{JudgeProvider: "openai", JudgeModel: "b", PromptTokens: 1, TotalTokens: 1},
+		{JudgeProvider: "openai", JudgeModel: "a", PromptTokens: 5, CompletionTokens: 2, TotalTokens: 7},
+		{RuleName: "external service"}, // no judge model: prices to zero
+	}}
+	got := guardrailPricingOnly(g)
+	if got == nil || len(got.JudgeCalls) != 3 {
+		t.Fatalf("kept %+v, want one record per judge call with a model", got)
+	}
+	for i, want := range []schemas.BifrostGuardrailJudgeCall{
+		{JudgeProvider: "openai", JudgeModel: "a", PromptTokens: 10, TotalTokens: 10, PromptTokensDetails: details},
+		{JudgeProvider: "openai", JudgeModel: "b", PromptTokens: 1, TotalTokens: 1},
+		{JudgeProvider: "openai", JudgeModel: "a", PromptTokens: 5, CompletionTokens: 2, TotalTokens: 7},
+	} {
+		if !reflect.DeepEqual(got.JudgeCalls[i], want) {
+			t.Fatalf("record %d = %+v, want %+v", i, got.JudgeCalls[i], want)
+		}
+	}
+	if g.JudgeCalls[0].Reason != "text" || len(g.JudgeCalls) != 4 {
+		t.Fatal("the verdict's metadata was changed")
+	}
+}
+
+// TestGuardrailPricingOnlyKeepsTieredJudgeCostsExact: judge calls of a model
+// with tiered rates keep one record each, so the reduced records reprice to
+// what the calls did: their summed tokens would cross a tier.
+func TestGuardrailPricingOnlyKeepsTieredJudgeCostsExact(t *testing.T) {
+	p := &LoggerPlugin{pricingManager: newTestPricingManager(t), logger: testLogger{}}
+	call := schemas.BifrostGuardrailJudgeCall{JudgeProvider: "anthropic", JudgeModel: "claude-sonnet-4-20250514", PromptTokens: 150000, CompletionTokens: 100, TotalTokens: 150100}
+	g := &schemas.BifrostGuardrailMetadata{JudgeCalls: []schemas.BifrostGuardrailJudgeCall{call, call}}
+	reduced := guardrailPricingOnly(g)
+	if reduced == nil || len(reduced.JudgeCalls) != 2 {
+		t.Fatalf("reduced to %+v, want the two calls apart: together they cross a pricing tier", reduced)
+	}
+	var costs [2]float64
+	for i, metadata := range []*schemas.BifrostGuardrailMetadata{g, reduced} {
+		e := makeTestLog("tiered-judge")
+		e.Status, e.Object, e.Provider, e.Model = "success", "chat.completion", "openai", "gpt-4o"
+		e.TokenUsageParsed = &schemas.BifrostLLMUsage{PromptTokens: 10, CompletionTokens: 10, TotalTokens: 20}
+		e.GuardrailDebugParsed = metadata
+		var err error
+		if costs[i], err = p.calculateCostForLog(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if costs[0] != costs[1] {
+		t.Fatalf("the reduced judge calls price %v, the calls %v", costs[1], costs[0])
 	}
 }
 
@@ -5598,7 +5766,12 @@ func TestCapacityStripStoresNoUnredactedContent(t *testing.T) {
 	entry.OutputMessageParsed = &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &out}}
 	entry.InputHistory, entry.OutputMessage = in, out
 	entry.Provider, entry.Model = "openai", "gpt-4o"
+	usage := &schemas.BifrostLLMUsage{PromptTokens: 7, TotalTokens: 7, TruncatedQuestions: []string{"question from alex@example.com"}}
+	entry.TokenUsageParsed = usage
 	stripAtAFullLimit(t, p, entry)
+	if usage.TruncatedQuestions == nil {
+		t.Error("the strip changed the usage the row shared")
+	}
 	got, err := p.store.FindByID(context.Background(), "strip-redaction")
 	if err != nil {
 		t.Fatal(err)
@@ -5615,6 +5788,9 @@ func TestCapacityStripStoresNoUnredactedContent(t *testing.T) {
 		if strings.Contains(value, "alex@example.com") {
 			t.Errorf("the stored %s holds unredacted content after the strip: %q", name, value)
 		}
+	}
+	if got.TokenUsageParsed == nil || got.TokenUsageParsed.PromptTokens != 7 {
+		t.Errorf("the strip lost the usage numbers: %+v", got.TokenUsageParsed)
 	}
 	if got.ID != "strip-redaction" || got.Provider != "openai" || got.Model != "gpt-4o" {
 		t.Errorf("the strip lost the row's identity: %q %q %q", got.ID, got.Provider, got.Model)
