@@ -1,5 +1,5 @@
 import * as React from "react";
-import { useCallback, useLayoutEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { cn } from "@/lib/utils";
 
@@ -17,40 +17,130 @@ type TruncatedLabelProps = {
 	truncateFrom?: "start" | "end";
 } & Omit<React.ComponentProps<"span">, "children">;
 
-function TruncatedLabel({ children, className, tooltip, tooltipSide = "right", truncateFrom = "end", ...props }: TruncatedLabelProps) {
-	const [measureEl, setMeasureEl] = useState<HTMLSpanElement | null>(null);
-	const [isTruncated, setIsTruncated] = useState(false);
+function assignRef<T>(ref: React.Ref<T> | undefined, value: T | null) {
+	if (typeof ref === "function") {
+		ref(value);
+	} else if (ref && typeof ref === "object") {
+		(ref as React.MutableRefObject<T | null>).current = value;
+	}
+}
 
-	const setTextRef = useCallback((node: HTMLSpanElement | null) => {
-		setMeasureEl(node);
-	}, []);
+function TruncatedLabel({
+	children,
+	className,
+	tooltip,
+	tooltipSide = "right",
+	truncateFrom = "end",
+	onPointerEnter,
+	onPointerLeave,
+	onFocus,
+	onBlur,
+	ref: externalRef,
+	...props
+}: TruncatedLabelProps) {
+	const elRef = useRef<HTMLSpanElement | null>(null);
+	const restoreFocusRef = useRef(false);
+	const [hasTooltip, setHasTooltip] = useState(false);
+	const [open, setOpen] = useState(false);
 
-	useLayoutEffect(() => {
-		if (!measureEl) return;
-
-		const checkTruncation = () => {
-			setIsTruncated(measureEl.scrollWidth > measureEl.clientWidth);
-		};
-
-		checkTruncation();
-		const observer = new ResizeObserver(checkTruncation);
-		observer.observe(measureEl);
-		return () => observer.disconnect();
-	}, [measureEl, children]);
+	const setRef = useCallback(
+		(node: HTMLSpanElement | null) => {
+			elRef.current = node;
+			assignRef(externalRef, node);
+		},
+		[externalRef],
+	);
 
 	const tooltipContent = tooltip ?? (typeof children === "string" ? children : undefined);
 
+	// When a focusable label upgrades from a bare <span> to a <TooltipTrigger>,
+	// the underlying DOM node remounts; restore focus once so keyboard navigation stays intact.
+	useEffect(() => {
+		if (hasTooltip && restoreFocusRef.current) {
+			restoreFocusRef.current = false;
+			elRef.current?.focus({ preventScroll: true });
+		}
+	}, [hasTooltip]);
+
+	const measureAndOpen = useCallback(
+		(el: HTMLSpanElement, fromFocus: boolean) => {
+			if (tooltipContent == null) return;
+			const truncated = el.scrollWidth > el.clientWidth;
+			if (truncated) {
+				if (!hasTooltip && fromFocus && typeof document !== "undefined" && document.activeElement === el) {
+					restoreFocusRef.current = true;
+				}
+				setHasTooltip(true);
+				setOpen(true);
+			} else if (open) {
+				setOpen(false);
+			}
+		},
+		[tooltipContent, hasTooltip, open],
+	);
+
+	const handlePointerEnter = useCallback(
+		(e: React.PointerEvent<HTMLSpanElement>) => {
+			onPointerEnter?.(e);
+			measureAndOpen(e.currentTarget, false);
+		},
+		[onPointerEnter, measureAndOpen],
+	);
+
+	const handlePointerLeave = useCallback(
+		(e: React.PointerEvent<HTMLSpanElement>) => {
+			onPointerLeave?.(e);
+			if (open) setOpen(false);
+		},
+		[onPointerLeave, open],
+	);
+
+	const handleFocus = useCallback(
+		(e: React.FocusEvent<HTMLSpanElement>) => {
+			onFocus?.(e);
+			measureAndOpen(e.currentTarget, true);
+		},
+		[onFocus, measureAndOpen],
+	);
+
+	const handleBlur = useCallback(
+		(e: React.FocusEvent<HTMLSpanElement>) => {
+			onBlur?.(e);
+			if (open) setOpen(false);
+		},
+		[onBlur, open],
+	);
+
+	const handleOpenChange = useCallback((nextOpen: boolean) => {
+		if (!nextOpen) {
+			setOpen(false);
+			return;
+		}
+		const el = elRef.current;
+		if (el && el.scrollWidth > el.clientWidth) {
+			setOpen(true);
+		}
+	}, []);
+
 	const fromStart = truncateFrom === "start";
 	const inner = (
-		<span ref={setTextRef} className={cn("min-w-0", fromStart ? "truncate-start text-left" : "truncate", className)} {...props}>
+		<span
+			ref={setRef}
+			onPointerEnter={handlePointerEnter}
+			onPointerLeave={handlePointerLeave}
+			onFocus={handleFocus}
+			onBlur={handleBlur}
+			className={cn("min-w-0", fromStart ? "truncate-start text-left" : "truncate", className)}
+			{...props}
+		>
 			{fromStart ? <bdi>{children}</bdi> : children}
 		</span>
 	);
 
-	if (!isTruncated || tooltipContent == null) return inner;
+	if (!hasTooltip || tooltipContent == null) return inner;
 
 	return (
-		<Tooltip>
+		<Tooltip open={open} onOpenChange={handleOpenChange}>
 			<TooltipTrigger asChild>{inner}</TooltipTrigger>
 			<TooltipContent side={tooltipSide}>{tooltipContent}</TooltipContent>
 		</Tooltip>

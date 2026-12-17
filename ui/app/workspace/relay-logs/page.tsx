@@ -6,6 +6,7 @@ import { RelayFilterSidebar } from "@/components/filters/relayFilterSidebar";
 import FullPageLoader from "@/components/fullPageLoader";
 import { useColumnConfig } from "@/components/table";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { readTablePageSizePreference } from "@/lib/hooks/useTablePageSizePreference";
 import { parseAsSafeArrayOf, parseAsSafeString } from "@/lib/queryParamsParser";
 import {
 	getErrorMessage,
@@ -43,6 +44,7 @@ export default function RelayLogsPage() {
 	const [triggerGetLogs] = useLazyGetRelayLogsQuery();
 	const customAppIcons = useCustomAppIcons();
 	const defaultTimeRange = useMemo(() => dateUtils.getDefaultTimeRange(), []);
+	const initialPageSize = useMemo(() => readTablePageSizePreference("bifrost.relayLogs.pageSize"), []);
 	const { search } = useLocation();
 	const hasExplicitTimeRange = (search as Record<string, unknown>)?.start_time && (search as Record<string, unknown>)?.end_time;
 
@@ -76,7 +78,7 @@ export default function RelayLogsPage() {
 			content_search: parseAsSafeString.withDefault(""),
 			start_time: parseAsInteger.withDefault(defaultTimeRange.startTime),
 			end_time: parseAsInteger.withDefault(defaultTimeRange.endTime),
-			limit: parseAsInteger.withDefault(25), // The table syncs its rows-per-page preference into this
+			limit: parseAsInteger.withDefault(initialPageSize), // The table syncs its rows-per-page preference into this
 			offset: parseAsInteger.withDefault(0),
 			sort_by: parseAsString.withDefault("timestamp"),
 			order: parseAsString.withDefault("desc"),

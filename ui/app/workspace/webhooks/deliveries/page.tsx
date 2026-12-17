@@ -11,6 +11,7 @@ import {
 	useSearchWebhookDeliveriesQuery,
 } from "@/lib/store";
 import { dateUtils } from "@/lib/types/logs";
+import { readTablePageSizePreference } from "@/lib/hooks/useTablePageSizePreference";
 import { parseAsSafeArrayOf, parseAsSafeString } from "@/lib/queryParamsParser";
 import type { WebhookDeliveryFilters, WebhookDeliveryOutcome, WebhookDeliveryStatusClass, WebhookEvent } from "@/lib/types/webhooks";
 import { getLiveToggleState } from "@/lib/utils/timeRange";
@@ -35,6 +36,7 @@ export default function WebhookDeliveriesPage() {
 	const { copy } = useCopyToClipboard();
 
 	const defaultTimeRange = useMemo(() => dateUtils.getDefaultTimeRange(), []);
+	const initialPageSize = useMemo(() => readTablePageSizePreference("bifrost.webhookDeliveries.pageSize"), []);
 
 	const [urlState, setUrlState] = useQueryStates(
 		{
@@ -48,7 +50,7 @@ export default function WebhookDeliveriesPage() {
 			delivery_id: parseAsSafeString.withDefault(""),
 			start_time: parseAsInteger.withDefault(defaultTimeRange.startTime),
 			end_time: parseAsInteger.withDefault(defaultTimeRange.endTime),
-			limit: parseAsInteger.withDefault(25),
+			limit: parseAsInteger.withDefault(initialPageSize),
 			offset: parseAsInteger.withDefault(0),
 			polling: parseAsBoolean.withDefault(false).withOptions({ clearOnDefault: false }),
 			period: parseAsString.withDefault("24h").withOptions({ clearOnDefault: false }),
