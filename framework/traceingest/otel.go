@@ -2,10 +2,12 @@ package traceingest
 
 import (
 	"cmp"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/framework/logstore"
@@ -26,6 +28,23 @@ type OTelSpan struct {
 	Resource      map[string]any
 	Scope         string
 	Events        []OTelEvent
+	Links         []OTelLink
+}
+
+// IDsFit reports whether the span's trace, span and parent span IDs fit the columns the trace
+// store keeps them in. An exporter's span with an ID over a width cannot be stored, so a decoder
+// leaves it out, as it does a span with no ID.
+func (s *OTelSpan) IDsFit() bool {
+	return utf8.RuneCountInString(s.TraceID) <= maxTraceIDLength &&
+		utf8.RuneCountInString(s.SpanID) <= maxSpanIDLength &&
+		utf8.RuneCountInString(s.ParentSpanID) <= maxSpanIDLength
+}
+
+// OTelLink is a span link: a pointer from a span to a span of another trace.
+type OTelLink struct {
+	TraceID    string
+	SpanID     string
+	Attributes map[string]any
 }
 
 // OTelEvent is one span event.
@@ -89,26 +108,54 @@ func MapOTelSpan(span *OTelSpan) *SpanPart {
 		part.Attributes["otel.scope.name"] = span.Scope
 	}
 	if len(span.Resource) > 0 {
-		part.Attributes["resource"] = span.Resource
+		part.Attributes[structuredKey(part.Attributes, "resource")] = span.Resource
 	}
 	if len(span.Events) > 0 {
 		events := make([]any, len(span.Events))
 		for i, event := range span.Events {
 			events[i] = map[string]any{"name": event.Name, "time": event.Time.UTC().Format(time.RFC3339Nano), "attributes": event.Attributes}
 		}
-		part.Attributes["events"] = events
+		part.eventsKey = structuredKey(part.Attributes, "events")
+		part.Attributes[part.eventsKey] = events
+	}
+	if len(span.Links) > 0 {
+		links := make([]any, len(span.Links))
+		for i, link := range span.Links {
+			links[i] = map[string]any{"trace_id": link.TraceID, "span_id": link.SpanID, "attributes": link.Attributes}
+		}
+		part.linksKey = structuredKey(part.Attributes, "links")
+		part.Attributes[part.linksKey] = links
+		// A link's attributes follow the span's rule: a key the mapping reads as content is content.
+		for _, link := range span.Links {
+			for key := range link.Attributes {
+				if (attrs.isSpare(key) || inContentFamily(key)) && !slices.Contains(part.linkContentKeys, key) {
+					part.linkContentKeys = append(part.linkContentKeys, key)
+				}
+			}
+		}
 	}
 	return part
 }
 
-// generatedAttributes names the attributes MapOTelSpan adds for what the span carries beside its
-// own attributes.
+// generatedAttributes names the attributes MapOTelSpan sets from the span's kind and scope. The
+// structured parts (resource, events, links) never replace a received attribute: structuredKey
+// moves them aside instead.
 func generatedAttributes(span *OTelSpan) map[string]bool {
 	return map[string]bool{
 		"otel.span.kind":  span.Kind != "",
 		"otel.scope.name": span.Scope != "",
-		"resource":        len(span.Resource) > 0,
-		"events":          len(span.Events) > 0,
+	}
+}
+
+// structuredKey is the attribute name a structured part of the span (its resource, events or links)
+// is stored under: its own name, or that name prefixed with "otel." when the span already has an
+// attribute of that name, so neither value replaces the other.
+func structuredKey(attributes map[string]any, name string) string {
+	for {
+		if _, taken := attributes[name]; !taken {
+			return name
+		}
+		name = "otel." + name
 	}
 }
 
@@ -143,6 +190,20 @@ func (a *attrs) fillFamily(dst *any, prefix string) {
 		*dst = a.family(prefix)
 	}
 	a.sparePrefixes = append(a.sparePrefixes, prefix+".")
+}
+
+// contentFamilies are the indexed attribute families the mappers read as content.
+var contentFamilies = []string{"llm.input_messages.", "llm.output_messages.", "gen_ai.prompt.", "gen_ai.completion."}
+
+// inContentFamily reports whether key sits in an indexed content family. A link's attributes are
+// classified by it, since the span's own attributes may hold none of the family.
+func inContentFamily(key string) bool {
+	for _, prefix := range contentFamilies {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // isSpare reports whether key is a content attribute kept unused.
@@ -217,13 +278,16 @@ func (a *attrs) num(keys ...string) (float64, bool) {
 	for _, key := range keys {
 		switch v := a.values[key].(type) {
 		case float64:
-			return v, true
+			if !math.IsNaN(v) && !math.IsInf(v, 0) {
+				return v, true
+			}
 		case int64:
 			return float64(v), true
 		case int:
 			return float64(v), true
 		case string:
-			if f, err := strconv.ParseFloat(v, 64); err == nil {
+			// NaN and the infinities parse but are not numbers a span can store.
+			if f, err := strconv.ParseFloat(v, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 				return f, true
 			}
 		}

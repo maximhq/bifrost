@@ -83,15 +83,7 @@ func ingestContext() (context.Context, context.CancelFunc) {
 
 // authenticate resolves the request's credential, writing the error response when it fails.
 func (h *TraceIngestHandler) authenticate(ctx *fasthttp.RequestCtx, credential string) (*traceingest.Principal, bool) {
-	var principal *traceingest.Principal
-	var err error
-	if h.authenticator != nil {
-		principal, err = h.authenticator.AuthenticateTraceIngest(ctx, credential)
-	} else {
-		storeCtx, cancel := ingestContext()
-		defer cancel()
-		principal, err = h.runtime.Authenticate(storeCtx, credential)
-	}
+	principal, err := h.authenticatePrincipal(ctx, credential)
 	if err != nil {
 		h.fail(ctx, err)
 		return nil, false
@@ -99,30 +91,54 @@ func (h *TraceIngestHandler) authenticate(ctx *fasthttp.RequestCtx, credential s
 	return principal, true
 }
 
+// authenticatePrincipal resolves a credential to its principal, through the authenticator when one
+// is set and the ingest service's tracing keys otherwise. It writes nothing, so a route with its
+// own error format answers the failure itself.
+func (h *TraceIngestHandler) authenticatePrincipal(ctx *fasthttp.RequestCtx, credential string) (*traceingest.Principal, error) {
+	if h.authenticator != nil {
+		return h.authenticator.AuthenticateTraceIngest(ctx, credential)
+	}
+	storeCtx, cancel := ingestContext()
+	defer cancel()
+	return h.runtime.Authenticate(storeCtx, credential)
+}
+
 // fail writes the status an SDK should see for an ingest error. A store failure is a 503, so the
 // SDK retries: a resent part is stored once.
 func (h *TraceIngestHandler) fail(ctx *fasthttp.RequestCtx, err error) {
+	code, message, retryAfter := h.ingestErrorStatus(err)
+	if retryAfter != "" {
+		ctx.Response.Header.Set("Retry-After", retryAfter)
+	}
+	SendError(ctx, code, message)
+}
+
+// ingestErrorStatus maps an ingest error to its HTTP status, the message for the client and the
+// Retry-After value ("" for none). Every ingest route answers the same status for the same error,
+// whatever body format it writes. An unexpected error is logged here.
+func (h *TraceIngestHandler) ingestErrorStatus(err error) (int, string, string) {
 	switch {
 	case errors.Is(err, traceingest.ErrUnauthorized):
-		SendError(ctx, fasthttp.StatusUnauthorized, "A valid tracing key is required. Create one under Observability > Tracing.")
+		return fasthttp.StatusUnauthorized, "A valid tracing key is required. Create one under Observability > Tracing.", ""
 	case errors.Is(err, traceingest.ErrForbidden):
-		SendError(ctx, fasthttp.StatusForbidden, err.Error())
+		return fasthttp.StatusForbidden, err.Error(), ""
 	case errors.Is(err, traceingest.ErrProjectGone):
-		SendError(ctx, fasthttp.StatusNotFound, err.Error())
+		return fasthttp.StatusNotFound, err.Error(), ""
+	case errors.Is(err, traceingest.ErrInvalidSpan):
+		return fasthttp.StatusBadRequest, err.Error(), ""
 	case errors.Is(err, traceingest.ErrBatchOverRateLimit):
-		SendError(ctx, fasthttp.StatusRequestEntityTooLarge, err.Error())
+		return fasthttp.StatusRequestEntityTooLarge, err.Error(), ""
 	case errors.Is(err, traceingest.ErrRateLimited):
-		ctx.Response.Header.Set("Retry-After", "1")
-		SendError(ctx, fasthttp.StatusTooManyRequests, err.Error())
+		return fasthttp.StatusTooManyRequests, err.Error(), "1"
 	case errors.Is(err, logstore.ErrTraceUploadsUnavailable):
-		SendError(ctx, fasthttp.StatusNotImplemented, err.Error())
+		return fasthttp.StatusNotImplemented, err.Error(), ""
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, traceingest.ErrClosed):
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "trace ingest is not available, retry")
+		return fasthttp.StatusServiceUnavailable, "trace ingest is not available, retry", ""
 	default:
 		if h.logger != nil {
 			h.logger.Error("trace ingest failed: %v", err)
 		}
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "trace ingest failed, retry")
+		return fasthttp.StatusServiceUnavailable, "trace ingest failed, retry", ""
 	}
 }
 

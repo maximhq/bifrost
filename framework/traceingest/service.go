@@ -33,6 +33,9 @@ var (
 	// ErrProjectGone is returned when the request's project was deleted after the request resolved
 	// it. Nothing was stored; retrying cannot succeed.
 	ErrProjectGone = errors.New("trace project was deleted")
+	// ErrInvalidSpan marks a span part the trace store cannot hold, such as one with an ID wider
+	// than its column. No retry changes the answer, so a transport reports it as a bad request.
+	ErrInvalidSpan = errors.New("invalid span")
 	// ErrClosed is returned once the service has been closed.
 	ErrClosed = errors.New("trace ingest is closed")
 )
@@ -67,6 +70,8 @@ type Config struct {
 	Live *livestore.Store
 	// Pricer estimates the cost of spans whose SDK sent none. Nil leaves them unpriced.
 	Pricer Pricer
+	// Now is the clock the per-key rate windows count by. Nil means time.Now.
+	Now func() time.Time
 }
 
 func (c Config) withDefaults() Config {
@@ -204,10 +209,14 @@ const (
 
 // NewService builds the ingest service and starts its committer and rollup worker.
 func NewService(store logstore.TraceStore, config ConfigStore, cfg Config, logger schemas.Logger) *Service {
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
 	s := &Service{
 		store: store, config: config, cfg: cfg.withDefaults(), logger: logger, pricer: cfg.Pricer,
 		requests: make(chan *commitRequest, 1024), done: make(chan struct{}), exited: make(chan struct{}),
-		live: cfg.Live, now: time.Now,
+		live: cfg.Live, now: now,
 	}
 	s.initLive()
 	s.requeueRecentTraces()
@@ -594,9 +603,41 @@ func (s *Service) Ingest(ctx context.Context, principal *Principal, project *tab
 	if !principal.allows(project.ID) {
 		return ErrForbidden
 	}
+	// A span that can never be stored is refused before it counts against the key's cap, so a
+	// retry of the same request does not spend admission again.
+	for _, span := range spans {
+		if err := span.Validate(); err != nil {
+			return err
+		}
+	}
 	if err := s.allowRate(principal.KeyID, len(spans)); err != nil {
 		return err
 	}
+	return s.ingest(ctx, principal, project, source, spans)
+}
+
+// Admit charges spans against the principal's rate limit once, for a request that then stores them
+// in several groups with IngestAdmitted. Charging each group would let a retried request store the
+// first group again and be refused on the next, every time.
+func (s *Service) Admit(principal *Principal, spans int) error {
+	if spans <= 0 {
+		return nil
+	}
+	return s.allowRate(principal.KeyID, spans)
+}
+
+// IngestAdmitted is Ingest for spans already charged with Admit.
+func (s *Service) IngestAdmitted(ctx context.Context, principal *Principal, project *tables.TableTraceProject, source string, spans []*SpanPart) error {
+	if len(spans) == 0 {
+		return nil
+	}
+	if !principal.allows(project.ID) {
+		return ErrForbidden
+	}
+	return s.ingest(ctx, principal, project, source, spans)
+}
+
+func (s *Service) ingest(ctx context.Context, principal *Principal, project *tables.TableTraceProject, source string, spans []*SpanPart) error {
 	settings := s.clientSettings()
 	hidden := !principal.LogContent || (settings != nil && settings.DisableContentLogging)
 	rules := s.masksFor(project)
