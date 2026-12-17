@@ -20,7 +20,7 @@ import {
 	useDeleteEvalDatasetMutation,
 	useDuplicateEvalDatasetMutation,
 	useGetEvalDatasetFoldersQuery,
-	useGetEvalDatasetsQuery,
+	useGetAllEvalDatasetsQuery,
 	useMoveEvalDatasetFolderMutation,
 	useMoveEvalDatasetMutation,
 } from "@/lib/store";
@@ -37,7 +37,6 @@ import { DatasetFormSheet } from "./views/datasetFormSheet";
 import { DatasetSidebar } from "./views/datasetSidebar";
 
 // The most datasets the sidebar lists. It is the largest page the API serves.
-const SIDEBAR_LIMIT = 200;
 
 // DatasetsPage is the datasets screen, laid out like the prompt repository: the
 // datasets and their folders on the left, and the selected dataset on the right.
@@ -58,7 +57,7 @@ export default function DatasetsPage() {
 	);
 	const selectedId = urlState.id;
 
-	const { data, error, isLoading, refetch } = useGetEvalDatasetsQuery({ limit: SIDEBAR_LIMIT });
+	const { data, error, isLoading, refetch } = useGetAllEvalDatasetsQuery();
 	const { data: foldersData, error: foldersError, isLoading: foldersLoading, refetch: refetchFolders } = useGetEvalDatasetFoldersQuery();
 	const [deleteDataset] = useDeleteEvalDatasetMutation();
 	const [duplicateDataset] = useDuplicateEvalDatasetMutation();
@@ -74,7 +73,7 @@ export default function DatasetsPage() {
 	const [datasetToDelete, setDatasetToDelete] = useState<DatasetSummary | null>(null);
 	const [folderToDelete, setFolderToDelete] = useState<DatasetFolder | null>(null);
 
-	const datasets = useMemo(() => data?.datasets ?? [], [data]);
+	const datasets = useMemo(() => data ?? [], [data]);
 	const folders = useMemo(() => foldersData?.folders ?? [], [foldersData]);
 
 	const select = (id: string, importNext = false) =>

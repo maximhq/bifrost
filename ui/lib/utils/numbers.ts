@@ -87,3 +87,23 @@ export function formatCharacterPriceFull(cost?: number, maximumFractionDigits = 
 	if (cost === undefined || cost === null || !Number.isFinite(cost)) return i18n.t("pricing.notAvailable", { ns: "models" });
 	return i18n.t("pricing.perMillionCharacters", { ns: "models", price: formatTokenPriceValue(cost, maximumFractionDigits) });
 }
+/**
+ * Reads a number typed as the locale writes it: the locale's decimal mark, used once, reads as a
+ * point, so "1,5" is 1.5 in German. Text in the plain "1.5" form still reads as a number, unless
+ * its point is the locale's group separator ("1.500" in German), which is ambiguous. Anything
+ * else, group separators included, gives NaN.
+ */
+export function parseLocaleNumber(text: string, locale: string): number {
+	const trimmed = text.trim();
+	if (trimmed === "") return Number.NaN;
+	const decimal = new Intl.NumberFormat(locale).formatToParts(1.1).find((part) => part.type === "decimal")?.value ?? ".";
+	// Where a point groups thousands, "1.500" is 1500 as the locale writes it and 1.5 as a plain
+	// number: it is not read either way.
+	const group = new Intl.NumberFormat(locale).formatToParts(1000000).find((part) => part.type === "group")?.value;
+	if (group === "." && /^[+-]?\d{1,3}(\.\d{3})+$/.test(trimmed)) return Number.NaN;
+	const plain = decimal !== "." && trimmed.split(decimal).length === 2 && !trimmed.includes(".") ? trimmed.replace(decimal, ".") : trimmed;
+	// Number alone also reads hexadecimal, binary and "Infinity", which are not typed decimals.
+	return DECIMAL_NUMBER.test(plain) ? Number(plain) : Number.NaN;
+}
+
+const DECIMAL_NUMBER = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;

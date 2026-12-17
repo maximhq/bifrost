@@ -3,7 +3,9 @@ import { KnownProvidersNames } from "@/lib/constants/logs";
 import { MCP_AWS_SIGV4_SERVICES, MCP_MAX_PROTOCOL_VERSIONS } from "@/lib/constants/mcp";
 import i18n from "@/lib/i18n";
 import { msg } from "@/lib/i18n/validationMessage";
+import type { GradingStyle } from "@/lib/types/evals";
 import { JOB_ID_PLACEHOLDER } from "@/lib/types/relays";
+import { parseLocaleNumber } from "@/lib/utils/numbers";
 import { isRedacted } from "@/lib/utils/validation";
 import { z } from "zod";
 
@@ -3379,3 +3381,42 @@ export const modelRouterSheetSchema = modelRouterIdentitySchema
 	});
 
 export type ModelRouterSheetFormSchema = z.infer<typeof modelRouterSheetSchema>;
+// Test runs.
+
+// The longest run name the evals API accepts.
+export const MAX_RUN_NAME_LENGTH = 255;
+
+// Renaming a run: a name, trimmed, as the evals API requires it. The API counts characters, not
+// UTF-16 units, so a name of emoji is measured the same here.
+export const renameRunSchema = z.object({
+	name: z
+		.string()
+		.trim()
+		.min(1, msg("validation.nameIsRequired"))
+		.refine((name) => [...name].length <= MAX_RUN_NAME_LENGTH, msg("validation.nameMustBe255CharactersOrFewer")),
+});
+
+export type RenameRunFormValues = z.infer<typeof renameRunSchema>;
+
+// A reviewer's score for a human evaluator. The score is typed as text; a number or scale evaluator
+// takes only a number, and any other style takes the text as it is (a choice may look like a number).
+export function reviewScoreSchema(style?: GradingStyle, locale?: string) {
+	const numeric = style === "number" || style === "scale";
+	// A number or scale score may use the locale's decimal mark, as the form's placeholder does.
+	const asNumber = (value: string) => (numeric && locale ? parseLocaleNumber(value, locale) : Number(value));
+	return z.object({
+		score: z
+			.string()
+			.trim()
+			.min(1, msg("validation.scoreIsRequired"))
+			.refine((value) => !numeric || value === "" || Number.isFinite(asNumber(value)), msg("validation.scoreMustBeANumber"))
+			// Text that reads as a number past what a double holds would be sent as null.
+			.refine(
+				(value) => style === "multiselect" || Number.isNaN(asNumber(value)) || Number.isFinite(asNumber(value)),
+				msg("validation.scoreMustBeANumber"),
+			),
+		note: z.string(),
+	});
+}
+
+export type ReviewScoreFormValues = z.infer<ReturnType<typeof reviewScoreSchema>>;

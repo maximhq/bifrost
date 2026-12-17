@@ -1,3 +1,4 @@
+import { DatasetSelector } from "@/components/entitySelectors/datasetSelector";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -42,8 +43,8 @@ export function LoadFromDataset({ onLoad, onBatchChange, disabled }: LoadFromDat
 	const { t } = useTranslation("config");
 	const { t: tCommon } = useTranslation("common");
 	const { toast } = useToast();
-	const { data: datasetsData } = useGetEvalDatasetsQuery({ limit: 200 });
-	const datasets = datasetsData?.datasets ?? [];
+	// Only whether any dataset exists: the selector pages and searches the list itself.
+	const { data: datasetsData } = useGetEvalDatasetsQuery({ limit: 1 });
 	const [datasetId, setDatasetId] = useState("");
 	const [scope, setScope] = useState<DatasetScope>("row");
 	const [splitId, setSplitId] = useState("");
@@ -70,7 +71,7 @@ export function LoadFromDataset({ onLoad, onBatchChange, disabled }: LoadFromDat
 	}, [batchDatasetId, batchSplitId, batchTotal]);
 
 	// Nothing to load from: the control stays out of the way.
-	if (datasets.length === 0) return null;
+	if (!datasetsData || datasetsData.total === 0) return null;
 
 	const fill = async () => {
 		try {
@@ -87,18 +88,15 @@ export function LoadFromDataset({ onLoad, onBatchChange, disabled }: LoadFromDat
 				<Label htmlFor="load-dataset" className="text-xs">
 					{t("evals.datasets.load.label")}
 				</Label>
-				<Select value={datasetId} onValueChange={setDatasetId} disabled={disabled}>
-					<SelectTrigger id="load-dataset" className="w-full" data-testid="evaluator-test-load-dataset-select">
-						<SelectValue placeholder={t("evals.datasets.addTo.pickDataset")} />
-					</SelectTrigger>
-					<SelectContent>
-						{datasets.map((candidate) => (
-							<SelectItem key={candidate.id} value={candidate.id}>
-								{candidate.name}
-							</SelectItem>
-						))}
-					</SelectContent>
-				</Select>
+				<div data-testid="evaluator-test-load-dataset-select">
+					<DatasetSelector
+						id="load-dataset"
+						value={datasetId}
+						onChange={setDatasetId}
+						placeholder={t("evals.datasets.addTo.pickDataset")}
+						disabled={disabled}
+					/>
+				</div>
 			</div>
 			<div className="flex flex-col gap-1.5">
 				<Label htmlFor="load-scope" className="text-xs">

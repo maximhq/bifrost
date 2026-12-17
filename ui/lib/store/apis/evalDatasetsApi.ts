@@ -1,4 +1,6 @@
 import { baseApi } from "@/lib/store/apis/baseApi";
+import { EVAL_LIST_PAGE_LIMIT, readAllPages } from "@/lib/utils/evalPaging";
+import type { FetchBaseQueryError } from "@reduxjs/toolkit/query";
 import {
 	DatasetCellEditResult,
 	DatasetColumn,
@@ -16,6 +18,7 @@ import {
 	DatasetRow,
 	DatasetRowsPage,
 	DatasetSplit,
+	DatasetSummary,
 	DatasetVersion,
 	DatasetWriteResult,
 	ListDatasetRowsParams,
@@ -48,6 +51,19 @@ export const evalDatasetsApi = baseApi.injectEndpoints({
 	endpoints: (builder) => ({
 		getEvalDatasets: builder.query<ListDatasetsResponse, ListDatasetsParams | void>({
 			query: (params) => `${base}${queryString({ ...params })}`,
+			providesTags: ["EvalDatasets"],
+		}),
+
+		// Every dataset, read page by page, for a screen that lays them all out (the folder tree).
+		getAllEvalDatasets: builder.query<DatasetSummary[], void>({
+			queryFn(_arg, _api, _extraOptions, baseQuery) {
+				return readAllPages<DatasetSummary, FetchBaseQueryError>(async (offset) => {
+					const result = await baseQuery(`${base}${queryString({ limit: EVAL_LIST_PAGE_LIMIT, offset })}`);
+					if (result.error) return { error: result.error as FetchBaseQueryError };
+					const page = result.data as ListDatasetsResponse;
+					return { rows: page.datasets, total: page.total };
+				});
+			},
 			providesTags: ["EvalDatasets"],
 		}),
 
@@ -311,6 +327,7 @@ export const evalDatasetsApi = baseApi.injectEndpoints({
 
 export const {
 	useGetEvalDatasetsQuery,
+	useGetAllEvalDatasetsQuery,
 	useGetEvalDatasetQuery,
 	useCreateEvalDatasetMutation,
 	useUpdateEvalDatasetMutation,

@@ -10,6 +10,7 @@ import {
 	useAddTraceCommentMutation,
 	useDeleteTraceCommentMutation,
 	useDeleteTraceScoreMutation,
+	useGetEvalDatasetsQuery,
 	useSaveTraceScoreMutation,
 } from "@/lib/store";
 import { getLocale } from "@/lib/i18n";
@@ -29,8 +30,10 @@ function SectionHeading({ children }: { children: React.ReactNode }) {
 /** Copies one span into an evals dataset as a row: its input, output, history and expected value. */
 function AddToDataset({ span }: { span: TraceSpan }) {
 	const { t } = useTranslation("observability");
+	const { data } = useGetEvalDatasetsQuery({ limit: 1 });
 	const [addRows, { isLoading }] = useAddEvalDatasetRowsFromSpansMutation();
 	const [datasetId, setDatasetId] = useState("");
+	const noDatasets = data?.total === 0;
 
 	const submit = async () => {
 		try {
@@ -48,24 +51,32 @@ function AddToDataset({ span }: { span: TraceSpan }) {
 	return (
 		<section className="space-y-2" data-testid="trace-add-to-dataset">
 			<SectionHeading>{t("tracing.evals.datasetHeading")}</SectionHeading>
-			<p className="text-muted-foreground text-xs">{t("tracing.evals.datasetHint")}</p>
-			<div className="flex items-center gap-2">
-				<DatasetSelector
-					value={datasetId}
-					onChange={setDatasetId}
-					triggerClassName="h-9 w-full max-w-sm"
-					data-testid="trace-add-to-dataset-select"
-				/>
-				<Button
-					variant="outline"
-					className="h-9 px-3"
-					data-testid="trace-add-to-dataset-button"
-					disabled={!datasetId || isLoading || span.content_hidden}
-					onClick={submit}
-				>
-					{t("tracing.evals.addToDataset")}
-				</Button>
-			</div>
+			{noDatasets ? (
+				<p className="text-muted-foreground text-sm">{t("tracing.evals.noDatasets")}</p>
+			) : (
+				<>
+					<p className="text-muted-foreground text-xs">{t("tracing.evals.datasetHint")}</p>
+					<div className="flex items-center gap-2">
+						<div className="w-full max-w-sm" data-testid="trace-add-to-dataset-select">
+							<DatasetSelector
+								value={datasetId}
+								onChange={setDatasetId}
+								placeholder={t("tracing.evals.chooseDataset")}
+								triggerClassName="h-9"
+							/>
+						</div>
+						<Button
+							variant="outline"
+							className="h-9 px-3"
+							data-testid="trace-add-to-dataset-button"
+							disabled={!datasetId || isLoading || span.content_hidden}
+							onClick={submit}
+						>
+							{t("tracing.evals.addToDataset")}
+						</Button>
+					</div>
+				</>
+			)}
 		</section>
 	);
 }

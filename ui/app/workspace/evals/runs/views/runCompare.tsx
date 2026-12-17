@@ -3,6 +3,7 @@ import { LoadErrorView } from "@/components/loadErrorView";
 import PageTitle from "@/components/pageTitle";
 import { useCompareEvalRunsQuery } from "@/lib/store";
 import type { Run, RunEvaluator } from "@/lib/types/evalRuns";
+import { getLocale } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { showLoadError } from "@/lib/utils/loadError";
 import { ArrowDownRight, ArrowUpRight } from "lucide-react";
@@ -10,17 +11,14 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { RunsPagination } from "./runsPagination";
 import { targetText } from "./runsList";
-import { barShare, entryScore, RUN_SERIES_COLORS, runHasWork, scoreRange } from "./runUtils";
+import { barShare, entryScore, formatFigure, RUN_SERIES_COLORS, runHasWork, scoreRange, signed } from "./runUtils";
 
 const PAGE_SIZE = 25;
 
-// round keeps two decimals at most.
-const round = (value: number) => Math.round(value * 100) / 100;
-
-// signed renders a difference with its sign, or nothing when there is none to show.
-function signed(value: number | null): string {
-	if (value === null || round(value) === 0) return "";
-	return `${value > 0 ? "+" : ""}${round(value)}`;
+// changeText renders a difference with its sign, or nothing when there is none to show.
+function changeText(value: number | null): string {
+	if (value === null || Math.round(value * 100) === 0) return "";
+	return signed(value, getLocale());
 }
 
 // evaluatorsOf lists every evaluator any of the runs has, in the order first seen.
@@ -115,12 +113,14 @@ export function RunCompare({ ids }: { ids: string[] }) {
 									return (
 										<div key={run.id} className="flex items-baseline justify-between gap-3">
 											<span className="font-mono" style={{ color: index === 0 ? undefined : color(index) }}>
-												<span className={cn(index === 0 ? "text-xl font-semibold" : "text-lg")}>{value === null ? "–" : round(value)}</span>{" "}
+												<span className={cn(index === 0 ? "text-xl font-semibold" : "text-lg")}>
+													{value === null ? "–" : formatFigure(value, getLocale())}
+												</span>{" "}
 												{index === 0 ? (
 													<span className="text-muted-foreground text-xs">{t("evals.runs.compare.avg")}</span>
 												) : (
 													<span className="text-muted-foreground text-xs">
-														{value !== null && base !== null ? signed(value - base) : ""}
+														{value !== null && base !== null ? changeText(value - base) : ""}
 													</span>
 												)}
 											</span>
@@ -177,9 +177,9 @@ export function RunCompare({ ids }: { ids: string[] }) {
 																</span>
 															) : (
 																<>
-																	{round(value)}{" "}
+																	{formatFigure(value, getLocale())}{" "}
 																	<span className="text-muted-foreground text-xs">
-																		{index > 0 && scores[0] !== null ? signed(value - scores[0]) : ""}
+																		{index > 0 && scores[0] !== null ? changeText(value - scores[0]) : ""}
 																	</span>
 																</>
 															)}
