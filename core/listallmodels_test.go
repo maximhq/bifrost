@@ -1528,3 +1528,159 @@ func TestListAllModelsLLMRoutedLastKnownPassNamesTheSelectedProvider(t *testing.
 	}
 	shutdown()
 }
+
+// listModelsErrorPoll is a PreLLMHook that answers the live first-page poll (the list call that
+// names no parent request) for one provider with an error, so that poll never reaches a worker.
+type listModelsErrorPoll struct{ provider schemas.ModelProvider }
+
+func (p *listModelsErrorPoll) GetName() string { return "list-models-error-poll" }
+func (p *listModelsErrorPoll) Cleanup() error  { return nil }
+func (p *listModelsErrorPoll) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	return nil
+}
+func (p *listModelsErrorPoll) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	parent, _ := ctx.Value(schemas.BifrostContextKeyParentRequestID).(string)
+	if parent != "" || req.ListModelsRequest == nil || req.ListModelsRequest.Provider != p.provider {
+		return req, nil, nil
+	}
+	return req, &schemas.LLMPluginShortCircuit{Error: &schemas.BifrostError{Error: &schemas.ErrorField{Message: "poll refused by plugin"}}}, nil
+}
+func (p *listModelsErrorPoll) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, bifrostErr, nil
+}
+
+// The last-known pass runs only for a first-page poll whose worker did not already try the
+// catalog. When the worker answered the failed poll and the catalog had nothing for the provider
+// (a bad key on a provider the catalog does not know), the pass would end in the same error and
+// log a second failed list-models row on every aggregate call, so it must not run. A poll the page
+// deadline cut off, or one a pre-hook answered before it reached a worker, still gets the pass.
+func TestListAllModelsLastKnownPassRunsOnlyWhenTheWorkerDidNotTryTheCatalog(t *testing.T) {
+	badKey := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"message":"invalid api key","type":"invalid_request_error"}}`))
+	}
+	cases := []struct {
+		name       string
+		hang       bool     // groq's upstream never answers, so the page deadline cuts the poll off
+		refusePoll bool     // a pre-hook answers groq's poll with an error before it reaches a worker
+		catalog    []string // the catalog's listing for groq
+		wantRows   int      // groq list-models requests reaching the pre-hooks: the poll, plus any pass
+	}{
+		{name: "worker answered with an empty catalog", wantRows: 1},
+		{name: "poll cut off by the page deadline", hang: true, catalog: []string{"llama-3.3-70b-versatile"}, wantRows: 2},
+		{name: "poll never reached the worker", refusePoll: true, catalog: []string{"llama-3.3-70b-versatile"}, wantRows: 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			var handler http.HandlerFunc = badKey
+			if tc.hang {
+				handler = func(w http.ResponseWriter, r *http.Request) { <-release }
+			}
+			groqSrv := httptest.NewServer(handler)
+			t.Cleanup(func() {
+				releaseOnce.Do(func() { close(release) })
+				groqSrv.Close()
+			})
+			healthySrv := httptest.NewServer(openAIStyleModelsHandler("gpt-4o"))
+			t.Cleanup(healthySrv.Close)
+
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(schemas.OpenAI, 1, 10, healthySrv.URL)
+			account.AddProviderWithBaseURL(schemas.Groq, 1, 10, groqSrv.URL)
+			account.SetKeysForProvider(schemas.OpenAI, wildcardKey(schemas.OpenAI))
+			account.SetKeysForProvider(schemas.Groq, wildcardKey(schemas.Groq))
+			tuneProviderForTest(t, account, schemas.OpenAI)
+			tuneProviderForTest(t, account, schemas.Groq)
+
+			oldTimeout := listAllModelsProviderTimeout
+			listAllModelsProviderTimeout = 400 * time.Millisecond
+			t.Cleanup(func() { listAllModelsProviderTimeout = oldTimeout })
+
+			recorder := &listModelsRequestIDRecorder{ids: map[schemas.ModelProvider][]string{}}
+			plugins := []schemas.LLMPlugin{recorder}
+			if tc.refusePoll {
+				plugins = append(plugins, &listModelsErrorPoll{provider: schemas.Groq})
+			}
+			catalog := map[schemas.ModelProvider][]string{schemas.OpenAI: {"gpt-4o"}}
+			if tc.catalog != nil {
+				catalog[schemas.Groq] = tc.catalog
+			}
+			client, initErr := Init(context.Background(), schemas.BifrostConfig{
+				Account:      account,
+				Logger:       NewNoOpLogger(),
+				ModelCatalog: &staticListerCatalog{modelsByProvider: catalog},
+				LLMPlugins:   plugins,
+			})
+			if initErr != nil {
+				t.Fatalf("Init failed: %v", initErr)
+			}
+			var shutdownOnce sync.Once
+			shutdown := func() {
+				shutdownOnce.Do(func() {
+					releaseOnce.Do(func() { close(release) })
+					client.Shutdown()
+				})
+			}
+			t.Cleanup(shutdown)
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			defer ctx.Cancel()
+			resp, bfErr := client.ListAllModels(ctx, &schemas.BifrostListModelsRequest{})
+			if bfErr != nil {
+				t.Fatalf("ListAllModels returned error: %s", bfErr.GetErrorString())
+			}
+			if !containsModelID(resp, "openai/gpt-4o") {
+				t.Fatalf("healthy provider's models missing from aggregate; got %v", modelIDs(resp))
+			}
+			for _, name := range tc.catalog {
+				if !containsModelID(resp, "groq/"+name) {
+					t.Fatalf("last-known model groq/%s missing from aggregate; got %v", name, modelIDs(resp))
+				}
+			}
+			recorder.mu.Lock()
+			rows := len(recorder.ids[schemas.Groq])
+			recorder.mu.Unlock()
+			if rows != tc.wantRows {
+				t.Fatalf("groq list-models requests reaching the pre-hooks = %d, want %d", rows, tc.wantRows)
+			}
+			shutdown()
+		})
+	}
+}
+
+// BenchmarkListAllModelsBadKeyProviderUnknownToCatalog measures one aggregate list call whose only
+// provider answers the poll with an auth error and is unknown to the catalog: the worker tries the
+// catalog and finds nothing, so ListAllModels runs no last-known pass for it.
+func BenchmarkListAllModelsBadKeyProviderUnknownToCatalog(b *testing.B) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"message":"invalid api key","type":"invalid_request_error"}}`))
+	}))
+	b.Cleanup(srv.Close)
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.Groq, 1, 10, srv.URL)
+	account.SetKeysForProvider(schemas.Groq, wildcardKey(schemas.Groq))
+	account.configs[schemas.Groq].NetworkConfig.MaxRetries = 0
+	client, initErr := Init(context.Background(), schemas.BifrostConfig{
+		Account:      account,
+		Logger:       NewNoOpLogger(),
+		ModelCatalog: &staticListerCatalog{modelsByProvider: map[schemas.ModelProvider][]string{}},
+	})
+	if initErr != nil {
+		b.Fatalf("Init failed: %v", initErr)
+	}
+	b.Cleanup(client.Shutdown)
+	req := &schemas.BifrostListModelsRequest{}
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		if _, bfErr := client.ListAllModels(ctx, req); bfErr == nil {
+			b.Fatal("want the bad-key poll's error")
+		}
+		ctx.Cancel()
+	}
+}

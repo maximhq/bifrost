@@ -93,6 +93,7 @@
   </Warning>
 - fix: code mode - `readToolFile` and `getToolDocs` accept the callable form `server.tool`, a leading `/` or `./`, a `Servers/` prefix in any case, a `.py` extension and a trailing `()`; dotted MCP client names are never split, an unknown server returns the server names instead of every tool file, and `getToolDocs` returns not-found for a tool path into another server (thanks [@Xytronix](https://github.com/Xytronix)!)
 - fix: core - a provider whose first `/v1/models` page outlives the per-page deadline in the aggregate listing now contributes its last-known catalog models (filtered by plugins like a live listing) and a `list_models_failed` key status, instead of silently vanishing from the list (#10768) (thanks [@Xytronix](https://github.com/Xytronix)!)
+- fix: core - the aggregate `/v1/models` listing skips the last-known catalog pass for a provider whose worker already answered the failed poll and found nothing in the catalog (a bad key on a provider the catalog does not know), so each call logs one failed list-models row for it instead of two
 - chore: brotli 1.2.8 and dependency updates
 - chore: upgraded Go to 1.27.4
 - fix: Gemini chat completions forward seed to generationConfig.seed instead of dropping it

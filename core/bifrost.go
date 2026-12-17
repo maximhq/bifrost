@@ -654,8 +654,19 @@ func (bifrost *Bifrost) lastKnownModelsFromCatalog(providerKey schemas.ModelProv
 type listModelsContextKey string
 
 // listAllModelsFallbackKey marks a per-provider poll started by ListAllModels, the only caller
-// whose failed poll may be answered from the model catalog.
+// whose failed poll may be answered from the model catalog. Its value is the provider's
+// *listAllModelsPoll, which the worker writes back to through the request's derived contexts.
 const listAllModelsFallbackKey listModelsContextKey = "list-all-models-catalog-fallback"
+
+// listAllModelsPoll is what a worker reports back to ListAllModels about a provider's poll.
+type listAllModelsPoll struct {
+	// catalogEmpty is set by the worker when it answered a failed first-page poll and the catalog
+	// had no models for the provider, so a last-known pass would end in the same error and only
+	// add a second failed list-models log row. A poll the page deadline cut off, or one that
+	// never reached the worker, leaves it unset. Atomic: a worker cut off by the deadline may
+	// still set it while ListAllModels reads it.
+	catalogEmpty atomic.Bool
+}
 
 // listAllModelsLastKnownKey carries the failed poll (a *lastKnownPoll) for the last-known pass
 // ListAllModels runs for a provider whose first-page poll it gave up on before the worker could
@@ -692,11 +703,13 @@ func (bifrost *Bifrost) lastKnownListModelsResponse(ctx *schemas.BifrostContext,
 	if req == nil || req.PageToken != "" || isExpectedListModelsError(err) {
 		return nil
 	}
-	if fallback, _ := ctx.Value(listAllModelsFallbackKey).(bool); !fallback {
+	poll, _ := ctx.Value(listAllModelsFallbackKey).(*listAllModelsPoll)
+	if poll == nil {
 		return nil
 	}
 	models := bifrost.lastKnownModelsFromCatalog(providerKey, req.Unfiltered)
 	if len(models) == 0 {
+		poll.catalogEmpty.Store(true)
 		return nil
 	}
 	bifrost.logger.Warn("serving %d last-known models for provider %s from the model catalog after its live poll failed: %s", len(models), providerKey, err.GetErrorString())
@@ -940,6 +953,8 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 			var providerKeyStatuses []schemas.KeyStatus
 			var providerErr *schemas.BifrostError
 			fromCatalog := false
+			// Only the first page's worker writes to it, so one per provider is enough.
+			poll := &listAllModelsPoll{}
 
 			// Create request for this provider with limit of 1000
 			providerRequest := &schemas.BifrostListModelsRequest{
@@ -970,7 +985,7 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 				// is abandoned, not cancelled) and wg.Wait() finishes.
 				pageCtx := schemas.NewBifrostContext(ctx, time.Now().Add(listAllModelsProviderTimeout))
 				pageCtx.SetValue(schemas.BifrostContextKeyRequestID, requestID)
-				pageCtx.SetValue(listAllModelsFallbackKey, true)
+				pageCtx.SetValue(listAllModelsFallbackKey, poll)
 				response, bifrostErr := bifrost.ListModelsRequest(pageCtx, providerRequest)
 				pageCtx.Cancel()
 				if bifrostErr != nil {
@@ -979,9 +994,11 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 					if !isExpectedListModelsError(bifrostErr) {
 						bifrost.logger.Warn("failed to list models for provider %s: %s", providerKey, bifrostErr.GetErrorString())
 						// The worker answers a failed first-page poll from the catalog only while
-						// tryRequest still waits for it; a poll cut off by the page deadline gets
-						// that answer here instead.
-						if providerRequest.PageToken == "" {
+						// tryRequest still waits for it; a poll cut off by the page deadline, or one
+						// that never reached the worker, gets that answer here instead. A worker that
+						// already found the catalog empty for it gets no second pass: it would end in
+						// the same error and log a second failed list-models row.
+						if providerRequest.PageToken == "" && !poll.catalogEmpty.Load() {
 							if lastKnown := bifrost.listLastKnownModels(ctx, requestID, providerRequest, bifrostErr); lastKnown != nil {
 								providerModels = append(providerModels, lastKnown.Data...)
 								providerKeyStatuses = append(providerKeyStatuses, lastKnown.KeyStatuses...)
