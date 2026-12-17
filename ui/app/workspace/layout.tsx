@@ -1,7 +1,5 @@
 import { createFileRoute, Outlet, redirect } from "@tanstack/react-router";
 import { IS_ENTERPRISE } from "@/lib/constants/config";
-import { configApi } from "@/lib/store/apis/configApi";
-import { store } from "@/lib/store/store";
 import { ClientLayout } from "../clientLayout";
 
 function WorkspaceLayout({ children }: { children: React.ReactNode }) {
@@ -29,8 +27,11 @@ export const Route = createFileRoute("/workspace")({
 		});
 		if (!skipsCoreConfig) {
 			// Start fetching core config in parallel with child chunk loading so
-			// ClientLayout's config gate reuses the in-flight/cached RTK entry.
-			void store.dispatch(configApi.endpoints.getCoreConfig.initiate({}, { subscribe: false }));
+			// ClientLayout's config gate reuses the in-flight/cached RTK entry. Imported here rather
+			// than at the top: route options stay in the entry bundle, and the store must not.
+			void Promise.all([import("@/lib/store/store"), import("@/lib/store/apis/configApi")]).then(([{ store }, { configApi }]) =>
+				store.dispatch(configApi.endpoints.getCoreConfig.initiate({}, { subscribe: false })),
+			);
 		}
 	},
 	component: RouteComponent,
