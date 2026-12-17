@@ -1069,6 +1069,7 @@ export interface CostHistogramResponse {
 	buckets: CostHistogramBucket[];
 	bucket_size_seconds: number;
 	models: string[];
+	canonical_model_names?: Record<string, string>; // model key -> canonical name from the resolved alias
 }
 
 // Model usage histogram types
@@ -1088,6 +1089,7 @@ export interface ModelHistogramResponse {
 	buckets: ModelHistogramBucket[];
 	bucket_size_seconds: number;
 	models: string[];
+	canonical_model_names?: Record<string, string>; // model key -> canonical name from the resolved alias
 }
 
 // Latency histogram types

@@ -1970,15 +1970,17 @@ func (s *RDBLogStore) getTokenHistogramFromMatView(ctx context.Context, filters 
 // breakdown from mv_logs_hourly.
 func (s *RDBLogStore) getCostHistogramFromMatView(ctx context.Context, filters SearchFilters, bucketSizeSeconds int64) (*CostHistogramResult, error) {
 	var results []struct {
-		BucketTimestamp int64   `gorm:"column:bucket_timestamp"`
-		Model           string  `gorm:"column:model"`
-		Cost            float64 `gorm:"column:cost"`
+		BucketTimestamp int64          `gorm:"column:bucket_timestamp"`
+		Model           string         `gorm:"column:model"`
+		CanonicalName   sql.NullString `gorm:"column:canonical_name"`
+		Cost            float64        `gorm:"column:cost"`
 	}
 	q := s.scopedLogsDB(ctx).Table("mv_logs_hourly")
 	q = s.applyMatViewFilters(q, filters)
 	if err := q.Select(fmt.Sprintf(`
 		%s AS bucket_timestamp,
 		model,
+		MAX(NULLIF(canonical_model_name, '')) AS canonical_name,
 		SUM(total_cost) AS cost
 	`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr("postgres", "hour"))).
 		Group("bucket_timestamp, model").
@@ -1993,7 +1995,9 @@ func (s *RDBLogStore) getCostHistogramFromMatView(ctx context.Context, filters S
 	}
 	grouped := make(map[int64]*bucketAgg)
 	modelsSet := make(map[string]struct{})
+	var canonicalNames map[string]string
 	for _, r := range results {
+		canonicalNames = addCanonicalModelName(canonicalNames, r.Model, r.CanonicalName)
 		a, ok := grouped[r.BucketTimestamp]
 		if !ok {
 			a = &bucketAgg{byModel: make(map[string]float64)}
@@ -2016,20 +2020,21 @@ func (s *RDBLogStore) getCostHistogramFromMatView(ctx context.Context, filters S
 	}
 
 	models := sortedStringKeys(modelsSet)
-	return &CostHistogramResult{Buckets: buckets, BucketSizeSeconds: bucketSizeSeconds, Models: models}, nil
+	return &CostHistogramResult{Buckets: buckets, BucketSizeSeconds: bucketSizeSeconds, Models: models, CanonicalModelNames: canonicalNames}, nil
 }
 
 // getModelHistogramFromMatView returns time-bucketed model usage with
 // success/error/cancelled breakdown per model from mv_logs_hourly.
 func (s *RDBLogStore) getModelHistogramFromMatView(ctx context.Context, filters SearchFilters, bucketSizeSeconds int64) (*ModelHistogramResult, error) {
 	var results []struct {
-		BucketTimestamp int64  `gorm:"column:bucket_timestamp"`
-		Model           string `gorm:"column:model"`
-		ModelKey        string `gorm:"column:model_key"`
-		Total           int64  `gorm:"column:total"`
-		Success         int64  `gorm:"column:success"`
-		ErrorCount      int64  `gorm:"column:error_count"`
-		CancelledCount  int64  `gorm:"column:cancelled_count"`
+		BucketTimestamp int64          `gorm:"column:bucket_timestamp"`
+		Model           string         `gorm:"column:model"`
+		ModelKey        string         `gorm:"column:model_key"`
+		CanonicalName   sql.NullString `gorm:"column:canonical_name"`
+		Total           int64          `gorm:"column:total"`
+		Success         int64          `gorm:"column:success"`
+		ErrorCount      int64          `gorm:"column:error_count"`
+		CancelledCount  int64          `gorm:"column:cancelled_count"`
 	}
 	q := s.scopedLogsDB(ctx).Table("mv_logs_hourly")
 	q = s.applyMatViewFilters(q, filters)
@@ -2038,6 +2043,7 @@ func (s *RDBLogStore) getModelHistogramFromMatView(ctx context.Context, filters 
 	if err := q.Select(fmt.Sprintf(`
 		%s AS bucket_timestamp,
 		%s,
+		MAX(NULLIF(canonical_model_name, '')) AS canonical_name,
 		SUM(count) AS total,
 		SUM(success_count) AS success,
 		SUM(error_count) AS error_count,
@@ -2054,10 +2060,12 @@ func (s *RDBLogStore) getModelHistogramFromMatView(ctx context.Context, filters 
 	}
 	grouped := make(map[int64]*bucketAgg)
 	modelsSet := make(map[string]struct{})
+	var canonicalNames map[string]string
 	for _, r := range results {
 		if filters.ModelGroupBy == ModelGroupByModel {
 			r.Model = r.ModelKey
 		}
+		canonicalNames = addCanonicalModelName(canonicalNames, r.Model, r.CanonicalName)
 		a, ok := grouped[r.BucketTimestamp]
 		if !ok {
 			a = &bucketAgg{byModel: make(map[string]ModelUsageStats)}
@@ -2083,7 +2091,7 @@ func (s *RDBLogStore) getModelHistogramFromMatView(ctx context.Context, filters 
 	}
 
 	models := sortedStringKeys(modelsSet)
-	return &ModelHistogramResult{Buckets: buckets, BucketSizeSeconds: bucketSizeSeconds, Models: models}, nil
+	return &ModelHistogramResult{Buckets: buckets, BucketSizeSeconds: bucketSizeSeconds, Models: models, CanonicalModelNames: canonicalNames}, nil
 }
 
 // getLatencyHistogramFromMatView returns time-bucketed latency percentiles
