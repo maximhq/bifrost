@@ -118,6 +118,22 @@ export function ensureNamespaces(namespaces: readonly I18nNamespace[]): Promise<
 	);
 }
 
+// Delay before warming the remaining catalogs, so the first page's own requests go first.
+const PREFETCH_DELAY_MS = 3000;
+
+/**
+ * Loads every namespace the first page did not need once the browser is idle, so a component
+ * whose namespace no route rule lists still finds its catalog loaded instead of showing keys.
+ */
+export function prefetchRemainingNamespaces(): void {
+	if (typeof window === "undefined") return;
+	const load = () => void ensureNamespaces(NAMESPACES);
+	window.setTimeout(() => {
+		if (typeof window.requestIdleCallback === "function") window.requestIdleCallback(load, { timeout: PREFETCH_DELAY_MS });
+		else load();
+	}, PREFETCH_DELAY_MS);
+}
+
 export { EAGER_NAMESPACES, NAMESPACES };
 export type { I18nNamespace } from "./resources";
 export default i18n;
