@@ -98,30 +98,19 @@ func (h *WSRealtimeHandler) Close() {
 // handleUpgrade authenticates a realtime connection before opening its provider session.
 func (h *WSRealtimeHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 	// The sideband of a call its provider signaled itself is relayed verbatim.
-	if h.calls.isCallSideband(ctx) {
-		h.calls.handleSideband(ctx, h.websocketUpgrader(""))
+	if target, ok := h.calls.sidebandTarget(ctx); ok {
+		h.calls.handleSideband(ctx, target, h.websocketUpgrader(target.provider.RealtimeWebSocketSubprotocol()), h.sessions)
 		return
 	}
 	path := string(ctx.Path())
 	modelParam := string(ctx.QueryArgs().Peek("model"))
 	deploymentParam := string(ctx.QueryArgs().Peek("deployment"))
-	setupHeaders := captureSessionHeaders(ctx)
 	// Browser clients carry native credentials in a subprotocol because their
 	// WebSocket API cannot set Authorization. Retain explicit header precedence.
-	if setupHeaders.authorization == "" {
-		token, err := extractRealtimeSubprotocolAPIKey(ctx)
-		if err != nil {
-			SendBifrostError(ctx, newRealtimeWireBifrostError(400, "invalid_request_error", err.Error()))
-			return
-		}
-		if token != "" {
-			setupHeaders.authorization = "Bearer " + token
-		}
-	}
-	if setupHeaders.authorization == "" {
-		if key := extractRealtimeAzureAPIKey(ctx, path); key != "" {
-			setupHeaders.authorization = "Bearer " + key
-		}
+	setupHeaders, headerErr := realtimeUpgradeHeaders(ctx, path)
+	if headerErr != nil {
+		SendBifrostError(ctx, headerErr)
+		return
 	}
 
 	// The pre-request context is built first because the admission gate below reads the

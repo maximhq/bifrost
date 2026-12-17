@@ -215,4 +215,4 @@ All new migrations add tables, nullable columns or indexes and never rewrite exi
 - [#9846](https://github.com/maximhq/bifrost/issues/9846) - [Feature]: Add option to show stop reason as a column.
 - [#10026](https://github.com/maximhq/bifrost/issues/10026) - [Bug]: prompt_cache auto_inject checks r.Model, not the canonical model
 - [#10132](https://github.com/maximhq/bifrost/issues/10132) - [Bug]: Updating the budget of a config.json virtual key fails with "invalid reset duration format: "
-[feat]: custom providers can opt in to realtime call passthrough (`custom_provider_config.realtime_call_passthrough`): `/v1/realtime/calls` signaling and the `call_id` sideband go to the provider verbatim [@Xytronix](https://github.com/Xytronix)
+[feat]: custom providers can opt in to realtime call passthrough (`custom_provider_config.realtime_call_passthrough`): `/v1/realtime/calls` signaling and the `call_id` sideband go to the provider verbatim; only the caller that opened a call may attach its sideband, and each relayed `response.done` is metered [@Xytronix](https://github.com/Xytronix)

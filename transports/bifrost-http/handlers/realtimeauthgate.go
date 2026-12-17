@@ -3,8 +3,12 @@ package handlers
 import (
 	"fmt"
 
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/plugins/governance"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/valyala/fasthttp"
 )
 
 // realtimeAuthRefusalMessage is what an anonymous realtime caller is told. It names the two
@@ -121,4 +125,66 @@ func refuseUngrantedRealtimeModel(bifrostCtx *schemas.BifrostContext, provider s
 		return newRealtimeWireBifrostError(403, string(schemas.ErrorTypePolicyModelBlocked), fmt.Sprintf("Model '%s' is not allowed", model))
 	}
 	return nil
+}
+
+// admitRealtimeRequest asks every admission question of a realtime request whose provider and model
+// are known, in order, before any provider key is selected: a credential is presented when auth is
+// enforced, a Bifrost-minted client secret is replaced by what it stands for, the per-request
+// pipeline resolves the request's access, a presented credential resolved to something, and that
+// access reaches the provider and model. Each realtime transport that knows its target before it
+// selects a key calls this, so a check added here covers all of them.
+//
+// authorization is the Authorization the transport accepted (for a WebSocket, possibly from a
+// subprotocol). It returns the bearer token and the client secret mapping it applied, for the key
+// selection that follows.
+func admitRealtimeRequest(
+	client *bifrost.Bifrost,
+	enforceAuthOnInference bool,
+	keys *livestore.Table[string, lib.RealtimeKeyMapping],
+	bifrostCtx *schemas.BifrostContext,
+	authorization string,
+	provider schemas.ModelProvider,
+	model string,
+) (string, lib.RealtimeKeyMapping, bool, *schemas.BifrostError) {
+	if authErr := refuseUnauthenticatedRealtime(enforceAuthOnInference, bifrostCtx, authorization); authErr != nil {
+		return "", lib.RealtimeKeyMapping{}, false, authErr
+	}
+	token := extractRealtimeBearerTokenFromHeader(authorization)
+	mapping, mapped := lookupRealtimeEphemeralKeyMapping(keys, token)
+	if mapped {
+		applyRealtimeEphemeralKeyMapping(bifrostCtx, mapping)
+	}
+	client.RunPreRequestHooks(bifrostCtx, &schemas.BifrostRequest{
+		RequestType:      schemas.RealtimeRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: provider, Model: model},
+	})
+	if authErr := refuseUnresolvedRealtimeCredential(enforceAuthOnInference, bifrostCtx, token, mapped && mapping.VirtualKey != ""); authErr != nil {
+		return token, mapping, mapped, authErr
+	}
+	if modelErr := refuseUngrantedRealtimeModel(bifrostCtx, provider, model); modelErr != nil {
+		return token, mapping, mapped, modelErr
+	}
+	return token, mapping, mapped, nil
+}
+
+// realtimeUpgradeHeaders captures a realtime WebSocket upgrade's headers, with the credential a
+// browser carries in a subprotocol (or an Azure api-key) moved to Authorization when no
+// Authorization was sent, so an explicit header keeps precedence.
+func realtimeUpgradeHeaders(ctx *fasthttp.RequestCtx, path string) (*sessionHeaders, *schemas.BifrostError) {
+	setupHeaders := captureSessionHeaders(ctx)
+	if setupHeaders.authorization == "" {
+		token, err := extractRealtimeSubprotocolAPIKey(ctx)
+		if err != nil {
+			return nil, newRealtimeWireBifrostError(fasthttp.StatusBadRequest, "invalid_request_error", err.Error())
+		}
+		if token != "" {
+			setupHeaders.authorization = "Bearer " + token
+		}
+	}
+	if setupHeaders.authorization == "" {
+		if key := extractRealtimeAzureAPIKey(ctx, path); key != "" {
+			setupHeaders.authorization = "Bearer " + key
+		}
+	}
+	return setupHeaders, nil
 }

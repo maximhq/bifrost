@@ -29,13 +29,17 @@ type WebRTCRealtimeHandler struct {
 	calls        *realtimeCallPassthrough
 }
 
-// NewWebRTCRealtimeHandler creates the realtime WebRTC handler. client and config are required.
+// NewWebRTCRealtimeHandler creates the realtime WebRTC handler. client, config and its live store are
+// required.
 func NewWebRTCRealtimeHandler(client *bifrost.Bifrost, config *lib.Config) (*WebRTCRealtimeHandler, error) {
 	if client == nil {
 		return nil, MissingDependency("webrtc realtime", "client")
 	}
 	if config == nil {
 		return nil, MissingDependency("webrtc realtime", "config")
+	}
+	if config.LiveStore == nil {
+		return nil, MissingDependency("webrtc realtime", "config.LiveStore")
 	}
 	return &WebRTCRealtimeHandler{
 		client:       client,
@@ -90,8 +94,8 @@ func (h *WebRTCRealtimeHandler) handleRequest(ctx *fasthttp.RequestCtx) {
 // raw-SDP path only; the multipart contract has no ?model= fallback.
 func (h *WebRTCRealtimeHandler) handleCallsRequest(ctx *fasthttp.RequestCtx) {
 	// A provider that signals calls itself receives the offer verbatim.
-	if h.calls.isCallSignaling(ctx) {
-		h.calls.handleSignaling(ctx)
+	if target, ok := h.calls.target(ctx); ok {
+		h.calls.handleSignaling(ctx, target)
 		return
 	}
 	sdpOffer, providerKey, model, normalizedSession, transcriptionSession, bifrostErr := parseCallsWebRTCRequest(ctx, h.config)
@@ -288,55 +292,17 @@ func (h *WebRTCRealtimeHandler) runWebRTCRelay(
 		bifrostCtx.SetValue(schemas.BifrostContextKeyIntegrationType, "openai")
 	}
 
-	// Admission check, before any key is selected: resolveRealtimeWebRTCKeys below reaches
-	// SelectKeyForProviderRequestType and hands the relay the operator's provider key. Covers
-	// both the GA /realtime/calls and the legacy raw-SDP routes, which funnel through here.
-	if authErr := refuseUnauthenticatedRealtime(
+	inboundToken, mapping, mapped, admitErr := admitRealtimeRequest(
+		h.client,
 		h.config.ClientSettings().EnforceAuthOnInference,
+		h.handlerStore.GetSharedTables().RealtimeKeys,
 		bifrostCtx,
 		string(ctx.Request.Header.Peek("Authorization")),
-	); authErr != nil {
-		SendBifrostError(ctx, authErr)
-		return
-	}
-
-	// Resolve any Bifrost-minted ephemeral token mapping before the per-request pipeline runs,
-	// so governance resolves the originating virtual key rather than the opaque token string,
-	// and the resolution check below can refuse a mapped token whose virtual key has since been
-	// revoked before any key selection or relay work.
-	inboundToken := extractRealtimeBearerToken(ctx)
-	mapping, mapped := lookupRealtimeEphemeralKeyMapping(h.handlerStore.GetSharedTables().RealtimeKeys, inboundToken)
-	if mapped {
-		applyRealtimeEphemeralKeyMapping(bifrostCtx, mapping)
-	}
-
-	// Run the per-request pipeline so governance resolves the request's access onto the grant,
-	// exactly as the WebSocket path does before its upgrade. The request's provider and model
-	// are already resolved for WebRTC, so routing mutations are not read back; this exists so
-	// the resolution check below reads the same answer the per-turn pipeline will.
-	h.client.RunPreRequestHooks(bifrostCtx, &schemas.BifrostRequest{
-		RequestType: schemas.RealtimeRequest,
-		ResponsesRequest: &schemas.BifrostResponsesRequest{
-			Provider: providerKey,
-			Model:    model,
-		},
-	})
-	// Second admission question: a presented credential that resolved to nothing (forged or
-	// revoked sk-bf-*) is refused before any key is selected and before the SDP exchange
-	// reaches the provider.
-	if authErr := refuseUnresolvedRealtimeCredential(
-		h.config.ClientSettings().EnforceAuthOnInference,
-		bifrostCtx,
-		inboundToken,
-		mapped && mapping.VirtualKey != "",
-	); authErr != nil {
-		SendBifrostError(ctx, authErr)
-		return
-	}
-	// Third admission question: a key not granted this provider or model is refused before a
-	// provider key is selected and before the SDP exchange reaches the provider.
-	if modelErr := refuseUngrantedRealtimeModel(bifrostCtx, providerKey, model); modelErr != nil {
-		SendBifrostError(ctx, modelErr)
+		providerKey,
+		model,
+	)
+	if admitErr != nil {
+		SendBifrostError(ctx, admitErr)
 		return
 	}
 

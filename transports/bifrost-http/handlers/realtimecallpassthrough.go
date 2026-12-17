@@ -2,19 +2,23 @@ package handlers
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"time"
 
 	ws "github.com/fasthttp/websocket"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	bfws "github.com/maximhq/bifrost/transports/v2/bifrost-http/websocket"
+	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
 
@@ -25,139 +29,185 @@ import (
 // content type, the status, answer and `Location` come back verbatim, and the call's sideband WebSocket
 // (`/v1/realtime?model=…&call_id=<id>`) is relayed frame for frame. The caller's media flows directly
 // between its peer and the far end. The model is read from `?model=<provider>/<model>`.
+//
+// The call ID the provider answers with is recorded against the caller that signaled it, with the
+// provider key the call was opened on, so only that caller can attach the sideband, and it attaches on
+// the same key. Usage is metered from each `response.done` the sideband relays; a call with no
+// sideband attached is metered only for its signaling turn.
 
 const (
-	maxRealtimeCallBodyBytes  = 1 << 20
-	realtimeCallUpstreamLimit = 30 * time.Second
+	maxRealtimeCallBodyBytes = 1 << 20
+	// realtimeCallOwnerTTL is how long a call's owner is kept: past the longest call the upstream
+	// allows, so a sideband can attach, or reattach, for as long as the call can live.
+	realtimeCallOwnerTTL = 2 * time.Hour
 )
 
 type realtimeCallPassthrough struct {
 	client       *bifrost.Bifrost
 	config       *lib.Config
 	handlerStore lib.HandlerStore
-	httpClient   *http.Client
 }
 
 func newRealtimeCallPassthrough(client *bifrost.Bifrost, config *lib.Config) *realtimeCallPassthrough {
-	return &realtimeCallPassthrough{
-		client:       client,
-		config:       config,
-		handlerStore: config,
-		httpClient: &http.Client{
-			Timeout: realtimeCallUpstreamLimit,
-			// The provider's Location names its own call resource; it is returned, never followed.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
-	}
+	return &realtimeCallPassthrough{client: client, config: config, handlerStore: config}
 }
 
-// target resolves `?model=<provider>/<model>` to a custom OpenAI-compatible provider, or reports
-// that the request is not a passthrough call.
-func (p *realtimeCallPassthrough) target(ctx *fasthttp.RequestCtx) (schemas.RealtimeProvider, schemas.ModelProvider, string, bool) {
-	rawModel := strings.TrimSpace(string(ctx.QueryArgs().Peek("model")))
-	providerKey, model := schemas.ParseModelString(rawModel, "")
-	if providerKey == "" || strings.TrimSpace(model) == "" {
-		return nil, "", "", false
-	}
-	stored, ok := p.config.LiveStore.Collections.Providers.Get(string(providerKey))
-	if !ok || stored.Config.CustomProviderConfig == nil ||
-		!stored.Config.CustomProviderConfig.RealtimeCallPassthrough ||
-		stored.Config.CustomProviderConfig.BaseProviderType != schemas.OpenAI {
-		return nil, "", "", false
-	}
-	provider := p.client.GetProviderByKey(providerKey)
-	rtProvider, ok := provider.(schemas.RealtimeProvider)
-	if !ok || !rtProvider.SupportsRealtimeAPI() {
-		return nil, "", "", false
-	}
-	return rtProvider, providerKey, model, true
+// realtimeCallTarget is the provider and model a passthrough call names.
+type realtimeCallTarget struct {
+	provider    schemas.RealtimeProvider
+	signaler    schemas.RealtimeCallSignaler
+	providerKey schemas.ModelProvider
+	model       string
+	queryModel  string
 }
 
-// isCallSignaling reports whether a `/v1/realtime/calls` request is a passthrough call.
-func (p *realtimeCallPassthrough) isCallSignaling(ctx *fasthttp.RequestCtx) bool {
+// target resolves `?model=<provider>/<model>` to a provider that opted in to call passthrough, or
+// reports that the request is not a passthrough call. A provider that did not opt in costs one map
+// lookup and no allocation.
+func (p *realtimeCallPassthrough) target(ctx *fasthttp.RequestCtx) (realtimeCallTarget, bool) {
 	if p == nil {
-		return false
+		return realtimeCallTarget{}, false
 	}
-	_, _, _, ok := p.target(ctx)
-	return ok
+	raw := bytes.TrimSpace(ctx.QueryArgs().Peek("model"))
+	slash := bytes.IndexByte(raw, '/')
+	if slash <= 0 || !p.config.IsRealtimeCallPassthrough(raw[:slash]) {
+		return realtimeCallTarget{}, false
+	}
+	model := strings.TrimSpace(string(raw[slash+1:]))
+	if model == "" {
+		return realtimeCallTarget{}, false
+	}
+	providerKey := schemas.ModelProvider(raw[:slash])
+	provider := p.client.GetProviderByKey(providerKey)
+	rtProvider, realtime := provider.(schemas.RealtimeProvider)
+	signaler, signals := provider.(schemas.RealtimeCallSignaler)
+	if !realtime || !signals || !rtProvider.SupportsRealtimeAPI() {
+		return realtimeCallTarget{}, false
+	}
+	return realtimeCallTarget{provider: rtProvider, signaler: signaler, providerKey: providerKey, model: model, queryModel: string(raw)}, true
 }
 
-// isCallSideband reports whether a realtime WebSocket upgrade attaches a passthrough call's sideband.
-func (p *realtimeCallPassthrough) isCallSideband(ctx *fasthttp.RequestCtx) bool {
-	if p == nil || strings.TrimSpace(string(ctx.QueryArgs().Peek("call_id"))) == "" {
-		return false
+// sidebandTarget is target for a realtime WebSocket upgrade, which attaches a passthrough call's
+// sideband only when it names a call.
+func (p *realtimeCallPassthrough) sidebandTarget(ctx *fasthttp.RequestCtx) (realtimeCallTarget, bool) {
+	if p == nil || len(bytes.TrimSpace(ctx.QueryArgs().Peek("call_id"))) == 0 {
+		return realtimeCallTarget{}, false
 	}
-	_, _, _, ok := p.target(ctx)
-	return ok
+	return p.target(ctx)
 }
 
-// admit runs realtime admission for a passthrough call: a presented, resolving credential, the
-// per-request pipeline, and the operator key the provider receives. Unlike the
-// WebRTC relay, ephemeral client secrets are refused: a passthrough call is opened by a virtual key.
-func (p *realtimeCallPassthrough) admit(
-	ctx *fasthttp.RequestCtx,
-	rtProvider schemas.RealtimeProvider,
-	providerKey schemas.ModelProvider,
-	model string,
-) (*schemas.BifrostContext, func(), schemas.Key, string, *schemas.BifrostError) {
-	bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, p.handlerStore)
-	applyRealtimeMiddlewareValues(bifrostCtx, snapshotRealtimeMiddlewareValues(ctx))
-	bifrostCtx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.RealtimeRequest)
-	fail := func(err *schemas.BifrostError) (*schemas.BifrostContext, func(), schemas.Key, string, *schemas.BifrostError) {
-		cancel()
-		return nil, nil, schemas.Key{}, "", err
+// admit runs realtime admission for a passthrough call (see admitRealtimeRequest). Unlike the WebRTC
+// relay, ephemeral client secrets are refused: a passthrough call is opened by a virtual key.
+func (p *realtimeCallPassthrough) admit(bifrostCtx *schemas.BifrostContext, authorization string, target realtimeCallTarget) *schemas.BifrostError {
+	if isRealtimeEphemeralToken(extractRealtimeBearerTokenFromHeader(authorization)) {
+		return newRealtimeWireBifrostError(fasthttp.StatusUnauthorized, "invalid_request_error", "a passthrough realtime call needs a virtual key, not a client secret")
 	}
+	_, _, _, admitErr := admitRealtimeRequest(
+		p.client,
+		p.config.ClientSettings().EnforceAuthOnInference,
+		p.handlerStore.GetSharedTables().RealtimeKeys,
+		bifrostCtx,
+		authorization,
+		target.providerKey,
+		target.model,
+	)
+	return admitErr
+}
 
-	enforce := p.config.ClientSettings().EnforceAuthOnInference
-	if authErr := refuseUnauthenticatedRealtime(enforce, bifrostCtx, string(ctx.Request.Header.Peek("Authorization"))); authErr != nil {
-		return fail(authErr)
-	}
-	inboundToken := extractRealtimeBearerToken(ctx)
-	if isRealtimeEphemeralToken(inboundToken) {
-		return fail(newRealtimeWireBifrostError(fasthttp.StatusUnauthorized, "invalid_request_error", "a passthrough realtime call needs a virtual key, not a client secret"))
-	}
-	p.client.RunPreRequestHooks(bifrostCtx, &schemas.BifrostRequest{
-		RequestType:      schemas.RealtimeRequest,
-		ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: providerKey, Model: model},
-	})
-	if authErr := refuseUnresolvedRealtimeCredential(enforce, bifrostCtx, inboundToken, false); authErr != nil {
-		return fail(authErr)
-	}
-	key, err := p.client.SelectKeyForProviderRequestType(bifrostCtx, schemas.RealtimeRequest, providerKey, model)
+// selectKey selects the provider key the call goes out on and resolves the model's alias on it.
+func (p *realtimeCallPassthrough) selectKey(bifrostCtx *schemas.BifrostContext, target realtimeCallTarget) (schemas.Key, string, *schemas.BifrostError) {
+	key, err := p.client.SelectKeyForProviderRequestType(bifrostCtx, schemas.RealtimeRequest, target.providerKey, target.model)
 	if err != nil {
-		return fail(newRealtimeWireBifrostError(fasthttp.StatusBadRequest, "invalid_request_error", err.Error()))
+		return schemas.Key{}, "", newRealtimeWireBifrostError(fasthttp.StatusBadRequest, "invalid_request_error", err.Error())
 	}
+	model := target.model
 	if aliasConfig := key.Aliases.ResolveConfig(model); aliasConfig != nil {
 		bifrostCtx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: model, Config: aliasConfig})
 		model = aliasConfig.ModelID
 	}
-	return bifrostCtx, cancel, key, model, nil
+	return key, model, nil
 }
 
-// upstreamURL is the provider's realtime WebSocket URL for model, with call_id appended when set.
-func (p *realtimeCallPassthrough) upstreamURL(bifrostCtx *schemas.BifrostContext, rtProvider schemas.RealtimeProvider, key schemas.Key, model, callID string) (*url.URL, *schemas.BifrostError) {
-	raw, urlErr := rtProvider.RealtimeWebSocketURL(bifrostCtx, key, model, "")
-	if urlErr != nil {
-		return nil, urlErr
+// realtimeCallCaller names who opens or attaches a passthrough call, from what admission recorded:
+// the virtual key the presented key resolved to, else the user the request authenticated as, else a
+// fingerprint of the caller's own provider key, else the peer address. A header value nothing
+// resolved never names a caller, so a forged or dead key cannot claim another caller's call.
+func realtimeCallCaller(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext) string {
+	if vk := governance.ResolvedVirtualKeyID(bifrostCtx); vk != "" {
+		return "vk:" + vk
 	}
-	parsed, err := url.Parse(raw)
+	if g := bifrostCtx.Grant(); g != nil {
+		if identity := g.Identity(); identity != nil {
+			if user := identity.User(); user != nil && user.ID != "" {
+				return "user:" + user.ID
+			}
+		}
+	}
+	if key, ok := bifrostCtx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key); ok {
+		sum := sha256.Sum256([]byte(key.Value.GetValue()))
+		return "direct:" + hex.EncodeToString(sum[:16])
+	}
+	return "ip:" + ctx.RemoteIP().String()
+}
+
+// buildRealtimeCallOwnerKey is the key of a call's owner in SharedTables.RealtimeCallOwners.
+func buildRealtimeCallOwnerKey(provider schemas.ModelProvider, callID string) string {
+	return lib.RealtimeCallOwnerPrefix + string(provider) + "/" + callID
+}
+
+// realtimeCallIDFromLocation is the call ID a provider's Location names: its last path segment.
+func realtimeCallIDFromLocation(location string) string {
+	parsed, err := url.Parse(strings.TrimSpace(location))
 	if err != nil {
-		return nil, newRealtimeWireBifrostError(fasthttp.StatusInternalServerError, "server_error", fmt.Sprintf("invalid provider realtime URL: %v", err))
+		return ""
 	}
-	if callID != "" {
-		query := parsed.Query()
-		query.Set("call_id", callID)
-		parsed.RawQuery = query.Encode()
+	id := path.Base(parsed.Path)
+	if id == "." || id == "/" || id == "calls" {
+		return ""
 	}
-	return parsed, nil
+	return id
+}
+
+// checkRealtimeCallBodyModel refuses a signaling body that names another model than the query.
+// Admission authorizes the query's model, and the body goes to the provider as it is, so a body
+// naming a model the caller was not granted would otherwise select it at the far end.
+func checkRealtimeCallBodyModel(ctx *fasthttp.RequestCtx, target realtimeCallTarget) *schemas.BifrostError {
+	var bodyModel string
+	contentType := strings.ToLower(string(ctx.Request.Header.ContentType()))
+	switch {
+	case strings.HasPrefix(contentType, "multipart/form-data"):
+		form, err := ctx.MultipartForm()
+		if err != nil {
+			return newRealtimeWireBifrostError(fasthttp.StatusBadRequest, "invalid_request_error", "failed to parse multipart form")
+		}
+		bodyModel = gjson.Get(firstMultipartValue(form.Value, "session"), "model").String()
+	case strings.HasPrefix(contentType, "application/json"):
+		bodyModel = gjson.GetBytes(ctx.Request.Body(), "session.model").String()
+	}
+	bodyModel = strings.TrimSpace(bodyModel)
+	if bodyModel == "" || bodyModel == target.model || bodyModel == target.queryModel {
+		return nil
+	}
+	return newRealtimeWireBifrostError(fasthttp.StatusBadRequest, "invalid_request_error",
+		fmt.Sprintf("session.model %q does not match the model query parameter %q", bodyModel, target.queryModel))
+}
+
+// realtimeCallAnswerHeader finds a header of the provider's answer whatever its case.
+func realtimeCallAnswerHeader(headers map[string]string, name string) string {
+	for key, value := range headers {
+		if strings.EqualFold(key, name) {
+			return value
+		}
+	}
+	return ""
 }
 
 // handleSignaling forwards a passthrough call's signaling request to the provider's
 // `/v1/realtime/calls` and answers with the provider's status, body, content type and Location.
 // The call runs one realtime turn of the plugin pipeline, so governance admits (or refuses) the
-// model for the caller's virtual key and the call is logged.
-func (p *realtimeCallPassthrough) handleSignaling(ctx *fasthttp.RequestCtx) {
-	rtProvider, providerKey, model, _ := p.target(ctx)
+// model for the caller's virtual key and the call is logged. The call ID is recorded against the
+// caller, for its sideband.
+func (p *realtimeCallPassthrough) handleSignaling(ctx *fasthttp.RequestCtx, target realtimeCallTarget) {
 	body := ctx.Request.Body()
 	if len(bytes.TrimSpace(body)) == 0 {
 		SendBifrostError(ctx, newRealtimeWireBifrostError(fasthttp.StatusBadRequest, "invalid_request_error", "realtime call body is empty"))
@@ -167,14 +217,25 @@ func (p *realtimeCallPassthrough) handleSignaling(ctx *fasthttp.RequestCtx) {
 		SendBifrostError(ctx, newRealtimeWireBifrostError(fasthttp.StatusRequestEntityTooLarge, "invalid_request_error", "realtime call body is too large"))
 		return
 	}
-	bifrostCtx, cancel, key, model, admitErr := p.admit(ctx, rtProvider, providerKey, model)
-	if admitErr != nil {
+	if bodyErr := checkRealtimeCallBodyModel(ctx, target); bodyErr != nil {
+		SendBifrostError(ctx, bodyErr)
+		return
+	}
+	bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, p.handlerStore)
+	defer cancel()
+	applyRealtimeMiddlewareValues(bifrostCtx, snapshotRealtimeMiddlewareValues(ctx))
+	bifrostCtx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.RealtimeRequest)
+	if admitErr := p.admit(bifrostCtx, string(ctx.Request.Header.Peek("Authorization")), target); admitErr != nil {
 		SendBifrostError(ctx, admitErr)
 		return
 	}
-	defer cancel()
+	key, model, keyErr := p.selectKey(bifrostCtx, target)
+	if keyErr != nil {
+		SendBifrostError(ctx, keyErr)
+		return
+	}
 
-	hooks, hookErr := p.client.RunRealtimeTurnPreHooks(bifrostCtx, buildRealtimeTurnPreRequest(providerKey, model, nil, nil, nil))
+	hooks, hookErr := p.client.RunRealtimeTurnPreHooks(bifrostCtx, buildRealtimeTurnPreRequest(target.providerKey, model, nil, nil, nil))
 	if hookErr != nil {
 		SendBifrostError(ctx, hookErr)
 		return
@@ -183,100 +244,117 @@ func (p *realtimeCallPassthrough) handleSignaling(ctx *fasthttp.RequestCtx) {
 		defer hooks.Cleanup()
 	}
 	startedAt := time.Now()
-	status, header, answer, callErr := p.signal(bifrostCtx, rtProvider, key, model, body, ctx.Request.Header.ContentType())
-	if callErr == nil && status >= 400 {
-		callErr = newRealtimeWireBifrostError(status, "upstream_error", strings.TrimSpace(string(answer)))
+	answer, callErr := target.signaler.SignalRealtimeCall(bifrostCtx, key, model, string(ctx.Request.Header.ContentType()), body)
+	if callErr == nil && len(answer.Body) > maxRealtimeCallBodyBytes {
+		answer, callErr = nil, newRealtimeWireBifrostError(fasthttp.StatusBadGateway, "upstream_error", "the provider's realtime call answer is too large")
 	}
 	if callErr != nil {
 		_, _ = hooks.PostHookRunner(bifrostCtx, nil, callErr)
-	} else {
-		post := buildRealtimeTurnPostResponse(rtProvider, providerKey, model, "", nil, "", time.Since(startedAt).Milliseconds(), false, nil)
-		_, _ = hooks.PostHookRunner(bifrostCtx, post, nil)
-	}
-	completeRealtimeTurnTrace(bifrostCtx)
-	if status == 0 {
+		completeRealtimeTurnTrace(bifrostCtx)
 		SendBifrostError(ctx, callErr)
 		return
 	}
-	ctx.SetStatusCode(status)
-	if contentType := header.Get("Content-Type"); contentType != "" {
-		ctx.SetContentType(contentType)
+	if answer.StatusCode >= fasthttp.StatusBadRequest {
+		_, _ = hooks.PostHookRunner(bifrostCtx, nil, newRealtimeWireBifrostError(answer.StatusCode, "upstream_error", strings.TrimSpace(string(answer.Body))))
+		completeRealtimeTurnTrace(bifrostCtx)
+		writeRealtimeCallAnswer(ctx, answer)
+		return
 	}
-	if location := header.Get("Location"); location != "" {
-		ctx.Response.Header.Set("Location", location)
+	post := buildRealtimeTurnPostResponse(target.provider, target.providerKey, model, "", nil, "", time.Since(startedAt).Milliseconds(), false, nil)
+	_, postErr := hooks.PostHookRunner(bifrostCtx, post, nil)
+	completeRealtimeTurnTrace(bifrostCtx)
+	if postErr != nil {
+		SendBifrostError(ctx, postErr)
+		return
 	}
-	ctx.SetBody(answer)
+	if callID := realtimeCallIDFromLocation(realtimeCallAnswerHeader(answer.Headers, "Location")); callID != "" {
+		p.handlerStore.GetSharedTables().RealtimeCallOwners.PutWithTTL(
+			buildRealtimeCallOwnerKey(target.providerKey, callID),
+			lib.RealtimeCallOwner{Caller: realtimeCallCaller(ctx, bifrostCtx), KeyID: key.ID},
+			realtimeCallOwnerTTL,
+		)
+	}
+	writeRealtimeCallAnswer(ctx, answer)
 }
 
-// signal posts the offer to the provider. A zero status means the provider was not reached.
-func (p *realtimeCallPassthrough) signal(
-	bifrostCtx *schemas.BifrostContext,
-	rtProvider schemas.RealtimeProvider,
-	key schemas.Key,
-	model string,
-	body, contentType []byte,
-) (int, http.Header, []byte, *schemas.BifrostError) {
-	target, urlErr := p.upstreamURL(bifrostCtx, rtProvider, key, model, "")
+// writeRealtimeCallAnswer answers with the provider's status, content type, Location and body.
+func writeRealtimeCallAnswer(ctx *fasthttp.RequestCtx, answer *schemas.BifrostPassthroughResponse) {
+	ctx.SetStatusCode(answer.StatusCode)
+	if contentType := realtimeCallAnswerHeader(answer.Headers, "Content-Type"); contentType != "" {
+		ctx.SetContentType(contentType)
+	}
+	if location := realtimeCallAnswerHeader(answer.Headers, "Location"); location != "" {
+		ctx.Response.Header.Set("Location", location)
+	}
+	ctx.SetBody(answer.Body)
+}
+
+// upstreamURL is the provider's realtime WebSocket URL for model, with call_id appended.
+func (p *realtimeCallPassthrough) upstreamURL(bifrostCtx *schemas.BifrostContext, rtProvider schemas.RealtimeProvider, key schemas.Key, model, callID string) (*url.URL, *schemas.BifrostError) {
+	raw, urlErr := rtProvider.RealtimeWebSocketURL(bifrostCtx, key, model, "")
 	if urlErr != nil {
-		return 0, nil, nil, urlErr
+		return nil, urlErr
 	}
-	switch target.Scheme {
-	case "wss":
-		target.Scheme = "https"
-	case "ws":
-		target.Scheme = "http"
-	}
-	target.Path = strings.TrimSuffix(target.Path, "/") + "/calls"
-	headers, headerErr := rtProvider.RealtimeHeaders(bifrostCtx, key)
-	if headerErr != nil {
-		return 0, nil, nil, headerErr
-	}
-	req, err := http.NewRequestWithContext(bifrostCtx, http.MethodPost, target.String(), bytes.NewReader(body))
+	parsed, err := url.Parse(raw)
 	if err != nil {
-		return 0, nil, nil, newRealtimeWireBifrostError(fasthttp.StatusInternalServerError, "server_error", err.Error())
+		return nil, newRealtimeWireBifrostError(fasthttp.StatusInternalServerError, "server_error", fmt.Sprintf("invalid provider realtime URL: %v", err))
 	}
-	for name, value := range headers {
-		req.Header.Set(name, value)
-	}
-	req.Header.Set("Content-Type", string(contentType))
-	resp, err := p.httpClient.Do(req)
-	if err != nil {
-		return 0, nil, nil, newRealtimeWireBifrostError(fasthttp.StatusBadGateway, "upstream_error", "the provider's realtime call endpoint is unreachable")
-	}
-	defer resp.Body.Close()
-	answer, err := io.ReadAll(io.LimitReader(resp.Body, maxRealtimeCallBodyBytes))
-	if err != nil {
-		return 0, nil, nil, newRealtimeWireBifrostError(fasthttp.StatusBadGateway, "upstream_error", "the provider's realtime call answer was cut off")
-	}
-	return resp.StatusCode, resp.Header, answer, nil
+	query := parsed.Query()
+	query.Set("call_id", callID)
+	parsed.RawQuery = query.Encode()
+	return parsed, nil
 }
 
 // handleSideband relays a passthrough call's sideband WebSocket to the provider's realtime socket
-// for the same call, frame for frame. A refused upstream handshake reaches the caller unchanged.
-func (p *realtimeCallPassthrough) handleSideband(ctx *fasthttp.RequestCtx, upgrader ws.FastHTTPUpgrader) {
-	rtProvider, providerKey, model, _ := p.target(ctx)
+// for the same call, frame for frame. Only the caller that signaled the call may attach, on the key
+// the call was opened with. A refused upstream handshake reaches the caller unchanged. The sideband
+// is a session of sessions, so the connection limit and shutdown cover it, and each response.done
+// it relays runs the realtime turn pipeline with that response's usage.
+func (p *realtimeCallPassthrough) handleSideband(ctx *fasthttp.RequestCtx, target realtimeCallTarget, upgrader ws.FastHTTPUpgrader, sessions *bfws.SessionManager) {
 	callID := strings.TrimSpace(string(ctx.QueryArgs().Peek("call_id")))
-	bifrostCtx, cancel, key, model, admitErr := p.admit(ctx, rtProvider, providerKey, model)
-	if admitErr != nil {
-		SendBifrostError(ctx, admitErr)
-		return
-	}
-	defer cancel()
-	target, urlErr := p.upstreamURL(bifrostCtx, rtProvider, key, model, callID)
-	if urlErr != nil {
-		SendBifrostError(ctx, urlErr)
-		return
-	}
-	headers, headerErr := rtProvider.RealtimeHeaders(bifrostCtx, key)
+	setupHeaders, headerErr := realtimeUpgradeHeaders(ctx, string(ctx.Path()))
 	if headerErr != nil {
 		SendBifrostError(ctx, headerErr)
 		return
 	}
+	bifrostCtx, cancel := createBifrostContextFromHeaders(p.handlerStore, setupHeaders)
+	defer cancel()
+	applyRealtimeMiddlewareValues(bifrostCtx, snapshotRealtimeMiddlewareValues(ctx))
+	bifrostCtx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.RealtimeRequest)
+	populateRealtimeRequestContext(ctx, bifrostCtx)
+	if admitErr := p.admit(bifrostCtx, setupHeaders.authorization, target); admitErr != nil {
+		SendBifrostError(ctx, admitErr)
+		return
+	}
+	owner, known := p.handlerStore.GetSharedTables().RealtimeCallOwners.Get(buildRealtimeCallOwnerKey(target.providerKey, callID))
+	if !known || owner.Caller != realtimeCallCaller(ctx, bifrostCtx) {
+		SendBifrostError(ctx, newRealtimeWireBifrostError(fasthttp.StatusForbidden, "invalid_request_error", "this realtime call was not opened by this caller"))
+		return
+	}
+	if owner.KeyID != "" {
+		bifrostCtx.SetValue(schemas.BifrostContextKeyAPIKeyID, owner.KeyID)
+	}
+	key, model, keyErr := p.selectKey(bifrostCtx, target)
+	if keyErr != nil {
+		SendBifrostError(ctx, keyErr)
+		return
+	}
+	applyRealtimeRawStorageContext(bifrostCtx, p.client.ComputeRawStorageForProvider(bifrostCtx, target.providerKey))
+	upstreamURL, urlErr := p.upstreamURL(bifrostCtx, target.provider, key, model, callID)
+	if urlErr != nil {
+		SendBifrostError(ctx, urlErr)
+		return
+	}
+	headers, headersErr := target.provider.RealtimeHeaders(bifrostCtx, key)
+	if headersErr != nil {
+		SendBifrostError(ctx, headersErr)
+		return
+	}
 	var proxyConfig *schemas.ProxyConfig
-	if stored, ok := p.config.LiveStore.Collections.Providers.Get(string(providerKey)); ok {
+	if stored, ok := p.config.LiveStore.Collections.Providers.Get(string(target.providerKey)); ok {
 		proxyConfig = stored.Config.ProxyConfig
 	}
-	upstream, resp, err := bfws.Dial(target.String(), mapToHTTPHeader(headers), proxyConfig)
+	upstream, resp, err := bfws.Dial(upstreamURL.String(), mapToHTTPHeader(headers), proxyConfig)
 	if err != nil {
 		if resp != nil && resp.StatusCode != http.StatusSwitchingProtocols {
 			mirrorUpstreamRefusal(resp)(ctx)
@@ -285,43 +363,104 @@ func (p *realtimeCallPassthrough) handleSideband(ctx *fasthttp.RequestCtx, upgra
 		SendBifrostError(ctx, newRealtimeWireBifrostError(fasthttp.StatusBadGateway, "upstream_error", "the provider's realtime sideband is unreachable"))
 		return
 	}
+	relayCtx, relayCancel := newRealtimeRelayContext(bifrostCtx)
 	upgradeErr := upgrader.Upgrade(ctx, func(conn *ws.Conn) {
-		pipeRealtimeCall(conn, upstream)
+		defer relayCancel()
+		defer recoverWebSocketSession(conn)
+		client := newRealtimeClientConn(conn)
+		session, sessionErr := sessions.Create(conn)
+		if sessionErr != nil {
+			client.writeRealtimeError(newRealtimeWireBifrostError(fasthttp.StatusTooManyRequests, "rate_limit_exceeded", sessionErr.Error()))
+			_ = client.Close()
+			_ = upstream.Close()
+			return
+		}
+		defer sessions.Remove(conn)
+		defer session.ClearRealtimeTurnHooks()
+		meter := func(frame []byte) *schemas.BifrostError {
+			if !bytes.Contains(frame, []byte(schemas.RTEventResponseDone)) || gjson.GetBytes(frame, "type").String() != string(schemas.RTEventResponseDone) {
+				return nil
+			}
+			return finalizeRealtimeTurnHooks(p.client, relayCtx, session, target.provider, target.providerKey, model, &key, frame, "", schemas.RTEventResponseDone, false)
+		}
+		pipeRealtimeCall(client, newRealtimeClientConn(upstream), meter)
 	})
 	if upgradeErr != nil {
+		relayCancel()
 		_ = upstream.Close()
-		logger.Warn("realtime call sideband upgrade failed for %s: %v", providerKey, upgradeErr)
+		logger.Warn("realtime call sideband upgrade failed for %s: %v", target.providerKey, upgradeErr)
 	}
 }
 
-// pipeRealtimeCall copies frames both ways until either side ends, then closes both, forwarding
-// the ending side's close code.
-func pipeRealtimeCall(client, upstream *ws.Conn) {
+// pipeRealtimeCall copies frames both ways until either side ends, then closes both, forwarding the
+// ending side's close code. Both sides are pinged and every write is bounded, so a peer that stops
+// reading or goes silent ends the call instead of holding it. inspect sees each text frame from the
+// upstream after it reached the client; a refusal it returns is sent to the client as an error event
+// and ends the call.
+func pipeRealtimeCall(client, upstream *realtimeClientConn, inspect func([]byte) *schemas.BifrostError) {
+	client.startHeartbeat()
+	defer client.stopHeartbeat()
+	upstream.startHeartbeat()
+	defer upstream.stopHeartbeat()
+
 	done := make(chan struct{}, 2)
-	relay := func(dst, src *ws.Conn) {
+	relay := func(dst, src *realtimeClientConn, inspect func([]byte) *schemas.BifrostError) {
 		defer func() { done <- struct{}{} }()
-		for {
-			messageType, data, err := src.ReadMessage()
-			if err != nil {
-				code, text := ws.CloseNormalClosure, ""
-				var closeErr *ws.CloseError
-				if errors.As(err, &closeErr) && sendableRealtimeCloseCode(closeErr.Code) {
-					code, text = closeErr.Code, closeErr.Text
+		_ = runWebSocketRelay(src.conn, func() error {
+			for {
+				messageType, data, err := src.ReadMessage()
+				if err != nil {
+					_ = dst.conn.WriteControl(ws.CloseMessage, realtimeCallClose(err), time.Now().Add(realtimeWSPingWriteTimeout))
+					return nil
 				}
-				_ = dst.WriteControl(ws.CloseMessage, ws.FormatCloseMessage(code, text), time.Now().Add(time.Second))
-				return
+				if err := dst.WriteMessage(messageType, data); err != nil {
+					return nil
+				}
+				if inspect == nil || messageType != ws.TextMessage {
+					continue
+				}
+				if refusal := inspect(data); refusal != nil {
+					dst.writeRealtimeError(refusal)
+					reason := "realtime call refused"
+					if refusal.Error != nil && refusal.Error.Message != "" {
+						reason = refusal.Error.Message
+					}
+					_ = dst.conn.WriteControl(ws.CloseMessage, ws.FormatCloseMessage(ws.ClosePolicyViolation, truncateRealtimeCloseReason(reason)), time.Now().Add(realtimeWSPingWriteTimeout))
+					return nil
+				}
 			}
-			if err := dst.WriteMessage(messageType, data); err != nil {
-				return
-			}
-		}
+		})
 	}
-	go relay(upstream, client)
-	go relay(client, upstream)
+	go relay(upstream, client, nil)
+	go relay(client, upstream, inspect)
 	<-done
 	_ = client.Close()
 	_ = upstream.Close()
 	<-done
+}
+
+// realtimeCallClose is the close frame one side of a call is sent when the other side's read ends:
+// the peer's own close code and reason when it sent one that may be sent on, an empty close when it
+// sent no status, and 1011 when the connection failed without a close.
+func realtimeCallClose(err error) []byte {
+	var closeErr *ws.CloseError
+	if errors.As(err, &closeErr) {
+		if closeErr.Code == ws.CloseNoStatusReceived {
+			return ws.FormatCloseMessage(ws.CloseNoStatusReceived, "")
+		}
+		if sendableRealtimeCloseCode(closeErr.Code) {
+			return ws.FormatCloseMessage(closeErr.Code, closeErr.Text)
+		}
+	}
+	return ws.FormatCloseMessage(ws.CloseInternalServerErr, "realtime call connection failed")
+}
+
+// truncateRealtimeCloseReason keeps a close reason within the 123 bytes a close frame allows.
+func truncateRealtimeCloseReason(reason string) string {
+	if len(reason) <= 123 {
+		return reason
+	}
+	return reason[:123]
 }
 
 // sendableRealtimeCloseCode reports whether a received close code may be sent on: 1005, 1006 and

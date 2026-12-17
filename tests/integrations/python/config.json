@@ -1327,6 +1327,24 @@
         "stream_idle_timeout_in_seconds": 15
       }
     },
+    "openai_call_passthrough": {
+      "keys": [
+        {
+          "name": "OpenAI API Key",
+          "value": "env.OPENAI_API_KEY",
+          "weight": 1,
+          "models": ["*"]
+        }
+      ],
+      "custom_provider_config": {
+        "base_provider_type": "openai",
+        "is_key_less": false,
+        "realtime_call_passthrough": true
+      },
+      "network_config": {
+        "default_request_timeout_in_seconds": 60
+      }
+    },
     "openai_dnsdm_wait": {
       "send_back_raw_request": true,
       "send_back_raw_response": true,

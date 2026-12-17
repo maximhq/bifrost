@@ -762,6 +762,14 @@ CustomProviderConfig:
         With does_not_send_done_marker, keep reading past finish_reason so the trailing
         usage-only chunk is not dropped. A silent upstream then ends the stream on
         network_config.stream_idle_timeout_in_seconds.
+    realtime_call_passthrough:
+      type: boolean
+      default: false
+      description: >-
+        Base type openai only. WebRTC realtime calls for this provider are signaled by the
+        provider itself: POST /v1/realtime/calls?model=<provider>/<model> is forwarded verbatim,
+        and only the caller that opened a call may attach its sideband
+        (GET /v1/realtime?model=...&call_id=<id>), which is relayed frame for frame.
     base_provider_type:
       $ref: '../../schemas/inference/common.yaml#/ModelProvider'
     allowed_requests:

@@ -158,12 +158,14 @@ func (c *Config) AttachLiveStore(live *livestore.Store) error {
 				schemas.UnregisterKnownProvider(schemas.ModelProvider(change.ID))
 			}
 		}
+		c.rebuildRealtimeCallPassthrough()
 	})
 	live.Collections.MCPClients.Subscribe(func(context.Context, []livestore.Change[registry.MCPClient]) {
 		c.rebuildMCPHeaderAllowlist()
 	})
 	c.followClientSettings(live)
 	c.rebuildMCPHeaderAllowlist()
+	c.rebuildRealtimeCallPassthrough()
 	return nil
 }
 

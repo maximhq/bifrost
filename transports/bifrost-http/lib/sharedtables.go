@@ -18,13 +18,16 @@ const (
 	GenAIUploadKeyPrefix = "genai_upload_session:"
 	// RealtimeKeyPrefix starts the key of every realtime client secret mapping.
 	RealtimeKeyPrefix = "realtime:ephemeral-key:"
+	// RealtimeCallOwnerPrefix starts the key of every passthrough realtime call's owner, followed by
+	// the provider name, "/" and the call ID the provider answered with.
+	RealtimeCallOwnerPrefix = "realtime:call-owner:"
 )
 
 // SharedTables are the live-store tables that keep state one request leaves for later ones:
-// session bindings, routing's warm coordination, poll leases, pending uploads and realtime client
-// secrets. Every table keeps write times, and every key in one starts with the prefix its consumer
-// writes under. All are created once at config load, before anything writes them, and outlive
-// plugin reloads.
+// session bindings, routing's warm coordination, poll leases, pending uploads, realtime client
+// secrets and the owners of passthrough realtime calls. Every table keeps write times, and every
+// key in one starts with the prefix its consumer writes under. All are created once at config
+// load, before anything writes them, and outlive plugin reloads.
 type SharedTables struct {
 	// Sessions holds session state: core's route and key bindings and the routing plugin's
 	// complexity tiers, all under bifrost.SessionStateKeyPrefix.
@@ -42,6 +45,9 @@ type SharedTables struct {
 	GenAIUploads *livestore.Table[string, *gemini.GeminiResumableUploadSession]
 	// RealtimeKeys maps the realtime client secrets Bifrost mints to what each stands for.
 	RealtimeKeys *livestore.Table[string, RealtimeKeyMapping]
+	// RealtimeCallOwners maps a passthrough realtime call to the caller that signaled it, so only
+	// that caller may attach the call's sideband, on the provider key the call was opened with.
+	RealtimeCallOwners *livestore.Table[string, RealtimeCallOwner]
 }
 
 // RealtimeKeyMapping is what a realtime client secret Bifrost minted stands for: the key it was
@@ -52,11 +58,20 @@ type RealtimeKeyMapping struct {
 	ProviderToken string `json:"provider_token,omitempty"`
 }
 
+// RealtimeCallOwner is who signaled a passthrough realtime call: the caller (a user, a virtual key,
+// or the peer address when neither is known) and the provider key the call was opened with, which
+// the call's sideband must use, since the upstream accepts it only from the call's own project.
+type RealtimeCallOwner struct {
+	Caller string `json:"caller"`
+	KeyID  string `json:"key_id,omitempty"`
+}
+
 // The names of the shared tables this package owns. A process has one set, so the names are fixed.
 const (
 	sessionStateTable          = "session_state"
 	genaiUploadSessionsTable   = "genai_upload_sessions"
 	realtimeEphemeralKeysTable = "realtime_ephemeral_keys"
+	realtimeCallOwnersTable    = "realtime_call_owners"
 )
 
 // UnmarshalJSON reads a mapping from JSON: the object this version writes, each field trimmed, or
@@ -106,6 +121,9 @@ func newSharedTables(ctx context.Context, live *livestore.Store) (*SharedTables,
 		return nil, err
 	}
 	if t.GenAIUploads, err = live.NewTable[string, *gemini.GeminiResumableUploadSession](ctx, genaiUploadSessionsTable, livestore.WithWriteTimes()); err != nil {
+		return nil, err
+	}
+	if t.RealtimeCallOwners, err = live.NewTable[string, RealtimeCallOwner](ctx, realtimeCallOwnersTable, livestore.WithWriteTimes()); err != nil {
 		return nil, err
 	}
 	if t.RealtimeKeys, err = live.NewTable[string, RealtimeKeyMapping](ctx, realtimeEphemeralKeysTable, livestore.WithWriteTimes()); err != nil {
