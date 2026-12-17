@@ -40,6 +40,7 @@ function TruncatedLabel({
 }: TruncatedLabelProps) {
 	const elRef = useRef<HTMLSpanElement | null>(null);
 	const restoreFocusRef = useRef(false);
+	const ignoreNextFocusRef = useRef(false);
 	const [hasTooltip, setHasTooltip] = useState(false);
 	const [open, setOpen] = useState(false);
 
@@ -58,6 +59,7 @@ function TruncatedLabel({
 	useEffect(() => {
 		if (hasTooltip && restoreFocusRef.current) {
 			restoreFocusRef.current = false;
+			ignoreNextFocusRef.current = true;
 			elRef.current?.focus({ preventScroll: true });
 		}
 	}, [hasTooltip]);
@@ -97,6 +99,10 @@ function TruncatedLabel({
 
 	const handleFocus = useCallback(
 		(e: React.FocusEvent<HTMLSpanElement>) => {
+			if (ignoreNextFocusRef.current) {
+				ignoreNextFocusRef.current = false;
+				return;
+			}
 			onFocus?.(e);
 			measureAndOpen(e.currentTarget, true);
 		},
