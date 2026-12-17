@@ -1,6 +1,4 @@
-import { LogDetailSheet } from "@/app/workspace/logs/sheets/logDetailsSheet";
 import { useTimezonePreference } from "@/lib/hooks/useTimezonePreference";
-import { SessionDetailsSheet } from "@/app/workspace/logs/sheets/sessionDetailsSheet";
 import { createColumns } from "@/app/workspace/logs/views/columns";
 import { EmptyState } from "@/app/workspace/logs/views/emptyState";
 import { LogsHeaderView } from "@/app/workspace/logs/views/logsHeaderView";
@@ -10,6 +8,7 @@ import { MetricStrip } from "@/app/workspace/logs/views/metricStrip";
 import { LogsFilterSidebar } from "@/components/filters/logsFilterSidebar";
 import { useColumnConfig } from "@/components/table";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { LazyMount } from "@/components/ui/lazyMount";
 import { useCustomAppIcons } from "@/hooks/useCustomAppIcons";
 import {
 	getErrorMessage,
@@ -32,8 +31,13 @@ import { parseAsSafeArrayOf, parseAsSafeString } from "@/lib/queryParamsParser";
 import { parseMetadataFiltersParam } from "@/lib/utils/metadataFilters";
 import { getLiveToggleState } from "@/lib/utils/timeRange";
 import { parseAsBoolean, parseAsFloat, parseAsInteger, parseAsString, useQueryStates } from "nuqs";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+
+const loadLogDetailSheet = () => import("@/app/workspace/logs/sheets/logDetailsSheet");
+const loadSessionDetailsSheet = () => import("@/app/workspace/logs/sheets/sessionDetailsSheet");
+const LogDetailSheet = lazy(() => loadLogDetailSheet().then((mod) => ({ default: mod.LogDetailSheet })));
+const SessionDetailsSheet = lazy(() => loadSessionDetailsSheet().then((mod) => ({ default: mod.SessionDetailsSheet })));
 
 // A fallback chain is a handful of attempts, so one page covers every realistic
 // chain. Capped at the list endpoint's own maximum.
@@ -1077,35 +1081,39 @@ export default function LogsPage() {
 					</div>
 
 					{/* Log Detail Sheet */}
-					<LogDetailSheet
-						log={selectedLog}
-						open={selectedLog !== null}
-						onOpenChange={(open) => !open && setUrlState({ selected_log: "" })}
-						handleDelete={hasDeleteAccess ? handleDelete : undefined}
-						canReveal={hasRevealAccess}
-						onNavigate={handleLogNavigate}
-						hasPrev={selectedLogIndex > 0 || (selectedLogIndex !== -1 && pagination.offset > 0)}
-						hasNext={selectedLogIndex !== -1 && (selectedLogIndex < logs.length - 1 || pagination.offset + pagination.limit < totalItems)}
-						onFilterByParentRequestId={handleFilterByParentRequestId}
-						onFilterBySessionId={handleFilterBySessionId}
-						onOpenLog={(logId) => setUrlState({ selected_log: logId })}
-						onViewSession={(sessionId, logId) => {
-							setUrlState({ selected_log: "" }, { history: "replace" });
-							setSessionHighlightedLogId(logId);
-							setSelectedSessionId(sessionId);
-						}}
-					/>
-					<SessionDetailsSheet
-						sessionId={selectedSessionId}
-						highlightedLogId={sessionHighlightedLogId}
-						open={selectedSessionId !== null}
-						onOpenChange={handleSessionSheetOpenChange}
-						onLogClick={(log) => {
-							setSelectedSessionId(null);
-							setUrlState({ selected_log: log.id }, { history: "replace" });
-						}}
-						onFilterByParentRequestId={handleFilterByParentRequestId}
-					/>
+					<LazyMount open={selectedLog !== null || selectedLogId !== null}>
+						<LogDetailSheet
+							log={selectedLog}
+							open={selectedLog !== null}
+							onOpenChange={(open) => !open && setUrlState({ selected_log: "" })}
+							handleDelete={hasDeleteAccess ? handleDelete : undefined}
+							canReveal={hasRevealAccess}
+							onNavigate={handleLogNavigate}
+							hasPrev={selectedLogIndex > 0 || (selectedLogIndex !== -1 && pagination.offset > 0)}
+							hasNext={selectedLogIndex !== -1 && (selectedLogIndex < logs.length - 1 || pagination.offset + pagination.limit < totalItems)}
+							onFilterByParentRequestId={handleFilterByParentRequestId}
+							onFilterBySessionId={handleFilterBySessionId}
+							onOpenLog={(logId) => setUrlState({ selected_log: logId })}
+							onViewSession={(sessionId, logId) => {
+								setUrlState({ selected_log: "" }, { history: "replace" });
+								setSessionHighlightedLogId(logId);
+								setSelectedSessionId(sessionId);
+							}}
+						/>
+					</LazyMount>
+					<LazyMount open={selectedSessionId !== null}>
+						<SessionDetailsSheet
+							sessionId={selectedSessionId}
+							highlightedLogId={sessionHighlightedLogId}
+							open={selectedSessionId !== null}
+							onOpenChange={handleSessionSheetOpenChange}
+							onLogClick={(log) => {
+								setSelectedSessionId(null);
+								setUrlState({ selected_log: log.id }, { history: "replace" });
+							}}
+							onFilterByParentRequestId={handleFilterByParentRequestId}
+						/>
+					</LazyMount>
 				</div>
 			)}
 		</div>
