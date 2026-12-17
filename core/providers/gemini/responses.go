@@ -293,8 +293,8 @@ func ToGeminiResponsesRequestWithImageURLSchemes(ctx *schemas.BifrostContext, bi
 			// Translation config
 			if translationConfig, ok := schemas.SafeExtractFromMap(bifrostReq.Params.ExtraParams, "translation_config"); ok {
 				delete(geminiReq.ExtraParams, "translation_config")
-				if config, ok := safeExtractGeminiStruct[TranslationConfig](translationConfig); ok {
-					geminiReq.GenerationConfig.TranslationConfig = config
+				if config, err := schemas.ConvertViaJSON[TranslationConfig](translationConfig); err == nil {
+					geminiReq.GenerationConfig.TranslationConfig = &config
 				}
 			}
 
@@ -307,8 +307,8 @@ func ToGeminiResponsesRequestWithImageURLSchemes(ctx *schemas.BifrostContext, bi
 			// Response format (flat per-modality output format config)
 			if responseFormat, ok := schemas.SafeExtractFromMap(bifrostReq.Params.ExtraParams, "response_format"); ok {
 				delete(geminiReq.ExtraParams, "response_format")
-				if config, ok := safeExtractGeminiStruct[ResponseFormatConfig](responseFormat); ok {
-					geminiReq.GenerationConfig.ResponseFormat = config
+				if config, err := schemas.ConvertViaJSON[ResponseFormatConfig](responseFormat); err == nil {
+					geminiReq.GenerationConfig.ResponseFormat = &config
 				}
 			}
 		}

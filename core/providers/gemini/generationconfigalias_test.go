@@ -111,3 +111,72 @@ func TestGenerationConfig_AcceptsSnakeCaseCommonFields(t *testing.T) {
 	assert.Equal(t, int32(1024), *cfg.ThinkingConfig.ThinkingBudget)
 	assert.True(t, cfg.ThinkingConfig.IncludeThoughts)
 }
+
+func TestTranslationConfigSnakeCase(t *testing.T) {
+	raw := []byte(`{"target_language_code":"es","echo_target_language":true}`)
+	var tc TranslationConfig
+	require.NoError(t, json.Unmarshal(raw, &tc))
+	assert.Equal(t, "es", tc.TargetLanguageCode)
+	require.NotNil(t, tc.EchoTargetLanguage)
+	assert.True(t, *tc.EchoTargetLanguage)
+}
+
+func TestResponseFormatConfigSnakeCase(t *testing.T) {
+	raw := []byte(`{"text":{"mime_type":"APPLICATION_JSON"},"image":{"aspect_ratio":"ASPECT_RATIO_ONE_BY_ONE"},"audio":{"mime_type":"AUDIO_MP3","bit_rate":128000,"sample_rate":24000}}`)
+	var rf ResponseFormatConfig
+	require.NoError(t, json.Unmarshal(raw, &rf))
+
+	require.NotNil(t, rf.Text)
+	assert.Equal(t, "APPLICATION_JSON", rf.Text.MimeType)
+
+	require.NotNil(t, rf.Image)
+	assert.Equal(t, "ASPECT_RATIO_ONE_BY_ONE", rf.Image.AspectRatio)
+
+	require.NotNil(t, rf.Audio)
+	assert.Equal(t, "AUDIO_MP3", rf.Audio.MimeType)
+	require.NotNil(t, rf.Audio.BitRate)
+	assert.Equal(t, int32(128000), *rf.Audio.BitRate)
+	require.NotNil(t, rf.Audio.SampleRate)
+	assert.Equal(t, int32(24000), *rf.Audio.SampleRate)
+}
+
+func TestGenerateContentResponseCapturesModelStatus(t *testing.T) {
+	raw := []byte(`{"modelVersion":"gemini-2.5-flash","modelStatus":{"message":"deprecated soon","modelStage":"DEPRECATED"},"candidates":[]}`)
+	var resp GenerateContentResponse
+	require.NoError(t, json.Unmarshal(raw, &resp))
+	require.NotNil(t, resp.ModelStatus)
+	assert.Equal(t, "deprecated soon", resp.ModelStatus.Message)
+	assert.Equal(t, "DEPRECATED", resp.ModelStatus.ModelStage)
+}
+
+func TestGenerationConfigNewFieldsSnakeCase(t *testing.T) {
+	var config GenerationConfig
+	require.NoError(t, json.Unmarshal([]byte(`{"translation_config":{"target_language_code":"fr"},"enable_enhanced_civic_answers":false,"response_format":{"text":{"mime_type":"text/plain"}}}`), &config))
+	require.NotNil(t, config.TranslationConfig)
+	assert.Equal(t, "fr", config.TranslationConfig.TargetLanguageCode)
+	require.NotNil(t, config.EnableEnhancedCivicAnswers)
+	assert.False(t, *config.EnableEnhancedCivicAnswers)
+	require.NotNil(t, config.ResponseFormat)
+	require.NotNil(t, config.ResponseFormat.Text)
+	assert.Equal(t, "text/plain", config.ResponseFormat.Text.MimeType)
+}
+
+func TestNewGeminiFormatAliasesPreferCamelCase(t *testing.T) {
+	var config GenerationConfig
+	require.NoError(t, json.Unmarshal([]byte(`{"translationConfig":{"targetLanguageCode":"","target_language_code":"fr","echoTargetLanguage":false,"echo_target_language":true},"responseFormat":{"text":{"mimeType":"","mime_type":"text/plain"},"image":{"mimeType":"image/png","image_size":"2K","aspectRatio":"","aspect_ratio":"1:1"},"audio":{"bitRate":null,"bit_rate":128}},"enableEnhancedCivicAnswers":false,"enable_enhanced_civic_answers":true}`), &config))
+	require.NotNil(t, config.TranslationConfig)
+	assert.Empty(t, config.TranslationConfig.TargetLanguageCode)
+	require.NotNil(t, config.TranslationConfig.EchoTargetLanguage)
+	assert.False(t, *config.TranslationConfig.EchoTargetLanguage)
+	require.NotNil(t, config.EnableEnhancedCivicAnswers)
+	assert.False(t, *config.EnableEnhancedCivicAnswers)
+	require.NotNil(t, config.ResponseFormat)
+	require.NotNil(t, config.ResponseFormat.Text)
+	assert.Empty(t, config.ResponseFormat.Text.MimeType)
+	require.NotNil(t, config.ResponseFormat.Image)
+	assert.Equal(t, "image/png", config.ResponseFormat.Image.MimeType)
+	assert.Equal(t, "2K", config.ResponseFormat.Image.ImageSize)
+	assert.Empty(t, config.ResponseFormat.Image.AspectRatio)
+	require.NotNil(t, config.ResponseFormat.Audio)
+	assert.Nil(t, config.ResponseFormat.Audio.BitRate)
+}

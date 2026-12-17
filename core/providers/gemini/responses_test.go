@@ -4163,3 +4163,56 @@ func BenchmarkConvertGeminiContentsToResponsesMessages_SignedFunctionCalls(b *te
 		convertGeminiContentsToResponsesMessages(contents)
 	}
 }
+
+func TestResponsesRequestExtractsTranslationEnhancedCivicResponseFormat(t *testing.T) {
+	result, err := ToGeminiResponsesRequest(nil, &schemas.BifrostResponsesRequest{
+		Model: "gemini-2.5-flash",
+		Input: []schemas.ResponsesMessage{
+			{
+				Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{
+					ContentStr: schemas.Ptr("hola"),
+				},
+			},
+		},
+		Params: &schemas.ResponsesParameters{
+			ExtraParams: map[string]interface{}{
+				"translation_config": map[string]interface{}{
+					"targetLanguageCode": "fr",
+					"echoTargetLanguage": true,
+				},
+				"enable_enhanced_civic_answers": false,
+				"response_format": map[string]interface{}{
+					"text": map[string]interface{}{
+						"mimeType": "TEXT_PLAIN",
+					},
+				},
+				"unrelated_passthrough_key": "keep-me",
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, result)
+
+	require.NotNil(t, result.GenerationConfig.TranslationConfig)
+	assert.Equal(t, "fr", result.GenerationConfig.TranslationConfig.TargetLanguageCode)
+
+	require.NotNil(t, result.GenerationConfig.EnableEnhancedCivicAnswers)
+	assert.False(t, *result.GenerationConfig.EnableEnhancedCivicAnswers)
+
+	require.NotNil(t, result.GenerationConfig.ResponseFormat)
+	require.NotNil(t, result.GenerationConfig.ResponseFormat.Text)
+	assert.Equal(t, "TEXT_PLAIN", result.GenerationConfig.ResponseFormat.Text.MimeType)
+
+	// Consumed keys must be removed from the passthrough ExtraParams so they aren't
+	// double-applied by the generic extra_params -> JSON merge at send time.
+	_, hasTranslation := result.ExtraParams["translation_config"]
+	assert.False(t, hasTranslation)
+	_, hasCivic := result.ExtraParams["enable_enhanced_civic_answers"]
+	assert.False(t, hasCivic)
+	_, hasResponseFormat := result.ExtraParams["response_format"]
+	assert.False(t, hasResponseFormat)
+
+	// Untouched keys must survive.
+	assert.Equal(t, "keep-me", result.ExtraParams["unrelated_passthrough_key"])
+}

@@ -261,24 +261,6 @@ type SafetySetting struct {
 	Threshold string `json:"threshold,omitempty"`
 }
 
-// safeExtractGeminiStruct converts an arbitrary extra_params value (typically a
-// map[string]interface{} decoded from the incoming request JSON) into a typed Gemini
-// struct via a JSON round-trip through sonic.
-func safeExtractGeminiStruct[T any](value interface{}) (*T, bool) {
-	if value == nil {
-		return nil, false
-	}
-	data, err := sonic.Marshal(value)
-	if err != nil {
-		return nil, false
-	}
-	var out T
-	if err := sonic.Unmarshal(data, &out); err != nil {
-		return nil, false
-	}
-	return &out, true
-}
-
 // SafeExtractSafetySettings safely extracts []SafetySetting from an interface{} with type checking.
 // Handles both direct []SafetySetting and JSON-deserialized []interface{} cases.
 func SafeExtractSafetySettings(value interface{}) ([]SafetySetting, bool) {
@@ -1447,7 +1429,7 @@ func (t *TextResponseFormat) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
-	if t.MimeType == "" && aux.MimeTypeSnake != "" {
+	if !hasJSONKey(data, "mimeType") {
 		t.MimeType = aux.MimeTypeSnake
 	}
 
@@ -1456,6 +1438,8 @@ func (t *TextResponseFormat) UnmarshalJSON(data []byte) error {
 
 // ImageResponseFormat configures image output format.
 type ImageResponseFormat struct {
+	MimeType  string `json:"mimeType,omitempty"`
+	ImageSize string `json:"imageSize,omitempty"`
 	// Optional. The aspect ratio for the image output.
 	AspectRatio string `json:"aspectRatio,omitempty"`
 	// Optional. The delivery mode for the image output.
@@ -1469,6 +1453,8 @@ func (i *ImageResponseFormat) UnmarshalJSON(data []byte) error {
 		*Alias
 		// snake_case alternatives
 		AspectRatioSnake string `json:"aspect_ratio,omitempty"`
+		MimeTypeSnake    string `json:"mime_type,omitempty"`
+		ImageSizeSnake   string `json:"image_size,omitempty"`
 	}{
 		Alias: (*Alias)(i),
 	}
@@ -1477,7 +1463,13 @@ func (i *ImageResponseFormat) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
-	if i.AspectRatio == "" && aux.AspectRatioSnake != "" {
+	if !hasJSONKey(data, "mimeType") {
+		i.MimeType = aux.MimeTypeSnake
+	}
+	if !hasJSONKey(data, "imageSize") {
+		i.ImageSize = aux.ImageSizeSnake
+	}
+	if !hasJSONKey(data, "aspectRatio") {
 		i.AspectRatio = aux.AspectRatioSnake
 	}
 
@@ -1514,13 +1506,13 @@ func (a *AudioResponseFormat) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
-	if a.BitRate == nil && aux.BitRateSnake != nil {
+	if !hasJSONKey(data, "bitRate") {
 		a.BitRate = aux.BitRateSnake
 	}
-	if a.MimeType == "" && aux.MimeTypeSnake != "" {
+	if !hasJSONKey(data, "mimeType") {
 		a.MimeType = aux.MimeTypeSnake
 	}
-	if a.SampleRate == nil && aux.SampleRateSnake != nil {
+	if !hasJSONKey(data, "sampleRate") {
 		a.SampleRate = aux.SampleRateSnake
 	}
 
@@ -1554,10 +1546,10 @@ func (t *TranslationConfig) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
-	if t.EchoTargetLanguage == nil && aux.EchoTargetLanguageSnake != nil {
+	if !hasJSONKey(data, "echoTargetLanguage") {
 		t.EchoTargetLanguage = aux.EchoTargetLanguageSnake
 	}
-	if t.TargetLanguageCode == "" && aux.TargetLanguageCodeSnake != "" {
+	if !hasJSONKey(data, "targetLanguageCode") {
 		t.TargetLanguageCode = aux.TargetLanguageCodeSnake
 	}
 

@@ -11542,6 +11542,124 @@
           "name": "Gemini / GenAI Features",
           "item": [
             {
+              "name": "PR 4987 chat translation and civic options",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('request succeeds', function () { pm.response.to.have.status(200); });"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Translate hello to French.\"\n    }\n  ],\n  \"translation_config\": {\n    \"targetLanguageCode\": \"fr\"\n  },\n  \"enable_enhanced_civic_answers\": false\n}"
+                },
+                "url": {
+                  "raw": "{{baseUrl}}/v1/chat/completions",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "v1",
+                    "chat",
+                    "completions"
+                  ]
+                }
+              }
+            },
+            {
+              "name": "PR 4987 responses translation and civic options",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('request succeeds', function () { pm.response.to.have.status(200); });"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"input\": \"Translate hello to French.\",\n  \"translation_config\": {\n    \"targetLanguageCode\": \"fr\"\n  },\n  \"enable_enhanced_civic_answers\": false\n}"
+                },
+                "url": {
+                  "raw": "{{baseUrl}}/v1/responses",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "v1",
+                    "responses"
+                  ]
+                }
+              }
+            },
+            {
+              "name": "PR 4987 genai translation and response format",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('request succeeds', function () { pm.response.to.have.status(200); });"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-goog-api-key",
+                    "value": "{{genaiKey}}"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"contents\": [\n    {\n      \"parts\": [\n        {\n          \"text\": \"Translate hello to French.\"\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"translationConfig\": {\n      \"targetLanguageCode\": \"fr\"\n    },\n    \"responseFormat\": {\n      \"text\": {\n        \"mimeType\": \"text/plain\"\n      }\n    }\n  }\n}"
+                },
+                "url": {
+                  "raw": "{{baseUrl}}/genai/v1beta/models/{{genaiModel}}:generateContent",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "genai",
+                    "v1beta",
+                    "models",
+                    "{{genaiModel}}:generateContent"
+                  ]
+                }
+              }
+            },
+            {
               "name": "Structured output (responseSchema)",
               "request": {
                 "method": "POST",
