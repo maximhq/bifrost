@@ -428,20 +428,22 @@ func (m *MCPManager) connectConfiguredClients(ctx context.Context, configs []*sc
 				// Unstable state and start a connection checker to recover it
 				// automatically. On startup, a connection failure is likely transient
 				// (e.g. autoscaling cold start); the client was previously configured
-				// and should be recovered without user intervention.
+				// and should be recovered without user intervention. An entry that
+				// already exists is not this attempt's (the add was refused because of
+				// it), so it and its checker are left as they are.
 				m.mu.Lock()
-				if _, exists := m.clientMap[clientConfig.ID]; !exists {
-					m.clientMap[clientConfig.ID] = &clientConn{
-						Name:  clientConfig.Name,
-						State: schemas.MCPConnectionStateUnstable,
-						ConnectionInfo: &schemas.MCPClientConnectionInfo{
-							Type: clientConfig.ConnectionType,
-						},
-						dialed:              clientConfig,
-						pendingVerification: clientConfig.PendingVerification,
-					}
-				} else {
-					m.clientMap[clientConfig.ID].State = schemas.MCPConnectionStateUnstable
+				if _, exists := m.clientMap[clientConfig.ID]; exists {
+					m.mu.Unlock()
+					return
+				}
+				m.clientMap[clientConfig.ID] = &clientConn{
+					Name:  clientConfig.Name,
+					State: schemas.MCPConnectionStateUnstable,
+					ConnectionInfo: &schemas.MCPClientConnectionInfo{
+						Type: clientConfig.ConnectionType,
+					},
+					dialed:              clientConfig,
+					pendingVerification: clientConfig.PendingVerification,
 				}
 				m.mu.Unlock()
 				isPingAvailable := true

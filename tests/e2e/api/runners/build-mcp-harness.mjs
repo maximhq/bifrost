@@ -15360,6 +15360,96 @@ const NET17 = folder("NET-17 Plain http OAuth through an https proxy that refuse
   ...netTeardown("NET-17"),
 ]);
 
+
+// ================================================================ FAIL-29 / FAIL-30 a client deleted while it is still being dialled
+
+// streamsSettle polls fleet server p until it holds want open streams (40 tries, 250ms apart), so the item that
+// follows reads its counters once a stream that is closing has closed.
+const streamsSettle = (p, want) => [
+  "var left = 40;",
+  `function poll() { pm.sendRequest({ url: pm.variables.get('chaos_url') + '/control/${p}', method: 'GET' }, function (err, res) { if ((!err && res.code === 200 && res.json().counters.open_streams === ${want}) || --left <= 0) { return; } setTimeout(poll, 250); }); }`,
+  "poll();",
+];
+// dialRace runs, in the item's pre-request script: send `first` (the create or reconnect), wait until gate `gate` on
+// fleet server p holds the dial's tools/list, DELETE client clientId, then wait (up to 40s) for `first` to answer.
+// With skipVerify, the first request the gate holds is the create's verification, which the gate lets go by being set
+// again (a gate set again releases what the old one held), so the request held next is the dial's own. Results
+// ({code, body}) are kept as JSON in <v>: {held, first, del}. The item itself reads p's state.
+const dialRace = (id, title, p, gate, clientId, first, skipVerify, v, asserts) => request(id, title, "GET", `/control/${p}`, {
+  base: CHAOS, noAuth: true, asserts: [A.status(200), ...asserts],
+  pre: [
+    "function R(s) { return String(s).replace(/{{([^{}]+)}}/g, function (m, k) { return pm.variables.get(k); }); }",
+    "function send(spec, cb) { var h = []; Object.keys(spec.header || {}).forEach(function (k) { h.push({ key: k, value: R(spec.header[k]) }); }); pm.sendRequest({ url: R(spec.url), method: spec.method, header: h, body: spec.body !== undefined ? { mode: 'raw', raw: R(typeof spec.body === 'string' ? spec.body : JSON.stringify(spec.body)) } : undefined }, function (err, res) { cb({ code: err ? 0 : res.code, body: err ? String(err) : res.text() }); }); }",
+    "var out = { held: false, first: null, del: null }; var firstDone = false;",
+    `var CTL = pm.variables.get('chaos_url') + '/control/${p}';`,
+    `send(${lit(first)}, function (r) { out.first = r; firstDone = true; });`,
+    `function waitHeld(then) { var left = 150; (function poll() { pm.sendRequest({ url: CTL, method: 'GET' }, function (err, res) { var g = (!err && res.code === 200 ? (res.json().gates || []) : []).filter(function (x) { return x.name === ${lit(gate)}; })[0]; if ((g && g.waiting >= 1) || --left <= 0) { then(!!(g && g.waiting >= 1)); return; } setTimeout(poll, 100); }); })(); }`,
+    `function resetGate(then) { send({ method: 'POST', url: CTL + '/gates/set', header: { 'Content-Type': 'application/json' }, body: { gate: { name: ${lit(gate)}, method: 'tools/list', timeout: '20s' } } }, function () { waitHeld(then); }); }`,
+    `function del() { send({ method: 'DELETE', url: '{{base_url}}/api/mcp/client/${clientId}', header: { Authorization: '{{admin_auth_header}}' } }, function (r) { out.del = r; waitFirst(); }); }`,
+    "var wl = 400;",
+    `function waitFirst() { if (firstDone || --wl <= 0) { pm.collectionVariables.set(${lit(v)}, JSON.stringify(out)); return; } setTimeout(waitFirst, 100); }`,
+    `waitHeld(function (held) { if (!held) { out.held = false; waitFirst(); return; } ${skipVerify ? "resetGate(function (h) { out.held = h; del(); });" : "out.held = true; del();"} });`,
+  ],
+});
+const DIAL = (v) => `var dial = JSON.parse(pm.collectionVariables.get(${lit(v)}) || '{}');`;
+const dialChecks = (v, gate, firstTitle, firstLines) => [
+  A.custom("the dial's tools/list was held when the client was deleted, and the delete answered 200", [DIAL(v), "pm.expect(dial.held, 'dial: ' + JSON.stringify(dial)).to.equal(true);", "pm.expect((dial.del || {}).code, 'dial: ' + JSON.stringify(dial)).to.equal(200);"]),
+  A.custom(firstTitle, [DIAL(v), "var first = dial.first || {};", ...firstLines]),
+  A.custom(`gate ${gate}: the held tools/list was abandoned by its dial (none waiting, passed or timed out)`, [
+    `var g = (pm.response.json().gates || []).filter(function (x) { return x.name === ${lit(gate)}; })[0];`,
+    "pm.expect(g, 'body: ' + pm.response.text()).to.be.an('object');",
+    "pm.expect([g.waiting, g.passed, g.timed_out, g.abandoned], 'gate: ' + JSON.stringify(g)).to.eql([0, 0, 0, 1]);",
+  ]),
+];
+const clientAbsent = (id, clientId) => request(id, `2s later, the runtime holds no client ${clientId}`, "GET", `/api/mcp/clients?server=${clientId}`, {
+  pre: ["setTimeout(function () {}, 2000);"],
+  asserts: [A.status(200), A.custom("the client list holds no client", ["var clients = pm.response.json().clients;", "pm.expect(clients, 'body: ' + pm.response.text()).to.be.an('array');", "pm.expect(clients.length, 'body: ' + pm.response.text()).to.equal(0);"])],
+});
+const noStreamsLeft = (id, p) => mockGetAfter(id, p, `${p} holds no open stream: the dial's streams were closed`, [counterIs("open_streams", 0)], streamsSettle(p, 0));
+const CREATE_NOT_APPLIED = "MCP client created in database but failed to reload in-memory state";
+// The connection types a dial applies to: sticky HTTP on 2025-06-18 (which opens a listening stream), SSE and STDIO.
+const DIAL_KINDS = [
+  { k: "h", label: "sticky HTTP", cfg: (cid, n, p) => stickyClient(cid, n, p, { max_protocol_version: "2025-06-18" }), verifies: true },
+  { k: "s", label: "SSE", cfg: (cid, n, p) => sseClient(cid, n, p, { tools_to_execute: ["*"] }), verifies: true },
+  { k: "d", label: "STDIO", cfg: (cid, n, p) => stdioClient(cid, n, p, { tools_to_execute: ["*"] }), verifies: false },
+];
+
+const FAIL29 = folder("FAIL-29 A client deleted during its initial connection setup stays deleted", "Setup: for each of sticky HTTP (2025-06-18), SSE and STDIO, a fleet server fail29<k> (echo_tool, add_tool) with a gate on tools/list. The client is created; the create's verification (HTTP and SSE) is let through, and while the dial's own tools/list waits at the gate the client is deleted.", DIAL_KINDS.flatMap(({ k, label, cfg, verifies }) => {
+  const p = `fail29${k}`, cid = `fail29-${k}`, g = `g29${k}`, v = `fail29${k}_dial`;
+  return [
+    ...freshServer("FAIL-29", p, ["echo_tool", "add_tool"]),
+    gatesSet("FAIL-29", p, { name: g, method: "tools/list" }),
+    dialRace("FAIL-29", `${label}: the create's dial waits at the gate while the client is deleted`, p, g, cid,
+      { method: "POST", url: "{{base_url}}/api/mcp/client", header: { ...ADMIN_H, ...JSON_H }, body: cfg(cid, p, p) }, verifies, v,
+      dialChecks(v, g, `the create answered 500 ${displayLit(CREATE_NOT_APPLIED)} (the dial failed; nothing connected)`, [
+        "pm.expect(first.code, 'dial: ' + JSON.stringify(dial)).to.equal(500);",
+        `pm.expect(JSON.parse(first.body).error.message, 'dial: ' + JSON.stringify(dial)).to.equal(${lit(CREATE_NOT_APPLIED)});`,
+      ])),
+    clientAbsent("FAIL-29", cid),
+    noStreamsLeft("FAIL-29", p),
+    gatesClear("FAIL-29", p),
+  ];
+}));
+
+const FAIL30 = folder("FAIL-30 A client deleted while it reconnects stays deleted", "Setup: for each of sticky HTTP (2025-06-18), SSE and STDIO, a fleet server fail30<k> (echo_tool, add_tool) and a healthy client on it holding one open stream; then a gate on tools/list. The client is reconnected, and while the reconnect's tools/list waits at the gate the client is deleted.", DIAL_KINDS.flatMap(({ k, label, cfg }) => {
+  const p = `fail30${k}`, cid = `fail30-${k}`, g = `g30${k}`, v = `fail30${k}_dial`;
+  return [
+    ...freshServer("FAIL-30", p, ["echo_tool", "add_tool"]),
+    createClient("FAIL-30", cfg(cid, p, p), `setup: create the ${label} client`),
+    mockGetAfter("FAIL-30", p, `${p} holds the client's one open stream`, [counterIs("open_streams", 1)], streamsSettle(p, 1)),
+    gatesSet("FAIL-30", p, { name: g, method: "tools/list" }),
+    dialRace("FAIL-30", `${label}: the reconnect waits at the gate while the client is deleted`, p, g, cid,
+      { method: "POST", url: `{{base_url}}/api/mcp/client/${cid}/reconnect`, header: ADMIN_H }, false, v,
+      dialChecks(v, g, "the reconnect answered 500 \"Failed to reconnect MCP client: ...\"", [
+        "pm.expect(first.code, 'dial: ' + JSON.stringify(dial)).to.equal(500);",
+        "pm.expect(JSON.parse(first.body).error.message.indexOf('Failed to reconnect MCP client: '), 'dial: ' + JSON.stringify(dial)).to.equal(0);",
+      ])),
+    clientAbsent("FAIL-30", cid),
+    noStreamsLeft("FAIL-30", p),
+    gatesClear("FAIL-30", p),
+  ];
+}));
+
 const collection = {
   info: {
     _postman_id: "bifrost-mcp-harness",
@@ -15383,7 +15473,7 @@ const collection = {
     section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85]),
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37, LIB38]),
     section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49, LOG50]),
-    section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),
+    section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28, FAIL29, FAIL30]),
     section("PUD Per-user discovery", "Per-user discovery tests.", [PUD01, PUD02, PUD03, PUD04, PUD05, PUD06, PUD07, PUD08, PUD09, PUD10, PUD11, PUD12, PUD13, PUD14, PUD15, PUD16, PUD17, PUD18, PUD19, PUD20, PUD21, PUD22, PUD23, PUD24, PUD25, PUD26, PUD27, PUD28, PUD29, PUD30, PUD31, PUD32, PUD33, PUD34, PUD35, PUD36, PUD37, PUD38, PUD39, PUD40, PUD41, PUD42, PUD43, PUD44, PUD45, PUD46, PUD47, PUD48, PUD49, PUD50, PUD51, PUD52, PUD53, PUD54, PUD55, PUD56, PUD57, PUD58, PUD59, PUD60, PUD61, PUD62, PUD63, PUD64, PUD65, PUD66, PUD67, PUD68, PUD69, PUD70, PUD71, PUD72, PUD73, PUD74, PUD75, PUD76, PUD77, PUD78, PUD79, PUD80, PUD81, PUD82, PUD83, PUD84, PUD85, PUD86, PUD87, PUD88, PUD89, PUD90, PUD91, PUD92, GO37]),
     section("SYNC Tool sync", "Upstream tool changes reaching every client type: the sync interval, a tools/list_changed push and refresh-tools.", SYNC),
     section("BMC Bifrost MCP on /v1/mcp", "Bifrost's own HTTP API as MCP tools on /v1/mcp: protocol, who may call it, what is served and how it is annotated, tool calls, what a call carries, settings, and the required bifrost_url.", [BMC01, BMC02, BMC03, BMC04, BMC05, BMC06, BMC07, BMC08]),
