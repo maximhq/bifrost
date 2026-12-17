@@ -6807,3 +6807,37 @@ func TestOpenAIResponsesRequestKeepsEffortBesidePersistent(t *testing.T) {
 	assert.NotEmpty(t, gjson.GetBytes(raw, "reasoning.effort").String())
 	assert.False(t, gjson.GetBytes(raw, "reasoning.experimental").Exists())
 }
+
+func TestVertexMusePublisherModel(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	for _, tc := range []struct {
+		provider    schemas.ModelProvider
+		model, want string
+	}{
+		{schemas.Vertex, "meta/muse-ember-1.1", "muse-ember-1.1"},
+		{schemas.Vertex, "muse-ember-1.1", "muse-ember-1.1"},
+		{schemas.Vertex, "meta/llama-4", "meta/llama-4"},
+		{schemas.Vertex, "mistral-small-2503", "mistral-small-2503"},
+		{schemas.Vertex, "xai/grok-4.20-non-reasoning", "xai/grok-4.20-non-reasoning"},
+		{schemas.OpenRouter, "meta/muse-ember-1.1", "meta/muse-ember-1.1"},
+		{schemas.OpenAI, "meta/muse-ember-1.1", "meta/muse-ember-1.1"},
+	} {
+		req := &schemas.BifrostResponsesRequest{Provider: tc.provider, Model: tc.model, Input: []schemas.ResponsesMessage{}}
+		got := ToOpenAIResponsesRequest(ctx, req)
+		require.NotNil(t, got)
+		assert.Equal(t, tc.want, got.Model, "%s/%s", tc.provider, tc.model)
+		assert.Equal(t, tc.model, req.Model)
+	}
+}
+
+func BenchmarkVertexMusePublisherModel(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	for _, model := range []string{"muse-ember-1.1", "meta/muse-ember-1.1"} {
+		b.Run(model, func(b *testing.B) {
+			req := &schemas.BifrostResponsesRequest{Provider: schemas.Vertex, Model: model, Input: []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}}}}
+			for b.Loop() {
+				ToOpenAIResponsesRequest(ctx, req)
+			}
+		})
+	}
+}
