@@ -230,3 +230,27 @@ func TestGenerateContentResponseCapturesModelStatus(t *testing.T) {
 	assert.Equal(t, "deprecated soon", resp.ModelStatus.Message)
 	assert.Equal(t, "DEPRECATED", resp.ModelStatus.ModelStage)
 }
+
+func TestNativeResponseFormatFromDecodedChatParameters(t *testing.T) {
+	var params schemas.ChatParameters
+	require.NoError(t, schemas.Unmarshal([]byte(`{"response_format":{"text":{"mimeType":"text/plain"}}}`), &params))
+	result, err := ToGeminiChatCompletionRequest(nil, &schemas.BifrostChatRequest{
+		Model: "gemini-2.5-flash", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")}}}, Params: &params,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, result.GenerationConfig.ResponseFormat)
+	require.NotNil(t, result.GenerationConfig.ResponseFormat.Text)
+	assert.Equal(t, "text/plain", result.GenerationConfig.ResponseFormat.Text.MimeType)
+}
+
+func TestGenerationConfigNewFieldsSnakeCase(t *testing.T) {
+	var config GenerationConfig
+	require.NoError(t, json.Unmarshal([]byte(`{"translation_config":{"target_language_code":"fr"},"enable_enhanced_civic_answers":false,"response_format":{"text":{"mime_type":"text/plain"}}}`), &config))
+	require.NotNil(t, config.TranslationConfig)
+	assert.Equal(t, "fr", config.TranslationConfig.TargetLanguageCode)
+	require.NotNil(t, config.EnableEnhancedCivicAnswers)
+	assert.False(t, *config.EnableEnhancedCivicAnswers)
+	require.NotNil(t, config.ResponseFormat)
+	require.NotNil(t, config.ResponseFormat.Text)
+	assert.Equal(t, "text/plain", config.ResponseFormat.Text.MimeType)
+}

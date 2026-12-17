@@ -1736,7 +1736,14 @@ func convertParamsToGenerationConfig(params *schemas.ChatParameters, responseMod
 			config.ResponseMIMEType = "application/json"
 		}
 	} else if params.ResponseFormat != nil {
-		if formatMap, ok := (*params.ResponseFormat).(map[string]interface{}); ok {
+		if raw, ok := (*params.ResponseFormat).(json.RawMessage); ok {
+			if !gjson.GetBytes(raw, "type").Exists() && (gjson.GetBytes(raw, "text").Exists() || gjson.GetBytes(raw, "image").Exists() || gjson.GetBytes(raw, "audio").Exists()) {
+				var format ResponseFormatConfig
+				if sonic.Unmarshal(raw, &format) == nil {
+					config.ResponseFormat = &format
+				}
+			}
+		} else if formatMap, ok := (*params.ResponseFormat).(map[string]interface{}); ok {
 			_, hasType := formatMap["type"]
 			_, hasText := formatMap["text"]
 			_, hasImage := formatMap["image"]

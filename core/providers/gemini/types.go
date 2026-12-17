@@ -650,47 +650,6 @@ func (g *GoogleSearch) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// SearchTypes describes the different types of search that can be enabled on the
-// GoogleSearch tool.
-type SearchTypes struct {
-	// Optional. Enables web search. Only text results are returned.
-	WebSearch *WebSearch `json:"webSearch,omitempty"`
-	// Optional. Enables image search. Image bytes are returned.
-	ImageSearch *ImageSearch `json:"imageSearch,omitempty"`
-}
-
-// UnmarshalJSON handles both camelCase and snake_case
-func (s *SearchTypes) UnmarshalJSON(data []byte) error {
-	type Alias SearchTypes
-	aux := &struct {
-		*Alias
-		// snake_case alternatives
-		WebSearchSnake   *WebSearch   `json:"web_search,omitempty"`
-		ImageSearchSnake *ImageSearch `json:"image_search,omitempty"`
-	}{
-		Alias: (*Alias)(s),
-	}
-
-	if err := sonic.Unmarshal(data, aux); err != nil {
-		return err
-	}
-
-	if s.WebSearch == nil && aux.WebSearchSnake != nil {
-		s.WebSearch = aux.WebSearchSnake
-	}
-	if s.ImageSearch == nil && aux.ImageSearchSnake != nil {
-		s.ImageSearch = aux.ImageSearchSnake
-	}
-
-	return nil
-}
-
-// WebSearch enables standard web search for grounding and related configurations.
-type WebSearch struct{}
-
-// ImageSearch enables image search for grounding and related configurations.
-type ImageSearch struct{}
-
 // DynamicRetrievalConfig describes the options to customize dynamic retrieval.
 type DynamicRetrievalConfig struct {
 	// Optional. The mode of the predictor to be used in dynamic retrieval.
@@ -1343,32 +1302,45 @@ func (g *GenerationConfig) UnmarshalJSON(data []byte) error {
 	type Alias GenerationConfig
 	aux := &struct {
 		*Alias
-		AudioTimestampSnake       bool                            `json:"audio_timestamp,omitempty"`
-		CandidateCountSnake       int32                           `json:"candidate_count,omitempty"`
-		EnableAffectiveDialogSnak *bool                           `json:"enable_affective_dialog,omitempty"`
-		FrequencyPenaltySnake     *float64                        `json:"frequency_penalty,omitempty"`
-		ImageConfigSnake          *GeminiImageConfig              `json:"image_config,omitempty"`
-		MaxOutputTokensSnake      int32                           `json:"max_output_tokens,omitempty"`
-		MediaResolutionSnake      string                          `json:"media_resolution,omitempty"`
-		ModelSelectionConfigSnake *ModelSelectionConfig           `json:"model_selection_config,omitempty"`
-		PresencePenaltySnake      *float64                        `json:"presence_penalty,omitempty"`
-		ResponseJsonSchemaSnake   any                             `json:"response_json_schema,omitempty"`
-		ResponseLogprobsSnake     bool                            `json:"response_logprobs,omitempty"`
-		ResponseMIMETypeSnake     string                          `json:"response_mime_type,omitempty"`
-		ResponseModalitiesSnake   []Modality                      `json:"response_modalities,omitempty"`
-		ResponseSchemaSnake       *Schema                         `json:"response_schema,omitempty"`
-		RoutingConfigSnake        *GenerationConfigRoutingConfig  `json:"routing_config,omitempty"`
-		SpeechConfigSnake         *SpeechConfig                   `json:"speech_config,omitempty"`
-		StopSequencesSnake        []string                        `json:"stop_sequences,omitempty"`
-		ThinkingConfigSnake       *GenerationConfigThinkingConfig `json:"thinking_config,omitempty"`
-		TopKSnake                 *int                            `json:"top_k,omitempty"`
-		TopPSnake                 *float64                        `json:"top_p,omitempty"`
+		AudioTimestampSnake             bool                            `json:"audio_timestamp,omitempty"`
+		CandidateCountSnake             int32                           `json:"candidate_count,omitempty"`
+		EnableEnhancedCivicAnswersSnake *bool                           `json:"enable_enhanced_civic_answers,omitempty"`
+		ResponseFormatSnake             *ResponseFormatConfig           `json:"response_format,omitempty"`
+		TranslationConfigSnake          *TranslationConfig              `json:"translation_config,omitempty"`
+		EnableAffectiveDialogSnak       *bool                           `json:"enable_affective_dialog,omitempty"`
+		FrequencyPenaltySnake           *float64                        `json:"frequency_penalty,omitempty"`
+		ImageConfigSnake                *GeminiImageConfig              `json:"image_config,omitempty"`
+		MaxOutputTokensSnake            int32                           `json:"max_output_tokens,omitempty"`
+		MediaResolutionSnake            string                          `json:"media_resolution,omitempty"`
+		ModelSelectionConfigSnake       *ModelSelectionConfig           `json:"model_selection_config,omitempty"`
+		PresencePenaltySnake            *float64                        `json:"presence_penalty,omitempty"`
+		ResponseJsonSchemaSnake         any                             `json:"response_json_schema,omitempty"`
+		ResponseLogprobsSnake           bool                            `json:"response_logprobs,omitempty"`
+		ResponseMIMETypeSnake           string                          `json:"response_mime_type,omitempty"`
+		ResponseModalitiesSnake         []Modality                      `json:"response_modalities,omitempty"`
+		ResponseSchemaSnake             *Schema                         `json:"response_schema,omitempty"`
+		RoutingConfigSnake              *GenerationConfigRoutingConfig  `json:"routing_config,omitempty"`
+		SpeechConfigSnake               *SpeechConfig                   `json:"speech_config,omitempty"`
+		StopSequencesSnake              []string                        `json:"stop_sequences,omitempty"`
+		ThinkingConfigSnake             *GenerationConfigThinkingConfig `json:"thinking_config,omitempty"`
+		TopKSnake                       *int                            `json:"top_k,omitempty"`
+		TopPSnake                       *float64                        `json:"top_p,omitempty"`
 	}{
 		Alias: (*Alias)(g),
 	}
 
 	if err := sonic.Unmarshal(data, aux); err != nil {
 		return err
+	}
+
+	if !hasJSONKey(data, "enableEnhancedCivicAnswers") && aux.EnableEnhancedCivicAnswersSnake != nil {
+		g.EnableEnhancedCivicAnswers = aux.EnableEnhancedCivicAnswersSnake
+	}
+	if !hasJSONKey(data, "responseFormat") && aux.ResponseFormatSnake != nil {
+		g.ResponseFormat = aux.ResponseFormatSnake
+	}
+	if !hasJSONKey(data, "translationConfig") && aux.TranslationConfigSnake != nil {
+		g.TranslationConfig = aux.TranslationConfigSnake
 	}
 
 	// Use snake_case only where the camelCase KEY was absent - see hasJSONKey. Testing the decoded
