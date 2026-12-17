@@ -1,4 +1,7 @@
 - feat: pricing overrides support prefix, suffix, and contains wildcard matching while rejecting interior wildcards (#6112) (thanks [@qixiangyang](https://github.com/qixiangyang)!)
+- fix: model catalog - keep configured vLLM names routable during partial model discovery
+- fix: model catalog - match vLLM names and aliases to the key that contributed each model
+- feat: configstore - nullable `coreweave_forge_project` column on `config_keys` (`add_coreweave_forge_key_config_column`) for optional per-key CoreWeave Forge billing project
 - fix: configstore - the A2A push ingress lookup, the protocol and management push config lists and the new `GetAgentPushConfigMetadata` read metadata columns only; only delivery loads callback secrets
 - fix: configstore - A2A push callback secrets are stored and read as the caller's exact bytes and never resolved as env or vault references: encrypted with one key snapshot when a key is set, literal without one, refused without a key when vault writes are configured, and never written to a vault. Rows an earlier release wrote with an `env.` or `vault.` value, and rows the current key cannot decrypt, are suspended with distinct diagnostics
 - feat: encrypt - `EncryptStrict` seals several values under one key snapshot and fails, returning nothing, when no key is configured or encryption fails, instead of passing plaintext through

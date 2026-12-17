@@ -53,8 +53,10 @@ func collectPrometheusKeyValues(ctx *fasthttp.RequestCtx) map[string]string {
 		// x-bf-dim-* (canonical custom-dimension prefix)
 		if labelName, ok := strings.CutPrefix(keyStr, "x-bf-dim-"); ok && labelName != "" {
 			if labelName != "path" && labelName != "method" { // it was prepoulated in the context
-				labelValues[labelName] = string(value)
-				ctx.SetUserValue(keyStr, string(value))
+				// Label values must be valid UTF-8; a header can carry any bytes.
+				v := strings.ToValidUTF8(string(value), "\ufffd")
+				labelValues[labelName] = v
+				ctx.SetUserValue(keyStr, v)
 			}
 		}
 		return true
@@ -82,4 +84,15 @@ func safeObserve(histogram *prometheus.HistogramVec, value float64, labels ...st
 			metric.Observe(value)
 		}
 	}
+}
+
+// withoutLabels returns names without the ones in drop, in a slice of its own.
+func withoutLabels(names, drop []string) []string {
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		if !slices.Contains(drop, name) {
+			out = append(out, name)
+		}
+	}
+	return out
 }

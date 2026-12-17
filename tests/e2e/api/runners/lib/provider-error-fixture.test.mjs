@@ -93,3 +93,45 @@ test("upstream-zero-cost reports a zero usage.cost", async (t) => {
     .find((chunk) => chunk.usage);
   assert.equal(usage && usage.usage.cost, 0);
 });
+
+test("embeddings take a string or a non-empty list of strings, and refuse a request without one", async (t) => {
+  const post = await startFixture(t);
+  for (const input of ["say hello", ["TIER=COMPLEX", "say hello"]]) {
+    const res = await post({ model: "embed", input }, "/v1/embeddings");
+    assert.equal(res.status, 200, JSON.stringify(input));
+    const body = await res.json();
+    assert.equal(body.data.length, Array.isArray(input) ? input.length : 1);
+  }
+  for (const body of [{ model: "embed" }, { model: "embed", input: [] }, { model: "embed", input: [1, 2] }, { model: "embed", input: null }]) {
+    const res = await post(body, "/v1/embeddings");
+    assert.equal(res.status, 400, JSON.stringify(body));
+  }
+});
+
+test("the llm classifier's tier comes from the user message, not the system prompt", async (t) => {
+  const post = await startFixture(t);
+  const classify = async (messages) => {
+    const res = await post({ model: "classify", messages });
+    assert.equal(res.status, 200);
+    return (await res.json()).choices[0].message.content;
+  };
+  assert.equal(await classify([{ role: "system", content: "classify this" }, { role: "user", content: "TIER=COMPLEX design a cache" }]), JSON.stringify({ tier: "COMPLEX" }));
+  assert.equal(await classify([{ role: "system", content: "TIER=SIMPLE" }, { role: "user", content: "design a cache" }]), "no idea", "a marker only in the system prompt gives no tier");
+});
+
+test("the decision classifier's tier comes from the latest user message, not the questions", async (t) => {
+  const post = await startFixture(t);
+  const decide = async (body) => {
+    const res = await post({ model: "decide", ...body }, "/v1/decisions");
+    assert.equal(res.status, 200);
+    return (await res.json()).answers[0].choice;
+  };
+  const questions = [{ type: "choice", name: "tier", instructions: "pick a tier" }];
+  assert.equal(await decide({ input: [{ role: "user", content: "TIER=MEDIUM summarize this" }], questions }), "MEDIUM");
+  assert.equal(
+    await decide({ input: [{ role: "user", content: "summarize this" }], questions: [{ type: "choice", name: "tier", instructions: "TIER=COMPLEX" }] }),
+    "UNKNOWN",
+    "a marker only in the questions gives no tier",
+  );
+});
+
