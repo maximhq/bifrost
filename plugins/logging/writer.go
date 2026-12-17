@@ -142,6 +142,7 @@ type writeQueueEntry struct {
 	stripped          string      // names of the fields cleared at admission because they could not be sized; counted once it is queued
 	strippedCounted   bool        // the row is already counted as unsizable (countStripped)
 	capacityStripped  bool        // a parked row already stripped and counted for capacity (stripForCapacity)
+	oversizeStripped  string      // the content reserveOrStrip cleared from a row larger than the byte limit
 	allowance         int         // bytes reserved for a parked row's verdict growth beyond its charge (verdictGrowthAllowance)
 	settled           atomic.Bool // set once the entry ended (written, dropped, swept); its charge is released then
 }
@@ -1140,8 +1141,10 @@ func (p *LoggerPlugin) holdForDeferredGuardrail(deferred *schemas.DeferredGuardr
 		entry := row.log
 		entry.GuardrailDebugParsed = metadata
 		entry.PluginLogs = appendPluginLogs(entry.PluginLogs, pluginLogs)
-		// Same rule as attachLogRedactionData: hidden content carries no mappings.
-		if !entry.ContentHidden && redaction.HasReplacements() {
+		// Same rule as attachLogRedactionData: hidden content carries no
+		// mappings, and neither does a row stripped of its content for
+		// capacity, whose mappings would hold the original values alone.
+		if !entry.ContentHidden && !row.capacityStripped && redaction.HasReplacements() {
 			entry.RedactionData = &redaction
 		}
 		p.writeHeldRow(row)

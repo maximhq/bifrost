@@ -110,7 +110,7 @@ func (p *LoggerPlugin) admit(entry *writeQueueEntry, mode admitMode) admitOutcom
 		if !chargeOwnedRow(entry) {
 			return admitUnsizable
 		}
-		if outcome := p.reserve(int64(entry.charge)); outcome != admitQueued {
+		if outcome := p.reserveOrStrip(entry, 0); outcome != admitQueued {
 			return outcome
 		}
 	}
@@ -120,8 +120,133 @@ func (p *LoggerPlugin) admit(entry *writeQueueEntry, mode admitMode) admitOutcom
 	}
 	if outcome == admitQueued && mode == admitNew {
 		p.admitStripped(entry)
+		p.countOversizeStrip(entry)
 	}
 	return outcome
+}
+
+// reserveOrStrip reserves entry's charge plus extra. An LLM row, log update
+// or MCP row charged more than the whole byte limit is stripped of its
+// content and reserved again, so it is stored as its scalar row (identity,
+// usage, cost, status) instead of being refused: an LLM row or log update
+// loses the columns a capacity strip clears (clearLogContent), an MCP row its
+// arguments, result and error details with their redaction data, so content
+// and redaction data go together. A relay row, relay update or agent row
+// loses its bodies (reserveWithoutBodies). Only a row that is still larger
+// than the limit is admitOversize. countOversizeStrip counts it once admitted.
+func (p *LoggerPlugin) reserveOrStrip(entry *writeQueueEntry, extra int) admitOutcome {
+	outcome := p.reserve(int64(entry.charge + extra))
+	if outcome == admitOversize && (entry.endpointLog != nil || entry.endpointLogUpdate != nil || entry.agentLog != nil) {
+		return p.reserveWithoutBodies(entry, extra)
+	}
+	row, _, redaction := redactionScope(entry)
+	if outcome != admitOversize || !row.IsValid() {
+		return outcome
+	}
+	var names []string
+	if entry.mcpLog != nil {
+		var cleared string
+		clearFields(row, redactedMCPIndexes, &cleared)
+		clearFields(row, redaction, &cleared)
+		names = append(names, cleared)
+	} else {
+		// A pending guardrail result is a handle the row still waits on, not
+		// content: it stays.
+		log := row.Addr().Interface().(*logstore.Log)
+		deferred := log.DeferredGuardrail
+		clearLogContent(row, &names)
+		log.DeferredGuardrail = deferred
+	}
+	entry.oversizeStripped = strings.Join(names, ", ")
+	if entry.oversizeStripped == "" {
+		entry.oversizeStripped = "its verdict text"
+	}
+	entry.charge, _ = chargeWriteQueueEntry(entry)
+	return p.reserve(int64(entry.charge + extra))
+}
+
+// reserveWithoutBodies strips a relay row, relay update or agent row charged
+// more than the whole byte limit of its request and response bodies (an agent
+// row also of its event body and raw transport bodies) and reserves it again;
+// if it is still too large, its error details go too. These rows carry no
+// redaction data. Only a row still larger than the limit after both steps is
+// admitOversize.
+func (p *LoggerPlugin) reserveWithoutBodies(entry *writeQueueEntry, extra int) admitOutcome {
+	var names []string
+	for _, withErrors := range []bool{false, true} {
+		names = append(names, stripRowBodies(entry, withErrors)...)
+		entry.oversizeStripped = strings.Join(names, ", ")
+		entry.charge, _ = chargeWriteQueueEntry(entry)
+		if outcome := p.reserve(int64(entry.charge + extra)); outcome != admitOversize || withErrors {
+			return outcome
+		}
+	}
+	return admitOversize
+}
+
+// stripRowBodies clears the bodies of a relay row, relay update or agent row,
+// or with withErrors their error details, and returns the names of what it
+// cleared. A relay update's body entries are set to nil (its error details
+// to an empty string), so the stored row loses them too.
+func stripRowBodies(entry *writeQueueEntry, withErrors bool) []string {
+	var names []string
+	drop := func(name string, field **string) {
+		if *field != nil {
+			*field, names = nil, append(names, name)
+		}
+	}
+	switch {
+	case entry.endpointLog != nil && !withErrors:
+		drop("RequestBody", &entry.endpointLog.RequestBody)
+		drop("ResponseBody", &entry.endpointLog.ResponseBody)
+	case entry.endpointLog != nil:
+		l := entry.endpointLog
+		if l.ErrorDetails != "" || l.ErrorDetailsParsed != nil || l.RetainedErrorDetails != nil {
+			l.ErrorDetails, l.ErrorDetailsParsed, l.RetainedErrorDetails = "", nil, nil
+			names = append(names, "ErrorDetails")
+		}
+	case entry.agentLog != nil && !withErrors:
+		l := entry.agentLog
+		drop("RequestBody", &l.RequestBody)
+		drop("ResponseBody", &l.ResponseBody)
+		drop("EventBody", &l.EventBody)
+		drop("RawRequest", &l.RawRequest)
+		drop("RawResponse", &l.RawResponse)
+	case entry.agentLog != nil:
+		if entry.agentLog.ErrorDetails != "" {
+			entry.agentLog.ErrorDetails, names = "", append(names, "ErrorDetails")
+		}
+	case entry.endpointLogUpdate != nil:
+		keys := []string{"request_body", "response_body"}
+		if withErrors {
+			keys = []string{"error_details", logstore.RelayRetainedErrorDetailsUpdate}
+		}
+		for _, key := range keys {
+			if _, ok := entry.endpointLogUpdate.updates[key]; ok {
+				var cleared any // a body or retained error left out of the row
+				if key == "error_details" {
+					cleared = "" // the column the row stores errors in
+				}
+				entry.endpointLogUpdate.updates[key] = cleared
+				names = append(names, key)
+			}
+		}
+	}
+	return names
+}
+
+// countOversizeStrip counts an admitted row reserveOrStrip stripped once in
+// stripped_for_capacity, with a warning at most every refusalWarnInterval.
+func (p *LoggerPlugin) countOversizeStrip(entry *writeQueueEntry) {
+	if entry.oversizeStripped == "" || entry.capacityStripped {
+		return
+	}
+	entry.capacityStripped = true
+	p.admissionStats.strippedForCapacity.Add(1)
+	if p.claimCapacityStripWarn() {
+		kind, id := entryKindAndID(entry)
+		p.logger.Warn("%s %s is larger than the log writer byte limit (%d); it is stored without %s; further rows are counted in stripped_for_capacity", kind, id, p.writerConfig.WriteQueueMaxBytes, entry.oversizeStripped)
+	}
 }
 
 // publish sends entry to the write queue unless Cleanup sealed it. Only the
@@ -487,16 +612,21 @@ func (p *LoggerPlugin) admitStripped(entry *writeQueueEntry) {
 	if now-last < int64(refusalWarnInterval) || !s.lastStripWarn.CompareAndSwap(last, now) {
 		return
 	}
-	kind, id := "log", ""
-	switch {
-	case entry.log != nil:
-		id = entry.log.ID
-	case entry.logUpdate != nil:
-		kind, id = "log update", entry.logUpdate.ID
-	case entry.mcpLog != nil:
-		kind, id = "MCP tool log", entry.mcpLog.ID
-	}
+	kind, id := entryKindAndID(entry)
 	p.logger.Warn("%s %s holds a value that cannot be sized or stored; it is stored without %s; further stripped rows are counted in refused_unsizable", kind, id, fields)
+}
+
+// entryKindAndID names entry's row kind and ID for a warning.
+func entryKindAndID(entry *writeQueueEntry) (kind, id string) {
+	switch {
+	case entry.logUpdate != nil:
+		return "log update", entry.logUpdate.ID
+	case entry.mcpLog != nil:
+		return "MCP tool log", entry.mcpLog.ID
+	case entry.log != nil:
+		return "log", entry.log.ID
+	}
+	return "log", ""
 }
 
 // send pushes entry to the write queue without blocking. A send on a channel
@@ -719,10 +849,11 @@ func (p *LoggerPlugin) parkRow(entry *logstore.Log, callback func(entry *logstor
 	if !chargeOwnedRow(row) {
 		return row, admitUnsizable
 	}
-	outcome := p.reserve(int64(row.charge + verdictGrowthAllowance))
+	outcome := p.reserveOrStrip(row, verdictGrowthAllowance)
 	if outcome == admitQueued {
 		row.allowance = verdictGrowthAllowance
 		p.admitStripped(row)
+		p.countOversizeStrip(row)
 	}
 	return row, outcome
 }

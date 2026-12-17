@@ -13,6 +13,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
+	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -532,4 +533,99 @@ func TestOrdinaryRowsBelowTheDefaultLimitAreAllStored(t *testing.T) {
 		assert.True(t, *row.OutputMessageParsed.Content.ContentStr == contentRoundTripText(id+"-out", 8<<10), "%s output differs", id)
 	}
 	assert.Zero(t, plugin.droppedRequests.Load())
+}
+
+// TestRowLargerThanTheLimitIsStoredWithoutItsContent: through the real hooks
+// and Cleanup with a 1 MiB limit, a chat row charged more than the whole limit
+// is stored as its scalar row (identity, usage, cost, status) without its
+// content or any unredacted text, counted once in stripped_for_capacity and
+// not dropped, and the charge returns to zero.
+func TestRowLargerThanTheLimitIsStoredWithoutItsContent(t *testing.T) {
+	store := newTestStore(t)
+	t.Cleanup(func() { _ = store.Close(context.Background()) })
+	plugin, err := Init(context.Background(), &Config{Writer: &logstore.WriterConfig{WriteQueueMaxBytes: 1 << 20}}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	require.NoError(t, err)
+	plugin.pricingManager = newTestPricingManager(t)
+	const secret = "alex@example.com"
+	input := secret + " " + contentRoundTripText("input", 2<<20)
+	logChatRoundTrip(t, plugin, "req-oversize-row", input, "tool by "+secret, "output to "+secret)
+	require.NoError(t, plugin.Cleanup())
+
+	row, err := store.FindByID(context.Background(), "req-oversize-row")
+	require.NoError(t, err)
+	assert.Equal(t, "success", row.Status)
+	assert.Equal(t, "openai", row.Provider)
+	assert.Equal(t, "gpt-4o", row.Model)
+	require.NotNil(t, row.TokenUsageParsed)
+	assert.Equal(t, 10, row.TokenUsageParsed.PromptTokens)
+	require.NotNil(t, row.Cost)
+	assert.Greater(t, *row.Cost, 0.0)
+	assert.Empty(t, row.InputHistoryParsed)
+	assert.Nil(t, row.OutputMessageParsed)
+	stored, err := json.Marshal(row)
+	require.NoError(t, err)
+	for name, value := range map[string]string{"row": string(stored), "InputHistory": row.InputHistory, "OutputMessage": row.OutputMessage, "Params": row.Params, "ContentSummary": row.ContentSummary, "RawRequest": row.RawRequest} {
+		assert.NotContains(t, value, secret, "the stored %s holds content of a row larger than the limit", name)
+	}
+	c := plugin.writerCounters()
+	assert.Equal(t, int64(1), c.StrippedForCapacity)
+	assert.Zero(t, c.RefusedOversize)
+	assert.Zero(t, plugin.droppedRequests.Load())
+	assert.Zero(t, c.ChargedBytes)
+}
+
+// TestRelayAndAgentCallsLargerThanTheLimitAreStoredWithoutBodies: through the
+// real hooks and Cleanup with a 1 MiB limit, a relay call and an agent call
+// whose bodies are padded past the whole limit are stored with their
+// identity, cost and status and without their bodies, counted in
+// stripped_for_capacity and not dropped, and the charge returns to zero.
+func TestRelayAndAgentCallsLargerThanTheLimitAreStoredWithoutBodies(t *testing.T) {
+	store := newTestStore(t)
+	t.Cleanup(func() { _ = store.Close(context.Background()) })
+	plugin, err := Init(context.Background(), &Config{Writer: &logstore.WriterConfig{WriteQueueMaxBytes: 1 << 20}}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	require.NoError(t, err)
+	padded := `{"query":"x"` + strings.Repeat(" ", 2<<20) + `}`
+
+	relayCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	relayCtx.SetValue(schemas.BifrostContextKeyRequestID, "req-oversize-relay")
+	_, _, err = plugin.PreRelayHook(relayCtx, &schemas.BifrostRelayRequest{RelayName: "tavily", Method: "POST", Path: "/search", RoutePath: "/search", Billable: true, Body: []byte(padded)})
+	require.NoError(t, err)
+	_, _, err = plugin.PostRelayHook(relayCtx, &schemas.BifrostRelayResponse{RelayName: "tavily", StatusCode: 200, Body: []byte(padded),
+		Usage: &schemas.RelayUsage{Cost: 0.033}}, nil)
+	require.NoError(t, err)
+
+	agentCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	agentCtx.SetValue(schemas.BifrostContextKeyRequestID, "req-oversize-agent")
+	_, _, err = plugin.PreA2AHook(agentCtx, &schemas.BifrostA2ARequest{RequestType: schemas.A2ARequestTypeSendMessage, AgentName: "fixture", RequestBody: &padded})
+	require.NoError(t, err)
+	_, _, err = plugin.PostA2AHook(agentCtx, &schemas.BifrostA2AResponse{ResponseBody: &padded, ExtraFields: schemas.BifrostA2AResponseExtraFields{A2ARequestType: schemas.A2ARequestTypeSendMessage, AgentName: "fixture"}}, nil)
+	require.NoError(t, err)
+	require.NoError(t, plugin.Cleanup())
+
+	relays, err := store.SearchRelayLogs(context.Background(), logstore.RelayLogFilters{}, logstore.PaginationOptions{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, relays.Logs, 1, "the relay call must be stored")
+	relay := relays.Logs[0]
+	assert.Equal(t, "req-oversize-relay", relay.RequestID)
+	assert.Equal(t, logstore.RelayLogStatusSuccess, relay.Status)
+	require.NotNil(t, relay.Cost)
+	assert.InDelta(t, 0.033, *relay.Cost, 1e-12)
+	assert.Nil(t, relay.RequestBody)
+	assert.Nil(t, relay.ResponseBody)
+
+	agents, err := store.ListAgentLogHistory(context.Background(), logstore.AgentLogHistoryFilter{}, logstore.PaginationOptions{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, agents.Logs, 1, "the agent call must be stored")
+	agent, err := store.FindAgentLog(context.Background(), agents.Logs[0].ID)
+	require.NoError(t, err)
+	assert.Equal(t, "req-oversize-agent", agent.RequestID)
+	assert.Equal(t, "success", agent.Status)
+	assert.Nil(t, agent.RequestBody)
+	assert.Nil(t, agent.ResponseBody)
+
+	c := plugin.writerCounters()
+	assert.GreaterOrEqual(t, c.StrippedForCapacity, int64(2))
+	assert.Zero(t, c.RefusedOversize)
+	assert.Zero(t, plugin.droppedRequests.Load())
+	assert.Zero(t, c.ChargedBytes)
 }
