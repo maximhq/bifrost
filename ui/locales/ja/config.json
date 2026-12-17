@@ -913,6 +913,23 @@
 		"itemCount_other": "{{count}} 件"
 	},
 	"promptRepo": {
+		"reasoning": {
+			"title": "推論",
+			"encrypted": "プロバイダーは暗号化された推論のみを返したため、表示できるテキストはありません。",
+			"effort": "推論の強度",
+			"summary": "要約",
+			"default": "デフォルト",
+			"none": "なし",
+			"minimal": "最小",
+			"low": "低",
+			"medium": "中",
+			"high": "高",
+			"xhigh": "非常に高い",
+			"max": "最大",
+			"auto": "自動",
+			"concise": "簡潔",
+			"detailed": "詳細"
+		},
 		"tokenCount": {
 			"estimate": "≈ {{value}} 入力トークン",
 			"estimate_other": "≈ {{value}} 入力トークン",

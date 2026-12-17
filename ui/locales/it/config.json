@@ -914,6 +914,23 @@
 		"itemCount_other": "{{count}} elementi"
 	},
 	"promptRepo": {
+		"reasoning": {
+			"title": "Ragionamento",
+			"encrypted": "Il provider ha restituito un ragionamento crittografato senza testo leggibile.",
+			"effort": "Sforzo",
+			"summary": "Riepilogo",
+			"default": "Predefinito",
+			"none": "Nessuno",
+			"minimal": "Minimo",
+			"low": "Basso",
+			"medium": "Medio",
+			"high": "Alto",
+			"xhigh": "Molto alto",
+			"max": "Massimo",
+			"auto": "Automatico",
+			"concise": "Conciso",
+			"detailed": "Dettagliato"
+		},
 		"tokenCount": {
 			"estimate": "≈ {{value}} token di input",
 			"estimate_other": "≈ {{value}} token di input",

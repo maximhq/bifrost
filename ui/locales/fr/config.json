@@ -914,6 +914,23 @@
 		"itemCount_other": "{{count}} éléments"
 	},
 	"promptRepo": {
+		"reasoning": {
+			"title": "Raisonnement",
+			"encrypted": "Le fournisseur a renvoyé un raisonnement chiffré sans texte lisible.",
+			"effort": "Effort",
+			"summary": "Résumé",
+			"default": "Par défaut",
+			"none": "Aucun",
+			"minimal": "Minimal",
+			"low": "Faible",
+			"medium": "Moyen",
+			"high": "Élevé",
+			"xhigh": "Très élevé",
+			"max": "Maximal",
+			"auto": "Automatique",
+			"concise": "Concis",
+			"detailed": "Détaillé"
+		},
 		"tokenCount": {
 			"estimate": "≈ {{value}} jeton d’entrée",
 			"estimate_other": "≈ {{value}} jetons d’entrée",

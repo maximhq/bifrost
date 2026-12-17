@@ -913,6 +913,23 @@
 		"itemCount_other": "{{count}} 项"
 	},
 	"promptRepo": {
+		"reasoning": {
+			"title": "推理",
+			"encrypted": "提供商返回了加密的推理内容，没有可读文本。",
+			"effort": "推理强度",
+			"summary": "摘要",
+			"default": "默认",
+			"none": "无",
+			"minimal": "最低",
+			"low": "低",
+			"medium": "中",
+			"high": "高",
+			"xhigh": "极高",
+			"max": "最高",
+			"auto": "自动",
+			"concise": "简洁",
+			"detailed": "详细"
+		},
 		"tokenCount": {
 			"estimate": "≈ {{value}} 个输入令牌",
 			"estimate_other": "≈ {{value}} 个输入令牌",

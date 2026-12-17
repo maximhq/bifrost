@@ -1,10 +1,12 @@
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { getLocale } from "@/lib/i18n";
-import { Message, MessageRole, SerializedMessage } from "@/lib/message";
+import { Message, MessageRole, type ResponsesOutputItem, SerializedMessage } from "@/lib/message";
 import { InfoIcon, PencilIcon, XIcon } from "lucide-react";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import { useTranslation } from "react-i18next";
+import { getReasoningParts } from "../../utils/reasoning";
+import { ReasoningView } from "./reasoningView";
 import IncompleteNotice from "./incompleteNotice";
 import MessageRoleSwitcher from "./messageRoleSwitcher";
 import { usePromptContext } from "../../context";
@@ -35,12 +37,14 @@ export function AssistantMessageView({
 	message,
 	disabled,
 	isStreaming,
+	streamingItems,
 	onChange,
 	onRemove,
 }: {
 	message: Message;
 	disabled?: boolean;
 	isStreaming?: boolean;
+	streamingItems?: ResponsesOutputItem[] | null;
 	onChange: (serialized: SerializedMessage) => void;
 	onRemove?: () => void;
 }) {
@@ -50,6 +54,8 @@ export function AssistantMessageView({
 	const content = message.content;
 	const isEmpty = !content;
 	const usage = message.usage;
+	const items = streamingItems ?? message.responses?.items;
+	const reasoning = useMemo(() => getReasoningParts(items), [items]);
 	const jsonBufferRef = useRef<string | null>(null);
 	const { modelParams } = usePromptContext();
 	const format = outputType(modelParams);
@@ -145,6 +151,7 @@ export function AssistantMessageView({
 				</div>
 			</div>
 
+			<ReasoningView {...reasoning} isStreaming={isStreaming} />
 			<div>
 				{isStreaming && isEmpty ? (
 					<div className="flex items-center gap-1 py-1">
@@ -175,7 +182,9 @@ export function AssistantMessageView({
 						}}
 					/>
 				) : isEmpty ? (
-					!message.incompleteReason && (
+					!message.incompleteReason &&
+					!reasoning.text &&
+					!reasoning.encryptedOnly && (
 						<div className="text-muted-foreground min-h-[20px] text-sm italic">{t("promptRepo.enterAssistantMessage")}</div>
 					)
 				) : formattedJson !== undefined ? (

@@ -914,6 +914,23 @@
 		"itemCount_other": "{{count}} elementos"
 	},
 	"promptRepo": {
+		"reasoning": {
+			"title": "Razonamiento",
+			"encrypted": "El proveedor devolvió un razonamiento cifrado sin texto legible.",
+			"effort": "Esfuerzo",
+			"summary": "Resumen",
+			"default": "Predeterminado",
+			"none": "Ninguno",
+			"minimal": "Mínimo",
+			"low": "Bajo",
+			"medium": "Medio",
+			"high": "Alto",
+			"xhigh": "Muy alto",
+			"max": "Máximo",
+			"auto": "Automático",
+			"concise": "Conciso",
+			"detailed": "Detallado"
+		},
 		"tokenCount": {
 			"estimate": "≈ {{value}} token de entrada",
 			"estimate_other": "≈ {{value}} tokens de entrada",

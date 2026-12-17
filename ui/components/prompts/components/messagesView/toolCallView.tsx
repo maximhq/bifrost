@@ -8,6 +8,8 @@ import { Check, ExternalLink, Loader2, PencilLine, Play, RefreshCw, Send, Shield
 import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { MCPAuthRequiredError } from "../../utils/executor";
+import { getReasoningParts } from "../../utils/reasoning";
+import { ReasoningView } from "./reasoningView";
 import IncompleteNotice from "./incompleteNotice";
 import MessageRoleSwitcher from "./messageRoleSwitcher";
 
@@ -276,6 +278,7 @@ export default function ToolCallMessageView({
 				</div>
 			</div>
 
+			<ReasoningView {...getReasoningParts(message.responses?.items)} />
 			<IncompleteNotice reason={message.incompleteReason} />
 			<div className="space-y-2.5">
 				{toolCalls.map((tc, i) => {

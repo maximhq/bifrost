@@ -914,6 +914,23 @@
 		"itemCount_other": "{{count}} Elemente"
 	},
 	"promptRepo": {
+		"reasoning": {
+			"title": "Denken",
+			"encrypted": "Der Anbieter hat verschlüsselte Denkschritte ohne lesbaren Text zurückgegeben.",
+			"effort": "Aufwand",
+			"summary": "Zusammenfassung",
+			"default": "Standard",
+			"none": "Keiner",
+			"minimal": "Minimal",
+			"low": "Gering",
+			"medium": "Mittel",
+			"high": "Hoch",
+			"xhigh": "Sehr hoch",
+			"max": "Maximal",
+			"auto": "Automatisch",
+			"concise": "Kurz",
+			"detailed": "Ausführlich"
+		},
 		"tokenCount": {
 			"estimate": "≈ {{value}} Eingabetoken",
 			"estimate_other": "≈ {{value}} Eingabetokens",
