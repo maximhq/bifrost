@@ -3,6 +3,7 @@ package bifrost
 import (
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/maximhq/bifrost/core/schemas"
 )
@@ -66,7 +67,7 @@ func finishAgentCall[T any](ctx *schemas.BifrostContext, requestType schemas.Req
 type requestTimeoutArmedKey struct{}
 
 // requestTimeoutArm is one timer shared by every armRequestTimeout call on a
-// ctx; the last stop stops it. requestTimeoutArmMu guards refs and the
+// ctx; the last stop stops it. The lock armLockFor(owner) guards refs and the
 // get-or-create, so concurrent first arms cannot each start a timer. owner is
 // the ctx the arm was stored on. A derived child sees it through Value but
 // never joins it, see armRequestTimeout.
@@ -76,7 +77,16 @@ type requestTimeoutArm struct {
 	timer *time.Timer
 }
 
-var requestTimeoutArmMu sync.Mutex
+// requestTimeoutArmLocks shards the arm lock by ctx. The lock cannot live on
+// the arm alone: the first arm on a ctx must be created atomically, and
+// BifrostContext has no get-or-store for it. Sharding keeps arms on different
+// contexts from contending, while two arms on one ctx still share a lock.
+var requestTimeoutArmLocks [64]sync.Mutex
+
+func armLockFor(ctx *schemas.BifrostContext) *sync.Mutex {
+	h := uint64(uintptr(unsafe.Pointer(ctx))) * 0x9E3779B97F4A7C15
+	return &requestTimeoutArmLocks[h>>58]
+}
 
 // armRequestTimeout arms a timer for the total request/stream deadline
 // declared via the x-bf-request-timeout header (schemas.BifrostContextKeyRequestTimeout),
@@ -119,17 +129,18 @@ func armRequestTimeout(ctx *schemas.BifrostContext) (stop func(), armed bool) {
 	if d <= 0 {
 		return func() {}, false
 	}
-	requestTimeoutArmMu.Lock()
+	mu := armLockFor(ctx)
+	mu.Lock()
 	arm, _ := ctx.Value(requestTimeoutArmedKey{}).(*requestTimeoutArm)
 	if arm == nil || arm.owner != ctx {
 		fresh := &requestTimeoutArm{owner: ctx}
-		// The callback takes requestTimeoutArmMu and acts only while the arm has
+		// The callback takes the arm's lock and acts only while the arm has
 		// live refs. Timer.Stop cannot stop a callback that has already begun,
 		// so without this a deadline expiring as the last stop runs would
 		// cancel the caller's ctx after its request finished.
 		fresh.timer = time.AfterFunc(d, func() {
-			requestTimeoutArmMu.Lock()
-			defer requestTimeoutArmMu.Unlock()
+			mu.Lock()
+			defer mu.Unlock()
 			if fresh.refs == 0 {
 				return
 			}
@@ -140,10 +151,10 @@ func armRequestTimeout(ctx *schemas.BifrostContext) (stop func(), armed bool) {
 		ctx.SetValue(requestTimeoutArmedKey{}, arm)
 	}
 	arm.refs++
-	requestTimeoutArmMu.Unlock()
+	mu.Unlock()
 	return func() {
-		requestTimeoutArmMu.Lock()
-		defer requestTimeoutArmMu.Unlock()
+		mu.Lock()
+		defer mu.Unlock()
 		arm.refs--
 		if arm.refs == 0 {
 			arm.timer.Stop()

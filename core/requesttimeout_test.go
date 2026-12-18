@@ -741,6 +741,21 @@ func BenchmarkRequestTimeoutSet(b *testing.B) {
 	}
 }
 
+// BenchmarkRequestTimeoutArmParallel arms and stops on a separate context per
+// goroutine, as concurrent requests do. Run with -cpu 1,8: arms on different
+// contexts take different lock shards, so ns/op should drop as cores are added.
+func BenchmarkRequestTimeoutArmParallel(b *testing.B) {
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyRequestTimeout, time.Minute)
+		for pb.Next() {
+			stop, _ := armRequestTimeout(ctx)
+			stop()
+		}
+	})
+}
+
 // atomicBool is a minimal race-safe bool for the drain-ordering assertion
 // above (the proxy goroutine and the test goroutine both touch it).
 type atomicBool struct {
