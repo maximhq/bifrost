@@ -116,6 +116,69 @@ func TestImageEditMultipartForwardsModerationAndComplexity(t *testing.T) {
 	assert.Equal(t, "low", multipartFieldValue(t, got.contentType, got.body, "moderation"))
 	assert.Equal(t, "medium", multipartFieldValue(t, got.contentType, got.body, "complexity"))
 	assert.Empty(t, multipartFieldValue(t, got.contentType, got.body, "unrelated"))
+
+	t.Run("ignores non-string and empty values and leaves non-OpenAI providers unchanged", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			provider schemas.ModelProvider
+			extra    map[string]any
+		}{
+			{
+				name:     "non-string and empty on openai",
+				provider: schemas.OpenAI,
+				extra:    map[string]any{"moderation": "", "complexity": 3},
+			},
+			{
+				name:     "azure unchanged",
+				provider: schemas.Azure,
+				extra:    map[string]any{"moderation": "low", "complexity": "medium"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := &OpenAIImageEditRequest{
+					Model:       "gpt-image-2",
+					Input:       &schemas.ImageEditInput{Prompt: "make it blue", Images: []schemas.ImageInput{{Image: pngBytes}}},
+					ExtraParams: tc.extra,
+				}
+				body, contentType, err := buildImageEditBody(ctx, req, tc.provider)
+				require.Nil(t, err)
+				assert.Empty(t, multipartFieldValue(t, contentType, body, "moderation"))
+				assert.Empty(t, multipartFieldValue(t, contentType, body, "complexity"))
+			})
+		}
+	})
+}
+
+func BenchmarkBuildImageEditBodyMultipart(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	withoutExtra := &OpenAIImageEditRequest{
+		Model: "gpt-image-2",
+		Input: &schemas.ImageEditInput{Prompt: "make it blue", Images: []schemas.ImageInput{{Image: pngBytes}}},
+	}
+	withExtra := &OpenAIImageEditRequest{
+		Model: "gpt-image-2",
+		Input: &schemas.ImageEditInput{Prompt: "make it blue", Images: []schemas.ImageInput{{Image: pngBytes}}},
+		ExtraParams: map[string]any{
+			"moderation": "low",
+			"complexity": "medium",
+		},
+	}
+	for _, tc := range []struct {
+		name string
+		req  *OpenAIImageEditRequest
+	}{
+		{name: "without_extra_params", req: withoutExtra},
+		{name: "with_moderation_and_complexity", req: withExtra},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, _, err := buildImageEditBody(ctx, tc.req, schemas.OpenAI); err != nil {
+					b.Fatal(err.Error.Message)
+				}
+			}
+		})
+	}
 }
 
 // The streaming edit shares the same switch and carries stream:true in the JSON body.
