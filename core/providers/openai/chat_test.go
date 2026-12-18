@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bytedance/sonic"
+	"github.com/maximhq/bifrost/core/providers/anthropic"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/require"
@@ -783,6 +784,24 @@ func TestToOpenAIChatRequest_MistralKeepsPromptCacheKey(t *testing.T) {
 			Params: &schemas.ResponsesParameters{PromptCacheKey: schemas.Ptr("session-1")},
 		}).ToChatRequest()
 		out := ToOpenAIChatRequest(schemas.NewBifrostContext(nil, schemas.NoDeadline), chatReq)
+		require.NotNil(t, out)
+		require.NotNil(t, out.PromptCacheKey)
+		require.Equal(t, "session-1", *out.PromptCacheKey)
+	})
+
+	// /v1/messages maps metadata.user_id to prompt_cache_key, then reaches Mistral through the same chat fallback.
+	t.Run("anthropic ingress keeps key", func(t *testing.T) {
+		var anthropicReq anthropic.AnthropicMessageRequest
+		require.NoError(t, json.Unmarshal([]byte(`{
+			"model": "mistral/mistral-large-latest",
+			"max_tokens": 16,
+			"metadata": {"user_id": "session-1"},
+			"messages": [{"role": "user", "content": "hello"}]
+		}`), &anthropicReq))
+		responsesReq := anthropicReq.ToBifrostResponsesRequest(schemas.NewBifrostContext(nil, schemas.NoDeadline))
+		require.NotNil(t, responsesReq)
+		require.Equal(t, schemas.Mistral, responsesReq.Provider)
+		out := ToOpenAIChatRequest(schemas.NewBifrostContext(nil, schemas.NoDeadline), responsesReq.ToChatRequest())
 		require.NotNil(t, out)
 		require.NotNil(t, out.PromptCacheKey)
 		require.Equal(t, "session-1", *out.PromptCacheKey)
