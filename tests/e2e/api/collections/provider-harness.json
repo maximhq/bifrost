@@ -381198,6 +381198,139 @@
       ]
     },
     {
+      "name": "496. Anthropic stream carries tool arguments sent only on arguments.done (anthropic tool args on done) (#9296 / PR #9824)",
+      "description": "When an OpenAI-family upstream sends a function call's arguments only in response.function_call_arguments.done, with no response.function_call_arguments.delta, the Anthropic stream converter emitted the tool_use block with empty input (#9296). The fix emits the arguments as input_json_delta when no delta was sent for the block. The case sends the issue's request to /anthropic/v1/messages: streaming, three parallel Read calls. It asserts each tool_use block's joined input_json_delta parses as JSON with a file_path. It also passes on providers that stream deltas, so it pins the fix either way.",
+      "item": [
+        {
+          "name": "openai/gpt-6.1-sol /anthropic/v1/messages stream: parallel tool_use blocks carry their arguments - anthropic tool args on done - #9296",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('each tool_use block receives its arguments as input_json_delta', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'stream failed: ' + body.slice(0, 2000)).to.equal(200);",
+                  "  var events = body.split(/\\r?\\n/).filter(function (line) { return line.indexOf('data:') === 0; }).map(function (line) {",
+                  "    return line.slice(5).trim();",
+                  "  }).filter(function (data) { return data && data !== '[DONE]'; }).map(function (data) { return JSON.parse(data); });",
+                  "  var errors = events.filter(function (e) { return e.type === 'error' || e.error; });",
+                  "  pm.expect(errors, 'SSE errors: ' + JSON.stringify(errors).slice(0, 2000)).to.be.empty;",
+                  "  var blocks = {};",
+                  "  var started = 0;",
+                  "  var late = [];",
+                  "  events.forEach(function (e) {",
+                  "    if (e.type === 'content_block_start' && e.content_block && e.content_block.type === 'tool_use') {",
+                  "      blocks[e.index] = { name: e.content_block.name, args: '', open: true };",
+                  "      started++;",
+                  "    } else if (e.type === 'content_block_delta' && e.delta && e.delta.type === 'input_json_delta' && blocks[e.index]) {",
+                  "      if (!blocks[e.index].open) { late.push(e.index); } else { blocks[e.index].args += e.delta.partial_json || ''; }",
+                  "    } else if (e.type === 'content_block_stop' && blocks[e.index] && blocks[e.index].open) {",
+                  "      var b = blocks[e.index];",
+                  "      var args;",
+                  "      b.open = false;",
+                  "      pm.expect(function () { args = JSON.parse(b.args); }, 'tool_use block ' + e.index + ' joined input_json_delta is not JSON at content_block_stop: ' + JSON.stringify(b.args)).to.not.throw();",
+                  "      pm.expect(args.file_path, 'tool_use block ' + e.index + ' file_path at content_block_stop').to.be.a('string').and.not.empty;",
+                  "    }",
+                  "  });",
+                  "  pm.expect(started, 'want at least one tool_use block: ' + body.slice(0, 1500)).to.be.at.least(1);",
+                  "  pm.expect(late, 'input_json_delta for a block that is not open, indexes').to.be.empty;",
+                  "  var unclosed = Object.keys(blocks).filter(function (i) { return blocks[i].open; });",
+                  "  pm.expect(unclosed, 'tool_use blocks never closed with content_block_stop').to.be.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-6.1-sol\",\n  \"max_tokens\": 400,\n  \"stream\": true,\n  \"tools\": [\n    {\n      \"name\": \"Read\",\n      \"description\": \"Read a file\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"file_path\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"file_path\"\n        ]\n      }\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Read these three files in parallel with three Read calls in one turn: /etc/hostname, /etc/os-release, /etc/fstab. Do not write any text first.\"\n    }\n  ]\n}"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "597. Gemini /genai thinkingConfig.includeThoughts false (#10832 / PR #10857)",
+      "description": "Verifies POST /genai/v1beta/models/{{vertexModel}}:generateContent honors an explicit thinkingConfig.includeThoughts: false with thinkingLevel and returns no thought: true parts.",
+      "item": [
+        {
+          "name": "597.1 vertex {{vertexModel}} /genai:generateContent with thinkingLevel LOW and includeThoughts false - #10832",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Status is 200\", function () { pm.expect(pm.response.code, 'got: ' + pm.response.text()).to.equal(200); });",
+                  "var json = pm.response.json();",
+                  "var parts = (json.candidates && json.candidates[0] && json.candidates[0].content && json.candidates[0].content.parts) || [];",
+                  "pm.test(\"No thought parts returned\", function () {",
+                  "  var thoughtParts = parts.filter(function (part) { return part && part.thought === true; });",
+                  "  pm.expect(thoughtParts.length, 'got: ' + pm.response.text()).to.equal(0);",
+                  "});",
+                  "pm.test(\"Has non-empty answer text\", function () {",
+                  "  var text = parts.filter(function (part) { return part && !part.thought && typeof part.text === \"string\"; }).map(function (part) { return part.text; }).join(\"\");",
+                  "  pm.expect(text.trim().length, 'got: ' + pm.response.text()).to.be.greaterThan(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-goog-api-key",
+                "value": "{{genaiKey}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"What is 17 * 23?\"\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"thinkingConfig\": {\n      \"thinkingLevel\": \"LOW\",\n      \"includeThoughts\": false\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/vertex/{{vertexModel}}:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "vertex",
+                "{{vertexModel}}:generateContent"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "596. Chat tool-result cache_control on the Cursor route keeps one breakpoint per tool result (cursor-tool-result-cache, #8981 / PR #8982)",
       "description": "/cursor/v1/chat/completions converts Cursor's chat messages with ChatMessage.ToResponsesMessages(). A cache_control on a role \"tool\" message's content block used to land on the function_call_output's output blocks only. The Bedrock Responses converter reads a tool result's breakpoint from the item, so no cachePoint was sent and every Cursor agent step was billed in full (#8981). The marker now also sits on the item. The Anthropic Responses converter reads both places, so it keeps only the one on the tool_result: Anthropic counts nested markers toward its limit of four, and the breakpoint clamp only sees top-level blocks.\n\nThe Cursor route returns only prompt/completion/total tokens and no extra_fields, so each case sets x-request-id and reads the outgoing provider body back from the log row (/api/logs/<id>), as folder 171 does. 596.1 pins the Anthropic placement: each marked result carries one marker, on the tool_result itself, none nested (before the Anthropic change it carried two, so three results made six and a 400). 596.2 pins the Converse shape [toolResult, cachePoint, toolResult]; before the fix the cachePoint is missing. 596.3 and 596.4 send five marked results. Both providers reject more than four markers. Anthropic's clamp only sees top-level blocks, so the markers must sit on the tool_results to be trimmed; Bedrock's clamp counts nested ones too. Each request must go out with exactly four, on the last four results. On dev, 596.3 goes out with five nested markers and 596.4 with no cachePoint.",
       "item": [
