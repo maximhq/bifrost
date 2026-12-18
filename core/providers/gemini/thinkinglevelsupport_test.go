@@ -733,3 +733,69 @@ func TestGeminiGenAIThinkingLevelXHighBecomesXHighBudgetOnGemini25(t *testing.T)
 	assert.Greater(t, *got.ThinkingBudget, budgetForEffort(schemas.ReasoningEffortMedium),
 		"xhigh must not fall back to the medium budget")
 }
+
+// BenchmarkGeminiThinkingLevelFromEffort measures turning a reasoning effort into a
+// per-model thinkingLevel on the chat, Responses and Interactions paths, and a native GenAI
+// thinkingLevel into an effort and back.
+func BenchmarkGeminiThinkingLevelFromEffort(b *testing.B) {
+	userInput := []schemas.ResponsesMessage{{
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+	}}
+	for _, model := range []string{"gemini-4-hydrogen", "gemini-4-argon", "gemini-3-pro-preview"} {
+		b.Run("chat/"+model, func(b *testing.B) {
+			req := chatReqWithReasoning(model, &schemas.ChatReasoning{Effort: schemas.Ptr("xhigh")})
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := gemini.ToGeminiChatCompletionRequest(nil, req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run("responses/"+model, func(b *testing.B) {
+			req := &schemas.BifrostResponsesRequest{
+				Provider: schemas.Gemini,
+				Model:    model,
+				Input:    userInput,
+				Params:   &schemas.ResponsesParameters{Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("xhigh")}},
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := gemini.ToGeminiResponsesRequest(nil, req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run("interactions/"+model, func(b *testing.B) {
+			req := &schemas.BifrostResponsesRequest{
+				Provider: schemas.Gemini,
+				Model:    model,
+				Input:    userInput,
+				Params:   &schemas.ResponsesParameters{Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("xhigh")}},
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := gemini.ToGeminiInteractionsRequest(req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run("genai/"+model, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			native := &gemini.GeminiGenerationRequest{
+				Model:    "gemini/" + model,
+				Contents: []gemini.Content{{Role: "user", Parts: []*gemini.Part{{Text: "Say OK."}}}},
+				GenerationConfig: gemini.GenerationConfig{ThinkingConfig: &gemini.GenerationConfigThinkingConfig{
+					IncludeThoughts: true,
+					ThinkingLevel:   schemas.Ptr("XHIGH"),
+				}},
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := gemini.ToGeminiResponsesRequest(ctx, native.ToBifrostResponsesRequest(ctx)); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
