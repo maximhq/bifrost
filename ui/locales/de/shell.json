@@ -17,8 +17,6 @@
 		"datasheet": "Datenblatt-Editor",
 		"modelProviders": "Modellanbieter",
 		"budgetsLimits": "Budgets und Limits",
-		"routingRules": "Routing-Regeln",
-		"complexityRouter": "Komplexitäts-Router",
 		"routers": "Router",
 		"circuitBreaker": "Schutzschalter",
 		"pricingOverrides": "Preisüberschreibungen",
@@ -109,8 +107,6 @@
 		"datasheet": "Modelllimits, Fähigkeiten und Preise bearbeiten",
 		"modelProviders": "Modelle konfigurieren",
 		"budgetsLimits": "Budgets und Ratenbegrenzungen",
-		"routingRules": "Intelligente Routing-Regeln",
-		"complexityRouter": "Routing nach Komplexitätsstufen",
 		"circuitBreaker": "Automatischer Fallback bei Ausfall primärer Endpunkte",
 		"pricingOverrides": "Gültigkeitsbereich-spezifische Preisüberschreibungen",
 		"modelSettings": "Modell- und Routing-Konfiguration",
@@ -229,7 +225,6 @@
 			"team": "Team erstellen",
 			"customer": "Kunden erstellen",
 			"user": "Benutzer erstellen",
-			"routingRule": "Routing-Regel erstellen",
 			"mcpServer": "MCP-Server hinzufügen",
 			"modelLimit": "Modelllimit erstellen",
 			"webhook": "Webhook erstellen",
@@ -247,7 +242,8 @@
 			"prompt": "Prompt erstellen",
 			"promptFolder": "Prompt-Ordner erstellen",
 			"skill": "Skill erstellen",
-			"apiKey": "API-Schlüssel erstellen"
+			"apiKey": "API-Schlüssel erstellen",
+			"modelRouter": "Router erstellen"
 		},
 		"toast": {
 			"linkCopied": "Link kopiert",
@@ -571,7 +567,9 @@
 			"no_bifrost_mcp": {
 				"summary": "Warp ist auf dieser Bereitstellung nicht eingerichtet.",
 				"cause": "Warp benötigt den Bifrost MCP, um die Konfiguration dieser Bereitstellung zu lesen, und er ist nicht geladen.",
-				"suggestions": ["Bitte einen Administrator, die Bifrost-URL in den Client-Einstellungen festzulegen."]
+				"suggestions": [
+					"Bitte einen Administrator, die Bifrost-URL in den Client-Einstellungen festzulegen."
+				]
 			},
 			"not_configured": {
 				"summary": "Warp ist noch nicht konfiguriert.",

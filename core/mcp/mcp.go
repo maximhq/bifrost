@@ -430,7 +430,7 @@ func (m *MCPManager) connectConfiguredClients(ctx context.Context, configs []*sc
 			// A failed dial is kept unstable and recovered by addClient itself, which
 			// checks the client was not removed meanwhile: the caller may serve the
 			// API while this runs.
-			dialed, err := m.addClient(ctx, clientConfig, true)
+			dialed, err := m.addClient(ctx, clientConfig)
 			if err != nil {
 				m.logger.Warn("%s Failed to register MCP client %s: %v", MCPLogPrefix, clientConfig.Name, err)
 			}

@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"log"
 	"os"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/scripts/bifrost-migration-cli/litellm"
+	"github.com/maximhq/bifrost/scripts/bifrost-migration-cli/routers"
 )
 
 var (
@@ -17,10 +20,15 @@ var (
 	commit  = "none"
 )
 
-// main parses CLI flags and runs all LiteLLM entity migrations in order.
+// main runs the routers command when it is named, and otherwise every LiteLLM entity migration
+// in order, configured through the environment.
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "version" {
 		fmt.Printf("bifrost-migration-cli %s (%s)\n", version, commit)
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "routers" {
+		runRouters(os.Args[2:])
 		return
 	}
 
@@ -51,6 +59,23 @@ func main() {
 	}
 	if len(migrateErrors) > 0 {
 		log.Fatalf("migration completed with %d error(s); see above", len(migrateErrors))
+	}
+}
+
+// runRouters runs the routers command: routing rules and the Complexity Router settings in a
+// config.json or Helm values file, moved into model routers.
+func runRouters(args []string) {
+	opts, err := routers.ParseOptions(args, os.Stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(2)
+	}
+	if err := routers.Run(context.Background(), opts, os.Stdout, os.Stderr); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
 	}
 }
 

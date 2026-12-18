@@ -25,7 +25,7 @@ import (
 // OAuth-based client carrying the inline oauth_config block from config.json
 // that no admin has authorized yet.
 func newPendingClientConfig(id string, authType schemas.MCPAuthType) *schemas.MCPClientConfig {
-	return &schemas.MCPClientConfig{
+	config := &schemas.MCPClientConfig{
 		ID:                  id,
 		Name:                "pending-" + id,
 		AuthType:            authType,
@@ -34,6 +34,16 @@ func newPendingClientConfig(id string, authType schemas.MCPAuthType) *schemas.MC
 		PendingOAuthConfig:  &schemas.OAuth2Config{},
 		PendingVerification: true,
 	}
+	if authType == schemas.MCPAuthTypeTokenExchange {
+		config.TokenExchange = &schemas.MCPTokenExchangeConfig{
+			Audience: "https://example.invalid/api",
+			ClientID: schemas.NewSecretVar("exchange-app"),
+		}
+	}
+	if authType == schemas.MCPAuthTypePerUserHeaders {
+		config.PerUserHeaderKeys = []string{"x-api-key"}
+	}
+	return config
 }
 
 // TestEnableClient_StillPendingVerification_KeepsThatState covers the path that
@@ -218,6 +228,9 @@ func newVerifiedClientConfig(id string, authType schemas.MCPAuthType) *schemas.M
 			Audience: "https://example.invalid/api",
 			ClientID: schemas.NewSecretVar("exchange-app"),
 		}
+	}
+	if authType == schemas.MCPAuthTypePerUserHeaders {
+		config.PerUserHeaderKeys = []string{"x-api-key"}
 	}
 	return config
 }
