@@ -381269,6 +381269,66 @@
           }
         }
       ]
+    },
+    {
+      "name": "597. Gemini /genai thinkingConfig.includeThoughts false (#10832 / PR #10857)",
+      "description": "Verifies POST /genai/v1beta/models/{{vertexModel}}:generateContent honors an explicit thinkingConfig.includeThoughts: false with thinkingLevel and returns no thought: true parts.",
+      "item": [
+        {
+          "name": "597.1 vertex {{vertexModel}} /genai:generateContent with thinkingLevel LOW and includeThoughts false - #10832",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Status is 200\", function () { pm.expect(pm.response.code, 'got: ' + pm.response.text()).to.equal(200); });",
+                  "var json = pm.response.json();",
+                  "var parts = (json.candidates && json.candidates[0] && json.candidates[0].content && json.candidates[0].content.parts) || [];",
+                  "pm.test(\"No thought parts returned\", function () {",
+                  "  var thoughtParts = parts.filter(function (part) { return part && part.thought === true; });",
+                  "  pm.expect(thoughtParts.length, 'got: ' + pm.response.text()).to.equal(0);",
+                  "});",
+                  "pm.test(\"Has non-empty answer text\", function () {",
+                  "  var text = parts.filter(function (part) { return part && !part.thought && typeof part.text === \"string\"; }).map(function (part) { return part.text; }).join(\"\");",
+                  "  pm.expect(text.trim().length, 'got: ' + pm.response.text()).to.be.greaterThan(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-goog-api-key",
+                "value": "{{genaiKey}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"What is 17 * 23?\"\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"thinkingConfig\": {\n      \"thinkingLevel\": \"LOW\",\n      \"includeThoughts\": false\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/vertex/{{vertexModel}}:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "vertex",
+                "{{vertexModel}}:generateContent"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
