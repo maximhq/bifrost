@@ -1177,3 +1177,152 @@ func TestPopulateFileUploadRequestAttributesReportsUploadedSize(t *testing.T) {
 		}
 	}
 }
+
+// Anthropic, Gemini, and Bedrock return thinking as reasoning_text content
+// blocks with an empty summary; both streamed and non-streamed responses use
+// that shape, so it must reach gen_ai.output.messages.
+func TestSpanAttributesCarryReasoningTextContentBlocks(t *testing.T) {
+	const thinking = "221 factors as 13 times 17, so it is not prime."
+	resp := &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{
+		ID:    schemas.Ptr("resp_1"),
+		Model: "claude-haiku-5-5",
+		Output: []schemas.ResponsesMessage{
+			{
+				ID:   schemas.Ptr("msg_1_reasoning_0"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+				Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+					Type:      schemas.ResponsesOutputMessageContentTypeReasoning,
+					Text:      schemas.Ptr(thinking),
+					Signature: schemas.Ptr("sig"),
+				}}},
+				ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}},
+			},
+			{
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+				Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+					Type: schemas.ResponsesOutputMessageContentTypeText,
+					Text: schemas.Ptr("No, 221 = 13 x 17."),
+				}}},
+			},
+		},
+	}}
+	req := &schemas.BifrostRequest{RequestType: schemas.ResponsesStreamRequest}
+
+	attrs := BuildLLMSpanData(req, resp, nil, SpanBuildOptions{WantContent: true}).Attributes()
+	raw, _ := attrs[schemas.AttrOutputMessages].(string)
+	if !strings.Contains(raw, `"reasoning":"`+thinking+`"`) {
+		t.Fatalf("%s = %s, want the reasoning_text block as reasoning", schemas.AttrOutputMessages, raw)
+	}
+
+	replayed := extractResponsesInputMessages(resp.ResponsesResponse.Output)
+	if len(replayed) != 2 || replayed[0].Reasoning != thinking {
+		t.Fatalf("input summaries = %+v, want the replayed reasoning item kept", replayed)
+	}
+}
+
+// A reasoning item with both a summary and reasoning_text blocks reports the
+// summary once instead of concatenating two renderings of the same thinking.
+func TestResponsesReasoningPrefersSummaryOverContentBlocks(t *testing.T) {
+	got := extractResponsesOutputMessages(&schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{{
+		Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+		Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+			Type: schemas.ResponsesOutputMessageContentTypeReasoning,
+			Text: schemas.Ptr("raw chain of thought"),
+		}}},
+		ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{{
+			Type: schemas.ResponsesReasoningContentBlockTypeSummaryText,
+			Text: "short summary",
+		}}},
+	}}})
+	if len(got) != 1 || got[0].Reasoning != "short summary" {
+		t.Fatalf("got = %+v, want only the summary", got)
+	}
+}
+
+// Several reasoning_text blocks are joined with "\n", as the chat bridge in
+// core/schemas/mux.go and joinReasoningBlocks do, so the trace reads like what
+// the client sees. Empty blocks add no separator.
+func TestResponsesReasoningJoinsContentBlocksWithNewline(t *testing.T) {
+	block := func(text string) schemas.ResponsesMessageContentBlock {
+		return schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: schemas.Ptr(text)}
+	}
+	tests := []struct {
+		name   string
+		blocks []schemas.ResponsesMessageContentBlock
+		want   string
+	}{
+		{"one block", []schemas.ResponsesMessageContentBlock{block("not prime.")}, "not prime."},
+		{"two blocks", []schemas.ResponsesMessageContentBlock{block("not prime."), block("Next, 223.")}, "not prime.\nNext, 223."},
+		{"empty block skipped", []schemas.ResponsesMessageContentBlock{block("not prime."), block(""), block("Next, 223.")}, "not prime.\nNext, 223."},
+		{"no blocks", nil, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := extractResponsesReasoningItem(&schemas.ResponsesMessage{
+				Type:               schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+				Content:            &schemas.ResponsesMessageContent{ContentBlocks: tt.blocks},
+				ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}},
+			})
+			if got != tt.want {
+				t.Fatalf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// responsesReasoningBenchResponse is a Responses output with one reasoning item
+// and one answer message. withSummary sets the reasoning summary as OpenAI
+// does; without it the thinking is only in reasoning_text content blocks, as
+// Anthropic, Gemini and Bedrock return it.
+func responsesReasoningBenchResponse(withSummary bool) *schemas.BifrostResponse {
+	reasoning := &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}}
+	if withSummary {
+		reasoning.Summary = []schemas.ResponsesReasoningSummary{{
+			Type: schemas.ResponsesReasoningContentBlockTypeSummaryText,
+			Text: "The number factors as 13 times 17.",
+		}}
+	}
+	return &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{
+		ID:    schemas.Ptr("resp_bench"),
+		Model: "claude-haiku-5-5",
+		Output: []schemas.ResponsesMessage{
+			{
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+				Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+					{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: schemas.Ptr("221 factors as 13 times 17.")},
+					{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: schemas.Ptr("So it is not prime.")},
+				}},
+				ResponsesReasoning: reasoning,
+			},
+			{
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+				Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+					Type: schemas.ResponsesOutputMessageContentTypeText,
+					Text: schemas.Ptr("No, 221 = 13 x 17."),
+				}}},
+			},
+		},
+	}}
+}
+
+func benchmarkResponsesReasoningSpan(b *testing.B, withSummary bool) {
+	resp := responsesReasoningBenchResponse(withSummary)
+	req := &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest}
+	opts := SpanBuildOptions{WantContent: true}
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = BuildLLMSpanData(req, resp, nil, opts).Attributes()
+	}
+}
+
+func BenchmarkBuildLLMSpanDataResponsesReasoningTextBlocks(b *testing.B) {
+	benchmarkResponsesReasoningSpan(b, false)
+}
+
+func BenchmarkBuildLLMSpanDataResponsesReasoningSummary(b *testing.B) {
+	benchmarkResponsesReasoningSpan(b, true)
+}
