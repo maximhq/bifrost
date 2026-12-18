@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -271,6 +272,14 @@ func GrantReferences[T any](grants func(*T) *registry.GrantSet) []Option[T] {
 	}
 }
 
+// rowIDString is a row ID as a record's RowID names it: "" for 0, a record with no row.
+func rowIDString(id uint) string {
+	if id == 0 {
+		return ""
+	}
+	return strconv.FormatUint(uint64(id), 10)
+}
+
 // ModelConfigScope makes the model configs of scope children of parent's records, which the
 // configs' scope IDs name: refreshing a record re-reads the configs of its scope, and removing it
 // removes them (Cascade). toParent turns a scope ID into the record ID of its parent and toScope
@@ -364,14 +373,17 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 		ID:   registry.ProviderName,
 		Page: registry.ProvidersPage,
 		ByID: registry.ProvidersByName,
-	}); err != nil {
+	}, RowID(func(p *registry.Provider) string { return rowIDString(p.RowID) })); err != nil {
 		return nil, err
 	}
 	if c.ProviderKeys, err = s.Register(KindProviderKey, []Kind{KindProvider}, Loader[registry.ProviderKey]{
 		ID:   registry.ProviderKeyID,
 		Page: registry.ProviderKeysPage,
 		ByID: registry.ProviderKeysByID,
-	}, ChildOf(KindProvider, registry.ProviderKeyProvider, registry.ProviderKeysByProviders, Cascade)); err != nil {
+	},
+		ChildOf(KindProvider, registry.ProviderKeyProvider, registry.ProviderKeysByProviders, Cascade),
+		RowID(func(k *registry.ProviderKey) string { return rowIDString(k.RowID) }),
+	); err != nil {
 		return nil, err
 	}
 	if c.MCPClients, err = s.Register(KindMCPClient, nil, Loader[registry.MCPClient]{
@@ -381,6 +393,7 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 	},
 		UniqueIndex(registry.MCPClientByName, registry.MCPClientName),
 		UniqueIndex(registry.MCPClientBySlug, registry.MCPClientSlug),
+		RowID(func(c *registry.MCPClient) string { return rowIDString(c.RowID) }),
 	); err != nil {
 		return nil, err
 	}
