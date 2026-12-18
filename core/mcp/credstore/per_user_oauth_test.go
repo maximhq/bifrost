@@ -54,11 +54,11 @@ func (f *fakeOAuth2Provider) RevokeToken(ctx context.Context, oauthConfigID stri
 	return errors.New("not implemented")
 }
 
-func (f *fakeOAuth2Provider) GetUserAccessTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (string, error) {
+func (f *fakeOAuth2Provider) GetUserAccessTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) (string, error) {
 	return "", schemas.ErrOAuth2TokenNotFound
 }
 
-func (f *fakeOAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigID string, mcpClientID string, redirectURI string, flowMode schemas.MCPAuthMode, _ string, _ string) (*schemas.OAuth2FlowInitiation, string, error) {
+func (f *fakeOAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigID string, target schemas.CredentialTarget, redirectURI string, flowMode schemas.MCPAuthMode, _ string, _ string) (*schemas.OAuth2FlowInitiation, string, error) {
 	return &schemas.OAuth2FlowInitiation{AuthorizeURL: f.authorizeURL}, "flow-session-id", nil
 }
 
@@ -71,6 +71,10 @@ func (f *fakeOAuth2Provider) RefreshAccessToken(ctx context.Context, tokenID str
 }
 
 func (f *fakeOAuth2Provider) ForceRefreshAccessToken(ctx *schemas.BifrostContext, config *schemas.MCPClientConfig) error {
+	return errors.New("not implemented")
+}
+
+func (f *fakeOAuth2Provider) ForceRefreshUserAccessToken(ctx *schemas.BifrostContext, target schemas.CredentialTarget) error {
 	return errors.New("not implemented")
 }
 

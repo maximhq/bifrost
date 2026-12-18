@@ -209,6 +209,35 @@ func TestGetExpiringOauthTokens_RequiresEnabledClient(t *testing.T) {
 	assert.False(t, ids["tok-orphan"], "token with no owning config must be excluded")
 }
 
+// TestGetExpiringOauthTokens_CoversEveryTargetKind verifies the refresh query selects tokens of
+// every target kind: an MCP client's token still needs an enabled MCP client, and a token for
+// another kind of target is live while its oauth config exists. A relay token never borrows an MCP
+// client's liveness through a shared ID.
+func TestGetExpiringOauthTokens_CoversEveryTargetKind(t *testing.T) {
+	s := setupRDBTestStore(t)
+	_, mkConfig, mkClient := seedExpiringTokenFixtures(t, s)
+	past := time.Now().Add(-time.Hour)
+	mkRelayToken := func(id, oauthConfigID, targetID string) {
+		require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{
+			TargetKind: schemas.CredentialTargetRelay, TargetID: targetID,
+			ID: id, AuthMode: "shared", OauthConfigID: oauthConfigID, Status: "active",
+			AccessToken: "at-" + id, TokenType: "Bearer",
+			ExpiresAt: &past, CreatedAt: time.Now(), UpdatedAt: time.Now(),
+		}).Error)
+	}
+
+	mkConfig("cfg-relay")
+	mkRelayToken("tok-relay", "cfg-relay", "billing")
+	mkRelayToken("tok-relay-no-config", "cfg-gone", "billing")
+	mkClient("enabled", "cfg-other", false)
+	mkRelayToken("tok-relay-named-like-client", "", "cid-enabled")
+
+	ids := expiringTokenIDs(t, s)
+	assert.True(t, ids["tok-relay"], "a relay token whose oauth config exists should be refreshed")
+	assert.False(t, ids["tok-relay-no-config"], "a relay token whose oauth config is gone must be excluded")
+	assert.False(t, ids["tok-relay-named-like-client"], "a relay token must not be kept alive by an MCP client with the same ID")
+}
+
 // TestCreateOauthToken_AdminMode_UpsertsByMCPClientIDNotDuplicate guards the
 // gap CodeRabbit flagged in CreateOauthToken's upsert-lookup switch: an
 // admin-mode token (no UserID/VirtualKeyID/SessionID, bound only by

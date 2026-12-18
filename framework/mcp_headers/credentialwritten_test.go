@@ -33,12 +33,12 @@ func (r *writtenRecorder) got() []string {
 func userHeaderCredential(id, value string) *schemas.MCPHeadersUserCredential {
 	userID := "user-1"
 	return &schemas.MCPHeadersUserCredential{
-		ID:          id,
-		MCPClientID: "client-1",
-		AuthMode:    schemas.MCPAuthModeUser,
-		UserID:      &userID,
-		Headers:     map[string]string{"x-api-key": value},
-		Status:      schemas.MCPHeadersUserCredentialStatusActive,
+		ID:       id,
+		Target:   schemas.MCPClientCredentialTarget("client-1"),
+		AuthMode: schemas.MCPAuthModeUser,
+		UserID:   &userID,
+		Headers:  map[string]string{"x-api-key": value},
+		Status:   schemas.MCPHeadersUserCredentialStatusActive,
 	}
 }
 
@@ -68,7 +68,7 @@ func TestOnCredentialWrittenReachesAnotherProcess(t *testing.T) {
 	writer, reader := newTestProvider(store), newTestProvider(store)
 	ctx := context.Background()
 	read := func() (*schemas.MCPHeadersUserCredential, error) {
-		return reader.GetCredentialByMode(ctx, schemas.MCPAuthModeUser, "user-1", "client-1")
+		return reader.GetCredentialByMode(ctx, schemas.MCPAuthModeUser, "user-1", schemas.MCPClientCredentialTarget("client-1"))
 	}
 
 	require.NoError(t, writer.UpsertCredential(ctx, userHeaderCredential("fresh-1", "v1")))

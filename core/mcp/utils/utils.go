@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/maximhq/bifrost/core/callercreds"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -34,21 +35,14 @@ func FlattenHeaders(h http.Header) map[string]string {
 // OAuth flow. Guarding once on the read side keeps that invariant local
 // to this function rather than spread across every potential writer.
 func BuildMCPCallbackBaseURL(ctx *schemas.BifrostContext) string {
-	if base, ok := ctx.Value(schemas.BifrostContextKeyMCPCallbackBaseURL).(string); ok && base != "" {
-		return strings.TrimRight(base, "/")
-	}
-	return ""
+	return callercreds.CallbackBaseURL(ctx)
 }
 
 // BuildOAuthRedirectURIFromContext returns the full OAuth callback URL
 // ("<base>/api/oauth/callback") needed by the per-user OAuth flow, or empty
 // if the base URL is unavailable.
 func BuildOAuthRedirectURIFromContext(ctx *schemas.BifrostContext) string {
-	base := BuildMCPCallbackBaseURL(ctx)
-	if base == "" {
-		return ""
-	}
-	return base + "/api/oauth/callback"
+	return callercreds.OAuthRedirectURI(ctx)
 }
 
 // StaticConfigHeaders returns the admin-configured static headers from

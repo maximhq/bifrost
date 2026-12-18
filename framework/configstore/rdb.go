@@ -9338,12 +9338,14 @@ func (s *RDBConfigStore) GetExpiringOauthTokens(ctx context.Context, before time
 	// confirmed-dead token on every tick and log the same failure
 	// indefinitely.
 	//
-	// Refresh is also limited to tokens whose oauth_config is referenced by
-	// at least one enabled MCP client: nothing consumes a token while every
-	// client using it is disabled (or gone), so background refresh would keep
-	// calling the identity provider forever for an unused connection. When a
-	// client is re-enabled or attached later, GetAccessToken refreshes inline
-	// on first use.
+	// Refresh is also limited to tokens something can still use. An MCP
+	// client's token needs an oauth_config referenced by at least one enabled
+	// MCP client: nothing consumes a token while every client using it is
+	// disabled (or gone), so background refresh would keep calling the
+	// identity provider forever for an unused connection. When a client is
+	// re-enabled or attached later, GetAccessToken refreshes inline on first
+	// use. A token for another kind of target needs its oauth_config to still
+	// exist.
 	result := s.DB().WithContext(ctx).
 		// mcp_oauth_tokens holds both shared and per-user rows; callers
 		// decide which holder types get proactive background refresh via
@@ -9351,18 +9353,24 @@ func (s *RDBConfigStore) GetExpiringOauthTokens(ctx context.Context, before time
 		Where("auth_mode IN ?", authModes).
 		Where("status = ?", "active").
 		Where("expires_at IS NOT NULL AND expires_at < ?", before).
-		// Two liveness shapes: rows linked through an oauth_configs template
-		// (shared / per_user_oauth), and rows bound directly to an MCP
-		// client with no template (token_exchange admin credentials, whose
-		// oauth_config_id is empty).
-		Where("EXISTS (?) OR (mcp_oauth_tokens.oauth_config_id = '' AND EXISTS (?))",
+		// Two liveness shapes for an MCP client's rows: rows linked through
+		// an oauth_configs template (shared / per_user_oauth), and rows bound
+		// directly to an MCP client with no template (token_exchange admin
+		// credentials, whose oauth_config_id is empty). Rows of any other
+		// kind are live while their template exists.
+		Where("(mcp_oauth_tokens.target_kind = ? AND (EXISTS (?) OR (mcp_oauth_tokens.oauth_config_id = '' AND EXISTS (?)))) OR (mcp_oauth_tokens.target_kind <> ? AND EXISTS (?))",
+			string(schemas.CredentialTargetMCPClient),
 			s.DB().Model(&tables.TableMCPClient{}).
 				Select("1").
 				Joins("JOIN oauth_configs ON oauth_configs.id = config_mcp_clients.oauth_config_id").
 				Where("oauth_configs.id = mcp_oauth_tokens.oauth_config_id AND config_mcp_clients.disabled = ?", false),
 			s.DB().Model(&tables.TableMCPClient{}).
 				Select("1").
-				Where("config_mcp_clients.client_id = mcp_oauth_tokens.mcp_client_id AND config_mcp_clients.disabled = ?", false)).
+				Where("config_mcp_clients.client_id = mcp_oauth_tokens.mcp_client_id AND config_mcp_clients.disabled = ?", false),
+			string(schemas.CredentialTargetMCPClient),
+			s.DB().Model(&tables.TableOauthConfig{}).
+				Select("1").
+				Where("oauth_configs.id = mcp_oauth_tokens.oauth_config_id")).
 		Find(&tokens)
 	if result.Error != nil {
 		return nil, fmt.Errorf("failed to get expiring tokens: %w", result.Error)

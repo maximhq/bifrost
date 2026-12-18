@@ -85,7 +85,7 @@ func TestFlowSubmit_AcceptsAKeyStoredWithMixedCase(t *testing.T) {
 
 	status, respBody = doMCPRequest(t, headersHandler.flowSubmit, fasthttp.MethodPut, `{"headers":{"Authorization":"Bearer abc"}}`, flow.ID, false)
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
-	cred, err := h.store.MCPHeadersProvider.GetCredentialByMode(context.Background(), schemas.MCPAuthModeSession, "session-1", client.ID)
+	cred, err := h.store.MCPHeadersProvider.GetCredentialByMode(context.Background(), schemas.MCPAuthModeSession, "session-1", schemas.MCPClientCredentialTarget(client.ID))
 	require.NoError(t, err)
 	require.NotNil(t, cred)
 	assert.Equal(t, "Bearer abc", cred.Headers["authorization"])

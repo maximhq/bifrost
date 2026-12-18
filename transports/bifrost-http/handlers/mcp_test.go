@@ -113,8 +113,8 @@ type recordingCredentialCache struct {
 	evictedDiscoveryClients []string
 }
 
-func (c *recordingCredentialCache) EvictOauthTokenCacheByMCPClient(_ context.Context, mcpClientID string) {
-	c.evictedClients = append(c.evictedClients, mcpClientID)
+func (c *recordingCredentialCache) EvictOauthTokenCacheByTarget(_ context.Context, target schemas.CredentialTarget) {
+	c.evictedClients = append(c.evictedClients, evictedTargetLabel(target))
 }
 
 func (c *recordingCredentialCache) EvictMCPPerUserDiscoveryCacheByMCPClient(_ context.Context, mcpClientID string) {
@@ -1750,7 +1750,7 @@ func TestAddMCPClient_PerUserHeadersKeepsAdminCredential(t *testing.T) {
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
 	require.Len(t, mgr.added, 1)
 
-	cred, err := h.store.MCPHeadersProvider.GetCredentialByMode(context.Background(), schemas.MCPAuthModeAdmin, "", mgr.added[0].ID)
+	cred, err := h.store.MCPHeadersProvider.GetCredentialByMode(context.Background(), schemas.MCPAuthModeAdmin, "", schemas.MCPClientCredentialTarget(mgr.added[0].ID))
 	require.NoError(t, err, "the create call keeps an admin credential")
 	require.NotNil(t, cred)
 	assert.Equal(t, map[string]string{"x-api-key": "sample-key"}, cred.Headers, "the sample value, under its canonical key")
@@ -1781,7 +1781,7 @@ func TestAddMCPClient_PerUserHeadersCreatesWhenTheCredentialCannotBeKept(t *test
 	status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(body), "", false)
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
 	require.Len(t, mgr.added, 1, "the client is registered without the credential")
-	_, err = h.store.MCPHeadersProvider.GetCredentialByMode(context.Background(), schemas.MCPAuthModeAdmin, "", mgr.added[0].ID)
+	_, err = h.store.MCPHeadersProvider.GetCredentialByMode(context.Background(), schemas.MCPAuthModeAdmin, "", schemas.MCPClientCredentialTarget(mgr.added[0].ID))
 	assert.Error(t, err, "no admin credential was kept")
 }
 
@@ -3668,7 +3668,7 @@ func TestAddMCPClient_WithPerUserDiscoveryKeepsNothingFromVerification(t *testin
 		assert.Equal(t, schemas.Ptr(true), stored.PerUserDiscovery)
 		assertKeepsNoDiscovery(t, stored)
 		assert.False(t, stored.PendingVerification, "verified")
-		_, err = h.store.MCPHeadersProvider.GetCredentialByMode(ctx, schemas.MCPAuthModeAdmin, "", recorder.added[0].ID)
+		_, err = h.store.MCPHeadersProvider.GetCredentialByMode(ctx, schemas.MCPAuthModeAdmin, "", schemas.MCPClientCredentialTarget(recorder.added[0].ID))
 		assert.Error(t, err, "the admin's sample headers are not kept as a credential")
 	})
 

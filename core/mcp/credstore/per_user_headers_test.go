@@ -22,7 +22,7 @@ type fakeMCPHeadersProvider struct {
 	credentialErr error
 }
 
-func (f *fakeMCPHeadersProvider) GetCredentialByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*schemas.MCPHeadersUserCredential, error) {
+func (f *fakeMCPHeadersProvider) GetCredentialByMode(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) (*schemas.MCPHeadersUserCredential, error) {
 	if f.credentialErr != nil {
 		return nil, f.credentialErr
 	}
@@ -40,7 +40,7 @@ func (f *fakeMCPHeadersProvider) DeleteCredential(ctx context.Context, id string
 	return errors.New("not implemented")
 }
 
-func (f *fakeMCPHeadersProvider) InitiateUserSubmissionFlow(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID, baseURL string) (*schemas.MCPHeadersFlowInitiation, error) {
+func (f *fakeMCPHeadersProvider) InitiateUserSubmissionFlow(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget, baseURL string) (*schemas.MCPHeadersFlowInitiation, error) {
 	return &schemas.MCPHeadersFlowInitiation{FlowID: "flow-1", FrontendURL: f.frontendURL}, nil
 }
 
@@ -111,8 +111,8 @@ func TestPerUserHeadersResolverAdminConnectionHeaders(t *testing.T) {
 
 	t.Run("success delegates to provider and returns filtered header values", func(t *testing.T) {
 		provider := &fakeMCPHeadersProvider{credential: &schemas.MCPHeadersUserCredential{
-			MCPClientID: config.ID,
-			AuthMode:    schemas.MCPAuthModeAdmin,
+			Target:   config.CredentialTarget(),
+			AuthMode: schemas.MCPAuthModeAdmin,
 			Headers: map[string]string{
 				"authorization": "Bearer admin-value",
 				"x-tenant-id":   "tenant-42",
@@ -164,8 +164,8 @@ func TestPerUserHeadersResolverAdminConnectionHeaders(t *testing.T) {
 
 	t.Run("missing required header key returns an error", func(t *testing.T) {
 		provider := &fakeMCPHeadersProvider{credential: &schemas.MCPHeadersUserCredential{
-			MCPClientID: config.ID,
-			AuthMode:    schemas.MCPAuthModeAdmin,
+			Target:   config.CredentialTarget(),
+			AuthMode: schemas.MCPAuthModeAdmin,
 			Headers: map[string]string{
 				"authorization": "Bearer admin-value",
 				// x-tenant-id intentionally absent — required by config.PerUserHeaderKeys

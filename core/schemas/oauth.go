@@ -34,15 +34,16 @@ type OAuth2Provider interface {
 
 	// Per-user OAuth methods
 
-	// GetUserAccessTokenByMode retrieves the upstream access token for a single
-	// identity dimension determined by mode. No fallback chain — exactly one
-	// identity column is queried. Filters status='active' so orphaned rows never
-	// satisfy a lookup. identity is the user ID for MCPAuthModeUser, the VK row
-	// ID for MCPAuthModeVK, and the raw session ID for MCPAuthModeSession.
-	GetUserAccessTokenByMode(ctx context.Context, mode MCPAuthMode, identity, mcpClientID string) (string, error)
+	// GetUserAccessTokenByMode retrieves the upstream access token a caller
+	// holds for target, for a single identity dimension determined by mode. No
+	// fallback chain — exactly one identity column is queried. Filters
+	// status='active' so orphaned rows never satisfy a lookup. identity is the
+	// user ID for MCPAuthModeUser, the VK row ID for MCPAuthModeVK, and the raw
+	// session ID for MCPAuthModeSession.
+	GetUserAccessTokenByMode(ctx context.Context, mode MCPAuthMode, identity string, target CredentialTarget) (string, error)
 
 	// InitiateUserOAuthFlow creates or refreshes the per-user OAuth flow row
-	// for a (mode, identity, mcp_client) binding and returns the auth landing
+	// for a (mode, identity, target) binding and returns the auth landing
 	// URL. flowMode tags the row's flow_mode and decides which identity column
 	// gets populated from context (UserID for MCPAuthModeUser, the resolved VK
 	// row ID for MCPAuthModeVK, the session ID for MCPAuthModeSession). For
@@ -54,10 +55,11 @@ type OAuth2Provider interface {
 	// caller's own page the callback redirects to instead, already checked
 	// against the allowlist; "" for none, and a reused flow takes it the same
 	// way. Returns (flow initiation details, flow row ID, error).
-	InitiateUserOAuthFlow(ctx context.Context, oauthConfigID string, mcpClientID string, redirectURI string, flowMode MCPAuthMode, origin string, returnURL string) (*OAuth2FlowInitiation, string, error)
+	// MCPAuthModeAdmin is accepted for an MCP client target only.
+	InitiateUserOAuthFlow(ctx context.Context, oauthConfigID string, target CredentialTarget, redirectURI string, flowMode MCPAuthMode, origin string, returnURL string) (*OAuth2FlowInitiation, string, error)
 
 	// CompleteUserOAuthFlow handles the OAuth callback for a per-user flow.
-	// Returns the caller and MCP client the new token was stored for, as the
+	// Returns the caller and target the new token was stored for, as the
 	// flow row recorded them.
 	CompleteUserOAuthFlow(ctx context.Context, state string, code string) (*UserOAuthCompletion, error)
 
@@ -88,6 +90,12 @@ type OAuth2Provider interface {
 	// token row is resolved — the one refresh path for every kind of MCP
 	// OAuth credential.
 	ForceRefreshAccessToken(ctx *BifrostContext, config *MCPClientConfig) error
+
+	// ForceRefreshUserAccessToken unconditionally refreshes the token the
+	// caller on ctx holds for target, with (mode, identity) resolved by
+	// target.CallerIdentity. ForceRefreshAccessToken's per-user branch is
+	// this call with the MCP client's target.
+	ForceRefreshUserAccessToken(ctx *BifrostContext, target CredentialTarget) error
 
 	// Delegated token exchange methods (MCPAuthTypeTokenExchange)
 
@@ -263,11 +271,11 @@ type OAuth2Token struct {
 }
 
 // UserOAuthCompletion is what completing a per-user OAuth flow established: the
-// caller the new token belongs to and the MCP client it is for.
+// caller the new token belongs to and the target it is for (kind and ID only).
 type UserOAuthCompletion struct {
-	AuthMode    MCPAuthMode // the flow's mode, naming which identity keys the token
-	Identity    string      // the user ID, the virtual key ID or the session ID, per AuthMode
-	MCPClientID string
+	AuthMode MCPAuthMode // the flow's mode, naming which identity keys the token
+	Identity string      // the user ID, the virtual key ID or the session ID, per AuthMode
+	Target   CredentialTarget
 }
 
 // OauthFlowInitiation represents the response when initiating an OAuth flow

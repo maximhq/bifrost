@@ -109,20 +109,24 @@ func TestHeaderCredentialCache_EvictByCredentialID(t *testing.T) {
 	assert.Equal(t, 1, c.Len())
 }
 
-func TestHeaderCredentialCache_EvictByMCPClient(t *testing.T) {
+func TestHeaderCredentialCache_EvictByTarget(t *testing.T) {
 	c := newHeaderCredentialCache(8)
-	keyA1 := headerCredentialCacheKey(schemas.MCPAuthModeUser, "u1", "client-a")
-	keyA2 := headerCredentialCacheKey(schemas.MCPAuthModeVK, "vk1", "client-a")
+	keyA1 := headerCredentialCacheKey(schemas.MCPAuthModeUser, "u1", schemas.MCPClientCredentialTarget("client-a"))
+	keyA2 := headerCredentialCacheKey(schemas.MCPAuthModeVK, "vk1", schemas.MCPClientCredentialTarget("client-a"))
 	// Admin-mode entries carry an empty identity component and must be
 	// swept with the rest of the client's entries.
-	keyA3 := headerCredentialCacheKey(schemas.MCPAuthModeAdmin, "", "client-a")
-	keyB := headerCredentialCacheKey(schemas.MCPAuthModeUser, "u1", "client-b")
-	for i, k := range []string{keyA1, keyA2, keyA3, keyB} {
+	keyA3 := headerCredentialCacheKey(schemas.MCPAuthModeAdmin, "", schemas.MCPClientCredentialTarget("client-a"))
+	keyB := headerCredentialCacheKey(schemas.MCPAuthModeUser, "u1", schemas.MCPClientCredentialTarget("client-b"))
+	// A relay whose name equals the MCP client's ID is a different target.
+	relayA := schemas.CredentialTarget{Kind: schemas.CredentialTargetRelay, ID: "client-a"}
+	keyRelay := headerCredentialCacheKey(schemas.MCPAuthModeUser, "u1", relayA)
+	for i, k := range []string{keyA1, keyA2, keyA3, keyB, keyRelay} {
 		_, err := c.Fill(context.Background(), k, fillWithCredential(testCredential(fmt.Sprintf("c%d", i), nil)))
 		require.NoError(t, err)
 	}
 
-	c.EvictByMCPClient("client-a")
+	assert.NotEqual(t, keyA1, keyRelay, "an MCP client and a relay with the same ID must not share a cache entry")
+	c.EvictByTarget(schemas.MCPClientCredentialTarget("client-a"))
 	_, ok := c.Get(keyA1)
 	assert.False(t, ok, "user-mode entry for the client must be gone")
 	_, ok = c.Get(keyA2)
@@ -131,22 +135,30 @@ func TestHeaderCredentialCache_EvictByMCPClient(t *testing.T) {
 	assert.False(t, ok, "admin-mode entry for the client must be gone")
 	_, ok = c.Get(keyB)
 	assert.True(t, ok, "entry for another client must survive")
+	_, ok = c.Get(keyRelay)
+	assert.True(t, ok, "entry for a relay with the same ID must survive")
+	assert.Equal(t, 2, c.Len())
+
+	c.EvictByTarget(relayA)
+	_, ok = c.Get(keyRelay)
+	assert.False(t, ok, "the relay's entry must be gone")
 	assert.Equal(t, 1, c.Len())
 
-	// Empty client ID and unknown client IDs are no-ops.
-	c.EvictByMCPClient("")
-	c.EvictByMCPClient("client-x")
+	// An unset target and unknown targets are no-ops.
+	c.EvictByTarget(schemas.CredentialTarget{})
+	c.EvictByTarget(schemas.MCPClientCredentialTarget(""))
+	c.EvictByTarget(schemas.MCPClientCredentialTarget("client-x"))
 	assert.Equal(t, 1, c.Len())
 }
 
 func TestHeaderCredentialCache_EvictByVirtualKey(t *testing.T) {
 	c := newHeaderCredentialCache(8)
-	keyVK1A := headerCredentialCacheKey(schemas.MCPAuthModeVK, "vk1", "client-a")
-	keyVK1B := headerCredentialCacheKey(schemas.MCPAuthModeVK, "vk1", "client-b")
-	keyVK2 := headerCredentialCacheKey(schemas.MCPAuthModeVK, "vk2", "client-a")
+	keyVK1A := headerCredentialCacheKey(schemas.MCPAuthModeVK, "vk1", schemas.MCPClientCredentialTarget("client-a"))
+	keyVK1B := headerCredentialCacheKey(schemas.MCPAuthModeVK, "vk1", schemas.MCPClientCredentialTarget("client-b"))
+	keyVK2 := headerCredentialCacheKey(schemas.MCPAuthModeVK, "vk2", schemas.MCPClientCredentialTarget("client-a"))
 	// A user-mode identity that happens to equal the VK ID must survive:
 	// the eviction is scoped to vk-mode entries only.
-	keyUser := headerCredentialCacheKey(schemas.MCPAuthModeUser, "vk1", "client-a")
+	keyUser := headerCredentialCacheKey(schemas.MCPAuthModeUser, "vk1", schemas.MCPClientCredentialTarget("client-a"))
 	for i, k := range []string{keyVK1A, keyVK1B, keyVK2, keyUser} {
 		_, err := c.Fill(context.Background(), k, fillWithCredential(testCredential(fmt.Sprintf("vc%d", i), nil)))
 		require.NoError(t, err)
@@ -170,12 +182,12 @@ func TestHeaderCredentialCache_EvictByVirtualKey(t *testing.T) {
 
 func TestHeaderCredentialCache_EvictByUser(t *testing.T) {
 	c := newHeaderCredentialCache(8)
-	keyU1A := headerCredentialCacheKey(schemas.MCPAuthModeUser, "u1", "client-a")
-	keyU1B := headerCredentialCacheKey(schemas.MCPAuthModeUser, "u1", "client-b")
-	keyU2 := headerCredentialCacheKey(schemas.MCPAuthModeUser, "u2", "client-a")
+	keyU1A := headerCredentialCacheKey(schemas.MCPAuthModeUser, "u1", schemas.MCPClientCredentialTarget("client-a"))
+	keyU1B := headerCredentialCacheKey(schemas.MCPAuthModeUser, "u1", schemas.MCPClientCredentialTarget("client-b"))
+	keyU2 := headerCredentialCacheKey(schemas.MCPAuthModeUser, "u2", schemas.MCPClientCredentialTarget("client-a"))
 	// A vk-mode identity that happens to equal the user ID must survive:
 	// the eviction is scoped to user-mode entries only.
-	keyVK := headerCredentialCacheKey(schemas.MCPAuthModeVK, "u1", "client-a")
+	keyVK := headerCredentialCacheKey(schemas.MCPAuthModeVK, "u1", schemas.MCPClientCredentialTarget("client-a"))
 	for i, k := range []string{keyU1A, keyU1B, keyU2, keyVK} {
 		_, err := c.Fill(context.Background(), k, fillWithCredential(testCredential(fmt.Sprintf("uc%d", i), nil)))
 		require.NoError(t, err)
@@ -379,7 +391,7 @@ func TestHeaderCredentialCache_NilSafety(t *testing.T) {
 	assert.False(t, ok)
 	c.Evict("k")
 	c.EvictByCredentialID("c")
-	c.EvictByMCPClient("client")
+	c.EvictByTarget(schemas.MCPClientCredentialTarget("client"))
 	c.EvictByVirtualKey("vk")
 	c.Flush()
 	assert.Equal(t, 0, c.Len())
@@ -458,14 +470,14 @@ func TestGetCredentialByMode_AdminIdentityNormalizedToOneCacheEntry(t *testing.T
 	// The store lookup ignores identity for admin mode, so lookups with and
 	// without a stray identity must share one cache entry; otherwise the
 	// byID index could only evict one of the aliases.
-	_, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeAdmin, "stray", "mcp-1")
+	_, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeAdmin, "stray", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
-	_, err = provider.GetCredentialByMode(ctx, schemas.MCPAuthModeAdmin, "", "mcp-1")
+	_, err = provider.GetCredentialByMode(ctx, schemas.MCPAuthModeAdmin, "", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	assert.Equal(t, 1, lookupCalls(store), "admin lookups must share one cache entry regardless of identity")
 
 	provider.EvictCredentialByID("cred-admin")
-	_, err = provider.GetCredentialByMode(ctx, schemas.MCPAuthModeAdmin, "stray", "mcp-1")
+	_, err = provider.GetCredentialByMode(ctx, schemas.MCPAuthModeAdmin, "stray", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	assert.Equal(t, 2, lookupCalls(store), "byID eviction must invalidate the admin entry for every identity spelling")
 }
@@ -476,12 +488,12 @@ func TestGetCredentialByMode_SecondCallServedFromCache(t *testing.T) {
 	provider := newTestProvider(store)
 	ctx := context.Background()
 
-	cred, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	cred, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	assert.Equal(t, "v1", cred.Headers["X-Api-Key"])
 	assert.Equal(t, 1, lookupCalls(store))
 
-	cred, err = provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	cred, err = provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	assert.Equal(t, "v1", cred.Headers["X-Api-Key"])
 	assert.Equal(t, 1, lookupCalls(store), "second call must be served from cache, not the store")
@@ -493,13 +505,13 @@ func TestGetCredentialByMode_CachedHitReturnsIsolatedCopy(t *testing.T) {
 	provider := newTestProvider(store)
 	ctx := context.Background()
 
-	first, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	first, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	// A caller scribbling on its copy must never leak into the cache.
 	first.Headers["X-Api-Key"] = "mutated"
 	first.Status = schemas.MCPHeadersUserCredentialStatusOrphaned
 
-	second, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	second, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	assert.Equal(t, "v1", second.Headers["X-Api-Key"], "cached value must be isolated from caller mutation")
 	assert.Equal(t, schemas.MCPHeadersUserCredentialStatusActive, second.Status)
@@ -511,20 +523,20 @@ func TestGetCredentialByMode_UpsertEvictsSoNextReadSeesNewValues(t *testing.T) {
 	provider := newTestProvider(store)
 	ctx := context.Background()
 
-	cred, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	cred, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	require.Equal(t, "old", cred.Headers["X-Api-Key"])
 
 	sessionID := "sess-1"
 	require.NoError(t, provider.UpsertCredential(ctx, &schemas.MCPHeadersUserCredential{
-		MCPClientID: "mcp-1",
-		AuthMode:    schemas.MCPAuthModeSession,
-		SessionID:   &sessionID,
-		Headers:     map[string]string{"X-Api-Key": "new"},
-		Status:      schemas.MCPHeadersUserCredentialStatusActive,
+		Target:    schemas.MCPClientCredentialTarget("mcp-1"),
+		AuthMode:  schemas.MCPAuthModeSession,
+		SessionID: &sessionID,
+		Headers:   map[string]string{"X-Api-Key": "new"},
+		Status:    schemas.MCPHeadersUserCredentialStatusActive,
 	}))
 
-	cred, err = provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	cred, err = provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	assert.Equal(t, "new", cred.Headers["X-Api-Key"], "upsert must evict so the next read serves the new values")
 	assert.Equal(t, 2, lookupCalls(store), "post-upsert read must come from the store")
@@ -536,12 +548,12 @@ func TestGetCredentialByMode_DeleteEvictsSoNextReadIsNotFound(t *testing.T) {
 	provider := newTestProvider(store)
 	ctx := context.Background()
 
-	_, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	_, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 
 	require.NoError(t, provider.DeleteCredential(ctx, "cred-1"))
 
-	_, err = provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	_, err = provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.Error(t, err)
 	assert.ErrorIs(t, err, schemas.ErrHeadersCredentialNotFound, "post-delete lookup must see the delete, not the cached credential")
 }
@@ -552,7 +564,7 @@ func TestGetCredentialByMode_EvictByIDAfterDirectStoreDelete(t *testing.T) {
 	provider := newTestProvider(store)
 	ctx := context.Background()
 
-	_, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	_, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 
 	// Delete the row directly through the store (as the sessions revoke
@@ -562,7 +574,7 @@ func TestGetCredentialByMode_EvictByIDAfterDirectStoreDelete(t *testing.T) {
 	store.mu.Unlock()
 	provider.EvictCredentialByID("cred-1")
 
-	_, err = provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	_, err = provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.Error(t, err)
 	assert.ErrorIs(t, err, schemas.ErrHeadersCredentialNotFound)
 }
@@ -573,11 +585,11 @@ func TestGetCredentialByMode_NeedsUpdateRowIsCachedWithStatus(t *testing.T) {
 	provider := newTestProvider(store)
 	ctx := context.Background()
 
-	cred, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	cred, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	assert.Equal(t, schemas.MCPHeadersUserCredentialStatusNeedsUpdate, cred.Status)
 
-	cred, err = provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	cred, err = provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	assert.Equal(t, schemas.MCPHeadersUserCredentialStatusNeedsUpdate, cred.Status, "the cached copy must carry the row's status through")
 	assert.Equal(t, "stale", cred.Headers["X-Api-Key"])
@@ -589,7 +601,7 @@ func TestGetCredentialByMode_NegativeNotCached(t *testing.T) {
 	provider := newTestProvider(store)
 	ctx := context.Background()
 
-	_, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	_, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.Error(t, err)
 	assert.ErrorIs(t, err, schemas.ErrHeadersCredentialNotFound)
 
@@ -597,12 +609,12 @@ func TestGetCredentialByMode_NegativeNotCached(t *testing.T) {
 	// happens (there is nothing to evict) and the very next call must see it.
 	seedHeaderCredential(store, "cred-1", "mcp-1", "active", `{"X-Api-Key":"fresh"}`)
 
-	cred, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	cred, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	assert.Equal(t, "fresh", cred.Headers["X-Api-Key"], "a failed lookup must never be cached")
 }
 
-func TestGetCredentialByMode_EvictByMCPClientCoversAdminMode(t *testing.T) {
+func TestGetCredentialByMode_EvictByTargetCoversAdminMode(t *testing.T) {
 	store := newTestConfigStore()
 	now := time.Now()
 	store.mu.Lock()
@@ -620,13 +632,13 @@ func TestGetCredentialByMode_EvictByMCPClientCoversAdminMode(t *testing.T) {
 	provider := newTestProvider(store)
 	ctx := context.Background()
 
-	_, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeAdmin, "", "mcp-1")
+	_, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeAdmin, "", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	require.Equal(t, 1, lookupCalls(store))
 
-	provider.EvictCredentialsByMCPClient("mcp-1")
+	provider.EvictCredentialsByTarget(schemas.MCPClientCredentialTarget("mcp-1"))
 
-	_, err = provider.GetCredentialByMode(ctx, schemas.MCPAuthModeAdmin, "", "mcp-1")
+	_, err = provider.GetCredentialByMode(ctx, schemas.MCPAuthModeAdmin, "", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	assert.Equal(t, 2, lookupCalls(store), "client-scoped eviction must also drop the admin-mode binding")
 }

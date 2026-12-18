@@ -208,22 +208,22 @@ type ServerCallbacks interface {
 	// the provider's own write evictions here, since those reach only this
 	// process.
 	EvictOauthTokenCacheByID(ctx context.Context, tokenID string)
-	// EvictOauthTokenCacheByMCPClient drops every cached per-user MCP OAuth
-	// access token bound to the given MCP client after a client-level
-	// mutation that invalidates its token rows as a set (credential
-	// rotation, access reconciliation, client deletion).
-	EvictOauthTokenCacheByMCPClient(ctx context.Context, mcpClientID string)
+	// EvictOauthTokenCacheByTarget drops every cached per-caller OAuth
+	// access token bound to target (an MCP client, or another kind of
+	// target) after a target-level mutation that invalidates its token rows
+	// as a set (credential rotation, access reconciliation, deletion).
+	EvictOauthTokenCacheByTarget(ctx context.Context, target schemas.CredentialTarget)
 	// EvictMCPHeaderCredentialCacheByID drops the cached per-user MCP header
 	// credential backed by the given credential row ID after a database
 	// write that bypassed the headers provider's own write paths. The server
 	// also forwards the provider's own write evictions here, since those
 	// reach only this process.
 	EvictMCPHeaderCredentialCacheByID(ctx context.Context, credentialID string)
-	// EvictMCPHeaderCredentialCacheByMCPClient drops every cached per-user
-	// MCP header credential bound to the given MCP client after a
-	// client-level mutation that invalidates its credential rows as a set
-	// (needs_update schema flip, access reconciliation, client deletion).
-	EvictMCPHeaderCredentialCacheByMCPClient(ctx context.Context, mcpClientID string)
+	// EvictHeaderCredentialCacheByTarget drops every cached per-caller
+	// header credential bound to target after a target-level mutation that
+	// invalidates its credential rows as a set (needs_update schema flip,
+	// access reconciliation, deletion).
+	EvictHeaderCredentialCacheByTarget(ctx context.Context, target schemas.CredentialTarget)
 	// EvictMCPPerUserDiscoveryCache drops one caller's cached per-user
 	// discovery of one MCP client. The server forwards every write the
 	// per-user discovery store makes here, since the store's own eviction
@@ -589,8 +589,8 @@ func (s *BifrostHTTPServer) RemoveMCPClient(ctx context.Context, id string) erro
 	if err := s.MCPServerHandler.SyncMCPServer(ctx); err != nil {
 		logger.Warn("failed to sync MCP servers after removing client: %v", err)
 	}
-	s.Config.OAuthProvider.EvictUserTokensByMCPClient(id)
-	s.Config.MCPHeadersProvider.EvictCredentialsByMCPClient(id)
+	s.Config.OAuthProvider.EvictUserTokensByTarget(schemas.MCPClientCredentialTarget(id))
+	s.Config.MCPHeadersProvider.EvictCredentialsByTarget(schemas.MCPClientCredentialTarget(id))
 	s.Config.MCPPerUserDiscoveryStore.EvictDiscoveriesByMCPClient(id)
 	return nil
 }
@@ -1618,14 +1618,14 @@ func (s *BifrostHTTPServer) EvictOauthTokenCacheByID(ctx context.Context, tokenI
 	s.Config.OAuthProvider.EvictUserTokenByID(tokenID)
 }
 
-// EvictOauthTokenCacheByMCPClient drops every cached per-user MCP OAuth
-// access token bound to the given MCP client from the in-memory cache. A
-// clustered deployment overrides this to also notify peers.
-func (s *BifrostHTTPServer) EvictOauthTokenCacheByMCPClient(ctx context.Context, mcpClientID string) {
+// EvictOauthTokenCacheByTarget drops every cached per-caller OAuth access
+// token bound to target from the in-memory cache. A clustered deployment
+// overrides this to also notify peers.
+func (s *BifrostHTTPServer) EvictOauthTokenCacheByTarget(ctx context.Context, target schemas.CredentialTarget) {
 	if s.Config == nil || s.Config.OAuthProvider == nil {
 		return
 	}
-	s.Config.OAuthProvider.EvictUserTokensByMCPClient(mcpClientID)
+	s.Config.OAuthProvider.EvictUserTokensByTarget(target)
 }
 
 // EvictOauthTokenCacheByVirtualKey drops every cached vk-mode MCP OAuth
@@ -1660,14 +1660,14 @@ func (s *BifrostHTTPServer) EvictMCPHeaderCredentialCacheByID(ctx context.Contex
 	s.Config.MCPHeadersProvider.EvictCredentialByID(credentialID)
 }
 
-// EvictMCPHeaderCredentialCacheByMCPClient drops every cached per-user MCP
-// header credential bound to the given MCP client from the in-memory cache.
-// A clustered deployment overrides this to also notify peers.
-func (s *BifrostHTTPServer) EvictMCPHeaderCredentialCacheByMCPClient(ctx context.Context, mcpClientID string) {
+// EvictHeaderCredentialCacheByTarget drops every cached per-caller header
+// credential bound to target from the in-memory cache. A clustered
+// deployment overrides this to also notify peers.
+func (s *BifrostHTTPServer) EvictHeaderCredentialCacheByTarget(ctx context.Context, target schemas.CredentialTarget) {
 	if s.Config == nil || s.Config.MCPHeadersProvider == nil {
 		return
 	}
-	s.Config.MCPHeadersProvider.EvictCredentialsByMCPClient(mcpClientID)
+	s.Config.MCPHeadersProvider.EvictCredentialsByTarget(target)
 }
 
 // EvictMCPHeaderCredentialCacheByVirtualKey drops every cached vk-mode MCP
@@ -3130,7 +3130,7 @@ func (s *BifrostHTTPServer) notificationPublisher() schemas.NotificationPublishe
 
 // staleMCPOAuthDropper is what dropStaleMCPOAuthState needs from the server.
 type staleMCPOAuthDropper interface {
-	EvictOauthTokenCacheByMCPClient(ctx context.Context, mcpClientID string)
+	EvictOauthTokenCacheByTarget(ctx context.Context, target schemas.CredentialTarget)
 	EvictMCPPerUserDiscoveryCacheByMCPClient(ctx context.Context, mcpClientID string)
 	CloseAndMarkNeedsReauth(ctx context.Context, id string) error
 }
@@ -3142,7 +3142,7 @@ type staleMCPOAuthDropper interface {
 func dropStaleMCPOAuthState(callbacks staleMCPOAuthDropper) func(ctx context.Context, mcpClientID string) {
 	return func(ctx context.Context, mcpClientID string) {
 		ctx = context.WithoutCancel(ctx)
-		callbacks.EvictOauthTokenCacheByMCPClient(ctx, mcpClientID)
+		callbacks.EvictOauthTokenCacheByTarget(ctx, schemas.MCPClientCredentialTarget(mcpClientID))
 		callbacks.EvictMCPPerUserDiscoveryCacheByMCPClient(ctx, mcpClientID)
 		if err := callbacks.CloseAndMarkNeedsReauth(ctx, mcpClientID); err != nil && !errors.Is(err, schemas.ErrMCPReconnectNotApplicable) {
 			logger.Warn("failed to close MCP client %s's connection after its OAuth credentials rotated: %v", mcpClientID, err)
@@ -3685,10 +3685,11 @@ func (s *BifrostHTTPServer) DialBootMCPClients(reconnect func(ctx context.Contex
 	// the recycle; the reactive auth-failure retry covers them. Per-user
 	// (non-shared) tokens have no persistent connection, so they are skipped.
 	if s.Config.OAuthTokenRefreshWorker != nil {
-		s.Config.OAuthTokenRefreshWorker.SetOnTokenRefreshed(func(mcpClientID, authMode string) {
-			if authMode != "shared" {
+		s.Config.OAuthTokenRefreshWorker.SetOnTokenRefreshed(func(target schemas.CredentialTarget, authMode string) {
+			if authMode != "shared" || target.Kind != schemas.CredentialTargetMCPClient {
 				return
 			}
+			mcpClientID := target.ID
 			// Run in a goroutine: a reconnect can take minutes worst-case and
 			// must not block the worker's sequential refresh loop. Expected
 			// no-op outcomes (a reconnect already in progress, or a client

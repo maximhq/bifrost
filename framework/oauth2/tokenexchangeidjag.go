@@ -191,7 +191,7 @@ func (p *OAuth2Provider) getIDJAGAccessToken(ctx *schemas.BifrostContext, config
 	if !ok {
 		return "", schemas.ErrExchangeSubjectTokenMissing
 	}
-	key := userTokenCacheKey(schemas.MCPAuthModeUser, identity, config.ID, schemas.TokenExchangeProfileIDJAG)
+	key := userTokenCacheKey(schemas.MCPAuthModeUser, identity, schemas.MCPClientCredentialTarget(config.ID), schemas.TokenExchangeProfileIDJAG)
 	if cached, ok := p.userTokens.Get(key); ok {
 		return cached.accessToken, nil
 	}
