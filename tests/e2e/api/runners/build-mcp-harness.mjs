@@ -2861,6 +2861,20 @@ const contentEquals = (s) => A.custom(`content is ${displayLit(s)}`, [`pm.expect
 const contentHas = (s) => A.custom(`content contains ${displayLit(s)}`, [`pm.expect(pm.response.json().content, 'body: ' + pm.response.text()).to.include(${lit(s)});`]);
 const isError = () => A.custom("is_error is true", ["pm.expect(pm.response.json().is_error, 'body: ' + pm.response.text()).to.equal(true);"]);
 const noIsError = () => A.custom("there is no is_error", ["pm.expect(pm.response.json(), 'body: ' + pm.response.text()).to.not.have.property('is_error');"]);
+// Code mode stubs, docs and listings are "#" comment lines; a Markdown client renders them as headings unless fenced.
+const fencedReply = (lang) => A.custom(`content is one \`\`\`${lang} fence`, [
+  "var c = pm.response.json().content;",
+  `pm.expect(c.indexOf(${lit("```" + lang + "\n")}), 'body: ' + pm.response.text()).to.equal(0);`,
+  "pm.expect(c.slice(-4)).to.equal('\\n```');",
+]);
+// A failed executeToolCode run ends with one "Available servers:" line naming the bound servers,
+// and no hint repeats that list.
+const serversFooter = () => A.custom("content ends with a one-line \"Available servers:\" footer naming cm, the only server list in the reply", [
+  "var c = pm.response.json().content;",
+  "pm.expect(c, 'body: ' + pm.response.text()).to.not.include('Environment:');",
+  "pm.expect(c).to.match(/\\n\\nAvailable servers: [^\\n]*\\bcm\\b[^\\n]*$/);",
+  "pm.expect(c.match(/Available server/g)).to.have.lengthOf(1);",
+]);
 const callsEmpty = (id, server) => mockGet(id, server, `${server} received no tool call`, [A.custom("calls is empty", ["pm.expect(pm.response.json().counters.calls, 'body: ' + pm.response.text()).to.eql({});"])]);
 const ECHO_CALL = toolCall("alpha-echo", { text: "hi" });
 
@@ -2932,7 +2946,7 @@ const code = (id, title, src, asserts) => meta(id, title, "executeToolCode", { c
 const INF49 = folder("INF-49 Tool binding", `Setup: ${CM_TEXT}; mcp_code_mode_binding_level "tool".`, [
   ...cmSetup("INF-49"), readConfig("INF-49"),
   putConfig("INF-49", "setup: set mcp_code_mode_binding_level \"tool\"", ["cc.mcp_code_mode_binding_level = 'tool';"], [A.status(200)]),
-  meta("INF-49", "listToolFiles", "listToolFiles", "{}", [A.status(200), A.custom("lists servers/cm/add.pyi and servers/cm/echo.pyi, and no other file", [
+  meta("INF-49", "listToolFiles", "listToolFiles", "{}", [A.status(200), fencedReply("text"), A.custom("lists servers/cm/add.pyi and servers/cm/echo.pyi, and no other file", [
     "var c = pm.response.json().content;",
     "pm.expect(c, 'body: ' + pm.response.text()).to.include('servers/\\n  cm/\\n    add.pyi\\n    echo.pyi');",
     "pm.expect(c.split('\\n').filter(function (l) { return /\\.pyi$/.test(l); })).to.eql(['    add.pyi', '    echo.pyi']);",
@@ -2953,21 +2967,33 @@ const INF50 = folder("INF-50 readToolFile errors", `Setup: ${CM_TEXT}.`, [
 
 const INF51 = folder("INF-51 readToolFile success and slicing", `Setup: ${CM_TEXT}.`, [
   ...cmSetup("INF-51"),
-  execBody("INF-51", "readToolFile servers/cm.pyi", toolCall("readToolFile", { fileName: "servers/cm.pyi" }), [A.status(200), noIsError(), A.custom("line 1 is \"# Total lines: N (this is the complete file, no need to paginate)\"", [
-    "var first = pm.response.json().content.split('\\n')[0];",
-    "pm.expect(first, 'body: ' + pm.response.text()).to.match(/^# Total lines: \\d+ \\(this is the complete file, no need to paginate\\)$/);",
-  ]), contentHas("# cm server tools")], { extraTests: ["pm.collectionVariables.set('inf51_line2', pm.response.json().content.split('\\n')[1]);"] }),
+  execBody("INF-51", "readToolFile servers/cm.pyi", toolCall("readToolFile", { fileName: "servers/cm.pyi" }), [A.status(200), noIsError(), A.custom("reply is a python fence whose line 1 is \"# Total lines: N (complete)\" with N the exact line count", [
+    "var lines = pm.response.json().content.split('\\n');",
+    "pm.expect(lines[0], 'body: ' + pm.response.text()).to.equal('```python');",
+    "pm.expect(lines[lines.length - 1]).to.equal('```');",
+    "pm.expect(lines[1]).to.equal('# Total lines: ' + (lines.length - 2) + ' (complete)');",
+  ]), contentHas("# cm server tools")], { extraTests: [
+    "var full = pm.response.json().content.split('\\n');",
+    "pm.collectionVariables.set('inf51_line2', full[2]);",
+    "pm.collectionVariables.set('inf51_line3', full[3]);",
+    "pm.collectionVariables.set('inf51_total', String(full.length - 2));",
+  ] }),
+  meta("INF-51", "readToolFile servers/cm.pyi lines 1 to 3", "readToolFile", { fileName: "servers/cm.pyi", startLine: 1, endLine: 3 }, [A.status(200), noIsError(), A.custom("line 1 is \"# Lines 1-3 of N\", not the (complete) header, followed by lines 2 and 3 of the full read", [
+    "var c = pm.response.json().content;",
+    "pm.expect(c, 'body: ' + pm.response.text()).to.not.include('(complete)');",
+    "pm.expect(c).to.equal('```python\\n# Lines 1-3 of ' + pm.collectionVariables.get('inf51_total') + '\\n' + pm.collectionVariables.get('inf51_line2') + '\\n' + pm.collectionVariables.get('inf51_line3') + '\\n```');",
+  ])]),
   meta("INF-51", "readToolFile servers/cm.pyi lines 2 to 2", "readToolFile", { fileName: "servers/cm.pyi", startLine: 2, endLine: 2 }, [A.status(200), A.custom("content is exactly line 2 of the full read", [
     "var c = pm.response.json().content;",
     "pm.expect(c, 'body: ' + pm.response.text()).to.be.a('string').and.not.equal('');",
-    "pm.expect(c).to.equal(pm.collectionVariables.get('inf51_line2'));",
+    "pm.expect(c).to.equal('```python\\n' + pm.collectionVariables.get('inf51_line2') + '\\n```');",
   ])]),
   cmTeardown("INF-51"),
 ]);
 
 const INF52 = folder("INF-52 getToolDocs", `Setup: ${CM_TEXT}.`, [
   ...cmSetup("INF-52"),
-  meta("INF-52", "getToolDocs cm/echo", "getToolDocs", { server: "cm", tool: "echo" }, [A.status(200), contentHas("# Documentation for cm.echo tool")]),
+  meta("INF-52", "getToolDocs cm/echo", "getToolDocs", { server: "cm", tool: "echo" }, [A.status(200), fencedReply("python"), contentHas("# Documentation for cm.echo tool")]),
   meta("INF-52", "getToolDocs with no server", "getToolDocs", { tool: "echo" }, [A.status(400)]),
   meta("INF-52", "getToolDocs server x", "getToolDocs", { server: "x", tool: "echo" }, [A.status(200), isError(), contentHas("Server 'x' not found")]),
   meta("INF-52", "getToolDocs cm/x", "getToolDocs", { server: "cm", tool: "x" }, [A.status(200), isError(), contentHas("Tool 'x' not found in server 'cm'")]),
@@ -3033,7 +3059,11 @@ const INF53 = folder("INF-53 executeToolCode reply shapes", `Setup: ${CM_TEXT}.`
   ...cmSetup("INF-53"),
   code("INF-53", "result = 6*7", "result = 6*7", [A.status(200), contentEquals("Execution completed successfully.\nReturn value: 42"), noIsError()]),
   code("INF-53", "print('a')", "print('a')", [A.status(200), contentEquals("Print output:\na\n\nExecution completed successfully.")]),
-  code("INF-53", "x = 1", "x = 1", [A.status(200), isError(), contentHas("Execution completed but produced no data")]),
+  code("INF-53", "a dict result", "result = {\"b\": [1, 2], \"a\": \"x\"}", [A.status(200), noIsError(), contentEquals("Execution completed successfully.\nReturn value: {\"a\":\"x\",\"b\":[1,2]}")]),
+  code("INF-53", "x = 1", "x = 1", [A.status(200), isError(), contentHas("Execution completed but produced no data"), serversFooter()]),
+  code("INF-53", "fail('stop')", "fail('stop')", [A.status(200), isError(), contentHas("stop"), serversFooter()]),
+  code("INF-53", "result = 1 // 0", "result = 1 // 0", [A.status(200), isError(), contentHas("division by zero"), serversFooter()]),
+  code("INF-53", "result = foo", "result = foo", [A.status(200), isError(), contentHas("Variable 'foo' is not defined."), serversFooter()]),
   cmTeardown("INF-53"),
 ]);
 
@@ -3073,7 +3103,7 @@ const INF57 = folder("INF-57 Nested call transport failure", `Setup: ${CM_TEXT};
   cmTeardown("INF-57"),
 ]);
 
-const INF59 = folder("INF-59 Per-client timeout inside code mode", `Setup: ${CM_TEXT}, tool_execution_timeout 1; the global tool execution timeout stays 30s; cm then answers every tools/call after 5s. Then the client's timeout is raised to 10 and the global lowered to 2: the script's own deadline still ends the nested call.`, [
+const INF59 = folder("INF-59 Per-client timeout inside code mode", `Setup: ${CM_TEXT}, tool_execution_timeout 1; the global tool execution timeout stays at its 180s default; cm then answers every tools/call after 5s. Then the client's timeout is raised to 10 and the global lowered to 2: the script's own deadline still ends the nested call.`, [
   ...cmSetup("INF-59", ["echo", "add"], { tool_execution_timeout: 1 }),
   mockPost("INF-59", "cm", "faults", "setup: cm answers every tools/call after 5s", { faults: { latency: "5s", methods: ["tools/call"] } }),
   code("INF-59", "call cm.echo", "r = cm.echo(text='hi')\nresult = r", [A.status(200), isError(), contentHas("timed out after 1s"), responseTime(null, 4000)]),
@@ -3926,16 +3956,19 @@ const CONN09 = folder("CONN-09 Protocol errors and 5xx", "Setup: alpha (echo_too
   deleteClient("CONN-09", "conn09-c"),
 ]);
 
-const CONN10 = folder("CONN-10 Tool execution timeout", "Setup: alpha (echo_tool, add_tool); HTTP clients on alpha, auth none, per call, tools_to_execute [\"*\"]: conn10o with tool_execution_timeout 2s, then conn10d with the default timeout. alpha's faults are scoped to tools/call: latency 5s for the override, hang 35s for the default.", [
+const CONN10 = folder("CONN-10 Tool execution timeout", "Setup: alpha (echo_tool, add_tool); HTTP clients on alpha, auth none, per call, tools_to_execute [\"*\"]: conn10o with tool_execution_timeout 2s, then conn10d with the default timeout (180s), then conn10c, a code-mode client with the default timeout. alpha's faults are scoped to tools/call: latency 5s for the override, latency 35s for the default, which the old 30s default cut off, both for a direct call and for a code mode script, whose whole run the global timeout bounds.", [
   ...freshServer("CONN-10", "alpha", ["echo_tool", "add_tool"]),
   createClient("CONN-10", httpClient("conn10-o", "conn10o", "alpha", { tool_execution_timeout: 2, tools_to_execute: ["*"] }), "setup: create conn10o with a 2s tool timeout"),
   mockPost("CONN-10", "alpha", "faults", "setup: alpha answers tools/call after 5s", { faults: { latency: "5s", methods: ["tools/call"] } }),
   execTool("CONN-10", "execute with the 2s override", "conn10o-echo_tool", [A.status(400), A.msgContains("MCP tool call timed out after 2s: conn10o-echo_tool"), responseTime(1500, 4500)]),
   createClient("CONN-10", httpClient("conn10-d", "conn10d", "alpha", { tools_to_execute: ["*"] }), "setup: create conn10d with the default tool timeout"),
-  mockPost("CONN-10", "alpha", "faults", "setup: alpha hangs 35s on tools/call", { faults: { hang: "35s", methods: ["tools/call"] } }),
-  execTool("CONN-10", "execute with the default timeout", "conn10d-echo_tool", [A.status(400), A.msgContains("timed out after 30s")]),
+  mockPost("CONN-10", "alpha", "faults", "setup: alpha answers tools/call after 35s", { faults: { latency: "35s", methods: ["tools/call"] } }),
+  execTool("CONN-10", "execute with the default timeout past 30s", "conn10d-echo_tool", [A.status(200), contentEquals("echo_tool:{\"text\":\"hi\"}"), noIsError(), responseTime(34000, 60000)]),
+  createClient("CONN-10", httpClient("conn10-c", "conn10c", "alpha", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: register conn10c as a code-mode client with the default tool timeout"),
+  code("CONN-10", "executeToolCode calls conn10c.echo_tool with the default timeout past 30s", "result = conn10c.echo_tool(text='hi')",
+    [A.status(200), contentEquals(`Execution completed successfully.\nReturn value: ${lit("echo_tool:{\"text\":\"hi\"}")}`), noIsError(), responseTime(34000, 60000)]),
   mockPost("CONN-10", "alpha", "faults/clear", "teardown: clear alpha's faults"),
-  deleteClient("CONN-10", "conn10-o"), deleteClient("CONN-10", "conn10-d"),
+  deleteClient("CONN-10", "conn10-o"), deleteClient("CONN-10", "conn10-d"), deleteClient("CONN-10", "conn10-c"),
 ]);
 
 // waitForMock polls a fleet server's state, 250ms apart for up to about 10s, until cond (ES5 on the state s) holds.
@@ -6170,6 +6203,180 @@ const LOG10 = folder("LOG-10 Code mode inside agent mode", `Setup: ${AGENT_TEXT(
   agentTeardown("LOG-10"),
 ]);
 
+// INF-87: a code-mode script's nested image/audio results. On /mcp, a successful run attaches every successful nested
+// call's media after the reply text; a nested error or a failed run attaches none. Outside the gateway nothing is
+// attached, and a structured result names its media under _media for the script and the Return value. capture_plain is
+// the plain case: text plus image/audio blocks and no structuredContent, so the script sees the placeholders in its string.
+const INF87_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+const INF87_WAV = "UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQIAAAAAAA==";
+const INF87_IMAGE = "[image/png, 69 bytes returned by the tool, not shown]";
+const INF87_AUDIO = "[audio/wav, 48 bytes returned by the tool, not shown]";
+const INF87_MEDIA = [{ type: "image", data: INF87_PNG, mimeType: "image/png" }, { type: "audio", data: INF87_WAV, mimeType: "audio/wav" }];
+const INF87_READ = "r = cm.capture()\nresult = [r[\"title\"], r[\"_media\"][0], r[\"_media\"][1]]";
+const INF87_RETURN = `Return value: ${JSON.stringify(["Fixture capture", INF87_IMAGE, INF87_AUDIO])}`;
+const INF87_PLAIN_READ = "r = cm.capture_plain()\nresult = r.split(\"\\n\")";
+const INF87_PLAIN_RETURN = `Return value: ${JSON.stringify(["plain capture", INF87_IMAGE, INF87_AUDIO])}`;
+// inf87PlainReply checks a gateway reply to INF87_PLAIN_READ: the text, then the PNG and the WAV.
+const inf87PlainReply = [A.status(200), A.custom("content is the text, then the PNG and the WAV; the script saw the placeholders", [
+  "var r = pm.response.json().result;",
+  "pm.expect(r && r.isError, 'body: ' + pm.response.text()).to.not.equal(true);",
+  "pm.expect(r.content.map(function (c) { return c.type; })).to.eql(['text', 'image', 'audio']);",
+  `pm.expect(r.content.slice(1)).to.eql(${lit(INF87_MEDIA)});`,
+  "var text = r.content[0].text;",
+  `pm.expect(text).to.include(${lit(INF87_PLAIN_RETURN)});`,
+  `pm.expect(text).to.include(${lit(`Attached media: ${INF87_IMAGE} ${INF87_AUDIO}`)});`,
+  `pm.expect(text).to.not.include(${lit(INF87_PNG)});`,
+  `pm.expect(text).to.not.include(${lit(INF87_WAV)});`,
+])];
+// noMediaBytes checks a text holds neither the base64 nor an attachment line.
+const inf87NoMedia = (expr) => [
+  `pm.expect(${expr}, 'body: ' + pm.response.text()).to.not.include(${lit(INF87_PNG)});`,
+  `pm.expect(${expr}).to.not.include(${lit(INF87_WAV)});`,
+  `pm.expect(${expr}).to.not.include('Attached media:');`,
+];
+const INF87 = folder("INF-87 Code mode nested media", `Setup: cm serves capture (text "capture complete", a 69-byte PNG, a 48-byte WAV, structuredContent {"title": "Fixture capture"}), capture_fail (the same blocks with isError true and text "capture failed") and capture_plain (text "plain capture", the same PNG and WAV, no structuredContent); cm registered as a code-mode client, auth none, per call, tools_to_execute ["*"], tools_to_auto_execute ["*"]; ${LLM_TEXT}. Gateway replies are read on /mcp and on cm's own slug /mcp/cm; the agent loop runs on /v1/chat/completions and /v1/responses.`, [
+  ...serveTools("INF-87", "cm", [
+    { name: "capture", reply: { content: [{ type: "text", text: "capture complete" }, ...INF87_MEDIA], structuredContent: { title: "Fixture capture" } } },
+    { name: "capture_fail", reply: { content: [{ type: "text", text: "capture failed" }, ...INF87_MEDIA], structuredContent: { title: "Fixture capture" }, isError: true } },
+    { name: "capture_plain", reply: { content: [{ type: "text", text: "plain capture" }, ...INF87_MEDIA] } },
+  ], "capture, capture_fail and capture_plain"),
+  createClient("INF-87", httpClient("inf-87-cm", "cm", "cm", { tools_to_execute: ["*"], tools_to_auto_execute: ["*"], is_code_mode_client: true }), "setup: register cm as a code-mode client"),
+  rpc("INF-87", "/mcp: a script reads the title and _media; the reply attaches the PNG and the WAV after its text", call("executeToolCode", { code: INF87_READ }), { asserts: [A.status(200), A.custom("content is the text, then the PNG and the WAV", [
+    "var r = pm.response.json().result;",
+    "pm.expect(r && r.isError, 'body: ' + pm.response.text()).to.not.equal(true);",
+    "pm.expect(r.content.map(function (c) { return c.type; })).to.eql(['text', 'image', 'audio']);",
+    `pm.expect(r.content.slice(1)).to.eql(${lit(INF87_MEDIA)});`,
+    "var text = r.content[0].text;",
+    `pm.expect(text).to.include(${lit(INF87_RETURN)});`,
+    `pm.expect(text).to.include(${lit(`Attached media: ${INF87_IMAGE} ${INF87_AUDIO}`)});`,
+    `pm.expect(text).to.not.include(${lit(INF87_PNG)});`,
+    `pm.expect(text).to.not.include(${lit(INF87_WAV)});`,
+  ])] }),
+  rpc("INF-87", "/mcp/cm: the same script on cm's own slug attaches the PNG and the WAV after its text", call("executeToolCode", { code: INF87_READ }), { path: "/mcp/cm", asserts: [A.status(200), A.custom("content is the text, then the PNG and the WAV", [
+    "var r = pm.response.json().result;",
+    "pm.expect(r && r.isError, 'body: ' + pm.response.text()).to.not.equal(true);",
+    "pm.expect(r.content.map(function (c) { return c.type; })).to.eql(['text', 'image', 'audio']);",
+    `pm.expect(r.content.slice(1)).to.eql(${lit(INF87_MEDIA)});`,
+    `pm.expect(r.content[0].text).to.include(${lit(INF87_RETURN)});`,
+    `pm.expect(r.content[0].text).to.include(${lit(`Attached media: ${INF87_IMAGE} ${INF87_AUDIO}`)});`,
+  ])] }),
+  rpc("INF-87", "/mcp: a script splits a plain capture (no structuredContent) and sees the placeholders; the reply attaches the PNG and the WAV after its text", call("executeToolCode", { code: INF87_PLAIN_READ }), { asserts: inf87PlainReply }),
+  rpc("INF-87", "/mcp/cm: the same plain capture on cm's own slug", call("executeToolCode", { code: INF87_PLAIN_READ }), { path: "/mcp/cm", asserts: inf87PlainReply }),
+  rpc("INF-87", "/mcp: a nested call that answers isError attaches nothing", call("executeToolCode", { code: "r = cm.capture_fail()\nresult = r.error" }), { asserts: [A.status(200), A.custom("one text block naming the failure, no media", [
+    "var r = pm.response.json().result;",
+    "pm.expect(r && r.isError, 'body: ' + pm.response.text()).to.not.equal(true);",
+    "pm.expect(r.content.map(function (c) { return c.type; })).to.eql(['text']);",
+    "var text = r.content[0].text;",
+    "pm.expect(text).to.include('capture failed');",
+    "pm.expect(text).to.include('Execution completed, but 1 nested tool call failed.');",
+    ...inf87NoMedia("text"),
+  ])] }),
+  rpc("INF-87", "/mcp: a run that fails after a capture attaches nothing", call("executeToolCode", { code: "r = cm.capture()\nprint(\"seen:\", r[\"title\"])\nfail(\"stopped after capture\")" }), { asserts: [A.status(200), toolResultError(null, "stopped after capture"), A.custom("one text block with the print output, no media", [
+    "var r = pm.response.json().result;",
+    "pm.expect(r.content.map(function (c) { return c.type; }), 'body: ' + pm.response.text()).to.eql(['text']);",
+    "pm.expect(r.content[0].text).to.include('seen: Fixture capture');",
+    ...inf87NoMedia("r.content[0].text"),
+  ])] }),
+  mockCalls("INF-87", "cm", "capture", 3),
+  mockCalls("INF-87", "cm", "capture_plain", 2),
+  execBody("INF-87", "/v1/mcp/tool/execute: the Return value names the media under _media and nothing is attached", toolCall("executeToolCode", { code: INF87_READ }), [A.status(200), noIsError(), contentHas(INF87_RETURN), A.custom("no media bytes and no attachment line", [
+    "var text = pm.response.json().content;",
+    ...inf87NoMedia("text"),
+  ])]),
+  execBody("INF-87", "/v1/mcp/tool/execute in the Responses format: the same", { call_id: "inf87-call", name: "executeToolCode", arguments: lit({ code: INF87_READ }) }, [A.status(200), A.custom("a function_call_output for inf87-call, not incomplete, whose string output names the media and attaches nothing", [
+    "var b = pm.response.json();",
+    "pm.expect(b.type, 'body: ' + pm.response.text()).to.equal('function_call_output');",
+    "pm.expect(b.call_id).to.equal('inf87-call');",
+    "pm.expect(b.status).to.not.equal('incomplete');",
+    "pm.expect(b.output).to.be.a('string');",
+    `pm.expect(b.output).to.include(${lit(INF87_RETURN)});`,
+    ...inf87NoMedia("b.output"),
+  ])], { query: "?format=responses" }),
+  llmScript("INF-87", "inf87", { turns: [{ tool_calls: [llmCall("c1", "executeToolCode", { code: INF87_READ })] }, { text: "done" }] }),
+  infPost("INF-87", "agent mode: the model calls executeToolCode, then answers \"done\"", "/v1/chat/completions", chatBody("inf87"), [A.status(200), chatContent("done")]),
+  llmCaptured("INF-87", "turn 2's tool result names the media under _media and carries no media", "inf87", [reqCount(2), A.custom("tool message c1 has the Return value and no media", [REQS, TOOL_MSGS(1),
+    "var c = typeof tm.c1 === 'string' ? tm.c1 : JSON.stringify(tm.c1);",
+    `pm.expect(c, JSON.stringify(reqs[1].json.messages)).to.include(${lit(INF87_RETURN)});`,
+    ...inf87NoMedia("c"),
+  ])]),
+  llmScript("INF-87", "inf87-resp", { turns: [{ tool_calls: [llmCall("c1", "executeToolCode", { code: INF87_READ })] }, { text: "done" }] }),
+  infResponses("INF-87", "agent mode on /v1/responses: the model calls executeToolCode, then answers \"done\"", "inf87-resp", [A.status(200), A.custom("the output is the final message and no function_call", [
+    "var out = pm.response.json().output || [];",
+    "pm.expect(out.map(function (o) { return o.type; }), 'body: ' + pm.response.text()).to.eql(['message']);",
+    "pm.expect(out[0].content[0].text).to.equal('done');",
+  ])]),
+  llmCaptured("INF-87", "turn 2's function_call_output for c1 names the media under _media and carries no media", "inf87-resp", [reqCount(2), A.custom("function_call_output c1 has the Return value and no media", [REQS,
+    "var outs = (reqs[1].json.input || []).filter(function (i) { return i.type === 'function_call_output'; });",
+    "pm.expect(outs.map(function (o) { return o.call_id; }), JSON.stringify(reqs[1].json.input)).to.eql(['c1']);",
+    "var c = typeof outs[0].output === 'string' ? outs[0].output : JSON.stringify(outs[0].output);",
+    `pm.expect(c).to.include(${lit(INF87_RETURN)});`,
+    ...inf87NoMedia("c"),
+  ])]),
+  deleteClient("INF-87", "inf-87-cm"),
+]);
+
+// INF-88: nested media a structured result cannot name. A structuredContent that already has a _media key, or that is
+// not an object, reaches the script unchanged, so its image/audio blocks have no name the script could see. A successful
+// run on /mcp attaches none of them and its reply says how many were withheld.
+const INF88_NAMED_READ = "r = cm.capture_named()\nresult = [r[\"title\"], r[\"_media\"]]";
+const INF88_NAMED_RETURN = `Return value: ${JSON.stringify(["Named capture", "server value"])}`;
+const INF88_LIST_READ = "result = cm.capture_list()";
+const INF88_LIST_RETURN = `Return value: ${JSON.stringify(["one", "two"])}`;
+const INF88_WITHHELD = "Note: 2 media block(s) from nested tool results were not attached because the result's structuredContent could not name them under _media.";
+// inf88Withheld checks a gateway reply: one text block with the unchanged structured value and the withheld note, no media.
+const inf88Withheld = (ret) => [A.status(200), A.custom("one text block with the unchanged structured value and a note for two withheld blocks, no media", [
+  "var r = pm.response.json().result;",
+  "pm.expect(r && r.isError, 'body: ' + pm.response.text()).to.not.equal(true);",
+  "pm.expect(r.content.map(function (c) { return c.type; })).to.eql(['text']);",
+  "var text = r.content[0].text;",
+  `pm.expect(text).to.include(${lit(ret)});`,
+  `pm.expect(text).to.include(${lit(INF88_WITHHELD)});`,
+  ...inf87NoMedia("text"),
+])];
+const INF88 = folder("INF-88 Code mode media a structured result cannot name", `Setup: cm serves capture_named (text "named capture", the INF-87 PNG and WAV, structuredContent {"title": "Named capture", "_media": "server value"}) and capture_list (text "list capture", the same PNG and WAV, structuredContent ["one", "two"]); cm registered as a code-mode client, auth none, per call, tools_to_execute and tools_to_auto_execute ["*"].`, [
+  ...serveTools("INF-88", "cm", [
+    { name: "capture_named", reply: { content: [{ type: "text", text: "named capture" }, ...INF87_MEDIA], structuredContent: { title: "Named capture", _media: "server value" } } },
+    { name: "capture_list", reply: { content: [{ type: "text", text: "list capture" }, ...INF87_MEDIA], structuredContent: ["one", "two"] } },
+  ], "capture_named and capture_list"),
+  createClient("INF-88", httpClient("inf-88-cm", "cm", "cm", { tools_to_execute: ["*"], tools_to_auto_execute: ["*"], is_code_mode_client: true }), "setup: register cm as a code-mode client"),
+  rpc("INF-88", "/mcp: a structuredContent that already has _media keeps the server's value; both blocks are withheld", call("executeToolCode", { code: INF88_NAMED_READ }), { asserts: inf88Withheld(INF88_NAMED_RETURN) }),
+  rpc("INF-88", "/mcp/cm: the same on cm's own slug", call("executeToolCode", { code: INF88_NAMED_READ }), { path: "/mcp/cm", asserts: inf88Withheld(INF88_NAMED_RETURN) }),
+  rpc("INF-88", "/mcp: a structuredContent that is a list reaches the script unchanged; both blocks are withheld", call("executeToolCode", { code: INF88_LIST_READ }), { asserts: inf88Withheld(INF88_LIST_RETURN) }),
+  rpc("INF-88", "/mcp/cm: the same on cm's own slug", call("executeToolCode", { code: INF88_LIST_READ }), { path: "/mcp/cm", asserts: inf88Withheld(INF88_LIST_RETURN) }),
+  mockCalls("INF-88", "cm", "capture_named", 2),
+  mockCalls("INF-88", "cm", "capture_list", 2),
+  deleteClient("INF-88", "inf-88-cm"),
+]);
+
+// INF-89: the per-run forwarding limit. One successful run on /mcp collects at most 20 media blocks; eleven captures
+// return 22, so the reply attaches the first 20 and notes the 2 it left out.
+const INF89_READ = "for i in range(11):\n    cm.capture()\nresult = \"done\"";
+const INF89_DROPPED = "Note: 2 media block(s) from nested tool results exceeded the forwarding limit and were not attached.";
+const INF89_ATTACHED = `Attached media: ${Array(10).fill(`${INF87_IMAGE} ${INF87_AUDIO}`).join(" ")}`;
+const INF89 = folder("INF-89 Code mode nested media forwarding limit", `Setup: cm serves capture (as in INF-87: text "capture complete", a 69-byte PNG, a 48-byte WAV, structuredContent {"title": "Fixture capture"}); cm registered as a code-mode client, auth none, per call, tools_to_execute and tools_to_auto_execute ["*"]; mcp_code_mode_limits max_tool_calls 16.`, [
+  ...serveTools("INF-89", "cm", [
+    { name: "capture", reply: { content: [{ type: "text", text: "capture complete" }, ...INF87_MEDIA], structuredContent: { title: "Fixture capture" } } },
+  ], "capture"),
+  createClient("INF-89", httpClient("inf-89-cm", "cm", "cm", { tools_to_execute: ["*"], tools_to_auto_execute: ["*"], is_code_mode_client: true }), "setup: register cm as a code-mode client"),
+  readConfig("INF-89"),
+  limits("INF-89", "setup: max_tool_calls 16", { max_tool_calls: 16 }),
+  rpc("INF-89", "/mcp: eleven captures attach the first 20 of 22 blocks and note the 2 left out", call("executeToolCode", { code: INF89_READ }), { asserts: [A.status(200), A.custom("content is the text, then ten PNG and WAV pairs; the text lists 20 attachments and notes 2 omitted", [
+    "var r = pm.response.json().result;",
+    "pm.expect(r && r.isError, 'body: ' + pm.response.text()).to.not.equal(true);",
+    "pm.expect(r.content.length).to.equal(21);",
+    "pm.expect(r.content[0].type).to.equal('text');",
+    `pm.expect(r.content.slice(1)).to.eql(${lit(Array(10).fill(INF87_MEDIA).flat())});`,
+    "var text = r.content[0].text;",
+    `pm.expect(text).to.include(${lit(INF89_ATTACHED + "\n")});`,
+    `pm.expect(text).to.include(${lit(INF89_DROPPED)});`,
+    `pm.expect(text).to.not.include(${lit(INF87_PNG)});`,
+    `pm.expect(text).to.not.include(${lit(INF87_WAV)});`,
+  ])] }),
+  mockCalls("INF-89", "cm", "capture", 11),
+  putConfig("INF-89", "teardown: restore the config and reset mcp_code_mode_limits", ["cc.mcp_code_mode_limits = {};"], [A.status(200)]),
+  deleteClient("INF-89", "inf-89-cm"),
+]);
+
 // ================================================================ provider-injected tools on the mock LLM
 
 // A provider's injected_tools expose one MCP tool to the model under a name of the provider's choosing, and Bifrost
@@ -7652,9 +7859,9 @@ const LOG39 = folder("LOG-39 Delete without valid auth", `Setup: ${LOCK_TEXT}; t
 const INF48 = folder("INF-48 listToolFiles, server binding", `Setup: ${CM_TEXT}; plus alpha (echo_tool, add_tool) registered as client alpha, auth none, per call, which is not a code-mode client. cm is then disabled.`, [
   ...cmSetup("INF-48"),
   ...setClient("INF-48", {}),
-  meta("INF-48", "listToolFiles", "listToolFiles", {}, [A.status(200), A.custom("starts \"# Workflow: listToolFiles -> readToolFile\" and lists servers/ with cm.pyi only", [
+  meta("INF-48", "listToolFiles", "listToolFiles", {}, [A.status(200), fencedReply("text"), A.custom("the fence opens on \"# Workflow: listToolFiles -> readToolFile\" and lists servers/ with cm.pyi only", [
     "var c = pm.response.json().content;",
-    "pm.expect(c.indexOf('# Workflow: listToolFiles -> readToolFile'), 'content: ' + c).to.equal(0);",
+    "pm.expect(c.indexOf('```text\\n# Workflow: listToolFiles -> readToolFile'), 'content: ' + c).to.equal(0);",
     "pm.expect(c).to.include('servers/');",
     "pm.expect(c.match(/[\\w.-]+\\.pyi/g)).to.eql(['cm.pyi']);",
   ])]),
@@ -9044,7 +9251,7 @@ const INF81 = folder("INF-81 Code-mode stubs flatten a root-level union", `Setup
   ...serveTools("INF-81", "cm", [FETCH_REPORT], FETCH_REPORT_TEXT),
   createClient("INF-81", httpClient("inf-81-cm", "cm", "cm", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: register cm as a code-mode client"),
   meta("INF-81", "readToolFile servers/cm.pyi", "readToolFile", { fileName: "servers/cm.pyi" }, [A.status(200), noIsError(), contentHas(FETCH_REPORT_STUB)]),
-  meta("INF-81", "getToolDocs cm/fetch_report", "getToolDocs", { server: "cm", tool: "fetch_report" }, [A.status(200), noIsError(), contentHas(FETCH_REPORT_STUB),
+  meta("INF-81", "getToolDocs cm/fetch_report", "getToolDocs", { server: "cm", tool: "fetch_report" }, [A.status(200), noIsError(), fencedReply("python"), contentHas(FETCH_REPORT_STUB),
     contentHas('kind (Literal["sales", "inventory"]): kind parameter (required)'), contentHas("warehouse (str): warehouse parameter (optional)"),
     contentHas('cm.fetch_report(kind="...")')]),
   cmTeardown("INF-81"),
@@ -14209,6 +14416,84 @@ const INF85 = folder("INF-85 Code mode catalogue follows x-bf-mcp-include-tools 
   ...cmNarrowTeardown("INF-85"),
 ]);
 
+// INF-86: crm's raw tool names get-user and get_user normalize to one identifier. get_user keeps it and
+// get-user is called as get_user_2 on every surface, and tools_to_auto_execute ["get-user"] lets a script run
+// get_user_2 without approval but not get_user. The mock answers a call with "<raw name>:<arguments>", so a
+// result names the upstream tool that ran.
+const INF86_TOOLS = [{ name: "get-user", description: "Fetch a user by email" }, { name: "get_user", description: "Look up a user record" }];
+const INF86_RUNS = (raw) => contentHas(`${raw}:`);
+const INF86_RESP_DONE = A.custom("the output is the final message \"done\" and no function_call", [
+  "var out = pm.response.json().output || [];",
+  "pm.expect(out.map(function (o) { return o.type; }), 'body: ' + pm.response.text()).to.eql(['message']);",
+  "pm.expect(out[0].content[0].text).to.equal('done');",
+]);
+// INF86_RESP_OUT asserts turn 2's input carries the function_call_output for callId, including text.
+const INF86_RESP_OUT = (callId, text) => A.custom(`the function_call_output for ${callId} includes ${displayLit(text)}`, [REQS,
+  `var outs = (reqs[1].json.input || []).filter(function (i) { return i.type === 'function_call_output' && i.call_id === ${lit(callId)}; });`,
+  "pm.expect(outs.length, JSON.stringify(reqs[1].json.input)).to.equal(1);",
+  `pm.expect(typeof outs[0].output === 'string' ? outs[0].output : JSON.stringify(outs[0].output)).to.include(${lit(text)});`,
+]);
+const INF86 = folder("INF-86 Colliding tool names get distinct callable names", `Setup: ${LLM_TEXT}; crm serves get-user ("Fetch a user by email") and get_user ("Look up a user record"), registered as a code-mode client, auth none, per call, tools_to_execute ["*"], tools_to_auto_execute ["get-user"]. listToolFiles, readToolFile and getToolDocs, then executeToolCode calls; then chats where the model runs executeToolCode with crm.get_user_2(), crm.get_user() and a built-in-only script, and one where it calls crm.get-user as a plain tool; then the same calls on /v1/responses.`, [
+  ...serveTools("INF-86", "crm", INF86_TOOLS, "get-user and get_user"),
+  createClient("INF-86", httpClient("inf-86-crm", "crm", "crm", { tools_to_execute: ["*"], tools_to_auto_execute: ["get-user"], is_code_mode_client: true }), "setup: register crm as a code-mode client"),
+  readConfig("INF-86"),
+  putConfig("INF-86", "setup: set mcp_code_mode_binding_level \"tool\"", ["cc.mcp_code_mode_binding_level = 'tool';"], [A.status(200)]),
+  meta("INF-86", "tool binding: listToolFiles", "listToolFiles", "{}", [A.status(200), A.custom("lists servers/crm/get_user.pyi and servers/crm/get_user_2.pyi, and no other file", [
+    "var c = pm.response.json().content;",
+    "pm.expect(c.split('\\n').filter(function (l) { return /\\.pyi$/.test(l); }), 'body: ' + pm.response.text()).to.eql(['    get_user.pyi', '    get_user_2.pyi']);",
+  ])]),
+  meta("INF-86", "tool binding: readToolFile servers/crm/get_user_2.pyi", "readToolFile", { fileName: "servers/crm/get_user_2.pyi" }, [A.status(200), noIsError(), contentHas("def get_user_2("), contentHas("Fetch a user by email")]),
+  meta("INF-86", "tool binding: readToolFile servers/crm/get_user.pyi", "readToolFile", { fileName: "servers/crm/get_user.pyi" }, [A.status(200), noIsError(), contentHas("def get_user("), contentHas("Look up a user record")]),
+  restoreConfig("INF-86"),
+  meta("INF-86", "readToolFile servers/crm.pyi", "readToolFile", { fileName: "servers/crm.pyi" }, [A.status(200), noIsError(), contentHas("def get_user("), contentHas("def get_user_2(")]),
+  meta("INF-86", "getToolDocs crm/get_user_2", "getToolDocs", { server: "crm", tool: "get_user_2" }, [A.status(200), noIsError(), contentHas("# Documentation for crm.get_user_2 tool"), contentHas("Fetch a user by email")]),
+  meta("INF-86", "getToolDocs crm/get_user", "getToolDocs", { server: "crm", tool: "get_user" }, [A.status(200), noIsError(), contentHas("# Documentation for crm.get_user tool"), contentHas("Look up a user record")]),
+  code("INF-86", "executeToolCode crm.get_user_2() runs get-user", "result = crm.get_user_2()", [A.status(200), noIsError(), INF86_RUNS("get-user")]),
+  code("INF-86", "executeToolCode crm.get_user() runs get_user", "result = crm.get_user()", [A.status(200), noIsError(), INF86_RUNS("get_user")]),
+  mockCalls("INF-86", "crm", "get-user", 1),
+  mockCalls("INF-86", "crm", "get_user", 1),
+  resetCounters("INF-86", "crm"),
+  llmScript("INF-86", "inf86-get-user", { turns: [{ tool_calls: [llmCall("c1", "executeToolCode", { code: "result = crm.get_user_2()" })] }, { text: "done" }] }),
+  infPost("INF-86", "chat: crm.get_user_2() (get-user, auto-executable) runs without approval", "/v1/chat/completions", chatBody("inf86-get-user"), [A.status(200), chatContent("done")]),
+  mockCalls("INF-86", "crm", "get-user", 1),
+  llmScript("INF-86", "inf86-get_user", { then: { tool_calls: [llmCall("c2", "executeToolCode", { code: "result = crm.get_user()" })] } }),
+  infPost("INF-86", "chat: crm.get_user() (get_user, not auto-executable) comes back for approval", "/v1/chat/completions", chatBody("inf86-get_user"), [A.status(200), finishIs("tool_calls"), toolCallNames(["executeToolCode"])]),
+  llmCaptured("INF-86", "one model request for the get_user chat", "inf86-get_user", [reqCount(1)]),
+  mockCalls("INF-86", "crm", "get_user", 0),
+  llmScript("INF-86", "inf86-builtin", { turns: [{ tool_calls: [llmCall("c3", "executeToolCode", { code: "x = []\nx.append(1)\nresult = x" })] }, { text: "done" }] }),
+  infPost("INF-86", "chat: a script calling only built-ins (x.append) runs without approval", "/v1/chat/completions", chatBody("inf86-builtin"), [A.status(200), chatContent("done")]),
+  llmCaptured("INF-86", "turn 2 has c3's script result", "inf86-builtin", [reqCount(2), A.custom("the tool message for c3 has a return value", [REQS, TOOL_MSGS(1),
+    "pm.expect(tm.c3, JSON.stringify(reqs[1].json.messages)).to.include('Return value:');",
+  ])]),
+  llmScript("INF-86", "inf86-hint", { turns: [{ tool_calls: [llmCall("h1", "crm.get-user", {})] }, { text: "done" }] }),
+  infPost("INF-86", "chat: the model calls crm.get-user as a plain tool", "/v1/chat/completions", chatBody("inf86-hint"), [A.status(200), chatContent("done")]),
+  llmCaptured("INF-86", "turn 2's hint names crm.get_user_2, the callable name of get-user", "inf86-hint", [reqCount(2), A.custom("the tool message for h1 shows result = crm.get_user_2(...)", [REQS, TOOL_MSGS(1),
+    "pm.expect(tm.h1, JSON.stringify(reqs[1].json.messages)).to.include('result = crm.get_user_2(...)');",
+  ])]),
+  mockCalls("INF-86", "crm", "get_user", 0),
+  // The same calls on /v1/responses, which runs the same agent loop.
+  resetCounters("INF-86", "crm"),
+  llmScript("INF-86", "inf86-r-get-user", { turns: [{ tool_calls: [llmCall("r1", "executeToolCode", { code: "result = crm.get_user_2()" })] }, { text: "done" }] }),
+  infResponses("INF-86", "Responses: crm.get_user_2() (get-user, auto-executable) runs without approval", "inf86-r-get-user", [A.status(200), INF86_RESP_DONE]),
+  llmCaptured("INF-86", "Responses: turn 2 has r1's result from get-user", "inf86-r-get-user", [reqCount(2), INF86_RESP_OUT("r1", "get-user:")]),
+  mockCalls("INF-86", "crm", "get-user", 1),
+  llmScript("INF-86", "inf86-r-get_user", { then: { tool_calls: [llmCall("r2", "executeToolCode", { code: "result = crm.get_user()" })] } }),
+  infResponses("INF-86", "Responses: crm.get_user() (get_user, not auto-executable) comes back for approval", "inf86-r-get_user", [A.status(200), A.custom("the output carries a function_call for executeToolCode", [
+    "var calls = (pm.response.json().output || []).filter(function (o) { return o.type === 'function_call'; });",
+    "pm.expect(calls.map(function (o) { return o.name; }), 'body: ' + pm.response.text()).to.eql(['executeToolCode']);",
+  ])]),
+  llmCaptured("INF-86", "Responses: one model request for the get_user call", "inf86-r-get_user", [reqCount(1)]),
+  mockCalls("INF-86", "crm", "get_user", 0),
+  llmScript("INF-86", "inf86-r-builtin", { turns: [{ tool_calls: [llmCall("r3", "executeToolCode", { code: "x = []\nx.append(1)\nresult = x" })] }, { text: "done" }] }),
+  infResponses("INF-86", "Responses: a script calling only built-ins (x.append) runs without approval", "inf86-r-builtin", [A.status(200), INF86_RESP_DONE]),
+  llmCaptured("INF-86", "Responses: turn 2 has r3's script result", "inf86-r-builtin", [reqCount(2), INF86_RESP_OUT("r3", "Return value:")]),
+  llmScript("INF-86", "inf86-r-hint", { turns: [{ tool_calls: [llmCall("r4", "crm.get-user", {})] }, { text: "done" }] }),
+  infResponses("INF-86", "Responses: the model calls crm.get-user as a plain tool", "inf86-r-hint", [A.status(200), INF86_RESP_DONE]),
+  llmCaptured("INF-86", "Responses: turn 2's hint names crm.get_user_2", "inf86-r-hint", [reqCount(2), INF86_RESP_OUT("r4", "result = crm.get_user_2(...)")]),
+  mockCalls("INF-86", "crm", "get_user", 0),
+  deleteClient("INF-86", "inf-86-crm"),
+]);
+
 const EP88_DESC = "Notes for the EP-88 team";
 const EP88 = folder("EP-88 Code mode catalogue follows x-bf-mcp-include-tools on /mcp", `Setup: ${CM_NARROW_TEXT(EP88_DESC)}; an anonymous caller (enforce_auth_on_inference off). initialize and tools/list on /mcp with x-bf-mcp-include-tools cm-echo, cm-echo,cm-greet, cm-*,cm2-echo and alpha-echo. A server with no description is counted by the tools the request keeps.`, [
   ...cmNarrowFleet("EP-88", EP88_DESC),
@@ -15380,7 +15665,7 @@ const collection = {
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET36, SET37, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39, GOV40]),
-    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85]),
+    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85, INF86, INF87, INF88, INF89]),
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37, LIB38]),
     section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49, LOG50]),
     section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),
