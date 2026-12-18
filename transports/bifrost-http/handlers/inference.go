@@ -1188,20 +1188,9 @@ func (h *CompletionHandler) textCompletion(ctx *fasthttp.RequestCtx) {
 	SendJSON(ctx, resp.WithPreservedUsage())
 }
 
-// missingChatMessageRoleError distinguishes role validation from existing preparation errors
-// so only role failures gain the invalid_request_error response type.
-type missingChatMessageRoleError struct {
-	index int
-}
-
-func (e *missingChatMessageRoleError) Error() string {
-	return fmt.Sprintf("messages[%d].role is required", e.index)
-}
-
 // sendChatPreparationError adds the error type only when a message is missing its role.
 func sendChatPreparationError(ctx *fasthttp.RequestCtx, err error) {
-	var roleErr *missingChatMessageRoleError
-	if !errors.As(err, &roleErr) {
+	if !IsBadRequestError(err) {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
@@ -1225,7 +1214,7 @@ func prepareChatCompletionRequest(ctx *fasthttp.RequestCtx, config *lib.Config) 
 	}
 	for i := range req.Messages {
 		if req.Messages[i].Role == "" {
-			return nil, nil, &missingChatMessageRoleError{index: i}
+			return nil, nil, &badRequestError{err: fmt.Errorf("messages[%d].role is required", i)}
 		}
 	}
 	if req.ChatParameters == nil {
