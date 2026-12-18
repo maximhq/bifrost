@@ -308,6 +308,20 @@
           ]
         },
         {
+          "name": "Vertex Global (Claude, native structured output)",
+          "vertex_key_config": {
+            "project_id": "env.VERTEX_PROJECT_ID",
+            "region": "global",
+            "auth_credentials": "env.VERTEX_CREDENTIALS",
+            "use_native_structured_output": true
+          },
+          "weight": 0,
+          "models": [
+            "claude-sonnet-5-5",
+            "claude-haiku-4-5"
+          ]
+        },
+        {
           "name": "Vertex Global (Gemini 3)",
           "vertex_key_config": {
             "project_id": "env.VERTEX_PROJECT_ID",

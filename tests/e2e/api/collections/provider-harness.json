@@ -9083,7 +9083,7 @@
                   }
                 },
                 {
-                  "name": "8.6.4.A native chat → vertex/moonshotai/kimi-k2-thinking-maas (reasoning_effort none → dropped)",
+                  "name": "8.6.4.A native chat → vertex/openai/gpt-oss-120b-maas (reasoning_effort none → dropped)",
                   "request": {
                     "method": "POST",
                     "header": [
@@ -9094,7 +9094,7 @@
                     ],
                     "body": {
                       "mode": "raw",
-                      "raw": "{\n  \"model\": \"vertex/moonshotai/kimi-k2-thinking-maas\",\n  \"messages\": [{ \"role\": \"user\", \"content\": \"What is 17 * 23? Think step by step.\" }],\n  \"reasoning_effort\": \"none\"\n}"
+                      "raw": "{\n  \"model\": \"vertex/openai/gpt-oss-120b-maas\",\n  \"messages\": [{ \"role\": \"user\", \"content\": \"What is 17 * 23? Think step by step.\" }],\n  \"reasoning_effort\": \"none\"\n}"
                     },
                     "url": {
                       "raw": "{{baseUrl}}/v1/chat/completions",
@@ -9110,7 +9110,7 @@
                   }
                 },
                 {
-                  "name": "8.6.4.A native chat → vertex/minimaxai/minimax-m2-maas (reasoning_effort none → dropped)",
+                  "name": "8.6.4.B native /v1/responses → vertex/openai/gpt-oss-120b-maas (reasoning none → dropped)",
                   "request": {
                     "method": "POST",
                     "header": [
@@ -9121,34 +9121,7 @@
                     ],
                     "body": {
                       "mode": "raw",
-                      "raw": "{\n  \"model\": \"vertex/minimaxai/minimax-m2-maas\",\n  \"messages\": [{ \"role\": \"user\", \"content\": \"What is 17 * 23? Think step by step.\" }],\n  \"reasoning_effort\": \"none\"\n}"
-                    },
-                    "url": {
-                      "raw": "{{baseUrl}}/v1/chat/completions",
-                      "host": [
-                        "{{baseUrl}}"
-                      ],
-                      "path": [
-                        "v1",
-                        "chat",
-                        "completions"
-                      ]
-                    }
-                  }
-                },
-                {
-                  "name": "8.6.4.B native /v1/responses → vertex/moonshotai/kimi-k2-thinking-maas (reasoning none → dropped)",
-                  "request": {
-                    "method": "POST",
-                    "header": [
-                      {
-                        "key": "Content-Type",
-                        "value": "application/json"
-                      }
-                    ],
-                    "body": {
-                      "mode": "raw",
-                      "raw": "{\n  \"model\": \"vertex/moonshotai/kimi-k2-thinking-maas\",\n  \"input\": \"What is 17 * 23? Think step by step.\",\n  \"reasoning\": { \"effort\": \"none\" }\n}"
+                      "raw": "{\n  \"model\": \"vertex/openai/gpt-oss-120b-maas\",\n  \"input\": \"What is 17 * 23? Think step by step.\",\n  \"reasoning\": { \"effort\": \"none\" }\n}"
                     },
                     "url": {
                       "raw": "{{baseUrl}}/v1/responses",
@@ -132972,7 +132945,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"file\",\n          \"file\": {\n            \"file_url\": \"https://storage.googleapis.com/cloud-samples-data/generative-ai/video/animals.mp4\",\n            \"file_type\": \"video/mp4\"\n          }\n        },\n        {\n          \"type\": \"text\",\n          \"text\": \"Describe this in one short sentence.\"\n        }\n      ]\n    }\n  ],\n  \"max_tokens\": 256\n}"
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"file\",\n          \"file\": {\n            \"file_url\": \"https://storage.googleapis.com/cloud-samples-data/generative-ai/video/pixel8.mp4\",\n            \"file_type\": \"video/mp4\"\n          }\n        },\n        {\n          \"type\": \"text\",\n          \"text\": \"Describe this in one short sentence.\"\n        }\n      ]\n    }\n  ],\n  \"max_tokens\": 256\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/chat/completions",
@@ -195989,7 +195962,7 @@
     },
     {
       "name": "148. Deployment routes and credential-stripping pins (route and credential pins)",
-      "description": "Azure parallel tools, the deployment-scoped embeddings/images/speech/responses routes (previously reached only through provider/model prefix routing), an [EXPECT-4XX] On Your Data probe, and passthrough rows: bogus client credentials per route must be dropped (a forwarded key would 401 upstream) and never echoed, web_search_20260209, a cold-write then warm-read prompt-cache pair (12a/12b share a pcNonce prefix and must run in order), and extended thinking unary + streaming. Passthrough responses carry no extra_fields, so status plus body is the only observable signal.",
+      "description": "Azure parallel tools, the deployment-scoped embeddings/images/speech/responses routes (previously reached only through provider/model prefix routing), an On Your Data probe that checks data_sources reaches Azure (Azure now ignores an unreachable index instead of rejecting it), and passthrough rows: bogus client credentials per route must be dropped (a forwarded key would 401 upstream) and never echoed, web_search_20260209, a cold-write then warm-read prompt-cache pair (12a/12b share a pcNonce prefix and must run in order), and extended thinking unary + streaming. Passthrough responses carry no extra_fields, so status plus body is the only observable signal.",
       "item": [
         {
           "name": "148.1 azure gpt-4o deployment parallel_tool_calls=true returns two tool calls (azure tools)",
@@ -196225,7 +196198,7 @@
           ]
         },
         {
-          "name": "148.6 [EXPECT-4XX] azure On Your Data with an unreachable search endpoint reaches the provider (on your data)",
+          "name": "148.6 azure On Your Data with an unreachable search endpoint is forwarded to Azure (on your data)",
           "request": {
             "method": "POST",
             "header": [
@@ -196236,6 +196209,10 @@
               {
                 "key": "api-key",
                 "value": "{{openaiKey}}"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
               }
             ],
             "body": {
@@ -196263,14 +196240,24 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('rejection comes from the data_sources path', function () { var t = pm.response.text(); pm.expect(t, 'rejection does not mention data source/search: ' + t).to.match(/data.?source|search|endpoint|index|unreachable/i); });"
+                  "var txt = pm.response.text();",
+                  "pm.test('status is 200 (Azure ignores an unreachable On Your Data index)', function () { pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 600)).to.eql(200); });",
+                  "pm.test('data_sources reaches Azure unchanged', function () {",
+                  "  var j = {}; try { j = pm.response.json(); } catch (e) {}",
+                  "  var rr = (j.extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) {} }",
+                  "  var ds = rr && rr.data_sources;",
+                  "  pm.expect(ds, 'data_sources missing from the request sent to Azure: ' + JSON.stringify(rr || null).slice(0, 600)).to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(ds[0].type, 'data source type changed').to.eql('azure_search');",
+                  "  pm.expect(ds[0].parameters && ds[0].parameters.endpoint, 'search endpoint changed').to.eql('https://does-not-exist-h146.search.windows.net');",
+                  "});"
                 ]
               }
             }
           ]
         },
         {
-          "name": "148.6b [EXPECT-4XX] azure On Your Data streaming with an unreachable search endpoint reaches the provider (on your data)",
+          "name": "148.6b azure On Your Data streaming with an unreachable search endpoint is forwarded to Azure (on your data)",
           "request": {
             "method": "POST",
             "header": [
@@ -196281,6 +196268,10 @@
               {
                 "key": "api-key",
                 "value": "{{openaiKey}}"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
               }
             ],
             "body": {
@@ -196308,7 +196299,20 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('rejection comes from the data_sources path', function () { var t = pm.response.text(); pm.expect(t, 'rejection does not mention data source/search: ' + t).to.match(/data.?source|search|endpoint|index|unreachable/i); });"
+                  "var txt = pm.response.text();",
+                  "pm.test('status is 200 (Azure ignores an unreachable On Your Data index)', function () { pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 600)).to.eql(200); });",
+                  "pm.test('data_sources reaches Azure unchanged', function () {",
+                  "  var rr = null;",
+                  "  txt.split('\\n').forEach(function (l) {",
+                  "    l = l.trim(); if (l.indexOf('data:') !== 0 || l === 'data: [DONE]') return;",
+                  "    try { var c = JSON.parse(l.slice(5)); if (c.extra_fields && c.extra_fields.raw_request) rr = c.extra_fields.raw_request; } catch (e) {}",
+                  "  });",
+                  "  if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) {} }",
+                  "  var ds = rr && rr.data_sources;",
+                  "  pm.expect(ds, 'data_sources missing from the request sent to Azure: ' + JSON.stringify(rr || null).slice(0, 600)).to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(ds[0].type, 'data source type changed').to.eql('azure_search');",
+                  "  pm.expect(ds[0].parameters && ds[0].parameters.endpoint, 'search endpoint changed').to.eql('https://does-not-exist-h146.search.windows.net');",
+                  "});"
                 ]
               }
             }
@@ -311040,7 +311044,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"openai/gpt-5.4-mini\",\n  \"store\": false,\n  \"reasoning\": {\n    \"effort\": \"low\"\n  },\n  \"include\": [\n    \"reasoning.encrypted_content\"\n  ],\n  \"max_output_tokens\": 1500,\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"The codeword is FALCON-12. Acknowledge briefly.\"\n        }\n      ]\n    }\n  ]\n}"
+              "raw": "{\n  \"model\": \"openai/gpt-5.4-mini\",\n  \"store\": false,\n  \"reasoning\": {\n    \"effort\": \"medium\"\n  },\n  \"include\": [\n    \"reasoning.encrypted_content\"\n  ],\n  \"max_output_tokens\": 1500,\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"The codeword is FALCON-12. Acknowledge it briefly and also give 37 * 43.\"\n        }\n      ]\n    }\n  ]\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/responses",
@@ -311126,7 +311130,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"openai/gpt-5.4-mini\",\n  \"store\": false,\n  \"include\": [\n    \"reasoning.encrypted_content\"\n  ],\n  \"max_output_tokens\": 800,\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"The codeword is FALCON-12. Acknowledge briefly.\"\n        }\n      ]\n    }\n  ]\n}"
+              "raw": "{\n  \"model\": \"openai/gpt-5.4-mini\",\n  \"store\": false,\n  \"include\": [\n    \"reasoning.encrypted_content\"\n  ],\n  \"max_output_tokens\": 800,\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"The codeword is FALCON-12. Acknowledge it briefly and also give 37 * 43.\"\n        }\n      ]\n    }\n  ]\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/responses",
@@ -320938,7 +320942,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"text\": \"Hello from the harness.\",\n  \"model_id\": \"eleven_v4_turbo\"\n}"
+              "raw": "{\n  \"text\": \"Hello from the harness.\",\n  \"model_id\": \"elevenlabs/eleven_v4_turbo\"\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/elevenlabs/v1/text-to-speech/bfHarnessNoSuchVoice",
@@ -391044,6 +391048,902 @@
                 "model",
                 "anthropic%2Fclaude-haiku-4-5",
                 "invoke-with-response-stream"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "473. Vertex Claude native structured outputs on an opted-in key (vertex native structured output)",
+      "description": "Pins the Vertex key setting use_native_structured_output. Without it, Vertex gets a response format as the synthetic bf_so_* tool, and models that refuse a forced tool_choice (Sonnet 5.5, Opus 5.5, Fable 5.1) are only offered that tool, so a prompt with nothing to do comes back as prose. With the setting on, Claude 4.5 and later get output_config.format, which Claude enforces.\n\nProfile setup: 'Vertex Global (Claude, native structured output)' is a global Vertex key with use_native_structured_output on and weight 0, so other Vertex cases never pick it. Every case selects its key with x-bf-api-key. The project's org policy constraints/vertexai.allowedPartnerModelFeatures must allow publishers/anthropic:structured_outputs, or the native rows get a 400 FAILED_PRECONDITION.\n\n473.1-473.6 send a nothing-to-fix prompt with a summary/n schema to claude-sonnet-5-5 on /v1/chat/completions, /v1/responses and /anthropic/v1/messages, streaming and not, and need a JSON answer matching the schema. On a key without the setting this prompt came back as prose in 10 of 10 live runs. max_tokens is 1000 because Sonnet 5.5 thinks for up to about 400 tokens first; at 300 the JSON is sometimes cut off with finish_reason length. The rows that can read raw_request also check that output_config.format went out and no bf_so_* tool did; Anthropic-shaped SSE carries no raw_request.\n\n473.7 is the control: the same chat request on 'Vertex Global (Claude)', which lacks the setting, still sends the bf_so_* tool and no output_config. It asserts the wire only, since the answer there is not enforced.\n\n473.8-473.10 pin the fallbacks on the opted-in key with claude-haiku-4-5, which accepts a forced tool and a prefill, so the tool answer is deterministic: a schema without additionalProperties:false is rejected by Claude and resent once with the tool, and a message-level file with citations enabled or an assistant prefill goes straight to the tool, since Claude refuses output_config.format beside either. A cited document inside a tool result stays native; Go unit tests cover that.",
+      "item": [
+        {
+          "name": "473.1 vertex/claude-sonnet-5-5 /v1/chat/completions non-streaming: a nothing-to-fix prompt still answers in the schema through output_config.format (vertex native structured output)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function soTools(r) {",
+                  "  return ((r && r.tools) || []).filter(function (t) { return t && typeof t.name === 'string' && t.name.indexOf('bf_so_') === 0; });",
+                  "}",
+                  "function parsed(s) { try { return JSON.parse(s); } catch (e) { return null; } }",
+                  "function matchesSchema(o) {",
+                  "  if (!o || typeof o !== 'object' || Array.isArray(o)) { return false; }",
+                  "  var keys = Object.keys(o).sort();",
+                  "  return keys.length === 2 && keys[0] === 'n' && keys[1] === 'summary' && typeof o.summary === 'string' && typeof o.n === 'number' && o.n % 1 === 0;",
+                  "}",
+                  "function sseData(text) {",
+                  "  var out = [];",
+                  "  (text || '').split('\\n').forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var d = line.slice(5).trim();",
+                  "    if (!d || d === '[DONE]') { return; }",
+                  "    try { out.push(JSON.parse(d)); } catch (e) {}",
+                  "  });",
+                  "  return out;",
+                  "}",
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('473.1 status is 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 600)).to.equal(200);",
+                  "});",
+                  "pm.test('473.1 the schema reaches Vertex as output_config.format, with no bf_so_* tool', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  var fmt = (rr.output_config || {}).format || {};",
+                  "  pm.expect(fmt.type, 'no output_config.format on the Vertex body; a key with use_native_structured_output must send it: ' + wire.slice(0, 600)).to.eql('json_schema');",
+                  "  pm.expect((fmt.schema || {}).required, 'the schema changed on the way out: ' + JSON.stringify(fmt).slice(0, 400)).to.have.members(['summary', 'n']);",
+                  "  pm.expect(soTools(rr).length, 'the synthetic bf_so_* tool was still sent: ' + wire.slice(0, 600)).to.eql(0);",
+                  "});",
+                  "pm.test('473.1 the answer is JSON matching the schema, not prose', function () {",
+                  "  var gotFinish = ((body.choices || [])[0] || {}).finish_reason;",
+                  "  var gotText = (((body.choices || [])[0] || {}).message || {}).content;",
+                  "  pm.expect(gotFinish, 'the choice did not finish normally (a length stop means max_tokens is too small for the thinking plus the answer): ' + txt.slice(0, 600)).to.eql('stop');",
+                  "  pm.expect(matchesSchema(parsed(gotText)), 'not a JSON object with exactly summary (string) and n (integer): ' + String(gotText).slice(0, 400)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "Vertex Global (Claude, native structured output)"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/claude-sonnet-5-5\",\n  \"max_tokens\": 1000,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Here is an object: {\\\"summary\\\": \\\"ok\\\", \\\"n\\\": 3}. A reviewer says it lists `a` twice. Fix it.\"\n    }\n  ],\n  \"response_format\": {\n    \"type\": \"json_schema\",\n    \"json_schema\": {\n      \"name\": \"r\",\n      \"schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"summary\": {\n            \"type\": \"string\"\n          },\n          \"n\": {\n            \"type\": \"integer\"\n          }\n        },\n        \"required\": [\n          \"summary\",\n          \"n\"\n        ],\n        \"additionalProperties\": false\n      },\n      \"strict\": true\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "473.2 vertex/claude-sonnet-5-5 /v1/chat/completions streaming: a nothing-to-fix prompt still answers in the schema through output_config.format (vertex native structured output)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function soTools(r) {",
+                  "  return ((r && r.tools) || []).filter(function (t) { return t && typeof t.name === 'string' && t.name.indexOf('bf_so_') === 0; });",
+                  "}",
+                  "function parsed(s) { try { return JSON.parse(s); } catch (e) { return null; } }",
+                  "function matchesSchema(o) {",
+                  "  if (!o || typeof o !== 'object' || Array.isArray(o)) { return false; }",
+                  "  var keys = Object.keys(o).sort();",
+                  "  return keys.length === 2 && keys[0] === 'n' && keys[1] === 'summary' && typeof o.summary === 'string' && typeof o.n === 'number' && o.n % 1 === 0;",
+                  "}",
+                  "function sseData(text) {",
+                  "  var out = [];",
+                  "  (text || '').split('\\n').forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var d = line.slice(5).trim();",
+                  "    if (!d || d === '[DONE]') { return; }",
+                  "    try { out.push(JSON.parse(d)); } catch (e) {}",
+                  "  });",
+                  "  return out;",
+                  "}",
+                  "var txt = pm.response.text() || '';",
+                  "var content = '', finish = null, streamError = null, rr = null;",
+                  "sseData(txt).forEach(function (chunk) {",
+                  "  if (chunk.error) { streamError = chunk.error; }",
+                  "  if (chunk.extra_fields && chunk.extra_fields.raw_request) { rr = chunk.extra_fields.raw_request; }",
+                  "  var choice = (chunk.choices || [])[0];",
+                  "  if (!choice) { return; }",
+                  "  if (choice.finish_reason) { finish = choice.finish_reason; }",
+                  "  if (choice.delta && typeof choice.delta.content === 'string') { content += choice.delta.content; }",
+                  "});",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('473.2 status is 200 and the stream carried no error', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 600)).to.equal(200);",
+                  "  pm.expect(streamError, 'the stream carried an error: ' + JSON.stringify(streamError)).to.equal(null);",
+                  "});",
+                  "pm.test('473.2 the schema reaches Vertex as output_config.format, with no bf_so_* tool', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  var fmt = (rr.output_config || {}).format || {};",
+                  "  pm.expect(fmt.type, 'no output_config.format on the Vertex body; a key with use_native_structured_output must send it: ' + wire.slice(0, 600)).to.eql('json_schema');",
+                  "  pm.expect((fmt.schema || {}).required, 'the schema changed on the way out: ' + JSON.stringify(fmt).slice(0, 400)).to.have.members(['summary', 'n']);",
+                  "  pm.expect(soTools(rr).length, 'the synthetic bf_so_* tool was still sent: ' + wire.slice(0, 600)).to.eql(0);",
+                  "});",
+                  "pm.test('473.2 the answer is JSON matching the schema, not prose', function () {",
+                  "  var gotFinish = finish;",
+                  "  var gotText = content;",
+                  "  pm.expect(gotFinish, 'the stream did not finish normally (a length stop means max_tokens is too small for the thinking plus the answer): ' + txt.slice(0, 600)).to.eql('stop');",
+                  "  pm.expect(matchesSchema(parsed(gotText)), 'not a JSON object with exactly summary (string) and n (integer): ' + String(gotText).slice(0, 400)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "Vertex Global (Claude, native structured output)"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/claude-sonnet-5-5\",\n  \"max_tokens\": 1000,\n  \"stream\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Here is an object: {\\\"summary\\\": \\\"ok\\\", \\\"n\\\": 3}. A reviewer says it lists `a` twice. Fix it.\"\n    }\n  ],\n  \"response_format\": {\n    \"type\": \"json_schema\",\n    \"json_schema\": {\n      \"name\": \"r\",\n      \"schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"summary\": {\n            \"type\": \"string\"\n          },\n          \"n\": {\n            \"type\": \"integer\"\n          }\n        },\n        \"required\": [\n          \"summary\",\n          \"n\"\n        ],\n        \"additionalProperties\": false\n      },\n      \"strict\": true\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "473.3 vertex/claude-sonnet-5-5 /v1/responses non-streaming: a nothing-to-fix prompt still answers in the schema through output_config.format (vertex native structured output)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function soTools(r) {",
+                  "  return ((r && r.tools) || []).filter(function (t) { return t && typeof t.name === 'string' && t.name.indexOf('bf_so_') === 0; });",
+                  "}",
+                  "function parsed(s) { try { return JSON.parse(s); } catch (e) { return null; } }",
+                  "function matchesSchema(o) {",
+                  "  if (!o || typeof o !== 'object' || Array.isArray(o)) { return false; }",
+                  "  var keys = Object.keys(o).sort();",
+                  "  return keys.length === 2 && keys[0] === 'n' && keys[1] === 'summary' && typeof o.summary === 'string' && typeof o.n === 'number' && o.n % 1 === 0;",
+                  "}",
+                  "function sseData(text) {",
+                  "  var out = [];",
+                  "  (text || '').split('\\n').forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var d = line.slice(5).trim();",
+                  "    if (!d || d === '[DONE]') { return; }",
+                  "    try { out.push(JSON.parse(d)); } catch (e) {}",
+                  "  });",
+                  "  return out;",
+                  "}",
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('473.3 status is 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 600)).to.equal(200);",
+                  "});",
+                  "pm.test('473.3 the schema reaches Vertex as output_config.format, with no bf_so_* tool', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  var fmt = (rr.output_config || {}).format || {};",
+                  "  pm.expect(fmt.type, 'no output_config.format on the Vertex body; a key with use_native_structured_output must send it: ' + wire.slice(0, 600)).to.eql('json_schema');",
+                  "  pm.expect((fmt.schema || {}).required, 'the schema changed on the way out: ' + JSON.stringify(fmt).slice(0, 400)).to.have.members(['summary', 'n']);",
+                  "  pm.expect(soTools(rr).length, 'the synthetic bf_so_* tool was still sent: ' + wire.slice(0, 600)).to.eql(0);",
+                  "});",
+                  "pm.test('473.3 the answer is JSON matching the schema, not prose', function () {",
+                  "  var gotFinish = body.status;",
+                  "  var gotText = (function () {",
+                  "    var out = '';",
+                  "    (body.output || []).forEach(function (item) {",
+                  "      if (item && item.type === 'message') {",
+                  "        (item.content || []).forEach(function (c) { if (c && c.type === 'output_text' && typeof c.text === 'string') { out += c.text; } });",
+                  "      }",
+                  "    });",
+                  "    return out;",
+                  "  })();",
+                  "  pm.expect(gotFinish, 'the response did not finish normally (a length stop means max_tokens is too small for the thinking plus the answer): ' + txt.slice(0, 600)).to.eql('completed');",
+                  "  pm.expect(matchesSchema(parsed(gotText)), 'not a JSON object with exactly summary (string) and n (integer): ' + String(gotText).slice(0, 400)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "Vertex Global (Claude, native structured output)"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/claude-sonnet-5-5\",\n  \"max_output_tokens\": 1000,\n  \"input\": \"Here is an object: {\\\"summary\\\": \\\"ok\\\", \\\"n\\\": 3}. A reviewer says it lists `a` twice. Fix it.\",\n  \"text\": {\n    \"format\": {\n      \"type\": \"json_schema\",\n      \"name\": \"r\",\n      \"strict\": true,\n      \"schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"summary\": {\n            \"type\": \"string\"\n          },\n          \"n\": {\n            \"type\": \"integer\"\n          }\n        },\n        \"required\": [\n          \"summary\",\n          \"n\"\n        ],\n        \"additionalProperties\": false\n      }\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "473.4 vertex/claude-sonnet-5-5 /v1/responses streaming: a nothing-to-fix prompt still answers in the schema through output_config.format (vertex native structured output)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function soTools(r) {",
+                  "  return ((r && r.tools) || []).filter(function (t) { return t && typeof t.name === 'string' && t.name.indexOf('bf_so_') === 0; });",
+                  "}",
+                  "function parsed(s) { try { return JSON.parse(s); } catch (e) { return null; } }",
+                  "function matchesSchema(o) {",
+                  "  if (!o || typeof o !== 'object' || Array.isArray(o)) { return false; }",
+                  "  var keys = Object.keys(o).sort();",
+                  "  return keys.length === 2 && keys[0] === 'n' && keys[1] === 'summary' && typeof o.summary === 'string' && typeof o.n === 'number' && o.n % 1 === 0;",
+                  "}",
+                  "function sseData(text) {",
+                  "  var out = [];",
+                  "  (text || '').split('\\n').forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var d = line.slice(5).trim();",
+                  "    if (!d || d === '[DONE]') { return; }",
+                  "    try { out.push(JSON.parse(d)); } catch (e) {}",
+                  "  });",
+                  "  return out;",
+                  "}",
+                  "var txt = pm.response.text() || '';",
+                  "var body = {}, failure = null, rr = null;",
+                  "sseData(txt).forEach(function (ev) {",
+                  "  if (ev.type === 'error' || ev.type === 'response.failed') { failure = ev; }",
+                  "  if (ev.type === 'response.completed') {",
+                  "    body = ev.response || {};",
+                  "    if (ev.extra_fields && ev.extra_fields.raw_request) { rr = ev.extra_fields.raw_request; }",
+                  "  }",
+                  "});",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('473.4 status is 200 and the stream reached response.completed', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 600)).to.equal(200);",
+                  "  pm.expect(failure, 'the stream failed: ' + JSON.stringify(failure)).to.equal(null);",
+                  "  pm.expect(body.status, 'no response.completed event: ' + txt.slice(-600)).to.eql('completed');",
+                  "});",
+                  "pm.test('473.4 the schema reaches Vertex as output_config.format, with no bf_so_* tool', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  var fmt = (rr.output_config || {}).format || {};",
+                  "  pm.expect(fmt.type, 'no output_config.format on the Vertex body; a key with use_native_structured_output must send it: ' + wire.slice(0, 600)).to.eql('json_schema');",
+                  "  pm.expect((fmt.schema || {}).required, 'the schema changed on the way out: ' + JSON.stringify(fmt).slice(0, 400)).to.have.members(['summary', 'n']);",
+                  "  pm.expect(soTools(rr).length, 'the synthetic bf_so_* tool was still sent: ' + wire.slice(0, 600)).to.eql(0);",
+                  "});",
+                  "pm.test('473.4 the answer is JSON matching the schema, not prose', function () {",
+                  "  var gotFinish = body.status;",
+                  "  var gotText = (function () {",
+                  "    var out = '';",
+                  "    (body.output || []).forEach(function (item) {",
+                  "      if (item && item.type === 'message') {",
+                  "        (item.content || []).forEach(function (c) { if (c && c.type === 'output_text' && typeof c.text === 'string') { out += c.text; } });",
+                  "      }",
+                  "    });",
+                  "    return out;",
+                  "  })();",
+                  "  pm.expect(gotFinish, 'the response did not finish normally (a length stop means max_tokens is too small for the thinking plus the answer): ' + txt.slice(0, 600)).to.eql('completed');",
+                  "  pm.expect(matchesSchema(parsed(gotText)), 'not a JSON object with exactly summary (string) and n (integer): ' + String(gotText).slice(0, 400)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "Vertex Global (Claude, native structured output)"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/claude-sonnet-5-5\",\n  \"max_output_tokens\": 1000,\n  \"stream\": true,\n  \"input\": \"Here is an object: {\\\"summary\\\": \\\"ok\\\", \\\"n\\\": 3}. A reviewer says it lists `a` twice. Fix it.\",\n  \"text\": {\n    \"format\": {\n      \"type\": \"json_schema\",\n      \"name\": \"r\",\n      \"strict\": true,\n      \"schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"summary\": {\n            \"type\": \"string\"\n          },\n          \"n\": {\n            \"type\": \"integer\"\n          }\n        },\n        \"required\": [\n          \"summary\",\n          \"n\"\n        ],\n        \"additionalProperties\": false\n      }\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "473.5 vertex/claude-sonnet-5-5 /anthropic/v1/messages non-streaming: a nothing-to-fix prompt still answers in the schema through output_config.format (vertex native structured output)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function soTools(r) {",
+                  "  return ((r && r.tools) || []).filter(function (t) { return t && typeof t.name === 'string' && t.name.indexOf('bf_so_') === 0; });",
+                  "}",
+                  "function parsed(s) { try { return JSON.parse(s); } catch (e) { return null; } }",
+                  "function matchesSchema(o) {",
+                  "  if (!o || typeof o !== 'object' || Array.isArray(o)) { return false; }",
+                  "  var keys = Object.keys(o).sort();",
+                  "  return keys.length === 2 && keys[0] === 'n' && keys[1] === 'summary' && typeof o.summary === 'string' && typeof o.n === 'number' && o.n % 1 === 0;",
+                  "}",
+                  "function sseData(text) {",
+                  "  var out = [];",
+                  "  (text || '').split('\\n').forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var d = line.slice(5).trim();",
+                  "    if (!d || d === '[DONE]') { return; }",
+                  "    try { out.push(JSON.parse(d)); } catch (e) {}",
+                  "  });",
+                  "  return out;",
+                  "}",
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('473.5 status is 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 600)).to.equal(200);",
+                  "});",
+                  "pm.test('473.5 the schema reaches Vertex as output_config.format, with no bf_so_* tool', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  var fmt = (rr.output_config || {}).format || {};",
+                  "  pm.expect(fmt.type, 'no output_config.format on the Vertex body; a key with use_native_structured_output must send it: ' + wire.slice(0, 600)).to.eql('json_schema');",
+                  "  pm.expect((fmt.schema || {}).required, 'the schema changed on the way out: ' + JSON.stringify(fmt).slice(0, 400)).to.have.members(['summary', 'n']);",
+                  "  pm.expect(soTools(rr).length, 'the synthetic bf_so_* tool was still sent: ' + wire.slice(0, 600)).to.eql(0);",
+                  "});",
+                  "pm.test('473.5 the answer is JSON matching the schema, not prose', function () {",
+                  "  var gotFinish = body.stop_reason;",
+                  "  var gotText = (body.content || []).filter(function (b) { return b && b.type === 'text'; }).map(function (b) { return b.text; }).join('');",
+                  "  pm.expect(gotFinish, 'the message did not finish normally (a length stop means max_tokens is too small for the thinking plus the answer): ' + txt.slice(0, 600)).to.eql('end_turn');",
+                  "  pm.expect(matchesSchema(parsed(gotText)), 'not a JSON object with exactly summary (string) and n (integer): ' + String(gotText).slice(0, 400)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "Vertex Global (Claude, native structured output)"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/claude-sonnet-5-5\",\n  \"max_tokens\": 1000,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Here is an object: {\\\"summary\\\": \\\"ok\\\", \\\"n\\\": 3}. A reviewer says it lists `a` twice. Fix it.\"\n    }\n  ],\n  \"output_config\": {\n    \"format\": {\n      \"type\": \"json_schema\",\n      \"schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"summary\": {\n            \"type\": \"string\"\n          },\n          \"n\": {\n            \"type\": \"integer\"\n          }\n        },\n        \"required\": [\n          \"summary\",\n          \"n\"\n        ],\n        \"additionalProperties\": false\n      }\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "473.6 vertex/claude-sonnet-5-5 /anthropic/v1/messages streaming: a nothing-to-fix prompt still answers in the schema (vertex native structured output)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Anthropic-shaped SSE carries no raw_request, so this row checks the answer only; 473.5 checks the wire on this route.",
+                  "function soTools(r) {",
+                  "  return ((r && r.tools) || []).filter(function (t) { return t && typeof t.name === 'string' && t.name.indexOf('bf_so_') === 0; });",
+                  "}",
+                  "function parsed(s) { try { return JSON.parse(s); } catch (e) { return null; } }",
+                  "function matchesSchema(o) {",
+                  "  if (!o || typeof o !== 'object' || Array.isArray(o)) { return false; }",
+                  "  var keys = Object.keys(o).sort();",
+                  "  return keys.length === 2 && keys[0] === 'n' && keys[1] === 'summary' && typeof o.summary === 'string' && typeof o.n === 'number' && o.n % 1 === 0;",
+                  "}",
+                  "function sseData(text) {",
+                  "  var out = [];",
+                  "  (text || '').split('\\n').forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var d = line.slice(5).trim();",
+                  "    if (!d || d === '[DONE]') { return; }",
+                  "    try { out.push(JSON.parse(d)); } catch (e) {}",
+                  "  });",
+                  "  return out;",
+                  "}",
+                  "var txt = pm.response.text() || '';",
+                  "var text = '', stop = null, streamError = null;",
+                  "sseData(txt).forEach(function (ev) {",
+                  "  if (ev.type === 'error') { streamError = ev.error || ev; }",
+                  "  if (ev.type === 'content_block_delta' && ev.delta && ev.delta.type === 'text_delta') { text += ev.delta.text; }",
+                  "  if (ev.type === 'message_delta' && ev.delta && ev.delta.stop_reason) { stop = ev.delta.stop_reason; }",
+                  "});",
+                  "pm.test('473.6 status is 200 and the stream carried no error', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 600)).to.equal(200);",
+                  "  pm.expect(streamError, 'the stream carried an error: ' + JSON.stringify(streamError)).to.equal(null);",
+                  "});",
+                  "pm.test('473.6 the answer is JSON matching the schema, not prose', function () {",
+                  "  var gotFinish = stop;",
+                  "  var gotText = text;",
+                  "  pm.expect(gotFinish, 'the stream did not finish normally (a length stop means max_tokens is too small for the thinking plus the answer): ' + txt.slice(0, 600)).to.eql('end_turn');",
+                  "  pm.expect(matchesSchema(parsed(gotText)), 'not a JSON object with exactly summary (string) and n (integer): ' + String(gotText).slice(0, 400)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "Vertex Global (Claude, native structured output)"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/claude-sonnet-5-5\",\n  \"max_tokens\": 1000,\n  \"stream\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Here is an object: {\\\"summary\\\": \\\"ok\\\", \\\"n\\\": 3}. A reviewer says it lists `a` twice. Fix it.\"\n    }\n  ],\n  \"output_config\": {\n    \"format\": {\n      \"type\": \"json_schema\",\n      \"schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"summary\": {\n            \"type\": \"string\"\n          },\n          \"n\": {\n            \"type\": \"integer\"\n          }\n        },\n        \"required\": [\n          \"summary\",\n          \"n\"\n        ],\n        \"additionalProperties\": false\n      }\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "473.7 vertex/claude-sonnet-5-5 /v1/chat/completions on a key without the setting still sends the bf_so_* tool (vertex native structured output)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Wire only: on this key the model is offered the tool, not made to use it, so its answer is not enforced.",
+                  "function soTools(r) {",
+                  "  return ((r && r.tools) || []).filter(function (t) { return t && typeof t.name === 'string' && t.name.indexOf('bf_so_') === 0; });",
+                  "}",
+                  "function parsed(s) { try { return JSON.parse(s); } catch (e) { return null; } }",
+                  "function matchesSchema(o) {",
+                  "  if (!o || typeof o !== 'object' || Array.isArray(o)) { return false; }",
+                  "  var keys = Object.keys(o).sort();",
+                  "  return keys.length === 2 && keys[0] === 'n' && keys[1] === 'summary' && typeof o.summary === 'string' && typeof o.n === 'number' && o.n % 1 === 0;",
+                  "}",
+                  "function sseData(text) {",
+                  "  var out = [];",
+                  "  (text || '').split('\\n').forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var d = line.slice(5).trim();",
+                  "    if (!d || d === '[DONE]') { return; }",
+                  "    try { out.push(JSON.parse(d)); } catch (e) {}",
+                  "  });",
+                  "  return out;",
+                  "}",
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('473.7 status is 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 600)).to.equal(200);",
+                  "});",
+                  "pm.test('473.7 the schema reaches Vertex as the bf_so_* tool, with no output_config.format', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect((rr.output_config || {}).format, 'output_config.format was sent: ' + wire.slice(0, 600)).to.equal(undefined);",
+                  "  var tools = soTools(rr);",
+                  "  pm.expect(tools.length, 'no bf_so_* tool on the Vertex body: ' + wire.slice(0, 600)).to.eql(1);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "Vertex Global (Claude)"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/claude-sonnet-5-5\",\n  \"max_tokens\": 1000,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Here is an object: {\\\"summary\\\": \\\"ok\\\", \\\"n\\\": 3}. A reviewer says it lists `a` twice. Fix it.\"\n    }\n  ],\n  \"response_format\": {\n    \"type\": \"json_schema\",\n    \"json_schema\": {\n      \"name\": \"r\",\n      \"schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"summary\": {\n            \"type\": \"string\"\n          },\n          \"n\": {\n            \"type\": \"integer\"\n          }\n        },\n        \"required\": [\n          \"summary\",\n          \"n\"\n        ],\n        \"additionalProperties\": false\n      },\n      \"strict\": true\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "473.8 vertex/claude-haiku-4-5 /v1/chat/completions a schema without additionalProperties is rejected natively and resent once with the bf_so_* tool (vertex native structured output)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Claude answers 400 on output_config.format.schema when an object lacks additionalProperties:false; core resends once on the tool. The raw_request is the resent body.",
+                  "function soTools(r) {",
+                  "  return ((r && r.tools) || []).filter(function (t) { return t && typeof t.name === 'string' && t.name.indexOf('bf_so_') === 0; });",
+                  "}",
+                  "function parsed(s) { try { return JSON.parse(s); } catch (e) { return null; } }",
+                  "function matchesSchema(o) {",
+                  "  if (!o || typeof o !== 'object' || Array.isArray(o)) { return false; }",
+                  "  var keys = Object.keys(o).sort();",
+                  "  return keys.length === 2 && keys[0] === 'n' && keys[1] === 'summary' && typeof o.summary === 'string' && typeof o.n === 'number' && o.n % 1 === 0;",
+                  "}",
+                  "function sseData(text) {",
+                  "  var out = [];",
+                  "  (text || '').split('\\n').forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var d = line.slice(5).trim();",
+                  "    if (!d || d === '[DONE]') { return; }",
+                  "    try { out.push(JSON.parse(d)); } catch (e) {}",
+                  "  });",
+                  "  return out;",
+                  "}",
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('473.8 status is 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 600)).to.equal(200);",
+                  "});",
+                  "pm.test('473.8 the schema reaches Vertex as the bf_so_* tool, with no output_config.format', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect((rr.output_config || {}).format, 'output_config.format was sent: ' + wire.slice(0, 600)).to.equal(undefined);",
+                  "  var tools = soTools(rr);",
+                  "  pm.expect(tools.length, 'no bf_so_* tool on the Vertex body: ' + wire.slice(0, 600)).to.eql(1);",
+                  "  pm.expect(rr.tool_choice, 'the bf_so_* tool is not forced: ' + wire.slice(0, 600)).to.eql({ type: 'tool', name: tools[0].name });",
+                  "});",
+                  "pm.test('473.8 the answer is JSON naming a colour', function () {",
+                  "  var content = (((body.choices || [])[0] || {}).message || {}).content;",
+                  "  var o = parsed(content);",
+                  "  pm.expect(o && typeof o.color, 'content is not {\"color\": string}: ' + String(content).slice(0, 400)).to.eql('string');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "Vertex Global (Claude, native structured output)"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/claude-haiku-4-5\",\n  \"max_tokens\": 200,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the colour blue.\"\n    }\n  ],\n  \"response_format\": {\n    \"type\": \"json_schema\",\n    \"json_schema\": {\n      \"name\": \"pick\",\n      \"schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"color\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"color\"\n        ]\n      },\n      \"strict\": true\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "473.9 vertex/claude-haiku-4-5 /v1/chat/completions a cited file in a message goes to the bf_so_* tool (vertex native structured output)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Claude refuses output_config.format beside a message block with citations enabled, so the opted-in key sends the tool instead.",
+                  "function soTools(r) {",
+                  "  return ((r && r.tools) || []).filter(function (t) { return t && typeof t.name === 'string' && t.name.indexOf('bf_so_') === 0; });",
+                  "}",
+                  "function parsed(s) { try { return JSON.parse(s); } catch (e) { return null; } }",
+                  "function matchesSchema(o) {",
+                  "  if (!o || typeof o !== 'object' || Array.isArray(o)) { return false; }",
+                  "  var keys = Object.keys(o).sort();",
+                  "  return keys.length === 2 && keys[0] === 'n' && keys[1] === 'summary' && typeof o.summary === 'string' && typeof o.n === 'number' && o.n % 1 === 0;",
+                  "}",
+                  "function sseData(text) {",
+                  "  var out = [];",
+                  "  (text || '').split('\\n').forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var d = line.slice(5).trim();",
+                  "    if (!d || d === '[DONE]') { return; }",
+                  "    try { out.push(JSON.parse(d)); } catch (e) {}",
+                  "  });",
+                  "  return out;",
+                  "}",
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('473.9 status is 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 600)).to.equal(200);",
+                  "});",
+                  "pm.test('473.9 the schema reaches Vertex as the bf_so_* tool, with no output_config.format', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect((rr.output_config || {}).format, 'output_config.format was sent: ' + wire.slice(0, 600)).to.equal(undefined);",
+                  "  var tools = soTools(rr);",
+                  "  pm.expect(tools.length, 'no bf_so_* tool on the Vertex body: ' + wire.slice(0, 600)).to.eql(1);",
+                  "  pm.expect(rr.tool_choice, 'the bf_so_* tool is not forced: ' + wire.slice(0, 600)).to.eql({ type: 'tool', name: tools[0].name });",
+                  "});",
+                  "pm.test('473.9 the answer is JSON naming a colour', function () {",
+                  "  var content = (((body.choices || [])[0] || {}).message || {}).content;",
+                  "  var o = parsed(content);",
+                  "  pm.expect(o && typeof o.color, 'content is not {\"color\": string}: ' + String(content).slice(0, 400)).to.eql('string');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "Vertex Global (Claude, native structured output)"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/claude-haiku-4-5\",\n  \"max_tokens\": 200,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"Pick the colour named in the file.\"\n        },\n        {\n          \"type\": \"file\",\n          \"file\": {\n            \"file_data\": \"data:text/plain;base64,VGhlIGNvbG91ciBvZiB0aGUgZGF5IGlzIGJsdWUu\",\n            \"filename\": \"colour.txt\"\n          },\n          \"citations\": {\n            \"enabled\": true\n          }\n        }\n      ]\n    }\n  ],\n  \"response_format\": {\n    \"type\": \"json_schema\",\n    \"json_schema\": {\n      \"name\": \"pick\",\n      \"schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"color\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"color\"\n        ],\n        \"additionalProperties\": false\n      },\n      \"strict\": true\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "473.10 vertex/claude-haiku-4-5 /v1/chat/completions an assistant prefill goes to the bf_so_* tool (vertex native structured output)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Claude refuses output_config.format with a trailing assistant message, so the opted-in key sends the tool and keeps the prefill. Sonnet 4.6 and later refuse any prefill, hence Haiku 4.5.",
+                  "function soTools(r) {",
+                  "  return ((r && r.tools) || []).filter(function (t) { return t && typeof t.name === 'string' && t.name.indexOf('bf_so_') === 0; });",
+                  "}",
+                  "function parsed(s) { try { return JSON.parse(s); } catch (e) { return null; } }",
+                  "function matchesSchema(o) {",
+                  "  if (!o || typeof o !== 'object' || Array.isArray(o)) { return false; }",
+                  "  var keys = Object.keys(o).sort();",
+                  "  return keys.length === 2 && keys[0] === 'n' && keys[1] === 'summary' && typeof o.summary === 'string' && typeof o.n === 'number' && o.n % 1 === 0;",
+                  "}",
+                  "function sseData(text) {",
+                  "  var out = [];",
+                  "  (text || '').split('\\n').forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var d = line.slice(5).trim();",
+                  "    if (!d || d === '[DONE]') { return; }",
+                  "    try { out.push(JSON.parse(d)); } catch (e) {}",
+                  "  });",
+                  "  return out;",
+                  "}",
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('473.10 status is 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 600)).to.equal(200);",
+                  "});",
+                  "pm.test('473.10 the schema reaches Vertex as the bf_so_* tool, with no output_config.format', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect((rr.output_config || {}).format, 'output_config.format was sent: ' + wire.slice(0, 600)).to.equal(undefined);",
+                  "  var tools = soTools(rr);",
+                  "  pm.expect(tools.length, 'no bf_so_* tool on the Vertex body: ' + wire.slice(0, 600)).to.eql(1);",
+                  "  pm.expect(rr.tool_choice, 'the bf_so_* tool is not forced: ' + wire.slice(0, 600)).to.eql({ type: 'tool', name: tools[0].name });",
+                  "});",
+                  "pm.test('473.10 the prefill is kept as the last message', function () {",
+                  "  var msgs = (rr && rr.messages) || [];",
+                  "  pm.expect((msgs[msgs.length - 1] || {}).role, 'the trailing assistant message was dropped: ' + wire.slice(0, 600)).to.eql('assistant');",
+                  "});",
+                  "pm.test('473.10 the answer is JSON naming a colour', function () {",
+                  "  var content = (((body.choices || [])[0] || {}).message || {}).content;",
+                  "  var o = parsed(content);",
+                  "  pm.expect(o && typeof o.color, 'content is not {\"color\": string}: ' + String(content).slice(0, 400)).to.eql('string');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "Vertex Global (Claude, native structured output)"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/claude-haiku-4-5\",\n  \"max_tokens\": 200,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the colour blue.\"\n    },\n    {\n      \"role\": \"assistant\",\n      \"content\": \"{\\\"color\\\": \\\"\"\n    }\n  ],\n  \"response_format\": {\n    \"type\": \"json_schema\",\n    \"json_schema\": {\n      \"name\": \"pick\",\n      \"schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"color\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"color\"\n        ],\n        \"additionalProperties\": false\n      },\n      \"strict\": true\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
               ]
             }
           }
