@@ -75,16 +75,22 @@ for config in "$CHART_DIR"/values-examples/*.yaml; do
     config_name=$(basename "$config")
     print_info "  Testing $config_name..."
     # Keep a tag the example supplies itself, otherwise fill in the placeholder
-    # one. helm's own error for the required tag is the check, so a block, flow
-    # or commented `image:` key all work, and a subchart tag never counts.
+    # one. Only helm's own `image.tag is required` error means the tag is
+    # missing; any other error is a real defect in the example, so it is printed
+    # and fails instead of being replaced by the placeholder on the second run.
     example_tag_args=("${IMAGE_TAG_ARGS[@]}")
-    if helm template test-release "$CHART_DIR" -f "$config" > /dev/null 2>&1; then
+    if render_output=$(helm template test-release "$CHART_DIR" -f "$config" 2>&1); then
         example_tag_args=()
+    elif [[ "$render_output" != *"image.tag is required"* ]]; then
+        print_error "  $config_name: FAILED"
+        printf '%s\n' "$render_output"
+        exit 1
     fi
-    if helm template test-release "$CHART_DIR" -f "$config" "${example_tag_args[@]}" > /dev/null; then
+    if render_output=$(helm template test-release "$CHART_DIR" -f "$config" "${example_tag_args[@]}" 2>&1); then
         print_success "  $config_name: OK"
     else
         print_error "  $config_name: FAILED"
+        printf '%s\n' "$render_output"
         exit 1
     fi
 done
@@ -92,9 +98,18 @@ done
 # Dry run install, which contacts the API server by design. Without a reachable
 # cluster it is skipped with a warning, so the chart checks above decide the exit
 # code and the reason for a failure is printed instead of swallowed. `get --raw
-# /version` needs no RBAC, unlike a service list.
+# /version` needs no RBAC, unlike a service list, and the request carries a
+# timeout so a stalled endpoint cannot block validation forever. Credential and
+# permission errors fail instead of being reported as an offline cluster.
 print_info "Performing dry-run installation..."
-if ! command -v kubectl &> /dev/null || ! kubectl get --raw /version > /dev/null 2>&1; then
+if ! command -v kubectl &> /dev/null; then
+    print_info "Skipping dry-run installation: kubectl is not installed"
+elif ! probe_error=$(kubectl --request-timeout=10s get --raw /version 2>&1); then
+    if [[ "$probe_error" == *Unauthorized* || "$probe_error" == *"must be logged in"* || "$probe_error" == *Forbidden* ]]; then
+        print_error "Dry-run installation failed: the cluster rejected the credentials"
+        printf '%s\n' "$probe_error"
+        exit 1
+    fi
     print_info "Skipping dry-run installation: no reachable Kubernetes cluster"
 elif ! dry_run_output=$(helm install test-release "$CHART_DIR" --dry-run --debug "${IMAGE_TAG_ARGS[@]}" 2>&1); then
     print_error "Dry-run installation failed"
