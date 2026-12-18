@@ -41,6 +41,12 @@ func TestVertexEndpointAliasRoundTrip(t *testing.T) {
 }
 
 func TestVertexEndpointValidation(t *testing.T) {
+	for _, model := range []string{"meta/", "meta/  "} {
+		aliases := KeyAliases{"alias": {ModelID: model, VertexAliasCfg: &VertexAliasCfg{
+			VertexEndpoint: &VertexEndpoint{Format: VertexEndpointOpenAIResponses, Publisher: "meta"},
+		}}}
+		require.Error(t, aliases.Validate(Vertex), "model_id %q", model)
+	}
 	for _, id := range []string{"", " a", "a ", "../a", "a/b", "a?key=x", "a#x", "a:predict", "a%2fb", "モデル"} {
 		endpoint := &VertexEndpoint{EndpointID: id, Format: VertexEndpointOpenAIChat}
 		if endpoint.Validate() == nil {

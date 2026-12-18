@@ -542,6 +542,8 @@
 		"grpcHostPortFormat": "gRPC는 <host>:<port> 형식이어야 해요 (예: {{example}})",
 		"invalidInput": "잘못된 입력이에요",
 		"vertexEndpointId": "Vertex 엔드포인트 ID를 입력하거나 지원되는 엔드포인트 URL을 붙여넣으세요",
+		"vertexPublisher": "게시자 ID에는 영문 소문자, 숫자 또는 하이픈만 사용하세요.",
+		"vertexPublisherModel": "마지막 슬래시 뒤에 모델 ID를 입력하세요.",
 		"basetenDeploymentUrl": "배포 URL은 자격 증명, 쿼리, 프래그먼트가 없는 절대 https URL이어야 합니다",
 		"mcp": {
 			"privateKeyRequired": "private_key_jwt에는 개인 키가 필요합니다",

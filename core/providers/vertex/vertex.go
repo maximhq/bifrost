@@ -739,15 +739,16 @@ func (provider *VertexProvider) inlineDocumentURLsResponses(ctx *schemas.Bifrost
 func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
 	if endpoint := schemas.GetVertexEndpoint(ctx); endpoint != nil {
 		if endpoint.Format == schemas.VertexEndpointOpenAIResponses {
-			wire, err := publisherChatRequest(request)
+			request, restore, err := PreparePublisherChat(ctx, request)
 			if err != nil {
 				return nil, err
 			}
-			response, err := provider.openAIPublisherResponses(ctx, key, wire, endpoint)
+			defer restore()
+			response, err := provider.Responses(ctx, key, request.ToResponsesRequest())
 			if err != nil {
 				return nil, err
 			}
-			return response.ToBifrostChatResponse(), nil
+			return PublisherChatResponse(response)
 		}
 		return provider.openAIChatCompletion(ctx, key, request, endpoint)
 	}
@@ -1075,13 +1076,13 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	if endpoint := schemas.GetVertexEndpoint(ctx); endpoint != nil {
 		if endpoint.Format == schemas.VertexEndpointOpenAIResponses {
-			wire, err := publisherChatRequest(request)
+			request, restore, err := PreparePublisherChat(ctx, request)
 			if err != nil {
 				return nil, err
 			}
-			includeUsage := request.Params != nil && request.Params.StreamOptions != nil && request.Params.StreamOptions.IncludeUsage != nil && *request.Params.StreamOptions.IncludeUsage
-			hook := publisherChatStream(postHookRunner, wire.Model, includeUsage)
-			return provider.openAIPublisherResponsesStream(ctx, hook, postHookSpanFinalizer, key, wire, endpoint)
+			defer restore()
+			hook := providerUtils.WrapConvertedStreamPostHookRunner(postHookRunner, schemas.ResponsesRequest, schemas.VertexPublisherModel(request.Model))
+			return provider.ResponsesStream(ctx, hook, postHookSpanFinalizer, key, request.ToResponsesRequest())
 		}
 		return provider.openAIChatCompletionStream(ctx, postHookRunner, postHookSpanFinalizer, key, request, endpoint)
 	}

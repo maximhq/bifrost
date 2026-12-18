@@ -380295,7 +380295,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"vertex/bf-publisher-muse\",\n  \"input\": \"Reply with just the word OK.\"\n}"
+              "raw": "{\n  \"model\": \"vertex/bf-publisher-muse\",\n  \"input\": \"Reply with just the word OK.\",\n  \"max_output_tokens\": 256\n}"
             },
             "url": "{{baseUrl}}/v1/responses"
           },
@@ -380313,6 +380313,11 @@
                   "  pm.expect(wire).to.have.property('input');",
                   "  pm.expect(wire).not.to.have.property('messages');",
                   "  pm.expect(j.status).to.equal('completed');",
+                  "  pm.expect(j.output.some(function (item) {",
+                  "    return Array.isArray(item.content) && item.content.some(function (part) {",
+                  "      return part.type === 'output_text' && typeof part.text === 'string' && part.text.trim().length > 0;",
+                  "    });",
+                  "  }), pm.response.text()).to.equal(true);",
                   "  pm.expect(j.usage.total_tokens).to.be.above(0);",
                   "});"
                 ]
@@ -380332,7 +380337,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"vertex/bf-publisher-muse\",\n  \"input\": \"Reply with just the word OK.\",\n  \"stream\": true\n}"
+              "raw": "{\n  \"model\": \"vertex/bf-publisher-muse\",\n  \"input\": \"Reply with just the word OK.\",\n  \"stream\": true,\n  \"max_output_tokens\": 256\n}"
             },
             "url": "{{baseUrl}}/v1/responses"
           },
@@ -380366,7 +380371,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"vertex/bf-publisher-muse\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with just the word OK.\"\n    }\n  ]\n}"
+              "raw": "{\n  \"model\": \"vertex/bf-publisher-muse\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with just the word OK.\"\n    }\n  ],\n  \"max_completion_tokens\": 256\n}"
             },
             "url": "{{baseUrl}}/v1/chat/completions"
           },
@@ -380403,7 +380408,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"vertex/bf-publisher-muse\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with just the word OK.\"\n    }\n  ],\n  \"stream\": true,\n  \"stream_options\": {\n    \"include_usage\": true\n  }\n}"
+              "raw": "{\n  \"model\": \"vertex/bf-publisher-muse\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with just the word OK.\"\n    }\n  ],\n  \"stream\": true,\n  \"stream_options\": {\n    \"include_usage\": true\n  },\n  \"max_completion_tokens\": 256\n}"
             },
             "url": "{{baseUrl}}/v1/chat/completions"
           },
@@ -380418,6 +380423,9 @@
                   "  var data = pm.response.text().split(/\\r?\\n/).filter(function (s) { return s.indexOf('data:') === 0; }).map(function (s) { return s.slice(5).trim(); });",
                   "  var events = data.filter(function (s) { return s && s !== '[DONE]'; }).map(function (s) { return JSON.parse(s); });",
                   "  pm.expect(data).to.include('[DONE]');",
+                  "  events.forEach(function (chunk) {",
+                  "    pm.expect(chunk.model, JSON.stringify(chunk)).to.be.a('string').and.match(/\\S/);",
+                  "  });",
                   "  var delta = events.filter(function (e) { return e.choices && e.choices[0] && e.choices[0].delta.content; })[0];",
                   "  pm.expect(delta.id).to.be.a('string').and.not.empty;",
                   "  pm.expect(delta.created).to.be.above(0);",

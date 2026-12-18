@@ -533,6 +533,9 @@ func (ka KeyAliases) Validate(providerKey ModelProvider) error {
 			if err := ac.VertexEndpoint.Validate(); err != nil {
 				return fmt.Errorf("alias %q: %w", from, err)
 			}
+			if ac.VertexEndpoint != nil && ac.VertexEndpoint.Format == VertexEndpointOpenAIResponses && strings.TrimSpace(VertexPublisherModel(ac.ModelID)) == "" {
+				return fmt.Errorf("alias %q: model_id must end in a nonempty Vertex publisher model", from)
+			}
 		}
 		if ac.BedrockAliasCfg != nil && providerKey != Bedrock {
 			return fmt.Errorf("alias %q: bedrock sub-config is only valid on Bedrock keys (got provider %q)", from, providerKey)
@@ -609,6 +612,17 @@ func GetVertexEndpoint(ctx *BifrostContext) *VertexEndpoint {
 		return ra.Config.VertexEndpoint
 	}
 	return nil
+}
+
+// IsVertexPublisher reports whether the selected key explicitly serves Responses through a Vertex publisher.
+func IsVertexPublisher(ctx *BifrostContext) bool {
+	endpoint := GetVertexEndpoint(ctx)
+	return endpoint != nil && endpoint.Format == VertexEndpointOpenAIResponses
+}
+
+// VertexPublisherModel returns the final model_id segment sent to an explicit Vertex publisher.
+func VertexPublisherModel(model string) string {
+	return model[strings.LastIndexByte(model, '/')+1:]
 }
 
 // ResolveFamily returns the model family for the current attempt, walking

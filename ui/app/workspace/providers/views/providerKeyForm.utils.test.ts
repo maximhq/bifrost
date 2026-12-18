@@ -1,3 +1,4 @@
+import { modelProviderKeySchema } from "@/lib/types/schemas";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -109,6 +110,24 @@ describe("stripOAuthAuthDiscriminator", () => {
 // API-key path. Otherwise a stored static key survives the switch and, since resolveKey prefers
 // it, keeps being sent until it expires.
 describe("applyAuthMethod", () => {
+	it("preserves Vertex publisher and deployment aliases on a weight-only edit", () => {
+		const aliases = {
+			published: { model_id: "meta/model", vertex_endpoint: { format: "openai_responses", publisher: "meta" } },
+			deployed: { model_id: "custom", vertex_endpoint: { format: "openai_chat", endpoint_id: "123", method: "chat_completions" } },
+		};
+		const key = {
+			id: "k1",
+			name: "vertex-key",
+			weight: 1,
+			aliases,
+			vertex_key_config: { project_id: { value: "project" }, region: { value: "us-west1" }, auth_credentials: { value: "env.CREDS" } },
+		};
+		const edited = modelProviderKeySchema.parse({ ...key, weight: "0.7" });
+		const payload = applyAuthMethod(edited, true);
+		expect(payload.weight).toBe(0.7);
+		expect(payload.aliases).toEqual(aliases);
+	});
+
 	const tokenUrl = { value: "https://idp.example.com/oauth2/token" };
 	const oauth = {
 		_auth_type: "oauth" as const,

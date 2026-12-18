@@ -88,11 +88,13 @@ export interface AliasConfig {
 	service_tier?: ServiceTier;
 }
 
-export interface VertexEndpoint {
+export interface VertexDeploymentEndpoint {
 	endpoint_id: string;
 	format: "openai_chat";
 	method?: "raw_predict" | "chat_completions";
 }
+
+export type VertexEndpoint = VertexDeploymentEndpoint | { format: "openai_responses"; publisher: string };
 
 // AzureKeyConfig matching Go's schemas.AzureKeyConfig
 export interface AzureKeyConfig {

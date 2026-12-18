@@ -1,8 +1,8 @@
 package vertex
 
 import (
-	"cmp"
 	"context"
+	"io"
 	"slices"
 	"strings"
 
@@ -22,10 +22,10 @@ func openAIEndpointURL(ctx *schemas.BifrostContext, key schemas.Key, endpoint *s
 	project := resolveVertexProjectID(ctx, key)
 	region := resolveVertexRegion(ctx, key)
 	if project == "" || region == "" {
-		return "", providerUtils.NewConfigurationError("project ID and region are required for a Vertex custom endpoint")
+		return "", providerUtils.NewConfigurationError("project ID and location are required for a Vertex endpoint")
 	}
-	if !vertexRegionRe.MatchString(region) || (region == "global" && endpoint.Format != schemas.VertexEndpointOpenAIResponses) || region == "us" || region == "eu" {
-		return "", providerUtils.NewConfigurationError("a Vertex custom endpoint requires a regional location such as us-west1")
+	if !vertexRegionRe.MatchString(region) {
+		return "", providerUtils.NewConfigurationError("invalid Vertex endpoint location")
 	}
 	project, err := providerUtils.EscapeResourceID(project, "project_id")
 	if err != nil {
@@ -33,6 +33,9 @@ func openAIEndpointURL(ctx *schemas.BifrostContext, key schemas.Key, endpoint *s
 	}
 	if endpoint.Format == schemas.VertexEndpointOpenAIResponses {
 		return getVertexProjectLocationURL(region, "v1", project) + "/publishers/" + endpoint.Publisher + "/v1/responses", nil
+	}
+	if region == "global" || isVertexMultiRegionEndpoint(region) {
+		return "", providerUtils.NewConfigurationError("a Vertex deployment requires a regional location such as us-west1")
 	}
 	if endpoint.Method == schemas.VertexEndpointChatCompletions {
 		return getVertexEndpointURL(region, "v1beta1", project, endpoint.EndpointID+"/chat/completions", ""), nil
@@ -133,22 +136,21 @@ func publisherResponsesOnly() *schemas.BifrostError {
 	return providerUtils.NewBifrostBadRequestError("this Vertex model supports only /v1/responses and /v1/chat/completions")
 }
 
-func publisherResponsesURL(ctx *schemas.BifrostContext, key schemas.Key, endpoint *schemas.VertexEndpoint) (string, *schemas.BifrostError) {
+func publisherResponsesURL(ctx *schemas.BifrostContext, key schemas.Key, endpoint *schemas.VertexEndpoint, model string) (string, *schemas.BifrostError) {
 	if endpoint == nil {
 		return openAIPublisherURL(ctx, key, "/responses")
 	}
 	if ctx.Value(schemas.BifrostContextKeyIntegrationType) == "anthropic" {
 		return "", publisherResponsesOnly()
 	}
+	if strings.TrimSpace(model) == "" {
+		return "", providerUtils.NewBifrostBadRequestError("model_id must end in a nonempty Vertex publisher model")
+	}
 	return openAIEndpointURL(ctx, key, endpoint, false)
 }
 
-func publisherWireModel(model string) string {
-	return model[strings.LastIndexByte(model, '/')+1:]
-}
-
 func publisherResponsesRequest(request *schemas.BifrostResponsesRequest) *schemas.BifrostResponsesRequest {
-	model := publisherWireModel(request.Model)
+	model := schemas.VertexPublisherModel(request.Model)
 	if model == request.Model {
 		return request
 	}
@@ -157,78 +159,191 @@ func publisherResponsesRequest(request *schemas.BifrostResponsesRequest) *schema
 	return &wire
 }
 
-func publisherChatRequest(request *schemas.BifrostChatRequest) (*schemas.BifrostResponsesRequest, *schemas.BifrostError) {
-	if p := request.Params; p != nil {
-		switch {
-		case p.N != nil && *p.N != 1:
-			return nil, providerUtils.NewBifrostBadRequestError("n must be 1 for Vertex publisher Chat Completions")
-		case len(p.Stop) != 0:
-			return nil, providerUtils.NewBifrostBadRequestError("stop is not supported by Vertex publisher Chat Completions")
-		case p.LogProbs != nil:
-			return nil, providerUtils.NewBifrostBadRequestError("logprobs is not supported by Vertex publisher Chat Completions")
-		case p.LogitBias != nil:
-			return nil, providerUtils.NewBifrostBadRequestError("logit_bias is not supported by Vertex publisher Chat Completions")
+// PreparePublisherChat selects Responses for one publisher Chat attempt and returns a function to restore its routing and payload settings.
+func PreparePublisherChat(ctx *schemas.BifrostContext, request *schemas.BifrostChatRequest) (*schemas.BifrostChatRequest, func(), *schemas.BifrostError) {
+	var original *schemas.ChatParameters
+	if request.Params != nil {
+		original = request.Params.BeforeCompat
+	}
+	for _, p := range []*schemas.ChatParameters{original, request.Params} {
+		if p == nil {
+			continue
+		}
+		if p.N != nil && *p.N != 1 {
+			return nil, nil, providerUtils.NewBifrostBadRequestError("n must be 1 for Vertex publisher Chat Completions")
+		}
+		if unsupported := schemas.ChatParamsWithoutResponsesEquivalent(p); len(unsupported) > 0 {
+			return nil, nil, providerUtils.NewBifrostBadRequestError("Vertex publisher Chat Completions does not support " + strings.Join(unsupported, ", "))
 		}
 	}
-	wire := request.ToResponsesRequest()
-	wire.Model = publisherWireModel(wire.Model)
-	return wire, nil
+	large := ctx.Value(schemas.BifrostContextKeyLargePayloadMode) == true
+	if large && len(request.Input) == 0 {
+		return nil, nil, providerUtils.NewBifrostBadRequestError("Vertex publisher Chat Completions requires parsed messages for conversion to Responses")
+	}
+	if original != nil && (original.LogProbs != nil && request.Params.LogProbs == nil || original.TopLogProbs != nil && request.Params.TopLogProbs == nil) {
+		turn, params := *request, *request.Params
+		if params.LogProbs == nil {
+			params.LogProbs = original.LogProbs
+		}
+		if params.TopLogProbs == nil {
+			params.TopLogProbs = original.TopLogProbs
+		}
+		turn.Params = &params
+		request = &turn
+	}
+	prior := ctx.Value(schemas.BifrostContextKeyChangeRequestType)
+	ctx.SetValue(schemas.BifrostContextKeyChangeRequestType, schemas.ResponsesRequest)
+	threshold, _ := ctx.Value(schemas.BifrostContextKeyLargeResponseThreshold).(int64)
+	if large {
+		ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, false)
+	}
+	if threshold > 0 {
+		ctx.SetValue(schemas.BifrostContextKeyLargeResponseThreshold, int64(0))
+	}
+	return request, func() {
+		ctx.SetValue(schemas.BifrostContextKeyChangeRequestType, prior)
+		if large {
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
+		}
+		if threshold > 0 {
+			ctx.SetValue(schemas.BifrostContextKeyLargeResponseThreshold, threshold)
+		}
+	}, nil
 }
 
-// Responses deltas omit the envelope and index all output items. Chat repeats the
-// envelope and numbers only tool calls, including interleaved argument deltas.
-func publisherChatStream(next schemas.PostHookRunner, model string, includeUsage bool) schemas.PostHookRunner {
-	var id string
-	var created int
-	var indexes map[int]uint16
-	return func(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
-		if resp != nil && resp.ResponsesStreamResponse != nil {
-			event := resp.ResponsesStreamResponse
-			chat := event.ToBifrostChatResponse()
-			id = cmp.Or(chat.ID, id)
-			created = cmp.Or(chat.Created, created)
-			model = cmp.Or(chat.Model, model)
-			chat.ID, chat.Created, chat.Model = id, created, model
-			if event.OutputIndex != nil && len(chat.Choices) > 0 {
-				if delta := chat.Choices[0].Delta; delta != nil && len(delta.ToolCalls) > 0 {
-					if indexes == nil {
-						indexes = make(map[int]uint16)
-					}
-					index, ok := indexes[*event.OutputIndex]
-					if !ok {
-						index = uint16(len(indexes))
-						indexes[*event.OutputIndex] = index
-					}
-					delta.ToolCalls[0].Index = index
+// PublisherChatResponse projects a single Vertex publisher generation onto Chat Completions.
+func PublisherChatResponse(response *schemas.BifrostResponsesResponse) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+	if failure := openai.ResponsesFailure(response); failure != nil {
+		return nil, failure
+	}
+	incomplete := response.Status != nil && *response.Status == schemas.ResponsesResponseStatusIncomplete
+	projected := *response
+	var refusal string
+	projected.Output, refusal = publisherChatOutput(response.Output, incomplete)
+	chat := projected.ToBifrostChatResponse()
+	chat.ExtraFields.ConvertedRequestType = schemas.ResponsesRequest
+	if len(chat.Choices) == 0 {
+		return chat, nil
+	}
+	choice := &chat.Choices[0]
+	if incomplete && choice.FinishReason == nil {
+		choice.FinishReason = new(string(schemas.BifrostFinishReasonLength))
+	}
+	msg := choice.Message
+	if refusal != "" {
+		if msg.ChatAssistantMessage == nil {
+			msg.ChatAssistantMessage = &schemas.ChatAssistantMessage{}
+		}
+		msg.Refusal = new(refusal)
+	}
+	if content := msg.Content; content != nil && len(content.ContentBlocks) > 0 &&
+		!slices.ContainsFunc(content.ContentBlocks, func(b schemas.ChatContentBlock) bool { return b.Type != schemas.ChatContentBlockTypeText }) {
+		msg.Content = &schemas.ChatMessageContent{ContentStr: new(schemas.ExtractChatContentText(content))}
+	}
+	return chat, nil
+}
+
+func publisherChatOutput(output []schemas.ResponsesMessage, incomplete bool) ([]schemas.ResponsesMessage, string) {
+	if len(output) == 1 && output[0].Type != nil && *output[0].Type == schemas.ResponsesMessageTypeMessage {
+		content := output[0].Content
+		if content != nil && (content.ContentStr != nil || len(content.ContentBlocks) == 1 && content.ContentBlocks[0].Type == schemas.ResponsesOutputMessageContentTypeText) {
+			return output, ""
+		}
+	}
+	items := make([]schemas.ResponsesMessage, 0, len(output))
+	var blocks []schemas.ResponsesMessageContentBlock
+	var refusal strings.Builder
+	hasCalls := false
+	for i := range output {
+		item := &output[i]
+		typ := schemas.ResponsesMessageTypeMessage
+		if item.Type != nil {
+			typ = *item.Type
+		}
+		switch typ {
+		case schemas.ResponsesMessageTypeReasoning:
+			items = append(items, *item)
+		case schemas.ResponsesMessageTypeFunctionCall, schemas.ResponsesMessageTypeCustomToolCall:
+			hasCalls = true
+		case schemas.ResponsesMessageTypeMessage, schemas.ResponsesMessageTypeRefusal:
+			if item.Content == nil {
+				continue
+			}
+			if text := item.Content.ContentStr; text != nil {
+				if typ == schemas.ResponsesMessageTypeRefusal {
+					refusal.WriteString(*text)
+				} else {
+					blocks = append(blocks, schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesOutputMessageContentTypeText, Text: text})
 				}
 			}
-			resp.ResponsesStreamResponse = nil
-			resp.ChatResponse = chat
+			for _, part := range item.Content.ContentBlocks {
+				if part.Type == schemas.ResponsesOutputMessageContentTypeRefusal && part.ResponsesOutputMessageContentRefusal != nil {
+					refusal.WriteString(part.Refusal)
+				} else {
+					blocks = append(blocks, part)
+				}
+			}
 		}
-		resp, err = next(ctx, resp, err)
-		// Hooks always see usage for accounting. Strip it only from the client copy.
-		if !includeUsage && resp != nil && resp.ChatResponse != nil && resp.ChatResponse.Usage != nil {
-			out, chat := *resp, *resp.ChatResponse
-			chat.Usage = nil
-			out.ChatResponse = &chat
-			return &out, err
-		}
-		return resp, err
 	}
+	if len(blocks) > 0 || refusal.Len() > 0 || incomplete && !hasCalls {
+		msg := schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleAssistant)}
+		if len(blocks) > 0 {
+			msg.Content = &schemas.ResponsesMessageContent{ContentBlocks: blocks}
+		} else if refusal.Len() == 0 {
+			msg.Content = &schemas.ResponsesMessageContent{ContentStr: new("")}
+		}
+		items = append(items, msg)
+	}
+	for i := range output {
+		if typ := output[i].Type; typ != nil && (*typ == schemas.ResponsesMessageTypeFunctionCall || *typ == schemas.ResponsesMessageTypeCustomToolCall) {
+			items = append(items, output[i])
+		}
+	}
+	return items, refusal.String()
+}
+
+func preparePublisherBody(ctx *schemas.BifrostContext, model string) (func(), *schemas.BifrostError) {
+	if reader, _ := ctx.Value(schemas.BifrostContextKeyLargePayloadReader).(io.Reader); reader != nil && ctx.Value(schemas.BifrostContextKeyLargePayloadMode) == true {
+		wire, delta, err := providerUtils.ReplaceLargePayloadJSONModel(reader, model)
+		if err != nil {
+			return nil, providerUtils.NewBifrostBadRequestError("cannot rewrite Vertex publisher model: " + err.Error())
+		}
+		size := ctx.Value(schemas.BifrostContextKeyLargePayloadContentLength)
+		if n, ok := size.(int); ok && n >= 0 {
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadContentLength, n+delta)
+		}
+		metadata := ctx.GetAndSetValue(schemas.BifrostContextKeyLargePayloadMetadata, nil)
+		ctx.SetValue(schemas.BifrostContextKeyLargePayloadReader, wire)
+		return func() {
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadReader, reader)
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadContentLength, size)
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadMetadata, metadata)
+		}, nil
+	}
+	if ctx.Value(schemas.BifrostContextKeyUseRawRequestBody) == true {
+		ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, false)
+		return func() { ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true) }, nil
+	}
+	return nil, nil
 }
 
 func (provider *VertexProvider) openAIPublisherResponses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest, endpoint *schemas.VertexEndpoint) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
-	url, err := publisherResponsesURL(ctx, key, endpoint)
+	url, err := publisherResponsesURL(ctx, key, endpoint, request.Model)
 	if err != nil {
 		return nil, err
-	}
-	if endpoint != nil && ctx.Value(schemas.BifrostContextKeyUseRawRequestBody) == true {
-		ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, false)
-		defer ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
 	}
 	headers, err := provider.openAIEndpointAuth(key)
 	if err != nil {
 		return nil, err
+	}
+	if endpoint != nil {
+		restore, err := preparePublisherBody(ctx, request.Model)
+		if err != nil {
+			return nil, err
+		}
+		if restore != nil {
+			defer restore()
+		}
 	}
 	response, bifrostErr := openai.HandleOpenAIResponsesRequest(
 		ctx, provider.client, url, request, headers, provider.networkConfig.ExtraHeaders,
@@ -246,17 +361,22 @@ func (provider *VertexProvider) openAIPublisherResponses(ctx *schemas.BifrostCon
 }
 
 func (provider *VertexProvider) openAIPublisherResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest, endpoint *schemas.VertexEndpoint) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	url, err := publisherResponsesURL(ctx, key, endpoint)
+	url, err := publisherResponsesURL(ctx, key, endpoint, request.Model)
 	if err != nil {
 		return nil, err
-	}
-	if endpoint != nil && ctx.Value(schemas.BifrostContextKeyUseRawRequestBody) == true {
-		ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, false)
-		defer ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
 	}
 	headers, err := provider.openAIEndpointAuth(key)
 	if err != nil {
 		return nil, err
+	}
+	if endpoint != nil {
+		restore, err := preparePublisherBody(ctx, request.Model)
+		if err != nil {
+			return nil, err
+		}
+		if restore != nil {
+			defer restore()
+		}
 	}
 	return openai.HandleOpenAIResponsesStreaming(
 		ctx, provider.streamingClient, url, request, headers, provider.networkConfig.ExtraHeaders,

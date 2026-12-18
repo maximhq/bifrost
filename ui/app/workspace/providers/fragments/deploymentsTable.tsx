@@ -8,7 +8,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { AliasConfig, ModelFamily, ModelFamilyValues, ServiceTier } from "@/lib/types/config";
-import { isLiteralHTTPSURL, SecretVar } from "@/lib/types/schemas";
+import { isLiteralHTTPSURL, SecretVar, vertexPublisherSchema } from "@/lib/types/schemas";
 import { cn } from "@/lib/utils";
 import { parseVertexEndpointURL } from "@/lib/vertexEndpoint";
 import { ChevronDown, ChevronRight, Regex, Trash } from "lucide-react";
@@ -248,26 +248,30 @@ function AzureSection({ config, onChange, disabled }: ProviderSectionProps) {
 function VertexSection({ config, onChange, disabled }: ProviderSectionProps) {
 	const { t } = useTranslation("models");
 	const endpoint = config.vertex_endpoint;
+	const deployment = endpoint?.format === "openai_chat" ? endpoint : undefined;
+	const publisher = endpoint?.format === "openai_responses" ? endpoint : undefined;
 	const servingId = useId();
 	const endpointId = useId();
-	const endpointInvalid = !!endpoint && !/^[A-Za-z0-9_-]+$/.test(endpoint.endpoint_id);
+	const endpointInvalid = !!deployment && !/^[A-Za-z0-9_-]+$/.test(deployment.endpoint_id);
+	const publisherError = publisher && vertexPublisherSchema.safeParse(publisher.publisher).error?.issues[0]?.message;
 	return (
 		<div className="space-y-4">
-			<FieldRow htmlFor={servingId} label={t("providers.deployments.servingMode")} hint={t("providers.deployments.servingModeHint")}>
+			<FieldRow
+				htmlFor={servingId}
+				label={t("providers.deployments.servingMode")}
+				hint={publisher ? undefined : t("providers.deployments.servingModeHint")}
+			>
 				<Select
-					value={endpoint ? (endpoint.method ?? "raw_predict") : "standard"}
-					onValueChange={(value) =>
-						onChange({
-							vertex_endpoint:
-								value === "standard"
-									? undefined
-									: {
-											endpoint_id: endpoint?.endpoint_id ?? "",
-											format: "openai_chat",
-											method: value as "raw_predict" | "chat_completions",
-										},
-						})
-					}
+					value={publisher?.format ?? (deployment ? (deployment.method ?? "raw_predict") : "standard")}
+					onValueChange={(value) => {
+						if (value === "openai_responses") {
+							onChange({ vertex_endpoint: { format: value, publisher: publisher?.publisher ?? "" } });
+						} else if (value === "raw_predict" || value === "chat_completions") {
+							onChange({ vertex_endpoint: { endpoint_id: deployment?.endpoint_id ?? "", format: "openai_chat", method: value } });
+						} else {
+							onChange({ vertex_endpoint: undefined });
+						}
+					}}
 					disabled={disabled}
 				>
 					<SelectTrigger id={servingId} className="w-full" data-testid="deployment-vertex-serving-mode">
@@ -277,10 +281,29 @@ function VertexSection({ config, onChange, disabled }: ProviderSectionProps) {
 						<SelectItem value="standard">{t("providers.deployments.servingStandard")}</SelectItem>
 						<SelectItem value="raw_predict">{t("providers.deployments.servingRawPredict")}</SelectItem>
 						<SelectItem value="chat_completions">{t("providers.deployments.servingChatCompletions")}</SelectItem>
+						<SelectItem value="openai_responses">{t("providers.deployments.servingPublisherResponses")}</SelectItem>
 					</SelectContent>
 				</Select>
 			</FieldRow>
-			{endpoint && (
+			{publisher && (
+				<FieldRow htmlFor={endpointId} label={t("providers.deployments.vertexPublisher")}>
+					<Input
+						id={endpointId}
+						aria-invalid={!!publisherError}
+						aria-describedby={publisherError ? `${endpointId}-error` : undefined}
+						value={publisher.publisher}
+						onChange={(event) => onChange({ vertex_endpoint: { ...publisher, publisher: event.target.value } })}
+						disabled={disabled}
+						data-testid="deployment-vertex-publisher"
+					/>
+					{publisherError && (
+						<p id={`${endpointId}-error`} className="text-destructive text-xs" data-testid="deployment-vertex-publisher-error">
+							{publisherError}
+						</p>
+					)}
+				</FieldRow>
+			)}
+			{deployment && (
 				<FieldRow
 					htmlFor={endpointId}
 					label={t("providers.deployments.vertexEndpoint")}
@@ -290,18 +313,18 @@ function VertexSection({ config, onChange, disabled }: ProviderSectionProps) {
 						id={endpointId}
 						aria-invalid={endpointInvalid}
 						aria-describedby={endpointInvalid ? `${endpointId}-error` : undefined}
-						value={endpoint.endpoint_id}
+						value={deployment.endpoint_id}
 						onChange={(event) => {
 							const value = event.target.value;
 							const parsed = parseVertexEndpointURL(value);
 							if (parsed) {
 								onChange({
-									vertex_endpoint: { ...parsed.endpoint, format: endpoint.format },
+									vertex_endpoint: { ...parsed.endpoint, format: deployment.format },
 									project_id: { value: parsed.projectId, ref: "" },
 									region: { value: parsed.region, ref: "" },
 								});
 							} else {
-								onChange({ vertex_endpoint: { ...endpoint, endpoint_id: value } });
+								onChange({ vertex_endpoint: { ...deployment, endpoint_id: value } });
 							}
 						}}
 						placeholder={t("providers.deployments.vertexEndpointPlaceholder")}
@@ -339,7 +362,13 @@ function VertexSection({ config, onChange, disabled }: ProviderSectionProps) {
 			)}
 			<FieldRow
 				label={t("providers.deployments.region")}
-				hint={endpoint ? t("providers.deployments.regionHintEndpoint") : t("providers.deployments.regionHint")}
+				hint={
+					publisher
+						? t("providers.deployments.regionHintPublisher")
+						: deployment
+							? t("providers.deployments.regionHintEndpoint")
+							: t("providers.deployments.regionHint")
+				}
 			>
 				<SecretVarField
 					value={config.region}

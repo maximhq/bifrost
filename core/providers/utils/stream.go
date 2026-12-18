@@ -557,3 +557,118 @@ func CheckFirstStreamChunkForError(
 	}()
 	return wrapped, done, nil
 }
+
+// WrapConvertedStreamPostHookRunner converts events from the target API to the caller's format.
+// The fallback model identifies Chat chunks until a Responses event supplies the served model.
+func WrapConvertedStreamPostHookRunner(postHookRunner schemas.PostHookRunner, targetType schemas.RequestType, fallbackModel string) schemas.PostHookRunner {
+	roleSent := false
+	identity := chatStreamIdentity{model: fallbackModel}
+	var streamedInput map[string]struct{}
+	var toolIndexes map[int]uint16
+	return func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		if targetType == schemas.ChatCompletionRequest && result != nil && result.ChatResponse != nil {
+			if converted := result.ChatResponse.ToBifrostTextCompletionResponse(); converted != nil {
+				converted.ExtraFields.ConvertedRequestType = targetType
+				result = &schemas.BifrostResponse{TextCompletionResponse: converted}
+			}
+		} else if targetType == schemas.ResponsesRequest && result != nil && result.ResponsesStreamResponse != nil {
+			var event *schemas.BifrostResponsesStreamResponse
+			event, streamedInput = customInputAsDelta(result.ResponsesStreamResponse, streamedInput)
+			converted := event.ToBifrostChatResponse()
+			if event.Type == schemas.ResponsesStreamResponseTypeRefusalDelta && event.Delta != nil && schemas.IsVertexPublisher(ctx) {
+				converted.Choices[0].Delta.Refusal = event.Delta
+			}
+			toolIndexes = setChatToolCallIndex(converted, event, toolIndexes)
+			roleSent = setAssistantRoleOnce(converted, roleSent)
+			identity.apply(converted)
+			converted.ExtraFields.ConvertedRequestType = targetType
+			result = &schemas.BifrostResponse{ChatResponse: converted}
+		}
+		return postHookRunner(ctx, result, bifrostErr)
+	}
+}
+
+func setChatToolCallIndex(chunk *schemas.BifrostChatResponse, event *schemas.BifrostResponsesStreamResponse, indexes map[int]uint16) map[int]uint16 {
+	if event.OutputIndex == nil || len(chunk.Choices) == 0 {
+		return indexes
+	}
+	choice := chunk.Choices[0].ChatStreamResponseChoice
+	if choice == nil || choice.Delta == nil || len(choice.Delta.ToolCalls) == 0 {
+		return indexes
+	}
+	index, ok := indexes[*event.OutputIndex]
+	if !ok {
+		if event.Type != schemas.ResponsesStreamResponseTypeOutputItemAdded {
+			return indexes
+		}
+		if indexes == nil {
+			indexes = make(map[int]uint16)
+		}
+		index = uint16(len(indexes))
+		indexes[*event.OutputIndex] = index
+	}
+	choice.Delta.ToolCalls[0].Index = index
+	return indexes
+}
+
+func customInputAsDelta(event *schemas.BifrostResponsesStreamResponse, streamed map[string]struct{}) (*schemas.BifrostResponsesStreamResponse, map[string]struct{}) {
+	switch event.Type {
+	case schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta:
+		if event.ItemID != nil {
+			if streamed == nil {
+				streamed = make(map[string]struct{})
+			}
+			streamed[*event.ItemID] = struct{}{}
+		}
+	case schemas.ResponsesStreamResponseTypeCustomToolCallInputDone:
+		if event.Input == nil {
+			break
+		}
+		if event.ItemID != nil {
+			if _, ok := streamed[*event.ItemID]; ok {
+				break
+			}
+		}
+		delta := *event
+		delta.Type = schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta
+		delta.Delta = event.Input
+		return &delta, streamed
+	}
+	return event, streamed
+}
+
+type chatStreamIdentity struct {
+	id      string
+	model   string
+	created int
+}
+
+func (s *chatStreamIdentity) apply(resp *schemas.BifrostChatResponse) {
+	if resp.ID == "" {
+		resp.ID = s.id
+	} else {
+		s.id = resp.ID
+	}
+	if resp.Model == "" {
+		resp.Model = s.model
+	} else {
+		s.model = resp.Model
+	}
+	if resp.Created == 0 {
+		resp.Created = s.created
+	} else {
+		s.created = resp.Created
+	}
+}
+
+func setAssistantRoleOnce(resp *schemas.BifrostChatResponse, roleSent bool) bool {
+	if len(resp.Choices) == 0 || resp.Choices[0].ChatStreamResponseChoice == nil || resp.Choices[0].Delta == nil {
+		return roleSent
+	}
+	if roleSent {
+		resp.Choices[0].Delta.Role = nil
+	} else {
+		resp.Choices[0].Delta.Role = schemas.Ptr(string(schemas.ChatMessageRoleAssistant))
+	}
+	return true
+}

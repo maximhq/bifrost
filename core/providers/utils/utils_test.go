@@ -43,6 +43,29 @@ func TestRewriteJSONModelValue(t *testing.T) {
 	}
 }
 
+func TestReplaceLargePayloadJSONModel(t *testing.T) {
+	for _, body := range []string{
+		`{"metadata":{"model":"old"}}`,
+		`{"model":null}`,
+		`{"model":"` + strings.Repeat("x", largePayloadModelRewriteScanBytes) + `"}`,
+	} {
+		if _, _, err := ReplaceLargePayloadJSONModel(strings.NewReader(body), "served"); err == nil {
+			t.Errorf("accepted an absent or incomplete model in %.60s", body)
+		}
+	}
+	body := `{"metadata":{"model":"a"},"model":"a","input":"` + strings.Repeat("x", largePayloadModelRewriteScanBytes) + `"}`
+	reader := strings.NewReader(body)
+	wire, delta, err := ReplaceLargePayloadJSONModel(reader, `model"s`)
+	if err != nil || reader.Len() == 0 {
+		t.Fatalf("expected a streaming rewrite, remaining = %d, error = %v", reader.Len(), err)
+	}
+	got, err := io.ReadAll(wire)
+	want := strings.Replace(body, `"model":"a","input"`, `"model":"model\"s","input"`, 1)
+	if err != nil || string(got) != want || len(got) != len(body)+delta {
+		t.Errorf("rewritten prefix = %.100s, delta = %d, error = %v", got, delta, err)
+	}
+}
+
 func TestApplyLargePayloadRequestBodyWithModelNormalization(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	payload := `{"model":"openai/gpt-5","messages":[{"role":"user","content":"hello"}]}`

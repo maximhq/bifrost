@@ -9571,6 +9571,45 @@
                     "type": "string",
                     "description": "Per-alias Vertex project number override (can use env. prefix)."
                   },
+                  "vertex_endpoint": {
+                    "type": "object",
+                    "description": "Routes this alias to a custom deployment or a publisher using the key's credentials and project/region with per-alias overrides.",
+                    "properties": {
+                      "endpoint_id": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9_-]+$",
+                        "description": "Vertex endpoint resource ID, separate from the served model name."
+                      },
+                      "publisher": {
+                        "type": "string",
+                        "pattern": "^[a-z0-9-]+$",
+                        "description": "Vertex publisher serving /v1/responses. Only the final segment of model_id is sent."
+                      },
+                      "format": {
+                        "type": "string",
+                        "enum": ["openai_chat", "openai_responses"],
+                        "description": "Wire format for Chat Completions and Responses requests."
+                      },
+                      "method": {
+                        "type": "string",
+                        "enum": ["raw_predict", "chat_completions"],
+                        "default": "raw_predict",
+                        "description": "Deployment route for openai_chat. Defaults to raw_predict."
+                      }
+                    },
+                    "required": ["format"],
+                    "oneOf": [
+                      {
+                        "properties": { "format": { "const": "openai_chat" }, "publisher": false },
+                        "required": ["endpoint_id"]
+                      },
+                      {
+                        "properties": { "format": { "const": "openai_responses" }, "endpoint_id": false, "method": false },
+                        "required": ["publisher"]
+                      }
+                    ],
+                    "additionalProperties": false
+                  },
                   "inference_profile_arn": {
                     "type": "string",
                     "description": "Per-alias Bedrock inference profile ARN (can use env. prefix)."

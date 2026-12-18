@@ -2093,6 +2093,26 @@ func ApplyLargePayloadRequestBody(ctx context.Context, req *fasthttp.Request) bo
 
 const largePayloadModelRewriteScanBytes = 256 * 1024
 
+// ReplaceLargePayloadJSONModel rewrites the top-level model in the bounded request prefix.
+// It returns the size change for Content-Length and fails if the model cannot be located safely.
+func ReplaceLargePayloadJSONModel(reader io.Reader, model string) (io.Reader, int, error) {
+	prefix := make([]byte, largePayloadModelRewriteScanBytes)
+	n, err := io.ReadFull(reader, prefix)
+	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+		return nil, 0, err
+	}
+	prefix = prefix[:n]
+	field := GetJSONField(prefix, "model")
+	if field.Type != gjson.String || !gjson.Valid(field.Raw) {
+		return nil, 0, fmt.Errorf("expected a complete model string in the first %d bytes", largePayloadModelRewriteScanBytes)
+	}
+	rewritten, err := SetJSONStringFieldInPlace(prefix, "model", model)
+	if err != nil {
+		return nil, 0, err
+	}
+	return io.MultiReader(bytes.NewReader(rewritten), reader), len(rewritten) - n, nil
+}
+
 // ApplyLargePayloadRequestBodyWithModelNormalization applies the streaming body
 // reader from context and optionally rewrites prefixed model values for JSON
 // passthrough requests (for example "openai/gpt-5" -> "gpt-5").
