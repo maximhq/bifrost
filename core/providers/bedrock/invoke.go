@@ -174,6 +174,7 @@ func (b *BedrockContentBlock) UnmarshalJSON(data []byte) error {
 			URL       string `json:"url,omitempty"`
 		} `json:"source,omitempty"`
 		Title     *string         `json:"title,omitempty"`
+		Citations json.RawMessage `json:"citations,omitempty"` // settings object on documents, citation array on replayed text
 		ID        *string         `json:"id,omitempty"`
 		Name      *string         `json:"name,omitempty"`
 		Input     json.RawMessage `json:"input,omitempty"`
@@ -228,6 +229,18 @@ func (b *BedrockContentBlock) UnmarshalJSON(data []byte) error {
 		document, err := anthropicDocumentToBedrock(sourceType, mediaType, data, sourceURL, title)
 		if err != nil {
 			return err
+		}
+		if len(aux.Citations) > 0 && string(aux.Citations) != "null" {
+			var citations struct {
+				Enabled *bool `json:"enabled"`
+			}
+			if err := sonic.Unmarshal(aux.Citations, &citations); err != nil {
+				return err
+			}
+			// An absent or null "enabled" stays unset instead of becoming false.
+			if citations.Enabled != nil {
+				document.Citations = &BedrockCitationsConfig{Enabled: *citations.Enabled}
+			}
 		}
 		b.Document = document
 	case "tool_use":

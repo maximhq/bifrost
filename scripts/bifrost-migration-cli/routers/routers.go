@@ -217,6 +217,9 @@ func printSteps(p *plan, decl *declared, input string) string {
 	if len(p.moved) > 0 {
 		b.WriteString("  - give each router a MOVE line names the priority it gives, which the routers added need free\n")
 	}
+	if len(p.previousPriority) > 0 {
+		b.WriteString("  - on each moved router set migration.previous_priority to its old file priority to preserve dashboard edits\n")
+	}
 	if len(p.roles) > 0 {
 		b.WriteString("  - apply the PLAN role lines to the roles in governance\n")
 	}
