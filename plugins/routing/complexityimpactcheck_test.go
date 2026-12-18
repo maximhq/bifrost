@@ -80,7 +80,7 @@ var refundDraft = []complexity.SuggestionPhrase{{Tier: complexity.TierSimple, Te
 func TestComplexityImpactCheckAsksAboutTheWindowWithAndWithoutTheDraft(t *testing.T) {
 	p := impactPlugin(t)
 	ctx := context.Background()
-	_, _, err := p.ComplexitySuggestionExamplesImpact(ctx, impactRouterID, 24*time.Hour, 0, refundDraft, nil, nil)
+	_, _, err := p.ComplexitySuggestionExamplesImpact(ctx, impactRouterID, 24*time.Hour, 0, refundDraft, nil, nil, nil)
 	require.ErrorIs(t, err, ErrDecisionRequestExecutorNotConfigured)
 
 	var calls atomic.Int64
@@ -95,7 +95,7 @@ func TestComplexityImpactCheckAsksAboutTheWindowWithAndWithoutTheDraft(t *testin
 	})
 	var stages []string
 	var lastAsked, lastToAsk int
-	got, window, err := p.ComplexitySuggestionExamplesImpact(ctx, impactRouterID, 24*time.Hour, 0, refundDraft, []string{"staged-refund"},
+	got, window, err := p.ComplexitySuggestionExamplesImpact(ctx, impactRouterID, 24*time.Hour, 0, refundDraft, nil, []string{"staged-refund"},
 		func(stage string, _, toAsk, asked int, _ float64) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -134,7 +134,7 @@ func TestComplexityImpactCheckAsksAboutTheWindowWithAndWithoutTheDraft(t *testin
 	// the window; a staged request the sample also drew is asked about once,
 	// and one whose text is hidden not at all.
 	calls.Store(0)
-	got, _, err = p.ComplexitySuggestionExamplesImpact(ctx, impactRouterID, 24*time.Hour, 2, refundDraft, []string{"refund-0", "hidden-0"}, nil)
+	got, _, err = p.ComplexitySuggestionExamplesImpact(ctx, impactRouterID, 24*time.Hour, 2, refundDraft, nil, []string{"refund-0", "hidden-0"}, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 2, got.Requests)
 	assert.Equal(t, 6, got.Total)
@@ -150,7 +150,7 @@ func TestComplexityImpactCheckAsksAboutTheWindowWithAndWithoutTheDraft(t *testin
 	// The whole window draws every staged request in it, so each is asked
 	// about once: two calls for each of the six.
 	calls.Store(0)
-	got, _, err = p.ComplexitySuggestionExamplesImpact(ctx, impactRouterID, 24*time.Hour, 0, refundDraft, []string{"refund-0"}, nil)
+	got, _, err = p.ComplexitySuggestionExamplesImpact(ctx, impactRouterID, 24*time.Hour, 0, refundDraft, nil, []string{"refund-0"}, nil)
 	require.NoError(t, err)
 	require.Len(t, got.Focus, 1)
 	assert.Equal(t, "refund-0", got.Focus[0].LogID)
@@ -169,7 +169,7 @@ func TestComplexityImpactCheckStopsWhenItsRouterIsRemoved(t *testing.T) {
 		removed.Do(func() { require.NoError(t, p.RemoveModelRouter(impactRouterID)) })
 		return refunds(ctx, req)
 	})
-	_, _, err := p.ComplexitySuggestionExamplesImpact(context.Background(), impactRouterID, 24*time.Hour, 0, refundDraft, []string{"staged-refund"}, nil)
+	_, _, err := p.ComplexitySuggestionExamplesImpact(context.Background(), impactRouterID, 24*time.Hour, 0, refundDraft, nil, []string{"staged-refund"}, nil)
 	require.ErrorIs(t, err, ErrImpactCheckRouterRemoved)
 	assert.Less(t, calls.Load(), int64(14), "the calls after the removal are not made")
 }
@@ -190,20 +190,22 @@ func TestComplexityImpactCheckRefusesWhatItCannotCheck(t *testing.T) {
 		window      time.Duration
 		maxRequests int
 		examples    []complexity.SuggestionPhrase
+		signals     []complexity.SuggestionPhrase
 		want        error
 	}{
-		"an empty draft":             {impactRouterID, 0, 0, nil, suggestrun.ErrInvalidPhraseTest},
-		"another tier's example":     {impactRouterID, 0, 0, []complexity.SuggestionPhrase{{Tier: complexity.TierSimple, Text: configstore.DefaultComplexityDecisionGuidance().Criteria[complexity.TierComplex].Examples[0]}}, suggestrun.ErrInvalidPhraseTest},
-		"past the lookback":          {impactRouterID, 30 * 24 * time.Hour, 0, refundDraft, ErrComplexitySuggestionWindow},
-		"a sample out of range":      {impactRouterID, 0, suggestrun.MaxImpactRequests + 1, refundDraft, ErrImpactCheckSize},
-		"a negative sample":          {impactRouterID, 0, -1, refundDraft, ErrImpactCheckSize},
-		"a semantic router":          {captureRouterID, 0, 0, refundDraft, ErrComplexitySuggestionsClassifier},
-		"a router it does not serve": {"missing", 0, 0, refundDraft, ErrUnknownComplexityRouter},
-		"no embedding model":         {"no-embedding", 0, 0, refundDraft, complexity.ErrNoDecisionEmbedding},
+		"an empty draft":             {impactRouterID, 0, 0, nil, nil, suggestrun.ErrInvalidPhraseTest},
+		"another tier's signal":      {impactRouterID, 0, 0, nil, []complexity.SuggestionPhrase{{Tier: complexity.TierSimple, Text: configstore.DefaultComplexityDecisionGuidance().Criteria[complexity.TierComplex].Signals[0]}}, suggestrun.ErrInvalidPhraseTest},
+		"another tier's example":     {impactRouterID, 0, 0, []complexity.SuggestionPhrase{{Tier: complexity.TierSimple, Text: configstore.DefaultComplexityDecisionGuidance().Criteria[complexity.TierComplex].Examples[0]}}, nil, suggestrun.ErrInvalidPhraseTest},
+		"past the lookback":          {impactRouterID, 30 * 24 * time.Hour, 0, refundDraft, nil, ErrComplexitySuggestionWindow},
+		"a sample out of range":      {impactRouterID, 0, suggestrun.MaxImpactRequests + 1, refundDraft, nil, ErrImpactCheckSize},
+		"a negative sample":          {impactRouterID, 0, -1, refundDraft, nil, ErrImpactCheckSize},
+		"a semantic router":          {captureRouterID, 0, 0, refundDraft, nil, ErrComplexitySuggestionsClassifier},
+		"a router it does not serve": {"missing", 0, 0, refundDraft, nil, ErrUnknownComplexityRouter},
+		"no embedding model":         {"no-embedding", 0, 0, refundDraft, nil, complexity.ErrNoDecisionEmbedding},
 	} {
-		_, _, err := p.ComplexitySuggestionExamplesImpact(ctx, tc.router, tc.window, tc.maxRequests, tc.examples, nil, nil)
+		_, _, err := p.ComplexitySuggestionExamplesImpact(ctx, tc.router, tc.window, tc.maxRequests, tc.examples, tc.signals, nil, nil)
 		require.ErrorIs(t, err, tc.want, name)
-		_, err = p.StartComplexityImpactCheck(ctx, ComplexityImpactCheckMeta{RouterID: tc.router, WindowSeconds: int64(tc.window / time.Second), MaxRequests: tc.maxRequests, Examples: tc.examples})
+		_, err = p.StartComplexityImpactCheck(ctx, ComplexityImpactCheckMeta{RouterID: tc.router, WindowSeconds: int64(tc.window / time.Second), MaxRequests: tc.maxRequests, Examples: tc.examples, Signals: tc.signals})
 		require.ErrorIs(t, err, tc.want, name+", when started")
 	}
 	assert.Zero(t, calls.Load())
@@ -430,14 +432,14 @@ func TestComplexityImpactCheckReadsASampleLargerThanOneTextRead(t *testing.T) {
 	var calls atomic.Int64
 	p.SetDecisionRequestExecutor(refundDecisions(&calls))
 
-	got, _, err := p.ComplexitySuggestionExamplesImpact(context.Background(), impactRouterID, 24*time.Hour, 0, refundDraft, nil, nil)
+	got, _, err := p.ComplexitySuggestionExamplesImpact(context.Background(), impactRouterID, 24*time.Hour, 0, refundDraft, nil, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, logs, got.Requests, "the whole window is asked about")
 	assert.Equal(t, logs, got.Total)
 	assert.Equal(t, int64(2*logs), calls.Load(), "two calls per request")
 
 	calls.Store(0)
-	got, _, err = p.ComplexitySuggestionExamplesImpact(context.Background(), impactRouterID, 24*time.Hour, ComplexitySuggestionTextsPerRead+10, refundDraft, nil, nil)
+	got, _, err = p.ComplexitySuggestionExamplesImpact(context.Background(), impactRouterID, 24*time.Hour, ComplexitySuggestionTextsPerRead+10, refundDraft, nil, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, ComplexitySuggestionTextsPerRead+10, got.Requests, "a sample past one read is asked about whole")
 	assert.Equal(t, logs, got.Total)
@@ -497,13 +499,13 @@ func TestComplexityImpactCheckScalesAPartialSampleToTheWindow(t *testing.T) {
 	})
 	scaled := func(kept int) int { return int(math.Round(float64(logs) * float64(kept) / size)) }
 	// A first check captures the whole window, every request with its text.
-	_, _, err := p.ComplexitySuggestionExamplesImpact(context.Background(), impactRouterID, 24*time.Hour, size, refundDraft, nil, nil)
+	_, _, err := p.ComplexitySuggestionExamplesImpact(context.Background(), impactRouterID, 24*time.Hour, size, refundDraft, nil, nil, nil)
 	require.NoError(t, err)
 	textGone.Store(true)
 
 	var mu sync.Mutex
 	var askingTotal, toAsk int
-	got, _, err := p.ComplexitySuggestionExamplesImpact(context.Background(), impactRouterID, 24*time.Hour, size, refundDraft, nil,
+	got, _, err := p.ComplexitySuggestionExamplesImpact(context.Background(), impactRouterID, 24*time.Hour, size, refundDraft, nil, nil,
 		func(stage string, total, n, _ int, _ float64) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -519,7 +521,7 @@ func TestComplexityImpactCheckScalesAPartialSampleToTheWindow(t *testing.T) {
 	assert.Equal(t, scaled(got.Requests), got.Total, "the window is scaled by the share of the sample answered")
 
 	// The whole window sampled keeps the exact count of what is left.
-	got, _, err = p.ComplexitySuggestionExamplesImpact(context.Background(), impactRouterID, 24*time.Hour, 0, refundDraft, nil, nil)
+	got, _, err = p.ComplexitySuggestionExamplesImpact(context.Background(), impactRouterID, 24*time.Hour, 0, refundDraft, nil, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, logs/2, got.Requests, "half the window has text and is answered")
 	assert.Equal(t, logs/2, got.Total)
@@ -551,7 +553,7 @@ func TestComplexityImpactCheckCountsAnAnswerWithoutATierAsUnanswered(t *testing.
 		}
 		return refunds(bctx, req)
 	})
-	got, _, err := p.ComplexitySuggestionExamplesImpact(ctx, impactRouterID, 24*time.Hour, 0, refundDraft, nil, nil)
+	got, _, err := p.ComplexitySuggestionExamplesImpact(ctx, impactRouterID, 24*time.Hour, 0, refundDraft, nil, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 2, got.Unanswered, "plan-0 and plan-1 never get a usable answer")
 	assert.Equal(t, 4, got.Requests, "the four answered requests make the sample")
@@ -567,7 +569,7 @@ func TestComplexityImpactCheckCountsAnAnswerWithoutATierAsUnanswered(t *testing.
 	p.SetDecisionRequestExecutor(func(*schemas.BifrostContext, *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 		return decisionChoiceResponse("ENORMOUS"), nil
 	})
-	_, _, err = p.ComplexitySuggestionExamplesImpact(ctx, impactRouterID, 24*time.Hour, 0, refundDraft, nil, nil)
+	_, _, err = p.ComplexitySuggestionExamplesImpact(ctx, impactRouterID, 24*time.Hour, 0, refundDraft, nil, nil, nil)
 	require.Error(t, err, "no request got a usable answer")
 }
 
@@ -585,7 +587,7 @@ func TestComplexityImpactCheckCountsUnansweredStagedRequests(t *testing.T) {
 		}
 		return refunds(bctx, req)
 	})
-	got, _, err := p.ComplexitySuggestionExamplesImpact(ctx, impactRouterID, 24*time.Hour, 0, refundDraft, []string{"refund-0", "last-week", "hidden-0"}, nil)
+	got, _, err := p.ComplexitySuggestionExamplesImpact(ctx, impactRouterID, 24*time.Hour, 0, refundDraft, nil, []string{"refund-0", "last-week", "hidden-0"}, nil)
 	require.NoError(t, err)
 	require.Len(t, got.Focus, 1)
 	assert.Equal(t, "refund-0", got.Focus[0].LogID)
@@ -601,7 +603,7 @@ func TestComplexityImpactCheckCountsUnansweredStagedRequests(t *testing.T) {
 		}
 		return refunds(bctx, req)
 	})
-	got, _, err = p.ComplexitySuggestionExamplesImpact(ctx, impactRouterID, 24*time.Hour, 0, refundDraft, []string{"plan-0"}, nil)
+	got, _, err = p.ComplexitySuggestionExamplesImpact(ctx, impactRouterID, 24*time.Hour, 0, refundDraft, nil, []string{"plan-0"}, nil)
 	require.NoError(t, err)
 	assert.Empty(t, got.Focus)
 	assert.Equal(t, 1, got.Unanswered, "plan-0 is in the sample")
@@ -625,7 +627,7 @@ func TestComplexityImpactCheckCountsAnUnansweredStagedRequestWhenNoSampledReques
 	p.SetDecisionRequestExecutor(func(*schemas.BifrostContext, *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 		return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "provider is down"}}
 	})
-	got, _, err := p.ComplexitySuggestionExamplesImpact(context.Background(), impactRouterID, 24*time.Hour, 0, refundDraft, []string{"last-week"}, nil)
+	got, _, err := p.ComplexitySuggestionExamplesImpact(context.Background(), impactRouterID, 24*time.Hour, 0, refundDraft, nil, []string{"last-week"}, nil)
 	require.NoError(t, err)
 	assert.Zero(t, got.Requests)
 	assert.Empty(t, got.Focus)
@@ -644,7 +646,7 @@ func TestComplexityImpactCheckFailsWhenOnlyStagedRequestsAreAnswered(t *testing.
 		}
 		return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "provider is down"}}
 	})
-	_, _, err := p.ComplexitySuggestionExamplesImpact(context.Background(), impactRouterID, 24*time.Hour, 0, refundDraft, []string{"last-week"}, nil)
+	_, _, err := p.ComplexitySuggestionExamplesImpact(context.Background(), impactRouterID, 24*time.Hour, 0, refundDraft, nil, []string{"last-week"}, nil)
 	require.Error(t, err, "only the staged request outside the sample was answered")
 	assert.Contains(t, err.Error(), "provider is down")
 }
@@ -700,7 +702,7 @@ func TestComplexityImpactCheckLeavesOutARequestTheDecisionModelDoesNotAnswer(t *
 		return refunds(bctx, req)
 	})
 	var lastToAsk, lastAsked int
-	got, _, err := p.ComplexitySuggestionExamplesImpact(ctx, impactRouterID, 24*time.Hour, 0, refundDraft, nil,
+	got, _, err := p.ComplexitySuggestionExamplesImpact(ctx, impactRouterID, 24*time.Hour, 0, refundDraft, nil, nil,
 		func(_ string, _, toAsk, asked int, _ float64) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -719,7 +721,39 @@ func TestComplexityImpactCheckLeavesOutARequestTheDecisionModelDoesNotAnswer(t *
 	p.SetDecisionRequestExecutor(func(*schemas.BifrostContext, *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 		return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "provider is down"}}
 	})
-	_, _, err = p.ComplexitySuggestionExamplesImpact(ctx, impactRouterID, 24*time.Hour, 0, refundDraft, nil, nil)
+	_, _, err = p.ComplexitySuggestionExamplesImpact(ctx, impactRouterID, 24*time.Hour, 0, refundDraft, nil, nil, nil)
 	require.Error(t, err, "no request answered")
 	assert.Contains(t, err.Error(), "provider is down")
+}
+
+// A draft of signals alone is checked the way examples are: the decision
+// model reads them beside the tier's own signals, and the requests they
+// describe move to their tier. A check started with them keeps them.
+func TestComplexityImpactCheckChecksSignals(t *testing.T) {
+	p := impactPlugin(t)
+	ctx := context.Background()
+	signal := []complexity.SuggestionPhrase{{Tier: complexity.TierSimple, Text: "Recall one documented procedure"}}
+	p.SetDecisionRequestExecutor(func(_ *schemas.BifrostContext, req *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+		simple := req.Questions[0].Choices[0].Description.Structured.(map[string]interface{})
+		text := *req.Input.Messages[0].Content.Text
+		if signals, _ := simple["signals"].([]string); strings.Contains(text, "plan-") && slices.Contains(signals, signal[0].Text) {
+			return decisionChoiceResponse(complexity.TierSimple), nil
+		}
+		return decisionChoiceResponse(complexity.TierComplex), nil
+	})
+	got, _, err := p.ComplexitySuggestionExamplesImpact(ctx, impactRouterID, 24*time.Hour, 0, nil, signal, nil, nil)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int{complexity.TierSimple: 3, complexity.TierComplex: 3}, got.Draft)
+	require.Len(t, got.Changed, 3)
+	for _, c := range got.Changed {
+		assert.Contains(t, c.LogID, "plan-")
+	}
+
+	jobs := &impactJobs{}
+	p.SetComplexitySuggestionJobs(jobs, jobs)
+	id, err := p.StartComplexityImpactCheck(ctx, ComplexityImpactCheckMeta{RouterID: impactRouterID, Signals: signal})
+	require.NoError(t, err)
+	queued, err := p.ComplexityImpactCheck(ctx, impactRouterID, id)
+	require.NoError(t, err)
+	assert.Equal(t, signal, queued.Meta.Signals)
 }

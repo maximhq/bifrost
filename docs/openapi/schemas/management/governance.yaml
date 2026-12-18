@@ -3834,15 +3834,27 @@ ComplexityDecisionRouting:
 
 ComplexityImpactCheckRequest:
   type: object
-  description: A decision-model router's whole draft, as it would be saved. At least one example.
-  required: [examples]
+  description: A decision-model router's whole draft, as it would be saved. At least one example or signal.
+  anyOf:
+    - required: [examples]
+      properties:
+        examples:
+          minItems: 1
+    - required: [signals]
+      properties:
+        signals:
+          minItems: 1
   properties:
     examples:
       type: array
-      minItems: 1
       items:
         $ref: '#/ComplexityImpactCheckPhrase'
       description: Tier examples to add to the router's guidance for the check.
+    signals:
+      type: array
+      items:
+        $ref: '#/ComplexityImpactCheckPhrase'
+      description: Tier signals to add to the router's guidance for the check.
     suggestion_ids:
       type: array
       maxItems: 200
@@ -4871,6 +4883,34 @@ PhrasesByTier:
     SIMPLE: [where is my refund]
     COMPLEX: [plan a database migration]
 
+DecisionCriteriaItemsByTier:
+  type: object
+  description: A decision-model router's tier signals by tier, keyed SIMPLE, MEDIUM or COMPLEX; the gateway also accepts these keys in any case. Each is at most 300 characters.
+  minProperties: 1
+  additionalProperties: false
+  properties:
+    SIMPLE:
+      type: array
+      items:
+        type: string
+        minLength: 1
+        maxLength: 300
+    MEDIUM:
+      type: array
+      items:
+        type: string
+        minLength: 1
+        maxLength: 300
+    COMPLEX:
+      type: array
+      items:
+        type: string
+        minLength: 1
+        maxLength: 300
+  example:
+    SIMPLE: [Asks for one fact or one status]
+    COMPLEX: [Weighs several dependent steps before answering]
+
 PhrasesAdded:
   type: object
   description: What phrases given by tier did to a phrase bank.
@@ -4896,11 +4936,20 @@ PhrasesAdded:
 
 AddModelRouterPhrasesRequest:
   type: object
-  required: [phrases]
+  description: Phrases, or for a decision-model router examples, signals or both; something must be given.
+  anyOf:
+    - required: [phrases]
+    - required: [signals]
   additionalProperties: false
   properties:
     phrases:
-      $ref: '#/PhrasesByTier'
+      allOf:
+        - $ref: '#/PhrasesByTier'
+      description: A semantic router's phrases, or a decision-model router's tier examples, to add by tier. A decision-model router's examples are at most 300 characters each (400 otherwise).
+    signals:
+      allOf:
+        - $ref: '#/DecisionCriteriaItemsByTier'
+      description: A decision-model router's tier signals to add, by tier, beside its examples. Only a decision-model router takes them (400 otherwise).
     suggestion_ids:
       type: array
       description: The suggestions the phrases came from. Each must be the router's and open; once the phrases are saved they are marked accepted where they still can be (see `accepted` in the response).
@@ -4914,6 +4963,10 @@ AddModelRouterPhrasesResponse:
       properties:
         router:
           $ref: '#/ModelRouterRead'
+        signals:
+          allOf:
+            - $ref: '#/PhrasesAdded'
+          description: What the signals given did, by tier. Present only when signals were given.
         accepted:
           type: array
           description: Only the suggestions actually marked accepted. One a run superseded while the phrases were saved, or whose status could not be written, is left out; the phrases stay saved either way.
