@@ -11,6 +11,9 @@ const (
 	WSEventError             WebSocketEventType = "error"
 )
 
+// WSEventResponseSteer adds input to the in-flight response without starting a new one.
+const WSEventResponseSteer WebSocketEventType = "response.steer"
+
 // WebSocketResponsesEvent represents a client-sent event over the Responses WebSocket connection.
 // The payload mirrors the Responses API create body, with transport-specific fields
 // (stream, background) omitted since they're implicit in the WebSocket context.

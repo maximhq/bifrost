@@ -29,6 +29,7 @@ import (
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
 
@@ -814,7 +815,11 @@ func TestResponsesWSHealsUnverifiableEncryptedReasoning(t *testing.T) {
 func TestEventLoopIgnoresResponseInterrupt(t *testing.T) {
 	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
 	h := &WSResponsesHandler{sessions: bfws.NewSessionManager(10)}
+	var served sync.WaitGroup
+	defer served.Wait()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		served.Add(1)
+		defer served.Done()
 		up := newWSTestUpgrader()
 		c, err := up.Upgrade(w, r, nil)
 		if err != nil {
@@ -842,6 +847,439 @@ func TestEventLoopIgnoresResponseInterrupt(t *testing.T) {
 	_, data, err := clientConn.ReadMessage()
 	require.NoError(t, err)
 	assert.Contains(t, string(data), "unsupported event type: response.unknown", "the interrupt must not produce an error frame ahead of the next event's reply")
+}
+
+// dialWSResponsesEventLoop serves a WSResponsesHandler's event loop over a one-key OpenAI account
+// whose Responses socket is upstream, and returns a client connection to it.
+func dialWSResponsesEventLoop(t *testing.T, upstream http.Handler, plugins ...schemas.LLMPlugin) *websocket.Conn {
+	t.Helper()
+	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
+
+	upstreamSrv := httptest.NewServer(upstream)
+	t.Cleanup(upstreamSrv.Close)
+
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account:    wsTwoKeyAccount{baseURL: upstreamSrv.URL},
+		Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
+		LLMPlugins: plugins,
+	})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+
+	pool := bfws.NewPool(&schemas.WSPoolConfig{})
+	t.Cleanup(pool.Close)
+
+	h := &WSResponsesHandler{
+		client:       client,
+		config:       &lib.Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}},
+		handlerStore: testWSHandlerStore{},
+		pool:         pool,
+		sessions:     bfws.NewSessionManager(10),
+	}
+	// httptest does not wait for hijacked connections, so the cleanup waits for the event loop
+	// itself: a loop that outlives its test races the next test's SetLogger.
+	var served sync.WaitGroup
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		served.Add(1)
+		defer served.Done()
+		up := newWSTestUpgrader()
+		c, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		session, err := h.sessions.Create(c)
+		if err != nil {
+			return
+		}
+		defer h.endSession(c)
+		h.eventLoop(c, session, &sessionHeaders{})
+	}))
+	t.Cleanup(srv.Close)
+
+	clientConn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		clientConn.Close()
+		served.Wait()
+	})
+	return clientConn
+}
+
+// steeringUpstream is a native Responses socket that answers steers the way OpenAI documents:
+// response.steer.accepted, then the in-flight response ends with response.incomplete (reason
+// "steered") and a successor response carrying the steer follows without another
+// response.create. A steer to a finished response starts a new response; failSteers answers
+// every steer with response.steer.failed instead. A create with input "quick" completes at once,
+// "fail" ends with response.failed, and "drop" closes the socket when the next frame arrives,
+// before any event. Every frame it reads is recorded.
+type steeringUpstream struct {
+	failSteers bool
+
+	mu       sync.Mutex
+	received []string
+}
+
+func (u *steeringUpstream) frames() []string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]string(nil), u.received...)
+}
+
+func (u *steeringUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	up := newWSTestUpgrader()
+	c, err := up.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer c.Close()
+	send := func(format string, args ...any) {
+		_ = c.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(format, args...)))
+	}
+	created := func(id string) {
+		send(`{"type":"response.created","sequence_number":0,"response":{"id":%q,"object":"response","status":"in_progress","model":"gpt-6.3-astra","output":[]}}`, id)
+	}
+	finished := func(eventType, id, status, extra string) {
+		send(`{"type":%q,"sequence_number":9,"response":{"id":%q,"object":"response","status":%q,"model":"gpt-6.3-astra","output":[],%s"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}`, eventType, id, status, extra)
+	}
+	inFlight, dropping := "", false
+	for n := 0; ; n++ {
+		_, data, err := c.ReadMessage()
+		if err != nil {
+			return
+		}
+		u.mu.Lock()
+		u.received = append(u.received, string(data))
+		u.mu.Unlock()
+		if dropping {
+			return
+		}
+		switch gjson.GetBytes(data, "type").String() {
+		case "response.create":
+			if gjson.GetBytes(data, "input").String() == "drop" {
+				dropping = true
+				continue
+			}
+			// The response stays open until a steer arrives, so a steer queued behind it would hang.
+			inFlight = fmt.Sprintf("resp_%d", n)
+			created(inFlight)
+			switch gjson.GetBytes(data, "input").String() {
+			case "quick":
+				finished("response.completed", inFlight, "completed", "")
+				inFlight = ""
+			case "fail":
+				finished("response.failed", inFlight, "failed", `"error":{"code":"server_error","message":"boom"},`)
+				inFlight = ""
+			}
+		case "response.steer":
+			target := gjson.GetBytes(data, "previous_response_id").String()
+			if u.failSteers {
+				send(`{"type":"response.steer.failed","sequence_number":1,"steer":{"previous_response_id":%q,"input":"x"},"error":{"code":"steering_not_supported","message":"no"}}`, target)
+				if inFlight != "" {
+					finished("response.completed", inFlight, "completed", "")
+					inFlight = ""
+				}
+				continue
+			}
+			send(`{"type":"response.steer.accepted","sequence_number":1,"steer":{"id":"steer_%d","previous_response_id":%q}}`, n, target)
+			if inFlight != "" {
+				finished("response.incomplete", inFlight, "incomplete", `"incomplete_details":{"reason":"steered"},`)
+			}
+			successor := fmt.Sprintf("resp_steered_%d", n)
+			created(successor)
+			finished("response.completed", successor, "completed", fmt.Sprintf(`"previous_response_id":%q,`, target))
+			inFlight = ""
+		}
+	}
+}
+
+// readWSEvents reads client frames until one of type until arrives, returning "type" or
+// "type:response.id" for every frame seen.
+func readWSEvents(t *testing.T, conn *websocket.Conn, until string) []string {
+	t.Helper()
+	var seen []string
+	for {
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+		_, data, err := conn.ReadMessage()
+		require.NoError(t, err, "no %s after %v", until, seen)
+		eventType := gjson.GetBytes(data, "type").String()
+		entry := eventType
+		if id := gjson.GetBytes(data, "response.id").String(); id != "" {
+			entry += ":" + id
+		}
+		seen = append(seen, entry)
+		if eventType == until {
+			return seen
+		}
+	}
+}
+
+// TestResponsesWSRelaysTheResponseASteerStarts pins response.steer on the native socket: the
+// event is read while the turn still streams, reaches the upstream unchanged, and the client
+// gets the acknowledgement, the steered end of the original response and the successor response
+// the upstream starts without another response.create. The next turn then gets its own events,
+// not leftovers of the successor.
+func TestResponsesWSRelaysTheResponseASteerStarts(t *testing.T) {
+	upstream := &steeringUpstream{}
+	recorder := &steerTurnRecorder{}
+	conn := dialWSResponsesEventLoop(t, upstream, recorder)
+
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"openai/gpt-6.3-astra","input":"plan the trip"}`)))
+	assert.Equal(t, []string{"response.created:resp_0"}, readWSEvents(t, conn, "response.created"))
+
+	const steer = `{"type":"response.steer","previous_response_id":"resp_0","input":"keep it under a week"}`
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(steer)))
+	assert.Equal(t, []string{"response.steer.accepted", "response.incomplete:resp_0"}, readWSEvents(t, conn, "response.incomplete"))
+	assert.Equal(t, []string{"response.created:resp_steered_1", "response.completed:resp_steered_1"}, readWSEvents(t, conn, "response.completed"))
+
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"openai/gpt-6.3-astra","input":"quick"}`)))
+	assert.Equal(t, []string{"response.created:resp_2", "response.completed:resp_2"}, readWSEvents(t, conn, "response.completed"))
+
+	frames := upstream.frames()
+	require.Len(t, frames, 3)
+	assert.JSONEq(t, `{"type":"response.create","model":"gpt-6.3-astra","store":true,"input":"plan the trip"}`, frames[0],
+		"the create reaches the upstream with its input as sent, the provider prefix removed and store set")
+	assert.JSONEq(t, steer, frames[1], "the steer event reaches the upstream unchanged")
+
+	// Each response is accounted as its own served turn: the steered one with its usage and no
+	// error, the one the steer started with its own id and usage.
+	assert.Equal(t, []steerTurnRecord{
+		{responseID: "resp_0", totalTokens: 5},
+		{responseID: "resp_steered_1", totalTokens: 5},
+		{responseID: "resp_2", totalTokens: 5},
+	}, recorder.records())
+}
+
+// TestResponsesWSSteerAfterATurnStartsAResponse pins a steer sent after its response finished:
+// OpenAI starts a new response for it on the same socket, so the gateway sends it to the
+// session's upstream and relays that response. Before any turn there is no response to steer.
+func TestResponsesWSSteerAfterATurnStartsAResponse(t *testing.T) {
+	upstream := &steeringUpstream{}
+	conn := dialWSResponsesEventLoop(t, upstream)
+
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.steer","previous_response_id":"resp_none","input":"hello"}`)))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, data, err := conn.ReadMessage()
+	require.NoError(t, err)
+	assert.Equal(t, "error", gjson.GetBytes(data, "type").String(), "a steer with no earlier response is refused: %s", data)
+	assert.Contains(t, gjson.GetBytes(data, "error.message").String(), "response.steer")
+
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"openai/gpt-6.3-astra","input":"quick"}`)))
+	readWSEvents(t, conn, "response.completed")
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.steer","previous_response_id":"resp_0","input":"one more thing"}`)))
+	assert.Equal(t, []string{"response.steer.accepted", "response.created:resp_steered_1", "response.completed:resp_steered_1"}, readWSEvents(t, conn, "response.completed"))
+	assert.Len(t, upstream.frames(), 2, "only the create and the steer reach the upstream")
+}
+
+// TestResponsesWSFailedSteerEndsWithTheTurn pins that a steer the upstream refuses with
+// response.steer.failed leaves nothing pending: the turn ends at its own terminal event and the
+// next response.create runs at once instead of waiting for a successor that never comes.
+func TestResponsesWSFailedSteerEndsWithTheTurn(t *testing.T) {
+	conn := dialWSResponsesEventLoop(t, &steeringUpstream{failSteers: true})
+
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"openai/gpt-6.3-astra","input":"plan the trip"}`)))
+	readWSEvents(t, conn, "response.created")
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.steer","previous_response_id":"resp_0","input":"shorter"}`)))
+	assert.Equal(t, []string{"response.steer.failed", "response.completed:resp_0"}, readWSEvents(t, conn, "response.completed"))
+
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"openai/gpt-6.3-astra","input":"quick"}`)))
+	assert.Equal(t, []string{"response.created:resp_2", "response.completed:resp_2"}, readWSEvents(t, conn, "response.completed"))
+}
+
+// steerTurnRecorder records the terminal post-hook of every Responses WS turn, the way logging and
+// billing see it, and refuses every turn while refuse is set.
+type steerTurnRecorder struct {
+	mu     sync.Mutex
+	refuse bool
+	finals []steerTurnRecord
+}
+
+type steerTurnRecord struct {
+	responseID  string
+	totalTokens int
+	errMessage  string
+}
+
+func (*steerTurnRecorder) GetName() string { return "steer-turn-recorder" }
+func (*steerTurnRecorder) Cleanup() error  { return nil }
+func (*steerTurnRecorder) PreRequestHook(*schemas.BifrostContext, *schemas.BifrostRequest) error {
+	return nil
+}
+
+func (r *steerTurnRecorder) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.refuse {
+		return req, &schemas.LLMPluginShortCircuit{Error: newBifrostError(429, "rate_limit_error", "budget exhausted")}, nil
+	}
+	return req, nil, nil
+}
+
+func (r *steerTurnRecorder) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	if final, _ := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator).(bool); !final {
+		return resp, bifrostErr, nil
+	}
+	var record steerTurnRecord
+	if resp != nil && resp.ResponsesStreamResponse != nil && resp.ResponsesStreamResponse.Response != nil {
+		if id := resp.ResponsesStreamResponse.Response.ID; id != nil {
+			record.responseID = *id
+		}
+		if usage := resp.ResponsesStreamResponse.Response.Usage; usage != nil {
+			record.totalTokens = usage.TotalTokens
+		}
+	}
+	if bifrostErr != nil && bifrostErr.Error != nil {
+		record.errMessage = bifrostErr.Error.Message
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.finals = append(r.finals, record)
+	return resp, bifrostErr, nil
+}
+
+func (r *steerTurnRecorder) setRefuse(refuse bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.refuse = refuse
+}
+
+func (r *steerTurnRecorder) records() []steerTurnRecord {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]steerTurnRecord(nil), r.finals...)
+}
+
+// TestResponsesWSSteerNeedsTheLastTurnServedOnTheSocket pins that a steer sent between turns goes
+// upstream only when the session's last turn was served on its native socket: after a failed turn
+// there is no response of that turn to steer, so the steer is refused and nothing is written.
+func TestResponsesWSSteerNeedsTheLastTurnServedOnTheSocket(t *testing.T) {
+	upstream := &steeringUpstream{}
+	conn := dialWSResponsesEventLoop(t, upstream)
+
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"openai/gpt-6.3-astra","input":"quick"}`)))
+	readWSEvents(t, conn, "response.completed")
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"openai/gpt-6.3-astra","input":"fail"}`)))
+	readWSEvents(t, conn, "response.failed")
+
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.steer","previous_response_id":"resp_1","input":"try again"}`)))
+	events := readWSEvents(t, conn, "error")
+	assert.Equal(t, []string{"error"}, events)
+	assert.Len(t, upstream.frames(), 2, "the steer must not reach the upstream")
+}
+
+// TestResponsesWSIdleSteerIsAdmittedBeforeItIsSent pins that a steer sent between turns runs key
+// selection and the plugin pre-hooks before it reaches the upstream: a refused steer writes
+// nothing, so the provider starts no response. An admitted steer the upstream refuses closes the
+// turn it opened with an error, so its log row does not stay open.
+func TestResponsesWSIdleSteerIsAdmittedBeforeItIsSent(t *testing.T) {
+	t.Run("refused by a plugin", func(t *testing.T) {
+		upstream := &steeringUpstream{}
+		recorder := &steerTurnRecorder{}
+		conn := dialWSResponsesEventLoop(t, upstream, recorder)
+
+		require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"openai/gpt-6.3-astra","input":"quick"}`)))
+		readWSEvents(t, conn, "response.completed")
+		recorder.setRefuse(true)
+		require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.steer","previous_response_id":"resp_0","input":"one more thing"}`)))
+		events := readWSEvents(t, conn, "error")
+		assert.Equal(t, []string{"error"}, events)
+		assert.Len(t, upstream.frames(), 1, "a refused steer must not reach the upstream")
+	})
+	t.Run("refused by the upstream", func(t *testing.T) {
+		recorder := &steerTurnRecorder{}
+		conn := dialWSResponsesEventLoop(t, &steeringUpstream{failSteers: true}, recorder)
+
+		require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"openai/gpt-6.3-astra","input":"quick"}`)))
+		readWSEvents(t, conn, "response.completed")
+		require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.steer","previous_response_id":"resp_0","input":"one more thing"}`)))
+		assert.Equal(t, []string{"response.steer.failed"}, readWSEvents(t, conn, "response.steer.failed"))
+		require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"openai/gpt-6.3-astra","input":"quick"}`)))
+		readWSEvents(t, conn, "response.completed")
+
+		records := recorder.records()
+		require.Len(t, records, 3, "the steer's turn is closed between the two served turns: %+v", records)
+		assert.Equal(t, "resp_0", records[0].responseID)
+		assert.NotEmpty(t, records[1].errMessage, "the refused steer closes its turn with an error")
+		assert.Equal(t, "resp_2", records[2].responseID)
+	})
+}
+
+// TestResponsesWSSteerOnAFailedOverTurnLeavesNothingPending pins that a steer forwarded to a turn
+// whose socket drops before any event, so the turn goes to the HTTP bridge, is forgotten with that
+// socket: the next native turn ends at its own terminal event instead of waiting for a response
+// the dropped steer would have started.
+func TestResponsesWSSteerOnAFailedOverTurnLeavesNothingPending(t *testing.T) {
+	upstream := &steeringUpstream{}
+	conn := dialWSResponsesEventLoop(t, upstream)
+
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"openai/gpt-6.3-astra","input":"drop"}`)))
+	require.Eventually(t, func() bool { return len(upstream.frames()) == 1 }, 5*time.Second, 10*time.Millisecond)
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.steer","previous_response_id":"resp_0","input":"shorter"}`)))
+	readWSEvents(t, conn, "error") // the bridge's own answer: the mock serves no HTTP Responses
+
+	for i := 0; i < 2; i++ {
+		require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"openai/gpt-6.3-astra","input":"quick"}`)))
+		readWSEvents(t, conn, "response.completed")
+	}
+}
+
+// TestResponsesWSSteerReachesTheTurnPastQueuedEvents pins that the client reader never blocks
+// while a turn runs: response.interrupt is dropped unread, events past the queue are refused at
+// once with an error, and a steer sent after them still reaches the in-flight response. The queued
+// events then run in their arrival order once the turn ends.
+func TestResponsesWSSteerReachesTheTurnPastQueuedEvents(t *testing.T) {
+	conn := dialWSResponsesEventLoop(t, &steeringUpstream{})
+
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"openai/gpt-6.3-astra","input":"plan the trip"}`)))
+	readWSEvents(t, conn, "response.created")
+	for i := 0; i < 2*wsQueuedClientEvents; i++ {
+		require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.interrupt"}`)))
+	}
+	const queued = wsQueuedClientEvents + 4
+	for i := 0; i < queued; i++ {
+		require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"type":"bogus.%d"}`, i))))
+	}
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.steer","previous_response_id":"resp_0","input":"keep it under a week"}`)))
+
+	var events, messages []string
+	for successorDone := false; len(messages) < queued || !successorDone; {
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+		_, data, err := conn.ReadMessage()
+		require.NoError(t, err, "after %v", events)
+		entry := gjson.GetBytes(data, "type").String()
+		if id := gjson.GetBytes(data, "response.id").String(); id != "" {
+			entry += ":" + id
+		}
+		events = append(events, entry)
+		successorDone = successorDone || entry == "response.completed:resp_steered_1"
+		if entry == "error" {
+			messages = append(messages, gjson.GetBytes(data, "error.message").String())
+		}
+	}
+	assert.Subset(t, events, []string{"response.steer.accepted", "response.incomplete:resp_0", "response.completed:resp_steered_1"})
+	require.Len(t, messages, queued, "every bogus event is answered once and no interrupt is: %v", events)
+	for i, message := range messages[:queued-wsQueuedClientEvents] {
+		assert.Contains(t, message, "queued", "event %d past the queue is refused at once", i)
+	}
+	for i, message := range messages[queued-wsQueuedClientEvents:] {
+		assert.Contains(t, message, fmt.Sprintf("bogus.%d", i), "queued events keep their order")
+	}
+}
+
+// TestBuildWSTurnSpanErrorTreatsASteeredResponseAsServed pins that a response a steer ended
+// is not recorded as a failed turn: OpenAI bills its tokens, so it must log and bill like a
+// completed one. Any other incomplete reason still ends the turn as an error.
+func TestBuildWSTurnSpanErrorTreatsASteeredResponseAsServed(t *testing.T) {
+	incomplete := func(reason string) *schemas.BifrostResponsesStreamResponse {
+		return &schemas.BifrostResponsesStreamResponse{
+			Type:     schemas.ResponsesStreamResponseTypeIncomplete,
+			Response: &schemas.BifrostResponsesResponse{IncompleteDetails: &schemas.ResponsesResponseIncompleteDetails{Reason: reason}},
+		}
+	}
+	assert.Nil(t, buildWSTurnSpanError(incomplete("steered")))
+	bifrostErr := buildWSTurnSpanError(incomplete("max_output_tokens"))
+	require.NotNil(t, bifrostErr)
+	assert.Equal(t, "max_output_tokens", bifrostErr.Error.Message)
 }
 
 // TestConvertEventToRequestKeepsAccessPrograms pins OpenAI's Daybreak selector on

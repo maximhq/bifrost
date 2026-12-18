@@ -541,3 +541,31 @@ func TestSessionCloseLeavesRealtimeAvatarToItsOwner(t *testing.T) {
 func newTestConn() *ws.Conn {
 	return &ws.Conn{}
 }
+
+// TestSessionSteerWindow pins the steer bookkeeping the Responses WS relay relies on. A relay that
+// stops reading closes the window in the same step that sees no steer pending, so no steer can be
+// claimed after it; a pending steer keeps the window open. A started response keeps the input of
+// the steer current when it started, even when a later steer is claimed before it is used.
+// Dropping the steers of a discarded upstream also closes the window.
+func TestSessionSteerWindow(t *testing.T) {
+	session := NewSession(nil)
+	upstream := &UpstreamConn{}
+
+	session.SetSteerTarget(upstream)
+	require.Same(t, upstream, session.ClaimSteerTarget([]byte(`{"input":"a"}`)))
+	assert.False(t, session.CloseSteerWindowIfIdle(), "a pending steer keeps the window open")
+	assert.Equal(t, `{"input":"a"}`, string(session.StartSteeredResponse()))
+	assert.True(t, session.CloseSteerWindowIfIdle(), "no steer is pending once its response started")
+	assert.Nil(t, session.ClaimSteerTarget([]byte(`{"input":"late"}`)), "no steer is claimed after the relay stopped")
+	assert.Zero(t, session.PendingSteers())
+
+	session.SetSteerTarget(upstream)
+	session.ClaimSteerTarget([]byte(`{"input":"b"}`))
+	started := session.StartSteeredResponse()
+	session.ClaimSteerTarget([]byte(`{"input":"c"}`))
+	assert.Equal(t, `{"input":"b"}`, string(started), "a later steer does not replace the started response's input")
+
+	session.ClearSteers()
+	assert.Zero(t, session.PendingSteers())
+	assert.Nil(t, session.ClaimSteerTarget([]byte(`{"input":"d"}`)), "clearing the steers closes the window")
+}

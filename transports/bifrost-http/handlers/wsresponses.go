@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -171,36 +172,316 @@ func captureSessionHeaders(ctx *fasthttp.RequestCtx) *sessionHeaders {
 	return capturedHeaders
 }
 
-// eventLoop reads events from the client WebSocket and processes them.
-func (h *WSResponsesHandler) eventLoop(conn *ws.Conn, session *bfws.Session, setupHeaders *sessionHeaders) {
-	for {
-		_, message, err := conn.ReadMessage()
-		if err != nil {
-			if isExpectedResponsesClientClose(err, session) {
-				return
-			}
-			logger.Warn("websocket read error: %v", err)
-			return
-		}
+// Upstream answers to a response.steer, relayed to the client as they arrive.
+const (
+	wsEventSteerAccepted = "response.steer.accepted"
+	wsEventSteerPending  = "response.steer.pending"
+	wsEventSteerFailed   = "response.steer.failed"
 
-		// Parse the event type
-		var envelope struct {
-			Type string `json:"type"`
-		}
-		if err := sonic.Unmarshal(message, &envelope); err != nil {
+	wsIncompleteReasonSteered = "steered" // incomplete_details.reason of a response a steer ended
+)
+
+var wsSteerEventPrefix = []byte(`"response.steer.`)
+
+// wsQueuedClientEvents bounds the client events read ahead while a turn runs.
+const wsQueuedClientEvents = 16
+
+// wsClientEvent is a client event with its parsed type; parseErr is set when the JSON was invalid.
+type wsClientEvent struct {
+	eventType schemas.WebSocketEventType
+	message   []byte
+	parseErr  bool
+}
+
+// eventLoop reads events from the client WebSocket and processes them. Turns run one at a time
+// in arrival order, but a reader goroutine keeps reading while a turn runs so that a
+// response.steer reaches the in-flight response instead of waiting behind it.
+func (h *WSResponsesHandler) eventLoop(conn *ws.Conn, session *bfws.Session, setupHeaders *sessionHeaders) {
+	events := make(chan wsClientEvent, wsQueuedClientEvents)
+	done := make(chan struct{})
+	defer close(done)
+	go h.readClientEvents(conn, session, events, done)
+
+	for event := range events {
+		if event.parseErr {
 			writeWSError(session, 400, "invalid_request_error", "failed to parse event JSON")
 			continue
 		}
-
-		switch schemas.WebSocketEventType(envelope.Type) {
+		switch event.eventType {
 		case schemas.WSEventResponseCreate:
-			h.handleResponseCreate(session, setupHeaders, message)
-		case schemas.WSEventResponseInterrupt:
-			// Read only after its turn ends; OpenAI ignores it too, and an error here fails the client's next turn.
+			h.handleResponseCreate(session, setupHeaders, event.message)
+		case schemas.WSEventResponseSteer:
+			h.handleIdleSteer(session, setupHeaders, event.message)
 		default:
-			writeWSError(session, 400, "invalid_request_error", "unsupported event type: "+envelope.Type)
+			writeWSError(session, 400, "invalid_request_error", "unsupported event type: "+string(event.eventType))
 		}
 	}
+}
+
+// readClientEvents reads client events until the connection fails. A response.steer is handled
+// here at once, and response.interrupt is dropped (OpenAI ignores it too, and an error for it fails
+// the client's next turn). Every other event is queued for eventLoop in arrival order; one that
+// finds the queue full is refused with an error instead, so the reader never blocks and a steer
+// sent behind it still reaches the in-flight turn. It closes events when it stops.
+func (h *WSResponsesHandler) readClientEvents(conn *ws.Conn, session *bfws.Session, events chan<- wsClientEvent, done <-chan struct{}) {
+	defer close(events)
+	for {
+		_, message, err := conn.ReadMessage()
+		if err != nil {
+			if !isExpectedResponsesClientClose(err, session) {
+				logger.Warn("websocket read error: %v", err)
+			}
+			return
+		}
+
+		var envelope struct {
+			Type string `json:"type"`
+		}
+		event := wsClientEvent{message: message}
+		if err := sonic.Unmarshal(message, &envelope); err != nil {
+			event.parseErr = true
+		} else {
+			event.eventType = schemas.WebSocketEventType(envelope.Type)
+		}
+		if event.eventType == schemas.WSEventResponseSteer && h.forwardSteer(session, message) {
+			continue
+		}
+		if event.eventType == schemas.WSEventResponseInterrupt {
+			continue
+		}
+		select {
+		case events <- event:
+		case <-done:
+			return
+		default:
+			name := string(event.eventType)
+			if name == "" {
+				name = "the event"
+			}
+			writeWSError(session, 429, "rate_limit_exceeded", "too many events queued while a response is in progress; "+name+" was not run")
+		}
+	}
+}
+
+// forwardSteer writes a response.steer to the upstream carrying the in-flight turn and reports
+// whether it did. The upstream answers on that socket (response.steer.accepted, .pending or
+// .failed), and the relay passes the answer on. A steer that arrives with no turn in flight is
+// left for eventLoop, which runs it as a turn of its own (handleIdleSteer).
+func (h *WSResponsesHandler) forwardSteer(session *bfws.Session, message []byte) bool {
+	upstream := session.ClaimSteerTarget(message)
+	if upstream == nil {
+		return false
+	}
+	if err := upstream.WriteMessage(ws.TextMessage, message); err != nil {
+		session.SteerResolved()
+		logger.Warn("upstream WS write of response.steer failed: %v", err)
+		writeWSError(session, 502, "upstream_connection_error", "failed to forward response.steer upstream")
+	}
+	return true
+}
+
+// handleIdleSteer sends a response.steer that arrived between turns. OpenAI answers a steer
+// to a finished response by starting a new one on the same socket, so the event goes to the
+// session's pinned upstream and the response it starts is relayed as a turn. A session whose
+// last turn was not served on a pooled native socket has no response to steer. The response is
+// admitted (key selection and plugin pre-hooks) before the steer is written, so a refused steer
+// starts no work upstream.
+func (h *WSResponsesHandler) handleIdleSteer(session *bfws.Session, setupHeaders *sessionHeaders, message []byte) {
+	upstream := session.Upstream()
+	providerKey, model := session.ResponsesModel()
+	if upstream == nil || upstream.IsClosed() || model == "" {
+		writeWSError(session, 400, "invalid_request_error", "response.steer needs an earlier response on this connection served over a native websocket")
+		return
+	}
+	turn, bifrostErr := h.admitSteeredResponse(session, setupHeaders, message, providerKey, model)
+	if bifrostErr != nil {
+		writeWSBifrostError(session, bifrostErr)
+		return
+	}
+	if turn.hooks.ShortCircuitResponse != nil {
+		writeWSShortCircuitResponse(session, turn.hooks.ShortCircuitResponse)
+		turn.release()
+		return
+	}
+	session.AddForwardedSteer(message)
+	if err := upstream.WriteMessage(ws.TextMessage, message); err != nil {
+		session.ClearSteers()
+		h.pool.Discard(upstream)
+		session.SetUpstream(nil)
+		logger.Warn("upstream WS write of response.steer failed: %v", err)
+		turn.abandon(newBifrostError(502, "upstream_connection_error", "failed to forward response.steer upstream"))
+		writeWSError(session, 502, "upstream_connection_error", "failed to forward response.steer upstream")
+		return
+	}
+	h.relaySteeredResponses(session, setupHeaders, turn)
+}
+
+// steeredTurn is a response a steer starts, admitted as a turn of its own: its request, context
+// and the plugin pre-hooks that ran for it.
+type steeredTurn struct {
+	ctx        *schemas.BifrostContext
+	cancel     context.CancelFunc
+	req        *schemas.BifrostResponsesRequest
+	bifrostReq *schemas.BifrostRequest
+	hooks      *bifrost.WSStreamHooks
+}
+
+// release frees the turn's hooks and context.
+func (t *steeredTurn) release() {
+	t.hooks.Cleanup()
+	t.cancel()
+}
+
+// abandon ends an admitted turn that never started upstream with bifrostErr, so the post-hooks
+// that opened a log row for it close that row, then releases it.
+func (t *steeredTurn) abandon(bifrostErr *schemas.BifrostError) {
+	t.ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	if _, postErr := t.hooks.PostHookRunner(t.ctx, nil, bifrostErr); postErr != nil {
+		logger.Warn("failed to finalize WS post-hooks for an unstarted steer: %v", postErr)
+	}
+	t.release()
+}
+
+// admitSteeredResponse admits the response a steer starts as a turn on the session's model: the
+// steer event is its input, the session's key pin and key selection apply, and the plugin
+// pre-hooks run. The caller releases the returned turn.
+func (h *WSResponsesHandler) admitSteeredResponse(session *bfws.Session, setupHeaders *sessionHeaders, steer []byte, providerKey schemas.ModelProvider, model string) (*steeredTurn, *schemas.BifrostError) {
+	var event schemas.WebSocketResponsesEvent
+	_ = sonic.Unmarshal(steer, &event)
+	event.Model = string(providerKey) + "/" + model
+	req, err := h.convertEventToRequest(&event)
+	if err != nil {
+		req = &schemas.BifrostResponsesRequest{Provider: providerKey, Model: model}
+	}
+
+	ctx, cancel := createBifrostContextFromHeaders(h.handlerStore, setupHeaders)
+	if ctx == nil {
+		return nil, newBifrostError(500, "server_error", "failed to create request context")
+	}
+	if parentRequestID, _ := ctx.Value(schemas.BifrostContextKeyParentRequestID).(string); parentRequestID == "" {
+		ctx.SetValue(schemas.BifrostContextKeyParentRequestID, session.ID())
+	}
+	h.pinSessionKey(ctx, session, req)
+	if _, err := h.client.SelectKeyForProviderRequestType(ctx, schemas.WebSocketResponsesRequest, req.Provider, req.Model); err != nil {
+		cancel()
+		return nil, newBifrostError(400, "invalid_request_error", err.Error())
+	}
+	if wsProvider, ok := h.client.GetProviderByKey(req.Provider).(schemas.WebSocketCapableProvider); ok {
+		recordUpstreamProcessingRegion(ctx, wsProvider)
+	}
+
+	bifrostReq := &schemas.BifrostRequest{RequestType: schemas.WebSocketResponsesRequest, ResponsesRequest: req}
+	hooks, preErr := h.client.RunStreamPreHooks(ctx, bifrostReq)
+	if preErr != nil {
+		cancel()
+		return nil, preErr
+	}
+	return &steeredTurn{ctx: ctx, cancel: cancel, req: req, bifrostReq: bifrostReq, hooks: hooks}, nil
+}
+
+// errSteerStartedNoResponse ends an admitted steer turn the upstream started no response for.
+func errSteerStartedNoResponse() *schemas.BifrostError {
+	return newBifrostError(400, "invalid_request_error", "response.steer started no response: the upstream refused or deferred it")
+}
+
+// relaySteeredResponses relays the responses the upstream starts for steers after the turn that
+// took them ended. An accepted steer ends the in-flight response (response.incomplete, reason
+// "steered") or lets it complete, and either way a new response follows on the same socket
+// without another response.create. Each one is relayed, logged and billed as its own turn.
+//
+// admitted, when set, is the turn already admitted for the first of those responses (a steer sent
+// between turns); it is ended with an error if the upstream starts no response for it.
+func (h *WSResponsesHandler) relaySteeredResponses(session *bfws.Session, setupHeaders *sessionHeaders, admitted *steeredTurn) {
+	defer func() {
+		if admitted != nil {
+			admitted.abandon(errSteerStartedNoResponse())
+		}
+	}()
+	for session.PendingSteers() > 0 {
+		upstream := session.Upstream()
+		if upstream == nil || upstream.IsClosed() {
+			session.ClearSteers()
+			return
+		}
+		if !h.relaySteeredResponse(session, setupHeaders, upstream, &admitted) {
+			return
+		}
+	}
+}
+
+// relaySteeredResponse waits for the next response a steer starts, relaying the upstream's
+// steer acknowledgements meanwhile, then relays that response as a turn. It takes the turn in
+// *admitted for that response when one is set, and admits one otherwise. It reports whether the
+// upstream is still usable for the next one.
+func (h *WSResponsesHandler) relaySteeredResponse(session *bfws.Session, setupHeaders *sessionHeaders, upstream *bfws.UpstreamConn, admitted **steeredTurn) bool {
+	providerKey, model := session.ResponsesModel()
+	closeUpstream := func() {
+		session.ClearSteers()
+		h.pool.Discard(upstream)
+		session.SetUpstream(nil)
+	}
+	session.SetSteerTarget(upstream)
+	defer session.SetSteerTarget(nil)
+
+	idleTimeout := resolveWSStreamIdleTimeout(h.config, providerKey)
+	var first, steer []byte
+	for first == nil {
+		// Closing the window and seeing no steer pending is one step, so no steer is claimed
+		// after this relay decides to stop reading.
+		if session.CloseSteerWindowIfIdle() {
+			return false
+		}
+		if err := upstream.SetReadDeadline(time.Now().Add(idleTimeout)); err != nil {
+			closeUpstream()
+			writeWSError(session, 502, "upstream_connection_error", "upstream websocket connection error")
+			return false
+		}
+		_, data, err := upstream.ReadMessage()
+		if err != nil {
+			closeUpstream()
+			if isWSReadTimeout(err) {
+				writeWSError(session, 504, "upstream_timeout", "upstream websocket stream timed out")
+			} else {
+				writeWSError(session, 502, "upstream_connection_error", "upstream websocket stream interrupted")
+			}
+			return false
+		}
+		_ = upstream.SetReadDeadline(time.Time{})
+		switch eventType := providerUtils.GetJSONField(data, "type").String(); {
+		case eventType == wsEventSteerAccepted:
+			session.SteerAccepted()
+		case eventType == wsEventSteerFailed || eventType == wsEventSteerPending:
+			session.SteerResolved()
+		case eventType == string(schemas.WSEventError):
+			session.ClearSteers()
+		default:
+			steer = session.StartSteeredResponse()
+			first = data
+			continue
+		}
+		if err := session.WriteMessage(ws.TextMessage, data); err != nil {
+			closeUpstream()
+			return false
+		}
+	}
+
+	// The response is the steer's: its input is the steer current when it started, on the
+	// session's model. A steer sent between turns was admitted before it was written; a steer
+	// that reached a running turn is admitted now, and since the upstream is already producing
+	// its response, a refusal discards the socket.
+	turn := *admitted
+	*admitted = nil
+	if turn == nil {
+		var bifrostErr *schemas.BifrostError
+		if turn, bifrostErr = h.admitSteeredResponse(session, setupHeaders, steer, providerKey, model); bifrostErr != nil {
+			closeUpstream()
+			writeWSBifrostError(session, bifrostErr)
+			return false
+		}
+	}
+	defer turn.release()
+	h.relayNativeTurn(session, turn.ctx, turn.req, turn.bifrostReq, turn.hooks, upstream, upstream.KeyID(), closeUpstream, first)
+	return !upstream.IsClosed()
 }
 
 // handleResponseCreate processes a response.create event.
@@ -264,9 +545,13 @@ func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHe
 		upstreamEvent = message
 	}
 
+	// Until this turn is served on the native socket, the session has no response to steer.
+	session.SetResponsesModel("", "")
+
 	// Try native WS upstream first
 	if h.tryNativeWSUpstream(session, bifrostCtx, bifrostReq, upstreamEvent) {
 		cancel()
+		h.relaySteeredResponses(session, setupHeaders, nil)
 		return
 	}
 
@@ -380,7 +665,10 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		session.SetUpstream(upstream)
 	}
 
+	// Steers forwarded to a discarded socket start no response, including when the turn then
+	// moves to the HTTP bridge, which leaves no relay to read them.
 	closeUpstream := func() {
+		session.ClearSteers()
 		if upstreamFromPool {
 			h.pool.Discard(upstream)
 		} else if upstream != nil {
@@ -410,6 +698,35 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		return true
 	}
 
+	// Forward the raw event to upstream
+	if err := upstream.WriteMessage(ws.TextMessage, rawEvent); err != nil {
+		logger.Warn("upstream WS write failed for %s: %v, falling back to HTTP bridge", req.Provider, err)
+		closeUpstream()
+		return false
+	}
+	// A turn on a per-turn dial has no socket left for the response a steer starts.
+	if upstreamFromPool {
+		session.SetSteerTarget(upstream)
+		defer session.SetSteerTarget(nil)
+	}
+	return h.relayNativeTurn(session, ctx, req, bifrostReq, hooks, upstream, key.ID, closeUpstream, nil)
+}
+
+// relayNativeTurn relays one upstream response to the client, running post-hooks per chunk,
+// until its terminal event. first is an event already read from upstream, which also marks the
+// turn as committed: a turn that started on a steer has no request to resend over the HTTP
+// bridge. It returns false only when nothing reached the client and the bridge may retry.
+func (h *WSResponsesHandler) relayNativeTurn(
+	session *bfws.Session,
+	ctx *schemas.BifrostContext,
+	req *schemas.BifrostResponsesRequest,
+	bifrostReq *schemas.BifrostRequest,
+	hooks *bifrost.WSStreamHooks,
+	upstream *bfws.UpstreamConn,
+	keyID string,
+	closeUpstream func(),
+	first []byte,
+) bool {
 	// Retrieve tracer and traceID up front: they drive both chunk accumulation and
 	// the llm.call span this path is responsible for. Without an llm.call span,
 	// span-based observability connectors export the turn unattributed (issue #6265).
@@ -474,49 +791,58 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		}
 	}
 
-	// Forward the raw event to upstream
-	if err := upstream.WriteMessage(ws.TextMessage, rawEvent); err != nil {
-		logger.Warn("upstream WS write failed for %s: %v, falling back to HTTP bridge", req.Provider, err)
-		closeUpstream()
-		return false
-	}
-
 	streamIdleTimeout := resolveWSStreamIdleTimeout(h.config, req.Provider)
 
 	// Read response events from upstream and relay to client, running post-hooks per chunk
-	forwardedAny := false
+	forwardedAny := first != nil
 	for {
-		if err := upstream.SetReadDeadline(time.Now().Add(streamIdleTimeout)); err != nil {
-			// Fail closed: if we can't arm the idle timeout, don't risk hanging forever.
-			logger.Warn("failed to set upstream WS read deadline for %s: %v, treating as terminal", req.Provider, err)
-			closeUpstream()
-			finalizeTerminalPostHooks(newBifrostError(502, "upstream_connection_error", "failed to arm upstream read deadline"))
-			writeWSError(session, 502, "upstream_connection_error", "upstream websocket connection error")
-			return true
-		}
-
-		msgType, data, readErr := upstream.ReadMessage()
-		if readErr != nil {
-			if isWSReadTimeout(readErr) {
-				logger.Warn("upstream WS idle timeout for %s after %s", req.Provider, streamIdleTimeout)
+		msgType, data := ws.TextMessage, first
+		first = nil
+		// A steered response's first event was read before its turn started.
+		if data == nil {
+			if err := upstream.SetReadDeadline(time.Now().Add(streamIdleTimeout)); err != nil {
+				// Fail closed: if we can't arm the idle timeout, don't risk hanging forever.
+				logger.Warn("failed to set upstream WS read deadline for %s: %v, treating as terminal", req.Provider, err)
 				closeUpstream()
-				finalizeTerminalPostHooks(newBifrostError(504, "upstream_timeout", "upstream websocket stream timed out"))
-				writeWSError(session, 504, "upstream_timeout", "upstream websocket stream timed out")
+				finalizeTerminalPostHooks(newBifrostError(502, "upstream_connection_error", "failed to arm upstream read deadline"))
+				writeWSError(session, 502, "upstream_connection_error", "upstream websocket connection error")
 				return true
 			}
 
-			logger.Warn("upstream WS read failed for %s: %v, falling back to HTTP bridge", req.Provider, readErr)
-			closeUpstream()
-			if !forwardedAny {
-				return false
+			nextType, next, readErr := upstream.ReadMessage()
+			if readErr != nil {
+				if isWSReadTimeout(readErr) {
+					logger.Warn("upstream WS idle timeout for %s after %s", req.Provider, streamIdleTimeout)
+					closeUpstream()
+					finalizeTerminalPostHooks(newBifrostError(504, "upstream_timeout", "upstream websocket stream timed out"))
+					writeWSError(session, 504, "upstream_timeout", "upstream websocket stream timed out")
+					return true
+				}
+
+				logger.Warn("upstream WS read failed for %s: %v, falling back to HTTP bridge", req.Provider, readErr)
+				closeUpstream()
+				if !forwardedAny {
+					return false
+				}
+				finalizeTerminalPostHooks(newBifrostError(502, "upstream_connection_error", "upstream websocket stream interrupted"))
+				writeWSError(session, 502, "upstream_connection_error", "upstream websocket stream interrupted")
+				return true
 			}
-			finalizeTerminalPostHooks(newBifrostError(502, "upstream_connection_error", "upstream websocket stream interrupted"))
-			writeWSError(session, 502, "upstream_connection_error", "upstream websocket stream interrupted")
-			return true
+			msgType, data = nextType, next
+
+			if err := upstream.SetReadDeadline(time.Time{}); err != nil {
+				logger.Warn("failed to clear upstream WS read deadline for %s: %v", req.Provider, err)
+			}
 		}
 
-		if err := upstream.SetReadDeadline(time.Time{}); err != nil {
-			logger.Warn("failed to clear upstream WS read deadline for %s: %v", req.Provider, err)
+		// Only steer answers move the steer count; the byte check keeps other events unparsed.
+		if bytes.Contains(data, wsSteerEventPrefix) {
+			switch providerUtils.GetJSONField(data, "type").String() {
+			case wsEventSteerAccepted:
+				session.SteerAccepted()
+			case wsEventSteerFailed, wsEventSteerPending:
+				session.SteerResolved()
+			}
 		}
 
 		// Nothing has reached the client yet, so a refused replay of encrypted reasoning goes to
@@ -532,6 +858,9 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 
 		if isTerminal {
 			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+			// Stop steering before the client can see the turn end and send its next event; a
+			// steer forwarded before this point stays pending for relaySteeredResponses.
+			session.EndSteerWindow()
 		}
 
 		if streamResp != nil {
@@ -577,7 +906,8 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 			session.MarkResponsesTurnCompleted()
 			h.trackResponseID(session, data)
 			if isServedResponsesTurn(streamResp.Type) {
-				session.SetResponsesKey(req.Provider, key.ID)
+				session.SetResponsesKey(req.Provider, keyID)
+				session.SetResponsesModel(req.Provider, req.Model)
 			}
 			return true
 		}
@@ -721,8 +1051,14 @@ func isFailedTerminalStreamType(t schemas.ResponsesStreamResponseType) bool {
 // completion. It lets the llm.call span end with error status carrying the
 // provider's error code and message. Error details are read from the response.error
 // object, the top-level error event, or incomplete_details.reason, in that order.
+// A response a steer ended (reason "steered") is a normal handover to the response
+// that follows, so it ends as a success and its usage is logged and billed.
 func buildWSTurnSpanError(streamResp *schemas.BifrostResponsesStreamResponse) *schemas.BifrostError {
 	if streamResp == nil || !isFailedTerminalStreamType(streamResp.Type) {
+		return nil
+	}
+	if streamResp.Type == schemas.ResponsesStreamResponseTypeIncomplete && streamResp.Response != nil &&
+		streamResp.Response.IncompleteDetails != nil && streamResp.Response.IncompleteDetails.Reason == wsIncompleteReasonSteered {
 		return nil
 	}
 	code := "upstream_error"
