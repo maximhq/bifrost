@@ -6,7 +6,7 @@ import i18n, { getLocale } from "@/lib/i18n";
 import { mcpMaxProtocolVersionLabel } from "@/lib/constants/mcp";
 import type { MCPClientAccessGrantLabels } from "@/lib/registries/mcpClientAccessGrants";
 import type { CoreConfig } from "@/lib/types/config";
-import type { MCPClient, MCPClientConfig, MCPClientTool } from "@/lib/types/mcp";
+import type { MCPClient, MCPClientConfig, MCPClientTool, MCPLastUserCredentialInUse } from "@/lib/types/mcp";
 import type { MCPSessionKind, MCPSessionRow, MCPSessionStatus } from "@/lib/types/mcpSessions";
 import {
 	failureStageLabel,
@@ -16,7 +16,13 @@ import {
 	stateReasonTitle,
 } from "@/lib/utils/mcpConnectionFailure";
 import { withBasePath } from "@/lib/utils/basePath";
-import { perUserDiscoveryOn, supportsPerUserDiscovery } from "@/lib/utils/mcpPerUserDiscovery";
+import {
+	lastUserCredentialOn,
+	lastUserCredentialUser,
+	perUserDiscoveryOn,
+	supportsLastUserCredential,
+	supportsPerUserDiscovery,
+} from "@/lib/utils/mcpPerUserDiscovery";
 import { authTypeLabel, connectionTypeLabel } from "./mcpClientsTable.utils";
 
 /** One label/value row of the view sheet; key is stable and names the row's test id. */
@@ -35,13 +41,18 @@ export interface MCPClientGlobalSettings {
 	maxProtocolVersion: string;
 	toolExecutionTimeoutSeconds: number;
 	maxInstructionsLength: number;
+	lastUserCredential: boolean;
 }
 
 /** mcpGlobalSettings reads the global settings from the core config, each falling back to the server's own default. */
 export function mcpGlobalSettings(
 	clientConfig?: Pick<
 		CoreConfig,
-		"mcp_tool_sync_interval" | "mcp_max_protocol_version" | "mcp_tool_execution_timeout" | "mcp_max_instructions_per_client"
+		| "mcp_tool_sync_interval"
+		| "mcp_max_protocol_version"
+		| "mcp_tool_execution_timeout"
+		| "mcp_max_instructions_per_client"
+		| "mcp_last_user_credential"
 	>,
 ): MCPClientGlobalSettings {
 	return {
@@ -50,6 +61,7 @@ export function mcpGlobalSettings(
 		maxProtocolVersion: clientConfig?.mcp_max_protocol_version || "auto",
 		toolExecutionTimeoutSeconds: clientConfig?.mcp_tool_execution_timeout ?? 30,
 		maxInstructionsLength: clientConfig?.mcp_max_instructions_per_client || 4096,
+		lastUserCredential: clientConfig?.mcp_last_user_credential === true,
 	};
 }
 
@@ -218,7 +230,11 @@ const notSet = () => i18n.t("registry.view.notSet", { ns: "mcp" });
  * where the edit sheet shows the field for this server, and an override left
  * unset shows the global value it falls back to, marked as the global default.
  */
-export function settingsRows(config: MCPClientConfig, globals: MCPClientGlobalSettings): MCPClientDetailRow[] {
+export function settingsRows(
+	config: MCPClientConfig,
+	globals: MCPClientGlobalSettings,
+	lastUserCredentialInUse?: MCPLastUserCredentialInUse,
+): MCPClientDetailRow[] {
 	const perUserDiscovery = perUserDiscoveryOn(config);
 	const withDefault = (key: string, label: string, own: string | undefined, fallback: string): MCPClientDetailRow =>
 		own ? { key, label, value: own } : { key, label, value: fallback, note: i18n.t("registry.view.globalDefault", { ns: "mcp" }) };
@@ -250,6 +266,17 @@ export function settingsRows(config: MCPClientConfig, globals: MCPClientGlobalSe
 				? i18n.t("registry.view.perUserDiscoveryOnHint", { ns: "mcp" })
 				: i18n.t("registry.view.perUserDiscoveryOffHint", { ns: "mcp" }),
 		});
+	}
+	// Not shown with per-caller discovery on, where it has no effect.
+	if (supportsLastUserCredential(config.auth_type) && !perUserDiscovery) {
+		const inherits = (config.last_user_credential ?? "inherit") === "inherit";
+		rows.push({
+			key: "last_user_credential",
+			label: i18n.t("registry.form.lastUserCredential", { ns: "mcp" }),
+			value: onOff(lastUserCredentialOn(config, globals.lastUserCredential)),
+			...(inherits ? { note: i18n.t("registry.view.globalDefault", { ns: "mcp" }) } : {}),
+		});
+		if (lastUserCredentialInUse) rows.push(lastUserCredentialInUseRow(lastUserCredentialInUse));
 	}
 	rows.push(
 		perUserDiscovery
@@ -291,6 +318,19 @@ export function settingsRows(config: MCPClientConfig, globals: MCPClientGlobalSe
 		),
 	);
 	return rows;
+}
+
+/** lastUserCredentialInUseRow says whose sign-in is refreshing the tool list, and when they signed in. */
+function lastUserCredentialInUseRow(inUse: MCPLastUserCredentialInUse): MCPClientDetailRow {
+	const used = formatDurationSince(inUse.used_at);
+	return {
+		key: "last_user_credential_in_use",
+		label: i18n.t("registry.view.lastUserCredentialInUse", { ns: "mcp" }),
+		value: lastUserCredentialUser(inUse),
+		hint: inUse.signed_in_at
+			? i18n.t("registry.view.lastUserCredentialInUseSignedIn", { ns: "mcp", signedIn: formatDurationSince(inUse.signed_in_at), used })
+			: i18n.t("registry.view.lastUserCredentialInUseUsed", { ns: "mcp", used }),
+	};
 }
 
 /**

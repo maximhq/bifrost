@@ -4,8 +4,9 @@ go 1.27.4
 
 require (
 	github.com/google/uuid v1.6.0
-	github.com/maximhq/bifrost/core v1.20.0
-	github.com/maximhq/bifrost/framework v1.17.0
+	github.com/jackc/pgx/v5 v5.9.2
+	github.com/maximhq/bifrost/core v1.21.0
+	github.com/maximhq/bifrost/framework v1.18.0
 	github.com/stretchr/testify v1.12.1
 	github.com/tidwall/gjson v1.18.0
 	github.com/valyala/fasthttp v1.74.0
@@ -101,7 +102,6 @@ require (
 	github.com/hashicorp/go-version v1.9.0 // indirect
 	github.com/jackc/pgpassfile v1.0.0 // indirect
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
-	github.com/jackc/pgx/v5 v5.9.2 // indirect
 	github.com/jackc/puddle/v2 v2.2.3 // indirect
 	github.com/jinzhu/inflection v1.0.0 // indirect
 	github.com/jinzhu/now v1.1.5 // indirect
@@ -175,4 +175,4 @@ require (
 	gorm.io/driver/sqlite v1.6.0 // indirect
 )
 
-replace github.com/mark3labs/mcp-go => github.com/maximhq/mcp-go v0.0.0-20261201222051-03f9d89f8289
+replace github.com/mark3labs/mcp-go => github.com/maximhq/mcp-go v0.0.0-20261215100820-0ed7e16d8336

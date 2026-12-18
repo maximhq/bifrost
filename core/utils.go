@@ -16,6 +16,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/network"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -262,10 +263,10 @@ func keyValueMayBeEmpty(providerKey schemas.ModelProvider, key *schemas.Key) boo
 // routingErrorSummary produces a sanitized, audit-safe one-line summary of a
 // BifrostError for emission to the per-request routing engine log trail.
 // It deliberately omits the upstream provider message — which can echo back
-// API keys, tokens, or user input — and surfaces only the error type and HTTP
-// status code. Used by the core fallback orchestrator so the routing log
-// records *why* a fallback was triggered without leaking secrets into log
-// storage or the UI.
+// API keys, tokens, or user input — and surfaces only the error type, HTTP
+// status code and the provider's own request IDs. Used by the core fallback
+// orchestrator so the routing log records *why* a fallback was triggered
+// without leaking secrets into log storage or the UI.
 func routingErrorSummary(e *schemas.BifrostError) string {
 	if e == nil {
 		return "unknown error"
@@ -278,6 +279,9 @@ func routingErrorSummary(e *schemas.BifrostError) string {
 	}
 	if e.StatusCode != nil {
 		parts = append(parts, fmt.Sprintf("HTTP %d", *e.StatusCode))
+	}
+	if ids := providerUtils.FormatProviderRequestIDs(e.ExtraFields.ProviderRequestIDs); ids != "" {
+		parts = append(parts, ids)
 	}
 	if len(parts) == 0 {
 		return "request failed"
@@ -459,11 +463,8 @@ func clearCtxForFallback(ctx *schemas.BifrostContext) {
 	ctx.ClearValue(schemas.BifrostContextKeyChangeRequestType)
 	ctx.ClearValue(schemas.BifrostContextKeyAttemptTrail)
 	ctx.ClearValue(schemas.BifrostContextKeyLoadBalancerAttempt)
-	ctx.ClearValue(schemas.BifrostContextKeyStreamEndIndicator)
+	providerUtils.ResetStreamAttemptState(ctx)
 	ctx.ClearValue(schemas.BifrostContextKeyConnectionClosed)
-	ctx.ClearValue(schemas.BifrostContextKeyStreamBodyExhausted)
-	ctx.ClearValue(schemas.BifrostContextKeyStreamParkedAfterFinish)
-	ctx.ClearValue(schemas.BifrostContextKeyStreamProviderJob)
 	ctx.ClearValue(schemas.BifrostContextKeyStreamAttemptAbort)
 	ctx.ClearValue(schemas.BifrostContextKeySupportsAssistantPrefill)
 	ctx.ClearValue(schemas.BifrostContextKeyDisableStore)
@@ -474,8 +475,12 @@ func clearCtxForFallback(ctx *schemas.BifrostContext) {
 	// previous provider's headers would otherwise survive on the context and
 	// be forwarded with the fallback's error response (#6973).
 	ctx.ClearValue(schemas.BifrostContextKeyProviderResponseHeaders)
-	// Tools a provider dropped belong to the attempt that dropped them.
+	// Tools and parameters a provider dropped belong to the attempt that dropped them. The compat
+	// plugin clears its own entries in its pre-hook; a provider request builder appends to the same list.
 	ctx.ClearValue(schemas.BifrostContextKeyDroppedUnsupportedTools)
+	ctx.ClearValue(schemas.BifrostContextKeyCompatDroppedParams)
+	// Whether safeguards went upstream belongs to the attempt that sent them.
+	ctx.ClearValue(schemas.BifrostContextKeySafeguardsSent)
 	// The Bedrock InvokeModel stream path installs an AWS event-stream reader
 	// here; a fallback to a plain-SSE provider on the same context must not
 	// inherit it. Cleared here, not when the invoke method returns, because the

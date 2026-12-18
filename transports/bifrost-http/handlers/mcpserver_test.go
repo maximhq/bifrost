@@ -490,6 +490,14 @@ func TestMCPGateway_TransportRules(t *testing.T) {
 			wantInBody: "-32020",
 		},
 		{
+			name:       "modern request that names its version only in the body is served",
+			method:     http.MethodPost,
+			headers:    map[string]string{"Content-Type": "application/json", "Mcp-Method": "tools/list"},
+			body:       modernList,
+			wantStatus: http.StatusOK,
+			wantInBody: "gw-echo",
+		},
+		{
 			name:       "unsupported protocol version",
 			method:     http.MethodPost,
 			headers:    map[string]string{"Content-Type": "application/json", "MCP-Protocol-Version": "2099-01-01", "Mcp-Method": "tools/list"},
@@ -565,6 +573,10 @@ func TestMCPGateway_ServerMaxProtocolVersion(t *testing.T) {
 	assert.Equal(t, int64(-32022), gjson.Get(body, "error.code").Int(), body)
 	assert.Equal(t, int64(1), gjson.Get(body, "id").Int(), "the refusal answers the request's id: %s", body)
 	assert.Equal(t, `["2025-06-18","2025-03-26","2024-11-05"]`, gjson.Get(body, "error.data.supported").Raw, "the client falls back from this list: %s", body)
+	// The cap also holds when the version is named only in the body.
+	status, body = post(t, modernList, map[string]string{"Mcp-Method": "tools/list"})
+	assert.Equal(t, http.StatusBadRequest, status, body)
+	assert.Equal(t, int64(-32022), gjson.Get(body, "error.code").Int(), body)
 	assert.Equal(t, mcp.ProtocolVersion20250618, negotiated(t, mcp.ProtocolVersion20251125))
 	assert.Equal(t, mcp.ProtocolVersion20250326, negotiated(t, mcp.ProtocolVersion20250326))
 
@@ -1483,6 +1495,8 @@ func BenchmarkMCPGateway(b *testing.B) {
 		{"discover/2026-07-28", modern("server/discover", ""), `{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{` + modernMeta + `}}`},
 		{"tools-list/2026-07-28", modern("tools/list", ""), `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{` + modernMeta + `}}`},
 		{"tools-call/2026-07-28", modern("tools/call", "gw-echo"), `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gw-echo","arguments":{"text":"hi"},` + modernMeta + `}}`},
+		{"tools-list-no-version-header/2025-11-25", map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`},
+		{"tools-list-body-version/2026-07-28", map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Mcp-Method": "tools/list"}, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{` + modernMeta + `}}`},
 		{"prompts-get/2025-11-25", legacy, `{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"gw-review","arguments":{"diff":"+1"}}}`},
 		{"resources-read/2025-11-25", legacy, `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"gw://notes/7"}}`},
 	}
@@ -1528,9 +1542,14 @@ func benchmarkGatewayRequest(b *testing.B, h *MCPServerHandler, name, slug strin
 			ctx.Request.Header.Set(k, v)
 		}
 		ctx.Request.SetBodyString(body)
+		// The handler fills a missing version header in; drop it so every iteration starts without one.
+		_, sendsVersion := headers["MCP-Protocol-Version"]
 		b.ReportAllocs()
 		for b.Loop() {
 			ctx.Response.Reset()
+			if !sendsVersion {
+				ctx.Request.Header.Del(mcp.HeaderProtocolVersion)
+			}
 			h.handleMCPServer(&ctx)
 			if ctx.Response.StatusCode() != fasthttp.StatusOK {
 				b.Fatalf("status %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
@@ -2871,6 +2890,41 @@ func TestMCPGateway_ServerGivenNamesForPerCallerClients(t *testing.T) {
 	for name := range listedTools(t, h, as("alice", "")) {
 		assert.NotEqual(t, "", coremcp.ToolClientName(name), "tools/list carries no server-given name: %q", name)
 	}
+}
+
+// A server tool whose draft-07 schema keeps its types under "definitions" is listed on /mcp with them
+// under $defs and every $ref pointing there.
+func TestMCPGateway_ListsALegacyDefinitionsSchemaWithResolvableRefs(t *testing.T) {
+	ctx := context.Background()
+	upstream := server.NewMCPServer("calendar", "1.0.0", server.WithToolCapabilities(false))
+	upstream.AddTool(mcp.NewToolWithRawSchema("suggest_time", "Suggests a time", json.RawMessage(`{
+		"$schema": "http://json-schema.org/draft-07/schema#",
+		"type": "object",
+		"definitions": {"Window": {"type": "object", "properties": {"startHour": {"type": "string"}, "next": {"$ref": "#/definitions/Window"}}}},
+		"properties": {"when": {"$ref": "#/definitions/Window"}}
+	}`)), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("ok"), nil
+	})
+
+	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
+	m := coremcp.NewMCPManager(ctx, schemas.MCPConfig{}, nil, logger, starlark.NewStarlarkCodeMode(nil, logger))
+	t.Cleanup(func() { _ = m.Cleanup() })
+	calendar := &schemas.MCPClientConfig{
+		ID: "calendar", Name: "calendar", EndpointSlug: "calendar", ConnectionType: schemas.MCPConnectionTypeInProcess,
+		InProcessServer: upstream, ToolsToExecute: []string{"*"},
+	}
+	require.NoError(t, m.AddClient(ctx, calendar))
+	cfg := &lib.Config{ClientConfig: &configstore.ClientConfig{}, MCPConfig: &schemas.MCPConfig{ClientConfigs: []*schemas.MCPClientConfig{calendar}}}
+	h, err := NewMCPServerHandler(ctx, cfg, coreGatewayManager{m}, slugAdmitter{clients: map[string][]string{"calendar": {"calendar-*"}}}, nil, nil)
+	require.NoError(t, err)
+
+	raw, rpcErr := gatewayRequest(t, h, callerContext(""), "tools/list", map[string]any{})
+	require.Nil(t, rpcErr)
+	schema := gjson.GetBytes(raw, `tools.#(name=="calendar-suggest_time").inputSchema`)
+	require.True(t, schema.Exists(), "the tool is listed: %s", raw)
+	assert.Equal(t, "#/$defs/Window", schema.Get("properties.when.$ref").String(), schema.Raw)
+	assert.Equal(t, "#/$defs/Window", schema.Get("$defs.Window.properties.next.$ref").String(), schema.Raw)
+	assert.False(t, schema.Get("definitions").Exists(), schema.Raw)
 }
 
 // A tool of an OpenAPI-generated server is called through /mcp, under its prefixed name or from an

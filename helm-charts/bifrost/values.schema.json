@@ -1129,6 +1129,11 @@
               "description": "When true, Bifrost mints and accepts scoped temp tokens for MCP per-user OAuth auth pages.",
               "default": false
             },
+            "mcpLastUserCredential": {
+              "type": "boolean",
+              "description": "Default for MCP clients whose lastUserCredential is 'inherit'. When true, a per_user_oauth client whose admin credential needs re-authorization keeps refreshing its tool list with the token of the caller who signed in most recently.",
+              "default": false
+            },
             "routingChainMaxDepth": {
               "type": "integer",
               "minimum": 1,
@@ -4138,6 +4143,8 @@
                       },
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
                       "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
+                      "disableClaimMerge": { "$ref": "#/$defs/scim_disable_claim_merge" },
+                      "skipUsersWithoutRole": { "$ref": "#/$defs/scim_skip_users_without_role" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" },
                       "provisioningToken": { "$ref": "#/$defs/scim_provisioning_token" }
@@ -4232,6 +4239,8 @@
                       },
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
                       "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
+                      "disableClaimMerge": { "$ref": "#/$defs/scim_disable_claim_merge" },
+                      "skipUsersWithoutRole": { "$ref": "#/$defs/scim_skip_users_without_role" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" },
                       "provisioningToken": { "$ref": "#/$defs/scim_provisioning_token" }
@@ -4315,6 +4324,8 @@
                       },
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
                       "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
+                      "disableClaimMerge": { "$ref": "#/$defs/scim_disable_claim_merge" },
+                      "skipUsersWithoutRole": { "$ref": "#/$defs/scim_skip_users_without_role" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" }
                     },
@@ -4396,6 +4407,8 @@
                       },
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
                       "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
+                      "disableClaimMerge": { "$ref": "#/$defs/scim_disable_claim_merge" },
+                      "skipUsersWithoutRole": { "$ref": "#/$defs/scim_skip_users_without_role" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" }
                     },
@@ -4492,6 +4505,8 @@
                       },
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
                       "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
+                      "disableClaimMerge": { "$ref": "#/$defs/scim_disable_claim_merge" },
+                      "skipUsersWithoutRole": { "$ref": "#/$defs/scim_skip_users_without_role" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" }
                     },
@@ -4605,6 +4620,8 @@
                       },
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
                       "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
+                      "disableClaimMerge": { "$ref": "#/$defs/scim_disable_claim_merge" },
+                      "skipUsersWithoutRole": { "$ref": "#/$defs/scim_skip_users_without_role" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" },
                       "provisioningToken": { "$ref": "#/$defs/scim_provisioning_token" }
@@ -4697,6 +4714,8 @@
                       },
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
                       "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
+                      "disableClaimMerge": { "$ref": "#/$defs/scim_disable_claim_merge" },
+                      "skipUsersWithoutRole": { "$ref": "#/$defs/scim_skip_users_without_role" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" },
                       "provisioningToken": { "$ref": "#/$defs/scim_provisioning_token" }
@@ -5974,12 +5993,78 @@
         },
         "auditLogs": {
           "type": "object",
+          "if": {
+            "anyOf": [
+              {
+                "required": ["hmacKeys"],
+                "properties": { "hmacKeys": { "minItems": 2 } }
+              },
+              {
+                "required": ["hmacKeys", "hmacKey"],
+                "properties": { "hmacKeys": { "minItems": 1 }, "hmacKey": { "minLength": 1 } }
+              }
+            ]
+          },
+          "then": { "required": ["activeKeyId"] },
           "properties": {
             "disabled": {
               "type": "boolean"
             },
             "hmacKey": {
               "type": "string"
+            },
+            "retentionDays": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Number of days to retain audit logs (0 means no retention limit)"
+            },
+            "hmacKeys": {
+              "type": "array",
+              "description": "Named HMAC signing keys for rotation. activeKeyId picks the key that signs new events; the others still verify older events. hmacKey, when also set, is the key named \"default\". Each key needs at least 32 bytes and supports the env. prefix.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,32}$",
+                    "description": "Key ID recorded in each signature, e.g. \"2026-q4\""
+                  },
+                  "key": {
+                    "type": "string",
+                    "description": "HMAC secret (minimum 32 bytes). Can use env. prefix (e.g. 'env.AUDIT_HMAC_KEY_2026Q4').",
+                    "anyOf": [
+                      {
+                        "pattern": "^env\\."
+                      },
+                      {
+                        "minLength": 32
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "id",
+                  "key"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "activeKeyId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,32}$",
+              "description": "ID of the key that signs new audit events. Required when more than one key is configured."
+            },
+            "includeReads": {
+              "type": "boolean",
+              "description": "Audit every GET request. When false, reads are audited only when they disclose a secret or export data (virtual key reveal/copy, audit log export, downloads) or a handler tags them with an explicit audit action (such as an SSO login) or a high severity. Default: false",
+              "default": false
+            },
+            "connectors": {
+              "type": "array",
+              "description": "Audit log connectors that stream every committed audit event to an external platform: Splunk HTTP Event Collector, a Sumo Logic HTTP Logs & Metrics Source, or an Amazon Security Lake custom source. One entry per type. An entry is applied when it is new or changed in values, so a change made in the dashboard is kept until the entry here changes. When config.json is the source of truth, these entries always win and connectors not listed here are removed. Secrets accept a literal value, an env.VAR_NAME reference or a secret reference. Helm rejects an enabled entry that breaks its destination rules, and a second entry for the same type.",
+              "items": {
+                "$ref": "#/$defs/audit_log_connector"
+              }
             },
             "omitIpAddresses": {
               "type": "boolean",
@@ -6613,7 +6698,7 @@
             },
             "matviewRefreshTimeout": {
               "type": "string",
-              "description": "Maximum time for a single materialized view refresh pass (min 30s, max 30m). Unset derives 5x the refresh interval, at least 5m. A cancelled refresh leaves the existing views intact and readable, just staler; the next tick retries.",
+              "description": "Maximum time for a single materialized view refresh pass (min 30s, max 4h). Unset derives 5x the refresh interval, at least 5m. A cancelled refresh leaves the existing views intact and readable, just staler; the next tick retries.",
               "pattern": "^[1-9][0-9]*(ns|us|µs|ms|s|m|h)$"
             },
             "matviewRefreshTempFileLimit": {
@@ -8236,6 +8321,501 @@
       ],
       "additionalProperties": false
     },
+    "audit_log_connector": {
+      "type": "object",
+      "description": "One audit log connector. Field types are checked for every entry; the destination rules (required fields, URL schemes, patterns, ranges) only when enabled is true, as at startup.",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "splunk",
+            "sumologic",
+            "securitylake"
+          ],
+          "description": "Destination type."
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether the connector runs. Default: false",
+          "default": false
+        },
+        "config": {
+          "type": "object",
+          "description": "Settings for the destination named by type."
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "splunk"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/audit_log_connector_splunk_config"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "splunk"
+              },
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "type",
+              "enabled"
+            ]
+          },
+          "then": {
+            "required": [
+              "config"
+            ],
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/audit_log_connector_splunk_delivery"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "sumologic"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/audit_log_connector_sumologic_config"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "sumologic"
+              },
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "type",
+              "enabled"
+            ]
+          },
+          "then": {
+            "required": [
+              "config"
+            ],
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/audit_log_connector_sumologic_delivery"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "securitylake"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/audit_log_connector_securitylake_config"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "securitylake"
+              },
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "type",
+              "enabled"
+            ]
+          },
+          "then": {
+            "required": [
+              "config"
+            ],
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/audit_log_connector_securitylake_delivery"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "audit_log_connector_splunk_config": {
+      "type": "object",
+      "description": "Splunk HTTP Event Collector settings.",
+      "properties": {
+        "endpoint": {
+          "type": "string",
+          "description": "HEC base URL (for example https://splunk.example.com:8088) or the full /services/collector/event URL. Must use https unless allow_http is true."
+        },
+        "token": {
+          "$ref": "#/$defs/relay_secret",
+          "description": "HEC token. Sent as 'Authorization: Splunk <token>'."
+        },
+        "index": {
+          "type": "string",
+          "description": "Target index. Empty uses the token's default index."
+        },
+        "source": {
+          "type": "string",
+          "description": "HEC source field. Default: bifrost"
+        },
+        "sourcetype": {
+          "type": "string",
+          "description": "HEC sourcetype field. Default: bifrost:audit"
+        },
+        "host": {
+          "type": "string",
+          "description": "HEC host field. Empty lets Splunk set it."
+        },
+        "ca_cert": {
+          "$ref": "#/$defs/relay_secret",
+          "description": "PEM CA certificate to trust for a self-signed or private-CA HEC endpoint."
+        },
+        "insecure_skip_verify": {
+          "type": "boolean",
+          "description": "Disable TLS certificate verification. Default: false",
+          "default": false
+        },
+        "allow_http": {
+          "type": "boolean",
+          "description": "Allow a plain http:// endpoint. The HEC token and every audit event then travel unencrypted. Default: false",
+          "default": false
+        },
+        "indexer_ack": {
+          "type": "boolean",
+          "description": "Use HEC indexer acknowledgement: resend batches Splunk does not confirm as indexed, up to a limit. The HEC token must have indexer acknowledgement enabled. Default: false",
+          "default": false
+        },
+        "high_severity_only": {
+          "type": "boolean",
+          "description": "Forward only high-severity audit events. Default: false",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "audit_log_connector_sumologic_config": {
+      "type": "object",
+      "description": "Sumo Logic HTTP Logs & Metrics Source settings.",
+      "properties": {
+        "url": {
+          "$ref": "#/$defs/relay_secret",
+          "description": "HTTP Source URL. It embeds the collector token, so treat it as a secret. Must use https."
+        },
+        "source_category": {
+          "type": "string",
+          "description": "X-Sumo-Category header."
+        },
+        "source_name": {
+          "type": "string",
+          "description": "X-Sumo-Name header. Default: bifrost-audit"
+        },
+        "source_host": {
+          "type": "string",
+          "description": "X-Sumo-Host header."
+        },
+        "high_severity_only": {
+          "type": "boolean",
+          "description": "Forward only high-severity audit events. Default: false",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "audit_log_connector_securitylake_config": {
+      "type": "object",
+      "description": "Amazon Security Lake custom source settings. Events are written as OCSF API Activity records in Parquet.",
+      "properties": {
+        "location": {
+          "type": "string",
+          "description": "Custom source location, for example s3://aws-security-data-lake-us-east-1-abc/ext/bifrost/."
+        },
+        "region": {
+          "type": "string",
+          "description": "AWS region of the Security Lake bucket, for example us-east-1."
+        },
+        "account_id": {
+          "type": "string",
+          "description": "12-digit AWS account ID used in the object partition path."
+        },
+        "role_arn": {
+          "type": "string",
+          "description": "Provider role ARN that Security Lake created for the custom source."
+        },
+        "external_id": {
+          "$ref": "#/$defs/relay_secret",
+          "description": "External ID required to assume the provider role."
+        },
+        "access_key_id": {
+          "$ref": "#/$defs/relay_secret",
+          "description": "Static AWS access key ID used to assume the role. Omit to use the default AWS credential chain. Set together with secret_access_key."
+        },
+        "secret_access_key": {
+          "$ref": "#/$defs/relay_secret",
+          "description": "Static AWS secret access key. Set together with access_key_id."
+        },
+        "flush_interval_seconds": {
+          "type": "integer",
+          "description": "How often buffered events are written as an object: 60 to 86400, or 0 for the default. Default: 300"
+        },
+        "high_severity_only": {
+          "type": "boolean",
+          "description": "Forward only high-severity audit events. Default: false",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "audit_log_connector_splunk_delivery": {
+      "description": "Rules a Splunk entry must meet when enabled.",
+      "required": [
+        "endpoint",
+        "token"
+      ],
+      "properties": {
+        "endpoint": {
+          "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://[^/?#\\s]+"
+        },
+        "token": {
+          "$ref": "#/$defs/audit_log_connector_required_secret"
+        }
+      },
+      "if": {
+        "properties": {
+          "endpoint": {
+            "pattern": "^[Hh][Tt][Tt][Pp]://"
+          }
+        },
+        "required": [
+          "endpoint"
+        ]
+      },
+      "then": {
+        "properties": {
+          "allow_http": {
+            "const": true
+          }
+        },
+        "required": [
+          "allow_http"
+        ]
+      }
+    },
+    "audit_log_connector_sumologic_delivery": {
+      "description": "Rules a Sumo Logic entry must meet when enabled.",
+      "required": [
+        "url"
+      ],
+      "properties": {
+        "url": {
+          "$ref": "#/$defs/audit_log_connector_https_secret"
+        }
+      }
+    },
+    "audit_log_connector_securitylake_delivery": {
+      "description": "Rules a Security Lake entry must meet when enabled.",
+      "required": [
+        "location",
+        "region",
+        "account_id",
+        "role_arn",
+        "external_id"
+      ],
+      "properties": {
+        "location": {
+          "pattern": "^s3://[^/]+"
+        },
+        "region": {
+          "pattern": "^[a-z]{2}(-[a-z]+)+-[0-9]+$"
+        },
+        "account_id": {
+          "pattern": "^[0-9]{12}$"
+        },
+        "role_arn": {
+          "pattern": "^arn:aws.*:role/"
+        },
+        "external_id": {
+          "$ref": "#/$defs/audit_log_connector_required_secret"
+        },
+        "flush_interval_seconds": {
+          "anyOf": [
+            {
+              "const": 0
+            },
+            {
+              "minimum": 60,
+              "maximum": 86400
+            }
+          ]
+        }
+      },
+      "dependentRequired": {
+        "access_key_id": [
+          "secret_access_key"
+        ],
+        "secret_access_key": [
+          "access_key_id"
+        ]
+      }
+    },
+    "audit_log_connector_required_secret": {
+      "description": "A secret that must resolve to a value when the connector is enabled: a non-empty literal or env./vault. reference, or a structured secret with a non-empty value, an env or vault reference, or from_env.",
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "object",
+          "required": [
+            "value"
+          ],
+          "properties": {
+            "value": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "ref",
+            "type"
+          ],
+          "properties": {
+            "ref": {
+              "type": "string",
+              "minLength": 1
+            },
+            "type": {
+              "enum": [
+                "env",
+                "vault"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "env_var",
+            "from_env"
+          ]
+        }
+      ]
+    },
+    "audit_log_connector_https_secret": {
+      "description": "A required secret holding a URL. A literal (a string, or an object whose value is not an env or vault reference) must be an absolute https URL with a host. A reference is checked when it is resolved, at startup.",
+      "allOf": [
+        {
+          "$ref": "#/$defs/audit_log_connector_required_secret"
+        },
+        {
+          "if": {
+            "type": "string"
+          },
+          "then": {
+            "anyOf": [
+              {
+                "pattern": "^(env|vault)\\."
+              },
+              {
+                "pattern": "^[Hh][Tt][Tt][Pp][Ss]://[^/?#\\s]+"
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "required": [
+              "value"
+            ],
+            "properties": {
+              "value": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "not": {
+              "required": [
+                "type"
+              ],
+              "properties": {
+                "type": {
+                  "enum": [
+                    "env",
+                    "vault"
+                  ]
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "value": {
+                "anyOf": [
+                  {
+                    "pattern": "^(env|vault)\\."
+                  },
+                  {
+                    "pattern": "^[Hh][Tt][Tt][Pp][Ss]://[^/?#\\s]+"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
     "relay_secret": {
       "description": "A literal value, an env.VAR_NAME reference, or a structured secret reference (vault-backed secrets are stored as references).",
       "anyOf": [
@@ -9086,6 +9666,15 @@
           "required": ["allowed_routes"],
           "additionalProperties": false
         },
+        "on_client_disconnect": {
+          "type": "object",
+          "description": "What happens to the upstream call when the client disconnects: cancel (default), complete, or complete_if_billed (only for models whose datasheet says the provider bills the full response anyway)",
+          "properties": {
+            "unary": { "type": "string", "enum": ["cancel", "complete", "complete_if_billed"] },
+            "stream": { "type": "string", "enum": ["cancel", "complete", "complete_if_billed"] }
+          },
+          "additionalProperties": false
+        },
         "custom_provider_config": {
           "type": "object",
           "description": "Custom provider configuration",
@@ -9260,6 +9849,11 @@
             "use_session_routing": {
               "type": "boolean",
               "description": "Send each request's prompt_cache_key to Gemini models as session_id. Vertex routes requests with the same session ID to one replica, so they reuse its implicit cache. Enable only if Google has turned on session routing for this key's project.",
+              "default": false
+            },
+            "use_native_structured_output": {
+              "type": "boolean",
+              "description": "Send response formats on Claude models as native structured outputs (output_config.format) instead of a synthetic tool. Enable only after the GCP organization allows the publishers/anthropic:structured_outputs feature in the vertexai.allowedPartnerModelFeatures policy.",
               "default": false
             },
             "aws_workload_identity": {
@@ -10142,6 +10736,12 @@
           "enum": ["inherit", "enabled", "disabled"],
           "description": "Code mode for this client on its own /mcp/<slug> endpoint. 'inherit' follows isCodeModeClient; 'enabled' or 'disabled' overrides it there only. /mcp, Virtual MCPs and LLM requests always follow isCodeModeClient. Renders into server_type_on_slug."
         },
+        "lastUserCredential": {
+          "type": "string",
+          "enum": ["inherit", "enabled", "disabled"],
+          "default": "inherit",
+          "description": "Whether a per_user_oauth client's tool list is refreshed with the token of the caller who signed in most recently while the admin credential needs re-authorization. 'inherit' follows bifrost.client.mcpLastUserCredential; 'enabled' or 'disabled' overrides it for this client. 'enabled' is only valid for authType per_user_oauth."
+        },
         "connectionType": {
           "type": "string",
           "enum": ["stdio", "websocket", "http", "sse", "openapi"],
@@ -10891,6 +11491,37 @@
           }
         },
         {
+          "$comment": "lastUserCredential stands a caller's sign-in in for the admin discovery credential, which only per_user_oauth keeps.",
+          "if": {
+            "properties": {
+              "lastUserCredential": {
+                "const": "enabled"
+              }
+            },
+            "required": ["lastUserCredential"]
+          },
+          "then": {
+            "anyOf": [
+              {
+                "required": ["authType"],
+                "properties": {
+                  "authType": {
+                    "const": "per_user_oauth"
+                  }
+                }
+              },
+              {
+                "required": ["auth_type"],
+                "properties": {
+                  "auth_type": {
+                    "const": "per_user_oauth"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
           "$comment": "perUserDiscovery needs a per-user auth type, and openapi clients take their tools from the document.",
           "if": {
             "properties": {
@@ -10901,17 +11532,31 @@
             "required": ["perUserDiscovery"]
           },
           "then": {
-            "required": ["authType"],
             "properties": {
-              "authType": {
-                "enum": ["per_user_oauth", "per_user_headers", "token_exchange"]
-              },
               "connectionType": {
                 "not": {
                   "const": "openapi"
                 }
               }
-            }
+            },
+            "anyOf": [
+              {
+                "required": ["authType"],
+                "properties": {
+                  "authType": {
+                    "enum": ["per_user_oauth", "per_user_headers", "token_exchange"]
+                  }
+                }
+              },
+              {
+                "required": ["auth_type"],
+                "properties": {
+                  "auth_type": {
+                    "enum": ["per_user_oauth", "per_user_headers", "token_exchange"]
+                  }
+                }
+              }
+            ]
           }
         }
       ]
@@ -11255,6 +11900,11 @@
                   "use_session_routing": {
                     "type": "boolean",
                     "description": "Send each request's prompt_cache_key to Gemini models as session_id. Vertex routes requests with the same session ID to one replica, so they reuse its implicit cache. Enable only if Google has turned on session routing for this key's project.",
+                    "default": false
+                  },
+                  "use_native_structured_output": {
+                    "type": "boolean",
+                    "description": "Send response formats on Claude models as native structured outputs (output_config.format) instead of a synthetic tool. Enable only after the GCP organization allows the publishers/anthropic:structured_outputs feature in the vertexai.allowedPartnerModelFeatures policy.",
                     "default": false
                   },
                   "aws_workload_identity": {
@@ -12173,6 +12823,16 @@
       "pattern": "^([0-9]+d|([0-9]+(\\.[0-9]+)?(h|m|s))+)$",
       "default": "30m",
       "description": "Shortest lifetime of a Bifrost SSO session before it is re-checked with the IdP, as whole days or h/m/s pairs (e.g. '30m', '8h', '1d'). A session lasts the longer of this and the IdP token's expiry. Must be between 5m and 7d. Defaults to 30m. Longer values mean fewer IdP calls, but role changes and IdP-side disables take longer to reach signed-in users. Applies whether or not SCIM provisioning is enabled."
+    },
+    "scim_disable_claim_merge": {
+      "type": "boolean",
+      "default": false,
+      "description": "Treat the IdP's tokens as complete. When true, an attribute a token leaves out is removed instead of keeping its last known value. A missing role attribute removes the user's role, whether a token or a directory sync record leaves it out (a sign-in is also refused). Attributes a failed provider lookup could not read are still kept, unless a sign-in is refused. The login-only auth proxy is unaffected. Defaults to false. Inert in SCIM-only claims mode."
+    },
+    "scim_skip_users_without_role": {
+      "type": "boolean",
+      "default": false,
+      "description": "Directory sync skips creating or restoring a user no attribute mapping gives a role, and ignores an import's default role. Users who already exist are not affected. Defaults to false (such users are created without a role, or with the default role picked for a Sync users run). Not used when SCIM Provisioning is on."
     },
     "scim_attribute_business_unit_mappings": {
       "type": "array",

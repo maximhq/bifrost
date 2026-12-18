@@ -13,8 +13,8 @@ import (
 )
 
 // ProviderJobKindInteraction is a run the provider stores and reports on every read: a Gemini
-// Interaction (a Deep Research agent run, or a model run with store=true) reached through
-// /genai_passthrough.
+// Interaction (a Deep Research agent run, or a model run with store=true), or an OpenAI background
+// response.
 //
 // Every read of a finished interaction, whether a GET poll, a stream resumed with last_event_id or
 // a cancel, repeats the run's full usage. Billing any of those reads would bill the run again, so
@@ -43,10 +43,12 @@ var interactionLogNamespace = uuid.MustParse("d5b31050-4fb6-4fae-a9a6-63694e4970
 
 func init() { RegisterLogNamespace(ProviderJobKindInteraction, interactionLogNamespace) }
 
-// interactionProviders serve the Interactions API through passthrough.
+// interactionProviders store runs this kind settles: Gemini and Vertex Interactions, and OpenAI
+// background responses.
 var interactionProviders = map[schemas.ModelProvider]struct{}{
 	schemas.Gemini: {},
 	schemas.Vertex: {},
+	schemas.OpenAI: {},
 }
 
 // InteractionPoller reads a stored interaction again with the key that created it. A non-2xx
@@ -66,7 +68,8 @@ type InteractionPayload struct {
 // InteractionJobParams is what the job row's params column holds for an interaction: what a poll
 // needs beyond the path in Endpoint.
 type InteractionJobParams struct {
-	APIVersion string `json:"api_version,omitempty"`
+	APIVersion  string                        `json:"api_version,omitempty"`
+	ToolContext *schemas.ResponsesToolContext `json:"tool_context,omitempty"` // the create's server tool context, for settlement
 }
 
 // MarshalInteractionParams renders the params column for an interaction job row.
@@ -200,6 +203,9 @@ func (s *InteractionSettler) Settle(ctx context.Context, pricing PricingManager,
 	if load.Model == "" && load.Run.SearchQueries > 0 {
 		usage = withInteractionSearchUnits(usage, schemas.GeminiSearchUnits(load.Run.SearchQueries, model))
 	}
+	if toolContext := InteractionParamsFromJob(jobReq.Job).ToolContext; toolContext != nil {
+		usage = withServerToolUsage(usage, toolContext, load.Run)
+	}
 	settlement.Usage = *usage.LLMUsage
 	settlement.Usage.Cost = nil
 	if usage.ServiceTier != nil && *usage.ServiceTier != "" {
@@ -217,6 +223,7 @@ func (s *InteractionSettler) Settle(ctx context.Context, pricing PricingManager,
 	settlement.Priced = true
 	settlement.Complete = true
 	settlement.Cost = breakdown.TotalCost
+	settlement.Usage.Cost = breakdown
 	return settlement, nil
 }
 
@@ -245,11 +252,23 @@ func withInteractionSearchUnits(usage *schemas.BifrostPassthroughUsage, units in
 	return &out
 }
 
+// withServerToolUsage returns a copy of usage priced for the create's server tools.
+func withServerToolUsage(usage *schemas.BifrostPassthroughUsage, toolContext *schemas.ResponsesToolContext, run *schemas.BifrostPassthroughJob) *schemas.BifrostPassthroughUsage {
+	out, llm := *usage, *usage.LLMUsage
+	llm.ToolUsage = llm.ToolUsage.DeepCopy()
+	schemas.RecordServerToolUsage(&llm.ToolUsage, toolContext, run.ToolCalls, run.CreatedAt)
+	out.LLMUsage = &llm
+	return &out
+}
+
 // interactionPricingResponse rebuilds the passthrough response the run's final read would have been
 // priced from, so settlement resolves the same rate, tier and request type the request path would.
 func interactionPricingResponse(jobReq JobRequest, model string, usage *schemas.BifrostPassthroughUsage) *schemas.BifrostResponse {
 	path := "/interactions"
-	if jobReq.Job != nil && jobReq.Job.Endpoint != "" {
+	if jobReq.Provider == schemas.OpenAI {
+		// The poll path ends in the response ID, so pricing would infer chat completions.
+		path = "/v1/responses"
+	} else if jobReq.Job != nil && jobReq.Job.Endpoint != "" {
 		path = jobReq.Job.Endpoint
 	}
 	return &schemas.BifrostResponse{

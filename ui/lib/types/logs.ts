@@ -773,6 +773,8 @@ export interface LogSafeguards {
 	stage?: number; // 1 classifier, 2 reviewer; set on classifier rows only
 	outcome?: SafeguardVerdict;
 	tool_uses?: Record<string, SafeguardVerdict>; // Tool use ID -> verdict
+	safeguards_sent?: boolean; // The request sent to the provider carried safeguards
+	safeguard_results_received?: boolean; // The provider's response carried safeguard_results
 }
 
 export interface LogEntry {
@@ -885,6 +887,7 @@ export interface LogEntry {
 	raw_request?: string; // Raw provider request
 	raw_response?: string; // Raw provider response
 	content_hidden?: boolean; // true when content logging was disabled for this request, so no content is served back
+	content_withheld?: boolean; // true when the caller lacks Logs:ViewContent, so the server stripped content from this response
 	is_large_payload_request?: boolean; // true if request used large payload streaming
 	is_large_payload_response?: boolean; // true if response used large payload streaming
 	passthrough_request_body?: string; // Raw passthrough request body (UTF-8)
@@ -926,6 +929,8 @@ export type DisplayLogEntry = LogEntry & {
 };
 
 export interface LogFilters {
+	/** IANA zone calendar periods and histogram days follow; the zone the user picked when unset. */
+	timezone?: string;
 	providers?: string[];
 	models?: string[];
 	aliases?: string[];
@@ -1064,6 +1069,7 @@ export interface CostHistogramResponse {
 	buckets: CostHistogramBucket[];
 	bucket_size_seconds: number;
 	models: string[];
+	canonical_model_names?: Record<string, string>; // model key -> canonical name from the resolved alias
 }
 
 // Model usage histogram types
@@ -1083,6 +1089,7 @@ export interface ModelHistogramResponse {
 	buckets: ModelHistogramBucket[];
 	bucket_size_seconds: number;
 	models: string[];
+	canonical_model_names?: Record<string, string>; // model key -> canonical name from the resolved alias
 }
 
 // Latency histogram types
@@ -1248,6 +1255,14 @@ export type ResponsesMessageType =
 	| "shell_call_output"
 	| "apply_patch_call"
 	| "apply_patch_call_output"
+	| "video_read_call"
+	| "video_read_call_output"
+	| "video_metadata_call"
+	| "video_metadata_call_output"
+	| "reasoning_deadline"
+	| "current_time_reminder"
+	| "clock_call"
+	| "clock_call_output"
 	| "mcp_call"
 	| "custom_tool_call"
 	| "custom_tool_call_output"
@@ -1286,6 +1301,8 @@ export interface ResponsesMessageContentBlock {
 		format: string; // "mp3" or "wav"
 		data: string; // base64 encoded audio data
 	};
+	audio_url?: string; // flat input_audio: data URL (gpt-6.3-astra)
+	format?: { type: string; sample_rate?: number }; // flat input_audio raw PCM format
 	annotations?: Array<{
 		type: string;
 		index?: number;
@@ -1542,6 +1559,7 @@ export interface MCPToolLogEntry {
 	metadata?: Record<string, unknown>;
 	plugin_logs?: string; // JSON string of plugin execution logs grouped by plugin name
 	redaction_mapping?: RedactionMapping; // Present on detail responses only when the caller has Logs:Reveal
+	content_withheld?: boolean; // true when the caller lacks MCPLogs:ViewContent, so arguments and results were stripped
 	created_at: string; // ISO string format
 	virtual_key?: VirtualKey;
 	user_agent?: string; // Raw HTTP User-Agent of the calling client
@@ -1551,6 +1569,8 @@ export interface MCPToolLogEntry {
 
 // MCP Tool Log Filters
 export interface MCPToolLogFilters {
+	/** IANA zone calendar periods and histogram days follow; the zone the user picked when unset. */
+	timezone?: string;
 	user_ids?: string[];
 	team_ids?: string[];
 	customer_ids?: string[];

@@ -33,6 +33,8 @@ type WebSocketClient struct {
 	roleID     uint
 	hasRole    bool
 	localAdmin bool
+	userID     string
+	isAPIKey   bool
 
 	// closed is set under mu once the connection's owning handler is done with
 	// it. It cannot be inferred from conn: fasthttp hands the upgrade handler a
@@ -151,6 +153,8 @@ func (h *WebSocketHandler) connectStream(ctx *fasthttp.RequestCtx) {
 		}
 		client.roleID, client.hasRole = notificationRoleID(ctx)
 		client.localAdmin, _ = ctx.UserValue(schemas.IsLocalAdminContextKey).(bool)
+		client.userID, _ = ctx.UserValue(schemas.BifrostContextKeyUserID).(string)
+		client.isAPIKey, _ = ctx.UserValue(schemas.IsAPIKeyAuthContextKey).(bool)
 
 		// Register new client
 		h.mu.Lock()
@@ -244,9 +248,17 @@ func (h *WebSocketHandler) writeSafely(client *WebSocketClient, write func(conn 
 	return nil
 }
 
-// sendMessageSafely sends a message to a client with proper locking and error handling
-func (h *WebSocketHandler) sendMessageSafely(client *WebSocketClient, messageType int, data []byte) error {
+// sendMessageSafely sends a message to a client with proper locking and error handling.
+//
+// A non-nil allow runs under the client's write lock, right before the write, and the message is skipped
+// when it returns false. Checking after the lock is held means a write queued behind a slow one still sees
+// a permission revoked while it waited. Because allow runs under the client lock, it must be quick and must
+// not call back into the handler.
+func (h *WebSocketHandler) sendMessageSafely(client *WebSocketClient, messageType int, data []byte, allow func(client *WebSocketClient) bool) error {
 	return h.writeSafely(client, func(conn *websocket.Conn) error {
+		if allow != nil && !allow(client) {
+			return nil
+		}
 		// Set a write deadline to prevent hanging connections
 		if err := conn.SetWriteDeadline(time.Now().Add(websocketWriteTimeout)); err != nil {
 			return err
@@ -341,7 +353,7 @@ func (h *WebSocketHandler) BroadcastNotification(notification *schemas.Notificat
 	}
 	h.mu.RUnlock()
 	for _, client := range clients {
-		if err := h.sendMessageSafely(client, websocket.TextMessage, data); err != nil && !errors.Is(err, errWebSocketClientClosed) {
+		if err := h.sendMessageSafely(client, websocket.TextMessage, data, nil); err != nil && !errors.Is(err, errWebSocketClientClosed) {
 			logger.Error("failed to send notification to client: %v", err)
 		}
 	}
@@ -360,10 +372,55 @@ func (h *WebSocketHandler) BroadcastMarshaledMessage(data []byte) {
 	// Send message to each client safely. A client that disconnected between the
 	// snapshot and the write is expected, not an error worth logging.
 	for _, client := range clients {
-		if err := h.sendMessageSafely(client, websocket.TextMessage, data); err != nil && !errors.Is(err, errWebSocketClientClosed) {
+		if err := h.sendMessageSafely(client, websocket.TextMessage, data, nil); err != nil && !errors.Is(err, errWebSocketClientClosed) {
 			logger.Error("failed to send message to client: %v", err)
 		}
 	}
+}
+
+// BroadcastMarshaledMessageTo sends data only to the connected clients allow accepts, for messages not every
+// signed-in user may see. allow runs for each client right before its write, under that client's write lock
+// and outside the client-list lock, so a permission that changes while earlier writes are in progress, or while
+// this write waits for the client's lock, applies to every client not yet written to. Because it runs under
+// the client's write lock, allow must be quick and must not call back into the handler.
+// A client's identity is the one it connected with (see RoleID and IsLocalAdmin).
+func (h *WebSocketHandler) BroadcastMarshaledMessageTo(data []byte, allow func(client *WebSocketClient) bool) {
+	h.mu.RLock()
+	clients := make([]*WebSocketClient, 0, len(h.clients))
+	for _, client := range h.clients {
+		clients = append(clients, client)
+	}
+	h.mu.RUnlock()
+
+	for _, client := range clients {
+		if err := h.sendMessageSafely(client, websocket.TextMessage, data, allow); err != nil && !errors.Is(err, errWebSocketClientClosed) {
+			logger.Error("failed to send message to client: %v", err)
+		}
+	}
+}
+
+// RoleID returns the role the client authenticated with when it connected, and false when it has none, as for
+// a local admin or an API key.
+func (c *WebSocketClient) RoleID() (uint, bool) {
+	return c.roleID, c.hasRole
+}
+
+// IsLocalAdmin reports whether the client connected as the local admin.
+func (c *WebSocketClient) IsLocalAdmin() bool {
+	return c.localAdmin
+}
+
+// UserID returns the user ID the auth middleware set when the client connected, and "" when it set none, as for
+// a local admin. For an API-key connection it can hold the key creator's ID, which is not a session login, so a
+// permission check must test IsAPIKey before trusting it.
+func (c *WebSocketClient) UserID() string {
+	return c.userID
+}
+
+// IsAPIKey reports whether the client authenticated with an API key when it connected, rather than with a
+// session.
+func (c *WebSocketClient) IsAPIKey() bool {
+	return c.isAPIKey
 }
 
 // StartHeartbeat starts sending periodic heartbeat messages to keep connections alive

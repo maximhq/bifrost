@@ -795,6 +795,37 @@ func TestResponsesStreamRetainsStopReason(t *testing.T) {
 	}
 }
 
+// The accumulated responses response must keep why the model stopped, not only the output.
+func TestResponsesStreamRetainsStopSequenceAndStopDetails(t *testing.T) {
+	acc := testResponsesAccumulator(t)
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	ctx.SetValue(schemas.BifrostContextKeyAccumulatorID, "stop-sequence")
+	details := &schemas.ResponsesStopDetails{Type: "refusal", Category: schemas.Ptr("cyber")}
+	completed := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+		Type: schemas.ResponsesStreamResponseTypeCompleted,
+		Response: &schemas.BifrostResponsesResponse{
+			StopReason:   schemas.Ptr("stop"),
+			StopSequence: schemas.Ptr("5"),
+			StopDetails:  details,
+		},
+	}}
+	_, err := acc.processResponsesStreamingResponse(ctx, completed, nil)
+	require.NoError(t, err)
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	tail := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{}}
+	tail.ResponsesStreamResponse.ExtraFields.ChunkIndex = 1
+	got, err := acc.processResponsesStreamingResponse(ctx, tail, nil)
+	require.NoError(t, err)
+
+	resp := got.ToBifrostResponse()
+	require.NotNil(t, resp.ResponsesResponse)
+	require.NotNil(t, resp.ResponsesResponse.StopReason)
+	require.Equal(t, "stop", *resp.ResponsesResponse.StopReason)
+	require.NotNil(t, resp.ResponsesResponse.StopSequence)
+	require.Equal(t, "5", *resp.ResponsesResponse.StopSequence)
+	require.Equal(t, details, resp.ResponsesResponse.StopDetails)
+}
+
 // TestAccumulatedResponsesStreamKeepsRawResponseFormat verifies the joined raw keeps the format its events declared,
 // so an event without a declaration (a synthetic tail) does not clear it.
 func TestAccumulatedResponsesStreamKeepsRawResponseFormat(t *testing.T) {

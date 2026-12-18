@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/maximhq/bifrost/core/providers/anthropic"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
@@ -1804,4 +1805,172 @@ func BenchmarkConverseToolStrict(b *testing.B) {
 			}
 		})
 	}
+}
+
+// TestBedrockToolSpecPreservesExplicitEmptyRequired checks that an explicit required: []
+// reaches toolSpec.inputSchema.json on both Converse routes, which serialize the tool
+// schema verbatim.
+func TestBedrockToolSpecPreservesExplicitEmptyRequired(t *testing.T) {
+	newParams := func(t *testing.T) *schemas.ToolFunctionParameters {
+		var params schemas.ToolFunctionParameters
+		if err := schemas.Unmarshal([]byte(`{"type":"object","properties":{},"required":[],"additionalProperties":false}`), &params); err != nil {
+			t.Fatal(err)
+		}
+		return &params
+	}
+	assertRequired := func(t *testing.T, req *BedrockConverseRequest) {
+		if req.ToolConfig == nil || len(req.ToolConfig.Tools) != 1 || req.ToolConfig.Tools[0].ToolSpec == nil {
+			t.Fatalf("expected one toolSpec, got %+v", req.ToolConfig)
+		}
+		if got := string(req.ToolConfig.Tools[0].ToolSpec.InputSchema.JSON); !strings.Contains(got, `"required":[]`) {
+			t.Fatalf("inputSchema.json lost required: []: %s", got)
+		}
+	}
+
+	t.Run("chat", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req, err := ToBedrockChatCompletionRequest(ctx, &schemas.BifrostChatRequest{
+			Provider: schemas.Bedrock,
+			Model:    "global.anthropic.claude-sonnet-4-6",
+			Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Take a screenshot.")}}},
+			Params: &schemas.ChatParameters{
+				Tools: []schemas.ChatTool{{
+					Type:     schemas.ChatToolTypeFunction,
+					Function: &schemas.ChatToolFunction{Name: "take_screenshot", Parameters: newParams(t)},
+				}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertRequired(t, req)
+	})
+
+	t.Run("responses", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req, err := ToBedrockResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
+			Provider: schemas.Bedrock,
+			Model:    "global.anthropic.claude-sonnet-4-6",
+			Input:    []schemas.ResponsesMessage{glmUserMessage("Take a screenshot.")},
+			Params: &schemas.ResponsesParameters{
+				Tools: []schemas.ResponsesTool{{
+					Type:                  schemas.ResponsesToolTypeFunction,
+					Name:                  schemas.Ptr("take_screenshot"),
+					ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: newParams(t)},
+				}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertRequired(t, req)
+	})
+}
+
+// TestConverseToolDescriptionNeverEmpty checks that no tool Bifrost sends to Converse has an
+// empty description. Converse rejects toolSpec.description "" with "Member must have length
+// greater than or equal to 1", and a client's tool can carry one (an MCP tool without a
+// description, through Claude Code). An empty description gets the same generic text as a
+// missing one. The table covers every route that builds Converse tools: /anthropic (inference
+// and count_tokens), /v1/responses and the Go SDK, /v1/chat/completions, and the native
+// /bedrock converse route, plus the structured-output tool built from text.format.
+func TestConverseToolDescriptionNeverEmpty(t *testing.T) {
+	const model = "global.anthropic.claude-sonnet-4-6"
+	routes := []struct {
+		name  string
+		build func(t *testing.T, ctx *schemas.BifrostContext) (*BedrockConverseRequest, error)
+	}{
+		{"/anthropic/v1/messages and count_tokens", func(t *testing.T, ctx *schemas.BifrostContext) (*BedrockConverseRequest, error) {
+			body := `{"model":"` + model + `","max_tokens":256,"messages":[{"role":"user","content":"hi"}],` +
+				`"tools":[{"name":"Read","description":"Read a file","input_schema":{"type":"object"}},` +
+				`{"name":"mcp__probe__ping","description":"","input_schema":{"type":"object"}}]}`
+			var in anthropic.AnthropicMessageRequest
+			if err := json.Unmarshal([]byte(body), &in); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			req := in.ToBifrostResponsesRequest(ctx)
+			req.Provider = schemas.Bedrock
+			return ToBedrockResponsesRequest(ctx, req)
+		}},
+		{"/v1/responses and the Go SDK", func(t *testing.T, ctx *schemas.BifrostContext) (*BedrockConverseRequest, error) {
+			fn := func(name, description string) schemas.ResponsesTool {
+				return schemas.ResponsesTool{Type: schemas.ResponsesToolTypeFunction, Name: new(name), Description: new(description),
+					ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: strictWeatherSchema()}}
+			}
+			return ToBedrockResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
+				Provider: schemas.Bedrock,
+				Model:    model,
+				Input:    []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}}},
+				Params:   &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{fn("Read", "Read a file"), fn("ping", "")}},
+			})
+		}},
+		{"/v1/chat/completions", func(t *testing.T, ctx *schemas.BifrostContext) (*BedrockConverseRequest, error) {
+			fn := func(name, description string) schemas.ChatTool {
+				return schemas.ChatTool{Type: schemas.ChatToolTypeFunction,
+					Function: &schemas.ChatToolFunction{Name: name, Description: new(description), Parameters: strictWeatherSchema()}}
+			}
+			return ToBedrockChatCompletionRequest(ctx, &schemas.BifrostChatRequest{
+				Provider: schemas.Bedrock,
+				Model:    model,
+				Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}},
+				Params:   &schemas.ChatParameters{Tools: []schemas.ChatTool{fn("Read", "Read a file"), fn("ping", "")}},
+			})
+		}},
+		{"/bedrock/model/{id}/converse", func(t *testing.T, ctx *schemas.BifrostContext) (*BedrockConverseRequest, error) {
+			body := `{"messages":[{"role":"user","content":[{"text":"hi"}]}],"toolConfig":{"tools":[` +
+				`{"toolSpec":{"name":"Read","description":"Read a file","inputSchema":{"json":{"type":"object"}}}},` +
+				`{"toolSpec":{"name":"ping","description":"","inputSchema":{"json":{"type":"object"}}}}]}}`
+			var in BedrockConverseRequest
+			if err := json.Unmarshal([]byte(body), &in); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			in.ModelID = "bedrock/" + model
+			req, err := in.ToBifrostResponsesRequest(ctx)
+			if err != nil {
+				t.Fatalf("ingress: %v", err)
+			}
+			req.Provider = schemas.Bedrock
+			return ToBedrockResponsesRequest(ctx, req)
+		}},
+	}
+	for _, r := range routes {
+		t.Run(r.name, func(t *testing.T) {
+			out, err := r.build(t, schemas.NewBifrostContext(context.Background(), schemas.NoDeadline))
+			if err != nil {
+				t.Fatalf("conversion failed: %v", err)
+			}
+			if out.ToolConfig == nil {
+				t.Fatal("no toolConfig")
+			}
+			var descriptions []string
+			for _, tool := range out.ToolConfig.Tools {
+				if tool.ToolSpec == nil {
+					continue
+				}
+				if tool.ToolSpec.Description == nil || *tool.ToolSpec.Description == "" {
+					t.Errorf("toolSpec %q has an empty description, which Converse rejects", tool.ToolSpec.Name)
+					continue
+				}
+				descriptions = append(descriptions, *tool.ToolSpec.Description)
+			}
+			if want := []string{"Read a file", "Function tool"}; strings.Join(descriptions, "|") != strings.Join(want, "|") {
+				t.Errorf("descriptions = %q, want %q (a real description kept, an empty one replaced like a missing one)", descriptions, want)
+			}
+		})
+	}
+
+	t.Run("text.format json_schema structured-output tool", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		tool, _, err := convertTextFormatToTool(ctx, model, &schemas.ResponsesTextConfig{Format: &schemas.ResponsesTextConfigFormat{
+			Type:       "json_schema",
+			Name:       new("answer"),
+			JSONSchema: &schemas.ResponsesTextConfigFormatJSONSchema{Description: new(""), Schema: &schemas.JSONSchemaOrBool{SchemaBool: new(true)}},
+		}})
+		if err != nil || tool == nil || tool.ToolSpec == nil {
+			t.Fatalf("convertTextFormatToTool = (%v, %v)", tool, err)
+		}
+		if d := tool.ToolSpec.Description; d == nil || *d == "" {
+			t.Errorf("structured-output toolSpec has an empty description, which Converse rejects")
+		}
+	})
 }

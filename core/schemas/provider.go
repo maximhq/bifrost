@@ -657,18 +657,19 @@ type ProviderConfig struct {
 	NetworkConfig            NetworkConfig            `json:"network_config"`              // Network configuration
 	ConcurrencyAndBufferSize ConcurrencyAndBufferSize `json:"concurrency_and_buffer_size"` // Concurrency settings
 	// Logger instance, can be provided by the user or bifrost default logger is used if not provided
-	Logger                  Logger                 `json:"-"`
-	ProxyConfig             *ProxyConfig           `json:"proxy_config,omitempty"`              // Proxy configuration
-	SendBackRawRequest      bool                   `json:"send_back_raw_request"`               // Send raw request back in the bifrost response (default: false)
-	SendBackRawResponse     bool                   `json:"send_back_raw_response"`              // Send raw response back in the bifrost response (default: false)
-	StoreRawRequestResponse bool                   `json:"store_raw_request_response"`          // Capture raw request/response for internal logging only; strip from API responses returned to clients (default: false)
-	RawRequestResponseMode  RawRequestResponseMode `json:"raw_request_response_mode,omitempty"` // Which requests the raw toggles above apply to: "all" (default) or "errors_only"
-	IgnoreProviderCost      bool                   `json:"ignore_provider_cost"`                // Ignore provider-reported usage.cost and price the request from Bifrost's catalog and overrides (default: false)
-	CustomProviderConfig    *CustomProviderConfig  `json:"custom_provider_config,omitempty"`
-	OpenAIConfig            *OpenAIConfig          `json:"openai_config,omitempty"`
-	PromptCache             *PromptCacheConfig     `json:"prompt_cache,omitempty"`
-	InjectedTools           []InjectedTool         `json:"injected_tools,omitempty"`
-	Passthrough             *PassthroughPolicy     `json:"passthrough,omitempty"` // Routes the HTTP passthrough endpoints may forward; nil forwards every route
+	Logger                  Logger                  `json:"-"`
+	ProxyConfig             *ProxyConfig            `json:"proxy_config,omitempty"`              // Proxy configuration
+	SendBackRawRequest      bool                    `json:"send_back_raw_request"`               // Send raw request back in the bifrost response (default: false)
+	SendBackRawResponse     bool                    `json:"send_back_raw_response"`              // Send raw response back in the bifrost response (default: false)
+	StoreRawRequestResponse bool                    `json:"store_raw_request_response"`          // Capture raw request/response for internal logging only; strip from API responses returned to clients (default: false)
+	RawRequestResponseMode  RawRequestResponseMode  `json:"raw_request_response_mode,omitempty"` // Which requests the raw toggles above apply to: "all" (default) or "errors_only"
+	IgnoreProviderCost      bool                    `json:"ignore_provider_cost"`                // Ignore provider-reported usage.cost and price the request from Bifrost's catalog and overrides (default: false)
+	CustomProviderConfig    *CustomProviderConfig   `json:"custom_provider_config,omitempty"`
+	OpenAIConfig            *OpenAIConfig           `json:"openai_config,omitempty"`
+	PromptCache             *PromptCacheConfig      `json:"prompt_cache,omitempty"`
+	InjectedTools           []InjectedTool          `json:"injected_tools,omitempty"`
+	Passthrough             *PassthroughPolicy      `json:"passthrough,omitempty"`          // Routes the HTTP passthrough endpoints may forward; nil forwards every route
+	OnClientDisconnect      *ClientDisconnectPolicy `json:"on_client_disconnect,omitempty"` // Whether upstream calls keep running after the client disconnects; nil cancels
 }
 
 // PromptCacheConfig opts a provider into synthesizing prompt-cache breakpoints for
@@ -733,9 +734,9 @@ type InjectedTool struct {
 // InjectedToolNameWebSearch is the injected tool name that replaces native web search.
 const InjectedToolNameWebSearch = "web_search"
 
-// OpenAIConfig holds OpenAI Responses API configuration, honoured by the OpenAI and Fireworks providers.
+// OpenAIConfig holds OpenAI Responses API configuration, honoured by the OpenAI, Fireworks, Bedrock, Bedrock Mantle and Vertex providers.
 type OpenAIConfig struct {
-	DisableStore bool `json:"disable_store"` // When true, forces store=false on outgoing OpenAI and Fireworks Responses requests (default: false)
+	DisableStore bool `json:"disable_store"` // When true, forces store=false on outgoing OpenAI-compatible Responses requests (default: false)
 }
 
 func (config *ProviderConfig) CheckAndSetDefaults() {

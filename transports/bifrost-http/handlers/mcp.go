@@ -191,7 +191,7 @@ func (h *MCPHandler) refuseTakenMCPClientNameOrSlug(ctx *fasthttp.RequestCtx, na
 // This helper does NOT touch config_mcp_clients or
 // oauth_configs.mcp_client_config_json — row-lifecycle management is the
 // caller's concern.
-func (h *MCPHandler) runOAuthBootstrap(ctx *fasthttp.RequestCtx, oauthCfg *OAuthConfigRequest, serverURL string, requirePublicTarget bool) (*schemas.OAuth2FlowInitiation, error) {
+func (h *MCPHandler) runOAuthBootstrap(ctx *fasthttp.RequestCtx, oauthCfg *OAuthConfigRequest, serverURL string, requirePublicTarget bool, returnURL string) (*schemas.OAuth2FlowInitiation, error) {
 	base := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
 	redirectURI := base + oauthCallbackPath
 	return h.oauthHandler.InitiateOAuthFlow(ctx, OAuthInitiationRequest{
@@ -208,6 +208,7 @@ func (h *MCPHandler) runOAuthBootstrap(ctx *fasthttp.RequestCtx, oauthCfg *OAuth
 		RequirePublicTarget:       requirePublicTarget,
 		ClientMetadataURL:         h.oauthHandler.oauthProvider.ClientMetadataDocumentURL(redirectURI),
 		UseClientMetadataDocument: oauthCfg.UseClientMetadataDocument,
+		ReturnURL:                 returnURL,
 	})
 }
 
@@ -271,6 +272,11 @@ func (h *MCPHandler) startMCPClientReauthorization(ctx *fasthttp.RequestCtx, rer
 	id, err := getIDFromCtx(ctx)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid mcp client id: %v", err))
+		return
+	}
+	// Checked before anything is registered or started.
+	returnURL, ok := bodyOAuthReturnURL(ctx, h.store)
+	if !ok {
 		return
 	}
 
@@ -390,7 +396,7 @@ func (h *MCPHandler) startMCPClientReauthorization(ctx *fasthttp.RequestCtx, rer
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("A new OAuth client was registered and installed (client_id %s replaces %s), but starting consent with it failed: %v. Do not retry this request, which would register another client: call reauthorize to run consent against the client that is now stored", newClientID, previousClientID, err))
 	}
 
-	response, failed, err := h.startAdminSignIn(ctx, clientConfig, redirectURI, "Failed to initiate reauthorization", "reconnect")
+	response, failed, err := h.startAdminSignIn(ctx, clientConfig, redirectURI, returnURL, "Failed to initiate reauthorization", "reconnect")
 	if err != nil {
 		failConsentSetup(failed, err)
 		return
@@ -415,7 +421,8 @@ func (h *MCPHandler) startMCPClientReauthorization(ctx *fasthttp.RequestCtx, rer
 // registration and returns the pending_oauth response handing back its
 // upstream authorize URL. On failure it returns the message to report:
 // initiateFailure when the flow could not be opened. completeStep names what
-// POSTing complete_url does, for next_steps.
+// POSTing complete_url does, for next_steps. returnURL is the caller's checked
+// return_url, "" for none.
 //
 // status_url carries the flow id: the client's oauth_configs row has been
 // "authorized" since its original bootstrap and that status never regresses
@@ -423,8 +430,8 @@ func (h *MCPHandler) startMCPClientReauthorization(ctx *fasthttp.RequestCtx, rer
 // would see "authorized" before the admin has even signed in. With flow_id the
 // status endpoint answers from the flow row instead, which stays "pending"
 // until the callback actually completes.
-func (h *MCPHandler) startAdminSignIn(ctx *fasthttp.RequestCtx, clientConfig *schemas.MCPClientConfig, redirectURI, initiateFailure, completeStep string) (map[string]any, string, error) {
-	flowInitiation, flowID, err := h.store.OAuthProvider.InitiateUserOAuthFlow(ctx, *clientConfig.OauthConfigID, clientConfig.ID, redirectURI, schemas.MCPAuthModeAdmin, "")
+func (h *MCPHandler) startAdminSignIn(ctx *fasthttp.RequestCtx, clientConfig *schemas.MCPClientConfig, redirectURI, returnURL, initiateFailure, completeStep string) (map[string]any, string, error) {
+	flowInitiation, flowID, err := h.store.OAuthProvider.InitiateUserOAuthFlow(ctx, *clientConfig.OauthConfigID, clientConfig.ID, redirectURI, schemas.MCPAuthModeAdmin, "", returnURL)
 	if err != nil {
 		return nil, initiateFailure, err
 	}
@@ -476,6 +483,10 @@ func (h *MCPHandler) initiateMCPClientVerification(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid mcp client id: %v", err))
 		return
 	}
+	returnURL, ok := bodyOAuthReturnURL(ctx, h.store)
+	if !ok {
+		return
+	}
 
 	clientConfig, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, id)
 	if err != nil {
@@ -498,7 +509,7 @@ func (h *MCPHandler) initiateMCPClientVerification(ctx *fasthttp.RequestCtx) {
 		// of them. When its provider no longer recognises that client,
 		// reregister gets it a new one.
 		if awaitsVerificationOnItsRegistration(clientConfig) {
-			h.initiateVerificationOnRegistration(ctx, clientConfig)
+			h.initiateVerificationOnRegistration(ctx, clientConfig, returnURL)
 			return
 		}
 		SendError(ctx, fasthttp.StatusBadRequest, "MCP client has no pending OAuth bootstrap config to initiate from")
@@ -510,7 +521,7 @@ func (h *MCPHandler) initiateMCPClientVerification(ctx *fasthttp.RequestCtx) {
 	}
 
 	oauthCfg := pendingOAuthConfigToRequest(clientConfig.PendingOAuthConfig)
-	flowInitiation, err := h.runOAuthBootstrap(ctx, oauthCfg, clientConfig.ConnectionString.GetValue(), clientConfig.RequirePublicTarget)
+	flowInitiation, err := h.runOAuthBootstrap(ctx, oauthCfg, clientConfig.ConnectionString.GetValue(), clientConfig.RequirePublicTarget, returnURL)
 	if err != nil {
 		SendError(ctx, oauthBootstrapErrorStatus(err), fmt.Sprintf("Failed to initiate OAuth flow: %v", err))
 		return
@@ -558,13 +569,13 @@ func awaitsVerificationOnItsRegistration(config *schemas.MCPClientConfig) bool {
 // registration it already has. complete-oauth finishes it like a config.json
 // bootstrap: it discovers the tools with the admin's token, keeps that token as
 // the admin credential and clears the pending record.
-func (h *MCPHandler) initiateVerificationOnRegistration(ctx *fasthttp.RequestCtx, clientConfig *schemas.MCPClientConfig) {
+func (h *MCPHandler) initiateVerificationOnRegistration(ctx *fasthttp.RequestCtx, clientConfig *schemas.MCPClientConfig, returnURL string) {
 	if h.store.OAuthProvider == nil {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, "OAuth provider not configured")
 		return
 	}
 	redirectURI := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL()) + "/api/oauth/callback"
-	response, failed, err := h.startAdminSignIn(ctx, clientConfig, redirectURI, "Failed to initiate OAuth flow", "activate")
+	response, failed, err := h.startAdminSignIn(ctx, clientConfig, redirectURI, returnURL, "Failed to initiate OAuth flow", "activate")
 	if err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("%s: %v", failed, err))
 		return
@@ -850,6 +861,7 @@ func (h *MCPHandler) verifyMCPClientHeaders(ctx *fasthttp.RequestCtx) {
 		Description:            clientConfig.Description,
 		IsCodeModeClient:       clientConfig.IsCodeModeClient,
 		ServerTypeOnSlug:       clientConfig.ServerTypeOnSlug,
+		LastUserCredential:     clientConfig.LastUserCredential,
 		ConnectionType:         string(clientConfig.ConnectionType),
 		ConnectionString:       clientConfig.ConnectionString,
 		StdioConfig:            clientConfig.StdioConfig,
@@ -1061,6 +1073,7 @@ func (h *MCPHandler) verifyMCPClientExchange(ctx *fasthttp.RequestCtx) {
 		Description:            clientConfig.Description,
 		IsCodeModeClient:       clientConfig.IsCodeModeClient,
 		ServerTypeOnSlug:       clientConfig.ServerTypeOnSlug,
+		LastUserCredential:     clientConfig.LastUserCredential,
 		ConnectionType:         string(clientConfig.ConnectionType),
 		ConnectionString:       clientConfig.ConnectionString,
 		StdioConfig:            clientConfig.StdioConfig,
@@ -1214,6 +1227,44 @@ type MCPClientResponse struct {
 	// are the names seen in its callers' discoveries: how many of those
 	// discoveries include each. Nil until a caller holds one.
 	CallersByTool map[string]int `json:"callers_by_tool,omitempty"`
+	// LastUserCredentialInUse names the caller sign-in refreshing the tool list
+	// in place of a dead admin credential (last_user_credential). Nil otherwise.
+	LastUserCredentialInUse *MCPLastUserCredentialInUse `json:"last_user_credential_in_use,omitempty"`
+}
+
+// MCPLastUserCredentialInUse is whose sign-in stands in for a client's admin credential.
+type MCPLastUserCredentialInUse struct {
+	AuthMode   string             `json:"auth_mode"` // "user" | "vk" | "session"
+	UserID     *string            `json:"user_id,omitempty"`
+	User       *userSummary       `json:"user,omitempty"`
+	VirtualKey *virtualKeySummary `json:"virtual_key,omitempty"`
+	SignedInAt *string            `json:"signed_in_at,omitempty"`
+	UsedAt     string             `json:"used_at"` // When it last refreshed the tool list
+}
+
+// lastUserCredentialInUseOf is the wire view of a recorded stand-in token row, nil for none.
+func lastUserCredentialInUseOf(t *configstoreTables.TableMCPOauthToken) *MCPLastUserCredentialInUse {
+	if t == nil || t.StoodInAt == nil {
+		return nil
+	}
+	inUse := &MCPLastUserCredentialInUse{
+		AuthMode: t.AuthMode,
+		UserID:   t.UserID,
+		UsedAt:   t.StoodInAt.UTC().Format(time.RFC3339),
+	}
+	if t.User != nil {
+		inUse.User = &userSummary{ID: t.User.ID, Name: t.User.Name}
+	}
+	if t.VirtualKey != nil {
+		inUse.VirtualKey = &virtualKeySummary{ID: t.VirtualKey.ID, Name: t.VirtualKey.Name}
+	} else if t.VirtualKeyID != nil {
+		inUse.VirtualKey = &virtualKeySummary{ID: *t.VirtualKeyID}
+	}
+	if t.SignedInAt != nil {
+		signedInAt := t.SignedInAt.UTC().Format(time.RFC3339)
+		inUse.SignedInAt = &signedInAt
+	}
+	return inUse
 }
 
 // setResourcesAndPrompts copies client's lists, empty rather than null when the server offers none.
@@ -1882,6 +1933,7 @@ func (h *MCPHandler) getMCPClientsPaginated(ctx *fasthttp.RequestCtx, params con
 	adminTokenByClientID := make(map[string]*configstoreTables.TableMCPOauthToken)
 	adminCredByClientID := make(map[string]*configstoreTables.TableMCPPerUserHeaderCredential)
 	sharedTokenByClientID := make(map[string]*configstoreTables.TableMCPOauthToken)
+	standInByClientID := map[string]*configstoreTables.TableMCPOauthToken{}
 	// A client with per_user_discovery on has no tools of its own: it lists the
 	// names seen in its callers' discoveries, with how many callers see each.
 	callersByToolByClientID := make(map[string]map[string]int)
@@ -1918,6 +1970,23 @@ func (h *MCPHandler) getMCPClientsPaginated(ctx *fasthttp.RequestCtx, params con
 				}
 			} else {
 				logger.Debug("failed to batch-get admin oauth tokens for MCP registry state projection: %v", err)
+			}
+			// last_user_credential: a dead admin credential is not shown as
+			// needs_reauth while the caller sign-in recorded as its stand-in is active.
+			lastUserCredentialDefault := h.store.ClientConfig != nil && h.store.ClientConfig.MCPLastUserCredential
+			standInCandidates := make([]string, 0)
+			for _, c := range dbClients {
+				if c.LastUserCredential.On(lastUserCredentialDefault) && schemas.MCPAuthType(c.AuthType) == schemas.MCPAuthTypePerUserOauth &&
+					oauthTokenStatus(adminTokenByClientID[c.ClientID]) == "needs_reauth" {
+					standInCandidates = append(standInCandidates, c.ClientID)
+				}
+			}
+			if len(standInCandidates) > 0 {
+				if standIns, err := h.store.ConfigStore.GetOauthStandInTokensByMCPClientIDs(ctx, standInCandidates); err == nil {
+					standInByClientID = standIns
+				} else {
+					logger.Debug("failed to find caller sign-ins standing in for dead admin credentials: %v", err)
+				}
 			}
 		}
 		if len(perUserHeaderClientIDs) > 0 {
@@ -1963,6 +2032,7 @@ func (h *MCPHandler) getMCPClientsPaginated(ctx *fasthttp.RequestCtx, params con
 			EndpointSlug:           dbClient.EndpointSlug,
 			IsCodeModeClient:       dbClient.IsCodeModeClient,
 			ServerTypeOnSlug:       dbClient.ServerTypeOnSlug,
+			LastUserCredential:     dbClient.LastUserCredential,
 			ConnectionType:         schemas.MCPConnectionType(dbClient.ConnectionType),
 			ConnectionString:       dbClient.ConnectionString,
 			StdioConfig:            dbClient.StdioConfig,
@@ -2027,6 +2097,11 @@ func (h *MCPHandler) getMCPClientsPaginated(ctx *fasthttp.RequestCtx, params con
 		// Its tools are the names seen in its callers' discoveries: only names,
 		// since descriptions and schemas can differ from one caller to another.
 		perUserDiscovery := perUserDiscoveryOn(clientConfig)
+		// Per-caller discovery keeps no admin credential to stand in for.
+		var lastUserCredentialInUse *MCPLastUserCredentialInUse
+		if !perUserDiscovery {
+			lastUserCredentialInUse = lastUserCredentialInUseOf(standInByClientID[dbClient.ClientID])
+		}
 		callersByTool := callersByToolByClientID[clientConfig.ID]
 		callerTools := make([]schemas.MCPClientTool, 0, len(callersByTool))
 		if perUserDiscovery {
@@ -2048,10 +2123,14 @@ func (h *MCPHandler) getMCPClientsPaginated(ctx *fasthttp.RequestCtx, params con
 			if perUserDiscovery {
 				sortedTools = callerTools
 			} else {
+				adminTokenStatus := oauthTokenStatus(adminToken)
+				if lastUserCredentialInUse != nil {
+					adminTokenStatus = ""
+				}
 				resolvedState = projectMCPCredentialState(
 					clientConfig.AuthType,
 					connectedClient.State,
-					oauthTokenStatus(adminToken),
+					adminTokenStatus,
 					headerCredentialStatus(adminCred),
 					oauthTokenStatus(sharedToken),
 				)
@@ -2064,6 +2143,8 @@ func (h *MCPHandler) getMCPClientsPaginated(ctx *fasthttp.RequestCtx, params con
 				VKConfigs:     vkConfigs,
 				Credential:    credential,
 				CallersByTool: callersByTool,
+
+				LastUserCredentialInUse: lastUserCredentialInUse,
 			}
 			resp.setResourcesAndPrompts(&connectedClient)
 			if aggregator, ok := h.mcpManager.(MCPClusterStateAggregator); ok {
@@ -2082,6 +2163,8 @@ func (h *MCPHandler) getMCPClientsPaginated(ctx *fasthttp.RequestCtx, params con
 				VKConfigs:     vkConfigs,
 				Credential:    credential,
 				CallersByTool: callersByTool,
+
+				LastUserCredentialInUse: lastUserCredentialInUse,
 			}
 			resp.setResourcesAndPrompts(nil)
 			clients = append(clients, resp)
@@ -2298,6 +2381,7 @@ type MCPClientRequest struct {
 	configstoreTables.TableMCPClient
 	OauthConfig      *OAuthConfigRequest `json:"oauth_config,omitempty"`
 	UserHeaders      map[string]string   `json:"user_headers,omitempty"`
+	ReturnURL        string              `json:"return_url,omitempty"`         // Page the OAuth callback redirects to: a /workspace/ path, or a URL whose origin is on mcp_oauth_return_url_allowlist
 	ToolSyncInterval *MCPSyncInterval    `json:"tool_sync_interval,omitempty"` // Request units; shadows the embedded seconds column.
 }
 
@@ -2341,7 +2425,7 @@ type MCPClientUpdateRequest struct {
 	Disabled               *bool                               `json:"disabled,omitempty"`
 	AllowByDefault         *bool                               `json:"allow_by_default,omitempty"`
 	IsCodeModeClient       *bool                               `json:"is_code_mode_client,omitempty"`
-	ServerTypeOnSlug       *string                             `json:"server_type_on_slug,omitempty"` // "inherit", "enabled" or "disabled"
+	ServerTypeOnSlug       *schemas.MCPServerTypeOnSlug        `json:"server_type_on_slug,omitempty"` // "inherit" clears the override
 	IsPingAvailable        *bool                               `json:"is_ping_available,omitempty"`
 	NeedsSessionStickiness *bool                               `json:"needs_session_stickiness,omitempty"`
 	ToolSyncInterval       *MCPSyncInterval                    `json:"tool_sync_interval,omitempty"`
@@ -2357,6 +2441,7 @@ type MCPClientUpdateRequest struct {
 	ResourcesToExpose      *schemas.WhiteList                  `json:"resources_to_expose,omitempty"`
 	PerUserHeaderKeys      *[]string                           `json:"per_user_header_keys,omitempty"`
 	PerUserDiscovery       *bool                               `json:"per_user_discovery,omitempty"`
+	LastUserCredential     *schemas.MCPLastUserCredential      `json:"last_user_credential,omitempty"` // "inherit" clears the override
 	TokenExchange          *schemas.MCPTokenExchangeConfig     `json:"token_exchange,omitempty"`
 	ClientCredentials      *schemas.MCPClientCredentialsConfig `json:"client_credentials,omitempty"`
 	AWSSigV4               *schemas.MCPAWSSigV4Config          `json:"aws_sigv4,omitempty"`
@@ -2378,15 +2463,6 @@ func (req *MCPClientUpdateRequest) resolvedAllowByDefault(existing bool) bool {
 		return existing
 	}
 	return schemas.ResolveAllowByDefault(req.AllowByDefault, req.AllowOnAllVirtualKeys)
-}
-
-// resolvedServerTypeOnSlug applies PATCH semantics to server_type_on_slug: existing when the request
-// omits it, otherwise the sent value ("inherit" clears the override).
-func (req *MCPClientUpdateRequest) resolvedServerTypeOnSlug(existing schemas.MCPServerTypeOnSlug) (schemas.MCPServerTypeOnSlug, error) {
-	if req.ServerTypeOnSlug == nil {
-		return existing, nil
-	}
-	return schemas.ParseMCPServerTypeOnSlug(*req.ServerTypeOnSlug)
 }
 
 // rejectPrivateMCPTargetIfAuthBypassed refuses to register an HTTP/SSE MCP
@@ -2648,6 +2724,10 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, requestDurationDecodeError(err))
 		return
 	}
+	returnURL, ok := checkOAuthReturnURL(ctx, h.store, req.ReturnURL)
+	if !ok {
+		return
+	}
 
 	// connection_type is validated first: both gates below key on it, and an
 	// unknown value would otherwise match neither and reach the connect path
@@ -2745,7 +2825,19 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid client name: %v", err))
 		return
 	}
+	if err := req.ServerTypeOnSlug.Validate(); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	if err := req.LastUserCredential.Validate(); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
 	if err := mcp.ValidatePerUserDiscovery(&schemas.MCPClientConfig{Name: req.Name, AuthType: schemas.MCPAuthType(req.AuthType), ConnectionType: schemas.MCPConnectionType(req.ConnectionType), PerUserDiscovery: req.PerUserDiscovery}); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	if err := mcp.ValidateLastUserCredential(&schemas.MCPClientConfig{Name: req.Name, AuthType: schemas.MCPAuthType(req.AuthType), LastUserCredential: req.LastUserCredential}); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
@@ -2917,6 +3009,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 			EndpointSlug:           req.EndpointSlug,
 			IsCodeModeClient:       req.IsCodeModeClient,
 			ServerTypeOnSlug:       req.ServerTypeOnSlug,
+			LastUserCredential:     req.LastUserCredential,
 			IsPingAvailable:        &isPingAvailable,
 			NeedsSessionStickiness: req.NeedsSessionStickiness,
 			ToolSyncInterval:       resolvedToolSyncInterval,
@@ -3077,6 +3170,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 			EndpointSlug:           req.EndpointSlug,
 			IsCodeModeClient:       req.IsCodeModeClient,
 			ServerTypeOnSlug:       req.ServerTypeOnSlug,
+			LastUserCredential:     req.LastUserCredential,
 			IsPingAvailable:        &isPingAvailable,
 			NeedsSessionStickiness: req.NeedsSessionStickiness,
 			ToolSyncInterval:       resolvedToolSyncInterval,
@@ -3208,7 +3302,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 			return
 		}
 
-		flowInitiation, err := h.runOAuthBootstrap(ctx, req.OauthConfig, req.ConnectionString.GetValue(), req.RequirePublicTarget)
+		flowInitiation, err := h.runOAuthBootstrap(ctx, req.OauthConfig, req.ConnectionString.GetValue(), req.RequirePublicTarget, returnURL)
 		if err != nil {
 			SendError(ctx, oauthBootstrapErrorStatus(err), fmt.Sprintf("Failed to initiate OAuth flow: %v", err))
 			return
@@ -3226,6 +3320,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 			EndpointSlug:           req.EndpointSlug,
 			IsCodeModeClient:       req.IsCodeModeClient,
 			ServerTypeOnSlug:       req.ServerTypeOnSlug,
+			LastUserCredential:     req.LastUserCredential,
 			IsPingAvailable:        &isPingAvailable,
 			NeedsSessionStickiness: req.NeedsSessionStickiness,
 			ToolSyncInterval:       resolvedToolSyncInterval,
@@ -3303,7 +3398,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		// rationale on the helper split. ServerURL is the MCP server URL
 		// used for RFC 8414 discovery; ClientID is optional and will be
 		// obtained via RFC 7591 dynamic registration when absent.
-		flowInitiation, err := h.runOAuthBootstrap(ctx, req.OauthConfig, req.ConnectionString.GetValue(), req.RequirePublicTarget)
+		flowInitiation, err := h.runOAuthBootstrap(ctx, req.OauthConfig, req.ConnectionString.GetValue(), req.RequirePublicTarget, returnURL)
 		if err != nil {
 			SendError(ctx, oauthBootstrapErrorStatus(err), fmt.Sprintf("Failed to initiate OAuth flow: %v", err))
 			return
@@ -3318,6 +3413,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 			EndpointSlug:           req.EndpointSlug,
 			IsCodeModeClient:       req.IsCodeModeClient,
 			ServerTypeOnSlug:       req.ServerTypeOnSlug,
+			LastUserCredential:     req.LastUserCredential,
 			IsPingAvailable:        req.IsPingAvailable,
 			NeedsSessionStickiness: req.NeedsSessionStickiness,
 			ToolSyncInterval:       resolvedToolSyncInterval,
@@ -3412,6 +3508,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		EndpointSlug:           req.EndpointSlug,
 		IsCodeModeClient:       req.IsCodeModeClient,
 		ServerTypeOnSlug:       req.ServerTypeOnSlug,
+		LastUserCredential:     req.LastUserCredential,
 		ConnectionType:         schemas.MCPConnectionType(req.ConnectionType),
 		ConnectionString:       req.ConnectionString,
 		RequirePublicTarget:    req.RequirePublicTarget,
@@ -3494,6 +3591,18 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, requestDurationDecodeError(err))
 		return
+	}
+	if req.ServerTypeOnSlug != nil {
+		if err := req.ServerTypeOnSlug.Validate(); err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if req.LastUserCredential != nil {
+		if err := req.LastUserCredential.Validate(); err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	// vk_configs is checked with the rest of the request's input, before anything is applied: the
 	// client update below is saved and made live before the assignments are written, so a refusal
@@ -3582,10 +3691,9 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	if req.IsCodeModeClient != nil {
 		isCodeMode = *req.IsCodeModeClient
 	}
-	serverTypeOnSlug, err := req.resolvedServerTypeOnSlug(existingConfig.ServerTypeOnSlug)
-	if err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
-		return
+	serverTypeOnSlug := existingConfig.ServerTypeOnSlug
+	if req.ServerTypeOnSlug != nil {
+		serverTypeOnSlug = *req.ServerTypeOnSlug
 	}
 	isPingAvailable := existingConfig.IsPingAvailable
 	if req.IsPingAvailable != nil {
@@ -3739,6 +3847,14 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		perUserDiscovery = req.PerUserDiscovery
 	}
 	if err := mcp.ValidatePerUserDiscovery(&schemas.MCPClientConfig{Name: name, AuthType: existingConfig.AuthType, ConnectionType: existingConfig.ConnectionType, PerUserDiscovery: perUserDiscovery}); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	lastUserCredential := existingConfig.LastUserCredential
+	if req.LastUserCredential != nil {
+		lastUserCredential = *req.LastUserCredential
+	}
+	if err := mcp.ValidateLastUserCredential(&schemas.MCPClientConfig{Name: name, AuthType: existingConfig.AuthType, LastUserCredential: lastUserCredential}); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
@@ -4193,6 +4309,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		Description:            description,
 		IsCodeModeClient:       isCodeMode,
 		ServerTypeOnSlug:       serverTypeOnSlug,
+		LastUserCredential:     lastUserCredential,
 		ConnectionType:         string(existingConfig.ConnectionType),
 		ConnectionString:       existingConfig.ConnectionString,
 		RequirePublicTarget:    requirePublicTarget,
@@ -4298,6 +4415,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		Description:            description,
 		IsCodeModeClient:       isCodeMode,
 		ServerTypeOnSlug:       serverTypeOnSlug,
+		LastUserCredential:     lastUserCredential,
 		ConnectionType:         existingConfig.ConnectionType,
 		ConnectionString:       existingConfig.ConnectionString,
 		RequirePublicTarget:    requirePublicTarget,
@@ -5001,6 +5119,7 @@ func (h *MCPHandler) completePerUserOAuthAdminRepair(ctx *fasthttp.RequestCtx, b
 		Description:            clientConfig.Description,
 		IsCodeModeClient:       clientConfig.IsCodeModeClient,
 		ServerTypeOnSlug:       clientConfig.ServerTypeOnSlug,
+		LastUserCredential:     clientConfig.LastUserCredential,
 		ConnectionType:         string(clientConfig.ConnectionType),
 		ConnectionString:       clientConfig.ConnectionString,
 		StdioConfig:            clientConfig.StdioConfig,
@@ -5315,6 +5434,7 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 				Description:            mcpClientConfig.Description,
 				IsCodeModeClient:       mcpClientConfig.IsCodeModeClient,
 				ServerTypeOnSlug:       mcpClientConfig.ServerTypeOnSlug,
+				LastUserCredential:     mcpClientConfig.LastUserCredential,
 				ConnectionType:         string(mcpClientConfig.ConnectionType),
 				ConnectionString:       mcpClientConfig.ConnectionString,
 				StdioConfig:            mcpClientConfig.StdioConfig,
@@ -5457,6 +5577,7 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 			Description:            mcpClientConfig.Description,
 			IsCodeModeClient:       mcpClientConfig.IsCodeModeClient,
 			ServerTypeOnSlug:       mcpClientConfig.ServerTypeOnSlug,
+			LastUserCredential:     mcpClientConfig.LastUserCredential,
 			ConnectionType:         string(mcpClientConfig.ConnectionType),
 			ConnectionString:       mcpClientConfig.ConnectionString,
 			StdioConfig:            mcpClientConfig.StdioConfig,

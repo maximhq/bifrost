@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -116,6 +117,107 @@ func TestAnthropicBillingHeaderAfterEffortOnlyItems(t *testing.T) {
 		r.ExtractAnthropicBillingHeader()
 		assert.Nil(t, r.anthropicBillingHeader)
 		require.Len(t, r.Input, 1)
+	})
+}
+
+// TestPerMessageEffortInEffect pins Anthropic's position rules for per-message effort
+// (https://platform.claude.com/docs/en/build-with-claude/effort-per-message), in the shapes
+// Pi sends: a marker before every assistant turn plus a trailing one with the active level.
+func TestPerMessageEffortInEffect(t *testing.T) {
+	user := func(text string) ResponsesMessage {
+		return ResponsesMessage{Type: Ptr(ResponsesMessageTypeMessage), Role: Ptr(ResponsesInputMessageRoleUser), Content: &ResponsesMessageContent{ContentStr: Ptr(text)}}
+	}
+	marker := func(effort string) ResponsesMessage {
+		return ResponsesMessage{
+			Type:         Ptr(ResponsesMessageTypeMessage),
+			Role:         Ptr(ResponsesInputMessageRoleSystem),
+			Content:      &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{}},
+			OutputConfig: &ResponsesMessageOutputConfig{Effort: Ptr(effort)},
+		}
+	}
+	assistant := ResponsesMessage{Type: Ptr(ResponsesMessageTypeMessage), Role: Ptr(ResponsesInputMessageRoleAssistant), Content: &ResponsesMessageContent{ContentStr: Ptr("ok")}}
+	call := ResponsesMessage{Type: Ptr(ResponsesMessageTypeFunctionCall), ResponsesToolMessage: &ResponsesToolMessage{CallID: Ptr("c1"), Name: Ptr("read")}}
+	result := ResponsesMessage{Type: Ptr(ResponsesMessageTypeFunctionCallOutput), ResponsesToolMessage: &ResponsesToolMessage{CallID: Ptr("c1")}}
+	reminder := ResponsesMessage{Type: Ptr(ResponsesMessageTypeMessage), Role: Ptr(ResponsesInputMessageRoleSystem), Content: &ResponsesMessageContent{ContentStr: Ptr("be terse")}}
+
+	for _, tc := range []struct {
+		name  string
+		input []ResponsesMessage
+		want  string
+	}{
+		{"no marker", []ResponsesMessage{user("hi")}, ""},
+		{"trailing marker after a new user turn sets this reply", []ResponsesMessage{user("hi"), marker("xhigh")}, "xhigh"},
+		{"leading marker applies from the first user turn", []ResponsesMessage{marker("low"), user("hi")}, "low"},
+		{"marker after an assistant turn waits", []ResponsesMessage{user("hi"), assistant, marker("xhigh")}, ""},
+		{"waiting marker applies at the next user turn", []ResponsesMessage{user("hi"), assistant, marker("xhigh"), user("again")}, "xhigh"},
+		{"level holds across a tool loop", []ResponsesMessage{user("hi"), marker("high"), call, result, marker("high"), call, result}, "high"},
+		{"change after a tool result waits for new input", []ResponsesMessage{user("hi"), marker("high"), call, result, marker("xhigh")}, "high"},
+		{"tool result plus new text is new input", []ResponsesMessage{user("hi"), marker("high"), call, result, user("also tests"), marker("xhigh")}, "xhigh"},
+		{"system text between user turn and marker is transparent", []ResponsesMessage{user("hi"), reminder, marker("max")}, "max"},
+		{"later marker on the same turn wins", []ResponsesMessage{user("hi"), marker("low"), marker("medium")}, "medium"},
+		{"text-bearing system message can carry the change", []ResponsesMessage{user("hi"), {Type: Ptr(ResponsesMessageTypeMessage), Role: Ptr(ResponsesInputMessageRoleDeveloper), Content: &ResponsesMessageContent{ContentStr: Ptr("r")}, OutputConfig: &ResponsesMessageOutputConfig{Effort: Ptr("low")}}}, "low"},
+		{"empty user message is not new input", []ResponsesMessage{user("hi"), assistant, marker("xhigh"), {Type: Ptr(ResponsesMessageTypeMessage), Role: Ptr(ResponsesInputMessageRoleUser), Content: &ResponsesMessageContent{ContentStr: Ptr("")}}}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, PerMessageEffortInEffect(tc.input))
+		})
+	}
+}
+
+// TestHoistPerMessageEffort covers the wire-neutral fallback every provider without per-message
+// effort uses: the marker is dropped and the reply runs at the level in effect.
+func TestHoistPerMessageEffort(t *testing.T) {
+	newReq := func(reasoning *ResponsesParametersReasoning) *BifrostResponsesRequest {
+		var input []ResponsesMessage
+		require.NoError(t, json.Unmarshal([]byte(`[
+			{"type":"message","role":"user","content":"Review this diff."},
+			{"type":"message","role":"system","content":"reminder","output_config":{"effort":"medium"}},
+			{"type":"message","role":"system","content":[],"output_config":{"effort":"xhigh"}}
+		]`), &input))
+		r := &BifrostResponsesRequest{Provider: OpenAI, Model: "m", Input: input}
+		if reasoning != nil {
+			r.Params = &ResponsesParameters{Reasoning: reasoning}
+		}
+		return r
+	}
+
+	t.Run("drops markers and sets the level in effect without touching the caller", func(t *testing.T) {
+		r := newReq(&ResponsesParametersReasoning{Effort: Ptr("low"), Summary: Ptr("auto")})
+		before, err := MarshalSorted(r)
+		require.NoError(t, err)
+
+		out := r.HoistPerMessageEffort()
+		require.Len(t, out.Input, 2)
+		assert.Nil(t, out.Input[1].OutputConfig, "text-bearing system item keeps its text, sheds the override")
+		assert.Equal(t, "reminder", *out.Input[1].Content.ContentStr)
+		assert.Equal(t, "xhigh", *out.Params.Reasoning.Effort)
+		assert.Equal(t, "auto", *out.Params.Reasoning.Summary)
+
+		after, err := MarshalSorted(r)
+		require.NoError(t, err)
+		assert.JSONEq(t, string(before), string(after), "caller's request was modified")
+	})
+
+	t.Run("creates reasoning when the request has none", func(t *testing.T) {
+		out := newReq(nil).HoistPerMessageEffort()
+		require.NotNil(t, out.Params)
+		assert.Equal(t, "xhigh", *out.Params.Reasoning.Effort)
+	})
+
+	for _, off := range []*ResponsesParametersReasoning{{Effort: Ptr("none")}, {Type: Ptr("between_tools"), Effort: Ptr("high")}} {
+		t.Run("thinking off keeps the request-level effort", func(t *testing.T) {
+			r := newReq(off)
+			out := r.HoistPerMessageEffort()
+			require.Len(t, out.Input, 2)
+			assert.Same(t, r.Params, out.Params)
+		})
+	}
+
+	t.Run("no marker returns the request itself", func(t *testing.T) {
+		r := &BifrostResponsesRequest{Input: []ResponsesMessage{{Role: Ptr(ResponsesInputMessageRoleUser), Content: &ResponsesMessageContent{ContentStr: Ptr("hi")}}}}
+		assert.Same(t, r, r.HoistPerMessageEffort())
+		var nilReq *BifrostResponsesRequest
+		assert.Nil(t, nilReq.HoistPerMessageEffort())
 	})
 }
 
@@ -355,6 +457,43 @@ func TestBifrostResponsesStreamResponseSignatureOnlyReasoningDeltaHasDelta(t *te
 	})
 }
 
+// BenchmarkHoistPerMessageEffort measures the per-request cost the converters without per-message
+// effort now pay: a scan with no allocation when no item carries OutputConfig (the common case),
+// and one input copy when a client such as Pi sends markers.
+func BenchmarkHoistPerMessageEffort(b *testing.B) {
+	conversation := func(turns int, markers bool) *BifrostResponsesRequest {
+		var input []ResponsesMessage
+		for i := range turns {
+			if markers {
+				input = append(input, ResponsesMessage{Type: Ptr(ResponsesMessageTypeMessage), Role: Ptr(ResponsesInputMessageRoleSystem), Content: &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{}}, OutputConfig: &ResponsesMessageOutputConfig{Effort: Ptr("high")}})
+			}
+			input = append(input,
+				ResponsesMessage{Type: Ptr(ResponsesMessageTypeMessage), Role: Ptr(ResponsesInputMessageRoleAssistant), Content: &ResponsesMessageContent{ContentStr: Ptr(fmt.Sprintf("reply %d", i))}},
+				ResponsesMessage{Type: Ptr(ResponsesMessageTypeMessage), Role: Ptr(ResponsesInputMessageRoleUser), Content: &ResponsesMessageContent{ContentStr: Ptr(fmt.Sprintf("turn %d", i))}},
+			)
+		}
+		return &BifrostResponsesRequest{Input: input, Params: &ResponsesParameters{Reasoning: &ResponsesParametersReasoning{Effort: Ptr("low")}}}
+	}
+	for _, tc := range []struct {
+		name    string
+		turns   int
+		markers bool
+	}{
+		{"no_marker_200_items", 100, false},
+		{"pi_markers_300_items", 100, true},
+		{"no_marker_2000_items", 1000, false},
+		{"pi_markers_3000_items", 1000, true},
+	} {
+		r := conversation(tc.turns, tc.markers)
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = r.HoistPerMessageEffort()
+			}
+		})
+	}
+}
+
 func BenchmarkBifrostResponsesStreamResponseMarshalReasoningDelta(b *testing.B) {
 	for _, bc := range []struct {
 		name string
@@ -370,6 +509,22 @@ func BenchmarkBifrostResponsesStreamResponseMarshalReasoningDelta(b *testing.B) 
 				if _, err := MarshalSorted(chunk); err != nil {
 					b.Fatal(err)
 				}
+			}
+		})
+	}
+}
+
+func TestBifrostResponsesResponseWithDefaultsPreservesDeferredServiceTier(t *testing.T) {
+	resp := &BifrostResponsesResponse{ServiceTier: Ptr(BifrostServiceTierDeferred)}
+	assert.Equal(t, Ptr(BifrostServiceTierDeferred), resp.WithDefaults().ServiceTier)
+}
+
+func BenchmarkResponsesWithDefaultsServiceTier(b *testing.B) {
+	for _, tier := range []BifrostServiceTier{BifrostServiceTierAuto, BifrostServiceTierDeferred} {
+		b.Run(string(tier), func(b *testing.B) {
+			resp := &BifrostResponsesResponse{ServiceTier: &tier}
+			for b.Loop() {
+				resp.WithDefaults()
 			}
 		})
 	}
@@ -3031,4 +3186,311 @@ func BenchmarkDeepCopyResponsesMessage(b *testing.B) {
 			}
 		})
 	}
+}
+
+// TestResponsesFlatInputAudioRoundTrip pins the flat input_audio shape gpt-6.3-astra takes
+// (audio_url, raw PCM format, bare file_id) through decode and encode, beside the nested shape.
+func TestResponsesFlatInputAudioRoundTrip(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		flat bool
+	}{
+		{"audio_url data URL", `{"type":"input_audio","audio_url":"data:audio/mpeg;base64,SUQz"}`, true},
+		{"raw pcm with sample rate", `{"type":"input_audio","audio_url":"data:audio/pcm;base64,AAAA","format":{"type":"audio/pcm","sample_rate":24000}}`, true},
+		{"uploaded file", `{"type":"input_audio","file_id":"file-abc123"}`, true},
+		{"nested object", `{"type":"input_audio","input_audio":{"format":"wav","data":"UklGRg=="}}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var block ResponsesMessageContentBlock
+			require.NoError(t, json.Unmarshal([]byte(tc.body), &block))
+			assert.Equal(t, tc.flat, block.HasFlatAudio())
+			out, err := json.Marshal(block)
+			require.NoError(t, err)
+			assert.JSONEq(t, tc.body, string(out))
+		})
+	}
+}
+
+func TestResponsesInlineAudio(t *testing.T) {
+	cases := []struct {
+		name       string
+		block      ResponsesMessageContentBlock
+		wantData   string
+		wantFormat string
+		wantOK     bool
+	}{
+		{"nested object", ResponsesMessageContentBlock{Type: ResponsesInputMessageContentBlockTypeAudio, Audio: &ResponsesInputMessageContentBlockAudio{Format: "wav", Data: "UklGRg=="}}, "UklGRg==", "wav", true},
+		{"audio_url mpeg", ResponsesMessageContentBlock{Type: ResponsesInputMessageContentBlockTypeAudio, AudioURL: Ptr("data:audio/mpeg;base64,SUQz")}, "SUQz", "mp3", true},
+		{"audio_url x-wav", ResponsesMessageContentBlock{Type: ResponsesInputMessageContentBlockTypeAudio, AudioURL: Ptr("data:audio/x-wav;base64,UklGRg==")}, "UklGRg==", "wav", true},
+		{"audio_url ogg keeps subtype", ResponsesMessageContentBlock{Type: ResponsesInputMessageContentBlockTypeAudio, AudioURL: Ptr("data:audio/ogg;base64,T2dn")}, "T2dn", "ogg", true},
+		{"file_id only", ResponsesMessageContentBlock{Type: ResponsesInputMessageContentBlockTypeAudio, FileID: Ptr("file-abc123")}, "", "", false},
+		{"https audio_url", ResponsesMessageContentBlock{Type: ResponsesInputMessageContentBlockTypeAudio, AudioURL: Ptr("https://example.com/a.wav")}, "", "", false},
+		{"non-audio data URL", ResponsesMessageContentBlock{Type: ResponsesInputMessageContentBlockTypeAudio, AudioURL: Ptr("data:image/png;base64,AAAA")}, "", "", false},
+		{"raw pcm with format", ResponsesMessageContentBlock{Type: ResponsesInputMessageContentBlockTypeAudio, AudioURL: Ptr("data:audio/pcm;base64,AAAA"), AudioFormat: &ResponsesInputAudioFormat{Type: "audio/pcm", SampleRate: Ptr(24000)}}, "", "", false},
+		{"raw pcm data URL without format", ResponsesMessageContentBlock{Type: ResponsesInputMessageContentBlockTypeAudio, AudioURL: Ptr("data:audio/pcm;base64,AAAA")}, "", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data, format, ok := tc.block.InlineAudio()
+			assert.Equal(t, tc.wantOK, ok)
+			assert.Equal(t, tc.wantData, data)
+			assert.Equal(t, tc.wantFormat, format)
+		})
+	}
+}
+
+func TestDeepCopyResponsesMessageCopiesFlatAudio(t *testing.T) {
+	original := ResponsesMessage{
+		Type: Ptr(ResponsesMessageTypeMessage),
+		Role: Ptr(ResponsesInputMessageRoleUser),
+		Content: &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{{
+			Type:        ResponsesInputMessageContentBlockTypeAudio,
+			AudioURL:    Ptr("data:audio/pcm;base64,AAAA"),
+			AudioFormat: &ResponsesInputAudioFormat{Type: "audio/pcm", SampleRate: Ptr(24000)},
+		}}},
+	}
+	copied := DeepCopyResponsesMessage(original)
+	got := copied.Content.ContentBlocks[0]
+	src := original.Content.ContentBlocks[0]
+	require.NotNil(t, got.AudioURL)
+	require.NotNil(t, got.AudioFormat)
+	require.NotNil(t, got.AudioFormat.SampleRate)
+	assert.Equal(t, *src.AudioURL, *got.AudioURL)
+	assert.Equal(t, 24000, *got.AudioFormat.SampleRate)
+	assert.NotSame(t, src.AudioURL, got.AudioURL)
+	assert.NotSame(t, src.AudioFormat, got.AudioFormat)
+	assert.NotSame(t, src.AudioFormat.SampleRate, got.AudioFormat.SampleRate)
+}
+
+// TestResponsesVideoReadWireShapes pins OpenAI's video_read surface through decode and encode:
+// the tool keeps its execution mode, input_video_reference keeps file_id/video_id/execution, and
+// the three video_read items round-trip byte for byte with call_id and execution surfaced.
+func TestResponsesVideoReadWireShapes(t *testing.T) {
+	t.Run("tool", func(t *testing.T) {
+		for _, body := range []string{`{"type":"video_read","execution":"server"}`, `{"type":"video_read","execution":"client"}`} {
+			var tool ResponsesTool
+			require.NoError(t, json.Unmarshal([]byte(body), &tool))
+			require.Equal(t, ResponsesToolTypeVideoRead, tool.Type)
+			require.NotNil(t, tool.ResponsesToolVideoRead)
+			out, err := json.Marshal(tool)
+			require.NoError(t, err)
+			assert.JSONEq(t, body, string(out))
+		}
+	})
+	t.Run("input_video_reference", func(t *testing.T) {
+		for _, body := range []string{
+			`{"type":"input_video_reference","execution":"server","file_id":"file-abc"}`,
+			`{"type":"input_video_reference","execution":"client","video_id":"vid_1"}`,
+		} {
+			var block ResponsesMessageContentBlock
+			require.NoError(t, json.Unmarshal([]byte(body), &block))
+			assert.Equal(t, ResponsesInputMessageContentBlockTypeVideoReference, block.Type)
+			out, err := json.Marshal(block)
+			require.NoError(t, err)
+			assert.JSONEq(t, body, string(out))
+		}
+	})
+	t.Run("items", func(t *testing.T) {
+		for _, body := range []string{
+			`{"type":"video_read_call","id":"vr_1","call_id":"call_1","execution":"client","status":"completed","video_id":"vid_1","start_seconds":0,"end_seconds":4.5,"modalities":["frames","audio"],"frames":{"fps":2,"size":512,"crop":{"x":0,"y":0,"width":1,"height":1}},"compression":"jpeg"}`,
+			`{"type":"video_read_call_output","call_id":"call_1","execution":"client","status":"completed","output":{"frames":[{"timestamp_seconds":0,"image_url":"data:image/jpeg;base64,AAAA"}],"audio":{"start_seconds":0,"audio_url":"data:audio/wav;base64,UklGRg=="}}}`,
+			`{"type":"video_metadata_call","id":"vm_1","call_id":"call_1","execution":"server","status":"completed","file_id":"file-abc"}`,
+			`{"type":"video_metadata_call","id":"vm_2","call_id":"call_1","execution":"client","status":"completed","video_id":"vid_1"}`,
+			`{"type":"video_metadata_call_output","call_id":"call_1","execution":"client","output":{"duration_seconds":12.5,"width":1920,"height":1080,"source_fps":30,"has_audio":true}}`,
+		} {
+			var msg ResponsesMessage
+			require.NoError(t, json.Unmarshal([]byte(body), &msg))
+			require.True(t, msg.IsVerbatimItem())
+			require.NotNil(t, msg.ResponsesToolMessage)
+			assert.Equal(t, "call_1", *msg.CallID)
+			assert.Equal(t, gjson.Get(body, "execution").String(), *msg.Execution)
+			out, err := json.Marshal(msg)
+			require.NoError(t, err)
+			assert.Equal(t, body, string(out))
+		}
+	})
+}
+
+func TestResponsesMessageWithoutVideoReadMedia(t *testing.T) {
+	const body = `{"type":"video_read_call_output","call_id":"call_1","execution":"client","status":"completed","output":{"frames":[{"timestamp_seconds":0,"image_url":"data:image/jpeg;base64,AAAA"},{"timestamp_seconds":0.5,"image_url":"data:image/jpeg;base64,BBBBBB"}],"audio":{"start_seconds":0,"audio_url":"data:audio/wav;base64,UklGRg=="}}}`
+	var msg ResponsesMessage
+	require.NoError(t, json.Unmarshal([]byte(body), &msg))
+
+	stripped, changed := msg.WithoutVideoReadMedia()
+	require.True(t, changed)
+	out, err := json.Marshal(stripped)
+	require.NoError(t, err)
+	assert.Equal(t, "<image omitted: 27 bytes>", gjson.GetBytes(out, "output.frames.0.image_url").String())
+	assert.Equal(t, "<image omitted: 29 bytes>", gjson.GetBytes(out, "output.frames.1.image_url").String())
+	assert.Equal(t, 0.5, gjson.GetBytes(out, "output.frames.1.timestamp_seconds").Float())
+	assert.Equal(t, "<audio omitted: 30 bytes>", gjson.GetBytes(out, "output.audio.audio_url").String())
+	assert.Equal(t, "call_1", gjson.GetBytes(out, "call_id").String())
+
+	original, err := json.Marshal(msg)
+	require.NoError(t, err)
+	assert.Equal(t, body, string(original), "the receiver must not be modified")
+
+	var call ResponsesMessage
+	require.NoError(t, json.Unmarshal([]byte(`{"type":"video_read_call","call_id":"call_1","video_id":"vid_1"}`), &call))
+	_, changed = call.WithoutVideoReadMedia()
+	assert.False(t, changed)
+}
+
+// videoReadOutputItem returns a client-run video_read_call_output with frames frames of urlBytes
+// bytes each, and an audio clip.
+func videoReadOutputItem(frames, urlBytes int) string {
+	payload := strings.Repeat("A", urlBytes-len("data:image/jpeg;base64,"))
+	var b strings.Builder
+	b.WriteString(`{"type":"video_read_call_output","call_id":"call_1","execution":"client","status":"completed","output":{"frames":[`)
+	for i := 0; i < frames; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `{"timestamp_seconds":%d.25,"image_url":"data:image/jpeg;base64,%s"}`, i, payload)
+	}
+	b.WriteString(`],"audio":{"start_seconds":0,"audio_url":"data:audio/wav;base64,UklGRg=="}}}`)
+	return b.String()
+}
+
+// TestWithoutVideoReadMediaKeepsEveryOtherByte pins that only the media URLs change: every other
+// byte of the item, numbers and key order included, is the original's.
+func TestWithoutVideoReadMediaKeepsEveryOtherByte(t *testing.T) {
+	body := `{"type":"video_read_call_output","call_id":"call_1","output":{"frames":[{"timestamp_seconds":1.50,"image_url":"data:image/jpeg;base64,AAAA"},{"image_url":"","timestamp_seconds":2e0},{"timestamp_seconds":3,"image_url":"data:image/jpeg;base64,BB\"B"}],"audio":{"audio_url":"data:audio/wav;base64,UklGRg==","start_seconds":0}},"status":"completed"}`
+	var msg ResponsesMessage
+	require.NoError(t, json.Unmarshal([]byte(body), &msg))
+	stripped, changed := msg.WithoutVideoReadMedia()
+	require.True(t, changed)
+	out, err := stripped.MarshalJSON() // json.Marshal would HTML-escape the placeholders' < and >
+	require.NoError(t, err)
+	want := strings.NewReplacer(
+		`"data:image/jpeg;base64,AAAA"`, `"<image omitted: 27 bytes>"`,
+		`"data:image/jpeg;base64,BB\"B"`, `"<image omitted: 27 bytes>"`,
+		`"data:audio/wav;base64,UklGRg=="`, `"<audio omitted: 30 bytes>"`,
+	).Replace(body)
+	assert.Equal(t, want, string(out))
+}
+
+// TestWithoutVideoReadMediaRedactsRepeatedKeys pins that a repeated key cannot carry a data URL
+// into the logged copy: every image_url of every frame, every frames array, audio object and
+// output object is redacted, not only the first a lookup returns.
+func TestWithoutVideoReadMediaRedactsRepeatedKeys(t *testing.T) {
+	body := `{"type":"video_read_call_output","call_id":"call_1","output":{"frames":[{"image_url":"data:image/jpeg;base64,FIRST","image_url":"data:image/jpeg;base64,SECOND"}],"frames":[{"image_url":"data:image/jpeg;base64,THIRD"}],"audio":{"audio_url":"data:audio/wav;base64,AUD1","audio_url":"data:audio/wav;base64,AUD2"},"audio":{"audio_url":"data:audio/wav;base64,AUD3"}},"output":{"frames":[{"image_url":"data:image/jpeg;base64,FOURTH"}]}}`
+	var msg ResponsesMessage
+	require.NoError(t, json.Unmarshal([]byte(body), &msg))
+	stripped, changed := msg.WithoutVideoReadMedia()
+	require.True(t, changed)
+	out, err := stripped.MarshalJSON()
+	require.NoError(t, err)
+	for _, leaked := range []string{"FIRST", "SECOND", "THIRD", "FOURTH", "AUD1", "AUD2", "AUD3"} {
+		assert.NotContains(t, string(out), leaked, "a repeated key kept its media")
+	}
+	assert.Equal(t, 4, strings.Count(string(out), "<image omitted:"))
+	assert.Equal(t, 3, strings.Count(string(out), "<audio omitted:"))
+}
+
+// TestWithoutVideoReadMediaCopiesTheItemOnce pins that redaction builds the stripped item in one
+// pass: the bytes it allocates stay a small multiple of the item, however many frames it has, so a
+// long video does not cost frames times the item size before the provider call.
+func TestWithoutVideoReadMediaCopiesTheItemOnce(t *testing.T) {
+	body := videoReadOutputItem(200, 10_000)
+	var msg ResponsesMessage
+	require.NoError(t, json.Unmarshal([]byte(body), &msg))
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	_, changed := msg.WithoutVideoReadMedia()
+	runtime.ReadMemStats(&after)
+	require.True(t, changed)
+	allocated := after.TotalAlloc - before.TotalAlloc
+	assert.Less(t, allocated, uint64(3*len(body)), "redacting a %d-byte item with 200 frames allocated %d bytes", len(body), allocated)
+}
+
+func BenchmarkWithoutVideoReadMedia(b *testing.B) {
+	var msg ResponsesMessage
+	require.NoError(b, json.Unmarshal([]byte(videoReadOutputItem(100, 10_000)), &msg))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		msg.WithoutVideoReadMedia()
+	}
+}
+
+func TestDeepCopyResponsesMessageCopiesVideoReference(t *testing.T) {
+	original := ResponsesMessage{
+		Role: Ptr(ResponsesInputMessageRoleUser),
+		Content: &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{{
+			Type: ResponsesInputMessageContentBlockTypeVideoReference, VideoID: Ptr("vid_1"), Execution: Ptr("client"),
+		}}},
+	}
+	got := DeepCopyResponsesMessage(original).Content.ContentBlocks[0]
+	src := original.Content.ContentBlocks[0]
+	require.NotNil(t, got.VideoID)
+	require.NotNil(t, got.Execution)
+	assert.Equal(t, "vid_1", *got.VideoID)
+	assert.Equal(t, "client", *got.Execution)
+	assert.NotSame(t, src.VideoID, got.VideoID)
+	assert.NotSame(t, src.Execution, got.Execution)
+}
+
+// TestResponsesPersistentReasoningWireShapes pins reasoning.experimental.persistent through decode
+// and encode, the clock tool, and the items a persistent run emits round-tripping byte for byte.
+func TestResponsesPersistentReasoningWireShapes(t *testing.T) {
+	var params ResponsesParameters
+	require.NoError(t, json.Unmarshal([]byte(`{"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},"tools":[{"type":"clock"}]}`), &params))
+	require.NotNil(t, params.Reasoning)
+	require.NotNil(t, params.Reasoning.Experimental)
+	require.NotNil(t, params.Reasoning.Experimental.Persistent)
+	assert.Equal(t, "24h", *params.Reasoning.Experimental.Persistent.Deadline)
+	require.Len(t, params.Tools, 1)
+	assert.Equal(t, ResponsesToolTypeClock, params.Tools[0].Type)
+	tool, err := json.Marshal(params.Tools[0])
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"type":"clock"}`, string(tool))
+
+	for _, body := range []string{
+		`{"type":"reasoning_deadline","id":"rd_1","deadline":"2026-12-16T12:00:00Z","reason":"activated"}`,
+		`{"type":"current_time_reminder","id":"ctr_1","current_time":"2026-12-15T13:00:00Z"}`,
+		`{"type":"clock_call","id":"cc_1","call_id":"call_9"}`,
+		`{"type":"clock_call_output","id":"cco_1","call_id":"call_9","output":"2026-12-15T13:00:01Z"}`,
+	} {
+		var msg ResponsesMessage
+		require.NoError(t, json.Unmarshal([]byte(body), &msg))
+		require.True(t, msg.IsVerbatimItem(), body)
+		out, err := json.Marshal(msg)
+		require.NoError(t, err)
+		assert.Equal(t, body, string(out))
+	}
+}
+
+// WithDefaults shapes Responses for the OpenAI-compatible integration routes (/openai and the
+// routes built on it), which do not carry Anthropic's stop_sequence and stop_details. Native
+// /v1/responses serializes the response as-is and keeps both.
+func TestWithDefaultsOmitsStopSequenceAndStopDetails(t *testing.T) {
+	resp := &BifrostResponsesResponse{
+		StopReason:   new("stop"),
+		StopSequence: new("5"),
+		StopDetails:  &ResponsesStopDetails{Type: "refusal", Category: new("cyber"), Explanation: new("declined")},
+	}
+
+	native, err := Marshal(resp)
+	require.NoError(t, err)
+	assert.Equal(t, "5", gjson.GetBytes(native, "stop_sequence").String(), string(native))
+	assert.Equal(t, "cyber", gjson.GetBytes(native, "stop_details.category").String(), string(native))
+
+	encoded, err := Marshal(resp.WithDefaults())
+	require.NoError(t, err)
+	assert.Equal(t, "stop", gjson.GetBytes(encoded, "stop_reason").String(), string(encoded))
+	assert.False(t, gjson.GetBytes(encoded, "stop_sequence").Exists(), string(encoded))
+	assert.False(t, gjson.GetBytes(encoded, "stop_details").Exists(), string(encoded))
+
+	stream, err := Marshal((&BifrostResponsesStreamResponse{
+		Type:     ResponsesStreamResponseTypeCompleted,
+		Response: resp,
+	}).WithDefaults())
+	require.NoError(t, err)
+	assert.False(t, gjson.GetBytes(stream, "response.stop_sequence").Exists(), string(stream))
+	assert.False(t, gjson.GetBytes(stream, "response.stop_details").Exists(), string(stream))
 }

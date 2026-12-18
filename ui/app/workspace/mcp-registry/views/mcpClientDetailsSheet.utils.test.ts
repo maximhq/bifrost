@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
-import type { MCPClient, MCPClientConfig } from "@/lib/types/mcp";
+import type { MCPClient, MCPClientConfig, MCPLastUserCredentialInUse } from "@/lib/types/mcp";
 import type { MCPSessionRow } from "@/lib/types/mcpSessions";
 import {
 	accessExplanation,
@@ -47,7 +47,13 @@ const client = (overrides: Partial<MCPClient> = {}, configOverrides: Partial<MCP
 	...overrides,
 });
 
-const globals = { toolSyncIntervalMinutes: 10, maxProtocolVersion: "auto", toolExecutionTimeoutSeconds: 30, maxInstructionsLength: 4096 };
+const globals = {
+	toolSyncIntervalMinutes: 10,
+	maxProtocolVersion: "auto",
+	toolExecutionTimeoutSeconds: 30,
+	maxInstructionsLength: 4096,
+	lastUserCredential: false,
+};
 
 // grantLabels words a build's grants the way a registering build would, in English.
 const grantLabels = {
@@ -84,6 +90,7 @@ describe("mcpGlobalSettings", () => {
 				mcp_max_protocol_version: "",
 				mcp_tool_execution_timeout: 45,
 				mcp_max_instructions_per_client: 0,
+				mcp_last_user_credential: false,
 			}),
 		).toEqual({ ...globals, toolExecutionTimeoutSeconds: 45 });
 		expect(
@@ -92,12 +99,14 @@ describe("mcpGlobalSettings", () => {
 				mcp_max_protocol_version: "2025-06-18",
 				mcp_tool_execution_timeout: 30,
 				mcp_max_instructions_per_client: 2048,
+				mcp_last_user_credential: true,
 			}),
 		).toEqual({
 			toolSyncIntervalMinutes: 5,
 			maxProtocolVersion: "2025-06-18",
 			toolExecutionTimeoutSeconds: 30,
 			maxInstructionsLength: 2048,
+			lastUserCredential: true,
 		});
 	});
 });
@@ -164,6 +173,87 @@ describe("settingsRows", () => {
 		const off = settingsRows(config({ auth_type: "token_exchange" }), globals);
 		expect(row(off, "per_user_discovery")).toMatchObject({ value: "Off", hint: "Every caller sees what the admin credential discovers." });
 		expect(row(off, "tool_sync_interval")).toMatchObject({ value: "10 min", note: "global default" });
+	});
+
+	it("lists the last signed-in user's credential setting only where it applies", () => {
+		const on = settingsRows(config({ auth_type: "per_user_oauth", last_user_credential: "enabled" }), globals);
+		expect(row(on, "last_user_credential")).toEqual({
+			key: "last_user_credential",
+			label: "Use last signed-in user's credential",
+			value: "On",
+		});
+		expect(keysOf(settingsRows(config({ auth_type: "oauth", last_user_credential: "enabled" }), globals))).not.toContain(
+			"last_user_credential",
+		);
+		expect(keysOf(settingsRows(config({ auth_type: "headers" }), globals))).not.toContain("last_user_credential");
+		expect(
+			keysOf(settingsRows(config({ auth_type: "per_user_oauth", per_user_discovery: true, last_user_credential: "enabled" }), globals)),
+		).not.toContain("last_user_credential");
+	});
+
+	it("shows the effective last signed-in user's credential value, marking an inherited one", () => {
+		const globalOn = { ...globals, lastUserCredential: true };
+		const value = (lastUserCredential: MCPClientConfig["last_user_credential"], g = globals) =>
+			row(settingsRows(config({ auth_type: "per_user_oauth", last_user_credential: lastUserCredential }), g), "last_user_credential");
+		// Inherit, stored or missing, follows the global setting.
+		expect(value("inherit")).toMatchObject({ value: "Off", note: "global default" });
+		expect(value(undefined)).toMatchObject({ value: "Off", note: "global default" });
+		expect(value("inherit", globalOn)).toMatchObject({ value: "On", note: "global default" });
+		expect(value(undefined, globalOn)).toMatchObject({ value: "On", note: "global default" });
+		// An explicit value overrides the global one, with no note.
+		expect(value("disabled", globalOn)).toEqual({
+			key: "last_user_credential",
+			label: "Use last signed-in user's credential",
+			value: "Off",
+		});
+		expect(value("enabled")).not.toHaveProperty("note");
+		expect(value("enabled")).toMatchObject({ value: "On" });
+	});
+
+	it("says whose sign-in is refreshing the tool list while one stands in", () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-01-01T12:00:00Z"));
+		try {
+			const perUser = config({ auth_type: "per_user_oauth", last_user_credential: "enabled" });
+			const inUse = (overrides: Partial<MCPLastUserCredentialInUse>): MCPLastUserCredentialInUse => ({
+				auth_mode: "user",
+				used_at: "2026-01-01T11:55:00Z",
+				...overrides,
+			});
+			expect(keysOf(settingsRows(perUser, globals))).not.toContain("last_user_credential_in_use");
+
+			const user = settingsRows(
+				perUser,
+				globals,
+				inUse({ user_id: "u1", user: { id: "u1", name: "Ada" }, signed_in_at: "2026-01-01T09:00:00Z" }),
+			);
+			expect(row(user, "last_user_credential_in_use")).toEqual({
+				key: "last_user_credential_in_use",
+				label: "Tool list refreshed with",
+				value: "Ada's sign-in",
+				hint: "Signed in 3h ago, last used to refresh the tool list 5m ago.",
+			});
+			// It follows the setting's own row.
+			expect(keysOf(user).indexOf("last_user_credential_in_use")).toBe(keysOf(user).indexOf("last_user_credential") + 1);
+			// No resolved user falls back to the raw ID.
+			expect(row(settingsRows(perUser, globals, inUse({ user_id: "u1" })), "last_user_credential_in_use")).toMatchObject({
+				value: "u1's sign-in",
+				hint: "Last used to refresh the tool list 5m ago.",
+			});
+
+			const vk = settingsRows(perUser, globals, inUse({ auth_mode: "vk", virtual_key: { id: "vk1", name: "ci-key" } }));
+			expect(row(vk, "last_user_credential_in_use")).toMatchObject({ value: "Sign-in of virtual key ci-key" });
+
+			const session = settingsRows(perUser, globals, inUse({ auth_mode: "session" }));
+			expect(row(session, "last_user_credential_in_use")).toMatchObject({ value: "A session sign-in" });
+
+			// Not shown where the setting itself is not.
+			expect(
+				keysOf(settingsRows(config({ auth_type: "per_user_oauth", per_user_discovery: true }), globals, inUse({ user_id: "u1" }))),
+			).not.toContain("last_user_credential_in_use");
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });
 

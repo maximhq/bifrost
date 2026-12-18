@@ -1,5 +1,5 @@
 import { DefaultNetworkConfig, DefaultPerformanceConfig } from "@/lib/constants/config";
-import { ModelProvider, UpdateProviderRequest } from "@/lib/types/config";
+import { ClientDisconnectMode, ClientDisconnectPolicy, ModelProvider, UpdateProviderRequest } from "@/lib/types/config";
 
 export const buildProviderUpdatePayload = (provider: ModelProvider, updates: Partial<UpdateProviderRequest>) => {
 	const { name } = provider;
@@ -22,5 +22,13 @@ export const buildProviderUpdatePayload = (provider: ModelProvider, updates: Par
 		injected_tools: "injected_tools" in updates ? updates.injected_tools : provider.injected_tools,
 		// null resets passthrough to the provider default, so presence decides here too.
 		passthrough: "passthrough" in updates ? updates.passthrough : provider.passthrough,
+		// null resets to cancel, so presence decides.
+		on_client_disconnect: "on_client_disconnect" in updates ? updates.on_client_disconnect : provider.on_client_disconnect,
 	};
 };
+
+// toClientDisconnectPolicy returns null when both modes cancel, which is the server default.
+export function toClientDisconnectPolicy(unary: ClientDisconnectMode, stream: ClientDisconnectMode): ClientDisconnectPolicy | null {
+	if (unary === "cancel" && stream === "cancel") return null;
+	return { unary, stream };
+}

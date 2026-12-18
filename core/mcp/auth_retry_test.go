@@ -474,6 +474,10 @@ func (s *authRetryCredStore) AdminConnectionHeaders(_ context.Context, _ *schema
 	return http.Header{}, nil
 }
 
+func (s *authRetryCredStore) TryAdminConnectionHeaders(ctx context.Context, config *schemas.MCPClientConfig, try func(http.Header) (bool, error)) error {
+	return tryAdminOnce(ctx, config, s.AdminConnectionHeaders, try)
+}
+
 // newAuthRetryClientState builds a minimal MCPClientState, its discovery
 // (client state carries no discovery data; the mock's stateDiscovery field
 // stands in for the discovery store), and the prefixed tool name for the tests below.

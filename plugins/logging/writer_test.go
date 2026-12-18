@@ -19,6 +19,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/postgresconn"
+	"github.com/maximhq/bifrost/framework/usageticket"
 )
 
 // failingBatchStore wraps a real store and fails BatchCreateIfNotExists with a
@@ -2452,6 +2453,100 @@ func TestDeferredGuardrailRowWrittenDuringShutdown(t *testing.T) {
 	})
 }
 
+// TestRowHeldAfterShutdownReleaseIsWritten verifies that a row held after
+// Cleanup's release pass, by a producer that passed the closed check before
+// Cleanup set it, is written as built and releases its usage claim instead of
+// staying held with its claim parked.
+func TestRowHeldAfterShutdownReleaseIsWritten(t *testing.T) {
+	book := usageticket.NewBook()
+	book.Enable()
+	defer book.Disable()
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ticket := book.Enter(nil, []string{"b1"}, nil)
+	usageticket.Attach(ctx, ticket)
+	ticket.Charged()
+	claim := usageticket.ClaimOf(ctx)
+	claim.Park()
+	claim.Done()
+
+	plugin := &LoggerPlugin{logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
+	plugin.closed.Store(true)
+	plugin.releaseHeldGuardrailRows()
+	plugin.holdForDeferredGuardrail(schemas.NewDeferredGuardrailResult(), &logstore.Log{ID: "late-held", UsageClaim: claim}, nil)
+	if _, held := plugin.heldGuardrailRows.Load("late-held"); held {
+		t.Fatal("expected the row held after the release pass not to stay held")
+	}
+	if len(plugin.writeQueue) != 1 {
+		t.Fatalf("expected the row held after the release pass to be written, got %d writes", len(plugin.writeQueue))
+	}
+	if got := book.Outstanding(); got != 0 {
+		t.Fatalf("expected the row's usage claim released, %d tickets still held", got)
+	}
+}
+
+// TestFailedEnqueueReleasesTheClaimOnce verifies that a row the write queue
+// refuses ends its own hold on the usage claim exactly once: another row of the
+// same request still parked keeps the claim held.
+func TestFailedEnqueueReleasesTheClaimOnce(t *testing.T) {
+	book := usageticket.NewBook()
+	book.Enable()
+	defer book.Disable()
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ticket := book.Enter(nil, []string{"b1"}, nil)
+	usageticket.Attach(ctx, ticket)
+	ticket.Charged()
+	claim := usageticket.ClaimOf(ctx)
+	claim.Park() // another row of the request, still parked
+	claim.Park()
+	claim.Done()
+
+	plugin := &LoggerPlugin{logger: testLogger{}, writeQueue: make(chan *writeQueueEntry)}
+	plugin.enqueueLogEntry(&logstore.Log{ID: "refused", UsageClaim: claim}, nil)
+	if got := book.Outstanding(); got != 1 {
+		t.Fatalf("expected the parked row to keep the claim held, %d tickets held", got)
+	}
+	claim.Unpark()
+	if got := book.Outstanding(); got != 0 {
+		t.Fatalf("expected the claim released once the parked row ends its hold, %d tickets held", got)
+	}
+}
+
+// TestRefusedRowIsCountedBeforeItsClaimIsReleased pins what keeps a refused row's drop counted before its claim
+// is released, so a usage sync whose drain completes on that release already sees the drop in its flush count:
+// sendLogToQueue leaves a refused row's claim on the row, and only the caller releases it, after its countDrop.
+func TestRefusedRowIsCountedBeforeItsClaimIsReleased(t *testing.T) {
+	book := usageticket.NewBook()
+	book.Enable()
+	defer book.Disable()
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ticket := book.Enter(nil, []string{"b1"}, nil)
+	usageticket.Attach(ctx, ticket)
+	ticket.Charged()
+	claim := usageticket.ClaimOf(ctx)
+	claim.Park()
+	claim.Done()
+
+	plugin := &LoggerPlugin{logger: testLogger{}, writeQueue: make(chan *writeQueueEntry)}
+	row := &logstore.Log{ID: "refused", UsageClaim: claim}
+	if plugin.sendLogToQueue(&writeQueueEntry{log: row}) {
+		t.Fatal("an unbuffered queue with no reader must refuse the row")
+	}
+	if row.UsageClaim != claim || book.Outstanding() != 1 {
+		t.Fatalf("a refused row must keep its claim for the caller to release, claim kept = %v, %d tickets held", row.UsageClaim == claim, book.Outstanding())
+	}
+	if got := plugin.droppedRequests.Load(); got != 0 {
+		t.Fatalf("sendLogToQueue must leave counting to its caller, %d drops counted", got)
+	}
+
+	plugin.enqueueLogEntry(row, nil)
+	if got := plugin.droppedRequests.Load(); got != 1 {
+		t.Fatalf("drops = %d, want 1", got)
+	}
+	if row.UsageClaim != nil || book.Outstanding() != 0 {
+		t.Fatalf("the caller releases the refused row's claim, %d tickets held", book.Outstanding())
+	}
+}
+
 // TestDeferredGuardrailHiddenRowGetsNoRedactionData verifies the result follows
 // the row's content policy: a row whose content is hidden carries no mappings.
 func TestDeferredGuardrailHiddenRowGetsNoRedactionData(t *testing.T) {
@@ -2939,5 +3034,262 @@ func BenchmarkSerializeAtInsert(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// TestStalePendingInjectSweepMarksContainersDrained checks that the sweep releases the usage claims of the
+// parked rows in the LLM and relay containers it evicts, and marks the containers drained, so a producer that
+// loaded one just before the sweep writes its row directly instead of parking it where nothing reads it again.
+func TestStalePendingInjectSweepMarksContainersDrained(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	defer plugin.Cleanup()
+
+	book := usageticket.NewBook()
+	book.Enable()
+	defer book.Disable()
+	// parkedClaim is a request that charged, whose logging hook returned with its row still parked.
+	parkedClaim := func() *usageticket.Claim {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ticket := book.Enter(nil, []string{"b1"}, nil)
+		usageticket.Attach(ctx, ticket)
+		ticket.Charged()
+		claim := usageticket.ClaimOf(ctx)
+		claim.Park()
+		claim.Done()
+		return claim
+	}
+
+	stale := time.Now().Add(-pendingLogTTL - time.Minute)
+	llm := &pendingInjectEntries{createdAt: stale, entries: []*logstore.Log{{ID: "row-llm", UsageClaim: parkedClaim()}}}
+	relay := &pendingRelayInjectEntries{createdAt: stale, entries: []relayInjectEntry{{entry: &logstore.RelayLog{ID: "row-relay"}, claim: parkedClaim()}}}
+	plugin.pendingLogsToInject.Store("trace-llm", llm)
+	plugin.pendingRelayLogsToInject.Store("trace-relay", relay)
+	if got := book.Outstanding(); got != 2 {
+		t.Fatalf("expected both parked rows to hold their tickets before the sweep, got %d", got)
+	}
+	plugin.cleanupStalePendingLogs()
+	if got := book.Outstanding(); got != 0 {
+		t.Fatalf("expected the sweep to release both parked claims, %d tickets still held", got)
+	}
+
+	if _, ok := plugin.pendingLogsToInject.Load("trace-llm"); ok {
+		t.Fatal("expected the stale LLM container evicted")
+	}
+	if _, ok := plugin.pendingRelayLogsToInject.Load("trace-relay"); ok {
+		t.Fatal("expected the stale relay container evicted")
+	}
+	llm.mu.Lock()
+	llmDrained := llm.drained
+	llm.mu.Unlock()
+	relay.mu.Lock()
+	relayDrained := relay.drained
+	relay.mu.Unlock()
+	if !llmDrained || !relayDrained {
+		t.Fatalf("expected both evicted containers marked drained, got llm=%v relay=%v", llmDrained, relayDrained)
+	}
+}
+
+// TestCleanupReleasesParkedRowClaims checks that Cleanup releases the usage claims of rows still parked for
+// Inject in the LLM and relay containers, however fresh, since nothing drains those containers after shutdown
+// and a held claim would stall a usage sync's drain until its timeout.
+func TestCleanupReleasesParkedRowClaims(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	t.Cleanup(func() { _ = plugin.Cleanup() })
+
+	book := usageticket.NewBook()
+	book.Enable()
+	defer book.Disable()
+	// parkedClaim is a request that charged, whose logging hook returned with its row still parked.
+	parkedClaim := func() *usageticket.Claim {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ticket := book.Enter(nil, []string{"b1"}, nil)
+		usageticket.Attach(ctx, ticket)
+		ticket.Charged()
+		claim := usageticket.ClaimOf(ctx)
+		claim.Park()
+		claim.Done()
+		return claim
+	}
+
+	plugin.pendingLogsToInject.Store("trace-llm", &pendingInjectEntries{createdAt: time.Now(), entries: []*logstore.Log{{ID: "row-llm", UsageClaim: parkedClaim()}}})
+	plugin.pendingRelayLogsToInject.Store("trace-relay", &pendingRelayInjectEntries{createdAt: time.Now(), entries: []relayInjectEntry{{entry: &logstore.RelayLog{ID: "row-relay"}, claim: parkedClaim()}}})
+	if got := book.Outstanding(); got != 2 {
+		t.Fatalf("expected both parked rows to hold their tickets before Cleanup, got %d", got)
+	}
+	_ = plugin.Cleanup()
+	if got := book.Outstanding(); got != 0 {
+		t.Fatalf("expected Cleanup to release both parked claims, %d tickets still held", got)
+	}
+
+	// A hook that parks its row after Cleanup's pass finds no container and stores a new one, which nothing
+	// would ever drain. It must release its claim itself.
+	lateCtx := func(traceID string) *schemas.BifrostContext {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyTraceID, traceID)
+		ticket := book.Enter(nil, []string{"b1"}, nil)
+		usageticket.Attach(ctx, ticket)
+		ticket.Charged()
+		return ctx
+	}
+	llmCtx := lateCtx("trace-late-llm")
+	plugin.storeOrEnqueueEntry(llmCtx, &logstore.Log{ID: "late-llm"}, nil)
+	usageticket.ClaimOf(llmCtx).Done()
+	relayCtx := lateCtx("trace-late-relay")
+	plugin.storeOrEnqueueRelayEntry(relayCtx, relayInjectEntry{entry: &logstore.RelayLog{ID: "late-relay"}})
+	usageticket.ClaimOf(relayCtx).Done()
+	if got := book.Outstanding(); got != 0 {
+		t.Fatalf("expected rows parked after Cleanup to release their claims, %d tickets still held", got)
+	}
+}
+
+// TestFlushWritesFailsWhenThePluginShutsDown checks that a flush whose marker the batch writer holds but has
+// not answered returns once Cleanup begins, instead of waiting on a marker the shutdown drain never answers.
+func TestFlushWritesFailsWhenThePluginShutsDown(t *testing.T) {
+	shrinkMaintenanceTimers(t, 10*time.Millisecond, time.Minute)
+	store := &gatedStore{LogStore: newTestStore(t)}
+	// The migration pause holds the live writer inside the flush the marker starts, so the marker stays
+	// unanswered until Cleanup cancels the pause.
+	store.migrating.Store(true)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	t.Cleanup(func() { _ = plugin.Cleanup() })
+
+	flushed := make(chan error, 1)
+	go func() { _, err := plugin.FlushWrites(context.Background()); flushed <- err }()
+	waitFor(t, "the writer to hold the marker in its paused flush", plugin.writerPaused.Load)
+	select {
+	case err := <-flushed:
+		t.Fatalf("FlushWrites() returned %v before Cleanup", err)
+	default:
+	}
+	_ = plugin.Cleanup()
+	select {
+	case err := <-flushed:
+		if !errors.Is(err, errLoggingPluginClosed) {
+			t.Fatalf("FlushWrites() error = %v, want errLoggingPluginClosed", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("FlushWrites did not return after Cleanup")
+	}
+}
+
+// TestFlushWritesCountsTheRowsItsMarkerFollowsThatWereDropped checks that a flush reports the rows the writer
+// dropped before it answered the marker, after the store failed them, and that the next flush starts its count
+// from that marker, so each caller hears about each drop once.
+func TestFlushWritesCountsTheRowsItsMarkerFollowsThatWereDropped(t *testing.T) {
+	store := &failingBatchStore{
+		LogStore: newTestStore(t),
+		fail:     func(int) error { return sqlStateErr("57014") },
+	}
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	t.Cleanup(func() { _ = plugin.Cleanup() })
+
+	const N = 3
+	for i := 0; i < N; i++ {
+		plugin.writeQueue <- &writeQueueEntry{log: makeTestLog(fmt.Sprintf("dropped-%d", i))}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dropped, err := plugin.FlushWrites(ctx)
+	if err != nil {
+		t.Fatalf("FlushWrites() error = %v", err)
+	}
+	if dropped != N {
+		t.Fatalf("FlushWrites() dropped = %d, want %d", dropped, N)
+	}
+	dropped, err = plugin.FlushWrites(ctx)
+	if err != nil {
+		t.Fatalf("second FlushWrites() error = %v", err)
+	}
+	if dropped != 0 {
+		t.Fatalf("second FlushWrites() dropped = %d, want 0: the first marker already reported them", dropped)
+	}
+}
+
+// TestFlushWritesKeepsTheDropsOfAnAbandonedMarker checks that a marker the writer answers after its caller gave
+// up, as a cancelled FlushWrites leaves one, does not use up the drops it saw: the next flush still reports them.
+func TestFlushWritesKeepsTheDropsOfAnAbandonedMarker(t *testing.T) {
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, newTestStore(t), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	t.Cleanup(func() { _ = plugin.Cleanup() })
+	plugin.countDrop()
+	abandoned := &writeQueueEntry{flushed: make(chan struct{})}
+	plugin.writeQueue <- abandoned
+	select {
+	case <-abandoned.flushed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the writer did not answer the marker")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dropped, err := plugin.FlushWrites(ctx)
+	if err != nil {
+		t.Fatalf("FlushWrites() error = %v", err)
+	}
+	if dropped != 1 {
+		t.Fatalf("FlushWrites() dropped = %d, want 1: nobody received the abandoned marker's count", dropped)
+	}
+}
+
+// TestFlushWritesCountsDropsFromBeforeTheWriterStarted checks that the first flush reports every drop since
+// the plugin started, including one counted before the batch writer goroutine ran.
+func TestFlushWritesCountsDropsFromBeforeTheWriterStarted(t *testing.T) {
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, newTestStore(t), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	t.Cleanup(func() { _ = plugin.Cleanup() })
+	// Init may return before the writer starts, so this drop lands on either side of the writer's start.
+	plugin.countDrop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dropped, err := plugin.FlushWrites(ctx)
+	if err != nil {
+		t.Fatalf("FlushWrites() error = %v", err)
+	}
+	if dropped != 1 {
+		t.Fatalf("FlushWrites() dropped = %d, want 1", dropped)
+	}
+}
+
+// TestFlushWritesFailsWhenTheWriterStops checks that a flush returns once the batch writer has stopped because
+// the context given to Init ended, without Cleanup, instead of waiting on a marker nothing takes.
+func TestFlushWritesFailsWhenTheWriterStops(t *testing.T) {
+	store := newTestStore(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	plugin, err := Init(ctx, &Config{}, testLogger{}, store, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	t.Cleanup(func() { _ = plugin.Cleanup() })
+	cancel()
+	<-plugin.batchWriterDone
+
+	flushed := make(chan error, 1)
+	go func() { _, err := plugin.FlushWrites(context.Background()); flushed <- err }()
+	select {
+	case err := <-flushed:
+		if !errors.Is(err, errLoggingPluginClosed) {
+			t.Fatalf("FlushWrites() error = %v, want errLoggingPluginClosed", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("FlushWrites did not return after the batch writer stopped")
 	}
 }

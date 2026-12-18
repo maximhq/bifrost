@@ -750,7 +750,7 @@ func (p *LoggerPlugin) extractInputHistory(request *schemas.BifrostRequest) ([]s
 		return extractRealtimeInputHistory(request.ResponsesRequest.Input), []schemas.ResponsesMessage{}
 	}
 	if request.ResponsesRequest != nil && len(request.ResponsesRequest.Input) > 0 {
-		return []schemas.ChatMessage{}, request.ResponsesRequest.Input
+		return []schemas.ChatMessage{}, responsesInputWithoutVideoReadMedia(request.ResponsesRequest.Input)
 	}
 	if request.TextCompletionRequest != nil {
 		if request.TextCompletionRequest.Input == nil {
@@ -790,10 +790,10 @@ func (p *LoggerPlugin) extractInputHistory(request *schemas.BifrostRequest) ([]s
 		}, []schemas.ResponsesMessage{}
 	}
 	if request.CountTokensRequest != nil && len(request.CountTokensRequest.Input) > 0 {
-		return []schemas.ChatMessage{}, request.CountTokensRequest.Input
+		return []schemas.ChatMessage{}, responsesInputWithoutVideoReadMedia(request.CountTokensRequest.Input)
 	}
 	if request.CompactionRequest != nil && len(request.CompactionRequest.Input) > 0 {
-		return []schemas.ChatMessage{}, request.CompactionRequest.Input
+		return []schemas.ChatMessage{}, responsesInputWithoutVideoReadMedia(request.CompactionRequest.Input)
 	}
 	return []schemas.ChatMessage{}, []schemas.ResponsesMessage{}
 }
@@ -1123,6 +1123,7 @@ func convertToProcessedStreamResponse(result *schemas.StreamAccumulatorResult, r
 		Provider:       result.Provider,
 		RequestedModel: result.RequestedModel,
 		ResolvedModel:  result.ResolvedModel,
+		RoutingInfo:    schemas.RoutingInfo{ProcessingRegion: result.ProcessingRegion},
 		Data:           data,
 	}
 
@@ -1253,4 +1254,42 @@ func stringSlicePtr(values []string) *string {
 		return nil
 	}
 	return &out
+}
+
+// responsesInputWithoutVideoReadMedia returns input with the sampled frames and audio of every
+// client-run video_read_call_output replaced by size placeholders (see
+// ResponsesMessage.WithoutVideoReadMedia): one call can return hundreds of frames, and the log
+// row keeps the timestamps and call ids, not the pixels. Input without such an item is returned
+// as is, without copying.
+func responsesInputWithoutVideoReadMedia(input []schemas.ResponsesMessage) []schemas.ResponsesMessage {
+	var out []schemas.ResponsesMessage
+	for i := range input {
+		stripped, changed := input[i].WithoutVideoReadMedia()
+		if !changed {
+			continue
+		}
+		if out == nil {
+			out = make([]schemas.ResponsesMessage, len(input))
+			copy(out, input)
+		}
+		out[i] = stripped
+	}
+	if out == nil {
+		return input
+	}
+	return out
+}
+
+// Only the transport can mark a disconnect. A logging header or a virtual
+// key with the same metadata name must not produce a badge.
+func mergeClientDisconnectMetadata(metadata map[string]any, ctx *schemas.BifrostContext) map[string]any {
+	if !bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeyClientDisconnected) {
+		delete(metadata, "client_disconnected")
+		return metadata
+	}
+	if metadata == nil {
+		metadata = make(map[string]any)
+	}
+	metadata["client_disconnected"] = true
+	return metadata
 }

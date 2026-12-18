@@ -250,6 +250,18 @@ type LogsRecord interface {
 	// CanReport is false when nothing bills this record, which leaves the job's reported marker unset.
 	CanReport() bool
 	Report(ctx context.Context) error
+	// BeginUsage holds the record's counters out of a usage sync's batch from before the row is written until
+	// the charge is done. Without it the sync could read the row, set the counters from it, and then see the
+	// charge land on top. It returns a context to pass on and the function that ends the hold, and does
+	// nothing when the reporter has no UsageGate.
+	BeginUsage(ctx context.Context) (context.Context, func())
+}
+
+// UsageGate is implemented by a reporter whose counters a usage sync can freeze. BeginUsage waits while any
+// of the counters is frozen, then holds them until the returned function runs. The returned context carries the
+// hold, so the report can add the counters it only learns about while it charges.
+type UsageGate interface {
+	BeginUsage(ctx context.Context, budgetIDs, rateLimitIDs []string) (context.Context, func())
 }
 
 // ErrPricingInputsUnavailable marks a row that could not be priced because no rate

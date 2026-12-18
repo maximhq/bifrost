@@ -254,7 +254,7 @@ func TestVertexEndpointResponsesAndStreaming(t *testing.T) {
 
 // TestVertexOpenAIPublisherResponses pins GPT-6 on Vertex to the openai publisher's native
 // Responses endpoint, the only surface Vertex serves them on (chat/completions answers 404).
-// gpt-oss stays on the openapi MaaS endpoint.
+// Muse goes to the meta publisher the same way. gpt-oss stays on openapi.
 func TestVertexOpenAIPublisherResponses(t *testing.T) {
 	const completed = `{"type":"response.completed","sequence_number":3,"response":{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt-6.2-sol","output":[{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Hi!","annotations":[]}]}],"usage":{"extra_properties":{"google":{"traffic_type":"ON_DEMAND"}},"input_tokens":7,"input_tokens_details":{"cached_tokens":0},"output_tokens":11,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":18}}}`
 	for _, tc := range []struct {
@@ -265,6 +265,12 @@ func TestVertexOpenAIPublisherResponses(t *testing.T) {
 		{"global stream", "gpt-6.2-sol", "global", "aiplatform.googleapis.com", "/v1/projects/project-123/locations/global/publishers/openai/v1/responses", "gpt-6.2-sol", true},
 		{"openai prefix is sent as given", "openai/gpt-6.2-astra", "global", "aiplatform.googleapis.com", "/v1/projects/project-123/locations/global/publishers/openai/v1/responses", "openai/gpt-6.2-astra", false},
 		{"us multi-region key", "gpt-6.2-sol", "us", "aiplatform.us.rep.googleapis.com", "/v1/projects/project-123/locations/us/publishers/openai/v1/responses", "gpt-6.2-sol", true},
+		{"muse on meta publisher", "muse-ember-1.1", "global", "aiplatform.googleapis.com", "/v1/projects/project-123/locations/global/publishers/meta/v1/responses", "muse-ember-1.1", false},
+		{"muse stream", "muse-ember-1.1", "global", "aiplatform.googleapis.com", "/v1/projects/project-123/locations/global/publishers/meta/v1/responses", "muse-ember-1.1", true},
+		{"muse returned model", "meta/muse-ember-1.1", "global", "aiplatform.googleapis.com", "/v1/projects/project-123/locations/global/publishers/meta/v1/responses", "muse-ember-1.1", false},
+		{"muse returned model stream", "meta/muse-ember-1.0", "global", "aiplatform.googleapis.com", "/v1/projects/project-123/locations/global/publishers/meta/v1/responses", "muse-ember-1.0", true},
+		{"xai keeps publisher", "xai/grok-4.20-non-reasoning", "global", "aiplatform.googleapis.com", "/v1beta1/projects/project-123/locations/global/endpoints/openapi/chat/completions", "xai/grok-4.20-non-reasoning", false},
+		{"muse 1.0 stream", "muse-ember-1.0", "global", "aiplatform.googleapis.com", "/v1/projects/project-123/locations/global/publishers/meta/v1/responses", "muse-ember-1.0", true},
 		{"gpt-oss stays on openapi", "openai/gpt-oss-120b-maas", "global", "aiplatform.googleapis.com", "/v1beta1/projects/project-123/locations/global/endpoints/openapi/chat/completions", "openai/gpt-oss-120b-maas", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -367,14 +373,86 @@ func TestVertexOpenAIPublisherResponses(t *testing.T) {
 				if !gjson.Get(call.body, "input").Exists() || gjson.Get(call.body, "messages").Exists() {
 					t.Fatalf("expected a native Responses body, got %s", call.body)
 				}
-				if gjson.Get(call.body, "temperature").Exists() {
-					t.Fatalf("temperature must be dropped for a GPT-6 reasoning model: %s", call.body)
+				// GPT-6 drops temperature; Muse accepts it (live 2026-12-09) and keeps it.
+				if isMuse := strings.Contains(tc.wantPath, "/publishers/meta/"); gjson.Get(call.body, "temperature").Exists() != isMuse {
+					t.Fatalf("temperature kept=%v, want %v: %s", !isMuse, isMuse, call.body)
 				}
 				if gjson.Get(call.body, "stream").Bool() != tc.stream {
 					t.Fatalf("stream flag = %v, want %v: %s", gjson.Get(call.body, "stream").Bool(), tc.stream, call.body)
 				}
 			}
 		})
+	}
+}
+
+// TestVertexOpenAIPublisherDisableStore pins that openai_config.disable_store forces store=false on the
+// publisher Responses API (GPT-6 and Muse), unary and streaming, and leaves the client's store alone when off.
+func TestVertexOpenAIPublisherDisableStore(t *testing.T) {
+	const completed = `{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"m","output":[]}`
+	for _, model := range []string{"gpt-6.2-sol", "muse-ember-1.1"} {
+		for _, stream := range []bool{false, true} {
+			for _, disable := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s stream=%v disable=%v", model, stream, disable), func(t *testing.T) {
+					var mu sync.Mutex
+					var body string
+					provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						data, _ := io.ReadAll(r.Body)
+						mu.Lock()
+						body = string(data)
+						mu.Unlock()
+						if stream {
+							w.Header().Set("Content-Type", "text/event-stream")
+							_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":0,\"response\":"+completed+"}\n\n")
+							return
+						}
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = io.WriteString(w, completed)
+					}))
+					provider.disableStore = disable
+					key.VertexKeyConfig.Region = *schemas.NewSecretVar("global")
+					ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+					request := &schemas.BifrostResponsesRequest{
+						Provider: schemas.Vertex, Model: model,
+						Input:  []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}}},
+						Params: &schemas.ResponsesParameters{Store: new(true)},
+					}
+					if stream {
+						noHooks := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+							return result, err
+						}
+						ch, bifrostErr := provider.ResponsesStream(ctx, noHooks, nil, key, request)
+						if bifrostErr != nil {
+							t.Fatalf("ResponsesStream: %s", bifrostErr.GetErrorString())
+						}
+						timer := time.NewTimer(5 * time.Second)
+						defer timer.Stop()
+					loop:
+						for {
+							select {
+							case chunk, ok := <-ch:
+								if !ok {
+									break loop
+								}
+								if chunk.BifrostError != nil {
+									t.Fatalf("stream error: %s", chunk.BifrostError.GetErrorString())
+								}
+							case <-timer.C:
+								t.Fatal("stream did not finish")
+							}
+						}
+					} else if _, bifrostErr := provider.Responses(ctx, key, request); bifrostErr != nil {
+						t.Fatalf("Responses: %s", bifrostErr.GetErrorString())
+					}
+					mu.Lock()
+					sent := body
+					mu.Unlock()
+					store := gjson.Get(sent, "store")
+					if !store.Exists() || store.Bool() == disable {
+						t.Fatalf("store = %s, want %v: %s", store.Raw, !disable, sent)
+					}
+				})
+			}
+		}
 	}
 }
 
@@ -2205,6 +2283,8 @@ func TestPassthroughWireFormat(t *testing.T) {
 		{"/projects/p/locations/us-central1/endpoints/openapi/chat/completions", schemas.OpenAI},
 		{"/projects/p/locations/global/publishers/meta/v1/responses", schemas.OpenAI},
 		{"/projects/p/locations/global/publishers/openai/v1/responses", schemas.OpenAI},
+		{"/v1/projects/p/locations/global/publishers/openai/v1/responses", schemas.OpenAI},
+		{"/v1/projects/p/locations/global/publishers/meta/v1/responses?alt=sse", schemas.OpenAI},
 		{"/projects/p/locations/us-central1/publishers/google/models/gemini-2.5-pro:generateContent", schemas.Gemini},
 		{"/models/gemini-2.5-flash:streamGenerateContent", schemas.Gemini},
 	}
@@ -2701,6 +2781,259 @@ func TestVertexSessionRoutingSendsPromptCacheKey(t *testing.T) {
 	}
 }
 
+// TestVertexNativeStructuredOutputKey pins use_native_structured_output on the wire: a Claude 4.5+
+// response format goes out as output_config.format on every Claude route when the key opts in, and as
+// the forced bf_so_* tool otherwise. Older Claude models and count tokens keep the tool either way.
+func TestVertexNativeStructuredOutputKey(t *testing.T) {
+	const message = `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"{\"n\":3}"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
+	const stream = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n" +
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"{}\"}}\n\n" +
+		"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" +
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	type sent struct{ path, body string }
+	var mu sync.Mutex
+	var requests []sent
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		requests = append(requests, sent{r.URL.Path, string(body)})
+		mu.Unlock()
+		native := gjson.GetBytes(body, "output_config.format").Exists()
+		switch {
+		case native && strings.Contains(r.URL.Path, "schema-reject"):
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"output_config.format.schema: Schemas contains too many optional parameters (25), which would make grammar compilation inefficient. Reduce the number of optional parameters in your tool schemas (limit: 24)."}}`))
+		case native && strings.Contains(r.URL.Path, "policy-denied"):
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":400,"message":"Feature structured_outputs is not allowed by the organization policy constraint vertexai.allowedPartnerModelFeatures.","status":"FAILED_PRECONDITION"}}`))
+		case strings.HasSuffix(r.URL.Path, ":streamRawPredict"):
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(stream))
+		case strings.Contains(r.URL.Path, "/count-tokens:"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"input_tokens":3}`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(message))
+		}
+	}))
+	defer upstream.Close()
+
+	config := &schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{DefaultRequestTimeoutInSeconds: 10}}
+	config.CheckAndSetDefaults()
+	provider, err := NewVertexProvider(config, nil)
+	if err != nil {
+		t.Fatalf("NewVertexProvider: %v", err)
+	}
+	for _, client := range []*fasthttp.Client{provider.client, provider.streamingClient} {
+		client.Dial = func(string) (net.Conn, error) { return net.Dial("tcp", upstream.Listener.Addr().String()) }
+		client.TLSConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+	keyWith := func(native bool) schemas.Key {
+		key := schemas.Key{VertexKeyConfig: &schemas.VertexKeyConfig{
+			ProjectID:                 *schemas.NewSecretVar("proj"),
+			Region:                    *schemas.NewSecretVar("global"),
+			AuthCredentials:           *schemas.NewSecretVar("test-credentials"),
+			UseNativeStructuredOutput: native,
+		}}
+		provider.tokenSources.Store(getClientKey(vertexCredentialIdentity(key)), oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "test-token"}))
+		return key
+	}
+	on, off := keyWith(true), keyWith(false)
+	noHooks := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return result, err
+	}
+	drain := func(stream chan *schemas.BifrostStreamChunk, bifrostErr *schemas.BifrostError) *schemas.BifrostError {
+		if bifrostErr != nil {
+			return bifrostErr
+		}
+		for {
+			select {
+			case _, ok := <-stream:
+				if !ok {
+					return nil
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("stream did not finish")
+			}
+		}
+	}
+	newCtx := func() *schemas.BifrostContext {
+		return schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	}
+	var responseFormat interface{} = json.RawMessage(`{"type":"json_schema","json_schema":{"name":"r","strict":true,"schema":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false}}}`)
+	chat := func(model string) *schemas.BifrostChatRequest {
+		return &schemas.BifrostChatRequest{
+			Provider: schemas.Vertex,
+			Model:    model,
+			Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}},
+			Params:   &schemas.ChatParameters{ResponseFormat: &responseFormat},
+		}
+	}
+	responses := func(model string) *schemas.BifrostResponsesRequest {
+		return &schemas.BifrostResponsesRequest{
+			Provider: schemas.Vertex,
+			Model:    model,
+			Input:    []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}}},
+			Params: &schemas.ResponsesParameters{Text: &schemas.ResponsesTextConfig{Format: &schemas.ResponsesTextConfigFormat{
+				Type: "json_schema",
+				Name: new("r"),
+				JSONSchema: &schemas.ResponsesTextConfigFormatJSONSchema{
+					Type:       new("object"),
+					Properties: schemas.OrderedMapFromMap(map[string]any{"n": map[string]any{"type": "integer"}}),
+					Required:   []string{"n"},
+				},
+			}}},
+		}
+	}
+
+	var anthropicIngress anthropic.AnthropicMessageRequest
+	if err := json.Unmarshal([]byte(`{"model":"vertex/claude-sonnet-5-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false}}}}`), &anthropicIngress); err != nil {
+		t.Fatalf("anthropic body: %v", err)
+	}
+	fromAnthropic := func() *schemas.BifrostResponsesRequest {
+		req := anthropicIngress.ToBifrostResponsesRequest(newCtx())
+		req.Provider, req.Model = schemas.Vertex, "claude-sonnet-5-5"
+		return req
+	}
+
+	for _, tc := range []struct {
+		name       string
+		call       func() *schemas.BifrostError
+		wantPath   string
+		wantNative bool
+	}{
+		{"/v1/chat/completions", func() *schemas.BifrostError {
+			_, e := provider.ChatCompletion(newCtx(), on, chat("claude-sonnet-5-5"))
+			return e
+		}, ":rawPredict", true},
+		{"/v1/chat/completions stream", func() *schemas.BifrostError {
+			return drain(provider.ChatCompletionStream(newCtx(), noHooks, nil, on, chat("claude-sonnet-5-5")))
+		}, ":streamRawPredict", true},
+		{"/v1/responses", func() *schemas.BifrostError {
+			_, e := provider.Responses(newCtx(), on, responses("claude-sonnet-5-5"))
+			return e
+		}, ":rawPredict", true},
+		{"/v1/responses stream", func() *schemas.BifrostError {
+			return drain(provider.ResponsesStream(newCtx(), noHooks, nil, on, responses("claude-sonnet-5-5")))
+		}, ":streamRawPredict", true},
+		{"/anthropic/v1/messages output_config.format", func() *schemas.BifrostError {
+			_, e := provider.Responses(newCtx(), on, fromAnthropic())
+			return e
+		}, ":rawPredict", true},
+		{"key without the flag keeps the tool", func() *schemas.BifrostError {
+			_, e := provider.ChatCompletion(newCtx(), off, chat("claude-sonnet-4-5"))
+			return e
+		}, ":rawPredict", false},
+		{"key without the flag keeps the tool on responses", func() *schemas.BifrostError {
+			_, e := provider.Responses(newCtx(), off, responses("claude-sonnet-4-5"))
+			return e
+		}, ":rawPredict", false},
+		{"Claude before 4.5 keeps the tool", func() *schemas.BifrostError {
+			_, e := provider.ChatCompletion(newCtx(), on, chat("claude-opus-4-1"))
+			return e
+		}, ":rawPredict", false},
+		{"count tokens keeps the tool", func() *schemas.BifrostError {
+			_, e := provider.CountTokens(newCtx(), on, responses("claude-sonnet-5-5"))
+			return e
+		}, "/count-tokens:rawPredict", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			requests = nil
+			mu.Unlock()
+			if bifrostErr := tc.call(); bifrostErr != nil {
+				t.Fatalf("call failed: %s", bifrostErr.GetErrorString())
+			}
+			mu.Lock()
+			got := requests
+			mu.Unlock()
+			if len(got) != 1 || !strings.HasSuffix(got[0].path, tc.wantPath) {
+				t.Fatalf("upstream requests = %+v, want one to *%s", got, tc.wantPath)
+			}
+			body := got[0].body
+			format := gjson.Get(body, "output_config.format")
+			soTool := gjson.Get(body, `tools.#(name=="bf_so_r")`)
+			if tc.wantNative {
+				if format.Get("type").String() != "json_schema" || !format.Get("schema.properties.n").Exists() {
+					t.Fatalf("output_config.format = %s, want the json_schema; body %s", format.Raw, body)
+				}
+				if soTool.Exists() || gjson.Get(body, "tool_choice").Exists() {
+					t.Fatalf("native request still carries the synthetic tool; body %s", body)
+				}
+				return
+			}
+			if format.Exists() {
+				t.Fatalf("output_config.format sent without the opt-in; body %s", body)
+			}
+			if !soTool.Exists() {
+				t.Fatalf("bf_so_r tool missing; body %s", body)
+			}
+		})
+	}
+
+	// A schema Claude will not compile natively is marked so core re-sends it once as the tool, which the
+	// upstream accepts; an org policy that denies the feature is returned as-is.
+	for _, tc := range []struct {
+		name     string
+		call     func(ctx *schemas.BifrostContext, model string) *schemas.BifrostError
+		model    string
+		wantMark bool
+	}{
+		{"/v1/chat/completions schema rejection", func(ctx *schemas.BifrostContext, model string) *schemas.BifrostError {
+			_, e := provider.ChatCompletion(ctx, on, chat(model))
+			return e
+		}, "claude-sonnet-4-5-schema-reject", true},
+		{"/v1/chat/completions stream schema rejection", func(ctx *schemas.BifrostContext, model string) *schemas.BifrostError {
+			return drain(provider.ChatCompletionStream(ctx, noHooks, nil, on, chat(model)))
+		}, "claude-sonnet-4-5-schema-reject", true},
+		{"/v1/responses schema rejection", func(ctx *schemas.BifrostContext, model string) *schemas.BifrostError {
+			_, e := provider.Responses(ctx, on, responses(model))
+			return e
+		}, "claude-sonnet-4-5-schema-reject", true},
+		{"/v1/responses stream schema rejection", func(ctx *schemas.BifrostContext, model string) *schemas.BifrostError {
+			return drain(provider.ResponsesStream(ctx, noHooks, nil, on, responses(model)))
+		}, "claude-sonnet-4-5-schema-reject", true},
+		{"org policy denial is not retried", func(ctx *schemas.BifrostContext, model string) *schemas.BifrostError {
+			_, e := provider.ChatCompletion(ctx, on, chat(model))
+			return e
+		}, "claude-sonnet-4-5-policy-denied", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newCtx()
+			bifrostErr := tc.call(ctx, tc.model)
+			if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusBadRequest {
+				t.Fatalf("want the upstream 400, got %+v", bifrostErr)
+			}
+			mark := ctx.Value(schemas.BifrostContextKeyStructuredOutputGrammarRetry)
+			if (mark == schemas.StructuredOutputGrammarRejected) != tc.wantMark {
+				t.Fatalf("grammar retry mark = %v, want marked=%v", mark, tc.wantMark)
+			}
+			if !tc.wantMark {
+				return
+			}
+			// Core's one re-send: the same request with the schema as the synthetic tool.
+			ctx.SetValue(schemas.BifrostContextKeyStructuredOutputGrammarRetry, schemas.StructuredOutputForceTool)
+			mu.Lock()
+			requests = nil
+			mu.Unlock()
+			if bifrostErr := tc.call(ctx, tc.model); bifrostErr != nil {
+				t.Fatalf("re-send failed: %s", bifrostErr.GetErrorString())
+			}
+			mu.Lock()
+			got := requests
+			mu.Unlock()
+			if len(got) != 1 || gjson.Get(got[0].body, "output_config.format").Exists() || !gjson.Get(got[0].body, `tools.#(name=="bf_so_r")`).Exists() {
+				t.Fatalf("re-send body = %+v, want the bf_so_r tool and no output_config.format", got)
+			}
+		})
+	}
+}
+
 func BenchmarkApplyVertexSessionRouting(b *testing.B) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	promptCacheKey := new("prefix-1")
@@ -2935,6 +3268,77 @@ func TestVertexListModelsMultiRegionUsesRepHost(t *testing.T) {
 					t.Errorf("listed on host %q, want %q", h, want)
 				}
 			}
+		})
+	}
+}
+
+// Credentials with no project of their own, such as a gcloud user login, are refused on the
+// project-less Model Garden list until the request names a quota project. The key's project is
+// sent only after that 403, so a key that lists today sends exactly what it did.
+func TestVertexListModelsQuotaProjectHeader(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		needsQuota   bool // the server refuses requests without X-Goog-User-Project
+		projectID    string
+		wantErr      bool
+		wantRequests []string // publisher=X-Goog-User-Project of each request, in order
+	}{
+		{
+			name:         "listing works without it",
+			projectID:    "project-123",
+			wantRequests: []string{"google=", "anthropic=", "mistralai="},
+		},
+		{
+			name:         "retried with it after a 403",
+			needsQuota:   true,
+			projectID:    "project-123",
+			wantRequests: []string{"google=", "google=project-123", "anthropic=project-123", "mistralai=project-123"},
+		},
+		{
+			name:         "no project to retry with",
+			needsQuota:   true,
+			wantErr:      true,
+			wantRequests: []string{"google="},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var requests []string
+			var hits atomic.Int32
+			garden := vertexModelGarden(&hits, "gemini-2.5-flash")
+			provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				quotaProject := r.Header.Get("X-Goog-User-Project")
+				mu.Lock()
+				requests = append(requests, strings.Split(r.URL.Path, "/")[3]+"="+quotaProject)
+				mu.Unlock()
+				if tc.needsQuota && quotaProject == "" {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = io.WriteString(w, `{"error":{"code":403,"message":"The aiplatform.googleapis.com API requires a quota project, which is not set by default.","status":"PERMISSION_DENIED"}}`)
+					return
+				}
+				garden.ServeHTTP(w, r)
+			}))
+			key.VertexKeyConfig.ProjectID = *schemas.NewSecretVar(tc.projectID)
+			key.Models = schemas.WhiteList{"*"}
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			resp, bifrostErr := provider.listModelsByKey(ctx, key, &schemas.BifrostListModelsRequest{Provider: schemas.Vertex})
+			switch {
+			case tc.wantErr:
+				if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusForbidden {
+					t.Fatalf("want a 403 error, got %+v", bifrostErr)
+				}
+			case bifrostErr != nil:
+				t.Fatalf("listModelsByKey: %s", bifrostErr.GetErrorString())
+			case len(resp.Data) != 1:
+				t.Errorf("listed %d models, want 1", len(resp.Data))
+			}
+			mu.Lock()
+			if !reflect.DeepEqual(requests, tc.wantRequests) {
+				t.Errorf("requests %q, want %q", requests, tc.wantRequests)
+			}
+			mu.Unlock()
 		})
 	}
 }

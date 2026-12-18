@@ -489,6 +489,7 @@ bifrost:
     # routingChainMaxDepth: 10               # Maximum depth for routing rule chain evaluation
     # allowDirectKeys: false                 # Allow callers to bypass the key pool via x-bf-direct-key + Authorization header
     # vkRotationCooldown: "5m"              # Grace period after a virtual key rotation during which the previous value still authenticates ("0" disables; max 30d)
+    # mcpLastUserCredential: true          # Default for per_user_oauth MCP servers: keep refreshing the tool list with the most recent caller's sign-in while the admin credential needs re-authorization. Each server can override it with lastUserCredential
     # mcpExternalClientUrl: ""               # Public base URL used as redirect_uri when Bifrost is an OAuth client to MCP servers
     # mcpClientMetadataUrl: "https://public.example.com/bifrost/client.json" # Where you host Bifrost's Client ID Metadata Document for MCP servers that cannot reach Bifrost; unset serves it under mcpExternalClientUrl. Supports env.VAR_NAME and vault references
     # mcpOAuthClientName: "Acme AI Gateway" # Name upstream MCP servers show for Bifrost on their consent screens; unset is "Bifrost MCP Gateway". At most 255 bytes
@@ -563,6 +564,9 @@ bifrost:
   # See https://getbifrost.ai/schema for the full provider schema.
   providers: {}
   # openai:
+  #   on_client_disconnect:           # cancel (default), complete, or complete_if_billed
+  #     unary: cancel
+  #     stream: complete_if_billed
   #   keys:
   #     - name: "primary-key"         # Key name (required, must be unique)
   #       value: "sk-..."             # Direct value
@@ -662,6 +666,7 @@ bifrost:
   #         auth_credentials: "env.GOOGLE_CREDENTIALS"
   #         force_single_region: false  # Set true for provisioned throughput to skip multi-region promotion
   #         use_session_routing: false  # Set true only on projects where Google enabled Vertex session routing
+  #         use_native_structured_output: false  # Set true only when the GCP org policy allows Claude structured outputs
   #
   # # AWS Bedrock example (requires bedrock_key_config)
   # bedrock:
@@ -825,6 +830,11 @@ bifrost:
       #   # openapi: discover each caller's tools, prompts and resources with their own credential
       #   # instead of serving everyone the admin credential's discovery.
       #   perUserDiscovery: false
+      #   # Keep refreshing a per_user_oauth server's tool list with the most recent caller's sign-in
+      #   # while its admin credential needs re-authorization: "inherit" (follow
+      #   # bifrost.client.mcpLastUserCredential), "enabled" or "disabled". "enabled" needs
+      #   # authType "per_user_oauth".
+      #   lastUserCredential: "inherit"
       #   # When true, this MCP server is available to every caller that has not been assigned it
       #   # explicitly, with all tools allowed. An explicit assignment takes precedence for that caller.
       #   # Replaces the deprecated allowOnAllVirtualKeys, which is read only when this is absent.
@@ -1660,6 +1670,18 @@ bifrost:
       # # 5m-7d; default 30m. Applies with SCIM on or off.
       # minSessionDuration: "30m"
       #
+      # # Disable claim merge (Enterprise). Shared across every provider above: treat the IdP's tokens
+      # # as complete. An attribute a token leaves out is removed instead of keeping its last known
+      # # value, and a missing role attribute, in a token or a directory sync record, removes the role.
+      # # Attributes a failed provider lookup could not read are still kept, unless a sign-in is
+      # # refused. Default false.
+      # disableClaimMerge: false
+      #
+      # # Skip users without a role (Enterprise). Shared across every provider above: directory sync
+      # # does not create or restore a user no attribute mapping gives a role, and ignores an import's
+      # # default role. Users who already exist are not affected. Default false.
+      # skipUsersWithoutRole: false
+      #
       # # Token exchange hosts (Enterprise). Shared across every provider above: hosts besides the
       # # issuer's own that an MCP client's token exchange may be sent to through its
       # # tokenExchange.authorizationServerUrl. Bare host names, with a port only when needed.
@@ -2164,6 +2186,55 @@ bifrost:
     disabled: false
     hmacKey: ""
     # omitIpAddresses: false  # Don't record client IPs (e.g. for works council requirements); IPs already stored are hidden, not deleted
+    # retentionDays: 365      # Delete audit events older than this; 0 keeps them forever
+    # includeReads: false     # Audit every GET; by default only secret reveals, exports and tagged reads are audited
+    # Key rotation: activeKeyId signs new events, the other keys still verify older ones.
+    # hmacKey, when also set, is the key named "default".
+    # hmacKeys:
+    #   - id: "2026-q4"
+    #     key: "env.AUDIT_HMAC_KEY_2026Q4"  # at least 32 bytes
+    # activeKeyId: "2026-q4"
+    #
+    # Connectors stream every audit event to an external platform, one entry per type.
+    # An entry is applied when it is new or changed here, so a dashboard edit is kept until the
+    # entry changes. With sourceOfTruth "config.json", an explicit list (including []) removes
+    # connectors it does not name. Secrets accept a literal, "env.VAR_NAME" or a secret reference;
+    # inject env vars with bifrost.providerSecrets or extraEnv.
+    # connectors:
+    #   - type: splunk
+    #     enabled: true
+    #     config:
+    #       endpoint: "https://splunk.example.com:8088"  # HEC base URL or full /services/collector/event URL
+    #       token: "env.SPLUNK_HEC_TOKEN"
+    #       index: ""                     # empty uses the token's default index
+    #       source: "bifrost"
+    #       sourcetype: "bifrost:audit"
+    #       # host: ""
+    #       # ca_cert: "env.SPLUNK_CA_PEM"  # PEM CA for a self-signed or private-CA endpoint
+    #       # insecure_skip_verify: false
+    #       # allow_http: false             # required for an http:// endpoint
+    #       # indexer_ack: false            # token must have indexer acknowledgement enabled
+    #       # high_severity_only: false
+    #   - type: sumologic
+    #     enabled: false
+    #     config:
+    #       url: "env.SUMO_HTTP_SOURCE_URL"  # the URL embeds the collector token; https only
+    #       # source_category: "security/bifrost"
+    #       # source_name: "bifrost-audit"
+    #       # source_host: ""
+    #       # high_severity_only: false
+    #   - type: securitylake
+    #     enabled: false
+    #     config:
+    #       location: "s3://aws-security-data-lake-us-east-1-abc/ext/bifrost/"
+    #       region: "us-east-1"
+    #       account_id: "123456789012"
+    #       role_arn: "arn:aws:iam::123456789012:role/AmazonSecurityLake-Provider-bifrost"
+    #       external_id: "env.SECURITY_LAKE_EXTERNAL_ID"
+    #       # access_key_id: ""             # omit both keys to use the default AWS credential chain
+    #       # secret_access_key: ""
+    #       # flush_interval_seconds: 300   # 60-86400, or 0 for the default
+    #       # high_severity_only: false
     # Object storage archival for audit events (optional). A background job copies events to
     # object storage one closed time window at a time as JSONL parts plus a manifest:
     #   {prefix}/audit-logs/YYYY/MM/DD/<start>-<end>/part-00000.jsonl[.gz] (+ manifest.json[.gz])
@@ -2351,7 +2422,7 @@ storage:
     #   existingSecret: ""
     #   passwordKey: "password"
     # matviewRefreshInterval: "30s"  # How often to refresh materialized views. Go duration string (e.g. '30s', '5m', '1h'). Minimum 5s.
-    # matviewRefreshTimeout: "5m"  # Max time for one refresh pass (min 30s, max 30m; unset = 5x interval, min 5m). A timeout leaves views intact but staler.
+    # matviewRefreshTimeout: "5m"  # Max time for one refresh pass (min 30s, max 4h; unset = 5x interval, min 5m). A timeout leaves views intact but staler.
     # matviewRefreshTempFileLimit: "10GB"  # Cap temp files per Postgres process (Postgres temp_file_limit); parallel workers each get the cap. Keep cap x (workers + 1) well under free disk. Needs superuser or GRANT SET ON PARAMETER temp_file_limit.
     # migrationMatviewCancelAfter: "60s"  # During schema migrations, cancel an in-flight matview refresh (any replica/version) after this long. Unset = 60s; "off" = wait only.
     # ClickHouse connection settings (only applies when type is clickhouse)

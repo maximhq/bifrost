@@ -3,15 +3,22 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bytedance/sonic"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
 
@@ -4021,6 +4028,80 @@ func TestOpenAIResponsesRetrieveAndDelete(t *testing.T) {
 	require.Contains(t, bifrostErr.Error.Message, "not found")
 }
 
+// A background response is a stored run that job accounting bills once when it ends: the create
+// reports the run it started, and every retrieve and cancel reports the run as it stands. A response
+// that is not a background run reports none, so its own usage is billed as before.
+func TestOpenAIResponsesBackgroundRunReportsProviderJob(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	go fasthttp.Serve(ln, func(ctx *fasthttp.RequestCtx) { //nolint:errcheck
+		ctx.SetContentType("application/json")
+		path := string(ctx.Path())
+		switch {
+		case string(ctx.Method()) == fasthttp.MethodPost && path == "/v1/responses":
+			ctx.SetBodyString(`{"id":"resp_bg","object":"response","created_at":1,"status":"queued","background":true,"model":"gpt-5","output":[],"usage":{"input_tokens":4,"output_tokens":0,"total_tokens":4}}`)
+		case strings.HasSuffix(path, "/cancel"):
+			ctx.SetBodyString(`{"id":"resp_bg","object":"response","created_at":1,"status":"cancelled","background":true,"model":"gpt-5","output":[]}`)
+		case strings.HasSuffix(path, "/resp_fg"):
+			ctx.SetBodyString(`{"id":"resp_fg","object":"response","created_at":1,"status":"completed","background":false,"model":"gpt-5","output":[],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}`)
+		default:
+			ctx.SetBodyString(`{"id":"resp_bg","object":"response","created_at":1,"status":"completed","background":true,"model":"gpt-5","service_tier":"flex","output":[],"usage":{"input_tokens":30,"output_tokens":20,"total_tokens":50}}`)
+		}
+	})
+	provider := &OpenAIProvider{client: &fasthttp.Client{}, networkConfig: schemas.NetworkConfig{BaseURL: "http://" + ln.Addr().String()}, logger: &testLogger{}}
+	key := schemas.Key{Value: *schemas.NewSecretVar("sk-test")}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyJobAccounting, true)
+
+	created, bifrostErr := provider.Responses(ctx, key, &schemas.BifrostResponsesRequest{
+		Provider: schemas.OpenAI, Model: "gpt-5",
+		Input:  []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")}}},
+		Params: &schemas.ResponsesParameters{Background: schemas.Ptr(true)},
+	})
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, created.ProviderJob, "a queued background create reports the run it started")
+	require.Equal(t, "resp_bg", created.ProviderJob.ID)
+	require.True(t, created.ProviderJob.Created)
+	require.False(t, created.ProviderJob.Terminal)
+	require.Equal(t, "/v1/responses/resp_bg", created.ProviderJob.PollPath)
+	require.Nil(t, created.Usage, "the create's usage is not billed; the run's settlement is")
+	require.Equal(t, 4, created.ProviderJob.Usage.LLMUsage.TotalTokens)
+
+	unsettled, bifrostErr := provider.Responses(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), key, &schemas.BifrostResponsesRequest{
+		Provider: schemas.OpenAI, Model: "gpt-5",
+		Input:  []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")}}},
+		Params: &schemas.ResponsesParameters{Background: schemas.Ptr(true)},
+	})
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, unsettled.Usage, "without job accounting the create keeps its usage")
+	require.Equal(t, 4, unsettled.Usage.TotalTokens)
+
+	retrieved, bifrostErr := provider.ResponsesRetrieve(ctx, key, &schemas.BifrostResponsesRetrieveRequest{ResponseID: "resp_bg"})
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, retrieved.ProviderJob, "a retrieve reports the run so it is not billed again")
+	require.False(t, retrieved.ProviderJob.Created)
+	require.True(t, retrieved.ProviderJob.Terminal)
+	require.NotNil(t, retrieved.ProviderJob.Usage)
+	require.Equal(t, 50, retrieved.ProviderJob.Usage.LLMUsage.TotalTokens)
+	require.NotNil(t, retrieved.ProviderJob.Usage.ServiceTier)
+	require.Equal(t, schemas.BifrostServiceTierFlex, *retrieved.ProviderJob.Usage.ServiceTier)
+	require.Equal(t, 50, retrieved.Usage.TotalTokens, "the caller still sees the run's usage")
+
+	cancelled, bifrostErr := provider.ResponsesCancel(ctx, key, &schemas.BifrostResponsesCancelRequest{ResponseID: "resp_bg"})
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, cancelled.ProviderJob)
+	require.True(t, cancelled.ProviderJob.Terminal)
+
+	unsettledRead, bifrostErr := provider.ResponsesRetrieve(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), key, &schemas.BifrostResponsesRetrieveRequest{ResponseID: "resp_bg"})
+	require.Nil(t, bifrostErr)
+	require.Nil(t, unsettledRead.ProviderJob, "without job accounting nothing settles the run, so the read stays billable")
+
+	foreground, bifrostErr := provider.ResponsesRetrieve(ctx, key, &schemas.BifrostResponsesRetrieveRequest{ResponseID: "resp_fg"})
+	require.Nil(t, bifrostErr)
+	require.Nil(t, foreground.ProviderJob, "a response that is not a background run reports none")
+}
+
 func TestBuildResponsesRetrieveQuery_Stream(t *testing.T) {
 	t.Run("emits stream=true and other params when set", func(t *testing.T) {
 		req := &schemas.BifrostResponsesRetrieveRequest{
@@ -4812,6 +4893,32 @@ func TestToOpenAIResponsesRequest_EffortOnlySystemItemSkipped(t *testing.T) {
 		"effort-only system item reached the OpenAI wire: %s", raw)
 	require.NotContains(t, string(raw), "output_config",
 		"per-message output_config leaked onto the OpenAI wire: %s", raw)
+}
+
+// TestToOpenAIResponsesRequest_PerMessageEffortBecomesReasoningEffort: a Claude request routed
+// to OpenAI (fallback or routing rule) runs at the per-message level in effect, not the
+// top-level value the client pinned for Anthropic's prompt cache.
+func TestToOpenAIResponsesRequest_PerMessageEffortBecomesReasoningEffort(t *testing.T) {
+	var input []schemas.ResponsesMessage
+	require.NoError(t, sonic.Unmarshal([]byte(`[
+		{"type":"message","role":"user","content":"Review this diff."},
+		{"type":"message","role":"system","content":[],"output_config":{"effort":"high"}}
+	]`), &input))
+	req := &schemas.BifrostResponsesRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-5",
+		Input:    input,
+		Params:   &schemas.ResponsesParameters{Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("low")}},
+	}
+
+	result := ToOpenAIResponsesRequest(nil, req)
+	require.NotNil(t, result)
+	raw, err := sonic.Marshal(result)
+	require.NoError(t, err)
+	require.NotNil(t, result.Reasoning, "wire: %s", raw)
+	require.Equal(t, "high", *result.Reasoning.Effort, "wire: %s", raw)
+	require.Equal(t, "low", *req.Params.Reasoning.Effort, "caller's request was modified")
+	require.Len(t, req.Input, 2, "caller's input was modified")
 }
 
 // TestToOpenAIResponsesRequest_SanitizesGeminiShapedHarnessBodies decodes the exact
@@ -6193,6 +6300,544 @@ func TestToOpenAIResponsesRequest_RootSchemaComposition(t *testing.T) {
 			require.Len(t, result.Tools, 1)
 			requireRootUnion(t, result.Tools[0].ResponsesToolFunction.Parameters, tc.kept)
 			require.Len(t, params.OneOf, 2, "the caller's schema must not be mutated")
+		})
+	}
+}
+
+func flatAudioRequest(provider schemas.ModelProvider, model string) *schemas.BifrostResponsesRequest {
+	return &schemas.BifrostResponsesRequest{
+		Provider: provider,
+		Model:    model,
+		Input: []schemas.ResponsesMessage{{
+			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+				{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: schemas.Ptr("What is said here?")},
+				{
+					Type:        schemas.ResponsesInputMessageContentBlockTypeAudio,
+					AudioURL:    schemas.Ptr("data:audio/pcm;base64,AAAA"),
+					AudioFormat: &schemas.ResponsesInputAudioFormat{Type: "audio/pcm", SampleRate: schemas.Ptr(24000)},
+				},
+			}},
+		}},
+	}
+}
+
+// TestCheckResponsesInputMedia pins which targets accept the flat input_audio block: the datasheet
+// decides when it says anything, otherwise only gpt-6.3-astra on OpenAI and Azure, and providers
+// Bifrost has no knowledge of pass through.
+func TestCheckResponsesInputMedia(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	cases := []struct {
+		name     string
+		provider schemas.ModelProvider
+		model    string
+		record   *schemas.ModelCapabilities
+		wantErr  bool
+	}{
+		{"openai astra", schemas.OpenAI, "gpt-6.3-astra", nil, false},
+		{"openai dated astra snapshot", schemas.OpenAI, "gpt-6.3-astra-2026-05-18", nil, false},
+		{"openai earlier model", schemas.OpenAI, "gpt-6.2-sol", nil, true},
+		{"azure astra", schemas.Azure, "gpt-6.3-astra", nil, false},
+		{"azure earlier model", schemas.Azure, "gpt-5.6", nil, true},
+		{"unknown provider passes", schemas.VLLM, "my-audio-model", nil, false},
+		{"datasheet turns a model on", schemas.OpenAI, "gpt-6.2-sol", &schemas.ModelCapabilities{SupportsResponsesAudioInput: new(true)}, false},
+		{"datasheet turns a model off", schemas.OpenAI, "gpt-6.3-astra", &schemas.ModelCapabilities{SupportsResponsesAudioInput: new(false)}, true},
+		{"datasheet turns an unknown provider off", schemas.VLLM, "my-text-model", &schemas.ModelCapabilities{SupportsResponsesAudioInput: new(false)}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.record != nil {
+				installCapabilityRecord(t, tc.model, tc.record)
+			}
+			err := checkResponsesInputMedia(ctx, flatAudioRequest(tc.provider, tc.model))
+			if !tc.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			bifrostErr, ok := providerUtils.AsBifrostBadRequestError(err)
+			require.True(t, ok, "the rejection must surface as a 400, not a conversion failure")
+			require.NotNil(t, bifrostErr.StatusCode)
+			assert.Equal(t, http.StatusBadRequest, *bifrostErr.StatusCode)
+			assert.Contains(t, bifrostErr.Error.Message, tc.model)
+			// OpenAI's own refusal of audio input carries these, and clients branch on them.
+			require.NotNil(t, bifrostErr.Error.Code)
+			assert.Equal(t, "invalid_value", *bifrostErr.Error.Code)
+			assert.Equal(t, "input", bifrostErr.Error.Param)
+		})
+	}
+
+	t.Run("nested input_audio and requests without audio are not gated", func(t *testing.T) {
+		req := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-6.2-sol", Input: []schemas.ResponsesMessage{{
+			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+				Type:  schemas.ResponsesInputMessageContentBlockTypeAudio,
+				Audio: &schemas.ResponsesInputMessageContentBlockAudio{Format: "wav", Data: "UklGRg=="},
+			}}},
+		}}}
+		require.NoError(t, checkResponsesInputMedia(ctx, req))
+		req.Input[0].Content.ContentBlocks[0] = schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: schemas.Ptr("hi")}
+		require.NoError(t, checkResponsesInputMedia(ctx, req))
+	})
+
+	t.Run("flat audio in a function_call_output is gated too", func(t *testing.T) {
+		req := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-6.2-sol", Input: []schemas.ResponsesMessage{{
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: schemas.Ptr("call_1"),
+				Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesFunctionToolCallOutputBlocks: []schemas.ResponsesMessageContentBlock{{
+					Type: schemas.ResponsesInputMessageContentBlockTypeAudio, FileID: schemas.Ptr("file-abc123"),
+				}}},
+			},
+		}}}
+		require.Error(t, checkResponsesInputMedia(ctx, req))
+	})
+}
+
+// TestResponsesFlatInputAudioReachesTheWire drives the provider end to end: an astra request
+// carries audio_url and the PCM format to OpenAI unchanged, and an earlier model is refused with
+// a 400 before any upstream call.
+func TestResponsesFlatInputAudioReachesTheWire(t *testing.T) {
+	var hits atomic.Int32
+	var body atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		body.Store(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt-6.3-astra","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`))
+	}))
+	t.Cleanup(server.Close)
+	provider := NewOpenAIProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, DefaultRequestTimeoutInSeconds: 10, AllowPrivateNetwork: true},
+	}, nil)
+	key := schemas.Key{Value: *schemas.NewSecretVar("sk-test"), Models: []string{"*"}}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	_, bErr := provider.Responses(ctx, key, flatAudioRequest(schemas.OpenAI, "gpt-6.3-astra"))
+	require.Nil(t, bErr)
+	raw, _ := body.Load().([]byte)
+	block := gjson.GetBytes(raw, "input.0.content.1")
+	assert.Equal(t, "input_audio", block.Get("type").String())
+	assert.Equal(t, "data:audio/pcm;base64,AAAA", block.Get("audio_url").String())
+	assert.Equal(t, "audio/pcm", block.Get("format.type").String())
+	assert.Equal(t, int64(24000), block.Get("format.sample_rate").Int())
+	assert.False(t, block.Get("input_audio").Exists())
+
+	before := hits.Load()
+	_, bErr = provider.Responses(ctx, key, flatAudioRequest(schemas.OpenAI, "gpt-6.2-sol"))
+	require.NotNil(t, bErr)
+	require.NotNil(t, bErr.StatusCode)
+	assert.Equal(t, http.StatusBadRequest, *bErr.StatusCode)
+	assert.Equal(t, before, hits.Load(), "a refused request must not reach the upstream")
+}
+
+func TestIsMarkableResponsesInputBlockFlatAudio(t *testing.T) {
+	flat := schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesInputMessageContentBlockTypeAudio, AudioURL: schemas.Ptr("data:audio/wav;base64,UklGRg==")}
+	nested := schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesInputMessageContentBlockTypeAudio, Audio: &schemas.ResponsesInputMessageContentBlockAudio{Format: "wav", Data: "UklGRg=="}}
+	assert.True(t, isMarkableResponsesInputBlock(flat, true))
+	assert.False(t, isMarkableResponsesInputBlock(flat, false))
+	assert.False(t, isMarkableResponsesInputBlock(nested, true))
+}
+
+// BenchmarkCheckResponsesInputMedia measures the gate on the common case: a request without
+// flat audio pays only the scan of its input blocks.
+func BenchmarkCheckResponsesInputMedia(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	input := make([]schemas.ResponsesMessage, 0, 20)
+	for i := 0; i < 20; i++ {
+		input = append(input, schemas.ResponsesMessage{
+			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+				{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: schemas.Ptr("hello")},
+				{Type: schemas.ResponsesInputMessageContentBlockTypeImage, ResponsesInputMessageContentBlockImage: &schemas.ResponsesInputMessageContentBlockImage{ImageURL: schemas.Ptr("https://example.com/a.png")}},
+			}},
+		})
+	}
+	req := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-6.2-sol", Input: input}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := checkResponsesInputMedia(ctx, req); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// A stream reports the tools dropped for its model on the final chunk, as the unary response does.
+func TestResponsesStreamReportsDroppedTools(t *testing.T) {
+	server := completeSSEServer(t, "event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":2,\"response\":"+
+		strings.ReplaceAll(codeInterpreterResponse, "\n", "")+"}\n\n")
+	defer server.Close()
+
+	req := containerSessionsRequest4g()
+	req.Params.Tools = []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeVideoRead, ResponsesToolVideoRead: &schemas.ResponsesToolVideoRead{Execution: schemas.Ptr("client")}}}
+	stream, bifrostErr := newStreamTestProvider(server.URL).ResponsesStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), req)
+	require.Nil(t, bifrostErr)
+	chunks := collectChunks(t, stream)
+	require.NotEmpty(t, chunks)
+	last := chunks[len(chunks)-1].BifrostResponsesStreamResponse
+	require.NotNil(t, last)
+	assert.Equal(t, []string{"video_read"}, last.ExtraFields.DroppedUnsupportedTools)
+}
+
+// TestVideoReadToolGate pins where the video_read tool is sent: the datasheet decides when it
+// says anything; otherwise gpt-6.3-astra on OpenAI and Azure only. Everywhere else, Vertex
+// included, the tool is dropped unless the row turns it on.
+func TestVideoReadToolGate(t *testing.T) {
+	cases := []struct {
+		name     string
+		provider schemas.ModelProvider
+		model    string
+		record   *schemas.ModelCapabilities
+		want     bool
+	}{
+		{"openai astra", schemas.OpenAI, "gpt-6.3-astra", nil, true},
+		{"openai earlier model", schemas.OpenAI, "gpt-6.2-sol", nil, false},
+		{"azure astra", schemas.Azure, "gpt-6.3-astra", nil, true},
+		{"vertex astra without a row", schemas.Vertex, "gpt-6.3-astra", nil, false},
+		{"vertex astra with a row", schemas.Vertex, "gpt-6.3-astra", &schemas.ModelCapabilities{SupportsVideoRead: new(true)}, true},
+		{"openai-compatible provider", schemas.Groq, "gpt-6.3-astra", nil, false},
+		{"bedrock", schemas.Bedrock, "gpt-6.3-astra", nil, false},
+		{"datasheet turns a model on", schemas.OpenAI, "gpt-6.2-sol", &schemas.ModelCapabilities{SupportsVideoRead: new(true)}, true},
+		{"datasheet turns astra off", schemas.OpenAI, "gpt-6.3-astra", &schemas.ModelCapabilities{SupportsVideoRead: new(false)}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.record != nil {
+				installCapabilityRecord(t, tc.model, tc.record)
+			}
+			caps := schemas.ResolveModelCaps(tc.provider, tc.model)
+			assert.Equal(t, tc.want, isOpenAISupportedToolType(schemas.ResponsesToolTypeVideoRead, tc.provider, caps))
+		})
+	}
+
+	t.Run("a dropped video_read is reported and clears a tool_choice naming it", func(t *testing.T) {
+		req := &OpenAIResponsesRequest{ResponsesParameters: schemas.ResponsesParameters{
+			Tools:      []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeVideoRead, ResponsesToolVideoRead: &schemas.ResponsesToolVideoRead{Execution: schemas.Ptr("server")}}},
+			ToolChoice: &schemas.ResponsesToolChoice{ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{Type: "video_read"}},
+		}}
+		dropped := req.filterUnsupportedTools(true, schemas.OpenAI, schemas.ResolveModelCaps(schemas.OpenAI, "gpt-6.2-sol"))
+		assert.Equal(t, []string{"video_read"}, dropped)
+		assert.Empty(t, req.Tools)
+		assert.Nil(t, req.ToolChoice)
+	})
+}
+
+func TestCheckResponsesInputMediaVideoReference(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	req := func(model string) *schemas.BifrostResponsesRequest {
+		return &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: model, Input: []schemas.ResponsesMessage{{
+			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+				Type: schemas.ResponsesInputMessageContentBlockTypeVideoReference, Execution: schemas.Ptr("server"), FileID: schemas.Ptr("file-abc"),
+			}}},
+		}}}
+	}
+	require.NoError(t, checkResponsesInputMedia(ctx, req("gpt-6.3-astra")))
+	err := checkResponsesInputMedia(ctx, req("gpt-6.2-sol"))
+	require.Error(t, err)
+	bifrostErr, ok := providerUtils.AsBifrostBadRequestError(err)
+	require.True(t, ok)
+	assert.Contains(t, bifrostErr.Error.Message, "input_video_reference")
+	require.NotNil(t, bifrostErr.Error.Code)
+	assert.Equal(t, "invalid_value", *bifrostErr.Error.Code)
+	assert.Equal(t, "tools", bifrostErr.Error.Param, "OpenAI points a video refusal at the video tool")
+
+	installCapabilityRecord(t, "gpt-6.3-astra", &schemas.ModelCapabilities{SupportsVideoRead: new(false)})
+	require.Error(t, checkResponsesInputMedia(ctx, req("gpt-6.3-astra")), "a row turning video_read off rejects the reference too")
+}
+
+// TestVideoReferenceGateMatchesTheVideoReadToolGate pins that an input_video_reference is
+// accepted exactly where the video_read tool is kept, for every standard provider with and without
+// a datasheet row: a reference that passed while the tool was dropped would reach the upstream
+// with no tool to read it.
+func TestVideoReferenceGateMatchesTheVideoReadToolGate(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	req := func(provider schemas.ModelProvider, model string) *schemas.BifrostResponsesRequest {
+		return &schemas.BifrostResponsesRequest{Provider: provider, Model: model, Input: []schemas.ResponsesMessage{{
+			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+				Type: schemas.ResponsesInputMessageContentBlockTypeVideoReference, Execution: schemas.Ptr("server"), FileID: schemas.Ptr("file-abc"),
+			}}},
+		}}}
+	}
+	check := func(t *testing.T, row string) {
+		for _, provider := range schemas.StandardProviders {
+			for _, model := range []string{"gpt-6.3-astra", "gpt-6.2-sol"} {
+				toolKept := isOpenAISupportedToolType(schemas.ResponsesToolTypeVideoRead, provider, schemas.ResolveModelCaps(provider, model))
+				err := checkResponsesInputMedia(ctx, req(provider, model))
+				assert.Equal(t, toolKept, err == nil, "%s/%s (%s): video_read kept=%v but the reference error is %v", provider, model, row, toolKept, err)
+			}
+		}
+	}
+	t.Run("no row", func(t *testing.T) { check(t, "no row") })
+	t.Run("row on", func(t *testing.T) {
+		installCapabilityRecord(t, "gpt-6.2-sol", &schemas.ModelCapabilities{SupportsVideoRead: new(true)})
+		check(t, "row on")
+	})
+	t.Run("row off", func(t *testing.T) {
+		installCapabilityRecord(t, "gpt-6.3-astra", &schemas.ModelCapabilities{SupportsVideoRead: new(false)})
+		check(t, "row off")
+	})
+}
+
+// TestResponsesVideoReadReachesTheWire drives the provider end to end for a client-run
+// video_read turn: the tool, the reference and the replayed call/output items reach OpenAI as
+// the caller sent them, and the same request on an earlier model loses the tool (reported in
+// the dropped-tools list) and is refused for the reference.
+func TestResponsesVideoReadReachesTheWire(t *testing.T) {
+	var body atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		body.Store(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt-6.3-astra","output":[{"type":"video_read_call","id":"vr_2","call_id":"call_2","execution":"client","status":"completed","video_id":"vid_1","start_seconds":4,"end_seconds":8,"modalities":["frames"]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`))
+	}))
+	t.Cleanup(server.Close)
+	provider := NewOpenAIProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, DefaultRequestTimeoutInSeconds: 10, AllowPrivateNetwork: true},
+	}, nil)
+	key := schemas.Key{Value: *schemas.NewSecretVar("sk-test"), Models: []string{"*"}}
+
+	const input = `[
+		{"role":"user","content":[{"type":"input_text","text":"What happens in this clip?"},{"type":"input_video_reference","execution":"client","video_id":"vid_1"}]},
+		{"type":"video_read_call","id":"vr_1","call_id":"call_1","execution":"client","status":"completed","video_id":"vid_1","start_seconds":0,"end_seconds":4,"modalities":["frames"]},
+		{"type":"video_read_call_output","call_id":"call_1","execution":"client","status":"completed","output":{"frames":[{"timestamp_seconds":0,"image_url":"data:image/jpeg;base64,AAAA"}]}}
+	]`
+	build := func(model string) *schemas.BifrostResponsesRequest {
+		var messages []schemas.ResponsesMessage
+		require.NoError(t, json.Unmarshal([]byte(input), &messages))
+		return &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: model, Input: messages, Params: &schemas.ResponsesParameters{
+			Tools: []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeVideoRead, ResponsesToolVideoRead: &schemas.ResponsesToolVideoRead{Execution: schemas.Ptr("client")}}},
+		}}
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	resp, bErr := provider.Responses(ctx, key, build("gpt-6.3-astra"))
+	require.Nil(t, bErr)
+	raw, _ := body.Load().([]byte)
+	assert.JSONEq(t, `[{"type":"video_read","execution":"client"}]`, gjson.GetBytes(raw, "tools").Raw)
+	assert.JSONEq(t, `{"type":"input_video_reference","execution":"client","video_id":"vid_1"}`, gjson.GetBytes(raw, "input.0.content.1").Raw)
+	var sent []json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(gjson.GetBytes(raw, "input").Raw), &sent))
+	var want []json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(input), &want))
+	require.Len(t, sent, 3)
+	assert.JSONEq(t, string(want[1]), string(sent[1]))
+	assert.JSONEq(t, string(want[2]), string(sent[2]))
+	require.Len(t, resp.Output, 1)
+	out, err := json.Marshal(resp.Output[0])
+	require.NoError(t, err)
+	assert.Equal(t, "video_read_call", gjson.GetBytes(out, "type").String())
+	assert.Equal(t, 8.0, gjson.GetBytes(out, "end_seconds").Float())
+
+	// The same turn on an earlier model: the reference is refused with a 400.
+	ctx = schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	_, bErr = provider.Responses(ctx, key, build("gpt-6.2-sol"))
+	require.NotNil(t, bErr)
+	require.NotNil(t, bErr.StatusCode)
+	assert.Equal(t, http.StatusBadRequest, *bErr.StatusCode)
+
+	// Without the reference, the tool alone is dropped and reported.
+	ctx = schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	toolOnly := build("gpt-6.2-sol")
+	toolOnly.Input = toolOnly.Input[:1]
+	toolOnly.Input[0].Content.ContentBlocks = toolOnly.Input[0].Content.ContentBlocks[:1]
+	resp, bErr = provider.Responses(ctx, key, toolOnly)
+	require.Nil(t, bErr)
+	raw, _ = body.Load().([]byte)
+	assert.False(t, gjson.GetBytes(raw, "tools").Exists() && len(gjson.GetBytes(raw, "tools").Array()) > 0, "video_read must not reach an earlier model")
+	assert.Equal(t, []string{"video_read"}, resp.ExtraFields.DroppedUnsupportedTools, "the drop reaches the response, which sets x-bifrost-dropped-unsupported-tools")
+}
+
+// TestResponsesPersistentReasoningReachesTheWire drives the provider end to end: on
+// gpt-6.3-astra the persistent block and the clock tool reach OpenAI with no reasoning.effort key
+// at all (OpenAI requires it unset), and replayed run items pass unchanged; on an earlier model
+// both are dropped and reported, so the request runs as ordinary reasoning.
+func TestResponsesPersistentReasoningReachesTheWire(t *testing.T) {
+	var body atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		body.Store(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_1","object":"response","created_at":1,"status":"incomplete","incomplete_details":{"reason":"reasoning_deadline_exceeded"},"model":"gpt-6.3-astra","output":[{"type":"reasoning_deadline","id":"rd_2","deadline":"2026-12-16T12:00:00Z","reason":"turn_start"}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`))
+	}))
+	t.Cleanup(server.Close)
+	provider := NewOpenAIProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, DefaultRequestTimeoutInSeconds: 10, AllowPrivateNetwork: true},
+	}, nil)
+	key := schemas.Key{Value: *schemas.NewSecretVar("sk-test"), Models: []string{"*"}}
+
+	const input = `[
+		{"role":"user","content":"Keep refining the plan until it is done."},
+		{"type":"reasoning_deadline","id":"rd_1","deadline":"2026-12-16T12:00:00Z","reason":"activated"},
+		{"type":"clock_call","id":"cc_1","call_id":"call_9"},
+		{"type":"clock_call_output","id":"cco_1","call_id":"call_9","output":"2026-12-15T13:00:01Z"},
+		{"type":"configuration_update","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}
+	]`
+	build := func(model string) *schemas.BifrostResponsesRequest {
+		var messages []schemas.ResponsesMessage
+		require.NoError(t, json.Unmarshal([]byte(input), &messages))
+		return &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: model, Input: messages, Params: &schemas.ResponsesParameters{
+			Reasoning: &schemas.ResponsesParametersReasoning{Experimental: &schemas.ResponsesReasoningExperimental{
+				Persistent: &schemas.ResponsesReasoningPersistent{Deadline: schemas.Ptr("24h")},
+			}},
+			Tools: []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeClock}},
+		}}
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	resp, bErr := provider.Responses(ctx, key, build("gpt-6.3-astra"))
+	require.Nil(t, bErr)
+	raw, _ := body.Load().([]byte)
+	assert.Equal(t, "24h", gjson.GetBytes(raw, "reasoning.experimental.persistent.deadline").String())
+	assert.False(t, gjson.GetBytes(raw, "reasoning.effort").Exists(), "reasoning.effort must be absent, not null: %s", gjson.GetBytes(raw, "reasoning").Raw)
+	assert.JSONEq(t, `[{"type":"clock"}]`, gjson.GetBytes(raw, "tools").Raw)
+	var sent, want []json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(gjson.GetBytes(raw, "input").Raw), &sent))
+	require.NoError(t, json.Unmarshal([]byte(input), &want))
+	require.Len(t, sent, len(want))
+	for i := 1; i < len(want); i++ {
+		assert.JSONEq(t, string(want[i]), string(sent[i]))
+	}
+	require.NotNil(t, resp.IncompleteDetails)
+	assert.Equal(t, schemas.ResponsesResponseIncompleteReasonReasoningDeadlineExceeded, resp.IncompleteDetails.Reason)
+	require.Len(t, resp.Output, 1)
+	assert.True(t, resp.Output[0].IsVerbatimItem())
+	assert.Empty(t, resp.ExtraFields.DroppedCompatPluginParams)
+
+	ctx = schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	resp, bErr = provider.Responses(ctx, key, build("gpt-6.2-sol"))
+	require.Nil(t, bErr)
+	raw, _ = body.Load().([]byte)
+	assert.False(t, gjson.GetBytes(raw, "reasoning.experimental").Exists())
+	assert.False(t, gjson.GetBytes(raw, "tools").Exists() && len(gjson.GetBytes(raw, "tools").Array()) > 0)
+	assert.Equal(t, []string{"reasoning.experimental"}, resp.ExtraFields.DroppedCompatPluginParams)
+	assert.Equal(t, []string{"clock"}, resp.ExtraFields.DroppedUnsupportedTools)
+	// The configuration_update item carried only persistent reasoning, so it goes with it, and
+	// nothing else in the input changes.
+	assert.NotContains(t, gjson.GetBytes(raw, "input").Raw, "experimental", "the input still carries persistent reasoning")
+	assert.Len(t, gjson.GetBytes(raw, "input").Array(), 4)
+}
+
+// TestConfigurationUpdateLosesPersistentReasoningWhereUnsupported pins that a configuration_update
+// item sent to a model without persistent reasoning keeps every other setting, including a
+// repeated reasoning key, but no experimental block; an item left with nothing else is dropped, and
+// on gpt-6.3-astra the item is sent as is. The drop is reported once.
+func TestConfigurationUpdateLosesPersistentReasoningWhereUnsupported(t *testing.T) {
+	const input = `[
+		{"role":"user","content":"Plan it."},
+		{"type":"configuration_update","reasoning":{"effort":"high","experimental":{"persistent":{"deadline":"24h"}}},"reasoning":{"experimental":{"persistent":{"deadline":"1h"}},"summary":"auto"}},
+		{"type":"configuration_update","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}},
+		{"type":"configuration_update","reasoning":{"experim\u0065ntal":{"persistent":{"deadline":"24h"}}}}
+	]`
+	build := func(model string) *schemas.BifrostResponsesRequest {
+		var messages []schemas.ResponsesMessage
+		require.NoError(t, json.Unmarshal([]byte(input), &messages))
+		return &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: model, Input: messages}
+	}
+	sentInput := func(req *OpenAIResponsesRequest) string {
+		raw, err := req.MarshalJSON()
+		require.NoError(t, err)
+		return gjson.GetBytes(raw, "input").Raw
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	sent := sentInput(ToOpenAIResponsesRequest(ctx, build("gpt-6.2-sol")))
+	assert.JSONEq(t, `[
+		{"role":"user","content":"Plan it."},
+		{"type":"configuration_update","reasoning":{"effort":"high"},"reasoning":{"summary":"auto"}}
+	]`, sent)
+	assert.NotContains(t, sent, "experimental")
+	dropped, _ := ctx.Value(schemas.BifrostContextKeyCompatDroppedParams).([]string)
+	assert.Equal(t, []string{"reasoning.experimental"}, dropped)
+
+	ctx = schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	assert.Equal(t, 3, strings.Count(sentInput(ToOpenAIResponsesRequest(ctx, build("gpt-6.3-astra"))), `"type":"configuration_update"`))
+	assert.Nil(t, ctx.Value(schemas.BifrostContextKeyCompatDroppedParams))
+
+	// A provider that takes no configuration_update items drops them all, and still reports the
+	// persistent reasoning they carried.
+	ctx = schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	mantle := build("openai.gpt-6.2-sol")
+	mantle.Provider = schemas.BedrockMantle
+	assert.NotContains(t, sentInput(ToOpenAIResponsesRequest(ctx, mantle)), "configuration_update")
+	dropped, _ = ctx.Value(schemas.BifrostContextKeyCompatDroppedParams).([]string)
+	assert.Equal(t, []string{"reasoning.experimental"}, dropped)
+}
+
+// TestOpenAIResponsesRequestKeepsEffortBesidePersistent pins that only an unset effort is removed:
+// a caller who sets one with persistent reasoning gets it sent, and OpenAI answers for the clash.
+func TestOpenAIResponsesRequestKeepsEffortBesidePersistent(t *testing.T) {
+	persistent := &schemas.ResponsesReasoningExperimental{Persistent: &schemas.ResponsesReasoningPersistent{Deadline: schemas.Ptr("24h")}}
+	req := &OpenAIResponsesRequest{Model: "gpt-6.3-astra", ResponsesParameters: schemas.ResponsesParameters{
+		Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("high"), Experimental: persistent},
+	}}
+	raw, err := req.MarshalJSON()
+	require.NoError(t, err)
+	assert.Equal(t, "high", gjson.GetBytes(raw, "reasoning.effort").String())
+
+	// Without persistent reasoning an unset effort keeps today's encoding.
+	req.Reasoning = &schemas.ResponsesParametersReasoning{Summary: schemas.Ptr("auto")}
+	raw, err = req.MarshalJSON()
+	require.NoError(t, err)
+	assert.Equal(t, gjson.Null, gjson.GetBytes(raw, "reasoning.effort").Type)
+	assert.True(t, gjson.GetBytes(raw, "reasoning.effort").Exists())
+
+	// A reasoning.max_tokens budget is not turned into an effort beside persistent reasoning,
+	// since OpenAI rejects one there; without persistent reasoning it still is.
+	budget := func(model string) []byte {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		out := ToOpenAIResponsesRequest(ctx, &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: model, Input: []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Plan it.")},
+		}}, Params: &schemas.ResponsesParameters{
+			Reasoning: &schemas.ResponsesParametersReasoning{MaxTokens: schemas.Ptr(4000), Experimental: persistent},
+		}})
+		raw, err := out.MarshalJSON()
+		require.NoError(t, err)
+		return raw
+	}
+	raw = budget("gpt-6.3-astra")
+	assert.False(t, gjson.GetBytes(raw, "reasoning.effort").Exists(), "no effort beside persistent reasoning: %s", gjson.GetBytes(raw, "reasoning").Raw)
+	assert.False(t, gjson.GetBytes(raw, "reasoning.max_tokens").Exists())
+	assert.True(t, gjson.GetBytes(raw, "reasoning.experimental").Exists())
+	raw = budget("gpt-6.2-sol")
+	assert.NotEmpty(t, gjson.GetBytes(raw, "reasoning.effort").String())
+	assert.False(t, gjson.GetBytes(raw, "reasoning.experimental").Exists())
+}
+
+func TestVertexMusePublisherModel(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	for _, tc := range []struct {
+		provider    schemas.ModelProvider
+		model, want string
+	}{
+		{schemas.Vertex, "meta/muse-ember-1.1", "muse-ember-1.1"},
+		{schemas.Vertex, "muse-ember-1.1", "muse-ember-1.1"},
+		{schemas.Vertex, "meta/llama-4", "meta/llama-4"},
+		{schemas.Vertex, "mistral-small-2503", "mistral-small-2503"},
+		{schemas.Vertex, "xai/grok-4.20-non-reasoning", "xai/grok-4.20-non-reasoning"},
+		{schemas.OpenRouter, "meta/muse-ember-1.1", "meta/muse-ember-1.1"},
+		{schemas.OpenAI, "meta/muse-ember-1.1", "meta/muse-ember-1.1"},
+	} {
+		req := &schemas.BifrostResponsesRequest{Provider: tc.provider, Model: tc.model, Input: []schemas.ResponsesMessage{}}
+		got := ToOpenAIResponsesRequest(ctx, req)
+		require.NotNil(t, got)
+		assert.Equal(t, tc.want, got.Model, "%s/%s", tc.provider, tc.model)
+		assert.Equal(t, tc.model, req.Model)
+	}
+}
+
+func BenchmarkVertexMusePublisherModel(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	for _, model := range []string{"muse-ember-1.1", "meta/muse-ember-1.1"} {
+		b.Run(model, func(b *testing.B) {
+			req := &schemas.BifrostResponsesRequest{Provider: schemas.Vertex, Model: model, Input: []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}}}}
+			for b.Loop() {
+				ToOpenAIResponsesRequest(ctx, req)
+			}
 		})
 	}
 }

@@ -3,12 +3,14 @@ package integrations
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
 	"github.com/bytedance/sonic"
@@ -22,6 +24,7 @@ import (
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
 
@@ -1423,6 +1426,77 @@ func Test_createBedrockInvokeRouteConfig_MarksAnthropicInvokeIngress(t *testing.
 	}
 }
 
+// Test_createBedrockCountTokensRouteConfig_AcceptsBothInputForms: AWS CountTokens takes a
+// converse or an invokeModel input. Claude Code sends invokeModel (an InvokeModel body,
+// base64), which the route used to refuse with "input.converse is required".
+func Test_createBedrockCountTokensRouteConfig_AcceptsBothInputForms(t *testing.T) {
+	marker := schemas.BifrostContextKey("bedrock-anthropic-invoke-ingress")
+	route := createBedrockCountTokensRouteConfig("/bedrock", &mockHandlerStore{})
+	invokeBody := `{"anthropic_version":"bedrock-2023-05-31","max_tokens":1,"system":[{"type":"text","text":"You are Claude Code."}],` +
+		`"tools":[{"name":"Bash","description":"Run a shell command","input_schema":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}],` +
+		`"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"Hello there"}]}`
+	invokeEnvelope := func(body string) string {
+		return `{"input":{"invokeModel":{"body":"` + base64.StdEncoding.EncodeToString([]byte(body)) + `"}}}`
+	}
+	convert := func(t *testing.T, envelope string) (*schemas.BifrostContext, *schemas.BifrostRequest, error) {
+		t.Helper()
+		httpCtx := &fasthttp.RequestCtx{}
+		httpCtx.SetUserValue("modelId", "global.anthropic.claude-sonnet-4-6")
+		req, ok := route.GetRequestTypeInstance(context.Background()).(*bedrock.BedrockCountTokensRequest)
+		require.True(t, ok)
+		require.NoError(t, sonic.Unmarshal([]byte(envelope), req))
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		require.NoError(t, route.PreCallback(httpCtx, ctx, req))
+		bifrostReq, err := route.RequestConverter(ctx, req)
+		return ctx, bifrostReq, err
+	}
+
+	t.Run("invokeModel input", func(t *testing.T) {
+		ctx, bifrostReq, err := convert(t, invokeEnvelope(invokeBody))
+		require.NoError(t, err)
+		countReq := bifrostReq.CountTokensRequest
+		require.NotNil(t, countReq)
+		assert.Equal(t, schemas.Bedrock, countReq.Provider)
+		assert.Equal(t, "global.anthropic.claude-sonnet-4-6", countReq.Model)
+		input, err := sonic.Marshal(countReq.Input)
+		require.NoError(t, err)
+		assert.Equal(t, "system", gjson.GetBytes(input, "0.role").String(), "the system prompt is counted: %s", input)
+		assert.Equal(t, "You are Claude Code.", gjson.GetBytes(input, "0.content.0.text").String(), "input=%s", input)
+		assert.Equal(t, "user", gjson.GetBytes(input, "1.role").String(), "input=%s", input)
+		require.NotNil(t, countReq.Params)
+		require.Len(t, countReq.Params.Tools, 1)
+		assert.Equal(t, "Bash", *countReq.Params.Tools[0].Name)
+		assert.NotNil(t, countReq.Params.Reasoning, "thinking is counted")
+		marked, _ := ctx.Value(marker).(bool)
+		assert.True(t, marked, "an invokeModel count is built for the upstream API the InvokeModel route would use")
+	})
+
+	t.Run("converse input", func(t *testing.T) {
+		ctx, bifrostReq, err := convert(t, `{"input":{"converse":{"messages":[{"role":"user","content":[{"text":"Hello there"}]}]}}}`)
+		require.NoError(t, err)
+		require.NotNil(t, bifrostReq.CountTokensRequest)
+		assert.Equal(t, "global.anthropic.claude-sonnet-4-6", bifrostReq.CountTokensRequest.Model)
+		require.Len(t, bifrostReq.CountTokensRequest.Input, 1)
+		marked, _ := ctx.Value(marker).(bool)
+		assert.False(t, marked, "a converse count keeps Converse routing")
+	})
+
+	for _, tc := range []struct {
+		name     string
+		envelope string
+		wantErr  string
+	}{
+		{"neither input form", `{"input":{}}`, "input.converse or input.invokeModel is required"},
+		{"invokeModel body that is not a Messages request", invokeEnvelope(`{"inputText":"hi"}`), "input.invokeModel.body must be a Messages request"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := convert(t, tc.envelope)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
 // Test_bedrockPreCallback_ReadsInvokeGuardrailHeaders pins the InvokeModel ingress half of
 // #7696's follow-up: the X-Amzn-Bedrock-Guardrail* request headers, the AWS-native way to
 // name a guardrail on InvokeModel, reach the canonical guardrailConfig extra param.
@@ -1473,5 +1547,84 @@ func Test_bedrockPreCallback_ReadsInvokeGuardrailHeaders(t *testing.T) {
 				assert.False(t, has, "no guardrail must be invented without headers")
 			}
 		})
+	}
+}
+
+func TestStreamDisconnectBeforeTerminalUsage(t *testing.T) {
+	for _, route := range []string{"bedrock", "review waiting", "review write"} {
+		for _, keep := range []bool{false, true} {
+			mode := "cancel"
+			if keep {
+				mode = "complete"
+			}
+			t.Run(route+"/"+mode, func(t *testing.T) {
+				bctx, cancel := schemas.NewBifrostContextWithCancel(t.Context())
+				defer cancel()
+				bctx.SetValue(schemas.BifrostContextKeyCompleteOnClientDisconnect, keep)
+				config := RouteConfig{Type: RouteConfigTypeAnthropic, StreamConfig: &StreamConfig{}}
+				if route == "bedrock" {
+					config.Type = RouteConfigTypeBedrock
+				} else {
+					config.review = &safeguardReview{settings: reviewStore{}}
+				}
+				config.StreamConfig.ResponsesStreamResponseConverter = func(*schemas.BifrostContext, *schemas.BifrostResponsesStreamResponse) (string, interface{}, error) {
+					if route == "bedrock" {
+						return "", &bedrock.BedrockStreamEvent{Role: schemas.Ptr("assistant")}, nil
+					}
+					return "message_start", []byte(`{"type":"message_start"}`), nil
+				}
+				upstream := make(chan *schemas.BifrostStreamChunk, 1)
+				finished := make(chan struct{})
+				ctx := &fasthttp.RequestCtx{}
+				ctx.SetUserValue(schemas.BifrostContextKeyTraceCompleter, func([]schemas.PluginLogEntry) { close(finished) })
+				router := NewGenericRouter(nil, &mockHandlerStore{}, nil, nil, nil, bifrost.NewNoOpLogger())
+				router.handleStreaming(ctx, bctx, config, schemas.ResponsesStreamRequest, upstream, cancel)
+				closed := false
+				defer func() {
+					if !closed {
+						close(upstream)
+					}
+				}()
+				first := &schemas.BifrostStreamChunk{BifrostResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{}}
+				reader := ctx.Response.BodyStream().(*lib.SSEStreamReader)
+				if route == "review waiting" {
+					upstream <- first
+					_, err := reader.Read(make([]byte, 512))
+					require.NoError(t, err)
+				}
+				require.NoError(t, reader.Close())
+				if route != "review waiting" {
+					upstream <- first
+				}
+				require.Eventually(t, func() bool {
+					return bctx.Err() != nil || bctx.Value(schemas.BifrostContextKeyClientDisconnected) == true
+				}, time.Second, time.Millisecond)
+				if keep {
+					require.NoError(t, bctx.Err())
+					require.Equal(t, true, bctx.Value(schemas.BifrostContextKeyClientDisconnected))
+				} else {
+					require.ErrorIs(t, bctx.Err(), context.Canceled)
+				}
+				select {
+				case <-finished:
+					t.Fatal("trace finished before upstream drained")
+				default:
+				}
+				upstream <- &schemas.BifrostStreamChunk{
+					BifrostResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+						Type:     schemas.ResponsesStreamResponseTypeCompleted,
+						Response: &schemas.BifrostResponsesResponse{Usage: &schemas.ResponsesResponseUsage{TotalTokens: 42}},
+					},
+				}
+				close(upstream)
+				closed = true
+				select {
+				case <-finished:
+				case <-time.After(time.Second):
+					t.Fatal("stream did not finish")
+				}
+				require.Empty(t, upstream)
+			})
+		}
 	}
 }

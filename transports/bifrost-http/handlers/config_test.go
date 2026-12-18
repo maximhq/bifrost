@@ -1084,6 +1084,73 @@ func TestUpdateConfig_MCPOAuthPrivateAllowlist(t *testing.T) {
 	assert.Empty(t, persistedAllowlist())
 }
 
+// TestUpdateConfig_MCPOAuthReturnURLAllowlist pins how PUT /api/config handles
+// mcp_oauth_return_url_allowlist: it is persisted when sent, kept when omitted,
+// refused when an entry is not an https (or localhost) origin, and cleared by [].
+// A caller admitted with auth bypassed may resend the current value but not change it.
+func TestUpdateConfig_MCPOAuthReturnURLAllowlist(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	persisted := func() []string {
+		t.Helper()
+		stored, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		return stored.MCPOAuthReturnURLAllowlist
+	}
+
+	set := putConfigCtx(`{"client_config":{"log_retention_days":8,"mcp_oauth_return_url_allowlist":["https://app.example.com","http://localhost:3000"]}}`)
+	h.updateConfig(set)
+	require.Equal(t, fasthttp.StatusOK, set.Response.StatusCode(), string(set.Response.Body()))
+	want := []string{"https://app.example.com", "http://localhost:3000"}
+	assert.Equal(t, want, cfg.GetMCPOAuthReturnURLAllowlist(), "the running config allows the origins at once")
+	assert.Equal(t, want, persisted())
+
+	omitted := putConfigCtx(`{"client_config":{"log_retention_days":8}}`)
+	h.updateConfig(omitted)
+	require.Equal(t, fasthttp.StatusOK, omitted.Response.StatusCode(), string(omitted.Response.Body()))
+	assert.Equal(t, want, persisted(), "an omitted allowlist must be kept")
+
+	for _, body := range []string{
+		`{"client_config":{"log_retention_days":8}}`,
+		`{"client_config":{"log_retention_days":8,"mcp_oauth_return_url_allowlist":["https://app.example.com","http://localhost:3000"]}}`,
+	} {
+		kept := putConfigCtx(body)
+		kept.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
+		h.updateConfig(kept)
+		require.Equal(t, fasthttp.StatusOK, kept.Response.StatusCode(), string(kept.Response.Body()))
+		assert.Equal(t, want, persisted())
+	}
+	for _, body := range []string{
+		`{"client_config":{"log_retention_days":8,"mcp_oauth_return_url_allowlist":["https://app.example.com","https://evil.example.com"]}}`,
+		`{"client_config":{"log_retention_days":8,"mcp_oauth_return_url_allowlist":[]}}`,
+	} {
+		changed := putConfigCtx(body)
+		changed.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
+		h.updateConfig(changed)
+		require.Equal(t, fasthttp.StatusForbidden, changed.Response.StatusCode(), string(changed.Response.Body()))
+		assert.Contains(t, string(changed.Response.Body()), "mcp_oauth_return_url_allowlist requires an authenticated admin session")
+		assert.Equal(t, want, persisted(), "an auth-bypassed caller must not change the allowlist")
+		assert.Equal(t, want, cfg.GetMCPOAuthReturnURLAllowlist())
+	}
+
+	for _, entry := range []string{"http://app.example.com", "https://app.example.com/path", "https://*.example.com", "app.example.com", "*"} {
+		invalid := putConfigCtx(`{"client_config":{"log_retention_days":8,"mcp_oauth_return_url_allowlist":["` + entry + `"]}}`)
+		h.updateConfig(invalid)
+		require.Equal(t, fasthttp.StatusBadRequest, invalid.Response.StatusCode(), entry+": "+string(invalid.Response.Body()))
+		assert.Contains(t, string(invalid.Response.Body()), "mcp_oauth_return_url_allowlist")
+		assert.Equal(t, want, persisted())
+	}
+
+	cleared := putConfigCtx(`{"client_config":{"log_retention_days":8,"mcp_oauth_return_url_allowlist":[]}}`)
+	h.updateConfig(cleared)
+	require.Equal(t, fasthttp.StatusOK, cleared.Response.StatusCode(), string(cleared.Response.Body()))
+	assert.Empty(t, persisted())
+	assert.Empty(t, cfg.GetMCPOAuthReturnURLAllowlist())
+}
+
 // failingReloadConfigManager fails the post-save reload, as a config store read
 // error would.
 type failingReloadConfigManager struct{ stubConfigManager }

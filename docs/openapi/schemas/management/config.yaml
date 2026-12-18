@@ -225,6 +225,18 @@ ClientConfig:
         config.json. Link-local and cloud metadata addresses are always refused
         and cannot be listed. Omit to keep the current list; send [] to clear it.
         Changing it requires an authenticated admin session.
+    mcp_oauth_return_url_allowlist:
+      type: array
+      items:
+        type: string
+      description: >
+        Origins (scheme://host[:port], no path or query) an MCP OAuth sign-in
+        may send the browser back to when the request that started it carried
+        an absolute return_url. Entries must use https unless the host is
+        localhost, and name one host without wildcards. A return_url that is a
+        dashboard path under /workspace/ needs no entry. Omit to keep the
+        current list; send [] to clear it. Changing it requires an
+        authenticated admin session.
     a2a_private_allowlist:
       type: array
       items:
@@ -324,6 +336,14 @@ ClientConfig:
       type: boolean
       default: false
       description: When true, scoped temporary tokens can authorize the MCP per-user OAuth and per-user-headers auth pages.
+    mcp_last_user_credential:
+      type: boolean
+      default: false
+      description: |
+        Default for `per_user_oauth` MCP clients whose `last_user_credential`
+        is "inherit": when true and a client's admin discovery credential needs
+        reauthorization, its tool list keeps refreshing with the token of the
+        user who signed in most recently.
     async_job_result_ttl:
       type: integer
       minimum: 0

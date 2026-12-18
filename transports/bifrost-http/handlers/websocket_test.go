@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +17,173 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/valyala/fasthttp"
 )
+
+// TestBroadcastMarshaledMessageToSkipsRejectedClients checks that a client the filter rejects receives nothing,
+// while an accepted one receives the message: the rejected client's next message is a later broadcast to all.
+func TestBroadcastMarshaledMessageToSkipsRejectedClients(t *testing.T) {
+	h, addr, stop := startWebSocketTestServer(t)
+	defer stop()
+
+	allowed := dialWebSocket(t, addr)
+	defer allowed.Close()
+	waitForClientCount(t, h, 1)
+	allowedServerClient := snapshotClients(h)[0]
+	rejected := dialWebSocket(t, addr)
+	defer rejected.Close()
+	waitForClientCount(t, h, 2)
+
+	h.BroadcastMarshaledMessageTo([]byte(`{"type":"private"}`), func(client *WebSocketClient) bool {
+		return client == allowedServerClient
+	})
+	h.BroadcastMarshaledMessage([]byte(`{"type":"public"}`))
+
+	for _, c := range []struct {
+		conn *websocket.Conn
+		want string
+	}{{allowed, `{"type":"private"}`}, {rejected, `{"type":"public"}`}} {
+		if err := c.conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		_, payload, err := c.conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("read failed: %v", err)
+		}
+		if string(payload) != c.want {
+			t.Fatalf("first message = %s, want %s", payload, c.want)
+		}
+	}
+}
+
+// TestBroadcastMarshaledMessageToRechecksBeforeEachWrite checks that allow is asked about a client right before
+// its write, not for every client up front. The permission is revoked once the first client has received the
+// message, so the second client must be refused. Asked up front, allow would answer for the second client
+// before any write happened, wait out its timeout, and let the message through.
+func TestBroadcastMarshaledMessageToRechecksBeforeEachWrite(t *testing.T) {
+	h, addr, stop := startWebSocketTestServer(t)
+	defer stop()
+
+	conns := []*websocket.Conn{dialWebSocket(t, addr), dialWebSocket(t, addr)}
+	for _, conn := range conns {
+		defer conn.Close()
+	}
+	waitForClientCount(t, h, 2)
+
+	// Whichever client receives the private message first revokes the permission for the rest.
+	revoked := make(chan struct{})
+	var revokeOnce sync.Once
+	first := make([]chan string, len(conns))
+	for i, conn := range conns {
+		first[i] = make(chan string, 1)
+		go func() {
+			if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				first[i] <- err.Error()
+				return
+			}
+			_, payload, err := conn.ReadMessage()
+			if err != nil {
+				first[i] <- err.Error()
+				return
+			}
+			if string(payload) == `{"type":"private"}` {
+				revokeOnce.Do(func() { close(revoked) })
+			}
+			first[i] <- string(payload)
+		}()
+	}
+
+	var calls atomic.Int32
+	h.BroadcastMarshaledMessageTo([]byte(`{"type":"private"}`), func(*WebSocketClient) bool {
+		if calls.Add(1) == 1 {
+			return true
+		}
+		select {
+		case <-revoked:
+			return false
+		case <-time.After(2 * time.Second):
+			return true
+		}
+	})
+	h.BroadcastMarshaledMessage([]byte(`{"type":"public"}`))
+
+	got := []string{<-first[0], <-first[1]}
+	private, public := 0, 0
+	for _, payload := range got {
+		switch payload {
+		case `{"type":"private"}`:
+			private++
+		case `{"type":"public"}`:
+			public++
+		}
+	}
+	if private != 1 || public != 1 {
+		t.Fatalf("first messages = %v, want one private and one public", got)
+	}
+}
+
+// TestBroadcastMarshaledMessageToRechecksAfterWaitingForTheWriteLock checks that a write queued behind another
+// write to the same client asks allow again once it holds the client's write lock. The test holds the lock as
+// the earlier write would, revokes the permission while the broadcast waits, then releases the lock: the client
+// must not receive the private message. Asked before taking the lock, allow would answer true and the queued
+// write would go out after the revoke.
+func TestBroadcastMarshaledMessageToRechecksAfterWaitingForTheWriteLock(t *testing.T) {
+	h, addr, stop := startWebSocketTestServer(t)
+	defer stop()
+
+	conn := dialWebSocket(t, addr)
+	defer conn.Close()
+	waitForClientCount(t, h, 1)
+	client := snapshotClients(h)[0]
+
+	var permitted atomic.Bool
+	permitted.Store(true)
+	client.mu.Lock()
+	// A failed wait below must not leave the lock held, or the server's cleanup would block on it.
+	unlock := sync.OnceFunc(client.mu.Unlock)
+	defer unlock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.BroadcastMarshaledMessageTo([]byte(`{"type":"private"}`), func(*WebSocketClient) bool {
+			return permitted.Load()
+		})
+	}()
+	waitForWriteLockWaiter(t)
+	permitted.Store(false)
+	unlock()
+	<-done
+
+	h.BroadcastMarshaledMessage([]byte(`{"type":"public"}`))
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	_, payload, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if string(payload) != `{"type":"public"}` {
+		t.Fatalf("first message = %s, want the public one: the queued write ignored the revoked permission", payload)
+	}
+}
+
+// waitForWriteLockWaiter waits until a goroutine is blocked on a client's write lock inside writeSafely, so a
+// test that holds that lock knows the write is queued behind it. The handler does not expose its waiters, so
+// the test reads the goroutine stacks.
+func waitForWriteLockWaiter(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		buf := make([]byte, 1<<20)
+		buf = buf[:runtime.Stack(buf, true)]
+		for _, stack := range strings.Split(string(buf), "\n\n") {
+			lock := strings.Index(stack, "sync.(*Mutex).Lock(")
+			if lock >= 0 && strings.Contains(stack[lock:], ").writeSafely(") {
+				return
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("no write queued behind the client's write lock")
+}
 
 // panicWatchLogger counts broadcast errors that carry a recovered panic.
 //
@@ -209,7 +378,7 @@ func TestWebSocketWriteAfterHandlerReturn(t *testing.T) {
 	// Three writes: the first would nil-deref, the rest would report a
 	// "concurrent write" that never happened.
 	for i := range 3 {
-		err := h.sendMessageSafely(stale[0], websocket.TextMessage, []byte(`{"type":"store_update"}`))
+		err := h.sendMessageSafely(stale[0], websocket.TextMessage, []byte(`{"type":"store_update"}`), nil)
 		if err == nil {
 			t.Fatalf("write %d to a disconnected client unexpectedly succeeded", i+1)
 		}
@@ -292,9 +461,107 @@ func TestWebSocketStopClosesClients(t *testing.T) {
 	stale := snapshotClients(h)
 	stop() // calls h.Stop()
 
-	if err := h.sendMessageSafely(stale[0], websocket.TextMessage, []byte(`{"type":"store_update"}`)); err == nil {
+	if err := h.sendMessageSafely(stale[0], websocket.TextMessage, []byte(`{"type":"store_update"}`), nil); err == nil {
 		t.Fatal("write to a stopped handler's client unexpectedly succeeded")
 	} else if strings.Contains(err.Error(), "panic") {
 		t.Fatalf("write after Stop panicked inside the websocket library: %v", err)
+	}
+}
+
+// TestWebSocketClientRecordsAPIKeyAuth checks that a client remembers the identity it connected with: whether
+// it authenticated with an API key, its user, its role and whether it is the local admin. The test server
+// stands in for the auth middleware: it sets each identity value from a test header, and leaves it unset when
+// the header is absent.
+func TestWebSocketClientRecordsAPIKeyAuth(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h := NewWebSocketHandler(ctx, nil)
+	r := router.New()
+	h.RegisterRoutes(r)
+	h.StartHeartbeat()
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := &fasthttp.Server{Handler: func(rc *fasthttp.RequestCtx) {
+		if string(rc.Request.Header.Peek("X-Test-Api-Key")) == "1" {
+			rc.SetUserValue(schemas.IsAPIKeyAuthContextKey, true)
+		}
+		if userID := string(rc.Request.Header.Peek("X-Test-User-Id")); userID != "" {
+			rc.SetUserValue(schemas.BifrostContextKeyUserID, userID)
+		}
+		if string(rc.Request.Header.Peek("X-Test-Role-Id")) == "7" {
+			rc.SetUserValue(schemas.BifrostContextKeyUserRoleID, uint(7))
+		}
+		if string(rc.Request.Header.Peek("X-Test-Local-Admin")) == "1" {
+			rc.SetUserValue(schemas.IsLocalAdminContextKey, true)
+		}
+		r.Handler(rc)
+	}}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() {
+		h.Stop()
+		_ = srv.Shutdown()
+	}()
+
+	for _, tc := range []struct {
+		name           string
+		headers        map[string]string
+		wantAPIKey     bool
+		wantUserID     string
+		wantRoleID     uint
+		wantHasRole    bool
+		wantLocalAdmin bool
+	}{
+		{name: "anonymous"},
+		{
+			name:        "session",
+			headers:     map[string]string{"X-Test-User-Id": "user-1", "X-Test-Role-Id": "7"},
+			wantUserID:  "user-1",
+			wantRoleID:  7,
+			wantHasRole: true,
+		},
+		{
+			name:       "api key",
+			headers:    map[string]string{"X-Test-Api-Key": "1", "X-Test-User-Id": "creator-1"},
+			wantAPIKey: true,
+			wantUserID: "creator-1",
+		},
+		{
+			name:           "local admin",
+			headers:        map[string]string{"X-Test-Local-Admin": "1"},
+			wantLocalAdmin: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := http.Header{}
+			for name, value := range tc.headers {
+				headers.Set(name, value)
+			}
+			conn, resp, err := websocket.DefaultDialer.Dial("ws://"+ln.Addr().String()+"/ws", headers)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			defer conn.Close()
+			waitForClientCount(t, h, 1)
+			client := snapshotClients(h)[0]
+			if got := client.IsAPIKey(); got != tc.wantAPIKey {
+				t.Fatalf("IsAPIKey() = %v, want %v", got, tc.wantAPIKey)
+			}
+			if got := client.UserID(); got != tc.wantUserID {
+				t.Fatalf("UserID() = %q, want %q", got, tc.wantUserID)
+			}
+			if gotRole, gotHasRole := client.RoleID(); gotRole != tc.wantRoleID || gotHasRole != tc.wantHasRole {
+				t.Fatalf("RoleID() = (%d, %v), want (%d, %v)", gotRole, gotHasRole, tc.wantRoleID, tc.wantHasRole)
+			}
+			if got := client.IsLocalAdmin(); got != tc.wantLocalAdmin {
+				t.Fatalf("IsLocalAdmin() = %v, want %v", got, tc.wantLocalAdmin)
+			}
+			_ = conn.Close()
+			waitForClientCount(t, h, 0)
+		})
 	}
 }

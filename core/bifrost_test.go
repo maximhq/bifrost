@@ -22,13 +22,16 @@ import (
 	"github.com/maximhq/bifrost/core/internal/memtest"
 	"github.com/maximhq/bifrost/core/keyselectors"
 	"github.com/maximhq/bifrost/core/mcp"
+	"github.com/maximhq/bifrost/core/providers/anthropic"
 	mistralprovider "github.com/maximhq/bifrost/core/providers/mistral"
+	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/core/streamusage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"github.com/valyala/fasthttp"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
 )
@@ -4249,6 +4252,17 @@ func TestClearCtxForFallback_DropsCallerSuppliedKey(t *testing.T) {
 		t.Fatalf("ProviderResponseHeaders survived clearCtxForFallback: %v", headers)
 	}
 
+	// Tools and parameters a provider dropped are reported for the attempt that dropped them.
+	schemas.AppendToContextList(ctx, schemas.BifrostContextKeyDroppedUnsupportedTools, "video_read")
+	schemas.AppendToContextList(ctx, schemas.BifrostContextKeyCompatDroppedParams, "reasoning.experimental")
+	clearCtxForFallback(ctx)
+	if dropped, ok := ctx.Value(schemas.BifrostContextKeyDroppedUnsupportedTools).([]string); ok {
+		t.Fatalf("DroppedUnsupportedTools survived clearCtxForFallback: %v", dropped)
+	}
+	if dropped, ok := ctx.Value(schemas.BifrostContextKeyCompatDroppedParams).([]string); ok {
+		t.Fatalf("CompatDroppedParams survived clearCtxForFallback: %v", dropped)
+	}
+
 	keys, _, err := bifrost.selectKeyFromProviderForModelWithPool(ctx, schemas.ChatCompletionRequest, schemas.Anthropic, "claude-opus-4-5", schemas.Anthropic)
 	if err != nil {
 		t.Fatalf("selectKeyFromProviderForModelWithPool: %v", err)
@@ -5628,6 +5642,17 @@ func TestClearCtxForFallback_ClearsPreviousFallbackPin(t *testing.T) {
 
 	if pin, ok := ctx.Value(schemas.BifrostContextKeyAPIKeyID).(string); ok && pin != "" {
 		t.Fatalf("fallback pin survived clearCtxForFallback: %q", pin)
+	}
+}
+
+// BenchmarkClearCtxForFallback is the per-attempt reset a fallback pays before it runs.
+// It does not run on a request served by its first attempt.
+func BenchmarkClearCtxForFallback(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	b.ReportAllocs()
+	for b.Loop() {
+		clearCtxForFallback(ctx)
 	}
 }
 
@@ -11198,5 +11223,1244 @@ func TestResolveRawAdvisorToolAliases_NoMatchDoesNotAllocatePerTool(t *testing.T
 	one, many := allocs(build(1)), allocs(build(200))
 	if many > one {
 		t.Fatalf("no-match allocations grew with the tools array: %.0f allocs for 1 tool, %.0f for 200", one, many)
+	}
+}
+
+type uniqueTraceTracer struct {
+	schemas.NoOpTracer
+	seq atomic.Int64
+}
+
+func (t *uniqueTraceTracer) CreateTrace(_ string, _ ...string) string {
+	return fmt.Sprintf("trace-%d", t.seq.Add(1))
+}
+
+type observedContextIdentity struct {
+	requestID  string
+	traceID    string
+	virtualKey string
+	customVal  any
+	rootCtx    *schemas.BifrostContext
+	isStream   bool
+}
+
+func drainStreamWithDeadline(ch <-chan *schemas.BifrostStreamChunk, timeout time.Duration) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case _, ok := <-ch:
+			if !ok {
+				return nil
+			}
+		case <-timer.C:
+			return fmt.Errorf("timed out after %v waiting for stream to close", timeout)
+		}
+	}
+}
+
+type identityRecordingPlugin struct {
+	mu            sync.Mutex
+	observed      []observedContextIdentity
+	capturedCtx   *schemas.BifrostContext
+	shortCircuit  bool
+	customKey     any
+	streamFactory func(ctx *schemas.BifrostContext) chan *schemas.BifrostStreamChunk
+}
+
+func (p *identityRecordingPlugin) GetName() string { return "identity-recording" }
+func (p *identityRecordingPlugin) Cleanup() error  { return nil }
+func (p *identityRecordingPlugin) PreRequestHook(_ *schemas.BifrostContext, _ *schemas.BifrostRequest) error {
+	return nil
+}
+
+func (p *identityRecordingPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	reqID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+	traceID, _ := ctx.Value(schemas.BifrostContextKeyTraceID).(string)
+	vk, _ := ctx.Value(schemas.BifrostContextKeyVirtualKey).(string)
+	var customVal any
+	if p.customKey != nil {
+		customVal = ctx.Value(p.customKey)
+	}
+
+	p.mu.Lock()
+	p.observed = append(p.observed, observedContextIdentity{
+		requestID:  reqID,
+		traceID:    traceID,
+		virtualKey: vk,
+		customVal:  customVal,
+		rootCtx:    ctx.Root(),
+		isStream:   req.RequestType == schemas.ChatCompletionStreamRequest,
+	})
+	p.capturedCtx = ctx.Root()
+	p.mu.Unlock()
+
+	if p.shortCircuit {
+		switch req.RequestType {
+		case schemas.ChatCompletionStreamRequest:
+			if p.streamFactory != nil {
+				return req, &schemas.LLMPluginShortCircuit{Stream: p.streamFactory(ctx)}, nil
+			}
+			ch := make(chan *schemas.BifrostStreamChunk, 1)
+			ch <- &schemas.BifrostStreamChunk{
+				BifrostChatResponse: &schemas.BifrostChatResponse{Model: "gpt-4o-mini"},
+			}
+			close(ch)
+			return req, &schemas.LLMPluginShortCircuit{Stream: ch}, nil
+		case schemas.ChatCompletionRequest:
+			return req, &schemas.LLMPluginShortCircuit{
+				Response: &schemas.BifrostResponse{
+					ChatResponse: &schemas.BifrostChatResponse{Model: "gpt-4o-mini"},
+				},
+			}, nil
+		case schemas.ResponsesRequest:
+			return req, &schemas.LLMPluginShortCircuit{
+				Response: &schemas.BifrostResponse{
+					ResponsesResponse: &schemas.BifrostResponsesResponse{Model: "gpt-4o-mini"},
+				},
+			}, nil
+		case schemas.ListModelsRequest:
+			return req, &schemas.LLMPluginShortCircuit{
+				Response: &schemas.BifrostResponse{
+					ListModelsResponse: &schemas.BifrostListModelsResponse{},
+				},
+			}, nil
+		case schemas.ModelRetrieveRequest:
+			return req, &schemas.LLMPluginShortCircuit{
+				Response: &schemas.BifrostResponse{
+					ModelRetrieveResponse: &schemas.BifrostModelRetrieveResponse{},
+				},
+			}, nil
+		}
+	}
+	return req, nil, nil
+}
+
+func (p *identityRecordingPlugin) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, bifrostErr, nil
+}
+
+type mcpIdentityRecordingPlugin struct {
+	schemas.MCPPluginNoOpHooks
+	mu        sync.Mutex
+	observed  []observedContextIdentity
+	customKey any
+}
+
+func (p *mcpIdentityRecordingPlugin) GetName() string { return "mcp-identity-recording" }
+func (p *mcpIdentityRecordingPlugin) Cleanup() error  { return nil }
+
+func (p *mcpIdentityRecordingPlugin) PreMCPHook(ctx *schemas.BifrostContext, req *schemas.BifrostMCPRequest) (*schemas.BifrostMCPRequest, *schemas.MCPPluginShortCircuit, error) {
+	reqID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+	traceID, _ := ctx.Value(schemas.BifrostContextKeyTraceID).(string)
+	vk, _ := ctx.Value(schemas.BifrostContextKeyVirtualKey).(string)
+	var customVal any
+	if p.customKey != nil {
+		customVal = ctx.Value(p.customKey)
+	}
+
+	p.mu.Lock()
+	p.observed = append(p.observed, observedContextIdentity{
+		requestID:  reqID,
+		traceID:    traceID,
+		virtualKey: vk,
+		customVal:  customVal,
+		rootCtx:    ctx.Root(),
+		isStream:   false,
+	})
+	p.mu.Unlock()
+
+	switch req.RequestType {
+	case schemas.MCPRequestTypeChatToolCall:
+		return req, &schemas.MCPPluginShortCircuit{
+			Response: &schemas.BifrostMCPResponse{
+				ChatMessage: &schemas.ChatMessage{
+					Role:    schemas.ChatMessageRoleTool,
+					Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("ok")},
+				},
+			},
+		}, nil
+	case schemas.MCPRequestTypeResponsesToolCall:
+		return req, &schemas.MCPPluginShortCircuit{
+			Response: &schemas.BifrostMCPResponse{
+				ResponsesMessage: &schemas.ResponsesMessage{},
+			},
+		}, nil
+	}
+	return req, nil, nil
+}
+
+func TestNilContextSDKRequestsHaveIsolatedIdentity(t *testing.T) {
+	type customCtxKey struct{}
+
+	// Seed Init parent context with stale identity, governance, and custom keys to verify
+	// nil-context requests isolate from both sibling requests and the instance context.
+	initCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	initCtx.SetValue(schemas.BifrostContextKeyRequestID, "init-req-id")
+	initCtx.SetValue(schemas.BifrostContextKeyTraceID, "init-trace-id")
+	initCtx.SetValue(schemas.BifrostContextKeyVirtualKey, "init-vk")
+	initCtx.SetValue(customCtxKey{}, "init-custom")
+	defer initCtx.Cancel()
+
+	tracer := &uniqueTraceTracer{}
+	plugin := &identityRecordingPlugin{shortCircuit: true, customKey: customCtxKey{}}
+	mcpPlugin := &mcpIdentityRecordingPlugin{customKey: customCtxKey{}}
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 1, 10)
+	client, err := Init(initCtx, schemas.BifrostConfig{
+		Account:    account,
+		Logger:     NewNoOpLogger(),
+		Tracer:     tracer,
+		LLMPlugins: []schemas.LLMPlugin{plugin},
+		MCPPlugins: []schemas.MCPPlugin{mcpPlugin},
+		MCPConfig:  &schemas.MCPConfig{},
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+
+	// 1. Realtime turn with nil context, followed by cleanup.
+	rtHooks, rtErr := client.RunRealtimeTurnPreHooks(nil, &schemas.BifrostRequest{
+		RequestType:      schemas.RealtimeRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-4o-realtime"},
+	})
+	require.Nil(t, rtErr)
+	require.NotNil(t, rtHooks)
+	rtHooks.Cleanup()
+
+	// 2. Chat stream with nil context.
+	streamCh, streamErr := client.ChatCompletionStreamRequest(nil, &schemas.BifrostChatRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-4o-mini",
+		Input: []schemas.ChatMessage{{
+			Role:    schemas.ChatMessageRoleUser,
+			Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")},
+		}},
+	})
+	require.Nil(t, streamErr)
+	require.NoError(t, drainStreamWithDeadline(streamCh, 2*time.Second))
+
+	// 3. Non-stream chat request with nil context.
+	_, chatErr := client.ChatCompletionRequest(nil, &schemas.BifrostChatRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-4o-mini",
+		Input: []schemas.ChatMessage{{
+			Role:    schemas.ChatMessageRoleUser,
+			Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")},
+		}},
+	})
+	require.Nil(t, chatErr)
+
+	// 4. WebSocket stream pre-hooks with nil context.
+	wsHooks, wsErr := client.RunStreamPreHooks(nil, &schemas.BifrostRequest{
+		RequestType: schemas.WebSocketResponsesRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-4o-mini",
+		},
+	})
+	require.Nil(t, wsErr)
+	require.NotNil(t, wsHooks)
+	wsHooks.Cleanup()
+
+	// 5. Responses request with nil context.
+	_, respErr := client.ResponsesRequest(nil, &schemas.BifrostResponsesRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-4o-mini",
+		Input: []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
+		}},
+	})
+	require.Nil(t, respErr)
+
+	// 6. ListModels request with nil context.
+	_, listModelsErr := client.ListModelsRequest(nil, &schemas.BifrostListModelsRequest{
+		Provider: schemas.OpenAI,
+	})
+	require.Nil(t, listModelsErr)
+
+	// 7. ModelRetrieve request with nil context.
+	_, retrieveErr := client.ModelRetrieveRequest(nil, &schemas.BifrostModelRetrieveRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-4o-mini",
+	})
+	require.Nil(t, retrieveErr)
+
+	// 8. Standalone MCP chat tool execution with nil context.
+	_, mcpChatErr := client.ExecuteChatMCPTool(nil, &schemas.ChatAssistantMessageToolCall{
+		ID:       schemas.Ptr("call-1"),
+		Type:     schemas.Ptr("function"),
+		Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("alpha-echo"), Arguments: `{}`},
+	})
+	require.Nil(t, mcpChatErr)
+
+	// 9. Standalone MCP responses tool execution with nil context.
+	_, mcpRespErr := client.ExecuteResponsesMCPTool(nil, &schemas.ResponsesToolMessage{
+		CallID:    schemas.Ptr("call-2"),
+		Name:      schemas.Ptr("alpha-echo"),
+		Arguments: schemas.Ptr(`{}`),
+	})
+	require.Nil(t, mcpRespErr)
+
+	plugin.mu.Lock()
+	observed := append([]observedContextIdentity(nil), plugin.observed...)
+	plugin.mu.Unlock()
+	require.Len(t, observed, 7)
+
+	mcpPlugin.mu.Lock()
+	mcpObserved := append([]observedContextIdentity(nil), mcpPlugin.observed...)
+	mcpPlugin.mu.Unlock()
+	require.Len(t, mcpObserved, 2)
+
+	// Completed nil-context operations release their internal cancellation watchers.
+	assert.Error(t, observed[0].rootCtx.Err(), "realtime turn cleanup should cancel nil-context watcher")
+	require.Eventually(t, func() bool {
+		return observed[1].rootCtx.Err() != nil
+	}, 2*time.Second, 10*time.Millisecond, "completed stream should cancel nil-context watcher")
+	assert.Error(t, observed[2].rootCtx.Err(), "completed chat request should cancel nil-context watcher")
+	assert.Error(t, observed[3].rootCtx.Err(), "websocket pre-hooks cleanup should cancel nil-context watcher")
+	assert.Error(t, observed[4].rootCtx.Err(), "completed responses request should cancel nil-context watcher")
+	assert.Error(t, observed[5].rootCtx.Err(), "completed list models request should cancel nil-context watcher")
+	assert.Error(t, observed[6].rootCtx.Err(), "completed model retrieve request should cancel nil-context watcher")
+	assert.Error(t, mcpObserved[0].rootCtx.Err(), "completed chat MCP tool call should cancel nil-context watcher")
+	assert.Error(t, mcpObserved[1].rootCtx.Err(), "completed responses MCP tool call should cancel nil-context watcher")
+
+	seenReqIDs := make(map[string]struct{}, len(observed)+len(mcpObserved))
+	seenTraceIDs := make(map[string]struct{}, 3)
+	for i, item := range observed {
+		assert.NotEmpty(t, item.requestID, "call %d requestID should be populated", i)
+		assert.NotEqual(t, "init-req-id", item.requestID, "call %d must not inherit init request ID", i)
+		assert.Empty(t, item.virtualKey, "call %d must not inherit init virtual key", i)
+		assert.Nil(t, item.customVal, "call %d must not inherit init custom key", i)
+		assert.NotContains(t, seenReqIDs, item.requestID, "call %d reused a request ID", i)
+		seenReqIDs[item.requestID] = struct{}{}
+
+		// Unary LLM calls do not allocate a stream trace in core, so they must observe an
+		// empty trace ID rather than inheriting one from Init.
+		if i != 0 && i != 1 && i != 3 {
+			assert.Empty(t, item.traceID, "unary call %d must not inherit a stale trace ID", i)
+			continue
+		}
+		assert.NotEmpty(t, item.traceID, "call %d traceID should be populated", i)
+		assert.NotEqual(t, "init-trace-id", item.traceID, "call %d must not inherit init trace ID", i)
+		assert.NotContains(t, seenTraceIDs, item.traceID, "call %d reused a trace ID", i)
+		seenTraceIDs[item.traceID] = struct{}{}
+	}
+	for i, item := range mcpObserved {
+		assert.NotEmpty(t, item.requestID, "mcp call %d requestID should be populated", i)
+		assert.NotEqual(t, "init-req-id", item.requestID, "mcp call %d must not inherit init request ID", i)
+		assert.Empty(t, item.virtualKey, "mcp call %d must not inherit init virtual key", i)
+		assert.Nil(t, item.customVal, "mcp call %d must not inherit init custom key", i)
+		assert.Empty(t, item.traceID, "mcp call %d must not inherit init trace ID", i)
+		assert.NotContains(t, seenReqIDs, item.requestID, "mcp call %d reused a request ID", i)
+		seenReqIDs[item.requestID] = struct{}{}
+	}
+
+	// Explicit caller context keeps its caller-supplied values and is not canceled by Bifrost.
+	callerCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	callerCtx.SetValue(schemas.BifrostContextKeyRequestID, "caller-req-123")
+	callerCtx.SetValue(schemas.BifrostContextKeyTraceID, "caller-trace-456")
+	callerCtx.SetValue(customCtxKey{}, "caller-custom")
+	defer callerCtx.Cancel()
+
+	explicitCh, explicitErr := client.ChatCompletionStreamRequest(callerCtx, &schemas.BifrostChatRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-4o-mini",
+		Input: []schemas.ChatMessage{{
+			Role:    schemas.ChatMessageRoleUser,
+			Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")},
+		}},
+	})
+	require.Nil(t, explicitErr)
+	require.NoError(t, drainStreamWithDeadline(explicitCh, 2*time.Second))
+	assert.NoError(t, callerCtx.Err())
+
+	plugin.mu.Lock()
+	explicitObs := plugin.observed[len(plugin.observed)-1]
+	plugin.mu.Unlock()
+	assert.Equal(t, "caller-req-123", explicitObs.requestID)
+	assert.Equal(t, "caller-trace-456", explicitObs.traceID)
+	assert.Equal(t, "caller-custom", explicitObs.customVal)
+	assert.NoError(t, explicitObs.rootCtx.Err())
+
+	// Instance shutdown cancels an in-flight nil-context operation while it is still active.
+	activeHooks, activeErr := client.RunStreamPreHooks(nil, &schemas.BifrostRequest{
+		RequestType: schemas.WebSocketResponsesRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-4o-mini",
+		},
+	})
+	require.Nil(t, activeErr)
+	require.NotNil(t, activeHooks)
+	defer activeHooks.Cleanup()
+
+	plugin.mu.Lock()
+	activeNilRootCtx := plugin.capturedCtx
+	plugin.mu.Unlock()
+
+	require.NoError(t, activeNilRootCtx.Err())
+	client.Shutdown()
+	select {
+	case <-activeNilRootCtx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected active nil-context request context to cancel on client.Shutdown()")
+	}
+	assert.Error(t, activeNilRootCtx.Err())
+}
+
+func TestNilContextStreamForwardingStopsOnShutdown(t *testing.T) {
+	initCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer initCtx.Cancel()
+
+	secondChunkHandedOff := make(chan struct{})
+	producerDone := make(chan struct{})
+
+	plugin := &identityRecordingPlugin{
+		shortCircuit: true,
+		streamFactory: func(ctx *schemas.BifrostContext) chan *schemas.BifrostStreamChunk {
+			ch := make(chan *schemas.BifrostStreamChunk)
+			go func() {
+				defer close(producerDone)
+				defer close(ch)
+				select {
+				case ch <- &schemas.BifrostStreamChunk{
+					BifrostChatResponse: &schemas.BifrostChatResponse{Model: "gpt-4o-mini"},
+				}:
+				case <-ctx.Done():
+					return
+				}
+				select {
+				case ch <- &schemas.BifrostStreamChunk{
+					BifrostChatResponse: &schemas.BifrostChatResponse{Model: "gpt-4o-mini"},
+				}:
+					close(secondChunkHandedOff)
+				case <-ctx.Done():
+					return
+				}
+				<-ctx.Done()
+			}()
+			return ch
+		},
+	}
+
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 1, 10)
+	client, err := Init(initCtx, schemas.BifrostConfig{
+		Account:    account,
+		Logger:     NewNoOpLogger(),
+		LLMPlugins: []schemas.LLMPlugin{plugin},
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+
+	forwarderDone := make(chan struct{})
+	var forwarderOnce sync.Once
+	client.streamForwarderDoneHook = func() {
+		forwarderOnce.Do(func() {
+			close(forwarderDone)
+		})
+	}
+
+	streamCh, streamErr := client.ChatCompletionStreamRequest(nil, &schemas.BifrostChatRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-4o-mini",
+		Input: []schemas.ChatMessage{{
+			Role:    schemas.ChatMessageRoleUser,
+			Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")},
+		}},
+	})
+	require.Nil(t, streamErr)
+	require.NotNil(t, streamCh)
+
+	// Consume only the first chunk, then abandon reading.
+	select {
+	case chunk, ok := <-streamCh:
+		require.True(t, ok)
+		require.NotNil(t, chunk)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first stream chunk")
+	}
+
+	// Wait until the forwarder has read chunk 2 from rawStream and blocked trying to send it.
+	select {
+	case <-secondChunkHandedOff:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for forwarder to accept second chunk")
+	}
+
+	// Shutting down the client must unblock the blocked send and exit the forwarder while streamCh stays unread.
+	client.Shutdown()
+	select {
+	case <-forwarderDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("nil-context stream forwarding blocked after client.Shutdown()")
+	}
+
+	select {
+	case _, ok := <-streamCh:
+		assert.False(t, ok, "expected wrapped output stream to close on shutdown without draining in-flight chunks")
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out reading closed state from wrapped stream")
+	}
+
+	select {
+	case <-producerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected producer goroutine to observe shutdown cancellation")
+	}
+}
+
+func TestConcurrentNilContextSDKRequestsHaveIsolatedIdentity(t *testing.T) {
+	type customCtxKey struct{}
+
+	initCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	initCtx.SetValue(schemas.BifrostContextKeyRequestID, "init-req-id")
+	initCtx.SetValue(schemas.BifrostContextKeyTraceID, "init-trace-id")
+	initCtx.SetValue(schemas.BifrostContextKeyVirtualKey, "init-vk")
+	initCtx.SetValue(customCtxKey{}, "init-custom")
+	defer initCtx.Cancel()
+
+	tracer := &uniqueTraceTracer{}
+	plugin := &identityRecordingPlugin{shortCircuit: true, customKey: customCtxKey{}}
+	mcpPlugin := &mcpIdentityRecordingPlugin{customKey: customCtxKey{}}
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 1, 10)
+	client, err := Init(initCtx, schemas.BifrostConfig{
+		Account:    account,
+		Logger:     NewNoOpLogger(),
+		Tracer:     tracer,
+		LLMPlugins: []schemas.LLMPlugin{plugin},
+		MCPPlugins: []schemas.MCPPlugin{mcpPlugin},
+		MCPConfig:  &schemas.MCPConfig{},
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+
+	const workers = 64
+	var wg sync.WaitGroup
+	var errMu sync.Mutex
+	var workerErrs []string
+	recordErr := func(msg string) {
+		errMu.Lock()
+		workerErrs = append(workerErrs, msg)
+		errMu.Unlock()
+	}
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+
+			streamCh, streamErr := client.ChatCompletionStreamRequest(nil, &schemas.BifrostChatRequest{
+				Provider: schemas.OpenAI,
+				Model:    "gpt-4o-mini",
+				Input: []schemas.ChatMessage{{
+					Role:    schemas.ChatMessageRoleUser,
+					Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")},
+				}},
+			})
+			if streamErr != nil {
+				recordErr(fmt.Sprintf("worker %d stream err: %v", idx, streamErr))
+			} else if err := drainStreamWithDeadline(streamCh, 2*time.Second); err != nil {
+				recordErr(fmt.Sprintf("worker %d stream drain err: %v", idx, err))
+			}
+
+			switch idx % 5 {
+			case 0:
+				if _, callErr := client.ChatCompletionRequest(nil, &schemas.BifrostChatRequest{
+					Provider: schemas.OpenAI,
+					Model:    "gpt-4o-mini",
+					Input: []schemas.ChatMessage{{
+						Role:    schemas.ChatMessageRoleUser,
+						Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")},
+					}},
+				}); callErr != nil {
+					recordErr(fmt.Sprintf("worker %d chat err: %v", idx, callErr))
+				}
+			case 1:
+				if _, callErr := client.ResponsesRequest(nil, &schemas.BifrostResponsesRequest{
+					Provider: schemas.OpenAI,
+					Model:    "gpt-4o-mini",
+					Input: []schemas.ResponsesMessage{{
+						Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+						Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
+					}},
+				}); callErr != nil {
+					recordErr(fmt.Sprintf("worker %d responses err: %v", idx, callErr))
+				}
+			case 2:
+				if _, callErr := client.ListModelsRequest(nil, &schemas.BifrostListModelsRequest{
+					Provider: schemas.OpenAI,
+				}); callErr != nil {
+					recordErr(fmt.Sprintf("worker %d list models err: %v", idx, callErr))
+				}
+			case 3:
+				if _, callErr := client.ModelRetrieveRequest(nil, &schemas.BifrostModelRetrieveRequest{
+					Provider: schemas.OpenAI,
+					Model:    "gpt-4o-mini",
+				}); callErr != nil {
+					recordErr(fmt.Sprintf("worker %d model retrieve err: %v", idx, callErr))
+				}
+			case 4:
+				if _, callErr := client.ExecuteChatMCPTool(nil, &schemas.ChatAssistantMessageToolCall{
+					ID:       schemas.Ptr("call-concurrent"),
+					Type:     schemas.Ptr("function"),
+					Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("alpha-echo"), Arguments: `{}`},
+				}); callErr != nil {
+					recordErr(fmt.Sprintf("worker %d mcp err: %v", idx, callErr))
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	require.Empty(t, workerErrs)
+
+	plugin.mu.Lock()
+	llmObserved := append([]observedContextIdentity(nil), plugin.observed...)
+	plugin.mu.Unlock()
+	mcpPlugin.mu.Lock()
+	mcpObserved := append([]observedContextIdentity(nil), mcpPlugin.observed...)
+	mcpPlugin.mu.Unlock()
+
+	allObserved := make([]observedContextIdentity, 0, len(llmObserved)+len(mcpObserved))
+	allObserved = append(allObserved, llmObserved...)
+	allObserved = append(allObserved, mcpObserved...)
+	require.Len(t, allObserved, workers*2)
+
+	seenReqIDs := make(map[string]struct{}, len(allObserved))
+	seenTraceIDs := make(map[string]struct{}, workers)
+	for i, item := range allObserved {
+		assert.NotEmpty(t, item.requestID, "call %d missing requestID", i)
+		assert.NotEqual(t, "init-req-id", item.requestID, "call %d inherited init request ID", i)
+		assert.Empty(t, item.virtualKey, "call %d inherited init virtual key", i)
+		assert.Nil(t, item.customVal, "call %d inherited init custom value", i)
+		assert.NotContains(t, seenReqIDs, item.requestID, "call %d reused requestID", i)
+		seenReqIDs[item.requestID] = struct{}{}
+		if item.isStream {
+			assert.NotEmpty(t, item.traceID, "stream call %d missing traceID", i)
+			assert.NotEqual(t, "init-trace-id", item.traceID, "stream call %d inherited init trace ID", i)
+			assert.NotContains(t, seenTraceIDs, item.traceID, "stream call %d reused traceID", i)
+			seenTraceIDs[item.traceID] = struct{}{}
+		} else {
+			assert.Empty(t, item.traceID, "unary call %d unexpectedly inherited traceID", i)
+		}
+	}
+	assert.Len(t, seenTraceIDs, workers)
+
+	require.Eventually(t, func() bool {
+		for _, item := range allObserved {
+			if item.rootCtx.Err() == nil {
+				return false
+			}
+		}
+		return true
+	}, 2*time.Second, 10*time.Millisecond, "expected all concurrent nil-context request watchers to cancel on completion")
+}
+
+func BenchmarkNewRequestContext(b *testing.B) {
+	b.Run("caller-ctx", func(b *testing.B) {
+		initCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		defer initCtx.Cancel()
+		client := &Bifrost{ctx: initCtx}
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		defer ctx.Cancel()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			got, cancel := client.newRequestContext(ctx)
+			if got != ctx || cancel != nil {
+				b.Fatal("expected caller context passthrough with nil cancel")
+			}
+		}
+	})
+	b.Run("nil-ctx", func(b *testing.B) {
+		initCtx, initCancel := schemas.NewBifrostContextWithCancel(context.Background())
+		defer initCancel()
+		client := &Bifrost{ctx: initCtx}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			got, cancel := client.newRequestContext(nil)
+			if got == nil || cancel == nil {
+				b.Fatal("expected isolated context and cancel func")
+			}
+			cancel()
+		}
+	})
+}
+
+func TestNilContextLiveSessionContentDownloadCompletesAndCloses(t *testing.T) {
+	initCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer initCtx.Cancel()
+
+	releaseTail := make(chan struct{})
+	stallRelease := make(chan struct{})
+	defer close(stallRelease)
+
+	var reqCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := reqCount.Add(1)
+		w.Header().Set("Content-Type", "audio/wav")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("RIFF"))
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		if n == 1 {
+			select {
+			case <-releaseTail:
+				_, _ = w.Write([]byte("....WAVEfmt "))
+			case <-r.Context().Done():
+			}
+			return
+		}
+		select {
+		case <-r.Context().Done():
+		case <-stallRelease:
+		}
+	}))
+	defer srv.Close()
+
+	plugin := &identityRecordingPlugin{shortCircuit: false}
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 10, srv.URL)
+	account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+	account.configs[schemas.OpenAI].NetworkConfig.AllowPrivateNetwork = true
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{
+		ID:     "key-openai",
+		Value:  *schemas.NewSecretVar("dummy-test-key"),
+		Models: schemas.WhiteList{"*"},
+		Weight: 1,
+	}})
+
+	client, err := Init(initCtx, schemas.BifrostConfig{
+		Account:    account,
+		Logger:     NewNoOpLogger(),
+		LLMPlugins: []schemas.LLMPlugin{plugin},
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+
+	// 1. Full streamed download keeps owned nil-ctx alive after LiveSessionContentRequest returns
+	// and cancels it once Body.Close finishes.
+	content, bifrostErr := client.LiveSessionContentRequest(nil, &schemas.BifrostLiveContentRequest{
+		Provider:  schemas.OpenAI,
+		SessionID: "live_123",
+	})
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, content)
+	require.NotNil(t, content.Body)
+
+	plugin.mu.Lock()
+	firstRootCtx := plugin.capturedCtx
+	plugin.mu.Unlock()
+	require.NotNil(t, firstRootCtx)
+	require.NoError(t, firstRootCtx.Err(), "nil-ctx must remain active while LiveContentResponse.Body is still open")
+
+	close(releaseTail)
+	body, readErr := io.ReadAll(content.Body)
+	require.NoError(t, readErr)
+	assert.Equal(t, "RIFF....WAVEfmt ", string(body))
+	require.NoError(t, firstRootCtx.Err(), "nil-ctx must stay active until Body.Close is called")
+
+	require.NoError(t, content.Body.Close())
+	assert.Error(t, firstRootCtx.Err(), "Body.Close must cancel owned nil-ctx watcher")
+
+	// 2. Early Close before EOF cancels the owned context first so an unconsumed recording does
+	// not block waiting for the upstream stream to finish.
+	partial, partialErr := client.LiveSessionContentRequest(nil, &schemas.BifrostLiveContentRequest{
+		Provider:  schemas.OpenAI,
+		SessionID: "live_123",
+	})
+	require.Nil(t, partialErr)
+	require.NotNil(t, partial)
+	require.NotNil(t, partial.Body)
+
+	plugin.mu.Lock()
+	secondRootCtx := plugin.capturedCtx
+	plugin.mu.Unlock()
+	require.NotNil(t, secondRootCtx)
+	require.NoError(t, secondRootCtx.Err())
+
+	buf := make([]byte, 4)
+	n, err := io.ReadFull(partial.Body, buf)
+	require.NoError(t, err)
+	assert.Equal(t, "RIFF", string(buf[:n]))
+
+	closed := make(chan error, 1)
+	go func() {
+		closed <- partial.Body.Close()
+	}()
+	select {
+	case closeErr := <-closed:
+		require.NoError(t, closeErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("early Body.Close blocked waiting on stalled upstream stream")
+	}
+	assert.Error(t, secondRootCtx.Err(), "early Body.Close must cancel owned nil-ctx watcher")
+}
+
+// regionalProvider reports a fixed processing region, as an OpenAI provider pointed
+// at a data residency endpoint does, while serving through the wrapped provider.
+type regionalProvider struct {
+	schemas.Provider
+	region schemas.ProcessingRegion
+}
+
+func (p *regionalProvider) ProcessingRegion() schemas.ProcessingRegion { return p.region }
+
+// routingInfoRecorder records the routing info post-hooks see, where pricing runs.
+type routingInfoRecorder struct {
+	mu   sync.Mutex
+	seen []schemas.RoutingInfo
+}
+
+func (p *routingInfoRecorder) GetName() string { return "routing-info-recorder" }
+func (p *routingInfoRecorder) Cleanup() error  { return nil }
+func (p *routingInfoRecorder) PreRequestHook(*schemas.BifrostContext, *schemas.BifrostRequest) error {
+	return nil
+}
+func (p *routingInfoRecorder) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	return req, nil, nil
+}
+func (p *routingInfoRecorder) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if resp != nil {
+		p.seen = append(p.seen, resp.GetExtraFields().RoutingInfo)
+	}
+	if bifrostErr != nil {
+		p.seen = append(p.seen, bifrostErr.ExtraFields.RoutingInfo)
+	}
+	return resp, bifrostErr, nil
+}
+
+// TestRequestWorkerStampsProviderProcessingRegion pins that every attempt's routing info
+// carries the processing region its provider's configuration sends to, so pricing in
+// post-hooks applies the regional uplift, and that a provider reporting no region
+// leaves it empty.
+func TestRequestWorkerStampsProviderProcessingRegion(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-4o-mini",`+
+			`"choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],`+
+			`"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	}))
+	t.Cleanup(server.Close)
+
+	for _, tc := range []struct {
+		name   string
+		region schemas.ProcessingRegion
+	}{
+		{"regional endpoint", schemas.ProcessingRegionUS},
+		{"global endpoint", schemas.ProcessingRegionNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := &routingInfoRecorder{}
+			tracer := newDeferredStreamTracer()
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, server.URL)
+			account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{
+				ID: "k", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 100,
+			}})
+			client, err := Init(context.Background(), schemas.BifrostConfig{
+				Account: account, Logger: NewNoOpLogger(), LLMPlugins: []schemas.LLMPlugin{recorder}, Tracer: tracer,
+			})
+			if err != nil {
+				t.Fatalf("Init failed: %v", err)
+			}
+			t.Cleanup(client.Shutdown)
+			cfg, _ := account.GetConfigForProvider(schemas.OpenAI)
+			cfg.NetworkConfig.MaxRetries = 0
+			realPq, err := client.getProviderQueue(schemas.OpenAI)
+			if err != nil {
+				t.Fatalf("getProviderQueue: %v", err)
+			}
+			pq := &ProviderQueue{queue: make(chan *ChannelMessage, 1), done: make(chan struct{})}
+			client.requestQueues.Store(schemas.OpenAI, pq)
+			t.Cleanup(func() { client.requestQueues.Store(schemas.OpenAI, realPq) })
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go client.requestWorker(&regionalProvider{Provider: openai.NewOpenAIProvider(cfg, NewNoOpLogger()), region: tc.region}, cfg, pq, &wg)
+
+			ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
+			defer ctx.Cancel()
+			ctx.SetValue(schemas.BifrostContextKeyTraceID, "trace-region")
+			resp, bifrostErr := client.ChatCompletionRequest(ctx, &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4o-mini",
+				Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}}})
+			pq.signalClosing()
+			wg.Wait()
+			require.Nil(t, bifrostErr)
+			require.NotNil(t, resp)
+
+			assert.Equal(t, tc.region, resp.ExtraFields.RoutingInfo.ProcessingRegion, "final response routing info")
+			// The llm.call span is priced from the response it is populated with, before the
+			// worker stamps the final routing info, so it needs the region too.
+			spans := tracer.llmSpans()
+			require.Len(t, spans, 1)
+			require.NotNil(t, spans[0].populated, "llm.call span was not populated with the response")
+			assert.Equal(t, tc.region, spans[0].populated.GetExtraFields().RoutingInfo.ProcessingRegion, "routing info the llm.call span is priced from")
+			recorder.mu.Lock()
+			defer recorder.mu.Unlock()
+			require.Len(t, recorder.seen, 1)
+			assert.Equal(t, tc.region, recorder.seen[0].ProcessingRegion, "routing info seen by post-hooks")
+		})
+	}
+}
+
+// idleTimeoutStreamProvider streams one chunk and then fails with a stream idle timeout, leaving
+// the usage it had accumulated on the context for the estimator to bill.
+type idleTimeoutStreamProvider struct {
+	schemas.Provider
+}
+
+func (p *idleTimeoutStreamProvider) ChatCompletionStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), _ schemas.Key, _ *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	stream := make(chan *schemas.BifrostStreamChunk, 2)
+	go func() {
+		defer postHookSpanFinalizer(ctx)
+		defer close(stream)
+		chunk, _ := postHookRunner(ctx, &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{Object: "chat.completion.chunk",
+			Choices: []schemas.BifrostResponseChoice{{ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{Delta: &schemas.ChatStreamResponseChoiceDelta{Content: new("hi")}}}}}}, nil)
+		stream <- &schemas.BifrostStreamChunk{BifrostChatResponse: chunk.ChatResponse}
+		ctx.SetValue(schemas.BifrostContextKeyStreamAccumulatedUsage, &schemas.BifrostLLMUsage{PromptTokens: 10, CompletionTokens: 3, TotalTokens: 13})
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		_, bifrostErr := postHookRunner(ctx, nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "stream idle", Error: providerUtils.ErrStreamIdleTimeout}})
+		stream <- &schemas.BifrostStreamChunk{BifrostError: bifrostErr}
+	}()
+	return stream, nil
+}
+
+// billedGeoRecorder records the inference geo on the billed usage of every error post-hooks see.
+type billedGeoRecorder struct {
+	routingInfoRecorder
+	geos []*string
+}
+
+func (p *billedGeoRecorder) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if bifrostErr != nil && bifrostErr.ExtraFields.BilledUsage != nil {
+		p.geos = append(p.geos, bifrostErr.ExtraFields.BilledUsage.InferenceGeo)
+	}
+	return resp, bifrostErr, nil
+}
+
+// TestStreamEstimatedUsageCarriesProcessingRegion pins that usage estimated for a stream that
+// ends in a cancellation or timeout carries the attempt's processing region. The estimate is made
+// after the routing info is stamped, and failed requests are priced from their usage alone, so
+// without the region a regional stream that times out is billed at the base rate.
+func TestStreamEstimatedUsageCarriesProcessingRegion(t *testing.T) {
+	recorder := &billedGeoRecorder{}
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 1, 1)
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{
+		ID: "k", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 100,
+	}})
+	client, err := Init(context.Background(), schemas.BifrostConfig{
+		Account: account, Logger: NewNoOpLogger(), LLMPlugins: []schemas.LLMPlugin{recorder},
+	})
+	if err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	t.Cleanup(client.Shutdown)
+	cfg, _ := account.GetConfigForProvider(schemas.OpenAI)
+	cfg.NetworkConfig.MaxRetries = 0
+	realPq, err := client.getProviderQueue(schemas.OpenAI)
+	if err != nil {
+		t.Fatalf("getProviderQueue: %v", err)
+	}
+	pq := &ProviderQueue{queue: make(chan *ChannelMessage, 1), done: make(chan struct{})}
+	client.requestQueues.Store(schemas.OpenAI, pq)
+	t.Cleanup(func() { client.requestQueues.Store(schemas.OpenAI, realPq) })
+	var wg sync.WaitGroup
+	wg.Add(1)
+	upstream := &regionalProvider{Provider: &idleTimeoutStreamProvider{Provider: openai.NewOpenAIProvider(cfg, NewNoOpLogger())}, region: schemas.ProcessingRegionUS}
+	go client.requestWorker(upstream, cfg, pq, &wg)
+
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
+	defer ctx.Cancel()
+	stream, bifrostErr := client.ChatCompletionStreamRequest(ctx, &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4o-mini",
+		Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}}})
+	if bifrostErr != nil {
+		t.Fatalf("stream request failed: %s", bifrostErr.Error.Message)
+	}
+	for range stream {
+	}
+	pq.signalClosing()
+	wg.Wait()
+
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	require.Len(t, recorder.geos, 1, "post-hooks must see the timed-out stream's billed usage")
+	require.NotNil(t, recorder.geos[0], "estimated usage has no inference geo, so it is priced at the base rate")
+	assert.Equal(t, schemas.InferenceGeoUS, *recorder.geos[0])
+}
+
+// TestTurnHooksUseTheConnectionsProcessingRegion pins that WebSocket and realtime turns are priced
+// with the region of the upstream connection serving them, as its transport recorded it when it
+// dialed, and fall back to the provider's current configuration only when nothing was recorded.
+// The provider here is configured for the US endpoint; a connection dialed to another endpoint (an
+// earlier configuration, or chatgpt.com for a Codex turn) records its own region.
+func TestTurnHooksUseTheConnectionsProcessingRegion(t *testing.T) {
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 10, "https://us.api.openai.com")
+	recorder := &routingInfoRecorder{}
+	client, err := Init(context.Background(), schemas.BifrostConfig{
+		Account:    account,
+		Logger:     NewNoOpLogger(),
+		LLMPlugins: []schemas.LLMPlugin{recorder},
+	})
+	if err != nil {
+		t.Fatalf("Error initializing Bifrost: %v", err)
+	}
+	defer client.Shutdown()
+
+	type runHooks func(ctx *schemas.BifrostContext) (func(*schemas.BifrostContext, *schemas.BifrostResponse, *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError), func(), *schemas.BifrostError)
+	entryPoints := map[string]runHooks{
+		"websocket responses": func(ctx *schemas.BifrostContext) (func(*schemas.BifrostContext, *schemas.BifrostResponse, *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError), func(), *schemas.BifrostError) {
+			hooks, bifrostErr := client.RunStreamPreHooks(ctx, &schemas.BifrostRequest{
+				RequestType:      schemas.WebSocketResponsesRequest,
+				ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-5.4"},
+			})
+			if bifrostErr != nil {
+				return nil, nil, bifrostErr
+			}
+			return hooks.PostHookRunner, hooks.Cleanup, nil
+		},
+		"realtime turn": func(ctx *schemas.BifrostContext) (func(*schemas.BifrostContext, *schemas.BifrostResponse, *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError), func(), *schemas.BifrostError) {
+			hooks, bifrostErr := client.RunRealtimeTurnPreHooks(ctx, &schemas.BifrostRequest{
+				RequestType:      schemas.RealtimeRequest,
+				ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-realtime-2.1"},
+			})
+			if bifrostErr != nil {
+				return nil, nil, bifrostErr
+			}
+			return hooks.PostHookRunner, hooks.Cleanup, nil
+		},
+	}
+	cases := []struct {
+		name     string
+		recorded *schemas.ProcessingRegion
+		want     schemas.ProcessingRegion
+	}{
+		{"nothing recorded uses the provider's configuration", nil, schemas.ProcessingRegionUS},
+		{"recorded region wins", schemas.Ptr(schemas.ProcessingRegionEU), schemas.ProcessingRegionEU},
+		{"recorded no region wins", schemas.Ptr(schemas.ProcessingRegionNone), schemas.ProcessingRegionNone},
+	}
+	for name, run := range entryPoints {
+		for _, tc := range cases {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				if tc.recorded != nil {
+					ctx.SetValue(schemas.BifrostContextKeyProcessingRegion, *tc.recorded)
+				}
+				postHookRunner, cleanup, bifrostErr := run(ctx)
+				if bifrostErr != nil {
+					t.Fatalf("pre-hooks returned error: %v", bifrostErr)
+				}
+				defer cleanup()
+
+				recorder.mu.Lock()
+				recorder.seen = nil
+				recorder.mu.Unlock()
+				resp, _ := postHookRunner(ctx, &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{}}, nil)
+				_, bifrostErr = postHookRunner(ctx, nil, &schemas.BifrostError{ExtraFields: schemas.BifrostErrorExtraFields{BilledUsage: &schemas.BifrostLLMUsage{PromptTokens: 1}}})
+
+				if got := resp.GetExtraFields().RoutingInfo.ProcessingRegion; got != tc.want {
+					t.Fatalf("response region = %d, want %d", got, tc.want)
+				}
+				if got := bifrostErr.ExtraFields.RoutingInfo.ProcessingRegion; got != tc.want {
+					t.Fatalf("error region = %d, want %d", got, tc.want)
+				}
+				if geo := bifrostErr.ExtraFields.BilledUsage.InferenceGeo; tc.want.InferenceGeo() == "" && geo != nil || tc.want.InferenceGeo() != "" && (geo == nil || *geo != tc.want.InferenceGeo()) {
+					t.Fatalf("billed usage region = %v, want %q", geo, tc.want.InferenceGeo())
+				}
+			})
+		}
+	}
+}
+
+// warnCapture records the warnings a retry loop logs; every other method is the default logger's.
+type warnCapture struct {
+	schemas.Logger
+	warns []string
+}
+
+func (w *warnCapture) Warn(msg string, args ...any) {
+	w.warns = append(w.warns, fmt.Sprintf(msg, args...))
+}
+
+// TestExecuteRequestWithRetries_RetryLogsNameTheUpstreamRequest pins that a retry names the
+// provider's own IDs for the failed attempt, in the console warning and in the request's routing
+// log. Once the retry succeeds the client sees only the retry's response, so these lines are the
+// only record of the request the provider refused. The IDs come from the error, never from the
+// response headers on the context, which can belong to another attempt or fallback.
+func TestExecuteRequestWithRetries_RetryLogsNameTheUpstreamRequest(t *testing.T) {
+	ids := map[string]string{"request-id": "req_011refused", "apim-request-id": "4f1c-apim"}
+	const named = "upstream request-id=req_011refused apim-request-id=4f1c-apim"
+	const bindingMessage = "messages.3.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."
+	bindingRequest := func() *schemas.BifrostRequest {
+		raw := `{"model":"claude-sonnet-5-5","messages":[` +
+			`{"role":"user","content":"run the tests"},` +
+			`{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"EsgBsig1"},{"type":"text","text":"On it."}]},` +
+			`{"role":"user","content":"next"}` +
+			`],"max_tokens":1024,"thinking":{"type":"adaptive"}}`
+		return &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.Azure, Model: "claude-sonnet-5-5", RawRequestBody: []byte(raw),
+			Input: []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("next")}}}}}
+	}
+	bindingError := func(ids map[string]string) func(*schemas.BifrostContext) *schemas.BifrostError {
+		return func(*schemas.BifrostContext) *schemas.BifrostError {
+			err := &schemas.BifrostError{StatusCode: new(400), Error: &schemas.ErrorField{Type: new("invalid_request_error"), Message: bindingMessage}}
+			err.ExtraFields.ProviderRequestIDs = ids
+			return err
+		}
+	}
+	chatRequest := &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.Anthropic, Model: "claude-sonnet-5-5",
+		Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("next")}}}}}
+
+	cases := []struct {
+		name        string
+		provider    schemas.ModelProvider
+		model       string
+		requestType schemas.RequestType
+		maxRetries  int
+		req         *schemas.BifrostRequest
+		refuse      func(*schemas.BifrostContext) *schemas.BifrostError
+		wantWarn    string // the warning's tail; empty when the retry logs no warning
+		wantRetry   string // what the routing log's retry line says failed
+	}{
+		{"drop_block retry on Azure Foundry", schemas.Azure, "claude-sonnet-5-5", schemas.ResponsesRequest, 0, bindingRequest(), bindingError(ids),
+			bindingMessage + " (" + named + ")", "invalid_request_error HTTP 400 " + named},
+		{"encrypted reasoning strip", schemas.OpenAI, "gpt-5.6-sol", schemas.ResponsesRequest, 0, newEncryptedReasoningRequest("gAAAAABqc9R3ciphertext.eyJlbmRwb2ludF9zbHVnIjoieCJ9"),
+			func(*schemas.BifrostContext) *schemas.BifrostError {
+				err := encryptedContentError()
+				err.ExtraFields.ProviderRequestIDs = map[string]string{"x-request-id": "req_9f2openai"}
+				return err
+			}, "(upstream x-request-id=req_9f2openai)", "invalid_request_error HTTP 400 upstream x-request-id=req_9f2openai"},
+		{"structured output re-sent as a tool", schemas.Bedrock, "us.anthropic.claude-sonnet-4-5-20250929-v1:0", schemas.ChatCompletionRequest, 0, grammarLimitRequest(schemas.ChatCompletionRequest),
+			func(ctx *schemas.BifrostContext) *schemas.BifrostError {
+				ctx.SetValue(schemas.BifrostContextKeyStructuredOutputGrammarRetry, schemas.StructuredOutputGrammarRejected)
+				err := grammarLimitError()
+				err.ExtraFields.ProviderRequestIDs = map[string]string{"x-amzn-requestid": "1b7e-aws"}
+				return err
+			}, "(upstream x-amzn-requestid=1b7e-aws)", "HTTP 400 upstream x-amzn-requestid=1b7e-aws"},
+		{"transient retry", schemas.Anthropic, "claude-sonnet-5-5", schemas.ChatCompletionRequest, 1, chatRequest,
+			func(*schemas.BifrostContext) *schemas.BifrostError {
+				err := &schemas.BifrostError{StatusCode: new(529), Error: &schemas.ErrorField{Type: new("overloaded_error"), Message: "Overloaded"}}
+				err.ExtraFields.ProviderRequestIDs = map[string]string{"request-id": "req_011overloaded"}
+				return err
+			}, "", "overloaded_error HTTP 529 upstream request-id=req_011overloaded"},
+		{"an error without IDs logs as before", schemas.Azure, "claude-sonnet-5-5", schemas.ResponsesRequest, 0, bindingRequest(), bindingError(nil),
+			bindingMessage, "invalid_request_error HTTP 400"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+			if c.provider == schemas.Azure {
+				ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+				ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "anthropic")
+			}
+			// Headers left by an earlier response, as after a fallback restores the primary's.
+			ctx.SetValue(schemas.BifrostContextKeyProviderResponseHeaders, map[string]string{"Request-Id": "req_stale"})
+			logger := &warnCapture{Logger: NewDefaultLogger(schemas.LogLevelError)}
+			attempts := 0
+			handler := func(_ schemas.Key) (string, *schemas.BifrostError) {
+				attempts++
+				if attempts == 1 {
+					return "", c.refuse(ctx)
+				}
+				ctx.SetValue(schemas.BifrostContextKeyProviderResponseHeaders, map[string]string{"Request-Id": "req_retry"})
+				return "ok", nil
+			}
+			config := createTestConfig(c.maxRetries, time.Millisecond, time.Millisecond)
+			if _, err := executeRequestWithRetries(ctx, config, handler, nil, c.requestType, c.provider, c.model, c.req, logger); err != nil {
+				t.Fatalf("the retry should succeed: %v", err)
+			}
+			if attempts != 2 {
+				t.Fatalf("attempts = %d, want 2", attempts)
+			}
+			if c.wantWarn == "" {
+				if len(logger.warns) != 0 {
+					t.Errorf("warnings = %q, want none", logger.warns)
+				}
+			} else if len(logger.warns) != 1 || !strings.HasSuffix(logger.warns[0], c.wantWarn) {
+				t.Errorf("warnings = %q, want one ending in %q", logger.warns, c.wantWarn)
+			}
+			var retryLine string
+			for _, entry := range ctx.GetRoutingEngineLogs() {
+				if strings.HasPrefix(entry.Message, "Retry 1/") {
+					retryLine = entry.Message
+				}
+				if strings.Contains(entry.Message, "req_stale") || strings.Contains(entry.Message, "req_retry") {
+					t.Errorf("routing log names another response's IDs: %s", entry.Message)
+				}
+			}
+			if !strings.Contains(retryLine, "(previous attempt failed: "+c.wantRetry+")") {
+				t.Errorf("retry line = %q, want it to say the previous attempt failed with %q", retryLine, c.wantRetry)
+			}
+			for _, warn := range logger.warns {
+				if strings.Contains(warn, "req_stale") || strings.Contains(warn, "req_retry") {
+					t.Errorf("warning names another response's IDs: %s", warn)
+				}
+			}
+		})
+	}
+}
+
+// TestExecuteRequestWithRetries_StreamErrorEventRetryNamesTheUpstreamRequest pins the drop_block
+// warning when the host answers 200 and refuses in the stream's first event, as a real Anthropic
+// stream handler parses it: the warning names the IDs that 200 carried.
+func TestExecuteRequestWithRetries_StreamErrorEventRetryNamesTheUpstreamRequest(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("request-id", "req_011stream")
+		w.Header().Set("apim-request-id", "4f1c-stream")
+		io.WriteString(w, "event: error\ndata: "+`{"type":"error","error":{"type":"invalid_request_error","message":"messages.3.content.0: Invalid signature in thinking block. The block is bound to a different conversation."}}`+"\n\n")
+	}))
+	defer server.Close()
+
+	raw := `{"model":"claude-sonnet-5-5","messages":[` +
+		`{"role":"user","content":"run the tests"},` +
+		`{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"EsgBsig1"},{"type":"text","text":"On it."}]},` +
+		`{"role":"user","content":"next"}` +
+		`],"max_tokens":1024,"stream":true,"thinking":{"type":"adaptive"}}`
+	req := &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.Azure, Model: "claude-sonnet-5-5", RawRequestBody: []byte(raw),
+		Input: []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("next")}}}}}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+	ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+	ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "anthropic")
+	logger := &warnCapture{Logger: NewDefaultLogger(schemas.LogLevelError)}
+	passthrough := func(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return resp, err
+	}
+
+	attempts := 0
+	handler := func(_ schemas.Key) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+		attempts++
+		if attempts == 1 {
+			return anthropic.HandleAnthropicResponsesStream(ctx, &fasthttp.Client{}, server.URL, []byte(raw), map[string]string{"Accept": "text/event-stream"},
+				nil, 30, nil, false, false, schemas.Azure, passthrough, nil, nil, logger, nil)
+		}
+		answer := make(chan *schemas.BifrostStreamChunk, 1)
+		answer <- &schemas.BifrostStreamChunk{BifrostResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, Delta: new("ok")}}
+		close(answer)
+		return answer, nil
+	}
+	stream, err := executeRequestWithRetries(ctx, createTestConfig(0, time.Millisecond, time.Millisecond), handler, nil,
+		schemas.ResponsesStreamRequest, schemas.Azure, "claude-sonnet-5-5", req, logger)
+	if err != nil {
+		t.Fatalf("the drop_block retry should answer: %v", err)
+	}
+	for range stream {
+	}
+	if attempts != 2 {
+		t.Fatalf("attempts = %d, want the refused stream and one drop_block retry", attempts)
+	}
+	const want = "(upstream request-id=req_011stream apim-request-id=4f1c-stream)"
+	if len(logger.warns) != 1 || !strings.HasSuffix(logger.warns[0], want) {
+		t.Errorf("warnings = %q, want one drop_block warning ending in %q", logger.warns, want)
 	}
 }

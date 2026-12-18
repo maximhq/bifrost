@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/bytedance/sonic"
 	"github.com/tidwall/gjson"
@@ -288,6 +289,7 @@ type BifrostResponsesResponse struct {
 	ProviderExtraFields  map[string]interface{}              `json:"provider_extra_fields,omitempty"`
 	InputTransformations *[]InputTransformation              `json:"input_transformations,omitempty"`
 	ProviderJob          *BifrostPassthroughJob              `json:"-"` // a stored run (Gemini Interaction) this response reports on, settled once by job accounting
+	ToolContext          *ResponsesToolContext               `json:"-"` // a background response's request tool context, kept for its run's settlement
 
 	// Perplexity-specific fields
 	SearchResults []SearchResult `json:"search_results,omitempty"`
@@ -470,7 +472,7 @@ func (resp *BifrostResponsesResponse) WithDefaults() *BifrostResponsesResponse {
 
 	if resp.ServiceTier != nil {
 		switch *resp.ServiceTier {
-		case BifrostServiceTierAuto, BifrostServiceTierDefault, BifrostServiceTierFlex, BifrostServiceTierPriority, BifrostServiceTierFast, BifrostServiceTierUltrafast:
+		case BifrostServiceTierAuto, BifrostServiceTierDefault, BifrostServiceTierFlex, BifrostServiceTierPriority, BifrostServiceTierFast, BifrostServiceTierUltrafast, BifrostServiceTierDeferred:
 			result.ServiceTier = resp.ServiceTier
 		default:
 			result.ServiceTier = new(BifrostServiceTierAuto)
@@ -1374,6 +1376,21 @@ type ResponsesParametersReasoning struct {
 	Type            *string `json:"type,omitempty"`             // Anthropic thinking.type: "between_tools" (no up-front thinking); independent of effort
 
 	BlockBinding *ReasoningBlockBinding `json:"block_binding,omitempty"` // Anthropic thinking.block_binding; sent only to hosts that take it
+
+	Experimental *ResponsesReasoningExperimental `json:"experimental,omitempty"` // OpenAI reasoning.experimental (persistent reasoning)
+}
+
+// ResponsesReasoningExperimental is OpenAI's reasoning.experimental object. Persistent asks the
+// model to keep working toward the goal across tool calls until the deadline (gpt-6.3-astra,
+// beta, Responses API only); OpenAI requires reasoning.effort to be left unset with it.
+type ResponsesReasoningExperimental struct {
+	Persistent *ResponsesReasoningPersistent `json:"persistent,omitempty"`
+}
+
+// ResponsesReasoningPersistent configures persistent reasoning. "24h" is the only deadline OpenAI
+// accepts today; the value is forwarded as sent.
+type ResponsesReasoningPersistent struct {
+	Deadline *string `json:"deadline,omitempty"`
 }
 
 // ReasoningBlockBinding is Anthropic's thinking.block_binding: what the host does with a replayed
@@ -1415,6 +1432,9 @@ const (
 const (
 	ResponsesResponseIncompleteReasonMaxOutputTokens = "max_output_tokens"
 	ResponsesResponseIncompleteReasonContentFilter   = "content_filter"
+	// ResponsesResponseIncompleteReasonReasoningDeadlineExceeded: a persistent-reasoning run
+	// (reasoning.experimental.persistent) reached its deadline before finishing.
+	ResponsesResponseIncompleteReasonReasoningDeadlineExceeded = "reasoning_deadline_exceeded"
 )
 
 // ResponsesStopDetails carries Anthropic's stop_details for a "refusal" stop_reason.
@@ -1684,6 +1704,22 @@ const (
 	ResponsesMessageTypeAgentMessage         ResponsesMessageType = "agent_message"        // Codex multi-agent message between agents: author and recipient, no role
 )
 
+// OpenAI's persistent-reasoning items (gpt-6.3-astra), carried verbatim (see isPersistentReasoningItem).
+const (
+	ResponsesMessageTypeReasoningDeadline   ResponsesMessageType = "reasoning_deadline"    // deadline set, renewed or started: deadline, reason
+	ResponsesMessageTypeCurrentTimeReminder ResponsesMessageType = "current_time_reminder" // current_time
+	ResponsesMessageTypeClockCall           ResponsesMessageType = "clock_call"
+	ResponsesMessageTypeClockCallOutput     ResponsesMessageType = "clock_call_output"
+)
+
+// OpenAI's video_read items (gpt-6.3-astra), carried verbatim (see isVideoReadItem).
+const (
+	ResponsesMessageTypeVideoReadCall           ResponsesMessageType = "video_read_call"
+	ResponsesMessageTypeVideoReadCallOutput     ResponsesMessageType = "video_read_call_output"     // client-mode result: frames and audio as data URLs
+	ResponsesMessageTypeVideoMetadataCall       ResponsesMessageType = "video_metadata_call"        // carries the video's file_id (server) or video_id (client)
+	ResponsesMessageTypeVideoMetadataCallOutput ResponsesMessageType = "video_metadata_call_output" // duration, size, fps, has_audio
+)
+
 // ResponsesMessage is a union type that can contain different types of input items
 // Only one of the fields should be set at a time
 type ResponsesMessage struct {
@@ -1757,7 +1793,28 @@ func isRawPreservedItem(t string) bool {
 	return t == string(ResponsesMessageTypeToolSearchCall) ||
 		t == string(ResponsesMessageTypeToolSearchOutput) ||
 		t == string(ResponsesMessageTypeAdditionalTools) ||
-		t == string(ResponsesMessageTypeConfigurationUpdate)
+		t == string(ResponsesMessageTypeConfigurationUpdate) ||
+		isVideoReadItem(t) ||
+		isPersistentReasoningItem(t)
+}
+
+// isPersistentReasoningItem reports whether t is one of the items OpenAI emits around a
+// persistent-reasoning run. The server runs the clock itself, so Bifrost only replays them.
+func isPersistentReasoningItem(t string) bool {
+	return t == string(ResponsesMessageTypeReasoningDeadline) ||
+		t == string(ResponsesMessageTypeCurrentTimeReminder) ||
+		t == string(ResponsesMessageTypeClockCall) ||
+		t == string(ResponsesMessageTypeClockCallOutput)
+}
+
+// isVideoReadItem reports whether t is one of OpenAI's video_read items. They are carried
+// verbatim: Bifrost only routes them, and a client-mode output holds every sampled frame and
+// the audio track as data URLs that nothing in the gateway needs to decode.
+func isVideoReadItem(t string) bool {
+	return t == string(ResponsesMessageTypeVideoReadCall) ||
+		t == string(ResponsesMessageTypeVideoReadCallOutput) ||
+		t == string(ResponsesMessageTypeVideoMetadataCall) ||
+		t == string(ResponsesMessageTypeVideoMetadataCallOutput)
 }
 
 // UnmarshalJSON preserves codex tool_search/additional_tools items verbatim
@@ -2035,7 +2092,8 @@ func (m ResponsesMessage) MarshalJSON() ([]byte, error) {
 // mid-conversation-output-config-2026-07-01): a role:"system" item with empty content and
 // an effort changes the effort level from that point on without invalidating the cached
 // prefix. Effort uses the same vocabulary as ResponsesParametersReasoning.Effort. Only
-// providers with a native equivalent forward it; the rest drop the item fail-soft.
+// providers with a native equivalent forward it; the rest drop the item and run the reply at
+// the effort in effect (PerMessageEffortInEffect) instead of the request-level one.
 type ResponsesMessageOutputConfig struct {
 	Effort *string `json:"effort,omitempty"` // "low" | "medium" | "high" | "xhigh" | "max"
 }
@@ -2057,6 +2115,118 @@ func (m *ResponsesMessage) IsEffortOnlySystemItem() bool {
 		return false
 	}
 	return len(m.Content.ContentBlocks) == 0
+}
+
+// PerMessageEffort applies Anthropic's per-message effort rules to messages walked in order:
+// a change directly after a user turn with new input sets the level for the reply to that
+// turn, and anywhere else it waits for the next such turn. A turn of only tool results is not
+// new input. The zero value has no per-message effort in effect.
+// https://platform.claude.com/docs/en/build-with-claude/effort-per-message
+type PerMessageEffort struct {
+	inEffect, pending string
+	afterUserInput    bool
+}
+
+// Change records a system message carrying output_config.effort.
+func (p *PerMessageEffort) Change(effort string) {
+	if p.afterUserInput {
+		p.inEffect, p.pending = effort, ""
+		return
+	}
+	p.pending = effort
+}
+
+// UserInput records a user turn with new input.
+func (p *PerMessageEffort) UserInput() {
+	if p.pending != "" {
+		p.inEffect, p.pending = p.pending, ""
+	}
+	p.afterUserInput = true
+}
+
+// OtherTurn records an assistant turn or a user turn of only tool results.
+func (p *PerMessageEffort) OtherTurn() { p.afterUserInput = false }
+
+// InEffect returns the per-message effort that governs the reply, or "" when none does.
+func (p *PerMessageEffort) InEffect() string { return p.inEffect }
+
+// HasPerMessageOutputConfig reports whether any item carries OutputConfig. It is the cheap check
+// that keeps requests without per-message effort out of the full walk.
+func HasPerMessageOutputConfig(input []ResponsesMessage) bool {
+	for i := range input {
+		if input[i].OutputConfig != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// PerMessageEffortInEffect returns the per-message effort (ResponsesMessage.OutputConfig) that
+// governs the reply to input, or "" when the request-level effort applies.
+func PerMessageEffortInEffect(input []ResponsesMessage) string {
+	var p PerMessageEffort
+	for i := range input {
+		m := &input[i]
+		if m.Role == nil || (m.Type != nil && *m.Type != ResponsesMessageTypeMessage) {
+			p.OtherTurn()
+			continue
+		}
+		switch *m.Role {
+		case ResponsesInputMessageRoleSystem, ResponsesInputMessageRoleDeveloper:
+			if m.OutputConfig != nil && m.OutputConfig.Effort != nil && *m.OutputConfig.Effort != "" {
+				p.Change(*m.OutputConfig.Effort)
+			}
+		case ResponsesInputMessageRoleUser:
+			if m.Content != nil && ((m.Content.ContentStr != nil && *m.Content.ContentStr != "") || len(m.Content.ContentBlocks) > 0) {
+				p.UserInput()
+			} else {
+				p.OtherTurn()
+			}
+		default:
+			p.OtherTurn()
+		}
+	}
+	return p.InEffect()
+}
+
+// HoistPerMessageEffort returns r prepared for a wire without per-message effort: effort-only
+// system items are dropped, other items lose OutputConfig, and the effort in effect for the reply
+// replaces Params.Reasoning.Effort, except with reasoning off or between_tools, where Anthropic
+// rejects a per-message change. r is returned as is when no item carries OutputConfig.
+func (r *BifrostResponsesRequest) HoistPerMessageEffort() *BifrostResponsesRequest {
+	if r == nil || !HasPerMessageOutputConfig(r.Input) {
+		return r
+	}
+	cp := *r
+	cp.Input = make([]ResponsesMessage, 0, len(r.Input))
+	for _, m := range r.Input {
+		if m.OutputConfig != nil {
+			if m.IsEffortOnlySystemItem() {
+				continue
+			}
+			m.OutputConfig = nil
+		}
+		cp.Input = append(cp.Input, m)
+	}
+	effort := PerMessageEffortInEffect(r.Input)
+	if effort == "" || effort == "none" {
+		return &cp
+	}
+	var params ResponsesParameters
+	if r.Params != nil {
+		params = *r.Params
+	}
+	var reasoning ResponsesParametersReasoning
+	if params.Reasoning != nil {
+		reasoning = *params.Reasoning
+		if (reasoning.Effort != nil && *reasoning.Effort == "none") || (reasoning.Type != nil && *reasoning.Type == "between_tools") {
+			return &cp
+		}
+	}
+	reasoning.Effort = &effort
+	params.Reasoning = &reasoning
+	cp.Params = &params
+	return &cp
 }
 
 type ResponsesMessageRoleType string
@@ -2138,6 +2308,10 @@ func (rc *ResponsesMessageContent) UnmarshalJSON(data []byte) error {
 
 type ResponsesMessageContentBlockType string
 
+// ResponsesInputMessageContentBlockTypeVideoReference is OpenAI's input_video_reference: a video
+// for the video_read tool, by file_id (server execution) or video_id (client execution).
+const ResponsesInputMessageContentBlockTypeVideoReference ResponsesMessageContentBlockType = "input_video_reference"
+
 const (
 	ResponsesInputMessageContentBlockTypeText          ResponsesMessageContentBlockType = "input_text"
 	ResponsesInputMessageContentBlockTypeImage         ResponsesMessageContentBlockType = "input_image"
@@ -2205,6 +2379,14 @@ type ResponsesMessageContentBlock struct {
 	*ResponsesInputMessageContentBlockImage
 	*ResponsesInputMessageContentBlockFile
 	Audio *ResponsesInputMessageContentBlockAudio `json:"input_audio,omitempty"`
+	// AudioURL and AudioFormat are the flat input_audio shape (OpenAI gpt-6.3-astra): a data URL,
+	// or file_id, instead of the nested input_audio object. AudioFormat is set for raw PCM only.
+	AudioURL    *string                    `json:"audio_url,omitempty"`
+	AudioFormat *ResponsesInputAudioFormat `json:"format,omitempty"`
+	// VideoID and Execution belong to input_video_reference: a server-run video_read takes the
+	// video by FileID, a client-run one by the caller's own VideoID.
+	VideoID   *string `json:"video_id,omitempty"`
+	Execution *string `json:"execution,omitempty"`
 
 	*ResponsesOutputMessageContentText            // Normal text output from the model
 	*ResponsesOutputMessageContentRefusal         // Model refusal to answer
@@ -2300,6 +2482,56 @@ type ResponsesInputMessageContentBlockFile struct {
 type ResponsesInputMessageContentBlockAudio struct {
 	Format string `json:"format"` // "mp3" or "wav"
 	Data   string `json:"data"`   // base64 encoded audio data
+}
+
+// ResponsesInputAudioFormat describes raw PCM sent as a flat input_audio block's audio_url
+// ("audio/pcm", mono signed 16-bit little-endian at SampleRate Hz, 8000-48000).
+type ResponsesInputAudioFormat struct {
+	Type       string `json:"type"`
+	SampleRate *int   `json:"sample_rate,omitempty"`
+}
+
+// HasFlatAudio reports whether an input_audio block uses the flat shape (audio_url, format,
+// or a bare file_id) rather than the nested input_audio object.
+func (b *ResponsesMessageContentBlock) HasFlatAudio() bool {
+	if b.Type != ResponsesInputMessageContentBlockTypeAudio {
+		return false
+	}
+	return b.AudioURL != nil || b.AudioFormat != nil || (b.Audio == nil && b.FileID != nil)
+}
+
+// InlineAudio returns the block's audio as base64 data plus a short format ("wav", "mp3",
+// "pcm", ...), from either the nested input_audio object or a base64 audio_url data URL.
+// ok is true whenever the nested object is present (its data is returned as is), and false for
+// a file_id-only block, an audio_url that is not a base64 audio data URL, and raw PCM (a format
+// object or an audio/pcm data URL): the first two carry no bytes a provider without file
+// references can take, and PCM bytes mean nothing without the sample rate an inline form drops.
+func (b *ResponsesMessageContentBlock) InlineAudio() (data, format string, ok bool) {
+	if b.Audio != nil {
+		return b.Audio.Data, b.Audio.Format, true
+	}
+	if b.AudioURL == nil || b.AudioFormat != nil {
+		return "", "", false
+	}
+	mediaType, isBase64, payload, parsed := ParseDataURL(*b.AudioURL)
+	if !parsed || !isBase64 || payload == "" || !strings.HasPrefix(mediaType, "audio/") || mediaType == "audio/pcm" {
+		return "", "", false
+	}
+	return payload, audioFormatFromMediaType(mediaType), true
+}
+
+// audioFormatFromMediaType maps an audio media type to the short format name the nested
+// input_audio shape and chat input_audio use: audio/mpeg is "mp3" and the wav aliases are
+// "wav"; any other subtype is returned as is.
+func audioFormatFromMediaType(mediaType string) string {
+	switch sub := strings.TrimPrefix(mediaType, "audio/"); sub {
+	case "mpeg", "mp3":
+		return "mp3"
+	case "wav", "x-wav", "wave", "vnd.wave":
+		return "wav"
+	default:
+		return sub
+	}
 }
 
 // =============================================================================
@@ -2446,6 +2678,147 @@ func (m ResponsesMessage) WithoutEncryptedContent() (ResponsesMessage, bool) {
 		}
 	}
 	return m, changed
+}
+
+// WithoutReasoningExperimental returns a configuration_update item with the experimental block
+// removed from every reasoning object it holds, for a model that does not take persistent
+// reasoning. changed reports whether there was one; keep is false when no reasoning setting is
+// left, since OpenAI requires the item's reasoning object and the item then has nothing to say.
+// Every key is walked, so a repeated reasoning or experimental key cannot keep its block. Other
+// bytes are copied as they are, m is not modified, and any other item is returned as is.
+func (m ResponsesMessage) WithoutReasoningExperimental() (out ResponsesMessage, changed, keep bool) {
+	if m.Type == nil || *m.Type != ResponsesMessageTypeConfigurationUpdate || len(m.rawPreserved) == 0 {
+		return m, false, true
+	}
+	// Keys are compared decoded, so an escaped spelling of either key is caught too. The first
+	// pass only looks, over a zero-copy view, so an item without the block is not copied.
+	root := gjson.Parse(unsafe.String(unsafe.SliceData(m.rawPreserved), len(m.rawPreserved)))
+	if !root.IsObject() {
+		return m, false, true
+	}
+	found := false
+	root.ForEach(func(key, value gjson.Result) bool {
+		if key.String() == "reasoning" && value.IsObject() {
+			value.ForEach(func(k, _ gjson.Result) bool {
+				found = k.String() == "experimental"
+				return !found
+			})
+		}
+		return !found
+	})
+	if !found {
+		return m, false, true
+	}
+	var b strings.Builder
+	b.Grow(len(m.rawPreserved))
+	b.WriteByte('{')
+	fields, reasoningLeft := 0, false
+	write := func(key, value string) {
+		if fields > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(key)
+		b.WriteByte(':')
+		b.WriteString(value)
+		fields++
+	}
+	root.ForEach(func(key, value gjson.Result) bool {
+		if key.String() != "reasoning" || !value.IsObject() {
+			write(key.Raw, value.Raw)
+			return true
+		}
+		var inner strings.Builder
+		inner.WriteByte('{')
+		kept := 0
+		value.ForEach(func(k, v gjson.Result) bool {
+			if k.String() == "experimental" {
+				changed = true
+				return true
+			}
+			if kept > 0 {
+				inner.WriteByte(',')
+			}
+			inner.WriteString(k.Raw)
+			inner.WriteByte(':')
+			inner.WriteString(v.Raw)
+			kept++
+			return true
+		})
+		if kept > 0 {
+			inner.WriteByte('}')
+			write(key.Raw, inner.String())
+			reasoningLeft = true
+		}
+		return true
+	})
+	if !changed {
+		return m, false, true
+	}
+	b.WriteByte('}')
+	m.rawPreserved = []byte(b.String())
+	return m, true, reasoningLeft
+}
+
+// WithoutVideoReadMedia returns m with the frame and audio data URLs of a video_read_call_output
+// replaced by "<image omitted: N bytes>" / "<audio omitted: N bytes>", and whether any were. The
+// item is otherwise byte for byte the same, so its timestamps, call_id and status stay readable.
+// Repeated keys are redacted too. The stripped item is built in one pass over the original, whatever the number of frames. m is
+// not modified. Any other item is returned as is with false, without copying.
+func (m ResponsesMessage) WithoutVideoReadMedia() (ResponsesMessage, bool) {
+	if m.Type == nil || *m.Type != ResponsesMessageTypeVideoReadCallOutput || len(m.rawPreserved) == 0 {
+		return m, false
+	}
+	raw := m.rawPreserved
+	type mediaSpan struct {
+		start, end int    // the quoted JSON string in raw
+		kind       string // "image" or "audio"
+		size       int    // length of the decoded URL
+	}
+	var spans []mediaSpan
+	add := func(value gjson.Result, index int, kind string) {
+		if value.Type != gjson.String || value.String() == "" || index <= 0 ||
+			index+len(value.Raw) > len(raw) || string(raw[index:index+len(value.Raw)]) != value.Raw {
+			return
+		}
+		spans = append(spans, mediaSpan{start: index, end: index + len(value.Raw), kind: kind, size: len(value.String())})
+	}
+	// raw is only read, so a zero-copy view keeps gjson from copying the item; every offset is
+	// checked against raw before it is used. Every key is walked rather than looked up, so a
+	// repeated output, frames, audio, image_url or audio_url key cannot keep its media.
+	view := unsafe.String(unsafe.SliceData(raw), len(raw))
+	eachKey := func(object gjson.Result, name string, visit func(gjson.Result)) {
+		object.ForEach(func(key, value gjson.Result) bool {
+			if key.String() == name {
+				visit(value)
+			}
+			return true
+		})
+	}
+	eachKey(gjson.Parse(view), "output", func(output gjson.Result) {
+		eachKey(output, "frames", func(frames gjson.Result) {
+			frames.ForEach(func(_, frame gjson.Result) bool {
+				eachKey(frame, "image_url", func(url gjson.Result) { add(url, url.Index, "image") })
+				return true
+			})
+		})
+		eachKey(output, "audio", func(audio gjson.Result) {
+			eachKey(audio, "audio_url", func(url gjson.Result) { add(url, url.Index, "audio") })
+		})
+	})
+	if len(spans) == 0 {
+		return m, false
+	}
+	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+
+	stripped := make([]byte, 0, len(raw))
+	prev := 0
+	for _, span := range spans {
+		stripped = append(stripped, raw[prev:span.start]...)
+		stripped = fmt.Appendf(stripped, `"<%s omitted: %d bytes>"`, span.kind, span.size)
+		prev = span.end
+	}
+	m.rawPreserved = append(stripped, raw[prev:]...)
+	return m, true
 }
 
 // WithoutPreservedBytes returns m without the bytes it was decoded from, so it is re-emitted, and can be
@@ -3597,6 +3970,8 @@ const (
 	ResponsesToolTypeNamespace               ResponsesToolType = "namespace"
 	ResponsesToolTypeXSearch                 ResponsesToolType = "x_search"
 	ResponsesToolTypeAdvisor                 ResponsesToolType = "advisor"
+	ResponsesToolTypeVideoRead               ResponsesToolType = "video_read"
+	ResponsesToolTypeClock                   ResponsesToolType = "clock" // OpenAI persistent reasoning's server-run clock; no config
 )
 
 // ResponsesToolTypeOpenRouterPrefix is the namespace prefix for OpenRouter server
@@ -3726,6 +4101,7 @@ type ResponsesTool struct {
 	*ResponsesToolNamespace
 	*ResponsesToolXSearch
 	*ResponsesToolAdvisor
+	*ResponsesToolVideoRead
 }
 
 // mergeJSONFields merges all top-level fields from src into dst using sjson,
@@ -3881,6 +4257,10 @@ func (t ResponsesTool) MarshalJSON() ([]byte, error) {
 	case ResponsesToolTypeAdvisor: // Anthropic advisor server tool
 		if t.ResponsesToolAdvisor != nil {
 			typeBytes, err = MarshalSorted(t.ResponsesToolAdvisor)
+		}
+	case ResponsesToolTypeVideoRead:
+		if t.ResponsesToolVideoRead != nil {
+			typeBytes, err = MarshalSorted(t.ResponsesToolVideoRead)
 		}
 	}
 	if err != nil {
@@ -4135,6 +4515,13 @@ func (t *ResponsesTool) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		t.ResponsesToolAdvisor = &advisorTool
+
+	case ResponsesToolTypeVideoRead:
+		var videoReadTool ResponsesToolVideoRead
+		if err := Unmarshal(data, &videoReadTool); err != nil {
+			return err
+		}
+		t.ResponsesToolVideoRead = &videoReadTool
 	}
 
 	return nil
@@ -4646,6 +5033,13 @@ type ResponsesToolCustomFormat struct {
 type ResponsesToolWebSearchPreview struct {
 	SearchContextSize *string                             `json:"search_context_size,omitempty"` // "low" | "medium" | "high"
 	UserLocation      *ResponsesToolWebSearchUserLocation `json:"user_location,omitempty"`       // The user's location
+}
+
+// ResponsesToolVideoRead is OpenAI's video_read tool (gpt-6.3-astra). With Execution "server"
+// OpenAI reads the video named by an input_video_reference file_id; with "client" the model
+// emits video_read_call items and the caller answers with video_read_call_output.
+type ResponsesToolVideoRead struct {
+	Execution *string `json:"execution,omitempty"` // "server" | "client"
 }
 
 // ResponsesToolToolSearch represents a Responses API tool_search tool.

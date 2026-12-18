@@ -472,6 +472,18 @@
           },
           "description": "Hostnames, IP addresses, or CIDR ranges (no schemes or ports) that the MCP OAuth chain (discovery, dynamic client registration, token requests) may reach even when they resolve to a loopback or private address. Applies only to MCP clients registered by an authenticated admin or declared in config.json; clients registered while dashboard auth was off stay public-only. Link-local and cloud metadata addresses are always refused and cannot be listed. As stored and served by the config API; changing it over the API requires an authenticated admin session. In config.json prefer mcp.tool_manager_config.oauth_private_allowlist, which takes precedence when both are set."
         },
+        "mcp_oauth_return_url_allowlist": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Origins (scheme://host[:port], no path) an MCP OAuth callback may send the browser back to. A request that starts an MCP OAuth sign-in may carry a return_url; when its origin is listed here, the callback redirects there with status and error appended instead of showing a Bifrost page. Entries must use https unless the host is localhost. Empty refuses every absolute return_url; a return_url that is a dashboard path under /workspace/ needs no entry."
+        },
+        "mcp_last_user_credential": {
+          "type": "boolean",
+          "description": "Default for the last_user_credential setting of MCP clients that inherit it. When true, a per_user_oauth client whose admin credential needs re-authorization keeps refreshing its tool list with the token of the caller who signed in most recently. A client's own last_user_credential overrides it.",
+          "default": false
+        },
         "mcp_enable_temp_token_auth": {
           "type": "boolean",
           "description": "When true, Bifrost mints and accepts scoped temp tokens for MCP per-user OAuth and per-user-headers auth pages so anonymous browser visitors can complete the flow without a dashboard session. User-mode flows are never minted regardless of this setting \u2014 they always require SSO login.",
@@ -1108,7 +1120,7 @@
               },
               "reset_duration": {
                 "type": "string",
-                "description": "Budget reset duration (e.g., '30s', '5m', '1h', '1d', '1w', '1M', '1Q', '1Y')"
+                "description": "Budget reset duration (e.g., '30s', '5m', '1h', '1d', '1w', '1M', '1Q', '1Y'), or 'never' for a budget that never resets on its own"
               },
               "reset_config": {
                 "type": "object",
@@ -1331,7 +1343,7 @@
               },
               "token_reset_duration": {
                 "type": "string",
-                "description": "Token reset duration (e.g., '30s', '5m', '1h', '1d', '1w', '1M', '1Y')"
+                "description": "Token reset duration (e.g., '30s', '5m', '1h', '1d', '1w', '1M', '1Y'), or 'never' for a counter that never resets on its own"
               },
               "token_current_usage": {
                 "type": "integer",
@@ -1349,7 +1361,7 @@
               },
               "request_reset_duration": {
                 "type": "string",
-                "description": "Request reset duration (e.g., '30s', '5m', '1h', '1d', '1w', '1M', '1Y')"
+                "description": "Request reset duration (e.g., '30s', '5m', '1h', '1d', '1w', '1M', '1Y'), or 'never' for a counter that never resets on its own"
               },
               "request_current_usage": {
                 "type": "integer",
@@ -3779,7 +3791,7 @@
                   },
                   "matview_refresh_timeout": {
                     "type": "string",
-                    "description": "Maximum time for a single materialized view refresh pass. Go duration string, min 30s, max 30m. Unset derives a budget from matview_refresh_interval (5x the interval, at least 5m). A refresh holds a pooled connection and a session advisory lock across every view, so without a bound one stuck refresh leaves the views permanently stale across all replicas.",
+                    "description": "Maximum time for a single materialized view refresh pass. Go duration string, min 30s, max 4h. Unset derives a budget from matview_refresh_interval (5x the interval, at least 5m). A refresh holds a pooled connection and a session advisory lock across every view, so without a bound one stuck refresh leaves the views permanently stale across all replicas.",
                     "pattern": "^[1-9][0-9]*(ns|us|\u00b5s|ms|s|m|h)$"
                   },
                   "matview_refresh_temp_file_limit": {
@@ -4572,7 +4584,7 @@
         },
         "object_storage_exclude_fields": {
           "type": "array",
-          "description": "LLM log payload field DB column names that should NOT be offloaded to object storage and must remain in the database (e.g. output_message, input_history, raw_request, raw_response; request_body and response_body for Relay Logs rows). Unknown names are ignored. error_details always remains in the database (except on content-hidden logs), since the error type, error code and status code breakdowns query it; any raw provider bodies inside it are offloaded unless error_details is listed here. MCP logs always offload the full log and keep dashboard/table fields plus a 200-character input preview in the database.",
+          "description": "LLM log payload field DB column names that should NOT be offloaded to object storage and must remain in the database (e.g. output_message, input_history, raw_request, raw_response; request_body and response_body for Relay Logs rows). Unknown names are ignored. error_details always remains in the database, since the error type, error code and status code breakdowns query it; any raw provider bodies inside it are offloaded unless error_details is listed here. On content-hidden logs it keeps only the trimmed error (message capped at 2 KB, type, code, status, provider and model); the message is not redacted and can quote request content. MCP logs always offload the full log and keep dashboard/table fields plus a 200-character input preview in the database.",
           "items": {
             "type": "string"
           }
@@ -8812,11 +8824,11 @@
     },
     "openai_config": {
       "type": "object",
-      "description": "OpenAI Responses API settings, honoured by the openai and fireworks providers",
+      "description": "OpenAI Responses API settings, honoured by the openai, fireworks, bedrock, bedrock_mantle and vertex providers",
       "properties": {
         "disable_store": {
           "type": "boolean",
-          "description": "Force store=false on outgoing Responses API requests (openai and fireworks)."
+          "description": "Force store=false on outgoing Responses API requests (openai, fireworks, the OpenAI-compatible bedrock and bedrock_mantle surfaces, and the vertex publisher Responses API)."
         }
       },
       "additionalProperties": false
@@ -8923,6 +8935,25 @@
         "mcp_client_name",
         "tool_name"
       ],
+      "additionalProperties": false
+    },
+    "client_disconnect_policy": {
+      "type": "object",
+      "description": "What happens to the upstream call when the client disconnects before the response finishes. 'cancel' (default) closes it. 'complete' lets it finish so its real usage is logged and billed. 'complete_if_billed' lets it finish only for models whose datasheet cancel_billing says the provider bills the full response anyway.",
+      "properties": {
+        "unary": {
+          "type": "string",
+          "enum": ["cancel", "complete", "complete_if_billed"],
+          "default": "cancel",
+          "description": "Applies to non-streaming requests."
+        },
+        "stream": {
+          "type": "string",
+          "enum": ["cancel", "complete", "complete_if_billed"],
+          "default": "cancel",
+          "description": "Applies to streaming requests."
+        }
+      },
       "additionalProperties": false
     },
     "passthrough_policy": {
@@ -9998,6 +10029,11 @@
                   "description": "Send each request's prompt_cache_key to Gemini models as session_id. Vertex routes requests with the same session ID to one replica, so they reuse its implicit cache. Enable only if Google has turned on session routing for this key's project.",
                   "default": false
                 },
+                "use_native_structured_output": {
+                  "type": "boolean",
+                  "description": "Send response formats on Claude models as native structured outputs (output_config.format) instead of a synthetic tool. Enable only after the GCP organization allows the publishers/anthropic:structured_outputs feature in the vertexai.allowedPartnerModelFeatures policy.",
+                  "default": false
+                },
                 "aws_workload_identity": {
                   "type": "object",
                   "description": "GCP Workload Identity Federation from the workload's AWS identity (EKS IRSA / Pod Identity, ECS task role, EC2 instance profile, AWS_* env vars). Bifrost signs an STS GetCallerIdentity request with the AWS SDK default chain and exchanges it at GCP STS, so no service-account key or static AWS key is needed. Takes precedence over auth_credentials; the two must not be combined.",
@@ -10111,6 +10147,9 @@
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
         },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
+        },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
         }
@@ -10123,6 +10162,9 @@
     "provider_with_bedrock_config": {
       "type": "object",
       "properties": {
+        "openai_config": {
+          "$ref": "#/$defs/openai_config"
+        },
         "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
@@ -10169,6 +10211,9 @@
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
         },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
+        },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
         }
@@ -10181,6 +10226,9 @@
     "provider_with_bedrock_mantle_config": {
       "type": "object",
       "properties": {
+        "openai_config": {
+          "$ref": "#/$defs/openai_config"
+        },
         "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
@@ -10226,6 +10274,9 @@
         },
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
+        },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
         },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
@@ -10285,6 +10336,9 @@
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
         },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
+        },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
         }
@@ -10342,6 +10396,9 @@
         },
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
+        },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
         },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
@@ -10401,6 +10458,9 @@
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
         },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
+        },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
         }
@@ -10458,6 +10518,9 @@
         },
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
+        },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
         },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
@@ -10517,6 +10580,9 @@
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
         },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
+        },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
         }
@@ -10575,6 +10641,9 @@
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
         },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
+        },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
         }
@@ -10587,6 +10656,9 @@
     "provider_with_vertex_config": {
       "type": "object",
       "properties": {
+        "openai_config": {
+          "$ref": "#/$defs/openai_config"
+        },
         "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
@@ -10632,6 +10704,9 @@
         },
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
+        },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
         },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
@@ -10691,6 +10766,9 @@
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
         },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
+        },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
         }
@@ -10745,6 +10823,9 @@
         },
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
+        },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
         },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
@@ -10801,6 +10882,9 @@
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
         },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
+        },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
         }
@@ -10856,6 +10940,9 @@
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
         },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
+        },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
         }
@@ -10868,6 +10955,9 @@
     "provider_with_fireworks_config": {
       "type": "object",
       "properties": {
+        "openai_config": {
+          "$ref": "#/$defs/openai_config"
+        },
         "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
@@ -10913,6 +11003,9 @@
         },
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
+        },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
         },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
@@ -11634,6 +11727,16 @@
           "description": "Only valid for per-user auth types (per_user_oauth, per_user_headers, token_exchange), and not for openapi clients: when true, each caller's discovery (its tools, prompts, resources and the server's instructions) is made with its own credential and kept per (auth mode, identity, client), and the client stores no admin credential and does no admin discovery. When false, every caller is served the discovery made with the admin credential. Turning it on deletes the stored admin credential and discovery; turning it off deletes every caller's discovery, and the client goes back to pending verification until an admin verifies it again.",
           "default": false
         },
+        "last_user_credential": {
+          "type": "string",
+          "enum": [
+            "inherit",
+            "enabled",
+            "disabled"
+          ],
+          "default": "inherit",
+          "description": "Whether the tool list of a per_user_oauth client is refreshed with the token of the caller who signed in most recently while the admin credential needs re-authorization. 'inherit' follows client.mcp_last_user_credential; 'enabled' or 'disabled' overrides it for this client. 'enabled' is only valid for the per_user_oauth auth type. It has no effect with per_user_discovery on, which keeps no admin credential."
+        },
         "tool_pricing": {
           "type": "object",
           "description": "Tool pricing map (tool name to cost per execution)",
@@ -11920,6 +12023,29 @@
                 "not": {
                   "const": "openapi"
                 }
+              }
+            }
+          }
+        },
+        {
+          "$comment": "last_user_credential stands a caller's sign-in in for the admin discovery credential, which only per_user_oauth keeps.",
+          "if": {
+            "properties": {
+              "last_user_credential": {
+                "const": "enabled"
+              }
+            },
+            "required": [
+              "last_user_credential"
+            ]
+          },
+          "then": {
+            "required": [
+              "auth_type"
+            ],
+            "properties": {
+              "auth_type": {
+                "const": "per_user_oauth"
               }
             }
           }
@@ -13215,6 +13341,12 @@
         "minSessionDuration": {
           "$ref": "#/$defs/scim_min_session_duration"
         },
+        "disableClaimMerge": {
+          "$ref": "#/$defs/scim_disable_claim_merge"
+        },
+        "skipUsersWithoutRole": {
+          "$ref": "#/$defs/scim_skip_users_without_role"
+        },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
         },
@@ -13326,6 +13458,12 @@
         "minSessionDuration": {
           "$ref": "#/$defs/scim_min_session_duration"
         },
+        "disableClaimMerge": {
+          "$ref": "#/$defs/scim_disable_claim_merge"
+        },
+        "skipUsersWithoutRole": {
+          "$ref": "#/$defs/scim_skip_users_without_role"
+        },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
         },
@@ -13420,6 +13558,12 @@
         },
         "minSessionDuration": {
           "$ref": "#/$defs/scim_min_session_duration"
+        },
+        "disableClaimMerge": {
+          "$ref": "#/$defs/scim_disable_claim_merge"
+        },
+        "skipUsersWithoutRole": {
+          "$ref": "#/$defs/scim_skip_users_without_role"
         },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
@@ -13528,6 +13672,12 @@
         "minSessionDuration": {
           "$ref": "#/$defs/scim_min_session_duration"
         },
+        "disableClaimMerge": {
+          "$ref": "#/$defs/scim_disable_claim_merge"
+        },
+        "skipUsersWithoutRole": {
+          "$ref": "#/$defs/scim_skip_users_without_role"
+        },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
         },
@@ -13621,6 +13771,12 @@
         },
         "minSessionDuration": {
           "$ref": "#/$defs/scim_min_session_duration"
+        },
+        "disableClaimMerge": {
+          "$ref": "#/$defs/scim_disable_claim_merge"
+        },
+        "skipUsersWithoutRole": {
+          "$ref": "#/$defs/scim_skip_users_without_role"
         },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
@@ -13732,6 +13888,12 @@
         },
         "minSessionDuration": {
           "$ref": "#/$defs/scim_min_session_duration"
+        },
+        "disableClaimMerge": {
+          "$ref": "#/$defs/scim_disable_claim_merge"
+        },
+        "skipUsersWithoutRole": {
+          "$ref": "#/$defs/scim_skip_users_without_role"
         },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
@@ -13882,6 +14044,12 @@
         },
         "minSessionDuration": {
           "$ref": "#/$defs/scim_min_session_duration"
+        },
+        "disableClaimMerge": {
+          "$ref": "#/$defs/scim_disable_claim_merge"
+        },
+        "skipUsersWithoutRole": {
+          "$ref": "#/$defs/scim_skip_users_without_role"
         },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
@@ -14603,7 +14771,7 @@
         },
         "reset_duration": {
           "type": "string",
-          "description": "Reset window, e.g. \"1M\", \"1h\", \"1Q\""
+          "description": "Reset window, e.g. \"1M\", \"1h\", \"1Q\", or \"never\""
         },
         "reset_config": {
           "type": "object",
@@ -14644,7 +14812,7 @@
         },
         "token_reset_duration": {
           "type": "string",
-          "description": "Token reset window, e.g. \"1M\", \"1h\""
+          "description": "Token reset window, e.g. \"1M\", \"1h\", or \"never\""
         },
         "request_max_limit": {
           "type": "integer",
@@ -14652,7 +14820,7 @@
         },
         "request_reset_duration": {
           "type": "string",
-          "description": "Request reset window, e.g. \"1M\", \"1h\""
+          "description": "Request reset window, e.g. \"1M\", \"1h\", or \"never\""
         },
         "calendar_aligned": {
           "type": "boolean",
@@ -15106,7 +15274,7 @@
         },
         "reset_duration": {
           "type": "string",
-          "description": "Reset window, e.g. \"1M\", \"1h\", \"1Q\". Also what pairs a declared budget with its stored row on a change."
+          "description": "Reset window, e.g. \"1M\", \"1h\", \"1Q\", or \"never\". Also what pairs a declared budget with its stored row on a change."
         },
         "reset_config": {
           "type": "object",
@@ -15139,7 +15307,7 @@
         },
         "token_reset_duration": {
           "type": "string",
-          "description": "Token reset window, e.g. \"1M\", \"1h\""
+          "description": "Token reset window, e.g. \"1M\", \"1h\", or \"never\""
         },
         "request_max_limit": {
           "type": "integer",
@@ -15148,7 +15316,7 @@
         },
         "request_reset_duration": {
           "type": "string",
-          "description": "Request reset window, e.g. \"1M\", \"1h\""
+          "description": "Request reset window, e.g. \"1M\", \"1h\", or \"never\""
         }
       },
       "dependentRequired": {
@@ -17434,6 +17602,16 @@
       "pattern": "^([0-9]+d|([0-9]+(\\.[0-9]+)?(h|m|s))+)$",
       "default": "30m",
       "description": "Shortest lifetime of a Bifrost SSO session before it is re-checked with the IdP, as whole days or h/m/s pairs (e.g. '30m', '8h', '1d'). A session lasts the longer of this and the IdP token's expiry. Must be between 5m and 7d. Defaults to 30m. Longer values mean fewer IdP calls, but role changes and IdP-side disables take longer to reach signed-in users. Applies whether or not SCIM provisioning is enabled."
+    },
+    "scim_disable_claim_merge": {
+      "type": "boolean",
+      "default": false,
+      "description": "Treat the IdP's tokens as complete. When true, an attribute a token leaves out is removed instead of keeping its last known value. A missing role attribute removes the user's role, whether a token or a directory sync record leaves it out (a sign-in is also refused). Attributes a failed provider lookup could not read are still kept, unless a sign-in is refused. The login-only auth proxy is unaffected. Defaults to false (missing attributes keep their last known value). Inert in SCIM-only claims mode."
+    },
+    "scim_skip_users_without_role": {
+      "type": "boolean",
+      "default": false,
+      "description": "Directory sync skips creating or restoring a user no attribute mapping gives a role, and ignores an import's default role. Users who already exist are not affected. Defaults to false (such users are created without a role, or with the default role picked for a Sync users run). Not used when SCIM Provisioning is on."
     },
     "scim_attribute_business_unit_mappings": {
       "type": "array",

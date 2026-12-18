@@ -181,7 +181,7 @@ Send a PDF, an audio clip, or a video as an `input_file` part. Its `mime_type` i
 ]
 ```
 
-- `detail` sets a video's resolution (`low`, `high`, or `auto`); audio and PDFs take none.
+- For Gemini, `detail` sets video or PDF resolution (`low`, `medium`, `high`, or `auto`). Leave it out for audio.
 - Images are always sent as `input_image`. An `input_file` with an `image/*` type is rejected with `400`.
 - Only [Gemini](/providers/supported-providers/gemini#12-decisions) reads files. Every other provider rejects a file with a `400`, so a [fallback](#fallbacks) can serve the request.
 
@@ -196,6 +196,28 @@ curl http://localhost:8080/v1/decisions \
   };type=application/json' \
   -F 'clip=@unboxing.mp4;type=video/mp4'
 ```
+
+#### Select pages or clip media for Gemini
+
+Put `processing` on the `input_file` inside `input[].content[]`. It works with inline data, URLs and multipart uploads. For example, this part selects the first two pages of a PDF and asks for both their images and embedded text.
+
+```json
+{
+  "type": "input_file",
+  "url": "https://example.com/invoice.pdf",
+  "mime_type": "application/pdf",
+  "detail": "high",
+  "processing": {
+    "page_options": {
+      "start_page": 1,
+      "end_page": 2,
+      "content_layers": ["page_image", "page_text"]
+    }
+  }
+}
+```
+
+Page numbers start at 1 and include both endpoints. Omit `processing` to keep Gemini's defaults. An options object defaults to `type: "static"`. For audio or video, use `"processing": {"start_offset": "1.5s", "end_offset": "4s"}`. Video also accepts `fps` and `content_layers` inside `processing`. See [Gemini Decisions](/providers/supported-providers/gemini#12-decisions) for the complete mapping.
 
 **Structured data**: an object, sent to System One models (TypeSafe, Clef, Perplexity, Baseten, Ollama, Azure, Databricks, vLLM, SGLang, Laya, Nimble) as is, and to OpenAI and Gemini as JSON text.
 
