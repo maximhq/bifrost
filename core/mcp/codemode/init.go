@@ -1,6 +1,6 @@
 //go:build !tinygo && !wasm
 
-package starlark
+package codemode
 
 import "github.com/maximhq/bifrost/core/schemas"
 
@@ -19,5 +19,5 @@ func (noopLogger) LogHTTPRequest(schemas.LogLevel, string) schemas.LogEventBuild
 	return schemas.NoopLogEvent
 }
 
-// defaultLogger is used when nil is passed to NewStarlarkCodeMode.
+// defaultLogger is used when nil is passed to NewHost.
 var defaultLogger schemas.Logger = noopLogger{}

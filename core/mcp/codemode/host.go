@@ -1,9 +1,6 @@
 //go:build !tinygo && !wasm
 
-// Package starlark provides a Starlark-based implementation of the CodeMode interface.
-// Starlark is a Python-like language designed for configuration and embedded scripting.
-// See https://github.com/google/starlark-go for more information.
-package starlark
+package codemode
 
 import (
 	"context"
@@ -14,13 +11,13 @@ import (
 
 	"github.com/mark3labs/mcp-go/client"
 	"github.com/maximhq/bifrost/core/mcp"
-	"github.com/maximhq/bifrost/core/mcp/codemode"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
-// StarlarkCodeMode implements the CodeMode interface using a Starlark interpreter.
-// It provides a sandboxed Python-like execution environment with access to MCP tools.
-type StarlarkCodeMode struct {
+// Host implements the CodeMode interface for the built-in languages. It owns everything that is
+// not language-specific (the four code mode tools, the virtual stub files, the bindings and the
+// nested tool calls) and runs scripts through an Engine.
+type Host struct {
 	// Configuration (atomic for thread-safe updates)
 	bindingLevel         atomic.Value // schemas.CodeModeBindingLevel
 	toolExecutionTimeout atomic.Value // time.Duration
@@ -33,7 +30,7 @@ type StarlarkCodeMode struct {
 	recoverToolCall       func(ctx *schemas.BifrostContext, state *schemas.MCPClientState, conn *client.Client, toolName string, callErr error, retry func(context.Context, *client.Client, *schemas.ChatTool) error) (bool, bool)
 
 	// engine runs the scripts
-	engine codemode.Engine
+	engine Engine
 
 	// Logger for this instance
 	logger schemas.Logger
@@ -42,18 +39,19 @@ type StarlarkCodeMode struct {
 	logMu sync.Mutex
 }
 
-// NewStarlarkCodeMode creates a new Starlark-based CodeMode implementation.
+// New creates a code mode that runs scripts with engine.
 //
 // Parameters:
 //   - config: Configuration for the code mode (binding level, timeouts). Can be nil for defaults.
 //   - logger: Logger instance for this code mode. Can be nil.
+//   - engine: The engine that runs the scripts and presents the tools.
 //
 // Returns:
-//   - *StarlarkCodeMode: A new Starlark code mode instance
+//   - *Host: A new code mode instance
 //
 // Note: Dependencies must be set via SetDependencies before the CodeMode can execute tools.
 // This allows the CodeMode to be created before the MCPManager, avoiding circular dependencies.
-func NewStarlarkCodeMode(config *mcp.CodeModeConfig, logger schemas.Logger) *StarlarkCodeMode {
+func New(config *mcp.CodeModeConfig, logger schemas.Logger, engine Engine) *Host {
 	if config == nil {
 		config = mcp.DefaultCodeModeConfig()
 	}
@@ -70,8 +68,8 @@ func NewStarlarkCodeMode(config *mcp.CodeModeConfig, logger schemas.Logger) *Sta
 		logger = defaultLogger
 	}
 
-	s := &StarlarkCodeMode{
-		engine: Engine(),
+	s := &Host{
+		engine: engine,
 		logger: logger,
 	}
 
@@ -80,8 +78,8 @@ func NewStarlarkCodeMode(config *mcp.CodeModeConfig, logger schemas.Logger) *Sta
 	s.toolExecutionTimeout.Store(config.ToolExecutionTimeout)
 	s.storeLimits(config.Limits)
 
-	s.logger.Info("%s Starlark code mode initialized with binding level: %s, timeout: %v",
-		mcp.CodeModeLogPrefix, config.BindingLevel, config.ToolExecutionTimeout)
+	s.logger.Info("%s %s code mode initialized with binding level: %s, timeout: %v",
+		mcp.CodeModeLogPrefix, engine.Language(), config.BindingLevel, config.ToolExecutionTimeout)
 
 	return s
 }
@@ -89,7 +87,7 @@ func NewStarlarkCodeMode(config *mcp.CodeModeConfig, logger schemas.Logger) *Sta
 // SetDependencies sets the dependencies required for code execution.
 // This must be called after the MCPManager is created, as the dependencies
 // include the ClientManager (which is the MCPManager itself).
-func (s *StarlarkCodeMode) SetDependencies(deps *mcp.CodeModeDependencies) {
+func (s *Host) SetDependencies(deps *mcp.CodeModeDependencies) {
 	if deps != nil {
 		s.clientManager = deps.ClientManager
 		s.fetchNewRequestIDFunc = deps.FetchNewRequestIDFunc
@@ -98,9 +96,9 @@ func (s *StarlarkCodeMode) SetDependencies(deps *mcp.CodeModeDependencies) {
 	}
 }
 
-// GetTools returns the code mode meta-tools for Starlark execution.
+// GetTools returns the code mode meta-tools in the engine's language.
 // These tools allow LLMs to discover, read, and execute code against MCP servers.
-func (s *StarlarkCodeMode) GetTools() []schemas.ChatTool {
+func (s *Host) GetTools() []schemas.ChatTool {
 	texts := s.engine.Profile().Texts(s.GetBindingLevel())
 	return []schemas.ChatTool{
 		s.createListToolFilesTool(texts),
@@ -120,7 +118,7 @@ func (s *StarlarkCodeMode) GetTools() []schemas.ChatTool {
 // Returns:
 //   - *schemas.ChatMessage: The tool response message
 //   - error: Any error that occurred during execution
-func (s *StarlarkCodeMode) ExecuteTool(ctx *schemas.BifrostContext, toolCall schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, error) {
+func (s *Host) ExecuteTool(ctx *schemas.BifrostContext, toolCall schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, error) {
 	if toolCall.Function.Name == nil {
 		return nil, fmt.Errorf("tool call missing function name")
 	}
@@ -142,17 +140,17 @@ func (s *StarlarkCodeMode) ExecuteTool(ctx *schemas.BifrostContext, toolCall sch
 }
 
 // CallExample writes a call to a server's tool in the engine's language (see mcp.CodeModeCallExampler).
-func (s *StarlarkCodeMode) CallExample(_ context.Context, server, tool string) string {
+func (s *Host) CallExample(_ context.Context, server, tool string) string {
 	return s.engine.Profile().CallExample(server, tool)
 }
 
 // IsCodeModeTool returns true if the given tool name is a code mode tool.
-func (s *StarlarkCodeMode) IsCodeModeTool(toolName string) bool {
+func (s *Host) IsCodeModeTool(toolName string) bool {
 	return mcp.IsCodeModeTool(toolName)
 }
 
 // GetBindingLevel returns the current code mode binding level.
-func (s *StarlarkCodeMode) GetBindingLevel() schemas.CodeModeBindingLevel {
+func (s *Host) GetBindingLevel() schemas.CodeModeBindingLevel {
 	val := s.bindingLevel.Load()
 	if val == nil {
 		return schemas.CodeModeBindingLevelServer
@@ -161,7 +159,7 @@ func (s *StarlarkCodeMode) GetBindingLevel() schemas.CodeModeBindingLevel {
 }
 
 // UpdateConfig updates the code mode configuration atomically.
-func (s *StarlarkCodeMode) UpdateConfig(config *mcp.CodeModeConfig) {
+func (s *Host) UpdateConfig(config *mcp.CodeModeConfig) {
 	if config == nil {
 		return
 	}
@@ -178,13 +176,13 @@ func (s *StarlarkCodeMode) UpdateConfig(config *mcp.CodeModeConfig) {
 		s.storeLimits(config.Limits)
 	}
 
-	s.logger.Info("%s Starlark code mode configuration updated: binding level=%s, timeout=%v",
+	s.logger.Info("%s code mode configuration updated: binding level=%s, timeout=%v",
 		mcp.CodeModeLogPrefix, config.BindingLevel, config.ToolExecutionTimeout)
 }
 
 // storeLimits publishes limits with defaults applied; nil means all defaults.
 // Invalid limits are rejected and the current limits (or the defaults) stay.
-func (s *StarlarkCodeMode) storeLimits(limits *schemas.MCPCodeModeLimits) {
+func (s *Host) storeLimits(limits *schemas.MCPCodeModeLimits) {
 	resolved := schemas.MCPCodeModeLimits{}
 	if limits != nil {
 		if err := limits.Validate(); err != nil {
@@ -201,7 +199,7 @@ func (s *StarlarkCodeMode) storeLimits(limits *schemas.MCPCodeModeLimits) {
 }
 
 // getLimits returns the per-execution limits with defaults applied.
-func (s *StarlarkCodeMode) getLimits() schemas.MCPCodeModeLimits {
+func (s *Host) getLimits() schemas.MCPCodeModeLimits {
 	if limits := s.limits.Load(); limits != nil {
 		return *limits
 	}
@@ -209,7 +207,7 @@ func (s *StarlarkCodeMode) getLimits() schemas.MCPCodeModeLimits {
 }
 
 // getToolExecutionTimeout returns the current tool execution timeout.
-func (s *StarlarkCodeMode) getToolExecutionTimeout() time.Duration {
+func (s *Host) getToolExecutionTimeout() time.Duration {
 	val := s.toolExecutionTimeout.Load()
 	if val == nil {
 		return schemas.DefaultToolExecutionTimeout

@@ -275,7 +275,7 @@ func jsonStringHandler(context.Context, mcp.CallToolRequest) (*mcp.CallToolResul
 // Handlers return JSON objects rather than prose. Code mode parses a tool's
 // text content as JSON when it can and binds the result as a Starlark dict
 // (see extractResultFromChatMessage / goToStarlark in
-// core/mcp/codemode/starlark), so a plain-text result would surface as a
+// core/mcp/codemode), so a plain-text result would surface as a
 // string - codemode_tools_test.go asserts on `type(r) == "dict"`.
 func echoHandler(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	message, err := req.RequireString("message")

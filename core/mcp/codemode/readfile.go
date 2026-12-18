@@ -1,6 +1,6 @@
 //go:build !tinygo && !wasm
 
-package starlark
+package codemode
 
 import (
 	"context"
@@ -11,14 +11,13 @@ import (
 	"strings"
 
 	codemcp "github.com/maximhq/bifrost/core/mcp"
-	"github.com/maximhq/bifrost/core/mcp/codemode"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
 // createReadToolFileTool creates the readToolFile tool definition for code mode.
 // This tool reads the virtual stub file of an MCP server or tool, generated in the profile's
 // language from the server's tool schemas.
-func (s *StarlarkCodeMode) createReadToolFileTool(texts codemode.ToolTexts) schemas.ChatTool {
+func (s *Host) createReadToolFileTool(texts ToolTexts) schemas.ChatTool {
 	fileNameDescription, toolDescription := texts.ReadToolFileFileName, texts.ReadToolFile
 
 	readToolFileProps := schemas.NewOrderedMapFromPairs(
@@ -50,7 +49,7 @@ func (s *StarlarkCodeMode) createReadToolFileTool(texts codemode.ToolTexts) sche
 }
 
 // handleReadToolFile handles the readToolFile tool call.
-func (s *StarlarkCodeMode) handleReadToolFile(ctx context.Context, toolCall schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, error) {
+func (s *Host) handleReadToolFile(ctx context.Context, toolCall schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, error) {
 	// Parse tool arguments
 	var arguments map[string]interface{}
 	if err := json.Unmarshal([]byte(toolCall.Function.Arguments), &arguments); err != nil {
@@ -211,7 +210,7 @@ func (s *StarlarkCodeMode) handleReadToolFile(ctx context.Context, toolCall sche
 // Otherwise it matches case-insensitively, and candidates lists every match
 // when that is ambiguous, in which case match is empty. Code mode is checked
 // only for the servers the name matches.
-func (s *StarlarkCodeMode) matchCodeModeServer(ctx context.Context, toolsPerClient map[string][]schemas.ChatTool, serverName string) (match string, candidates []string) {
+func (s *Host) matchCodeModeServer(ctx context.Context, toolsPerClient map[string][]schemas.ChatTool, serverName string) (match string, candidates []string) {
 	for clientName, tools := range toolsPerClient {
 		if len(tools) == 0 || !strings.EqualFold(clientName, serverName) || !s.isCodeModeServer(ctx, clientName) {
 			continue
@@ -241,7 +240,7 @@ func serverNames(toolsPerClient map[string][]schemas.ChatTool) []string {
 }
 
 // isCodeModeServer reports whether the named client runs in code mode for the caller on ctx.
-func (s *StarlarkCodeMode) isCodeModeServer(ctx context.Context, clientName string) bool {
+func (s *Host) isCodeModeServer(ctx context.Context, clientName string) bool {
 	client := s.clientManager.GetClientByName(clientName)
 	if client == nil {
 		s.logger.Warn("%s Client %s not found, skipping", codemcp.CodeModeLogPrefix, clientName)
@@ -253,7 +252,7 @@ func (s *StarlarkCodeMode) isCodeModeServer(ctx context.Context, clientName stri
 // codeModeServers returns the sorted names of the connected code mode servers that expose tools,
 // i.e. the names readToolFile and getToolDocs can resolve. It looks up every client, so callers
 // use it on a miss only.
-func (s *StarlarkCodeMode) codeModeServers(ctx context.Context, availableToolsPerClient map[string][]schemas.ChatTool) []string {
+func (s *Host) codeModeServers(ctx context.Context, availableToolsPerClient map[string][]schemas.ChatTool) []string {
 	servers := make([]string, 0, len(availableToolsPerClient))
 	for name, tools := range availableToolsPerClient {
 		client := s.clientManager.GetClientByName(name)
@@ -283,7 +282,7 @@ func isKnownServer(name string, servers []string) bool {
 // filename, so it resolves to server <name> whenever that server is connected.
 // Otherwise a path that exactly names one of servers keeps its extension-like
 // suffix, so a server named "acme.py" is not read as "acme".
-func normalizeVFSPath(p string, servers []string, profile *codemode.Profile) string {
+func normalizeVFSPath(p string, servers []string, profile *Profile) string {
 	p, hadStubExtension := trimVFSPath(p, servers, profile)
 	if hadStubExtension || isKnownServer(p, servers) {
 		return p
@@ -294,7 +293,7 @@ func normalizeVFSPath(p string, servers []string, profile *codemode.Profile) str
 // trimVFSPath strips what normalizeVFSPath does except the source extension, so a tool
 // named like a path ("report.py") keeps its name. hadStubExtension reports whether
 // the stub extension was stripped.
-func trimVFSPath(p string, servers []string, profile *codemode.Profile) (trimmed string, hadStubExtension bool) {
+func trimVFSPath(p string, servers []string, profile *Profile) (trimmed string, hadStubExtension bool) {
 	p = strings.TrimSpace(p)
 	p = strings.TrimSuffix(p, "()")
 	p = strings.TrimPrefix(p, "./")
@@ -314,7 +313,7 @@ func trimVFSPath(p string, servers []string, profile *codemode.Profile) (trimmed
 // has one and falls back to tool "report" otherwise. toolsPerClient holds the connected
 // servers' tools, and toolNames the call's names of their tools. Only a path that still ends
 // in the source extension needs that tool scan; any other path parses directly.
-func resolveVFSFilePath(fileName string, servers []string, toolsPerClient map[string][]schemas.ChatTool, toolNames toolNameCache, profile *codemode.Profile) (serverName, toolName string, isToolLevel bool) {
+func resolveVFSFilePath(fileName string, servers []string, toolsPerClient map[string][]schemas.ChatTool, toolNames toolNameCache, profile *Profile) (serverName, toolName string, isToolLevel bool) {
 	trimmed, hadStubExtension := trimVFSPath(fileName, servers, profile)
 	if !strings.HasSuffix(trimmed, profile.SourceExtension) {
 		return parseVFSBasePath(trimmed, servers)
@@ -356,7 +355,7 @@ func splitDottedToolReference(path string, servers []string) (serverName, toolNa
 // Besides servers/<server>.pyi and servers/<server>/<tool>.pyi it accepts the callable form
 // <server>.<tool> and the spellings normalizeVFSPath strips. servers lists the connected server
 // names, used to keep dotted server names whole.
-func parseVFSFilePath(fileName string, servers []string, profile *codemode.Profile) (serverName, toolName string, isToolLevel bool) {
+func parseVFSFilePath(fileName string, servers []string, profile *Profile) (serverName, toolName string, isToolLevel bool) {
 	return parseVFSBasePath(normalizeVFSPath(fileName, servers, profile), servers)
 }
 
@@ -389,67 +388,4 @@ func parseVFSBasePath(basePath string, servers []string) (serverName, toolName s
 		return server, tool, true
 	}
 	return basePath, "", false
-}
-
-// generateCompactSignatures generates compact Python function signatures for tools.
-// names maps each raw tool name to its callable name (see callableChatToolNames).
-// jsonModuleAvailable says whether the sandbox's json module is reachable (see generateTypeDefinitions).
-func generateCompactSignatures(clientName string, tools []schemas.ChatTool, names map[string]string, isToolLevel bool, instructions string, jsonModuleAvailable bool) string {
-	var sb strings.Builder
-
-	// Minimal header
-	docsToolName := "tool_name"
-	if isToolLevel && len(tools) == 1 && tools[0].Function != nil {
-		docsToolName = names[tools[0].Function.Name]
-		sb.WriteString(fmt.Sprintf("# %s.%s tool\n", clientName, docsToolName))
-	} else {
-		sb.WriteString(fmt.Sprintf("# %s server tools\n", clientName))
-	}
-	sb.WriteString(fmt.Sprintf("# Usage: %s.tool_name(param=value)\n", clientName))
-	sb.WriteString("# The def names below are the exact callable names to use in executeToolCode.\n")
-	sb.WriteString("# Read this file before executeToolCode to confirm parameters and return shape.\n")
-	sb.WriteString("# Results: the decoded JSON when the server sends JSON (a dict or list, or a number, bool or None), otherwise a str.\n")
-	if jsonModuleAvailable {
-		sb.WriteString("# json.decode(s) parses a str that holds JSON; plain text raises.\n")
-	}
-	sb.WriteString("# A call that fails returns an error value: check hasattr(r, \"error\"); r.error holds the message, and fail(r.error) stops the run.\n")
-	sb.WriteString(fmt.Sprintf("# For detailed docs: use getToolDocs(server=\"%s\", tool=\"%s\")\n", clientName, docsToolName))
-	sb.WriteString("# Note: Descriptions may be truncated. Use getToolDocs for full details.\n")
-	if instructions != "" {
-		sb.WriteString("#\n")
-		sb.WriteString(instructions)
-	}
-	sb.WriteString("\n")
-
-	for _, tool := range tools {
-		if tool.Function == nil || tool.Function.Name == "" {
-			continue
-		}
-
-		toolName := names[tool.Function.Name]
-
-		// Format inline parameters in Python style
-		params := formatPythonParams(stubParameters(tool.Function.Parameters))
-
-		// Get description (truncate if too long)
-		desc := ""
-		if tool.Function.Description != nil && *tool.Function.Description != "" {
-			desc = *tool.Function.Description
-			// Truncate long descriptions to first sentence or 80 chars
-			if idx := strings.Index(desc, ". "); idx > 0 && idx < 80 {
-				desc = desc[:idx+1]
-			} else if len(desc) > 80 {
-				desc = desc[:77] + "..."
-			}
-		}
-
-		// Write Python signature: def tool_name(param: type, param: type = None) -> dict:  # description
-		if desc != "" {
-			sb.WriteString(fmt.Sprintf("def %s(%s) -> dict:  # %s\n", toolName, params, desc))
-		} else {
-			sb.WriteString(fmt.Sprintf("def %s(%s) -> dict\n", toolName, params))
-		}
-	}
-
-	return sb.String()
 }
