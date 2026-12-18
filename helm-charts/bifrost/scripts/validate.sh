@@ -105,7 +105,7 @@ print_info "Performing dry-run installation..."
 if ! command -v kubectl &> /dev/null; then
     print_info "Skipping dry-run installation: kubectl is not installed"
 elif ! probe_error=$(kubectl --request-timeout=10s get --raw /version 2>&1); then
-    if [[ "$probe_error" == *Unauthorized* || "$probe_error" == *"must be logged in"* || "$probe_error" == *Forbidden* ]]; then
+    if [[ "$probe_error" == *Unauthorized* || "$probe_error" == *"must be logged in"* || "$probe_error" == *Forbidden* || "$probe_error" == *"getting credentials"* ]]; then
         print_error "Dry-run installation failed: the cluster rejected the credentials"
         printf '%s\n' "$probe_error"
         exit 1
