@@ -63,11 +63,14 @@ import (
 	"github.com/bytedance/sonic"
 	"github.com/fasthttp/router"
 	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/providers/anthropic"
 	"github.com/maximhq/bifrost/core/providers/bedrock"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/passthroughparse"
+	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
@@ -200,6 +203,9 @@ type AsyncChatResponseConverter func(ctx *schemas.BifrostContext, resp *schemas.
 // ResponsesResponseConverter is a function that converts BifrostResponsesResponse to integration-specific format.
 // It takes a BifrostResponsesResponse and returns the format expected by the specific integration.
 type ResponsesResponseConverter func(ctx *schemas.BifrostContext, resp *schemas.BifrostResponsesResponse) (interface{}, error)
+
+// ResponsesDeleteResponseConverter renders a Responses delete result in an integration's shape.
+type ResponsesDeleteResponseConverter func(ctx *schemas.BifrostContext, resp *schemas.BifrostResponsesDeleteResponse) (interface{}, error)
 
 // AsyncResponsesResponseConverter is a function that converts an async job response to an integration-specific format.
 // It takes an async job response and a method to convert the responses response, and returns the integration-specific format, extra headers, and an error.
@@ -495,6 +501,7 @@ const (
 // RouteConfig defines the configuration for a single route in an integration.
 // It specifies the path, method, and handlers for request/response conversion.
 type RouteConfig struct {
+	review                                 *safeguardReview                       // Set only on the per-request route copy.
 	Type                                   RouteConfigType                        // Type of the route
 	Path                                   string                                 // HTTP path pattern (e.g., "/openai/v1/chat/completions")
 	Method                                 string                                 // HTTP method (POST, GET, PUT, DELETE)
@@ -518,6 +525,7 @@ type RouteConfig struct {
 	ChatResponseConverter                  ChatResponseConverter                  // Function to convert BifrostChatResponse to integration format (SHOULD NOT BE NIL)
 	AsyncChatResponseConverter             AsyncChatResponseConverter             // Function to convert AsyncJobResponse to integration format (SHOULD NOT BE NIL)
 	ResponsesResponseConverter             ResponsesResponseConverter             // Function to convert BifrostResponsesResponse to integration format (SHOULD NOT BE NIL)
+	ResponsesDeleteResponseConverter       ResponsesDeleteResponseConverter       // Optional: converts a Responses delete result; the Bifrost shape is sent when nil
 	AsyncResponsesResponseConverter        AsyncResponsesResponseConverter        // Function to convert AsyncJobResponse to integration format (SHOULD NOT BE NIL)
 	EmbeddingResponseConverter             EmbeddingResponseConverter             // Function to convert BifrostEmbeddingResponse to integration format (SHOULD NOT BE NIL)
 	RerankResponseConverter                RerankResponseConverter                // Function to convert BifrostRerankResponse to integration format
@@ -634,6 +642,12 @@ type GenericRouter struct {
 
 type modelCatalogProvider interface {
 	GetModelCatalog() *modelcatalog.ModelCatalog
+}
+
+// clientSettingsProvider is implemented by lib.Config; the models listing reads whether auth is
+// enforced on inference from it.
+type clientSettingsProvider interface {
+	ClientSettings() *configstore.ClientConfig
 }
 
 // SetLargePayloadHook sets the hook for large payload detection and streaming.
@@ -760,8 +774,9 @@ func (g *GenericRouter) RegisterRoutes(r *router.Router, middlewares ...schemas.
 // 4. Execute the request through Bifrost (streaming or non-streaming)
 // 5. Execute post-callback (if configured) for response modification
 // 6. Convert and send the response using the configured response converter
-func (g *GenericRouter) createHandler(config RouteConfig) fasthttp.RequestHandler {
+func (g *GenericRouter) createHandler(route RouteConfig) fasthttp.RequestHandler {
 	return func(ctx *fasthttp.RequestCtx) {
+		config := route
 		method := string(ctx.Method())
 
 		// Parse request body into the integration-specific request type
@@ -769,7 +784,11 @@ func (g *GenericRouter) createHandler(config RouteConfig) fasthttp.RequestHandle
 		req := config.GetRequestTypeInstance(ctx)
 		var rawBody []byte
 
-		// Execute the request through Bifrost
+		// Consume the gateway-only header before collecting headers for upstream forwarding.
+		var classifierHeaders classifierHeaders
+		if _, ok := req.(*anthropic.AnthropicMessageRequest); ok && config.ResponsesResponseConverter != nil {
+			classifierHeaders = takeClassifierHeaders(&ctx.Request.Header)
+		}
 		bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, g.handlerStore)
 		// Centralized cleanup. The streaming branch below transfers ownership via
 		// streamingOwnsCancel because its producer goroutine outlives this lambda.
@@ -847,6 +866,10 @@ func (g *GenericRouter) createHandler(config RouteConfig) fasthttp.RequestHandle
 					}
 				}
 			}
+		}
+
+		if msg, ok := req.(*anthropic.AnthropicMessageRequest); ok && len(msg.Safeguards) > 0 && config.ResponsesResponseConverter != nil {
+			config.review = newSafeguardReview(msg, classifierHeaders, g)
 		}
 
 		// Execute pre-request callback if configured
@@ -974,6 +997,10 @@ func (g *GenericRouter) createHandler(config RouteConfig) fasthttp.RequestHandle
 			g.sendError(ctx, bifrostCtx, config.ErrorConverter, newBifrostError(nil, "invalid request"))
 			return
 		}
+		if config.review != nil && bifrostReq.ResponsesRequest != nil {
+			bifrostReq.ResponsesRequest.GatewaySafeguardReview = true
+			bifrostReq.ResponsesRequest.GatewaySafeguardLog = config.review.log.subscribe
+		}
 		if sendRawRequestBody, ok := (*bifrostCtx).Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok && sendRawRequestBody {
 			bifrostReq.SetRawRequestBody(rawBodyForRequest(ctx, rawBody))
 		}
@@ -990,6 +1017,10 @@ func (g *GenericRouter) createHandler(config RouteConfig) fasthttp.RequestHandle
 			return
 		}
 
+		if config.review != nil {
+			log, originalCancel := config.review.log, cancel
+			cancel = func() { log.finish(nil); originalCancel() }
+		}
 		// Check if streaming is requested
 		isStreaming := false
 		if streamingReq, ok := req.(StreamingRequest); ok {
@@ -1067,6 +1098,16 @@ func (g *GenericRouter) handleNonStreamingRequest(ctx *fasthttp.RequestCtx, conf
 			bifrostReq.ListModelsRequest.Provider = ""
 		default:
 			bifrostReq.ListModelsRequest.Provider = schemas.ModelProvider(listModelsProvider)
+		}
+
+		// Refuse an anonymous listing once, as the native models route does: past this point
+		// governance refuses it again for every configured provider and core logs one warning
+		// per provider.
+		if settings, ok := g.handlerStore.(clientSettingsProvider); ok {
+			if refusal := governance.AnonymousListingRefusal(bifrostCtx, settings.ClientSettings().EnforceAuthOnInference); refusal != nil {
+				g.sendError(ctx, bifrostCtx, config.ErrorConverter, refusal)
+				return
+			}
 		}
 
 		var listModelsResponse *schemas.BifrostListModelsResponse
@@ -1199,6 +1240,9 @@ func (g *GenericRouter) handleNonStreamingRequest(ctx *fasthttp.RequestCtx, conf
 		// Convert Bifrost response to integration-specific format and send
 		response, err = config.ResponsesResponseConverter(bifrostCtx, responsesResponseForConverter(bifrostCtx, responsesResponse))
 		bifrostExtraFields = responsesResponse.ExtraFields
+		if err == nil && config.review != nil && config.review.activate(bifrostCtx, bifrostExtraFields) {
+			response, err = config.review.unary(bifrostCtx, response)
+		}
 	case bifrostReq.EmbeddingRequest != nil:
 		embeddingResponse, bifrostErr := g.client.EmbeddingRequest(bifrostCtx, bifrostReq.EmbeddingRequest)
 		if bifrostErr != nil {
@@ -1726,7 +1770,11 @@ func (g *GenericRouter) handleNonStreamingRequest(ctx *fasthttp.RequestCtx, conf
 			g.sendError(ctx, bifrostCtx, config.ErrorConverter, newBifrostError(nil, "Bifrost response is nil after post-request callback"))
 			return
 		}
-		response = responsesDeleteResponse
+		if config.ResponsesDeleteResponseConverter != nil {
+			response, err = config.ResponsesDeleteResponseConverter(bifrostCtx, responsesDeleteResponse)
+		} else {
+			response = responsesDeleteResponse
+		}
 		bifrostExtraFields = responsesDeleteResponse.ExtraFields
 
 	case bifrostReq.ResponsesCancelRequest != nil:
@@ -1849,6 +1897,29 @@ func (g *GenericRouter) handleNonStreamingRequest(ctx *fasthttp.RequestCtx, conf
 
 // --- Async integration handlers ---
 
+func (r *safeguardReview) asyncResponse(bgCtx *schemas.BifrostContext, resp *schemas.BifrostResponsesResponse, convert ResponsesResponseConverter) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+	converted, convErr := convert(bgCtx, responsesResponseForConverter(bgCtx, resp))
+	if convErr != nil {
+		return nil, newBifrostError(convErr, "safeguard response conversion failed")
+	}
+	body, convErr := reviewJSON(converted)
+	if convErr != nil {
+		return nil, newBifrostError(convErr, "safeguard response serialization failed")
+	}
+	results, convErr := r.unaryResults(bgCtx, body)
+	if convErr != nil {
+		return nil, newBifrostError(convErr, "safeguard review failed")
+	}
+	if results != nil {
+		reviewed := *resp
+		reviewed.SafeguardResults = results
+		// Retrieval re-renders the message. Its raw upstream copy predates review.
+		reviewed.ExtraFields.RawResponse = nil
+		return &reviewed, nil
+	}
+	return resp, nil
+}
+
 // handleAsyncCreate submits an async job for the current inference request.
 // It stores the raw Bifrost response in the DB; the response converter is applied at retrieval time.
 func (g *GenericRouter) handleAsyncCreate(
@@ -1902,12 +1973,20 @@ func (g *GenericRouter) handleAsyncCreate(
 	// The operation closure runs the Bifrost client call in the background.
 	// It returns the raw typed Bifrost response (NOT provider-converted).
 	// The response converter is applied at retrieval time via handleAsyncRetrieve.
+	review, convert := config.review, config.ResponsesResponseConverter // Captured alone so config stays on the stack.
 	operation := func(bgCtx *schemas.BifrostContext) (interface{}, *schemas.BifrostError) {
+		if review != nil {
+			defer review.log.finish(nil)
+		}
 		switch {
 		case bifrostReq.ChatRequest != nil:
 			return g.client.ChatCompletionRequest(bgCtx, bifrostReq.ChatRequest)
 		case bifrostReq.ResponsesRequest != nil:
-			return g.client.ResponsesRequest(bgCtx, bifrostReq.ResponsesRequest)
+			resp, err := g.client.ResponsesRequest(bgCtx, bifrostReq.ResponsesRequest)
+			if err != nil || resp == nil || review == nil || !review.activate(bgCtx, resp.ExtraFields) {
+				return resp, err
+			}
+			return review.asyncResponse(bgCtx, resp, convert)
 		default:
 			return nil, newBifrostError(nil, "unsupported request type for async execution")
 		}
@@ -1920,6 +1999,12 @@ func (g *GenericRouter) handleAsyncCreate(
 		if errors.Is(err, logstore.ErrInvalidWebhookReference) {
 			g.sendError(ctx, bifrostCtx, config.ErrorConverter,
 				newBifrostErrorWithCode(err, "failed to create async job", fasthttp.StatusBadRequest))
+			return
+		}
+		// The deployment requires a credential and the submit carried none.
+		if errors.Is(err, logstore.ErrAsyncJobNotAdmitted) {
+			g.sendError(ctx, bifrostCtx, config.ErrorConverter,
+				newBifrostErrorWithCode(err, "authentication is required to create an async job", fasthttp.StatusUnauthorized))
 			return
 		}
 		g.sendError(ctx, bifrostCtx, config.ErrorConverter,
@@ -3165,7 +3250,47 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 		}
 
 		// Process streaming responses
-		for chunk := range streamChan {
+		var reviewStream *safeguardStream
+		reviewChecked := false
+		// Keep draining the provider while reviews run, including when the generation
+		// and classifier share a single worker. Only the final verdict waits.
+		chunks := streamChan
+		var completed <-chan reviewResults
+		for chunks != nil || completed != nil {
+			var chunk *schemas.BifrostStreamChunk
+			if reviewStream == nil {
+				var ok bool
+				chunk, ok = <-chunks
+				if !ok {
+					break
+				}
+			} else {
+				select {
+				case <-bifrostCtx.Done():
+					return
+				case <-reader.Closed():
+					cancel()
+					return
+				case verdicts := <-completed:
+					if err := reviewStream.settled(verdicts); err != nil {
+						cancel()
+						return
+					}
+					completed = reviewStream.complete
+					continue
+				case item, ok := <-chunks:
+					if !ok {
+						chunks = nil
+						if !reviewStream.completeAtEOF() {
+							sendConvertedStreamError(newBifrostError(nil, "incomplete safeguard stream"))
+							cancel()
+							return
+						}
+						continue
+					}
+					chunk = item
+				}
+			}
 			if chunk == nil {
 				continue
 			}
@@ -3299,6 +3424,23 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 						return
 					}
 					// Log ordinary conversion errors and continue processing subsequent chunks.
+					continue
+				}
+
+				if !reviewChecked && config.review != nil && chunk.BifrostResponsesStreamResponse != nil {
+					reviewChecked = true
+					if config.review.activate(bifrostCtx, chunk.BifrostResponsesStreamResponse.ExtraFields) {
+						reviewStream = newSafeguardStream(config.review, bifrostCtx, reader.SendEvent)
+						defer reviewStream.close(cancel, streamChan)
+					}
+				}
+				if reviewStream != nil {
+					if err := reviewStream.converted(eventType, convertedResponse, stripExtraFields); err != nil {
+						sendConvertedStreamError(newBifrostError(err, "safeguard stream failed"))
+						cancel()
+						return
+					}
+					completed = reviewStream.complete
 					continue
 				}
 
@@ -3792,11 +3934,12 @@ func applyPassthroughCallerAuth(bifrostCtx *schemas.BifrostContext, safeHeaders 
 }
 
 // PassthroughSafeHeaders returns the client headers a passthrough call may send upstream, lowercased,
-// and the caller's Authorization value separately: the caller's credentials, cookies, hop-by-hop
-// headers and Bifrost's own x-bf-* headers never leave the gateway. Authorization is returned on its
-// own because whether it is forwarded depends on the upstream (applyPassthroughCallerAuth).
+// and the caller's Authorization value separately. Headers excluded by the passthrough policy never
+// leave the gateway. Authorization is returned on its own because whether it is forwarded depends on
+// the upstream (applyPassthroughCallerAuth).
 func PassthroughSafeHeaders(ctx *fasthttp.RequestCtx) (map[string]string, string) {
 	safeHeaders := make(map[string]string)
+	var extraHeaderValues map[string][]string
 	var callerAuth string
 	ctx.Request.Header.All()(func(key, value []byte) bool {
 		keyStr := strings.ToLower(string(key))
@@ -3809,10 +3952,20 @@ func PassthroughSafeHeaders(ctx *fasthttp.RequestCtx) (map[string]string, string
 			if strings.HasPrefix(keyStr, "x-bf-") {
 				return true // drop internal gateway headers
 			}
+			if _, ok := safeHeaders[keyStr]; ok {
+				if extraHeaderValues == nil {
+					extraHeaderValues = make(map[string][]string)
+				}
+				extraHeaderValues[keyStr] = append(extraHeaderValues[keyStr], string(value))
+				return true
+			}
 			safeHeaders[keyStr] = string(value)
 		}
 		return true
 	})
+	for key, values := range extraHeaderValues {
+		safeHeaders[key] += ", " + strings.Join(values, ", ")
+	}
 	return safeHeaders, callerAuth
 }
 
@@ -3922,7 +4075,7 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 		Method:       string(ctx.Method()),
 		Path:         path,
 		APIVersion:   apiVersion,
-		RawQuery:     string(ctx.URI().QueryString()),
+		RawQuery:     passthroughSafeQuery(baseProvider, string(ctx.URI().QueryString())),
 		UpstreamURL:  cfg.UpstreamURL,
 		Body:         body,
 		BodySource:   bodySource,

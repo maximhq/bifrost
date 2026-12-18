@@ -7,6 +7,7 @@ import { useDebouncedValue } from "@/hooks/useDebounce";
 import { parseAsSafeString } from "@/lib/queryParamsParser";
 import { getErrorMessage, useGetVirtualKeysQuery } from "@/lib/store";
 import { showLoadError } from "@/lib/utils/loadError";
+import { VirtualKeySortBy } from "@/lib/types/governance";
 import { isValidVirtualKeyMetadataFilterKey } from "@/lib/utils/virtualKeyMetadata";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { parseAsInteger, parseAsString, useQueryStates } from "nuqs";
@@ -61,7 +62,7 @@ export default function GovernanceVirtualKeysPage() {
 			team_id: urlState.team_id || undefined,
 			user_id: urlState.user_id || undefined,
 			metadata: activeMetadataKey ? { [activeMetadataKey]: urlState.metadata_value } : undefined,
-			sort_by: (urlState.sort_by as "name" | "budget_spent" | "created_at" | "status") || undefined,
+			sort_by: (urlState.sort_by as VirtualKeySortBy) || undefined,
 			order: (urlState.order as "asc" | "desc") || undefined,
 		},
 		{

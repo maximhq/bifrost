@@ -966,6 +966,48 @@ func TestClickHouseBulkUpdateCost(t *testing.T) {
 	}
 }
 
+// TestClickHouseUpdatesKeepAnOldRowAsStored pins that updating a log written before model routers
+// replaced routing rules (a rule and no router) writes the row back as it was stored: ClickHouse
+// updates by reading the row and inserting it again, so the read must not add a router and the
+// insert must carry the rule over.
+func TestClickHouseUpdatesKeepAnOldRowAsStored(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	ts := time.Now().UTC().Truncate(time.Millisecond)
+	type routing struct {
+		ModelRouterID   *string `gorm:"column:model_router_id"`
+		RoutingRuleID   *string `gorm:"column:routing_rule_id"`
+		RoutingRuleName *string `gorm:"column:routing_rule_name"`
+	}
+	stored := func(id string) routing {
+		t.Helper()
+		var row routing
+		require.NoError(t, store.db.Raw("SELECT model_router_id, routing_rule_id, routing_rule_name FROM `logs` FINAL WHERE id = ?", id).Scan(&row).Error)
+		return row
+	}
+	for i, id := range []string{"ch-old-update", "ch-old-cost"} {
+		entry := chTestLog(id, ts.Add(time.Duration(i)*time.Millisecond))
+		rule, name := "tier-medium", "Medium tier"
+		entry.RoutingRuleID, entry.RoutingRuleName = &rule, &name
+		require.NoError(t, store.CreateIfNotExists(ctx, entry))
+	}
+
+	require.NoError(t, store.Update(ctx, "ch-old-update", map[string]interface{}{"status": "success"}))
+	require.NoError(t, store.BulkUpdateCost(ctx, map[string]CostUpdate{"ch-old-cost": {Total: 0.5, Input: 0.5}}))
+	for _, id := range []string{"ch-old-update", "ch-old-cost"} {
+		row := stored(id)
+		assert.Nil(t, row.ModelRouterID, "%s: no router is written", id)
+		require.NotNil(t, row.RoutingRuleID, id)
+		assert.Equal(t, "tier-medium", *row.RoutingRuleID, "%s keeps its rule", id)
+		assert.Equal(t, "Medium tier", *row.RoutingRuleName, id)
+		found, err := store.FindByID(ctx, id)
+		require.NoError(t, err)
+		assert.Nil(t, found.ModelRouterID, "%s reads as stored", id)
+		require.NotNil(t, found.RoutingRuleID, id)
+		assert.Equal(t, "tier-medium", *found.RoutingRuleID, id)
+	}
+}
+
 func TestClickHouseSearchAndStats(t *testing.T) {
 	store := trySetupClickHouseStore(t)
 	ctx := context.Background()
@@ -2582,4 +2624,87 @@ FROM (SELECT number * %d + %d AS n FROM numbers(%d))`,
 		require.NoError(b, store.db.Raw("SELECT count() FROM logs WHERE has_object AND toUInt64(substring(id, 7)) >= ?", half).Scan(&flagged).Error)
 		require.EqualValues(b, rowsSent, flagged, "every row sent must be a fresh row flagged once")
 	})
+}
+
+// TestClickHouseMarkHasObjectRecordsStoreID: the batched flip writes the store id with has_object, re-inserts a row
+// only when the id changes, and leaves the column unset for a mark without one.
+func TestClickHouseMarkHasObjectRecordsStoreID(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	ts := time.Now().Add(-24 * time.Hour).Truncate(time.Millisecond)
+	for _, id := range []string{"store-eu", "store-none", "store-moved"} {
+		require.NoError(t, store.CreateIfNotExists(ctx, chTestLog(id, ts)))
+	}
+
+	_, err := store.MarkHasObject(ctx, "logs", []HasObjectMark{
+		{ID: "store-eu", Timestamp: ts, StoreID: "eu"},
+		{ID: "store-none", Timestamp: ts},
+		{ID: "store-moved", Timestamp: ts, StoreID: "eu"},
+	})
+	require.NoError(t, err)
+	for id, want := range map[string]string{"store-eu": "eu", "store-moved": "eu"} {
+		row, err := store.FindByID(ctx, id)
+		require.NoError(t, err)
+		assert.True(t, row.HasObject, id)
+		require.NotNil(t, row.ObjectStoreID, id)
+		assert.Equal(t, want, *row.ObjectStoreID, id)
+	}
+	none, err := store.FindByID(ctx, "store-none")
+	require.NoError(t, err)
+	assert.True(t, none.HasObject)
+	assert.Nil(t, none.ObjectStoreID, "a mark without a store id leaves the column unset")
+
+	sameVer := chRowVer(t, store, "store-eu")
+	movedVer := chRowVer(t, store, "store-moved")
+	_, err = store.MarkHasObject(ctx, "logs", []HasObjectMark{
+		{ID: "store-eu", Timestamp: ts, StoreID: "eu"},
+		{ID: "store-moved", Timestamp: ts, StoreID: "us"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, sameVer, chRowVer(t, store, "store-eu"), "the same store id does not re-insert the row")
+	assert.NotEqual(t, movedVer, chRowVer(t, store, "store-moved"), "a new store id does")
+	moved, err := store.FindByID(ctx, "store-moved")
+	require.NoError(t, err)
+	assert.Equal(t, "us", *moved.ObjectStoreID)
+}
+
+// sharedMarkerInner is sharedInner over a store that batches has_object flips, keeping the batched path.
+type sharedMarkerInner struct {
+	sharedInner
+	marker hasObjectMarker
+}
+
+func (s sharedMarkerInner) MarkHasObject(ctx context.Context, table string, marks []HasObjectMark) (HasObjectMarkResult, error) {
+	return s.marker.MarkHasObject(ctx, table, marks)
+}
+
+// TestClickHouseHybridReadsPeerStore: over ClickHouse, a row offloaded by one region names its store through the
+// batched flip, and another region reads and deletes it there.
+func TestClickHouseHybridReadsPeerStore(t *testing.T) {
+	ch := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	euBucket := objectstore.NewInMemoryObjectStore()
+	usBucket := objectstore.NewInMemoryObjectStore()
+	eu := newTestRegion(sharedMarkerInner{sharedInner{ch}, ch}, "eu", euBucket)
+	us := newTestRegion(sharedMarkerInner{sharedInner{ch}, ch}, "us", usBucket)
+	us.peers = map[string]*objectTarget{"eu": {id: "eu", objects: euBucket, prefix: "eu-logs", objectExt: jsonObjectExt}}
+	defer eu.Close(ctx)
+	defer us.Close(ctx)
+	require.NotNil(t, eu.markQueue, "ClickHouse must take the batched has_object path")
+
+	entry := newChatLog("ch-eu", "bonjour")
+	entry.Timestamp = entry.Timestamp.Truncate(time.Millisecond)
+	require.NoError(t, eu.CreateIfNotExists(ctx, entry))
+	waitForUploads(t, func() bool {
+		row, err := ch.FindByID(ctx, "ch-eu")
+		return err == nil && row.HasObject && row.ObjectStoreID != nil && *row.ObjectStoreID == "eu"
+	})
+
+	found, err := us.FindByID(ctx, "ch-eu")
+	require.NoError(t, err)
+	assert.Contains(t, found.OutputMessage, "bonjour")
+
+	require.NoError(t, us.DeleteLogs(ctx, []string{"ch-eu"}))
+	assert.Equal(t, 0, euBucket.Len())
+	assert.Equal(t, 0, usBucket.Len())
 }

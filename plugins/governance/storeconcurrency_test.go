@@ -3,6 +3,7 @@ package governance
 import (
 	"context"
 	"encoding/json"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -444,6 +445,118 @@ func TestApplyBaselinesConcurrentReset(t *testing.T) {
 		require.Zero(t, tokenLastDB)
 		require.Zero(t, requestLastDB)
 	}
+}
+
+// TestResetRateLimitAtClearsOnlyTheCounterItResets checks that resetting a rate limit's token
+// counter clears its usage and baseline in the same state, while the request counter keeps its
+// usage, window and baseline.
+func TestResetRateLimitAtClearsOnlyTheCounterItResets(t *testing.T) {
+	ctx := context.Background()
+	store := newStandaloneStore(t)
+	window := time.Now().Truncate(time.Hour)
+	putRateLimit(t, store, "rate", &configstoreTables.TableRateLimit{ID: "rate", TokenCurrentUsage: 300, RequestCurrentUsage: 30, TokenLastReset: window, RequestLastReset: window})
+	setRateLimitBaselines(t, store, "rate", 200, 20)
+
+	tokenNext := window.Add(time.Hour)
+	reset, ok := store.ResetRateLimitAt(ctx, "rate", &tokenNext, nil)
+	require.True(t, ok)
+	require.True(t, reset.TokenReset())
+	require.False(t, reset.RequestReset())
+
+	rate := store.LoadRateLimit(ctx, "rate")
+	require.Zero(t, rate.TokenCurrentUsage)
+	require.True(t, rate.TokenLastReset.Equal(tokenNext))
+	require.Equal(t, int64(30), rate.RequestCurrentUsage, "a token reset cleared request usage")
+	require.True(t, rate.RequestLastReset.Equal(window), "a token reset moved the request window")
+	tokens, requests, _ := rateLimitBaselines(store, "rate")
+	require.Zero(t, tokens, "the token reset kept the old window's baseline")
+	require.Equal(t, int64(20), requests, "a token reset cleared the request baseline")
+}
+
+// TestLimitRefreshKeepsConcurrentCharges changes a budget's and a rate limit's settings and
+// refreshes their records while requests keep charging them. Each refreshed row carries the usage
+// the database holds, which the charges have moved past; a refresh brings a held limit's settings
+// in and leaves its usage to the charges, so every charge lands and the last settings written are
+// the ones in force. The refreshes start only once every worker has charged, and each refresh waits
+// for a charge newer than the last one it saw, so charges land before and between the refreshes.
+func TestLimitRefreshKeepsConcurrentCharges(t *testing.T) {
+	ctx := context.Background()
+	store := newStandaloneStore(t)
+	budget := buildBudgetWithUsage("budget", 1e9, 0, "1M")
+	putBudget(t, store, "budget", budget)
+	hour := "1h"
+	rate := buildRateLimit("rate", 1e9, 1e9)
+	rate.TokenResetDuration, rate.RequestResetDuration = &hour, &hour
+	putRateLimit(t, store, "rate", rate)
+
+	const workers, refreshes = 8, 20
+	var charged atomic.Int64
+	var chargedOnce sync.WaitGroup
+	chargedOnce.Add(workers)
+	refreshed := make(chan struct{})
+	var chargedAtStart, chargedAtEnd int64
+	go func() {
+		defer close(refreshed)
+		chargedOnce.Wait()
+		chargedAtStart = charged.Load()
+		seen := chargedAtStart
+		for i := range refreshes {
+			// A failed worker stops charging, so stop waiting once the test has failed.
+			for charged.Load() == seen && !t.Failed() {
+				runtime.Gosched()
+			}
+			seen = charged.Load()
+			budgetRow := *budget
+			budgetRow.MaxLimit += float64(i%2 + 1)
+			writeLimitRow(t, store, &budgetRow)
+			refreshLimit(t, store, livestore.KindBudget, "budget", false)
+			rateRow := *rate
+			tokenMax := *rate.TokenMaxLimit + int64(i%2+1)
+			rateRow.TokenMaxLimit = &tokenMax
+			writeLimitRow(t, store, &rateRow)
+			refreshLimit(t, store, livestore.KindRateLimit, "rate", false)
+		}
+		chargedAtEnd = charged.Load()
+	}()
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for first := true; ; first = false {
+				// assert, not require: FailNow must not run off the test goroutine.
+				ok := assert.NoError(t, store.BumpBudgetUsageBy(ctx, "budget", 1)) && assert.NoError(t, store.BumpRateLimitUsageBy(ctx, "rate", 1, 1))
+				if ok {
+					charged.Add(1)
+				}
+				if first {
+					chargedOnce.Done()
+				}
+				if !ok {
+					return
+				}
+				select {
+				case <-refreshed:
+					return
+				default:
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	// A worker that failed stops early; the refresher still uses the store, so wait for it.
+	<-refreshed
+
+	n := charged.Load()
+	require.GreaterOrEqual(t, chargedAtStart, int64(workers), "a worker did not charge before the refreshes began")
+	require.GreaterOrEqual(t, chargedAtEnd-chargedAtStart, int64(refreshes), "a refresh ran without a charge since the one before it")
+	require.Equal(t, float64(n), store.LoadBudget(ctx, "budget").CurrentUsage)
+	live := store.LoadRateLimit(ctx, "rate")
+	require.Equal(t, n, live.TokenCurrentUsage)
+	require.Equal(t, n, live.RequestCurrentUsage)
+	lastStep := int64((refreshes-1)%2 + 1)
+	require.Equal(t, budget.MaxLimit+float64(lastStep), store.LoadBudget(ctx, "budget").MaxLimit, "the last refresh's budget setting is not in force")
+	require.Equal(t, *rate.TokenMaxLimit+lastStep, *live.TokenMaxLimit, "the last refresh's rate-limit setting is not in force")
 }
 
 // TestSeedConfigPublishesUsageWithItsBaseline keeps a seed from ever being observed half done: a

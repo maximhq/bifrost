@@ -115,47 +115,48 @@ const (
 // SearchFilters represents the available filters for log searches
 type SearchFilters struct {
 	// RealtimeInputItemID is an internal lookup of an item in a saved turn's metadata.
-	RealtimeInputItemID  string     `json:"-"`
-	Providers            []string   `json:"providers,omitempty"`
-	Models               []string   `json:"models,omitempty"`
-	Aliases              []string   `json:"aliases,omitempty"`
-	Status               []string   `json:"status,omitempty"`
-	StopReasons          []string   `json:"stop_reasons,omitempty"`    // For filtering by stop reason (stop, length, content_filter, refusal, tool_calls, etc.)
-	ToolCallNames        []string   `json:"tool_call_names,omitempty"` // Requests whose response called ANY of these function names (matched against the tool_call_names column)
-	Objects              []string   `json:"objects,omitempty"`         // For filtering by request type (chat.completion, text.completion, embedding)
-	ParentRequestID      string     `json:"parent_request_id,omitempty"`
-	FallbackHopsOnly     bool       `json:"-"`                        // With ParentRequestID: only the fallback hops under it (fallback_index > 0), not session units or async cost rows that share the parent.
-	RequestID            string     `json:"request_id,omitempty"`     // Exact match on the log primary key, which is the request ID. Time-range filters are skipped for it so a unique ID is never hidden by the selected window.
-	RootsOnly            bool       `json:"roots_only,omitempty"`     // Hide rows whose parent_request_id points at another row matching these same filters, so each chain lists as its root request only. Ignored when ParentRequestID is set.
-	GroupSessions        bool       `json:"group_sessions,omitempty"` // Collapse every row sharing a session_id into that session's earliest chain-root row. Layered on top of RootsOnly; see SessionGroupingActive for when it applies.
-	SelectedKeyIDs       []string   `json:"selected_key_ids,omitempty"`
-	VirtualKeyIDs        []string   `json:"virtual_key_ids,omitempty"`
-	RoutingRuleIDs       []string   `json:"routing_rule_ids,omitempty"`
-	ModelRouterIDs       []string   `json:"model_router_ids,omitempty"`
-	ComplexityTiers      []string   `json:"complexity_tiers,omitempty"`      // For filtering by routing complexity tier (SIMPLE, MEDIUM, COMPLEX)
-	ComplexityMechanisms []string   `json:"complexity_mechanisms,omitempty"` // For filtering by complexity decision mechanism (semantic, decision, llm, session, skipped)
-	AgentNames           []string   `json:"agent_names,omitempty"`           // Registered Agents whose context IDs correlate the matching LLM logs
-	SessionID            string     `json:"session_id,omitempty"`            // Exact Bifrost session ID used for key stickiness and request correlation
-	AgentCorrelationID   string     `json:"agent_correlation_id,omitempty"`  // Exact caller-supplied agent correlation ID
-	TeamIDs              []string   `json:"team_ids,omitempty"`
-	CustomerIDs          []string   `json:"customer_ids,omitempty"`
-	UserIDs              []string   `json:"user_ids,omitempty"`
-	BusinessUnitIDs      []string   `json:"business_unit_ids,omitempty"`
-	ProjectIDs           []string   `json:"project_ids,omitempty"`
-	TopicIDs             []string   `json:"topic_ids,omitempty"`           // Warp topics the request was filed under; a topic merged into one of these counts as it (see applyTopicFilter)
-	RoutingEngineUsed    []string   `json:"routing_engine_used,omitempty"` // For filtering by routing engine (routing-rule, governance, loadbalancing)
-	Apps                 []string   `json:"apps,omitempty"`                // Backend-detected client apps
-	UserAgents           []string   `json:"user_agents,omitempty"`         // Raw User-Agent strings; kept for compatibility/debug filtering
-	StartTime            *time.Time `json:"start_time,omitempty"`
-	EndTime              *time.Time `json:"end_time,omitempty"`
-	MinLatency           *float64   `json:"min_latency,omitempty"`
-	MaxLatency           *float64   `json:"max_latency,omitempty"`
-	MinTokens            *int       `json:"min_tokens,omitempty"`
-	MaxTokens            *int       `json:"max_tokens,omitempty"`
-	MinCost              *float64   `json:"min_cost,omitempty"`
-	MaxCost              *float64   `json:"max_cost,omitempty"`
-	MissingCostOnly      bool       `json:"missing_cost_only,omitempty"`
-	CacheHitTypes        []string   `json:"cache_hit_types,omitempty"` // For filtering by local-cache hit type ("direct", "semantic")
+	RealtimeInputItemID     string     `json:"-"`
+	Providers               []string   `json:"providers,omitempty"`
+	Models                  []string   `json:"models,omitempty"`
+	Aliases                 []string   `json:"aliases,omitempty"`
+	Status                  []string   `json:"status,omitempty"`
+	StopReasons             []string   `json:"stop_reasons,omitempty"`    // For filtering by stop reason (stop, length, content_filter, refusal, tool_calls, etc.)
+	ToolCallNames           []string   `json:"tool_call_names,omitempty"` // Requests whose response called ANY of these function names (matched against the tool_call_names column)
+	Objects                 []string   `json:"objects,omitempty"`         // For filtering by request type (chat.completion, text.completion, embedding)
+	ParentRequestID         string     `json:"parent_request_id,omitempty"`
+	FallbackHopsOnly        bool       `json:"-"`                        // With ParentRequestID: only the fallback hops under it (fallback_index > 0), not session units or async cost rows that share the parent.
+	RequestID               string     `json:"request_id,omitempty"`     // Exact match on the log primary key, which is the request ID. Time-range filters are skipped for it so a unique ID is never hidden by the selected window.
+	RootsOnly               bool       `json:"roots_only,omitempty"`     // Hide rows whose parent_request_id points at another row matching these same filters, so each chain lists as its root request only. Ignored when ParentRequestID is set.
+	GroupSessions           bool       `json:"group_sessions,omitempty"` // Collapse every row sharing a session_id into that session's earliest chain-root row. Layered on top of RootsOnly; see SessionGroupingActive for when it applies.
+	SelectedKeyIDs          []string   `json:"selected_key_ids,omitempty"`
+	VirtualKeyIDs           []string   `json:"virtual_key_ids,omitempty"`
+	ModelRouterIDs          []string   `json:"model_router_ids,omitempty"`
+	RoutingRuleIDs          []string   `json:"routing_rule_ids,omitempty"`      // Deprecated routing_rule_ids parameter, read as router ids, and a router's meta rules; with ModelRouterIDs, rows with no router whose rule is one of these
+	ComplexityTiers         []string   `json:"complexity_tiers,omitempty"`      // For filtering by routing complexity tier (SIMPLE, MEDIUM, COMPLEX)
+	ComplexityMechanisms    []string   `json:"complexity_mechanisms,omitempty"` // For filtering by complexity decision mechanism (semantic, decision, llm, session, skipped)
+	AgentNames              []string   `json:"agent_names,omitempty"`           // Registered Agents whose context IDs correlate the matching LLM logs
+	SessionID               string     `json:"session_id,omitempty"`            // Exact Bifrost session ID used for key stickiness and request correlation
+	AgentCorrelationID      string     `json:"agent_correlation_id,omitempty"`  // Exact caller-supplied agent correlation ID
+	TeamIDs                 []string   `json:"team_ids,omitempty"`
+	CustomerIDs             []string   `json:"customer_ids,omitempty"`
+	UserIDs                 []string   `json:"user_ids,omitempty"`
+	BusinessUnitIDs         []string   `json:"business_unit_ids,omitempty"`
+	ProjectIDs              []string   `json:"project_ids,omitempty"`
+	TopicIDs                []string   `json:"topic_ids,omitempty"`           // Warp topics the request was filed under; a topic merged into one of these counts as it (see applyTopicFilter)
+	RoutingEngineUsed       []string   `json:"routing_engine_used,omitempty"` // For filtering by routing engine (routing-rule, governance, loadbalancing)
+	Apps                    []string   `json:"apps,omitempty"`                // Backend-detected client apps
+	UserAgents              []string   `json:"user_agents,omitempty"`         // Raw User-Agent strings; kept for compatibility/debug filtering
+	StartTime               *time.Time `json:"start_time,omitempty"`
+	EndTime                 *time.Time `json:"end_time,omitempty"`
+	MinLatency              *float64   `json:"min_latency,omitempty"`
+	MaxLatency              *float64   `json:"max_latency,omitempty"`
+	MinTokens               *int       `json:"min_tokens,omitempty"`
+	MaxTokens               *int       `json:"max_tokens,omitempty"`
+	MinCost                 *float64   `json:"min_cost,omitempty"`
+	MaxCost                 *float64   `json:"max_cost,omitempty"`
+	MissingCostOnly         bool       `json:"missing_cost_only,omitempty"`
+	SafeguardClassifierOnly bool       `json:"safeguard_classifier_only,omitempty"` // Only safeguard classifier calls (rows with a safeguards stage)
+	CacheHitTypes           []string   `json:"cache_hit_types,omitempty"`           // For filtering by local-cache hit type ("direct", "semantic")
 	// ErrorTypes and ErrorCodes filter on the provider's error classification
 	// inside error_details (error.type, error.code) - the same values the
 	// error_type and error_code ranking dimensions group by, so a ranking row can
@@ -188,7 +189,22 @@ type SearchFilters struct {
 	// "use the store default" (defaultMaxRankingsLimit); a value <= 0 means
 	// "return every ranked entity", which is what the dashboard export uses.
 	RankingLimit *int `json:"ranking_limit,omitempty"`
+	// ModelGroupBy picks how GetModelRankings and GetModelHistogram group rows.
+	ModelGroupBy ModelGroupBy `json:"model_group_by,omitempty"`
 }
+
+// ModelGroupBy is the grouping for model rankings and the model histogram.
+type ModelGroupBy string
+
+const (
+	// ModelGroupByModelProvider groups by wire model and provider (the default).
+	ModelGroupByModelProvider ModelGroupBy = ""
+	// ModelGroupByModel groups by canonical model name, falling back to the wire model, across providers.
+	ModelGroupByModel ModelGroupBy = "model"
+)
+
+// modelGroupKeyExpr is the SQL grouping key for ModelGroupByModel; it works on logs and mv_logs_hourly.
+const modelGroupKeyExpr = "COALESCE(NULLIF(canonical_model_name, ''), model)"
 
 // MaxMetadataFilterValuesPerKey caps the accepted values for one metadata key. Each value is one
 // OR term in the search, and SQLite fails a query whose expression tree is deeper than 1000.
@@ -361,13 +377,23 @@ type OverheadBucket struct {
 	DurationUs float64 `json:"duration_us"`
 }
 
+// LogSafeguards records gateway safeguard review for a log row.
+type LogSafeguards struct {
+	Requested bool              `json:"requested,omitempty"` // Tool calls in this response were sent for review
+	Stage     int               `json:"stage,omitempty"`     // 1 classifier, 2 reviewer; set on classifier rows only
+	Outcome   string            `json:"outcome,omitempty"`   // flagged, not_flagged or unavailable
+	ToolUses  map[string]string `json:"tool_uses,omitempty"` // Tool use ID -> outcome
+
+	Await func(func(map[string]string)) `json:"-"` // Transient: the writer holds the row until gateway verdicts land
+}
+
 // Log represents a complete log entry for a request/response cycle
 // This is the GORM model with appropriate tags
 type Log struct {
 	ID                      string    `gorm:"primaryKey;type:varchar(255)" json:"id"`
 	IncNumber               *int64    `gorm:"column:inc_number" json:"inc_number,omitempty"`
 	ParentRequestID         *string   `gorm:"type:varchar(255);index" json:"parent_request_id"`
-	Timestamp               time.Time `gorm:"index;index:idx_logs_ts_provider_status,priority:1;index:idx_logs_session_id_timestamp,priority:2;index:idx_logs_vk_ts,priority:2;index:idx_logs_user_ts,priority:2;index:idx_logs_team_ts,priority:2;not null;index:idx_logs_selected_key_ts,priority:2;index:idx_logs_routing_rule_ts,priority:2;index:idx_logs_customer_ts,priority:2;index:idx_logs_business_unit_ts,priority:2;index:idx_logs_project_ts,priority:2" json:"timestamp"`
+	Timestamp               time.Time `gorm:"index;index:idx_logs_ts_provider_status,priority:1;index:idx_logs_session_id_timestamp,priority:2;index:idx_logs_vk_ts,priority:2;index:idx_logs_user_ts,priority:2;index:idx_logs_team_ts,priority:2;not null;index:idx_logs_selected_key_ts,priority:2;index:idx_logs_routing_rule_ts,priority:2;index:idx_logs_model_router_ts,priority:2;index:idx_logs_customer_ts,priority:2;index:idx_logs_business_unit_ts,priority:2;index:idx_logs_project_ts,priority:2" json:"timestamp"`
 	Object                  string    `gorm:"type:varchar(255);index;not null;column:object_type" json:"object"` // text.completion, chat.completion, or embedding
 	IsPassthrough           bool      `gorm:"not null;default:false" json:"is_passthrough,omitempty"`            // Row came from a passthrough route; Object is its inferred type, or passthrough when none is known
 	Provider                string    `gorm:"type:varchar(255);index;index:idx_logs_ts_provider_status,priority:2;not null" json:"provider"`
@@ -384,11 +410,11 @@ type Log struct {
 	AttemptTrail            string    `gorm:"type:text" json:"-"`                                                      // JSON serialized []schemas.KeyAttemptRecord
 	VirtualKeyID            *string   `gorm:"type:varchar(255);index:idx_logs_vk_ts,priority:1" json:"virtual_key_id"` // (virtual_key_id, timestamp) composite serves owner-filtered lists newest-first and every equality lookup on virtual_key_id
 	VirtualKeyName          *string   `gorm:"type:varchar(255)" json:"virtual_key_name"`
-	RoutingEnginesUsedStr   *string   `gorm:"type:varchar(255);column:routing_engines_used" json:"-"`                             // Comma-separated routing engines
-	ToolCallNamesStr        *string   `gorm:"type:text;column:tool_call_names" json:"-"`                                          // Comma-separated distinct function names the response called. Not a payload field, so it stays on the row in hybrid mode and is filterable. Names are recorded regardless of content logging; arguments live in tool_calls and follow content policy.
-	RoutingRuleID           *string   `gorm:"type:varchar(255);index:idx_logs_routing_rule_ts,priority:1" json:"routing_rule_id"` // (routing_rule_id, timestamp) composite; replaces idx_logs_routing_rule_id
-	RoutingRuleName         *string   `gorm:"type:varchar(255)" json:"routing_rule_name"`
-	ModelRouterID           *string   `gorm:"type:varchar(64);index:idx_logs_model_router_id,where:model_router_id IS NOT NULL" json:"model_router_id,omitempty"`
+	RoutingEnginesUsedStr   *string   `gorm:"type:varchar(255);column:routing_engines_used" json:"-"`                                                                         // Comma-separated routing engines
+	ToolCallNamesStr        *string   `gorm:"type:text;column:tool_call_names" json:"-"`                                                                                      // Comma-separated distinct function names the response called. Not a payload field, so it stays on the row in hybrid mode and is filterable. Names are recorded regardless of content logging; arguments live in tool_calls and follow content policy.
+	RoutingRuleID           *string   `gorm:"type:varchar(255);index:idx_logs_routing_rule_ts,priority:1;<-:create" json:"-"`                                                 // Deprecated: set on rows written before model routers replaced routing rules, never on a new one; insert only, so a store that updates by inserting the row again keeps it and no update changes it. A row is read as stored; where logs are shown, a row with a rule and no router is shown under its router
+	RoutingRuleName         *string   `gorm:"type:varchar(255);<-:create" json:"-"`                                                                                           // Deprecated with RoutingRuleID
+	ModelRouterID           *string   `gorm:"type:varchar(255);index:idx_logs_model_router_ts,priority:1,where:model_router_id IS NOT NULL" json:"model_router_id,omitempty"` // (model_router_id, timestamp) composite over the rows a router took; replaces idx_logs_model_router_id
 	ModelRouterName         *string   `gorm:"type:varchar(255)" json:"model_router_name,omitempty"`
 	ComplexityTier          *string   `gorm:"type:varchar(50);index:idx_logs_complexity_tier,where:complexity_tier IS NOT NULL" json:"complexity_tier,omitempty"`                                                               // Complexity tier used for routing ("SIMPLE", "MEDIUM", "COMPLEX"); NULL when no routing rule or model router demanded complexity. Partial index, matching its performanceIndexes entry
 	ComplexityMechanism     *string   `gorm:"type:varchar(50);index:idx_logs_complexity_mechanism,where:complexity_mechanism IS NOT NULL" json:"complexity_mechanism,omitempty"`                                                // How the complexity tier was classified ("semantic", "decision", "llm", "session", "skipped"). NULL means no routing rule or model router asked for a tier, so classification never ran. Partial index, matching its performanceIndexes entry
@@ -479,9 +505,11 @@ type Log struct {
 	RoutingEngineLogs       string               `gorm:"type:text" json:"routing_engine_logs,omitempty"`                                             // Formatted routing engine decision logs
 	PluginLogs              string               `gorm:"type:text" json:"plugin_logs,omitempty"`                                                     // JSON serialized plugin log entries grouped by plugin name
 	Metadata                *string              `gorm:"type:text" json:"-"`                                                                         // JSON serialized map[string]interface{}
+	Safeguards              *string              `gorm:"type:text" json:"-"`                                                                         // JSON serialized LogSafeguards
 	IsLargePayloadRequest   bool                 `gorm:"default:false" json:"is_large_payload_request"`
 	IsLargePayloadResponse  bool                 `gorm:"default:false" json:"is_large_payload_response"`
 	HasObject               bool                 `gorm:"default:false" json:"-"`              // True when payload is stored in object storage
+	ObjectStoreID           *string              `gorm:"type:varchar(64)" json:"-"`           // Which configured object store holds the payload; nil means the local one
 	ContentHidden           bool                 `gorm:"default:false" json:"content_hidden"` // True when content logging was disabled for the request, so the payload must never be served back through the API/UI (whether it was retained in object storage or dropped entirely)
 
 	// Aggregates over this log's child rows (rows whose parent_request_id equals
@@ -587,6 +615,7 @@ type Log struct {
 	RoutingMetadataParsed       *schemas.BifrostRoutingMetadata         `gorm:"-" json:"routing_metadata,omitempty"`
 	ListModelsOutputParsed      []schemas.Model                         `gorm:"-" json:"list_models_output,omitempty"`
 	MetadataParsed              map[string]interface{}                  `gorm:"-" json:"metadata,omitempty"`
+	SafeguardsParsed            *LogSafeguards                          `gorm:"-" json:"safeguards,omitempty"`
 	VideoGenerationInputParsed  *schemas.VideoGenerationInput           `gorm:"-" json:"video_generation_input,omitempty"`
 	VideoEditInputParsed        *schemas.VideoEditInput                 `gorm:"-" json:"video_edit_input,omitempty"`
 	VideoGenerationOutputParsed *schemas.BifrostVideoGenerationResponse `gorm:"-" json:"video_generation_output,omitempty"`
@@ -607,9 +636,8 @@ type Log struct {
 	BusinessUnitNamesParsed     []string                                `gorm:"-" json:"business_unit_names,omitempty"`
 
 	// Populated in handlers after find using the virtual key id and key id
-	VirtualKey  *tables.TableVirtualKey  `gorm:"-" json:"virtual_key,omitempty"`  // redacted
-	SelectedKey *schemas.Key             `gorm:"-" json:"selected_key,omitempty"` // redacted
-	RoutingRule *tables.TableRoutingRule `gorm:"-" json:"routing_rule,omitempty"` // redacted
+	VirtualKey  *tables.TableVirtualKey `gorm:"-" json:"virtual_key,omitempty"`  // redacted
+	SelectedKey *schemas.Key            `gorm:"-" json:"selected_key,omitempty"` // redacted
 
 	// usageRebuiltFromColumns records that TokenUsageParsed came from the lossy
 	// denormalized-column rebuild in DeserializeFields rather than from a real
@@ -1067,6 +1095,13 @@ func (l *Log) SerializeFields() error {
 		}
 	}
 
+	if l.SafeguardsParsed != nil {
+		if data, err := sonic.Marshal(l.SafeguardsParsed); err == nil {
+			safeguards := string(data)
+			l.Safeguards = &safeguards
+		}
+	}
+
 	if len(l.BudgetIDsParsed) > 0 {
 		if data, err := sonic.Marshal(l.BudgetIDsParsed); err != nil {
 			return err
@@ -1427,6 +1462,12 @@ func (l *Log) DeserializeFields() error {
 		}
 	}
 
+	if l.Safeguards != nil && *l.Safeguards != "" {
+		if err := sonic.Unmarshal([]byte(*l.Safeguards), &l.SafeguardsParsed); err != nil {
+			l.SafeguardsParsed = nil
+		}
+	}
+
 	if l.BudgetIDs != nil && *l.BudgetIDs != "" {
 		if err := sonic.Unmarshal([]byte(*l.BudgetIDs), &l.BudgetIDsParsed); err != nil {
 			l.BudgetIDsParsed = nil
@@ -1771,6 +1812,7 @@ type AgentLogDetail struct {
 	hasObject        bool
 	contentHidden    bool
 	payloadReference *string
+	objectStoreID    *string
 }
 
 // AgentLogOperation is one request row with the event rows produced by that request.
@@ -1801,6 +1843,7 @@ func NewAgentLogDetail(entry *AgentLog) AgentLogDetail {
 		RequestBody: entry.RequestBody, ResponseBody: entry.ResponseBody, EventBody: entry.EventBody,
 		PluginLogs: entry.PluginLogs, ErrorDetails: entry.ErrorDetailsParsed,
 		hasObject: entry.HasObject, contentHidden: entry.ContentHidden, payloadReference: entry.PayloadReference,
+		objectStoreID: entry.ObjectStoreID,
 	}
 }
 
@@ -1889,6 +1932,7 @@ type AgentLog struct {
 
 	PayloadReference *string `gorm:"type:varchar(1024)" json:"payload_reference,omitempty"`
 	HasObject        bool    `gorm:"default:false" json:"has_object"`
+	ObjectStoreID    *string `gorm:"type:varchar(64)" json:"-"` // Which configured object store holds the payload; nil means the local one
 	ContentHidden    bool    `gorm:"default:false" json:"-"`
 
 	ErrorDetailsParsed      *schemas.BifrostError `gorm:"-" json:"error_details,omitempty"`
@@ -2046,6 +2090,7 @@ type MCPToolLog struct {
 	Metadata           string    `gorm:"type:text" json:"-"`                                                          // JSON serialized map[string]interface{}
 	PluginLogs         string    `gorm:"type:text" json:"plugin_logs,omitempty"`                                      // JSON serialized plugin logs grouped by plugin name
 	HasObject          bool      `gorm:"default:false" json:"-"`                                                      // True when payload is stored in object storage
+	ObjectStoreID      *string   `gorm:"type:varchar(64)" json:"-"`                                                   // Which configured object store holds the payload; nil means the local one
 	CreatedAt          time.Time `gorm:"index;not null" json:"created_at"`
 
 	RedactionData          *schemas.RedactionData        `gorm:"-" json:"-"`                           // Transient guardrail redaction data consumed by enterprise logstore wrappers
@@ -3024,11 +3069,13 @@ type ModelRankingEntry struct {
 	Model              string  `json:"model"`
 	CanonicalModelName *string `json:"canonical_model_name,omitempty"`
 	Provider           string  `json:"provider"`
-	TotalRequests      int64   `json:"total_requests"`
-	SuccessCount       int64   `json:"success_count"`
-	SuccessRate        float64 `json:"success_rate"`
-	TotalTokens        int64   `json:"total_tokens"`
-	TotalCost          float64 `json:"total_cost"`
+	// Providers lists every provider in a ModelGroupByModel row, sorted; Provider is empty then.
+	Providers     []string `json:"providers,omitempty"`
+	TotalRequests int64    `json:"total_requests"`
+	SuccessCount  int64    `json:"success_count"`
+	SuccessRate   float64  `json:"success_rate"`
+	TotalTokens   int64    `json:"total_tokens"`
+	TotalCost     float64  `json:"total_cost"`
 	// Per-category cost split; sums to TotalCost. AdditionalCost holds internal
 	// sidecar costs with no input/output token category (guardrail, MCP).
 	InputCost      float64 `json:"input_cost"`
@@ -3111,11 +3158,11 @@ const (
 	RankingDimensionVirtualKey   RankingDimension = "virtual_key"
 	RankingDimensionApp          RankingDimension = "app"
 	RankingDimensionUserAgent    RankingDimension = "user_agent"
-	// The routing dimensions: which rule, provider key, alias or complexity tier
-	// handled a request. Each has been filterable on the Logs page for as long as
-	// it has existed and could be ranked by nothing, so "which rule takes the most
-	// traffic" had a filter to check one guess at a time and no way to ask.
-	RankingDimensionRoutingRule         RankingDimension = "routing_rule"
+	// The routing dimensions: which model router, provider key, alias or
+	// complexity tier handled a request. Each has been filterable on the Logs page
+	// for as long as it has existed and could be ranked by nothing, so "which
+	// router takes the most traffic" had a filter to check one guess at a time and
+	// no way to ask.
 	RankingDimensionSelectedKey         RankingDimension = "selected_key"
 	RankingDimensionAlias               RankingDimension = "alias"
 	RankingDimensionComplexityTier      RankingDimension = "complexity_tier"
@@ -3162,13 +3209,12 @@ var dimensionColumns = map[RankingDimension]dimensionColumnDef{
 	RankingDimensionVirtualKey:   {IDCol: "virtual_key_id", NameCol: "virtual_key_name"},
 	RankingDimensionApp:          {IDCol: "app", NameCol: "app"},
 	RankingDimensionUserAgent:    {IDCol: "user_agent", NameCol: "user_agent"},
-	RankingDimensionRoutingRule:  {IDCol: "routing_rule_id", NameCol: "routing_rule_name"},
+	RankingDimensionModelRouter:  {IDCol: ModelRouterOrRuleID, NameCol: ModelRouterOrRuleName}, // see ModelRouterOrRuleID
 	RankingDimensionSelectedKey:  {IDCol: "selected_key_id", NameCol: "selected_key_name"},
 	RankingDimensionAlias:        {IDCol: "alias", NameCol: "alias"},
-	// Not carried by mv_logs_hourly, so always read from the raw table.
-	RankingDimensionComplexityTier:      {IDCol: "complexity_tier", NameCol: "complexity_tier", RawOnly: true},
+	// complexity_mechanism is not carried by mv_logs_hourly, so it is always read from the raw table.
+	RankingDimensionComplexityTier:      {IDCol: "complexity_tier", NameCol: "complexity_tier"},
 	RankingDimensionComplexityMechanism: {IDCol: "complexity_mechanism", NameCol: "complexity_mechanism", RawOnly: true},
-	RankingDimensionModelRouter:         {IDCol: "model_router_id", NameCol: "model_router_name", RawOnly: true},
 }
 
 // DimensionColumnDef returns the column pair for a supported ranking dimension.
@@ -3284,10 +3330,14 @@ type DashboardResult struct {
 // NodeUsageWindows holds actual-reset cutoffs in Unix nanoseconds, independently
 // for budgets, tokens and requests. Missing or zero values mean no known reset.
 // Callers own the maps and must not mutate them during a read.
+// ExcludeCachedReadTokens names the rate limits that leave prompt cache reads out
+// of their token count: a row adds its total minus its cached reads to them,
+// never below zero.
 type NodeUsageWindows struct {
-	Budgets  map[string]int64
-	Tokens   map[string]int64
-	Requests map[string]int64
+	Budgets                 map[string]int64
+	Tokens                  map[string]int64
+	Requests                map[string]int64
+	ExcludeCachedReadTokens map[string]bool
 }
 
 // NodeUsageCursor identifies the last log row included in a node usage scan.

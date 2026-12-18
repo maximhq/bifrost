@@ -27,7 +27,7 @@ func TestUpdateMCPClientDiscovery_TargetedColumnUpdate(t *testing.T) {
 		Name:             "original_name",
 		ConnectionType:   schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
-	}))
+	}, nil))
 
 	tools := map[string]schemas.ChatTool{
 		"echo": {Type: "function"},
@@ -54,7 +54,7 @@ func TestMCPClientWrites_LeaveStoredToolNameMappingInPlace(t *testing.T) {
 		Name:             "mapping_client",
 		ConnectionType:   schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
-	}))
+	}, nil))
 	stored := `{"a_b":"a-b"}`
 	require.NoError(t, s.DB().Model(&tables.TableMCPClient{}).Where("client_id = ?", "mcp-mapping-client").Update("tool_name_mapping_json", stored).Error)
 	column := func() string {
@@ -86,8 +86,7 @@ func TestUpdateMCPClientDiscovery_EmptyMapPersistsAsLegitimateZeroTools(t *testi
 		Name:             "empty_tools_client",
 		ConnectionType:   schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
-		DiscoveredTools:  map[string]schemas.ChatTool{"stale": {Type: "function"}},
-	}))
+	}, &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{"stale": {Type: "function"}}}))
 
 	require.NoError(t, s.UpdateMCPClientDiscovery(ctx, "mcp-empty-tools-client", &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{}}))
 
@@ -146,7 +145,7 @@ func TestMCPClientConfig_OpenAPIConfigRoundTripsThroughStore(t *testing.T) {
 			SpecTitle:           "Petstore",
 			OperationCount:      3,
 		},
-	}))
+	}, nil))
 
 	byID, err := s.GetMCPClientByID(ctx, "openapi-store-1")
 	require.NoError(t, err)
@@ -155,7 +154,7 @@ func TestMCPClientConfig_OpenAPIConfigRoundTripsThroughStore(t *testing.T) {
 	assert.Equal(t, "k-1", byID.OpenAPIConfig.SecurityCredentials["ApiKeyAuth"].Value.GetValue())
 	assert.Equal(t, 3, byID.OpenAPIConfig.OperationCount)
 
-	clients, err := s.GetMCPClientConfigs(ctx)
+	clients, err := storedMCPClients(ctx, s)
 	require.NoError(t, err)
 	var found *schemas.MCPClientConfig
 	for _, c := range clients {
@@ -196,6 +195,105 @@ func TestMCPClientConfig_OpenAPIConfigRoundTripsThroughStore(t *testing.T) {
 	assert.Equal(t, 4, afterReplace.OpenAPIConfig.OperationCount)
 }
 
+// TestMCPClientConfig_ClientCredentialsRoundTripsThroughStore: the
+// client_credentials block survives create, both read paths, a PATCH-style
+// update that omits it, and a replacement.
+func TestMCPClientConfig_ClientCredentialsRoundTripsThroughStore(t *testing.T) {
+	s := setupRDBTestStore(t)
+	ctx := context.Background()
+	cc := &schemas.MCPClientCredentialsConfig{TokenURL: "https://as.example.com/token", ClientID: schemas.NewSecretVar("bifrost"), ClientSecret: schemas.NewSecretVar("s-1"), AuthMethod: schemas.ClientSecretBasic}
+	require.NoError(t, s.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
+		ID:                "cc-store-1",
+		Name:              "inventory",
+		ConnectionType:    schemas.MCPConnectionTypeHTTP,
+		ConnectionString:  schemas.NewSecretVar("https://mcp.example.com/mcp"),
+		AuthType:          schemas.MCPAuthTypeClientCredentials,
+		ClientCredentials: cc,
+	}, nil))
+
+	byID, err := storedMCPClient(ctx, s, "cc-store-1")
+	require.NoError(t, err)
+	require.NotNil(t, byID.ClientCredentials)
+	assert.True(t, byID.ClientCredentials.Equal(cc))
+
+	allClients, err := storedMCPClients(ctx, s)
+	require.NoError(t, err)
+	var found *schemas.MCPClientConfig
+	for _, c := range allClients {
+		if c.ID == "cc-store-1" {
+			found = c
+		}
+	}
+	require.NotNil(t, found)
+	require.NotNil(t, found.ClientCredentials, "a stored client's config carries client_credentials")
+	assert.Equal(t, "s-1", found.ClientCredentials.ClientSecret.GetValue())
+
+	row, err := s.GetMCPClientByName(ctx, "inventory")
+	require.NoError(t, err)
+	row.ClientCredentials = nil
+	require.NoError(t, s.UpdateMCPClientConfig(ctx, "cc-store-1", row))
+	afterPatch, err := s.GetMCPClientByID(ctx, "cc-store-1")
+	require.NoError(t, err)
+	require.NotNil(t, afterPatch.ClientCredentials, "nil client_credentials on update preserves the stored one")
+
+	rotated := *cc
+	rotated.ClientSecret = schemas.NewSecretVar("s-2")
+	row.ClientCredentials = &rotated
+	require.NoError(t, s.UpdateMCPClientConfig(ctx, "cc-store-1", row))
+	afterReplace, err := s.GetMCPClientByID(ctx, "cc-store-1")
+	require.NoError(t, err)
+	assert.Equal(t, "s-2", afterReplace.ClientCredentials.ClientSecret.GetValue())
+}
+
+// TestMCPClientConfig_AWSSigV4RoundTripsThroughStore: the aws_sigv4 block survives
+// create, both read paths, a PATCH-style update that omits it, and a replacement.
+func TestMCPClientConfig_AWSSigV4RoundTripsThroughStore(t *testing.T) {
+	s := setupRDBTestStore(t)
+	ctx := context.Background()
+	cfg := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-gov-west-1"), RoleARN: schemas.NewSecretVar("arn:aws-us-gov:iam::123456789012:role/gateway"), ExternalID: schemas.NewSecretVar("ext-1"), SessionName: schemas.NewSecretVar("bifrost")}
+	require.NoError(t, s.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
+		ID:               "sigv4-store-1",
+		Name:             "web_search",
+		ConnectionType:   schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar("https://gw.gateway.bedrock-agentcore.us-gov-west-1.amazonaws.com/mcp"),
+		AuthType:         schemas.MCPAuthTypeAWSSigV4,
+		AWSSigV4:         cfg,
+	}, nil))
+
+	byID, err := storedMCPClient(ctx, s, "sigv4-store-1")
+	require.NoError(t, err)
+	require.NotNil(t, byID.AWSSigV4)
+	assert.True(t, byID.AWSSigV4.Equal(cfg))
+
+	allClients2, err := storedMCPClients(ctx, s)
+	require.NoError(t, err)
+	var found *schemas.MCPClientConfig
+	for _, c := range allClients2 {
+		if c.ID == "sigv4-store-1" {
+			found = c
+		}
+	}
+	require.NotNil(t, found)
+	require.NotNil(t, found.AWSSigV4, "a stored client's config carries aws_sigv4")
+	assert.Equal(t, "ext-1", found.AWSSigV4.ExternalID.GetValue())
+
+	row, err := s.GetMCPClientByName(ctx, "web_search")
+	require.NoError(t, err)
+	row.AWSSigV4 = nil
+	require.NoError(t, s.UpdateMCPClientConfig(ctx, "sigv4-store-1", row))
+	afterPatch, err := s.GetMCPClientByID(ctx, "sigv4-store-1")
+	require.NoError(t, err)
+	require.NotNil(t, afterPatch.AWSSigV4, "nil aws_sigv4 on update preserves the stored one")
+
+	moved := *cfg
+	moved.Region = schemas.NewSecretVar("us-gov-east-1")
+	row.AWSSigV4 = &moved
+	require.NoError(t, s.UpdateMCPClientConfig(ctx, "sigv4-store-1", row))
+	afterReplace, err := s.GetMCPClientByID(ctx, "sigv4-store-1")
+	require.NoError(t, err)
+	assert.Equal(t, "us-gov-east-1", afterReplace.AWSSigV4.Region.GetValue())
+}
+
 // The global and per-client max protocol versions round-trip through the store, and GetMCPConfig
 // hands both to core.
 func TestMaxProtocolVersion_RoundTripsThroughStore(t *testing.T) {
@@ -213,7 +311,7 @@ func TestMaxProtocolVersion_RoundTripsThroughStore(t *testing.T) {
 		ConnectionType:     schemas.MCPConnectionTypeHTTP,
 		ConnectionString:   schemas.NewSecretVar("https://example.invalid/mcp"),
 		MaxProtocolVersion: schemas.MCPProtocolVersion20251125,
-	}))
+	}, nil))
 	byID, err := s.GetMCPClientByID(ctx, "capped")
 	require.NoError(t, err)
 	assert.Equal(t, schemas.MCPProtocolVersion20251125, byID.MaxProtocolVersion)
@@ -225,7 +323,7 @@ func TestMaxProtocolVersion_RoundTripsThroughStore(t *testing.T) {
 
 	mcpConfig, err := s.GetMCPConfig(ctx)
 	require.NoError(t, err)
-	clients, err := s.GetMCPClientConfigs(ctx)
+	clients, err := storedMCPClients(ctx, s)
 	require.NoError(t, err)
 	assert.Equal(t, schemas.MCPProtocolVersion20250618, mcpConfig.MaxProtocolVersion)
 	require.Len(t, clients, 1)
@@ -233,14 +331,14 @@ func TestMaxProtocolVersion_RoundTripsThroughStore(t *testing.T) {
 }
 
 // A client's discovered catalog round-trips through the targeted update, GetMCPClientByID and
-// GetMCPConfig; resource templates come back as templates.
+// GetMCPClients read through MCPDiscoveryFromTable; resource templates come back as templates.
 func TestUpdateMCPClientDiscovery_ResourcesAndPromptsRoundTrip(t *testing.T) {
 	s := setupRDBTestStore(t)
 	ctx := context.Background()
 	require.NoError(t, s.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "listing-client", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
-	}))
+	}, nil))
 	discovery := &schemas.MCPDiscovery{
 		Tools:             map[string]schemas.ChatTool{},
 		Resources:         []mcp.Resource{mcp.NewResource("file:///handbook.md", "handbook")},
@@ -258,12 +356,15 @@ func TestUpdateMCPClientDiscovery_ResourcesAndPromptsRoundTrip(t *testing.T) {
 	require.Len(t, row.DiscoveredPrompts, 1)
 	assert.Equal(t, "docs-review", row.DiscoveredPrompts[0].Name)
 
-	clients, err := s.GetMCPClientConfigs(ctx)
+	rows, err := s.GetMCPClients(ctx)
 	require.NoError(t, err)
-	require.Len(t, clients, 1)
-	assert.Len(t, clients[0].DiscoveredResources, 1)
-	assert.Len(t, clients[0].DiscoveredResourceTemplates, 1)
-	assert.Len(t, clients[0].DiscoveredPrompts, 1)
+	require.Len(t, rows, 1)
+	listed := MCPDiscoveryFromTable(&rows[0])
+	assert.Empty(t, listed.Tools)
+	assert.NotNil(t, listed.Tools, "a discovery that found no tools reads back as an empty tool list")
+	assert.Len(t, listed.Resources, 1)
+	assert.Len(t, listed.ResourceTemplates, 1)
+	assert.Len(t, listed.Prompts, 1)
 
 	// A server that stopped offering prompts clears the stored list.
 	discovery.Prompts = nil
@@ -284,7 +385,7 @@ func TestUpdateMCPClientConfig_KeepsSavedSnapshot(t *testing.T) {
 	require.NoError(t, s.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "verified-client", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
-	}))
+	}, nil))
 	require.NoError(t, s.UpdateMCPClientDiscovery(ctx, "verified-client", &schemas.MCPDiscovery{
 		Tools:             map[string]schemas.ChatTool{"docs-search": {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "docs-search"}}},
 		Instructions:      "Use the handbook first.",
@@ -319,7 +420,7 @@ func TestUpdateMCPClientDiscovery_ToolDetailsRoundTrip(t *testing.T) {
 	require.NoError(t, s.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "details-client", Name: "weather", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
-	}))
+	}, nil))
 	tool := schemas.ChatTool{
 		Type:        schemas.ChatToolTypeFunction,
 		Function:    &schemas.ChatToolFunction{Name: "weather-forecast"},
@@ -357,7 +458,7 @@ func TestUpdateMCPClientConfig_StoresToolDetails(t *testing.T) {
 	require.NoError(t, s.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "edited-client", Name: "weather", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
-	}))
+	}, nil))
 	tool := func(title string) map[string]schemas.ChatTool {
 		return map[string]schemas.ChatTool{"weather-forecast": {
 			Type:     schemas.ChatToolTypeFunction,
@@ -386,8 +487,8 @@ func TestMCPClientExposeLists_RoundTrip(t *testing.T) {
 	require.NoError(t, s.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "expose-client", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
-	}))
-	config, err := s.GetMCPClientConfigByID(ctx, "expose-client")
+	}, nil))
+	config, err := storedMCPClient(ctx, s, "expose-client")
 	require.NoError(t, err)
 	assert.Nil(t, config.PromptsToExpose, "unset exposes every prompt")
 	assert.Nil(t, config.ResourcesToExpose)
@@ -398,12 +499,12 @@ func TestMCPClientExposeLists_RoundTrip(t *testing.T) {
 	row.ResourcesToExpose = schemas.WhiteList{"repo://{owner}/{name}"}
 	require.NoError(t, s.UpdateMCPClientConfig(ctx, "expose-client", row))
 
-	config, err = s.GetMCPClientConfigByID(ctx, "expose-client")
+	config, err = storedMCPClient(ctx, s, "expose-client")
 	require.NoError(t, err)
 	require.NotNil(t, config.PromptsToExpose, "[] is kept, not read back as unset")
 	assert.Empty(t, config.PromptsToExpose)
 	assert.Equal(t, schemas.WhiteList{"repo://{owner}/{name}"}, config.ResourcesToExpose)
-	clients, err := s.GetMCPClientConfigs(ctx)
+	clients, err := storedMCPClients(ctx, s)
 	require.NoError(t, err)
 	require.Len(t, clients, 1)
 	assert.NotNil(t, clients[0].PromptsToExpose)
@@ -411,11 +512,36 @@ func TestMCPClientExposeLists_RoundTrip(t *testing.T) {
 
 	row.PromptsToExpose, row.ResourcesToExpose = nil, nil
 	require.NoError(t, s.UpdateMCPClientConfig(ctx, "expose-client", row))
-	config, err = s.GetMCPClientConfigByID(ctx, "expose-client")
+	config, err = storedMCPClient(ctx, s, "expose-client")
 	require.NoError(t, err)
 	assert.Nil(t, config.PromptsToExpose)
 	assert.Nil(t, config.ResourcesToExpose)
 
 	row.PromptsToExpose = schemas.WhiteList{"*", "review"}
 	assert.Error(t, s.UpdateMCPClientConfig(ctx, "expose-client", row), "an invalid list is refused")
+}
+
+// storedMCPClients reads every MCP client row and converts each with MCPClientConfigFromTable, in
+// creation order.
+func storedMCPClients(ctx context.Context, store ConfigStore) ([]*schemas.MCPClientConfig, error) {
+	rows, err := store.GetMCPClients(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*schemas.MCPClientConfig, 0, len(rows))
+	for i := range rows {
+		config := MCPClientConfigFromTable(&rows[i])
+		out = append(out, &config)
+	}
+	return out, nil
+}
+
+// storedMCPClient reads one MCP client's row and converts it with MCPClientConfigFromTable.
+func storedMCPClient(ctx context.Context, store ConfigStore, id string) (*schemas.MCPClientConfig, error) {
+	row, err := store.GetMCPClientByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	config := MCPClientConfigFromTable(row)
+	return &config, nil
 }

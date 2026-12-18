@@ -169,6 +169,10 @@ type TableModelPricing struct {
 	InputCostPerCustomSpeechAudioTokenVoiceLive    *float64 `gorm:"default:null;column:input_cost_per_custom_speech_audio_token_voice_live" json:"input_cost_per_custom_speech_audio_token_voice_live,omitempty"`
 	OutputCostPerCustomSpeechAudioTokenVoiceLive   *float64 `gorm:"default:null;column:output_cost_per_custom_speech_audio_token_voice_live" json:"output_cost_per_custom_speech_audio_token_voice_live,omitempty"`
 
+	// Realtime avatar rates, per billable second an avatar runs.
+	OutputCostPerAvatarSecond       *float64 `gorm:"default:null;column:output_cost_per_avatar_second" json:"output_cost_per_avatar_second,omitempty"`
+	OutputCostPerCustomAvatarSecond *float64 `gorm:"default:null;column:output_cost_per_custom_avatar_second" json:"output_cost_per_custom_avatar_second,omitempty"` // Falls back to OutputCostPerAvatarSecond
+
 	// Resolution-banded video output rates, matched on the short edge of the generated
 	// video's size. Absent band falls back to OutputCostPerVideoPerSecond, then OutputCostPerSecond.
 	OutputCostPerVideoPerSecond480p  *float64 `gorm:"default:null;column:output_cost_per_video_per_second_480p" json:"output_cost_per_video_per_second_480p,omitempty"`

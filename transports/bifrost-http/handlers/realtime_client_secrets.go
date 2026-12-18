@@ -28,13 +28,21 @@ type RealtimeClientSecretsHandler struct {
 	routeSpecs   map[string]schemas.RealtimeSessionRoute
 }
 
-func NewRealtimeClientSecretsHandler(client *bifrost.Bifrost, config *lib.Config) *RealtimeClientSecretsHandler {
+// NewRealtimeClientSecretsHandler creates the realtime client secrets handler. client and config
+// are required.
+func NewRealtimeClientSecretsHandler(client *bifrost.Bifrost, config *lib.Config) (*RealtimeClientSecretsHandler, error) {
+	if client == nil {
+		return nil, MissingDependency("realtime client secrets", "client")
+	}
+	if config == nil {
+		return nil, MissingDependency("realtime client secrets", "config")
+	}
 	return &RealtimeClientSecretsHandler{
 		client:       client,
 		config:       config,
 		handlerStore: config,
 		routeSpecs:   make(map[string]schemas.RealtimeSessionRoute),
-	}
+	}, nil
 }
 
 func (h *RealtimeClientSecretsHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {

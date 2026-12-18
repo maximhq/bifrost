@@ -287,8 +287,8 @@ func (c *SemanticClassifier) SetRequestCapture(capture *RequestCapture) {
 }
 
 // SetCaptureRouter names the model router this classifier serves, which its
-// capture namespaces are keyed by; with none (the Complexity Router page's
-// classifier) nothing is captured. Set before the first Configure: a
+// capture namespaces are keyed by; with none nothing is captured. Set before
+// the first Configure: a
 // generation takes its namespace when it starts serving.
 func (c *SemanticClassifier) SetCaptureRouter(routerID string) {
 	c.mu.Lock()
@@ -353,7 +353,7 @@ const (
 
 // ErrNoCaptureStore is a suggestion run or estimate on a gateway that keeps no
 // captured requests.
-var ErrNoCaptureStore = errors.New("phrase suggestions need a shared vector store (Weaviate, Qdrant, Redis or Pinecone) to keep captured requests in; Chromem is not used for them because it keeps them in each gateway's memory")
+var ErrNoCaptureStore = errors.New("phrase suggestions need a shared vector store (Weaviate, Qdrant, Redis, Pinecone or pgvector) to keep captured requests in; Chromem is not used for them because it keeps them in each gateway's memory")
 
 // ForgetCapturedRequests deletes the captured vectors of deleted logs from
 // every capture namespace of the configured store; deletes it cannot do are

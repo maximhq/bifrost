@@ -4,16 +4,19 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -59,9 +62,18 @@ func SetDiscoveryDialContextForTests(dial func(ctx context.Context, network, add
 // The allowlisted one is replaced whenever the allowlist changes; see
 // SetPrivateTargetAllowlist.
 var (
-	oauthDiscoveryTransport            = newOAuthDiscoveryTransport(oauthDialContext(10*time.Second, network.SSRFSafeDialContext(10*time.Second), proxiesFromEnvironment()...))
-	oauthAllowlistedDiscoveryTransport atomic.Pointer[http.Transport]
+	oauthDiscoveryTransport            = newOAuthDiscoveryTransport(network.SSRFSafeDialContext(oauthDialTimeout), liveResolver{})
+	oauthAllowlistedDiscoveryTransport atomic.Pointer[oauthTransport]
 )
+
+// oauthDialTimeout bounds each dial of the OAuth chain.
+const oauthDialTimeout = 10 * time.Second
+
+// proxiedLookupTimeout bounds the local lookup that vets a proxied destination,
+// well under the 10s and 15s budgets of the OAuth requests, so a local resolver
+// that never answers still leaves time to reach the proxy. A lookup that runs
+// out of time counts as unresolved.
+var proxiedLookupTimeout = 3 * time.Second
 
 func init() {
 	oauthAllowlistedDiscoveryTransport.Store(newAllowlistedTransport())
@@ -69,15 +81,14 @@ func init() {
 
 // newAllowlistedTransport builds a transport for the allowlisted destination
 // policy, with an empty connection pool.
-func newAllowlistedTransport() *http.Transport {
-	return newOAuthAllowlistedDiscoveryTransport(oauthDialContext(10*time.Second, network.AllowlistedPrivateDialContext(10*time.Second, privateTargetAllowlist.Load), proxiesFromEnvironment()...))
+func newAllowlistedTransport() *oauthTransport {
+	return newOAuthAllowlistedDiscoveryTransport(network.AllowlistedPrivateDialContext(oauthDialTimeout, privateTargetAllowlist.Load), liveResolver{})
 }
 
 // privateTargetAllowlist holds the operator-approved private hosts and ranges
 // (tool_manager_config.oauth_private_allowlist) the OAuth chain may reach for
 // an MCP client that was not registered with auth bypassed. Nil permits none.
-// Read on every dial, so SetPrivateTargetAllowlist applies to the next
-// connection without rebuilding a transport.
+// Read on every dial and every proxied destination check.
 var privateTargetAllowlist atomic.Pointer[network.Allowlist]
 
 // SetPrivateTargetAllowlist replaces the private-target allowlist for MCP
@@ -119,86 +130,265 @@ func requirePublicTargetFrom(ctx context.Context) bool {
 	return !ok || requirePublic
 }
 
-// oauthDialContext returns guarded with one distinction: a dial addressed to
-// an operator-configured proxy (exact host:port, as http.Transport dials it)
-// goes straight through. The proxy is trusted configuration, and the
-// destination it forwards to has already been checked by oauthProxySelector.
-// Every other dial keeps guarded's destination policy, so a destination can
-// never be reached directly on an address that policy refuses.
-func oauthDialContext(timeout time.Duration, guarded func(ctx context.Context, network, addr string) (net.Conn, error), proxies ...*url.URL) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	direct := (&net.Dialer{Timeout: timeout}).DialContext
-	trusted := make(map[string]struct{}, len(proxies))
-	for _, p := range proxies {
-		if p == nil {
-			continue
-		}
-		trusted[proxyDialAddr(p)] = struct{}{}
-	}
-	return func(ctx context.Context, netw, addr string) (net.Conn, error) {
-		if _, ok := trusted[addr]; ok {
-			return direct(ctx, netw, addr)
-		}
-		// The global proxy is configuration that can change at runtime, so it is
-		// looked up per dial rather than captured like the environment proxies.
-		if factory := network.DefaultHTTPClientFactory(); factory != nil {
-			if p := factory.ProxyURLForPurpose(network.ClientPurposeAPI); p != nil && proxyDialAddr(p) == addr {
-				return direct(ctx, netw, addr)
-			}
-		}
-		return guarded(ctx, netw, addr)
-	}
+// proxiedDestinationResolver answers the local lookups that vet a proxied
+// OAuth destination: the system resolver, or, in a harness build, one that also
+// answers the fixture hostnames the MCP harness names (harnesshosts.go).
+var proxiedDestinationResolver network.IPLookuper = net.DefaultResolver
+
+// liveResolver looks names up through proxiedDestinationResolver when it is
+// called, so a resolver installed by an init function also reaches the
+// transports built while the package's variables are initialized.
+type liveResolver struct{}
+
+// LookupIP implements network.IPLookuper.
+func (liveResolver) LookupIP(ctx context.Context, network, host string) ([]net.IP, error) {
+	return proxiedDestinationResolver.LookupIP(ctx, network, host)
 }
 
-// proxyDialAddr is the host:port http.Transport dials for a proxy URL, with
-// the scheme's default port filled in the way the transport does.
-func proxyDialAddr(p *url.URL) string {
-	if p.Port() != "" {
-		return net.JoinHostPort(p.Hostname(), p.Port())
-	}
-	port := "80"
-	if p.Scheme == "https" {
-		port = "443"
-	}
-	return net.JoinHostPort(p.Hostname(), port)
-}
+// dialFunc is the DialContext shape of an http.Transport.
+type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
-// proxiesFromEnvironment parses the proxy URLs http.ProxyFromEnvironment will
-// select from, so the dialer can recognise them. Unparseable entries are
-// ignored; they would never be selected either.
-func proxiesFromEnvironment() []*url.URL {
-	var out []*url.URL
-	for _, name := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
-		raw := strings.TrimSpace(os.Getenv(name))
-		if raw == "" {
-			continue
-		}
-		if !strings.Contains(raw, "://") {
-			raw = "http://" + raw
-		}
-		if p, err := url.Parse(raw); err == nil && p.Hostname() != "" {
-			out = append(out, p)
-		}
-	}
-	return out
-}
+// proxiedDestinationCheck vets the destination host of a request that is about
+// to be handed to a proxy, where the dialer only ever sees the proxy's address.
+type proxiedDestinationCheck func(ctx context.Context, host string) error
 
-// newOAuthDiscoveryTransport builds a transport around dial with bounded idle
-// connection settings. Production uses the single shared instance above; a
-// test dialer override gets its own transport so it never mutates the shared one.
-func newOAuthDiscoveryTransport(dial func(ctx context.Context, network, addr string) (net.Conn, error)) *http.Transport {
-	return newOAuthTransportWithProxy(dial, oauthProxySelector(network.DefaultProxyFunc(network.ClientPurposeAPI)))
+// newOAuthDiscoveryTransport builds the public-only transport: direct dials
+// the destination of a request sent without a proxy, and a proxied request's
+// destination must pass strictProxiedDestination with resolver.
+func newOAuthDiscoveryTransport(direct dialFunc, resolver network.IPLookuper) *oauthTransport {
+	return newOAuthTransport(defaultOAuthRoute, direct, network.PrivateNetworkDialContext(oauthDialTimeout), strictProxiedDestination(resolver))
 }
 
 // newOAuthAllowlistedDiscoveryTransport is newOAuthDiscoveryTransport for the
-// allowlisted destination policy: its proxy selector also lets through an
-// IP-literal destination privateTargetAllowlist permits.
-func newOAuthAllowlistedDiscoveryTransport(dial func(ctx context.Context, network, addr string) (net.Conn, error)) *http.Transport {
-	return newOAuthTransportWithProxy(dial, oauthAllowlistedProxySelector(network.DefaultProxyFunc(network.ClientPurposeAPI), privateTargetAllowlist.Load))
+// allowlisted destination policy: a proxied request's destination must pass
+// allowlistedProxiedDestination against privateTargetAllowlist.
+func newOAuthAllowlistedDiscoveryTransport(direct dialFunc, resolver network.IPLookuper) *oauthTransport {
+	return newOAuthTransport(defaultOAuthRoute, direct, network.PrivateNetworkDialContext(oauthDialTimeout), allowlistedProxiedDestination(resolver, privateTargetAllowlist.Load))
 }
 
-func newOAuthTransportWithProxy(dial func(ctx context.Context, network, addr string) (net.Conn, error), proxy func(*http.Request) (*url.URL, error)) *http.Transport {
+// defaultOAuthRoute is the production proxy decision: the global proxy when it
+// is enabled for API traffic (proxy_config.enable_for_api), with the URL, config
+// and CA roots read together, else the environment proxy.
+func defaultOAuthRoute(req *http.Request) (network.ProxyRoute, error) {
+	return network.DefaultProxyRoute(network.ClientPurposeAPI, req)
+}
+
+// oauthRouteKey carries, on a proxied request's context, the route it was
+// dispatched under, so the proxied transport uses that decision and reads no
+// proxy configuration of its own.
+type oauthRouteKey struct{}
+
+// oauthForwardKey marks, on its context, a plain http request sent to an https
+// proxy in absolute form over a TLS connection to the proxy, not tunnelled.
+type oauthForwardKey struct{}
+
+// errNoProxyRoute refuses a request that reached the proxied transport without
+// a proxy decision; that transport never connects to a destination itself.
+var errNoProxyRoute = errors.New("no proxy decision for a proxied OAuth request")
+
+// ErrProxiedDestinationBlocked marks an OAuth request refused before its proxy
+// was contacted, because its destination failed the proxied destination check.
+var ErrProxiedDestinationBlocked = errors.New("blocked proxied connection")
+
+// ErrProxiedLookupUnavailable marks an OAuth request held back because the
+// lookup that vets its proxied destination timed out or failed temporarily;
+// a retry may succeed.
+var ErrProxiedLookupUnavailable = errors.New("could not check the destination address; try again later")
+
+// oauthTransport routes each OAuth request by one proxy decision (proxy URL,
+// global proxy config and its CA), made once per request by route. A request
+// with no proxy goes over direct, whose dialer applies the destination policy.
+// A proxied request is vetted by check, then sent over the proxied transport
+// with the decision on its context; that transport only connects to the proxy
+// and refuses a request without a decision, so a config change cannot send it
+// direct or pair it with another config's TLS settings. The proxied transport
+// serves one proxy (URL and global config) and is replaced when a route names
+// another, so a pooled tunnel is only reused through the proxy that opened it.
+// A replaced transport is retired: its idle connections are closed then and
+// after each request on it returns, so the state kept is bounded by one
+// transport's idle limits. As for MCP connections, the proxy resolves the
+// hostname again, so for those names its own destination policy is the boundary.
+type oauthTransport struct {
+	route   func(*http.Request) (network.ProxyRoute, error)
+	check   proxiedDestinationCheck
+	direct  *http.Transport
+	viaDial dialFunc // dials an http or socks5 proxy
+
+	mu  sync.Mutex
+	via *proxiedPool // the transport for the latest proxy
+}
+
+// proxiedPool is a proxied transport, the proxy it serves and whether it was
+// retired.
+type proxiedPool struct {
+	transport *http.Transport
+	key       proxiedKey
+	retired   bool // replaced by the transport for another proxy
+}
+
+// proxiedSelected, when set by a test, runs after a proxied request has
+// selected its transport and before that transport's RoundTrip.
+var proxiedSelected func()
+
+// proxiedKey names the proxy a proxied transport serves: its URL and the global
+// proxy config it came from.
+type proxiedKey struct {
+	global *network.GlobalProxyConfig
+	proxy  string
+}
+
+// proxiedKeyOf is the proxiedKey of route.
+func proxiedKeyOf(route network.ProxyRoute) proxiedKey {
+	return proxiedKey{global: route.Global, proxy: route.URL.String()}
+}
+
+// newOAuthTransport builds an oauthTransport: direct dials the destination of
+// a request sent without a proxy, viaDial dials the proxy of a proxied one (an
+// operator's proxy on a private or loopback address is the normal self-hosted
+// setup, so it is the private-network dialer in production), and check vets a
+// proxied request's destination before the proxy sees it.
+func newOAuthTransport(route func(*http.Request) (network.ProxyRoute, error), direct, viaDial dialFunc, check proxiedDestinationCheck) *oauthTransport {
+	return &oauthTransport{route: route, check: check, direct: newOAuthHTTPTransport(direct), viaDial: viaDial}
+}
+
+// RoundTrip implements http.RoundTripper.
+func (t *oauthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	route, err := t.route(req)
+	if err != nil {
+		closeRequestBody(req)
+		return nil, err
+	}
+	if route.URL == nil {
+		return t.direct.RoundTrip(req)
+	}
+	ctx, cancel := context.WithTimeout(req.Context(), proxiedLookupTimeout)
+	err = t.check(ctx, req.URL.Hostname())
+	cancel()
+	if err != nil {
+		closeRequestBody(req)
+		if network.IsTemporaryLookupFailure(err) {
+			return nil, ErrProxiedLookupUnavailable
+		}
+		return nil, fmt.Errorf("%w: %w", ErrProxiedDestinationBlocked, err)
+	}
+	pool := t.proxied(route)
+	if proxiedSelected != nil {
+		proxiedSelected()
+	}
+	ctx = context.WithValue(req.Context(), oauthRouteKey{}, route)
+	if route.URL.Scheme == "https" && req.URL.Scheme == "http" {
+		ctx = context.WithValue(ctx, oauthForwardKey{}, true)
+	}
+	resp, err := pool.transport.RoundTrip(req.WithContext(ctx))
+	t.release(pool)
+	return resp, err
+}
+
+// CloseIdleConnections closes the idle connections of both sides.
+func (t *oauthTransport) CloseIdleConnections() {
+	t.direct.CloseIdleConnections()
+	t.mu.Lock()
+	via := t.via
+	t.mu.Unlock()
+	if via != nil {
+		via.transport.CloseIdleConnections()
+	}
+}
+
+// proxied returns the proxied transport for route's proxy, building it on
+// first use and retiring the one built for another proxy, whose idle
+// connections are closed. Each call must be followed by release.
+func (t *oauthTransport) proxied(route network.ProxyRoute) *proxiedPool {
+	key := proxiedKeyOf(route)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.via == nil || t.via.key != key {
+		previous := t.via
+		t.via = &proxiedPool{transport: t.newProxiedTransport(key, route.Roots), key: key}
+		if previous != nil {
+			previous.retired = true
+			previous.transport.CloseIdleConnections()
+		}
+	}
+	return t.via
+}
+
+// release ends a request's dispatch on pool. When pool is retired its idle
+// connections are closed again, after every request that returns: a request
+// that selected it before it was retired and entered its RoundTrip afterwards
+// re-enables pooling there, and closing after that RoundTrip makes each such
+// connection close when its response body is done instead of idling. Active
+// connections, and the responses they carry, are left alone.
+func (t *oauthTransport) release(pool *proxiedPool) {
+	t.mu.Lock()
+	closeNow := pool.retired
+	t.mu.Unlock()
+	if closeNow {
+		pool.transport.CloseIdleConnections()
+	}
+}
+
+// newProxiedTransport builds the transport proxied requests use through the
+// proxy key names, whose global config's CA roots are roots (nil for the system
+// roots). net/http pools a tunnel to an https proxy as a direct connection, so
+// the transport serves only routes with that key.
+// Its proxy and dial decisions come only from the route on the request's
+// context. Every proxy is reached with viaDial: an http or socks5 proxy is
+// handed to net/http, which dials it so; an https proxy is dialed by the
+// transport's own DialContext with the route's hop TLS (the proxy CA and
+// skip_tls_verify, which never reaches a target), then CONNECT for an https
+// target, while a plain http target is handed to net/http as an http proxy at
+// the same address, so it is sent in absolute form over that TLS hop. Targets
+// are verified against the global proxy's CA as well as the system roots, since
+// a TLS-inspecting proxy re-signs them with it; an environment proxy adds none.
+func (t *oauthTransport) newProxiedTransport(key proxiedKey, roots *x509.CertPool) *http.Transport {
+	transport := newOAuthHTTPTransport(nil)
+	transport.Proxy = func(req *http.Request) (*url.URL, error) {
+		route, ok := req.Context().Value(oauthRouteKey{}).(network.ProxyRoute)
+		if !ok || route.URL == nil || proxiedKeyOf(route) != key {
+			return nil, errNoProxyRoute
+		}
+		if route.URL.Scheme == "https" && req.URL.Scheme == "http" {
+			forward := *route.URL
+			forward.Scheme = "http"
+			return &forward, nil
+		}
+		if route.URL.Scheme == "https" {
+			return nil, nil
+		}
+		return route.URL, nil
+	}
+	transport.DialContext = func(ctx context.Context, netw, addr string) (net.Conn, error) {
+		route, ok := ctx.Value(oauthRouteKey{}).(network.ProxyRoute)
+		if !ok || route.URL == nil || proxiedKeyOf(route) != key {
+			return nil, errNoProxyRoute
+		}
+		if route.URL.Scheme == "https" && ctx.Value(oauthForwardKey{}) != nil {
+			return network.DialTLSProxy(ctx, t.viaDial, route.URL, route.HopTLS())
+		}
+		if route.URL.Scheme == "https" {
+			return network.DialHTTPSProxy(ctx, t.viaDial, route.URL, addr, route.HopTLS())
+		}
+		return t.viaDial(ctx, netw, addr)
+	}
+	if roots != nil {
+		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}
+	}
+	return transport
+}
+
+// closeRequestBody closes req's body, as a RoundTripper must when it returns
+// an error without sending the request.
+func closeRequestBody(req *http.Request) {
+	if req.Body != nil {
+		_ = req.Body.Close()
+	}
+}
+
+// newOAuthHTTPTransport builds one side of an OAuth transport with bounded
+// idle connection settings.
+func newOAuthHTTPTransport(dial dialFunc) *http.Transport {
 	return &http.Transport{
-		Proxy:               proxy,
 		DialContext:         dial,
 		MaxIdleConns:        32,
 		MaxIdleConnsPerHost: 4,
@@ -207,43 +397,26 @@ func newOAuthTransportWithProxy(dial func(ctx context.Context, network, addr str
 	}
 }
 
-// oauthProxySelector wraps a proxy chooser (network.DefaultProxyFunc in
-// production: the global proxy when it is enabled for API traffic, else the
-// environment) so proxy-only installations keep working without losing the
-// destination guard. When a proxy is chosen, http.Transport hands DialContext
-// the proxy's address rather than the OAuth endpoint's, so the dial-time check
-// alone would validate the proxy and let it forward to a blocked target. What
-// can be verified without DNS is verified here: an IP-literal destination must
-// be public. A hostname is left to the proxy to resolve, which is operator
-// configuration, exactly as core/mcp does for MCP connections.
-func oauthProxySelector(next func(*http.Request) (*url.URL, error)) func(*http.Request) (*url.URL, error) {
-	return func(req *http.Request) (*url.URL, error) {
-		proxyURL, err := next(req)
-		if err != nil || proxyURL == nil {
-			return proxyURL, err
-		}
-		host := req.URL.Hostname()
-		if ip := net.ParseIP(host); ip != nil && !network.IsPublicIP(ip) {
-			return nil, fmt.Errorf("blocked proxied connection to non-public address %s", host)
-		}
-		return proxyURL, nil
+// strictProxiedDestination is the public-only check for a proxied request,
+// network.CheckProxiedDestination in strict mode, the check core/mcp applies
+// to a client registered with auth bypassed: an IP literal must be public, a
+// hostname must resolve locally to public addresses only, and a hostname the
+// local resolver cannot answer is refused, so a name that stops resolving
+// locally cannot route a private resolution through the proxy unvetted.
+func strictProxiedDestination(resolver network.IPLookuper) proxiedDestinationCheck {
+	return func(ctx context.Context, host string) error {
+		return network.CheckProxiedDestination(ctx, host, true, resolver)
 	}
 }
 
-// oauthAllowlistedProxySelector is oauthProxySelector for the allowlisted
-// destination policy: an IP-literal destination must be public, or permitted
-// by allow and outside the link-local, metadata and unspecified ranges. A
-// hostname is still left to the proxy to resolve.
-func oauthAllowlistedProxySelector(next func(*http.Request) (*url.URL, error), allow func() *network.Allowlist) func(*http.Request) (*url.URL, error) {
-	return func(req *http.Request) (*url.URL, error) {
-		proxyURL, err := next(req)
-		if err != nil || proxyURL == nil {
-			return proxyURL, err
-		}
-		if err := network.CheckAllowlistedPrivateLiteral(req.URL.Hostname(), allow()); err != nil {
-			return nil, fmt.Errorf("blocked proxied connection: %w", err)
-		}
-		return proxyURL, nil
+// allowlistedProxiedDestination is the check for a proxied request under the
+// allowlisted policy, network.CheckAllowlistedProxiedDestination against the
+// allowlist allow returns: a hostname the local resolver cannot answer is left
+// to the proxy, as core/mcp does for a client registered by an authenticated
+// admin.
+func allowlistedProxiedDestination(resolver network.IPLookuper, allow func() *network.Allowlist) proxiedDestinationCheck {
+	return func(ctx context.Context, host string) error {
+		return network.CheckAllowlistedProxiedDestination(ctx, host, resolver, allow())
 	}
 }
 
@@ -284,7 +457,11 @@ func newOAuthDiscoveryHTTPClient(ctx context.Context, timeout time.Duration) *ht
 		transport = oauthAllowlistedDiscoveryTransport.Load()
 	}
 	if testDialContextOverride != nil {
-		transport = newOAuthDiscoveryTransport(testDialContextOverride)
+		check := strictProxiedDestination(liveResolver{})
+		if !requirePublicTargetFrom(ctx) {
+			check = allowlistedProxiedDestination(liveResolver{}, privateTargetAllowlist.Load)
+		}
+		transport = newOAuthTransport(defaultOAuthRoute, testDialContextOverride, testDialContextOverride, check)
 	}
 	return &http.Client{
 		Timeout:   timeout,
@@ -318,6 +495,7 @@ type OAuthMetadata struct {
 	ResponseTypes    []string `json:"response_types_supported,omitempty"`
 	GrantTypes       []string `json:"grant_types_supported,omitempty"`
 	TokenAuthMethods []string `json:"token_endpoint_auth_methods_supported,omitempty"`
+	SigningAlgs      []string `json:"token_endpoint_auth_signing_alg_values_supported,omitempty"`
 	PKCEMethods      []string `json:"code_challenge_methods_supported,omitempty"`
 	// Accepts an HTTPS URL to a Client ID Metadata Document as client_id (MCP 2025-11-25+).
 	ClientIDMetadataDocumentSupported bool `json:"client_id_metadata_document_supported,omitempty"`
@@ -351,6 +529,19 @@ type ResourceMetadata struct {
 // 5. Fetch authorization server metadata from discovered URLs
 // 6. Return complete OAuth configuration
 func DiscoverOAuthMetadata(ctx context.Context, serverURL string) (*OAuthMetadata, error) {
+	return discoverOAuthMetadata(ctx, serverURL, hasAuthorizationEndpoint)
+}
+
+// DiscoverTokenEndpointMetadata is DiscoverOAuthMetadata for a token-endpoint-only
+// grant such as client_credentials: the authorization server need not publish an
+// authorization endpoint.
+func DiscoverTokenEndpointMetadata(ctx context.Context, serverURL string) (*OAuthMetadata, error) {
+	return discoverOAuthMetadata(ctx, serverURL, hasTokenEndpoint)
+}
+
+// discoverOAuthMetadata runs discovery, accepting the first authorization server
+// metadata usable accepts.
+func discoverOAuthMetadata(ctx context.Context, serverURL string, usable func(*OAuthMetadata) bool) (*OAuthMetadata, error) {
 	if logger != nil {
 		logger.Debug(fmt.Sprintf("[OAuth Discovery] Starting discovery for server: %s", serverURL))
 	}
@@ -411,7 +602,7 @@ func DiscoverOAuthMetadata(ctx context.Context, serverURL string) (*OAuthMetadat
 	}
 
 	// Step 5: Fetch authorization server metadata
-	metadata, err := fetchAuthorizationServerMetadata(ctx, authServers)
+	metadata, err := fetchAuthorizationServerMetadata(ctx, authServers, usable)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch authorization server metadata: %w", err)
 	}
@@ -543,11 +734,11 @@ func attemptWellKnownDiscovery(ctx context.Context, serverURL string) ([]string,
 
 // fetchAuthorizationServerMetadata fetches OAuth endpoints from authorization server(s)
 // Tries multiple authorization servers until one succeeds
-func fetchAuthorizationServerMetadata(ctx context.Context, authServers []string) (*OAuthMetadata, error) {
+func fetchAuthorizationServerMetadata(ctx context.Context, authServers []string, usable func(*OAuthMetadata) bool) (*OAuthMetadata, error) {
 	var lastErr error
 	for _, issuer := range authServers {
 		logger.Debug(fmt.Sprintf("[OAuth Discovery] Fetching metadata from authorization server: %s", issuer))
-		metadata, err := fetchSingleAuthServerMetadata(ctx, issuer, hasAuthorizationEndpoint, true)
+		metadata, err := fetchSingleAuthServerMetadata(ctx, issuer, usable, true)
 		if err == nil && metadata != nil {
 			logger.Debug(fmt.Sprintf("[OAuth Discovery] Successfully fetched metadata from: %s", issuer))
 			return metadata, nil
@@ -561,8 +752,34 @@ func fetchAuthorizationServerMetadata(ctx context.Context, authServers []string)
 	return nil, fmt.Errorf("failed to fetch metadata from any authorization server")
 }
 
-// hasAuthorizationEndpoint accepts metadata an interactive sign-in can use.
-func hasAuthorizationEndpoint(m *OAuthMetadata) bool { return m.AuthorizationURL != "" }
+// hasAuthorizationEndpoint accepts metadata an interactive sign-in can use: it
+// must publish an authorization endpoint a browser can be sent to.
+func hasAuthorizationEndpoint(m *OAuthMetadata) bool {
+	return ValidateAuthorizeURL(m.AuthorizationURL) == nil
+}
+
+// ValidateAuthorizeURL reports whether raw can be used as an OAuth authorization
+// endpoint. The authorize URL is opened in the user's browser, by the dashboard
+// and by the hosted sign-in pages, so it must be an absolute http or https URL
+// with a host. Anything else (a relative reference, or a scheme a browser would
+// interpret instead of navigating to) is rejected, whether the value was entered
+// by an operator or published in a server's metadata document.
+func ValidateAuthorizeURL(raw string) error {
+	if raw == "" {
+		return errors.New("authorize_url is empty")
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return errors.New("authorize_url is not a valid URL")
+	}
+	if !strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https") {
+		return errors.New("authorize_url must be an http or https URL")
+	}
+	if parsed.Hostname() == "" {
+		return errors.New("authorize_url must include a host")
+	}
+	return nil
+}
 
 // hasTokenEndpoint accepts metadata a token-endpoint-only grant, such as
 // redeeming an ID-JAG, can use: a server that only does that may publish no
@@ -780,9 +997,14 @@ type DynamicClientRegistrationResponse struct {
 // the provider checks the authorize request against. Matching an earlier
 // registration's URI is only correct while the external URL has not changed
 // since; see ReregisterDynamicClient.
-func registerDynamicClient(ctx context.Context, registrationURL, redirectURI string, scopes []string) (clientID, clientSecret *schemas.SecretVar, err error) {
+func registerDynamicClient(ctx context.Context, registrationURL, redirectURI string, scopes []string, identity ClientIdentity) (clientID, clientSecret *schemas.SecretVar, err error) {
+	if identity.Name == "" {
+		identity.Name = ClientName
+	}
 	regReq := &DynamicClientRegistrationRequest{
-		ClientName:              ClientName,
+		ClientName:              identity.Name,
+		ClientURI:               identity.URI,
+		LogoURI:                 identity.LogoURI,
 		RedirectURIs:            []string{redirectURI},
 		GrantTypes:              []string{"authorization_code", "refresh_token"},
 		ResponseTypes:           []string{"code"},
@@ -816,8 +1038,16 @@ func registerDynamicClient(ctx context.Context, registrationURL, redirectURI str
 		nil
 }
 
-// ClientName is Bifrost's client_name in DCR and its Client ID Metadata Document.
+// ClientName is Bifrost's default client_name in DCR and its Client ID Metadata Document.
 const ClientName = "Bifrost MCP Gateway"
+
+// ClientIdentity is how Bifrost presents itself to upstream authorization servers, in DCR and its
+// Client ID Metadata Document. Empty fields use the defaults.
+type ClientIdentity struct {
+	Name    string // client_name
+	URI     string // client_uri
+	LogoURI string // logo_uri
+}
 
 // IsClientMetadataURL reports whether clientID is a Client ID Metadata Document URL.
 func IsClientMetadataURL(clientID string) bool {

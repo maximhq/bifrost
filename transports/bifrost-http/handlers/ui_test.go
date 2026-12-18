@@ -1,11 +1,18 @@
 package handlers
 
 import (
+	"bufio"
+	"io"
+	"net"
+	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
 
@@ -30,6 +37,16 @@ func uiTestFS() fstest.MapFS {
 	}
 }
 
+// newUIHandler builds the UI handler over the test files, failing tb on an error.
+func newUIHandler(tb testing.TB, shellRewriter ShellRewriter, basePath string) *UIHandler {
+	tb.Helper()
+	h, err := NewUIHandler(uiTestFS(), shellRewriter, basePath)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return h
+}
+
 // serveUITest sends a GET for path through the handler's dashboard route and
 // returns the request context holding the response.
 func serveUITest(h *UIHandler, path string) *fasthttp.RequestCtx {
@@ -42,7 +59,7 @@ func serveUITest(h *UIHandler, path string) *fasthttp.RequestCtx {
 // TestUIHandler_NoBasePathServesShellUnchanged pins the default: the shell is
 // served byte-for-byte as embedded and no rewritten copies are kept.
 func TestUIHandler_NoBasePathServesShellUnchanged(t *testing.T) {
-	h := NewUIHandler(uiTestFS(), nil, "")
+	h := newUIHandler(t, nil, "")
 	assert.Nil(t, h.basePathShells)
 	for _, path := range []string{"/", "/workspace/logs"} {
 		ctx := serveUITest(h, path)
@@ -54,7 +71,7 @@ func TestUIHandler_NoBasePathServesShellUnchanged(t *testing.T) {
 // prefix (quoted and unquoted), external and protocol-relative URLs do not, and
 // the runtime global is set at the top of <head>, for the root and SPA routes.
 func TestUIHandler_BasePathRewritesShell(t *testing.T) {
-	h := NewUIHandler(uiTestFS(), nil, "/tools/llm-gw")
+	h := newUIHandler(t, nil, "/tools/llm-gw")
 	for _, path := range []string{"/", "/workspace/logs", "/login"} {
 		body := string(serveUITest(h, path).Response.Body())
 		assert.Contains(t, body, `<head><script>window.__BIFROST_BASE_PATH__="/tools/llm-gw"</script>`, path)
@@ -79,7 +96,7 @@ func TestUIHandler_BasePathRewritesShell(t *testing.T) {
 func TestUIHandler_NonCanonicalBasePathNotSpliced(t *testing.T) {
 	SetLogger(&mockLogger{})
 	for _, basePath := range []string{`/x"><script>alert(1)</script>`, `/x";alert(1);//`, "/bifrost/", "bifrost", "/a/../b"} {
-		h := NewUIHandler(uiTestFS(), nil, basePath)
+		h := newUIHandler(t, nil, basePath)
 		assert.Nil(t, h.basePathShells, basePath)
 		assert.Equal(t, uiTestShell, string(serveUITest(h, "/").Response.Body()), basePath)
 	}
@@ -93,7 +110,7 @@ func TestUIHandler_BasePathShellRewriterSeesPrefixedShell(t *testing.T) {
 		seen = string(data)
 		return []byte(strings.ToUpper(string(data)))
 	}
-	h := NewUIHandler(uiTestFS(), rewriter, "/bifrost")
+	h := newUIHandler(t, rewriter, "/bifrost")
 	body := string(serveUITest(h, "/").Response.Body())
 	assert.Contains(t, seen, `window.__BIFROST_BASE_PATH__="/bifrost"`)
 	assert.Contains(t, body, `WINDOW.__BIFROST_BASE_PATH__="/BIFROST"`)
@@ -109,7 +126,7 @@ func TestUIHandler_BasePathShellRewriterCannotMutateCache(t *testing.T) {
 		copy(data, "MUTATED")
 		return data
 	}
-	h := NewUIHandler(uiTestFS(), rewriter, "/bifrost")
+	h := newUIHandler(t, rewriter, "/bifrost")
 	serveUITest(h, "/")
 	serveUITest(h, "/workspace/logs")
 	if assert.Len(t, seen, 2) {
@@ -156,10 +173,10 @@ func BenchmarkUIHandler_ServeShell(b *testing.B) {
 		h    *UIHandler
 		path string
 	}{
-		{"root", NewUIHandler(uiTestFS(), nil, ""), "/workspace/logs"},
-		{"prefixed", NewUIHandler(uiTestFS(), nil, "/bifrost"), "/workspace/logs"},
-		{"prefixed_rewriter", NewUIHandler(uiTestFS(), identity, "/bifrost"), "/workspace/logs"},
-		{"asset", NewUIHandler(uiTestFS(), nil, "/bifrost"), "/assets/index-abc.js"},
+		{"root", newUIHandler(b, nil, ""), "/workspace/logs"},
+		{"prefixed", newUIHandler(b, nil, "/bifrost"), "/workspace/logs"},
+		{"prefixed_rewriter", newUIHandler(b, identity, "/bifrost"), "/workspace/logs"},
+		{"asset", newUIHandler(b, nil, "/bifrost"), "/assets/index-abc.js"},
 	}
 	for _, c := range cases {
 		b.Run(c.name, func(b *testing.B) {
@@ -175,7 +192,7 @@ func BenchmarkUIHandler_ServeShell(b *testing.B) {
 }
 
 func TestServeDashboardAPIPathsReturnJSONNotFound(t *testing.T) {
-	h := NewUIHandler(uiTestFS(), nil, "")
+	h := newUIHandler(t, nil, "")
 
 	for _, path := range []string{"/api", "/api/logs", "/api/logs/stats", "/api/mcp-logs/anything"} {
 		ctx := serveUITest(h, path)
@@ -187,7 +204,7 @@ func TestServeDashboardAPIPathsReturnJSONNotFound(t *testing.T) {
 }
 
 func TestServeDashboardKeepsNonAPIPathsOnTheSPAPath(t *testing.T) {
-	h := NewUIHandler(uiTestFS(), nil, "")
+	h := newUIHandler(t, nil, "")
 
 	for _, path := range []string{"/apiary", "/dashboard/api-keys"} {
 		body := string(serveUITest(h, path).Response.Body())
@@ -200,7 +217,7 @@ func TestServeDashboardKeepsNonAPIPathsOnTheSPAPath(t *testing.T) {
 // ui/index.html) matches to tell a rollout apart from a proxy or extension blocking
 // the file. Changing this text makes every upgrade show the "couldn't load" message.
 func TestServeDashboardMissingAssetBody(t *testing.T) {
-	h := NewUIHandler(uiTestFS(), nil, "")
+	h := newUIHandler(t, nil, "")
 
 	for _, path := range []string{"/assets/trending-up-CnicU8gss.js", "/assets/logs-A1.css"} {
 		ctx := serveUITest(h, path)
@@ -211,4 +228,251 @@ func TestServeDashboardMissingAssetBody(t *testing.T) {
 	// A chunk the build does have is served, so the probe classifies its failure as blocked.
 	ctx := serveUITest(h, "/assets/index-abc.js")
 	assert.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode())
+}
+
+func TestUIDevServerAddr(t *testing.T) {
+	cases := map[string]string{
+		"":       "localhost:3000",
+		" 3101 ": "localhost:3101",
+		"65535":  "localhost:65535",
+		"0":      "localhost:3000",
+		"65536":  "localhost:3000",
+		"70000":  "localhost:3000",
+		"-1":     "localhost:3000",
+		"+3101":  "localhost:3000",
+		"abc":    "localhost:3000",
+		"3101.5": "localhost:3000",
+	}
+	for raw, want := range cases {
+		t.Setenv("BIFROST_UI_PORT", raw)
+		assert.Equal(t, want, uiDevServerAddr(), "BIFROST_UI_PORT=%q", raw)
+	}
+}
+
+func TestNewUIHandler_DevModeUsesConfiguredUIPort(t *testing.T) {
+	t.Setenv("BIFROST_UI_DEV", "true")
+	t.Setenv("BIFROST_UI_PORT", "3101")
+	if !IsDevMode() {
+		t.Skip("dev mode needs the dev build tag")
+	}
+	h := newUIHandler(t, nil, "")
+	assert.Equal(t, "localhost:3101", h.uiDevAddr)
+	assert.Equal(t, "localhost:3101", h.uiDevClient.Addr)
+}
+
+// startFakeUIDevServer stands in for the Vite dev server on a loopback port: a
+// WebSocket upgrade is answered with 101 and every byte after it is echoed back
+// (with ?mode=silent it is read and never answered, with ?mode=close the
+// connection is closed right after the 101), and any other request gets a 200
+// "page" on a keep-alive connection. It
+// returns the address, a counter of the upgrades it received and the Host
+// header of each upgrade.
+func startFakeUIDevServer(t *testing.T) (string, *atomic.Int32, chan string) {
+	t.Helper()
+	upgrades := &atomic.Int32{}
+	upgradeHosts := make(chan string, 16)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				br := bufio.NewReader(conn)
+				for {
+					req, err := http.ReadRequest(br)
+					if err != nil {
+						return
+					}
+					if strings.EqualFold(req.Header.Get("Upgrade"), "websocket") {
+						upgrades.Add(1)
+						upgradeHosts <- req.Host
+						io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+						switch req.URL.Query().Get("mode") {
+						case "silent":
+							io.Copy(io.Discard, br)
+						case "close":
+						default:
+							io.Copy(conn, br)
+						}
+						return
+					}
+					io.Copy(io.Discard, req.Body)
+					io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 4\r\n\r\npage")
+				}
+			}()
+		}
+	}()
+	return ln.Addr().String(), upgrades, upgradeHosts
+}
+
+// startDevDashboardProxy serves the UI handler's dev proxy on a loopback port,
+// in front of a fake dev server, and returns its address and the fake server's
+// upgrade counter. idle is the tunnel idle timeout.
+func startDevDashboardProxy(t *testing.T, idle time.Duration) (string, *atomic.Int32) {
+	addr, upgrades, _, _ := startDevDashboardProxyWithHosts(t, idle)
+	return addr, upgrades
+}
+
+// startDevDashboardProxyWithHosts is startDevDashboardProxy that also returns
+// the fake dev server's address and the Host header of each upgrade it got.
+func startDevDashboardProxyWithHosts(t *testing.T, idle time.Duration) (string, *atomic.Int32, string, chan string) {
+	t.Helper()
+	h := newUIHandler(t, nil, "")
+	devAddr, upgrades, upgradeHosts := startFakeUIDevServer(t)
+	h.uiDevAddr = devAddr
+	h.uiDevClient = &fasthttp.HostClient{Addr: devAddr, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
+	h.devTunnelIdleTimeout = idle
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		if !h.serveDevDashboard(ctx) {
+			ctx.SetStatusCode(fasthttp.StatusBadGateway)
+		}
+	}}
+	go server.Serve(ln)
+	t.Cleanup(func() { server.Shutdown() })
+	return ln.Addr().String(), upgrades, devAddr, upgradeHosts
+}
+
+// sendWebSocketUpgrade opens a connection to addr, sends a WebSocket upgrade
+// for target offering protocol (none when empty) and returns the connection, a
+// reader on it and the response head.
+func sendWebSocketUpgrade(t *testing.T, addr, target, protocol string) (net.Conn, *bufio.Reader, *http.Response) {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+	head := "GET " + target + " HTTP/1.1\r\nHost: " + addr + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+	if protocol != "" {
+		head += "Sec-WebSocket-Protocol: " + protocol + "\r\n"
+	}
+	_, err = io.WriteString(conn, head+"\r\n")
+	require.NoError(t, err)
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	require.NoError(t, err)
+	return conn, br, resp
+}
+
+// TestServeDevDashboardTunnelsWebSocketUpgrades pins the dev proxy for the
+// Vite client's sockets: an upgrade from a loopback caller is tunnelled to the
+// dev server, bytes flow both ways after the 101, and the page requests that
+// follow still reach the dev server rather than the upgraded connection.
+func TestServeDevDashboardTunnelsWebSocketUpgrades(t *testing.T) {
+	for _, protocol := range []string{"vite-hmr", "vite-ping", "other, vite-hmr"} {
+		t.Run(protocol, func(t *testing.T) {
+			addr, upgrades := startDevDashboardProxy(t, time.Minute)
+			conn, br, resp := sendWebSocketUpgrade(t, addr, "/?token=abc", protocol)
+			require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+
+			frame := []byte("\x81\x84abcdping")
+			_, err := conn.Write(frame)
+			require.NoError(t, err)
+			echoed := make([]byte, len(frame))
+			_, err = io.ReadFull(br, echoed)
+			require.NoError(t, err, "bytes sent after the 101 must reach the dev server and come back")
+			assert.Equal(t, frame, echoed)
+			assert.Equal(t, int32(1), upgrades.Load())
+
+			client := &fasthttp.Client{}
+			for i := 0; i < 3; i++ {
+				status, body, err := client.GetTimeout(nil, "http://"+addr+"/workspace/logs", 5*time.Second)
+				require.NoError(t, err)
+				assert.Equal(t, fasthttp.StatusOK, status, "request %d", i)
+				assert.Equal(t, "page", string(body), "request %d", i)
+			}
+		})
+	}
+}
+
+// TestServeDevDashboardRefusesOtherWebSocketUpgrades pins that the dev proxy
+// tunnels only the Vite client's subprotocols: any other upgrade is answered
+// 400 and never reaches the dev server.
+func TestServeDevDashboardRefusesOtherWebSocketUpgrades(t *testing.T) {
+	for _, protocol := range []string{"", "graphql-ws", "vite-hmr-extra"} {
+		t.Run("protocol="+protocol, func(t *testing.T) {
+			addr, upgrades := startDevDashboardProxy(t, time.Minute)
+			_, _, resp := sendWebSocketUpgrade(t, addr, "/?token=abc", protocol)
+			assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+			assert.Equal(t, int32(0), upgrades.Load())
+		})
+	}
+}
+
+// TestServeDevDashboardClosesIdleTunnels pins that a tunnelled dev WebSocket
+// carrying nothing for the idle timeout is closed rather than held open.
+func TestServeDevDashboardClosesIdleTunnels(t *testing.T) {
+	addr, _ := startDevDashboardProxy(t, 200*time.Millisecond)
+	conn, br, resp := sendWebSocketUpgrade(t, addr, "/?token=abc", "vite-hmr")
+	require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+	start := time.Now()
+	_, err := br.ReadByte()
+	assert.ErrorIs(t, err, io.EOF, "an idle tunnel must be closed by the proxy, not by the test's read deadline")
+	assert.Less(t, time.Since(start), 2*time.Second)
+}
+
+// TestServeDevDashboardKeepsTunnelsOpenWhileOneSideTalks pins that the idle
+// limit covers the whole tunnel: the Vite client's pings, which the dev server
+// never answers, keep the hot-reload socket open past the idle timeout.
+func TestServeDevDashboardKeepsTunnelsOpenWhileOneSideTalks(t *testing.T) {
+	const idle = 300 * time.Millisecond
+	addr, _ := startDevDashboardProxy(t, idle)
+	conn, br, resp := sendWebSocketUpgrade(t, addr, "/?token=abc&mode=silent", "vite-hmr")
+	require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+
+	for elapsed := time.Duration(0); elapsed < 4*idle; elapsed += idle / 3 {
+		_, err := conn.Write([]byte("\x81\x84abcdping"))
+		require.NoError(t, err)
+		time.Sleep(idle / 3)
+	}
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(idle/3)))
+	_, err := br.ReadByte()
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr, "a tunnel the client keeps talking on must stay open, got %v", err)
+	assert.True(t, netErr.Timeout())
+
+	// Once the client goes quiet too, the tunnel closes.
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+	_, err = br.ReadByte()
+	assert.ErrorIs(t, err, io.EOF)
+}
+
+// TestServeDevDashboardClosesTheCallerWhenTheDevServerCloses pins that the
+// caller's connection ends as soon as the dev server closes its side, without
+// waiting for the idle timeout or the caller's next frame.
+func TestServeDevDashboardClosesTheCallerWhenTheDevServerCloses(t *testing.T) {
+	addr, _ := startDevDashboardProxy(t, time.Minute)
+	conn, br, resp := sendWebSocketUpgrade(t, addr, "/?token=abc&mode=close", "vite-hmr")
+	require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+	start := time.Now()
+	_, err := br.ReadByte()
+	assert.ErrorIs(t, err, io.EOF)
+	assert.Less(t, time.Since(start), 2*time.Second)
+}
+
+// TestServeDevDashboardSendsTheDevServerHostOnUpgrades pins that a tunnelled
+// upgrade reaches the dev server with the dev server's own address as its Host,
+// as proxied page requests do, whatever Host the caller sent.
+func TestServeDevDashboardSendsTheDevServerHostOnUpgrades(t *testing.T) {
+	addr, _, devAddr, upgradeHosts := startDevDashboardProxyWithHosts(t, time.Minute)
+	_, _, resp := sendWebSocketUpgrade(t, addr, "/?token=abc", "vite-hmr")
+	require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+	select {
+	case host := <-upgradeHosts:
+		assert.Equal(t, devAddr, host)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the dev server received no upgrade")
+	}
 }

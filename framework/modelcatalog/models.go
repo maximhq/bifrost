@@ -65,75 +65,116 @@ func (mc *ModelCatalog) GetModelCreatedTimes(provider schemas.ModelProvider, unf
 //
 // Memoized; returns a fresh clone the caller may mutate.
 func (mc *ModelCatalog) GetModelsForProvider(provider schemas.ModelProvider) []string {
-	// Cloned: callers sort the result in place. An empty answer is not kept.
+	// Cloned: callers sort the result in place. An empty answer is kept only for catalogNegativeTTL:
+	// every lookup of a name no provider serves asks each known provider, and provider names can come
+	// from requests.
 	return slices.Clone(mc.modelsForProvider.GetOrCompute(string(provider), func() ([]string, time.Duration, bool) {
 		models := mc.computeModelsForProvider(provider)
-		return models, 0, len(models) > 0
+		if len(models) == 0 {
+			return models, catalogNegativeTTL, true
+		}
+		return models, 0, true
 	}))
 }
 
 func (mc *ModelCatalog) computeModelsForProvider(provider schemas.ModelProvider) []string {
-	blacklisted := mc.keyconf.BlacklistedFor(provider)
-	allowed := mc.keyconf.AllowedFor(provider)
+	perKeyDiscovery := provider == schemas.VLLM
+	out := []string{}
+	var allowed schemas.WhiteList
+	var blacklisted schemas.BlackList
+	if !perKeyDiscovery {
+		blacklisted = mc.keyconf.BlacklistedFor(provider)
+		allowed = mc.keyconf.AllowedFor(provider)
 
-	var out []string
-	if liveModels := mc.live.ModelsForProvider(provider); len(liveModels) > 0 {
-		out = liveModels
-		// Datasheet models to reconcile on top of the live list: normally just
-		// deprecated ones (dropped from list-models but still callable). For
-		// providers whose list-models is a partial subset, use the full
-		// datasheet so callable-but-unlisted models (e.g. Perplexity's Sonar
-		// chat family) aren't shadowed by the incomplete live list.
-		datasheetModelsToAppend := mc.datasheet.DeprecatedDatasheetModelsForProvider(provider)
-		if providersWithPartialListModels[provider] {
-			datasheetModelsToAppend = mc.datasheet.DatasheetModelsForProvider(provider)
-		}
-		out = mc.appendAllowedDatasheetModels(out, datasheetModelsToAppend, allowed, blacklisted)
-	} else if datasheetModels := mc.datasheet.DatasheetModelsForProvider(provider); len(datasheetModels) > 0 && allowed != nil {
-		out = make([]string, 0, len(datasheetModels))
-		for _, m := range datasheetModels {
-			if blacklisted.IsBlocked(m) {
-				continue
+		if liveModels := mc.live.ModelsForProvider(provider); len(liveModels) > 0 {
+			out = liveModels
+			// Datasheet models to reconcile on top of the live list: normally just
+			// deprecated ones (dropped from list-models but still callable). For
+			// providers whose list-models is a partial subset, use the full
+			// datasheet so callable-but-unlisted models (e.g. Perplexity's Sonar
+			// chat family) aren't shadowed by the incomplete live list.
+			datasheetModelsToAppend := mc.datasheet.DeprecatedDatasheetModelsForProvider(provider)
+			if providersWithPartialListModels[provider] {
+				datasheetModelsToAppend = mc.datasheet.DatasheetModelsForProvider(provider)
 			}
-			if allowed.IsAllowed(m) {
-				out = append(out, m)
+			out = mc.appendAllowedDatasheetModels(out, datasheetModelsToAppend, allowed, blacklisted)
+		} else if datasheetModels := mc.datasheet.DatasheetModelsForProvider(provider); len(datasheetModels) > 0 && allowed != nil {
+			out = make([]string, 0, len(datasheetModels))
+			for _, m := range datasheetModels {
+				if blacklisted.IsBlocked(m) {
+					continue
+				}
+				if allowed.IsAllowed(m) {
+					out = append(out, m)
+				}
 			}
 		}
-	} else {
-		out = []string{}
 	}
 
 	seen := make(map[string]struct{}, len(out))
-	for _, m := range out {
-		seen[m] = struct{}{}
+	for _, model := range out {
+		seen[model] = struct{}{}
 	}
-	for _, e := range mc.keyconf.EntriesFor(provider) {
-		if !e.Enabled {
+	addModel := func(model string) {
+		if _, exists := seen[model]; exists {
+			return
+		}
+		seen[model] = struct{}{}
+		out = append(out, model)
+	}
+
+	entries := mc.keyconf.EntriesFor(provider)
+	var perKeyDatasheetModels []string
+	if perKeyDiscovery && len(entries) > 0 {
+		// vLLM deployments can serve different names. Validate each discovered
+		// model against the key that discovered it before taking the union.
+		liveByKey := mc.live.ModelsByKey(provider)
+		for _, entry := range entries {
+			for _, model := range liveByKey[entry.KeyID] {
+				if entry.AllowsVLLMModel(model) {
+					addModel(model)
+				}
+			}
+		}
+		if len(out) == 0 {
+			perKeyDatasheetModels = mc.datasheet.DatasheetModelsForProvider(provider)
+		} else {
+			perKeyDatasheetModels = mc.datasheet.DeprecatedDatasheetModelsForProvider(provider)
+		}
+	}
+
+	for _, entry := range entries {
+		if !entry.Enabled || (perKeyDiscovery && entry.Blacklisted.IsBlockAll()) {
 			continue
 		}
-		for alias := range e.Aliases {
-			if schemas.IsRegexEntry(alias) || blacklisted.IsBlocked(alias) {
-				continue
+		allowsModel := func(model string) bool {
+			if perKeyDiscovery {
+				return entry.AllowsVLLMModel(model)
 			}
-			if allowed == nil || !allowed.IsAllowed(alias) {
-				continue
-			}
-			if _, ok := seen[alias]; ok {
-				continue
-			}
-			seen[alias] = struct{}{}
-			out = append(out, alias)
+			return !blacklisted.IsBlocked(model)
 		}
-		for _, m := range e.Allowed {
-			if m == "*" || schemas.IsRegexEntry(m) || blacklisted.IsBlocked(m) {
-				continue
+		for _, model := range perKeyDatasheetModels {
+			if allowsModel(model) {
+				addModel(model)
 			}
-			if _, ok := seen[m]; ok {
-				continue
-			}
-			seen[m] = struct{}{}
-			out = append(out, m)
 		}
+		for alias := range entry.Aliases {
+			if schemas.IsRegexEntry(alias) || !allowsModel(alias) {
+				continue
+			}
+			if !perKeyDiscovery && (allowed == nil || !allowed.IsAllowed(alias)) {
+				continue
+			}
+			addModel(alias)
+		}
+		for _, model := range entry.Allowed {
+			if model != "*" && !schemas.IsRegexEntry(model) && allowsModel(model) {
+				addModel(model)
+			}
+		}
+	}
+	if perKeyDiscovery {
+		slices.Sort(out)
 	}
 	return out
 }
@@ -266,11 +307,13 @@ func (mc *ModelCatalog) initCaches(live *livestore.Store) error {
 // GetProvidersForModel returns every provider that can serve the model.
 // Memoized; returns a fresh clone the caller may mutate.
 func (mc *ModelCatalog) GetProvidersForModel(model string) []schemas.ModelProvider {
-	// Cloned: the resolver sorts the result in place. An empty answer is not kept.
+	// Cloned: the resolver sorts the result in place.
 	return slices.Clone(mc.providersForModel.GetOrCompute(model, func() ([]schemas.ModelProvider, time.Duration, bool) {
 		providers := mc.computeProvidersForModel(model)
+		// A name no provider serves is kept only for catalogNegativeTTL, like any name no provider
+		// lists, so requests repeating it do not ask every provider again.
 		if len(providers) == 0 {
-			return providers, 0, false
+			return providers, catalogNegativeTTL, true
 		}
 		// An answer for a name no provider lists is kept only for catalogNegativeTTL. A provider
 		// that lists the name is in the answer, so only those are checked.
@@ -346,6 +389,12 @@ func (mc *ModelCatalog) computeProvidersForModel(model string) []schemas.ModelPr
 		if _, ok := seen[p]; ok {
 			continue
 		}
+		if p == schemas.VLLM {
+			if mc.vllmAllowsUnlistedModel(model) {
+				providers = append(providers, p)
+			}
+			continue
+		}
 		if mc.keyconf.BlacklistedFor(p).IsBlocked(model) {
 			continue
 		}
@@ -367,6 +416,26 @@ func (mc *ModelCatalog) computeProvidersForModel(model string) []schemas.ModelPr
 	}
 
 	return providers
+}
+
+// vllmAllowsUnlistedModel resolves configured names and pattern matches
+// independently of discovery. Unpinned wildcards require an empty inventory.
+// The same key must grant the fallback and satisfy its served-name rule.
+func (mc *ModelCatalog) vllmAllowsUnlistedModel(model string) bool {
+	wildcard := false
+	for _, entry := range mc.keyconf.EntriesFor(schemas.VLLM) {
+		if !entry.AllowsVLLMModel(model) {
+			continue
+		}
+		// A sibling key can publish its inventory before this key finishes discovery.
+		if entry.HasVLLMServedName() || entry.Allowed.Contains(model) || entry.Aliases.ResolveConfig(model) != nil {
+			return true
+		}
+		wildcard = wildcard || entry.Allowed.IsUnrestricted()
+	}
+	return wildcard && len(mc.datasheet.DatasheetModelsForProvider(schemas.VLLM)) == 0 &&
+		len(mc.live.UnfilteredModelsForProvider(schemas.VLLM)) == 0 &&
+		len(mc.live.ModelsForProvider(schemas.VLLM)) == 0
 }
 
 // IsModelAllowedForProvider checks whether the model is allowed for the

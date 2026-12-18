@@ -65,6 +65,8 @@ type Session struct {
 	realtimeTurnHooks *RealtimeTurnPluginState
 	realtimeTurnBusy  bool
 
+	realtimeAvatar RealtimeAvatar // realtime avatar time and the unit that bills it
+
 	realtimeTranslator   schemas.RealtimeTranslator // nil when the provider's frames map event by event
 	realtimeTranslatorMu sync.Mutex                 // orders translation and the provider writes it produces
 
@@ -92,6 +94,91 @@ type RealtimeTurnPluginState struct {
 	PreHookValues  map[any]any
 	TraceID        string
 	RawStore       bool
+}
+
+// RealtimeAvatar is the billable time of a realtime avatar on a session and the unit that bills it. Time
+// runs from Start until Stop; a provider that stops billing an idle avatar sets IdleLimit, and time past
+// that limit after the avatar went idle is not billed.
+type RealtimeAvatar struct {
+	Unit      *RealtimeTurnPluginState // admitted when the avatar starts, settled when its billing ends
+	Custom    bool                     // the configured avatar is a custom avatar
+	IdleLimit time.Duration            // billing stops this long after the avatar goes idle; zero for never
+	Since     time.Time                // when the running avatar started; zero while none runs
+	IdleSince time.Time                // when the running avatar went idle; zero while it speaks
+	Active    time.Duration            // billable time of runs that ended
+}
+
+// Running reports whether the avatar is being timed.
+func (a *RealtimeAvatar) Running() bool {
+	return !a.Since.IsZero()
+}
+
+// Start starts timing at now unless the avatar already runs. An avatar starts idle.
+func (a *RealtimeAvatar) Start(now time.Time) {
+	if !a.Running() {
+		a.Since, a.IdleSince = now, now
+	}
+}
+
+// Idle marks the running avatar idle at now, unless it already is.
+func (a *RealtimeAvatar) Idle(now time.Time) {
+	if a.Running() && a.IdleSince.IsZero() {
+		a.IdleSince = now
+	}
+}
+
+// Speaking marks the running avatar speaking at now. Speech after the idle limit ran out starts a new run.
+func (a *RealtimeAvatar) Speaking(now time.Time) {
+	if !a.Running() {
+		return
+	}
+	if a.idleExpired(now) {
+		a.Stop(now)
+		a.Since = now
+	}
+	a.IdleSince = time.Time{}
+}
+
+// Stop ends the running avatar's billable time at now, or where its idle limit ran out if earlier.
+func (a *RealtimeAvatar) Stop(now time.Time) {
+	if !a.Running() {
+		return
+	}
+	end := now
+	if a.idleExpired(now) {
+		end = a.IdleSince.Add(a.IdleLimit)
+	}
+	if d := end.Sub(a.Since); d > 0 {
+		a.Active += d
+	}
+	a.Since, a.IdleSince = time.Time{}, time.Time{}
+}
+
+// Configure sets the avatar's kind and idle limit. When the kind changes after time accrued under the
+// old one, it returns that time and its unit to settle, and a running avatar goes on under the new kind
+// as the same avatar: speaking if it was, or idle since when it went idle.
+func (a *RealtimeAvatar) Configure(custom bool, idleLimit time.Duration, now time.Time) (ended RealtimeAvatar, split bool) {
+	a.IdleLimit = idleLimit
+	if a.Custom == custom {
+		return RealtimeAvatar{}, false
+	}
+	if a.Unit == nil && a.Active == 0 && !a.Running() {
+		a.Custom = custom
+		return RealtimeAvatar{}, false
+	}
+	running, idleSince := a.Running(), a.IdleSince
+	a.Stop(now)
+	ended = RealtimeAvatar{Unit: a.Unit, Custom: a.Custom, Active: a.Active}
+	*a = RealtimeAvatar{Custom: custom, IdleLimit: idleLimit}
+	if running {
+		a.Since, a.IdleSince = now, idleSince
+	}
+	return ended, true
+}
+
+// idleExpired reports whether the avatar has been idle past its idle limit at now.
+func (a *RealtimeAvatar) idleExpired(now time.Time) bool {
+	return a.IdleLimit > 0 && !a.IdleSince.IsZero() && now.After(a.IdleSince.Add(a.IdleLimit))
 }
 
 // NewSession creates a new session for a client WebSocket connection.
@@ -265,6 +352,14 @@ func (s *Session) RealtimeVoiceType() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.realtimeVoiceType
+}
+
+// UpdateRealtimeAvatar applies update to the session's avatar under the session lock. The avatar outlives
+// Close: the relay that started it settles it when it ends, so a session closed by a shutdown still bills it.
+func (s *Session) UpdateRealtimeAvatar(update func(a *RealtimeAvatar)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	update(&s.realtimeAvatar)
 }
 
 // SetRealtimeTranslator pins the provider's translator to this session. Call it before the relays start.

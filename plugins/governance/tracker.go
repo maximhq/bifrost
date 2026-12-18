@@ -18,10 +18,14 @@ type UsageUpdate struct {
 	// RequestStartedAt is the timestamp used to attribute the request in logs.
 	RequestStartedAt time.Time `json:"-"`
 
-	Success    bool    `json:"success"`
-	TokensUsed int64   `json:"tokens_used"`
-	Cost       float64 `json:"cost"` // Cost in dollars
-	RequestID  string  `json:"request_id"`
+	Success    bool  `json:"success"`
+	TokensUsed int64 `json:"tokens_used"`
+	// CachedReadTokens is the part of TokensUsed the provider served from its prompt cache.
+	// Rate limits that leave cached reads out charge TokensUsed minus this; zero when the
+	// usage has no read detail.
+	CachedReadTokens int64   `json:"cached_read_tokens,omitempty"`
+	Cost             float64 `json:"cost"` // Cost in dollars
+	RequestID        string  `json:"request_id"`
 
 	// BillingNonce is minted internally per physical HTTP request (never read
 	// from headers). It is part of the billing-idempotency key because
@@ -127,7 +131,65 @@ func NewUsageTracker(ctx context.Context, store GovernanceStore, resolver *Budge
 
 type usageContextKey uint8
 
-const usageRequestStartKey usageContextKey = iota
+const usageSettlementKey usageContextKey = iota
+
+// usageSettlement is what a charge knows about the usage it settles beyond its
+// counts: when the request started (compared against usage resets) and how many
+// of its tokens were prompt cache reads (left out by rate limits that opt out).
+// The start time is kept as Unix nanoseconds, zero meaning none, so the value is
+// 16 bytes; startedAt converts it back where a time is needed.
+type usageSettlement struct {
+	startedAtUnixNano int64
+	cachedReadTokens  int64
+}
+
+// startedAt returns the request start time the settlement carries, or the zero
+// time when it carries none.
+func (s usageSettlement) startedAt() time.Time {
+	if s.startedAtUnixNano == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, s.startedAtUnixNano)
+}
+
+// settlementUnixNano returns startedAt as Unix nanoseconds, or 0 for the zero time,
+// which the settlement reads as no start time.
+func settlementUnixNano(startedAt time.Time) int64 {
+	if startedAt.IsZero() {
+		return 0
+	}
+	return startedAt.UnixNano()
+}
+
+// withUsageSettlement returns ctx carrying the request start time and cached read
+// count a charge settles. It returns ctx itself when there is neither, so a charge
+// without them adds no context value.
+func withUsageSettlement(ctx context.Context, startedAt time.Time, cachedReadTokens int64) context.Context {
+	startedAtUnixNano := settlementUnixNano(startedAt)
+	if startedAtUnixNano == 0 && cachedReadTokens <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, usageSettlementKey, usageSettlement{startedAtUnixNano: startedAtUnixNano, cachedReadTokens: cachedReadTokens})
+}
+
+// withCachedReadTokens returns ctx with its settlement's cached read count set to
+// cachedReadTokens, keeping the start time ctx carries. Each charge derives its
+// context from the same parent, so one charge's count never reaches another.
+func withCachedReadTokens(ctx context.Context, cachedReadTokens int64) context.Context {
+	cur, ok := ctx.Value(usageSettlementKey).(usageSettlement)
+	if (!ok && cachedReadTokens <= 0) || (ok && cur.cachedReadTokens == cachedReadTokens) {
+		return ctx
+	}
+	cur.cachedReadTokens = cachedReadTokens
+	return context.WithValue(ctx, usageSettlementKey, cur)
+}
+
+// usageSettlementOf returns the settlement ctx carries, or the zero value (no start
+// time, no cached reads) when it carries none.
+func usageSettlementOf(ctx context.Context) usageSettlement {
+	s, _ := ctx.Value(usageSettlementKey).(usageSettlement)
+	return s
+}
 
 // UpdateUsage applies request usage to its resolved budgets and rate limits.
 func (t *UsageTracker) UpdateUsage(ctx context.Context, update *UsageUpdate) {
@@ -169,9 +231,7 @@ func (t *UsageTracker) UpdateUsage(ctx context.Context, update *UsageUpdate) {
 	//
 	// The list already names the deployment's provider limits, the model configs that apply in every
 	// scope, and whatever funds the holder. Nothing here asks which of those a limit is.
-	if !update.RequestStartedAt.IsZero() {
-		ctx = context.WithValue(ctx, usageRequestStartKey, update.RequestStartedAt)
-	}
+	ctx = withUsageSettlement(ctx, update.RequestStartedAt, update.CachedReadTokens)
 	if len(update.RateLimits) > 0 && (shouldUpdateTokens || shouldUpdateRequests) {
 		if err := t.store.ChargeRateLimits(ctx, update.RateLimits, update.TokensUsed, shouldUpdateTokens, shouldUpdateRequests); err != nil {
 			t.logger.Error("failed to count request %s against its rate limits: %v", update.RequestID, err)
@@ -232,7 +292,7 @@ func (t *UsageTracker) resetExpiredCounters(ctx context.Context) {
 	start := time.Now()
 
 	// ==== PART 1: Reset Rate Limits ====
-	resetRateLimits := t.store.ResetExpiredRateLimitsInMemory(ctx)
+	resetRateLimits := t.store.ResetExpiredRateLimitsInMemory(ctx, true)
 	if err := t.store.ResetExpiredRateLimits(ctx, resetRateLimits); err != nil {
 		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
 			return
@@ -244,7 +304,7 @@ func (t *UsageTracker) resetExpiredCounters(ctx context.Context) {
 	}
 
 	// ==== PART 2: Reset Budgets ====
-	resetBudgets := t.store.ResetExpiredBudgetsInMemory(ctx)
+	resetBudgets := t.store.ResetExpiredBudgetsInMemory(ctx, true)
 	if err := t.store.ResetExpiredBudgets(ctx, resetBudgets); err != nil {
 		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
 			return
@@ -376,7 +436,7 @@ func (t *UsageTracker) PerformStartupResets(ctx context.Context) error {
 	// Reuse the shared in-memory reset path so startup, ticker, and request-time
 	// resets all apply the same LastDB baseline and reset-hook side effects.
 	rateLimitResetStart := time.Now()
-	resetRateLimits := t.store.ResetExpiredRateLimitsInMemory(ctx)
+	resetRateLimits := t.store.ResetExpiredRateLimitsInMemory(ctx, true)
 	t.logger.Info("[startup-timing] PerformStartupResets in-memory reset of %d rate limits took %v", len(resetRateLimits), time.Since(rateLimitResetStart))
 	if err := t.store.ResetExpiredRateLimits(ctx, resetRateLimits); err != nil {
 		errs = append(errs, fmt.Sprintf("failed to reset expired rate limits: %s", err.Error()))
@@ -384,7 +444,7 @@ func (t *UsageTracker) PerformStartupResets(ctx context.Context) error {
 
 	// DB reset is also handled by this function
 	budgetResetStart := time.Now()
-	resetBudgets := t.store.ResetExpiredBudgetsInMemory(ctx)
+	resetBudgets := t.store.ResetExpiredBudgetsInMemory(ctx, true)
 	t.logger.Info("[startup-timing] PerformStartupResets in-memory reset of %d budgets took %v", len(resetBudgets), time.Since(budgetResetStart))
 	if err := t.store.ResetExpiredBudgets(ctx, resetBudgets); err != nil {
 		errs = append(errs, fmt.Sprintf("failed to reset expired budgets: %s", err.Error()))

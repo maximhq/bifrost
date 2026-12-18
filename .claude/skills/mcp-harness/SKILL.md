@@ -26,7 +26,7 @@ A change that reaches both a provider's conversion and MCP behaviour needs both 
 Every MCP change sits on some of these axes. Section 3 says which ones a kind of change must cover; cover every value the change can reach, not only the one named in the issue.
 
 - **Connection type:** `http`, `sse`, `stdio` (a STDIO client spawns `{{chaos_bin}}`, which bridges to the fleet), `openapi`; the in-process clients only through the Bifrost MCP and Warp.
-- **Upstream auth type:** `none`, `headers`, `oauth`, `per_user_oauth`, `per_user_headers`, `token_exchange`. Helpers: `mockAuth`, `asServer`, `createOAuth`, `consentAs`, `followCallback`, `completeOAuth`, `puConfig`, `puConnect`, `flowStart`, `puFinish`.
+- **Upstream auth type:** `none`, `headers`, `oauth`, `per_user_oauth`, `per_user_headers`, `token_exchange`, `client_credentials`, `aws_sigv4`. Helpers: `mockAuth`, `asServer`, `createOAuth`, `consentAs`, `followCallback`, `completeOAuth`, `puConfig`, `puConnect`, `flowStart`, `puFinish`.
 - **Inbound auth mode on `/mcp`:** `headers`, `both`, `oauth` (`mcp_server_auth_mode`; `withMode`, `MODE_NAMES`, `modePrefix`), with `enforce_auth_on_inference` on and off (`setEnforce`).
 - **Caller credential:** none, a virtual key (`x-bf-vk`; `vkCreate`, `vkExec`), a token from Bifrost's OAuth server, a temp token (`TT`); a key with and without MCP grants; two credentials at once.
 - **Surface:** `/mcp` (`initialize`, `tools/list`, `tools/call`, prompts, resources, notifications), `/mcp/<slug>`, `/v1/mcp/tool/execute`, `/v1/chat/completions` and `/v1/responses` with MCP tools (manual and auto-execute, streaming and not), code mode, the Bifrost MCP on `/v1/mcp`.
@@ -52,7 +52,7 @@ Each block lists what the cases must prove and the sections they go in. For ever
 **A new or changed connection type or transport** (CONN, FAIL, NET, SYNC):
 - Every auth type that applies; create, update, delete, reconnect.
 - Protocol version negotiation, streamed responses, notifications, long calls and `tool_execution_timeout`.
-- The upstream down at create (the client stays unstable with its `last_failure`), dropped mid-call, recovering on its own.
+- The upstream down at create or enable: an HTTP or SSE client answers 422 with the server's refusal, writes no row and leaves its name free (sticky and per call); a stdio client whose command is not on Bifrost's PATH answers 400 and writes no row; one whose command is found but whose process does not start (an unset variable it lists, a server that exits) is saved and stays unstable with its `last_failure` (its 500 `saved_not_applied` is pinned in Go tests, not here). Then down after the create (the client turns unstable with its `last_failure`), dropped mid-call, recovering on its own.
 - Tool sync on the interval, on `tools/list_changed` and on refresh-tools.
 - Through a proxy, with `no_proxy`, and with idle cuts.
 

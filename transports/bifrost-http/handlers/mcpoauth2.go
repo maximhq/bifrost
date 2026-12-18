@@ -4,6 +4,10 @@ package handlers
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
@@ -11,7 +15,6 @@ import (
 	"time"
 
 	"github.com/fasthttp/router"
-	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -22,23 +25,35 @@ import (
 
 // OAuth2Handler manages HTTP requests for OAuth2 operations
 type OAuthHandler struct {
-	client        *bifrost.Bifrost
 	store         *lib.Config
 	oauthProvider *oauth2.OAuth2Provider
-	mcpManager    MCPManager // discovers with a caller's new token; nil skips that
+	manager       MCPManager // discovers with a caller's new token
 }
 
-// NewOAuthHandler creates a new OAuth handler instance
-func NewOAuthHandler(oauthProvider *oauth2.OAuth2Provider, client *bifrost.Bifrost, store *lib.Config, mcpManager MCPManager) *OAuthHandler {
+// NewOAuthHandler creates a new OAuth handler instance. oauthProvider, store (with its per-user
+// discovery store) and manager are required.
+func NewOAuthHandler(oauthProvider *oauth2.OAuth2Provider, store *lib.Config, manager MCPManager) (*OAuthHandler, error) {
+	if oauthProvider == nil {
+		return nil, MissingDependency("oauth", "oauthProvider")
+	}
+	if store == nil {
+		return nil, MissingDependency("oauth", "store")
+	}
+	if store.MCPPerUserDiscoveryStore == nil {
+		return nil, MissingDependency("oauth", "store.MCPPerUserDiscoveryStore")
+	}
+	if manager == nil {
+		return nil, MissingDependency("oauth", "manager")
+	}
 	// A metadata-document client_id follows the base these paths are served under.
 	oauthProvider.SetClientMetadataDocumentPaths(oauthCallbackPath, oauthClientMetadataPath)
 	oauthProvider.SetHostedClientMetadataDocumentURL(store.GetMCPClientMetadataURL)
+	oauthProvider.SetClientIdentity(store.GetMCPOAuthClientIdentity)
 	return &OAuthHandler{
-		client:        client,
 		store:         store,
 		oauthProvider: oauthProvider,
-		mcpManager:    mcpManager,
-	}
+		manager:       manager,
+	}, nil
 }
 
 // RegisterRoutes registers all OAuth-related routes
@@ -60,17 +75,25 @@ const (
 func (h *OAuthHandler) handleClientMetadataDocument(ctx *fasthttp.RequestCtx) {
 	base := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
 	redirectURI := base + oauthCallbackPath
+	identity := h.oauthProvider.ClientIdentity()
+	if identity.URI == "" {
+		identity.URI = base
+	}
 	ctx.Response.Header.Set("Cache-Control", "public, max-age=3600")
-	SendJSON(ctx, map[string]any{
+	doc := map[string]any{
 		"client_id":                  h.oauthProvider.ClientMetadataDocumentURL(redirectURI),
-		"client_name":                oauth2.ClientName,
-		"client_uri":                 base,
+		"client_name":                identity.Name,
+		"client_uri":                 identity.URI,
 		"redirect_uris":              []string{redirectURI},
 		"grant_types":                []string{"authorization_code", "refresh_token"},
 		"response_types":             []string{"code"},
 		"token_endpoint_auth_method": "none",
 		"application_type":           oauth2.ApplicationTypeFor(redirectURI),
-	})
+	}
+	if identity.LogoURI != "" {
+		doc["logo_uri"] = identity.LogoURI
+	}
+	SendJSON(ctx, doc)
 }
 
 // handleOAuthCallback handles the upstream OAuth provider callback. Performs
@@ -114,6 +137,15 @@ func (h *OAuthHandler) handleOAuthCallback(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	// A per-user flow is finished in the browser that started it; see bindOAuthFlowToBrowser.
+	if h.refuseCallbackFromAnotherBrowser(ctx, state) {
+		return
+	}
+
+	// Read where a per-user flow started before completing it: completion
+	// deletes the flow row on every failure after it claims it.
+	origin, mcpClientID := h.flowOrigin(ctx, state)
+
 	// Per-user runtime flow (state lives in oauth_user_sessions).
 	completion, perUserErr := h.oauthProvider.CompleteUserOAuthFlow(ctx, state, code)
 	if perUserErr != nil && !errors.Is(perUserErr, schemas.ErrOAuth2NotPerUserSession) {
@@ -121,12 +153,14 @@ func (h *OAuthHandler) handleOAuthCallback(ctx *fasthttp.RequestCtx) {
 		// be replayed by anyone with log access while the flow is alive.
 		logger.Error("[oauth] per-user callback completion failed: err=%v", perUserErr)
 		const userMsg = "OAuth authentication failed. Please try again."
-		ctx.Redirect(perUserCallbackRedirect(ctx, h.store.ConfigStore, userMsg, false), fasthttp.StatusFound)
+		ctx.Redirect(perUserCallbackRedirect(ctx, h.store.ConfigStore, userMsg, false, origin, mcpClientID), fasthttp.StatusFound)
 		return
 	}
 	if perUserErr == nil {
+		// One use: the flow is finished.
+		expireOAuthFlowCookie(ctx, state)
 		pendingClient := h.discoverAfterOAuthSignIn(ctx, completion)
-		redirect := perUserCallbackRedirect(ctx, h.store.ConfigStore, "", true)
+		redirect := perUserCallbackRedirect(ctx, h.store.ConfigStore, "", true, origin, mcpClientID)
 		if pendingClient != "" {
 			redirect = withToolsPending(redirect, pendingClient)
 		}
@@ -141,6 +175,134 @@ func (h *OAuthHandler) handleOAuthCallback(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	ctx.Redirect(lib.WithBasePath("/workspace/mcp-registry/oauth-callback?status=success"), fasthttp.StatusFound)
+}
+
+// oauthFlowCookiePrefix names the cookie that ties a per-user sign-in to the browser that
+// started it. The rest of the name derives from the flow's state, so several sign-ins can be
+// open in one browser at once.
+const oauthFlowCookiePrefix = "bf_oauth_flow_"
+
+// oauthFlowCookieName returns the cookie name for a flow state: the prefix and the first 12 hex
+// characters of the state's SHA-256. The name only finds the cookie. It proves nothing, because
+// the state is in the authorize URL and in the callback URL.
+func oauthFlowCookieName(state string) string {
+	sum := sha256.Sum256([]byte(state))
+	return oauthFlowCookiePrefix + hex.EncodeToString(sum[:])[:12]
+}
+
+// oauthFlowBindingHash is what the flow row stores for a browser secret.
+func oauthFlowBindingHash(secret []byte) string {
+	sum := sha256.Sum256(secret)
+	return hex.EncodeToString(sum[:])
+}
+
+// bindOAuthFlowToBrowser ties the sign-in that upstreamURL starts to the browser receiving this
+// response. The authentication page asks for the upstream authorize URL and then sends the
+// browser there; the identity provider sends that browser back to the callback. A random value
+// is set as a cookie here and its hash is stored on the flow; the callback asks for the value
+// back, so the sign-in can only be finished where it was started. Without it, the upstream URL
+// alone is enough: whoever opens it signs in, and the resulting credential is stored for the
+// flow's virtual key, user or session, not for them. The value is random rather than worked out
+// from the state because the state is in both URLs.
+//
+// The cookie is HttpOnly and SameSite=Lax (the callback is a top-level navigation back from the
+// identity provider, which Lax allows) and expires with the flow. Starting the flow again
+// replaces the stored hash, so the browser that started it last is the one that finishes it.
+// An error means nothing was bound and the authorize URL must not be handed out.
+func bindOAuthFlowToBrowser(ctx *fasthttp.RequestCtx, store configstore.ConfigStore, flowID, upstreamURL string) error {
+	parsed, err := url.Parse(upstreamURL)
+	if err != nil {
+		return fmt.Errorf("upstream authorize URL does not parse: %w", err)
+	}
+	state := parsed.Query().Get("state")
+	if state == "" {
+		return errors.New("upstream authorize URL carries no state")
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return fmt.Errorf("failed to generate the browser value: %w", err)
+	}
+	secret := hex.EncodeToString(raw)
+	recorded, err := store.RecordOAuthFlowBrowserBinding(ctx, flowID, state, oauthFlowBindingHash([]byte(secret)))
+	if err != nil {
+		return err
+	}
+	if !recorded {
+		return schemas.ErrOAuth2FlowNotPending
+	}
+	// The cookie lives as long as the row it was bound to. An earlier read of the flow may predate
+	// a renewal that gave the row this state and a later expiry.
+	bound, err := store.GetOauthUserSessionByState(ctx, state)
+	if err != nil {
+		return err
+	}
+	if bound == nil {
+		return schemas.ErrOAuth2FlowNotPending
+	}
+	cookie := fasthttp.AcquireCookie()
+	defer fasthttp.ReleaseCookie(cookie)
+	cookie.SetKey(oauthFlowCookieName(state))
+	cookie.SetValue(secret)
+	cookie.SetExpire(bound.ExpiresAt)
+	cookie.SetPath("/")
+	cookie.SetHTTPOnly(true)
+	cookie.SetSameSite(fasthttp.CookieSameSiteLaxMode)
+	if lib.RequestIsHTTPS(ctx) {
+		cookie.SetSecure(true)
+	}
+	ctx.Response.Header.SetCookie(cookie)
+	return nil
+}
+
+// expireOAuthFlowCookie deletes the browser's cookie for the flow with state.
+func expireOAuthFlowCookie(ctx *fasthttp.RequestCtx, state string) {
+	expired := fasthttp.AcquireCookie()
+	defer fasthttp.ReleaseCookie(expired)
+	expired.SetKey(oauthFlowCookieName(state))
+	expired.SetPath("/")
+	expired.SetExpire(fasthttp.CookieExpireDelete)
+	ctx.Response.Header.SetCookie(expired)
+}
+
+// oauthFlowOtherBrowserMessage is shown when a per-user callback arrives without the flow's cookie.
+const oauthFlowOtherBrowserMessage = "This sign-in was started in a different browser. Open the authentication link again and finish in the same browser."
+
+// refuseCallbackFromAnotherBrowser turns away a per-user callback that did not come back to the
+// browser that started the flow, leaving the flow pending so the user can start again. Admin
+// flows are exempt: they are driven through the API as well as the dashboard, so their authorize
+// URL is legitimately opened in a browser that never called Bifrost. A state that names no
+// per-user flow is left to the rest of the callback. Returns true if the request was answered.
+// A flow that cannot be read is answered too: the check fails closed.
+func (h *OAuthHandler) refuseCallbackFromAnotherBrowser(ctx *fasthttp.RequestCtx, state string) bool {
+	if h.store == nil || h.store.ConfigStore == nil {
+		return false
+	}
+	flow, err := h.store.ConfigStore.GetOauthUserSessionByState(ctx, state)
+	if err != nil {
+		// Whose browser this is cannot be told, so the code is not redeemed. The flow is left
+		// pending: the same browser can come back once the store answers again.
+		logger.Error("[oauth] per-user callback stopped, the flow could not be read: err=%v", err)
+		ctx.Redirect(perUserCallbackRedirect(ctx, h.store.ConfigStore, "Authentication could not be completed. Please try again.", false, "", ""), fasthttp.StatusFound)
+		return true
+	}
+	if flow == nil || flow.FlowMode == string(schemas.MCPAuthModeAdmin) {
+		return false
+	}
+	name := oauthFlowCookieName(state)
+	got := ctx.Request.Header.Cookie(name)
+	// A flow no browser started has no hash, and no value matches it.
+	if flow.BrowserBindingHash != "" && len(got) > 0 &&
+		subtle.ConstantTimeCompare([]byte(oauthFlowBindingHash(got)), []byte(flow.BrowserBindingHash)) == 1 {
+		// The cookie is kept until the sign-in succeeds: a completion that fails before it claims
+		// the flow leaves it pending, and this browser must still be accepted when it comes back.
+		// The claim holds the hash this cookie matched, so a start from another browser since
+		// this check, which rewrites the hash and keeps the state, leaves the flow pending.
+		ctx.SetUserValue(schemas.BifrostContextKeyMCPOAuthFlowBrowserBinding, flow.BrowserBindingHash)
+		return false
+	}
+	logger.Warn("[oauth] per-user callback arrived without its flow cookie: flow=%s", flow.ID)
+	ctx.Redirect(perUserCallbackRedirect(ctx, h.store.ConfigStore, oauthFlowOtherBrowserMessage, false, flow.Origin, flow.MCPClientID), fasthttp.StatusFound)
+	return true
 }
 
 // discoverAfterOAuthSignIn stores the discovery a caller's new OAuth token makes,
@@ -158,19 +320,21 @@ func (h *OAuthHandler) handleOAuthCallback(ctx *fasthttp.RequestCtx) {
 // earlier discovery is dropped, and connecting once the client is verified
 // discovers with the new token.
 func (h *OAuthHandler) discoverAfterOAuthSignIn(parent context.Context, completion *schemas.UserOAuthCompletion) string {
-	store := perUserDiscoveryStore(h.store)
-	if completion == nil || store == nil || h.mcpManager == nil || h.store.ConfigStore == nil {
+	store := h.store.MCPPerUserDiscoveryStore
+	if completion == nil || h.store.ConfigStore == nil {
 		return ""
 	}
 	ctx, cancel := context.WithTimeout(parent, signInDiscoveryTimeout)
 	defer cancel()
-	config, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, completion.MCPClientID)
-	if err != nil || config == nil {
+	row, err := h.store.ConfigStore.GetMCPClientByID(ctx, completion.MCPClientID)
+	if err != nil || row == nil {
 		if err != nil {
 			logger.Warn("[oauth] failed to load MCP client %s to discover after a per-user sign-in: %v", completion.MCPClientID, err)
 		}
 		return ""
 	}
+	stored := configstore.MCPClientConfigFromTable(row)
+	config := &stored
 	mode, identity := completion.AuthMode, completion.Identity
 	if !keepsSignInDiscovery(config, mode, identity) {
 		return ""
@@ -188,7 +352,7 @@ func (h *OAuthHandler) discoverAfterOAuthSignIn(parent context.Context, completi
 		dropSignInDiscovery(parent, store, config, mode, identity)
 		return config.Name
 	}
-	discovery, err := h.mcpManager.VerifyPerUserOAuthConnection(ctx, config, accessToken)
+	discovery, err := h.manager.VerifyPerUserOAuthConnection(ctx, config, accessToken)
 	if err != nil {
 		logger.Warn("[oauth] failed to discover the tools of MCP client %s after a per-user sign-in: %v", config.Name, err)
 		dropSignInDiscovery(parent, store, config, mode, identity)
@@ -220,6 +384,7 @@ func (h *OAuthHandler) handleCallbackError(ctx *fasthttp.RequestCtx, state, erro
 // per-user sessions page. An admin flow is marked failed; a per-user one stays pending for a retry.
 func (h *OAuthHandler) redirectCallbackFailure(ctx *fasthttp.RequestCtx, state, userMsg string) {
 	isAdminTestFlow := false
+	var origin, mcpClientID string
 	if state != "" {
 		flow, err := h.store.ConfigStore.GetOauthUserSessionByState(ctx, state)
 		switch {
@@ -232,6 +397,7 @@ func (h *OAuthHandler) redirectCallbackFailure(ctx *fasthttp.RequestCtx, state, 
 			logger.Error("[oauth] failed to look up oauth flow by state for callback error: err=%v", err)
 		case flow != nil:
 			isAdminTestFlow = flow.FlowMode == "admin"
+			origin, mcpClientID = flow.Origin, flow.MCPClientID
 			if isAdminTestFlow {
 				flow.Status = "failed"
 				if updateErr := h.store.ConfigStore.UpdateOauthUserSession(ctx, flow); updateErr != nil {
@@ -244,18 +410,49 @@ func (h *OAuthHandler) redirectCallbackFailure(ctx *fasthttp.RequestCtx, state, 
 		ctx.Redirect(lib.WithBasePath("/workspace/mcp-registry/oauth-callback?status=failed&error="+url.QueryEscape(userMsg)), fasthttp.StatusFound)
 		return
 	}
-	ctx.Redirect(perUserCallbackRedirect(ctx, h.store.ConfigStore, userMsg, false), fasthttp.StatusFound)
+	ctx.Redirect(perUserCallbackRedirect(ctx, h.store.ConfigStore, userMsg, false, origin, mcpClientID), fasthttp.StatusFound)
+}
+
+// flowOrigin returns the dashboard page the flow under state started from and
+// its MCP client. A failed lookup is logged and returns no origin, which keeps
+// the default page.
+func (h *OAuthHandler) flowOrigin(ctx context.Context, state string) (origin, mcpClientID string) {
+	if state == "" || h.store.ConfigStore == nil {
+		return "", ""
+	}
+	flow, err := h.store.ConfigStore.GetOauthUserSessionByState(ctx, state)
+	if err != nil {
+		logger.Warn("[oauth] failed to look up where the oauth flow started: err=%v", err)
+		return "", ""
+	}
+	if flow == nil {
+		return "", ""
+	}
+	return flow.Origin, flow.MCPClientID
 }
 
 // perUserCallbackRedirect picks the post-callback destination for a per-user
-// flow based on whether the visitor has a valid dashboard session. Admins land
-// back on the sessions list (full chrome) with either ?completed=1 (success)
-// or ?error=... (failure). Anonymous temp-token visitors land on the public
-// MinimalShell pages (/auth-success or /auth-failed) which don't require a
-// cookie. This mirrors the model used by the temp-token-aware UI: keep admins
-// in the dashboard, route end users to chrome-less landings. Paths carry
-// server.base_path so the browser lands back under the proxy prefix.
-func perUserCallbackRedirect(ctx *fasthttp.RequestCtx, store configstore.ConfigStore, userMsg string, success bool) string {
+// flow. A sign-in started from a known dashboard page (origin) returns there,
+// naming the MCP client and whether it succeeded; only the pages listed here
+// are ever redirected to. The origin alone decides it, whatever session cookie
+// the callback carries: only connect records an origin, and connect needs a
+// signed-in user, so the flow was started from that page; the page asks for a
+// sign-in again if the session has ended meanwhile. Otherwise the visitor's
+// dashboard session decides: admins land back on the sessions list (full
+// chrome) with either ?completed=1 (success) or ?error=... (failure), and
+// anonymous temp-token visitors land on the public MinimalShell pages
+// (/auth-success or /auth-failed) which don't require a cookie. This mirrors
+// the model used by the temp-token-aware UI: keep admins in the dashboard,
+// route end users to chrome-less landings. Paths carry server.base_path so the
+// browser lands back under the proxy prefix.
+func perUserCallbackRedirect(ctx *fasthttp.RequestCtx, store configstore.ConfigStore, userMsg string, success bool, origin, mcpClientID string) string {
+	switch origin {
+	case configstoreTables.MCPOauthFlowOriginHome:
+		if success {
+			return lib.WithBasePath("/workspace/home?tab=access&sign_in=connected&mcp_client_id=" + url.QueryEscape(mcpClientID))
+		}
+		return lib.WithBasePath("/workspace/home?tab=access&sign_in=failed&mcp_client_id=" + url.QueryEscape(mcpClientID) + "&error=" + url.QueryEscape(userMsg))
+	}
 	cookieToken := string(ctx.Request.Header.Cookie("token"))
 	authenticated := cookieToken != "" && validateSession(ctx, store, cookieToken)
 	if success {
@@ -405,7 +602,7 @@ func (h *OAuthHandler) revokeOAuthConfig(ctx *fasthttp.RequestCtx) {
 	configID := ctx.UserValue("id").(string)
 
 	var before map[string]any
-	if h.store != nil && h.store.ConfigStore != nil {
+	if h.store.ConfigStore != nil {
 		cfg, err := h.store.ConfigStore.GetOauthConfigByID(ctx, configID)
 		if err != nil {
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to load OAuth config: %v", err))

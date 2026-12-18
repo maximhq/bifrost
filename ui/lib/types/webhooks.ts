@@ -87,10 +87,12 @@ export interface GetWebhookEndpointsResponse {
 }
 
 // Returned by create and rotate-secret; the signing secret appears exactly
-// once in these responses and can never be read back afterwards.
+// once in these responses and can never be read back afterwards. loaded is
+// false when the change is saved but not applied yet.
 export interface WebhookSecretResponse {
 	endpoint: WebhookEndpoint;
 	secret: string;
+	loaded: boolean;
 }
 
 export interface TestWebhookEndpointResponse {

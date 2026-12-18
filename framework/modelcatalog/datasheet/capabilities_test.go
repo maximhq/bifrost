@@ -1,7 +1,9 @@
 package datasheet
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -108,15 +110,13 @@ func TestGetCapabilityEntry_PrefersChatThenResponsesThenCompletion(t *testing.T)
 
 func TestGetCapabilityEntry_FallsBackToAnyModeDeterministically(t *testing.T) {
 	s := testStore(t, nil)
-	fillTable(s.pricingData, map[string]configstoreTables.TableModelPricing{
-		makeKeyNormalized("imagen", "vertex", "image_generation"): {
-			Model:           "imagen",
-			Provider:        "vertex",
-			Mode:            "image_generation",
-			ContextLength:   capabilityIntPtr(4096),
-			MaxOutputTokens: capabilityIntPtr(1),
-		},
-	})
+	s.SetPricingRowsForTest([]configstoreTables.TableModelPricing{{
+		Model:           "imagen",
+		Provider:        "vertex",
+		Mode:            "image_generation",
+		ContextLength:   capabilityIntPtr(4096),
+		MaxOutputTokens: capabilityIntPtr(1),
+	}})
 
 	entry := s.GetCapabilityEntry("imagen", schemas.Vertex)
 	if entry == nil {
@@ -174,8 +174,8 @@ func TestGetCapabilityEntry_ResolvesAliasFamilyViaBaseModel(t *testing.T) {
 	contextLengthChat := 128000
 
 	s := testStore(t, nil)
-	fillTable(s.pricingData, map[string]configstoreTables.TableModelPricing{
-		makeKeyNormalized("gpt-4o-2024-08-06", "openai", "responses"): {
+	s.SetPricingRowsForTest([]configstoreTables.TableModelPricing{
+		{
 			Model:           "gpt-4o-2024-08-06",
 			BaseModel:       "gpt-4o",
 			Provider:        "openai",
@@ -183,7 +183,7 @@ func TestGetCapabilityEntry_ResolvesAliasFamilyViaBaseModel(t *testing.T) {
 			ContextLength:   capabilityIntPtr(64000),
 			MaxOutputTokens: capabilityIntPtr(8000),
 		},
-		makeKeyNormalized("gpt-4o-2024-08-06", "openai", "chat"): {
+		{
 			Model:           "gpt-4o-2024-08-06",
 			BaseModel:       "gpt-4o",
 			Provider:        "openai",
@@ -191,9 +191,6 @@ func TestGetCapabilityEntry_ResolvesAliasFamilyViaBaseModel(t *testing.T) {
 			ContextLength:   &contextLengthChat,
 			MaxOutputTokens: capabilityIntPtr(16000),
 		},
-	})
-	fillTable(s.baseModelIndex, map[string]string{
-		"gpt-4o-2024-08-06": "gpt-4o",
 	})
 
 	entry := s.GetCapabilityEntry("gpt-4o", schemas.OpenAI)
@@ -210,19 +207,14 @@ func TestGetCapabilityEntry_ResolvesAliasFamilyViaBaseModel(t *testing.T) {
 
 func TestGetCapabilityEntry_ResolvesProviderPrefixedAlias(t *testing.T) {
 	s := testStore(t, nil)
-	fillTable(s.pricingData, map[string]configstoreTables.TableModelPricing{
-		makeKeyNormalized("gpt-4o-2024-08-06", "openai", "chat"): {
-			Model:           "gpt-4o-2024-08-06",
-			BaseModel:       "gpt-4o",
-			Provider:        "openai",
-			Mode:            "chat",
-			ContextLength:   capabilityIntPtr(128000),
-			MaxOutputTokens: capabilityIntPtr(16000),
-		},
-	})
-	fillTable(s.baseModelIndex, map[string]string{
-		"gpt-4o-2024-08-06": "gpt-4o",
-	})
+	s.SetPricingRowsForTest([]configstoreTables.TableModelPricing{{
+		Model:           "gpt-4o-2024-08-06",
+		BaseModel:       "gpt-4o",
+		Provider:        "openai",
+		Mode:            "chat",
+		ContextLength:   capabilityIntPtr(128000),
+		MaxOutputTokens: capabilityIntPtr(16000),
+	}})
 
 	entry := s.GetCapabilityEntry("openai/gpt-4o", schemas.OpenAI)
 	if entry == nil {
@@ -310,6 +302,150 @@ func TestCapabilityFieldsRoundTripThroughPricingConversions(t *testing.T) {
 		t.Fatalf("expected is_deprecated to round-trip")
 	}
 }
+
+// capabilityRows returns n chat rows for distinct openai models, followed by extra. It stands in
+// for a synced datasheet, whose thousands of rows a fallback lookup must not walk.
+func capabilityRows(n int, extra ...configstoreTables.TableModelPricing) []configstoreTables.TableModelPricing {
+	rows := make([]configstoreTables.TableModelPricing, 0, n+len(extra))
+	for i := range n {
+		rows = append(rows, configstoreTables.TableModelPricing{
+			Model:             fmt.Sprintf("filler-model-%d", i),
+			Provider:          "openai",
+			Mode:              "chat",
+			InputCostPerToken: capabilityFloatPtr(1e-06),
+			MaxOutputTokens:   capabilityIntPtr(4096),
+		})
+	}
+	return append(rows, extra...)
+}
+
+// A lookup that falls past the preferred modes (a model with only non-chat rows, a family match,
+// or no match at all) reads an index rather than walking the pricing table, so its allocations do
+// not grow with the catalog.
+func TestGetCapabilityEntry_FallbackLookupsDoNotWalkThePricingTable(t *testing.T) {
+	s := testStore(t, nil)
+	s.SetPricingRowsForTest(capabilityRows(2000,
+		configstoreTables.TableModelPricing{Model: "embed-only", Provider: "openai", Mode: "embedding", MaxInputTokens: capabilityIntPtr(8192)},
+		configstoreTables.TableModelPricing{Model: "fam-20250101", BaseModel: "fam", Provider: "openai", Mode: "chat", MaxOutputTokens: capabilityIntPtr(1024)},
+	))
+
+	for _, tc := range []struct {
+		name  string
+		model string
+		found bool
+	}{
+		{"non-chat model", "embed-only", true},
+		{"family match", "fam", true},
+		{"unknown model", "no-such-model", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := s.GetCapabilityEntry(tc.model, schemas.OpenAI); (got != nil) != tc.found {
+				t.Fatalf("GetCapabilityEntry(%q) = %+v, want found=%t", tc.model, got, tc.found)
+			}
+			allocs := testing.AllocsPerRun(20, func() { s.GetCapabilityEntry(tc.model, schemas.OpenAI) })
+			if allocs > 16 {
+				t.Fatalf("GetCapabilityEntry(%q) allocates %.0f times per call over 2,000 rows, want at most 16", tc.model, allocs)
+			}
+		})
+	}
+}
+
+// The fallback lookups pick the same row as before for every shape they resolve: the
+// alphabetically first mode of a model with no chat, responses or text-completion row, and across
+// a family chat before responses before any other mode, then the alphabetically first key, on the
+// requested provider only. A re-sync that drops rows is followed at once.
+func TestGetCapabilityEntry_FallbacksFollowEveryRebuild(t *testing.T) {
+	rows := []configstoreTables.TableModelPricing{
+		{Model: "embed-a", Provider: "openai", Mode: "image_generation", MaxOutputTokens: capabilityIntPtr(2)},
+		{Model: "embed-a", Provider: "openai", Mode: "embedding", MaxOutputTokens: capabilityIntPtr(1)},
+		{Model: "fam-x-20250101", BaseModel: "fam-x", Provider: "anthropic", Mode: "embedding", MaxOutputTokens: capabilityIntPtr(10)},
+		{Model: "fam-x-20250301", BaseModel: "fam-x", Provider: "anthropic", Mode: "responses", MaxOutputTokens: capabilityIntPtr(30)},
+		{Model: "fam-x-20250401", BaseModel: "fam-x", Provider: "anthropic", Mode: "chat", MaxOutputTokens: capabilityIntPtr(40)},
+		{Model: "fam-x-20250501", BaseModel: "fam-x", Provider: "openai", Mode: "chat", MaxOutputTokens: capabilityIntPtr(50)},
+	}
+	s := testStore(t, nil)
+	s.SetPricingRowsForTest(capabilityRows(100, rows...))
+
+	check := func(t *testing.T, model string, provider schemas.ModelProvider, wantMode string, wantMaxOutput int) {
+		t.Helper()
+		entry := s.GetCapabilityEntry(model, provider)
+		if wantMode == "" {
+			if entry != nil {
+				t.Fatalf("GetCapabilityEntry(%q, %s) = %+v, want nil", model, provider, entry)
+			}
+			return
+		}
+		if entry == nil || entry.Mode != wantMode || entry.MaxOutputTokens == nil || *entry.MaxOutputTokens != wantMaxOutput {
+			t.Fatalf("GetCapabilityEntry(%q, %s) = %+v, want mode %q with max_output_tokens %d", model, provider, entry, wantMode, wantMaxOutput)
+		}
+	}
+
+	check(t, "embed-a", schemas.OpenAI, "embedding", 1)
+	check(t, "EMBED-A", schemas.OpenAI, "embedding", 1)
+	check(t, "fam-x", schemas.Anthropic, "chat", 40)
+	check(t, "fam-x", schemas.OpenAI, "chat", 50)
+	check(t, "fam-x", schemas.Gemini, "", 0)
+	check(t, "no-such-model", schemas.OpenAI, "", 0)
+
+	// Drop embed-a's embedding row and the family's chat rows.
+	s.SetPricingRowsForTest(capabilityRows(100, rows[0], rows[2], rows[3]))
+	check(t, "embed-a", schemas.OpenAI, "image_generation", 2)
+	check(t, "fam-x", schemas.Anthropic, "responses", 30)
+	check(t, "fam-x", schemas.OpenAI, "", 0)
+
+	s.SetPricingRowsForTest(nil)
+	check(t, "embed-a", schemas.OpenAI, "", 0)
+	check(t, "fam-x", schemas.Anthropic, "", 0)
+}
+
+// A custom entry an override adds is found by the fallback lookup, and is gone once the override
+// is deleted.
+func TestGetCapabilityEntry_FollowsEntryOverrides(t *testing.T) {
+	ctx := context.Background()
+	s, cs, _ := newEntryOverrideStore(t, gpt4oDatasheet)
+
+	if entry := s.GetCapabilityEntry("gpt-4o-embed", schemas.OpenAI); entry == nil || entry.Mode != "embedding" {
+		t.Fatalf("GetCapabilityEntry(gpt-4o-embed) = %+v, want the embedding row", entry)
+	}
+	custom := saveEntryOverride(t, s, cs, configstoreTables.TableDatasheetOverride{
+		Provider: "openai", Model: "my-embed", Mode: "embedding", IsCustom: true,
+		PricingPatch: json.RawMessage(`{"input_cost_per_token": 2e-07}`),
+	})
+	entry := s.GetCapabilityEntry("my-embed", schemas.OpenAI)
+	if entry == nil || entry.Mode != "embedding" || entry.InputCostPerToken == nil || *entry.InputCostPerToken != 2e-07 {
+		t.Fatalf("GetCapabilityEntry(my-embed) = %+v, want the custom embedding row", entry)
+	}
+
+	s.DeleteEntryOverride(ctx, custom.ID)
+	if entry := s.GetCapabilityEntry("my-embed", schemas.OpenAI); entry != nil {
+		t.Fatalf("GetCapabilityEntry(my-embed) after delete = %+v, want nil", entry)
+	}
+}
+
+// BenchmarkGetCapabilityEntry measures each lookup path over a catalog the size of a synced
+// datasheet.
+func BenchmarkGetCapabilityEntry(b *testing.B) {
+	s := testStore(b, nil)
+	s.SetPricingRowsForTest(capabilityRows(5000,
+		configstoreTables.TableModelPricing{Model: "embed-only", Provider: "openai", Mode: "embedding", MaxInputTokens: capabilityIntPtr(8192)},
+		configstoreTables.TableModelPricing{Model: "fam-20250101", BaseModel: "fam", Provider: "openai", Mode: "chat", MaxOutputTokens: capabilityIntPtr(1024)},
+	))
+	for _, bc := range []struct{ name, model string }{
+		{"exact", "filler-model-42"},
+		{"non_chat", "embed-only"},
+		{"family", "fam"},
+		{"miss", "no-such-model"},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				s.GetCapabilityEntry(bc.model, schemas.OpenAI)
+			}
+		})
+	}
+}
+
+func capabilityFloatPtr(v float64) *float64 { return &v }
 
 func capabilityIntPtr(v int) *int { return &v }
 

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -10,6 +11,7 @@ import (
 	"github.com/maximhq/bifrost/plugins/routing"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 )
 
 // refreshModelRouter brings a saved router's row into memory and returns its record. A row that
@@ -17,8 +19,9 @@ import (
 // returns the read error; a row gone by the time it is read was deleted meanwhile, so its record is
 // dropped and configstore.ErrNotFound returned, as a reload of it always has. The read does not
 // carry the caller's data access: the gateway serves what is saved, not what the editor can see.
-func (s *BifrostHTTPServer) refreshModelRouter(ctx context.Context, id string) (*registry.ModelRouter, error) {
-	if err := s.refreshRows(ctx, []livestore.Ref{{Kind: livestore.KindModelRouter, ID: id}}); err != nil {
+// opts, when given, replace lib.RefreshRetry for the read.
+func (s *BifrostHTTPServer) refreshModelRouter(ctx context.Context, id string, opts ...livestore.RefreshOption) (*registry.ModelRouter, error) {
+	if err := s.refreshRows(ctx, []livestore.Ref{{Kind: livestore.KindModelRouter, ID: id}}, opts...); err != nil {
 		return nil, fmt.Errorf("failed to get model router from config store: %w", err)
 	}
 	live, err := s.liveStore()
@@ -32,45 +35,46 @@ func (s *BifrostHTTPServer) refreshModelRouter(ctx context.Context, id string) (
 	return record, nil
 }
 
-// ReloadModelRouter brings a saved model router into memory and serves it. Without the routing
-// plugin it returns that plugin's error after refreshing, so memory follows the database either
-// way.
-func (s *BifrostHTTPServer) ReloadModelRouter(ctx context.Context, id string) error {
+// ReloadModelRouter brings a saved model router into memory and serves it. A router the routing plugin cannot build is a *lib.NotAppliedError, with
+// the router built before, if any, still serving. Without the routing plugin it returns that plugin's
+// error after refreshing, so memory follows the database either way.
+func (s *BifrostHTTPServer) ReloadModelRouter(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	routingPlugin, pluginErr := s.getRoutingPlugin()
-	record, err := s.refreshModelRouter(ctx, id)
+	record, err := s.refreshModelRouter(ctx, id, opts...)
 	if pluginErr != nil {
 		return fmt.Errorf("routing plugin not found: %w", pluginErr)
 	}
 	if err != nil {
 		return err
 	}
-	return routingPlugin.ReloadModelRouter(&record.Router)
+	return lib.NotApplied(livestore.KindModelRouter, id, routingPlugin.ReloadModelRouter(&record.Router))
 }
 
 // ReloadModelRouterTargets brings a saved router's targets into memory without reconfiguring its
 // classifiers, so changing which model a tier gets never restarts a semantic warmup. The router
 // reads its targets from the record. configstore.ErrNotFound means the plugin does not serve the
 // router.
-func (s *BifrostHTTPServer) ReloadModelRouterTargets(ctx context.Context, id string) error {
+func (s *BifrostHTTPServer) ReloadModelRouterTargets(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	routingPlugin, pluginErr := s.getRoutingPlugin()
-	_, err := s.refreshModelRouter(ctx, id)
+	_, err := s.refreshModelRouter(ctx, id, opts...)
 	if pluginErr != nil {
 		return fmt.Errorf("routing plugin not found: %w", pluginErr)
 	}
 	if err != nil {
 		return err
 	}
-	if _, served := routingPlugin.ModelRouterSemanticStatus(id); !served {
+	// A conditional router has no classifier, so it is served from its record alone.
+	if !routingPlugin.ServesModelRouter(id) {
 		return configstore.ErrNotFound
 	}
 	return nil
 }
 
-// ReloadModelRouterRouting brings a saved router's routing into memory and records it for
-// matching, leaving its classifiers and targets as they are.
-func (s *BifrostHTTPServer) ReloadModelRouterRouting(ctx context.Context, id string) error {
+// ReloadModelRouterRouting brings a saved router's routing into memory and records it for matching,
+// leaving the router's classifiers and targets as they are. Routing the plugin refuses is a *lib.NotAppliedError.
+func (s *BifrostHTTPServer) ReloadModelRouterRouting(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	routingPlugin, pluginErr := s.getRoutingPlugin()
-	record, err := s.refreshModelRouter(ctx, id)
+	record, err := s.refreshModelRouter(ctx, id, opts...)
 	if pluginErr != nil {
 		return fmt.Errorf("routing plugin not found: %w", pluginErr)
 	}
@@ -80,21 +84,17 @@ func (s *BifrostHTTPServer) ReloadModelRouterRouting(ctx context.Context, id str
 	if record.Router.Routing == nil {
 		return fmt.Errorf("model router %q was read without routing", id)
 	}
-	return routingPlugin.SetModelRouterRouting(id, *record.Router.Routing)
+	return lib.NotApplied(livestore.KindModelRouter, id, routingPlugin.SetModelRouterRouting(id, *record.Router.Routing))
 }
 
-// RemoveModelRouter drops a deleted router from memory and stops serving it. Without the routing
-// plugin it returns that plugin's error after dropping the record.
+// RemoveModelRouter drops a deleted router from memory and stops serving it. Without the routing plugin it returns that plugin's error after dropping the record.
 func (s *BifrostHTTPServer) RemoveModelRouter(ctx context.Context, id string) error {
 	routingPlugin, pluginErr := s.getRoutingPlugin()
 	err := s.removeRecord(ctx, livestore.KindModelRouter, id)
 	if pluginErr != nil {
 		return fmt.Errorf("routing plugin not found: %w", pluginErr)
 	}
-	if err != nil {
-		return err
-	}
-	return routingPlugin.RemoveModelRouter(id)
+	return errors.Join(err, routingPlugin.RemoveModelRouter(id))
 }
 
 // GetModelRouterStatus reports one router's classifier readiness.

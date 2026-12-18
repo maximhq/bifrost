@@ -23,7 +23,7 @@ type permitView struct {
 	providers         []schemas.ProviderPermit
 	mcp               []schemas.MCPPermit
 	agents            []string
-	relays            []string
+	relays            []schemas.RelayPermit
 	allowAllProviders bool
 	// unnamedClients are the MCP clients the set grants tools of that have no configured name. Each
 	// permit built from the view warns about them under its own key's name.
@@ -60,17 +60,16 @@ func (gs *LocalGovernanceStore) permitForVirtualKey(ctx context.Context, vk *reg
 		grant.WithRelayPermits(view.relays))
 }
 
-// permitViewOf returns the view of the grant set id names, building it when the table holds none
-// from the current generation. The table stores a view for permitViewTTL under the generation read
-// before it was built, so a view built while a change bumped the generation is built again on the
-// next read. A set the store does not hold grants nothing, not even the MCP clients allowed by
-// default, which the key's own set may have restricted or blocked, and its empty view is not kept.
-func (gs *LocalGovernanceStore) permitViewOf(id registry.GrantSetID) *permitView {
-	return gs.permitViews.GetOrCompute(livestore.Hash(id), func() (*permitView, time.Duration, bool) {
-		set, ok := gs.live.Collections.GrantSet(id)
-		if !ok {
-			return &permitView{}, 0, false
-		}
+// permitViewOf returns the view of set, keyed by the set's ID, building it when the table holds
+// none from the current generation. The table stores a view for permitViewTTL under the generation
+// read before it was built, so a view built while a change bumped the generation is built again on
+// the next read. A nil set grants nothing, not even the MCP clients allowed by default, which the
+// key's own set may have restricted or blocked, and its empty view is not kept.
+func (gs *LocalGovernanceStore) permitViewOf(set *registry.GrantSet) *permitView {
+	if set == nil {
+		return &permitView{}
+	}
+	return gs.permitViews.GetOrCompute(livestore.Hash(set.ID), func() (*permitView, time.Duration, bool) {
 		return gs.buildPermitView(set), permitViewTTL, true
 	})
 }
@@ -115,7 +114,7 @@ func (gs *LocalGovernanceStore) buildPermitView(set *registry.GrantSet) *permitV
 
 	v.agents = make([]string, 0, len(set.Agents))
 	v.agents = append(v.agents, set.Agents...)
-	v.relays = make([]string, 0, len(set.Relays))
+	v.relays = make([]schemas.RelayPermit, 0, len(set.Relays))
 	v.relays = append(v.relays, set.Relays...)
 	return v
 }

@@ -9,13 +9,16 @@ import (
 	"testing"
 	"time"
 
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/providers/azure"
 	openaiProvider "github.com/maximhq/bifrost/core/providers/openai"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	bfws "github.com/maximhq/bifrost/transports/v2/bifrost-http/websocket"
 	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/require"
@@ -120,7 +123,7 @@ func realtimeKeysForTest(t *testing.T) (*livestore.Store, *lib.SharedTables) {
 	if err := config.AttachLiveStore(live); err != nil {
 		t.Fatalf("AttachLiveStore() error = %v", err)
 	}
-	return live, config.Shared
+	return live, config.SharedTables
 }
 
 type testHandlerStore struct {
@@ -367,6 +370,39 @@ func TestNewRealtimeRelayContextCarriesRequestGrant(t *testing.T) {
 	defer bareCancel()
 	if bare.Grant() != nil {
 		t.Fatal("relay of a request with no grant should carry none")
+	}
+}
+
+// A session on an errors_only provider must carry the mode to every turn, through the relay too,
+// so the logging plugin keeps raw payloads off successful turns.
+func TestRealtimeRawModeReachesTurnContexts(t *testing.T) {
+	for _, tt := range []struct {
+		name                 string
+		storeRaw, errorsOnly bool
+		want                 bool
+	}{
+		{"errors_only with store", true, true, true},
+		{"all with store", true, false, false},
+		{"errors_only without store", false, true, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			requestCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			applyRealtimeRawStorageContext(requestCtx, tt.storeRaw)
+			applyRealtimeRawModeContext(requestCtx, tt.errorsOnly)
+
+			relayCtx, relayCancel := newRealtimeRelayContext(requestCtx)
+			defer relayCancel()
+			for _, base := range []*schemas.BifrostContext{requestCtx, relayCtx} {
+				turn := newRealtimeTurnContext(base, "turn", "session", "", "", "", nil)
+				applyRealtimeRawStorageContext(turn, shouldStoreRealtimeRawPayloads(base))
+				if got, _ := turn.Value(schemas.BifrostContextKeyCaptureRawErrorsOnly).(bool); got != tt.want {
+					t.Fatalf("%s = %v, want %v", schemas.BifrostContextKeyCaptureRawErrorsOnly, got, tt.want)
+				}
+				if got, _ := turn.Value(schemas.BifrostContextKeyCaptureRawRequest).(bool); got != tt.storeRaw {
+					t.Fatalf("turn capture = %v, want %v: realtime input history is built from the raw request", got, tt.storeRaw)
+				}
+			}
+		})
 	}
 }
 
@@ -779,4 +815,48 @@ func TestNewRealtimeRelayContextCarriesContentLoggingLayers(t *testing.T) {
 			t.Errorf("%s = %v on the relay, want true", key, got)
 		}
 	}
+}
+
+// TestWebRTCRealtimeRefusesAModelTheKeyWasNotGranted pins the model question's place in the WebRTC
+// relay: a key whose access does not grant the requested model is refused with governance's 403
+// before a provider key is selected, and the SDP exchange never reaches the provider. A granted
+// model still reaches the exchange.
+func TestWebRTCRealtimeRefusesAModelTheKeyWasNotGranted(t *testing.T) {
+	SetLogger(&mockLogger{})
+	config := libtest.FileOnly(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: false}}),
+		map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}},
+		map[schemas.ModelProvider][]schemas.Key{schemas.OpenAI: {{ID: "key-1", Name: "openai", Value: *schemas.NewSecretVar("sk-test"), Weight: 1, Models: []string{"*"}}}})
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account:    lib.NewBaseAccount(config),
+		LLMPlugins: []schemas.LLMPlugin{modelLimitingRecorder{liveTurnRecorder: &liveTurnRecorder{}, provider: schemas.OpenAI, model: "gpt-realtime"}},
+		Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	config.SetBifrostClient(client)
+	handler := &WebRTCRealtimeHandler{client: client, config: config, handlerStore: config}
+
+	browser := newWebRTCTestPeer(t)
+	_, err = browser.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+	require.NoError(t, err)
+	_, err = browser.pc.CreateDataChannel("oai-events", nil)
+	require.NoError(t, err)
+	offer, err := browser.pc.CreateOffer(nil)
+	require.NoError(t, err)
+	browserOffer := gatheredSDP(t, browser.pc, offer)
+
+	exchanges := 0
+	exchange := func(*schemas.BifrostContext, schemas.Key, string, []byte) (string, *schemas.BifrostError) {
+		exchanges++
+		return "", newRealtimeWebRTCError(fasthttp.StatusBadGateway, "upstream_connection_error", "test exchange", nil)
+	}
+
+	denied := &fasthttp.RequestCtx{}
+	handler.runWebRTCRelay(denied, &openaiProvider.OpenAIProvider{}, schemas.OpenAI, "gpt-realtime-mini", browserOffer, nil, false, exchange)
+	require.Equal(t, fasthttp.StatusForbidden, denied.Response.StatusCode(), string(denied.Response.Body()))
+	require.Zero(t, exchanges, "a model the key was not granted never reaches the provider's SDP exchange")
+
+	granted := &fasthttp.RequestCtx{}
+	handler.runWebRTCRelay(granted, &openaiProvider.OpenAIProvider{}, schemas.OpenAI, "gpt-realtime", browserOffer, nil, false, exchange)
+	require.Equal(t, 1, exchanges, "a granted model still reaches the exchange")
 }

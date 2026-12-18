@@ -75,15 +75,18 @@ type OAuth2ConsentHandler struct {
 	clientMetadata   *oauth2ClientMetadataResolver // resolves CIMD client_ids
 }
 
-// NewOAuth2ConsentHandler creates a new consent handler. identityResolver may
-// be nil — the handler degrades gracefully to vk + session modes only.
-func NewOAuth2ConsentHandler(store *lib.Config, tempTokens *temptoken.Service, identityResolver OAuth2IdentityResolver) *OAuth2ConsentHandler {
+// NewOAuth2ConsentHandler creates a new consent handler. store is required. tempTokens may be nil.
+// identityResolver may be nil; the handler then degrades gracefully to vk + session modes only.
+func NewOAuth2ConsentHandler(store *lib.Config, tempTokens *temptoken.Service, identityResolver OAuth2IdentityResolver) (*OAuth2ConsentHandler, error) {
+	if store == nil {
+		return nil, MissingDependency("oauth2 consent", "store")
+	}
 	return &OAuth2ConsentHandler{
 		store:            store,
 		tempTokens:       tempTokens,
 		identityResolver: identityResolver,
 		clientMetadata:   defaultClientMetadataResolver,
-	}
+	}, nil
 }
 
 // RegisterRoutes wires the two consent routes with the provided middlewares.
@@ -306,18 +309,17 @@ func (h *OAuth2ConsentHandler) flowSubmit(ctx *fasthttp.RequestCtx) {
 		consent["bf_sub"] = req.BfSub
 	}
 
-	issuer := oauth2IssuerURL(ctx, h.store)
 	if isDeviceFlow {
 		consent["grant"] = "device_code"
 		lib.RecordAuditChange(ctx, "oauth2_consent.granted", "oauth2_consent", flowID, req.ClientID, nil, consent)
-		SendJSON(ctx, consentFlowSubmitResponse{RedirectURL: clientGatewayDeviceApprovedURL(issuer)})
+		SendJSON(ctx, consentFlowSubmitResponse{RedirectURL: clientGatewayDeviceApprovedURL(oauth2BrowserBaseURL(ctx, h.store))})
 		return
 	}
 	lib.RecordAuditChange(ctx, "oauth2_consent.granted", "oauth2_consent", flowID, req.ClientID, nil, consent)
 	redirectURL, err := buildRedirectURL(req.RedirectURI, map[string]string{
 		"code":  code,
 		"state": req.State,
-		"iss":   issuer, // RFC 9207: include issuer so client can validate
+		"iss":   oauth2IssuerForResource(ctx, h.store, req.Resource), // RFC 9207: the grant's issuer, never the browser's host
 	})
 	if err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to build redirect URL: %v", err))
@@ -394,9 +396,7 @@ func (h *OAuth2ConsentHandler) consentIdentityPresent(ctx *fasthttp.RequestCtx) 
 // consenter (see consentIdentityPresent), so the consent page never shows an
 // anonymous visitor a path that flowSubmit would refuse.
 func (h *OAuth2ConsentHandler) availableModes(ctx *fasthttp.RequestCtx) []consentFlowMode {
-	h.store.Mu.RLock()
-	enforceAuth := h.store.ClientConfig.EnforceAuthOnInference
-	h.store.Mu.RUnlock()
+	enforceAuth := h.store.ClientSettings().EnforceAuthOnInference
 	// oauth2ServerCfg is nil-safe: OAuth2ServerConfig is an unset pointer until the
 	// AS is configured, and a raw deref here panics the request worker. It takes its
 	// own read lock, so it's called outside the lock above.
@@ -463,7 +463,7 @@ func (h *OAuth2ConsentHandler) denyFlow(ctx *fasthttp.RequestCtx, req *configtab
 	}
 	lib.RecordAuditChange(ctx, "oauth2_consent.denied", "oauth2_consent", req.ID, req.ClientID, nil,
 		map[string]any{"client_id": req.ClientID, "grant": "device_code"})
-	SendJSON(ctx, consentFlowSubmitResponse{RedirectURL: clientGatewayDeviceDeniedURL(oauth2IssuerURL(ctx, h.store))})
+	SendJSON(ctx, consentFlowSubmitResponse{RedirectURL: clientGatewayDeviceDeniedURL(oauth2BrowserBaseURL(ctx, h.store))})
 }
 
 type consentError struct {

@@ -1075,23 +1075,14 @@ func HandleAnthropicChatCompletionStreaming(
 		}
 	}
 
-	// Close the connection after this streaming response instead of returning it to
-	// the keep-alive pool. fasthttp can otherwise reuse a streaming connection whose
-	// reader is still in a torn state (body not fully drained, or the idle-timeout/
-	// consumer goroutine still attached), corrupting the next request's RoundTrip and
-	// panicking with "slice bounds out of range" in mustPeekBuffered. Mirrors the
-	// mitigation already used on Gemini/Azure/OpenAI streaming and anthropic.go:2716.
-	req.Header.Set("Connection", "close")
-
-	// Use a fresh streaming client per request so fasthttp's internal readerPool
-	// cannot be poisoned across concurrent Anthropic streams by a non-idempotent
-	// streaming-body close path. The cloned client preserves dialer/TLS/proxy
-	// config but starts with empty reader/writer pools.
-	requestClient := providerUtils.BuildStreamingClient(client)
-
 	// Use streaming-aware client when large payload optimization is active — ensures
 	// MaxResponseBodySize > 0 so ErrBodyTooLarge triggers StreamBody for Content-Length responses.
-	activeClient := providerUtils.PrepareResponseStreaming(ctx, requestClient, resp)
+	// PrepareResponseStreaming clones a one-shot client with an empty pool when a large-response
+	// threshold is set, so close the socket at EOS instead of stranding it in that disposable pool.
+	activeClient := providerUtils.PrepareResponseStreaming(ctx, client, resp)
+	if activeClient != client {
+		req.SetConnectionClose()
+	}
 
 	startTime := time.Now()
 	// Make the request
@@ -1439,7 +1430,7 @@ func HandleAnthropicChatCompletionStreaming(
 			schemas.AddStreamConvert(ctx, time.Since(convStart))
 			if bifrostErr != nil {
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
-				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, bifrostErr, responseChan, logger, postHookSpanFinalizer)
+				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, eventDataBytes, sendBackRawRequest, sendBackRawResponse), responseChan, logger, postHookSpanFinalizer)
 				// Already reported; returning (rather than breaking) keeps the
 				// post-loop truncation check from reporting the same stream twice.
 				return
@@ -1480,9 +1471,8 @@ func HandleAnthropicChatCompletionStreaming(
 		// event the synthesized final chunk below would present a truncated stream
 		// to the client as a clean stop.
 		if !sawTerminalEvent {
-			// Fold cached tokens in before billing: SendStreamTruncatedError snapshots
-			// the accumulated usage handle, so a fold after the send never reaches the
-			// billed copy. Guarded, so the healthy path below stays unaffected.
+			// Fold cached tokens into the usage handle before the stream ends, as
+			// every other exit does. Guarded, so the healthy path below stays unaffected.
 			normalizeUsage()
 			providerUtils.SendStreamTruncatedError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody)
 			return
@@ -1757,23 +1747,14 @@ func HandleAnthropicResponsesStream(
 		}
 	}
 
-	// Close the connection after this streaming response instead of returning it to
-	// the keep-alive pool. fasthttp can otherwise reuse a streaming connection whose
-	// reader is still in a torn state (body not fully drained, or the idle-timeout/
-	// consumer goroutine still attached), corrupting the next request's RoundTrip and
-	// panicking with "slice bounds out of range" in mustPeekBuffered. Mirrors the
-	// mitigation already used on Gemini/Azure/OpenAI streaming and anthropic.go:2716.
-	req.Header.Set("Connection", "close")
-
-	// Use a fresh streaming client per request so fasthttp's internal readerPool
-	// cannot be poisoned across concurrent Anthropic streams by a non-idempotent
-	// streaming-body close path. The cloned client preserves dialer/TLS/proxy
-	// config but starts with empty reader/writer pools.
-	requestClient := providerUtils.BuildStreamingClient(client)
-
 	// Use streaming-aware client when large payload optimization is active — ensures
 	// MaxResponseBodySize > 0 so ErrBodyTooLarge triggers StreamBody for Content-Length responses.
-	activeClient := providerUtils.PrepareResponseStreaming(ctx, requestClient, resp)
+	// PrepareResponseStreaming clones a one-shot client with an empty pool when a large-response
+	// threshold is set, so close the socket at EOS instead of stranding it in that disposable pool.
+	activeClient := providerUtils.PrepareResponseStreaming(ctx, client, resp)
+	if activeClient != client {
+		req.SetConnectionClose()
+	}
 
 	startTime := time.Now()
 	// Make the request
@@ -1921,6 +1902,12 @@ func HandleAnthropicResponsesStream(
 		// a custom provider aliasing Bedrock behaves the same.
 		var invokeGuardrailAction string
 		var invokeGuardrailTrace json.RawMessage
+		// A frame that makes no chunk (message_delta off the Anthropic routes) is held for a later one.
+		// On the Anthropic routes a chunk's raw is echoed to the client as one SSE event, so nothing is
+		// held there.
+		captureRaw := providerUtils.ShouldSendBackRawResponse(ctx, sendBackRawResponse)
+		holdRaw := captureRaw && ctx.Value(schemas.BifrostContextKeyIntegrationType) != "anthropic"
+		held := providerUtils.HeldStreamRaw{Format: schemas.RawResponseFormatAnthropicMessagesStreamEvent}
 
 		for {
 			// If context was cancelled/timed out, let defer handle it
@@ -2045,7 +2032,7 @@ func HandleAnthropicResponsesStream(
 					return
 				}
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
-				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, bifrostErr, responseChan, logger, postHookSpanFinalizer)
+				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, eventDataBytes, sendBackRawRequest, sendBackRawResponse), responseChan, logger, postHookSpanFinalizer)
 				// Already reported; returning (rather than breaking) keeps the
 				// post-loop truncation check from reporting the same stream twice.
 				return
@@ -2061,6 +2048,7 @@ func HandleAnthropicResponsesStream(
 					break
 				}
 			}
+			rawAttached := false
 			// Handle each response in the slice
 			for i, response := range responses {
 				if response != nil {
@@ -2078,9 +2066,18 @@ func HandleAnthropicResponsesStream(
 					lastChunkTime = time.Now()
 					chunkIndex++
 
-					if providerUtils.ShouldSendBackRawResponse(ctx, sendBackRawResponse) && i == rawIdx {
-						response.ExtraFields.RawResponse = eventData
-						response.ExtraFields.RawResponseFormat = schemas.RawResponseFormatAnthropicMessagesStreamEvent
+					if captureRaw {
+						switch {
+						case i == rawIdx:
+							response.ExtraFields.RawResponse = eventData
+							response.ExtraFields.RawResponseFormat = schemas.RawResponseFormatAnthropicMessagesStreamEvent
+							rawAttached = true
+							// The stream's last event takes the held ones ahead of its own.
+							held.Attach(&response.ExtraFields, isLastChunk)
+						case i < rawIdx:
+							// Only responses ahead of this event's own frame take held ones, keeping the record in order.
+							held.Attach(&response.ExtraFields, false)
+						}
 					}
 
 					// Carry safeguard_results (Claude Code auto-mode classifier) so the
@@ -2127,6 +2124,9 @@ func HandleAnthropicResponsesStream(
 					providerUtils.ProcessAndSendResponse(ctx, postHookRunner, providerUtils.GetBifrostResponseForStreamResponse(nil, nil, response, nil, nil, nil), responseChan, postHookSpanFinalizer)
 				}
 			}
+			if holdRaw && !rawAttached {
+				held.Hold(eventData)
+			}
 
 		}
 
@@ -2135,9 +2135,8 @@ func HandleAnthropicResponsesStream(
 		// distinguish that from a healthy close, so surface it rather than closing
 		// the channel silently.
 		//
-		// Fold cached tokens in first: SendStreamTruncatedError snapshots the
-		// accumulated usage handle, so a fold after the send never reaches the billed
-		// copy. Guarded, so the ctx.Err() defer above stays a no-op after this.
+		// Fold cached tokens into the usage handle before the stream ends, as every
+		// other exit does. Guarded, so the ctx.Err() defer above stays a no-op after this.
 		normalizeBilledUsage()
 		providerUtils.SendStreamTruncatedError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody)
 	}()

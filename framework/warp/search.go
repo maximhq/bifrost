@@ -312,6 +312,7 @@ func unsupportedSemanticFilters(filters *logstore.SearchFilters) []string {
 	add(filters.MinTokens != nil, "min_tokens")
 	add(filters.MaxTokens != nil, "max_tokens")
 	add(filters.MissingCostOnly, "missing_cost_only")
+	add(filters.SafeguardClassifierOnly, "safeguard_classifier_only")
 	add(len(filters.CacheHitTypes) > 0, "cache_hit_types")
 	add(len(filters.ErrorTypes) > 0, "error_types")
 	add(len(filters.ErrorCodes) > 0, "error_codes")

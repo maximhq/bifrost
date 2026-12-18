@@ -76,7 +76,7 @@ type modelRouterClassifySummary struct {
 // statements are not captured for phrase suggestions. A decision-model or LLM
 // router makes one model call per statement.
 func (h *RoutingHandler) classifyWithModelRouter(ctx *fasthttp.RequestCtx) {
-	classifier, ok := h.routingManager.(ModelRouterClassifier)
+	classifier, ok := h.manager.(ModelRouterClassifier)
 	if !ok {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, "model router classification is not available on this deployment")
 		return

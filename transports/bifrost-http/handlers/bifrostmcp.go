@@ -626,7 +626,8 @@ type BifrostMCPExecutor struct {
 // over the network is accepted here too. Close stops it.
 func NewBifrostMCPExecutor(handler fasthttp.RequestHandler, maxRequestBodySize, readBufferSize int) *BifrostMCPExecutor {
 	ln := fasthttputil.NewInmemoryListener()
-	srv := &fasthttp.Server{Handler: handler, MaxRequestBodySize: maxRequestBodySize, ReadBufferSize: readBufferSize}
+	// Omit the "Server: fasthttp" header fasthttp adds by default.
+	srv := &fasthttp.Server{Handler: handler, MaxRequestBodySize: maxRequestBodySize, ReadBufferSize: readBufferSize, NoDefaultServerHeader: true}
 	go func() {
 		if err := srv.Serve(ln); err != nil {
 			logger.Warn("[Bifrost MCP] in-process listener stopped: %v", err)
@@ -699,9 +700,12 @@ type BifrostMCPHandler struct {
 	mcp *BifrostMCP
 }
 
-// NewBifrostMCPHandler returns the /v1/mcp handler for m.
-func NewBifrostMCPHandler(m *BifrostMCP) *BifrostMCPHandler {
-	return &BifrostMCPHandler{mcp: m}
+// NewBifrostMCPHandler returns the /v1/mcp handler for m, which is required.
+func NewBifrostMCPHandler(m *BifrostMCP) (*BifrostMCPHandler, error) {
+	if m == nil {
+		return nil, MissingDependency("bifrost mcp", "m")
+	}
+	return &BifrostMCPHandler{mcp: m}, nil
 }
 
 // RegisterRoutes registers /v1/mcp behind middlewares, which a gateway passes as

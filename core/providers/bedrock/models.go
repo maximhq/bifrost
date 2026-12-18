@@ -3,6 +3,7 @@ package bedrock
 import (
 	"strings"
 
+	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
@@ -88,31 +89,19 @@ type BedrockRerankResponseDocument struct {
 	JSONDocument map[string]interface{}  `json:"jsonDocument,omitempty"`
 }
 
-func (response *BedrockListModelsResponse) ToBifrostListModelsResponse(providerKey schemas.ModelProvider, allowedModels schemas.WhiteList, blacklistedModels schemas.BlackList, aliases schemas.KeyAliases, unfiltered bool) *schemas.BifrostListModelsResponse {
+// ToBifrostModels filters ListFoundationModels output through the key's pipeline and marks each
+// kept ID (exact case) in included. It does not backfill: listModelsByKey backfills once after every source.
+func (response *BedrockListModelsResponse) ToBifrostModels(providerKey schemas.ModelProvider, pipeline *providerUtils.ListModelsPipeline, included map[string]bool) []schemas.Model {
 	if response == nil {
 		return nil
 	}
 
-	bifrostResponse := &schemas.BifrostListModelsResponse{
-		Data: make([]schemas.Model, 0, len(response.ModelSummaries)),
-	}
-
-	pipeline := &providerUtils.ListModelsPipeline{
-		AllowedModels:     allowedModels,
-		BlacklistedModels: blacklistedModels,
-		Aliases:           aliases,
-		Unfiltered:        unfiltered,
-		ProviderKey:       providerKey,
-		MatchFns:          providerUtils.DefaultMatchFns(),
-	}
-	if pipeline.ShouldEarlyExit() {
-		return bifrostResponse
-	}
-
-	included := make(map[string]bool)
-
+	models := make([]schemas.Model, 0, len(response.ModelSummaries))
 	for _, model := range response.ModelSummaries {
 		for _, result := range pipeline.FilterModel(model.ModelID) {
+			if included[result.ResolvedID] {
+				continue
+			}
 			modelEntry := schemas.Model{
 				ID:      string(providerKey) + "/" + result.ResolvedID,
 				Name:    schemas.Ptr(model.ModelName),
@@ -125,13 +114,93 @@ func (response *BedrockListModelsResponse) ToBifrostListModelsResponse(providerK
 			if result.AliasValue != "" {
 				modelEntry.Alias = schemas.Ptr(result.AliasValue)
 			}
-			bifrostResponse.Data = append(bifrostResponse.Data, modelEntry)
-			included[strings.ToLower(result.ResolvedID)] = true
+			models = append(models, modelEntry)
+			included[result.ResolvedID] = true
 		}
 	}
+	return models
+}
 
-	bifrostResponse.Data = append(bifrostResponse.Data,
-		pipeline.BackfillModels(included)...)
+// ToBifrostModels converts ListInferenceProfiles output into Bifrost models keyed by
+// the profile ID ("us.anthropic.claude-…", "global.…"), so cross-region IDs a key can invoke are
+// listed next to the bare foundation-model IDs. Metadata is inherited from the profile's
+// foundation model when foundationModels has it. requireFoundationModel drops profiles whose
+// foundation model is absent, which carries ListFoundationModels' by* filters over to profiles.
+// It skips IDs already in included, marks the ones it keeps, and does not backfill.
+func (response *BedrockListInferenceProfilesResponse) ToBifrostModels(providerKey schemas.ModelProvider, pipeline *providerUtils.ListModelsPipeline, included map[string]bool, foundationModels map[string]*BedrockModel, requireFoundationModel bool) []schemas.Model {
+	if response == nil {
+		return nil
+	}
 
-	return bifrostResponse
+	models := make([]schemas.Model, 0, len(response.InferenceProfileSummaries))
+	for _, profile := range response.InferenceProfileSummaries {
+		if profile.InferenceProfileID == "" || (profile.Status != "" && profile.Status != "ACTIVE") {
+			continue
+		}
+		var foundation *BedrockModel
+		for _, m := range profile.Models {
+			if idx := strings.LastIndex(m.ModelArn, "foundation-model/"); idx >= 0 {
+				if fm, ok := foundationModels[m.ModelArn[idx+len("foundation-model/"):]]; ok {
+					foundation = fm
+					break
+				}
+			}
+		}
+		if foundation == nil && requireFoundationModel {
+			continue
+		}
+		for _, result := range pipeline.FilterModel(profile.InferenceProfileID) {
+			if included[result.ResolvedID] {
+				continue
+			}
+			modelEntry := schemas.Model{
+				ID: string(providerKey) + "/" + result.ResolvedID,
+			}
+			if profile.InferenceProfileName != "" {
+				modelEntry.Name = new(profile.InferenceProfileName)
+			}
+			if foundation != nil {
+				modelEntry.OwnedBy = new(foundation.ProviderName)
+				modelEntry.Architecture = &schemas.Architecture{
+					InputModalities:  foundation.InputModalities,
+					OutputModalities: foundation.OutputModalities,
+				}
+			}
+			if result.AliasValue != "" {
+				modelEntry.Alias = new(result.AliasValue)
+			}
+			models = append(models, modelEntry)
+			included[result.ResolvedID] = true
+		}
+	}
+	return models
+}
+
+// toBifrostMantleModels filters the Mantle /v1/models catalog through the key's pipeline, with the
+// same entry shape as the OpenAI converter. It skips IDs already in included and does not backfill.
+func toBifrostMantleModels(response *openai.OpenAIListModelsResponse, providerKey schemas.ModelProvider, pipeline *providerUtils.ListModelsPipeline, included map[string]bool) []schemas.Model {
+	if response == nil {
+		return nil
+	}
+
+	models := make([]schemas.Model, 0, len(response.Data))
+	for _, model := range response.Data {
+		for _, result := range pipeline.FilterModel(model.ID) {
+			if included[result.ResolvedID] {
+				continue
+			}
+			entry := schemas.Model{
+				ID:            string(providerKey) + "/" + result.ResolvedID,
+				Created:       model.Created,
+				OwnedBy:       new(model.OwnedBy),
+				ContextLength: model.ContextWindow,
+			}
+			if result.AliasValue != "" {
+				entry.Alias = new(result.AliasValue)
+			}
+			models = append(models, entry)
+			included[result.ResolvedID] = true
+		}
+	}
+	return models
 }

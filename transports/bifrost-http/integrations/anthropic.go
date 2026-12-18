@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -328,6 +330,22 @@ func extractPassthroughHeaders(allHeaders map[string][]string) map[string][]stri
 	return filtered
 }
 
+// findHeaderKeyFold returns the matching key in headers for a lowercased target.
+// ConvertToBifrostContext and extractPassthroughHeaders both lowercase keys, so the
+// exact lookup covers the normal request path; the EqualFold scan is a fallback for
+// callers or plugins that populate mixed-case keys directly.
+func findHeaderKeyFold(headers map[string][]string, target string) (string, bool) {
+	if _, ok := headers[target]; ok {
+		return target, true
+	}
+	for k := range headers {
+		if strings.EqualFold(k, target) {
+			return k, true
+		}
+	}
+	return "", false
+}
+
 func CreateAnthropicListModelsRouteConfigs(pathPrefix string, handlerStore lib.HandlerStore) []RouteConfig {
 	return []RouteConfig{
 		{
@@ -426,10 +444,29 @@ func checkAnthropicPassthrough(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.Bif
 			// So if you are changing the behaviour of this key, make sure to change IsClaudeCodeMaxMode as well
 			bifrostCtx.SetValue(schemas.BifrostContextKeySkipKeySelection, true)
 		} else {
-			// API key flow: pass only whitelisted safe headers (like anthropic-beta for feature detection)
+			// API key flow: merge whitelisted safe headers (like anthropic-beta for feature detection)
+			// into any extra headers already collected by ConvertToBifrostContext (x-bf-eh-* or
+			// header_filter_config.allowlist) so caller-forwarded headers such as User-Agent survive.
 			passthroughHeaders := extractPassthroughHeaders(headers)
 			if len(passthroughHeaders) > 0 {
-				bifrostCtx.SetValue(schemas.BifrostContextKeyExtraHeaders, passthroughHeaders)
+				if existing, ok := bifrostCtx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string); ok && len(existing) > 0 {
+					merged := make(map[string][]string, len(existing)+len(passthroughHeaders))
+					maps.Copy(merged, existing)
+					for k, v := range passthroughHeaders {
+						if existingKey, found := findHeaderKeyFold(merged, k); found {
+							// Append raw anthropic-beta values so caller betas are not dropped when
+							// x-bf-eh-anthropic-beta is also set; MergeBetaHeaders splits and dedupes.
+							if k == anthropic.AnthropicBetaHeader && !slices.Equal(merged[existingKey], v) {
+								merged[existingKey] = slices.Concat(merged[existingKey], v)
+							}
+							continue
+						}
+						merged[k] = v
+					}
+					bifrostCtx.SetValue(schemas.BifrostContextKeyExtraHeaders, merged)
+				} else {
+					bifrostCtx.SetValue(schemas.BifrostContextKeyExtraHeaders, passthroughHeaders)
+				}
 			}
 		}
 		// These providers convert output_config.format through Bifrost, including

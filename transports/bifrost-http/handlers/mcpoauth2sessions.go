@@ -20,9 +20,12 @@ type OAuth2SessionsHandler struct {
 	store *lib.Config
 }
 
-// NewOAuth2SessionsHandler creates a new sessions handler.
-func NewOAuth2SessionsHandler(store *lib.Config) *OAuth2SessionsHandler {
-	return &OAuth2SessionsHandler{store: store}
+// NewOAuth2SessionsHandler creates a new sessions handler. store is required.
+func NewOAuth2SessionsHandler(store *lib.Config) (*OAuth2SessionsHandler, error) {
+	if store == nil {
+		return nil, MissingDependency("oauth2 sessions", "store")
+	}
+	return &OAuth2SessionsHandler{store: store}, nil
 }
 
 // RegisterRoutes wires the Connected Clients endpoints.
