@@ -1577,6 +1577,41 @@ func TestToGeminiInteractionsThinkingLevelClampedPerModel(t *testing.T) {
 	}
 }
 
+// TestToGeminiInteractionsThinkingLevelReadsDatasheet pins that the Interactions clamp uses the
+// datasheet's effort levels when it publishes them, and the name table only when it does not, the
+// same precedence the generateContent path follows.
+func TestToGeminiInteractionsThinkingLevelReadsDatasheet(t *testing.T) {
+	records := map[string]*schemas.ModelCapabilities{
+		"gemini-4-argon":         {ReasoningEffortLevels: []string{"low", "medium", "high", "xhigh"}},
+		"gemini-3-flash-preview": {ReasoningEffortLevels: []string{"low", "high"}},
+	}
+	schemas.SetCapabilityResolver(func(_ schemas.ModelProvider, m string) *schemas.ModelCapabilities {
+		return records[m]
+	})
+	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+
+	for _, tc := range []struct{ model, effort, want string }{
+		{"gemini-4-argon", "xhigh", "xhigh"},         // the datasheet lists xhigh; the name table does not
+		{"gemini-4-argon", "max", "xhigh"},           // max lands on the highest Gemini rung
+		{"gemini-3-flash-preview", "minimal", "low"}, // the datasheet drops minimal; the name table keeps it
+		{"gemini-3-flash-preview", "medium", "high"}, // ties break upward on the datasheet ladder
+		{"gemini-4-hydrogen", "xhigh", "xhigh"},      // no record: the name table answers
+		{"gemini-3-pro-preview", "xhigh", "high"},    // no record: the name table answers
+	} {
+		req := &schemas.BifrostResponsesRequest{
+			Provider: schemas.Gemini,
+			Model:    tc.model,
+			Input:    []schemas.ResponsesMessage{interactionsUserText("hi")},
+			Params:   &schemas.ResponsesParameters{Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr(tc.effort)}},
+		}
+		native, err := ToGeminiInteractionsRequest(req)
+		require.NoError(t, err, tc.model+" "+tc.effort)
+		require.NotNil(t, native.GenerationConfig, tc.model+" "+tc.effort)
+		require.NotNil(t, native.GenerationConfig.ThinkingLevel, tc.model+" "+tc.effort)
+		assert.Equal(t, tc.want, *native.GenerationConfig.ThinkingLevel, tc.model+" "+tc.effort)
+	}
+}
+
 // TestToGeminiInteractionsAllowedToolsUnrepresentableRefused pins that an allowed_tools choice
 // naming a tool Interactions cannot name is refused instead of dropping the restriction.
 func TestToGeminiInteractionsAllowedToolsUnrepresentableRefused(t *testing.T) {

@@ -629,7 +629,7 @@ func toGeminiInteractionsRequest(request *schemas.BifrostResponsesRequest, agent
 	}
 	if r := params.Reasoning; r != nil {
 		if r.Effort != nil {
-			config.ThinkingLevel = geminiInteractionsThinkingLevel(*r.Effort, request.Model)
+			config.ThinkingLevel = geminiInteractionsThinkingLevel(*r.Effort, request.Provider, request.Model)
 		}
 		summary := r.Summary
 		if summary == nil {
@@ -715,9 +715,10 @@ func toGeminiInteractionsRequest(request *schemas.BifrostResponsesRequest, agent
 }
 
 // geminiInteractionsThinkingLevel maps a Responses reasoning effort to thinking_level, clamped to a
-// level the model accepts (Google refuses a level the model does not implement). Agents are left
-// as asked; the per-model table covers Gemini models only.
-func geminiInteractionsThinkingLevel(effort, model string) *string {
+// level the model accepts (Google refuses a level the model does not implement). It clamps through
+// effortToThinkingLevel, as the generateContent path does: datasheet levels when published,
+// otherwise the per-model name table. Agents are left as asked; the name table covers Gemini models only.
+func geminiInteractionsThinkingLevel(effort string, provider schemas.ModelProvider, model string) *string {
 	var level string
 	switch effort {
 	case "none", "minimal":
@@ -730,7 +731,7 @@ func geminiInteractionsThinkingLevel(effort, model string) *string {
 		return nil
 	}
 	if !IsGeminiInteractionsAgent(model) && isGemini3Plus(model) {
-		level = clampThinkingLevel(level, model)
+		level = effortToThinkingLevel(schemas.ResolveModelCaps(provider, model), level)
 	}
 	return &level
 }

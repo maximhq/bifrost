@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -473,39 +472,6 @@ func lowestThinkingLevel(model string) string {
 		return "low"
 	}
 	return levels[0]
-}
-
-// clampThinkingLevel snaps a requested level onto the nearest rung model implements.
-// Ties break upward so a clamp never silently spends less reasoning than asked for.
-func clampThinkingLevel(level string, model string) string {
-	supported := supportedThinkingLevels(model)
-	if slices.Contains(supported, level) {
-		return level
-	}
-	want := slices.Index(geminiThinkingLevels, level)
-	if want < 0 {
-		return level
-	}
-	best := ""
-	bestDistance := 0
-	for _, candidate := range supported {
-		idx := slices.Index(geminiThinkingLevels, candidate)
-		if idx < 0 {
-			continue
-		}
-		distance := idx - want
-		if distance < 0 {
-			distance = -distance
-		}
-		if best == "" || distance < bestDistance || (distance == bestDistance && idx > want) {
-			best = candidate
-			bestDistance = distance
-		}
-	}
-	if best == "" {
-		return level
-	}
-	return best
 }
 
 func setThinkingBudgetZeroIfSupported(config *GenerationConfig, caps schemas.ModelCaps) {
