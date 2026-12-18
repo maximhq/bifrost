@@ -1041,11 +1041,19 @@ func (p *OtelPlugin) ConsumesOverheadSpans() bool {
 	return false
 }
 
-// ConsumesRawPayloads opts in when any profile exports raw bodies.
-// stripExcludedFromResourceSpan drops denied attributes from converted spans,
-// matched exactly against the exported key.
-func stripExcludedFromResourceSpan(rs *ResourceSpan, excluded []string) {
-	if rs == nil || len(excluded) == 0 {
+// alwaysIncludedAttributes stay exported whatever included_attributes names, so turning the
+// allowlist on does not zero the model, token and cost figures a backend aggregates on.
+// excluded_attributes still drops them.
+var alwaysIncludedAttributes = []string{schemas.AttrRequestModel, schemas.AttrResponseModel, "gen_ai.usage.*"}
+
+// filterResourceSpanAttributes applies a profile's excluded and included lists to converted span
+// and span event attributes in one pass. An excluded name, matched exactly against the exported
+// key, is always dropped. A non-empty included list keeps only the attributes matching it or
+// alwaysIncludedAttributes; an empty one keeps everything. It runs on converted spans, whose
+// attribute slices belong to this export, so it filters in place and covers the attributes
+// conversion adds.
+func filterResourceSpanAttributes(rs *ResourceSpan, excluded, included []string) {
+	if rs == nil || (len(excluded) == 0 && len(included) == 0) {
 		return
 	}
 	denied := make(map[string]struct{}, len(excluded))
@@ -1054,63 +1062,40 @@ func stripExcludedFromResourceSpan(rs *ResourceSpan, excluded []string) {
 			denied[k] = struct{}{}
 		}
 	}
-	if len(denied) == 0 {
+	if len(denied) == 0 && len(included) == 0 {
 		return
+	}
+	drop := func(kv *KeyValue) bool {
+		key := kv.GetKey()
+		if _, bad := denied[key]; bad {
+			return true
+		}
+		return len(included) > 0 && !matchesAnyAttribute(key, included) && !matchesAnyAttribute(key, alwaysIncludedAttributes)
 	}
 	for _, ss := range rs.ScopeSpans {
 		for _, span := range ss.Spans {
-			if span == nil || len(span.Attributes) == 0 {
+			if span == nil {
 				continue
 			}
-			kept := span.Attributes[:0]
-			for _, kv := range span.Attributes {
-				if _, bad := denied[kv.GetKey()]; bad {
-					continue
-				}
-				kept = append(kept, kv)
-			}
-			span.Attributes = kept
-		}
-	}
-}
-
-// alwaysIncludedAttributes stay exported whatever included_attributes names, so turning the
-// allowlist on does not zero the model, token and cost figures a backend aggregates on.
-// excluded_attributes still drops them.
-var alwaysIncludedAttributes = []string{schemas.AttrRequestModel, schemas.AttrResponseModel, "gen_ai.usage.*"}
-
-// keepIncludedInResourceSpan drops the span and event attributes that match neither included nor
-// alwaysIncludedAttributes; an empty included keeps everything. It runs on converted spans, whose
-// attribute slices belong to this export, so it filters in place and covers the attributes
-// conversion adds.
-func keepIncludedInResourceSpan(rs *ResourceSpan, included []string) {
-	if rs == nil || len(included) == 0 {
-		return
-	}
-	notIncluded := func(kv *KeyValue) bool {
-		return !matchesAnyAttribute(kv.GetKey(), included) && !matchesAnyAttribute(kv.GetKey(), alwaysIncludedAttributes)
-	}
-	for _, ss := range rs.ScopeSpans {
-		for _, span := range ss.Spans {
-			span.Attributes = slices.DeleteFunc(span.Attributes, notIncluded)
+			span.Attributes = slices.DeleteFunc(span.Attributes, drop)
 			for _, event := range span.Events {
-				event.Attributes = slices.DeleteFunc(event.Attributes, notIncluded)
+				if event != nil {
+					event.Attributes = slices.DeleteFunc(event.Attributes, drop)
+				}
 			}
 		}
 	}
 }
 
-// matchesAnyAttribute reports whether name equals one of the patterns, or starts with one that ends
-// in "*". Unlike header patterns, attribute names are case-sensitive.
+// matchesAnyAttribute reports whether name matches one of the patterns. Unlike header names,
+// attribute names are case-sensitive.
 func matchesAnyAttribute(name string, patterns []string) bool {
 	return slices.ContainsFunc(patterns, func(pattern string) bool {
-		if prefix, ok := strings.CutSuffix(pattern, "*"); ok {
-			return strings.HasPrefix(name, prefix)
-		}
-		return name == pattern
+		return schemas.MatchNamePattern(name, pattern, true)
 	})
 }
 
+// ConsumesRawPayloads opts in when any profile exports raw bodies.
 func (p *OtelPlugin) ConsumesRawPayloads() bool {
 	for _, t := range p.targets {
 		// Raw bodies ride spans: a nil client means metrics-only, and
@@ -1157,10 +1142,10 @@ func (p *OtelPlugin) Inject(ctx context.Context, trace *schemas.Trace) error {
 				groupTracesBySession:             t.groupTracesBySession,
 				disableRootSpanContent:           t.disableRootSpanContent,
 			})
-			// Again after conversion: it adds root-span attributes of its own
-			// (session.id, request id, instance attrs, captured headers).
-			stripExcludedFromResourceSpan(resourceSpan, t.excludedAttributes)
-			keepIncludedInResourceSpan(resourceSpan, t.includedAttributes)
+			// Conversion adds root-span attributes of its own (session.id, request id,
+			// instance attrs, captured headers), so exclusions run again here, along with
+			// the allowlist.
+			filterResourceSpanAttributes(resourceSpan, t.excludedAttributes, t.includedAttributes)
 			// The caller passes context.Background(), so this deadline is the only bound
 			// on the export — and the only bound at all on the gRPC path.
 			emitCtx, cancel := context.WithTimeout(ctx, t.exportTimeout)

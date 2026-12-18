@@ -942,6 +942,7 @@ func TestIncludedAttributesLimitExport(t *testing.T) {
 		{"a blank entry matches nothing", `, "included_attributes": [""]`, nil, modelAndUsage, nil},
 		{"a raw body is exported when named", `, "included_attributes": ["bifrost.raw_request"]`, nil, append([]string{schemas.AttrBifrostRawRequest}, modelAndUsage...), nil},
 		{"excluded_attributes wins", `, "included_attributes": ["safeguards", "session.id"], "excluded_attributes": ["safeguards", "gen_ai.usage.cost"]`, []string{"session.id"}, []string{schemas.AttrRequestModel, schemas.AttrResponseModel, schemas.AttrInputTokens}, nil},
+		{"excluded_attributes drops a wildcard match", `, "included_attributes": ["http.*", "session.*"], "excluded_attributes": ["http.request.header.x-tenant"]`, []string{schemas.AttrHTTPRequestMethod, "session.id"}, modelAndUsage, nil},
 		{"naming content does not undo disable_content_logging", `, "included_attributes": ["gen_ai.input.messages", "bifrost.raw_request"], "disable_content_logging": true`, nil, modelAndUsage, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
