@@ -314,6 +314,14 @@ bifrost:
         - name: "vertex-key"
           value: ""
           weight: 1
+          aliases:
+            legacy: "gemini-2.5-flash"
+            deployed:
+              model_id: "custom-model"
+              vertex_endpoint: {format: "openai_chat", endpoint_id: "2222", method: "chat_completions"}
+            published:
+              model_id: "meta/muse-ember-1.1"
+              vertex_endpoint: {format: "openai_responses", publisher: "meta"}
           vertex_key_config:
             project_id: "my-project"
             region: "us-central1"
@@ -370,6 +378,9 @@ assert_field_value 'providers.azure.keys[0].azure_key_config.api_version' '.prov
 assert_field_value 'providers.vertex.keys[0].vertex_key_config.project_id' '.providers.vertex.keys.[0].vertex_key_config.project_id' '"my-project"'
 assert_field_value 'providers.vertex.keys[0].vertex_key_config.region' '.providers.vertex.keys.[0].vertex_key_config.region' '"us-central1"'
 assert_field_value 'providers.vertex.keys[0].vertex_key_config.auth_credentials' '.providers.vertex.keys.[0].vertex_key_config.auth_credentials' '"env.GOOGLE_CREDS"'
+assert_field_value 'Vertex string alias' '.providers.vertex.keys.[0].aliases.legacy' '"gemini-2.5-flash"'
+assert_field_value 'Vertex deployment alias' '.providers.vertex.keys.[0].aliases.deployed.vertex_endpoint' '{"endpoint_id":"2222","format":"openai_chat","method":"chat_completions"}'
+assert_field_value 'Vertex publisher alias' '.providers.vertex.keys.[0].aliases.published.vertex_endpoint' '{"format":"openai_responses","publisher":"meta"}'
 
 # Bedrock key config
 assert_field_value 'providers.bedrock.keys[0].bedrock_key_config.region' '.providers.bedrock.keys.[0].bedrock_key_config.region' '"us-east-1"'

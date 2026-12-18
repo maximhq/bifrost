@@ -43,6 +43,7 @@ func cloneBifrostReq(req *schemas.BifrostRequest) *schemas.BifrostRequest {
 
 func cloneChatParameters(params *schemas.ChatParameters) *schemas.ChatParameters {
 	cloned := *params
+	cloned.BeforeCompat = nil
 	if params.Reasoning != nil {
 		reasoning := *params.Reasoning
 		cloned.Reasoning = &reasoning

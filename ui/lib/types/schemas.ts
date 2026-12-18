@@ -947,6 +947,8 @@ export const modelFamilySchema = z.enum([
 	"titan",
 ]);
 
+export const vertexPublisherSchema = z.string().regex(/^[a-z0-9-]+$/, msg("validation.vertexPublisher"));
+
 // AliasConfig schema — mirrors schemas.AliasConfig with the embedded
 // provider sub-configs flattened to top-level optional fields (matches Go's
 // embedded-pointer-struct JSON output).
@@ -968,11 +970,14 @@ const aliasConfigObjectSchema = z.object({
 	project_number: secretVarSchema.optional(),
 	force_single_region: z.boolean().optional(),
 	vertex_endpoint: z
-		.object({
-			endpoint_id: z.string().regex(/^[A-Za-z0-9_-]+$/, msg("validation.vertexEndpointId")),
-			format: z.enum(["openai_chat"]),
-			method: z.enum(["raw_predict", "chat_completions"]).optional(),
-		})
+		.discriminatedUnion("format", [
+			z.strictObject({
+				format: z.literal("openai_chat"),
+				endpoint_id: z.string().regex(/^[A-Za-z0-9_-]+$/, msg("validation.vertexEndpointId")),
+				method: z.enum(["raw_predict", "chat_completions"]).optional(),
+			}),
+			z.strictObject({ format: z.literal("openai_responses"), publisher: vertexPublisherSchema }),
+		])
 		.optional(),
 	// Bedrock overrides
 	inference_profile_arn: secretVarSchema.optional(),
@@ -990,7 +995,10 @@ const aliasConfigObjectSchema = z.object({
 // both shapes here so edit-time validation doesn't reject hydrated state.
 export const aliasConfigSchema = z.preprocess(
 	(value) => (typeof value === "string" ? { model_id: value } : value),
-	aliasConfigObjectSchema,
+	aliasConfigObjectSchema.refine((alias) => alias.vertex_endpoint?.format !== "openai_responses" || !alias.model_id.endsWith("/"), {
+		path: ["model_id"],
+		...msg("validation.vertexPublisherModel"),
+	}),
 );
 
 // Model provider key schema

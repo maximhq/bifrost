@@ -560,6 +560,8 @@
 		"grpcHostPortFormat": "Для gRPC укажите в формате <host>:<port> (например, {{example}})",
 		"invalidInput": "Некорректные данные",
 		"vertexEndpointId": "Введите ID конечной точки Vertex или вставьте поддерживаемый URL конечной точки",
+		"vertexPublisher": "В ID издателя используйте только строчные латинские буквы, цифры и дефисы.",
+		"vertexPublisherModel": "Укажите ID модели после последней косой черты.",
 		"basetenDeploymentUrl": "URL развёртывания должен быть абсолютным https URL без учётных данных, параметров запроса и фрагмента",
 		"mcp": {
 			"privateKeyRequired": "Для private_key_jwt требуется закрытый ключ",

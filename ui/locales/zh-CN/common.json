@@ -542,6 +542,8 @@
 		"grpcHostPortFormat": "gRPC 地址必须采用 <host>:<port> 格式（例如 {{example}}）",
 		"invalidInput": "输入无效",
 		"vertexEndpointId": "请输入 Vertex 端点 ID，或粘贴受支持的端点 URL",
+		"vertexPublisher": "发布商 ID 只能包含小写英文字母、数字或连字符。",
+		"vertexPublisherModel": "请在最后一个斜杠后输入模型 ID。",
 		"basetenDeploymentUrl": "部署 URL 必须是不含凭据、查询参数或片段的绝对 https URL",
 		"mcp": {
 			"privateKeyRequired": "private_key_jwt 需要私钥",

@@ -8,6 +8,24 @@ const base = { project_id: secret("my-project"), region: secret("us-central1") }
 const audience = secret("//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/eks/providers/aws");
 
 describe("Vertex custom endpoint", () => {
+	it("accepts a publisher alias only with a publisher ID and a final model segment", () => {
+		const publisher = { format: "openai_responses", publisher: "openai-2" };
+		const alias = { model_id: "openai/model", vertex_endpoint: publisher };
+		expect(aliasConfigSchema.parse(alias)).toEqual(alias);
+		for (const vertex_endpoint of [
+			{ format: "openai_responses" },
+			{ ...publisher, publisher: "" },
+			{ ...publisher, publisher: "OpenAI" },
+			{ ...publisher, publisher: "a/b" },
+			{ ...publisher, method: "raw_predict" },
+			{ ...publisher, endpoint_id: "2222" },
+			{ format: "openai_chat", endpoint_id: "2222", publisher: "openai" },
+		]) {
+			expect(aliasConfigSchema.safeParse({ ...alias, vertex_endpoint }).success).toBe(false);
+		}
+		expect(aliasConfigSchema.safeParse({ ...alias, model_id: "openai/" }).success).toBe(false);
+	});
+
 	it("preserves both serving methods and accepts the default method", () => {
 		for (const method of [undefined, "raw_predict", "chat_completions"]) {
 			const alias = {

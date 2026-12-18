@@ -14,6 +14,7 @@ import (
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/providers/anthropic"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -721,12 +722,12 @@ func TestWrapConvertedStreamPostHookRunnerSendsAssistantRoleOnce(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var roles []*string
-			runner := wrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			runner := providerUtils.WrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 				require.NotNil(t, result.ChatResponse)
 				require.NotEmpty(t, result.ChatResponse.Choices)
 				roles = append(roles, result.ChatResponse.Choices[0].Delta.Role)
 				return result, bifrostErr
-			}, schemas.ResponsesRequest)
+			}, schemas.ResponsesRequest, "")
 
 			ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
 			for _, event := range tt.events {
@@ -788,11 +789,11 @@ func TestWrapConvertedStreamPostHookRunnerKeepsStreamIdentityOnEveryChunk(t *tes
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var chunks []*schemas.BifrostChatResponse
-			runner := wrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			runner := providerUtils.WrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 				require.NotNil(t, result.ChatResponse)
 				chunks = append(chunks, result.ChatResponse)
 				return result, bifrostErr
-			}, schemas.ResponsesRequest)
+			}, schemas.ResponsesRequest, "")
 
 			ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
 			for _, event := range tt.events {
@@ -831,7 +832,7 @@ func BenchmarkWrapConvertedStreamPostHookRunner(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		runner := wrapConvertedStreamPostHookRunner(noop, schemas.ResponsesRequest)
+		runner := providerUtils.WrapConvertedStreamPostHookRunner(noop, schemas.ResponsesRequest, "")
 		for _, event := range events {
 			runner(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: event}, nil)
 		}
@@ -872,10 +873,10 @@ func TestWrapConvertedStreamPostHookRunnerMarksConvertedChunks(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var got *schemas.BifrostResponse
-			runner := wrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			runner := providerUtils.WrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 				got = result
 				return result, bifrostErr
-			}, tt.targetType)
+			}, tt.targetType, "")
 			runner(schemas.NewBifrostContext(context.Background(), time.Time{}), tt.result, nil)
 			require.NotNil(t, got)
 			assert.Equal(t, tt.targetType, tt.extra(got).ConvertedRequestType)
@@ -1283,7 +1284,7 @@ func TestWrapConvertedStreamPostHookRunner_ToolCallIndexes(t *testing.T) {
 	}
 	run := func(events ...*schemas.BifrostResponsesStreamResponse) []uint16 {
 		var indexes []uint16
-		runner := wrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		runner := providerUtils.WrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 			if result.ChatResponse != nil {
 				for _, choice := range result.ChatResponse.Choices {
 					if choice.ChatStreamResponseChoice != nil && choice.Delta != nil {
@@ -1294,7 +1295,7 @@ func TestWrapConvertedStreamPostHookRunner_ToolCallIndexes(t *testing.T) {
 				}
 			}
 			return result, bifrostErr
-		}, schemas.ResponsesRequest)
+		}, schemas.ResponsesRequest, "")
 		for _, event := range events {
 			runner(nil, &schemas.BifrostResponse{ResponsesStreamResponse: event}, nil)
 		}

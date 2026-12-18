@@ -271,6 +271,47 @@ type ChatParameters struct {
 	// Dynamic parameters that can be provider-specific, they are directly
 	// added to the request as is.
 	ExtraParams map[string]interface{} `json:"-"`
+
+	// BeforeCompat holds the original controls when catalog filtering precedes Vertex key selection.
+	BeforeCompat *ChatParameters `json:"-"`
+}
+
+// ChatParamsWithoutResponsesEquivalent lists the set chat parameters that
+// ToResponsesRequest cannot carry to the Responses API. user is left out: it only
+// buckets caching and abuse detection and does not change the output contract.
+func ChatParamsWithoutResponsesEquivalent(p *ChatParameters) []string {
+	if p == nil {
+		return nil
+	}
+	var out []string
+	if p.N != nil && *p.N > 1 {
+		out = append(out, "n > 1")
+	}
+	if len(p.Stop) > 0 {
+		out = append(out, "stop")
+	}
+	if p.Seed != nil {
+		out = append(out, "seed")
+	}
+	if p.LogitBias != nil && len(*p.LogitBias) > 0 {
+		out = append(out, "logit_bias")
+	}
+	if p.PresencePenalty != nil {
+		out = append(out, "presence_penalty")
+	}
+	if p.FrequencyPenalty != nil {
+		out = append(out, "frequency_penalty")
+	}
+	if p.Audio != nil || slices.Contains(p.Modalities, "audio") {
+		out = append(out, "audio")
+	}
+	if p.Prediction != nil {
+		out = append(out, "prediction")
+	}
+	if p.WebSearchOptions != nil {
+		out = append(out, "web_search_options")
+	}
+	return out
 }
 
 // UnmarshalJSON implements custom JSON unmarshalling for ChatParameters.

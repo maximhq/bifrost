@@ -2177,6 +2177,76 @@ func TestChatCachePoint_StrippedForPrimaryKeptForBedrockFallback(t *testing.T) {
 	assert.Len(t, req.Input[0].Content.ContentBlocks, 2, "caller's request was mutated")
 }
 
+func TestVertexPublisherChatDispatch(t *testing.T) {
+	key := schemas.Key{Aliases: schemas.KeyAliases{"alias": {
+		ModelID:        "meta/custom",
+		VertexAliasCfg: &schemas.VertexAliasCfg{VertexEndpoint: &schemas.VertexEndpoint{Format: schemas.VertexEndpointOpenAIResponses, Publisher: "meta"}},
+	}}}
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			client := &Bifrost{}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := &schemas.BifrostChatRequest{
+				Provider: schemas.Vertex, Model: "meta/custom",
+				Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hello")}}},
+				Params: &schemas.ChatParameters{Reasoning: &schemas.ChatReasoning{Mode: new("pro")}},
+			}
+			provider := &logprobsResponsesProvider{billingHeaderCaptureProvider: billingHeaderCaptureProvider{stubProvider: stubProvider{key: schemas.Vertex}}}
+			dispatch := func() (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+				provider.chat, provider.responses, provider.streamed = nil, nil, nil
+				if !stream {
+					return client.dispatchChat(ctx, provider, nil, key, req, req)
+				}
+				hook := func(_ *schemas.BifrostContext, r *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+					return r, err
+				}
+				_, err := client.dispatchChatStream(ctx, provider, nil, key, req, hook, nil)
+				if provider.streamed != nil {
+					return provider.streamed.ChatResponse, err
+				}
+				return nil, err
+			}
+			ctx.SetValue(schemas.BifrostContextKeyCompatDroppedParams, []string{"service_tier"})
+			_, err := dispatch()
+			require.Nil(t, err)
+			require.NotNil(t, provider.chat)
+			assert.Equal(t, []string{"service_tier", "reasoning.mode"}, ctx.Value(schemas.BifrostContextKeyCompatDroppedParams))
+
+			ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: "alias", Config: key.Aliases.ResolveConfig("alias")})
+			chat, err := dispatch()
+			require.Nil(t, err)
+			require.NotNil(t, provider.responses)
+			require.NotNil(t, chat)
+			assert.Equal(t, schemas.ResponsesRequest, chat.ExtraFields.ConvertedRequestType)
+			assert.NotEmpty(t, chat.Model)
+			body, marshalErr := providerUtils.MarshalSorted(openai.ToOpenAIResponsesRequest(ctx, provider.responses))
+			require.NoError(t, marshalErr)
+			assert.Equal(t, "pro", providerUtils.GetJSONField(body, "reasoning.mode").Str)
+			assert.Equal(t, []string{"service_tier"}, ctx.Value(schemas.BifrostContextKeyCompatDroppedParams))
+			assert.Nil(t, ctx.Value(schemas.BifrostContextKeyChangeRequestType))
+
+			req.Params = &schemas.ChatParameters{Seed: new(123)}
+			ctx.SetValue(schemas.BifrostContextKeyChangeRequestType, schemas.ResponsesRequest)
+			_, err = dispatch()
+			require.NotNil(t, err)
+			assert.Equal(t, 400, err.EffectiveHTTPStatus())
+			assert.Nil(t, provider.responses)
+			assert.Equal(t, schemas.ResponsesRequest, ctx.Value(schemas.BifrostContextKeyChangeRequestType))
+
+			ctx.ClearValue(schemas.BifrostContextKeyChangeRequestType)
+			req.Params = nil
+			_, err = dispatch()
+			require.Nil(t, err)
+			require.NotNil(t, provider.responses)
+			ctx.ClearValue(schemas.BifrostContextKeyResolvedAlias)
+			_, err = dispatch()
+			require.Nil(t, err)
+			assert.NotNil(t, provider.chat)
+			assert.Nil(t, provider.responses)
+		})
+	}
+}
+
 // TestChatReasoningModeDispatch: reasoning.mode only exists on the OpenAI Responses
 // API, so a chat request that sets it must reach Responses on OpenAI/Azure wires
 // (custom providers resolve through their base type) and stay on chat everywhere

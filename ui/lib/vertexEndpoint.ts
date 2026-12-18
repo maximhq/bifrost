@@ -1,11 +1,11 @@
-import type { VertexEndpoint } from "./types/config";
+import type { VertexDeploymentEndpoint } from "./types/config";
 
 // Parse only the serving routes the supported endpoint formats use. The route
 // gives the method, not the body format, which stays the caller's choice.
 // A pasted URL supplies explicit per-alias project/region overrides; credentials
 // remain on the key. Query parameters and fragments are never persisted.
 export function parseVertexEndpointURL(value: string): {
-	endpoint: Pick<VertexEndpoint, "endpoint_id" | "method">;
+	endpoint: Pick<VertexDeploymentEndpoint, "endpoint_id" | "method">;
 	projectId: string;
 	region: string;
 } | null {

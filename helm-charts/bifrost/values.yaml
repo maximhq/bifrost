@@ -662,6 +662,13 @@ bifrost:
   #     - name: "vertex-key"
   #       value: ""
   #       weight: 1
+  #       aliases:
+  #         bf-publisher-muse:
+  #           model_id: "meta/muse-ember-1.1"
+  #           region: "global"
+  #           vertex_endpoint:
+  #             format: "openai_responses"
+  #             publisher: "meta"
   #       vertex_key_config:
   #         project_id: "my-gcp-project"
   #         region: "us-central1"

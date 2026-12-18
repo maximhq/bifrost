@@ -542,6 +542,8 @@
 		"grpcHostPortFormat": "Debe tener el formato <host>:<port> para gRPC (p. ej., {{example}})",
 		"invalidInput": "Entrada no válida",
 		"vertexEndpointId": "Introduce un ID de endpoint de Vertex o pega una URL de endpoint compatible",
+		"vertexPublisher": "Usa letras minúsculas, dígitos o guiones para el ID del editor.",
+		"vertexPublisherModel": "Introduce un ID de modelo después de la última barra.",
 		"basetenDeploymentUrl": "La URL de implementación debe ser una URL https absoluta sin credenciales, consulta ni fragmento",
 		"mcp": {
 			"privateKeyRequired": "Se requiere una clave privada para private_key_jwt",

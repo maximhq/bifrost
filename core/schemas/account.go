@@ -247,13 +247,11 @@ type VertexAliasCfg struct {
 	VertexEndpoint    *VertexEndpoint `json:"vertex_endpoint,omitempty"`
 }
 
-// VertexEndpoint routes an alias to a custom Vertex endpoint. Format is the body
-// the deployment accepts and Method the Vertex route that carries it, so the wire
-// shape never depends on the model name. AliasConfig.ModelID is the served model
-// name, not the endpoint ID. An omitted Method uses the format's default (raw
-// prediction for openai_chat). Project and region inherit from the key.
+// VertexEndpoint routes an alias to a custom deployment or a publisher.
+// Project and region inherit from the key. Method applies only to deployments.
 type VertexEndpoint struct {
-	EndpointID string               `json:"endpoint_id"`
+	EndpointID string               `json:"endpoint_id,omitempty"`
+	Publisher  string               `json:"publisher,omitempty"`
 	Format     VertexEndpointFormat `json:"format"`
 	Method     VertexEndpointMethod `json:"method,omitempty"`
 }
@@ -261,7 +259,8 @@ type VertexEndpoint struct {
 type VertexEndpointFormat string
 
 const (
-	VertexEndpointOpenAIChat VertexEndpointFormat = "openai_chat"
+	VertexEndpointOpenAIChat      VertexEndpointFormat = "openai_chat"
+	VertexEndpointOpenAIResponses VertexEndpointFormat = "openai_responses"
 )
 
 type VertexEndpointMethod string
@@ -277,6 +276,20 @@ func (e *VertexEndpoint) Validate() error {
 	if e == nil {
 		return nil
 	}
+	if e.Format == VertexEndpointOpenAIResponses {
+		if e.EndpointID != "" || e.Method != "" {
+			return fmt.Errorf("vertex_endpoint.endpoint_id and method must be empty for openai_responses")
+		}
+		if e.Publisher == "" || strings.IndexFunc(e.Publisher, func(c rune) bool {
+			return !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-')
+		}) >= 0 {
+			return fmt.Errorf("vertex_endpoint.publisher must contain only lowercase letters, digits or hyphens")
+		}
+		return nil
+	}
+	if e.Publisher != "" {
+		return fmt.Errorf("vertex_endpoint.publisher requires openai_responses")
+	}
 	if e.EndpointID == "" || strings.IndexFunc(e.EndpointID, func(c rune) bool {
 		return !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-')
 	}) >= 0 {
@@ -291,7 +304,7 @@ func (e *VertexEndpoint) Validate() error {
 			return fmt.Errorf("invalid vertex_endpoint.method %q for format %q: expected raw_predict or chat_completions", e.Method, e.Format)
 		}
 	default:
-		return fmt.Errorf("invalid vertex_endpoint.format %q: expected openai_chat", e.Format)
+		return fmt.Errorf("invalid vertex_endpoint.format %q: expected openai_chat or openai_responses", e.Format)
 	}
 }
 
@@ -520,6 +533,9 @@ func (ka KeyAliases) Validate(providerKey ModelProvider) error {
 			if err := ac.VertexEndpoint.Validate(); err != nil {
 				return fmt.Errorf("alias %q: %w", from, err)
 			}
+			if ac.VertexEndpoint != nil && ac.VertexEndpoint.Format == VertexEndpointOpenAIResponses && strings.TrimSpace(VertexPublisherModel(ac.ModelID)) == "" {
+				return fmt.Errorf("alias %q: model_id must end in a nonempty Vertex publisher model", from)
+			}
 		}
 		if ac.BedrockAliasCfg != nil && providerKey != Bedrock {
 			return fmt.Errorf("alias %q: bedrock sub-config is only valid on Bedrock keys (got provider %q)", from, providerKey)
@@ -596,6 +612,17 @@ func GetVertexEndpoint(ctx *BifrostContext) *VertexEndpoint {
 		return ra.Config.VertexEndpoint
 	}
 	return nil
+}
+
+// IsVertexPublisher reports whether the selected key explicitly serves Responses through a Vertex publisher.
+func IsVertexPublisher(ctx *BifrostContext) bool {
+	endpoint := GetVertexEndpoint(ctx)
+	return endpoint != nil && endpoint.Format == VertexEndpointOpenAIResponses
+}
+
+// VertexPublisherModel returns the final model_id segment sent to an explicit Vertex publisher.
+func VertexPublisherModel(model string) string {
+	return model[strings.LastIndexByte(model, '/')+1:]
 }
 
 // ResolveFamily returns the model family for the current attempt, walking

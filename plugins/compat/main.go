@@ -202,6 +202,9 @@ func (p *CompatPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 				if len(droppedParams) == 0 {
 					ctx.Log(schemas.LogLevelDebug, fmt.Sprintf("no unsupported params to drop for model %s", model))
 				} else {
+					if req.ChatRequest != nil && req.ChatRequest.Params != nil && (reqProvider == schemas.Vertex || !slices.Contains(schemas.StandardProviders, reqProvider)) {
+						modifiedReq.ChatRequest.Params.BeforeCompat = req.ChatRequest.Params
+					}
 					ctx.SetValue(schemas.BifrostContextKeyCompatDroppedParams, droppedParams)
 					p.logger.Debug("compat: dropped unsupported params for model %s: %v", model, droppedParams)
 					ctx.Log(schemas.LogLevelWarn, fmt.Sprintf("dropped %d unsupported param(s) for model %s: %s", len(droppedParams), model, strings.Join(droppedParams, ", ")))
@@ -259,6 +262,11 @@ func (p *CompatPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 	if result != nil {
 		if droppedParams, ok := ctx.Value(schemas.BifrostContextKeyCompatDroppedParams).([]string); ok {
 			if extraFields := result.GetExtraFields(); extraFields != nil {
+				if result.ChatResponse != nil && extraFields.ConvertedRequestType == schemas.ResponsesRequest && schemas.IsVertexPublisher(ctx) {
+					droppedParams = slices.DeleteFunc(slices.Clone(droppedParams), func(name string) bool {
+						return name == "logprobs" || name == "top_logprobs"
+					})
+				}
 				extraFields.DroppedCompatPluginParams = droppedParams
 			}
 		}

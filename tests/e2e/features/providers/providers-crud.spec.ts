@@ -307,7 +307,7 @@ test.describe("Providers", () => {
       await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
     });
 
-    test("should configure both Vertex OpenAI endpoint methods and restore standard routing", async ({ providersPage, page }) => {
+    test("should configure Vertex deployments, preserve a publisher on weight edits and restore standard routing", async ({ providersPage, page }) => {
       if (!(await providersPage.providerExists("vertex"))) {
         await providersPage.addKnownProviderFromDropdown("vertex");
         createdProviders.push("vertex");
@@ -374,8 +374,26 @@ test.describe("Providers", () => {
       expect(alias.vertex_endpoint).toEqual({ endpoint_id: "2222222222", format: "openai_chat", method: "chat_completions" });
       await edit();
       await expect(page.getByTestId("deployment-vertex-serving-mode")).toContainText("Chat completions");
+      await selectMode("Publisher — Responses API");
+      await expect(page.getByTestId("deployment-vertex-endpoint")).toHaveCount(0);
+      await page.getByTestId("deployment-vertex-publisher").fill("bad/id");
+      await providersPage.keySaveBtn.click();
+      await expect(page.getByTestId("deployment-vertex-publisher-error")).toBeVisible();
+      await page.getByTestId("deployment-vertex-publisher").fill("meta");
+      await save();
+      const publisherAlias = await savedAlias();
+      expect(publisherAlias.vertex_endpoint).toEqual({ format: "openai_responses", publisher: "meta" });
+
+      await providersPage.dismissToasts();
+      await providersPage.editKey(keyName, { weight: 0.7 });
+      await expect(providersPage.getKeyRow(keyName).getByTestId("key-weight-value")).toContainText("0.7");
+      expect(await savedAlias()).toEqual(publisherAlias);
+      await edit();
+      await expect(page.getByTestId("deployment-vertex-serving-mode")).toContainText("Publisher — Responses API");
+      await expect(page.getByTestId("deployment-vertex-publisher")).toHaveValue("meta");
       await selectMode("Standard Vertex");
       await expect(page.getByTestId("deployment-vertex-endpoint")).toHaveCount(0);
+      await expect(page.getByTestId("deployment-vertex-publisher")).toHaveCount(0);
       await save();
       expect((await savedAlias()).vertex_endpoint).toBeUndefined();
     });
