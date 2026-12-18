@@ -173,72 +173,74 @@ func toolSyncIntervalDurationToStoredSeconds(interval time.Duration) (int, error
 // SchemaKeyFromTableKey converts a database key to a schema key.
 func SchemaKeyFromTableKey(dbKey tables.TableKey) schemas.Key {
 	return schemas.Key{
-		ID:                     dbKey.KeyID,
-		Name:                   dbKey.Name,
-		Value:                  dbKey.Value,
-		Models:                 dbKey.Models,
-		BlacklistedModels:      dbKey.BlacklistedModels,
-		Weight:                 getWeight(dbKey.Weight),
-		Enabled:                dbKey.Enabled,
-		UseForBatchAPI:         dbKey.UseForBatchAPI,
-		UseAnthropicEndpoints:  dbKey.UseAnthropicEndpoints,
-		UseOpenAIEndpoints:     dbKey.UseOpenAIEndpoints,
-		DisableContentLogging:  dbKey.DisableContentLogging,
-		ServiceTier:            dbKey.ServiceTier,
-		AzureKeyConfig:         dbKey.AzureKeyConfig,
-		VertexKeyConfig:        dbKey.VertexKeyConfig,
-		BedrockKeyConfig:       dbKey.BedrockKeyConfig,
-		BedrockMantleKeyConfig: dbKey.BedrockMantleKeyConfig,
-		SageMakerKeyConfig:     dbKey.SageMakerKeyConfig,
-		Aliases:                dbKey.Aliases,
-		VLLMKeyConfig:          dbKey.VLLMKeyConfig,
-		ReplicateKeyConfig:     dbKey.ReplicateKeyConfig,
-		OllamaKeyConfig:        dbKey.OllamaKeyConfig,
-		SGLKeyConfig:           dbKey.SGLKeyConfig,
-		DatabricksKeyConfig:    dbKey.DatabricksKeyConfig,
-		CloudflareKeyConfig:    dbKey.CloudflareKeyConfig,
-		AnthropicKeyConfig:     dbKey.AnthropicKeyConfig,
-		OAuthKeyConfig:         dbKey.OAuthKeyConfig,
-		ConfigHash:             dbKey.ConfigHash,
-		Status:                 schemas.KeyStatusType(dbKey.Status),
-		Description:            dbKey.Description,
+		ID:                      dbKey.KeyID,
+		Name:                    dbKey.Name,
+		Value:                   dbKey.Value,
+		Models:                  dbKey.Models,
+		BlacklistedModels:       dbKey.BlacklistedModels,
+		Weight:                  getWeight(dbKey.Weight),
+		Enabled:                 dbKey.Enabled,
+		UseForBatchAPI:          dbKey.UseForBatchAPI,
+		UseAnthropicEndpoints:   dbKey.UseAnthropicEndpoints,
+		UseOpenAIEndpoints:      dbKey.UseOpenAIEndpoints,
+		DisableContentLogging:   dbKey.DisableContentLogging,
+		ServiceTier:             dbKey.ServiceTier,
+		AzureKeyConfig:          dbKey.AzureKeyConfig,
+		VertexKeyConfig:         dbKey.VertexKeyConfig,
+		BedrockKeyConfig:        dbKey.BedrockKeyConfig,
+		BedrockMantleKeyConfig:  dbKey.BedrockMantleKeyConfig,
+		SageMakerKeyConfig:      dbKey.SageMakerKeyConfig,
+		Aliases:                 dbKey.Aliases,
+		VLLMKeyConfig:           dbKey.VLLMKeyConfig,
+		ReplicateKeyConfig:      dbKey.ReplicateKeyConfig,
+		OllamaKeyConfig:         dbKey.OllamaKeyConfig,
+		SGLKeyConfig:            dbKey.SGLKeyConfig,
+		DatabricksKeyConfig:     dbKey.DatabricksKeyConfig,
+		CloudflareKeyConfig:     dbKey.CloudflareKeyConfig,
+		CoreWeaveForgeKeyConfig: dbKey.CoreWeaveForgeKeyConfig,
+		AnthropicKeyConfig:      dbKey.AnthropicKeyConfig,
+		OAuthKeyConfig:          dbKey.OAuthKeyConfig,
+		ConfigHash:              dbKey.ConfigHash,
+		Status:                  schemas.KeyStatusType(dbKey.Status),
+		Description:             dbKey.Description,
 	}
 }
 
 // tableKeyFromSchemaKey converts a schema key to a database key.
 func tableKeyFromSchemaKey(provider tables.TableProvider, key schemas.Key) (tables.TableKey, error) {
 	dbKey := tables.TableKey{
-		Provider:               provider.Name,
-		ProviderID:             provider.ID,
-		KeyID:                  key.ID,
-		Name:                   key.Name,
-		Value:                  key.Value,
-		Models:                 key.Models,
-		BlacklistedModels:      key.BlacklistedModels,
-		Weight:                 &key.Weight,
-		Enabled:                key.Enabled,
-		UseForBatchAPI:         key.UseForBatchAPI,
-		UseAnthropicEndpoints:  key.UseAnthropicEndpoints,
-		UseOpenAIEndpoints:     key.UseOpenAIEndpoints,
-		DisableContentLogging:  key.DisableContentLogging,
-		ServiceTier:            key.ServiceTier,
-		AzureKeyConfig:         key.AzureKeyConfig,
-		VertexKeyConfig:        key.VertexKeyConfig,
-		BedrockKeyConfig:       key.BedrockKeyConfig,
-		BedrockMantleKeyConfig: key.BedrockMantleKeyConfig,
-		SageMakerKeyConfig:     key.SageMakerKeyConfig,
-		Aliases:                key.Aliases,
-		VLLMKeyConfig:          key.VLLMKeyConfig,
-		ReplicateKeyConfig:     key.ReplicateKeyConfig,
-		OllamaKeyConfig:        key.OllamaKeyConfig,
-		SGLKeyConfig:           key.SGLKeyConfig,
-		DatabricksKeyConfig:    key.DatabricksKeyConfig,
-		CloudflareKeyConfig:    key.CloudflareKeyConfig,
-		AnthropicKeyConfig:     key.AnthropicKeyConfig,
-		OAuthKeyConfig:         key.OAuthKeyConfig,
-		ConfigHash:             key.ConfigHash,
-		Status:                 string(key.Status),
-		Description:            key.Description,
+		Provider:                provider.Name,
+		ProviderID:              provider.ID,
+		KeyID:                   key.ID,
+		Name:                    key.Name,
+		Value:                   key.Value,
+		Models:                  key.Models,
+		BlacklistedModels:       key.BlacklistedModels,
+		Weight:                  &key.Weight,
+		Enabled:                 key.Enabled,
+		UseForBatchAPI:          key.UseForBatchAPI,
+		UseAnthropicEndpoints:   key.UseAnthropicEndpoints,
+		UseOpenAIEndpoints:      key.UseOpenAIEndpoints,
+		DisableContentLogging:   key.DisableContentLogging,
+		ServiceTier:             key.ServiceTier,
+		AzureKeyConfig:          key.AzureKeyConfig,
+		VertexKeyConfig:         key.VertexKeyConfig,
+		BedrockKeyConfig:        key.BedrockKeyConfig,
+		BedrockMantleKeyConfig:  key.BedrockMantleKeyConfig,
+		SageMakerKeyConfig:      key.SageMakerKeyConfig,
+		Aliases:                 key.Aliases,
+		VLLMKeyConfig:           key.VLLMKeyConfig,
+		ReplicateKeyConfig:      key.ReplicateKeyConfig,
+		OllamaKeyConfig:         key.OllamaKeyConfig,
+		SGLKeyConfig:            key.SGLKeyConfig,
+		DatabricksKeyConfig:     key.DatabricksKeyConfig,
+		CloudflareKeyConfig:     key.CloudflareKeyConfig,
+		CoreWeaveForgeKeyConfig: key.CoreWeaveForgeKeyConfig,
+		AnthropicKeyConfig:      key.AnthropicKeyConfig,
+		OAuthKeyConfig:          key.OAuthKeyConfig,
+		ConfigHash:              key.ConfigHash,
+		Status:                  string(key.Status),
+		Description:             key.Description,
 	}
 
 	if key.AzureKeyConfig != nil {
@@ -898,37 +900,38 @@ func (s *RDBConfigStore) UpdateProvidersConfig(ctx context.Context, providers ma
 				}
 			}
 			dbKey := tables.TableKey{
-				Provider:               dbProvider.Name,
-				ProviderID:             dbProvider.ID,
-				KeyID:                  key.ID,
-				Name:                   key.Name,
-				Value:                  key.Value,
-				Models:                 key.Models,
-				BlacklistedModels:      key.BlacklistedModels,
-				Weight:                 &key.Weight,
-				Enabled:                key.Enabled,
-				UseForBatchAPI:         key.UseForBatchAPI,
-				UseAnthropicEndpoints:  key.UseAnthropicEndpoints,
-				UseOpenAIEndpoints:     key.UseOpenAIEndpoints,
-				DisableContentLogging:  key.DisableContentLogging,
-				ServiceTier:            key.ServiceTier,
-				AzureKeyConfig:         key.AzureKeyConfig,
-				VertexKeyConfig:        key.VertexKeyConfig,
-				BedrockKeyConfig:       key.BedrockKeyConfig,
-				BedrockMantleKeyConfig: key.BedrockMantleKeyConfig,
-				SageMakerKeyConfig:     key.SageMakerKeyConfig,
-				Aliases:                key.Aliases,
-				VLLMKeyConfig:          key.VLLMKeyConfig,
-				ReplicateKeyConfig:     key.ReplicateKeyConfig,
-				OllamaKeyConfig:        key.OllamaKeyConfig,
-				SGLKeyConfig:           key.SGLKeyConfig,
-				DatabricksKeyConfig:    key.DatabricksKeyConfig,
-				CloudflareKeyConfig:    key.CloudflareKeyConfig,
-				AnthropicKeyConfig:     key.AnthropicKeyConfig,
-				OAuthKeyConfig:         key.OAuthKeyConfig,
-				ConfigHash:             keyHash,
-				Status:                 string(key.Status),
-				Description:            key.Description,
+				Provider:                dbProvider.Name,
+				ProviderID:              dbProvider.ID,
+				KeyID:                   key.ID,
+				Name:                    key.Name,
+				Value:                   key.Value,
+				Models:                  key.Models,
+				BlacklistedModels:       key.BlacklistedModels,
+				Weight:                  &key.Weight,
+				Enabled:                 key.Enabled,
+				UseForBatchAPI:          key.UseForBatchAPI,
+				UseAnthropicEndpoints:   key.UseAnthropicEndpoints,
+				UseOpenAIEndpoints:      key.UseOpenAIEndpoints,
+				DisableContentLogging:   key.DisableContentLogging,
+				ServiceTier:             key.ServiceTier,
+				AzureKeyConfig:          key.AzureKeyConfig,
+				VertexKeyConfig:         key.VertexKeyConfig,
+				BedrockKeyConfig:        key.BedrockKeyConfig,
+				BedrockMantleKeyConfig:  key.BedrockMantleKeyConfig,
+				SageMakerKeyConfig:      key.SageMakerKeyConfig,
+				Aliases:                 key.Aliases,
+				VLLMKeyConfig:           key.VLLMKeyConfig,
+				ReplicateKeyConfig:      key.ReplicateKeyConfig,
+				OllamaKeyConfig:         key.OllamaKeyConfig,
+				SGLKeyConfig:            key.SGLKeyConfig,
+				DatabricksKeyConfig:     key.DatabricksKeyConfig,
+				CloudflareKeyConfig:     key.CloudflareKeyConfig,
+				CoreWeaveForgeKeyConfig: key.CoreWeaveForgeKeyConfig,
+				AnthropicKeyConfig:      key.AnthropicKeyConfig,
+				OAuthKeyConfig:          key.OAuthKeyConfig,
+				ConfigHash:              keyHash,
+				Status:                  string(key.Status),
+				Description:             key.Description,
 			}
 
 			// Handle Azure config
@@ -1567,8 +1570,8 @@ func (s *RDBConfigStore) GetMCPConfig(ctx context.Context) (*schemas.MCPConfig, 
 			// This will never happen, but just in case.
 			return &schemas.MCPConfig{
 				ToolManagerConfig: &schemas.MCPToolManagerConfig{
-					ToolExecutionTimeout: schemas.Duration(30 * time.Second), // default from TableClientConfig
-					MaxAgentDepth:        10,                                 // default from TableClientConfig
+					ToolExecutionTimeout: schemas.Duration(schemas.DefaultToolExecutionTimeout), // default from TableClientConfig
+					MaxAgentDepth:        10,                                                    // default from TableClientConfig
 				},
 			}, nil
 		}
@@ -4407,6 +4410,61 @@ func (s *RDBConfigStore) UpdateVirtualKey(ctx context.Context, virtualKey *table
 		}
 	}
 	return nil
+}
+
+// virtualKeyRotationColumns are the columns a rotation owns. RotateVirtualKeyValue writes
+// these and nothing else.
+var virtualKeyRotationColumns = []string{"value", "value_hash", "encryption_status", "previous_value", "previous_value_hash", "previous_value_expires_at", "rotated_at", "updated_at"}
+
+// RotateVirtualKeyValue replaces the key's value with newValue. It reads the row under the
+// row lock and writes only virtualKeyRotationColumns, so every other column keeps what is
+// stored: an update that committed after the caller read the key (is_active switched off,
+// a new owner, a new expiry) is not written back from a stale copy. The retired value is
+// the one stored at that moment; with a cooldown it keeps authenticating until
+// now+cooldown, and without one the grace state is cleared. It returns the row as stored,
+// with its values in plain text.
+func (s *RDBConfigStore) RotateVirtualKeyValue(ctx context.Context, id string, newValue string, cooldown time.Duration, tx ...*gorm.DB) (*tables.TableVirtualKey, error) {
+	if len(tx) == 0 {
+		var rotated *tables.TableVirtualKey
+		err := s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
+			var err error
+			rotated, err = s.RotateVirtualKeyValue(ctx, id, newValue, cooldown, transaction)
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
+		return rotated, nil
+	}
+	txDB := tx[0]
+
+	var vk tables.TableVirtualKey
+	if err := dbForUpdate(txDB.WithContext(ctx)).First(&vk, "id = ?", id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrNotFound
+		}
+		return nil, s.parseGormError(err)
+	}
+	oldValue := vk.Value.GetValue()
+	if newValue == "" || newValue == oldValue {
+		return nil, fmt.Errorf("virtual key %s: the new value must be set and differ from the current one", id)
+	}
+	now := time.Now().UTC()
+	vk.Value = *schemas.NewSecretVar(newValue)
+	vk.RotatedAt = &now
+	if cooldown > 0 {
+		vk.PreviousValue = *schemas.NewSecretVar(oldValue)
+		expiresAt := now.Add(cooldown)
+		vk.PreviousValueExpiresAt = &expiresAt
+	} else {
+		vk.ClearPreviousValue()
+	}
+	stored := vk // BeforeSave encrypts the values in place
+	if err := txDB.WithContext(ctx).Select(virtualKeyRotationColumns).Updates(&stored).Error; err != nil {
+		return nil, s.parseGormError(err)
+	}
+	vk.ValueHash, vk.PreviousValueHash, vk.EncryptionStatus, vk.UpdatedAt = stored.ValueHash, stored.PreviousValueHash, stored.EncryptionStatus, stored.UpdatedAt
+	return &vk, nil
 }
 
 // GetKeysByIDs retrieves multiple keys by their IDs

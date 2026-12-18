@@ -438,7 +438,7 @@
           "type": "integer",
           "minimum": 1,
           "description": "DEPRECATED: Timeout for individual MCP tool execution in seconds. Use mcp.tool_manager_config.tool_execution_timeout.",
-          "default": 30
+          "default": 180
         },
         "mcp_code_mode_binding_level": {
           "type": "string",
@@ -1053,6 +1053,9 @@
         },
         "kimchi": {
           "$ref": "#/$defs/provider"
+        },
+        "coreweave_forge": {
+          "$ref": "#/$defs/provider_with_coreweave_forge_config"
         },
         "cloudflare": {
           "$ref": "#/$defs/provider_with_cloudflare_config"
@@ -7038,8 +7041,7 @@
         },
         "export_timeout": {
           "type": "integer",
-          "description": "Maximum time in seconds for a single trace export. Bounds how long a slow or unreachable collector can hold an export goroutine; gRPC exports have no other timeout.",
-          "default": 5,
+          "description": "Maximum time in seconds for a trace export or an HTTP metrics export, including HTTP metrics retries. Omit to use 5 seconds for traces and 10 seconds for HTTP metrics. Does not apply to gRPC metrics.",
           "minimum": 1,
           "maximum": 60
         },
@@ -7505,6 +7507,24 @@
         "description": {
           "type": "string",
           "description": "What the router is for."
+        },
+        "migration": {
+          "type": "object",
+          "description": "Written by the v3 migration CLI. Keep these values when copying the generated router.",
+          "additionalProperties": false,
+          "properties": {
+            "previous_priority": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Original file priority used to recognize an automatic priority move and preserve dashboard edits."
+            },
+            "chain_group": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "description": "The first router ID of a split chained rule. All pieces fire at most once together per request."
+            }
+          }
         },
         "mode": {
           "type": "string",
@@ -9525,6 +9545,28 @@
         }
       ]
     },
+    "coreweave_forge_key": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/base_key"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "coreweave_forge_key_config": {
+              "type": "object",
+              "properties": {
+                "project": {
+                  "type": "string",
+                  "description": "CoreWeave Forge billing project in <team>/<project> format sent as the OpenAI-Project header (optional)"
+                }
+              },
+              "additionalProperties": false
+            }
+          }
+        }
+      ]
+    },
     "deepseek_key": {
       "allOf": [
         {
@@ -10527,6 +10569,61 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/cloudflare_key"
+          },
+          "minItems": 1,
+          "description": "API keys for this provider"
+        },
+        "network_config": {
+          "$ref": "#/$defs/network_config"
+        },
+        "concurrency_and_buffer_size": {
+          "$ref": "#/$defs/concurrency_and_buffer_size"
+        },
+        "proxy_config": {
+          "$ref": "#/$defs/proxy_config"
+        },
+        "send_back_raw_request": {
+          "type": "boolean",
+          "description": "Include raw request in BifrostResponse (default: false)"
+        },
+        "send_back_raw_response": {
+          "type": "boolean",
+          "description": "Include raw response in BifrostResponse (default: false)"
+        },
+        "store_raw_request_response": {
+          "type": "boolean",
+          "description": "Capture raw request/response for internal logging only; strip from API responses returned to clients (default: false)"
+        },
+        "ignore_provider_cost": {
+          "type": "boolean",
+          "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
+        },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
+        },
+        "injected_tools": {
+          "$ref": "#/$defs/injected_tools"
+        },
+        "passthrough": {
+          "$ref": "#/$defs/passthrough_policy"
+        },
+        "custom_provider_config": {
+          "$ref": "#/$defs/custom_provider_config"
+        }
+      },
+      "additionalProperties": false
+    },
+    "provider_with_coreweave_forge_config": {
+      "type": "object",
+      "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
+        "keys": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/coreweave_forge_key"
           },
           "minItems": 1,
           "description": "API keys for this provider"
@@ -11764,7 +11861,7 @@
           ],
           "description": "Tool execution timeout. Accepts a duration string (e.g. \"30s\", \"2m\") or an integer number of seconds (e.g. 30 means 30 seconds).",
           "minimum": 1,
-          "default": 30
+          "default": 180
         },
         "max_agent_depth": {
           "type": "integer",

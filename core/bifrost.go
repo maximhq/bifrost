@@ -38,6 +38,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/cerebras"
 	"github.com/maximhq/bifrost/core/providers/cloudflare"
 	"github.com/maximhq/bifrost/core/providers/cohere"
+	"github.com/maximhq/bifrost/core/providers/coreweaveforge"
 	"github.com/maximhq/bifrost/core/providers/databricks"
 	"github.com/maximhq/bifrost/core/providers/deepseek"
 	"github.com/maximhq/bifrost/core/providers/elevenlabs"
@@ -154,6 +155,8 @@ type Bifrost struct {
 	retiredWorkerWaits         sync.Map                              // provider old-worker cleanup wait groups (thread-safe), stores *sync.WaitGroup
 	providerLifecycleMu        sync.RWMutex                          // prevents provider updates from racing with shutdown cleanup waits
 	providerMutexes            sync.Map                              // mutexes for each provider to prevent concurrent updates (thread-safe)
+	responsesOnlyChatModels    sync.Map                              // provider+model pairs whose chat requests with function tools and reasoning go through the Responses API, learned from provider 400s; one entry per pair, shared by all keys, kept for the process lifetime
+	responsesOnlyChatLearned   atomic.Bool                           // set once responsesOnlyChatModels holds an entry; chat dispatch skips the lookup until then
 	channelMessagePool         sync.Pool                             // Pool for ChannelMessage objects, initial pool size is set in Init
 	responseChannelPool        sync.Pool                             // Pool for response channels, initial pool size is set in Init
 	errorChannelPool           sync.Pool                             // Pool for error channels, initial pool size is set in Init
@@ -656,6 +659,18 @@ type listModelsContextKey string
 // whose failed poll may be answered from the model catalog.
 const listAllModelsFallbackKey listModelsContextKey = "list-all-models-catalog-fallback"
 
+// listAllModelsLastKnownKey carries the failed poll (a *lastKnownPoll) for the last-known pass
+// ListAllModels runs for a provider whose first-page poll it gave up on before the worker could
+// answer. tryRequest answers that pass after the pre-hooks from the catalog listing of the
+// provider the hooks selected, so the post-hooks narrow it and no provider call is made.
+const listAllModelsLastKnownKey listModelsContextKey = "list-all-models-last-known"
+
+// lastKnownPoll is the failed first-page poll a last-known pass stands in for.
+type lastKnownPoll struct {
+	provider schemas.ModelProvider // the provider the poll named; its failure status names it
+	err      *schemas.BifrostError
+}
+
 // isExpectedListModelsError reports whether a per-provider list failure is one the aggregate
 // stays silent about: the provider has no keys, does not support listing, or is blocked.
 func isExpectedListModelsError(err *schemas.BifrostError) bool {
@@ -687,19 +702,166 @@ func (bifrost *Bifrost) lastKnownListModelsResponse(ctx *schemas.BifrostContext,
 		return nil
 	}
 	bifrost.logger.Warn("serving %d last-known models for provider %s from the model catalog after its live poll failed: %s", len(models), providerKey, err.GetErrorString())
-	return &schemas.BifrostResponse{ListModelsResponse: &schemas.BifrostListModelsResponse{
+	return &schemas.BifrostResponse{ListModelsResponse: lastKnownListModels(providerKey, models, err)}
+}
+
+// lastKnownListModels wraps a provider's last-known models with the failed poll's key statuses,
+// or a provider-level list_models_failed status when the error carries none (a timeout), so the
+// listing always tells the client this provider's part of it is not live.
+func lastKnownListModels(providerKey schemas.ModelProvider, models []schemas.Model, err *schemas.BifrostError) *schemas.BifrostListModelsResponse {
+	keyStatuses := err.ExtraFields.KeyStatuses
+	if len(keyStatuses) == 0 {
+		keyStatuses = []schemas.KeyStatus{{
+			Provider: providerKey,
+			Status:   schemas.KeyStatusListModelsFailed,
+			Error:    err,
+		}}
+	}
+	return &schemas.BifrostListModelsResponse{
 		Data:        models,
-		KeyStatuses: err.ExtraFields.KeyStatuses,
-	}}
+		KeyStatuses: keyStatuses,
+	}
+}
+
+// keyStatusesWithoutRaw returns statuses whose nested errors no longer carry the raw request or
+// response the drop flags withhold from the client (a list-models fallback carries the whole poll
+// error there). It copies the slice and each changed error instead of editing them in place,
+// since the post-hooks that logged them may still hold the originals.
+func keyStatusesWithoutRaw(statuses []schemas.KeyStatus, dropReq, dropResp bool) []schemas.KeyStatus {
+	var out []schemas.KeyStatus
+	for i, ks := range statuses {
+		if ks.Error == nil || !(dropReq && ks.Error.ExtraFields.RawRequest != nil || dropResp && ks.Error.ExtraFields.RawResponse != nil) {
+			continue
+		}
+		if out == nil {
+			out = append([]schemas.KeyStatus(nil), statuses...)
+		}
+		errCopy := *ks.Error
+		if dropReq {
+			errCopy.ExtraFields.RawRequest = nil
+		}
+		if dropResp {
+			errCopy.ExtraFields.RawResponse = nil
+		}
+		out[i].Error = &errCopy
+	}
+	if out == nil {
+		return statuses
+	}
+	return out
+}
+
+// lastKnownListModelsShortCircuit answers a list-models request carrying listAllModelsLastKnownKey
+// in place of a provider call: with the catalog's last-known listing of the provider the request
+// names after the pre-hooks, or with the failed poll's error when the catalog has none for it.
+func (bifrost *Bifrost) lastKnownListModelsShortCircuit(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) *schemas.LLMPluginShortCircuit {
+	if req.RequestType != schemas.ListModelsRequest || req.ListModelsRequest == nil {
+		return nil
+	}
+	poll, ok := ctx.Value(listAllModelsLastKnownKey).(*lastKnownPoll)
+	if !ok || poll == nil {
+		return nil
+	}
+	listReq := req.ListModelsRequest
+	models := bifrost.lastKnownModelsFromCatalog(listReq.Provider, listReq.Unfiltered)
+	if len(models) == 0 {
+		errCopy := *poll.err
+		return &schemas.LLMPluginShortCircuit{Error: &errCopy}
+	}
+	// The models are the selected provider's; the failure status stays the polled provider's.
+	return &schemas.LLMPluginShortCircuit{Response: &schemas.BifrostResponse{ListModelsResponse: lastKnownListModels(poll.provider, models, poll.err)}}
+}
+
+// stripClientRawFields removes the raw request/response bytes that were captured only for
+// storage (the drop flags on ctx) from a response or error about to reach the client, including
+// the errors nested in list-models key statuses. It returns the error to hand the client: a copy
+// when anything was dropped, because a post-hook (the logging plugin's error_details) may keep the
+// original and serialize it later. The response is stripped in place: post-hooks copy what they
+// keep from it (the logging plugin stores the model list and marshals the raw bytes up front).
+func stripClientRawFields(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) *schemas.BifrostError {
+	dropReq, _ := ctx.Value(schemas.BifrostContextKeyDropRawRequestFromClient).(bool)
+	dropResp, _ := ctx.Value(schemas.BifrostContextKeyDropRawResponseFromClient).(bool)
+	if !dropReq && !dropResp {
+		return bifrostErr
+	}
+	if bifrostErr != nil {
+		clientErr := *bifrostErr
+		if dropReq {
+			clientErr.ExtraFields.RawRequest = nil
+		}
+		if dropResp {
+			clientErr.ExtraFields.RawResponse = nil
+		}
+		clientErr.ExtraFields.KeyStatuses = keyStatusesWithoutRaw(clientErr.ExtraFields.KeyStatuses, dropReq, dropResp)
+		bifrostErr = &clientErr
+	}
+	if resp != nil {
+		extraField := resp.GetExtraFields()
+		if dropReq {
+			extraField.RawRequest = nil
+		}
+		if dropResp {
+			extraField.RawResponse = nil
+		}
+		if resp.ListModelsResponse != nil {
+			resp.ListModelsResponse.KeyStatuses = keyStatusesWithoutRaw(resp.ListModelsResponse.KeyStatuses, dropReq, dropResp)
+		}
+	}
+	return bifrostErr
+}
+
+// listLastKnownModels serves a provider's last-known catalog models for a first-page poll that
+// failed without the worker answering it, or returns nil when the catalog has none or the pass
+// fails. The listing goes through the request pipeline as a short-circuit, so the pre-hooks
+// admit it and the post-hooks narrow it to what the caller may see exactly as for a live poll;
+// the provider is not called again. The pass runs under its own request ID, so it never shares a
+// log row with the poll, whose late reply may still land on the poll's own row; it names the poll
+// as its parent request so the logs show it as that poll's last-known pass.
+func (bifrost *Bifrost) listLastKnownModels(ctx *schemas.BifrostContext, pollRequestID string, req *schemas.BifrostListModelsRequest, pollErr *schemas.BifrostError) *schemas.BifrostListModelsResponse {
+	// The abandoned poll's worker may still read req, and the pass's pre-hooks may write the
+	// request they get, so the pass runs on its own copy, taken after the poll's pre-hooks routed it.
+	// ExtraParams is copied too: a hook writing a key into it would otherwise write the map the
+	// poll's provider reads.
+	passReq := *req
+	passReq.ExtraParams = maps.Clone(req.ExtraParams)
+	req = &passReq
+	// The catalog is read for the provider the pass's pre-hooks select, so only its presence is
+	// checked here: the short-circuit answers with the poll's error when that listing is empty.
+	if _, ok := bifrost.getModelCatalog().(providerModelLister); !ok {
+		return nil
+	}
+	// The status names the provider the poll was sent to, which the poll's own pre-hooks may have
+	// changed; the timeout error carries it.
+	pollProvider := pollErr.ExtraFields.Provider
+	if pollProvider == "" {
+		pollProvider = req.Provider
+	}
+	passRequestID := uuid.New().String()
+	lastKnownCtx := schemas.NewBifrostContext(ctx, time.Now().Add(listAllModelsProviderTimeout))
+	defer lastKnownCtx.Cancel()
+	lastKnownCtx.SetValue(schemas.BifrostContextKeyRequestID, passRequestID)
+	lastKnownCtx.SetValue(schemas.BifrostContextKeyParentRequestID, pollRequestID)
+	lastKnownCtx.SetValue(listAllModelsLastKnownKey, &lastKnownPoll{provider: pollProvider, err: pollErr})
+	resp, err := bifrost.ListModelsRequest(lastKnownCtx, req)
+	if err != nil {
+		bifrost.logger.Warn("last-known pass %s for provider %s (poll %s) failed: %s", passRequestID, req.Provider, pollRequestID, err.GetErrorString())
+		return nil
+	}
+	if resp == nil {
+		return nil
+	}
+	bifrost.logger.Warn("last-known pass %s serving %d catalog models for provider %s after its live poll %s failed: %s", passRequestID, len(resp.Data), req.Provider, pollRequestID, pollErr.GetErrorString())
+	return resp
 }
 
 // ListAllModels lists all models from all configured providers.
 // It accumulates responses from all providers with a limit of 1000 per provider to get all results.
 // Each page of a provider poll is bounded by listAllModelsProviderTimeout so one unreachable
 // provider cannot block the aggregate, while a reachable provider still gets every page.
-// A provider whose poll fails contributes its last-known models from the model catalog (when one with per-provider listings is configured) instead; that
-// list is substituted in the worker, so the plugin post-hooks filter it like a live listing.
-// A poll still running at the deadline contributes nothing, since no post-hook has seen it.
+// A provider whose first-page poll fails contributes its last-known models from the model catalog
+// (when one with per-provider listings is configured) instead, with a list_models_failed key status
+// unless the poll's own key statuses already say so. The plugin post-hooks filter that list like a
+// live listing, including when the page deadline cut the poll off before its worker could answer.
 func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
 	if req == nil {
 		req = &schemas.BifrostListModelsRequest{}
@@ -748,6 +910,7 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 		models      []schemas.Model
 		keyStatuses []schemas.KeyStatus
 		err         *schemas.BifrostError
+		fromCatalog bool // models are a last-known pass's catalog listing, not a live poll's
 	}
 
 	results := make(chan providerResult, len(providerKeys))
@@ -778,6 +941,7 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 			providerModels := make([]schemas.Model, 0)
 			var providerKeyStatuses []schemas.KeyStatus
 			var providerErr *schemas.BifrostError
+			fromCatalog := false
 
 			// Create request for this provider with limit of 1000
 			providerRequest := &schemas.BifrostListModelsRequest{
@@ -788,12 +952,10 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 
 			iterations := 0
 			for {
-				// check for context cancellation
-				select {
-				case <-ctx.Done():
+				// Stop on cancellation, but still send what earlier pages collected.
+				if ctx.Err() != nil {
 					bifrost.logger.Warn("context cancelled for provider %s", providerKey)
-					return
-				default:
+					break
 				}
 
 				iterations++
@@ -815,8 +977,19 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 					// Some per-provider failures are expected when fanning out across all
 					// configured providers and must not be surfaced as a top-level error
 					if !isExpectedListModelsError(bifrostErr) {
-						providerErr = bifrostErr
 						bifrost.logger.Warn("failed to list models for provider %s: %s", providerKey, bifrostErr.GetErrorString())
+						// The worker answers a failed first-page poll from the catalog only while
+						// tryRequest still waits for it; a poll cut off by the page deadline gets
+						// that answer here instead.
+						if providerRequest.PageToken == "" {
+							if lastKnown := bifrost.listLastKnownModels(ctx, requestID, providerRequest, bifrostErr); lastKnown != nil {
+								providerModels = append(providerModels, lastKnown.Data...)
+								providerKeyStatuses = append(providerKeyStatuses, lastKnown.KeyStatuses...)
+								fromCatalog = true
+								break
+							}
+						}
+						providerErr = bifrostErr
 					}
 					// Collect key statuses from error (failure case)
 					if len(bifrostErr.ExtraFields.KeyStatuses) > 0 {
@@ -825,15 +998,20 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 					break
 				}
 
-				if response == nil || len(response.Data) == 0 {
+				// Key statuses count even when the post-hooks filtered every model out, so a
+				// last-known listing the caller may not see still reports the failed poll.
+				if response != nil && len(response.KeyStatuses) > 0 {
+					providerKeyStatuses = append(providerKeyStatuses, response.KeyStatuses...)
+				}
+
+				// An empty page does not end the listing: plugins (e.g. governance)
+				// filter each page after the provider paginates, so a page whose
+				// models were all filtered out can still carry a NextPageToken.
+				if response == nil {
 					break
 				}
 
 				providerModels = append(providerModels, response.Data...)
-
-				if len(response.KeyStatuses) > 0 {
-					providerKeyStatuses = append(providerKeyStatuses, response.KeyStatuses...)
-				}
 
 				// Check if there are more pages
 				if response.NextPageToken == "" {
@@ -849,6 +1027,7 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 				models:      providerModels,
 				keyStatuses: providerKeyStatuses,
 				err:         providerErr,
+				fromCatalog: fromCatalog,
 			}
 		}(providerKey)
 	}
@@ -861,16 +1040,35 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 	allModels := make([]schemas.Model, 0)
 	allKeyStatuses := make([]schemas.KeyStatus, 0)
 	var firstError *schemas.BifrostError
+	var catalogModels []schemas.Model
 
 	for result := range results {
 		if len(result.models) > 0 {
-			allModels = append(allModels, result.models...)
+			if result.fromCatalog {
+				catalogModels = append(catalogModels, result.models...)
+			} else {
+				allModels = append(allModels, result.models...)
+			}
 		}
 		if len(result.keyStatuses) > 0 {
 			allKeyStatuses = append(allKeyStatuses, result.keyStatuses...)
 		}
 		if result.err != nil && firstError == nil {
 			firstError = result.err
+		}
+	}
+	// A last-known pass a hook routed to another provider can list models that provider's live
+	// poll also returned: each ID is listed once, and a live entry keeps its metadata.
+	if len(catalogModels) > 0 {
+		listed := make(map[string]struct{}, len(allModels)+len(catalogModels))
+		for i := range allModels {
+			listed[allModels[i].ID] = struct{}{}
+		}
+		for i := range catalogModels {
+			if _, dup := listed[catalogModels[i].ID]; !dup {
+				listed[catalogModels[i].ID] = struct{}{}
+				allModels = append(allModels, catalogModels[i])
+			}
 		}
 	}
 
@@ -5240,6 +5438,8 @@ func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, co
 		return baseten.NewBasetenProvider(config, bifrost.logger)
 	case schemas.Kimchi:
 		return kimchi.NewKimchiProvider(config, bifrost.logger)
+	case schemas.CoreWeaveForge:
+		return coreweaveforge.NewCoreWeaveForgeProvider(config, bifrost.logger)
 	case schemas.Cloudflare:
 		return cloudflare.NewCloudflareProvider(config, bifrost.logger)
 	case schemas.Gemini:
@@ -5501,10 +5701,19 @@ func (bifrost *Bifrost) RunPreRequestHooks(ctx *schemas.BifrostContext, req *sch
 		ctx.SetValue(schemas.BifrostContextKeyRequestID, uuid.New().String())
 	}
 	bifrost.setModelCatalogOnContext(ctx)
+	// Record what the caller asked for before a hook rewrites it. When the transport hands this
+	// context to the inference path next, that path skips the hooks and keeps this route as the
+	// requested one instead of the rewritten provider/model the request now carries.
+	if req != nil {
+		provider, model, _ := req.GetRequestFields()
+		stampRequestedRoute(ctx, schemas.Route{Provider: provider, Model: model})
+	}
 
 	pipeline := bifrost.getPluginPipeline()
 	defer bifrost.releasePluginPipeline(pipeline)
 	pipeline.RunPreRequestHooks(ctx, req)
+	// A transport that hands this context to the inference path next must not route it twice.
+	ctx.MarkPreRequestHooksDone()
 	// This path has no downstream post-hook cleanup, so drain any plugin logs
 	// emitted by PreRequestHook here to avoid them bleeding into a later request
 	// on a reused/long-lived context (e.g. realtime WS connections).
@@ -6148,7 +6357,10 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	// An MCP agent loop's later turn continues a request that was already routed: it keeps
 	// turn 1's requested route rather than stamping the rewritten model it now carries.
 	continuation := agentContinuationRoute(ctx)
-	if continuation != nil {
+	// A transport that already ran the hooks (Bifrost.RunPreRequestHooks) stamped the caller's
+	// route before they rewrote it; keep that one.
+	transportRouted := continuation == nil && ctx.PreRequestHooksDone()
+	if continuation != nil || transportRouted {
 		requested = requestedRouteFromContext(ctx)
 	}
 	// Read now: the first fallback clears a direct key from the context.
@@ -6158,7 +6370,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	defer func() {
 		bifrost.observeSessionOutcome(ctx, requested, served, servedFallback, directKey, bifrostErr)
 	}()
-	if continuation == nil {
+	if continuation == nil && !transportRouted {
 		stampRequestedRoute(ctx, requested)
 	}
 
@@ -6440,6 +6652,12 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	// What the caller asked for, before any hook rewrites it: the name under which a session
 	// remembers where these requests were served. Reported back with how the request ended.
 	requested := schemas.Route{Provider: provider, Model: model}
+	// A transport that already ran the hooks (Bifrost.RunPreRequestHooks, e.g. the WebSocket
+	// Responses HTTP bridge) stamped the caller's route before they rewrote it; keep that one.
+	transportRouted := ctx.PreRequestHooksDone()
+	if transportRouted {
+		requested = requestedRouteFromContext(ctx)
+	}
 	// Read now: the first fallback clears a direct key from the context.
 	_, directKey := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key)
 	var served *schemas.Route
@@ -6447,7 +6665,9 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	defer func() {
 		bifrost.observeSessionOutcome(ctx, requested, served, servedFallback, directKey, bifrostErr)
 	}()
-	stampRequestedRoute(ctx, requested)
+	if !transportRouted {
+		stampRequestedRoute(ctx, requested)
+	}
 
 	ctx.ResetUpstreamLatency()
 	ctx.ResetStreamOverhead()
@@ -6668,6 +6888,15 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 	// no-ops by design; proper request metadata is preserved and tampering is discouraged.
 	preReq, shortCircuit, preCount := pipeline.RunLLMPreHooks(ctx, req)
 	bifrost.endCoreSpan(prePipeSpan)
+	// A plugin's own short-circuit wins; past the pre-hooks, a ListAllModels last-known pass is
+	// answered here without a provider call.
+	if shortCircuit == nil && preReq != nil {
+		if shortCircuit = bifrost.lastKnownListModelsShortCircuit(ctx, preReq); shortCircuit != nil {
+			// The listing is the catalog's for the provider the pre-hooks selected, so the
+			// response names that provider.
+			provider, model, _ = preReq.GetRequestFields()
+		}
+	}
 	if shortCircuit != nil {
 		// Handle short-circuit with response (success case)
 		if shortCircuit.Response != nil {
@@ -6682,6 +6911,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 				resp.PopulateExtraFields(req.RequestType, provider, model, model)
 			}
 			drainAndAttachPluginLogs(ctx)
+			bifrostErr = stripClientRawFields(ctx, resp, bifrostErr)
 			if bifrostErr != nil {
 				return nil, bifrostErr
 			}
@@ -6697,6 +6927,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 				resp.PopulateExtraFields(req.RequestType, provider, model, model)
 			}
 			drainAndAttachPluginLogs(ctx)
+			bifrostErr = stripClientRawFields(ctx, resp, bifrostErr)
 			if bifrostErr != nil {
 				return nil, bifrostErr
 			}
@@ -6797,23 +7028,13 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 		drainAndAttachPluginLogs(msg.Context)
 		if bifrostErr != nil {
 			bifrost.releaseChannelMessage(msg)
+			// A post-hook can turn the reply into an error; strip it like any other.
+			bifrostErr = stripClientRawFields(ctx, nil, bifrostErr)
 			return nil, bifrostErr
 		}
 		bifrost.releaseChannelMessage(msg)
 		// Strip raw fields that were captured for logging but should not reach the client.
-		if resp != nil {
-			dropReq, _ := ctx.Value(schemas.BifrostContextKeyDropRawRequestFromClient).(bool)
-			dropResp, _ := ctx.Value(schemas.BifrostContextKeyDropRawResponseFromClient).(bool)
-			if dropReq || dropResp {
-				extraField := resp.GetExtraFields()
-				if dropReq {
-					extraField.RawRequest = nil
-				}
-				if dropResp {
-					extraField.RawResponse = nil
-				}
-			}
-		}
+		stripClientRawFields(ctx, resp, nil)
 		return resp, nil
 	}
 	onError := func(bifrostErrVal schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
@@ -6835,27 +7056,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 		drainAndAttachPluginLogs(msg.Context)
 		bifrost.releaseChannelMessage(msg)
 		// Strip raw fields on error path too.
-		dropReq, _ := ctx.Value(schemas.BifrostContextKeyDropRawRequestFromClient).(bool)
-		dropResp, _ := ctx.Value(schemas.BifrostContextKeyDropRawResponseFromClient).(bool)
-		if dropReq || dropResp {
-			if bifrostErrPtr != nil {
-				if dropReq {
-					bifrostErrPtr.ExtraFields.RawRequest = nil
-				}
-				if dropResp {
-					bifrostErrPtr.ExtraFields.RawResponse = nil
-				}
-			}
-			if resp != nil {
-				extraField := resp.GetExtraFields()
-				if dropReq {
-					extraField.RawRequest = nil
-				}
-				if dropResp {
-					extraField.RawResponse = nil
-				}
-			}
-		}
+		bifrostErrPtr = stripClientRawFields(ctx, resp, bifrostErrPtr)
 		if bifrostErrPtr != nil {
 			return nil, bifrostErrPtr
 		}
@@ -6882,8 +7083,8 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 		// Abandoned: the worker now owns the message. It bills the terminal value
 		// when it arrives and returns the message to the pool, so it must not be
 		// touched here (releasing it now would let the next request reuse channels
-		// the worker is still about to write to).
-		provider, model, _ := req.GetRequestFields()
+		// the worker is still about to write to). provider and model are the
+		// post-hook request's, the target the worker was polling, as on its own errors.
 		bifrostErr := newBifrostCtxDoneError(ctx, "waiting for provider response")
 		bifrostErr.PopulateExtraFields(req.RequestType, provider, model, model)
 		return nil, bifrostErr
@@ -9683,18 +9884,24 @@ func injectedMCPInstructions(ctx *schemas.BifrostContext) *string {
 }
 
 // dispatchChat sends one chat completion to the provider, converting through the
-// Responses API when the request is marked for it. chatRequest is what goes on the
-// wire; original is the caller's request, used only to backfill echoed params, so a
-// turn Bifrost rewrote (injected tools, appended tool results) still echoes what the
+// Responses API when the request is marked for it or the provider rejects it in
+// favour of /v1/responses (see replayChatViaResponses). chatRequest is what goes on
+// the wire; original is the caller's request, used only to backfill echoed params, so
+// a turn Bifrost rewrote (injected tools, appended tool results) still echoes what the
 // caller sent.
 func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schemas.Provider, config *schemas.ProviderConfig, key schemas.Key, chatRequest, original *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+	request := chatRequest
 	chatRequest = applyKeyServiceTierChat(ctx, &key, chatRequest)
 	if bifrostError := routeChatReasoningMode(ctx, provider, chatRequest); bifrostError != nil {
 		return nil, bifrostError
 	}
-	if changeType, ok := ctx.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); ok && changeType == schemas.ResponsesRequest {
+	automatic := bifrost.chatViaResponses(ctx, provider, request, chatRequest)
+	if changeType, _ := ctx.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); automatic || changeType == schemas.ResponsesRequest {
 		responsesRequest := chatRequest.ToResponsesRequest()
 		if responsesRequest != nil {
+			if automatic {
+				applyChatStoreDefault(chatRequest, responsesRequest)
+			}
 			responsesRequest, bifrostError := prepareResponsesRequest(ctx, config, provider, key, responsesRequest)
 			if bifrostError != nil {
 				return nil, bifrostError
@@ -9708,6 +9915,7 @@ func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schem
 			if chatResponse != nil {
 				// RawResponse is still the Responses body; integrations must not echo it as chat.
 				chatResponse.ExtraFields.ConvertedRequestType = schemas.ResponsesRequest
+				chatResponse.BackfillParams(original)
 			}
 			return chatResponse, nil
 		}
@@ -9715,6 +9923,9 @@ func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schem
 	preparedRequest := prepareChatRequest(ctx, config, provider.GetProviderKey(), chatRequest)
 	chatCompletionResponse, bifrostError := provider.ChatCompletion(ctx, key, preparedRequest)
 	if bifrostError != nil {
+		if bifrost.replayChatViaResponses(ctx, provider, request, chatRequest, bifrostError) {
+			return bifrost.dispatchChat(ctx, provider, config, key, request, original)
+		}
 		return nil, bifrostError
 	}
 	providerUtils.RestoreChatCustomToolCalls(preparedRequest, chatCompletionResponse)
@@ -9756,15 +9967,21 @@ func (bifrost *Bifrost) dispatchResponses(ctx *schemas.BifrostContext, provider 
 }
 
 // dispatchChatStream opens one chat completion stream, converting through the
-// Responses API when the request is marked for it.
+// Responses API when the request is marked for it or the provider rejects it in
+// favour of /v1/responses.
 func (bifrost *Bifrost) dispatchChatStream(ctx *schemas.BifrostContext, provider schemas.Provider, config *schemas.ProviderConfig, key schemas.Key, chatRequest *schemas.BifrostChatRequest, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context)) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	request := chatRequest
 	chatRequest = applyKeyServiceTierChat(ctx, &key, chatRequest)
 	if bifrostError := routeChatReasoningMode(ctx, provider, chatRequest); bifrostError != nil {
 		return nil, bifrostError
 	}
-	if changeType, ok := ctx.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); ok && changeType == schemas.ResponsesRequest {
+	automatic := bifrost.chatViaResponses(ctx, provider, request, chatRequest)
+	if changeType, _ := ctx.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); automatic || changeType == schemas.ResponsesRequest {
 		responsesRequest := chatRequest.ToResponsesRequest()
 		if responsesRequest != nil {
+			if automatic {
+				applyChatStoreDefault(chatRequest, responsesRequest)
+			}
 			responsesRequest, bifrostError := prepareResponsesRequest(ctx, config, provider, key, responsesRequest)
 			if bifrostError != nil {
 				return nil, bifrostError
@@ -9774,7 +9991,11 @@ func (bifrost *Bifrost) dispatchChatStream(ctx *schemas.BifrostContext, provider
 		}
 	}
 	preparedRequest := prepareChatRequest(ctx, config, provider.GetProviderKey(), chatRequest)
-	return provider.ChatCompletionStream(ctx, providerUtils.WrapChatCustomToolRestorePostHookRunner(postHookRunner, preparedRequest), postHookSpanFinalizer, key, preparedRequest)
+	stream, bifrostError := provider.ChatCompletionStream(ctx, providerUtils.WrapChatCustomToolRestorePostHookRunner(postHookRunner, preparedRequest), postHookSpanFinalizer, key, preparedRequest)
+	if bifrostError != nil && bifrost.replayChatViaResponses(ctx, provider, request, chatRequest, bifrostError) {
+		return bifrost.dispatchChatStream(ctx, provider, config, key, request, postHookRunner, postHookSpanFinalizer)
+	}
+	return stream, bifrostError
 }
 
 // dispatchResponsesStream opens one Responses API stream, converting through chat
@@ -10422,10 +10643,17 @@ func (p *PluginPipeline) RunLLMPreHooks(ctx *schemas.BifrostContext, req *schema
 // successfully resolved a provider.
 //
 // Per-request semantics: unlike PreLLMHook (which runs again on every fallback), PreRequestHook
-// runs exactly once at the top of handleRequest/handleStreamRequest, before any fan-out.
+// runs exactly once at the top of handleRequest/handleStreamRequest, before any fan-out. When a
+// transport already ran the phase on the same context through Bifrost.RunPreRequestHooks (e.g.
+// the WebSocket Responses handler before its HTTP bridge), the next pass consumes that mark and is
+// skipped: the routing decision the transport committed stands, and a rule chain such as
+// A -> B, B -> C cannot advance a second hop.
 func (p *PluginPipeline) RunPreRequestHooks(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) {
 	// If the skip plugin pipeline flag is set, skip the plugin pipeline
 	if skipPluginPipeline, ok := ctx.Value(schemas.BifrostContextKeySkipPluginPipeline).(bool); ok && skipPluginPipeline {
+		return
+	}
+	if ctx.TakePreRequestHooksDone() {
 		return
 	}
 	ctx.BlockRestrictedWrites()
