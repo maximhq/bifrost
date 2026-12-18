@@ -4543,6 +4543,8 @@ func newFastHTTPServer(root fasthttp.RequestHandler, maxRequestBodySizeMB, readB
 		ReadBufferSize:               readBufferSize,
 		StreamRequestBody:            true,
 		DisablePreParseMultipartForm: true,
+		// Omit the "Server: fasthttp" header fasthttp adds by default.
+		NoDefaultServerHeader: true,
 		// Explain an oversized body (413 naming the configured limit) instead of fasthttp's generic 400.
 		ErrorHandler: lib.RequestErrorHandler(maxRequestBodySizeMB, warn),
 	}

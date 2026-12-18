@@ -1102,6 +1102,24 @@ func TestBifrostMCPExecutor_UsesConfiguredReadBufferSize(t *testing.T) {
 	}
 }
 
+// The in-process server sends no Server header, like the gateway's own server.
+func TestBifrostMCPExecutor_SendsNoServerHeader(t *testing.T) {
+	SetLogger(&mockLogger{})
+	exec := NewBifrostMCPExecutor(func(ctx *fasthttp.RequestCtx) { ctx.SetBodyString("ok") }, 4<<20, 64<<10)
+	t.Cleanup(func() { _ = exec.Close() })
+	resp, err := exec.Client.Get(testBifrostMCPBaseURL + "/api/version")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d, want 200", resp.StatusCode)
+	}
+	if server, ok := resp.Header["Server"]; ok {
+		t.Errorf("Server header %q, want none", server)
+	}
+}
+
 // Close reports the server's shutdown, not the listener close that follows it:
 // a clean shutdown has already closed the listener, which is not an error.
 func TestBifrostMCPExecutor_CloseAfterServing(t *testing.T) {
