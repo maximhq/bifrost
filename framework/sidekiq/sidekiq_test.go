@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -274,6 +275,36 @@ func TestEnqueueRunsHandlerAndCompletes(t *testing.T) {
 	if store.completed["job1"] != "final" {
 		t.Errorf("completed metadata = %q, want final", store.completed["job1"])
 	}
+}
+
+// A held runner leaves an enqueued job pending and runs it once the hold lifts.
+func TestHoldKeepsJobsPending(t *testing.T) {
+	store := newFakeStore()
+	r := testRunner(store)
+	defer r.Shutdown()
+	var held atomic.Bool
+	held.Store(true)
+	r.SetHold(held.Load)
+	r.Register("k", func(_ context.Context, _ tables.TableSidekiqJob, _ ProgressFunc) (string, error) {
+		return "done", nil
+	})
+
+	require.NoError(t, r.Enqueue(context.Background(), "job1", "k", "{}", ""))
+	// Wait for the eager attempt to finish and release its inflight marker, so the checks below see its
+	// outcome and the dispatch after the hold lifts cannot skip job1.
+	r.wg.Wait()
+	select {
+	case id := <-store.terminal:
+		t.Fatalf("job %s ran while held", id)
+	default:
+	}
+	store.mu.Lock()
+	require.Equal(t, tables.SidekiqStatusPending, store.jobs["job1"].status)
+	store.mu.Unlock()
+
+	held.Store(false)
+	r.dispatchOnce()
+	require.Equal(t, "job1", waitTerminal(t, store))
 }
 
 func TestHandlerErrorMarksFailed(t *testing.T) {

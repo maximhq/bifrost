@@ -91,6 +91,10 @@ type Runner struct {
 	jobCancelsMu sync.Mutex
 	jobCancels   map[string]context.CancelFunc
 
+	// hold, when it reports true, keeps this node from claiming jobs: they stay pending and the next
+	// dispatch tick tries again. Set once before any job is enqueued or the dispatcher starts.
+	hold func() bool
+
 	baseCtx context.Context
 	cancel  context.CancelFunc
 	sem     chan struct{}
@@ -125,6 +129,13 @@ func New(store Store, logger schemas.Logger, maxConcurrent int, runnerID string)
 		r.staleAfter.Store(int64(StaleAfter))
 	}
 	return r
+}
+
+// SetHold makes the runner leave jobs pending while held reports true. A job that already runs is not
+// stopped. Call before any Enqueue or EnqueuePartitioned call and before StartDispatcher, since
+// neither the write here nor the read in execute takes a lock.
+func (r *Runner) SetHold(held func() bool) {
+	r.hold = held
 }
 
 // Register binds a handler to a job kind. Call before enqueuing.
@@ -317,6 +328,10 @@ func (r *Runner) execute(job tables.TableSidekiqJob) {
 	fn, ok := r.handlerFor(job.Kind)
 	if !ok {
 		r.logger.Warn("sidekiq: no handler for kind %s, skipping job %s", job.Kind, job.ID)
+		return
+	}
+
+	if r.hold != nil && r.hold() {
 		return
 	}
 
