@@ -2096,6 +2096,7 @@ func BenchmarkPreRequestHookModelRouters(b *testing.B) {
 			conditional("second", 1, `model == "gpt-4o-large"`),
 		}},
 		{name: "a chained rule's two routers, then an independent router", routers: chainedSplit(&configstoreTables.ModelRouterMeta{RoutingRuleIDs: []string{"rule-1"}})},
+		{name: "a chained rule split by the file migration", routers: chainedSplit(&configstoreTables.ModelRouterMeta{ChainGroup: "file:split"})},
 		{name: "the same three routers made without a rule", routers: chainedSplit(nil)},
 		{name: "a thousand conditional routers, the last takes the request", routers: thousand},
 		{name: "three classifier routers with the same settings, the last takes the request", routers: tierLadder(3)},

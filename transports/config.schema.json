@@ -7508,6 +7508,24 @@
           "type": "string",
           "description": "What the router is for."
         },
+        "migration": {
+          "type": "object",
+          "description": "Written by the v3 migration CLI. Keep these values when copying the generated router.",
+          "additionalProperties": false,
+          "properties": {
+            "previous_priority": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Original file priority used to recognize an automatic priority move and preserve dashboard edits."
+            },
+            "chain_group": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "description": "The first router ID of a split chained rule. All pieces fire at most once together per request."
+            }
+          }
+        },
         "mode": {
           "type": "string",
           "enum": [

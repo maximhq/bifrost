@@ -275,7 +275,6 @@ func generatePythonErrorHints(errorMessage string, serverKeys []string) []string
 			hints = append(hints, fmt.Sprintf("Variable '%s' is not defined.", undefinedVar))
 			hints = append(hints, "Note: Each executeToolCode call runs in a fresh scope — no variables persist between calls.")
 			if len(serverKeys) > 0 {
-				hints = append(hints, fmt.Sprintf("Available server keys: %s", strings.Join(serverKeys, ", ")))
 				hints = append(hints, "Access tools using: server_name.tool_name(param=\"value\")")
 			}
 		}
@@ -287,15 +286,9 @@ func generatePythonErrorHints(errorMessage string, serverKeys []string) []string
 	} else if strings.Contains(errorMessage, "not callable") {
 		hints = append(hints, "You're trying to call something that is not a function.")
 		hints = append(hints, "Ensure you're using the correct tool name.")
-		if len(serverKeys) > 0 {
-			hints = append(hints, fmt.Sprintf("Available server keys: %s", strings.Join(serverKeys, ", ")))
-		}
 		hints = append(hints, "Use readToolFile to see available tools for a server.")
 	} else {
 		hints = append(hints, "Check the error message above for details.")
-		if len(serverKeys) > 0 {
-			hints = append(hints, fmt.Sprintf("Available server keys: %s", strings.Join(serverKeys, ", ")))
-		}
 		hints = append(hints, "Use: result = server_name.tool_name(param=\"value\")")
 		hints = append(hints, "Access dict values with brackets: result[\"key\"]")
 	}
@@ -409,6 +402,49 @@ func embeddedResourceText(resource mcp.ResourceContents) string {
 	return "[embedded resource returned by the tool, not shown]"
 }
 
+// fencedText wraps model-facing text in a Markdown code fence. Code mode output
+// is plain text: .pyi comments and listing headers start with "#", which
+// Markdown-rendering clients otherwise draw as headings. The fence never
+// collides with the content because it outgrows every backtick run. content is
+// kept as is, so a caller that counted or selected its lines gets every one of
+// them back; callers trim a trailing newline they do not want shown.
+func fencedText(content, language string) string {
+	longest, run := 0, 0
+	for i := range len(content) {
+		if content[i] == '`' {
+			run++
+			if run > longest {
+				longest = run
+			}
+		} else {
+			run = 0
+		}
+	}
+	fenceLen := max(3, longest+1)
+	var sb strings.Builder
+	sb.Grow(2*fenceLen + len(language) + len(content) + 2)
+	for range fenceLen {
+		sb.WriteByte('`')
+	}
+	sb.WriteString(language)
+	sb.WriteByte('\n')
+	sb.WriteString(content)
+	sb.WriteByte('\n')
+	for range fenceLen {
+		sb.WriteByte('`')
+	}
+	return sb.String()
+}
+
+// availableServersLine returns the one-line server footer for a failed
+// executeToolCode run, or "" when no server is bound.
+func availableServersLine(serverKeys []string) string {
+	if len(serverKeys) == 0 {
+		return ""
+	}
+	return "\n\nAvailable servers: " + strings.Join(serverKeys, ", ")
+}
+
 // createToolResponseMessage creates a tool response message with the execution result.
 // isError marks the result failed so a CodeMode lookup or sandbox failure is not
 // replayed to the model as a successful answer.
@@ -480,9 +516,51 @@ func parseToolName(toolName string) string {
 	return parsed
 }
 
-// getCanonicalToolName returns the exact callable tool identifier exposed in Starlark.
+// getCanonicalToolName returns the identifier a raw tool name normalizes to. Two
+// raw names on one server can share it; callableChatToolNames gives each its own.
 func getCanonicalToolName(clientName, originalToolName string) string {
 	return parseToolName(stripClientPrefix(originalToolName, clientName))
+}
+
+// serverToolNames holds what one server's tools are called by: names maps each
+// raw tool name to its callable name, bindings every identifier executeToolCode
+// binds to the raw name it calls (see codemcp.CodeModeToolNames).
+type serverToolNames struct {
+	names    map[string]string
+	bindings map[string]string
+}
+
+// toolNameCache computes each server's serverToolNames once per tool call, so
+// the lookups, stubs and docs one call renders share them.
+type toolNameCache map[string]serverToolNames
+
+// of returns the names of clientName's tools, computing them on first use.
+func (c toolNameCache) of(clientName string, tools []schemas.ChatTool) serverToolNames {
+	if cached, ok := c[clientName]; ok {
+		return cached
+	}
+	var computed serverToolNames
+	computed.names, computed.bindings = codemcp.CodeModeToolNames(clientName, rawToolNames(tools))
+	c[clientName] = computed
+	return computed
+}
+
+// callableChatToolNames maps each raw tool name of one server to the exact
+// identifier it is called by in executeToolCode, which is also its file name
+// and its def name (see codemcp.CodeModeCallableNames).
+func callableChatToolNames(clientName string, tools []schemas.ChatTool) map[string]string {
+	return codemcp.CodeModeCallableNames(clientName, rawToolNames(tools))
+}
+
+// rawToolNames returns the raw names of tools.
+func rawToolNames(tools []schemas.ChatTool) []string {
+	rawNames := make([]string, 0, len(tools))
+	for _, tool := range tools {
+		if tool.Function != nil && tool.Function.Name != "" {
+			rawNames = append(rawNames, tool.Function.Name)
+		}
+	}
+	return rawNames
 }
 
 // getCompatibilityToolAlias returns the case-preserving alias derived from the raw tool name.
@@ -514,25 +592,44 @@ func matchesToolReference(requestedToolName, clientName, originalToolName string
 	return false
 }
 
-// isValidStarlarkIdentifier reports whether name can be used directly in Starlark code.
-func isValidStarlarkIdentifier(name string) bool {
-	if name == "" {
-		return false
-	}
-
-	runes := []rune(name)
-	first := runes[0]
-	if !unicode.IsLetter(first) && first != '_' && first != '$' {
-		return false
-	}
-
-	for _, r := range runes[1:] {
-		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '$' {
-			return false
+// findToolReference returns the index of the tool requestedToolName names, or
+// -1. Two raw names such as get-user and get_user share one canonical name, so
+// an identifier executeToolCode binds (see codemcp.CodeModeToolNames) wins,
+// then an exact raw name, then a callable name matched case-insensitively,
+// then the first loose match: a listed file or a stub's name resolves to the
+// tool it was shown for, in any case, and a bound alias to the tool it calls.
+// Callable names are lowercase and unique per server, so comparing them with
+// the lowercased request names at most one tool, including a suffixed one such
+// as get_user_2. EqualFold would not: it folds ſ (U+017F) to s, so crm-ſearch
+// could answer a request for SEARCH ahead of crm-search. server holds the
+// names of tools, the server's tools.
+func findToolReference(tools []schemas.ChatTool, server serverToolNames, requestedToolName, clientName string) int {
+	if bound, ok := server.bindings[requestedToolName]; ok {
+		for i, tool := range tools {
+			if tool.Function != nil && tool.Function.Name == bound {
+				return i
+			}
 		}
 	}
-
-	return true
+	for i, tool := range tools {
+		if tool.Function != nil && stripClientPrefix(tool.Function.Name, clientName) == requestedToolName {
+			return i
+		}
+	}
+	lowered := strings.ToLower(requestedToolName)
+	for i, tool := range tools {
+		if tool.Function != nil && server.names[tool.Function.Name] == lowered {
+			return i
+		}
+	}
+	// The loose forms normalize every name, so they are tried only when
+	// nothing above matched.
+	for i, tool := range tools {
+		if tool.Function != nil && matchesToolReference(requestedToolName, clientName, tool.Function.Name) {
+			return i
+		}
+	}
+	return -1
 }
 
 // validateNormalizedToolName validates a normalized tool name to prevent path traversal.

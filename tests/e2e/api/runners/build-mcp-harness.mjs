@@ -2861,6 +2861,20 @@ const contentEquals = (s) => A.custom(`content is ${displayLit(s)}`, [`pm.expect
 const contentHas = (s) => A.custom(`content contains ${displayLit(s)}`, [`pm.expect(pm.response.json().content, 'body: ' + pm.response.text()).to.include(${lit(s)});`]);
 const isError = () => A.custom("is_error is true", ["pm.expect(pm.response.json().is_error, 'body: ' + pm.response.text()).to.equal(true);"]);
 const noIsError = () => A.custom("there is no is_error", ["pm.expect(pm.response.json(), 'body: ' + pm.response.text()).to.not.have.property('is_error');"]);
+// Code mode stubs, docs and listings are "#" comment lines; a Markdown client renders them as headings unless fenced.
+const fencedReply = (lang) => A.custom(`content is one \`\`\`${lang} fence`, [
+  "var c = pm.response.json().content;",
+  `pm.expect(c.indexOf(${lit("```" + lang + "\n")}), 'body: ' + pm.response.text()).to.equal(0);`,
+  "pm.expect(c.slice(-4)).to.equal('\\n```');",
+]);
+// A failed executeToolCode run ends with one "Available servers:" line naming the bound servers,
+// and no hint repeats that list.
+const serversFooter = () => A.custom("content ends with a one-line \"Available servers:\" footer naming cm, the only server list in the reply", [
+  "var c = pm.response.json().content;",
+  "pm.expect(c, 'body: ' + pm.response.text()).to.not.include('Environment:');",
+  "pm.expect(c).to.match(/\\n\\nAvailable servers: [^\\n]*\\bcm\\b[^\\n]*$/);",
+  "pm.expect(c.match(/Available server/g)).to.have.lengthOf(1);",
+]);
 const callsEmpty = (id, server) => mockGet(id, server, `${server} received no tool call`, [A.custom("calls is empty", ["pm.expect(pm.response.json().counters.calls, 'body: ' + pm.response.text()).to.eql({});"])]);
 const ECHO_CALL = toolCall("alpha-echo", { text: "hi" });
 
@@ -2932,7 +2946,7 @@ const code = (id, title, src, asserts) => meta(id, title, "executeToolCode", { c
 const INF49 = folder("INF-49 Tool binding", `Setup: ${CM_TEXT}; mcp_code_mode_binding_level "tool".`, [
   ...cmSetup("INF-49"), readConfig("INF-49"),
   putConfig("INF-49", "setup: set mcp_code_mode_binding_level \"tool\"", ["cc.mcp_code_mode_binding_level = 'tool';"], [A.status(200)]),
-  meta("INF-49", "listToolFiles", "listToolFiles", "{}", [A.status(200), A.custom("lists servers/cm/add.pyi and servers/cm/echo.pyi, and no other file", [
+  meta("INF-49", "listToolFiles", "listToolFiles", "{}", [A.status(200), fencedReply("text"), A.custom("lists servers/cm/add.pyi and servers/cm/echo.pyi, and no other file", [
     "var c = pm.response.json().content;",
     "pm.expect(c, 'body: ' + pm.response.text()).to.include('servers/\\n  cm/\\n    add.pyi\\n    echo.pyi');",
     "pm.expect(c.split('\\n').filter(function (l) { return /\\.pyi$/.test(l); })).to.eql(['    add.pyi', '    echo.pyi']);",
@@ -2953,21 +2967,33 @@ const INF50 = folder("INF-50 readToolFile errors", `Setup: ${CM_TEXT}.`, [
 
 const INF51 = folder("INF-51 readToolFile success and slicing", `Setup: ${CM_TEXT}.`, [
   ...cmSetup("INF-51"),
-  execBody("INF-51", "readToolFile servers/cm.pyi", toolCall("readToolFile", { fileName: "servers/cm.pyi" }), [A.status(200), noIsError(), A.custom("line 1 is \"# Total lines: N (this is the complete file, no need to paginate)\"", [
-    "var first = pm.response.json().content.split('\\n')[0];",
-    "pm.expect(first, 'body: ' + pm.response.text()).to.match(/^# Total lines: \\d+ \\(this is the complete file, no need to paginate\\)$/);",
-  ]), contentHas("# cm server tools")], { extraTests: ["pm.collectionVariables.set('inf51_line2', pm.response.json().content.split('\\n')[1]);"] }),
+  execBody("INF-51", "readToolFile servers/cm.pyi", toolCall("readToolFile", { fileName: "servers/cm.pyi" }), [A.status(200), noIsError(), A.custom("reply is a python fence whose line 1 is \"# Total lines: N (complete)\" with N the exact line count", [
+    "var lines = pm.response.json().content.split('\\n');",
+    "pm.expect(lines[0], 'body: ' + pm.response.text()).to.equal('```python');",
+    "pm.expect(lines[lines.length - 1]).to.equal('```');",
+    "pm.expect(lines[1]).to.equal('# Total lines: ' + (lines.length - 2) + ' (complete)');",
+  ]), contentHas("# cm server tools")], { extraTests: [
+    "var full = pm.response.json().content.split('\\n');",
+    "pm.collectionVariables.set('inf51_line2', full[2]);",
+    "pm.collectionVariables.set('inf51_line3', full[3]);",
+    "pm.collectionVariables.set('inf51_total', String(full.length - 2));",
+  ] }),
+  meta("INF-51", "readToolFile servers/cm.pyi lines 1 to 3", "readToolFile", { fileName: "servers/cm.pyi", startLine: 1, endLine: 3 }, [A.status(200), noIsError(), A.custom("line 1 is \"# Lines 1-3 of N\", not the (complete) header, followed by lines 2 and 3 of the full read", [
+    "var c = pm.response.json().content;",
+    "pm.expect(c, 'body: ' + pm.response.text()).to.not.include('(complete)');",
+    "pm.expect(c).to.equal('```python\\n# Lines 1-3 of ' + pm.collectionVariables.get('inf51_total') + '\\n' + pm.collectionVariables.get('inf51_line2') + '\\n' + pm.collectionVariables.get('inf51_line3') + '\\n```');",
+  ])]),
   meta("INF-51", "readToolFile servers/cm.pyi lines 2 to 2", "readToolFile", { fileName: "servers/cm.pyi", startLine: 2, endLine: 2 }, [A.status(200), A.custom("content is exactly line 2 of the full read", [
     "var c = pm.response.json().content;",
     "pm.expect(c, 'body: ' + pm.response.text()).to.be.a('string').and.not.equal('');",
-    "pm.expect(c).to.equal(pm.collectionVariables.get('inf51_line2'));",
+    "pm.expect(c).to.equal('```python\\n' + pm.collectionVariables.get('inf51_line2') + '\\n```');",
   ])]),
   cmTeardown("INF-51"),
 ]);
 
 const INF52 = folder("INF-52 getToolDocs", `Setup: ${CM_TEXT}.`, [
   ...cmSetup("INF-52"),
-  meta("INF-52", "getToolDocs cm/echo", "getToolDocs", { server: "cm", tool: "echo" }, [A.status(200), contentHas("# Documentation for cm.echo tool")]),
+  meta("INF-52", "getToolDocs cm/echo", "getToolDocs", { server: "cm", tool: "echo" }, [A.status(200), fencedReply("python"), contentHas("# Documentation for cm.echo tool")]),
   meta("INF-52", "getToolDocs with no server", "getToolDocs", { tool: "echo" }, [A.status(400)]),
   meta("INF-52", "getToolDocs server x", "getToolDocs", { server: "x", tool: "echo" }, [A.status(200), isError(), contentHas("Server 'x' not found")]),
   meta("INF-52", "getToolDocs cm/x", "getToolDocs", { server: "cm", tool: "x" }, [A.status(200), isError(), contentHas("Tool 'x' not found in server 'cm'")]),
@@ -3033,7 +3059,11 @@ const INF53 = folder("INF-53 executeToolCode reply shapes", `Setup: ${CM_TEXT}.`
   ...cmSetup("INF-53"),
   code("INF-53", "result = 6*7", "result = 6*7", [A.status(200), contentEquals("Execution completed successfully.\nReturn value: 42"), noIsError()]),
   code("INF-53", "print('a')", "print('a')", [A.status(200), contentEquals("Print output:\na\n\nExecution completed successfully.")]),
-  code("INF-53", "x = 1", "x = 1", [A.status(200), isError(), contentHas("Execution completed but produced no data")]),
+  code("INF-53", "a dict result", "result = {\"b\": [1, 2], \"a\": \"x\"}", [A.status(200), noIsError(), contentEquals("Execution completed successfully.\nReturn value: {\"a\":\"x\",\"b\":[1,2]}")]),
+  code("INF-53", "x = 1", "x = 1", [A.status(200), isError(), contentHas("Execution completed but produced no data"), serversFooter()]),
+  code("INF-53", "fail('stop')", "fail('stop')", [A.status(200), isError(), contentHas("stop"), serversFooter()]),
+  code("INF-53", "result = 1 // 0", "result = 1 // 0", [A.status(200), isError(), contentHas("division by zero"), serversFooter()]),
+  code("INF-53", "result = foo", "result = foo", [A.status(200), isError(), contentHas("Variable 'foo' is not defined."), serversFooter()]),
   cmTeardown("INF-53"),
 ]);
 
@@ -3970,6 +4000,49 @@ const CONN12 = folder("CONN-12 Dead session (sticky)", "Setup: alpha (echo_ro an
   execToolAfter("CONN-12", "second execute call of the unannotated tool, once the background reconnect has opened a session", "conn12-echo_tool", [A.status(200)],
     waitForMock("alpha", "s.counters.sessions >= Number(pm.collectionVariables.get('conn12_s2')) + 2")),
   deleteClient("CONN-12", "conn12-c"),
+]);
+
+// execCodeAfter is code with a pre-request script, for an executeToolCode call that must wait for something first.
+const execCodeAfter = (id, title, src, asserts, pre) => request(id, title, "POST", "/v1/mcp/tool/execute", {
+  noAuth: true, noCookies: true, asserts, pre, body: toolCall("executeToolCode", { code: src }),
+});
+
+// conn31Probe calls conn31.probe_tool through executeToolCode, 250ms apart for up to about 10s, until
+// a call succeeds: the background reconnect has then put a live connection in place. If no probe
+// succeeds, it fails a test saying the reconnect never arrived.
+const conn31Probe = [
+  "var left = 40;",
+  "function probe() {",
+  `  pm.sendRequest({ url: pm.variables.get('base_url') + '/v1/mcp/tool/execute', method: 'POST', header: { 'Content-Type': 'application/json' }, body: { mode: 'raw', raw: ${lit(JSON.stringify(toolCall("executeToolCode", { code: "result = conn31.probe_tool(text=\"hi\")" })))} } }, function (err, res) {`,
+  "    var ok = !err && res.code === 200 && res.json().is_error !== true;",
+  "    if (ok) { return; }",
+  "    if (--left <= 0) {",
+  "      pm.test('CONN-31 background reconnect arrived', function () { pm.expect.fail('the background reconnect never arrived: probe_tool still failed after 40 tries, last answer: ' + (err ? err : res.code + ' ' + res.text())); });",
+  "      return;",
+  "    }",
+  "    setTimeout(probe, 250);",
+  "  });",
+  "}",
+  "probe();",
+];
+const CONN31_SUCCESS = "Execution completed successfully.\nReturn value: \"hi\"";
+const CONN31_ERROR = "session terminated (404)";
+
+const CONN31 = folder("CONN-31 Dead session (sticky, code mode)", "Setup: alpha (echo_ro annotated readOnlyHint true, echo_tool and probe_tool unannotated, echo_ro and echo_tool replying \"hi\"); an HTTP client on alpha named conn31, a code-mode client, auth none, needs_session_stickiness true, tools_to_execute [\"*\"]; alpha's counters are reset. Every tool is called through executeToolCode. alpha's sessions are killed before the read-only call and again before the two unannotated calls; the second echo_tool call first probes probe_tool for up to 10s until Bifrost's background reconnect has put a live connection in place.", [
+  ...serveTools("CONN-31", "alpha", [{ ...READ_ONLY_TOOL, reply: HI_REPLY }, { name: "echo_tool", reply: HI_REPLY }, { name: "probe_tool" }], "echo_ro (readOnlyHint true), echo_tool and probe_tool, echo_ro and echo_tool replying \"hi\""),
+  createClient("CONN-31", httpClient("conn31-c", "conn31", "alpha", { needs_session_stickiness: true, is_code_mode_client: true, tools_to_execute: ["*"] })),
+  mockPost("CONN-31", "alpha", "counters/reset", "setup: reset alpha's counters"),
+  saveSessions("CONN-31", "alpha", "conn31_s1"),
+  mockPost("CONN-31", "alpha", "sessions/kill", "setup: kill alpha's sessions"),
+  code("CONN-31", "call the read-only tool through executeToolCode", "result = conn31.echo_ro(text=\"hi\")", [A.status(200), noIsError(), contentEquals(CONN31_SUCCESS)]),
+  mockGet("CONN-31", "alpha", "the read-only call's reconnect opened two sessions and alpha ran echo_ro once", [sessionsPlus("conn31_s1", 2), callsIs("echo_ro", 1)]),
+  mockPost("CONN-31", "alpha", "sessions/kill", "setup: kill alpha's sessions again"),
+  saveSessions("CONN-31", "alpha", "conn31_s2"),
+  code("CONN-31", "first executeToolCode call of the unannotated tool", "result = conn31.echo_tool(text=\"hi\")", [A.status(200), isError(), contentHas(CONN31_ERROR)]),
+  mockGet("CONN-31", "alpha", "alpha did not run echo_tool", [callsIs("echo_tool", 0)]),
+  execCodeAfter("CONN-31", "second executeToolCode call of the unannotated tool, once a probe call succeeds", "result = conn31.echo_tool(text=\"hi\")", [A.status(200), noIsError(), contentEquals(CONN31_SUCCESS)], conn31Probe),
+  mockGet("CONN-31", "alpha", "alpha ran echo_tool once and echo_ro no more", [callsIs("echo_tool", 1), callsIs("echo_ro", 1)]),
+  deleteClient("CONN-31", "conn31-c"),
 ]);
 
 const CONN20 = folder("CONN-20 STDIO spawn, args and env", "Setup: a fleet server delta serving env_tool, which answers with CHAOS_TAG from the environment its STDIO bridge registers; a STDIO client named delta whose command is the mcpchaos bridge for delta (-stdio -fleet <fleet URL> -server delta), envs [\"CHAOS_TAG=t1\"], auth none, tools_to_execute [\"*\"].", [
@@ -7609,9 +7682,9 @@ const LOG39 = folder("LOG-39 Delete without valid auth", `Setup: ${LOCK_TEXT}; t
 const INF48 = folder("INF-48 listToolFiles, server binding", `Setup: ${CM_TEXT}; plus alpha (echo_tool, add_tool) registered as client alpha, auth none, per call, which is not a code-mode client. cm is then disabled.`, [
   ...cmSetup("INF-48"),
   ...setClient("INF-48", {}),
-  meta("INF-48", "listToolFiles", "listToolFiles", {}, [A.status(200), A.custom("starts \"# Workflow: listToolFiles -> readToolFile\" and lists servers/ with cm.pyi only", [
+  meta("INF-48", "listToolFiles", "listToolFiles", {}, [A.status(200), fencedReply("text"), A.custom("the fence opens on \"# Workflow: listToolFiles -> readToolFile\" and lists servers/ with cm.pyi only", [
     "var c = pm.response.json().content;",
-    "pm.expect(c.indexOf('# Workflow: listToolFiles -> readToolFile'), 'content: ' + c).to.equal(0);",
+    "pm.expect(c.indexOf('```text\\n# Workflow: listToolFiles -> readToolFile'), 'content: ' + c).to.equal(0);",
     "pm.expect(c).to.include('servers/');",
     "pm.expect(c.match(/[\\w.-]+\\.pyi/g)).to.eql(['cm.pyi']);",
   ])]),
@@ -9001,7 +9074,7 @@ const INF81 = folder("INF-81 Code-mode stubs flatten a root-level union", `Setup
   ...serveTools("INF-81", "cm", [FETCH_REPORT], FETCH_REPORT_TEXT),
   createClient("INF-81", httpClient("inf-81-cm", "cm", "cm", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: register cm as a code-mode client"),
   meta("INF-81", "readToolFile servers/cm.pyi", "readToolFile", { fileName: "servers/cm.pyi" }, [A.status(200), noIsError(), contentHas(FETCH_REPORT_STUB)]),
-  meta("INF-81", "getToolDocs cm/fetch_report", "getToolDocs", { server: "cm", tool: "fetch_report" }, [A.status(200), noIsError(), contentHas(FETCH_REPORT_STUB),
+  meta("INF-81", "getToolDocs cm/fetch_report", "getToolDocs", { server: "cm", tool: "fetch_report" }, [A.status(200), noIsError(), fencedReply("python"), contentHas(FETCH_REPORT_STUB),
     contentHas('kind (Literal["sales", "inventory"]): kind parameter (required)'), contentHas("warehouse (str): warehouse parameter (optional)"),
     contentHas('cm.fetch_report(kind="...")')]),
   cmTeardown("INF-81"),
@@ -14166,6 +14239,84 @@ const INF85 = folder("INF-85 Code mode catalogue follows x-bf-mcp-include-tools 
   ...cmNarrowTeardown("INF-85"),
 ]);
 
+// INF-86: crm's raw tool names get-user and get_user normalize to one identifier. get_user keeps it and
+// get-user is called as get_user_2 on every surface, and tools_to_auto_execute ["get-user"] lets a script run
+// get_user_2 without approval but not get_user. The mock answers a call with "<raw name>:<arguments>", so a
+// result names the upstream tool that ran.
+const INF86_TOOLS = [{ name: "get-user", description: "Fetch a user by email" }, { name: "get_user", description: "Look up a user record" }];
+const INF86_RUNS = (raw) => contentHas(`${raw}:`);
+const INF86_RESP_DONE = A.custom("the output is the final message \"done\" and no function_call", [
+  "var out = pm.response.json().output || [];",
+  "pm.expect(out.map(function (o) { return o.type; }), 'body: ' + pm.response.text()).to.eql(['message']);",
+  "pm.expect(out[0].content[0].text).to.equal('done');",
+]);
+// INF86_RESP_OUT asserts turn 2's input carries the function_call_output for callId, including text.
+const INF86_RESP_OUT = (callId, text) => A.custom(`the function_call_output for ${callId} includes ${displayLit(text)}`, [REQS,
+  `var outs = (reqs[1].json.input || []).filter(function (i) { return i.type === 'function_call_output' && i.call_id === ${lit(callId)}; });`,
+  "pm.expect(outs.length, JSON.stringify(reqs[1].json.input)).to.equal(1);",
+  `pm.expect(typeof outs[0].output === 'string' ? outs[0].output : JSON.stringify(outs[0].output)).to.include(${lit(text)});`,
+]);
+const INF86 = folder("INF-86 Colliding tool names get distinct callable names", `Setup: ${LLM_TEXT}; crm serves get-user ("Fetch a user by email") and get_user ("Look up a user record"), registered as a code-mode client, auth none, per call, tools_to_execute ["*"], tools_to_auto_execute ["get-user"]. listToolFiles, readToolFile and getToolDocs, then executeToolCode calls; then chats where the model runs executeToolCode with crm.get_user_2(), crm.get_user() and a built-in-only script, and one where it calls crm.get-user as a plain tool; then the same calls on /v1/responses.`, [
+  ...serveTools("INF-86", "crm", INF86_TOOLS, "get-user and get_user"),
+  createClient("INF-86", httpClient("inf-86-crm", "crm", "crm", { tools_to_execute: ["*"], tools_to_auto_execute: ["get-user"], is_code_mode_client: true }), "setup: register crm as a code-mode client"),
+  readConfig("INF-86"),
+  putConfig("INF-86", "setup: set mcp_code_mode_binding_level \"tool\"", ["cc.mcp_code_mode_binding_level = 'tool';"], [A.status(200)]),
+  meta("INF-86", "tool binding: listToolFiles", "listToolFiles", "{}", [A.status(200), A.custom("lists servers/crm/get_user.pyi and servers/crm/get_user_2.pyi, and no other file", [
+    "var c = pm.response.json().content;",
+    "pm.expect(c.split('\\n').filter(function (l) { return /\\.pyi$/.test(l); }), 'body: ' + pm.response.text()).to.eql(['    get_user.pyi', '    get_user_2.pyi']);",
+  ])]),
+  meta("INF-86", "tool binding: readToolFile servers/crm/get_user_2.pyi", "readToolFile", { fileName: "servers/crm/get_user_2.pyi" }, [A.status(200), noIsError(), contentHas("def get_user_2("), contentHas("Fetch a user by email")]),
+  meta("INF-86", "tool binding: readToolFile servers/crm/get_user.pyi", "readToolFile", { fileName: "servers/crm/get_user.pyi" }, [A.status(200), noIsError(), contentHas("def get_user("), contentHas("Look up a user record")]),
+  restoreConfig("INF-86"),
+  meta("INF-86", "readToolFile servers/crm.pyi", "readToolFile", { fileName: "servers/crm.pyi" }, [A.status(200), noIsError(), contentHas("def get_user("), contentHas("def get_user_2(")]),
+  meta("INF-86", "getToolDocs crm/get_user_2", "getToolDocs", { server: "crm", tool: "get_user_2" }, [A.status(200), noIsError(), contentHas("# Documentation for crm.get_user_2 tool"), contentHas("Fetch a user by email")]),
+  meta("INF-86", "getToolDocs crm/get_user", "getToolDocs", { server: "crm", tool: "get_user" }, [A.status(200), noIsError(), contentHas("# Documentation for crm.get_user tool"), contentHas("Look up a user record")]),
+  code("INF-86", "executeToolCode crm.get_user_2() runs get-user", "result = crm.get_user_2()", [A.status(200), noIsError(), INF86_RUNS("get-user")]),
+  code("INF-86", "executeToolCode crm.get_user() runs get_user", "result = crm.get_user()", [A.status(200), noIsError(), INF86_RUNS("get_user")]),
+  mockCalls("INF-86", "crm", "get-user", 1),
+  mockCalls("INF-86", "crm", "get_user", 1),
+  resetCounters("INF-86", "crm"),
+  llmScript("INF-86", "inf86-get-user", { turns: [{ tool_calls: [llmCall("c1", "executeToolCode", { code: "result = crm.get_user_2()" })] }, { text: "done" }] }),
+  infPost("INF-86", "chat: crm.get_user_2() (get-user, auto-executable) runs without approval", "/v1/chat/completions", chatBody("inf86-get-user"), [A.status(200), chatContent("done")]),
+  mockCalls("INF-86", "crm", "get-user", 1),
+  llmScript("INF-86", "inf86-get_user", { then: { tool_calls: [llmCall("c2", "executeToolCode", { code: "result = crm.get_user()" })] } }),
+  infPost("INF-86", "chat: crm.get_user() (get_user, not auto-executable) comes back for approval", "/v1/chat/completions", chatBody("inf86-get_user"), [A.status(200), finishIs("tool_calls"), toolCallNames(["executeToolCode"])]),
+  llmCaptured("INF-86", "one model request for the get_user chat", "inf86-get_user", [reqCount(1)]),
+  mockCalls("INF-86", "crm", "get_user", 0),
+  llmScript("INF-86", "inf86-builtin", { turns: [{ tool_calls: [llmCall("c3", "executeToolCode", { code: "x = []\nx.append(1)\nresult = x" })] }, { text: "done" }] }),
+  infPost("INF-86", "chat: a script calling only built-ins (x.append) runs without approval", "/v1/chat/completions", chatBody("inf86-builtin"), [A.status(200), chatContent("done")]),
+  llmCaptured("INF-86", "turn 2 has c3's script result", "inf86-builtin", [reqCount(2), A.custom("the tool message for c3 has a return value", [REQS, TOOL_MSGS(1),
+    "pm.expect(tm.c3, JSON.stringify(reqs[1].json.messages)).to.include('Return value:');",
+  ])]),
+  llmScript("INF-86", "inf86-hint", { turns: [{ tool_calls: [llmCall("h1", "crm.get-user", {})] }, { text: "done" }] }),
+  infPost("INF-86", "chat: the model calls crm.get-user as a plain tool", "/v1/chat/completions", chatBody("inf86-hint"), [A.status(200), chatContent("done")]),
+  llmCaptured("INF-86", "turn 2's hint names crm.get_user_2, the callable name of get-user", "inf86-hint", [reqCount(2), A.custom("the tool message for h1 shows result = crm.get_user_2(...)", [REQS, TOOL_MSGS(1),
+    "pm.expect(tm.h1, JSON.stringify(reqs[1].json.messages)).to.include('result = crm.get_user_2(...)');",
+  ])]),
+  mockCalls("INF-86", "crm", "get_user", 0),
+  // The same calls on /v1/responses, which runs the same agent loop.
+  resetCounters("INF-86", "crm"),
+  llmScript("INF-86", "inf86-r-get-user", { turns: [{ tool_calls: [llmCall("r1", "executeToolCode", { code: "result = crm.get_user_2()" })] }, { text: "done" }] }),
+  infResponses("INF-86", "Responses: crm.get_user_2() (get-user, auto-executable) runs without approval", "inf86-r-get-user", [A.status(200), INF86_RESP_DONE]),
+  llmCaptured("INF-86", "Responses: turn 2 has r1's result from get-user", "inf86-r-get-user", [reqCount(2), INF86_RESP_OUT("r1", "get-user:")]),
+  mockCalls("INF-86", "crm", "get-user", 1),
+  llmScript("INF-86", "inf86-r-get_user", { then: { tool_calls: [llmCall("r2", "executeToolCode", { code: "result = crm.get_user()" })] } }),
+  infResponses("INF-86", "Responses: crm.get_user() (get_user, not auto-executable) comes back for approval", "inf86-r-get_user", [A.status(200), A.custom("the output carries a function_call for executeToolCode", [
+    "var calls = (pm.response.json().output || []).filter(function (o) { return o.type === 'function_call'; });",
+    "pm.expect(calls.map(function (o) { return o.name; }), 'body: ' + pm.response.text()).to.eql(['executeToolCode']);",
+  ])]),
+  llmCaptured("INF-86", "Responses: one model request for the get_user call", "inf86-r-get_user", [reqCount(1)]),
+  mockCalls("INF-86", "crm", "get_user", 0),
+  llmScript("INF-86", "inf86-r-builtin", { turns: [{ tool_calls: [llmCall("r3", "executeToolCode", { code: "x = []\nx.append(1)\nresult = x" })] }, { text: "done" }] }),
+  infResponses("INF-86", "Responses: a script calling only built-ins (x.append) runs without approval", "inf86-r-builtin", [A.status(200), INF86_RESP_DONE]),
+  llmCaptured("INF-86", "Responses: turn 2 has r3's script result", "inf86-r-builtin", [reqCount(2), INF86_RESP_OUT("r3", "Return value:")]),
+  llmScript("INF-86", "inf86-r-hint", { turns: [{ tool_calls: [llmCall("r4", "crm.get-user", {})] }, { text: "done" }] }),
+  infResponses("INF-86", "Responses: the model calls crm.get-user as a plain tool", "inf86-r-hint", [A.status(200), INF86_RESP_DONE]),
+  llmCaptured("INF-86", "Responses: turn 2's hint names crm.get_user_2", "inf86-r-hint", [reqCount(2), INF86_RESP_OUT("r4", "result = crm.get_user_2(...)")]),
+  mockCalls("INF-86", "crm", "get_user", 0),
+  deleteClient("INF-86", "inf-86-crm"),
+]);
+
 const EP88_DESC = "Notes for the EP-88 team";
 const EP88 = folder("EP-88 Code mode catalogue follows x-bf-mcp-include-tools on /mcp", `Setup: ${CM_NARROW_TEXT(EP88_DESC)}; an anonymous caller (enforce_auth_on_inference off). initialize and tools/list on /mcp with x-bf-mcp-include-tools cm-echo, cm-echo,cm-greet, cm-*,cm2-echo and alpha-echo. A server with no description is counted by the tools the request keeps.`, [
   ...cmNarrowFleet("EP-88", EP88_DESC),
@@ -15332,12 +15483,12 @@ const collection = {
   item: [
     section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91, ADM92, ADM93, ADM94]),
     section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76, AUTH77]),
-    section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, GO34, GO36]),
+    section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, CONN31, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, EP87, EP88, EP89, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET36, SET37, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39, GOV40]),
-    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85]),
+    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85, INF86]),
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37, LIB38]),
     section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49, LOG50]),
     section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),
