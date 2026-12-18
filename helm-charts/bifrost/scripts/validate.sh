@@ -47,9 +47,13 @@ if ! command -v helm &> /dev/null; then
 fi
 print_success "Helm is installed"
 
+# The chart refuses to render without an image tag, so validation passes a placeholder
+# tag, matching .github/workflows/scripts/validate-helm-templates.sh.
+IMAGE_TAG_ARGS=(--set image.tag=v1.0.0)
+
 # Lint the chart
 print_info "Linting Helm chart..."
-if helm lint "$CHART_DIR"; then
+if helm lint "$CHART_DIR" "${IMAGE_TAG_ARGS[@]}"; then
     print_success "Chart linting passed"
 else
     print_error "Chart linting failed"
@@ -58,7 +62,7 @@ fi
 
 # Template the chart with default values
 print_info "Templating chart with default values..."
-if helm template test-release "$CHART_DIR" > /dev/null; then
+if helm template test-release "$CHART_DIR" "${IMAGE_TAG_ARGS[@]}" > /dev/null; then
     print_success "Default values template successful"
 else
     print_error "Default values template failed"
@@ -70,7 +74,12 @@ print_info "Testing example configurations..."
 for config in "$CHART_DIR"/values-examples/*.yaml; do
     config_name=$(basename "$config")
     print_info "  Testing $config_name..."
-    if helm template test-release "$CHART_DIR" -f "$config" > /dev/null; then
+    # Keep a tag the example sets itself, otherwise fill in the placeholder one.
+    example_tag_args=("${IMAGE_TAG_ARGS[@]}")
+    if grep -qE '^[[:space:]]+tag:' "$config"; then
+        example_tag_args=()
+    fi
+    if helm template test-release "$CHART_DIR" -f "$config" "${example_tag_args[@]}" > /dev/null; then
         print_success "  $config_name: OK"
     else
         print_error "  $config_name: FAILED"
@@ -80,7 +89,7 @@ done
 
 # Dry run install
 print_info "Performing dry-run installation..."
-if helm install test-release "$CHART_DIR" --dry-run --debug > /dev/null 2>&1; then
+if helm install test-release "$CHART_DIR" --dry-run --debug "${IMAGE_TAG_ARGS[@]}" > /dev/null 2>&1; then
     print_success "Dry-run installation successful"
 else
     print_error "Dry-run installation failed"
