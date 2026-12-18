@@ -244,7 +244,7 @@ func (s *Host) handleExecuteToolCode(ctx *schemas.BifrostContext, toolCall schem
 		if !hasLogs && !hasResult && !hasMedia {
 			executionSuccess = false
 			s.logger.Debug("%s Execution completed with no data (no logs, no result), marking as failure", codemcp.CodeModeLogPrefix)
-			profile := s.engine.Profile()
+			profile := s.engineFor(s.configFor(ctx)).Profile()
 			responseText = fmt.Sprintf(
 				"Execution completed but produced no data:\n\n"+
 					"The code executed without errors but returned no output (%s).\n\n"+
@@ -297,7 +297,9 @@ func (s *Host) handleExecuteToolCode(ctx *schemas.BifrostContext, toolCall schem
 
 // executeCode runs code with the engine, with the caller's MCP tools bound.
 func (s *Host) executeCode(ctx *schemas.BifrostContext, code string) Result {
-	limits := s.getLimits()
+	// One record for the whole run: its limits, its timeout and its engine.
+	config := s.configFor(ctx)
+	limits := *config.Limits
 	if len(code) > limits.MaxSourceBytes {
 		return Failure("code exceeds source limit")
 	}
@@ -317,7 +319,7 @@ func (s *Host) executeCode(ctx *schemas.BifrostContext, code string) Result {
 			}
 		}
 	}
-	timeoutCtx, cancel := context.WithTimeout(ctx, s.getToolExecutionTimeout())
+	timeoutCtx, cancel := context.WithTimeout(ctx, config.ToolExecutionTimeout)
 	defer cancel()
 	// A script's tool calls run one at a time on its thread, so a plain counter is safe.
 	failedCalls := 0
@@ -327,8 +329,8 @@ func (s *Host) executeCode(ctx *schemas.BifrostContext, code string) Result {
 	if gateway, _ := ctx.Value(schemas.BifrostContextKeyIsMCPGateway).(bool); gateway {
 		media = &mediaCollector{}
 	}
-	result := s.engine.Run(timeoutCtx, Run{Source: code, Limits: limits, Bindings: bindings, Call: func(callCtx context.Context, call ToolCall) (interface{}, error) {
-		return s.callMCPTool(schemas.NewBifrostContext(callCtx, schemas.NoDeadline), call, limits, media, func() { failedCalls++ })
+	result := s.engineFor(config).Run(timeoutCtx, Run{Source: code, Limits: limits, Bindings: bindings, Call: func(callCtx context.Context, call ToolCall) (interface{}, error) {
+		return s.callMCPTool(schemas.NewBifrostContext(callCtx, schemas.NoDeadline), call, config, media, func() { failedCalls++ })
 	}})
 	result.FailedToolCalls = failedCalls
 	if media != nil {
@@ -353,11 +355,12 @@ func completionLine(failedCalls int) string {
 }
 
 // callMCPTool runs the nested tool call a script made and returns the value the script
-// receives. limits are the run's limits, and call.Charge charges result bytes to the run's
-// budget. media, when set, collects the result's image/audio blocks for the gateway reply.
+// receives. config is the run's record (its limits and its timeout), and call.Charge charges
+// result bytes to the run's budget. media, when set, collects the result's image/audio blocks for the gateway reply.
 // onToolError is called when the tool answers with an error result that is handed to the
 // script rather than raised.
-func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, limits schemas.MCPCodeModeLimits, media *mediaCollector, onToolError func()) (interface{}, error) {
+func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *codemcp.CodeModeConfig, media *mediaCollector, onToolError func()) (interface{}, error) {
+	limits := *config.Limits
 	clientName, toolName, args, appendLog := call.Server, call.Tool, call.Args, call.Log
 	// Get available tools per client
 	availableToolsPerClient := s.clientManager.GetToolPerClient(codemcp.WithModelToolsOnly(ctx))
@@ -463,7 +466,7 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, limits sc
 
 	// The client's own tool_execution_timeout bounds the call, as it does a direct call, and the
 	// code mode global is only the fallback.
-	toolExecutionTimeout := s.getToolExecutionTimeout()
+	toolExecutionTimeout := config.ToolExecutionTimeout
 	if client.ExecutionConfig != nil && client.ExecutionConfig.ToolExecutionTimeout > 0 {
 		toolExecutionTimeout = client.ExecutionConfig.ToolExecutionTimeout
 	}
@@ -554,7 +557,7 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, limits sc
 		} else if callErr != nil && s.recoverToolCall != nil {
 			// A dead session or an auth rejection: reconnect and retry once, as a direct
 			// tool call does, inside what is left of this call's budget.
-			retryResponse, budgetExhausted := s.recoverFailedToolCall(toolCtx, client, conn, effectivePrefixedName, callErr, callRequest)
+			retryResponse, budgetExhausted := s.recoverFailedToolCall(toolCtx, client, conn, effectivePrefixedName, callErr, toolExecutionTimeout, callRequest)
 			if retryResponse != nil {
 				toolResponse, callErr = retryResponse, nil
 			} else if budgetExhausted {
@@ -683,13 +686,14 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, limits sc
 }
 
 // recoverFailedToolCall runs the dead-session and auth recovery for a nested tool call that
-// failed with callErr, within what is left of toolCtx. It returns the retried call's response,
+// failed with callErr, within what is left of toolCtx and with timeout, the call's own tool
+// execution timeout, for the retry. It returns the retried call's response,
 // nil when nothing was recovered, and whether recovery ran out of the call's budget. Kept out
 // of callMCPTool so the retry closure, and what it captures, is only built after a failure.
-func (s *Host) recoverFailedToolCall(toolCtx context.Context, client *schemas.MCPClientState, conn *mcpclient.Client, toolName string, callErr error, callRequest mcp.CallToolRequest) (*mcp.CallToolResult, bool) {
+func (s *Host) recoverFailedToolCall(toolCtx context.Context, client *schemas.MCPClientState, conn *mcpclient.Client, toolName string, callErr error, timeout time.Duration, callRequest mcp.CallToolRequest) (*mcp.CallToolResult, bool) {
 	var retryResponse *mcp.CallToolResult
 	recoveryCtx := schemas.NewBifrostContext(toolCtx, schemas.NoDeadline)
-	recovered, budgetExhausted := s.recoverToolCall(recoveryCtx, client, conn, toolName, callErr, func(retryCtx context.Context, retryConn *mcpclient.Client, retryTool *schemas.ChatTool) error {
+	recovered, budgetExhausted := s.recoverToolCall(recoveryCtx, client, conn, toolName, callErr, timeout, func(retryCtx context.Context, retryConn *mcpclient.Client, retryTool *schemas.ChatTool) error {
 		// Use the bindings published by the reconnect, as the direct recovery path does.
 		codemcp.ApplyParamHeaders(retryConn, &callRequest, retryTool)
 		response, err := codemcp.CallUpstreamTool(retryCtx, retryConn, callRequest, false)

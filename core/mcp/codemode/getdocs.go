@@ -62,7 +62,7 @@ func (s *Host) handleGetToolDocs(ctx context.Context, toolCall schemas.ChatAssis
 		return nil, fmt.Errorf("tool parameter is required and must be a string")
 	}
 
-	profile := s.engine.Profile()
+	profile := s.engineFor(s.configFor(ctx)).Profile()
 	// Get available tools per client
 	availableToolsPerClient := s.clientManager.GetToolPerClient(codemcp.WithModelToolsOnly(ctx))
 

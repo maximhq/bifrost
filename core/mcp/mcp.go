@@ -513,6 +513,22 @@ func (m *MCPManager) GetAvailableTools(ctx *schemas.BifrostContext) []schemas.Ch
 	return m.toolsManager.GetAvailableTools(ctx)
 }
 
+// UpdateCodeModeConfig replaces the whole code mode record at runtime: language, limits,
+// timeout and binding level in one atomic publish. Requests already running keep the record
+// they pinned.
+func (m *MCPManager) UpdateCodeModeConfig(config *CodeModeConfig) error {
+	return m.toolsManager.UpdateCodeModeConfig(config)
+}
+
+// CodeModeConfig returns the code mode's current record, nil when its CodeMode does not keep
+// one (see CodeModeConfigHolder).
+func (m *MCPManager) CodeModeConfig() *CodeModeConfig {
+	if holder, ok := m.toolsManager.GetCodeMode().(CodeModeConfigHolder); ok {
+		return holder.CodeModeConfig()
+	}
+	return nil
+}
+
 // UpdateCodeModeLimits replaces the per-execution code mode limits at runtime.
 func (m *MCPManager) UpdateCodeModeLimits(limits *schemas.MCPCodeModeLimits) {
 	m.toolsManager.UpdateCodeModeLimits(limits)

@@ -871,6 +871,48 @@ func TestTrustedValue_HiddenFromUserValues(t *testing.T) {
 	}
 }
 
+// TestTrustedValueOrSet checks the trusted store's set-if-absent: concurrent callers on one
+// context agree on one value, a value an ancestor holds is returned and not shadowed, a plugin
+// scope stores on its root, and a context.Context wrapper between a context and its parent hides
+// the parent's value, as TrustedValue does.
+func TestTrustedValueOrSet(t *testing.T) {
+	root := NewBifrostContext(context.Background(), NoDeadline)
+	defer root.Cancel()
+	got := make([]any, 32)
+	var wg sync.WaitGroup
+	for i := range got {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got[i] = root.TrustedValueOrSet(trustedTestKey{}, i)
+		}()
+	}
+	wg.Wait()
+	for _, v := range got {
+		if v != got[0] || root.TrustedValue(trustedTestKey{}) != got[0] {
+			t.Fatalf("concurrent callers disagree: %v", got)
+		}
+	}
+	child := NewBifrostContext(root, NoDeadline)
+	defer child.Cancel()
+	if v := child.TrustedValueOrSet(trustedTestKey{}, "child"); v != got[0] {
+		t.Fatalf("a child replaced its ancestor's value: %v", v)
+	}
+	scoped := NewBifrostContext(context.Background(), NoDeadline)
+	defer scoped.Cancel()
+	plugin := scoped.WithPluginScope(new("plugin"))
+	if v := plugin.TrustedValueOrSet(trustedTestKey{}, "scoped"); v != "scoped" || scoped.TrustedValue(trustedTestKey{}) != "scoped" {
+		t.Fatalf("a plugin scope did not store on its root: %v", v)
+	}
+	plugin.ReleasePluginScope()
+	type wrapKey struct{}
+	behind := NewBifrostContext(context.WithValue(root, wrapKey{}, 1), NoDeadline)
+	defer behind.Cancel()
+	if v := behind.TrustedValueOrSet(trustedTestKey{}, "behind"); v != "behind" {
+		t.Fatalf("a value above a context.Context wrapper was found through it: %v", v)
+	}
+}
+
 // TestBifrostContextFromContext covers the recovery helper used by code that
 // receives a request context through a foreign wrapper (mcp-go's in-process
 // transport wraps every dispatched call in its own WithValue, and the tool

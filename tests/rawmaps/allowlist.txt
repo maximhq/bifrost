@@ -31,6 +31,7 @@ syncmap	core/mcp	MCPManager.perCallConns	core: OSS core cannot import livestore
 syncmap	core/mcp	MCPManager.reconnectingClients	core: OSS core cannot import livestore
 lockedmap	core/mcp	memoryDiscoveryStore.discoveries	core: OSS core cannot import livestore
 pkgsyncmap	core/mcp	progressRoutes	core: OSS core cannot import livestore; inflight: maps progress tokens to the call that sent them, removed when the call ends
+lockedmap	core/mcp/codemode	Host.engines	registry: the engines a code mode host may run, one per language, filled by New and then only read
 lockedmap	core/network	HTTPClientFactory.fasthttpClients	core: OSS core cannot import livestore
 lockedmap	core/network	HTTPClientFactory.httpClients	core: OSS core cannot import livestore
 lockedmap	core/network	HTTPClientFactory.liveFasthttp	core: OSS core cannot import livestore

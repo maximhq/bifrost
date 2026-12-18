@@ -9,6 +9,7 @@ import (
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/internal/mcpattach"
+	"github.com/maximhq/bifrost/core/mcp"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
@@ -676,4 +677,46 @@ func TestCodeMode_LimitsFromConfig(t *testing.T) {
 
 	require.NoError(t, b.UpdateCodeModeLimits(nil))
 	assert.NotContains(t, execute(), "source limit", "nil must restore the defaults")
+}
+
+// TestCodeMode_RequestKeepsThePinnedRecord: a request that was offered the code mode tools keeps
+// that record for its tool calls, so a limits change mid-turn reaches the next request only.
+func TestCodeMode_RequestKeepsThePinnedRecord(t *testing.T) {
+	manager := setupMCPManager(t, schemas.MCPClientConfig{
+		ID:                 mcp.BifrostMCPClientKey,
+		Name:               mcp.BifrostMCPClientKey,
+		ConnectionType:     schemas.MCPConnectionTypeInProcess,
+		IsCodeModeClient:   true,
+		ToolsToExecute:     []string{"*"},
+		ToolsToAutoExecute: []string{"*"},
+	})
+	require.NoError(t, RegisterEchoTool(manager))
+	b, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: &testAccount{},
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	t.Cleanup(b.Shutdown)
+	require.NoError(t, mcpattach.Attach(b, manager))
+
+	execute := func(ctx *schemas.BifrostContext) string {
+		call := CreateExecuteToolCodeCall("call-1", "result = 1 + 2 + 3 + 4")
+		msg, bifrostErr := b.ExecuteChatMCPTool(ctx, &call)
+		require.Nil(t, bifrostErr)
+		require.NotNil(t, msg)
+		require.NotNil(t, msg.Content)
+		require.NotNil(t, msg.Content.ContentStr)
+		return *msg.Content.ContentStr
+	}
+
+	turn := createTestContext()
+	offered := false
+	for _, tool := range manager.GetAvailableTools(turn) {
+		offered = offered || (tool.Function != nil && tool.Function.Name == mcp.ToolTypeExecuteToolCode)
+	}
+	require.True(t, offered, "the code mode tools must be offered")
+
+	require.NoError(t, b.UpdateCodeModeLimits(&schemas.MCPCodeModeLimits{MaxSourceBytes: 8}))
+	assert.NotContains(t, execute(turn), "source limit", "the turn must keep the limits it was offered the tools under")
+	assert.Contains(t, execute(createTestContext()), "source limit", "the next request must read the new limits")
 }

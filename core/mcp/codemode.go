@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/mark3labs/mcp-go/client"
+	"github.com/maximhq/bifrost/core/mcp/internal/codemodepin"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -66,6 +67,114 @@ type CodeModeConfig struct {
 
 	// Limits bounds each execution; nil keeps the current limits
 	Limits *schemas.MCPCodeModeLimits
+
+	Language schemas.CodeModeLanguage // the language scripts are written in; empty keeps the current language
+}
+
+// CodeModeConfigHolder is implemented by a CodeMode that keeps its configuration as one
+// immutable record, published atomically. A request pins the record it was first offered the
+// code mode tools under (see PinnedCodeModeConfig), and every later step of that request (the
+// tool texts, the hints and the nested tool calls) reads the pinned record, so a configuration
+// change mid-request is seen by the next request, never half-way through this one. The pin lives
+// as long as the request's BifrostContext, so a Go SDK caller that reuses one context keeps the
+// first record it pinned.
+type CodeModeConfigHolder interface {
+	// CodeModeConfig returns a copy of the current record, every field set, which shares
+	// nothing with the record the CodeMode runs.
+	CodeModeConfig() *CodeModeConfig
+
+	// SetCodeModeConfig replaces the whole record. It refuses a record whose language has no
+	// engine, or whose limits are invalid, and keeps the current one.
+	SetCodeModeConfig(config *CodeModeConfig) error
+
+	// GetToolsFor returns the code mode tools as config describes them.
+	GetToolsFor(config *CodeModeConfig) []schemas.ChatTool
+}
+
+// MergeCodeModeConfig returns a new record holding base with every field update sets: a zero
+// field in update keeps base's value, and a field neither sets takes its default. Neither
+// argument is modified, and limits are copied, so the result shares nothing with them. Limits
+// are taken as given; the caller validates them.
+func MergeCodeModeConfig(base, update *CodeModeConfig) *CodeModeConfig {
+	merged := CodeModeConfig{}
+	if base != nil {
+		merged = *base
+	}
+	if update != nil {
+		if update.BindingLevel != "" {
+			merged.BindingLevel = update.BindingLevel
+		}
+		if update.ToolExecutionTimeout > 0 {
+			merged.ToolExecutionTimeout = update.ToolExecutionTimeout
+		}
+		if update.Limits != nil {
+			merged.Limits = update.Limits
+		}
+		if update.Language != "" {
+			merged.Language = update.Language
+		}
+	}
+	if merged.BindingLevel == "" {
+		merged.BindingLevel = schemas.CodeModeBindingLevelServer
+	}
+	if merged.ToolExecutionTimeout <= 0 {
+		merged.ToolExecutionTimeout = schemas.DefaultToolExecutionTimeout
+	}
+	limits := schemas.MCPCodeModeLimits{}
+	if merged.Limits != nil {
+		limits = *merged.Limits
+	}
+	limits = limits.WithDefaults()
+	merged.Limits = &limits
+	if merged.Language == "" {
+		merged.Language = schemas.CodeModeLanguageStarlark
+	}
+	return &merged
+}
+
+// clone returns a copy of c that shares nothing with it, Limits included.
+func (c *CodeModeConfig) clone() *CodeModeConfig {
+	if c == nil {
+		return nil
+	}
+	copied := *c
+	if c.Limits != nil {
+		limits := *c.Limits
+		copied.Limits = &limits
+	}
+	return &copied
+}
+
+// PinnedCodeModeConfig returns a copy of the code mode record the request on ctx pinned, nil
+// when it has not pinned one yet. Changing the copy changes neither the pin nor any record.
+// The pin is kept in the context's trusted store (codemodepin), which Value, GetUserValues and
+// the parent-context copies never expose.
+//
+// The pin lives as long as ctx: a Go SDK caller that reuses one BifrostContext for several
+// requests keeps its first record, and a configuration change reaches it only through a new
+// context.
+func PinnedCodeModeConfig(ctx context.Context) *CodeModeConfig {
+	pinned, _ := codemodepin.Pinned(ctx).(*CodeModeConfig)
+	return pinned.clone()
+}
+
+// pinCodeModeConfig returns the record the request on ctx pinned, pinning current()'s record
+// first when it pinned none; current is called only then. The first pin wins for the rest of
+// the request. The record returned is the pin itself, shared by every reader of the request:
+// the caller must not modify it.
+func pinCodeModeConfig(ctx *schemas.BifrostContext, current func() *CodeModeConfig) *CodeModeConfig {
+	if ctx == nil {
+		return current()
+	}
+	if pinned, _ := codemodepin.Pinned(ctx).(*CodeModeConfig); pinned != nil {
+		return pinned
+	}
+	record := current()
+	if record == nil {
+		return nil
+	}
+	pinned, _ := codemodepin.Pin(ctx, record).(*CodeModeConfig)
+	return pinned
 }
 
 // CodeModeDependencies holds the dependencies required by CodeMode implementations.
@@ -88,8 +197,9 @@ type CodeModeDependencies struct {
 	// the client and, when the tool is safe to retry, runs retry once on the
 	// fresh connection, with the tool as the reconnected client's discovery
 	// describes it. It returns (recovered, budgetExhausted): whether the retry
-	// succeeded, and whether ctx's deadline ran out during recovery. Optional.
-	RecoverToolCall func(ctx *schemas.BifrostContext, state *schemas.MCPClientState, conn *client.Client, toolName string, callErr error, retry func(context.Context, *client.Client, *schemas.ChatTool) error) (bool, bool)
+	// succeeded, and whether ctx's deadline ran out during recovery. timeout is the call's own
+	// tool execution timeout, from the record the request pinned. Optional.
+	RecoverToolCall func(ctx *schemas.BifrostContext, state *schemas.MCPClientState, conn *client.Client, toolName string, callErr error, timeout time.Duration, retry func(context.Context, *client.Client, *schemas.ChatTool) error) (bool, bool)
 }
 
 // DefaultCodeModeConfig returns the default configuration for CodeMode.
@@ -97,6 +207,7 @@ func DefaultCodeModeConfig() *CodeModeConfig {
 	return &CodeModeConfig{
 		BindingLevel:         schemas.CodeModeBindingLevelServer,
 		ToolExecutionTimeout: schemas.DefaultToolExecutionTimeout,
+		Language:             schemas.CodeModeLanguageStarlark,
 	}
 }
 

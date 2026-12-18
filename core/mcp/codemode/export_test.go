@@ -30,9 +30,9 @@ func (s *Host) ClientManagerForTest() codemcp.ClientManager { return s.clientMan
 // SetClientManagerForTest replaces the client manager and nothing else.
 func (s *Host) SetClientManagerForTest(manager codemcp.ClientManager) { s.clientManager = manager }
 
-// StoreToolExecutionTimeoutForTest sets the execution timeout without the config path.
+// StoreToolExecutionTimeoutForTest sets the execution timeout on the current record.
 func (s *Host) StoreToolExecutionTimeoutForTest(timeout time.Duration) {
-	s.toolExecutionTimeout.Store(timeout)
+	s.UpdateConfig(&codemcp.CodeModeConfig{ToolExecutionTimeout: timeout})
 }
 
 // HandleListToolFiles runs the listToolFiles handler.
