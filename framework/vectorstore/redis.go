@@ -64,16 +64,35 @@ type RedisStore struct {
 	config RedisConfig
 	logger schemas.Logger
 
-	namespaceFieldTypesMu sync.RWMutex
-	namespaceFieldTypes   map[string]map[string]VectorStoreProperties
+	namespaceSchemasMu sync.RWMutex
+	namespaceSchemas   map[string]redisNamespaceSchema
+
+	recreateIndexMu sync.Mutex // serializes index recreation against itself and DeleteNamespace
 }
+
+// redisNamespaceSchema is what CreateNamespace recorded for a namespace: the
+// field types encode and decode TAG values, and with the dimension they let a
+// search recreate a lost index.
+type redisNamespaceSchema struct {
+	dimension  int
+	properties map[string]VectorStoreProperties
+	retryAfter time.Time // set when recreating the lost index failed
+}
+
+// recreateIndexBackoff is how long searches stop trying to recreate an index
+// after a recreation failed.
+const recreateIndexBackoff = 10 * time.Second
 
 // Ping checks if the Redis server is reachable.
 func (s *RedisStore) Ping(ctx context.Context) error {
 	return s.client.Ping(ctx).Err()
 }
 
-// CreateNamespace creates a new namespace in the Redis vector store.
+// CreateNamespace creates a search index. Annotated schemas index only
+// Filterable metadata; unannotated schemas retain legacy index-all behavior.
+// Existing indexes and the hash payloads themselves are left unchanged: an
+// existing index missing a field this schema filters on is logged, not rebuilt.
+// The schema is recorded so searches can recreate the index if it is lost.
 func (s *RedisStore) CreateNamespace(ctx context.Context, namespace string, dimension int, properties map[string]VectorStoreProperties) error {
 	ctx, cancel := withTimeout(ctx, time.Duration(s.config.ContextTimeout))
 	defer cancel()
@@ -81,25 +100,16 @@ func (s *RedisStore) CreateNamespace(ctx context.Context, namespace string, dime
 	// Check if index already exists
 	infoResult := s.client.Do(ctx, "FT.INFO", namespace)
 	if infoResult.Err() == nil {
-		// Read the dimension out of the raw reply rather than the typed FTInfo
-		// helper. That helper refuses to decode while the client speaks RESP3
-		// without UnstableResp3 — which is exactly how this store configures it
-		// — so it always failed and the check below silently never ran.
-		if existing, ok := vectorDimensionFromFTInfo(infoResult.Val()); ok && existing != dimension {
-			return dimensionMismatchError(namespace, existing, dimension, "index")
-		}
-		s.cacheNamespaceFieldTypes(namespace, properties)
-		return nil // Index already exists with matching dimension
+		return s.useExistingIndex(namespace, dimension, properties, infoResult.Val())
 	}
-	if err := infoResult.Err(); err != nil && strings.Contains(strings.ToLower(err.Error()), "unknown command") {
+	if err := infoResult.Err(); strings.Contains(strings.ToLower(err.Error()), "unknown command") {
 		return fmt.Errorf("search module not available: please use Redis Stack or a Valkey bundle with search support (FT.* commands required). original error: %w", err)
 	}
 
-	// Extract metadata field names from properties
-	var metadataFields []string
-	for fieldName := range properties {
-		metadataFields = append(metadataFields, fieldName)
-	}
+	// Payload-only fields are left out of the schema rather than declared
+	// NOINDEX, which not every Valkey search module supports; searches read
+	// them from the hash (see splitSelectFields).
+	selectiveIndexing := hasFilterableProperties(properties)
 
 	// Create index with VECTOR field + metadata fields
 	keyPrefix := fmt.Sprintf("%s:", namespace)
@@ -120,11 +130,11 @@ func (s *RedisStore) CreateNamespace(ctx context.Context, namespace string, dime
 		"DISTANCE_METRIC", "COSINE",
 	}
 
-	// Add all metadata fields as TEXT with exact matching
-	// All values are converted to strings for consistent searching
-	for _, field := range metadataFields {
-		// Detect field type from VectorStoreProperties
-		prop := properties[field]
+	// Keep native NUMERIC range filters and exact-match TAG filters.
+	for field, prop := range properties {
+		if !isIndexedField(prop, selectiveIndexing) {
+			continue
+		}
 		switch prop.DataType {
 		case VectorStorePropertyTypeInteger:
 			args = append(args, field, "NUMERIC")
@@ -133,13 +143,149 @@ func (s *RedisStore) CreateNamespace(ctx context.Context, namespace string, dime
 		}
 	}
 
-	// Create the index
 	if err := s.client.Do(ctx, args...).Err(); err != nil {
-		return fmt.Errorf("failed to create semantic vector index %s: %w", namespace, err)
+		if !isIndexExistsError(err) {
+			return fmt.Errorf("failed to create semantic vector index %s: %w", namespace, err)
+		}
+		// Another process (a second Bifrost replica starting at the same time)
+		// created the index after FT.INFO; check it like any existing index.
+		reply, err := s.client.Do(ctx, "FT.INFO", namespace).Result()
+		if err != nil {
+			return fmt.Errorf("failed to inspect semantic vector index %s: %w", namespace, err)
+		}
+		return s.useExistingIndex(namespace, dimension, properties, reply)
 	}
 
-	s.cacheNamespaceFieldTypes(namespace, properties)
+	s.recordNamespaceSchema(namespace, dimension, properties)
 	return nil
+}
+
+// useExistingIndex checks an existing index against the requested dimension,
+// logs filter fields it does not index, and records the schema.
+func (s *RedisStore) useExistingIndex(namespace string, dimension int, properties map[string]VectorStoreProperties, info interface{}) error {
+	// Read the dimension out of the raw reply rather than the typed FTInfo
+	// helper. That helper refuses to decode while the client speaks RESP3
+	// without UnstableResp3 — which is exactly how this store configures it
+	// — so it always failed and the check below silently never ran.
+	if existing, ok := vectorDimensionFromFTInfo(info); ok && existing != dimension {
+		return dimensionMismatchError(namespace, existing, dimension, "index")
+	}
+	if missing := missingIndexedFields(info, properties); len(missing) > 0 {
+		s.logger.Warn(fmt.Sprintf("redis index %s does not index %s; filters on these fields match nothing until the index is recreated (FT.DROPINDEX %s, without DD, then restart)", namespace, strings.Join(missing, ", "), namespace))
+	}
+	s.recordNamespaceSchema(namespace, dimension, properties)
+	return nil
+}
+
+// search runs an FT.SEARCH. If the index is missing (a restart without
+// persistence, FLUSHALL, FT.DROPINDEX) it is recreated from the recorded
+// schema and the search retried once; the new index backfills from the hashes
+// still under the namespace prefix. Only annotated schemas (the semantic
+// cache) recover this way: other callers delete namespaces from other replicas
+// on purpose, and a recreated index would outlive that delete. While one search
+// recreates the index, and for recreateIndexBackoff after a failed attempt,
+// other searches return the missing-index error instead of waiting.
+func (s *RedisStore) search(ctx context.Context, namespace string, args ...interface{}) *redis.Cmd {
+	result := s.client.Do(ctx, args...)
+	if !isUnknownIndexError(result.Err()) || !s.recreateIndex(ctx, namespace) {
+		return result
+	}
+	return s.client.Do(ctx, args...)
+}
+
+// recreateIndex recreates a namespace's missing index and reports whether it
+// did; see search.
+func (s *RedisStore) recreateIndex(ctx context.Context, namespace string) bool {
+	if !s.recreateIndexMu.TryLock() {
+		return false
+	}
+	defer s.recreateIndexMu.Unlock()
+	// Read under the lock, so a namespace DeleteNamespace just forgot is not
+	// brought back.
+	schema, ok := s.namespaceSchema(namespace)
+	if !ok || !hasFilterableProperties(schema.properties) || time.Now().Before(schema.retryAfter) {
+		return false
+	}
+	if err := s.CreateNamespace(ctx, namespace, schema.dimension, schema.properties); err != nil {
+		s.namespaceSchemasMu.Lock()
+		if current, ok := s.namespaceSchemas[namespace]; ok {
+			current.retryAfter = time.Now().Add(recreateIndexBackoff)
+			s.namespaceSchemas[namespace] = current
+		}
+		s.namespaceSchemasMu.Unlock()
+		s.logger.Warn(fmt.Sprintf("redis index %s is missing and could not be recreated: %v", namespace, err))
+		return false
+	}
+	s.logger.Warn(fmt.Sprintf("redis index %s was missing and has been recreated; entries reappear as it backfills", namespace))
+	return true
+}
+
+// splitSelectFields splits a projection into indexed fields, projected with
+// RETURN, and payload-only fields, read with HMGET because some engines
+// (Amazon MemoryDB) RETURN only indexed fields. Without an annotated schema
+// every field is indexed.
+func (s *RedisStore) splitSelectFields(namespace string, selectFields []string) (indexed []string, payload []string) {
+	fieldProps := s.getNamespaceFieldTypes(namespace)
+	if !hasFilterableProperties(fieldProps) {
+		return selectFields, nil
+	}
+	for _, field := range selectFields {
+		if fieldProps[field].Filterable {
+			indexed = append(indexed, field)
+		} else {
+			payload = append(payload, field)
+		}
+	}
+	return indexed, payload
+}
+
+// loadPayloadFields reads payload-only fields of search results from their
+// hashes in one pipeline, adding each field the hash holds.
+func (s *RedisStore) loadPayloadFields(ctx context.Context, namespace string, results []SearchResult, fields []string) error {
+	if len(results) == 0 || len(fields) == 0 {
+		return nil
+	}
+	pipe := s.client.Pipeline()
+	cmds := make([]*redis.SliceCmd, len(results))
+	for i, result := range results {
+		cmds[i] = pipe.HMGet(ctx, buildKey(namespace, result.ID), fields...)
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return fmt.Errorf("failed to read payload fields: %w", err)
+	}
+	for i, cmd := range cmds {
+		for j, value := range cmd.Val() {
+			if value == nil {
+				continue
+			}
+			if results[i].Properties == nil {
+				results[i].Properties = make(map[string]interface{}, len(fields))
+			}
+			results[i].Properties[fields[j]] = value
+		}
+	}
+	return nil
+}
+
+// isUnknownIndexError reports whether a search command failed because the
+// index does not exist. Engines word it differently: RediSearch 2.6/2.8
+// "<name>: no such index" and "Unknown Index name", RediSearch 2.10 and Redis 8
+// "No such index <name>", valkey-search "Index with name '<name>' not found".
+func isUnknownIndexError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no such index") ||
+		strings.Contains(msg, "unknown index name") ||
+		(strings.Contains(msg, "index with name") && strings.Contains(msg, "not found"))
+}
+
+// isIndexExistsError reports whether FT.CREATE failed because the index
+// exists: "Index already exists" (RediSearch, Redis 8), "Index <name> already
+// exists." or "Index <name> in database 0 already exists." (valkey-search).
+func isIndexExistsError(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "already exists")
 }
 
 // GetChunk retrieves a chunk from the Redis vector store.
@@ -319,7 +465,7 @@ func (s *RedisStore) getAllByKeyWalk(ctx context.Context, namespace string, quer
 		return nil, nil, err
 	}
 	wanted := int(boundedPageLimit(limit, BatchLimit))
-	pattern := buildKey(namespace, "*")
+	pattern := buildKey(escapeSearchValue(namespace), "*") // escaped, so "a[1]" matches only "a[1]:" keys, not "a1:"
 	results := make([]SearchResult, 0, wanted)
 	for node < len(nodes) {
 		keys, next, err := nodes[node].Scan(ctx, scanCursor, pattern, int64(wanted-len(results))).Result()
@@ -339,7 +485,6 @@ func (s *RedisStore) getAllByKeyWalk(ctx context.Context, namespace string, quer
 			break
 		}
 	}
-	s.decodeFilterableProperties(namespace, results)
 	if node >= len(nodes) {
 		return results, nil, nil
 	}
@@ -463,16 +608,19 @@ func (s *RedisStore) executeSearch(ctx context.Context, namespace string, redisQ
 		redisQuery,
 	}
 
-	if len(selectFields) > 0 {
-		args = append(args, "RETURN", len(selectFields))
-		for _, field := range selectFields {
+	returnFields, payloadFields := s.splitSelectFields(namespace, selectFields)
+	// RETURN 0 would drop every attribute, so a projection of payload fields
+	// only leaves RETURN out and filters while parsing.
+	if len(returnFields) > 0 {
+		args = append(args, "RETURN", len(returnFields))
+		for _, field := range returnFields {
 			args = append(args, field)
 		}
 	}
 
 	args = append(args, "LIMIT", offset, searchLimit, "DIALECT", "2")
 
-	result := s.client.Do(ctx, args...)
+	result := s.search(ctx, namespace, args...)
 	if result.Err() != nil {
 		errMsg := strings.ToLower(result.Err().Error())
 		if isQuerySyntaxError(errMsg) {
@@ -485,7 +633,7 @@ func (s *RedisStore) executeSearch(ctx context.Context, namespace string, redisQ
 				}
 				compatArgs = append(compatArgs, args[i])
 			}
-			result = s.client.Do(ctx, compatArgs...)
+			result = s.search(ctx, namespace, compatArgs...)
 		}
 		if result.Err() != nil {
 			errMsg = strings.ToLower(result.Err().Error())
@@ -507,6 +655,9 @@ func (s *RedisStore) executeSearch(ctx context.Context, namespace string, redisQ
 	results, err := s.parseSearchResults(result.Val(), namespace, selectFields)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse search results: %w", err)
+	}
+	if err := s.loadPayloadFields(ctx, namespace, results, payloadFields); err != nil {
+		return nil, err
 	}
 	s.decodeFilterableProperties(namespace, results)
 
@@ -564,7 +715,7 @@ func (s *RedisStore) scanAllMatchingResults(ctx context.Context, namespace strin
 }
 
 func (s *RedisStore) scanAllMatchingResultsSingle(ctx context.Context, client redis.Cmdable, namespace string, queries []Query, selectFields []string) ([]SearchResult, error) {
-	pattern := buildKey(namespace, "*")
+	pattern := buildKey(escapeSearchValue(namespace), "*") // escaped, so "a[1]" matches only "a[1]:" keys, not "a1:"
 	var (
 		scanCursor uint64
 		all        []SearchResult
@@ -667,6 +818,9 @@ func (s *RedisStore) fetchMatchingSearchResults(ctx context.Context, client redi
 		for k, v := range fields {
 			properties[k] = v
 		}
+		// Filters hold the caller's values, so TAG values are decoded before
+		// matching; scan results are returned decoded, like search results.
+		s.decodeFilterableProperties(namespace, []SearchResult{{Properties: properties}})
 
 		if !matchesQueriesForScan(properties, queries) {
 			continue
@@ -1047,15 +1201,59 @@ func vectorDimensionFromFTInfo(reply interface{}) (int, bool) {
 		if !ok || !strings.EqualFold(typeText, "VECTOR") {
 			continue
 		}
+		// RediSearch reports "dim" on the attribute; valkey-search nests
+		// "dimensions" under the attribute's "index".
 		rawDimension, ok := ftInfoField(entry, "dim")
 		if !ok {
-			continue
+			vectorIndex, hasIndex := ftInfoField(entry, "index")
+			if !hasIndex {
+				continue
+			}
+			if rawDimension, ok = ftInfoField(vectorIndex, "dimensions"); !ok {
+				continue
+			}
 		}
 		if value, ok := toFloat64(rawDimension); ok && value > 0 {
 			return int(value), true
 		}
 	}
 	return 0, false
+}
+
+// missingIndexedFields returns, sorted, the properties CreateNamespace would
+// index that an existing index's FT.INFO reply does not list as attributes.
+// It returns nothing when the reply has no attribute list to compare against.
+func missingIndexedFields(reply interface{}, properties map[string]VectorStoreProperties) []string {
+	attributes, ok := ftInfoField(reply, "attributes")
+	if !ok {
+		return nil
+	}
+	entries, ok := attributes.([]interface{})
+	if !ok {
+		return nil
+	}
+	indexed := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		for _, key := range []string{"attribute", "identifier"} {
+			if raw, ok := ftInfoField(entry, key); ok {
+				if name, ok := toString(raw); ok {
+					indexed[name] = struct{}{}
+				}
+			}
+		}
+	}
+	selectiveIndexing := hasFilterableProperties(properties)
+	var missing []string
+	for field, prop := range properties {
+		if !isIndexedField(prop, selectiveIndexing) {
+			continue
+		}
+		if _, ok := indexed[field]; !ok {
+			missing = append(missing, field)
+		}
+	}
+	sort.Strings(missing)
+	return missing
 }
 
 // ftInfoField looks up one field of an FT.INFO reply across both protocol
@@ -1132,31 +1330,42 @@ func containsField(fields []string, candidate string) bool {
 	return false
 }
 
-func (s *RedisStore) cacheNamespaceFieldTypes(namespace string, properties map[string]VectorStoreProperties) {
-	if strings.TrimSpace(namespace) == "" || len(properties) == 0 {
-		return
-	}
-
-	fieldProps := make(map[string]VectorStoreProperties, len(properties))
-	for field, prop := range properties {
-		fieldProps[field] = prop
-	}
-
-	s.namespaceFieldTypesMu.Lock()
-	defer s.namespaceFieldTypesMu.Unlock()
-	if s.namespaceFieldTypes == nil {
-		s.namespaceFieldTypes = make(map[string]map[string]VectorStoreProperties)
-	}
-	s.namespaceFieldTypes[namespace] = fieldProps
-}
-
-func (s *RedisStore) deleteNamespaceFieldTypes(namespace string) {
+func (s *RedisStore) recordNamespaceSchema(namespace string, dimension int, properties map[string]VectorStoreProperties) {
 	if strings.TrimSpace(namespace) == "" {
 		return
 	}
-	s.namespaceFieldTypesMu.Lock()
-	defer s.namespaceFieldTypesMu.Unlock()
-	delete(s.namespaceFieldTypes, namespace)
+
+	var fieldProps map[string]VectorStoreProperties
+	if len(properties) > 0 {
+		fieldProps = make(map[string]VectorStoreProperties, len(properties))
+		for field, prop := range properties {
+			fieldProps[field] = prop
+		}
+	}
+
+	s.namespaceSchemasMu.Lock()
+	defer s.namespaceSchemasMu.Unlock()
+	if fieldProps == nil {
+		// A call without properties keeps the field types already recorded.
+		fieldProps = s.namespaceSchemas[namespace].properties
+	}
+	if s.namespaceSchemas == nil {
+		s.namespaceSchemas = make(map[string]redisNamespaceSchema)
+	}
+	s.namespaceSchemas[namespace] = redisNamespaceSchema{dimension: dimension, properties: fieldProps}
+}
+
+func (s *RedisStore) forgetNamespaceSchema(namespace string) {
+	s.namespaceSchemasMu.Lock()
+	defer s.namespaceSchemasMu.Unlock()
+	delete(s.namespaceSchemas, namespace)
+}
+
+func (s *RedisStore) namespaceSchema(namespace string) (redisNamespaceSchema, bool) {
+	s.namespaceSchemasMu.RLock()
+	defer s.namespaceSchemasMu.RUnlock()
+	schema, ok := s.namespaceSchemas[namespace]
+	return schema, ok
 }
 
 func (s *RedisStore) getNamespaceFieldTypes(namespace string) map[string]VectorStoreProperties {
@@ -1164,12 +1373,10 @@ func (s *RedisStore) getNamespaceFieldTypes(namespace string) map[string]VectorS
 		return nil
 	}
 
-	s.namespaceFieldTypesMu.RLock()
-	defer s.namespaceFieldTypesMu.RUnlock()
-
-	// Safe to hand out directly: cacheNamespaceFieldTypes always publishes a
+	// Safe to hand out directly: recordNamespaceSchema always publishes a
 	// freshly built map, so an entry is never mutated after it is stored.
-	return s.namespaceFieldTypes[namespace]
+	schema, _ := s.namespaceSchema(namespace)
+	return schema.properties
 }
 
 // buildRedisQuery converts []Query to Redis query syntax
@@ -1379,10 +1586,8 @@ func (s *RedisStore) GetNearest(ctx context.Context, namespace string, vector []
 
 	// Add RETURN clause - always include score for vector search
 	// For vector search, we need to include the score field generated by KNN
-	returnFields := []string{"score"}
-	if len(selectFields) > 0 {
-		returnFields = append(returnFields, selectFields...)
-	}
+	indexedFields, payloadFields := s.splitSelectFields(namespace, selectFields)
+	returnFields := append([]string{"score"}, indexedFields...)
 
 	args = append(args, "RETURN", len(returnFields))
 	for _, field := range returnFields {
@@ -1396,7 +1601,7 @@ func (s *RedisStore) GetNearest(ctx context.Context, namespace string, vector []
 	}
 	args = append(args, "LIMIT", 0, int(searchLimit), "DIALECT", "2")
 
-	result := s.client.Do(ctx, args...)
+	result := s.search(ctx, namespace, args...)
 	if result.Err() != nil {
 		return nil, fmt.Errorf("native vector search failed: %w", result.Err())
 	}
@@ -1441,9 +1646,12 @@ func (s *RedisStore) GetNearest(ctx context.Context, namespace string, vector []
 		return *si > *sj
 	})
 
-	results = filteredResults
+	// Payload fields are read only for the results that cleared the threshold.
+	if err := s.loadPayloadFields(ctx, namespace, filteredResults, payloadFields); err != nil {
+		return nil, err
+	}
 
-	return results, nil
+	return filteredResults, nil
 }
 
 // Add stores a new chunk in the Redis vector store.
@@ -1628,7 +1836,7 @@ func (s *RedisStore) getAllMatchingIDs(ctx context.Context, namespace string, qu
 			"DIALECT", "2",
 		}
 
-		result := s.client.Do(ctx, args...)
+		result := s.search(ctx, namespace, args...)
 		if result.Err() != nil {
 			errMsg := strings.ToLower(result.Err().Error())
 			if isQuerySyntaxError(errMsg) {
@@ -1641,7 +1849,7 @@ func (s *RedisStore) getAllMatchingIDs(ctx context.Context, namespace string, qu
 					}
 					compatArgs = append(compatArgs, args[i])
 				}
-				result = s.client.Do(ctx, compatArgs...)
+				result = s.search(ctx, namespace, compatArgs...)
 			}
 			if result.Err() != nil {
 				errMsg = strings.ToLower(result.Err().Error())
@@ -1715,36 +1923,44 @@ func (s *RedisStore) DeleteNamespace(ctx context.Context, namespace string) erro
 	ctx, cancel := withTimeout(ctx, time.Duration(s.config.ContextTimeout))
 	defer cancel()
 
-	// Drop the index AND its documents using FT.DROPINDEX ... DD. Without DD,
-	// only the index definition is removed while the underlying hashes (keyed
-	// by the "<namespace>:" prefix this index owns) survive - so recreating the
-	// namespace re-indexes the stale documents. DD deletes exactly the documents
-	// matching this index's prefix, keeping DeleteNamespace consistent with the
-	// collection-deleting semantics of the other vector store backends.
-	if err := s.client.Do(ctx, "FT.DROPINDEX", namespace, "DD").Err(); err != nil {
-		// Check if error is "Unknown Index name" - that's OK, index doesn't exist
-		if strings.Contains(strings.ToLower(err.Error()), "unknown index name") {
-			s.deleteNamespaceFieldTypes(namespace)
-			// The index is gone, so FT.DROPINDEX ... DD could not reach any
-			// documents. Hashes written under the "<namespace>:" prefix by a
-			// prior run (e.g. one that dropped the index without DD) may still
-			// linger; sweep them directly so a recreated namespace starts empty.
-			return s.deleteNamespaceKeys(ctx, namespace)
-		}
+	// Held across the drop so a concurrent search cannot recreate the index
+	// mid-delete.
+	s.recreateIndexMu.Lock()
+	defer s.recreateIndexMu.Unlock()
+
+	// FT.DROPINDEX ... DD drops the index and the hashes under its prefix, so
+	// a recreated namespace starts empty. valkey-search and the AWS engines take
+	// no DD, and a missing index cannot reach its hashes: in both cases the
+	// hashes are swept directly.
+	err := s.client.Do(ctx, "FT.DROPINDEX", namespace, "DD").Err()
+	sweep := isUnknownIndexError(err)
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "wrong number of arguments") {
+		// valkey-search checks arity before existence, so a missing index
+		// only shows up here.
+		err = s.client.Do(ctx, "FT.DROPINDEX", namespace).Err()
+		sweep = err == nil || isUnknownIndexError(err)
+	}
+	if err != nil && !sweep {
 		return fmt.Errorf("failed to drop semantic index %s: %w", namespace, err)
 	}
-
-	s.deleteNamespaceFieldTypes(namespace)
+	// The index is gone. Forget the schema before the sweep, so a search cannot
+	// recreate the index over hashes a failed sweep leaves; a retried delete
+	// finishes the sweep.
+	s.forgetNamespaceSchema(namespace)
+	if sweep {
+		if err := s.deleteNamespaceKeys(ctx, namespace); err != nil {
+			return fmt.Errorf("failed to drop semantic index %s: %w", namespace, err)
+		}
+	}
 	return nil
 }
 
 // deleteNamespaceKeys removes every hash stored under the "<namespace>:" prefix.
 //
-// It is the fallback path for DeleteNamespace when the search index no longer
-// exists: the normal path relies on FT.DROPINDEX ... DD to delete the indexed
-// documents, but with no index present that command cannot reach them, leaving
-// orphaned hashes that would be re-indexed (and surface as stale cache hits)
-// the next time the namespace is created. On a Redis Cluster the work is fanned
+// DeleteNamespace uses it when FT.DROPINDEX ... DD could not delete the
+// documents (no DD support, or no index left), since orphaned hashes would be
+// re-indexed (and surface as stale cache hits) the next time the namespace is
+// created. On a Redis Cluster the work is fanned
 // out across every master so all hash slots are covered; on a single node it
 // runs directly against the client.
 func (s *RedisStore) deleteNamespaceKeys(ctx context.Context, namespace string) error {
@@ -1761,7 +1977,7 @@ func (s *RedisStore) deleteNamespaceKeys(ctx context.Context, namespace string) 
 // cursor wraps to 0. It operates on one node only; callers handle cluster
 // fan-out. A missing key set is not an error - the loop simply deletes nothing.
 func (s *RedisStore) deleteNamespaceKeysSingle(ctx context.Context, client redis.Cmdable, namespace string) error {
-	pattern := buildKey(namespace, "*")
+	pattern := buildKey(escapeSearchValue(namespace), "*") // escaped, so "a[1]" matches only "a[1]:" keys, not "a1:"
 	var scanCursor uint64
 	for {
 		keys, nextCursor, err := client.Scan(ctx, scanCursor, pattern, BatchLimit).Result()
@@ -2086,10 +2302,10 @@ func newRedisStore(_ context.Context, config RedisConfig, logger schemas.Logger)
 
 	// Creating store connection
 	store := &RedisStore{
-		client:              client,
-		config:              config,
-		logger:              logger,
-		namespaceFieldTypes: make(map[string]map[string]VectorStoreProperties),
+		client:           client,
+		config:           config,
+		logger:           logger,
+		namespaceSchemas: make(map[string]redisNamespaceSchema),
 	}
 	// Eagerly verify connectivity, consistent with other store constructors (e.g. Qdrant)
 	if err := store.Ping(context.Background()); err != nil {
