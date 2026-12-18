@@ -202,7 +202,7 @@ func TestCompareNamesUnlistedAndStaleEntries(t *testing.T) {
 // the repository root, two levels up; tests/ (this module included), examples/ and the git-ignored
 // scratch directory are not scanned.
 func TestRepositoryKeepsDataInTheLiveStore(t *testing.T) {
-	findings, err := Scan(filepath.Join("..", ".."), "tests", "examples", "tmp")
+	findings, err := Scan(filepath.Join("..", "..", ".."), "tests", "examples", "tmp")
 	if err != nil {
 		t.Fatal(err)
 	}

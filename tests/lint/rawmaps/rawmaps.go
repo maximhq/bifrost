@@ -1,6 +1,6 @@
 // Package rawmaps is the lint rule that keeps a process's data in the live store: it finds data
 // held in raw maps outside framework/livestore, and checks what it finds against an allowlist that
-// gives each exception its reason. It is a module of its own under tests/, with no dependencies, so
+// gives each exception its reason. It is a package of the tests/lint module, which has no dependencies, so
 // any module can run the same rule over its own tree.
 //
 // It reports five shapes: a sync.Map field; a map field on a struct that also holds a mutex; a
