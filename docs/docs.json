@@ -2390,6 +2390,7 @@
             "item": "Enterprise",
             "icon": "building",
             "pages": [
+              "changelogs/ent-v2.9.2",
               "changelogs/ent-v2.9.1",
               "changelogs/ent-v2.9.0",
               "changelogs/ent-v2.8.0",
