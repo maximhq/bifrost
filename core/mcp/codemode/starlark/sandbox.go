@@ -15,6 +15,7 @@ import (
 	"github.com/canonical/starlark/starlarkstruct"
 	"github.com/canonical/starlark/syntax"
 	codemcp "github.com/maximhq/bifrost/core/mcp"
+	"github.com/maximhq/bifrost/core/mcp/codemode"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -31,7 +32,7 @@ var sandboxModules = starlark.StringDict{
 }
 
 // sandboxLimits returns the limits of the execution running on thread, or the
-// defaults for a thread that was not started by runSandbox.
+// defaults for a thread that was not started by runStarlark.
 func sandboxLimits(thread *starlark.Thread) schemas.MCPCodeModeLimits {
 	if thread != nil {
 		if limits, ok := thread.Local(sandboxLimitsKey).(schemas.MCPCodeModeLimits); ok {
@@ -41,17 +42,28 @@ func sandboxLimits(thread *starlark.Thread) schemas.MCPCodeModeLimits {
 	return schemas.MCPCodeModeLimits{}.WithDefaults()
 }
 
-// contextSandboxLimits returns the limits of the execution that owns ctx.
-func contextSandboxLimits(ctx context.Context) schemas.MCPCodeModeLimits {
-	return sandboxLimits(starlark.ContextThread(ctx))
+// engine is the Starlark codemode.Engine. It holds no state: every run builds its own thread.
+type engine struct{}
+
+// Engine returns the Starlark code mode engine.
+func Engine() codemode.Engine { return engine{} }
+
+// Language reports Starlark.
+func (engine) Language() schemas.CodeModeLanguage { return schemas.CodeModeLanguageStarlark }
+
+// Run evaluates run.Source on a fresh Starlark thread under run.Limits (see runStarlark). A panic
+// inside the run, from the interpreter or a tool caller, ends the run as the internal error instead
+// of reaching the caller.
+func (engine) Run(ctx context.Context, run codemode.Run) (result codemode.Result) {
+	defer func() {
+		if recover() != nil {
+			result = codemode.Failure("code mode internal error")
+		}
+	}()
+	return runStarlark(ctx, run.Limits, run.Source, run.Bindings, run.Call)
 }
 
-func sandboxFailure(message string) ExecutionResult {
-	return ExecutionResult{Logs: []string{}, Errors: &ExecutionError{Kind: ExecutionErrorTypeRuntime, Message: message}}
-}
-
-type sandboxToolCaller func(context.Context, string, string, map[string]interface{}, func(string)) (interface{}, error)
-
+// newSandboxThread builds the thread one execution runs on, with its limits as a thread local.
 func newSandboxThread(ctx context.Context, limits schemas.MCPCodeModeLimits) *starlark.Thread {
 	thread := &starlark.Thread{Name: "codemode"}
 	thread.SetParentContext(ctx)
@@ -62,15 +74,25 @@ func newSandboxThread(ctx context.Context, limits schemas.MCPCodeModeLimits) *st
 	return thread
 }
 
-// runSandbox evaluates in-process under limits, which must already have defaults applied. Interpreter operations and Go conversions at
+// threadBudget is a run's thread as the budget its tool calls charge result bytes to: decoding a
+// result builds generic JSON containers, so its size is charged to the thread's memory budget.
+// Converting the thread pointer to it allocates nothing, so a tool call costs nothing for it.
+type threadBudget starlark.Thread
+
+// Charge charges size result bytes to the thread's memory budget, 32 bytes for each.
+func (b *threadBudget) Charge(size int) error {
+	return (*starlark.Thread)(b).AddAllocs(starlark.SafeInt(32 * size))
+}
+
+// runStarlark evaluates in-process under limits, which must already have defaults applied. Interpreter operations and Go conversions at
 // tool boundaries share a budget. This is cooperative accounting, not an
 // OS-enforced process memory limit.
-func runSandbox(ctx context.Context, limits schemas.MCPCodeModeLimits, code string, bindings map[string][]string, call sandboxToolCaller) ExecutionResult {
+func runStarlark(ctx context.Context, limits schemas.MCPCodeModeLimits, code string, bindings map[string][]string, call codemode.ToolCaller) codemode.Result {
 	if len(code) > limits.MaxSourceBytes {
-		return sandboxFailure("code exceeds source limit")
+		return codemode.Failure("code exceeds source limit")
 	}
 	if err := ctx.Err(); err != nil {
-		return sandboxFailure("code mode execution cancelled: " + err.Error())
+		return codemode.Failure("code mode execution cancelled: " + err.Error())
 	}
 	thread := newSandboxThread(ctx, limits)
 	defer thread.Cancel("execution completed")
@@ -103,6 +125,9 @@ func runSandbox(ctx context.Context, limits schemas.MCPCodeModeLimits, code stri
 			appendLog(marker)
 		}
 	}
+	if call == nil {
+		bindings = nil // a run without a caller binds no tool
+	}
 	predeclared := starlark.StringDict{}
 	servers := make([]string, 0, len(bindings))
 	calls := 0
@@ -117,7 +142,7 @@ func runSandbox(ctx context.Context, limits schemas.MCPCodeModeLimits, code stri
 				continue
 			}
 			if err := thread.AddAllocs(starlark.SafeInt(512 + len(client) + 3*len(tool))); err != nil {
-				return sandboxFailure(err.Error())
+				return codemode.Failure(err.Error())
 			}
 			name := names[tool]
 			fn := starlark.NewBuiltinWithSafety(name, starlark.CPUSafe|starlark.MemSafe|starlark.TimeSafe,
@@ -151,7 +176,7 @@ func runSandbox(ctx context.Context, limits schemas.MCPCodeModeLimits, code stri
 					if err := thread.AddSteps(starlark.SafeInt(1)); err != nil {
 						return nil, err
 					}
-					result, err := call(thread.Context(), client, tool, values, appendToolLog)
+					result, err := call(thread.Context(), codemode.ToolCall{Server: client, Tool: tool, Args: values, Log: appendToolLog, Charge: (*threadBudget)(thread)})
 					if err != nil {
 						return nil, fmt.Errorf("tool call failed: %w", err)
 					}
@@ -177,12 +202,14 @@ func runSandbox(ctx context.Context, limits schemas.MCPCodeModeLimits, code stri
 	// unmetered Freeze traversal of a potentially deeply nested object graph.
 	_, program, err := starlark.SourceProgramOptions(opts, "code.star", code, predeclared.Has)
 	var value interface{}
+	hasResult := false
 	if err == nil {
 		var globals starlark.StringDict
 		globals, err = program.Init(thread, predeclared)
 		if err == nil {
 			if result, ok := globals["result"]; ok && result != starlark.None {
 				value, err = newValueConversion(thread).toGo(result, 0)
+				hasResult = err == nil
 			}
 		}
 	}
@@ -192,16 +219,17 @@ func runSandbox(ctx context.Context, limits schemas.MCPCodeModeLimits, code stri
 	if err == nil {
 		err = thread.AddSteps(starlark.SafeInt(0))
 	}
-	result := ExecutionResult{Result: value, Logs: logs, Environment: ExecutionEnvironment{ServerKeys: servers}}
+	result := codemode.Result{Result: value, HasResult: hasResult, Logs: logs, Environment: codemode.ExecutionEnvironment{ServerKeys: servers}}
 	if err != nil {
 		if errors.Is(err, starlark.ErrSafety) {
 			err = fmt.Errorf("code mode resource limit: %w", err)
 		}
-		kind := ExecutionErrorTypeRuntime
+		kind := codemode.ExecutionErrorTypeRuntime
 		if strings.Contains(err.Error(), "syntax error") {
-			kind = ExecutionErrorTypeSyntax
+			kind = codemode.ExecutionErrorTypeSyntax
 		}
 		result.Result = nil
+		result.HasResult = false
 		var hints []string
 		if unsupportedStatement(code, err) != "" {
 			// The parse error only names an illegal token, so generic hints would bury this one.
@@ -209,7 +237,7 @@ func runSandbox(ctx context.Context, limits schemas.MCPCodeModeLimits, code stri
 		} else {
 			hints = generatePythonErrorHints(err.Error(), servers)
 		}
-		result.Errors = &ExecutionError{Kind: kind, Message: withTraceback(err), Hints: hints}
+		result.Errors = &codemode.ExecutionError{Kind: kind, Message: withTraceback(err), Hints: hints}
 	}
 	return result
 }

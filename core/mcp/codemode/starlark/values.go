@@ -8,6 +8,7 @@ import (
 
 	"github.com/canonical/starlark/starlark"
 	"github.com/canonical/starlark/starlarkstruct"
+	"github.com/maximhq/bifrost/core/mcp/codemode"
 )
 
 // Compare before formatting or copying an integer. Int.BigInt copies its
@@ -16,14 +17,6 @@ var (
 	maxResultInteger = starlark.MakeBigInt(new(big.Int).Lsh(big.NewInt(1), 4096))
 	minResultInteger = starlark.MakeBigInt(new(big.Int).Neg(new(big.Int).Lsh(big.NewInt(1), 4096)))
 )
-
-// toolErrorValue is a nested call that answered with an error result. The script receives it
-// as a tool_error struct whose .error holds the message; no successful result is ever a struct,
-// so hasattr(r, "error") tells the two apart. Returned or passed on, it converts back like any
-// struct, to {"error": "<message>"}.
-type toolErrorValue struct {
-	message string
-}
 
 // Each conversion bounds the expanded value, not just its unique objects:
 // shared subtrees can otherwise expand exponentially when serialized as JSON.
@@ -229,12 +222,16 @@ func (c *valueConversion) fromGo(v interface{}, depth int) (starlark.Value, erro
 		return starlark.Float(val), nil
 	case string:
 		return starlark.String(val), c.rawStringSize(val)
-	case toolErrorValue:
-		if err := c.rawStringSize(val.message); err != nil {
+	case codemode.ToolError:
+		// A nested call that answered with an error result: the script receives a tool_error
+		// struct whose .error holds the message. No successful result is ever a struct, so
+		// hasattr(r, "error") tells the two apart. Returned or passed on, it converts back like
+		// any struct, to {"error": "<message>"}.
+		if err := c.rawStringSize(val.Message); err != nil {
 			return nil, err
 		}
 		return starlarkstruct.FromStringDict(starlark.String("tool_error"), starlark.StringDict{
-			"error": starlark.String(val.message),
+			"error": starlark.String(val.Message),
 		}), nil
 	case []interface{}:
 		if err := c.container(len(val)); err != nil {

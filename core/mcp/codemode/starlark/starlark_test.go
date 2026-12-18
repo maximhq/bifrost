@@ -27,8 +27,24 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	codemcp "github.com/maximhq/bifrost/core/mcp"
+	"github.com/maximhq/bifrost/core/mcp/codemode"
 	"github.com/maximhq/bifrost/core/schemas"
 )
+
+// sandboxToolCaller is the tool callback the sandbox tests write: server, tool, arguments and
+// the tool log, without the per-run charge.
+type sandboxToolCaller func(context.Context, string, string, map[string]interface{}, func(string)) (interface{}, error)
+
+// runSandbox runs code through the Starlark engine's Run, the entry point the host uses.
+func runSandbox(ctx context.Context, limits schemas.MCPCodeModeLimits, code string, bindings map[string][]string, call sandboxToolCaller) ExecutionResult {
+	run := codemode.Run{Source: code, Limits: limits, Bindings: bindings}
+	if call != nil {
+		run.Call = func(callCtx context.Context, tc codemode.ToolCall) (interface{}, error) {
+			return call(callCtx, tc.Server, tc.Tool, tc.Args, tc.Log)
+		}
+	}
+	return Engine().Run(ctx, run)
+}
 
 type testClientManager struct {
 	perClientCap       int
@@ -1134,6 +1150,65 @@ func TestCodeModeSandboxToolRoundTrip(t *testing.T) {
 
 // json and math are predeclared so a script can parse a string result itself; a server bound
 // under either name keeps that name.
+// TestStarlarkEngineReportsWhetherAResultWasSet pins the engine's result flag: a result set to
+// any value but None is a result, falsy values included, and None or no assignment is none.
+func TestStarlarkEngineReportsWhetherAResultWasSet(t *testing.T) {
+	for _, tc := range []struct {
+		code string
+		want bool
+	}{
+		{"result = 0", true},
+		{"result = False", true},
+		{"result = \"\"", true},
+		{"result = []", true},
+		{"result = None", false},
+		{"x = 1", false},
+		{"result = 1\nfail(\"boom\")", false},
+	} {
+		run := Engine().Run(context.Background(), codemode.Run{Source: tc.code, Limits: schemas.MCPCodeModeLimits{}.WithDefaults()})
+		if run.HasResult != tc.want {
+			t.Fatalf("%q: HasResult = %v, want %v (%+v)", tc.code, run.HasResult, tc.want, run)
+		}
+	}
+	if Engine().Language() != schemas.CodeModeLanguageStarlark {
+		t.Fatalf("language = %q", Engine().Language())
+	}
+}
+
+// TestStarlarkEngineContainsToolCallerPanics pins the engine's contract that a run never panics
+// into its caller: a tool caller that panics ends the run as the internal error, and a caller
+// that returns still gives the script its value.
+func TestStarlarkEngineContainsToolCallerPanics(t *testing.T) {
+	limits := schemas.MCPCodeModeLimits{}.WithDefaults()
+	bindings := map[string][]string{"srv": {"srv-get"}}
+	run := Engine().Run(context.Background(), codemode.Run{Source: "result = srv.get()", Limits: limits, Bindings: bindings,
+		Call: func(context.Context, codemode.ToolCall) (interface{}, error) { panic("injected panic") }})
+	if run.HasResult || run.Errors == nil || run.Errors.Message != "code mode internal error" {
+		t.Fatalf("a panicking caller must end the run as the internal error, got %+v", run)
+	}
+	run = Engine().Run(context.Background(), codemode.Run{Source: "result = srv.get()", Limits: limits, Bindings: bindings,
+		Call: func(context.Context, codemode.ToolCall) (interface{}, error) { return "ok", nil }})
+	if run.Errors != nil || run.Result != "ok" {
+		t.Fatalf("a normal caller must return its value, got %+v", run)
+	}
+}
+
+// TestStarlarkEngineBindsNoToolWithoutACaller pins that a run with a nil Call binds no tool: the
+// server name is unknown to the script, and the same bindings with a caller are callable.
+func TestStarlarkEngineBindsNoToolWithoutACaller(t *testing.T) {
+	limits := schemas.MCPCodeModeLimits{}.WithDefaults()
+	bindings := map[string][]string{"srv": {"srv-get"}}
+	run := Engine().Run(context.Background(), codemode.Run{Source: "result = srv.get()", Limits: limits, Bindings: bindings})
+	if run.HasResult || run.Errors == nil || !strings.Contains(run.Errors.Message, "srv") {
+		t.Fatalf("without a caller srv must be undefined, got %+v", run)
+	}
+	run = Engine().Run(context.Background(), codemode.Run{Source: "result = srv.get()", Limits: limits, Bindings: bindings,
+		Call: func(context.Context, codemode.ToolCall) (interface{}, error) { return 1, nil }})
+	if run.Errors != nil || !run.HasResult {
+		t.Fatalf("with a caller srv.get must be callable, got %+v", run)
+	}
+}
+
 func TestCodeModeSandboxJSONAndMathModules(t *testing.T) {
 	limits := schemas.MCPCodeModeLimits{}.WithDefaults()
 	returning := func(value interface{}) sandboxToolCaller {
@@ -1322,7 +1397,7 @@ func TestCodeModeToolResponseSize(t *testing.T) {
 	thread := newSandboxThread(context.Background(), schemas.MCPCodeModeLimits{}.WithDefaults())
 	defer thread.Cancel("test finished")
 	thread.SetMaxAllocs(1024)
-	if err := chargeToolResult(thread.Context(), 100); err == nil {
+	if err := chargeToolResult(schemas.MCPCodeModeLimits{}.WithDefaults(), (*threadBudget)(thread), 100); err == nil {
 		t.Fatal("JSON decoding was not charged to execution budget")
 	}
 }
@@ -2506,7 +2581,7 @@ func TestGeneratePythonErrorHintsMatchStarlarkMessages(t *testing.T) {
 			want: []string{"json.decode("},
 		},
 		{
-			name: "an attribute read on a failed call", code: "r = srv.get()\nx = r.email", bindings: server, call: returning(toolErrorValue{message: "not found"}, nil),
+			name: "an attribute read on a failed call", code: "r = srv.get()\nx = r.email", bindings: server, call: returning(codemode.ToolError{Message: "not found"}, nil),
 			want: []string{`hasattr(r, "error")`}, notWant: []string{"has no tool"},
 		},
 		{
@@ -2515,7 +2590,11 @@ func TestGeneratePythonErrorHintsMatchStarlarkMessages(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			result := runSandbox(context.Background(), limits, tc.code, tc.bindings, tc.call)
+			call := tc.call
+			if call == nil && tc.bindings != nil {
+				call = returning(nil, nil) // a run binds tools only when it has a caller
+			}
+			result := runSandbox(context.Background(), limits, tc.code, tc.bindings, call)
 			if result.Errors == nil {
 				t.Fatalf("expected an error, got result %v", result.Result)
 			}
@@ -2578,7 +2657,7 @@ func TestCodeModeFailedCallIsAToolErrorValue(t *testing.T) {
 	limits := schemas.MCPCodeModeLimits{}.WithDefaults()
 	bindings := map[string][]string{"srv": {"srv-get"}}
 	failing := func(context.Context, string, string, map[string]interface{}, func(string)) (interface{}, error) {
-		return toolErrorValue{message: "contact 7 not found"}, nil
+		return codemode.ToolError{Message: "contact 7 not found"}, nil
 	}
 
 	for _, tc := range []struct {
@@ -2637,7 +2716,7 @@ func TestExceptionHandlingHintCatchesAFailedCall(t *testing.T) {
 		value interface{}
 		want  bool
 	}{
-		{name: "a failed call", value: toolErrorValue{message: "contact 7 not found"}, want: true},
+		{name: "a failed call", value: codemode.ToolError{Message: "contact 7 not found"}, want: true},
 		{name: "a dict result", value: map[string]interface{}{"id": 7}, want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2748,7 +2827,7 @@ func TestCodeModeRuntimeErrorsNameTheFailingLine(t *testing.T) {
 	limits := schemas.MCPCodeModeLimits{}.WithDefaults()
 	bindings := map[string][]string{"crm": {"crm-get_contact"}}
 	errorValue := func(context.Context, string, string, map[string]interface{}, func(string)) (interface{}, error) {
-		return toolErrorValue{message: "contact 7 not found"}, nil
+		return codemode.ToolError{Message: "contact 7 not found"}, nil
 	}
 	run := func(t *testing.T, code string) *ExecutionError {
 		t.Helper()

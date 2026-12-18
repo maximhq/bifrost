@@ -644,6 +644,14 @@ const (
 	CodeModeBindingLevelTool   CodeModeBindingLevel = "tool"
 )
 
+// CodeModeLanguage names the language code mode scripts are written in.
+type CodeModeLanguage string
+
+const (
+	CodeModeLanguageStarlark   CodeModeLanguage = "starlark"   // Starlark, a subset of Python (the default)
+	CodeModeLanguageJavaScript CodeModeLanguage = "javascript" // JavaScript run by an embedded engine
+)
+
 // MCPServerInstructions is one upstream's instructions, labeled with the client it came from.
 type MCPServerInstructions struct {
 	ClientName   string `json:"client_name"`
