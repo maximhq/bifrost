@@ -21,6 +21,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/openai"
 	"github.com/maximhq/bifrost/core/providers/typesafe"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/tidwall/gjson"
 )
 
 func TestAzure(t *testing.T) {
@@ -1092,8 +1093,11 @@ func TestAzureDisableStoreForcesStoreFalse(t *testing.T) {
 						ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
 						req.Params.ExtraParams = map[string]interface{}{"store": true}
 					}
+					// The raw large payload carries an input the typed request does not, so the body sent upstream
+					// shows whether the raw body was streamed.
+					const rawInput = "from the raw large payload body"
 					if mode == "large_payload" {
-						raw := fmt.Sprintf(`{"model":"gpt-4o","input":"hello","stream":%v,"store":true}`, streaming)
+						raw := fmt.Sprintf(`{"model":"gpt-4o","input":%q,"stream":%v,"store":true}`, rawInput, streaming)
 						ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
 						ctx.SetValue(schemas.BifrostContextKeyLargePayloadReader, strings.NewReader(raw))
 						ctx.SetValue(schemas.BifrostContextKeyLargePayloadContentLength, len(raw))
@@ -1117,6 +1121,14 @@ func TestAzureDisableStoreForcesStoreFalse(t *testing.T) {
 					}
 					if !strings.Contains(string(body), want) || strings.Count(string(body), `"store":`) != 1 {
 						t.Fatalf("expected upstream body to contain exactly one %s, got %s", want, body)
+					}
+					if mode == "large_payload" {
+						if !gjson.ValidBytes(body) {
+							t.Fatalf("upstream body is not valid JSON: %s", body)
+						}
+						if got := gjson.GetBytes(body, "input").String(); got != rawInput {
+							t.Fatalf("expected the raw large payload body upstream with input %q, got %s", rawInput, body)
+						}
 					}
 					if !*req.Params.Store {
 						t.Fatalf("caller's Params.Store was rewritten to false")
