@@ -966,6 +966,17 @@ func deepCopyChatContentBlock(original ChatContentBlock) ChatContentBlock {
 		copy.Citations = copyCitations
 	}
 
+	// Deep copy ReferenceIDs. Each entry stores the JSON token it arrived as, so the
+	// copy needs its own bytes; sharing them would let one message rewrite another's
+	// citation payload.
+	if original.ReferenceIDs != nil {
+		copyReferenceIDs := make([]ReferenceID, len(original.ReferenceIDs))
+		for i, referenceID := range original.ReferenceIDs {
+			copyReferenceIDs[i] = ReferenceID{raw: bytes.Clone(referenceID.raw)}
+		}
+		copy.ReferenceIDs = copyReferenceIDs
+	}
+
 	// Deep copy PromptCacheBreakpoint.
 	if original.PromptCacheBreakpoint != nil {
 		copyPromptCacheBreakpoint := &PromptCacheBreakpoint{}

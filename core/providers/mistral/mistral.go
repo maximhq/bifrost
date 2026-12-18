@@ -256,7 +256,7 @@ func (provider *MistralProvider) ChatCompletion(ctx *schemas.BifrostContext, key
 		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
 		providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse),
 		provider.GetProviderKey(),
-		nil,
+		mistralChatResponseHandler,
 		ParseMistralError,
 		nil,
 		provider.logger,
@@ -291,9 +291,25 @@ func (provider *MistralProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 	)
 }
 
-// mistralChatStreamResponseHandler normalizes text and thinking arrays while keeping original
-// provider bytes available for raw-response diagnostics, including parse failures.
+// mistralChatResponseHandler normalizes a non-streaming text and thinking content
+// array while keeping the original provider bytes for raw-response diagnostics.
+func mistralChatResponseHandler(responseBody []byte, response *schemas.BifrostChatResponse, requestBody []byte, sendBackRawRequest bool, sendBackRawResponse bool) (rawRequest interface{}, rawResponse interface{}, bifrostErr *schemas.BifrostError) {
+	return mistralChatContentArrayHandler(responseBody, response, requestBody, sendBackRawRequest, sendBackRawResponse, "message", false)
+}
+
+// mistralChatStreamResponseHandler normalizes a streamed text and thinking content
+// array while keeping the original provider bytes for raw-response diagnostics.
 func mistralChatStreamResponseHandler(responseBody []byte, response *schemas.BifrostChatResponse, requestBody []byte, sendBackRawRequest bool, sendBackRawResponse bool) (rawRequest interface{}, rawResponse interface{}, bifrostErr *schemas.BifrostError) {
+	return mistralChatContentArrayHandler(responseBody, response, requestBody, sendBackRawRequest, sendBackRawResponse, "delta", true)
+}
+
+// mistralChatContentArrayHandler normalizes the text and thinking content array of
+// one response container. strict rejects a block type the flattening cannot
+// represent, which is the streaming contract: a stream that cannot be normalized
+// must fail loudly rather than emit a truncated answer. A non-streaming body is
+// tolerant instead, because values like citation reference blocks are valid there
+// and the raw array is the correct representation for them.
+func mistralChatContentArrayHandler(responseBody []byte, response *schemas.BifrostChatResponse, requestBody []byte, sendBackRawRequest bool, sendBackRawResponse bool, container string, strict bool) (rawRequest interface{}, rawResponse interface{}, bifrostErr *schemas.BifrostError) {
 	if sendBackRawResponse {
 		var raw bytes.Buffer
 		if err := schemas.Compact(&raw, responseBody); err != nil {
@@ -303,7 +319,7 @@ func mistralChatStreamResponseHandler(responseBody []byte, response *schemas.Bif
 		}
 	}
 
-	normalized, err := normalizeMistralStreamContent(responseBody)
+	normalized, err := normalizeMistralContentArray(responseBody, container, strict)
 	if err != nil {
 		return nil, rawResponse, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
 	}
@@ -311,17 +327,38 @@ func mistralChatStreamResponseHandler(responseBody []byte, response *schemas.Bif
 	return rawRequest, rawResponse, bifrostErr
 }
 
-func normalizeMistralStreamContent(body []byte) ([]byte, error) {
-	if !sonic.Valid(body) {
+// normalizeMistralContentArray flattens a text and thinking content array into a
+// string content plus a separate reasoning string. It returns body unchanged when
+// no choice carries a content array, which is the common case: a plain prompt gets
+// a string answer and there is nothing to rewrite.
+//
+// A non-streaming body is not validated here. HandleProviderResponse decodes it
+// immediately afterwards and reports both invalid JSON and an HTML error page
+// itself, so validating first only added a second full pass over the body to every
+// string answer.
+func normalizeMistralContentArray(body []byte, container string, strict bool) ([]byte, error) {
+	// A streamed chunk is framed as SSE by the caller, so a body that is not JSON
+	// has to fail here instead of reaching the reader.
+	if strict && !sonic.Valid(body) {
 		return nil, errors.New("invalid mistral stream response JSON")
+	}
+	// A content array is the only shape this function rewrites, and a byte search
+	// over the raw body costs one pass and no parse. A string answer therefore
+	// returns before the choices are touched at all. The search has to accept the
+	// whitespace JSON allows around the colon, or a provider that spaces its
+	// response would skip normalization entirely.
+	if !hasMistralContentArray(body) && !hasEscapedMistralContentArray(body, container) {
+		return body, nil
 	}
 	choices := providerUtils.GetJSONField(body, "choices")
 	if !choices.IsArray() {
 		return body, nil
 	}
+	contentField := container + ".content"
+	reasoningField := container + ".reasoning"
 	hasContentArray := false
 	choices.ForEach(func(_, choice gjson.Result) bool {
-		if choice.Get("delta.content").IsArray() {
+		if choice.Get(contentField).IsArray() {
 			hasContentArray = true
 			return false
 		}
@@ -335,72 +372,175 @@ func normalizeMistralStreamContent(body []byte) ([]byte, error) {
 	var rebuilt bytes.Buffer
 	rebuilt.Grow(len(choices.Raw))
 	rebuilt.WriteByte('[')
+	flattened := false
 	for choiceIndex, choice := range choices.Array() {
-		choiceBody := []byte(choice.Raw)
-		content := choice.Get("delta.content")
-		if content.IsArray() {
-			var text, reasoning strings.Builder
-			hasText, hasReasoning := false, false
-			for blockIndex, block := range content.Array() {
-				blockType := block.Get("type")
-				if !block.IsObject() || blockType.Type != gjson.String {
-					return nil, fmt.Errorf("unsupported mistral content block at choices[%d].delta.content[%d]: expected text or thinking block", choiceIndex, blockIndex)
-				}
-				switch blockType.String() {
-				case "text":
-					blockText := block.Get("text")
-					if blockText.Type != gjson.String {
-						return nil, fmt.Errorf("unsupported mistral content block at choices[%d].delta.content[%d]: text must be a string", choiceIndex, blockIndex)
-					}
-					text.WriteString(blockText.String())
-					hasText = true
-				case "thinking":
-					// Mistral only emits a leading thinking chunk; one after text cannot be reordered into reasoning.
-					if hasText {
-						return nil, fmt.Errorf("unsupported mistral content block at choices[%d].delta.content[%d]: thinking block after text", choiceIndex, blockIndex)
-					}
-					thinking := block.Get("thinking")
-					if !thinking.IsArray() {
-						return nil, fmt.Errorf("unsupported mistral content block at choices[%d].delta.content[%d]: thinking must be an array", choiceIndex, blockIndex)
-					}
-					for _, chunk := range thinking.Array() {
-						chunkText := chunk.Get("text")
-						if chunk.Get("type").String() != "text" || chunkText.Type != gjson.String {
-							return nil, fmt.Errorf("unsupported mistral content block at choices[%d].delta.content[%d]: thinking must contain text blocks", choiceIndex, blockIndex)
-						}
-						reasoning.WriteString(chunkText.String())
-					}
-					hasReasoning = true
-				default:
-					return nil, fmt.Errorf("unsupported mistral content block at choices[%d].delta.content[%d]: expected text or thinking block", choiceIndex, blockIndex)
-				}
-			}
-			encodedText, err := providerUtils.MarshalSorted(text.String())
-			if err != nil {
-				return nil, err
-			}
-			choiceBody, err = providerUtils.SetRawJSONField(choiceBody, "delta.content", encodedText)
-			if err != nil {
-				return nil, err
-			}
-			if hasReasoning {
-				encodedReasoning, err := providerUtils.MarshalSorted(reasoning.String())
-				if err != nil {
-					return nil, err
-				}
-				choiceBody, err = providerUtils.SetRawJSONField(choiceBody, "delta.reasoning", encodedReasoning)
-				if err != nil {
-					return nil, err
-				}
-			}
-		}
 		if choiceIndex > 0 {
 			rebuilt.WriteByte(',')
+		}
+		choiceBody := []byte(choice.Raw)
+		content := choice.Get(contentField)
+		// A choice whose content is a string, null or absent has nothing to
+		// flatten, and the flattener would reject it as a non-object block. Only
+		// array choices are rewritten, so the others are copied byte for byte.
+		if !content.IsArray() {
+			rebuilt.Write(choiceBody)
+			continue
+		}
+		rewritten, ok, err := flattenMistralChoice(choiceBody, content, contentField, reasoningField, choiceIndex, strict)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			choiceBody = rewritten
+			flattened = true
 		}
 		rebuilt.Write(choiceBody)
 	}
 	rebuilt.WriteByte(']')
+	if !flattened {
+		return body, nil
+	}
 	return providerUtils.SetRawJSONField(body, "choices", rebuilt.Bytes())
+}
+
+// hasMistralContentArray reports whether the body carries a content key whose
+// value opens an array. JSON allows whitespace on both sides of the colon, so a
+// search for one literal spelling would report false for a body that is simply
+// spaced differently and skip normalization it still needs.
+func hasMistralContentArray(body []byte) bool {
+	const key = `"content"`
+	for offset := 0; offset < len(body); {
+		index := bytes.Index(body[offset:], []byte(key))
+		if index < 0 {
+			return false
+		}
+		cursor := skipJSONSpace(body, offset+index+len(key))
+		if cursor < len(body) && body[cursor] == ':' {
+			cursor = skipJSONSpace(body, cursor+1)
+			if cursor < len(body) && body[cursor] == '[' {
+				return true
+			}
+		}
+		offset += index + len(key)
+	}
+	return false
+}
+
+// hasEscapedMistralContentArray reports whether the body carries a content array
+// under a member name the byte search above cannot match, such as the escaped
+// spelling "cont\u0065nt" that JSON decodes to "content". The parsed lookup runs
+// only when the body holds an escape at all, so the common string answer keeps
+// its single pass and no parse.
+func hasEscapedMistralContentArray(body []byte, container string) bool {
+	if !bytes.Contains(body, []byte(`\u`)) {
+		return false
+	}
+	choices := providerUtils.GetJSONField(body, "choices")
+	if !choices.IsArray() {
+		return false
+	}
+	contentField := container + ".content"
+	found := false
+	choices.ForEach(func(_, choice gjson.Result) bool {
+		if choice.Get(contentField).IsArray() {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// skipJSONSpace returns the index of the first byte at or after cursor that JSON
+// does not treat as whitespace.
+func skipJSONSpace(body []byte, cursor int) int {
+	for cursor < len(body) {
+		switch body[cursor] {
+		case ' ', '\t', '\n', '\r':
+			cursor++
+		default:
+			return cursor
+		}
+	}
+	return cursor
+}
+
+// flattenMistralChoice rewrites one choice's content array into a string content
+// and, when the array opens with a thinking block, a reasoning string.
+//
+// It reports ok false for a block this flattening cannot represent, such as the
+// citation reference block Mistral returns once a tool supplies source documents,
+// or thinking that follows text. A stream cannot keep a raw array, so strict turns
+// that into an error. A non-streaming response keeps that one choice as the
+// provider sent it and leaves its neighbours alone, because with n > 1 a single
+// unsupported choice must not undo the flattening of the rest.
+func flattenMistralChoice(choiceBody []byte, content gjson.Result, contentField, reasoningField string, choiceIndex int, strict bool) ([]byte, bool, error) {
+	unsupported := func(format string, args ...interface{}) ([]byte, bool, error) {
+		if !strict {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf(format, args...)
+	}
+
+	var text, reasoning strings.Builder
+	hasText, hasReasoning := false, false
+	for blockIndex, block := range content.Array() {
+		blockType := block.Get("type")
+		if !block.IsObject() || blockType.Type != gjson.String {
+			return unsupported("unsupported mistral content block at choices[%d].%s[%d]: expected text or thinking block", choiceIndex, contentField, blockIndex)
+		}
+		switch blockType.String() {
+		case "text":
+			blockText := block.Get("text")
+			if blockText.Type != gjson.String {
+				return unsupported("unsupported mistral content block at choices[%d].%s[%d]: text must be a string", choiceIndex, contentField, blockIndex)
+			}
+			text.WriteString(blockText.String())
+			hasText = true
+		case "thinking":
+			// Mistral only emits a leading thinking chunk; one after text cannot be reordered into reasoning.
+			if hasText {
+				return unsupported("unsupported mistral content block at choices[%d].%s[%d]: thinking block after text", choiceIndex, contentField, blockIndex)
+			}
+			thinking := block.Get("thinking")
+			if !thinking.IsArray() {
+				return unsupported("unsupported mistral content block at choices[%d].%s[%d]: thinking must be an array", choiceIndex, contentField, blockIndex)
+			}
+			for _, chunk := range thinking.Array() {
+				chunkText := chunk.Get("text")
+				if chunk.Get("type").String() != "text" || chunkText.Type != gjson.String {
+					return unsupported("unsupported mistral content block at choices[%d].%s[%d]: thinking must contain text blocks", choiceIndex, contentField, blockIndex)
+				}
+				reasoning.WriteString(chunkText.String())
+			}
+			hasReasoning = true
+		default:
+			// A non-streaming answer can carry block types this flattening does not
+			// model, such as the citation reference block Mistral returns after a
+			// tool supplies source documents.
+			return unsupported("unsupported mistral content block at choices[%d].%s[%d]: expected text or thinking block", choiceIndex, contentField, blockIndex)
+		}
+	}
+
+	encodedText, err := providerUtils.MarshalSorted(text.String())
+	if err != nil {
+		return nil, false, err
+	}
+	flattened, err := providerUtils.SetRawJSONField(choiceBody, contentField, encodedText)
+	if err != nil {
+		return nil, false, err
+	}
+	if hasReasoning {
+		encodedReasoning, err := providerUtils.MarshalSorted(reasoning.String())
+		if err != nil {
+			return nil, false, err
+		}
+		flattened, err = providerUtils.SetRawJSONField(flattened, reasoningField, encodedReasoning)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	return flattened, true, nil
 }
 
 // Responses performs a responses request to the Mistral API.

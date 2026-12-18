@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"bytes"
 	"net/http"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -23,7 +24,18 @@ import (
 // no error object is left alone even if choices is empty, so providers that legitimately
 // return an empty completion keep working exactly as before.
 func ErrorInSuccessfulChatBody(body []byte) *schemas.BifrostError {
-	if len(body) == 0 || !gjson.ValidBytes(body) {
+	if len(body) == 0 {
+		return nil
+	}
+	// A top-level "error" member has to appear as this literal text, so a body that
+	// never spells it cannot carry an in-band error. This runs on every successful
+	// response once a custom response handler installs a decoder that already parsed
+	// the JSON, and the byte search is a single pass where gjson.ValidBytes parses
+	// the whole body again.
+	if !bytes.Contains(body, []byte(`"error"`)) && !bytes.Contains(body, []byte(`\u`)) {
+		return nil
+	}
+	if !gjson.ValidBytes(body) {
 		return nil
 	}
 	return errorInValidatedChatBody(body)

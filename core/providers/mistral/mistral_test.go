@@ -123,6 +123,33 @@ func TestMistralContentArray(t *testing.T) {
 			wantReasoning: "Compute 17 times 23.",
 		},
 		{
+			// JSON allows whitespace on both sides of the colon, so a raw byte
+			// search for one spelling must not decide whether this frame is
+			// normalized.
+			name:          "WhitespaceAroundContentArray",
+			deltas:        []string{`{"role":"assistant","content": [ {"type":"thinking","thinking":[{"type":"text","text":"Compute."}]} , {"type":"text","text":"391"} ]}`},
+			wantText:      "391",
+			wantReasoning: "Compute.",
+		},
+		{
+			// One frame can carry a string choice beside an array choice. The
+			// string choice has nothing to flatten and must not be rejected as a
+			// non-object block.
+			name:     "StringChoiceBesideArrayChoice",
+			choices:  `[{"index":0,"delta":{"content":[{"type":"text","text":"first"}]},"finish_reason":null},{"index":1,"delta":{"content":"second"},"finish_reason":null}]`,
+			wantText: "firstsecond",
+			chatOnly: true,
+		},
+		{
+			// A provider may spell a member name with JSON unicode escapes. The
+			// escaped key decodes to content, so the frame still carries an array
+			// that has to be flattened.
+			name:          "EscapedContentKey",
+			deltas:        []string{`{"role":"assistant","cont\u0065nt":[{"type":"thinking","thinking":[{"type":"text","text":"Compute 17 times 23."}]},{"type":"text","text":"391"}]}`},
+			wantText:      "391",
+			wantReasoning: "Compute 17 times 23.",
+		},
+		{
 			// zai-glm-5-3 shape: empty string deltas around closed thinking bursts, first answer text shares the last thinking frame.
 			name: "ClosedThinkingWithEmptyDeltas",
 			deltas: []string{
@@ -634,6 +661,257 @@ func (l mistralContentArrayLogger) SetLevel(schemas.LogLevel)              {}
 func (l mistralContentArrayLogger) SetOutputType(schemas.LoggerOutputType) {}
 func (l mistralContentArrayLogger) LogHTTPRequest(schemas.LogLevel, string) schemas.LogEventBuilder {
 	return schemas.NoopLogEvent
+}
+
+// mistralChatCompletionAgainstBody runs one ChatCompletion against a local server
+// that answers with the given body, which is all the content array tests need.
+func mistralChatCompletionAgainstBody(t *testing.T, responseBody string) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+	t.Helper()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/chat/completions" {
+			t.Errorf("unexpected local request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(responseBody))
+	}))
+	defer server.Close()
+
+	provider := mistral.NewMistralProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, DefaultRequestTimeoutInSeconds: 30},
+	}, bifrost.NewNoOpLogger())
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	return provider.ChatCompletion(ctx, schemas.Key{Value: *schemas.NewSecretVar("offline-mistral-key")}, &schemas.BifrostChatRequest{
+		Provider: schemas.Mistral,
+		Model:    "magistral-small-latest",
+		Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("What is 17 times 23?")}}},
+	})
+}
+
+// A non-streaming reasoning answer arrives as content chunks with the thinking
+// before the text. The thinking belongs in the message reasoning and the answer
+// in its content, not in an empty thinking content block.
+func TestMistralChatCompletionContentArray(t *testing.T) {
+	t.Parallel()
+
+	const responseBody = `{"id":"mistral-content-array","object":"chat.completion","created":1,"model":"magistral-small-latest","choices":[{"index":0,"message":{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"Compute 17 times 23."}]},{"type":"text","text":"391"}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":8,"total_tokens":13}}`
+
+	response, bifrostErr := mistralChatCompletionAgainstBody(t, responseBody)
+	require.Nil(t, bifrostErr)
+	require.Len(t, response.Choices, 1)
+
+	message := response.Choices[0].Message
+	require.NotNil(t, message)
+	require.NotNil(t, message.Content)
+	require.NotNil(t, message.Content.ContentStr)
+	require.Equal(t, "391", *message.Content.ContentStr)
+	require.NotNil(t, message.ChatAssistantMessage)
+	require.NotNil(t, message.Reasoning)
+	require.Equal(t, "Compute 17 times 23.", *message.Reasoning)
+
+	responses := response.ToBifrostResponsesResponse()
+	require.Len(t, responses.Output, 2)
+	require.NotNil(t, responses.Output[0].Type)
+	require.Equal(t, schemas.ResponsesMessageTypeReasoning, *responses.Output[0].Type)
+	require.NotNil(t, responses.Output[1].Type)
+	require.Equal(t, schemas.ResponsesMessageTypeMessage, *responses.Output[1].Type)
+}
+
+// A non-streaming citation answer interleaves text and reference blocks. Only the
+// thinking plus text array is flattened, so a valid reference block must leave the
+// body untouched instead of failing the whole call.
+func TestMistralChatCompletionCitationContentArray(t *testing.T) {
+	t.Parallel()
+
+	const responseBody = `{"id":"mistral-citation-array","object":"chat.completion","created":1,"model":"mistral-small-latest","choices":[{"index":0,"message":{"role":"assistant","content":[{"type":"text","text":"The filings are"},{"type":"reference","reference_ids":[0]},{"type":"text","text":" in the annual report."}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":8,"total_tokens":13}}`
+
+	response, bifrostErr := mistralChatCompletionAgainstBody(t, responseBody)
+	require.Nil(t, bifrostErr)
+	require.Len(t, response.Choices, 1)
+
+	message := response.Choices[0].Message
+	require.NotNil(t, message)
+	require.NotNil(t, message.Content)
+	require.Nil(t, message.Content.ContentStr)
+	require.Len(t, message.Content.ContentBlocks, 3)
+	require.Equal(t, schemas.ChatContentBlockType("text"), message.Content.ContentBlocks[0].Type)
+	require.NotNil(t, message.Content.ContentBlocks[0].Text)
+	require.Equal(t, "The filings are", *message.Content.ContentBlocks[0].Text)
+	require.Equal(t, schemas.ChatContentBlockType("reference"), message.Content.ContentBlocks[1].Type)
+	require.Len(t, message.Content.ContentBlocks[1].ReferenceIDs, 1)
+	require.Equal(t, "0", message.Content.ContentBlocks[1].ReferenceIDs[0].String())
+	require.Equal(t, schemas.ChatContentBlockType("text"), message.Content.ContentBlocks[2].Type)
+	require.NotNil(t, message.Content.ContentBlocks[2].Text)
+	require.Equal(t, " in the annual report.", *message.Content.ContentBlocks[2].Text)
+
+	// The gateway answers the client with the JSON form of this response, so the
+	// reference block has to survive that pass too, in place and with its payload,
+	// not only the decode.
+	wire, err := json.Marshal(response)
+	require.NoError(t, err)
+
+	var sent struct {
+		Choices []struct {
+			Message struct {
+				Content []struct {
+					Type         string            `json:"type"`
+					Text         string            `json:"text"`
+					ReferenceIDs []json.RawMessage `json:"reference_ids"`
+				} `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	require.NoError(t, json.Unmarshal(wire, &sent))
+	require.Len(t, sent.Choices, 1)
+	require.Len(t, sent.Choices[0].Message.Content, 3)
+	require.Equal(t, "text", sent.Choices[0].Message.Content[0].Type)
+	require.Equal(t, "The filings are", sent.Choices[0].Message.Content[0].Text)
+	require.Equal(t, "reference", sent.Choices[0].Message.Content[1].Type)
+	require.Len(t, sent.Choices[0].Message.Content[1].ReferenceIDs, 1)
+	require.Equal(t, "0", string(sent.Choices[0].Message.Content[1].ReferenceIDs[0]))
+	require.Equal(t, "text", sent.Choices[0].Message.Content[2].Type)
+	require.Equal(t, " in the annual report.", sent.Choices[0].Message.Content[2].Text)
+}
+
+// A reference block can carry a string entry next to an integer index. Mistral
+// sends both forms in the same array, so a typed []int field fails the whole
+// response on the string entry and loses the answer with it.
+func TestMistralChatCompletionMixedReferenceIDsContentArray(t *testing.T) {
+	t.Parallel()
+
+	const responseBody = `{"id":"mistral-reference-ids","object":"chat.completion","created":1,"model":"mistral-small-latest","choices":[{"index":0,"message":{"role":"assistant","content":[{"type":"text","text":"The filings are"},{"type":"reference","reference_ids":[7,"source"]}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":8,"total_tokens":13}}`
+
+	response, bifrostErr := mistralChatCompletionAgainstBody(t, responseBody)
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, response)
+	require.Len(t, response.Choices, 1)
+
+	message := response.Choices[0].Message
+	require.NotNil(t, message)
+	require.NotNil(t, message.Content)
+	require.Len(t, message.Content.ContentBlocks, 2)
+	block := message.Content.ContentBlocks[1]
+	require.Equal(t, schemas.ChatContentBlockType("reference"), block.Type)
+	require.Len(t, block.ReferenceIDs, 2)
+	require.Equal(t, "7", block.ReferenceIDs[0].String())
+	require.Equal(t, "source", block.ReferenceIDs[1].String())
+
+	// The client receives the same two tokens, one bare and one quoted.
+	wire, err := json.Marshal(message.Content)
+	require.NoError(t, err)
+	require.Contains(t, string(wire), `"reference_ids":[7,"source"]`)
+}
+
+// A non-streaming answer can interleave text and thinking in an order the flattening
+// cannot express. The call still succeeds and the blocks keep the type and order they
+// arrived in; schemas.ChatContentBlock has no field for a thinking payload, so this
+// case asserts the block types only.
+func TestMistralChatCompletionTextThenThinkingContentArray(t *testing.T) {
+	t.Parallel()
+
+	const responseBody = `{"id":"mistral-text-then-thinking","object":"chat.completion","created":1,"model":"magistral-small-latest","choices":[{"index":0,"message":{"role":"assistant","content":[{"type":"text","text":"The answer is 391."},{"type":"thinking","thinking":[{"type":"text","text":"Cross-check 391."}]}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":8,"total_tokens":13}}`
+
+	response, bifrostErr := mistralChatCompletionAgainstBody(t, responseBody)
+	require.Nil(t, bifrostErr)
+	require.Len(t, response.Choices, 1)
+
+	message := response.Choices[0].Message
+	require.NotNil(t, message)
+	require.NotNil(t, message.Content)
+	require.Nil(t, message.Content.ContentStr)
+	require.Len(t, message.Content.ContentBlocks, 2)
+	require.Equal(t, schemas.ChatContentBlockType("text"), message.Content.ContentBlocks[0].Type)
+	require.Equal(t, "The answer is 391.", *message.Content.ContentBlocks[0].Text)
+	require.Equal(t, schemas.ChatContentBlockType("thinking"), message.Content.ContentBlocks[1].Type)
+}
+
+// One unsupported choice must not cost the others their flattening. With n > 1 the
+// reference block keeps its raw array and the reasoning choice in the same response
+// still lands as a string answer plus reasoning.
+func TestMistralChatCompletionMixedChoicesContentArray(t *testing.T) {
+	t.Parallel()
+
+	const responseBody = `{"id":"mistral-mixed-choices","object":"chat.completion","created":1,"model":"magistral-small-latest","choices":[{"index":0,"message":{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"Compute 17 times 23."}]},{"type":"text","text":"391"}]},"finish_reason":"stop"},{"index":1,"message":{"role":"assistant","content":[{"type":"text","text":"The filings are"},{"type":"reference","reference_ids":[0]}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":8,"total_tokens":13}}`
+
+	response, bifrostErr := mistralChatCompletionAgainstBody(t, responseBody)
+	require.Nil(t, bifrostErr)
+	require.Len(t, response.Choices, 2)
+
+	flattened := response.Choices[0].Message
+	require.NotNil(t, flattened)
+	require.NotNil(t, flattened.Content)
+	require.NotNil(t, flattened.Content.ContentStr)
+	require.Equal(t, "391", *flattened.Content.ContentStr)
+	require.NotNil(t, flattened.Reasoning)
+	require.Equal(t, "Compute 17 times 23.", *flattened.Reasoning)
+
+	untouched := response.Choices[1].Message
+	require.NotNil(t, untouched)
+	require.NotNil(t, untouched.Content)
+	require.Nil(t, untouched.Content.ContentStr)
+	require.Len(t, untouched.Content.ContentBlocks, 2)
+	require.Equal(t, schemas.ChatContentBlockType("reference"), untouched.Content.ContentBlocks[1].Type)
+	require.Len(t, untouched.Content.ContentBlocks[1].ReferenceIDs, 1)
+	require.Equal(t, "0", untouched.Content.ContentBlocks[1].ReferenceIDs[0].String())
+}
+
+// An HTTP 200 whose body is an HTML error page has to reach the caller as
+// ErrProviderResponseHTML, not as a normalization unmarshal failure.
+func TestMistralChatCompletionNonJSONBody(t *testing.T) {
+	t.Parallel()
+
+	response, bifrostErr := mistralChatCompletionAgainstBody(t, "<html><body>upstream proxy error</body></html>")
+	require.Nil(t, response)
+	require.NotNil(t, bifrostErr)
+	require.NotNil(t, bifrostErr.Error)
+	require.Equal(t, schemas.ErrProviderResponseHTML, bifrostErr.Error.Message)
+}
+
+// BenchmarkMistralChatCompletionStringContent pins the cost the non-streaming
+// handler adds to the common case, a plain string answer that needs no rewrite.
+func BenchmarkMistralChatCompletionStringContent(b *testing.B) {
+	for _, size := range []int{1 << 10, 64 << 10, 1 << 20, 10 << 20} {
+		b.Run(fmt.Sprintf("%dKB", size>>10), func(b *testing.B) {
+			responseBody := mistralStringChatResponse(size)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(responseBody)
+			}))
+			defer server.Close()
+
+			provider := mistral.NewMistralProvider(&schemas.ProviderConfig{
+				NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, DefaultRequestTimeoutInSeconds: 30},
+			}, bifrost.NewNoOpLogger())
+
+			request := &schemas.BifrostChatRequest{
+				Provider: schemas.Mistral,
+				Model:    "mistral-small-latest",
+				Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Summarize the report.")}}},
+			}
+			key := schemas.Key{Value: *schemas.NewSecretVar("offline-mistral-key")}
+
+			b.SetBytes(int64(len(responseBody)))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				if _, bifrostErr := provider.ChatCompletion(ctx, key, request); bifrostErr != nil {
+					b.Fatalf("unexpected error: %v", bifrostErr.Error.Message)
+				}
+			}
+		})
+	}
+}
+
+func mistralStringChatResponse(contentSize int) []byte {
+	var body strings.Builder
+	body.WriteString(`{"id":"mistral-string","object":"chat.completion","created":1,"model":"mistral-small-latest","choices":[{"index":0,"message":{"role":"assistant","content":"`)
+	body.WriteString(strings.Repeat("a", contentSize))
+	body.WriteString(`"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":8,"total_tokens":13}}`)
+	return []byte(body.String())
 }
 
 // A retrieve must land on /v1/models/{model} with the key's bearer token, map Mistral's

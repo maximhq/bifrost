@@ -2123,6 +2123,33 @@ func TestDeepCopyChatMessagePreservesGuardContent(t *testing.T) {
 	}
 }
 
+// TestDeepCopyChatMessagePreservesReferenceIDs verifies that DeepCopyChatMessage keeps
+// every Mistral reference id token on the content block, integer and string alike, and
+// that the copy owns its own bytes instead of aliasing the original.
+func TestDeepCopyChatMessagePreservesReferenceIDs(t *testing.T) {
+	var original ChatMessage
+	require.NoError(t, Unmarshal([]byte(`{"role":"assistant","content":[{"type":"text","text":"The filings are"},{"type":"reference","reference_ids":[7,"source"]}]}`), &original))
+
+	origBlock := original.Content.ContentBlocks[1]
+	require.Len(t, origBlock.ReferenceIDs, 2)
+
+	copied := DeepCopyChatMessage(original)
+	copiedBlock := copied.Content.ContentBlocks[1]
+	require.Len(t, copiedBlock.ReferenceIDs, 2)
+	require.Equal(t, "7", copiedBlock.ReferenceIDs[0].String())
+	require.Equal(t, "source", copiedBlock.ReferenceIDs[1].String())
+
+	origJSON, err := Marshal(original)
+	require.NoError(t, err)
+	require.Contains(t, string(origJSON), `"reference_ids":[7,"source"]`)
+	copiedJSON, err := Marshal(copied)
+	require.NoError(t, err)
+	require.Contains(t, string(copiedJSON), `"reference_ids":[7,"source"]`)
+
+	copiedBlock.ReferenceIDs[0].raw[0] = '8'
+	require.Equal(t, "7", origBlock.ReferenceIDs[0].String())
+}
+
 // TestDeepCopyChatMessagePreservesCacheAndCitationFields verifies that DeepCopyChatMessage
 // faithfully copies CacheControl, Citations, PromptCacheBreakpoint, and CachePoint without pointer aliasing.
 func TestDeepCopyChatMessagePreservesCacheAndCitationFields(t *testing.T) {
