@@ -1057,6 +1057,9 @@
         "coreweave_forge": {
           "$ref": "#/$defs/provider_with_coreweave_forge_config"
         },
+        "voyage": {
+          "$ref": "#/$defs/provider"
+        },
         "cloudflare": {
           "$ref": "#/$defs/provider_with_cloudflare_config"
         },
@@ -5058,7 +5061,8 @@
                         "cloudflare",
                         "byteplus",
                         "baseten",
-                        "kimchi"
+                        "kimchi",
+                        "voyage"
                       ]
                     },
                     "embedding_model": {
