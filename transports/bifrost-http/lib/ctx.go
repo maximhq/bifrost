@@ -27,18 +27,8 @@ import (
 
 // requestTimeoutOverrideMax bounds the per-request x-bf-request-timeout
 // override so a client cannot set a pathologically long deadline. Independent
-// of any clamp on x-bf-stream-idle-timeout (#4805) -- the two headers are
-// orthogonal, so their ceilings are set independently too. Tunable.
+// of x-bf-stream-idle-timeout (#4805). Tunable.
 const requestTimeoutOverrideMax = 30 * time.Minute
-
-// streamIdleTimeoutOverrideMax bounds the per-request x-bf-stream-idle-timeout
-// override so a client cannot disable idle detection (or set a pathologically
-// long window). For streaming, the per-chunk idle timer is the SOLE liveness
-// governor -- the providers' streaming HTTP client carries no ReadTimeout (see
-// the openai/vllm streamingClient field comments), so this clamp is the
-// effective ceiling. Independent of requestTimeoutOverrideMax -- the two
-// headers are orthogonal, so their ceilings are set independently too. Tunable.
-const streamIdleTimeoutOverrideMax = 30 * time.Minute
 
 const (
 	// FastHTTPUserValueBifrostContext stores the active *schemas.BifrostContext on fasthttp.RequestCtx.
@@ -342,11 +332,10 @@ func ExtraFieldsInHeaders(ctx *fasthttp.RequestCtx) bool {
 //     other. Clamped to requestTimeoutOverrideMax.
 //
 // 10a. Stream Idle Timeout Header:
-//   - x-bf-stream-idle-timeout: per-request override of the per-chunk stream idle timeout
-//     (duration string e.g. "540s"/"9m" or a seconds integer). Lets one consumer widen the
-//     idle window without changing the provider's global stream_idle_timeout_in_seconds
-//     (which affects every consumer of that provider). Independent of x-bf-request-timeout --
-//     setting one does not affect the other. Clamped to streamIdleTimeoutOverrideMax.
+//   - x-bf-stream-idle-timeout: per-request per-chunk stream idle timeout (duration string
+//     e.g. "30s" or a seconds integer). It can only shorten the provider's
+//     stream_idle_timeout_in_seconds: a longer value leaves the configured timeout in place.
+//     Independent of x-bf-request-timeout -- setting one does not affect the other.
 
 // Parameters:
 //   - ctx: The FastHTTP request context containing the original headers
@@ -759,35 +748,23 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 			}
 			return true
 		}
-		// Per-request stream idle-timeout override (duration string e.g. "540s"/"9m"
-		// or a seconds integer). Lets one consumer -- scoped by the virtual key that
-		// selects sending this header -- widen the per-chunk idle window WITHOUT
-		// changing the provider's global stream_idle_timeout_in_seconds (which
-		// affects every consumer of that provider). Picked up downstream by
-		// providerUtils.GetStreamIdleTimeout, because SetStreamIdleTimeoutIfEmpty
-		// yields to a value already present on the context. Independent of
-		// x-bf-request-timeout -- setting one does not affect the other. Clamped
-		// to streamIdleTimeoutOverrideMax so a client cannot disable idle detection.
+		// Per-request stream idle timeout (duration string or seconds integer). It
+		// goes in its own key because the provider is not known yet; core applies
+		// it in SetStreamIdleTimeoutIfEmpty only where it is shorter than the
+		// provider's configured timeout. Independent of x-bf-request-timeout.
 		if keyStr == "x-bf-stream-idle-timeout" {
 			valueStr := strings.TrimSpace(string(value))
-			var idleDuration time.Duration
-			var err error
-			if idleDuration, err = time.ParseDuration(valueStr); err != nil {
-				if seconds, parseErr := strconv.Atoi(valueStr); parseErr == nil && seconds > 0 {
-					// Clamp in seconds, before converting -- see the identical
-					// overflow note on x-bf-request-timeout above.
-					if maxSeconds := int(streamIdleTimeoutOverrideMax / time.Second); seconds > maxSeconds {
-						seconds = maxSeconds
-					}
+			idleDuration, err := time.ParseDuration(valueStr)
+			if err != nil {
+				// A seconds integer too large for a Duration cannot shorten
+				// anything, so it is ignored rather than allowed to wrap.
+				if seconds, parseErr := strconv.Atoi(valueStr); parseErr == nil && seconds > 0 && int64(seconds) <= math.MaxInt64/int64(time.Second) {
 					idleDuration = time.Duration(seconds) * time.Second
 					err = nil
 				}
 			}
 			if err == nil && idleDuration > 0 {
-				if idleDuration > streamIdleTimeoutOverrideMax {
-					idleDuration = streamIdleTimeoutOverrideMax
-				}
-				bifrostCtx.SetValue(schemas.BifrostContextKeyStreamIdleTimeout, idleDuration)
+				bifrostCtx.SetValue(schemas.BifrostContextKeyStreamIdleTimeoutRequested, idleDuration)
 			}
 			return true
 		}

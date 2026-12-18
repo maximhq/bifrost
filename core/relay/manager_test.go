@@ -2508,6 +2508,48 @@ func TestStreamIdleTimeoutNamesTheTimeoutEnforced(t *testing.T) {
 	assert.NotContains(t, pipeline.postErr[0].Error.Message, "stream_idle_timeout_in_seconds", "the relay setting would not help")
 }
 
+// An HTTP caller's x-bf-stream-idle-timeout only ever shortens the relay's own: a shorter one is
+// enforced and named as the request's, a longer one leaves the relay setting in force and named.
+func TestStreamIdleTimeoutRequestedByCallerOnlyShortens(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		relaySeconds int
+		requested    time.Duration
+		want         string
+	}{
+		{"shorter than the relay", 60, time.Second, "sent nothing for 1 second, the stream idle timeout this request set"},
+		{"longer than the relay", 1, time.Minute, `sent nothing for 1 second; raise stream_idle_timeout_in_seconds in relay "slow"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			released := make(chan struct{})
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {}\n\n")
+				w.(http.Flusher).Flush()
+				select {
+				case <-r.Context().Done():
+				case <-released:
+				}
+			}))
+			defer upstream.Close()
+			defer close(released)
+			cfg := bearerConfig("slow", upstream.URL)
+			cfg.Network = &schemas.RelayNetworkConfig{StreamIdleTimeoutInSeconds: tc.relaySeconds}
+			cfg.Routes = []schemas.RelayRouteConfig{{Method: "POST", Path: "/events", Stream: schemas.Ptr(true)}}
+			m, pipeline := newTestManager(t, cfg)
+			ctx := testCtx(t)
+			ctx.SetValue(schemas.BifrostContextKeyStreamIdleTimeoutRequested, tc.requested)
+			res, bErr := m.Serve(ctx, Request{Endpoint: "slow", Method: "POST", Path: "/events", Headers: map[string]string{}})
+			require.Nil(t, bErr)
+			_, err := io.ReadAll(res.Stream)
+			require.Error(t, err)
+			require.NoError(t, res.Stream.Close())
+			require.Len(t, pipeline.postErr, 1)
+			assert.Contains(t, pipeline.postErr[0].Error.Message, tc.want)
+		})
+	}
+}
+
 // Editing a start route keeps its running jobs: they are filed under their status check, so the
 // caller's check stays free and a retried start opens no second job. Editing the status check
 // itself is a different call, so it names a different job.

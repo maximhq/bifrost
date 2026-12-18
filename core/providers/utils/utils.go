@@ -4402,14 +4402,25 @@ const DefaultStreamIdleTimeout = 120 * time.Second
 
 // SetStreamIdleTimeoutIfEmpty sets the stream idle timeout on the context from
 // the provider's network config, but only if no valid timeout is already present.
-// This allows upstream layers (transport, headers) to set the timeout first,
-// with the provider config acting as a fallback.
+// This allows upstream layers (an SDK caller) to set the timeout first, with the
+// provider config acting as a fallback. A timeout the HTTP caller requested
+// (BifrostContextKeyStreamIdleTimeoutRequested) applies only where it is shorter
+// than the configured one, so a caller can tighten idle detection but never
+// hold an upstream stream open longer than the gateway allows.
 func SetStreamIdleTimeoutIfEmpty(ctx *schemas.BifrostContext, configSeconds int) {
 	if existing, ok := ctx.Value(schemas.BifrostContextKeyStreamIdleTimeout).(time.Duration); ok && existing > 0 {
-		return // already set from upstream (transport/header), respect it
+		return
+	}
+	limit := DefaultStreamIdleTimeout
+	if configSeconds > 0 {
+		limit = time.Duration(configSeconds) * time.Second
+	}
+	if requested, ok := ctx.Value(schemas.BifrostContextKeyStreamIdleTimeoutRequested).(time.Duration); ok && requested > 0 && requested < limit {
+		ctx.SetValue(schemas.BifrostContextKeyStreamIdleTimeout, requested)
+		return
 	}
 	if configSeconds > 0 {
-		ctx.SetValue(schemas.BifrostContextKeyStreamIdleTimeout, time.Duration(configSeconds)*time.Second)
+		ctx.SetValue(schemas.BifrostContextKeyStreamIdleTimeout, limit)
 	}
 }
 

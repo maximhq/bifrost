@@ -1296,3 +1296,38 @@ func BenchmarkReleaseStreamingResponse(b *testing.B) {
 		})
 	}
 }
+
+// A caller's requested idle timeout can shorten the provider's configured one
+// but never lengthen it, so one client cannot hold an upstream stream open past
+// what the gateway allows.
+func TestSetStreamIdleTimeoutIfEmpty_RequestedOnlyShortens(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		requested     time.Duration
+		configSeconds int
+		want          time.Duration
+		set           bool
+	}{
+		{"shorter than config", 30 * time.Second, 300, 30 * time.Second, true},
+		{"longer than config", 30 * time.Minute, 300, 300 * time.Second, true},
+		{"equal to config", 300 * time.Second, 300, 300 * time.Second, true},
+		{"no config, shorter than default", 30 * time.Second, 0, 30 * time.Second, true},
+		{"no config, longer than default", 30 * time.Minute, 0, 0, false},
+		{"none requested", 0, 300, 300 * time.Second, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			if tc.requested > 0 {
+				ctx.SetValue(schemas.BifrostContextKeyStreamIdleTimeoutRequested, tc.requested)
+			}
+			SetStreamIdleTimeoutIfEmpty(ctx, tc.configSeconds)
+			got, ok := ctx.Value(schemas.BifrostContextKeyStreamIdleTimeout).(time.Duration)
+			if ok != tc.set || got != tc.want {
+				t.Fatalf("got %v (set %v), want %v (set %v)", got, ok, tc.want, tc.set)
+			}
+			if !tc.set && GetStreamIdleTimeout(ctx) != DefaultStreamIdleTimeout {
+				t.Fatalf("unset timeout must fall back to the default, got %v", GetStreamIdleTimeout(ctx))
+			}
+		})
+	}
+}
