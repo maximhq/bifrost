@@ -45203,6 +45203,29 @@
                               },
                               "description": "`per_user_discovery` discovers each caller's tools with their own\ncredential, so it only applies to the per-user auth types, and not to\nan openapi client, whose tools come from its document.\n"
                             }
+                          },
+                          {
+                            "if": {
+                              "required": [
+                                "last_user_credential"
+                              ],
+                              "properties": {
+                                "last_user_credential": {
+                                  "const": "enabled"
+                                }
+                              }
+                            },
+                            "then": {
+                              "required": [
+                                "auth_type"
+                              ],
+                              "properties": {
+                                "auth_type": {
+                                  "const": "per_user_oauth"
+                                }
+                              },
+                              "description": "`last_user_credential` lets a user's sign-in stand in for the admin\ndiscovery credential, which only `per_user_oauth` keeps.\n"
+                            }
                           }
                         ],
                         "properties": {
@@ -46467,6 +46490,16 @@
                             "type": "boolean",
                             "default": false,
                             "description": "Per-user auth types only (`per_user_oauth`, `per_user_headers`,\n`token_exchange`), and not for connection_type \"openapi\". When true,\neach caller's tools, prompts and resources are discovered with their\nown credential when they connect, and the client keeps no admin\ncredential or discovery of its own: the admin's verification only\nchecks the server. Every caller is served their own tools, prompts,\nresources and resource templates, the MCP gateway (`/mcp`) included, and a caller who has not\nconnected yet is offered the client's `<name>-connect` tool. When false\nor omitted, every caller is served what was discovered with the admin\ncredential.\n"
+                          },
+                          "last_user_credential": {
+                            "type": "string",
+                            "enum": [
+                              "inherit",
+                              "enabled",
+                              "disabled"
+                            ],
+                            "default": "inherit",
+                            "description": "\"enabled\" is only for auth_type `per_user_oauth`; with any other auth\ntype it answers 400. When on and the admin discovery credential needs\nreauthorization, the tool list keeps refreshing with the token of the\nuser who signed in most recently. \"inherit\" follows the global\n`mcp_last_user_credential` setting, \"enabled\" and \"disabled\" override\nit. It has no effect while `per_user_discovery` is on, which keeps no\nadmin credential.\n"
                           },
                           "user_headers": {
                             "type": "object",
@@ -46679,6 +46712,29 @@
                               },
                               "description": "`per_user_discovery` discovers each caller's tools with their own\ncredential, so it only applies to the per-user auth types, and not to\nan openapi client, whose tools come from its document.\n"
                             }
+                          },
+                          {
+                            "if": {
+                              "required": [
+                                "last_user_credential"
+                              ],
+                              "properties": {
+                                "last_user_credential": {
+                                  "const": "enabled"
+                                }
+                              }
+                            },
+                            "then": {
+                              "required": [
+                                "auth_type"
+                              ],
+                              "properties": {
+                                "auth_type": {
+                                  "const": "per_user_oauth"
+                                }
+                              },
+                              "description": "`last_user_credential` lets a user's sign-in stand in for the admin\ndiscovery credential, which only `per_user_oauth` keeps.\n"
+                            }
                           }
                         ],
                         "properties": {
@@ -47943,6 +47999,16 @@
                             "type": "boolean",
                             "default": false,
                             "description": "Per-user auth types only (`per_user_oauth`, `per_user_headers`,\n`token_exchange`), and not for connection_type \"openapi\". When true,\neach caller's tools, prompts and resources are discovered with their\nown credential when they connect, and the client keeps no admin\ncredential or discovery of its own: the admin's verification only\nchecks the server. Every caller is served their own tools, prompts,\nresources and resource templates, the MCP gateway (`/mcp`) included, and a caller who has not\nconnected yet is offered the client's `<name>-connect` tool. When false\nor omitted, every caller is served what was discovered with the admin\ncredential.\n"
+                          },
+                          "last_user_credential": {
+                            "type": "string",
+                            "enum": [
+                              "inherit",
+                              "enabled",
+                              "disabled"
+                            ],
+                            "default": "inherit",
+                            "description": "\"enabled\" is only for auth_type `per_user_oauth`; with any other auth\ntype it answers 400. When on and the admin discovery credential needs\nreauthorization, the tool list keeps refreshing with the token of the\nuser who signed in most recently. \"inherit\" follows the global\n`mcp_last_user_credential` setting, \"enabled\" and \"disabled\" override\nit. It has no effect while `per_user_discovery` is on, which keeps no\nadmin credential.\n"
                           },
                           "user_headers": {
                             "type": "object",
@@ -48166,6 +48232,29 @@
                               },
                               "description": "`per_user_discovery` discovers each caller's tools with their own\ncredential, so it only applies to the per-user auth types, and not to\nan openapi client, whose tools come from its document.\n"
                             }
+                          },
+                          {
+                            "if": {
+                              "required": [
+                                "last_user_credential"
+                              ],
+                              "properties": {
+                                "last_user_credential": {
+                                  "const": "enabled"
+                                }
+                              }
+                            },
+                            "then": {
+                              "required": [
+                                "auth_type"
+                              ],
+                              "properties": {
+                                "auth_type": {
+                                  "const": "per_user_oauth"
+                                }
+                              },
+                              "description": "`last_user_credential` lets a user's sign-in stand in for the admin\ndiscovery credential, which only `per_user_oauth` keeps.\n"
+                            }
                           }
                         ],
                         "properties": {
@@ -49430,6 +49519,16 @@
                             "type": "boolean",
                             "default": false,
                             "description": "Per-user auth types only (`per_user_oauth`, `per_user_headers`,\n`token_exchange`), and not for connection_type \"openapi\". When true,\neach caller's tools, prompts and resources are discovered with their\nown credential when they connect, and the client keeps no admin\ncredential or discovery of its own: the admin's verification only\nchecks the server. Every caller is served their own tools, prompts,\nresources and resource templates, the MCP gateway (`/mcp`) included, and a caller who has not\nconnected yet is offered the client's `<name>-connect` tool. When false\nor omitted, every caller is served what was discovered with the admin\ncredential.\n"
+                          },
+                          "last_user_credential": {
+                            "type": "string",
+                            "enum": [
+                              "inherit",
+                              "enabled",
+                              "disabled"
+                            ],
+                            "default": "inherit",
+                            "description": "\"enabled\" is only for auth_type `per_user_oauth`; with any other auth\ntype it answers 400. When on and the admin discovery credential needs\nreauthorization, the tool list keeps refreshing with the token of the\nuser who signed in most recently. \"inherit\" follows the global\n`mcp_last_user_credential` setting, \"enabled\" and \"disabled\" override\nit. It has no effect while `per_user_discovery` is on, which keeps no\nadmin credential.\n"
                           },
                           "user_headers": {
                             "type": "object",
@@ -49671,6 +49770,29 @@
                               },
                               "description": "`per_user_discovery` discovers each caller's tools with their own\ncredential, so it only applies to the per-user auth types, and not to\nan openapi client, whose tools come from its document.\n"
                             }
+                          },
+                          {
+                            "if": {
+                              "required": [
+                                "last_user_credential"
+                              ],
+                              "properties": {
+                                "last_user_credential": {
+                                  "const": "enabled"
+                                }
+                              }
+                            },
+                            "then": {
+                              "required": [
+                                "auth_type"
+                              ],
+                              "properties": {
+                                "auth_type": {
+                                  "const": "per_user_oauth"
+                                }
+                              },
+                              "description": "`last_user_credential` lets a user's sign-in stand in for the admin\ndiscovery credential, which only `per_user_oauth` keeps.\n"
+                            }
                           }
                         ],
                         "properties": {
@@ -50935,6 +51057,16 @@
                             "type": "boolean",
                             "default": false,
                             "description": "Per-user auth types only (`per_user_oauth`, `per_user_headers`,\n`token_exchange`), and not for connection_type \"openapi\". When true,\neach caller's tools, prompts and resources are discovered with their\nown credential when they connect, and the client keeps no admin\ncredential or discovery of its own: the admin's verification only\nchecks the server. Every caller is served their own tools, prompts,\nresources and resource templates, the MCP gateway (`/mcp`) included, and a caller who has not\nconnected yet is offered the client's `<name>-connect` tool. When false\nor omitted, every caller is served what was discovered with the admin\ncredential.\n"
+                          },
+                          "last_user_credential": {
+                            "type": "string",
+                            "enum": [
+                              "inherit",
+                              "enabled",
+                              "disabled"
+                            ],
+                            "default": "inherit",
+                            "description": "\"enabled\" is only for auth_type `per_user_oauth`; with any other auth\ntype it answers 400. When on and the admin discovery credential needs\nreauthorization, the tool list keeps refreshing with the token of the\nuser who signed in most recently. \"inherit\" follows the global\n`mcp_last_user_credential` setting, \"enabled\" and \"disabled\" override\nit. It has no effect while `per_user_discovery` is on, which keeps no\nadmin credential.\n"
                           },
                           "user_headers": {
                             "type": "object",
@@ -51232,6 +51364,15 @@
                   "per_user_discovery": {
                     "type": "boolean",
                     "description": "Per-user auth types only, and not for openapi clients. Omitted\npreserves the stored value. Turning it on deletes the admin credential\nand the discovery the client keeps; each caller's tools, prompts and\nresources are then discovered with their own credential. Turning it\noff deletes every caller's discovery, and the client goes back to\npending_verification until an admin verifies it again: through\nPOST /api/mcp/client/{id}/verify-headers, verify-exchange, or, for\n`per_user_oauth`, initiate-verification or reauthorize, which sign the\nadmin in on the client's existing OAuth registration so callers keep\ntheir sign-ins. For a provider that no longer recognises that\nregistration, reregister registers a new OAuth client first, which\nneeds the OAuth config's registration_url and a provider that accepts\nthe registration (otherwise it answers 400 and changes nothing), and\nevery caller then signs in again. While a client declared in\nconfig.json has not completed its first sign-in, reauthorize and\nreregister answer 400 for it, and initiate-verification runs that\nfirst sign-in.\nWhile it is on, POST /api/mcp/client/{id}/refresh-tools and\nPOST /api/mcp/client/{id}/reauthorize return 400, as do\nPOST /api/mcp/client/{id}/verify-headers and\nPOST /api/mcp/client/{id}/verify-exchange on a verified client.\n"
+                  },
+                  "last_user_credential": {
+                    "type": "string",
+                    "enum": [
+                      "inherit",
+                      "enabled",
+                      "disabled"
+                    ],
+                    "description": "\"enabled\" is only for auth_type `per_user_oauth`; with any other auth\ntype it answers 400. Omitted preserves the stored value. See the\ncreate request's `last_user_credential` for what it does.\n"
                   },
                   "token_exchange": {
                     "type": "object",
@@ -72375,6 +72516,13 @@
                         "type": "string"
                       },
                       "description": "List of models present in the histogram"
+                    },
+                    "canonical_model_names": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "description": "Maps a model key to the model name configured on the alias it resolved through. Keys without one, or already equal to it, are omitted."
                     }
                   }
                 }
@@ -72854,6 +73002,10 @@
                                 "error": {
                                   "type": "integer",
                                   "format": "int64"
+                                },
+                                "cancelled": {
+                                  "type": "integer",
+                                  "format": "int64"
                                 }
                               }
                             },
@@ -72871,6 +73023,13 @@
                       "items": {
                         "type": "string"
                       }
+                    },
+                    "canonical_model_names": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "description": "Maps a model key to the model name configured on the alias it resolved through. Keys without one, or already equal to it, are omitted."
                     }
                   }
                 }
@@ -79206,6 +79365,13 @@
                                 "type": "string"
                               },
                               "description": "List of models present in the histogram"
+                            },
+                            "canonical_model_names": {
+                              "type": "object",
+                              "additionalProperties": {
+                                "type": "string"
+                              },
+                              "description": "Maps a model key to the model name configured on the alias it resolved through. Keys without one, or already equal to it, are omitted."
                             }
                           }
                         },
@@ -79240,6 +79406,10 @@
                                         "error": {
                                           "type": "integer",
                                           "format": "int64"
+                                        },
+                                        "cancelled": {
+                                          "type": "integer",
+                                          "format": "int64"
                                         }
                                       }
                                     },
@@ -79257,6 +79427,13 @@
                               "items": {
                                 "type": "string"
                               }
+                            },
+                            "canonical_model_names": {
+                              "type": "object",
+                              "additionalProperties": {
+                                "type": "string"
+                              },
+                              "description": "Maps a model key to the model name configured on the alias it resolved through. Keys without one, or already equal to it, are omitted."
                             }
                           }
                         },
@@ -79588,6 +79765,10 @@
                                         "error": {
                                           "type": "integer",
                                           "format": "int64"
+                                        },
+                                        "cancelled": {
+                                          "type": "integer",
+                                          "format": "int64"
                                         }
                                       }
                                     },
@@ -79605,6 +79786,13 @@
                               "items": {
                                 "type": "string"
                               }
+                            },
+                            "canonical_model_names": {
+                              "type": "object",
+                              "additionalProperties": {
+                                "type": "string"
+                              },
+                              "description": "Maps a model key to the model name configured on the alias it resolved through. Keys without one, or already equal to it, are omitted."
                             }
                           }
                         }
@@ -106312,6 +106500,51 @@
               }
             ]
           },
+          "annotations": {
+            "type": "array",
+            "description": "Citations for Gemini. Use url_citation for images and url_citation or file_citation for text.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "file_citation",
+                    "url_citation",
+                    "container_file_citation",
+                    "file_path"
+                  ]
+                },
+                "index": {
+                  "type": "integer"
+                },
+                "file_id": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "start_index": {
+                  "type": "integer"
+                },
+                "end_index": {
+                  "type": "integer"
+                },
+                "filename": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                },
+                "container_id": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "prompt_cache_breakpoint": {
             "$ref": "#/components/schemas/DecisionPromptCacheBreakpoint"
           }
@@ -106335,15 +106568,65 @@
             "type": "string",
             "description": "A base64 data URL or an HTTP(S) URL"
           },
+          "mime_type": {
+            "type": "string",
+            "description": "Image media type for Gemini URLs without a recognized extension"
+          },
           "detail": {
             "type": "string",
             "enum": [
               "low",
+              "medium",
               "high",
               "auto",
               "original"
             ],
             "description": "Image detail level, forwarded to models that read images (OpenAI's defaults to `auto`)"
+          },
+          "annotations": {
+            "type": "array",
+            "description": "Citations for Gemini. Use url_citation for images and url_citation or file_citation for text.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "file_citation",
+                    "url_citation",
+                    "container_file_citation",
+                    "file_path"
+                  ]
+                },
+                "index": {
+                  "type": "integer"
+                },
+                "file_id": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "start_index": {
+                  "type": "integer"
+                },
+                "end_index": {
+                  "type": "integer"
+                },
+                "filename": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                },
+                "container_id": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "prompt_cache_breakpoint": {
             "$ref": "#/components/schemas/DecisionPromptCacheBreakpoint"
@@ -106444,10 +106727,117 @@
             "type": "string",
             "enum": [
               "low",
+              "medium",
               "high",
+              "original",
               "auto"
             ],
-            "description": "A video's resolution. Audio and PDFs take none."
+            "description": "Video or PDF resolution for Gemini"
+          },
+          "channels": {
+            "type": "integer",
+            "description": "Number of channels for Gemini audio/L16 input only"
+          },
+          "sample_rate": {
+            "type": "integer",
+            "description": "Sample rate in Hz for Gemini audio/L16 input only"
+          },
+          "video_name": {
+            "type": "string",
+            "description": "Label for the Gemini video block, independent of the multipart field name"
+          },
+          "processing": {
+            "description": "Optional Gemini file settings. Omit for the provider defaults.",
+            "oneOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "static",
+                  "agentic"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "default": "static",
+                    "enum": [
+                      "static"
+                    ]
+                  },
+                  "start_offset": {
+                    "type": "string",
+                    "description": "Start time for audio or video in seconds, such as 1.5s"
+                  },
+                  "end_offset": {
+                    "type": "string",
+                    "description": "End time for audio or video in seconds, such as 4s"
+                  },
+                  "fps": {
+                    "type": "number",
+                    "description": "Video sampling rate in frames per second"
+                  },
+                  "content_layers": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "frames",
+                        "audio",
+                        "transcript"
+                      ]
+                    }
+                  },
+                  "page_options": {
+                    "type": "object",
+                    "description": "One-based inclusive page range",
+                    "properties": {
+                      "start_page": {
+                        "type": "integer"
+                      },
+                      "end_page": {
+                        "type": "integer"
+                      },
+                      "content_layers": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "enum": [
+                            "page_image",
+                            "page_text"
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "spreadsheet_options": {
+                    "type": "object",
+                    "properties": {
+                      "sheet_index": {
+                        "type": "integer",
+                        "description": "One-based worksheet index"
+                      },
+                      "visible_cells": {
+                        "type": "string",
+                        "example": "A1:B3"
+                      },
+                      "content_layers": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "enum": [
+                            "data",
+                            "formulas",
+                            "visual"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ]
           }
         }
       },
@@ -106689,6 +107079,51 @@
           },
           "text": {
             "type": "string"
+          },
+          "annotations": {
+            "type": "array",
+            "description": "Gemini URL or file citations with offsets relative to this text.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "file_citation",
+                    "url_citation",
+                    "container_file_citation",
+                    "file_path"
+                  ]
+                },
+                "index": {
+                  "type": "integer"
+                },
+                "file_id": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "start_index": {
+                  "type": "integer"
+                },
+                "end_index": {
+                  "type": "integer"
+                },
+                "filename": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                },
+                "container_id": {
+                  "type": "string"
+                }
+              }
+            }
           }
         }
       },
@@ -116128,6 +116563,11 @@
                 "default": false,
                 "description": "When true, scoped temporary tokens can authorize the MCP per-user OAuth and per-user-headers auth pages."
               },
+              "mcp_last_user_credential": {
+                "type": "boolean",
+                "default": false,
+                "description": "Default for `per_user_oauth` MCP clients whose `last_user_credential`\nis \"inherit\": when true and a client's admin discovery credential needs\nreauthorization, its tool list keeps refreshing with the token of the\nuser who signed in most recently.\n"
+              },
               "async_job_result_ttl": {
                 "type": "integer",
                 "minimum": 0,
@@ -117700,6 +118140,11 @@
                 "type": "boolean",
                 "default": false,
                 "description": "When true, scoped temporary tokens can authorize the MCP per-user OAuth and per-user-headers auth pages."
+              },
+              "mcp_last_user_credential": {
+                "type": "boolean",
+                "default": false,
+                "description": "Default for `per_user_oauth` MCP clients whose `last_user_credential`\nis \"inherit\": when true and a client's admin discovery credential needs\nreauthorization, its tool list keeps refreshing with the token of the\nuser who signed in most recently.\n"
               },
               "async_job_result_ttl": {
                 "type": "integer",
@@ -120271,6 +120716,11 @@
                 "default": false,
                 "description": "Send each request's prompt_cache_key to Gemini models as session_id. Vertex routes requests with the same session ID to one replica, so they reuse its implicit cache. Enable only if Google has turned on session routing for this key's project."
               },
+              "use_native_structured_output": {
+                "type": "boolean",
+                "default": false,
+                "description": "Send response formats on Claude models as native structured outputs (output_config.format) instead of a synthetic tool. Enable only after the GCP organization allows the publishers/anthropic:structured_outputs feature in the vertexai.allowedPartnerModelFeatures policy."
+              },
               "aws_workload_identity": {
                 "type": "object",
                 "description": "GCP Workload Identity Federation from the workload's AWS identity (EKS IRSA / Pod Identity, ECS task role, EC2 instance profile, AWS_* env vars). Takes precedence over auth_credentials; the two must not be combined. aws_role_arn is redacted in GET responses; the other fields are identifiers and are returned in clear.",
@@ -122743,6 +123193,67 @@
             },
             "description": "Set for a client with `per_user_discovery` on, whose `tools` are the\nnames seen in its callers' discoveries, names only, since descriptions\nand schemas can differ from one caller to another: how many callers'\ndiscoveries include each. Absent until a caller holds one.\n"
           },
+          "last_user_credential_in_use": {
+            "type": "object",
+            "required": [
+              "auth_mode",
+              "used_at"
+            ],
+            "description": "Present only while a user's sign-in is standing in for the admin\ndiscovery credential, which needs reauthorization (see the config's\n`last_user_credential`): whose sign-in refreshes the tool list.\n",
+            "properties": {
+              "auth_mode": {
+                "type": "string",
+                "enum": [
+                  "user",
+                  "vk",
+                  "session"
+                ],
+                "description": "What the sign-in is bound to."
+              },
+              "user_id": {
+                "type": "string"
+              },
+              "user": {
+                "type": "object",
+                "required": [
+                  "id"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                }
+              },
+              "virtual_key": {
+                "type": "object",
+                "required": [
+                  "id",
+                  "name"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                }
+              },
+              "signed_in_at": {
+                "type": "string",
+                "format": "date-time",
+                "description": "When that caller signed in."
+              },
+              "used_at": {
+                "type": "string",
+                "format": "date-time",
+                "description": "When the sign-in was last used to refresh the tool list."
+              }
+            }
+          },
           "state": {
             "type": "string",
             "enum": [
@@ -124100,6 +124611,16 @@
             "type": "boolean",
             "default": false,
             "description": "When true, each caller's tools, prompts and resources are discovered\nwith their own credential, and the client keeps no admin credential or\ndiscovery of its own. The list response's `tools` are then the names\nseen in callers' discoveries (see `callers_by_tool`).\n"
+          },
+          "last_user_credential": {
+            "type": "string",
+            "enum": [
+              "inherit",
+              "enabled",
+              "disabled"
+            ],
+            "default": "inherit",
+            "description": "For `per_user_oauth` clients. When on, a user's sign-in stands in\nfor the admin discovery credential while that credential needs\nreauthorization. \"inherit\" follows the global\n`mcp_last_user_credential` setting.\n"
           },
           "disabled": {
             "type": "boolean",
