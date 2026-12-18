@@ -2137,6 +2137,7 @@
             "item": "Open Source",
             "icon": "rocket",
             "pages": [
+              "changelogs/v2.9.2",
               "changelogs/v2.9.1",
               "changelogs/v2.9.0",
               "changelogs/v2.8.0",
