@@ -399,12 +399,14 @@ bifrost:
           value: ""
           weight: 1
           models: ["*"]
+          # Bedrock inference-profile mapping is the key-level `aliases` map
+          # (logical model -> inference profile), alongside `bedrock_key_config`.
+          # BedrockKeyConfig has no `deployments` field, and the chart schema
+          # rejects it.
           bedrock_key_config:
             region: "us-east-1"
             access_key: "env.AWS_ACCESS_KEY_ID"
             secret_key: "env.AWS_SECRET_ACCESS_KEY"
-            # Bedrock inference-profile mapping moved to the provider-level `aliases`
-            # map; BedrockKeyConfig no longer has a `deployments` field.
             batch_s3_config:
               buckets:
                 - bucket_name: "my-bedrock-batch-bucket"
