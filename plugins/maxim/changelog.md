@@ -1,1 +1,2 @@
-- chore: upgraded core to v1.20.0 and framework to v1.17.0
+- fix: text completion streams are traced as text, and chat and text streams with n>1 keep each choice's output
+- chore: upgraded core to v1.21.0 and framework to v1.18.0

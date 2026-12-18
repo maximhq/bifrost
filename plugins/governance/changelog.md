@@ -1,1 +1,4 @@
-- chore: upgraded core to v1.20.0 and framework to v1.17.0
+- feat: budgets and rate limits accept a "never" reset duration, a lifetime cap no reset clears
+- fix: the usage dump locks changed budget and rate limit rows in id order, avoiding Postgres deadlocks with the startup config sync
+- fix: windows switched to calendar alignment from config.json are re-anchored instead of being cleared by the next reset sweep
+- chore: upgraded core to v1.21.0 and framework to v1.18.0

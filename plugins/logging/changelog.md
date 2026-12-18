@@ -1,2 +1,6 @@
-- fix: the async writer serializes rows when queued, caps the write queue by max_batch_bytes and splits Postgres inserts by size, fixing out-of-memory crashes on large requests
-- chore: upgraded core to v1.20.0 and framework to v1.17.0
+- feat: log rows record safeguards_sent and safeguard_results_received (only for a non-empty safeguard_results array)
+- feat: log rows mark client_disconnected in metadata when the upstream call completed after the client left, and OpenAI background creates save their tool context for settlement
+- feat: video_read_call_output frames and audio are logged as size placeholders instead of base64
+- fix: the processing region is written to inference_geo for normal requests, streams, batches and usage billed with an error, so recalculated costs keep the regional uplift
+- fix: content-hidden rows keep a trimmed error, and nothing is uploaded to object storage when hidden content is dropped
+- chore: upgraded core to v1.21.0 and framework to v1.18.0

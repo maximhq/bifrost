@@ -1,1 +1,2 @@
-- chore: upgraded core to v1.20.0 and framework to v1.17.0
+- fix: rebuilt chat choices keep stop_sequence, stop_details and content_filter_results
+- chore: upgraded core to v1.21.0 and framework to v1.18.0
