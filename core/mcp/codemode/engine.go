@@ -51,6 +51,17 @@ type Budget interface {
 	Charge(size int) error
 }
 
+// JSONText is a tool result the host hands over as JSON text, already bounded by
+// max_value_bytes, to an engine that decodes it itself (see JSONTextEngine), so the host builds
+// no Go value graph for it.
+type JSONText string
+
+// JSONTextEngine is an Engine that takes a JSON tool result as JSONText rather than as decoded
+// Go values. The host checks for it once per run.
+type JSONTextEngine interface {
+	TakesJSONText() bool
+}
+
 // ToolCaller runs one nested tool call for a script. It returns the value the script
 // receives: a JSON-compatible Go value or a ToolError, or an error that the engine raises
 // into the script.

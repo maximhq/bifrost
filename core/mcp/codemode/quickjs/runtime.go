@@ -39,9 +39,14 @@ var bootstrapProgram = sync.OnceValues(func() (*qjs.Program, error) {
 
 // intrinsics are the bootstrap's captures, held by Go so a script cannot replace them.
 type intrinsics struct {
-	stringify qjs.Value // JSON.stringify
+	stringify qjs.Value // JSON.stringify with the BigInt replacer
+	bigLimit  qjs.Value // what stringify throws for a BigInt over 4096 bits
+	slice     qjs.Value // String.prototype.slice, as slice(text, from, to)
+	unitAt    qjs.Value // String.prototype.charCodeAt, as unitAt(text, index)
 	parse     qjs.Value // JSON.parse
 	excerpt   qjs.Value // (value, limit) => a string conversion of value cut to limit code units
+	protoOf   qjs.Value // Object.getPrototypeOf
+	objProto  qjs.Value // Object.prototype
 	allowed   string    // the allowlist the bootstrap enforced, comma separated
 }
 
@@ -84,6 +89,15 @@ func bootstrap(ctx context.Context, rt *qjs.Runtime) (captures intrinsics, err e
 	if captures.stringify, err = captured.Get("stringify"); err != nil {
 		return captures, err
 	}
+	if captures.bigLimit, err = captured.Get("bigLimit"); err != nil {
+		return captures, err
+	}
+	if captures.slice, err = captured.Get("slice"); err != nil {
+		return captures, err
+	}
+	if captures.unitAt, err = captured.Get("unitAt"); err != nil {
+		return captures, err
+	}
 	if captures.parse, err = captured.Get("parse"); err != nil {
 		return captures, err
 	}
@@ -93,13 +107,20 @@ func bootstrap(ctx context.Context, rt *qjs.Runtime) (captures intrinsics, err e
 	if !captures.excerpt.IsFunction() {
 		return captures, errors.New("bootstrap captured no excerpt function")
 	}
+	if captures.protoOf, err = captured.Get("getPrototypeOf"); err != nil {
+		return captures, err
+	}
+	if captures.objProto, err = captured.Get("objectPrototype"); err != nil {
+		return captures, err
+	}
 	allowed, err := captured.Get("allowed")
 	if err != nil {
 		return captures, err
 	}
 	captures.allowed = allowed.String()
 	// The captures must be the real JSON functions: a round trip proves both work.
-	if !captures.stringify.IsFunction() || !captures.parse.IsFunction() {
+	if !captures.stringify.IsFunction() || !captures.parse.IsFunction() || !captures.protoOf.IsFunction() || !captures.objProto.IsObject() ||
+		!captures.bigLimit.IsObject() || !captures.slice.IsFunction() || !captures.unitAt.IsFunction() {
 		return captures, errors.New("bootstrap captured no JSON functions")
 	}
 	parsed, err := captures.parse.CallContext(ctx, `{"a":[1,"x",null]}`)
