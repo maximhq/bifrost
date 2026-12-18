@@ -210,7 +210,8 @@ func TestVaultCallbacks_RelaySecrets(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
 	RegisterVaultCallbacks(db)
-	require.NoError(t, db.AutoMigrate(&tables.TableRelay{}, &tables.TableRelayRoute{}, &tables.TableVirtualKeyRelayGrant{}))
+	require.NoError(t, db.AutoMigrate(&tables.TableRelay{}, &tables.TableRelayRoute{}, &tables.TableVirtualKeyRelayGrant{},
+		&tables.TableMCPOauthToken{}, &tables.TableMCPOauthFlow{}, &tables.TableMCPPerUserHeaderCredential{}, &tables.TableMCPPerUserHeaderFlow{}))
 	store := &RDBConfigStore{}
 	store.db.Store(db)
 
