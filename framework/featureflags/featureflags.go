@@ -83,10 +83,10 @@ type HydrationRow struct {
 	UpdatedAt int64
 }
 
-// SyncDelegate is invoked synchronously after a local Set() succeeds.
-// Enterprise's gossip layer implements this and broadcasts each change to
-// peers. ApplyRemote is the inbound path; it deliberately does NOT call the
-// delegate to prevent echo loops.
+// SyncDelegate is invoked synchronously after a local Set() succeeds, which a caller makes once
+// the toggle is in the database, so it announces only a toggle the database holds. A cluster
+// layer implements this and broadcasts each change to peers. ApplyRemote is the inbound path; it
+// deliberately does NOT call the delegate to prevent echo loops.
 type SyncDelegate interface {
 	OnSet(id string, enabled bool, writtenAt int64)
 }
@@ -167,10 +167,32 @@ func (s *Store) IsEnabled(id string) bool {
 	return false
 }
 
-// Set is the LOCAL toggle path. Used by the HTTP handler when an operator
-// flips a switch in the UI. Returns ErrFlagLocked if the flag is currently
-// pinned by config.json, ErrFlagUnregistered if no code registered it.
-func (s *Store) Set(_ context.Context, id string, enabled bool) (FlagStatus, error) {
+// Validate reports whether a local toggle of id would be accepted: ErrFlagUnregistered when no
+// code registered it, ErrFlagEnterpriseOnly for an enterprise-only flag in OSS mode, ErrFlagLocked
+// when config.json pins it. It changes nothing, so a caller checks the toggle before writing the
+// database and calls Set once the write has committed.
+func (s *Store) Validate(id string) error {
+	def, registered := LookupDef(id)
+	if !registered {
+		return fmt.Errorf("%w: %q", ErrFlagUnregistered, id)
+	}
+	if def.EnterpriseOnly && !s.isEnterprise {
+		return fmt.Errorf("%w: %q", ErrFlagEnterpriseOnly, id)
+	}
+	s.mu.RLock()
+	cur, ok := s.entries.Get(id)
+	s.mu.RUnlock()
+	if ok && cur.fromFile {
+		return fmt.Errorf("%w: %q", ErrFlagLocked, id)
+	}
+	return nil
+}
+
+// Set is the LOCAL toggle path, called once the toggle is in the database with writtenAt as its
+// write time: it puts the value in memory, then hands it to the sync delegate, so nothing changes
+// in memory or reaches a peer for a toggle the database does not hold. It returns the errors
+// Validate does and changes nothing when one applies.
+func (s *Store) Set(_ context.Context, id string, enabled bool, writtenAt int64) (FlagStatus, error) {
 	def, registered := LookupDef(id)
 	if !registered {
 		return FlagStatus{}, fmt.Errorf("%w: %q", ErrFlagUnregistered, id)
@@ -178,8 +200,6 @@ func (s *Store) Set(_ context.Context, id string, enabled bool) (FlagStatus, err
 	if def.EnterpriseOnly && !s.isEnterprise {
 		return FlagStatus{}, fmt.Errorf("%w: %q", ErrFlagEnterpriseOnly, id)
 	}
-
-	now := time.Now().UnixNano()
 
 	s.mu.Lock()
 	if cur, ok := s.entries.Get(id); ok && cur.fromFile {
@@ -189,7 +209,7 @@ func (s *Store) Set(_ context.Context, id string, enabled bool) (FlagStatus, err
 	s.entries.Put(id, entry{
 		enabled:   enabled,
 		source:    SourceDB,
-		writtenAt: now,
+		writtenAt: writtenAt,
 	})
 	s.mu.Unlock()
 
@@ -197,7 +217,7 @@ func (s *Store) Set(_ context.Context, id string, enabled bool) (FlagStatus, err
 	d := s.delegate
 	s.delegateM.RUnlock()
 	if d != nil {
-		d.OnSet(id, enabled, now)
+		d.OnSet(id, enabled, writtenAt)
 	}
 
 	return s.statusFor(def, registered), nil
@@ -238,42 +258,6 @@ func (s *Store) ApplyFile(id string, enabled bool) {
 		writtenAt: now,
 		fromFile:  true,
 	})
-	s.mu.Unlock()
-}
-
-// EntrySnapshot opaquely captures the full prior state of a feature flag
-// override (enabled / source / writtenAt / fromFile) so a caller can roll
-// back a subsequent failed mutation without corrupting metadata. The
-// fields are unexported - the only valid use is passing the snapshot back
-// to Restore.
-type EntrySnapshot struct {
-	e entry
-}
-
-// Snapshot captures the current override for id, if any. The second
-// return is false when no override exists; pass it back to Restore to
-// preserve "no override -> fall back to default/code" semantics, rather
-// than mis-recording the flag as a forever-pinned remote entry.
-func (s *Store) Snapshot(id string) (EntrySnapshot, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	e, ok := s.entries.Get(id)
-	return EntrySnapshot{e: e}, ok
-}
-
-// Restore reverts the in-memory entry for id to a snapshot captured
-// earlier. When hadEntry is false (no override existed when the snapshot
-// was taken), the current entry is deleted instead so the flag returns
-// to its code default. Restore does NOT fire the gossip delegate;
-// rollback is a local concern and re-broadcasting would create cluster
-// noise after a single-node failure.
-func (s *Store) Restore(id string, snap EntrySnapshot, hadEntry bool) {
-	s.mu.Lock()
-	if hadEntry {
-		s.entries.Put(id, snap.e)
-	} else {
-		s.entries.Delete(id)
-	}
 	s.mu.Unlock()
 }
 

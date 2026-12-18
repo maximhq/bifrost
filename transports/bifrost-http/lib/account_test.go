@@ -1,7 +1,9 @@
 package lib
 
 import (
+	"context"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -10,6 +12,8 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
 
@@ -31,7 +35,7 @@ func enabledGlobalProxy() *configstoreTables.GlobalProxyConfig {
 func TestGetConfigForProvider_InheritsGlobalProxy(t *testing.T) {
 	ownProxy := &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://own-proxy:8080")}
 	store := withProviders(t, &Config{
-		ProxyConfig: enabledGlobalProxy(),
+		boot: &bootConfig{proxy: enabledGlobalProxy()},
 	}, map[schemas.ModelProvider]configstore.ProviderConfig{
 		schemas.Vertex: {},
 		schemas.Azure:  {ProxyConfig: &schemas.ProxyConfig{Type: schemas.NoProxy}},
@@ -190,7 +194,7 @@ func TestGetConfigForProvider_InheritedSkipTLSVerifyDoesNotLeak(t *testing.T) {
 	global.SkipTLSVerify = true
 	stored := schemas.DefaultNetworkConfig
 	store := withProviders(t, &Config{
-		ProxyConfig: global,
+		boot: &bootConfig{proxy: global},
 	}, map[schemas.ModelProvider]configstore.ProviderConfig{
 		schemas.Vertex: {NetworkConfig: &stored},
 	}, nil)
@@ -210,14 +214,19 @@ func TestGetConfigForProvider_InheritedSkipTLSVerifyDoesNotLeak(t *testing.T) {
 	}
 }
 
-func TestSetGlobalProxyConfig_StoresWithoutClient(t *testing.T) {
-	store := withProviders(t, &Config{}, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Vertex: {}}, nil)
+// TestReloadGlobalProxyWithoutClientReadsTheRecord checks that re-reading the global proxy record
+// works before the core client exists, that the accessor then returns the stored proxy, and that a
+// provider with no proxy of its own is listed as inheriting it.
+func TestReloadGlobalProxyWithoutClientReadsTheRecord(t *testing.T) {
+	store := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Vertex: {}}, nil)
 	global := enabledGlobalProxy()
-	if err := store.SetGlobalProxyConfig(global); err != nil {
-		t.Fatalf("SetGlobalProxyConfig: %v", err)
+	require.NoError(t, store.ConfigStore.UpdateProxyConfig(context.Background(), global))
+	if err := store.RefreshGlobalProxySettings(context.Background()); err != nil {
+		t.Fatalf("RefreshGlobalProxySettings: %v", err)
 	}
-	if store.GetGlobalProxyConfig() != global {
-		t.Error("the global proxy must be stored")
+	require.Equal(t, []schemas.ModelProvider{schemas.Vertex}, store.ProxyInheritingProviders())
+	if got := store.GlobalProxyConfig(); got == nil || got.URL != global.URL || got.NoProxy != global.NoProxy {
+		t.Errorf("the stored global proxy must be read, got %+v", got)
 	}
 }
 
@@ -291,7 +300,7 @@ func TestGetConfigForProvider_ProxySourceMatrix(t *testing.T) {
 						t.Setenv(name, value)
 					}
 					store := withProviders(t, &Config{
-						ProxyConfig: global.config(),
+						boot: &bootConfig{proxy: global.config()},
 					}, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Vertex: {ProxyConfig: own.config}}, nil)
 					config, err := NewBaseAccount(store).GetConfigForProvider(schemas.Vertex)
 					if err != nil {
@@ -305,11 +314,11 @@ func TestGetConfigForProvider_ProxySourceMatrix(t *testing.T) {
 							t.Errorf("proxy = %+v, want the provider's own proxy", got)
 						}
 					case global.inherits:
-						if got == nil || got.Type != global.wantType || got.URL.GetValue() != store.ProxyConfig.URL {
+						if got == nil || got.Type != global.wantType || got.URL.GetValue() != store.GlobalProxyConfig().URL {
 							t.Fatalf("proxy = %+v, want the inherited global %s proxy", got, global.wantType)
 						}
-						if got.NoProxy != store.ProxyConfig.NoProxy {
-							t.Errorf("no_proxy = %q, want the global list %q", got.NoProxy, store.ProxyConfig.NoProxy)
+						if got.NoProxy != store.GlobalProxyConfig().NoProxy {
+							t.Errorf("no_proxy = %q, want the global list %q", got.NoProxy, store.GlobalProxyConfig().NoProxy)
 						}
 					default:
 						if got != own.config {
@@ -381,7 +390,7 @@ func TestGetConfigForProvider_UnreadableGlobalProxyFailsClosed(t *testing.T) {
 				global.Type = network.GlobalProxyTypeSOCKS5
 			}
 			store := withProviders(t, &Config{
-				ProxyConfig: global,
+				boot: &bootConfig{proxy: global},
 			}, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Vertex: {}}, nil)
 			config, err := NewBaseAccount(store).GetConfigForProvider(schemas.Vertex)
 			if err == nil {
@@ -392,4 +401,38 @@ func TestGetConfigForProvider_UnreadableGlobalProxyFailsClosed(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestAccountServesAgentRegistrationsFromTheLiveStore checks that the account lists every agent
+// registration the live store holds, disabled ones included, and serves each as the live store's own
+// value rather than a copy, so the agent runtime keeps the record it is handed; a name the live
+// store does not hold is not found.
+func TestAccountServesAgentRegistrationsFromTheLiveStore(t *testing.T) {
+	ctx := context.Background()
+	store := providerStore(t, nil, nil)
+	db := store.ConfigStore.DB()
+	for _, row := range []*configstoreTables.TableAgentRegistration{
+		{Name: "alpha", AgentCardURL: "https://alpha.example/card", Enabled: true},
+		{Name: "beta", AgentCardURL: "https://beta.example/card", Enabled: true},
+	} {
+		require.NoError(t, db.Create(row).Error)
+	}
+	require.NoError(t, db.Model(&configstoreTables.TableAgentRegistration{}).Where("name = ?", "beta").Update("enabled", false).Error)
+	require.NoError(t, store.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindAgent, ID: "alpha"}, {Kind: livestore.KindAgent, ID: "beta"}}))
+	account := NewBaseAccount(store)
+
+	names, err := account.GetConfiguredAgents()
+	require.NoError(t, err)
+	slices.Sort(names)
+	require.Equal(t, []string{"alpha", "beta"}, names)
+
+	reg, err := account.GetConfigForAgent("alpha")
+	require.NoError(t, err)
+	record, ok := store.LiveStore.Collections.Agents.Get("alpha")
+	require.True(t, ok)
+	require.Same(t, &record.AgentRegistration, reg, "the account serves the live store's value")
+	require.Equal(t, "https://alpha.example/card", reg.AgentCardURL)
+
+	_, err = account.GetConfigForAgent("gone")
+	require.ErrorIs(t, err, ErrNotFound)
 }

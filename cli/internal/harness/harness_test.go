@@ -3,6 +3,7 @@ package harness
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -128,6 +129,44 @@ func TestOpencodeModelRef(t *testing.T) {
 
 	if got := opencodeModelRef("gpt-4.1"); got != "bifrost/gpt-4.1" {
 		t.Fatalf("opencodeModelRef() = %q, want %q", got, "bifrost/gpt-4.1")
+	}
+}
+
+func TestParseMajorVersion(t *testing.T) {
+	t.Parallel()
+
+	for out, want := range map[string]int{
+		"1.19.6":          1,
+		"opencode v2.4.3": 2,
+		"not-installed":   0,
+		"unknown":         0,
+	} {
+		if got := parseMajorVersion(out); got != want {
+			t.Errorf("parseMajorVersion(%q) = %d, want %d", out, got, want)
+		}
+	}
+}
+
+func TestOpencodeRunArgs(t *testing.T) {
+	original := opencodeMajorVersion
+	t.Cleanup(func() { opencodeMajorVersion = original })
+
+	tests := []struct {
+		major int
+		model string
+		want  []string
+	}{
+		{major: 1, model: "gpt-4.1", want: []string{"--model", "bifrost/gpt-4.1"}},
+		{major: 1, model: "", want: nil},
+		{major: 0, model: "gpt-4.1", want: []string{"--model", "bifrost/gpt-4.1"}},
+		{major: 2, model: "gpt-4.1", want: []string{"--standalone"}},
+		{major: 2, model: "", want: []string{"--standalone"}},
+	}
+	for _, tt := range tests {
+		opencodeMajorVersion = func() int { return tt.major }
+		if got := opencodeRunArgs(tt.model); !slices.Equal(got, tt.want) {
+			t.Errorf("opencodeRunArgs(%q) with major %d = %#v, want %#v", tt.model, tt.major, got, tt.want)
+		}
 	}
 }
 

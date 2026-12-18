@@ -208,6 +208,10 @@ type PricingEntry struct {
     InputCostPerCustomSpeechAudioTokenVoiceLive    *float64 `json:"input_cost_per_custom_speech_audio_token_voice_live,omitempty"`
     OutputCostPerCustomSpeechAudioTokenVoiceLive   *float64 `json:"output_cost_per_custom_speech_audio_token_voice_live,omitempty"`
 
+    // Realtime avatar rates, per billable second an avatar runs
+    OutputCostPerAvatarSecond       *float64 `json:"output_cost_per_avatar_second,omitempty"`
+    OutputCostPerCustomAvatarSecond *float64 `json:"output_cost_per_custom_avatar_second,omitempty"`
+
     OutputCostPerVideoPerSecond480p  *float64 `json:"output_cost_per_video_per_second_480p,omitempty"`
     OutputCostPerVideoPerSecond720p  *float64 `json:"output_cost_per_video_per_second_720p,omitempty"`
     OutputCostPerVideoPerSecond1024p *float64 `json:"output_cost_per_video_per_second_1024p,omitempty"`

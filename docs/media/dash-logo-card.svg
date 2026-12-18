@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" role="img" aria-label="Dash Security">
+  <style>.bg { fill: #ffffff; } @media (prefers-color-scheme: dark) { .bg { fill: #090d0d; } }</style>
+  <rect class="bg" width="200" height="200"/>
+  <g fill="#07C983">
+    <path d="M95.97 62.5H164.89A10.5 10.5 0 0 1 173.48 79.03L152.3 109.19H133.21L145.73 90.81H76.73Z"/>
+    <path d="M57.43 90.81H76.73L64.25 109.19H133.21L119.07 129.96A17.25 17.25 0 0 1 104.81 137.5H25.22Z"/>
+  </g>
+</svg>

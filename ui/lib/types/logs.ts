@@ -1,7 +1,6 @@
 // Types for the logs interface based on BifrostResponse schema
 
 import { DBKey, VirtualKey } from "./governance";
-import { RoutingRule } from "./routingRules";
 
 // Speech and Transcription types
 export interface VoiceConfig {
@@ -520,6 +519,7 @@ export interface OutputCostDetails {
 	reasoning_cost?: number;
 	citation_cost?: number;
 	search_queries_cost?: number;
+	avatar_cost?: number; // Azure Voice Live avatar time
 }
 
 export interface AdditionalCostDetails {
@@ -765,6 +765,15 @@ export interface PassthroughLogParams {
 	multipart_summary?: boolean; // request body is a summary of the form fields and file sizes, not the raw upload
 }
 
+export type SafeguardVerdict = "flagged" | "not_flagged" | "unavailable";
+
+export interface LogSafeguards {
+	requested?: boolean; // Tool calls in this response were sent for review
+	stage?: number; // 1 classifier, 2 reviewer; set on classifier rows only
+	outcome?: SafeguardVerdict;
+	tool_uses?: Record<string, SafeguardVerdict>; // Tool use ID -> verdict
+}
+
 export interface LogEntry {
 	id: string;
 	object: string; // text.completion, chat.completion, embedding, audio.speech, audio.transcription
@@ -808,19 +817,16 @@ export interface LogEntry {
 	virtual_key_id?: string;
 	virtual_key_name?: string;
 	routing_engines_used?: string[];
-	routing_rule_id?: string;
-	routing_rule_name?: string;
-	model_router_id?: string; // The model router that took the request after the routing rules
+	model_router_id?: string; // The model router that took the request
 	model_router_name?: string;
-	complexity_tier?: string; // Complexity tier used for routing ("SIMPLE", "MEDIUM", "COMPLEX"); absent when no routing rule referenced complexity_tier
-	complexity_mechanism?: string; // How the complexity tier was classified ("semantic", "decision", "llm", "session", "skipped"); absent when no routing rule referenced complexity_tier
+	complexity_tier?: string; // Complexity tier used for routing ("SIMPLE", "MEDIUM", "COMPLEX"); absent when no router classified the request
+	complexity_mechanism?: string; // How the complexity tier was classified ("semantic", "decision", "llm", "session", "skipped"); absent when no router classified the request
 	complexity_score?: number; // Classifier score: the semantic classifier's similarity to the nearest reference phrase
 	session_id?: string; // Raw opaque session ID resolved by Bifrost for key stickiness and request correlation
 	routing_engine_logs?: string; // Human-readable routing decision logs
 	plugin_logs?: string; // JSON string of plugin execution logs grouped by plugin name
 	selected_key?: DBKey;
 	virtual_key?: VirtualKey;
-	routing_rule?: RoutingRule;
 	input_history: ChatMessage[];
 	responses_input_history: ResponsesMessage[];
 	content_summary?: string;
@@ -880,6 +886,7 @@ export interface LogEntry {
 	passthrough_request_body?: string; // Raw passthrough request body (UTF-8)
 	passthrough_response_body?: string; // Raw passthrough response body (UTF-8)
 	metadata?: Record<string, string>; // JSON metadata (e.g., isAsyncRequest)
+	safeguards?: LogSafeguards; // Gateway safeguard review: verdicts on a reviewed row, the stage on a classifier row
 	redaction_mapping?: RedactionMapping; // Phase-scoped placeholder-to-original mappings, present only when caller has Logs:Reveal
 	user_agent?: string; // Raw HTTP User-Agent of the calling client
 	client_ip?: string; // Caller IP: leftmost X-Forwarded-For, else X-Real-IP, else the TCP peer
@@ -923,7 +930,7 @@ export interface LogFilters {
 	parent_request_id?: string;
 	selected_key_ids?: string[];
 	virtual_key_ids?: string[];
-	routing_rule_ids?: string[];
+	routing_rule_ids?: string[]; // Routing rule IDs from older links; the API filters by the router each ID maps to
 	model_router_ids?: string[]; // Requests a model router took
 	routing_engine_used?: string[]; // For filtering by routing engine (routing-rule, governance, loadbalancing)
 	status?: string[];
@@ -951,6 +958,7 @@ export interface LogFilters {
 	min_tokens?: number;
 	max_tokens?: number;
 	missing_cost_only?: boolean;
+	safeguard_classifier_only?: boolean; // Only safeguard classifier calls
 	cache_hit_types?: string[]; // For filtering by local-cache hit type ("direct", "semantic")
 	content_search?: string;
 	metadata_filters?: Record<string, string[]>; // metadata key to accepted values: any value per key, every key

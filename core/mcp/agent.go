@@ -3,7 +3,7 @@ package mcp
 import (
 	"errors"
 	"fmt"
-	"strings"
+	"slices"
 	"sync"
 
 	"github.com/bytedance/sonic"
@@ -183,6 +183,12 @@ func (a *AgentModeExecutor) executeAgent(
 		// Separate tools into auto-executable and non-auto-executable groups
 		var autoExecutableTools []schemas.ChatAssistantMessageToolCall
 		var nonAutoExecutableTools []schemas.ChatAssistantMessageToolCall
+		// Calls that point at code mode under a name the request never offered (a server called as a
+		// tool, ListToolFiles for listToolFiles): answered with how to reach it, so the loop goes on.
+		var guidedTools []schemas.ChatAssistantMessageToolCall
+		var guidedResults []*schemas.ChatMessage
+		var codeModeServers []codeModeServer
+		codeModeServersRead := false
 
 		for _, toolCall := range toolCalls {
 			if toolCall.Function.Name == nil {
@@ -206,9 +212,6 @@ func (a *AgentModeExecutor) executeAgent(
 					a.logger.Debug("Tool %s can be auto-executed", toolName)
 					continue
 				} else if toolName == ToolTypeExecuteToolCode {
-					// Build allowed auto-execution tools map for code mode validation
-					allClientNames, allowedAutoExecutionTools := buildAllowedAutoExecutionTools(ctx, clientManager)
-
 					// Parse tool arguments
 					var arguments map[string]interface{}
 					if err := sonic.Unmarshal([]byte(toolCall.Function.Arguments), &arguments); err != nil {
@@ -237,25 +240,25 @@ func (a *AgentModeExecutor) executeAgent(
 					// Step 3: Validate all tool calls against allowedAutoExecutionTools
 					canAutoExecute := true
 					if len(extractedToolCalls) > 0 {
-						// If there are tool calls, we need allowedAutoExecutionTools to validate them
-						if len(allowedAutoExecutionTools) == 0 {
-							a.logger.Debug("%s Validation failed: no allowed auto-execution tools configured", CodeModeLogPrefix)
-							canAutoExecute = false
-						} else {
-							a.logger.Debug("%s Validating %d tool call(s) against %d allowed server(s)", CodeModeLogPrefix, len(extractedToolCalls), len(allowedAutoExecutionTools))
-
-							// Validate each tool call
-							for _, extractedToolCall := range extractedToolCalls {
-								isAllowed := isToolCallAllowedForCodeMode(extractedToolCall.serverName, extractedToolCall.toolName, allClientNames, allowedAutoExecutionTools)
-								if !isAllowed {
-									a.logger.Debug("%s Validation failed: tool call %s.%s not in auto-execute list", CodeModeLogPrefix, extractedToolCall.serverName, extractedToolCall.toolName)
-									canAutoExecute = false
-									break
-								}
+						// Bindings are built only for the servers the script calls.
+						scriptServers := make(map[string]bool, len(extractedToolCalls))
+						for _, extractedToolCall := range extractedToolCalls {
+							scriptServers[extractedToolCall.serverName] = true
+						}
+						allClientNames, allowedAutoExecutionTools := buildAllowedAutoExecutionTools(ctx, clientManager, scriptServers)
+						// No empty-map short-circuit: a script whose only dotted calls are on built-ins
+						// (x.append) builds no bindings, and isToolCallAllowedForCodeMode already rejects
+						// a known server missing from the map.
+						a.logger.Debug("%s Validating %d tool call(s) against %d allowed server(s)", CodeModeLogPrefix, len(extractedToolCalls), len(allowedAutoExecutionTools))
+						for _, extractedToolCall := range extractedToolCalls {
+							if !isToolCallAllowedForCodeMode(extractedToolCall.serverName, extractedToolCall.toolName, allClientNames, allowedAutoExecutionTools) {
+								a.logger.Debug("%s Validation failed: tool call %s.%s not in auto-execute list", CodeModeLogPrefix, extractedToolCall.serverName, extractedToolCall.toolName)
+								canAutoExecute = false
+								break
 							}
-							if canAutoExecute {
-								a.logger.Debug("%s All tool calls validated successfully", CodeModeLogPrefix)
-							}
+						}
+						if canAutoExecute {
+							a.logger.Debug("%s All tool calls validated successfully", CodeModeLogPrefix)
 						}
 					} else {
 						a.logger.Debug("%s No tool calls found in code, skipping validation", CodeModeLogPrefix)
@@ -270,6 +273,22 @@ func (a *AgentModeExecutor) executeAgent(
 						a.logger.Debug("Tool %s cannot be auto-executed (validation failed)", toolName)
 					}
 					continue
+				}
+				// A name the request never offered that points at code mode: the model misread a server
+				// or a code mode tool. Tell it how to reach it rather than ending the turn on a call
+				// nothing can run. A tool the caller offered under that name is still the caller's, and
+				// is handed back without reading which code mode servers the caller reaches.
+				if !requestOffersTool(adapter.getOriginalRequest(), toolName) {
+					if !codeModeServersRead {
+						codeModeServers = codeModeServersFor(ctx, clientManager)
+						codeModeServersRead = true
+					}
+					if hint := codeModeCallHint(toolName, codeModeServers); hint != "" {
+						a.logger.Debug("%s Tool %s points at code mode, answering with how to reach it", CodeModeLogPrefix, toolName)
+						guidedTools = append(guidedTools, toolCall)
+						guidedResults = append(guidedResults, createToolResultMessage(toolCall, "", errors.New(hint)))
+						continue
+					}
 				}
 				// Else, if client not found, treat as non-auto-executable (can be a manually passed tool)
 				a.logger.Debug("Client not found for tool %s, treating as non-auto-executable", toolName)
@@ -292,7 +311,7 @@ func (a *AgentModeExecutor) executeAgent(
 
 		// Execute auto-executable tools first
 		var executedToolResults []*schemas.ChatMessage
-		if len(autoExecutableTools) > 0 {
+		if len(autoExecutableTools) > 0 || len(guidedTools) > 0 {
 			// Add assistant message with auto-executable tool calls to conversation
 			conversationHistory = adapter.addAssistantMessage(conversationHistory, currentResponse)
 
@@ -362,14 +381,16 @@ func (a *AgentModeExecutor) executeAgent(
 			}
 
 			// Collect tool results
-			executedToolResults = make([]*schemas.ChatMessage, 0, len(autoExecutableTools))
+			executedToolResults = make([]*schemas.ChatMessage, 0, len(autoExecutableTools)+len(guidedResults))
 			for toolResult := range channelToolResults {
 				executedToolResults = append(executedToolResults, toolResult)
 			}
+			executedToolResults = append(executedToolResults, guidedResults...)
 
 			// Track executed tool results and calls across all iterations
 			allExecutedToolResults = append(allExecutedToolResults, executedToolResults...)
 			allExecutedToolCalls = append(allExecutedToolCalls, autoExecutableTools...)
+			allExecutedToolCalls = append(allExecutedToolCalls, guidedTools...)
 
 			// Add tool results to conversation history
 			conversationHistory = adapter.addToolResults(conversationHistory, executedToolResults)
@@ -385,7 +406,7 @@ func (a *AgentModeExecutor) executeAgent(
 			// Apply accumulated usage before building the final response
 			adapter.applyUsage(currentResponse, accumulatedUsage)
 			// The synthesized response replaces this turn too, so its text and reasoning are carried.
-			adapter.carryForward(currentResponse, autoExecutableTools)
+			adapter.carryForward(currentResponse, answeredToolCalls(autoExecutableTools, guidedTools))
 			// Create response with all executed tool results from all iterations, and non-auto-executable tool calls
 			finalResponse := adapter.createResponseWithExecutedTools(currentResponse, allExecutedToolResults, allExecutedToolCalls, nonAutoExecutableTools)
 			adapter.applyCarriedContent(finalResponse)
@@ -393,7 +414,7 @@ func (a *AgentModeExecutor) executeAgent(
 		}
 
 		// This turn is about to be superseded by the next one; keep what it said and thought.
-		adapter.carryForward(currentResponse, autoExecutableTools)
+		adapter.carryForward(currentResponse, answeredToolCalls(autoExecutableTools, guidedTools))
 
 		// Create new request with updated conversation history
 		newReq := adapter.createNewRequest(conversationHistory)
@@ -449,6 +470,47 @@ func extractToolCalls(response *schemas.BifrostChatResponse) []schemas.ChatAssis
 	return toolCalls
 }
 
+// answeredToolCalls is every call this turn has a result for: the ones executed and the ones
+// answered with how to reach code mode.
+func answeredToolCalls(executed, guided []schemas.ChatAssistantMessageToolCall) []schemas.ChatAssistantMessageToolCall {
+	if len(guided) == 0 {
+		return executed
+	}
+	return append(slices.Clone(executed), guided...)
+}
+
+// requestOffersTool reports whether the request declared a tool named name (the caller's own tools
+// and the ones Bifrost added), for the chat and Responses requests the agent loop runs.
+func requestOffersTool(request interface{}, name string) bool {
+	switch req := request.(type) {
+	case *schemas.BifrostChatRequest:
+		if req != nil && req.Params != nil {
+			for _, tool := range req.Params.Tools {
+				if tool.Function != nil && tool.Function.Name == name {
+					return true
+				}
+			}
+		}
+	case *schemas.BifrostResponsesRequest:
+		if req != nil && req.Params != nil {
+			for _, tool := range req.Params.Tools {
+				if tool.Name != nil && *tool.Name == name {
+					return true
+				}
+				// A namespace tool's functions are called by their own names.
+				if tool.ResponsesToolNamespace != nil {
+					for _, member := range tool.ResponsesToolNamespace.Tools {
+						if member.Name != nil && *member.Name == name {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 // createToolResultMessage creates a tool result message from tool execution.
 // It formats the result or error into a chat message with the appropriate tool call ID.
 //
@@ -494,19 +556,24 @@ func createToolResultMessage(toolCall schemas.ChatAssistantMessageToolCall, resu
 }
 
 // buildAllowedAutoExecutionTools builds a map of client names to their auto-executable tools.
-// It processes code mode clients and parses their ToolsToAutoExecute configuration to create
-// a map of allowed tools. Tool names are parsed to match their appearance in JavaScript code.
+// It processes the code mode clients in servers (the servers a script calls) and lists, for
+// each tool ToolsToAutoExecute allows, every identifier executeToolCode binds it under (see
+// CodeModeToolNames), computed from the same model-visible tools the sandbox binds, so a
+// suffixed callable name such as get_user_2 is recognized and a name bound to a tool that is
+// not allowed is not. Every client's name is still listed, so a call to a server outside
+// servers is never mistaken for a built-in.
 //
 // Parameters:
 //   - ctx: Context for accessing client tools
 //   - clientManager: Client manager for accessing MCP clients
+//   - servers: The servers the script calls; only their bindings are built
 //
 // Returns:
 //   - []string: List of all client names
 //   - map[string][]string: Map of client names to their auto-executable tool names (as they appear in code)
-func buildAllowedAutoExecutionTools(ctx *schemas.BifrostContext, clientManager ClientManager) ([]string, map[string][]string) {
+func buildAllowedAutoExecutionTools(ctx *schemas.BifrostContext, clientManager ClientManager, servers map[string]bool) ([]string, map[string][]string) {
 	allowedTools := make(map[string][]string)
-	availableToolsPerClient := clientManager.GetToolPerClient(ctx)
+	availableToolsPerClient := clientManager.GetToolPerClient(WithModelToolsOnly(ctx))
 	allClientNames := []string{}
 
 	for clientName := range availableToolsPerClient {
@@ -516,8 +583,8 @@ func buildAllowedAutoExecutionTools(ctx *schemas.BifrostContext, clientManager C
 		}
 		allClientNames = append(allClientNames, clientName)
 
-		// Only include code mode clients
-		if !client.ExecutionConfig.CodeModeFor(ctx) {
+		// Only include code mode clients the script calls
+		if !servers[clientName] || !client.ExecutionConfig.CodeModeFor(ctx) {
 			continue
 		}
 
@@ -528,16 +595,22 @@ func buildAllowedAutoExecutionTools(ctx *schemas.BifrostContext, clientManager C
 			continue
 		}
 
-		// Parse tool names (as they appear in JavaScript code)
+		// Tool names as they appear in code
 		autoExecutableTools := []string{}
 		if toolsToAutoExecute.IsUnrestricted() {
 			autoExecutableTools = append(autoExecutableTools, "*")
 		} else {
-			for _, originalToolName := range toolsToAutoExecute {
-				// Replace - with _ for code mode compatibility, then parse for JS compatibility
-				toolNameForCode := strings.ReplaceAll(originalToolName, "-", "_")
-				parsedToolName := parseToolName(toolNameForCode)
-				autoExecutableTools = append(autoExecutableTools, parsedToolName)
+			rawNames := make([]string, 0, len(availableToolsPerClient[clientName]))
+			for _, tool := range availableToolsPerClient[clientName] {
+				if tool.Function != nil && tool.Function.Name != "" {
+					rawNames = append(rawNames, tool.Function.Name)
+				}
+			}
+			_, bindings := CodeModeToolNames(clientName, rawNames)
+			for identifier, rawName := range bindings {
+				if toolsToAutoExecute.Contains(StripClientPrefix(rawName, clientName)) {
+					autoExecutableTools = append(autoExecutableTools, identifier)
+				}
 			}
 		}
 		// Add to map if there are auto-executable tools

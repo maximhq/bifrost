@@ -44,11 +44,13 @@ const rowNames = (collection) => {
 const scratch = mkdtempSync(join(tmpdir(), "filter-collection-"));
 const partitions = {};
 let machgenRows;
+let coreweaveRows;
 try {
   const augmented = join(scratch, "augmented.json");
   execFileSync("node", [AUGMENT, "--source", SOURCE, "--out", augmented], { stdio: "pipe" });
   machgenRows = rowNames(JSON.parse(readFileSync(augmented, "utf8"))).filter((n) => n.includes("MachGen Provider Coverage"));
-  for (const provider of ["machgen", "minimax", "replicate", "runware", "gemini", "openai"]) {
+  coreweaveRows = rowNames(JSON.parse(readFileSync(augmented, "utf8"))).filter((n) => n.includes("CoreWeave Forge provider"));
+  for (const provider of ["machgen", "minimax", "replicate", "runware", "gemini", "openai", "coreweave_forge"]) {
     const out = join(scratch, `${provider}.json`);
     execFileSync("node", [FILTER, "--source", augmented, "--out", out, "--provider", provider], { stdio: "pipe" });
     partitions[provider] = rowNames(JSON.parse(readFileSync(out, "utf8")));
@@ -77,6 +79,17 @@ test("MachGen rows stay out of the partitions their model ids name", () => {
     const leaked = machgenRows.filter((n) => partitions[provider].includes(n));
     assert.deepEqual(leaked, [], `MachGen rows claimed by the ${provider} partition`);
   }
+});
+
+test("the coreweave_forge partition selects every CoreWeave Forge row", () => {
+  assert.ok(coreweaveRows.length > 0, "no rows found in the CoreWeave Forge provider folder");
+  const missing = coreweaveRows.filter((n) => !partitions.coreweave_forge.includes(n));
+  assert.deepEqual(missing, [], "CoreWeave Forge rows dropped from the coreweave_forge partition");
+});
+
+test("CoreWeave Forge rows stay out of the openai partition their model ids name", () => {
+  const leaked = coreweaveRows.filter((n) => partitions.openai.includes(n));
+  assert.deepEqual(leaked, [], "CoreWeave Forge rows claimed by the openai partition");
 });
 
 // A Files API call on the OpenAI-compatible route names its real provider in a "provider" form
@@ -136,6 +149,45 @@ test("a declared provider puts an upload and its delete only in that provider's 
   assert.deepEqual(declaredPartitions.openai, ["upload a file to the openai route"], "the openai partition must not claim the azure pair");
 });
 
+// A prompt that mentions another provider is not identity: an OpenAI chat row whose body text names
+// coreweave_forge still calls OpenAI, so it stays in the openai partition and out of coreweave_forge's.
+const proseFixture = {
+  info: { name: "prose fixture", schema: "https://schema.getpostman.com/json/collection/v2.1.0/collection.json" },
+  item: [
+    {
+      name: "OpenAI chat",
+      item: [
+        {
+          name: "openai chat whose prompt names another provider",
+          request: {
+            method: "POST",
+            url: { raw: "{{baseUrl}}/v1/chat/completions" },
+            body: { mode: "raw", raw: JSON.stringify({ model: "openai/gpt-4o-mini", messages: [{ role: "user", content: "Compare openai and coreweave_forge" }] }) },
+          },
+        },
+      ],
+    },
+  ],
+};
+const prosePartitions = {};
+const proseScratch = mkdtempSync(join(tmpdir(), "filter-collection-prose-"));
+try {
+  const source = join(proseScratch, "fixture.json");
+  writeFileSync(source, JSON.stringify(proseFixture));
+  for (const provider of ["openai", "coreweave_forge"]) {
+    const out = join(proseScratch, `${provider}.json`);
+    execFileSync("node", [FILTER, "--source", source, "--out", out, "--provider", provider], { stdio: "pipe" });
+    prosePartitions[provider] = rowNames(JSON.parse(readFileSync(out, "utf8")));
+  }
+} finally {
+  rmSync(proseScratch, { recursive: true, force: true });
+}
+
+test("a provider named only in a prompt does not claim the row", () => {
+  assert.equal(prosePartitions.openai.length, 1, "the openai row stays in the openai partition");
+  assert.deepEqual(prosePartitions.coreweave_forge, [], "the coreweave_forge partition must not claim it");
+});
+
 // The Interactions folders mix three kinds of rows: native Gemini creates on /genai, translated creates
 // whose raw model names openai/, and a Gemini turn sent through the OpenAI SDK route. Each must land in
 // the partition of the provider it reaches, and a filtered run must keep the cleanup step that deletes
@@ -185,6 +237,29 @@ test("Gemini-first refusals with an openai fallback stay in the gemini partition
     assert.ok(interactions.gemini.includes(id), `${id} missing from gemini`);
     assert.ok(!interactions.openai.includes(id), `${id} leaked into openai`);
   }
+});
+
+// A filtered run of any folder pulls in the setup and creates its selection reads from, so it must
+// also keep the later "cleanup:" rows whose every producer runs, or the run-scoped keys and stored
+// objects it made are never deleted. Cleanup of a producer that did not run stays out.
+const cleanupScratch = mkdtempSync(join(tmpdir(), "filter-collection-cleanup-"));
+let storedResponseOwner;
+try {
+  const augmented = join(cleanupScratch, "augmented.json");
+  execFileSync("node", [AUGMENT, "--source", SOURCE, "--out", augmented], { stdio: "pipe" });
+  const out = join(cleanupScratch, "stored-response-owner.json");
+  execFileSync("node", [FILTER, "--source", augmented, "--out", out, "--feature", "stored-response-owner,retrieve with key a"], { stdio: "pipe" });
+  storedResponseOwner = rowNames(JSON.parse(readFileSync(out, "utf8"))).map((n) => n.split(" / ")[1]);
+} finally {
+  rmSync(cleanupScratch, { recursive: true, force: true });
+}
+
+test("a filtered run keeps every cleanup whose producers it runs", () => {
+  assert.ok(storedResponseOwner.includes("openai responses retrieve with key A reads its own response - stored-response-owner"), "the selected case is kept");
+  assert.ok(storedResponseOwner.includes("cleanup: openai responses delete with key A - stored-response-owner"), "the cleanup that deletes the created response is kept");
+  assert.ok(storedResponseOwner.includes("cleanup: delete run-scoped openai virtual key A - stored-response-owner"), "the cleanup that deletes key A is kept");
+  assert.ok(!storedResponseOwner.includes("cleanup: delete run-scoped openai virtual key B - stored-response-owner"), "key B was never created, so its cleanup stays out");
+  assert.ok(!storedResponseOwner.includes("cleanup: openai responses delete of the streamed response with key A - stored-response-owner"), "the streamed create did not run, so its cleanup stays out");
 });
 
 console.log(`${passed} passed`);

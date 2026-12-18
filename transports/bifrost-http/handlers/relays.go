@@ -15,22 +15,20 @@ import (
 	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
 
-// RelaysHandler serves the Relays management API, the usage preview and the Relay Logs API. Every
-// write goes through the relay manager, which stores the row first (so the vault and encryption
-// hooks see the credential) and then updates the runtime, the way the Agent Gateway handler
-// delegates registration writes to its manager.
+// RelaysHandler serves the Relays management API, the usage preview and the Relay Logs API. A create
+// or update is checked against the relay runtime (manager.ValidateRelay), then stored in the config
+// store and recorded; the manager brings it into memory and the runtime rebuilds its endpoint from
+// the account. Nothing after the write undoes it: a write whose re-read or rebuild fails stays saved
+// and is answered with SendReloadFailure.
 type RelaysHandler struct {
-	runtime *relay.Manager
 	manager RelayManager
 	config  *lib.Config
-	// governanceManager reloads every virtual key a relay delete took a grant from, as the Agent
-	// Gateway handler does for agent grants.
-	governanceManager GovernanceManager
 	// redactedKeysResolver resolves the virtual keys the filter data names, so a deleted key is
 	// dropped or labelled as the LLM logs filter data does; nil leaves the stored names as they are.
 	redactedKeysResolver RedactedKeysResolver
@@ -44,55 +42,48 @@ func (h *RelaysHandler) SetRedactedKeysResolver(resolver RedactedKeysResolver) {
 	}
 }
 
-// RelayManager owns relay mutations and the local runtime updates they require. Deployments may
-// wrap these with additional coordination (a cluster broadcast) without exposing that concern to
-// the HTTP handler, as AgentManager does for agents.
+// RelayManager makes memory and the relay runtime follow the relay writes the handler committed,
+// and reaches the runtime for the relay handlers, which hold no runtime of their own. Deployments
+// may wrap these with additional coordination (a cluster broadcast) without exposing that concern
+// to the HTTP handler, as AgentManager does for agents.
 type RelayManager interface {
-	CreateRelay(ctx context.Context, cfg *schemas.RelayConfig) (*schemas.RelayConfig, error)
-	UpdateRelay(ctx context.Context, name string, cfg *schemas.RelayConfig) (*schemas.RelayConfig, error)
-	// DeleteRelay returns the ids of the virtual keys whose grants the delete took away. When the
-	// delete is saved but an in-memory follow-up fails, it returns those ids with an error wrapping
-	// a *lib.SavedNotAppliedError, which the handler answers as a saved delete whose memory is stale.
-	DeleteRelay(ctx context.Context, name string) ([]string, error)
+	// ValidateRelay compiles cfg as a reload would build it, with the proxy it would dial through,
+	// without serving it, so the handler can refuse a relay that would not serve before storing it.
+	// A failure wraps relay.ErrInvalidConfig.
+	ValidateRelay(cfg *schemas.RelayConfig) error
+	// ReloadRelay brings a written relay into memory: it re-reads the relay into the live store,
+	// then the runtime rebuilds its endpoint from the account. A failed re-read returns an error
+	// wrapping a *lib.SavedNotAppliedError, and an endpoint that does not compile a
+	// *lib.NotAppliedError wrapping relay.ErrInvalidConfig, with the endpoint built before still
+	// live; both are saved but not applied (lib.IsSavedNotApplied).
+	ReloadRelay(ctx context.Context, name string, opts ...livestore.RefreshOption) error
+	// RemoveRelay makes memory and the runtime follow a relay delete the handler committed: the
+	// runtime stops serving the relay, its record is dropped without reading the database, and the
+	// virtual keys that held a grant of it are re-read. A failure means memory did not follow the
+	// saved delete.
+	RemoveRelay(ctx context.Context, name string) error
+	// ServeRelay relays one caller request to the relay in.Endpoint names, running the Relays hooks
+	// around it; a refusal before the hooks (unknown relay, no route, unmeasurable body) comes back
+	// with its status.
+	ServeRelay(ctx *schemas.BifrostContext, in relay.Request) (*relay.Result, *schemas.BifrostError)
 }
 
-// NewRelaysHandler builds the handler. runtime, manager, config (with its client config) and
-// governanceManager are required.
-func NewRelaysHandler(runtime *relay.Manager, manager RelayManager, config *lib.Config, governanceManager GovernanceManager) (*RelaysHandler, error) {
-	if runtime == nil {
-		return nil, MissingDependency("relays", "runtime")
+// NewRelaysHandler builds the handler. manager and config (with its config store and live store) are
+// required.
+func NewRelaysHandler(manager RelayManager, config *lib.Config) (*RelaysHandler, error) {
+	if manager == nil {
+		return nil, MissingDependency("relays", "manager")
 	}
 	if config == nil {
 		return nil, MissingDependency("relays", "config")
 	}
-	if config.ClientConfig == nil {
-		return nil, MissingDependency("relays", "config.ClientConfig")
+	if config.ConfigStore == nil {
+		return nil, MissingDependency("relays", "config.ConfigStore")
 	}
-	if governanceManager == nil {
-		return nil, MissingDependency("relays", "governanceManager")
+	if config.LiveStore == nil {
+		return nil, MissingDependency("relays", "live store")
 	}
-	if manager == nil {
-		return nil, MissingDependency("relays", "manager")
-	}
-	return &RelaysHandler{runtime: runtime, manager: manager, config: config, governanceManager: governanceManager}, nil
-}
-
-// ReloadRelay brings the live relay named in line with its stored row. It is what another node
-// calls when told the relay was created or updated here.
-func (h *RelaysHandler) ReloadRelay(ctx context.Context, name string) error {
-	_, err := h.runtime.ReloadRelay(ctx, name)
-	return err
-}
-
-// RemoveRelay takes the relay named out of service after its row was deleted on another node.
-func (h *RelaysHandler) RemoveRelay(name string) {
-	h.runtime.RemoveRuntime(name)
-}
-
-// ReloadFromStore recompiles every relay from the store. It runs after the global proxy changes,
-// since a relay without its own proxy resolved the inherited one when built.
-func (h *RelaysHandler) ReloadFromStore(ctx context.Context) error {
-	return h.runtime.Reload(ctx)
+	return &RelaysHandler{manager: manager, config: config}, nil
 }
 
 // RegisterRoutes mounts the management routes behind the dashboard middleware. The Relay Logs
@@ -169,7 +160,7 @@ func (h *RelaysHandler) list(ctx *fasthttp.RequestCtx) {
 		}
 		offset = n
 	}
-	cfgs, err := h.runtime.List(workCtx)
+	cfgs, err := h.config.ConfigStore.ListRelays(workCtx)
 	if err != nil {
 		h.storeError(ctx, err)
 		return
@@ -200,7 +191,7 @@ const relaysMaxPageSize = 1000
 func (h *RelaysHandler) get(ctx *fasthttp.RequestCtx) {
 	workCtx, cancel := RequestWorkContext(ctx, RequestWorkTimeout)
 	defer cancel()
-	cfg, err := h.runtime.Get(workCtx, pathName(ctx))
+	cfg, err := h.config.ConfigStore.GetRelay(workCtx, pathName(ctx))
 	if err != nil {
 		h.storeError(ctx, err)
 		return
@@ -208,6 +199,11 @@ func (h *RelaysHandler) get(ctx *fasthttp.RequestCtx) {
 	SendJSON(ctx, h.view(cfg))
 }
 
+// create handles POST /api/relays: a taken name answers 409, then the relay is checked against the
+// runtime, which compiles its endpoint as a build would, so one that would not serve answers 400 and
+// stores nothing; then it is stored and recorded, and the manager brings it into memory and the
+// runtime builds its endpoint. One saved whose re-read into memory, or whose endpoint once stored
+// (the global proxy changed meanwhile), fails is answered with SendReloadFailure and stays saved.
 func (h *RelaysHandler) create(ctx *fasthttp.RequestCtx) {
 	workCtx, cancel := RequestWorkContext(ctx, RequestWorkTimeout)
 	defer cancel()
@@ -220,20 +216,55 @@ func (h *RelaysHandler) create(ctx *fasthttp.RequestCtx) {
 	if requireGenuineAuthForRelayChange(ctx, nil, &cfg) {
 		return
 	}
-	stored, err := h.manager.CreateRelay(workCtx, &cfg)
-	if err != nil {
+	// The endpoint settings and the routes are checked first, then the name, then the endpoint is
+	// built, all before the write; nothing after the write undoes it. A name another relay holds is
+	// refused before the build, so the conflict is reported whether or not the endpoint builds, and
+	// the write still refuses a name another create takes meanwhile.
+	if err := cfg.ValidateEndpoint(); err != nil {
+		h.storeError(ctx, fmt.Errorf("%w: %w", relay.ErrInvalidConfig, err))
+		return
+	}
+	if _, err := h.config.ConfigStore.GetRelay(workCtx, cfg.Name); err == nil {
+		h.storeError(ctx, fmt.Errorf("%w: %s", configstore.ErrRelayExists, cfg.Name))
+		return
+	} else if !errors.Is(err, configstore.ErrNotFound) {
 		h.storeError(ctx, err)
 		return
 	}
-	lib.RecordAuditChange(ctx, "relay.created", "relay", cfg.Name, cfg.Name, nil, endpointView(stored))
-	SendJSONWithStatus(ctx, h.view(stored), fasthttp.StatusCreated)
+	if err := h.manager.ValidateRelay(&cfg); err != nil {
+		h.storeError(ctx, err)
+		return
+	}
+	if err := h.config.ConfigStore.CreateRelay(workCtx, &cfg, ""); err != nil {
+		h.storeError(ctx, err)
+		return
+	}
+	rec := lib.RecordAuditChange(ctx, "relay.created", "relay", cfg.Name, cfg.Name, nil, endpointView(&cfg))
+	if err := h.manager.ReloadRelay(workCtx, cfg.Name); err != nil {
+		logger.Error("failed to reload in-memory state after creating relay %s: %v", cfg.Name, err)
+		SendReloadFailure(ctx, "Relay created")
+		return
+	}
+	view, ok := h.liveView(cfg.Name)
+	if !ok {
+		logger.Error("relay %s is missing from memory after its reload", cfg.Name)
+		SendReloadFailure(ctx, "Relay created")
+		return
+	}
+	rec.SetAfter(auditView(view))
+	SendJSONWithStatus(ctx, view, fasthttp.StatusCreated)
 }
 
+// update handles PUT /api/relays/{name}: a redacted secret sent back keeps the stored value, the
+// relay is checked against the runtime, stored and recorded, then the manager brings it into memory
+// and the runtime rebuilds its endpoint. The endpoint serves the previous configuration until then,
+// and keeps it when the update is saved but its re-read or rebuild fails, which is answered with
+// SendReloadFailure.
 func (h *RelaysHandler) update(ctx *fasthttp.RequestCtx) {
 	workCtx, cancel := RequestWorkContext(ctx, RequestWorkTimeout)
 	defer cancel()
 	name := pathName(ctx)
-	previous, err := h.runtime.Get(workCtx, name)
+	previous, err := h.config.ConfigStore.GetRelay(workCtx, name)
 	if err != nil {
 		h.storeError(ctx, err)
 		return
@@ -243,43 +274,93 @@ func (h *RelaysHandler) update(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "invalid relay: "+err.Error())
 		return
 	}
-	// Compared after the merge the manager applies, so a redacted secret sent back unchanged
-	// stands for the stored value it keeps and is not mistaken for a new one.
+	// Merged before the comparison, so a redacted secret sent back unchanged stands for the stored
+	// value it keeps and is not mistaken for a new one.
 	cfg.MergeRedacted(previous)
 	if requireGenuineAuthForRelayChange(ctx, previous, &cfg) {
 		return
 	}
-	updated, err := h.manager.UpdateRelay(workCtx, name, &cfg)
-	if err != nil {
+	if cfg.Name != "" && cfg.Name != name {
+		SendError(ctx, fasthttp.StatusBadRequest, "invalid relay: a relay's name cannot be changed")
+		return
+	}
+	cfg.Name = name
+	// A route sent back keeps its ID, and one sent without an ID takes the stored route's with the
+	// same method, path and headers when the row is written, so a client that predates route IDs
+	// keeps every grant. An ID that is not a lowercase UUID is refused as such, and one the relay
+	// does not have names no route and is refused.
+	if err := schemas.ValidateRelayRouteIDs(cfg.Routes); err != nil {
+		h.storeError(ctx, fmt.Errorf("%w: %w", relay.ErrInvalidConfig, err))
+		return
+	}
+	if err := schemas.CheckRelayRouteIDsExist(previous.Routes, cfg.Routes); err != nil {
+		h.storeError(ctx, fmt.Errorf("%w: %w", relay.ErrInvalidConfig, err))
+		return
+	}
+	if err := cfg.ValidateEndpoint(); err != nil {
+		h.storeError(ctx, fmt.Errorf("%w: %w", relay.ErrInvalidConfig, err))
+		return
+	}
+	if err := h.manager.ValidateRelay(&cfg); err != nil {
 		h.storeError(ctx, err)
 		return
 	}
-	lib.RecordAuditChange(ctx, "relay.updated", "relay", name, name, endpointView(previous), endpointView(updated))
-	SendJSON(ctx, h.view(updated))
+	if err := h.config.ConfigStore.UpdateRelay(workCtx, &cfg, ""); err != nil {
+		h.storeError(ctx, err)
+		return
+	}
+	rec := lib.RecordAuditChange(ctx, "relay.updated", "relay", name, name, endpointView(previous), endpointView(&cfg))
+	if err := h.manager.ReloadRelay(workCtx, name); err != nil {
+		logger.Error("failed to reload in-memory state after updating relay %s: %v", name, err)
+		SendReloadFailure(ctx, "Relay updated")
+		return
+	}
+	view, ok := h.liveView(name)
+	if !ok {
+		logger.Error("relay %s is missing from memory after its reload", name)
+		SendReloadFailure(ctx, "Relay updated")
+		return
+	}
+	rec.SetAfter(auditView(view))
+	SendJSON(ctx, view)
 }
 
+// liveView is the API view of the relay named as the live store holds it, with the order the gateway
+// tries its routes in, false when it holds none.
+func (h *RelaysHandler) liveView(name string) (relayView, bool) {
+	r, ok := h.config.LiveStore.Collections.Relays.Get(name)
+	if !ok {
+		return relayView{}, false
+	}
+	return h.view(&r.Config), true
+}
+
+// auditView is view as an audit snapshot records the relay: as saved, without the order the gateway
+// tries its routes in, which a response adds but the relay does not store.
+func auditView(view relayView) relayView {
+	view.MatchOrder = nil
+	return view
+}
+
+// delete handles DELETE /api/relays/{name}: the relay and its grants are deleted and recorded; then
+// the manager stops serving it and drops its record, and the keys that held a grant of it are
+// re-read. A delete saved whose re-read failed is answered with SendReloadFailure.
 func (h *RelaysHandler) delete(ctx *fasthttp.RequestCtx) {
 	workCtx, cancel := RequestWorkContext(ctx, RequestWorkTimeout)
 	defer cancel()
 	name := pathName(ctx)
-	previous, err := h.runtime.Get(workCtx, name)
+	previous, err := h.config.ConfigStore.GetRelay(workCtx, name)
 	if err != nil {
 		h.storeError(ctx, err)
 		return
 	}
-	// The keys whose cascade-deleted grants just disappeared stop carrying them in memory.
-	granted, err := h.manager.DeleteRelay(workCtx, name)
-	followUpErr := err
-	if err != nil && !lib.IsSavedNotApplied(err) {
+	if err := h.config.ConfigStore.DeleteRelay(workCtx, name); err != nil {
 		h.storeError(ctx, err)
 		return
 	}
 	lib.RecordAuditChange(ctx, "relay.deleted", "relay", name, name, endpointView(previous), nil)
-	if err := reloadGrantingVirtualKeys(workCtx, h.governanceManager, granted); err != nil {
-		followUpErr = errors.Join(followUpErr, err)
-	}
-	if followUpErr != nil {
-		logger.Error("failed to reload in-memory state after deleting relay %s: %v", name, followUpErr)
+	if err := h.manager.RemoveRelay(workCtx, name); err != nil {
+		logger.Error("failed to reload in-memory state after deleting relay %s: %v", name, err)
 		SendReloadFailure(ctx, "Relay deleted")
 		return
 	}
@@ -294,8 +375,6 @@ func (h *RelaysHandler) storeError(ctx *fasthttp.RequestCtx, err error) {
 		SendError(ctx, fasthttp.StatusConflict, err.Error())
 	case errors.Is(err, relay.ErrInvalidConfig):
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
-	case errors.Is(err, relay.ErrStoreDisabled):
-		SendError(ctx, fasthttp.StatusServiceUnavailable, err.Error())
 	default:
 		logger.Error("relay store error: %v", err)
 		SendError(ctx, fasthttp.StatusInternalServerError, "failed to save relay")
@@ -428,7 +507,7 @@ func (h *RelaysHandler) preview(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusBadRequest, "config or the name of a saved endpoint is required")
 			return
 		}
-		stored, err := h.runtime.Get(workCtx, req.Name)
+		stored, err := h.config.ConfigStore.GetRelay(workCtx, req.Name)
 		if err != nil {
 			h.storeError(ctx, err)
 			return
@@ -817,7 +896,7 @@ func (h *RelaysHandler) resolveRelayVirtualKeyOptions(ctx *fasthttp.RequestCtx, 
 	for _, key := range h.redactedKeysResolver.GetAllRedactedVirtualKeys(ctx, ids) {
 		existing[key.ID] = struct{}{}
 	}
-	hideDeleted := h.config.ClientConfig.HideDeletedVirtualKeysInFilters
+	hideDeleted := h.config.ClientSettings().HideDeletedVirtualKeysInFilters
 	resolved := make([]logstore.RelayFilterOption, 0, len(options))
 	for _, option := range options {
 		if _, ok := existing[option.ID]; ok {
