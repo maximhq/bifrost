@@ -2223,8 +2223,9 @@ func TestCommentaryHoldPoolReuse(t *testing.T) {
 	})
 
 	// A stream that ends without settling the hold (an error, a cancel, a
-	// timeout, or a last chunk that is not response.completed) releases it, so
-	// a later delta of the same item is not held anymore.
+	// timeout, or a clean last chunk that is not response.completed) releases it,
+	// so a later delta of the same item is not held anymore. The error drops the
+	// held text; the clean last chunk carries it.
 	t.Run("a stream end that does not settle the hold releases it", func(t *testing.T) {
 		events := pooledHoldStream(5, item{"commentary", "Hello"})
 		added, delta := events[0], events[1]
@@ -2250,7 +2251,12 @@ func TestCommentaryHoldPoolReuse(t *testing.T) {
 				}
 				runner(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: delta}, nil)
 				assert.Equal(t, "Hello", pieces[len(pieces)-1], "the delta after the release streams live")
-				assert.NotContains(t, pieces[:len(pieces)-1], "Hello", "the held text was not written before the end")
+				if end == "error" {
+					assert.NotContains(t, pieces[:len(pieces)-1], "Hello", "an error drops the held text")
+				} else {
+					assert.Equal(t, "Hello", pieces[len(pieces)-2], "a clean last chunk carries the held text")
+					assert.NotContains(t, pieces[:len(pieces)-2], "Hello", "the held text was not written before the end")
+				}
 			})
 		}
 	})
@@ -2489,11 +2495,15 @@ func TestHeldCommentaryCountsAsFirstTokenOutput(t *testing.T) {
 	})
 
 	t.Run("startup events alone still miss the deadline", func(t *testing.T) {
-		chunks := convert(t, startup)
-		err := checkConvertedChunks(t, chunks, 200*time.Millisecond)
-		if err == nil || err.Error == nil || err.Error.Code == nil || *err.Error.Code != schemas.FirstTokenTimeoutErrorCode {
-			t.Fatalf("startup metadata must leave the deadline armed, got %v", err)
-		}
+		// Same bubble as the success subtest: the check blocks on the source
+		// channel, so the fake clock reaches the cutoff and the deadline fires.
+		synctest.Test(t, func(t *testing.T) {
+			chunks := convert(t, startup)
+			err := checkConvertedChunks(t, chunks, 200*time.Millisecond)
+			if err == nil || err.Error == nil || err.Error.Code == nil || *err.Error.Code != schemas.FirstTokenTimeoutErrorCode {
+				t.Fatalf("startup metadata must leave the deadline armed, got %v", err)
+			}
+		})
 	})
 
 	t.Run("stream end still flushes the held commentary", func(t *testing.T) {
@@ -2513,25 +2523,126 @@ func TestHeldCommentaryCountsAsFirstTokenOutput(t *testing.T) {
 		assert.Equal(t, "Hello", text)
 	})
 
-	t.Run("error does not flush held commentary", func(t *testing.T) {
-		var released string
+	// A failed turn drops held commentary: the client gets the error, and text
+	// that was waiting on the next item is not sent ahead of it. Responses
+	// failures arrive as errors named after their event ("response.failed",
+	// "error"), and a truncated body as an error without one.
+	for _, eventType := range []string{"response.failed", "error", ""} {
+		t.Run("error does not flush held commentary "+eventType, func(t *testing.T) {
+			var released string
+			runner := wrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+				if result != nil && result.ChatResponse != nil {
+					for _, choice := range result.ChatResponse.Choices {
+						if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && choice.Delta.Content != nil {
+							released += *choice.Delta.Content
+						}
+					}
+				}
+				return result, bifrostErr
+			}, schemas.ResponsesRequest)
+			ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+			for _, event := range append(append([]*schemas.BifrostResponsesStreamResponse{}, startup...), commentaryDelta) {
+				runner(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: event}, nil)
+			}
+			streamErr := &schemas.BifrostError{Error: &schemas.ErrorField{Message: "truncated"}}
+			if eventType != "" {
+				streamErr.Type = schemas.Ptr(eventType)
+			}
+			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+			runner(ctx, nil, streamErr)
+			assert.Empty(t, released, "an error must drop held commentary")
+			// Nothing is held anymore, so a clean close that follows sends nothing.
+			sent := make(chan *schemas.BifrostStreamChunk, 1)
+			providerUtils.SendHeldStreamOutput(ctx, runner, sent, nil)
+			assert.Empty(t, sent, "no held text is left to send after an error")
+		})
+	}
+}
+
+// A Responses body that ends on [DONE] without a terminal event calls no
+// post-hook, so the converter would never write text it is holding. The
+// provider sends one last chunk through the post-hooks instead (see
+// providerUtils.SendHeldStreamOutput), and the converter writes the held text
+// on it. A stream that holds nothing gets no extra chunk.
+func TestConvertedStreamCleanDoneWritesHeldCommentary(t *testing.T) {
+	commentaryItem := &schemas.ResponsesMessage{
+		ID:    schemas.Ptr("msg_1"),
+		Type:  schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+		Role:  schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+		Phase: schemas.Ptr("commentary"),
+	}
+	finalItem := &schemas.ResponsesMessage{
+		ID:    schemas.Ptr("msg_2"),
+		Type:  schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+		Role:  schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+		Phase: schemas.Ptr("final_answer"),
+	}
+	commentary := []*schemas.BifrostResponsesStreamResponse{
+		{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: schemas.Ptr(0), Item: commentaryItem},
+		{
+			Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, OutputIndex: schemas.Ptr(0), ItemID: schemas.Ptr("msg_1"), Delta: schemas.Ptr("Hello"),
+			LogProbs: []schemas.ResponsesOutputMessageContentTextLogProb{{Token: "Hello", LogProb: -0.2, Bytes: []int{'H'}}},
+		},
+		{Type: schemas.ResponsesStreamResponseTypeOutputItemDone, OutputIndex: schemas.Ptr(0), Item: commentaryItem},
+	}
+	finalPrefix := []*schemas.BifrostResponsesStreamResponse{
+		{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: schemas.Ptr(1), Item: finalItem},
+		{Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, OutputIndex: schemas.Ptr(1), ItemID: schemas.Ptr("msg_2"), Delta: schemas.Ptr("Hel")},
+	}
+
+	run := func(t *testing.T, events []*schemas.BifrostResponsesStreamResponse) (text string, tokens []string, last *schemas.BifrostStreamChunk) {
+		t.Helper()
 		runner := wrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 			if result != nil && result.ChatResponse != nil {
 				for _, choice := range result.ChatResponse.Choices {
 					if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && choice.Delta.Content != nil {
-						released += *choice.Delta.Content
+						text += *choice.Delta.Content
+					}
+					if choice.LogProbs != nil {
+						for _, lp := range choice.LogProbs.Content {
+							tokens = append(tokens, lp.Token)
+						}
 					}
 				}
 			}
 			return result, bifrostErr
 		}, schemas.ResponsesRequest)
 		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
-		for _, event := range append(append([]*schemas.BifrostResponsesStreamResponse{}, startup...), commentaryDelta) {
+		for _, event := range events {
 			runner(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: event}, nil)
 		}
-		streamErr := &schemas.BifrostError{Error: &schemas.ErrorField{Message: "truncated"}}
-		runner(ctx, nil, streamErr)
-		assert.Empty(t, released, "an error must drop held commentary")
+		sent := make(chan *schemas.BifrostStreamChunk, 1)
+		providerUtils.SendHeldStreamOutput(ctx, runner, sent, nil)
+		close(sent)
+		last = <-sent
+		if last != nil {
+			assert.True(t, IsFinalChunk(ctx), "the chunk sent on a clean close is the stream's final chunk")
+		}
+		return text, tokens, last
+	}
+
+	t.Run("held commentary is written on the closing chunk", func(t *testing.T) {
+		text, tokens, last := run(t, commentary)
+		require.NotNil(t, last, "a stream holding text gets one closing chunk")
+		require.NotNil(t, last.BifrostChatResponse)
+		assert.Equal(t, "Hello", text)
+		assert.Equal(t, []string{"Hello"}, tokens, "the held logprobs go out with the text")
+	})
+
+	t.Run("a final_answer still matching the commentary releases the commentary", func(t *testing.T) {
+		text, _, last := run(t, append(append([]*schemas.BifrostResponsesStreamResponse{}, commentary...), finalPrefix...))
+		require.NotNil(t, last)
+		assert.Equal(t, "Hello", text, "a final_answer that ends as a proper prefix is not a repeat")
+	})
+
+	t.Run("a stream holding nothing gets no extra chunk", func(t *testing.T) {
+		completed := append(append([]*schemas.BifrostResponsesStreamResponse{}, commentary...),
+			&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: schemas.Ptr(1), Item: &schemas.ResponsesMessage{
+				ID: schemas.Ptr("fc_1"), Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+			}})
+		text, _, last := run(t, completed)
+		assert.Nil(t, last, "the hold settled on the function call, so the close adds nothing")
+		assert.Equal(t, "Hello", text)
 	})
 }
 

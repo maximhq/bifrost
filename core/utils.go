@@ -989,6 +989,7 @@ func wrapConvertedStreamPostHookRunner(postHookRunner schemas.PostHookRunner, ta
 	var toolIndexes map[int]uint16            // chat tool call index by Responses output index
 	var commentary *commentaryHold            // phase "commentary" text awaiting the next item
 	var heldOutputMark map[string]interface{} // created once, lazily, and shared by every held delta of this stream
+	holdsOutput := false                      // mirrors commentary != nil on the stream's context
 	return func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 		if result != nil {
 			switch targetType {
@@ -1016,14 +1017,36 @@ func wrapConvertedStreamPostHookRunner(postHookRunner schemas.PostHookRunner, ta
 			}
 		}
 		if commentary != nil && (bifrostErr != nil || IsFinalChunk(ctx)) {
-			// The stream ends here without settling the hold (an error, a cancel,
-			// a timeout, or a last chunk that is not response.completed), so give
-			// it back to the pool. Its text was never written, as before.
-			releaseCommentaryHold(commentary)
+			settleCommentaryAtStreamEnd(result, bifrostErr, commentary)
 			commentary = nil
+		}
+		if held := commentary != nil; held != holdsOutput {
+			// Lets the provider write held text when the body closes cleanly
+			// without a terminal event (see providerUtils.SendHeldStreamOutput).
+			providerUtils.SetStreamHoldsOutput(ctx, held)
+			holdsOutput = held
 		}
 		return postHookRunner(ctx, result, bifrostErr)
 	}
+}
+
+// settleCommentaryAtStreamEnd settles a hold the stream ends on without having
+// settled it. On an error (a failed response, a cancel, a timeout) the held text
+// is dropped: the turn failed and the client gets the error. On a clean last
+// chunk that is not response.completed, such as the one a provider sends when
+// the body ends on [DONE] without a terminal event, the held text is written on
+// that chunk. Either way the hold goes back to the pool.
+func settleCommentaryAtStreamEnd(result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError, hold *commentaryHold) {
+	if bifrostErr != nil || result == nil || result.ChatResponse == nil {
+		releaseCommentaryHold(hold)
+		return
+	}
+	if hold.comparing {
+		finishCommentaryComparison(result.ChatResponse, hold)
+		return
+	}
+	flushCommentaryText(result.ChatResponse, hold)
+	releaseCommentaryHold(hold)
 }
 
 // setChatToolCallIndex numbers a converted stream's tool calls in the order their items were added.

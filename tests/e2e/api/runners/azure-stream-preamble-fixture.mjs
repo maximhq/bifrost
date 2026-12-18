@@ -56,7 +56,10 @@ const openaiResponsesFailure = [
 // the function call. With fixture-scenario: empty-final-logprobs the commentary
 // carries its normal text and the final_answer's only delta carries no text but
 // one logprob, which must survive the conversion while the commentary text is
-// sent once. Bifrost forwards x-bf-eh-fixture-scenario as fixture-scenario.
+// sent once. With fixture-scenario: done-without-terminal the commentary is
+// the last item and the body ends on [DONE] with no response.completed, and the
+// held commentary must still reach the client. Bifrost forwards
+// x-bf-eh-fixture-scenario as fixture-scenario.
 const codexText = "The capital of France is Paris.";
 const codexDeltas = ["The capital ", "of France is Paris."];
 const codexPreamble = "Let me check the weather.";
@@ -95,11 +98,13 @@ const codexStream = (scenario) => {
 	];
 	let seq = 2;
 	const emptyLogprobs = scenario === "empty-logprobs";
-	const commentary = emptyLogprobs ? codexEmptyLogprobMessageEvents(seq, 0, "msg_commentary", "commentary", "empty-c", -0.1) : codexMessageEvents(seq, 0, "msg_commentary", "commentary", scenario === "tool-call" || scenario === "diverge" ? [codexPreamble] : codexDeltas);
+	const preambleOnly = scenario === "tool-call" || scenario === "diverge" || scenario === "done-without-terminal";
+	const commentary = emptyLogprobs ? codexEmptyLogprobMessageEvents(seq, 0, "msg_commentary", "commentary", "empty-c", -0.1) : codexMessageEvents(seq, 0, "msg_commentary", "commentary", preambleOnly ? [codexPreamble] : codexDeltas);
 	seq += commentary.length;
 	events.push(...commentary);
+	if (scenario === "done-without-terminal") return events;
 	const output = [
-		{ id: "msg_commentary", type: "message", role: "assistant", status: "completed", phase: "commentary", content: [{ type: "output_text", text: emptyLogprobs ? "" : scenario === "tool-call" || scenario === "diverge" ? codexPreamble : codexText, annotations: [] }] },
+		{ id: "msg_commentary", type: "message", role: "assistant", status: "completed", phase: "commentary", content: [{ type: "output_text", text: emptyLogprobs ? "" : preambleOnly ? codexPreamble : codexText, annotations: [] }] },
 	];
 	if (scenario === "tool-call" || emptyLogprobs) {
 		const callEvents = [

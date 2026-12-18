@@ -103,10 +103,13 @@ responses route with a phase `commentary` message followed by a phase
 `final_answer` message carrying the same text (or, with the
 `x-bf-eh-fixture-scenario: tool-call` header, a commentary message followed by a
 function call; or, with `x-bf-eh-fixture-scenario: diverge`, a commentary preamble
-followed by a different final_answer text). The cases send a streaming chat completion with
+followed by a different final_answer text; or, with
+`x-bf-eh-fixture-scenario: done-without-terminal`, a commentary preamble after
+which the body ends on `[DONE]` with no `response.completed`). The cases send a streaming chat completion with
 `x-bf-compat: ["convert_chat_to_responses"]` and pin that the converted chat
 stream contains the duplicated text once, keeps pre-tool-call commentary as
-reply content, and sends a divergent preamble before its final text. Run them
+reply content, sends a divergent preamble before its final text, and still
+sends a held preamble when the body ends on `[DONE]` alone. Run them
 against the same fixture and gateway:
 
 ```bash
