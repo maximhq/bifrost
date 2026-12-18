@@ -4,12 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
+	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
+	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -31,7 +38,7 @@ func TestCodeMode_NoToolsAvailable(t *testing.T) {
 	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
 	manager := setupMCPManager(t, codeModeClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -82,7 +89,7 @@ func TestCodeMode_SomeToolsAvailable(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -147,7 +154,7 @@ func TestCodeMode_CallingMCPTool(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{"*"}))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -205,7 +212,7 @@ func TestCodeMode_CallingMultipleServers(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{"*"}))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -261,7 +268,7 @@ func TestCodeMode_CallingCodeModeClient(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient1, codeModeClient2)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -318,7 +325,7 @@ func TestCodeMode_NestedToolCalls(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{"*"}))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -392,7 +399,7 @@ func TestCodeMode_ToolNotInExecuteList(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{"calculator"}))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -451,7 +458,7 @@ func TestCodeMode_NonAllowedToolExecution(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{}))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -504,7 +511,7 @@ func TestCodeMode_ToolExecutionTimeout(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{"*"}))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -567,7 +574,7 @@ func TestCodeMode_ToolCallWithAwait(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{"*"}))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -616,7 +623,7 @@ func TestCodeMode_ToolCallWithoutAwait(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{"*"}))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -664,7 +671,7 @@ func TestCodeMode_MultipleSequentialToolCalls(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{"*"}))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -724,7 +731,7 @@ func TestCodeMode_MultipleParallelToolCalls(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{"*"}))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -788,7 +795,7 @@ func TestCodeMode_ToolReturnsError(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{"*"}))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	run := func(t *testing.T, code string) *schemas.ChatMessage {
 		t.Helper()
@@ -852,7 +859,7 @@ func TestCodeMode_ToolNotFound(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{})) // Empty list, no tools accessible
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -909,7 +916,7 @@ func TestCodeMode_ChatFormat(t *testing.T) {
 	require.NoError(t, SetInternalClientAsCodeMode(manager, []string{"*"}))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -958,7 +965,7 @@ func TestCodeMode_ResponsesFormat(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, httpClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -1039,7 +1046,7 @@ func runResultShapesCode(t *testing.T, code string) string {
 func runResultShapesCall(t *testing.T, code string) *schemas.ChatMessage {
 	t.Helper()
 	manager := setupMCPManager(t)
-	require.NoError(t, manager.AddClient(context.Background(), &schemas.MCPClientConfig{
+	require.NoError(t, addClient(context.Background(), manager, &schemas.MCPClientConfig{
 		ID:               "result-shapes-id",
 		Name:             "shapes",
 		ConnectionType:   schemas.MCPConnectionTypeInProcess,
@@ -1048,7 +1055,7 @@ func runResultShapesCall(t *testing.T, code string) *schemas.ChatMessage {
 		ToolsToExecute:   []string{"*"},
 	}))
 	bf := setupBifrost(t)
-	bf.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bf, manager))
 
 	argsJSON, err := json.Marshal(map[string]interface{}{"code": code})
 	require.NoError(t, err)
@@ -1218,4 +1225,175 @@ func TestCodeMode_QuotedScalarResultStaysString(t *testing.T) {
 	value, hasError, errorMsg := ParseCodeModeResponse(t, text)
 	require.False(t, hasError, errorMsg)
 	assert.Equal(t, []interface{}{"string", "123"}, value)
+}
+
+// A code-mode tool call whose upstream needs input only a user-facing client can provide reaches
+// the script with an explanation, not mcp-go's internal wording.
+func TestCodeMode_UpstreamNeedsUserInput_ExplainsWhy(t *testing.T) {
+	t.Parallel()
+
+	s := server.NewMCPServer("needs-input-upstream", "1.0.0", server.WithToolCapabilities(true))
+	s.AddTool(mcpgo.NewTool("elicit"), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		return server.NewInputRequestBuilder("").Elicit("github_login", mcpgo.ElicitationParams{Message: "Please provide your GitHub username"}).ToolResult(), nil
+	})
+	ts := httptest.NewServer(server.NewStreamableHTTPServer(s))
+	t.Cleanup(func() {
+		ts.CloseClientConnections()
+		ts.Close()
+	})
+
+	manager := setupMCPManager(t, schemas.MCPClientConfig{
+		ID:                     "needs-input-codemode",
+		Name:                   "needsInput",
+		ConnectionType:         schemas.MCPConnectionTypeHTTP,
+		ConnectionString:       schemas.NewSecretVar(ts.URL),
+		NeedsSessionStickiness: schemas.Ptr(true),
+		IsCodeModeClient:       true,
+		ToolsToExecute:         []string{"*"},
+	})
+	bifrost := setupBifrost(t)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
+
+	argsJSON, _ := json.Marshal(map[string]interface{}{"code": "result = needsInput.elicit()"})
+	result, bifrostErr := bifrost.ExecuteChatMCPTool(createTestContext(), &schemas.ChatAssistantMessageToolCall{
+		ID:       schemas.Ptr("call-needs-input"),
+		Type:     schemas.Ptr("function"),
+		Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("executeToolCode"), Arguments: string(argsJSON)},
+	})
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, result)
+	reply := *result.Content.ContentStr
+	assert.Contains(t, reply, `MCP server "needsInput" asked for input from the user (elicitation), which Bifrost cannot provide`)
+	assert.NotContains(t, reply, "handler configured", "mcp-go's internal wording must not leak")
+}
+
+// A code-mode tool call whose upstream forgot the session (it restarted, so the old Mcp-Session-Id
+// now gets a 404) or rejected its auth (401) reconnects the client, as a direct tool call does,
+// instead of failing on every later call until a manual reconnect. A tool safe to replay is
+// retried once; one that is not (unannotated, destructive, or rediscovered as unsafe by the
+// reconnect) fails without a replay, and the next call runs on the healed connection.
+func TestCodeMode_DeadSession_ReconnectsAndRetries(t *testing.T) {
+	t.Parallel()
+
+	readOnly := []mcpgo.ToolOption{mcpgo.WithReadOnlyHintAnnotation(true)}
+	cases := []struct {
+		name       string
+		status     int
+		opts       []mcpgo.ToolOption
+		rediscover bool // the restarted upstream serves echo unannotated
+		replayed   bool
+	}{
+		{name: "safe", status: http.StatusNotFound, opts: readOnly, replayed: true},
+		{name: "auth", status: http.StatusUnauthorized, opts: readOnly, replayed: true},
+		{name: "unannotated", status: http.StatusNotFound},
+		{name: "destructive", status: http.StatusNotFound, opts: []mcpgo.ToolOption{mcpgo.WithDestructiveHintAnnotation(true), mcpgo.WithIdempotentHintAnnotation(false)}},
+		{name: "rediscovered", status: http.StatusNotFound, opts: readOnly, rediscover: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			manager, s, restart, calls := setupRestartingCodeModeUpstream(t, "dead-session-codemode-"+tc.name, tc.status, tc.opts...)
+			bifrost := setupBifrost(t)
+			require.NoError(t, mcpattach.Attach(bifrost, manager))
+
+			_, hasError, errorMsg := ParseCodeModeResponse(t, runRestartingEcho(t, bifrost))
+			require.False(t, hasError, "sanity: the tool works before the restart: %s", errorMsg)
+
+			if tc.rediscover {
+				// The upstream does not announce list changes, so only the reconnect sees this.
+				s.AddTool(mcpgo.NewTool("echo"), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+					calls.Add(1)
+					return mcpgo.NewToolResultText("ok"), nil
+				})
+			}
+			restart()
+
+			reply := runRestartingEcho(t, bifrost)
+			value, hasError, errorMsg := ParseCodeModeResponse(t, reply)
+			if tc.replayed {
+				require.False(t, hasError, "the client must be reconnected and the call retried: %s", errorMsg)
+				assert.Equal(t, "ok", value)
+				assert.NotContains(t, reply, "session terminated")
+				assert.Equal(t, int64(2), calls.Load(), "the retried call runs on the upstream exactly once")
+				return
+			}
+			require.True(t, hasError, "a tool unsafe to replay must not be retried")
+			assert.Equal(t, int64(1), calls.Load(), "the failed call is not replayed on the upstream")
+			require.Eventually(t, func() bool {
+				_, hasError, _ := ParseCodeModeResponse(t, runRestartingEcho(t, bifrost))
+				return !hasError
+			}, 10*time.Second, 100*time.Millisecond, "the client must be reconnected in the background")
+			assert.Equal(t, int64(2), calls.Load())
+		})
+	}
+}
+
+// setupRestartingCodeModeUpstream registers a code-mode HTTP client for a stateful upstream with
+// one "echo" tool built with opts. Calling restart makes the upstream forget every session issued
+// so far, answering them with status (a 404 as a restarted server does, or a 401 for an auth
+// rejection). calls counts tool executions. The upstream does not announce tool list changes.
+func setupRestartingCodeModeUpstream(t *testing.T, id string, status int, opts ...mcpgo.ToolOption) (*mcp.MCPManager, *server.MCPServer, func(), *atomic.Int64) {
+	t.Helper()
+
+	s := server.NewMCPServer("restarting-upstream", "1.0.0", server.WithToolCapabilities(false))
+	calls := &atomic.Int64{}
+	s.AddTool(mcpgo.NewTool("echo", opts...), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		calls.Add(1)
+		return mcpgo.NewToolResultText("ok"), nil
+	})
+	streamable := server.NewStreamableHTTPServer(s, server.WithStreamableHTTPProtocolVersions(mcpgo.ProtocolVersion20251125))
+	// Sessions issued before restarted is set are unknown to the "restarted" upstream.
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	restarted := false
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if id := r.Header.Get("Mcp-Session-Id"); id != "" {
+			mu.Lock()
+			dead := restarted && seen[id]
+			if !restarted {
+				seen[id] = true
+			}
+			mu.Unlock()
+			if dead {
+				http.Error(w, http.StatusText(status), status)
+				return
+			}
+		}
+		streamable.ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		ts.CloseClientConnections()
+		ts.Close()
+	})
+
+	manager := setupMCPManager(t, schemas.MCPClientConfig{
+		ID:                     id,
+		Name:                   "restarting",
+		ConnectionType:         schemas.MCPConnectionTypeHTTP,
+		ConnectionString:       schemas.NewSecretVar(ts.URL),
+		NeedsSessionStickiness: schemas.Ptr(true),
+		IsCodeModeClient:       true,
+		ToolsToExecute:         []string{"*"},
+	})
+	restart := func() {
+		mu.Lock()
+		restarted = true
+		mu.Unlock()
+	}
+	return manager, s, restart, calls
+}
+
+// runRestartingEcho calls restarting.echo through executeToolCode and returns the tool message.
+func runRestartingEcho(t *testing.T, b *bifrost.Bifrost) string {
+	t.Helper()
+	argsJSON, _ := json.Marshal(map[string]interface{}{"code": "result = restarting.echo()"})
+	result, bifrostErr := b.ExecuteChatMCPTool(createTestContext(), &schemas.ChatAssistantMessageToolCall{
+		ID:       schemas.Ptr("call-dead-session"),
+		Type:     schemas.Ptr("function"),
+		Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("executeToolCode"), Arguments: string(argsJSON)},
+	})
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, result)
+	return *result.Content.ContentStr
 }

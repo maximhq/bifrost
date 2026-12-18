@@ -12,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -33,7 +35,7 @@ func TestDirectToolExecution_ChatFormat(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	// Execute echo tool in Chat format
 	ctx := createTestContext()
@@ -62,7 +64,7 @@ func TestDirectToolExecution_ResponsesFormat(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	// Execute echo tool in Responses format
 	ctx := createTestContext()
@@ -92,7 +94,7 @@ func TestToolExecutionWithArguments(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -135,7 +137,7 @@ func TestToolExecutionInvalidArguments(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -216,7 +218,7 @@ func TestToolExecutionTimeout(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	// Create context with short timeout (100ms)
 	ctx, cancel := createTestContextWithTimeout(100 * time.Millisecond)
@@ -261,7 +263,7 @@ func TestToolExecutionReturnsError(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -309,7 +311,7 @@ func TestToolExecutionLargeResponse(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -338,7 +340,7 @@ func TestToolExecutionEmptyResponse(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -361,7 +363,7 @@ func TestToolExecutionStructuredResponse(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -387,7 +389,7 @@ func TestToolExecutionLatencyMeasurement(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -413,7 +415,7 @@ func TestToolExecutionParallel(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -460,7 +462,7 @@ func TestToolExecutionExtraFields(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -483,7 +485,7 @@ func TestToolExecutionPreservesCallID(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -525,7 +527,7 @@ func TestToolExecutionMultipleTools(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -577,7 +579,7 @@ func TestToolExecutionMultipleClients(t *testing.T) {
 	require.Nil(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -721,6 +723,41 @@ func (a *injectedToolsAccount) GetConfigForProvider(provider schemas.ModelProvid
 		ConcurrencyAndBufferSize: schemas.DefaultConcurrencyAndBufferSize,
 		InjectedTools:            tools,
 	}, nil
+}
+
+// GetConfiguredMCPClients lists no MCP clients: this account configures none.
+func (a *injectedToolsAccount) GetConfiguredMCPClients() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClient finds no MCP client: this account configures none.
+func (a *injectedToolsAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClientByName finds no MCP client: this account configures none.
+func (a *injectedToolsAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a *injectedToolsAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a *injectedToolsAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a *injectedToolsAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a *injectedToolsAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
 }
 
 func setupInjectedToolsBifrost(t *testing.T, fake *fakeOpenAI, searches *[]string) *bifrost.Bifrost {
@@ -1371,7 +1408,7 @@ func TestToolExecutionClientNotFound(t *testing.T) {
 	manager := setupMCPManager(t)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	toolCall := GetSampleEchoToolCall("call-noclient", "test")
 	result, bifrostErr := bifrost.ExecuteChatMCPTool(createTestContext(), &toolCall)
@@ -1389,7 +1426,7 @@ func TestToolExecutionMalformedRequest(t *testing.T) {
 	require.NoError(t, RegisterEchoTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	t.Run("missing_function_name", func(t *testing.T) {
 		toolCall := schemas.ChatAssistantMessageToolCall{
@@ -1574,6 +1611,41 @@ func (a *retryingInjectedAccount) GetConfigForProvider(provider schemas.ModelPro
 	return config, nil
 }
 
+// GetConfiguredMCPClients lists no MCP clients: this account configures none.
+func (a *retryingInjectedAccount) GetConfiguredMCPClients() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClient finds no MCP client: this account configures none.
+func (a *retryingInjectedAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClientByName finds no MCP client: this account configures none.
+func (a *retryingInjectedAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a *retryingInjectedAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a *retryingInjectedAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a *retryingInjectedAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a *retryingInjectedAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // TestInjectedWebSearch_RetryDoesNotReplayTools pins that a retryable failure after the
 // injected tool ran ends the request instead of restarting the loop: the search (a side
 // effect) runs once, the first turn is not sent again, and the error bills that turn.
@@ -1623,4 +1695,109 @@ func TestInjectedWebSearch_RetryDoesNotReplayTools(t *testing.T) {
 	assert.Equal(t, 2, requests, "turn 1 is not replayed: one tool-call turn, one failed turn")
 	require.NotNil(t, bifrostErr.ExtraFields.BilledUsage, "the failure bills the finished turn")
 	assert.Equal(t, 10, bifrostErr.ExtraFields.BilledUsage.PromptTokens)
+}
+
+// TestToolExecution_InputRequiredUpstream runs Bifrost against a real server whose tools ask for
+// input mid-call (examples/mcps/input-required-server). A gateway caller that can answer gets each
+// request unchanged and completes the call on its retry; anyone else gets a clear error, except a
+// "retry later" answer, which Bifrost retries itself.
+func TestToolExecution_InputRequiredUpstream(t *testing.T) {
+	url := startInputRequiredServer(t)
+	form := &mcpgo.ClientCapabilities{Elicitation: &mcpgo.ElicitationCapability{}}
+	formAndURL := &mcpgo.ClientCapabilities{Elicitation: &mcpgo.ElicitationCapability{Form: &struct{}{}, URL: &struct{}{}}}
+	accept := func(content map[string]any) mcpgo.InputResponse {
+		return mcpgo.NewElicitationInputResponse(mcpgo.ElicitationResult{ElicitationResponse: mcpgo.ElicitationResponse{
+			Action: mcpgo.ElicitationResponseActionAccept, Content: content,
+		}})
+	}
+
+	for _, sticky := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sticky=%t", sticky), func(t *testing.T) {
+			cfg := GetSampleHTTPClientConfig(url)
+			cfg.ID, cfg.Name = fmt.Sprintf("input_required_%t", sticky), "inputs"
+			cfg.NeedsSessionStickiness = schemas.Ptr(sticky)
+			manager := setupMCPManager(t, cfg)
+
+			call := func(t *testing.T, tool string, caller *mcpgo.ClientCapabilities, resume *mcpgo.MultiRoundTripParams) (*schemas.ChatMessage, *schemas.BifrostError) {
+				t.Helper()
+				ctx, cancel := CreateTestContextWithCustomTimeout(30 * time.Second)
+				t.Cleanup(cancel)
+				if caller != nil {
+					ctx.SetValue(schemas.BifrostContextKeyMCPCallerCapabilities, caller)
+				}
+				if resume != nil {
+					ctx.SetValue(schemas.BifrostContextKeyMCPInputResumption, resume)
+				}
+				name := "inputs-" + tool
+				return manager.ExecuteChatTool(ctx, &schemas.ChatAssistantMessageToolCall{
+					Function: schemas.ChatAssistantMessageToolCallFunction{Name: &name, Arguments: "{}"},
+				})
+			}
+			text := func(t *testing.T, msg *schemas.ChatMessage) string {
+				t.Helper()
+				require.NotNil(t, msg)
+				require.NotNil(t, msg.Content)
+				require.NotNil(t, msg.Content.ContentStr)
+				return *msg.Content.ContentStr
+			}
+			inputRequired := func(t *testing.T, msg *schemas.ChatMessage, bErr *schemas.BifrostError) *mcpgo.CallToolResult {
+				t.Helper()
+				require.Nil(t, bErr)
+				result := msg.ChatToolMessage.MCPResult(msg.Content)
+				require.NotNil(t, result, "the upstream result must reach the caller unchanged")
+				require.True(t, result.NeedsInput())
+				return result
+			}
+
+			t.Run("no gateway caller", func(t *testing.T) {
+				_, bErr := call(t, "ask_environment", nil, nil)
+				require.NotNil(t, bErr)
+				assert.Contains(t, bErr.Error.Message, "input from the user (elicitation)")
+				msg, bErr := call(t, "busy", nil, nil)
+				require.Nil(t, bErr, "Bifrost retries a retry-later answer itself")
+				assert.Equal(t, "done after retry", text(t, msg))
+			})
+
+			t.Run("form elicitation is answered through the caller", func(t *testing.T) {
+				first, bErr := call(t, "ask_environment", form, nil)
+				result := inputRequired(t, first, bErr)
+				require.Contains(t, result.InputRequests, "environment")
+				msg, bErr := call(t, "ask_environment", form, &mcpgo.MultiRoundTripParams{
+					InputResponses: mcpgo.InputResponses{"environment": accept(map[string]any{"environment": "staging"})},
+					RequestState:   result.RequestState,
+				})
+				require.Nil(t, bErr)
+				assert.Equal(t, "deployed to staging", text(t, msg))
+			})
+
+			t.Run("url elicitation needs a caller that declared url mode", func(t *testing.T) {
+				_, bErr := call(t, "connect_account", form, nil)
+				require.NotNil(t, bErr)
+				assert.Contains(t, bErr.Error.Message, "https://example.com/connect")
+				first, bErr := call(t, "connect_account", formAndURL, nil)
+				result := inputRequired(t, first, bErr)
+				msg, bErr := call(t, "connect_account", formAndURL, &mcpgo.MultiRoundTripParams{
+					InputResponses: mcpgo.InputResponses{"connect": accept(nil)},
+					RequestState:   result.RequestState,
+				})
+				require.Nil(t, bErr)
+				assert.Equal(t, "account connected", text(t, msg))
+			})
+
+			t.Run("sampling is not relayed", func(t *testing.T) {
+				_, bErr := call(t, "summarize", formAndURL, nil)
+				require.NotNil(t, bErr)
+				assert.Contains(t, bErr.Error.Message, "an LLM completion (sampling)")
+			})
+
+			t.Run("retry later reaches the caller", func(t *testing.T) {
+				first, bErr := call(t, "busy", form, nil)
+				result := inputRequired(t, first, bErr)
+				assert.Empty(t, result.InputRequests)
+				msg, bErr := call(t, "busy", form, &mcpgo.MultiRoundTripParams{RequestState: result.RequestState})
+				require.Nil(t, bErr)
+				assert.Equal(t, "done after retry", text(t, msg))
+			})
+		})
+	}
 }

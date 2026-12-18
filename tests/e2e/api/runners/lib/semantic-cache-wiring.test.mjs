@@ -263,6 +263,19 @@ test("log rows: cache_debug, its equality with the response, and plugin_logs ent
   assert.match(g.tests[0].error, /expected no semantic_cache warn entry/);
 });
 
+test("plugin_logs excludes fails on an entry carrying the excluded text", () => {
+  const bounded = "semantic search skipped: failed to generate embedding: authentication failed (status=401 type=invalid_request_error)";
+  const leaky = 'semantic search skipped: failed to generate embedding: {"is_bifrost_error":false,"error":{"message":"Incorrect API key provided"}}';
+  const spec = { plugin: "semantic_cache", level: "warn", includes: "failed to generate embedding", excludes: ['"is_bifrost_error"', "Incorrect API key"] };
+  const ok = fakePm({ body: JSON.stringify({ plugin_logs: JSON.stringify({ semantic_cache: [{ level: "warn", message: bounded }] }) }), headers: JSON_CT });
+  scwLib(ok.pm).run({ name: "S26 bounded", source: "log", pluginLogs: spec });
+  assert.strictEqual(ok.tests[0].ok, true, ok.tests[0].error);
+  const bad = fakePm({ body: JSON.stringify({ plugin_logs: JSON.stringify({ semantic_cache: [{ level: "warn", message: leaky }] }) }), headers: JSON_CT });
+  scwLib(bad.pm).run({ name: "S26 leaky", source: "log", pluginLogs: spec });
+  assert.strictEqual(bad.tests[0].ok, false, "an entry with the serialized upstream error passed");
+  assert.match(bad.tests[0].error, /expected no semantic_cache warn entry containing/);
+});
+
 test("ids include and exclude saved request ids", () => {
   const body = JSON.stringify({ logs: [{ id: "r-hit" }, { id: "r-other" }] });
   const f = fakePm({ body, headers: JSON_CT, vars: { rid_hit: "r-hit", rid_miss: "r-miss" } });
@@ -362,6 +375,91 @@ test("a stream replay that loses a tool call id, a finish_reason or usage fails"
   const same = fakePm({ body: toolStream("call_1", "tool_calls", usage), headers: { ...SSE_CT, ...cacheHeaders(DIRECT) }, vars: { st_t6: saved } });
   scwLib(same.pm).run({ name: "T6 B", stream: { compare: "t6" } });
   assert.strictEqual(same.tests[0].ok, true, same.tests[0].error);
+});
+
+const outputItem = (text) => ({ type: "message", role: "assistant", content: [{ type: "output_text", text }] });
+
+function responsesStream({ cd = DIRECT, deltas = ["One", ", two"], output, createdOutput, usage = { input_tokens: 9, output_tokens: 5 }, finalExtra } = {}) {
+  const event = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}`;
+  const frames = [event("response.created", { response: createdOutput === undefined ? { output: [] } : { output: createdOutput } })];
+  for (const d of deltas) frames.push(event("response.output_text.delta", { delta: d, extra_fields: {} }));
+  const response = { usage };
+  if (output !== undefined) response.output = output;
+  frames.push(event("response.completed", { response, extra_fields: finalExtra || { cache_debug: cd } }));
+  return frames.join("\n\n") + "\n\n";
+}
+
+function replayOf(original, replayBody, spec = { stream: { compare: "r1" } }) {
+  const first = fakePm({ body: original, headers: { ...SSE_CT, ...cacheHeaders(MISS) } });
+  scwLib(first.pm).run({ name: "R1 A", stream: { save: "r1" } });
+  const second = fakePm({ body: replayBody, headers: { ...SSE_CT, ...cacheHeaders(DIRECT) }, vars: { st_r1: first.store.get("st_r1") } });
+  scwLib(second.pm).run({ name: "R1 B", ...spec });
+  return second.tests[0];
+}
+
+test("a Responses stream replay must keep the terminal output", () => {
+  const out = [outputItem("One, two")];
+  const original = responsesStream({ cd: MISS, output: out });
+  const rows = [
+    ["an identical replay", responsesStream({ output: out }), true],
+    ["a lost terminal output", responsesStream({}), false],
+    ["another output text", responsesStream({ output: [outputItem("One, three")] }), false],
+    ["an extra output item", responsesStream({ output: [...out, outputItem("extra")] }), false],
+    ["different cache_debug and latency only", responsesStream({ output: out, finalExtra: { cache_debug: { ...DIRECT, cache_hit_latency: 99 }, latency: 7 } }), true],
+  ];
+  for (const [what, body, ok] of rows) {
+    const t = replayOf(original, body);
+    assert.strictEqual(t.ok, ok, `${what}: ${t.error}`);
+  }
+  assert.strictEqual(replayOf(responsesStream({ cd: MISS, output: out }), responsesStream({})).error.includes("output"), true);
+});
+
+test("a Responses stream replay must keep the order of the output items", () => {
+  const [a, b] = [outputItem("a"), outputItem("b")];
+  const original = responsesStream({ cd: MISS, output: [a, b] });
+  assert.strictEqual(replayOf(original, responsesStream({ output: [a, b] })).ok, true);
+  assert.strictEqual(replayOf(original, responsesStream({ output: [b, a] })).ok, false);
+});
+
+test("a Responses stream that never sent an output still compares", () => {
+  const out = [outputItem("One, two")];
+  const none = (t) => assert.strictEqual(t.ok, true, t.error);
+  none(replayOf(responsesStream({ cd: MISS }), responsesStream({})));
+  assert.strictEqual(replayOf(responsesStream({ cd: MISS }), responsesStream({ output: out })).ok, false);
+  none(replayOf(responsesStream({ cd: MISS, createdOutput: [] }), responsesStream({ createdOutput: [] })));
+});
+
+test("a Responses stream output of any shape compares without throwing", () => {
+  const hostile = JSON.parse('[{"__proto__":{"x":1},"constructor":{"y":2},"content":[{"text":"a"}]}]');
+  const shapes = [{ a: 1 }, "text", null, 7, [], hostile, Array.from({ length: 2000 }, (_, i) => outputItem(String(i)))];
+  for (const output of shapes) {
+    const t = replayOf(responsesStream({ cd: MISS, output }), responsesStream({ output }));
+    assert.strictEqual(t.ok, true, `${JSON.stringify(output).slice(0, 40)}: ${t.error}`);
+  }
+});
+
+test("the D27 direct stream replay is compared with the original stream", () => {
+  const collection = JSON.parse(readFileSync(new URL("../../collections/bifrost-semantic-cache-wiring.postman_collection.json", import.meta.url), "utf8"));
+  const specs = {};
+  const walk = (items) => {
+    for (const it of items) {
+      if (it.item) walk(it.item);
+      else if (it.name.startsWith("D27")) {
+        const source = it.event.find((e) => e.listen === "test").script.exec.join("\n");
+        specs[it.name] = JSON.parse(source.slice(source.indexOf("scw.run(") + 8, source.lastIndexOf(");")));
+      }
+    }
+  };
+  walk(collection.item);
+  const write = specs["D27 OpenAI SDK route stream write"];
+  const hit = specs["D27 the same stream hits"];
+  const miss = specs["D27 the stream with n changed misses"];
+  assert.strictEqual(write.stream.save, "d27s");
+  assert.strictEqual(hit.stream.compare, "d27s");
+  assert.strictEqual(hit.stream.done && hit.stream.finalOnly, true);
+  assert.strictEqual(write.stream.done && write.stream.finalOnly, true);
+  assert.strictEqual(miss.stream.compare, undefined);
+  assert.strictEqual(miss.stream.save, undefined);
 });
 
 test("noBodyCacheDebug rejects a body that carries cache_debug", () => {

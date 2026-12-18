@@ -87,10 +87,14 @@ bifrost:
 ```yaml
 serviceMonitor:
   enabled: true
+  additionalLabels:
+    release: kube-prometheus-stack   # must match your Prometheus serviceMonitorSelector
   interval: 30s
   scrapeTimeout: 10s
   namespace: monitoring     # namespace where Prometheus is deployed
 ```
+
+With auth enabled, `/metrics` needs credentials, so also set `serviceMonitor.basicAuth.enabled: true`. Secret references resolve in the `ServiceMonitor`'s namespace, so when `namespace` differs from the release namespace, point `serviceMonitor.basicAuth.existingSecret` (and `usernameKey` / `passwordKey`) at a Secret in that namespace; the render fails otherwise. See [Monitoring](/deployment-guides/helm#monitoring) for the full auth setup.
 
 </Tab>
 
@@ -152,7 +156,7 @@ bifrost:
     enforceAuthOnInference: true   # require virtual key on all inference requests
 ```
 
-Define virtual keys, budgets, rate limits, and routing rules in `bifrost.governance.*`. See the [Governance](/deployment-guides/helm/governance) page.
+Define virtual keys, budgets, and rate limits in `bifrost.governance.*`, and routers in `bifrost.modelRouters`. See the [Governance](/deployment-guides/helm/governance) page.
 
 </Tab>
 
@@ -514,6 +518,9 @@ bifrost:
     name: "bifrost-encryption"
     key: "encryption-key"
 
+  client:
+    enforceAuthOnInference: true   # require a virtual key (or other credential) on inference requests
+
   plugins:
     telemetry:
       enabled: true
@@ -531,8 +538,6 @@ bifrost:
 
     governance:
       enabled: true
-      config:
-        is_vk_mandatory: true
 
     semanticCache:
       enabled: true

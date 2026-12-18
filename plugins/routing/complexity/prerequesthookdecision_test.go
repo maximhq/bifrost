@@ -12,8 +12,6 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
-	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
-	"github.com/maximhq/bifrost/framework/kvstore"
 	"github.com/maximhq/bifrost/plugins/routing"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/plugins/routing/rules"
@@ -102,31 +100,13 @@ func decisionFallbackAnalyzerTestConfig() *complexity.AnalyzerConfig {
 	return config
 }
 
-// decisionTestPlugin builds a routing plugin whose one rule sends COMPLEX to
-// gpt-4o-mini, with the given analyzer config and decision-model fake installed.
+// decisionTestPlugin builds a routing plugin whose one router sends COMPLEX to gpt-4o-mini, with
+// the given classifier settings and decision-model fake installed.
 func decisionTestPlugin(t *testing.T, config *routing.Config, analyzerConfig *complexity.AnalyzerConfig, decision *decisionRecorder) *routing.RoutingPlugin {
 	t.Helper()
-	provider := "openai"
-	routeModel := "gpt-4o-mini"
-	logger := rules.NewMockLogger()
-	ruleStore, err := rules.NewLocalStore(context.Background(), logger, nil)
-	require.NoError(t, err)
-	require.NoError(t, ruleStore.UpsertRule(context.Background(), &configstoreTables.TableRoutingRule{
-		ID:            "decision-complex-rule",
-		Name:          "Decision model complex route",
-		CelExpression: `complexity_tier == "COMPLEX"`,
-		Targets: []configstoreTables.TableRoutingTarget{
-			{Provider: &provider, Model: &routeModel, Weight: 1.0},
-		},
-		Enabled:  schemas.Ptr(true),
-		Scope:    "global",
-		Priority: 0,
-	}))
-	plugin, err := routing.InitFromStore(context.Background(), config, logger, nil, ruleStore, routing.NewMockGovernance())
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
+	plugin := newTierRouterPlugin(t, config, tierTarget(complexity.TierComplex, "openai", "gpt-4o-mini"))
 	plugin.SetDecisionRequestExecutor(decision.execute)
-	require.NoError(t, plugin.ReloadComplexityAnalyzerConfig(analyzerConfig))
+	require.NoError(t, reloadTierRouter(plugin, analyzerConfig))
 	return plugin
 }
 
@@ -148,7 +128,7 @@ func routingLogs(ctx *schemas.BifrostContext) string {
 }
 
 // TestPreRequestHook_DecisionPrimaryPublishesTierAndRoutes proves the decision model as the
-// primary classifier end to end: its tier drives the routing rule, the
+// primary classifier end to end: its tier drives the router, the
 // mechanism records decision, and a saved semantic block stays dormant (no
 // warmup, no embedding call) while the decision model is selected.
 func TestPreRequestHook_DecisionPrimaryPublishesTierAndRoutes(t *testing.T) {
@@ -262,6 +242,55 @@ func TestPreRequestHook_DecisionReceivesOnlyUserTurns(t *testing.T) {
 	}
 }
 
+// TestPreRequestHook_DecisionBelowMinConfidencePublishesNoTier checks the whole
+// hook: an answer below min_confidence leaves the request on its original model
+// and records mechanism=skipped, without cascading into the llm classifier.
+func TestPreRequestHook_DecisionBelowMinConfidencePublishesNoTier(t *testing.T) {
+	analyzerConfig := decisionAnalyzerTestConfig()
+	analyzerConfig.Decision = &complexity.DecisionConfig{MinConfidence: 0.95}
+	analyzerConfig.LLM = &complexity.LLMConfig{Provider: schemas.OpenAI, Model: "test-classifier-model", Timeout: time.Second}
+	decision := &decisionRecorder{tiers: map[string]string{"prove the scheduler is deadlock-free": "COMPLEX"}}
+	plugin := decisionTestPlugin(t, nil, analyzerConfig, decision)
+	failOnChatClassifier(t, plugin)
+
+	req := llmComplexityChatRequest("prove the scheduler is deadlock-free")
+	bfCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	require.NoError(t, plugin.PreRequestHook(bfCtx, req))
+
+	require.Equal(t, 1, decision.calls())
+	require.Nil(t, bfCtx.Value(schemas.BifrostContextKeyGovernanceComplexityTier))
+	require.Equal(t, complexity.MechanismSkipped, bfCtx.Value(schemas.BifrostContextKeyGovernanceComplexityMechanism))
+	_, modelOut, _ := req.GetRequestFields()
+	require.Equal(t, "gpt-4o", modelOut, "the router must not route on a rejected tier")
+	require.Contains(t, routingLogs(bfCtx), "below min_confidence=0.95")
+}
+
+// TestPreRequestHook_DecisionBelowMinConfidenceHoldsSessionTier checks that a
+// rejected answer neither clears nor lowers the tier a session already reached.
+func TestPreRequestHook_DecisionBelowMinConfidenceHoldsSessionTier(t *testing.T) {
+	routingConfig := newTestKVStore(t)
+
+	analyzerConfig := decisionAnalyzerTestConfig()
+	analyzerConfig.Session = &complexity.SessionConfig{Enabled: true}
+	decision := &decisionRecorder{tiers: map[string]string{"a medium request": complexity.TierMedium, "a simple request": complexity.TierSimple}}
+	plugin := decisionTestPlugin(t, routingConfig, analyzerConfig, decision)
+
+	ctx := complexitySessionContext("decision-min-confidence")
+	require.NoError(t, plugin.PreRequestHook(ctx, chatRequest("a medium request")))
+	require.Equal(t, complexity.TierMedium, ctx.Value(schemas.BifrostContextKeyGovernanceComplexityTier))
+
+	gated := decisionAnalyzerTestConfig()
+	gated.Session = &complexity.SessionConfig{Enabled: true}
+	gated.Decision = &complexity.DecisionConfig{MinConfidence: 0.95}
+	require.NoError(t, reloadTierRouter(plugin, gated))
+
+	ctx = complexitySessionContext("decision-min-confidence")
+	require.NoError(t, plugin.PreRequestHook(ctx, chatRequest("a simple request")))
+	require.Equal(t, complexity.TierMedium, ctx.Value(schemas.BifrostContextKeyGovernanceComplexityTier))
+	require.Equal(t, complexity.MechanismSession, ctx.Value(schemas.BifrostContextKeyGovernanceComplexityMechanism))
+	require.Contains(t, routingLogs(ctx), "current classifier produced no tier")
+}
+
 // TestPreRequestHook_DecisionPrimaryFailurePublishesNoTier checks that a failed decision-model call
 // call leaves the request on its original model, records mechanism=skipped,
 // and never cascades into the llm classifier, even when an llm block is saved.
@@ -334,7 +363,7 @@ func TestPreRequestHook_DecisionFallbackCoversSemanticWarmup(t *testing.T) {
 		<-releaseWarmup
 		return testEmbeddingExecutor(ctx, req)
 	})
-	require.NoError(t, plugin.ReloadComplexityAnalyzerConfig(decisionFallbackAnalyzerTestConfig()))
+	require.NoError(t, reloadTierRouter(plugin, decisionFallbackAnalyzerTestConfig()))
 	failOnChatClassifier(t, plugin)
 
 	select {
@@ -408,7 +437,7 @@ func TestPreRequestHook_SwitchingClassifierTakesEffect(t *testing.T) {
 
 	semanticConfig := llmFallbackAnalyzerTestConfig()
 	semanticConfig.Semantic.Fallback = configstore.ComplexitySemanticFallbackNone
-	require.NoError(t, plugin.ReloadComplexityAnalyzerConfig(semanticConfig))
+	require.NoError(t, reloadTierRouter(plugin, semanticConfig))
 	installSemanticEmbeddingFake(t, plugin)
 
 	semanticCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -421,7 +450,7 @@ func TestPreRequestHook_SwitchingClassifierTakesEffect(t *testing.T) {
 		embedCalls.Add(1)
 		return testEmbeddingExecutor(ctx, req)
 	})
-	require.NoError(t, plugin.ReloadComplexityAnalyzerConfig(decisionAnalyzerTestConfig()))
+	require.NoError(t, reloadTierRouter(plugin, decisionAnalyzerTestConfig()))
 	backCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	require.NoError(t, plugin.PreRequestHook(backCtx, llmComplexityChatRequest("papaya amber")))
 	require.Equal(t, complexity.MechanismDecision, backCtx.Value(schemas.BifrostContextKeyGovernanceComplexityMechanism))
@@ -434,9 +463,7 @@ func TestPreRequestHook_SwitchingClassifierTakesEffect(t *testing.T) {
 // held at the session tier, COMPLEX escalates, and the COMPLEX ceiling skips
 // further decision-model calls entirely.
 func TestPreRequestHook_DecisionSessionOnlyEscalates(t *testing.T) {
-	store, err := kvstore.New(kvstore.Config{CleanupInterval: time.Hour})
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	routingConfig := newTestKVStore(t)
 
 	analyzerConfig := decisionAnalyzerTestConfig()
 	analyzerConfig.Session = &complexity.SessionConfig{Enabled: true}
@@ -445,7 +472,7 @@ func TestPreRequestHook_DecisionSessionOnlyEscalates(t *testing.T) {
 		"a simple request":  complexity.TierSimple,
 		"a complex request": complexity.TierComplex,
 	}}
-	plugin := decisionTestPlugin(t, &routing.Config{KVStore: store}, analyzerConfig, decision)
+	plugin := decisionTestPlugin(t, routingConfig, analyzerConfig, decision)
 
 	steps := []struct {
 		text              string
@@ -479,9 +506,10 @@ func TestValidateComplexityAnalyzerConfig_Decision(t *testing.T) {
 	newPlugin := func(t *testing.T) *routing.RoutingPlugin {
 		t.Helper()
 		logger := rules.NewMockLogger()
-		ruleStore, err := rules.NewLocalStore(context.Background(), logger, nil)
+		ruleStore, err := rules.NewTestStores(context.Background(), t.TempDir(), logger)
 		require.NoError(t, err)
-		plugin, err := routing.InitFromStore(context.Background(), nil, logger, nil, ruleStore, routing.NewMockGovernance())
+		t.Cleanup(ruleStore.Close)
+		plugin, err := routing.Init(context.Background(), nil, logger, nil, ruleStore.Live(), routing.NewMockGovernance())
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 		return plugin
@@ -508,13 +536,12 @@ func TestValidateComplexityAnalyzerConfig_Decision(t *testing.T) {
 	})
 
 	t.Run("decision session without semantic block", func(t *testing.T) {
-		store, err := kvstore.New(kvstore.Config{CleanupInterval: time.Hour})
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		routingConfig := newTestKVStore(t)
 		logger := rules.NewMockLogger()
-		ruleStore, err := rules.NewLocalStore(context.Background(), logger, nil)
+		ruleStore, err := rules.NewTestStores(context.Background(), t.TempDir(), logger)
 		require.NoError(t, err)
-		plugin, err := routing.InitFromStore(context.Background(), &routing.Config{KVStore: store}, logger, nil, ruleStore, routing.NewMockGovernance())
+		t.Cleanup(ruleStore.Close)
+		plugin, err := routing.Init(context.Background(), routingConfig, logger, nil, ruleStore.Live(), routing.NewMockGovernance())
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 		plugin.SetDecisionRequestExecutor((&decisionRecorder{}).execute)

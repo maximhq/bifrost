@@ -237,13 +237,14 @@ Each row corresponds to one completed trace, including LLM requests and Agent Ga
 
 </Accordion>
 
-<Accordion title="Governance attribution (19 columns)">
+<Accordion title="Governance attribution (21 columns)">
 
 | Column | Type | Description |
 |--------|------|-------------|
 | `selected_key_id` / `selected_key_name` | `STRING` | Selected API key. |
 | `virtual_key_id` / `virtual_key_name` | `STRING` | Virtual key. |
-| `routing_rule_id` / `routing_rule_name` | `STRING` | Routing rule. |
+| `model_router_id` / `model_router_name` | `STRING` | [Router](/features/routers) that took the request. Empty when no router did. |
+| `routing_rule_id` / `routing_rule_name` | `STRING` | Set only on rows written before v3.0.0, which replaced routing rules with routers; empty since. See [Migrating to v3.0.0](/migration-guides/v3.0.0). |
 | `team_id` / `team_name` | `STRING` | Team. |
 | `customer_id` / `customer_name` | `STRING` | Customer. |
 | `business_unit_id` / `business_unit_name` | `STRING` | Business unit. |
@@ -499,7 +500,7 @@ A2A traces use the same table and writer as LLM traces. Each completed trace bec
 
 Existing columns hold `trace_id`, `request_id`, `session_id`, status, errors, latency, and governance attribution. `stream` identifies streaming and subscription operations. Structured request content goes into `input_history`; response content, including returned tasks, artifacts, and accumulated streaming output, goes into `output_message`. A streaming operation produces a completed row rather than one row per stream event.
 
-`disable_content_logging` and virtual-key content suppression omit message content. `excluded_attributes` can exclude columns from the row. Raw HTTP payloads require Agent Gateway raw capture plus `export_raw_payloads`; gRPC has structured content but no raw HTTP capture.
+`disable_content_logging` and virtual-key or project content suppression omit message content. `excluded_attributes` can exclude columns from the row. Raw HTTP payloads require Agent Gateway raw capture plus `export_raw_payloads`; gRPC has structured content but no raw HTTP capture.
 
 With `create_table_if_not_exists` enabled, startup appends missing columns to an existing table while preserving its rows. For manually managed tables, add these four nullable columns before enabling the updated connector. The UI's **View table schema** dialog provides the full current schema.
 

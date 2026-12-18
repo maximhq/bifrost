@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# =============================================================================
+# Bifrost one-click Azure deployment: Container Instances + PostgreSQL Flexible Server.
+#
+# Runs from Azure Cloud Shell or any shell with an `az login`. Drives
+# terraform/examples/azure-aci-postgres and keeps the Terraform state in that
+# directory, so keep the clone (Cloud Shell's home directory persists) or move
+# the state to an Azure Storage backend before relying on the deployment.
+#
+#   git clone --depth 1 https://github.com/maximhq/bifrost && bifrost/deploy/azure/deploy.sh
+#
+# Environment overrides (all optional):
+#   AZURE_LOCATION             Region to deploy into          (default: eastus)
+#   AZURE_SUBSCRIPTION_ID      Subscription (defaults to the az CLI's current one)
+#   BIFROST_NAME_PREFIX        Resource name prefix and DNS label (default: bifrost-<4 random hex>)
+#   BIFROST_IMAGE_REPOSITORY   Image repository               (default: maximhq/bifrost)
+#   BIFROST_IMAGE_TAG          Image tag                      (default: deploy/image-tag for maximhq/bifrost, else latest)
+#   BIFROST_AUTO_APPROVE=1     Skip the terraform apply confirmation
+# =============================================================================
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+EXAMPLE_DIR="$SCRIPT_DIR/../../terraform/examples/azure-aci-postgres"
+
+log() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
+die() { printf '\033[1;31mError:\033[0m %s\n' "$*" >&2; exit 1; }
+
+command -v az >/dev/null || die "az CLI not found. Run this from Azure Cloud Shell or install the Azure CLI."
+command -v terraform >/dev/null || die "Terraform not found. It is preinstalled in Cloud Shell; elsewhere install it from https://developer.hashicorp.com/terraform/install."
+
+log "Checking Azure credentials"
+SUBSCRIPTION_ID="${AZURE_SUBSCRIPTION_ID:-$(az account show --query id -o tsv 2>/dev/null || true)}"
+[ -n "$SUBSCRIPTION_ID" ] || die "No Azure login. Run 'az login' and rerun."
+az account set --subscription "$SUBSCRIPTION_ID"
+echo "Subscription: $(az account show --query name -o tsv) ($SUBSCRIPTION_ID)"
+# The azurerm provider reads the subscription from the CLI context or this variable.
+export ARM_SUBSCRIPTION_ID="$SUBSCRIPTION_ID"
+
+LOCATION="${AZURE_LOCATION:-eastus}"
+# The prefix doubles as the public DNS label, which must be unique per region.
+# An existing terraform.tfvars is kept as is below, so show the prefix it holds.
+EXISTING_PREFIX=""
+if [ -f "$EXAMPLE_DIR/terraform.tfvars" ]; then
+  # The capture stops at the closing quote so a trailing comment does not leak into the value.
+  EXISTING_PREFIX=$(sed -n 's/^[[:space:]]*name_prefix[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$EXAMPLE_DIR/terraform.tfvars")
+fi
+# The kept file wins, so an explicit prefix that disagrees with it would be
+# displayed but never applied; refuse that instead of misreporting.
+if [ -n "${BIFROST_NAME_PREFIX:-}" ] && [ -n "$EXISTING_PREFIX" ] && [ "$BIFROST_NAME_PREFIX" != "$EXISTING_PREFIX" ]; then
+  die "BIFROST_NAME_PREFIX=$BIFROST_NAME_PREFIX differs from name_prefix=\"$EXISTING_PREFIX\" in $EXAMPLE_DIR/terraform.tfvars, which this script keeps. Edit the file to change the prefix, or remove it to start a new stack."
+fi
+NAME_PREFIX="${BIFROST_NAME_PREFIX:-${EXISTING_PREFIX:-bifrost-$(od -An -N2 -tx1 /dev/urandom | tr -d ' \n')}}"
+IMAGE_REPOSITORY="${BIFROST_IMAGE_REPOSITORY:-maximhq/bifrost}"
+# The tag: an explicit BIFROST_IMAGE_TAG; for a first deploy of the default
+# public image, the stable tag shipped in deploy/image-tag (moved by every
+# release); otherwise latest. A rerun keeps the tag saved in terraform.tfvars.
+# A state with resources (local or remote backend, read by terraform state
+# pull; no snapshot is a fresh workspace) is a deployed stack even without
+# terraform.tfvars; a state that cannot be read keeps latest, with a warning.
+DEPLOYED_STATE=0
+if [ -z "${BIFROST_IMAGE_TAG:-}" ] && [ "$IMAGE_REPOSITORY" = "maximhq/bifrost" ] && [ ! -f "$EXAMPLE_DIR/terraform.tfvars" ]; then
+  (cd "$EXAMPLE_DIR" && terraform init -input=false >/dev/null) || die "terraform init failed in $EXAMPLE_DIR; nothing was written, so fix it and rerun."
+  STATE=$(cd "$EXAMPLE_DIR" && terraform state pull 2>/dev/null) || DEPLOYED_STATE=unknown
+  [[ "${STATE//[[:space:]]/}" != *'"resources":[{'* ]] || DEPLOYED_STATE=1
+fi
+if [ -n "${BIFROST_IMAGE_TAG:-}" ]; then
+  IMAGE_TAG="$BIFROST_IMAGE_TAG"
+elif [ "$IMAGE_REPOSITORY" = "maximhq/bifrost" ] && [ ! -f "$EXAMPLE_DIR/terraform.tfvars" ] && [ "$DEPLOYED_STATE" = 0 ]; then
+  IMAGE_TAG="$(cat "$SCRIPT_DIR/../image-tag" 2>/dev/null || true)"
+  if ! [[ "$IMAGE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "Warning: deploy/image-tag is missing or does not hold one vX.Y.Z tag; using latest." >&2
+    IMAGE_TAG="latest"
+  fi
+else
+  IMAGE_TAG="latest"
+  if [ "$DEPLOYED_STATE" = 1 ]; then
+    echo "Warning: the Terraform state holds a deployed stack but terraform.tfvars is missing; the release tag in deploy/image-tag is not applied to it. Set BIFROST_IMAGE_TAG to choose the tag." >&2
+  elif [ "$DEPLOYED_STATE" = unknown ]; then
+    echo "Warning: could not read the Terraform state (terraform state pull failed), so this may be a deployed stack; using latest instead of the release tag in deploy/image-tag. Set BIFROST_IMAGE_TAG to choose the tag." >&2
+  fi
+fi
+
+log "Registering resource providers (no-op when already registered)"
+for ns in Microsoft.ContainerInstance Microsoft.DBforPostgreSQL Microsoft.KeyVault Microsoft.ManagedIdentity Microsoft.Network; do
+  az provider register --namespace "$ns" --wait >/dev/null 2>&1 || echo "warning: could not register $ns; continuing"
+done
+
+cd "$EXAMPLE_DIR"
+# The header invites edits, so a rerun must not throw them away; it also keeps
+# the random prefix from the first run, so the same stack is updated.
+if [ -f terraform.tfvars ]; then
+  log "Keeping existing terraform.tfvars (edit it to change the stack)"
+  # On a rerun, Terraform uses the saved values in terraform.tfvars, not the env
+  # vars passed here.  Read the saved image settings from the file so the
+  # displayed settings match what will actually be deployed.
+  _saved_repo=$(sed -n 's/^[[:space:]]*image_repository[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' terraform.tfvars | head -n1)
+  _saved_tag=$(sed -n 's/^[[:space:]]*image_tag[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' terraform.tfvars | head -n1)
+  _saved_region=$(sed -n 's/^[[:space:]]*region[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' terraform.tfvars | head -n1)
+  [ -n "$_saved_repo" ]    && IMAGE_REPOSITORY="$_saved_repo"
+  [ -n "$_saved_tag" ]     && IMAGE_TAG="$_saved_tag"
+  [ -n "$_saved_region" ]  && LOCATION="$_saved_region"
+  # The file records the subscription the stack was created in: the local state
+  # belongs to it, and applying with another subscription would recreate the
+  # resource group there while the originals stay behind unmanaged.
+  # Validate the subscription BEFORE modifying terraform.tfvars so a rejected
+  # run does not leave the file in a mutated state.
+  DEPLOYED_SUBSCRIPTION=$(sed -n 's/^#[[:space:]]*deployed_to_subscription[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' terraform.tfvars | head -n 1)
+  # Without the marker (a file from before it existed, or edited away) the
+  # state itself still names the subscription in every azurerm resource ID.
+  if [ -z "$DEPLOYED_SUBSCRIPTION" ] && [ -f terraform.tfstate ]; then
+    DEPLOYED_SUBSCRIPTION=$(grep -o '/subscriptions/[0-9a-fA-F-]\{36\}/' terraform.tfstate 2>/dev/null | head -n 1 | cut -d/ -f3 || true)
+  fi
+  if [ -n "$DEPLOYED_SUBSCRIPTION" ] && [ "$DEPLOYED_SUBSCRIPTION" != "$SUBSCRIPTION_ID" ]; then
+    die "$EXAMPLE_DIR/terraform.tfvars and its Terraform state were created for subscription $DEPLOYED_SUBSCRIPTION, but the current subscription is $SUBSCRIPTION_ID. Switch back to it, or use a separate clone for a deployment in this one."
+  fi
+  if ! sed 's|/\*.*\*/||g; /\/\*/,/\*\//d; s|//.*||; s|#.*||' terraform.tfvars | grep > /dev/null '^[[:space:]]*region[[:space:]]*='; then
+    # The existing stack has no explicit region: it deployed with the Terraform
+    # variable default (eastus).  Write that same default so future applies are
+    # explicit without changing the effective region.  TF_VAR_region takes
+    # precedence when set (it was used at deploy time).  Sync LOCATION so the
+    # displayed settings match what Terraform will actually use on this run.
+    LOCATION="${TF_VAR_region:-eastus}"
+    printf '\nregion           = "%s"\n' "$LOCATION" >> terraform.tfvars
+    echo "Added region = \"$LOCATION\" to terraform.tfvars (preserving the existing stack's default region)."
+  fi
+else
+  # An existing tfstate without a tfvars means the stack was already deployed by
+  # another method.  Writing new settings with a fresh random name_prefix would
+  # rename all name-prefixed resources on the next apply (ForceNew replacements).
+  # Refuse and let the operator recreate terraform.tfvars from the deployed values.
+  if [ -f terraform.tfstate ]; then
+    command -v python3 >/dev/null 2>&1 || die "python3 is required to inspect terraform.tfstate. Install python3 and rerun, or manually remove terraform.tfstate if you are starting fresh."
+    if python3 -c "
+import json, sys
+try:
+    state = json.load(open(sys.argv[1]))
+    sys.exit(0 if state.get('resources') else 1)
+except Exception:
+    sys.exit(1)
+" terraform.tfstate 2>/dev/null; then
+      die "$EXAMPLE_DIR/terraform.tfstate exists but terraform.tfvars is missing. The stack was likely deployed without this script. Recreate terraform.tfvars from the deployed values to avoid renaming name-prefixed resources."
+    fi
+  fi
+  cat > terraform.tfvars <<TFVARS
+# Written by deploy/azure/deploy.sh. Edit and rerun 'terraform apply' to change the stack.
+# deployed_to_subscription = "$SUBSCRIPTION_ID"
+region           = "$LOCATION"
+name_prefix      = "$NAME_PREFIX"
+image_repository = "$IMAGE_REPOSITORY"
+image_tag        = "$IMAGE_TAG"
+TFVARS
+fi
+
+log "Deployment settings"
+cat <<SETTINGS
+Location:         $LOCATION
+Name prefix:      $NAME_PREFIX
+Image:            $IMAGE_REPOSITORY:$IMAGE_TAG
+Terraform dir:    $EXAMPLE_DIR
+SETTINGS
+
+log "Initializing Terraform"
+# No -upgrade: the lock file keeps provider versions stable across reruns.
+terraform init -input=false >/dev/null
+
+log "Creating the stack (the Flexible Server takes about 10 minutes)"
+if [ "${BIFROST_AUTO_APPROVE:-0}" = "1" ]; then
+  # Store the plan in a temp file outside the checkout to avoid committing sensitive
+  # plan data (all resolved variable values, including secrets) with git add -A.
+  TFPLAN=$(mktemp)
+  trap 'rm -f "$TFPLAN"' EXIT
+  terraform plan -input=false -out="$TFPLAN"
+  # AzureRM 4.30+ can plan a replacement when the Flexible Server's storage grew
+  # beyond the configured size. Auto-approving a replacement deletes the populated
+  # server. Inspect the saved plan and abort if that happens; require the operator
+  # to match the configured size to live capacity and re-plan.
+  command -v python3 >/dev/null 2>&1 || die "python3 is required to inspect the Terraform plan. Install python3 and rerun, or run terraform apply manually."
+  INSPECT_ERR=$(mktemp)
+  if terraform show -json "$TFPLAN" | python3 -c "
+import json, sys
+try:
+    plan = json.load(sys.stdin)
+except json.JSONDecodeError as e:
+    print('plan inspection error: failed to parse terraform show output: ' + str(e), file=sys.stderr)
+    sys.exit(2)
+replacements = [
+    r['address'] for r in plan.get('resource_changes', [])
+    if r.get('type') == 'azurerm_postgresql_flexible_server'
+    and any(a in ('delete', 'replace') for a in r.get('change', {}).get('actions', []))
+]
+if replacements:
+    print('\\n'.join(replacements), file=sys.stderr)
+    sys.exit(1)
+" 2>"$INSPECT_ERR"; then
+    rm -f "$INSPECT_ERR"
+    terraform apply -input=false -auto-approve "$TFPLAN"
+  else
+    EXIT_CODE=$?
+    if [ "$EXIT_CODE" = "2" ]; then
+      INSPECT_MSG=$(cat "$INSPECT_ERR")
+      rm -f "$INSPECT_ERR"
+      die "BIFROST_AUTO_APPROVE blocked: could not inspect the Terraform plan. $INSPECT_MSG"
+    fi
+    rm -f "$INSPECT_ERR"
+    die "BIFROST_AUTO_APPROVE blocked: the plan would replace the Flexible Server (possibly because auto-growth increased its storage above the configured size).
+Check the current storage in the Azure portal, update database_storage_gb in terraform/examples/azure-aci-postgres/terraform.tfvars to match, then rerun."
+  fi
+else
+  terraform apply
+fi
+
+SERVICE_URL=$(terraform output -raw service_url)
+SETUP_TOKEN=$(terraform output -raw setup_token)
+
+log "Bifrost is deployed"
+cat <<NEXT
+Dashboard:    $SERVICE_URL
+Health:       $SERVICE_URL/health
+Setup token:  $SETUP_TOKEN
+
+The container group answers once the database migrations finish
+(usually one to two minutes after apply).
+
+Next steps:
+  1. Open the dashboard and create the first admin account with the setup token.
+  2. Add a provider key, then create a virtual key for your clients.
+  3. The endpoint is plain HTTP; put Front Door, Application Gateway or your own
+     proxy with TLS in front before production traffic.
+
+State lives in $EXAMPLE_DIR. Keep it, or move it to an Azure Storage backend.
+Tear down with: cd $EXAMPLE_DIR && terraform destroy
+NEXT

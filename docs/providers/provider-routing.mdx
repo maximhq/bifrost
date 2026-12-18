@@ -8,7 +8,7 @@ icon: "route"
 
 Bifrost offers two powerful methods for routing requests across AI providers, each serving different use cases:
 
-1. **Governance-based Routing**: Explicit, user-defined routing rules configured via Virtual Keys
+1. **Governance-based Routing**: Explicit, user-defined provider weights and allow-lists configured via Virtual Keys
 2. **Adaptive Load Balancing**: Automatic, performance-based routing powered by real-time metrics (Enterprise feature)
 
 When both methods are available, **governance takes precedence** because users have explicitly defined their routing preferences through provider configurations on Virtual Keys.
@@ -848,12 +848,12 @@ This is how Bifrost achieves **intelligent cross-provider routing** without manu
   v1.5.0-prerelease7 and above**.
 </Info>
 
-When a request includes a bare model name without a `provider/` prefix (e.g., `"model": "gpt-4o"` instead of `"model": "openai/gpt-4o"`), Bifrost automatically resolves the provider using the Model Catalog. This default behavior is applied **after all other routing engines** have run: the built-in `model-catalog-resolver` PreRequestHook plugin runs last, in the `post_builtin` group with the highest order, so routing rules, VK load balancing, and in Enterprise the adaptive load balancer and circuit breaker all get first crack.
+When a request includes a bare model name without a `provider/` prefix (e.g., `"model": "gpt-4o"` instead of `"model": "openai/gpt-4o"`), Bifrost automatically resolves the provider using the Model Catalog. This default behavior is applied **after all other routing engines** have run: the built-in `model-catalog-resolver` PreRequestHook plugin runs last, in the `post_builtin` group with the highest order, so routers, VK load balancing, and in Enterprise the adaptive load balancer and circuit breaker all get first crack.
 
 ### How It Works
 
 1. **Request arrives** without a provider prefix (e.g., `"model": "gpt-4o"`)
-2. Routing rules, VK load balancing, and in Enterprise the adaptive load balancer and circuit breaker all run first; if any of them sets `req.Provider`, the resolver no-ops
+2. Routers, VK load balancing, and in Enterprise the adaptive load balancer and circuit breaker all run first; if any of them sets `req.Provider`, the resolver no-ops
 3. **Catalog lookup** (if `req.Provider` is still empty): Bifrost calls `GetProvidersForModel("gpt-4o")` to find all providers that support the model
 4. **Provider selected**: If the request came in via an integration route (OpenAI / Anthropic / GenAI / Bedrock / Cohere) and the catalog includes that integration's canonical provider in the candidate list, it is preferred. Otherwise the first candidate is selected.
 5. **Request continues**: The resolved `provider/model` is used for the provider call, fallback handling, and Level 2 key selection.
@@ -888,7 +888,7 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 
 ### Routing allowlist enforcement
 
-When a Virtual Key has `provider_configs`, the routing plugin publishes the VK's allowed-provider set to the request context (`BifrostContextKeyRoutingAllowedProviders`) after routing rules run. Two things act on it:
+When a Virtual Key has `provider_configs`, the routing plugin publishes the VK's allowed-provider set to the request context (`BifrostContextKeyRoutingAllowedProviders`) after the routers run. Two things act on it:
 
 1. **Picking a provider:** Enterprise Adaptive Routing and the model-catalog-resolver intersect their catalog candidates with the allowlist before picking a provider, and their routing-engine logs say which candidates were excluded and why. Core itself never reads the allowlist.
 
@@ -1093,7 +1093,7 @@ flowchart TB
 
 ### Level 1: Direction (Provider Selection)
 
-**When it runs**: **Always** (while the provider-selection switch is on). When no provider has been selected yet, it picks one. When an earlier layer (governance, routing rules, or an explicit `provider/` prefix) already pinned one, that provider keeps the primary slot, and with the append-fallbacks-to-pinned switch on, Level 1 still appends its sorted healthy providers as fallbacks behind any the request configured. When the re-route toggle is on, a pinned provider that is failing for the model is moved to a healthy one. With both of those switches off (their defaults), a pinned request passes through untouched
+**When it runs**: **Always** (while the provider-selection switch is on). When no provider has been selected yet, it picks one. When an earlier layer (governance, a router, or an explicit `provider/` prefix) already pinned one, that provider keeps the primary slot, and with the append-fallbacks-to-pinned switch on, Level 1 still appends its sorted healthy providers as fallbacks behind any the request configured. When the re-route toggle is on, a pinned provider that is failing for the model is moved to a healthy one. With both of those switches off (their defaults), a pinned request passes through untouched
 
 **How it works**:
 
@@ -1229,7 +1229,7 @@ flowchart TD
 
     subgraph PreReq["PreRequestHook Phase (once per request, in placement and order)"]
         HasVK{"Has VK with<br/>provider_configs?"}
-        GovRoute["Routing plugin:<br/>Routing rules + VK weighted random"]
+        GovRoute["Routing plugin:<br/>Routers + VK weighted random"]
         AddPrefix["Set req.Provider/Model:<br/>azure/gpt-4o"]
         PrefixCheck{"req.Provider<br/>already set?"}
         LBProvider["Enterprise LB:<br/>Performance-based selection"]
@@ -1262,14 +1262,14 @@ Every routing layer runs inside a single **PreRequestHook** phase that fires **o
    - It does not pick a provider here. Disallowed providers and models are refused per attempt, in its PreLLMHook (see [Routing allowlist enforcement](#routing-allowlist-enforcement))
 
 2. **Routing Plugin** (PreRequestHook, `builtin` order 5)
-   - Evaluates routing rules (CEL expressions, scope hierarchy)
+   - Walks the routers (CEL conditions, scope hierarchy)
    - Publishes the virtual key's allowed providers for the layers after it
-   - If Virtual Key has `provider_configs` and no rule set a provider: performs weighted random provider selection
+   - If Virtual Key has `provider_configs` and no router set a provider: performs weighted random provider selection
    - **Result**: `req.Provider`/`req.Model` set; `req.Fallbacks` populated
 
 3. **Adaptive Routing, Level 1** (Enterprise)
    - Runs after the routing plugin and always evaluates the eligible provider set for the model
-   - If `req.Provider` is already set (by a routing rule, the virtual key, or an explicit `provider/model` prefix from the user): keeps it as the primary; with the append-fallbacks-to-pinned toggle on, appends its healthy providers as fallbacks behind any configured ones, and with the re-route toggle on, a pinned provider that is failing for the model is moved to a healthy one (kept when nothing healthier exists). With both toggles off (their defaults), the pinned request passes through untouched
+   - If `req.Provider` is already set (by a router, the virtual key, or an explicit `provider/model` prefix from the user): keeps it as the primary; with the append-fallbacks-to-pinned toggle on, appends its healthy providers as fallbacks behind any configured ones, and with the re-route toggle on, a pinned provider that is failing for the model is moved to a healthy one (kept when nothing healthier exists). With both toggles off (their defaults), the pinned request passes through untouched
    - If not: performs performance-based provider selection across catalog providers
    - **Result**: `req.Provider`/`req.Model` set; `req.Fallbacks` extended with the sorted healthy fallback chain
 
@@ -1438,21 +1438,28 @@ This separation is what makes the two-level architecture so powerful!
 
 ---
 
-## Routing Rules (Dynamic Expression-Based Routing)
+## Routers (Dynamic Expression-Based Routing)
 
 <Info>
-  **Position in routing pipeline**: Routing Rules execute **before the virtual
+  **Position in routing pipeline**: Routers execute **before the virtual
   key's weighted provider selection** and can override it. They are evaluated before adaptive
   load balancing, enabling dynamic provider/model overrides based on runtime
-  conditions like headers, parameters, capacity metrics, and organizational
-  hierarchy.
+  conditions like headers, parameters, capacity metrics, organizational
+  hierarchy, and, for classifier routers, how complex the prompt is.
 </Info>
 
 ### Overview
 
-Routing Rules provide sophisticated, expression-based control over request routing using CEL expressions. Unlike governance routing (static weights), routing rules evaluate conditions dynamically at request time.
+[Routers](/features/routers) provide expression-based control over request routing using CEL expressions. Unlike governance routing (static weights), routers evaluate conditions dynamically at request time. There are two kinds:
 
-### When Routing Rules Execute
+- A **conditional router** sends the requests its condition matches to one of its weighted targets.
+- A **classifier router** classifies each request it takes as SIMPLE, MEDIUM, or COMPLEX and sends each tier to its own targets.
+
+<Note>
+Routers replaced routing rules and the Complexity Router in v3.0.0. See [Migrating to v3.0.0](/migration-guides/v3.0.0).
+</Note>
+
+### When Routers Execute
 
 ```mermaid
 flowchart TD
@@ -1461,8 +1468,9 @@ flowchart TD
     subgraph PreReq["PreRequestHook Phase (once per request)"]
         direction TB
         subgraph Gov["Routing Plugin"]
-            RuleMatch{"CEL Routing Rule<br/>Matches?"}
-            RuleDecision["Override:<br/>provider/model/fallbacks"]
+            RouterMatch{"Router selects<br/>a target?"}
+            RouterDecision["Apply target overrides"]
+            ProviderSet{"Provider set?"}
             GovRouting["VK Provider Selection<br/>(weighted random)"]
         end
         LB1["Enterprise LB Level 1:<br/>Provider Selection<br/>(pinned provider kept;<br/>fallbacks appended when<br/>toggle on)"]
@@ -1471,19 +1479,21 @@ flowchart TD
 
     LB2["LB Level 2: Key Selection<br/>(core, per attempt)"]
 
-    Start --> RuleMatch
-    RuleMatch -->|Yes| RuleDecision --> LB1
-    RuleMatch -->|No| GovRouting --> LB1
+    Start --> RouterMatch
+    RouterMatch -->|Yes| RouterDecision --> ProviderSet
+    RouterMatch -->|No| ProviderSet
+    ProviderSet -->|Yes| LB1
+    ProviderSet -->|No| GovRouting --> LB1
     LB1 --> Resolver --> LB2 --> Execute["Execute with<br/>selected provider + key"]
 ```
 
 ### How It Works
 
-All routing layers below execute inside the **PreRequestHook** phase in placement and order. Routing rules run in the routing plugin (`builtin` order 5), which then runs the virtual key's load balancing. Governance checks each attempt against the virtual key later, per attempt:
+All routing layers below execute inside the **PreRequestHook** phase in placement and order. Routers run in the routing plugin (`builtin` order 5), which then runs the virtual key's load balancing. Governance checks each attempt against the virtual key later, per attempt:
 
-1. **Routing rules evaluate first** in scope precedence order (VirtualKey → Team → Customer → Global)
-2. **If a routing rule matches**: provider/model/fallbacks are overridden; when the rule's target sets a provider, the VK `provider_configs` weighted selection is skipped
-3. **If no routing rule matches**: VK provider selection runs (weighted random)
+1. **Routers evaluate first** in scope precedence order (VirtualKey → User → Team → Customer → Global)
+2. **A selected target** overrides only the provider and model it specifies. A non-empty target fallback list replaces the current chain. Otherwise the chain stays intact.
+3. **VK weighted selection** runs only if the provider is still unset. A provider supplied by the caller or selected by a router skips this step.
 4. **Enterprise LB Level 1**: keeps a pre-set `req.Provider` as the primary, appending healthy fallbacks when the append-fallbacks-to-pinned toggle is on (and re-routing it only when it is failing for the model and the re-route toggle is on); otherwise performs performance-based selection
 5. **model-catalog-resolver**: last fallback — fills `req.Provider` from the catalog if no earlier plugin set it
 6. **Empty-provider validation** (core): returns 400 if `req.Provider` is still empty after the phase
@@ -1491,7 +1501,7 @@ All routing layers below execute inside the **PreRequestHook** phase in placemen
 
 ### Available CEL Variables
 
-Routing rules access request context through CEL variables:
+Router conditions access request context through CEL variables:
 
 ```cel
 // Request context
@@ -1511,10 +1521,9 @@ customer_id                // Customer ID
 budget_used                // Budget usage %
 tokens_used                // Token rate limit usage %
 request                    // Request rate limit usage %
-
-// Request complexity (available only when classification succeeds)
-complexity_tier            // SIMPLE, MEDIUM, or COMPLEX; otherwise unavailable and complexity-dependent rules fall through
 ```
+
+A condition cannot read the complexity tier: a classifier router decides the tier after it takes the request. See [Router conditions](/features/router-conditions#variables) for every variable.
 
 ### Examples
 
@@ -1527,7 +1536,7 @@ headers["x-tier"] == "premium"   // → openai/gpt-4o
 #### Route to fallback when budget high
 
 ```cel
-budget_used > 85                 // → groq/llama-2 (cheaper)
+budget_used > 85.0                 // → groq/llama-2 (cheaper)
 ```
 
 #### Route by team
@@ -1540,48 +1549,46 @@ team_name == "ml-research"       // → anthropic/claude-3-opus
 
 ```cel
 headers["x-environment"] == "production" &&
-tokens_used < 75 &&
+tokens_used < 75.0 &&
 team_name == "ai-platform"       // → openai/gpt-4o
 ```
 
 ### Scope Hierarchy
 
-Rules are evaluated in organizational precedence order (first-match-wins):
+Routers are evaluated in organizational precedence order (first-match-wins):
 
 ```
 1. VirtualKey scope (highest priority)
-2. Team scope
-3. Customer scope
-4. Global scope (lowest priority)
+2. User scope
+3. Team scope
+4. Customer scope
+5. Global scope (lowest priority)
 ```
 
-Within each scope, rules are sorted by **priority** (ascending: 0 before 10).
+Within each scope, routers are sorted by **priority** (ascending: 0 before 10). A router can be [chained](/features/routers#chaining) so the routers are walked again on the provider and model it chose.
 
 ### Key Features
 
 | Feature                | Description                                                            |
 | ---------------------- | ---------------------------------------------------------------------- |
 | **CEL Expressions**    | Powerful, composable condition language with multiple operators        |
-| **Scope Hierarchy**    | Rules at VirtualKey/Team/Customer/Global levels with proper precedence |
+| **Scope Hierarchy**    | Routers at VirtualKey/User/Team/Customer/Global levels with proper precedence |
 | **Dynamic Override**   | Override provider and/or model based on runtime conditions             |
-| **Fallback Chains**    | Define multiple fallback providers for automatic failover              |
+| **Complexity Tiers**   | Classifier routers send SIMPLE, MEDIUM, and COMPLEX requests to different models |
+| **Fallback Chains**    | Each target defines its own fallback providers for automatic failover  |
 | **Priority Ordering**  | Lower priority evaluated first within same scope                       |
 | **Capacity Awareness** | Access real-time budget and rate limit usage percentages               |
 
-<Info>
-For complexity-based routing driven by request content, see [Complexity Router](/features/complexity-router). It adds a `complexity_tier` CEL variable that lets routing rules steer SIMPLE, MEDIUM, and COMPLEX requests to different models.
-</Info>
-
 ### Integration with Governance
 
-Routing Rules execute **before** governance provider selection and can override it:
+Routers execute **before** governance provider selection and can override it:
 
-**If a routing rule matches**:
+**If a router takes the request**:
 
 ```
-Routing Rules evaluate
+Routers evaluate
                     ↓
-Rule matches: budget_used > 85
+Router matches: budget_used > 85.0
                     ↓
 Override: groq/llama-2 (cheaper provider)
                     ↓
@@ -1590,33 +1597,33 @@ Governance provider_configs SKIPPED
 Load Balancing selects best key
 ```
 
-**If no routing rule matches**:
+**If no router takes the request**:
 
 ```
-Routing Rules evaluate
+Routers evaluate
                     ↓
-No matching rule
+No matching router
                     ↓
 Governance decides: azure/gpt-4o (70% weight)
                     ↓
 Load Balancing selects best key
 ```
 
-**Key Insight**: Routing rules have higher precedence than governance provider_configs. If a routing rule matches, governance provider_configs are bypassed entirely.
+**Key Insight**: Routers have higher precedence than governance provider_configs. If a router's target sets a provider, governance provider_configs weighted selection is bypassed entirely. Governance still refuses a provider or model the virtual key does not allow (403).
 
 ### Integration with Load Balancing
 
-Routing Rules work **before** load balancing:
+Routers work **before** load balancing:
 
 ```
-Routing Rules decide: openai/gpt-4o
+Router decides: openai/gpt-4o
                     ↓
-Load Balancing Level 1: Honors the routing-rule provider (appends healthy fallbacks when the append-fallbacks-to-pinned switch is on)
+Load Balancing Level 1: Honors the router's provider (appends healthy fallbacks when the append-fallbacks-to-pinned switch is on)
                     ↓
 Load Balancing Level 2: Selects best OpenAI key based on performance
 ```
 
-Even when routing rules determine the provider, load balancing Level 2 still optimizes which API key to use within that provider.
+Even when a router determines the provider, load balancing Level 2 still optimizes which API key to use within that provider, unless the router's target pins a key.
 
 ### Use Cases
 
@@ -1625,18 +1632,20 @@ Even when routing rules determine the provider, load balancing Level 2 still opt
 - **Team preferences**: Different teams → different providers
 - **A/B testing**: Route subset of traffic to test models
 - **Regional routing**: EU users → EU providers (data residency)
+- **Complexity routing**: Simple prompts → small models, complex prompts → frontier models
 - **Complex logic**: Combine multiple conditions for sophisticated routing
 
 ### Dashboard & API
 
-Routing rules can be configured through:
+Routers can be configured through:
 
-- **Dashboard**: Visual rule builder with CEL expression editor
-- **API**: `POST /api/routing/rules` and related endpoints (the `/api/routing/*` namespace is available in **Bifrost v2.0.0 and above**; earlier versions use `/api/governance/routing-rules`)
-- **Scope**: Create rules at global, customer, team, or virtual key levels
-- **Priority**: Order rules within scope with numeric priority
+- **Dashboard**: **Models > Routers**, with a condition builder and CEL expression editor
+- **API**: `POST /api/routing/model-routers` and related endpoints under `/api/routing/model-routers`
+- **config.json**: the top-level [`model_routers`](/deployment-guides/config-json/governance#model-routers) array
+- **Scope**: Create routers at global, customer, team, user, or virtual key levels
+- **Priority**: Order routers within scope with numeric priority
 
-For complete documentation, see [Routing Rules Documentation](/providers/routing-rules).
+For complete documentation, see [Routers](/features/routers).
 
 ---
 
@@ -1650,13 +1659,14 @@ For complete documentation, see [Routing Rules Documentation](/providers/routing
    ✅ **Environment separation**: Different teams/apps need different provider access
    ✅ **Rate limit management**: Need to respect provider-specific rate limits
 
-2. **Use Routing Rules When:**
+2. **Use Routers When:**
 
    ✅ **Dynamic routing**: Route based on runtime request context (headers, parameters)
    ✅ **Capacity-aware routing**: Switch to fallback when budget/rate limits high
-   ✅ **Organization-based routing**: Different rules for teams/customers
+   ✅ **Organization-based routing**: Different routers for teams/customers
    ✅ **A/B testing**: Route subset of traffic to test new models
    ✅ **Complex conditions**: Multiple criteria (e.g., tier + capacity + team)
+   ✅ **Complexity-based routing**: Send simple prompts to small models and complex ones to frontier models
 
 3. **Use Load Balancing When:**
 
@@ -1668,8 +1678,8 @@ For complete documentation, see [Routing Rules Documentation](/providers/routing
 
 4. **Use All Three Together:**
 
-   ✅ **Complete solution**: Governance provides base routing, routing rules add dynamic override, load balancing optimizes keys
-   ✅ **Maximum flexibility**: Different Virtual Keys use different strategies (governance vs routing rules vs load balancing)
+   ✅ **Complete solution**: Governance provides base routing, routers add dynamic override, load balancing optimizes keys
+   ✅ **Maximum flexibility**: Different Virtual Keys use different strategies (governance vs routers vs load balancing)
    ✅ **Enterprise deployments**: Complex organizations with multiple requirements per layer
 
 ---
@@ -1685,9 +1695,9 @@ For complete documentation, see [Routing Rules Documentation](/providers/routing
     Configuration instructions for setting up governance routing via Virtual
     Keys (Web UI, API, config.json)
   </Card>
-  <Card title="Routing Rules" icon="sliders" href="/providers/routing-rules">
-    Dynamic, expression-based routing using CEL expressions for runtime
-    conditions
+  <Card title="Routers" icon="sliders" href="/features/routers">
+    Dynamic routing by CEL condition or by prompt complexity, with
+    per-target fallbacks
   </Card>
   <Card
     title="Adaptive Routing"
