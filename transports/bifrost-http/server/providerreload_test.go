@@ -3,12 +3,15 @@ package server
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync/atomic"
 	"testing"
 
 	"github.com/fasthttp/router"
 	"github.com/maximhq/bifrost/core/schemas"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/require"
@@ -112,6 +115,36 @@ func TestProviderKeyDeleteDropsTheKeyWithoutReadingTheDatabase(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, keys, 1)
 	require.Equal(t, "k1", keys[0].ID, "the deleted key is no longer served")
+}
+
+// TestAProviderCreatedAgainUnderItsNameReadsTheKeysGrantingItAgain checks a provider deleted and
+// created again under its name, which a node hears only as the new provider's save: its reload reads
+// the provider on its new row and reads again the virtual keys that granted it, so no key keeps the
+// grant the delete removed from its rows.
+func TestAProviderCreatedAgainUnderItsNameReadsTheKeysGrantingItAgain(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	t.Cleanup(func() { logger = prevLogger })
+	ctx := context.Background()
+	server := newReloadProviderServer(t, catalogForTest(t, nil), reloadTestProvider, []schemas.Key{reloadTestKey("k1", 1)}, false)
+	store := server.Config.ConfigStore
+	require.NoError(t, store.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{ID: "vk-1", Name: "app", Value: *schemas.NewSecretVar("sk-bf-app"), IsActive: schemas.Ptr(true)}))
+	require.NoError(t, store.CreateVirtualKeyProviderConfig(ctx, &configstoreTables.TableVirtualKeyProviderConfig{VirtualKeyID: "vk-1", Provider: string(reloadTestProvider), AllowedModels: schemas.WhiteList{"*"}}))
+	require.NoError(t, server.Config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-1"}}))
+	granted := func() bool {
+		t.Helper()
+		vk, ok := server.Config.LiveStore.Collections.VirtualKeys.Get("vk-1")
+		require.True(t, ok, "the key is in memory")
+		return vk.Grants != nil && slices.ContainsFunc(vk.Grants.Providers, func(g registry.ProviderGrant) bool { return g.Provider == string(reloadTestProvider) })
+	}
+	require.True(t, granted(), "the key grants the provider")
+
+	cfg, err := store.GetProviderConfig(ctx, reloadTestProvider)
+	require.NoError(t, err)
+	require.NoError(t, store.DeleteProvider(ctx, reloadTestProvider))
+	require.NoError(t, store.AddProvider(ctx, reloadTestProvider, *cfg))
+	require.NoError(t, server.ReloadProvider(ctx, reloadTestProvider))
+	require.False(t, granted(), "the key no longer grants the provider, as its rows do not")
 }
 
 // rearmRecorder is a base plugin that records each provider the complexity classifier is re-armed

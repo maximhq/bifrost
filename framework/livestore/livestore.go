@@ -166,13 +166,14 @@ func (e *MissingError) Error() string {
 // a contested unique key it re-reads.
 //
 // A load that reads records again through a link (the held children a parent it read no longer
-// lists, the SetNull children of a record it found gone) reads each such batch as a load of its
-// own: BeforeLoad runs with the batch as its scope right before the batch's query, from the context
-// the load's caller gave and under the record locks of the load that follows the link, and AfterLoad
-// with the batch's records once that load publishes, after the load's own AfterLoad, or
-// AfterLoadFailed when the batch's read fails. A pass that publishes nothing for another reason
-// drops the batch's values, and reads the batch again with a BeforeLoad of its own when it runs
-// again.
+// lists, the SetNull children of a record it found gone, the records a References link finds under
+// a record it read back under another row ID, the records it read that name a parent it found gone
+// or created again) reads each such batch as a load of its own: BeforeLoad runs with the batch as
+// its scope right before the batch's query, from the context the load's caller gave and under the
+// record locks of the load that follows the link, and AfterLoad with the batch's records once that
+// load publishes, after the load's own AfterLoad, or AfterLoadFailed when the batch's read fails. A
+// pass that publishes nothing for another reason drops the batch's values, and reads the batch again
+// with a BeforeLoad of its own when it runs again.
 //
 // The refs a hook is given are ordered by kind, then ID. A ref with Remove set names a record memory
 // does not hold once the change is in; one without names a record memory holds as it was read. The
@@ -434,6 +435,10 @@ type Store struct {
 	parents  map[Kind][]childHandle // the ChildOf links, under each child kind
 
 	kindOptions map[Kind][]any // options KindOptions adds to a kind's registration, each an Option of its records
+
+	// passes are the refresh passes under way, each told of every record removed while it reads
+	// (noteRemoval). mu guards it.
+	passes []*readPass
 
 	tablesMu sync.RWMutex // guards tables, states and caches; see Store
 	tables   map[string]tableHandle
@@ -860,8 +865,10 @@ func (s *Store) refreshContested(ctx context.Context, reads, holders []Ref, cfg 
 	}
 }
 
-// maxLockWidenings is how many times a refresh or a removal widens its record locks to records
-// memory did not list when it took them, before it takes every record lock instead.
+// maxLockWidenings is how many attempts a refresh or a removal makes, each again with its record
+// locks widened to records memory did not list when it took them, before one that takes every record
+// lock instead. A refresh counts each attempt a removal that came after its read spoiled too: under
+// every record lock no removal can, so it ends however many removals keep coming.
 const maxLockWidenings = 2
 
 // withoutRefs returns refs without the ones drop names, comparing kind and ID.
@@ -946,6 +953,7 @@ func (s *Store) removeLocked(ctx context.Context, removes, locked []Ref, all boo
 			if len(ids) == 0 {
 				continue
 			}
+			s.noteRemoval(nil, kind, ids)
 			for _, l := range s.children[kind] {
 				for _, id := range l.childrenOf(ids) {
 					c := Ref{Kind: l.child.kindName(), ID: id}
@@ -1011,15 +1019,90 @@ var retryWait = sleep
 // parent that a record read names and memory did not, such as a new record's parent: the attempt
 // publishes nothing and runs again with those records locked too. A record read before its
 // parent's removal is then read again after it, without its row or with the reference cleared.
+//
+// A References link locks no parent, so the removal of a record that a record read names only
+// through one can publish between that read and this publish. The removal notes what it removes
+// before it looks for the records naming it (noteRemoval), and an attempt that read a record naming
+// one noted since it began publishes nothing and reads again: the row was deleted before its removal
+// began, so the second read finds the reference gone. After maxLockWidenings attempts that published
+// nothing, of either cause, the next takes every record lock, which no removal runs beside.
 func (s *Store) refresh(ctx context.Context, refs, holders []Ref, cfg refreshOptions) ([]Ref, []*UniqueConflictError, error) {
 	locked := s.lockSet(append(slices.Clone(refs), holders...))
-	for widenings := 0; ; widenings++ {
-		missing, conflicts, more, err := s.refreshLocked(ctx, refs, holders, locked, widenings >= maxLockWidenings, cfg)
+	for passes := 0; ; passes++ {
+		missing, conflicts, more, err := s.refreshLocked(ctx, refs, holders, locked, passes >= maxLockWidenings, cfg)
+		if errors.Is(err, errReadBeforeRemoval) {
+			continue
+		}
 		if err != nil || len(more) == 0 {
 			return missing, conflicts, err
 		}
 		locked = append(locked, more...)
 	}
+}
+
+// errReadBeforeRemoval is what a refresh pass returns when a record it read names one removed, or
+// created again, since the pass began: the pass published nothing, and refresh runs it again.
+var errReadBeforeRemoval = errors.New("livestore: a record read names one removed since")
+
+// readPass is one refresh pass under way: the records noted as removed or created again since it
+// began.
+type readPass struct {
+	removed []Ref
+}
+
+// beginPass registers a refresh pass before its first read. The returned function ends it.
+func (s *Store) beginPass() (*readPass, func()) {
+	pass := &readPass{}
+	s.mu.Lock()
+	s.passes = append(s.passes, pass)
+	s.mu.Unlock()
+	return pass, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.passes = slices.DeleteFunc(s.passes, func(p *readPass) bool { return p == pass })
+	}
+}
+
+// noteRemoval tells every refresh pass under way that the records ids of kind are being removed, or
+// replaced by a record created again under their ID. Its caller does so before it looks for the
+// records naming them: a record another pass published by then is found by that look, and a pass
+// that publishes later sees the note and reads again. own is the pass that found them gone or
+// replaced, nil for a removal that reads nothing; it is not told, since it reads the records naming
+// them again itself, once (expandChildren), where a row that still names one would have it repeat
+// forever. Only a kind some References link names is noted.
+func (s *Store) noteRemoval(own *readPass, kind Kind, ids []string) {
+	if len(ids) == 0 || !slices.ContainsFunc(s.children[kind], func(l childHandle) bool { return l.removalOnly }) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, pass := range s.passes {
+		if pass == own {
+			continue
+		}
+		for _, id := range ids {
+			pass.removed = append(pass.removed, Ref{Kind: kind, ID: id})
+		}
+	}
+}
+
+// readBeforeRemoval reports whether p publishes a record naming, through a References link, one its
+// pass was told is removed. The caller holds s.mu.
+func (s *Store) readBeforeRemoval(p *plan) bool {
+	for _, kind := range kindsOf(p.pass.removed) {
+		var ids []string
+		for _, r := range p.pass.removed {
+			if r.Kind == kind {
+				ids = append(ids, r.ID)
+			}
+		}
+		for _, l := range s.children[kind] {
+			if l.removalOnly && len(l.names(p.upserts[l.child.kindName()], ids)) > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // lockSet lists the records a refresh of refs locks: refs, the children memory holds under them and
@@ -1146,8 +1229,11 @@ func (s *Store) refreshLocked(ctx context.Context, refs, holders, locked []Ref, 
 		unlock = s.lockRecords(locked)
 	}
 	defer unlock()
+	pass, end := s.beginPass()
+	defer end()
 
 	p := newPlan()
+	p.pass = pass
 	reads := make(map[Kind][]string)
 	for _, r := range refs {
 		if r.Remove {
@@ -1223,7 +1309,11 @@ func (s *Store) refreshLocked(ctx context.Context, refs, holders, locked []Ref, 
 			return nil, nil, more, nil
 		}
 	}
-	if conflicts := s.publish(ctx, p); len(conflicts) > 0 {
+	conflicts, stale := s.publishRead(ctx, p)
+	if stale {
+		return nil, nil, nil, errReadBeforeRemoval
+	}
+	if len(conflicts) > 0 {
 		return nil, conflicts, nil, nil
 	}
 	s.afterLoad(ctx, p)
@@ -1431,17 +1521,28 @@ func (s *Store) afterRemove(ctx context.Context, p *plan) {
 }
 
 // expandChildren adds to p the children of every parent p touches, following ChildOf links
-// level by level until no new parent appears, and References links for the parents p removes. A held child a refreshed parent no longer lists is
-// read by ID and kept, with its state, when its row still names a parent through the link (it
-// moved to another parent) or the link is SetNull, whose children outlive their parent. Otherwise
-// it is removed: its row is gone, or a Cascade child was left with no parent. A child a parent's
-// read returns on a Cascade link whose record names no parent through any link (its row changed
-// between the read of its ID and the read of its record) is not published, and is removed when
-// held: nothing would ever drop it, since no parent lists it. Each batch it reads again by ID, a
-// held child a parent no longer lists or the SetNull children of a parent found gone, is a load of
-// its own for the hooks (reread).
+// level by level until no new parent appears, and References links for the parents p removes or
+// reads back under another row ID (the records those links find are read again). A record p read
+// that names a parent p found gone or created again is read once more, since p may have read it
+// before the parent's delete. A held child a refreshed parent no longer lists is read by ID and
+// kept, with its state, when its row still names a parent through the link (it moved to another
+// parent) or the link is SetNull, whose children outlive their parent. Otherwise it is removed: its
+// row is gone, or a Cascade child was left with no parent. A child a parent's read returns on a
+// Cascade link whose record names no parent through any link (its row changed between the read of
+// its ID and the read of its record) is not published, and is removed when held: nothing would ever
+// drop it, since no parent lists it. Each batch it reads again by ID (the records a References link
+// finds, the records named by a parent found gone or created again, a held child a parent no longer
+// lists, the SetNull children of a parent found gone) is a load of its own for the hooks (reread).
 func (s *Store) expandChildren(ctx context.Context, p *plan) error {
 	done := make(map[Kind]map[string]struct{})
+	seenOf := func(kind Kind) map[string]struct{} {
+		seen := done[kind]
+		if seen == nil {
+			seen = make(map[string]struct{})
+			done[kind] = seen
+		}
+		return seen
+	}
 	queue := p.kinds()
 	for len(queue) > 0 {
 		kind := queue[0]
@@ -1450,11 +1551,7 @@ func (s *Store) expandChildren(ctx context.Context, p *plan) error {
 		if len(links) == 0 {
 			continue
 		}
-		seen := done[kind]
-		if seen == nil {
-			seen = make(map[string]struct{})
-			done[kind] = seen
-		}
+		seen := seenOf(kind)
 		var present, removed []string
 		for id := range p.upserts[kind] {
 			if _, ok := seen[id]; !ok {
@@ -1470,9 +1567,44 @@ func (s *Store) expandChildren(ctx context.Context, p *plan) error {
 		}
 		slices.Sort(present)
 		slices.Sort(removed)
+		// A record read under the ID of a held record with another row ID was created again. A
+		// record naming it by ID alone cannot tell the old row from the new one, and may already
+		// name the new one, so the records its References links find are read again, as their
+		// rows hold them now. Its ChildOf children are re-read below with the new record.
+		h := s.kinds[kind]
+		var recreated []string
+		for _, id := range present {
+			held, ok := h.heldRecord(id)
+			if !ok {
+				continue
+			}
+			if was, now := h.rowIDOf(held), h.rowIDOf(p.upserts[kind][id]); was != "" && now != "" && was != now {
+				recreated = append(recreated, id)
+			}
+		}
+		replaced := append(slices.Clone(removed), recreated...)
+		s.noteRemoval(p.pass, kind, replaced)
 		for _, l := range links {
 			childKind := l.child.kindName()
 			touched := false
+			again := s.readAgain(p, l, replaced, recreated)
+			if len(again) > 0 {
+				found, err := s.reread(ctx, p, l.child, again, "records naming "+string(kind))
+				if err != nil {
+					return err
+				}
+				for _, id := range again {
+					if v, ok := found[id]; ok {
+						p.upsert(childKind, id, v)
+					} else {
+						// Its row is gone since the first read, so it is not published. Its children
+						// may have been followed as a read record's; now they follow its removal.
+						delete(seenOf(childKind), id)
+						p.drop(childKind, id)
+					}
+				}
+				touched = true
+			}
 			if len(present) > 0 && s.db != nil && !l.removalOnly {
 				found, err := l.byParent(ctx, s.db, present)
 				if err != nil {
@@ -1492,7 +1624,8 @@ func (s *Store) expandChildren(ctx context.Context, p *plan) error {
 				// A held child the query no longer returns may have moved to another parent
 				// rather than been deleted, so it is read by ID: a row that names a parent through
 				// the link is kept under it, and a SetNull child is kept with the reference cleared.
-				// A row that is gone, or a Cascade child left with no parent, removes its record.
+				// A row that is gone removes its record. A Cascade child whose row names no parent
+				// through the link is removed unless this pass read it as another link's child.
 				// These children are under the parent's record locks already.
 				var left []string
 				for _, cid := range l.childrenOf(present) {
@@ -1506,9 +1639,14 @@ func (s *Store) expandChildren(ctx context.Context, p *plan) error {
 						return err
 					}
 					for _, id := range left {
-						if v, ok := still[id]; ok && (l.onDelete == SetNull || l.parentOf(v) != "") {
+						v, ok := still[id]
+						switch {
+						case !ok:
+							delete(seenOf(childKind), id)
+							p.drop(childKind, id)
+						case l.onDelete == SetNull || l.parentOf(v) != "":
 							p.upsert(childKind, id, v)
-						} else {
+						default:
 							p.remove(childKind, id)
 						}
 						touched = true
@@ -1524,6 +1662,8 @@ func (s *Store) expandChildren(ctx context.Context, p *plan) error {
 						touched = true
 					}
 				case SetNull:
+					// A record read again above is as its row holds it now.
+					ids = slices.DeleteFunc(ids, func(id string) bool { return slices.Contains(again, id) })
 					if s.db != nil && len(ids) > 0 {
 						found, err := s.reread(ctx, p, l.child, ids, "children of "+string(kind))
 						if err != nil {
@@ -1533,7 +1673,8 @@ func (s *Store) expandChildren(ctx context.Context, p *plan) error {
 							if v, ok := found[id]; ok {
 								p.upsert(childKind, id, v)
 							} else {
-								p.remove(childKind, id)
+								delete(seenOf(childKind), id)
+								p.drop(childKind, id)
 							}
 							touched = true
 						}
@@ -1548,6 +1689,32 @@ func (s *Store) expandChildren(ctx context.Context, p *plan) error {
 	return nil
 }
 
+// readAgain lists, in ID order, the records of l's kind that p must read again once it found the
+// parents replaced gone or created again, recreated being the latter: each record p read that names
+// one of replaced through l, whose read may be older than the parent's delete, and, through a
+// References link, each record memory holds under one of recreated that p neither read nor removes.
+// Without a database p read nothing, and there is nothing to read.
+func (s *Store) readAgain(p *plan, l childHandle, replaced, recreated []string) []string {
+	if len(replaced) == 0 || s.db == nil {
+		return nil
+	}
+	kind := l.child.kindName()
+	out := l.names(p.upserts[kind], replaced)
+	if l.removalOnly && len(recreated) > 0 {
+		for _, id := range l.childrenOf(recreated) {
+			if _, ok := p.removes[kind][id]; ok {
+				continue
+			}
+			if _, ok := p.upserts[kind][id]; ok {
+				continue
+			}
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // publish applies p under the store lock, kind by kind: the upserts in dependency order, calling
 // each kind's subscribers once its records are in, then the removals in reverse order, calling
 // each kind's subscribers once its records are gone. A reader therefore finds a referenced record,
@@ -1557,6 +1724,22 @@ func (s *Store) expandChildren(ctx context.Context, p *plan) error {
 func (s *Store) publish(ctx context.Context, p *plan) []*UniqueConflictError {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.publishLocked(ctx, p)
+}
+
+// publishRead is publish for what a refresh pass read. When p holds a record naming one removed
+// since the pass began it applies nothing and reports stale.
+func (s *Store) publishRead(ctx context.Context, p *plan) (conflicts []*UniqueConflictError, stale bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.readBeforeRemoval(p) {
+		return nil, true
+	}
+	return s.publishLocked(ctx, p), false
+}
+
+// publishLocked is publish under s.mu, which the caller holds.
+func (s *Store) publishLocked(ctx context.Context, p *plan) []*UniqueConflictError {
 	var conflicts []*UniqueConflictError
 	for _, kind := range s.order {
 		if ups := p.upserts[kind]; len(ups) > 0 {
@@ -1782,10 +1965,12 @@ func (s *Store) sweep() {
 }
 
 // plan is the set of records one refresh will write: upserts and removals per kind. An upsert
-// wins over a removal of the same record.
+// wins over a removal of the same record. pass is the refresh pass that read it, nil for a removal
+// and for a RefreshKind, which holds every record lock.
 type plan struct {
 	upserts map[Kind]map[string]any
 	removes map[Kind]map[string]struct{}
+	pass    *readPass
 	// rereads are the batches the plan read again through links, each a load of its own that the
 	// hooks hear of once the plan is published (afterLoad).
 	rereads []rereadLoad
@@ -1825,6 +2010,12 @@ func (p *plan) remove(kind Kind, id string) {
 		p.removes[kind] = m
 	}
 	m[id] = struct{}{}
+}
+
+// drop schedules the record for id to be dropped, in place of the one p would publish for it.
+func (p *plan) drop(kind Kind, id string) {
+	delete(p.upserts[kind], id)
+	p.remove(kind, id)
 }
 
 // unheld lists the IDs of ids that h holds no record for, in order.
@@ -1941,6 +2132,7 @@ type kindHandle interface {
 	sharePage(recs []any)
 	loadByID(ctx context.Context, db *gorm.DB, ids []string) (map[string]any, error)
 	idOf(v any) string
+	rowIDOf(v any) string
 	heldRecord(id string) (any, bool)
 	heldID(id string) (string, bool)
 	putAll(ids []string, ups map[string]any) []anyChange
@@ -1962,9 +2154,10 @@ type childHandle struct {
 	onDelete     OnDelete
 	removalOnly  bool // a References link: a parent's refresh reads nothing for it and a record's refresh locks no parent through it
 	byParent     func(ctx context.Context, db *gorm.DB, parentIDs []string) (map[string]any, error)
-	childrenOf   func(parentIDs []string) []string // the records memory holds under any of parentIDs, once each
-	parentOf     func(rec any) string              // the parent a child record names through this link, "" for none
-	namesAParent func(rec any) bool                // namesAParent reports whether a child record names a parent through any of its kind's links.
+	childrenOf   func(parentIDs []string) []string                      // the records memory holds under any of parentIDs, once each
+	names        func(recs map[string]any, parentIDs []string) []string // which of recs, records of the child kind by ID, name any of parentIDs through this link
+	parentOf     func(rec any) string                                   // the parent a child record names through this link, "" for none
+	namesAParent func(rec any) bool                                     // namesAParent reports whether a child record names a parent through any of its kind's links.
 }
 
 // internedHandle is what the store needs from an interned set.

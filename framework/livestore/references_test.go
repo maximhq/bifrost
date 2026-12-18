@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -88,6 +89,8 @@ type refFixture struct {
 	holderErr   atomic.Pointer[func() error] // fails the holders ByID read when it returns an error
 	holderHook  atomic.Pointer[func()]       // runs inside the holders ByID read, after the query
 	noteReads   atomic.Int32                 // calls to the notes ByID read
+	noteHook    atomic.Pointer[func()]       // runs inside the notes ByID read, after the query
+	memberHook  atomic.Pointer[func()]       // runs inside the members ByID read, after the query
 	members     *Collection[refMember]
 	partChecks  atomic.Int32 // calls to the members' names, one per part checked
 }
@@ -127,15 +130,7 @@ func newRefFixture(t *testing.T) *refFixture {
 		}
 		return nil
 	})
-	byID := holders.ByID
-	holders.ByID = func(ctx context.Context, db *gorm.DB, ids []string) ([]*refHolder, error) {
-		recs, err := byID(ctx, db, ids)
-		if h := f.holderHook.Load(); h != nil {
-			(*h)()
-		}
-		return recs, err
-	}
-	if f.holders, err = f.s.Register(Kind("holder"), []Kind{"target"}, holders,
+	if f.holders, err = f.s.Register(Kind("holder"), []Kind{"target"}, afterRead(holders, &f.holderHook),
 		References(Kind("target"), func(h *refHolder) []string { return h.Targets }, SetNull),
 	); err != nil {
 		t.Fatal(err)
@@ -144,14 +139,14 @@ func newRefFixture(t *testing.T) *refFixture {
 		f.noteReads.Add(1)
 		return nil
 	})
-	if f.notes, err = f.s.Register(Kind("note"), []Kind{"target"}, notes,
+	if f.notes, err = f.s.Register(Kind("note"), []Kind{"target"}, afterRead(notes, &f.noteHook),
 		MultiIndex("by_target", func(n *refNote) []string { return []string{n.TargetID} }),
 		ReferencesByIndex[refNote](Kind("target"), "by_target", nil, Cascade),
 	); err != nil {
 		t.Fatal(err)
 	}
 	if f.members, err = f.s.Register(Kind("member"), []Kind{"target"},
-		rowLoader(func(m *refMember) string { return m.ID }, func(r refMemberRow) *refMember { return &refMember{ID: r.ID, Part: refParts[r.PartID]} }, nil),
+		afterRead(rowLoader(func(m *refMember) string { return m.ID }, func(r refMemberRow) *refMember { return &refMember{ID: r.ID, Part: refParts[r.PartID]} }, nil), &f.memberHook),
 		referencesVia(Kind("target"), func(m *refMember) *refPart { return m.Part }, func(p *refPart) []string {
 			f.partChecks.Add(1)
 			return p.Targets
@@ -178,6 +173,19 @@ func newRefFixture(t *testing.T) *refFixture {
 	f.noteReads.Store(0)
 	f.partChecks.Store(0)
 	return f
+}
+
+// afterRead returns l with hook, when set, run inside every ByID read once its query returned.
+func afterRead[T any](l Loader[T], hook *atomic.Pointer[func()]) Loader[T] {
+	byID := l.ByID
+	l.ByID = func(ctx context.Context, db *gorm.DB, ids []string) ([]*T, error) {
+		recs, err := byID(ctx, db, ids)
+		if h := hook.Load(); h != nil {
+			(*h)()
+		}
+		return recs, err
+	}
+	return l
 }
 
 // rowLoader is a Loader over the table of R, building each record with build and keying it by id;
@@ -481,5 +489,662 @@ func TestAReferenceThroughASharedPartChecksEachPartOnce(t *testing.T) {
 	}
 	if got := f.partChecks.Load(); got >= 10 {
 		t.Fatalf("part checks = %d, want fewer than the ten members: each read of the collection checks a part once", got)
+	}
+}
+
+// TestARefreshWhoseReadAnotherRemovalOutranReadsAgain removes a target while a refresh has read, from
+// before the delete, a record that names it and that memory does not hold as naming it. The removal
+// finds nothing to re-read and waits for no lock, and the refresh reads the record again instead of
+// publishing the dead reference, however the link finds its records and whether the removal was told
+// of the delete or read the row gone.
+func TestARefreshWhoseReadAnotherRemovalOutranReadsAgain(t *testing.T) {
+	removals := map[string]Ref{
+		"a removal told of the delete":    {Kind: "target", ID: "t1", Remove: true},
+		"a refresh that finds it deleted": {Kind: "target", ID: "t1"},
+	}
+	for removalName, remove := range removals {
+		for _, tc := range []struct {
+			name    string
+			ref     Ref
+			hook    func(*refFixture) *atomic.Pointer[func()]
+			grant   func(db *gorm.DB) error // the record's row comes to name t1
+			cleared func(db *gorm.DB) error // what the delete of t1 does to that row
+			dead    func(*refFixture) string
+		}{
+			{
+				name:    "a reference found by reading the collection",
+				ref:     Ref{Kind: "holder", ID: "h3"},
+				hook:    func(f *refFixture) *atomic.Pointer[func()] { return &f.holderHook },
+				grant:   func(db *gorm.DB) error { return db.Model(&refHolderRow{ID: "h3"}).Update("targets", "t1,t2").Error },
+				cleared: func(db *gorm.DB) error { return db.Model(&refHolderRow{ID: "h3"}).Update("targets", "t2").Error },
+				dead: func(f *refFixture) string {
+					if h, ok := f.holders.Get("h3"); !ok || strings.Join(h.Targets, ",") != "t2" {
+						return fmt.Sprintf("h3 = %+v, want it naming only t2", h)
+					}
+					return ""
+				},
+			},
+			{
+				name:    "a reference found through an index",
+				ref:     Ref{Kind: "note", ID: "n2"},
+				hook:    func(f *refFixture) *atomic.Pointer[func()] { return &f.noteHook },
+				grant:   func(db *gorm.DB) error { return db.Model(&refNoteRow{ID: "n2"}).Update("target_id", "t1").Error },
+				cleared: func(db *gorm.DB) error { return db.Delete(&refNoteRow{ID: "n2"}).Error },
+				dead: func(f *refFixture) string {
+					if n, ok := f.notes.Get("n2"); ok {
+						return fmt.Sprintf("n2 = %+v, want it gone with its target", n)
+					}
+					return ""
+				},
+			},
+			{
+				name:    "a reference through a shared part",
+				ref:     Ref{Kind: "member", ID: "m1"},
+				hook:    func(f *refFixture) *atomic.Pointer[func()] { return &f.memberHook },
+				grant:   func(db *gorm.DB) error { return db.Model(&refMemberRow{ID: "m1"}).Update("part_id", "a").Error },
+				cleared: func(db *gorm.DB) error { return db.Model(&refMemberRow{ID: "m1"}).Update("part_id", "b").Error },
+				dead: func(f *refFixture) string {
+					if m, ok := f.members.Get("m1"); !ok || m.Part != refParts["b"] {
+						return fmt.Sprintf("m1 = %+v, want it holding part b", m)
+					}
+					return ""
+				},
+			},
+		} {
+			t.Run(tc.name+", "+removalName, func(t *testing.T) {
+				ctx := context.Background()
+				f := newRefFixture(t)
+				requireDistinctStripes(t, Ref{Kind: "target", ID: "t1"}, tc.ref)
+				if err := tc.grant(f.db); err != nil {
+					t.Fatal(err)
+				}
+				queried, release := holdFirstRead(t, tc.hook(f))
+				inFlight := make(chan error, 1)
+				go func() { inFlight <- f.s.Refresh(ctx, []Ref{tc.ref}) }()
+				waitStarted(t, queried, inFlight)
+
+				if err := f.db.Delete(&refTargetRow{ID: "t1"}).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := tc.cleared(f.db); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.s.Refresh(ctx, []Ref{remove}); err != nil {
+					t.Fatal(err)
+				}
+				release()
+				waitRefreshes(t, inFlight, 1)
+				if _, ok := f.targets.Get("t1"); ok {
+					t.Fatal("the removed target is still held")
+				}
+				if dead := tc.dead(f); dead != "" {
+					t.Fatal(dead)
+				}
+			})
+		}
+	}
+}
+
+// TestARefreshEndsWhileRemovalsOfARecordItNamesKeepComing refreshes a holder whose row names a
+// target that has no row, while removals of that target never stop: the refresh reads again a few
+// times, then takes every record lock, so it publishes with the removals still coming.
+func TestARefreshEndsWhileRemovalsOfARecordItNamesKeepComing(t *testing.T) {
+	ctx := context.Background()
+	f := newRefFixture(t)
+	mustCreate(t, f.db, []refHolderRow{{ID: "h4", Targets: "t9"}})
+	// Every read the refresh makes waits for a removal that began after it, but the last, whose
+	// refresh holds every record lock: the removals wait for it. Once h4 is held, the removals re-read
+	// it as a record naming t9; those reads are not the refresh's, and wait for nothing.
+	var removals, reads atomic.Int64
+	wait := func() {
+		if _, held := f.holders.Get("h4"); held {
+			return
+		}
+		from, limit := removals.Load(), 10*time.Second
+		if reads.Add(1) > maxLockWidenings {
+			limit = 300 * time.Millisecond
+		}
+		for deadline := time.Now().Add(limit); removals.Load() < from+2 && time.Now().Before(deadline); {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	f.holderHook.Store(&wait)
+	stop, removing := make(chan struct{}), make(chan struct{})
+	end := sync.OnceFunc(func() {
+		close(stop)
+		<-removing
+	})
+	t.Cleanup(end)
+	go func() {
+		defer close(removing)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err := f.s.Refresh(ctx, []Ref{{Kind: "target", ID: "t9", Remove: true}}); err != nil {
+				t.Error(err)
+				return
+			}
+			removals.Add(1)
+		}
+	}()
+	done := make(chan error, 1)
+	go func() { done <- f.s.Refresh(ctx, []Ref{{Kind: "holder", ID: "h4"}}) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Error("the refresh had not ended after thirty seconds of removals")
+	}
+	end()
+	if t.Failed() {
+		return
+	}
+	if n := reads.Load(); n != maxLockWidenings+1 {
+		t.Fatalf("the refresh read h4 %d times, want %d", n, maxLockWidenings+1)
+	}
+	if _, ok := f.holders.Get("h4"); !ok {
+		t.Fatal("h4 is not held after its refresh")
+	}
+}
+
+// TestARefreshPublishesARecordWhoseRowNamesAMissingOne refreshes, at once, a holder and the target
+// its row names, which has no row: the holder is read once more, in case the target's delete came
+// after its first read, and published as its row reads, with no third read.
+func TestARefreshPublishesARecordWhoseRowNamesAMissingOne(t *testing.T) {
+	f := newRefFixture(t)
+	mustCreate(t, f.db, []refHolderRow{{ID: "h4", Targets: "t9"}})
+	if err := f.s.Refresh(context.Background(), []Ref{{Kind: "holder", ID: "h4"}, {Kind: "target", ID: "t9"}}); err != nil {
+		t.Fatal(err)
+	}
+	if h4, ok := f.holders.Get("h4"); !ok || strings.Join(h4.Targets, ",") != "t9" {
+		t.Fatalf("h4 = %+v, want it as its row reads", h4)
+	}
+	if got := f.holderReads.Load(); got != 2 {
+		t.Fatalf("holder reads = %d, want 2", got)
+	}
+}
+
+// TestARefreshOfARecordAndTheOneItNamesReadsItAgainWhenThatOneIsGone refreshes a holder and a
+// target it names in one call, with the target deleted between their two reads: the holder is read
+// once more, and published without the target or, when its own row went with it, removed.
+func TestARefreshOfARecordAndTheOneItNamesReadsItAgainWhenThatOneIsGone(t *testing.T) {
+	for name, tc := range map[string]struct {
+		holder func(*gorm.DB) error // what the target's delete does to the holder's row
+		held   bool
+	}{
+		"the holder's row no longer names it": {
+			holder: func(db *gorm.DB) error {
+				return db.Model(&refHolderRow{ID: "h1"}).Update("targets", "t2").Error
+			},
+			held: true,
+		},
+		"the holder's row is gone too": {
+			holder: func(db *gorm.DB) error { return db.Delete(&refHolderRow{ID: "h1"}).Error },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newRefFixture(t)
+			// No other record names t5, so nothing but the holder's own read can bring the reference back.
+			mustCreate(t, f.db, []refTargetRow{{ID: "t5"}})
+			if err := f.s.Refresh(ctx, []Ref{{Kind: "target", ID: "t5"}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.db.Model(&refHolderRow{ID: "h1"}).Update("targets", "t2,t5").Error; err != nil {
+				t.Fatal(err)
+			}
+			var once sync.Once
+			drop := func() {
+				once.Do(func() {
+					if err := f.db.Delete(&refTargetRow{ID: "t5"}).Error; err != nil {
+						t.Error(err)
+					}
+					if err := tc.holder(f.db); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			f.holderHook.Store(&drop)
+			if err := f.s.Refresh(ctx, []Ref{{Kind: "holder", ID: "h1"}, {Kind: "target", ID: "t5"}}); err != nil {
+				t.Fatal(err)
+			}
+			h, held := f.holders.Get("h1")
+			if held != tc.held {
+				t.Fatalf("h1 held = %t, want %t, as its row is", held, tc.held)
+			}
+			if held && strings.Join(h.Targets, ",") != "t2" {
+				t.Fatalf("h1 names %v, want t2 alone, as its row does", h.Targets)
+			}
+			if _, ok := f.targets.Get("t5"); ok {
+				t.Fatal("t5, whose row is gone, is still held")
+			}
+		})
+	}
+}
+
+// rowClientRow, rowToolRow, rowGrantRow and rowNoteRow are the schema of the row ID tests: a client
+// has a row ID that a client created again under the same ID never reuses, a tool belongs to its
+// client, a grant lists clients by ID and row ID, kept as comma-separated id@row pairs, and a note
+// names its client.
+type rowClientRow struct {
+	ID    string `gorm:"primaryKey"`
+	RowID string
+}
+
+// TableName names the clients table.
+func (rowClientRow) TableName() string { return "row_clients" }
+
+type rowToolRow struct {
+	ID       string `gorm:"primaryKey"`
+	ClientID string
+}
+
+// TableName names the tools table.
+func (rowToolRow) TableName() string { return "row_tools" }
+
+type rowGrantRow struct {
+	ID      string `gorm:"primaryKey"`
+	Entries string
+}
+
+// TableName names the grants table.
+func (rowGrantRow) TableName() string { return "row_grants" }
+
+type rowNoteRow struct {
+	ID       string `gorm:"primaryKey"`
+	ClientID string
+}
+
+// TableName names the notes table.
+func (rowNoteRow) TableName() string { return "row_notes" }
+
+// rowClient, rowTool, rowGrant and rowNote are the records the rows build; rowEntry is one client a
+// grant lists.
+type rowClient struct{ ID, RowID string }
+
+type rowTool struct{ ID, ClientID string }
+
+type rowEntry struct{ ClientID, RowID string }
+
+type rowGrant struct {
+	ID      string
+	Entries []rowEntry
+}
+
+type rowNote struct{ ID, ClientID string }
+
+// buildRowGrant builds a grant from its row: no entries for an empty column.
+func buildRowGrant(r rowGrantRow) *rowGrant {
+	g := &rowGrant{ID: r.ID}
+	if r.Entries == "" {
+		return g
+	}
+	for _, pair := range strings.Split(r.Entries, ",") {
+		id, row, _ := strings.Cut(pair, "@")
+		g.Entries = append(g.Entries, rowEntry{ClientID: id, RowID: row})
+	}
+	return g
+}
+
+// rowFixture is a store whose clients declare row IDs (RowID): tools are their children (ChildOf,
+// Cascade), grants name them by ID (References, SetNull) and notes name them through an index
+// (ReferencesByIndex, Cascade).
+type rowFixture struct {
+	db         *gorm.DB
+	s          *Store
+	clients    *Collection[rowClient]
+	tools      *Collection[rowTool]
+	grants     *Collection[rowGrant]
+	notes      *Collection[rowNote]
+	grantReads atomic.Int32           // calls to the grants ByID read
+	grantHook  atomic.Pointer[func()] // runs inside the grants ByID read, after the query
+}
+
+// newRowFixture registers clients, tools, grants and notes over a fresh database and loads it:
+// client c1 on row 7 with tool k1 and note n1, client c2 on row 3 with tool k2, and grants h1 of
+// c1's row 7 and c2's row 3, h2 of a row 8 of c1, and h3 of c2's row 3.
+func newRowFixture(t *testing.T) *rowFixture {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if err := db.AutoMigrate(&rowClientRow{}, &rowToolRow{}, &rowGrantRow{}, &rowNoteRow{}); err != nil {
+		t.Fatal(err)
+	}
+	f := &rowFixture{db: db, s: newStore()}
+	t.Cleanup(f.s.Close)
+	if f.clients, err = f.s.Register(Kind("client"), nil,
+		rowLoader(func(c *rowClient) string { return c.ID }, func(r rowClientRow) *rowClient { return &rowClient{ID: r.ID, RowID: r.RowID} }, nil),
+		RowID(func(c *rowClient) string { return c.RowID }),
+	); err != nil {
+		t.Fatal(err)
+	}
+	buildTool := func(r rowToolRow) *rowTool { return &rowTool{ID: r.ID, ClientID: r.ClientID} }
+	toolsOf := func(ctx context.Context, db *gorm.DB, clientIDs []string) ([]*rowTool, error) {
+		var found []rowToolRow
+		if err := db.WithContext(ctx).Where("client_id IN ?", clientIDs).Find(&found).Error; err != nil {
+			return nil, err
+		}
+		out := make([]*rowTool, 0, len(found))
+		for _, r := range found {
+			out = append(out, buildTool(r))
+		}
+		return out, nil
+	}
+	if f.tools, err = f.s.Register(Kind("tool"), []Kind{"client"},
+		rowLoader(func(k *rowTool) string { return k.ID }, buildTool, nil),
+		ChildOf(Kind("client"), func(k *rowTool) string { return k.ClientID }, toolsOf, Cascade),
+	); err != nil {
+		t.Fatal(err)
+	}
+	grantClients := func(g *rowGrant) []string {
+		out := make([]string, 0, len(g.Entries))
+		for _, e := range g.Entries {
+			out = append(out, e.ClientID)
+		}
+		return out
+	}
+	grantLoader := rowLoader(func(g *rowGrant) string { return g.ID }, buildRowGrant, func() error {
+		f.grantReads.Add(1)
+		return nil
+	})
+	if f.grants, err = f.s.Register(Kind("grant"), []Kind{"client"}, afterRead(grantLoader, &f.grantHook),
+		References(Kind("client"), grantClients, SetNull),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if f.notes, err = f.s.Register(Kind("row_note"), []Kind{"client"},
+		rowLoader(func(n *rowNote) string { return n.ID }, func(r rowNoteRow) *rowNote { return &rowNote{ID: r.ID, ClientID: r.ClientID} }, nil),
+		MultiIndex("by_client", func(n *rowNote) []string { return []string{n.ClientID} }),
+		ReferencesByIndex[rowNote](Kind("client"), "by_client", nil, Cascade),
+	); err != nil {
+		t.Fatal(err)
+	}
+	mustCreate(t, db, []rowClientRow{{ID: "c1", RowID: "7"}, {ID: "c2", RowID: "3"}})
+	mustCreate(t, db, []rowToolRow{{ID: "k1", ClientID: "c1"}, {ID: "k2", ClientID: "c2"}})
+	mustCreate(t, db, []rowGrantRow{{ID: "h1", Entries: "c1@7,c2@3"}, {ID: "h2", Entries: "c1@8"}, {ID: "h3", Entries: "c2@3"}})
+	mustCreate(t, db, &rowNoteRow{ID: "n1", ClientID: "c1"})
+	if err := f.s.LoadAll(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	f.grantReads.Store(0)
+	return f
+}
+
+// entriesOf returns grant id's entries as id@row pairs, and whether the grant is held.
+func (f *rowFixture) entriesOf(id string) (string, bool) {
+	g, ok := f.grants.Get(id)
+	if !ok {
+		return "", false
+	}
+	pairs := make([]string, 0, len(g.Entries))
+	for _, e := range g.Entries {
+		pairs = append(pairs, e.ClientID+"@"+e.RowID)
+	}
+	return strings.Join(pairs, ","), true
+}
+
+// TestARefreshThatReadsARecordOnItsOwnRowReadsNoRecordNamingIt refreshes a client whose row ID did
+// not change: no grant naming it is read.
+func TestARefreshThatReadsARecordOnItsOwnRowReadsNoRecordNamingIt(t *testing.T) {
+	f := newRowFixture(t)
+	if err := f.s.Refresh(context.Background(), []Ref{{Kind: "client", ID: "c1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.grantReads.Load(); n != 0 {
+		t.Fatalf("grant reads = %d, want none", n)
+	}
+}
+
+// TestARefreshThatReadsARecordOnAnotherRowReadsTheRecordsNamingItAgain refreshes a client whose row
+// was deleted and created again under the same ID, after memory already read a note created for the
+// new client: the records naming the client are read again, so a grant of the old row loses it, a
+// grant of the new row stays, the note of the old client goes, the note of the new one stays (it
+// names the client by ID alone, like the old one), and the client's tools are read again under the
+// new row.
+func TestARefreshThatReadsARecordOnAnotherRowReadsTheRecordsNamingItAgain(t *testing.T) {
+	ctx := context.Background()
+	f := newRowFixture(t)
+	if err := f.db.Model(&rowClientRow{}).Where("id = ?", "c1").Update("row_id", "8").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Delete(&rowToolRow{ID: "k1"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Delete(&rowNoteRow{ID: "n1"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Model(&rowGrantRow{}).Where("id = ?", "h1").Update("entries", "c2@3").Error; err != nil {
+		t.Fatal(err)
+	}
+	mustCreate(t, f.db, &rowToolRow{ID: "k3", ClientID: "c1"})
+	mustCreate(t, f.db, &rowNoteRow{ID: "n2", ClientID: "c1"})
+	if err := f.s.Refresh(ctx, []Ref{{Kind: "row_note", ID: "n2"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := f.s.Refresh(ctx, []Ref{{Kind: "client", ID: "c1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := f.clients.Get("c1"); !ok || c.RowID != "8" {
+		t.Fatalf("c1 = %+v, %v; want the record on row 8", c, ok)
+	}
+	if entries, _ := f.entriesOf("h1"); entries != "c2@3" {
+		t.Fatalf("h1 = %q, want its grant of c1's old row 7 gone", entries)
+	}
+	if entries, _ := f.entriesOf("h2"); entries != "c1@8" {
+		t.Fatalf("h2 = %q, want its grant of c1's new row 8 kept", entries)
+	}
+	if _, ok := f.notes.Get("n1"); ok {
+		t.Fatal("n1, the old client's note, is still held")
+	}
+	if _, ok := f.notes.Get("n2"); !ok {
+		t.Fatal("n2, the note of the client created again, was removed")
+	}
+	if _, ok := f.tools.Get("k1"); ok {
+		t.Fatal("k1, the old row's tool, is still held")
+	}
+	if k, ok := f.tools.Get("k3"); !ok || k.ClientID != "c1" {
+		t.Fatalf("k3 = %+v, %v; want the new row's tool read under c1", k, ok)
+	}
+}
+
+// TestTheRecordsNamingARecordCreatedAgainAreReadAgainAsLoadsOfTheirOwn refreshes a client whose
+// row was deleted and created again under the same ID: the grants and notes its References links
+// find are read again, each link's batch a load of its own for the hooks, with a BeforeLoad that
+// has the batch as its scope and an AfterLoad with the batch once the refresh publishes. The first
+// pass reaches records outside its record locks and publishes nothing, so its batches hear no
+// AfterLoad, and the pass that runs again reads them with BeforeLoad calls of their own.
+func TestTheRecordsNamingARecordCreatedAgainAreReadAgainAsLoadsOfTheirOwn(t *testing.T) {
+	f := newRowFixture(t)
+	h := &recordingHook{}
+	f.s.hooks = []Hook{h}
+	if err := f.db.Model(&rowClientRow{}).Where("id = ?", "c1").Update("row_id", "8").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.Refresh(context.Background(), []Ref{{Kind: "client", ID: "c1"}}); err != nil {
+		t.Fatal(err)
+	}
+	requireCalls(t, h,
+		beforeLoadCall(1, scopeOf(readRef("client", "c1"))),
+		beforeLoadCall(2, scopeOf(readRef("grant", "h1"), readRef("grant", "h2"))),
+		beforeLoadCall(3, scopeOf(readRef("row_note", "n1"))),
+		beforeLoadCall(4, scopeOf(readRef("grant", "h1"), readRef("grant", "h2"))),
+		beforeLoadCall(5, scopeOf(readRef("row_note", "n1"))),
+		afterLoadCall(1, readRef("client", "c1"), readRef("grant", "h1"), readRef("grant", "h2"), readRef("row_note", "n1"), readRef("tool", "k1")),
+		afterLoadCall(4, readRef("grant", "h1"), readRef("grant", "h2")),
+		afterLoadCall(5, readRef("row_note", "n1")),
+	)
+}
+
+// TestARefreshThatReadBeforeARecordWasCreatedAgainReadsAgain reads a grant of a client's old row,
+// holds that read while the client is deleted, created again and refreshed on its new row, and then
+// lets it go: the grant is read again, so the old row's entry does not come back.
+func TestARefreshThatReadBeforeARecordWasCreatedAgainReadsAgain(t *testing.T) {
+	ctx := context.Background()
+	f := newRowFixture(t)
+	mustCreate(t, f.db, &rowGrantRow{ID: "h9", Entries: "c1@7"})
+	queried, release := holdFirstRead(t, &f.grantHook)
+	inFlight := make(chan error, 1)
+	go func() { inFlight <- f.s.Refresh(ctx, []Ref{{Kind: "grant", ID: "h9"}}) }()
+	waitStarted(t, queried, inFlight)
+	if err := f.db.Model(&rowClientRow{}).Where("id = ?", "c1").Update("row_id", "8").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Model(&rowGrantRow{}).Where("id = ?", "h9").Update("entries", "").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.Refresh(ctx, []Ref{{Kind: "client", ID: "c1"}}); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	waitRefreshes(t, inFlight, 1)
+	if entries, ok := f.entriesOf("h9"); !ok || entries != "" {
+		t.Fatalf("h9 = %q, %v; want it with no entry, as its row is", entries, ok)
+	}
+}
+
+// lampParentRow, lampRow and bulbRow are the schema of a record with parents of two kinds: a lamp
+// has a lender and a room, both rows of one table, and a bulb belongs to its lamp. A refresh follows
+// the lender first, as kinds are followed in name order.
+type lampParentRow struct {
+	ID string `gorm:"primaryKey"`
+}
+
+type lampRow struct {
+	ID       string `gorm:"primaryKey"`
+	RoomID   string
+	LenderID string
+}
+
+type bulbRow struct {
+	ID     string `gorm:"primaryKey"`
+	LampID string
+}
+
+// lampFixture is a store with lamps under their lenders and rooms, and bulbs under their lamps.
+type lampFixture struct {
+	db    *gorm.DB
+	s     *Store
+	lamps *Collection[lampRow]
+	bulbs *Collection[bulbRow]
+}
+
+// newLampFixture registers lenders, rooms, lamps and bulbs, linking a lamp to its lender and its
+// room with the given options, and loads lamp l1 of room r1 and lender e1 with its bulb b1.
+func newLampFixture(t *testing.T, links ...Option[lampRow]) *lampFixture {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if err := db.AutoMigrate(&lampParentRow{}, &lampRow{}, &bulbRow{}); err != nil {
+		t.Fatal(err)
+	}
+	f := &lampFixture{db: db, s: newStore()}
+	t.Cleanup(f.s.Close)
+	for _, kind := range []Kind{"lender", "room"} {
+		if _, err := f.s.Register(kind, nil, rowLoader(func(r *lampParentRow) string { return r.ID }, func(r lampParentRow) *lampParentRow { return &r }, nil)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f.lamps, err = f.s.Register(Kind("lamp"), []Kind{"lender", "room"},
+		rowLoader(func(r *lampRow) string { return r.ID }, func(r lampRow) *lampRow { return &r }, nil), links...); err != nil {
+		t.Fatal(err)
+	}
+	if f.bulbs, err = f.s.Register(Kind("bulb"), []Kind{"lamp"},
+		rowLoader(func(r *bulbRow) string { return r.ID }, func(r bulbRow) *bulbRow { return &r }, nil),
+		References(Kind("lamp"), func(b *bulbRow) []string { return []string{b.LampID} }, Cascade)); err != nil {
+		t.Fatal(err)
+	}
+	mustCreate(t, db, []lampParentRow{{ID: "r1"}, {ID: "e1"}})
+	mustCreate(t, db, &lampRow{ID: "l1", RoomID: "r1", LenderID: "e1"})
+	mustCreate(t, db, &bulbRow{ID: "b1", LampID: "l1"})
+	if err := f.s.LoadAll(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// lampsWhere reads the lamps whose column names any of the given parents, running before, when
+// set, ahead of the query.
+func lampsWhere(column string, before func()) func(context.Context, *gorm.DB, []string) ([]*lampRow, error) {
+	return func(ctx context.Context, db *gorm.DB, ids []string) ([]*lampRow, error) {
+		if before != nil {
+			before()
+		}
+		var found []*lampRow
+		err := db.WithContext(ctx).Where(column+" IN ?", ids).Find(&found).Error
+		return found, err
+	}
+}
+
+// TestAChildThatMovedToAParentOfAnotherKindStays takes a lamp out of its room, leaving its lender,
+// both parents it would go with, and refreshes both in one call: the lender's read finds the lamp,
+// and the room no longer listing it does not drop it.
+func TestAChildThatMovedToAParentOfAnotherKindStays(t *testing.T) {
+	f := newLampFixture(t,
+		ChildOf(Kind("lender"), func(l *lampRow) string { return l.LenderID }, lampsWhere("lender_id", nil), Cascade),
+		ChildOf(Kind("room"), func(l *lampRow) string { return l.RoomID }, lampsWhere("room_id", nil), Cascade))
+	if err := f.db.Model(&lampRow{ID: "l1"}).Update("room_id", "").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.Refresh(context.Background(), []Ref{{Kind: "lender", ID: "e1"}, {Kind: "room", ID: "r1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if l, ok := f.lamps.Get("l1"); !ok || l.RoomID != "" || l.LenderID != "e1" {
+		t.Fatalf("l1 = %+v, held %t, want it held under e1 alone", l, ok)
+	}
+	if _, ok := f.bulbs.Get("b1"); !ok {
+		t.Fatal("b1 went though its lamp stays")
+	}
+}
+
+// TestAChildWhoseRowGoesBetweenItsParentsReadsIsRemoved refreshes a lamp's lender and room in one
+// call, with the lamp's row deleted after the lender's read found it and before the room's: the
+// room's read of the lamp it no longer lists finds the row gone, so the lamp goes, and its bulb with
+// it, rather than being published as the lender's read found it.
+func TestAChildWhoseRowGoesBetweenItsParentsReadsIsRemoved(t *testing.T) {
+	var db atomic.Pointer[gorm.DB]
+	var once sync.Once
+	deleteLamp := func() {
+		once.Do(func() {
+			for _, row := range []any{&bulbRow{ID: "b1"}, &lampRow{ID: "l1"}} {
+				if err := db.Load().Delete(row).Error; err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	f := newLampFixture(t,
+		ChildOf(Kind("lender"), func(l *lampRow) string { return l.LenderID }, lampsWhere("lender_id", nil), Cascade),
+		ChildOf(Kind("room"), func(l *lampRow) string { return l.RoomID }, lampsWhere("room_id", deleteLamp), Cascade))
+	db.Store(f.db)
+	if err := f.s.Refresh(context.Background(), []Ref{{Kind: "lender", ID: "e1"}, {Kind: "room", ID: "r1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if l, ok := f.lamps.Get("l1"); ok {
+		t.Fatalf("l1 = %+v, want it gone, as its row is", l)
+	}
+	if b, ok := f.bulbs.Get("b1"); ok {
+		t.Fatalf("b1 = %+v, want it gone with its lamp", b)
 	}
 }
