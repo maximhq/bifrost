@@ -32,6 +32,8 @@ if (!appDir) {
 
 // A real event stream starts with a big-endian 4-byte message length, so the first byte is a
 // control character; the fixture answers InvokeAgent with bytes shaped like that.
+const fixtureJobArn = "arn:aws:bedrock:us-west-2:000000000000:model-invocation-job/fixturejob01";
+
 const eventStream = Buffer.concat([Buffer.from([0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0, 0]), Buffer.from("fixture-event")]);
 
 // ConverseStream requires binary AWS frames, including both CRCs, rather than SSE text.
@@ -104,6 +106,14 @@ const endpoints = createTlsEndpoints({
 		if (/^\/model\/.+\/converse$/.test(url)) {
 			return { status: 200, headers: { "Content-Type": "application/json", "X-Amzn-Requestid": "req-converse" }, body: JSON.stringify({ output: { message: { role: "assistant", content: [{ text: "OK" }] } }, stopReason: "end_turn", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 }, metrics: { latencyMs: 1 } }) };
 		}
+		// Batch: CreateModelInvocationJob returns only the job ARN, and the gateway reads the job straight back. A case
+		// reads the modelId the gateway sent from /__connects.
+		if (req.method === "POST" && url === "/model-invocation-job") {
+			return { status: 200, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jobArn: fixtureJobArn }) };
+		}
+		if (req.method === "GET" && url.startsWith("/model-invocation-job/")) {
+			return { status: 200, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jobArn: fixtureJobArn, jobName: "fixture-batch", status: "Submitted", submitTime: "2026-01-01T00:00:00Z" }) };
+		}
 		return { status: 404, body: JSON.stringify({ message: "fixture does not serve " + url }) };
 	},
 });
@@ -151,6 +161,26 @@ const config = {
 					bedrock_key_config: {
 						region: "us-west-2",
 						endpoints: { runtime: runtimeHost, control_plane: runtimeHost, mantle: runtimeHost, s3: s3Host, agent_runtime: agentHost },
+					},
+				},
+				// A key whose ARN prefix turns its aliases' bare profile IDs into application inference profile ARNs, for batch
+				// create. It is a key of its own so the prefix does not change the wire model of the cases above. Weight 0
+				// keeps it out of random key selection; a case picks it by name with x-bf-api-key.
+				{
+					name: "bedrock-batch-profile",
+					models: ["*"],
+					weight: 0,
+					use_for_batch_api: true,
+					bedrock_key_config: {
+						access_key: "AKIAFIXTUREEXAMPLE1",
+						secret_key: "fixture-secret-key-not-real",
+						region: "us-west-2",
+						arn: "arn:aws:bedrock:us-west-2:000000000000:application-inference-profile",
+						batch_role_arn: "arn:aws:iam::000000000000:role/fixture-batch",
+						endpoints: { runtime: runtimeHost, control_plane: runtimeHost, mantle: runtimeHost, s3: s3Host, agent_runtime: agentHost },
+					},
+					aliases: {
+						"batch-profile": { model_id: "fixtureprof02", model_name: "anthropic.claude-sonnet-4-20250514-v1:0" },
 					},
 				},
 			],

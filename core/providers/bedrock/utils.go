@@ -184,15 +184,14 @@ func resolveBedrockARN(ctx *schemas.BifrostContext, key schemas.Key) string {
 // It joins the configured ARN prefix the same way getModelPathAndRegion does,
 // because the batch API rejects a bare inference profile ID as an invalid model
 // identifier.
-func resolveBedrockBatchModelID(ctx *schemas.BifrostContext, key schemas.Key, model string) string {
-	if strings.HasPrefix(model, "arn:") {
+func resolveBedrockBatchModelID(ctx *schemas.BifrostContext, key schemas.Key, model *string) *string {
+	arn := resolveBedrockARN(ctx, key)
+	if arn == "" || strings.HasPrefix(*model, "arn:") {
 		return model
 	}
-	_, bareModel := parseBedrockRegionAndModel(model)
-	if arn := resolveBedrockARN(ctx, key); arn != "" {
-		return fmt.Sprintf("%s/%s", arn, bareModel)
-	}
-	return model
+	_, bareModel := parseBedrockRegionAndModel(*model)
+	modelID := arn + "/" + bareModel
+	return &modelID
 }
 
 var (
