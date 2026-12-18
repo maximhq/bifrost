@@ -66,6 +66,26 @@ func (a inferenceSetupAccount) GetConfigForMCPClientByName(string) (*schemas.MCP
 	return nil, nil
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a inferenceSetupAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a inferenceSetupAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a inferenceSetupAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a inferenceSetupAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // TestUpdateConfig_InferenceAuthBlocksUpstream checks that once setup turns on inference auth, an
 // anonymous chat, files or responses request is refused before it reaches the provider, while one
 // presenting a configured virtual key goes through.
@@ -747,6 +767,63 @@ func TestUpdateConfig_BifrostURLAndBifrostMCPSettings(t *testing.T) {
 	require.Equal(t, fasthttp.StatusOK, reset.Response.StatusCode(), string(reset.Response.Body()))
 	assert.Empty(t, cfg.GetBifrostURL())
 	assert.True(t, cfg.GetBifrostMCPAllowWrites(), "null resets the writes switch to its default, on")
+}
+
+// disable_bifrost_user_agent is copied only when sent, so a partial save keeps a stored
+// opt-out; changing it records a restart reason, since provider clients read it at startup.
+func TestUpdateConfig_DisableBifrostUserAgent(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientSettings()))
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
+	stored := func() bool {
+		t.Helper()
+		persisted, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		return persisted.DisableBifrostUserAgent
+	}
+	restartReason := func() string {
+		t.Helper()
+		restart, err := store.GetRestartRequiredConfig(bgCtx())
+		require.NoError(t, err)
+		if restart == nil || !restart.Required {
+			return ""
+		}
+		return restart.Reason
+	}
+	require.False(t, stored(), "on by default")
+
+	off := putConfigCtx(`{"client_config":{"log_retention_days":8,"disable_bifrost_user_agent":true}}`)
+	h.updateConfig(off)
+	require.Equal(t, fasthttp.StatusOK, off.Response.StatusCode(), string(off.Response.Body()))
+	assert.True(t, stored())
+	assert.True(t, cfg.ClientSettings().DisableBifrostUserAgent)
+	assert.Contains(t, restartReason(), "Bifrost User-Agent")
+
+	omitted := putConfigCtx(`{"client_config":{"log_retention_days":9}}`)
+	h.updateConfig(omitted)
+	require.Equal(t, fasthttp.StatusOK, omitted.Response.StatusCode(), string(omitted.Response.Body()))
+	assert.True(t, stored(), "an omitted field keeps the stored opt-out")
+	assert.True(t, cfg.ClientSettings().DisableBifrostUserAgent)
+
+	// A JSON null would decode as false and silently turn the User-Agent back on, so it is refused.
+	for _, body := range []string{
+		`{"client_config":{"log_retention_days":9,"disable_bifrost_user_agent":null}}`,
+		`{"client_config":{"log_retention_days":9,"disable_bifrost_user_agent":"no"}}`,
+	} {
+		refused := putConfigCtx(body)
+		h.updateConfig(refused)
+		assert.Equal(t, fasthttp.StatusBadRequest, refused.Response.StatusCode(), "%s: %s", body, refused.Response.Body())
+		assert.True(t, cfg.ClientSettings().DisableBifrostUserAgent, "%s left the live value unchanged", body)
+		assert.True(t, stored(), "%s left the stored value unchanged", body)
+	}
+
+	on := putConfigCtx(`{"client_config":{"log_retention_days":9,"disable_bifrost_user_agent":false}}`)
+	h.updateConfig(on)
+	require.Equal(t, fasthttp.StatusOK, on.Response.StatusCode(), string(on.Response.Body()))
+	assert.False(t, stored(), "an explicit false turns it back on")
+	assert.False(t, cfg.ClientSettings().DisableBifrostUserAgent)
 }
 
 // framework_config.openapi_url is copied only when sent, so a partial save keeps it;
@@ -1864,10 +1941,10 @@ type recordingToolManagerConfig struct {
 	limits *schemas.MCPCodeModeLimits
 }
 
-// ReloadClientConfigFromConfigStore re-reads the client settings record, then records the code
+// ReloadClientConfig re-reads the client settings record, then records the code
 // mode limits it holds.
-func (r *recordingToolManagerConfig) ReloadClientConfigFromConfigStore(ctx context.Context, opts ...livestore.RefreshOption) error {
-	if err := r.stubConfigManager.ReloadClientConfigFromConfigStore(ctx, opts...); err != nil {
+func (r *recordingToolManagerConfig) ReloadClientConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
+	if err := r.stubConfigManager.ReloadClientConfig(ctx, opts...); err != nil {
 		return err
 	}
 	r.calls++
