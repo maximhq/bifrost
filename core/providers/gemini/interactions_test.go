@@ -1557,19 +1557,23 @@ func TestToGeminiInteractionsThinkingLevelClampedPerModel(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "minimal", *native.GenerationConfig.ThinkingLevel, "a model that accepts minimal keeps it")
 
-	// xhigh is on the ladder only for models that list it: gemini-4-argon has no xhigh rung, so
-	// it is clamped to high, while gemini-4-hydrogen keeps xhigh.
-	req.Params.Reasoning.Effort = schemas.Ptr("xhigh")
-	for model, want := range map[string]string{
-		"gemini-4-argon":    "high",
-		"gemini-4-hydrogen": "xhigh",
-	} {
-		req.Model = model
-		native, err = ToGeminiInteractionsRequest(req)
-		require.NoError(t, err, model)
-		require.NotNil(t, native.GenerationConfig, model)
-		require.NotNil(t, native.GenerationConfig.ThinkingLevel, model)
-		assert.Equal(t, want, *native.GenerationConfig.ThinkingLevel, model)
+	// xhigh is on the ladder only for models that list it: gemini-4-argon and
+	// gemini-3-pro-preview have no xhigh rung, so xhigh and max are clamped to high, while
+	// gemini-4-hydrogen keeps xhigh.
+	for _, effort := range []string{"xhigh", "max"} {
+		req.Params.Reasoning.Effort = schemas.Ptr(effort)
+		for model, want := range map[string]string{
+			"gemini-4-argon":       "high",
+			"gemini-3-pro-preview": "high",
+			"gemini-4-hydrogen":    "xhigh",
+		} {
+			req.Model = model
+			native, err = ToGeminiInteractionsRequest(req)
+			require.NoError(t, err, effort+" "+model)
+			require.NotNil(t, native.GenerationConfig, effort+" "+model)
+			require.NotNil(t, native.GenerationConfig.ThinkingLevel, effort+" "+model)
+			assert.Equal(t, want, *native.GenerationConfig.ThinkingLevel, effort+" "+model)
+		}
 	}
 }
 
