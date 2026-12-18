@@ -18,6 +18,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/openai"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/tidwall/gjson"
 )
 
 type oauthTestLogger struct{}
@@ -565,8 +566,11 @@ func TestOpenAIDisableStoreForcesStoreFalse(t *testing.T) {
 						ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
 						extraParams = map[string]interface{}{"store": true}
 					}
+					// The raw large payload carries an input and a message the typed request does not, so the body
+					// sent upstream shows whether the raw body was streamed.
+					const rawInput = "from the raw large payload body"
 					if mode == "large_payload" {
-						raw := fmt.Sprintf(`{"model":"gpt-4o-mini","input":"hello","messages":[{"role":"user","content":"hello"}],"stream":%v,"store":true}`, streaming)
+						raw := fmt.Sprintf(`{"model":"gpt-4o-mini","input":%q,"messages":[{"role":"user","content":%q}],"stream":%v,"store":true}`, rawInput, rawInput, streaming)
 						ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
 						ctx.SetValue(schemas.BifrostContextKeyLargePayloadReader, strings.NewReader(raw))
 						ctx.SetValue(schemas.BifrostContextKeyLargePayloadContentLength, len(raw))
@@ -619,6 +623,14 @@ func TestOpenAIDisableStoreForcesStoreFalse(t *testing.T) {
 
 					if !strings.Contains(string(body), `"store":false`) || strings.Count(string(body), `"store":`) != 1 {
 						t.Fatalf("expected upstream body to contain exactly one \"store\":false, got %s", body)
+					}
+					if mode == "large_payload" {
+						if !gjson.ValidBytes(body) {
+							t.Fatalf("upstream body is not valid JSON: %s", body)
+						}
+						if gjson.GetBytes(body, "input").String() != rawInput || gjson.GetBytes(body, "messages.0.content").String() != rawInput {
+							t.Fatalf("expected the raw large payload body upstream with input and message %q, got %s", rawInput, body)
+						}
 					}
 					if !*callerStore {
 						t.Fatalf("caller's Params.Store was rewritten to false")
