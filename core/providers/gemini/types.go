@@ -1708,7 +1708,7 @@ func (s *SpeechConfig) UnmarshalJSON(data []byte) error {
 type GenerationConfigThinkingConfig struct {
 	// Optional. Indicates whether to include thoughts in the response. If true, thoughts
 	// are returned only when available.
-	IncludeThoughts bool `json:"includeThoughts,omitempty"`
+	IncludeThoughts *bool `json:"includeThoughts,omitempty"`
 	// Optional. Indicates the thinking budget in tokens.
 	ThinkingBudget *int32 `json:"thinkingBudget,omitempty"`
 
@@ -1736,9 +1736,9 @@ func (tc *GenerationConfigThinkingConfig) UnmarshalJSON(data []byte) error {
 
 	// Prefer camelCase, fall back to snake_case
 	if aux.IncludeThoughts != nil {
-		tc.IncludeThoughts = *aux.IncludeThoughts
+		tc.IncludeThoughts = aux.IncludeThoughts
 	} else if aux.IncludeThoughtsSnake != nil {
-		tc.IncludeThoughts = *aux.IncludeThoughtsSnake
+		tc.IncludeThoughts = aux.IncludeThoughtsSnake
 	}
 
 	if aux.ThinkingBudget != nil {
