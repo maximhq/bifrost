@@ -401,7 +401,7 @@ When the deadline fires, Bifrost sets the internal `BifrostContextKeyRequestTime
 **Type:** `time.Duration` (header value: duration string like `"30s"`, or seconds as integer)
 **Required:** No
 
-Shorten the per-chunk idle timeout for a single request's stream: if no data arrives within this window, Bifrost closes the connection. The header can only shorten the provider's `stream_idle_timeout_in_seconds` (or the 120 second default when none is set). A longer value leaves the configured timeout in place, so a caller cannot hold an upstream stream open longer than the gateway allows.
+Shorten the per-chunk idle timeout for a single request's stream: if no data arrives within this window, Bifrost closes the connection. The header can only shorten the `stream_idle_timeout_in_seconds` of the provider the request is sent to first (or the 120 second default when none is set); fallback attempts keep that value. A longer value leaves the configured timeout in place, so a caller cannot hold an upstream stream open longer than the gateway allows.
 
 Independent of the total request/stream deadline (`x-bf-request-timeout`): setting one does not imply or stretch the other. A caller who sets only `x-bf-stream-idle-timeout` has no total deadline, because an unset `x-bf-request-timeout` arms no timer. A caller who sets only `x-bf-request-timeout` keeps the server's configured stream idle timeout.
 

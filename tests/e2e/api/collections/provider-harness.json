@@ -381331,8 +381331,8 @@
       ]
     },
     {
-      "name": "598. Request timeout and stream idle timeout headers (request timeout headers) (provider error fixture) (PR #6035)",
-      "description": "Local fixture regression, no live provider calls. Start provider-error-fixture.mjs and an isolated gateway on provider-error-fixture.config.json, and run with providerErrorFixture=1; every case is skipped otherwise. upstream-slow answers after 2s; upstream-stall sends its first content chunk at once and the rest after 3s. x-bf-request-timeout sets one total deadline for the request or stream: a non-streaming request past it fails with 504 request_timed_out, a stream past it ends with a request_timed_out error frame and no [DONE], and a generous value lets both finish. x-bf-stream-idle-timeout can only shorten the provider's configured idle timeout (here the 120s default): 1s cuts the stalled stream, and 1h leaves the configured timeout in place, so the 3s stall finishes.",
+      "name": "598. Request timeout and stream idle timeout headers (request timeout headers) (provider error fixture) (#4805 / PR #6035)",
+      "description": "Local fixture regression, no live provider calls. Start provider-error-fixture.mjs and an isolated gateway on provider-error-fixture.config.json, and run with providerErrorFixture=1; every case is skipped otherwise. upstream-slow answers after 2s; upstream-stall sends its first content chunk at once and the rest after 3s. x-bf-request-timeout sets one total deadline for the request or stream: a non-streaming request past it fails with 504 request_timed_out, a stream past it ends with a request_timed_out error frame and no [DONE], and a generous value lets both finish. x-bf-stream-idle-timeout can only shorten the provider's configured idle timeout (here the 120s default): 1s cuts the stalled stream, and 1h leaves the configured timeout in place, so the 3s stall finishes. openai_idle_fixture is an OpenAI-compatible fixture provider configured with a 1s idle timeout, so 598.6 shows a 1h header cannot lengthen a configured timeout.",
       "item": [
         {
           "name": "598.1 [EXPECT-504] openai openai/upstream-slow x-bf-request-timeout 1s fails with 504 request_timed_out before the upstream answers (request timeout headers)",
@@ -381621,6 +381621,67 @@
             "body": {
               "mode": "raw",
               "raw": "{\n  \"model\": \"openai/upstream-stall\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ],\n  \"max_tokens\": 8,\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "598.6 openai openai_idle_fixture/upstream-stall stream x-bf-stream-idle-timeout 1h cannot lengthen the provider's configured 1s idle timeout (request timeout headers)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('598.6: the stream started with the fixture content', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + raw).to.equal(200);",
+                  "  pm.expect(raw, 'fixture content missing: ' + raw).to.include('hello');",
+                  "});",
+                  "pm.test('598.6: the configured 1s idle timeout still cuts the stream, not the 1h header', function () {",
+                  "  pm.expect(raw, 'no idle timeout error: ' + raw).to.include('stream idle timeout');",
+                  "  pm.expect(raw, 'header lengthened the idle timeout: ' + raw).to.not.include('[DONE]');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-stream-idle-timeout",
+                "value": "1h"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai_idle_fixture/upstream-stall\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ],\n  \"max_tokens\": 8,\n  \"stream\": true\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/chat/completions",

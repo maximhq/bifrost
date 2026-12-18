@@ -27,7 +27,7 @@ import (
 
 // requestTimeoutOverrideMax bounds the per-request x-bf-request-timeout
 // override so a client cannot set a pathologically long deadline. Independent
-// of x-bf-stream-idle-timeout (#4805). Tunable.
+// of x-bf-stream-idle-timeout. Tunable.
 const requestTimeoutOverrideMax = 30 * time.Minute
 
 const (

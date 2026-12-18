@@ -81,11 +81,15 @@ type requestTimeoutArm struct {
 // the arm alone: the first arm on a ctx must be created atomically, and
 // BifrostContext has no get-or-store for it. Sharding keeps arms on different
 // contexts from contending, while two arms on one ctx still share a lock.
-var requestTimeoutArmLocks [64]sync.Mutex
+// Each shard is padded to a cache line so neighbouring shards do not contend.
+var requestTimeoutArmLocks [64]struct {
+	sync.Mutex
+	_ [56]byte
+}
 
 func armLockFor(ctx *schemas.BifrostContext) *sync.Mutex {
 	h := uint64(uintptr(unsafe.Pointer(ctx))) * 0x9E3779B97F4A7C15
-	return &requestTimeoutArmLocks[h>>58]
+	return &requestTimeoutArmLocks[h>>58].Mutex
 }
 
 // armRequestTimeout arms a timer for the total request/stream deadline
@@ -103,9 +107,9 @@ func armLockFor(ctx *schemas.BifrostContext) *sync.Mutex {
 // same distinction BifrostContextKeyStreamEndIndicator makes for the
 // terminal-chunk case.
 //
-// ctx here is the context handleRequest/handleStreamRequest received directly
-// from the public API surface (Go SDK caller or the HTTP transport's
-// ConvertToBifrostContext), before any plugin hook has run -- WithPluginScope
+// ctx here is the context handleRequest/handleStreamRequest runs on: the
+// caller's (Go SDK or the HTTP transport's ConvertToBifrostContext), or for a
+// nil ctx the one newRequestContext made, before any plugin hook has run -- WithPluginScope
 // wrapping only happens later, when core calls into an individual plugin's
 // hook method -- so ctx.Cancel() here needs no Root() indirection.
 //

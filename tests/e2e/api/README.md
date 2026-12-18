@@ -345,7 +345,8 @@ fails a non-streaming request with `504 request_timed_out`. `upstream-stall` sen
 content chunk at once and the rest after 3 seconds, so a 1 second deadline ends the stream with a
 `request_timed_out` error frame and no `[DONE]`, while a 30 second one lets it finish.
 `x-bf-stream-idle-timeout` can only shorten the provider's configured idle timeout: 1 second cuts
-the stalled stream, and 1 hour leaves the configured timeout in place. These cases make no live
+the stalled stream, and 1 hour leaves the configured timeout in place, including on
+`openai_idle_fixture`, a fixture provider configured with a 1 second idle timeout. These cases make no live
 provider calls and are skipped unless `providerErrorFixture=1`.
 
 Start the fixture and the isolated gateway as in
