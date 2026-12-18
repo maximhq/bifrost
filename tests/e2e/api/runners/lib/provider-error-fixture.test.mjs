@@ -30,12 +30,13 @@ async function startFixtureProcess(t, args, env) {
     });
     child.on("exit", (code) => reject(new Error(`the fixture exited (${code}) before it listened: ${output}`)));
   });
+  return () => output;
 }
 
 // startFixture returns the listening URL and a JSON POST helper for decoded responses.
 async function startFixture(t) {
   const port = 20000 + Math.floor(Math.random() * 20000);
-  await startFixtureProcess(t, [FIXTURE], { PROVIDER_ERROR_FIXTURE_PORT: String(port) });
+  const getOutput = await startFixtureProcess(t, [FIXTURE], { PROVIDER_ERROR_FIXTURE_PORT: String(port) });
   const baseUrl = `http://127.0.0.1:${port}`;
   const post = async (body, path = "/v1/chat/completions", headers = {}, signal) => {
     try {
@@ -46,11 +47,17 @@ async function startFixture(t) {
         signal,
       });
     } catch (err) {
-      assert.fail(`the fixture stopped answering (${err.cause?.code || err.message}): ${output}`);
+      assert.fail(`the fixture stopped answering (${err.cause?.code || err.message}): ${getOutput()}`);
     }
   };
   return { baseUrl, post };
 }
+
+test("an aborted fixture POST reports the original error and fixture output", async (t) => {
+  const { post } = await startFixture(t);
+  const signal = AbortSignal.abort(new Error("cancelled by the test"));
+  await assert.rejects(post({}, "/v1/chat/completions", {}, signal), /cancelled by the test.*provider-error-fixture listening/s);
+});
 
 // The request's model picks the fixture's behaviour. A model that is not a string names none, so it
 // gets the unknown-model answer; it must not stop the one fixture every folder-185 request shares.
@@ -242,7 +249,13 @@ test("lifecycle harness skips disabled requests and cleans up enabled providers"
 
 test("Vertex lifecycle follow-ups require the replacement bearer on custom and publisher endpoints", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "vertex-lifecycle-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch (err) {
+      console.error(`Could not remove Vertex fixture directory ${dir}`, err);
+    }
+  });
   const port = 20000 + Math.floor(Math.random() * 20000);
   await startFixtureProcess(t, [
     join(dirname(FIXTURE), "vertex-endpoint-fixture.mjs"), "--app-dir", dir, "--body-lifecycle", "--port", String(port),
