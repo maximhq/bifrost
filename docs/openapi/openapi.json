@@ -149304,6 +149304,15 @@
                 "type": "string",
                 "description": "Binding level for MCP code mode"
               },
+              "mcp_code_mode_language": {
+                "type": "string",
+                "enum": [
+                  "starlark",
+                  "javascript"
+                ],
+                "default": "starlark",
+                "description": "Language code mode scripts are written in: \"starlark\" (a subset of Python, the default) or \"javascript\" (run by an embedded QuickJS engine inside the gateway process). On update, omitting it keeps the stored value; any other value answers 400. Applies without a restart: requests already running keep the language they started with, and the tool definitions served on /mcp and /mcp/{slug} follow the change. JavaScript runs inside the gateway process with the engine as its only isolation: an engine fault can crash the process or stall it for every request it serves, and max_memory_bytes bounds one script, not all the scripts running at once. A build without the engine of the configured language logs a warning at boot and runs Starlark; a settings write that selects it is saved but not applied (500 saved_not_applied), and the running server keeps its language.\n"
+              },
               "mcp_max_instructions_per_client": {
                 "type": "integer",
                 "minimum": 0,
@@ -149391,12 +149400,12 @@
                   "max_steps": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "Maximum interpreter computation steps per execution. 0 uses the default of 1000000."
+                    "description": "Maximum computation per execution. 0 uses the default of 1000000. Starlark counts interpreter steps. JavaScript has no step counter and counts one microsecond of computation per step. On Linux that is the CPU time of the thread running the script, which leaves out time spent waiting on tools or for a CPU; elsewhere wall time with three times the allowance, which leaves out time spent waiting on tools but not time spent waiting for a CPU, so a busy host spends it sooner. 1000000 is about one second of computation."
                   },
                   "max_memory_bytes": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "Estimated allocation budget per execution in bytes. 0 uses the default of 67108864."
+                    "description": "Estimated allocation budget per execution in bytes. 0 uses the default of 67108864. Under JavaScript it is the engine's memory limit for one script, not a bound on the gateway process."
                   },
                   "max_log_bytes": {
                     "type": "integer",
@@ -150870,6 +150879,15 @@
                 "type": "string",
                 "description": "Binding level for MCP code mode"
               },
+              "mcp_code_mode_language": {
+                "type": "string",
+                "enum": [
+                  "starlark",
+                  "javascript"
+                ],
+                "default": "starlark",
+                "description": "Language code mode scripts are written in: \"starlark\" (a subset of Python, the default) or \"javascript\" (run by an embedded QuickJS engine inside the gateway process). On update, omitting it keeps the stored value; any other value answers 400. Applies without a restart: requests already running keep the language they started with, and the tool definitions served on /mcp and /mcp/{slug} follow the change. JavaScript runs inside the gateway process with the engine as its only isolation: an engine fault can crash the process or stall it for every request it serves, and max_memory_bytes bounds one script, not all the scripts running at once. A build without the engine of the configured language logs a warning at boot and runs Starlark; a settings write that selects it is saved but not applied (500 saved_not_applied), and the running server keeps its language.\n"
+              },
               "mcp_max_instructions_per_client": {
                 "type": "integer",
                 "minimum": 0,
@@ -150957,12 +150975,12 @@
                   "max_steps": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "Maximum interpreter computation steps per execution. 0 uses the default of 1000000."
+                    "description": "Maximum computation per execution. 0 uses the default of 1000000. Starlark counts interpreter steps. JavaScript has no step counter and counts one microsecond of computation per step. On Linux that is the CPU time of the thread running the script, which leaves out time spent waiting on tools or for a CPU; elsewhere wall time with three times the allowance, which leaves out time spent waiting on tools but not time spent waiting for a CPU, so a busy host spends it sooner. 1000000 is about one second of computation."
                   },
                   "max_memory_bytes": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "Estimated allocation budget per execution in bytes. 0 uses the default of 67108864."
+                    "description": "Estimated allocation budget per execution in bytes. 0 uses the default of 67108864. Under JavaScript it is the engine's memory limit for one script, not a bound on the gateway process."
                   },
                   "max_log_bytes": {
                     "type": "integer",
