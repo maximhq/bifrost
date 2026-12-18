@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"sort"
 	"strings"
 
@@ -53,10 +54,13 @@ func (engine) Language() schemas.CodeModeLanguage { return schemas.CodeModeLangu
 
 // Run evaluates run.Source on a fresh Starlark thread under run.Limits (see runStarlark). A panic
 // inside the run, from the interpreter or a tool caller, ends the run as the internal error instead
-// of reaching the caller.
+// of reaching the caller; the panic and its stack go to run.Logger at warn, never to the script.
 func (engine) Run(ctx context.Context, run codemode.Run) (result codemode.Result) {
 	defer func() {
-		if recover() != nil {
+		if p := recover(); p != nil {
+			if run.Logger != nil {
+				run.Logger.Warn("code mode engine panic: %v\n%s", p, debug.Stack())
+			}
 			result = codemode.Failure("code mode internal error")
 		}
 	}()

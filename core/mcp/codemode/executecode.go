@@ -329,7 +329,7 @@ func (s *Host) executeCode(ctx *schemas.BifrostContext, code string) Result {
 	if gateway, _ := ctx.Value(schemas.BifrostContextKeyIsMCPGateway).(bool); gateway {
 		media = &mediaCollector{}
 	}
-	result := s.engineFor(config).Run(timeoutCtx, Run{Source: code, Limits: limits, Bindings: bindings, Call: func(callCtx context.Context, call ToolCall) (interface{}, error) {
+	result := s.engineFor(config).Run(timeoutCtx, Run{Source: code, Limits: limits, Bindings: bindings, Logger: s.logger, Call: func(callCtx context.Context, call ToolCall) (interface{}, error) {
 		return s.callMCPTool(schemas.NewBifrostContext(callCtx, schemas.NoDeadline), call, config, media, func() { failedCalls++ })
 	}})
 	result.FailedToolCalls = failedCalls

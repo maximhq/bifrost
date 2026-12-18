@@ -32,6 +32,7 @@ type Run struct {
 	Limits   schemas.MCPCodeModeLimits // per-execution limits, defaults applied
 	Bindings map[string][]string       // server name -> raw tool names the script may call
 	Call     ToolCaller                // runs a nested tool call; nil binds no tool
+	Logger   schemas.Logger            // receives diagnostics never shown to the model; nil discards them
 }
 
 // ToolCall is one nested tool call a script makes.
