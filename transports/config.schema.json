@@ -6187,9 +6187,11 @@
             "query",
             "basic",
             "aws_sigv4",
-            "none"
+            "none",
+            "per_user_oauth",
+            "per_user_headers"
           ],
-          "description": "bearer: Authorization: Bearer <key>; header: <header_name>: <value_prefix><key>; query: ?<query_param>=<key>; basic: Authorization: Basic base64(<key>) with the key as user:password; aws_sigv4: SigV4 with the endpoint's credential.aws; none: nothing injected (default bearer)"
+          "description": "bearer: Authorization: Bearer <key>; header: <header_name>: <value_prefix><key>; query: ?<query_param>=<key>; basic: Authorization: Basic base64(<key>) with the key as user:password; aws_sigv4: SigV4 with the endpoint's credential.aws; none: nothing injected; per_user_oauth: Authorization: Bearer <the token the user or virtual key signed in for>; per_user_headers: the values the user or virtual key submitted for per_user_header_keys (default bearer). The per-user types take no credential."
         },
         "header_name": {
           "type": "string",
@@ -6217,6 +6219,61 @@
             "service"
           ],
           "additionalProperties": false
+        },
+        "oauth_config": {
+          "type": "object",
+          "description": "The OAuth client users and virtual keys sign in with (auth.type per_user_oauth). All inner fields are optional: missing URLs are resolved by RFC 8414 discovery from server_url (default base_url) and a missing client_id triggers RFC 7591 dynamic client registration. Registering needs this gateway's callback URL, so a relay declared here refuses its calls until an administrator saves its oauth_config through the API once; the registered client is kept across restarts.",
+          "properties": {
+            "client_id": {
+              "type": "string",
+              "description": "OAuth client ID (optional: Dynamic Client Registration is used when omitted; can use env. or vault. prefix)"
+            },
+            "client_secret": {
+              "type": "string",
+              "description": "OAuth client secret (optional: omit for PKCE public clients or DCR; can use env. or vault. prefix)"
+            },
+            "authorize_url": {
+              "type": "string",
+              "description": "Provider authorize endpoint (optional: discovered when omitted)"
+            },
+            "token_url": {
+              "type": "string",
+              "description": "Provider token endpoint (optional: discovered when omitted)"
+            },
+            "registration_url": {
+              "type": "string",
+              "description": "Dynamic Client Registration endpoint (optional: discovered when omitted)"
+            },
+            "server_url": {
+              "type": "string",
+              "description": "Where discovery starts (optional: the relay's base_url when omitted)"
+            },
+            "scopes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "OAuth scopes to request"
+            },
+            "resource": {
+              "type": "string",
+              "description": "OAuth resource indicator, RFC 8707 (optional: discovered when omitted)"
+            },
+            "use_client_metadata_document": {
+              "type": "boolean",
+              "default": false,
+              "description": "Register with Bifrost's Client ID Metadata Document even if the authorization server does not advertise support. Requires Bifrost on a public HTTPS address; cannot be combined with client_id."
+            }
+          },
+          "additionalProperties": false
+        },
+        "per_user_header_keys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "description": "The header names each user or virtual key submits values for (auth.type per_user_headers). Each is sent with the submitted value; a copy the client sends itself is dropped. A name may not also be one of extra_headers."
         }
       },
       "additionalProperties": false
@@ -6507,7 +6564,7 @@
         },
         "credential": {
           "type": "object",
-          "description": "The one secret the endpoint signs in with: value for bearer, header, query and basic auth; aws for aws_sigv4. Omit for auth none.",
+          "description": "The one secret the endpoint signs in with: value for bearer, header, query and basic auth; aws for aws_sigv4. Omit for auth none and the per-user auth types.",
           "properties": {
             "value": {
               "$ref": "#/$defs/relay_secret"

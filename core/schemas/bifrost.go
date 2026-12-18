@@ -2661,18 +2661,19 @@ type BifrostErrorExtraFields struct {
 	// A2ARequestType and A2AAgentName are stamped by the Agent Gateway plugin gate
 	// on every wrapped error so PostA2AHook can discriminate the operation and its
 	// authorization resource from the failure path too, exactly as MCPRequestType does.
-	A2ARequestType            A2ARequestType        `json:"a2a_request_type,omitempty"`
-	A2AAgentName              string                `json:"a2a_agent_name,omitempty"`
-	RawRequest                interface{}           `json:"raw_request,omitempty"`
-	RawResponse               interface{}           `json:"raw_response,omitempty"`
-	ConvertedRequestType      RequestType           `json:"converted_request_type,omitempty"`
-	DroppedCompatPluginParams []string              `json:"dropped_compat_plugin_params,omitempty"`
-	Latency                   int64                 `json:"latency,omitempty"`        // in milliseconds
-	RetryAfter                int64                 `json:"retry_after_ms,omitempty"` // provider's retry hint in milliseconds, clamped to 1s..5m; zero when it gave none
-	ProviderRequestIDs        map[string]string     `json:"-"`                        // provider's own IDs for the request, by lowercase response header name; for logs
-	KeyStatuses               []KeyStatus           `json:"key_statuses,omitempty"`
-	FallbackAttempts          []FallbackAttempt     `json:"fallback_attempts,omitempty"` // fallbacks that failed or were skipped, set when the primary's error is returned after the chain ran out
-	MCPAuthRequired           *MCPAuthRequiredError `json:"mcp_auth_required,omitempty"` // Set when a per-user MCP tool requires the caller to complete an inline auth flow (OAuth or headers)
+	A2ARequestType            A2ARequestType          `json:"a2a_request_type,omitempty"`
+	A2AAgentName              string                  `json:"a2a_agent_name,omitempty"`
+	RawRequest                interface{}             `json:"raw_request,omitempty"`
+	RawResponse               interface{}             `json:"raw_response,omitempty"`
+	ConvertedRequestType      RequestType             `json:"converted_request_type,omitempty"`
+	DroppedCompatPluginParams []string                `json:"dropped_compat_plugin_params,omitempty"`
+	Latency                   int64                   `json:"latency,omitempty"`        // in milliseconds
+	RetryAfter                int64                   `json:"retry_after_ms,omitempty"` // provider's retry hint in milliseconds, clamped to 1s..5m; zero when it gave none
+	ProviderRequestIDs        map[string]string       `json:"-"`                        // provider's own IDs for the request, by lowercase response header name; for logs
+	KeyStatuses               []KeyStatus             `json:"key_statuses,omitempty"`
+	FallbackAttempts          []FallbackAttempt       `json:"fallback_attempts,omitempty"`   // fallbacks that failed or were skipped, set when the primary's error is returned after the chain ran out
+	MCPAuthRequired           *MCPAuthRequiredError   `json:"mcp_auth_required,omitempty"`   // Set when a per-user MCP tool requires the caller to complete an inline auth flow (OAuth or headers)
+	RelayAuthRequired         *RelayAuthRequiredError `json:"relay_auth_required,omitempty"` // Set when a relay call needs the user or virtual key to connect its own credential first (OAuth or headers)
 	// BilledUsage carries provider-reported token usage that was consumed even
 	// though the request ultimately failed or was cancelled (e.g. a stream
 	// aborted mid-response, or a 5xx returned after input tokens were

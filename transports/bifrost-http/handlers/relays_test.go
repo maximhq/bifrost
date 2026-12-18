@@ -770,3 +770,79 @@ func TestRelayLogsFilterDataResolvesDeletedVirtualKeys(t *testing.T) {
 		})
 	}
 }
+
+// Registering a relay's OAuth client sends its secret to the token endpoint the block names or
+// discovers, so with auth bypassed an oauth_config is refused like a new base URL; a per_user_oauth
+// relay with no oauth_config is refused before anything is registered.
+func TestRelaysHandlerGuardsPerUserOAuthClients(t *testing.T) {
+	assert.Equal(t, []string{"auth.oauth_config"}, relayDialChanges(&schemas.RelayConfig{BaseURL: "https://crm.example.com"},
+		&schemas.RelayConfig{BaseURL: "https://crm.example.com", Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthPerUserOAuth, OauthConfig: &schemas.OAuth2Config{}}}))
+
+	h, _, _ := newRelaysTestHandler(t)
+	missing := pteRequest(fasthttp.MethodPost, `{"name":"crm","base_url":"https://crm.example.com","auth":{"type":"per_user_oauth"}}`, "")
+	h.create(missing)
+	assert.Equal(t, fasthttp.StatusBadRequest, missing.Response.StatusCode())
+	assert.Contains(t, string(missing.Response.Body()), "auth.oauth_config is required for auth.type per_user_oauth")
+
+	// A client-sent oauth_config_id is server state and is ignored, so it cannot stand in for one.
+	forged := pteRequest(fasthttp.MethodPost, `{"name":"crm","base_url":"https://crm.example.com","auth":{"type":"per_user_oauth","oauth_config_id":"someone-elses"}}`, "")
+	h.create(forged)
+	assert.Equal(t, fasthttp.StatusBadRequest, forged.Response.StatusCode(), string(forged.Response.Body()))
+}
+
+// An edit that leaves per-user credentials unusable marks them: every token of an OAuth client the
+// relay no longer signs in with needs sign-in again, every set of header values lacking a newly
+// declared header needs resubmitting, and the cached copies of the relay's credentials are dropped.
+// Rows of an MCP client with the relay's name are left alone.
+func TestRelaysHandlerRetiresPerUserCredentialsOnEdit(t *testing.T) {
+	h, store, _ := newRelaysTestHandler(t)
+	cache := &evictionLog{}
+	h.config = &lib.Config{ConfigStore: store}
+	h.SetCredentialCacheManager(cache)
+	ctx := context.Background()
+	active := true
+	require.NoError(t, store.DB().Create(&tables.TableVirtualKey{ID: "vk-1", Name: "vk-1", Value: *schemas.NewSecretVar("sk-bf-retire"), IsActive: &active}).Error)
+	vk := "vk-1"
+	for _, row := range []tables.TableMCPPerUserHeaderCredential{
+		{TargetKind: schemas.CredentialTargetRelay, TargetID: "crm", AuthMode: "vk", VirtualKeyID: &vk, Status: "active", HeadersJSON: `{"x-user-key":"k"}`},
+		{TargetKind: schemas.CredentialTargetMCPClient, TargetID: "crm", AuthMode: "vk", VirtualKeyID: &vk, Status: "active", HeadersJSON: `{"x-user-key":"k"}`},
+	} {
+		require.NoError(t, store.UpsertMCPPerUserHeaderCredential(ctx, &row))
+	}
+
+	created := pteRequest(fasthttp.MethodPost, `{"name":"crm","base_url":"https://crm.example.com","auth":{"type":"per_user_headers","per_user_header_keys":["X-User-Key"]}}`, "")
+	h.create(created)
+	require.Equal(t, fasthttp.StatusCreated, created.Response.StatusCode(), string(created.Response.Body()))
+	sameKeys := pteRequest(fasthttp.MethodPut, `{"base_url":"https://crm.example.com","description":"edited","auth":{"type":"per_user_headers","per_user_header_keys":["x-user-key"]}}`, "crm")
+	h.update(sameKeys)
+	require.Equal(t, fasthttp.StatusOK, sameKeys.Response.StatusCode(), string(sameKeys.Response.Body()))
+	relayCred, err := store.GetMCPPerUserHeaderCredentialByMode(ctx, schemas.MCPAuthModeVK, "vk-1", schemas.RelayCredentialTarget("crm"))
+	require.NoError(t, err)
+	assert.Equal(t, "active", relayCred.Status, "an edit that keeps the declared headers keeps the values usable")
+
+	added := pteRequest(fasthttp.MethodPut, `{"base_url":"https://crm.example.com","auth":{"type":"per_user_headers","per_user_header_keys":["X-User-Key","X-Region"]}}`, "crm")
+	h.update(added)
+	require.Equal(t, fasthttp.StatusOK, added.Response.StatusCode(), string(added.Response.Body()))
+	relayCred, err = store.GetMCPPerUserHeaderCredentialByMode(ctx, schemas.MCPAuthModeVK, "vk-1", schemas.RelayCredentialTarget("crm"))
+	require.NoError(t, err)
+	assert.Equal(t, "needs_update", relayCred.Status)
+	mcpCred, err := store.GetMCPPerUserHeaderCredentialByMode(ctx, schemas.MCPAuthModeVK, "vk-1", schemas.MCPClientCredentialTarget("crm"))
+	require.NoError(t, err)
+	assert.Equal(t, "active", mcpCred.Status, "an MCP client with the relay's name keeps its values")
+	assert.Contains(t, cache.logged(), "header credentials of relay/crm")
+
+	require.NoError(t, store.DB().Create(&tables.TableOauthConfig{ID: "oc-old", Status: "pending", RedirectURI: "http://localhost/api/oauth/callback"}).Error)
+	require.NoError(t, store.DB().Create(&tables.TableMCPOauthToken{ID: "tok-1", TargetKind: schemas.CredentialTargetRelay, TargetID: "crm", AuthMode: "vk", VirtualKeyID: &vk,
+		OauthConfigID: "oc-old", Status: "active", AccessToken: "at", TokenType: "Bearer"}).Error)
+	previous := &schemas.RelayConfig{Name: "crm", Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthPerUserOAuth, OauthConfigID: "oc-old"}}
+	require.NoError(t, h.retirePerUserCredentials(ctx, previous, previous))
+	token, err := store.GetOauthTokenByID(ctx, "tok-1")
+	require.NoError(t, err)
+	assert.Equal(t, "active", token.Status, "an edit that keeps the OAuth client keeps the tokens")
+	replaced := &schemas.RelayConfig{Name: "crm", Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthPerUserOAuth, OauthConfigID: "oc-new"}}
+	require.NoError(t, h.retirePerUserCredentials(ctx, previous, replaced))
+	token, err = store.GetOauthTokenByID(ctx, "tok-1")
+	require.NoError(t, err)
+	assert.Equal(t, "needs_reauth", token.Status)
+	assert.Contains(t, cache.logged(), "tokens of relay/crm")
+}

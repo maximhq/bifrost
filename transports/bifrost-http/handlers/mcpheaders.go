@@ -79,6 +79,7 @@ type mcpHeadersFlowDetailResponse struct {
 	FlowMode            string             `json:"flow_mode"`
 	Status              string             `json:"status"`
 	MCPClient           *mcpClientSummary  `json:"mcp_client,omitempty"`
+	Relay               *relaySummary      `json:"relay,omitempty"` // Set on a flow for a relay instead of an MCP client
 	UserID              *string            `json:"user_id,omitempty"`
 	User                *userSummary       `json:"user,omitempty"`
 	VirtualKey          *virtualKeySummary `json:"virtual_key,omitempty"`
@@ -115,32 +116,43 @@ func (h *MCPPerUserHeadersHandler) flowDetail(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusForbidden, "This submission link is bound to a different user.")
 		return
 	}
-	// This page serves MCP client flows; a flow for another kind of target is not one of them.
-	if mcpClientIDOf(flow.Target()) == "" {
+	resp := mcpHeadersFlowDetailResponse{
+		ID:        flow.ID,
+		FlowMode:  flow.FlowMode,
+		Status:    flow.Status,
+		UserID:    flow.UserID,
+		ExpiresAt: flow.ExpiresAt.UTC().Format(rfc3339Nano),
+		CreatedAt: flow.CreatedAt.UTC().Format(rfc3339Nano),
+	}
+	switch flow.Target().Kind {
+	case schemas.CredentialTargetMCPClient:
+		config, cfgErr := h.loadMCPClientConfig(ctx, flow.TargetID)
+		if cfgErr != nil {
+			SendError(ctx, fasthttp.StatusInternalServerError, cfgErr.Error())
+			return
+		}
+		resp.RequiredHeaderKeys = append([]string(nil), config.PerUserHeaderKeys...)
+		resp.AdminHeaderKeys = headerNamesFromConfig(config)
+		if flow.MCPClient != nil {
+			resp.MCPClient = &mcpClientSummary{ClientID: flow.MCPClient.ClientID, Name: flow.MCPClient.Name}
+		} else {
+			resp.MCPClient = &mcpClientSummary{ClientID: flow.TargetID}
+		}
+	case schemas.CredentialTargetRelay:
+		relayTarget, found, relayErr := h.loadRelayTarget(ctx, flow.TargetID)
+		if relayErr != nil {
+			SendError(ctx, fasthttp.StatusInternalServerError, relayErr.Error())
+			return
+		}
+		if !found {
+			SendError(ctx, fasthttp.StatusNotFound, "Headers submission flow not found")
+			return
+		}
+		resp.RequiredHeaderKeys = relayTarget.PerUserHeaderKeys
+		resp.Relay = &relaySummary{Name: flow.TargetID}
+	default:
 		SendError(ctx, fasthttp.StatusNotFound, "Headers submission flow not found")
 		return
-	}
-
-	config, cfgErr := h.loadMCPClientConfig(ctx, flow.TargetID)
-	if cfgErr != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, cfgErr.Error())
-		return
-	}
-
-	resp := mcpHeadersFlowDetailResponse{
-		ID:                 flow.ID,
-		FlowMode:           flow.FlowMode,
-		Status:             flow.Status,
-		UserID:             flow.UserID,
-		ExpiresAt:          flow.ExpiresAt.UTC().Format(rfc3339Nano),
-		CreatedAt:          flow.CreatedAt.UTC().Format(rfc3339Nano),
-		RequiredHeaderKeys: append([]string(nil), config.PerUserHeaderKeys...),
-		AdminHeaderKeys:    headerNamesFromConfig(config),
-	}
-	if flow.MCPClient != nil {
-		resp.MCPClient = &mcpClientSummary{ClientID: flow.MCPClient.ClientID, Name: flow.MCPClient.Name}
-	} else {
-		resp.MCPClient = &mcpClientSummary{ClientID: flow.TargetID}
 	}
 	if flow.VirtualKey != nil {
 		resp.VirtualKey = &virtualKeySummary{ID: flow.VirtualKey.ID, Name: flow.VirtualKey.Name}
@@ -214,7 +226,7 @@ func (h *MCPPerUserHeadersHandler) flowSubmit(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to load flow: %v", err))
 		return
 	}
-	if flow == nil || mcpClientIDOf(flow.Target()) == "" {
+	if flow == nil {
 		SendError(ctx, fasthttp.StatusNotFound, "Headers submission flow not found")
 		return
 	}
@@ -227,9 +239,30 @@ func (h *MCPPerUserHeadersHandler) flowSubmit(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	config, cfgErr := h.loadMCPClientConfig(ctx, flow.TargetID)
-	if cfgErr != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, cfgErr.Error())
+	var config *schemas.MCPClientConfig
+	var requiredKeys []string
+	switch flow.Target().Kind {
+	case schemas.CredentialTargetMCPClient:
+		var cfgErr error
+		config, cfgErr = h.loadMCPClientConfig(ctx, flow.TargetID)
+		if cfgErr != nil {
+			SendError(ctx, fasthttp.StatusInternalServerError, cfgErr.Error())
+			return
+		}
+		requiredKeys = config.PerUserHeaderKeys
+	case schemas.CredentialTargetRelay:
+		relayTarget, found, relayErr := h.loadRelayTarget(ctx, flow.TargetID)
+		if relayErr != nil {
+			SendError(ctx, fasthttp.StatusInternalServerError, relayErr.Error())
+			return
+		}
+		if !found {
+			SendError(ctx, fasthttp.StatusNotFound, "Headers submission flow not found")
+			return
+		}
+		requiredKeys = relayTarget.PerUserHeaderKeys
+	default:
+		SendError(ctx, fasthttp.StatusNotFound, "Headers submission flow not found")
 		return
 	}
 	// Canonicalize incoming header keys (lowercase + trim) before comparing
@@ -244,7 +277,7 @@ func (h *MCPPerUserHeadersHandler) flowSubmit(ctx *fasthttp.RequestCtx) {
 	if mode, identity, ok := headersFlowIdentity(flow); ok {
 		mergedHeaders = mergeExistingPerUserHeaders(ctx, h.store.MCPHeadersProvider, mode, identity, flow.Target(), canonHeaders)
 	}
-	if missing := missingPerUserHeaderValues(config.PerUserHeaderKeys, mergedHeaders); len(missing) > 0 {
+	if missing := missingPerUserHeaderValues(requiredKeys, mergedHeaders); len(missing) > 0 {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("missing values for required keys: %s", strings.Join(missing, ", ")))
 		return
 	}
@@ -253,8 +286,8 @@ func (h *MCPPerUserHeadersHandler) flowSubmit(ctx *fasthttp.RequestCtx) {
 	// UI cannot persist values that would never be sent on the wire. Both
 	// the schema and the lookup map are canon at this point, so exact-key
 	// lookup is correct.
-	filtered := make(map[string]string, len(config.PerUserHeaderKeys))
-	for _, key := range config.PerUserHeaderKeys {
+	filtered := make(map[string]string, len(requiredKeys))
+	for _, key := range requiredKeys {
 		if v, ok := mergedHeaders[key]; ok {
 			filtered[key] = v
 		}
@@ -266,7 +299,7 @@ func (h *MCPPerUserHeadersHandler) flowSubmit(ctx *fasthttp.RequestCtx) {
 	// the values on the first tool call. What verification discovered becomes
 	// the caller's discovery below, for a client that keeps one per caller.
 	var discovery *schemas.MCPDiscovery
-	if config.ConnectionType != schemas.MCPConnectionTypeOpenAPI {
+	if config != nil && config.ConnectionType != schemas.MCPConnectionTypeOpenAPI {
 		verified, verifyErr := h.mcpManager.VerifyHeadersConnection(bifrostCtx, config, filtered)
 		if verifyErr != nil {
 			SendError(ctx, fasthttp.StatusUnprocessableEntity, fmt.Sprintf("Verification failed: %v", verifyErr))
@@ -325,10 +358,15 @@ func (h *MCPPerUserHeadersHandler) flowSubmit(ctx *fasthttp.RequestCtx) {
 	}
 
 	clientName := flow.TargetID
-	if config.Name != "" {
+	if config != nil && config.Name != "" {
 		clientName = config.Name
 	}
-	lib.RecordAuditChange(ctx, "mcp_header_credential.submitted", "mcp_header_credential", cred.ID, clientName, nil, auditMCPHeaderCredential(cred.Target.ID, string(cred.AuthMode), cred.UserID, cred.VirtualKeyID, cred.Headers))
+	snapshot := auditMCPHeaderCredential(cred.Target.ID, string(cred.AuthMode), cred.UserID, cred.VirtualKeyID, cred.Headers)
+	if cred.Target.Kind == schemas.CredentialTargetRelay {
+		delete(snapshot, "mcp_client_id")
+		snapshot["relay_name"] = cred.Target.ID
+	}
+	lib.RecordAuditChange(ctx, "mcp_header_credential.submitted", "mcp_header_credential", cred.ID, clientName, nil, snapshot)
 	response := map[string]any{
 		"status":        "success",
 		"credential_id": cred.ID,
@@ -519,6 +557,26 @@ func (h *MCPPerUserHeadersHandler) loadMCPClientConfig(ctx context.Context, mcpC
 		return nil, fmt.Errorf("mcp client %s is not configured for per-user headers auth", mcpClientID)
 	}
 	return row, nil
+}
+
+// loadRelayTarget returns the credential target of the per_user_headers relay named, with the
+// header names it declares; found is false when no such relay is stored or it takes per-user
+// headers no more.
+func (h *MCPPerUserHeadersHandler) loadRelayTarget(ctx context.Context, name string) (schemas.CredentialTarget, bool, error) {
+	if h.store.ConfigStore == nil {
+		return schemas.CredentialTarget{}, false, fmt.Errorf("config store is not configured")
+	}
+	cfg, err := h.store.ConfigStore.GetRelay(ctx, name)
+	if errors.Is(err, configstore.ErrNotFound) {
+		return schemas.CredentialTarget{}, false, nil
+	}
+	if err != nil {
+		return schemas.CredentialTarget{}, false, fmt.Errorf("failed to load relay: %w", err)
+	}
+	if cfg.AuthType() != schemas.RelayAuthPerUserHeaders {
+		return schemas.CredentialTarget{}, false, nil
+	}
+	return cfg.CredentialTarget(), true, nil
 }
 
 // missingPerUserHeaderValues returns the names of any required key whose

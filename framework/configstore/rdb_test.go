@@ -6748,6 +6748,9 @@ func TestDeleteAbandonedOauthConfigs(t *testing.T) {
 	require.NoError(t, db.Create(&tables.TableMCPClient{
 		ClientID: "linked-client", Name: "linked", ConnectionType: "http", AuthType: "oauth", OauthConfigID: &linkedID,
 	}).Error)
+	seedConfig("relay-linked", "pending", old)
+	require.NoError(t, store.CreateRelay(ctx, &schemas.RelayConfig{Name: "crm", BaseURL: "https://crm.example.com",
+		Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthPerUserOAuth, OauthConfigID: "relay-linked"}}, ""))
 
 	n, err := store.DeleteAbandonedOauthConfigs(ctx, 0)
 	require.NoError(t, err)
@@ -6759,7 +6762,7 @@ func TestDeleteAbandonedOauthConfigs(t *testing.T) {
 
 	var remaining []string
 	require.NoError(t, db.Model(&tables.TableOauthConfig{}).Order("id").Pluck("id", &remaining).Error)
-	assert.Equal(t, []string{"authorized", "has-token", "linked", "live-flow", "young-pending"}, remaining)
+	assert.Equal(t, []string{"authorized", "has-token", "linked", "live-flow", "relay-linked", "young-pending"}, remaining, "the OAuth client a relay signs in with is never abandoned")
 }
 
 // TestDeleteAbandonedOauthConfigs_BoundedBatch pins that one call removes at

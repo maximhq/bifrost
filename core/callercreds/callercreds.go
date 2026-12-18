@@ -5,12 +5,20 @@
 package callercreds
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/maximhq/bifrost/core/schemas"
 )
+
+// ErrNotConnected says the identity on the context holds no usable credential for a target. Only
+// lookups that never start a flow return it; the others return the auth-required error instead.
+var ErrNotConnected = errors.New("no usable credential is connected")
+
+// ErrNoIdentity says the context carries no identity the target holds credentials under.
+var ErrNoIdentity = errors.New("requires an identity")
 
 // CallbackBaseURL returns Bifrost's own base URL for the request on ctx, from which flow pages
 // and the OAuth callback are built, or "" when the request carries none.
@@ -51,11 +59,11 @@ func subject(target schemas.CredentialTarget) string {
 func missingIdentityError(authKind string, target schemas.CredentialTarget) error {
 	if target.AllowsMode(schemas.MCPAuthModeSession) {
 		return fmt.Errorf(
-			"%s for %s requires an identity: send a Virtual Key (x-bf-vk), authenticate as a user, or set x-bf-mcp-session-id to any opaque string you'll re-send on subsequent calls",
-			authKind, target.Name,
+			"%s for %s %w: send a Virtual Key (x-bf-vk), authenticate as a user, or set x-bf-mcp-session-id to any opaque string you'll re-send on subsequent calls",
+			authKind, target.Name, ErrNoIdentity,
 		)
 	}
-	return fmt.Errorf("%s for %s requires an identity: sign in, or send a Virtual Key (x-bf-vk)", authKind, target.Name)
+	return fmt.Errorf("%s for %s %w: sign in, or send a Virtual Key (x-bf-vk)", authKind, target.Name, ErrNoIdentity)
 }
 
 // MissingHeaderKeys returns the names of any required header key that's absent or whose stored

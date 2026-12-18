@@ -2,11 +2,13 @@ package relay
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
 
+	"github.com/maximhq/bifrost/core/callercreds"
 	"github.com/maximhq/bifrost/core/providers/bedrock"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -25,7 +27,7 @@ func (e *endpoint) authHeader() string {
 	switch e.cfg.Auth.Type {
 	case schemas.RelayAuthHeader:
 		return e.cfg.Auth.HeaderName
-	case schemas.RelayAuthBearer, schemas.RelayAuthBasic, schemas.RelayAuthAWSSigV4:
+	case schemas.RelayAuthBearer, schemas.RelayAuthBasic, schemas.RelayAuthAWSSigV4, schemas.RelayAuthPerUserOAuth:
 		return "Authorization"
 	}
 	return ""
@@ -110,8 +112,9 @@ func (e *endpoint) applyAuth(ctx *schemas.BifrostContext, httpReq *http.Request)
 		}
 	case schemas.RelayAuthAWSSigV4:
 		return e.signAWSRequest(ctx, httpReq)
-	case schemas.RelayAuthQuery, schemas.RelayAuthNone:
-		// query auth rides on the URL (appendAuthQuery); none injects nothing
+	case schemas.RelayAuthQuery, schemas.RelayAuthNone, schemas.RelayAuthPerUserOAuth, schemas.RelayAuthPerUserHeaders:
+		// query auth rides on the URL (appendAuthQuery); none injects nothing; a per-user type sends
+		// the identity's own credential, which buildRequest applies last
 	}
 	return nil
 }
@@ -189,4 +192,116 @@ func asciiEqualFold(a, b string) bool {
 		}
 	}
 	return true
+}
+
+// perUserCredentials resolves the credential a user or virtual key holds of its own for a
+// per-user relay.
+type perUserCredentials struct {
+	oauth   *callercreds.OAuthResolver
+	headers *callercreds.HeadersResolver
+}
+
+// SetPerUserCredentials wires the providers per-user relays read each user's or virtual key's own
+// credential from. Until it is called, a call to such a relay is refused.
+func (m *Manager) SetPerUserCredentials(oauth schemas.OAuth2Provider, headers schemas.MCPHeadersProvider) {
+	m.perUserCreds.Store(&perUserCredentials{oauth: callercreds.NewOAuthResolver(oauth), headers: callercreds.NewHeadersResolver(headers)})
+}
+
+// perUserCredential returns the headers carrying the credential the identity on ctx holds for a
+// per-user relay. With startFlow an identity with none gets the relay_auth_required refusal naming
+// a flow to connect one; without it (a job poll nobody waits on) no flow is started and the error
+// wraps callercreds.ErrNotConnected.
+func (m *Manager) perUserCredential(ctx *schemas.BifrostContext, e *endpoint, startFlow bool) (http.Header, *schemas.BifrostError) {
+	creds := m.perUserCreds.Load()
+	if creds == nil {
+		return nil, perUserCredentialError(fmt.Errorf("relay %q sends each user's own credential, but per-user credentials are not available on this gateway", e.cfg.Name))
+	}
+	if e.cfg.Auth.Type == schemas.RelayAuthPerUserOAuth && e.target.OauthConfigID == "" {
+		return nil, perUserCredentialError(fmt.Errorf("relay %q has no registered OAuth client; an administrator must save its auth.oauth_config", e.cfg.Name))
+	}
+	resolve := func() (http.Header, error) {
+		switch {
+		case e.cfg.Auth.Type == schemas.RelayAuthPerUserOAuth && startFlow:
+			return creds.oauth.ConnectionHeaders(ctx, e.target)
+		case e.cfg.Auth.Type == schemas.RelayAuthPerUserOAuth:
+			return creds.oauth.StoredHeaders(ctx, e.target)
+		case startFlow:
+			return creds.headers.ConnectionHeaders(ctx, e.target)
+		default:
+			return creds.headers.StoredHeaders(ctx, e.target)
+		}
+	}
+	headers, err := resolve()
+	if err != nil && !isAuthRequired(err) && !errors.Is(err, callercreds.ErrNotConnected) && !errors.Is(err, callercreds.ErrNoIdentity) {
+		headers, err = resolve()
+	}
+	if err != nil {
+		return nil, perUserCredentialError(err)
+	}
+	return headers, nil
+}
+
+// isAuthRequired reports whether err points the user or virtual key at a flow to connect a credential.
+func isAuthRequired(err error) bool {
+	var authErr *schemas.CallerAuthRequiredError
+	return errors.As(err, &authErr)
+}
+
+// perUserCredentialError is the refusal for a call whose per-user credential could not be used.
+// One with a flow to finish answers 401 relay_auth_required, with the URL in the message for
+// clients that read only that; no identity the relay accepts, or none connected, answers 401 too;
+// a credential that could not be read or renewed answers 502. Messages never carry a credential.
+func perUserCredentialError(err error) *schemas.BifrostError {
+	var authErr *schemas.CallerAuthRequiredError
+	if errors.As(err, &authErr) {
+		bErr := statusError(http.StatusUnauthorized, authErr.Message)
+		bErr.Type = schemas.Ptr(schemas.RelayAuthRequiredErrorType)
+		bErr.Error.Type = schemas.Ptr(schemas.RelayAuthRequiredErrorType)
+		bErr.ExtraFields.RelayAuthRequired = authErr.ToRelay()
+		bErr.ExtraFields.ErrorType = schemas.ErrorTypeCallerInvalidRequest
+		return bErr
+	}
+	status := http.StatusBadGateway
+	errorType := schemas.ErrorTypeProviderAuthFailed
+	if errors.Is(err, callercreds.ErrNotConnected) || errors.Is(err, callercreds.ErrNoIdentity) {
+		status, errorType = http.StatusUnauthorized, schemas.ErrorTypeCallerInvalidRequest
+	}
+	bErr := statusError(status, err.Error())
+	bErr.Error.Error = err
+	bErr.ExtraFields.ErrorType = errorType
+	return bErr
+}
+
+// retriesWithRefreshedToken reports whether an upstream reply rejected the per-user OAuth token, so
+// the token is refreshed and the call sent once more. A relay call holds its whole body in memory
+// (the transport reads it before the relay runs), so the retry always replays the same bytes.
+func retriesWithRefreshedToken(e *endpoint, status int) bool {
+	return status == http.StatusUnauthorized && e.cfg.Auth.Type == schemas.RelayAuthPerUserOAuth
+}
+
+// refreshedPerUserCredential refreshes the token the upstream just rejected. retry is true with the
+// new token's headers when the refresh worked. A refresh the authorization server rejected marks
+// the token for sign-in again, so the refusal is relay_auth_required naming a new flow (with
+// startFlow; without it, a job poll, the error says the owner is not connected). A refresh that
+// failed for another reason leaves retry false and no error, so the upstream's own 401 is answered.
+func (m *Manager) refreshedPerUserCredential(ctx *schemas.BifrostContext, e *endpoint, startFlow bool) (http.Header, bool, *schemas.BifrostError) {
+	creds := m.perUserCreds.Load()
+	if creds == nil {
+		return nil, false, nil
+	}
+	refreshErr := creds.oauth.ForceRefresh(ctx, e.target)
+	headers, bErr := m.perUserCredential(ctx, e, startFlow)
+	if refreshErr != nil {
+		if bErr != nil && (bErr.ExtraFields.RelayAuthRequired != nil || PerUserNotConnected(bErr)) {
+			return nil, false, bErr
+		}
+		if m.logger != nil {
+			m.logger.Warn("relay %s: refreshing a per-user token after an upstream 401 failed: %v", e.cfg.Name, refreshErr)
+		}
+		return nil, false, nil
+	}
+	if bErr != nil {
+		return nil, false, bErr
+	}
+	return headers, true, nil
 }

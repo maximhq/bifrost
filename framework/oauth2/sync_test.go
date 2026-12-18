@@ -53,6 +53,11 @@ type testConfigStore struct {
 	standInWrites int // SetOauthStandInToken calls
 }
 
+// RelayUsesOauthConfig reports that no relay signs in with any oauth config: these tests hold no relays.
+func (s *testConfigStore) RelayUsesOauthConfig(context.Context, string) (bool, error) {
+	return false, nil
+}
+
 func newTestConfigStore() *testConfigStore {
 	return &testConfigStore{
 		oauthConfigs: make(map[string]*tables.TableOauthConfig),

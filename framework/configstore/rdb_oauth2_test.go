@@ -227,14 +227,21 @@ func TestGetExpiringOauthTokens_CoversEveryTargetKind(t *testing.T) {
 	}
 
 	mkConfig("cfg-relay")
+	mkConfig("cfg-relay-replaced")
+	require.NoError(t, s.CreateRelay(context.Background(), &schemas.RelayConfig{Name: "billing", BaseURL: "https://billing.example.com",
+		Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthPerUserOAuth, OauthConfigID: "cfg-relay"}}, ""))
 	mkRelayToken("tok-relay", "cfg-relay", "billing")
 	mkRelayToken("tok-relay-no-config", "cfg-gone", "billing")
+	mkRelayToken("tok-relay-replaced-client", "cfg-relay-replaced", "billing")
+	mkRelayToken("tok-relay-deleted", "cfg-relay", "deleted-relay")
 	mkClient("enabled", "cfg-other", false)
 	mkRelayToken("tok-relay-named-like-client", "", "cid-enabled")
 
 	ids := expiringTokenIDs(t, s)
-	assert.True(t, ids["tok-relay"], "a relay token whose oauth config exists should be refreshed")
+	assert.True(t, ids["tok-relay"], "a relay token whose relay still signs in with its oauth config should be refreshed")
 	assert.False(t, ids["tok-relay-no-config"], "a relay token whose oauth config is gone must be excluded")
+	assert.False(t, ids["tok-relay-replaced-client"], "a relay token of an OAuth client the relay no longer uses must be excluded")
+	assert.False(t, ids["tok-relay-deleted"], "a token of a relay that no longer exists must be excluded")
 	assert.False(t, ids["tok-relay-named-like-client"], "a relay token must not be kept alive by an MCP client with the same ID")
 }
 

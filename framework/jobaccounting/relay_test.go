@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bytedance/sonic"
+	"github.com/maximhq/bifrost/core/callercreds"
 	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -26,10 +27,12 @@ type fakeEndpointPoller struct {
 	err    *schemas.BifrostError
 	calls  int
 	onPoll func()
+	owner  string // the virtual key the last poll was sent for
 }
 
-func (p *fakeEndpointPoller) PollJob(_ *schemas.BifrostContext, _ string, _ relay.JobPollRequest) (*relay.JobPollResponse, *schemas.BifrostError) {
+func (p *fakeEndpointPoller) PollJob(ctx *schemas.BifrostContext, _ string, _ relay.JobPollRequest) (*relay.JobPollResponse, *schemas.BifrostError) {
 	p.calls++
+	p.owner, _ = ctx.Value(schemas.BifrostContextKeyGovernanceVirtualKeyID).(string)
 	if p.onPoll != nil {
 		p.onPoll()
 	}
@@ -1292,4 +1295,31 @@ func TestRelayStatusCheckSettlesAGenerationPastSixtyFour(t *testing.T) {
 	require.NotNil(t, out, "generation 70 is the open job")
 	assert.Equal(t, newest.ID, out.JobID)
 	assert.Equal(t, cstables.ProviderJobAccountingStatusAccounted, store.jobs[newest.ID].AccountingStatus)
+}
+
+// A poll is sent as the job's owner, so a relay that sends each owner's own credential polls with
+// theirs. An owner with no usable credential sends nothing: the job waits, uncounted, and ends
+// unpriced at its timeout, never starting a flow.
+func TestRelayJobPollWaitsForAnOwnerWithNoCredential(t *testing.T) {
+	notConnected := &schemas.BifrostError{StatusCode: schemas.Ptr(401), Error: &schemas.ErrorField{Message: "not connected", Error: fmt.Errorf("%w for relay crm", callercreds.ErrNotConnected)}}
+
+	store := newFakeAccountingStore()
+	job := seedEndpointJob(t, store)
+	poller := &fakeEndpointPoller{err: notConnected}
+	relaySweeper(store, poller, newFakeEndpointLogs(), &fakeEndpointReporter{}).SweepOnce(context.Background())
+	assert.Equal(t, "vk-1", poller.owner, "the poll is sent as the job's owner")
+	assert.NotEqual(t, cstables.ProviderJobAccountingStatusUnpriceable, job.AccountingStatus)
+	assert.Zero(t, job.PollAttempts, "a poll that sent nothing is not counted")
+
+	store = newFakeAccountingStore()
+	job = seedEndpointJob(t, store)
+	job.CreatedAt = time.Now().UTC().Add(-2 * time.Hour)
+	logs := newFakeEndpointLogs()
+	relaySweeper(store, &fakeEndpointPoller{err: notConnected}, logs, &fakeEndpointReporter{}).SweepOnce(context.Background())
+	assert.Equal(t, cstables.ProviderJobAccountingStatusUnpriceable, job.AccountingStatus)
+	require.NotNil(t, job.UnpriceableReason)
+	assert.Equal(t, UnpriceableReasonRelayJobTimeout, *job.UnpriceableReason)
+	row := logs.rows[relayRowID(job)]
+	require.NotNil(t, row)
+	assert.Nil(t, row.Cost)
 }

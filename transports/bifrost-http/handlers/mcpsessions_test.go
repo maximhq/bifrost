@@ -453,6 +453,14 @@ func TestMCPSessionsList_RelayRowsNameNoMCPClient(t *testing.T) {
 	}
 	assert.Equal(t, 1, withClient, "the MCP client's own credential names it")
 	assert.Equal(t, 1, withoutClient, "the relay's credential names no MCP client")
+	for _, row := range callList(t, h, "").Sessions {
+		if row.MCPClient == nil {
+			require.NotNil(t, row.Relay, "a relay credential names its relay")
+			assert.Equal(t, notes.ID, row.Relay.Name)
+		} else {
+			assert.Nil(t, row.Relay, "an MCP client credential names no relay")
+		}
+	}
 }
 
 // TestMCPSessionsList_CarriesEachCallersDiscovery lists credential rows with the
@@ -1112,6 +1120,12 @@ func (a accessByUser) IsMCPAllowedForUser(_ context.Context, mcpClientName, user
 	return false
 }
 
+// IsRelayAllowedForUser answers from the same names as IsMCPAllowedForUser, so a test grants a
+// relay the way it grants an MCP client.
+func (a accessByUser) IsRelayAllowedForUser(ctx context.Context, relayName, userID string) bool {
+	return a.IsMCPAllowedForUser(ctx, relayName, userID)
+}
+
 // newConnectConfig returns a config holding clients in its store and in its running MCP config,
 // whose OAuth config "oauth-notes" authorizes at https://idp.example/authorize.
 func newConnectConfig(t *testing.T, clients ...*schemas.MCPClientConfig) (*lib.Config, configstore.ConfigStore) {
@@ -1424,4 +1438,48 @@ func TestMCPSessionsConnect_NamesTheHeaderKeysTheCallersCredentialLacks(t *testi
 	require.Equal(t, fasthttp.StatusOK, status, answer)
 	assert.Equal(t, []any{"x-api-key", "x-org"}, answer["required_header_keys"])
 	assert.Equal(t, []any{"x-org"}, answer["missing_header_keys"])
+}
+
+// TestMCPSessionsConnect_ConnectsTheUsersOwnRelayCredential: a signed-in user may connect their
+// own credential to a per-user relay they can reach, as to an MCP client: a sign-in to a
+// per_user_oauth relay, a submission flow for a per_user_headers relay, both bound to their user ID
+// and the relay. A relay out of reach answers as if it did not exist, and one with a credential of
+// its own takes none from them.
+func TestMCPSessionsConnect_ConnectsTheUsersOwnRelayCredential(t *testing.T) {
+	cfg, store := newConnectConfig(t)
+	ctx := context.Background()
+	require.NoError(t, store.CreateRelay(ctx, &schemas.RelayConfig{Name: "crm", BaseURL: "https://crm.example.com",
+		Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthPerUserOAuth, OauthConfigID: "oauth-notes"}}, ""))
+	require.NoError(t, store.CreateRelay(ctx, &schemas.RelayConfig{Name: "tickets", BaseURL: "https://tickets.example.com",
+		Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthPerUserHeaders, PerUserHeaderKeys: []string{"X-User-Key"}}}, ""))
+	require.NoError(t, store.CreateRelay(ctx, &schemas.RelayConfig{Name: "shared", BaseURL: "https://shared.example.com",
+		Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk")}}, ""))
+	h := NewMCPSessionsHandler(cfg, &evictionLog{}, accessByUser{allowed: map[string][]string{"alice": {"crm", "tickets", "shared"}}})
+
+	status, answer := callConnect(t, h, `{"relay_name":"crm"}`, "alice")
+	require.Equal(t, fasthttp.StatusOK, status, answer)
+	assert.Equal(t, "oauth", answer["kind"])
+	assert.True(t, strings.HasPrefix(answer["authorize_url"].(string), "https://idp.example/authorize?"), answer["authorize_url"])
+	flow, err := store.GetOauthUserSessionByID(ctx, answer["flow_id"].(string))
+	require.NoError(t, err)
+	require.NotNil(t, flow)
+	assert.Equal(t, schemas.RelayCredentialTarget("crm"), flow.Target())
+	require.NotNil(t, flow.UserID)
+	assert.Equal(t, "alice", *flow.UserID)
+
+	status, answer = callConnect(t, h, `{"relay_name":"tickets"}`, "alice")
+	require.Equal(t, fasthttp.StatusOK, status, answer)
+	assert.Equal(t, "headers", answer["kind"])
+	assert.Equal(t, []any{"x-user-key"}, answer["required_header_keys"])
+	headerFlow, err := store.GetMCPPerUserHeaderFlowByID(ctx, answer["flow_id"].(string))
+	require.NoError(t, err)
+	require.NotNil(t, headerFlow)
+	assert.Equal(t, schemas.RelayCredentialTarget("tickets"), headerFlow.Target())
+
+	status, answer = callConnect(t, h, `{"relay_name":"crm"}`, "bob")
+	assert.Equal(t, fasthttp.StatusNotFound, status, answer)
+	status, answer = callConnect(t, h, `{"relay_name":"crm"}`, "")
+	assert.Equal(t, fasthttp.StatusForbidden, status, answer)
+	status, answer = callConnect(t, h, `{"relay_name":"shared"}`, "alice")
+	assert.Equal(t, fasthttp.StatusConflict, status, answer)
 }
