@@ -284,3 +284,4 @@ For development requirements and build instructions, see our [Development Setup 
 This project is licensed under the Apache 2.0 License - see the [LICENSE](LICENSE) file for details.
 
 Built with ❤️ by [Maxim](https://github.com/maximhq)
+
