@@ -78,7 +78,7 @@ for config in "$CHART_DIR"/values-examples/*.yaml; do
     # Only the chart's own top-level image.tag counts: a tag nested in a subchart
     # block (postgresql.image.tag) leaves the Bifrost tag unset.
     example_tag_args=("${IMAGE_TAG_ARGS[@]}")
-    example_image=$(sed -n '/^image:[[:space:]]*$/,/^[^[:space:]]/p' "$config")
+    example_image=$(sed -nE '/^image:[[:space:]]*(#.*)?$/,/^[^[:space:]]/p' "$config")
     if printf '%s\n' "$example_image" | grep -qE '^[[:space:]]+tag:'; then
         example_tag_args=()
     fi
@@ -90,13 +90,18 @@ for config in "$CHART_DIR"/values-examples/*.yaml; do
     fi
 done
 
-# Dry run install
+# Dry run install, which contacts the API server by design. Without a reachable
+# cluster it is skipped with a warning, so the chart checks above decide the exit
+# code and the reason for a failure is printed instead of swallowed.
 print_info "Performing dry-run installation..."
-if helm install test-release "$CHART_DIR" --dry-run --debug "${IMAGE_TAG_ARGS[@]}" > /dev/null 2>&1; then
-    print_success "Dry-run installation successful"
-else
+if ! command -v kubectl &> /dev/null || ! kubectl cluster-info > /dev/null 2>&1; then
+    print_info "Skipping dry-run installation: no reachable Kubernetes cluster"
+elif ! dry_run_output=$(helm install test-release "$CHART_DIR" --dry-run --debug "${IMAGE_TAG_ARGS[@]}" 2>&1); then
     print_error "Dry-run installation failed"
+    printf '%s\n' "$dry_run_output"
     exit 1
+else
+    print_success "Dry-run installation successful"
 fi
 
 echo ""
