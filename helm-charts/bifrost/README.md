@@ -11,7 +11,7 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 ### Upcoming
 
 - Added `openshift.enabled` (default `false`) to run every pod the chart creates under OpenShift's default `restricted-v2` SCC with no extra SCC grant: it drops `runAsUser`, `runAsGroup` and `fsGroup` from all security contexts so the SCC assigns them, defaults pods to `runAsNonRoot: true` and `seccompProfile: RuntimeDefault` and containers to `allowPrivilegeEscalation: false` and `capabilities.drop: [ALL]`, and moves the bundled Qdrant's snapshots and init marker onto its data volume. See [OpenShift (restricted-v2 SCC)](#openshift-restricted-v2-scc) and `values-examples/openshift.yaml`.
-- Added `openshift.route` to render a `route.openshift.io/v1` Route for the gateway with edge TLS and `haproxy.router.openshift.io/timeout` (default `300s`).
+- Added `openshift.route` to render a `route.openshift.io/v1` Route for the gateway with edge TLS and `haproxy.router.openshift.io/timeout` (default `300s`). Its path follows `bifrost.server.basePath`.
 - Added optional `podSecurityContext` and `containerSecurityContext` fields to `vectorStore.qdrant`, `vectorStore.weaviate` and `vectorStore.redis.master`, and `containerSecurityContext` to `vectorStore.redis.metrics`. The samples in `values.yaml` are commented out, so nothing changes unless you set them or `openshift.enabled`.
 - The gateway's default `podSecurityContext` now sets `seccompProfile.type: RuntimeDefault`, and its default `securityContext` sets `allowPrivilegeEscalation: false`, so the gateway pod meets the pod security `restricted` profile on any cluster.
 - The Bifrost and PostgreSQL pods no longer render a `securityContext:` key when it would be empty.
@@ -767,7 +767,7 @@ labels stay at their defaults.
 ```bash
 oc new-project bifrost
 helm install bifrost bifrost/bifrost -n bifrost \
-  --set image.tag=<v1.6.4 or later> \
+  --set image.tag=v2.9.1 \
   --set openshift.enabled=true \
   --set openshift.route.enabled=true
 ```
@@ -778,7 +778,7 @@ included example values:
 ```bash
 helm install bifrost ./helm-charts/bifrost -n bifrost \
   -f helm-charts/bifrost/values-examples/openshift.yaml \
-  --set image.tag=<v1.6.4 or later>
+  --set image.tag=v2.9.1
 ```
 
 `openshift.enabled` changes the rendered pods as follows:
@@ -821,7 +821,8 @@ gateway Service with edge TLS (`openshift.route.tls`) and sets
 `haproxy.router.openshift.io/timeout` from `openshift.route.timeout` (default
 `300s`), because the router's 30s default cuts off long LLM completions. Leave
 `openshift.route.host` empty for a generated `<release>-<namespace>.<apps domain>`
-hostname.
+hostname. The Route path follows `bifrost.server.basePath`; an empty value or
+`/` leaves `spec.path` unset, and a trailing slash is removed.
 
 **Cluster-scoped RBAC.** `rbac.licenseCheck.create` (default `true`) renders a
 ClusterRole and ClusterRoleBinding, which a project admin cannot create. Install

@@ -83,9 +83,7 @@ podLabels: {}
 #     enabled: false
 #     # Hostname; empty lets the router generate <name>-<namespace>.<apps domain>.
 #     host: ""
-#     # Path prefix to route, e.g. "/bifrost"; empty routes every path. If bifrost.server.basePath
-#     # is also set, it must start with this path.
-#     path: ""
+#     # The Route path follows bifrost.server.basePath.
 #     # haproxy.router.openshift.io/timeout. The router default (30s) can cut off long, slow
 #     # LLM completions. "" leaves the router default. An annotation below takes precedence.
 #     timeout: 300s

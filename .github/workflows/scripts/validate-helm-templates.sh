@@ -1947,8 +1947,17 @@ assert r["spec"]["to"] == {"kind": "Service", "name": "bifrost", "weight": 100},
 assert r["spec"]["port"] == {"targetPort": "http"}, r["spec"]["port"]
 assert r["spec"]["tls"] == {"termination": "edge", "insecureEdgeTerminationPolicy": "Redirect"}, r["spec"]["tls"]
 assert r["metadata"]["annotations"] == {"haproxy.router.openshift.io/timeout": "300s"}, r["metadata"]["annotations"]
-assert "host" not in r["spec"], r["spec"]' \
+assert "host" not in r["spec"], r["spec"]
+assert "path" not in r["spec"], r["spec"]' \
   --set openshift.route.enabled=true
+check_docs "openshift: Route path follows the Bifrost base path" \
+  'r = by_kind("Route")[0]
+assert r["spec"]["path"] == "/bifrost", r["spec"]' \
+  --set openshift.route.enabled=true --set bifrost.server.basePath=/bifrost
+check_docs "openshift: Route path trims the Bifrost base path trailing slash" \
+  'r = by_kind("Route")[0]
+assert r["spec"]["path"] == "/bifrost", r["spec"]' \
+  --set openshift.route.enabled=true --set bifrost.server.basePath=/bifrost/
 check_docs "openshift: Route annotation timeout wins over openshift.route.timeout; tls can be off" \
   'r = by_kind("Route")[0]
 assert r["metadata"]["annotations"]["haproxy.router.openshift.io/timeout"] == "1h", r["metadata"]["annotations"]
@@ -1961,22 +1970,16 @@ check_docs "openshift: an explicitly empty Route timeout omits the annotation" \
   'r = by_kind("Route")[0]
 assert "annotations" not in r["metadata"], r["metadata"]' \
   --set openshift.route.enabled=true --set-string openshift.route.timeout=
-expect_render_failure "openshift: Route path must prefix the Bifrost base path" \
-  'openshift.route.path "/route" must be a prefix of bifrost.server.basePath "/api"' \
-  --set openshift.route.enabled=true --set openshift.route.path=/route \
-  --set bifrost.server.basePath=/api
-check_notes "openshift: NOTES explicit Route host includes the Route path" \
-  'https://bifrost.apps.example.com/route' \
+expect_render_failure "openshift: schema rejects the removed Route path option" \
+  "additional properties 'path' not allowed" \
+  --set openshift.route.enabled=true --set openshift.route.path=/x
+check_notes "openshift: NOTES explicit Route host includes the Bifrost base path" \
+  'https://bifrost.apps.example.com/bifrost' \
   --set openshift.route.enabled=true --set openshift.route.host=bifrost.apps.example.com \
-  --set openshift.route.path=/route
-check_notes "openshift: NOTES generated Route host includes the Route path" \
-  '$(oc get route bifrost -n default -o jsonpath='"'"'{.spec.host}'"'"')/route' \
-  --set openshift.route.enabled=true --set openshift.route.path=/route
-check_notes "openshift: NOTES prefers the Bifrost base path over the Route path" \
-  'https://bifrost.apps.example.com/route/api' \
-  --set openshift.route.enabled=true --set openshift.route.host=bifrost.apps.example.com \
-  --set openshift.route.path=/route \
-  --set bifrost.server.basePath=/route/api
+  --set bifrost.server.basePath=/bifrost
+check_notes "openshift: NOTES generated Route host includes the Bifrost base path" \
+  '$(oc get route bifrost -n default -o jsonpath='"'"'{.spec.host}'"'"')/bifrost' \
+  --set openshift.route.enabled=true --set bifrost.server.basePath=/bifrost
 
 # Cleanup
 rm -f /tmp/helm-template-output.yaml

@@ -113,10 +113,6 @@
               "type": "string",
               "description": "Route hostname; empty lets the router generate one"
             },
-            "path": {
-              "type": "string",
-              "description": "Path prefix to route; empty routes every path"
-            },
             "timeout": {
               "type": "string",
               "pattern": "^([0-9]+(us|ms|s|m|h|d)?)?$",

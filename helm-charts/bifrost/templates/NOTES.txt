@@ -3,8 +3,6 @@ Bifrost has been installed!
 {{- $basePath := .Values.bifrost.server.basePath | default "" | trimSuffix "/" }}
 {{- $openshift := .Values.openshift | default dict }}
 {{- $route := $openshift.route | default dict }}
-{{- $routePath := $route.path | default "" | trimSuffix "/" }}
-{{- $accessPath := $basePath | default $routePath }}
 {{- $tls := $route.tls | default dict }}
 {{- $tlsEnabled := true }}
 {{- if hasKey $tls "enabled" }}{{- $tlsEnabled = $tls.enabled }}{{- end }}
@@ -17,9 +15,9 @@ Bifrost has been installed!
 
 1. Access Bifrost at:
 {{- if $route.host }}
-   http{{ if $tlsEnabled }}s{{ end }}://{{ $route.host }}{{ $accessPath }}
+   http{{ if $tlsEnabled }}s{{ end }}://{{ $route.host }}{{ $basePath }}
 {{- else }}
-   echo "http{{ if $tlsEnabled }}s{{ end }}://$(oc get route {{ include "bifrost.fullname" . }} -n {{ .Release.Namespace }} -o jsonpath='{.spec.host}'){{ $accessPath }}"
+   echo "http{{ if $tlsEnabled }}s{{ end }}://$(oc get route {{ include "bifrost.fullname" . }} -n {{ .Release.Namespace }} -o jsonpath='{.spec.host}'){{ $basePath }}"
 {{- end }}
 
 {{- else if and .Values.ingress $isLegacy .Values.ingress.enabled }}

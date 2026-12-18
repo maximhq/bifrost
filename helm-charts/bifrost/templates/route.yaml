@@ -3,11 +3,7 @@
 {{- $openshift := .Values.openshift | default dict }}
 {{- $route := $openshift.route | default dict }}
 {{- if ($route.enabled | default false) }}
-{{- $basePath := .Values.bifrost.server.basePath | default "" }}
-{{- $routePath := $route.path | default "" }}
-{{- if and $basePath $routePath (not (hasPrefix $routePath $basePath)) }}
-{{- fail (printf "openshift.route.path %q must be a prefix of bifrost.server.basePath %q" $routePath $basePath) }}
-{{- end }}
+{{- $basePath := .Values.bifrost.server.basePath | default "" | trimSuffix "/" }}
 apiVersion: route.openshift.io/v1
 kind: Route
 metadata:
@@ -34,7 +30,7 @@ spec:
   {{- with $route.host }}
   host: {{ . | quote }}
   {{- end }}
-  {{- with $route.path }}
+  {{- with $basePath }}
   path: {{ . | quote }}
   {{- end }}
   to:
