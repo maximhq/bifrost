@@ -86,16 +86,15 @@ func decodeResult(raw string, textDepth int) interface{} {
 }
 
 // decodeToolResultText is decodeToolResult for an engine that decodes JSON itself: it builds no
-// Go value graph and hands JSON over as JSONText (a JSON string holding an object or array
-// unwrapped once); plain text and a JSON string are strings. validJSON reads no deeper than
-// maxDepth: a result nested deeper is handed over unread, for the engine to refuse.
+// Go value graph, and hands JSON over as JSONText, the same JSON decodeToolResult would decode
+// (a JSON string holding an object or array unwrapped once). Plain text and a JSON string are
+// strings, as decodeToolResult gives them, and so is text that is not JSON to its end however
+// deeply it nests. The text is checked by validJSON, which never recurses and keeps one bit per
+// open level: JSON nested deeper than maxDepth is handed over as JSONText, and the engine refuses
+// it at its nesting limit.
 func decodeToolResultText(raw string, maxDepth int) interface{} {
 	trimmed := strings.TrimSpace(raw)
-	valid, deep := validJSON(trimmed, maxDepth)
-	if deep {
-		return JSONText(trimmed)
-	}
-	if !valid {
+	if valid, _ := validJSON(trimmed, maxDepth); !valid {
 		return raw
 	}
 	if !strings.HasPrefix(trimmed, `"`) {
@@ -104,16 +103,18 @@ func decodeToolResultText(raw string, maxDepth int) interface{} {
 	wrapped := gjson.Parse(trimmed).String()
 	inner := strings.TrimSpace(wrapped)
 	if strings.HasPrefix(inner, "{") || strings.HasPrefix(inner, "[") {
-		if valid, deep := validJSON(inner, maxDepth); valid || deep {
+		if valid, _ := validJSON(inner, maxDepth); valid {
 			return JSONText(inner)
 		}
 	}
 	return wrapped
 }
 
-// validJSON reports whether text is one JSON value, by gjson.Valid's rules, without recursing
-// (open arrays and objects are a stack of bytes), in O(len(text)) time. With maxDepth above zero
-// it stops at the first array or object nested deeper than maxDepth and reports deep.
+// validJSON reports whether text is one JSON value to its end, by the rules gjson.Valid applies,
+// without recursing, and with maxDepth above zero whether it opens arrays and objects nested deeper
+// than maxDepth (deep). The arrays and objects still open are kept as one bit each (openStack), so
+// the scan needs depth/8 bytes whatever the depth, and it stops at the first byte that is not
+// JSON. It runs in O(len(text)) time.
 func validJSON(text string, maxDepth int) (valid, deep bool) {
 	const (
 		wantValue      = iota // a value
@@ -123,7 +124,7 @@ func validJSON(text string, maxDepth int) (valid, deep bool) {
 		wantColon             // ':' after a key
 		wantMore              // ',' or the end of the open array or object; spaces only at the top
 	)
-	var open []byte
+	var open openStack
 	state := wantValue
 	for i := 0; i < len(text); {
 		c := text[i]
@@ -134,17 +135,17 @@ func validJSON(text string, maxDepth int) (valid, deep bool) {
 		switch state {
 		case wantValue, wantValueOrEnd:
 			if c == ']' && state == wantValueOrEnd {
-				open = open[:len(open)-1]
+				open.pop()
 				state = wantMore
 				i++
 				continue
 			}
 			switch {
 			case c == '[' || c == '{':
-				if maxDepth > 0 && len(open) >= maxDepth {
-					return false, true
+				if maxDepth > 0 && open.depth >= maxDepth {
+					deep = true
 				}
-				open = append(open, c)
+				open.push(c == '{')
 				state = wantKeyOrEnd
 				if c == '[' {
 					state = wantValueOrEnd
@@ -154,13 +155,13 @@ func validJSON(text string, maxDepth int) (valid, deep bool) {
 			case c == '"':
 				end, ok := scanJSONString(text, i+1)
 				if !ok {
-					return false, false
+					return false, deep
 				}
 				i = end
 			case c == '-' || (c >= '0' && c <= '9'):
 				end, ok := scanJSONNumber(text, i)
 				if !ok {
-					return false, false
+					return false, deep
 				}
 				i = end
 			case strings.HasPrefix(text[i:], "true"):
@@ -170,51 +171,85 @@ func validJSON(text string, maxDepth int) (valid, deep bool) {
 			case strings.HasPrefix(text[i:], "null"):
 				i += 4
 			default:
-				return false, false
+				return false, deep
 			}
 			state = wantMore
 		case wantKeyOrEnd, wantKey:
 			if c == '}' && state == wantKeyOrEnd {
-				open = open[:len(open)-1]
+				open.pop()
 				state = wantMore
 				i++
 				continue
 			}
 			if c != '"' {
-				return false, false
+				return false, deep
 			}
 			end, ok := scanJSONString(text, i+1)
 			if !ok {
-				return false, false
+				return false, deep
 			}
 			i = end
 			state = wantColon
 		case wantColon:
 			if c != ':' {
-				return false, false
+				return false, deep
 			}
 			i++
 			state = wantValue
 		case wantMore:
-			if len(open) == 0 {
-				return false, false
+			if open.depth == 0 {
+				return false, deep
 			}
-			top := open[len(open)-1]
+			object := open.top()
 			switch {
 			case c == ',':
 				state = wantKey
-				if top == '[' {
+				if !object {
 					state = wantValue
 				}
-			case (c == ']' && top == '[') || (c == '}' && top == '{'):
-				open = open[:len(open)-1]
+			case (c == ']' && !object) || (c == '}' && object):
+				open.pop()
 			default:
-				return false, false
+				return false, deep
 			}
 			i++
 		}
 	}
-	return state == wantMore && len(open) == 0, false
+	return state == wantMore && open.depth == 0, deep
+}
+
+// openStack holds the arrays and objects a JSON scan has open, one bit each: set for an object.
+type openStack struct {
+	bits  []uint64
+	depth int
+}
+
+// push opens an object, or an array when object is false.
+func (s *openStack) push(object bool) {
+	word, bit := s.depth/64, uint(s.depth%64)
+	if word == len(s.bits) {
+		if len(s.bits) == cap(s.bits) { // doubled, so growing costs at most twice the final size
+			grown := make([]uint64, len(s.bits), max(4, 2*cap(s.bits)))
+			copy(grown, s.bits)
+			s.bits = grown
+		}
+		s.bits = s.bits[:word+1]
+	}
+	if object {
+		s.bits[word] |= 1 << bit
+	} else {
+		s.bits[word] &^= 1 << bit
+	}
+	s.depth++
+}
+
+// pop closes the innermost open array or object.
+func (s *openStack) pop() { s.depth-- }
+
+// top reports whether the innermost open value is an object.
+func (s *openStack) top() bool {
+	word, bit := (s.depth-1)/64, uint((s.depth-1)%64)
+	return s.bits[word]&(1<<bit) != 0
 }
 
 // scanJSONString returns the index after the JSON string whose contents start at i, and false
@@ -326,7 +361,21 @@ func joinTextBlocks(texts []string) string {
 			}
 		}
 		if allJSON {
-			return "[" + strings.Join(texts, ",") + "]"
+			size := len(texts) + 1 // the brackets and the commas between blocks
+			for _, text := range texts {
+				size += len(text)
+			}
+			var sb strings.Builder
+			sb.Grow(size)
+			sb.WriteByte('[')
+			for i, text := range texts {
+				if i > 0 {
+					sb.WriteByte(',')
+				}
+				sb.WriteString(text)
+			}
+			sb.WriteByte(']')
+			return sb.String()
 		}
 	}
 	return strings.Join(texts, "\n")

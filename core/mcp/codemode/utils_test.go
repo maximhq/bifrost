@@ -4,6 +4,7 @@ package codemode
 
 import (
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -313,18 +314,26 @@ var validJSONCases = []string{
 	`[}`, `{]`, `[[]`, `[]]`, `1 2`, ` [1] `, "[1]\n", `{"a":1}x`, `[1]]`,
 }
 
-// TestValidJSONAgreesWithGJSON checks validJSON against gjson.Valid on the grammar's edges, and
-// that its depth bound stops at the first value nested deeper than it without reading on.
+// TestValidJSONAgreesWithGJSON checks validJSON against gjson.Valid on the grammar's edges, with
+// and without a depth bound, that the bound reports nesting deeper than it while the scan reads on
+// to the end, and that a text nested a million deep is read in full.
 func TestValidJSONAgreesWithGJSON(t *testing.T) {
 	for _, text := range validJSONCases {
-		if valid, deep := validJSON(text, 0); valid != gjson.Valid(text) || deep {
-			t.Errorf("validJSON(%q) = %v, %v; gjson.Valid says %v", text, valid, deep, gjson.Valid(text))
+		for _, maxDepth := range []int{0, 1, 2} {
+			if valid, _ := validJSON(text, maxDepth); valid != gjson.Valid(text) {
+				t.Errorf("validJSON(%q, %d) = %v; gjson.Valid says %v", text, maxDepth, valid, gjson.Valid(text))
+			}
+		}
+		if _, deep := validJSON(text, 0); deep {
+			t.Errorf("validJSON(%q, 0) reports deep with no bound", text)
 		}
 	}
-	for text, wantDeep := range map[string]bool{`[[1]]`: false, `[[[1]]]`: true, `{"a":{"b":[]}}`: true, `[[1],[2]]`: false, `[[[` + `oops`: true} {
-		valid, deep := validJSON(text, 2)
-		if deep != wantDeep || (deep && valid) {
-			t.Errorf("validJSON(%q, 2) = %v, %v; want deep %v", text, valid, deep, wantDeep)
+	for text, want := range map[string][2]bool{
+		`[[1]]`: {true, false}, `[[[1]]]`: {true, true}, `{"a":{"b":[]}}`: {true, true}, `[[1],[2]]`: {true, false},
+		`[[[` + `oops`: {false, true}, `[[[1]]]x`: {false, true}, `[[1]] x`: {false, false},
+	} {
+		if valid, deep := validJSON(text, 2); valid != want[0] || deep != want[1] {
+			t.Errorf("validJSON(%q, 2) = %v, %v; want %v, %v", text, valid, deep, want[0], want[1])
 		}
 	}
 	deep := strings.Repeat("[", 1_000_000) + strings.Repeat("]", 1_000_000)
@@ -332,18 +341,70 @@ func TestValidJSONAgreesWithGJSON(t *testing.T) {
 		t.Fatal("a valid array nested a million deep, read in full")
 	}
 	if got := decodeToolResultText(deep, 10); got != JSONText(deep) {
-		t.Fatalf("a result nested past the limit is handed over unread: %T", got)
+		t.Fatalf("JSON nested past the limit is handed over for the engine to refuse: %T", got)
 	}
 }
 
-// FuzzValidJSON checks that validJSON judges any text as gjson.Valid does.
+// TestDeepTextThatIsNotJSONStaysText checks that text opening more arrays than the depth limit but
+// not JSON to its end reaches an engine that decodes JSON as the string itself, as the Starlark
+// engine gets it, alone and as one of several blocks.
+func TestDeepTextThatIsNotJSONStaysText(t *testing.T) {
+	for _, raw := range []string{strings.Repeat("[", 100) + "x", strings.Repeat("[", 100) + strings.Repeat("]", 100) + " trailing"} {
+		if got := decodeToolResultText(raw, 10); got != raw {
+			t.Errorf("decodeToolResultText(%.20q..., 10) = %T, want the raw string", raw, got)
+		}
+		if got, want := decodeToolResult(raw), interface{}(raw); got != want {
+			t.Errorf("decodeToolResult(%.20q...) = %T, want the raw string", raw, got)
+		}
+		joined := joinTextBlocks([]string{`{"a":1}`, raw})
+		if got := decodeToolResultText(joined, 10); got != joined {
+			t.Errorf("a deep block that is not JSON next to a JSON one = %T, want the joined text", got)
+		}
+	}
+	deep := strings.Repeat("[", 100) + strings.Repeat("]", 100)
+	joined := joinTextBlocks([]string{`{"a":1}`, deep})
+	if got := decodeToolResultText(joined, 10); got != JSONText(joined) || !strings.HasPrefix(joined, "[") {
+		t.Errorf("deep JSON blocks join into one array the engine refuses at its limit: %T %.20q", got, joined)
+	}
+}
+
+// TestValidJSONKeepsOneBitPerLevel checks the scan's memory: a text nested a million deep, alone
+// or as one of several blocks, costs about one bit per open level, whatever the depth bound.
+func TestValidJSONKeepsOneBitPerLevel(t *testing.T) {
+	const depth = 1_000_000
+	deep := strings.Repeat("[", depth) + strings.Repeat("]", depth)
+	for _, maxDepth := range []int{0, 8} {
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		valid, _ := validJSON(deep, maxDepth)
+		runtime.ReadMemStats(&after)
+		if allocated := after.TotalAlloc - before.TotalAlloc; !valid || allocated > depth/3 {
+			t.Errorf("validJSON of a text %d deep (bound %d) allocated %d bytes, want at most %d", depth, maxDepth, allocated, depth/3)
+		}
+	}
+	blocks := []string{deep, deep}
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	joined := joinTextBlocks(blocks)
+	runtime.ReadMemStats(&after)
+	if allocated := after.TotalAlloc - before.TotalAlloc - uint64(len(joined)); allocated > depth*2/3 {
+		t.Errorf("joining two blocks %d deep allocated %d bytes beyond the joined text, want at most %d", depth, allocated, depth*2/3)
+	}
+}
+
+// FuzzValidJSON checks that validJSON judges any text as gjson.Valid does, with or without a
+// depth bound.
 func FuzzValidJSON(f *testing.F) {
 	for _, text := range validJSONCases {
 		f.Add(text)
 	}
 	f.Fuzz(func(t *testing.T, text string) {
-		if valid, _ := validJSON(text, 0); valid != gjson.Valid(text) {
-			t.Fatalf("validJSON(%q) = %v, gjson.Valid says %v", text, valid, gjson.Valid(text))
+		for _, maxDepth := range []int{0, 3} {
+			if valid, _ := validJSON(text, maxDepth); valid != gjson.Valid(text) {
+				t.Fatalf("validJSON(%q, %d) = %v, gjson.Valid says %v", text, maxDepth, valid, gjson.Valid(text))
+			}
 		}
 	})
 }

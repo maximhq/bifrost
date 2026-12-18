@@ -492,18 +492,23 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *c
 	// nested calls observationally identical to gateway-routed calls.
 	//
 	// Declared out here so the post-pipeline diagnostics can name the tool.
-	logToolName := strings.ReplaceAll(originalToolName, "-", "_")
-	// Whether the server flagged the result with isError. The message's own flag also covers
-	// text that only opens with "Error: ", so it cannot tell the two apart after the pipeline.
-	wireIsError := false
+	// What the op leaves for after the pipeline, in one value so the op closure captures one
+	// variable: the tool name for log lines; whether the server flagged the result with isError
+	// (the message's own flag also covers text that only opens with "Error: ", so it cannot tell
+	// the two apart after the pipeline); and the op's own failure, kept as well as in the
+	// pipeline's error because a post-hook may hand back a copy of that error, which loses its type.
+	var op struct {
+		logToolName string
+		wireIsError bool
+		err         error
+	}
+	op.logToolName = strings.ReplaceAll(originalToolName, "-", "_")
 	if media != nil {
 		// A pre-hook short circuit skips the op below; it must not inherit an earlier call's names.
 		media.stage(nil)
 	}
-	// The op's own failure, kept here too: a post-hook may hand back a copy of it that lost its type.
-	var opErr error
 	finalResp, finalErr := s.clientManager.RunWithPluginPipeline(nestedCtx, mcpRequest, func(preReq *schemas.BifrostMCPRequest) (resp *schemas.BifrostMCPResponse, err error) {
-		defer func() { opErr = err }()
+		defer func() { op.err = err }()
 		// Honor any pre-hook mutation of tool name + arguments before the wire
 		// call. Mirrors ToolsManager.executeToolInternal (toolmanager.go:648–670):
 		// mutated name has its client prefix stripped using the ORIGINAL client
@@ -603,12 +608,12 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *c
 		}
 		// An "Error: ..." text result is still a result, so it has to reach the output
 		// guardrails: mark it here and raise after the pipeline, not before it.
-		wireIsError = toolResponse != nil && toolResponse.IsError
-		isErrorResult := wireIsError || strings.HasPrefix(rawResult, "Error: ")
+		op.wireIsError = toolResponse != nil && toolResponse.IsError
+		isErrorResult := op.wireIsError || strings.HasPrefix(rawResult, "Error: ")
 		if isErrorResult {
 			s.logger.Debug("%s Tool returned error result: %s.%s", codemcp.CodeModeLogPrefix, clientName, effectiveToolName)
 		}
-		logToolName = strings.ReplaceAll(effectiveToolName, "-", "_")
+		op.logToolName = strings.ReplaceAll(effectiveToolName, "-", "_")
 
 		message := createToolResponseMessage(toolCallReq, rawResult, isErrorResult)
 		if media != nil {
@@ -629,8 +634,8 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *c
 		// Rejected by the pipeline: its content must not reach the caller via the log.
 		if finalErr.Error != nil {
 			// An upstream or connection failure stays private whatever error a hook returns over it.
-			if opErr != nil && keepsOpError(finalErr.Error, opErr) {
-				return nil, opErr
+			if op.err != nil && keepsOpError(finalErr.Error, op.err) {
+				return nil, op.err
 			}
 			return nil, &PublicError{Message: finalErr.Error.Message, Cause: finalErr.Error.Error}
 		}
@@ -652,7 +657,7 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *c
 		flagged := msg.ChatToolMessage != nil && msg.ChatToolMessage.IsError != nil && *msg.ChatToolMessage.IsError
 		// Legacy "Error: " text the server did not flag with isError is raised into the
 		// script, as it always has been.
-		if after, ok := strings.CutPrefix(text, "Error: "); ok && !(flagged && wireIsError) {
+		if after, ok := strings.CutPrefix(text, "Error: "); ok && !(flagged && op.wireIsError) {
 			return nil, &ToolReportedError{Message: truncateDiagnostic(after)}
 		}
 		// An isError result (set above from CallToolResult.IsError, and left to post-hooks
@@ -666,13 +671,13 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *c
 			if message == "" {
 				message = "tool call returned an error"
 			}
-			appendLog(fmt.Sprintf("[TOOL] %s.%s returned an error: %s", clientName, logToolName, truncateDiagnostic(message)))
+			appendLog(fmt.Sprintf("[TOOL] %s.%s returned an error: %s", clientName, op.logToolName, truncateDiagnostic(message)))
 			onToolError()
 			return ToolError{Message: message}, nil
 		}
 		// A successful result goes to the script, not the model: the model sees only what
 		// the script prints or returns. The payload itself is in the MCP tool log.
-		s.logger.Debug("%s Tool returned %d bytes: %s.%s", codemcp.CodeModeLogPrefix, len(text), clientName, logToolName)
+		s.logger.Debug("%s Tool returned %d bytes: %s.%s", codemcp.CodeModeLogPrefix, len(text), clientName, op.logToolName)
 		if media != nil {
 			media.collect(msg)
 		}

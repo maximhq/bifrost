@@ -214,16 +214,17 @@ func TestRunnerToolCallsOnlyFromTheBody(t *testing.T) {
 		"proxy":        `srv.echo(new Proxy({}, { getPrototypeOf() { srv.echo({}); return Object.prototype } }))`,
 		"proxy keys":   `srv.echo(new Proxy({}, { ownKeys() { srv.echo({}); return [] } }))`,
 		"return":       `return { toJSON() { srv.echo({}); return 1 } }`,
+		"log":          `console.log({ toJSON() { srv.echo({}); return 1 } })`,
 		"proto toJSON": `Object.prototype.toJSON = function () { srv.echo({}); return {} }; srv.echo({})`,
 	} {
 		result, l := runJS(t, context.Background(), schemas.MCPCodeModeLimits{}, srvTools,
-			`try { `+source+` } catch (e) { srv.echo({caught: true}) } finally { srv.echo({finally: true}) } return "survived"`)
-		// A return runs its finally before the value is serialized, so only that case calls it.
-		wantCalls := 0
+			`try { `+source+` } catch (e) { print("caught") } finally { print("finally") } return "survived"`)
+		// A return runs its finally before the value is serialized, so only that case logs it.
+		wantLogs := 0
 		if name == "return" {
-			wantCalls = 1
+			wantLogs = 1
 		}
-		if result.Errors == nil || !strings.Contains(result.Errors.Message, "outside the script body") || l.count() != wantCalls || result.HasResult {
+		if result.Errors == nil || !strings.Contains(result.Errors.Message, "outside the script body") || l.count() != 0 || len(result.Logs) != wantLogs || result.HasResult {
 			t.Errorf("%s: %+v ledger %q", name, result, l.calls)
 		}
 	}
@@ -277,6 +278,8 @@ func TestRunnerBudgetsAreFatal(t *testing.T) {
 		calls            int
 	}{
 		{"tool calls", `for (let i = 0; i < 5; i++) srv.echo({i})`, "tool call limit", schemas.MCPCodeModeLimits{MaxToolCalls: 2}, 2},
+		{"logs", `for (;;) print("x".repeat(100))`, "log limit", schemas.MCPCodeModeLimits{MaxLogBytes: 1000}, 0},
+		{"one huge log", `print("x".repeat(5000))`, "log limit", schemas.MCPCodeModeLimits{MaxLogBytes: 1000}, 0},
 		{"argument size", `srv.echo({s: "x".repeat(5000)})`, "size limit", schemas.MCPCodeModeLimits{MaxValueBytes: 4096}, 0},
 		{"argument depth", `let v = 1; for (let i = 0; i < 20; i++) v = [v]; srv.echo({v})`, "nesting limit", schemas.MCPCodeModeLimits{MaxNestingDepth: 10}, 0},
 		{"argument integer", `srv.echo({n: 1n << 4096n})`, "integer exceeds size limit", schemas.MCPCodeModeLimits{}, 0},
@@ -285,13 +288,18 @@ func TestRunnerBudgetsAreFatal(t *testing.T) {
 		{"memory", `const a = []; for (;;) a.push("x".repeat(1000) + a.length)`, "memory limit", schemas.MCPCodeModeLimits{MaxMemoryBytes: 8 << 20}, 0},
 	} {
 		result, l := runJS(t, context.Background(), tc.limits, srvTools,
-			`try { `+tc.body+` } catch (e) { srv.echo({caught: true}) } finally { srv.echo({finally: true}) } return "survived"`)
+			`try { `+tc.body+` } catch (e) { srv.echo({caught: true}); print("caught") } finally { srv.echo({finally: true}); print("finally") } return "survived"`)
 		if result.Errors == nil || !strings.Contains(result.Errors.Message, tc.want) || result.HasResult {
 			t.Errorf("%s: want %q, got %+v", tc.name, tc.want, result.Errors)
 			continue
 		}
 		if l.count() != tc.calls {
 			t.Errorf("%s: %d calls reached the gateway, want %d: %q", tc.name, l.count(), tc.calls, l.calls)
+		}
+		for _, line := range result.Logs {
+			if line == "caught" || line == "finally" {
+				t.Errorf("%s: %s ran after the fatal cause", tc.name, line)
+			}
 		}
 	}
 }
@@ -306,8 +314,8 @@ func TestRunnerDeadlineAndCancellation(t *testing.T) {
 	}
 	ctx, cancelNow := context.WithCancel(context.Background())
 	time.AfterFunc(50*time.Millisecond, cancelNow)
-	result, l := runJS(t, ctx, schemas.MCPCodeModeLimits{}, srvTools, `try { srv.wait({}) } catch (e) { srv.echo({caught: true}) } finally { srv.echo({}) }`)
-	if result.Errors == nil || !strings.Contains(result.Errors.Message, "cancelled") || l.count() != 1 {
+	result, l := runJS(t, ctx, schemas.MCPCodeModeLimits{}, srvTools, `try { srv.wait({}) } catch (e) { print("caught") } finally { srv.echo({}) }`)
+	if result.Errors == nil || !strings.Contains(result.Errors.Message, "cancelled") || l.count() != 1 || len(result.Logs) != 0 {
 		t.Fatalf("cancelled during a tool call: %+v ledger %q", result, l.calls)
 	}
 }
@@ -337,6 +345,113 @@ func TestRunnerServerObjects(t *testing.T) {
 	}
 }
 
+// TestRunnerLogsCopyStringsWithinTheBudget checks that a string logged as it is, with more bytes
+// than the log budget has left, is refused after copying about the budget, not the whole string:
+// its UTF-8 form here is three times its length in UTF-16 units.
+func TestRunnerLogsCopyStringsWithinTheBudget(t *testing.T) {
+	limits := schemas.MCPCodeModeLimits{MaxLogBytes: 2_500_000, MaxValueBytes: 8 << 20, MaxMemoryBytes: 64 << 20}
+	// allocated returns the fewest bytes a run of source allocated in five runs, which leaves out
+	// what a collection or a runtime's first use adds to one of them.
+	allocated := func(source string) (uint64, *codemode.ExecutionError) {
+		var least uint64
+		var errs *codemode.ExecutionError
+		for i := 0; i < 5; i++ {
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			result, _ := runJS(t, context.Background(), limits, srvTools, source)
+			runtime.ReadMemStats(&after)
+			if n := after.TotalAlloc - before.TotalAlloc; i == 0 || n < least {
+				least = n
+			}
+			errs = result.Errors
+		}
+		return least, errs
+	}
+	base, _ := allocated(`const s = "\u20ac".repeat(2_000_000); return s.length`)
+	logged, err := allocated(`const s = "\u20ac".repeat(2_000_000); console.log(s); return s.length`)
+	if err == nil || !strings.Contains(err.Message, "log limit") {
+		t.Fatalf("a 6 MB line against a 2.5 MB budget: %+v", err)
+	}
+	if extra := int64(logged) - int64(base); extra > 4_500_000 {
+		t.Fatalf("refusing a 6 MB line allocated %d bytes more than building it, want under 4.5 MB", extra)
+	}
+}
+
+// console.log and print format their arguments into one line under the log budget.
+func TestRunnerLogs(t *testing.T) {
+	result, _ := mustJS(t, `console.log("a", {b: 1}, [1, "x"], undefined, null, () => 1); print(); srv.log({}); return 1`)
+	if got := strings.Join(result.Logs, "|"); got != `a {"b":1} [1,"x"] undefined null [function]||[TOOL] srv.log ran` {
+		t.Fatalf("logs: %q", got)
+	}
+	// A cycle, which has no JSON form, is logged as its type, and the script goes on.
+	result, _ = mustJS(t, `const x = {}; x.self = x; console.log("cycle", x); return 1`)
+	if got := strings.Join(result.Logs, "|"); got != `cycle [object]` || resultJSON(t, result) != "1" {
+		t.Fatalf("a cycle: %q", got)
+	}
+	// A script's own throw from toJSON propagates, as it does from JSON.stringify: catchable, and
+	// uncaught it fails the run.
+	result, _ = mustJS(t, `try { console.log({toJSON() { throw new TypeError("no") }}) } catch (e) { return e.message } return "logged"`)
+	if resultJSON(t, result) != `"no"` || len(result.Logs) != 0 {
+		t.Fatalf("a throwing toJSON must throw into the script: %s, logs %q", resultJSON(t, result), result.Logs)
+	}
+	result, _ = runJS(t, context.Background(), schemas.MCPCodeModeLimits{}, srvTools, `console.log({toJSON() { throw new Error("no") }}); return 1`)
+	if result.Errors == nil || !strings.Contains(result.Errors.Message, "no") || result.HasResult {
+		t.Fatalf("an uncaught throw from toJSON must fail the run: %+v", result)
+	}
+	// A value seen twice but not inside itself is not a cycle; a cycle through an array or a toJSON
+	// result is.
+	result, _ = mustJS(t, `const o = {k: 1}; const a = []; a.push(a); console.log({x: o, y: [o]}, a, {toJSON() { const c = {}; c.c = [c]; return c }}); return 1`)
+	if got := strings.Join(result.Logs, "|"); got != `{"x":{"k":1},"y":[{"k":1}]} [array] [object]` {
+		t.Fatalf("shared values and cycles: %q", got)
+	}
+	// What toJSON throws reaches the script as the same value, and nothing converts it on the way:
+	// none of its conversion hooks runs.
+	result, _ = mustJS(t, `let hooks = 0; const hook = () => { hooks++; return "converted" };
+		const thrown = {toString: hook, valueOf: hook, [Symbol.toPrimitive]: hook, message: "TypeError: converting a circular structure to JSON"};
+		try { console.log({toJSON() { throw thrown }}) } catch (e) { return [e === thrown, hooks] } return "logged"`)
+	if got := resultJSON(t, result); got != `[true,0]` || len(result.Logs) != 0 {
+		t.Fatalf("a thrown value must reach the script untouched: %s, logs %q", got, result.Logs)
+	}
+	result, _ = mustJS(t, `const thrown = new TypeError("converting a circular structure to JSON");
+		try { console.log({toJSON() { throw thrown }}) } catch (e) { return e === thrown } return "logged"`)
+	if got := resultJSON(t, result); got != `true` {
+		t.Fatalf("a TypeError with the cycle text must propagate as the script's own: %s", got)
+	}
+	result, _ = mustJS(t, `print(...new Array(40).fill(1)); return 1`)
+	if !strings.HasSuffix(result.Logs[0], "(8 more arguments)") {
+		t.Fatalf("argument bound: %q", result.Logs[0])
+	}
+	// A size bound met while a log argument is converted ends the run: it cannot be caught.
+	for _, arg := range []string{`{n: 1n << 4096n}`, `[1, {n: -(1n << 5000n)}]`} {
+		result, l := runJS(t, context.Background(), schemas.MCPCodeModeLimits{}, srvTools, `try { console.log(`+arg+`) } catch (e) { srv.echo({caught: true}) } return 1`)
+		if result.Errors == nil || result.HasResult || l.count() != 0 {
+			t.Errorf("console.log(%s): %+v, ledger %q", arg, result.Errors, l.calls)
+		}
+	}
+}
+
+// TestRunnerLogsNeverConvertAThrownValue checks that a value a toJSON throws while a log line
+// is formatted, caught each time, is never converted to a string: forty throws of an object whose
+// toString builds a 20 MB string allocate none of those strings.
+func TestRunnerLogsNeverConvertAThrownValue(t *testing.T) {
+	limits := schemas.MCPCodeModeLimits{MaxMemoryBytes: 256 << 20}
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	result, _ := runJS(t, context.Background(), limits, srvTools, `let caught = 0;
+		const thrown = {toString() { return "x".repeat(20_000_000) }};
+		for (let i = 0; i < 40; i++) { try { console.log({toJSON() { throw thrown }}) } catch (e) { if (e === thrown) caught++ } }
+		return caught`)
+	runtime.ReadMemStats(&after)
+	if result.Errors != nil || resultJSON(t, result) != "40" {
+		t.Fatalf("want 40 caught throws, got %s / %+v", resultJSON(t, result), result.Errors)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 100<<20 {
+		t.Fatalf("forty caught throws of a value whose string form is 20 MB allocated %d MB, want under 100 MB", allocated>>20)
+	}
+}
+
 // FuzzRunner runs hostile scripts against a gateway that checks, at every call, that the call
 // came from the script body (the runner is awaiting the tool on an open runtime), within the
 // tool call budget, with an object argument; and after the run, that nothing reached it once the
@@ -345,6 +460,7 @@ func FuzzRunner(f *testing.F) {
 	for _, seed := range append(fuzzSeeds,
 		`srv.echo({ get x() { return srv.echo({}) } })`, `return { toJSON() { return srv.echo({}) } }`,
 		`srv.echo(new Proxy({}, {}))`, `for (;;) srv.echo({})`, `throw "goroutine worker"`, `throw new Error("main.go:12")`,
+		`print(new Proxy({}, { get() { srv.echo({}) } }))`,
 		`JSON.parse = null; return srv.echo({})`, `Object.freeze(globalThis)`, `}); Object.preventExtensions(globalThis); (function(){`,
 	) {
 		f.Add(seed)

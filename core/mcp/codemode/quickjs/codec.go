@@ -46,7 +46,12 @@ const copyChunk = 16 << 10
 // and refused as soon as the bytes copied pass the limit, so a copy never passes it by more than
 // one piece.
 func (e *execution) textOf(v qjs.Value) (text string, ok bool, err error) {
-	encoded, err := e.intrinsics.stringify.CallContext(e.ctx, v)
+	return e.textWith(e.intrinsics.stringify, v)
+}
+
+// textWith is textOf through the given capture of stringify.
+func (e *execution) textWith(stringify, v qjs.Value) (text string, ok bool, err error) {
+	encoded, err := stringify.CallContext(e.ctx, v)
 	if err != nil {
 		var thrown *qjs.Error
 		if errors.As(err, &thrown) && thrown.Value().StrictEqual(e.intrinsics.bigLimit) {

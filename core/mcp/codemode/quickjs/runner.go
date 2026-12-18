@@ -142,8 +142,10 @@ func (r *runner) install(e *execution) error {
 	if err != nil {
 		return err
 	}
-	_, err = e.intrinsics.install.CallContext(e.ctx, callTool, r.plan)
-	return err
+	if _, err := e.intrinsics.install.CallContext(e.ctx, callTool, r.plan); err != nil {
+		return err
+	}
+	return r.installLogs(e)
 }
 
 // refuse answers a callback once the run has a fatal cause: the runtime is closed, nothing it returns is used.

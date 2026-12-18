@@ -43,16 +43,19 @@ var bootstrapProgram = sync.OnceValues(func() (*qjs.Program, error) {
 
 // intrinsics are the bootstrap's captures, held by Go so a script cannot replace them.
 type intrinsics struct {
-	stringify qjs.Value // JSON.stringify with the BigInt replacer
-	bigLimit  qjs.Value // what stringify throws for a BigInt over 4096 bits
-	slice     qjs.Value // String.prototype.slice, as slice(text, from, to)
-	unitAt    qjs.Value // String.prototype.charCodeAt, as unitAt(text, index)
-	parse     qjs.Value // JSON.parse
-	excerpt   qjs.Value // (value, limit) => a string conversion of value cut to limit code units
-	protoOf   qjs.Value // Object.getPrototypeOf
-	objProto  qjs.Value // Object.prototype
-	install   qjs.Value // binds the servers (see bifrost-internal.js)
-	allowed   string    // the allowlist the bootstrap enforced, comma separated
+	stringify  qjs.Value // JSON.stringify with the BigInt replacer
+	bigLimit   qjs.Value // what stringify throws for a BigInt over 4096 bits
+	logText    qjs.Value // stringify for a log line, which throws cycle for a value that holds itself
+	cycle      qjs.Value // what logText throws for a cycle
+	slice      qjs.Value // String.prototype.slice, as slice(text, from, to)
+	unitAt     qjs.Value // String.prototype.charCodeAt, as unitAt(text, index)
+	parse      qjs.Value // JSON.parse
+	excerpt    qjs.Value // (value, limit) => a string conversion of value cut to limit code units
+	protoOf    qjs.Value // Object.getPrototypeOf
+	objProto   qjs.Value // Object.prototype
+	install    qjs.Value // binds the servers (see bifrost-internal.js)
+	installLog qjs.Value // binds console.log and print
+	allowed    string    // the allowlist the bootstrap enforced, comma separated
 }
 
 // newRuntime builds the runtime one execution uses. It is the one place runtime options are
@@ -97,6 +100,12 @@ func bootstrap(ctx context.Context, rt *qjs.Runtime) (captures intrinsics, err e
 	if captures.bigLimit, err = captured.Get("bigLimit"); err != nil {
 		return captures, err
 	}
+	if captures.logText, err = captured.Get("logStringify"); err != nil {
+		return captures, err
+	}
+	if captures.cycle, err = captured.Get("cycle"); err != nil {
+		return captures, err
+	}
 	if captures.slice, err = captured.Get("slice"); err != nil {
 		return captures, err
 	}
@@ -121,6 +130,9 @@ func bootstrap(ctx context.Context, rt *qjs.Runtime) (captures intrinsics, err e
 	if captures.install, err = captured.Get("install"); err != nil {
 		return captures, err
 	}
+	if captures.installLog, err = captured.Get("installLog"); err != nil {
+		return captures, err
+	}
 	allowed, err := captured.Get("allowed")
 	if err != nil {
 		return captures, err
@@ -131,7 +143,7 @@ func bootstrap(ctx context.Context, rt *qjs.Runtime) (captures intrinsics, err e
 	}
 	// The captures must be the real JSON functions: a round trip proves both work.
 	if !captures.stringify.IsFunction() || !captures.parse.IsFunction() || !captures.protoOf.IsFunction() || !captures.objProto.IsObject() ||
-		!captures.bigLimit.IsObject() || !captures.slice.IsFunction() || !captures.unitAt.IsFunction() || !captures.install.IsFunction() {
+		!captures.bigLimit.IsObject() || !captures.logText.IsFunction() || !captures.cycle.IsObject() || !captures.slice.IsFunction() || !captures.unitAt.IsFunction() || !captures.install.IsFunction() || !captures.installLog.IsFunction() {
 		return captures, errors.New("bootstrap captured no JSON functions")
 	}
 	parsed, err := captures.parse.CallContext(ctx, `{"a":[1,"x",null]}`)
