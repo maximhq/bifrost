@@ -557,10 +557,21 @@ Tool-manager behaviour is configured once and applies to every MCP server. Three
 
 | Field                      | Type             | Default | Description                                                                                                                  |
 | -------------------------- | ---------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `tool_execution_timeout`   | integer / string | `30`    | Tool-call upstream timeout. Integer = seconds, string = Go duration (e.g. `"2m"`).                                           |
+| `tool_execution_timeout`   | integer / string | `180`   | Tool-call upstream timeout. Integer = seconds, string = Go duration (e.g. `"2m"`).                                           |
 | `max_agent_depth`          | integer          | `10`    | Maximum recursion depth in [agent mode](./agent-mode).                                                                       |
 | `code_mode_binding_level`  | string           | —       | `"server"` or `"tool"` — controls how tools are exposed in the [code-mode](./code-mode) VFS.                                 |
 | `disable_auto_tool_inject` | boolean          | `false` | When `true`, MCP tools are not auto-injected into requests; callers must opt in via `x-bf-mcp-include-tools` (for LLM calls) |
+
+<Note>
+The `tool_execution_timeout` default became 180 seconds (it was 30). Whether an existing gateway keeps its stored timeout (30 seconds unless someone changed it) depends on where the setting comes from:
+
+- **Not in `config.json`:** the stored timeout and any dashboard edit are kept.
+- **`config.json` with the default `source_of_truth` (`split`):** while the file's `mcp.tool_manager_config` and `client` section stay unchanged, the stored timeout and dashboard edits are kept. When either one changes, startup applies the file, and a timeout the file omits becomes 180 seconds.
+- **`source_of_truth: "config.json"`:** every start applies the file's `mcp` and `client` sections, so a timeout the file omits becomes 180 seconds and dashboard edits to these settings are replaced.
+- **Helm:** the chart renders `toolExecutionTimeout: "30s"`, so chart installs keep 30 seconds, and with `sourceOfTruth: config.json` every start sets it back to 30 seconds.
+
+For a change that lasts, set the timeout in `config.json` or the chart values. A change in **Settings → MCP** lasts only as long as the file does not apply.
+</Note>
 
 <Tabs>
 <Tab title="Web UI">

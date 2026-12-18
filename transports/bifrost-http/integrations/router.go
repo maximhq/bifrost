@@ -66,9 +66,11 @@ import (
 	"github.com/maximhq/bifrost/core/providers/anthropic"
 	"github.com/maximhq/bifrost/core/providers/bedrock"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/passthroughparse"
+	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
@@ -642,6 +644,12 @@ type modelCatalogProvider interface {
 	GetModelCatalog() *modelcatalog.ModelCatalog
 }
 
+// clientSettingsProvider is implemented by lib.Config; the models listing reads whether auth is
+// enforced on inference from it.
+type clientSettingsProvider interface {
+	ClientSettings() *configstore.ClientConfig
+}
+
 // SetLargePayloadHook sets the hook for large payload detection and streaming.
 // This is used by enterprise to inject large payload optimization without
 // embedding the logic in the OSS router.
@@ -1090,6 +1098,16 @@ func (g *GenericRouter) handleNonStreamingRequest(ctx *fasthttp.RequestCtx, conf
 			bifrostReq.ListModelsRequest.Provider = ""
 		default:
 			bifrostReq.ListModelsRequest.Provider = schemas.ModelProvider(listModelsProvider)
+		}
+
+		// Refuse an anonymous listing once, as the native models route does: past this point
+		// governance refuses it again for every configured provider and core logs one warning
+		// per provider.
+		if settings, ok := g.handlerStore.(clientSettingsProvider); ok {
+			if refusal := governance.AnonymousListingRefusal(bifrostCtx, settings.ClientSettings().EnforceAuthOnInference); refusal != nil {
+				g.sendError(ctx, bifrostCtx, config.ErrorConverter, refusal)
+				return
+			}
 		}
 
 		var listModelsResponse *schemas.BifrostListModelsResponse

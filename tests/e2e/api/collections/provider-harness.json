@@ -447,6 +447,11 @@
       "type": "string"
     },
     {
+      "key": "bedrockHaikuModel",
+      "value": "global.anthropic.claude-haiku-5-5",
+      "type": "string"
+    },
+    {
       "key": "bedrockOpenaiModel",
       "value": "openai.gpt-5.6-sol",
       "type": "string"
@@ -259190,7 +259195,7 @@
     },
     {
       "name": "232. parallel_tool_calls=false reaches Claude as disable_parallel_tool_use (parallel tool use)",
-      "description": "Customer report: parallel_tool_calls: false (and Anthropic tool_choice.disable_parallel_tool_use) was dropped on the way to Claude on Bedrock, so Claude still answered with several tool calls in one turn. Bedrock Converse has no typed field for it: the only spelling it accepts is a typeless additionalModelRequestFields.tool_choice.disable_parallel_tool_use next to toolConfig.toolChoice (a type there is a ValidationException); with server tools only it carries its own type, and a pinned server tool carries it on the tunneled choice. Per Anthropic, the flag with auto means at most one tool call and with any/tool exactly one, so auto rows assert at most one plus the wire, and forced rows assert exactly one. Native /bedrock routes echo no raw_request, so their forced rows carry the proof. 232.1-232.5 replay the customer report (Sonnet 5 / Opus 5 on /v1/responses and /anthropic). The rest cover every route that reaches Claude: Bedrock Converse on chat, chat stream, Responses, Responses stream and /anthropic; tool_choice omitted/auto/required/pinned/none; reasoning; tools rebuilt from history; server tools; the InvokeModel path a deferred tool takes; native /bedrock InvokeModel and Converse; Nova (no flag); and Anthropic direct.",
+      "description": "Customer report: parallel_tool_calls: false (and Anthropic tool_choice.disable_parallel_tool_use) was dropped on the way to Claude on Bedrock, so Claude still answered with several tool calls in one turn. Bedrock Converse has no typed field for it: the only spelling it accepts is a typeless additionalModelRequestFields.tool_choice.disable_parallel_tool_use next to toolConfig.toolChoice (a type there is a ValidationException); with server tools only it carries its own type, and a pinned server tool carries it on the tunneled choice. Per Anthropic, the flag with auto means at most one tool call and with any/tool exactly one, so auto rows assert at most one plus the wire, and forced rows assert exactly one. Native /bedrock routes echo no raw_request, so their forced rows carry the proof. 232.1-232.5 replay the customer report (Sonnet 5 / Opus 5 on /v1/responses and /anthropic). The rest cover every route that reaches Claude: Bedrock Converse on chat, chat stream, Responses, Responses stream and /anthropic; tool_choice omitted/auto/required/pinned (the plain none rows live in 592); reasoning; tools rebuilt from history; server tools; the InvokeModel path a deferred tool takes; native /bedrock InvokeModel and Converse; Nova (no flag); and Anthropic direct.",
       "item": [
         {
           "name": "232.1 [customer report] bedrock/global.anthropic.claude-sonnet-5 /v1/responses parallel_tool_calls=false sends the flag, at most one function_call (parallel tool use)",
@@ -352781,7 +352786,7 @@
     },
     {
       "name": "352. Bedrock Invoke Route Anthropic-Native Document Blocks (#9308)",
-      "description": "Regression for #9308. The Bedrock InvokeModel route (POST /bedrock/model/{modelId}/invoke and /invoke-with-response-stream) accepts Claude's native Anthropic Messages body, and BedrockContentBlock.UnmarshalJSON normalizes Anthropic-shaped blocks into Converse fields. It had no \"document\" case, so a {\"type\":\"document\"} block decoded to an empty block and was dropped with HTTP 200 (the model answered as if nothing was attached). A document nested in tool_result.content was lost a second time when the Converse tool result was flattened to its text. Decode errors on this ingress were also swallowed, so a block that could not be decoded emptied its message instead of failing the request. Cases 1-2 pin a text-source document on the non-streaming and streaming routes (the model must see the secret word), case 3 pins a document inside a tool_result, cases 4-5 pin a url source (the gateway fetches it, as it does for every other Bedrock file_url, and the model must see its content; the document is tests/e2e/api/fixtures/cowork-marker-inline.pdf pinned at the transports/v2.6.0 tag, whose only text is the marker indigo-418, absent from the title, URL and question, so the model can name it only from the fetched bytes), and cases 6-7 pin that a url scheme Bifrost cannot fetch (ftp) fails with a 4xx on both routes instead of being dropped.",
+      "description": "Regression for #9308. The Bedrock InvokeModel route (POST /bedrock/model/{modelId}/invoke and /invoke-with-response-stream) accepts Claude's native Anthropic Messages body, and BedrockContentBlock.UnmarshalJSON normalizes Anthropic-shaped blocks into Converse fields. It had no \"document\" case, so a {\"type\":\"document\"} block decoded to an empty block and was dropped with HTTP 200 (the model answered as if nothing was attached). A document nested in tool_result.content was lost a second time when the Converse tool result was flattened to its text. Decode errors on this ingress were also swallowed, so a block that could not be decoded emptied its message instead of failing the request. Cases 1-2 pin a text-source document on the non-streaming and streaming routes (the model must see the secret word), case 3 pins a document inside a tool_result, cases 4-5 pin a url source (the gateway fetches it, as it does for every other Bedrock file_url, and the model must see its content; the document is tests/e2e/api/fixtures/cowork-marker-inline.pdf pinned at the transports/v2.6.0 tag, whose only text is the marker indigo-418, absent from the title, URL and question, so the model can name it only from the fetched bytes), and cases 6-7 pin that a url scheme Bifrost cannot fetch (ftp) fails with a 4xx on both routes instead of being dropped. Case 9 pins that a long document title is normalized to a name Bedrock accepts on the non-streaming invoke route (the model must still see the secret word), and case 10 pins that citations enabled on an Anthropic-shaped document are honored on the Converse route (the response carries documentChar citations).",
       "item": [
         {
           "name": "Bedrock invoke: Anthropic-native document block reaches the model (Haiku 4.5) - #9308",
@@ -353159,6 +353164,100 @@
             }
           },
           "response": []
+        },
+        {
+          "name": "Bedrock InvokeModel: direct Anthropic shape with document block and normalized long title - #9308",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Bedrock InvokeModel keeps the Anthropic document block', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); var j = pm.response.json(); var text = (j.content || []).map(function (b) { return b.text || ''; }).join(' '); pm.expect(text.toUpperCase(), 'document block was dropped before reaching Bedrock: ' + pm.response.text()).to.include('PINEAPPLE'); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"anthropic_version\":\"bedrock-2023-05-31\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"document\",\"title\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_report.pdf!\",\"source\":{\"type\":\"text\",\"media_type\":\"text/plain\",\"data\":\"The secret word is PINEAPPLE.\"}},{\"type\":\"text\",\"text\":\"What is the secret word in the attached document? Answer with that one word.\"}]}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/{{bedrockModel}}/invoke",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "{{bedrockModel}}",
+                "invoke"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Bedrock Converse: Anthropic-shaped document with citations enabled (Anthropic-shaped document citation flag) - #9308",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Bedrock Converse returned HTTP 200', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); });",
+                  "var j = pm.response.json(), text = '', citations = [];",
+                  "(((j.output || {}).message || {}).content || []).forEach(function (b) {",
+                  "  if (b.citationsContent) {",
+                  "    (b.citationsContent.content || []).forEach(function (x) { text += x.text || ''; });",
+                  "    (b.citationsContent.citations || []).forEach(function (x) { if (x.location && x.location.documentChar) { citations.push(x.location.documentChar); } });",
+                  "  }",
+                  "});",
+                  "pm.test('document citations preserve source locations', function () {",
+                  "  pm.expect(citations.length, pm.response.text()).to.be.above(0);",
+                  "  citations.forEach(function (a) {",
+                  "    pm.expect(a.documentIndex).to.eql(0);",
+                  "    pm.expect(a.start).to.be.at.least(0);",
+                  "    pm.expect(a.end).to.be.above(a.start);",
+                  "  });",
+                  "});",
+                  "pm.test('generated answer survives citation conversion', function () { pm.expect(text, pm.response.text()).to.match(/4\\.2/); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"document\",\n          \"title\": \"pack\",\n          \"source\": {\n            \"type\": \"text\",\n            \"media_type\": \"text/plain\",\n            \"data\": \"The board approved the 2026 budget of $4.2M.\"\n          },\n          \"citations\": {\n            \"enabled\": true\n          }\n        },\n        {\n          \"text\": \"What budget was approved? Respond in one short sentence and cite the supporting document.\"\n        }\n      ]\n    }\n  ],\n  \"inferenceConfig\": {\n    \"maxTokens\": 128\n  },\n  \"additionalModelRequestFields\": {\n    \"thinking\": {\n      \"type\": \"disabled\"\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/{{bedrockHaikuModel}}/converse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "{{bedrockHaikuModel}}",
+                "converse"
+              ]
+            }
+          }
         }
       ]
     },
@@ -379998,6 +380097,1103 @@
               ]
             }
           }
+        }
+      ]
+    },
+    {
+      "name": "590. Chat rejected in favour of /v1/responses is replayed through Responses (#7275 / PR #10773) (responses-required-replay)",
+      "description": "OpenAI's GPT-5.6 and GPT-6 reasoning models reject a /v1/chat/completions request that carries function tools together with reasoning_effort: 400 \"Function tools with reasoning_effort are not supported for <model> in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.\" The compat toggle force_reasoning_only_models_to_responses (folder 168) only routes a model up front when its datasheet row sets supports_reasoning_with_tool_calls: false, and the gpt-6-luna row does not. Core now replays such a rejected chat request through the provider's Responses API, converts the answer or stream back to chat, and serves later chat requests for that provider and model through Responses directly. A request with a chat parameter the Responses API cannot carry (n > 1, stop, seed, logit_bias, penalties, audio, prediction, web_search_options) keeps the provider's error instead of losing that parameter.\n\n590.1 pins the non-streaming replay: 200, converted_request_type responses, Responses-shaped outbound body with the tool and effort low kept, tool call mapped back to chat. Red before the fix (the provider 400 reached the caller). 590.2 is the streaming variant; in a full run 590.1 has already taught the gateway that gpt-6-luna needs Responses, so 590.2 checks the warm path. 590.4 streams on openai/gpt-5.6-luna, which no other row uses, so its first request is rejected and replayed: the streaming replay branch runs even in a full run. Both stream rows require [DONE] to be the last event. 590.3 pins the guard: with seed set, the provider's 400 is returned unchanged. If the datasheet later marks gpt-6-luna for Responses, 590.1 and 590.2 stay green through the compat route.",
+      "item": [
+        {
+          "name": "590.1 openai/gpt-6-luna chat with tools and reasoning_effort is replayed through Responses - responses-required-replay - #7275",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('590.1 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.json() || {};",
+                  "var ef = body.extra_fields || {};",
+                  "var rr = ef.raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('590.1 the chat request was replayed through Responses', function () {",
+                  "  pm.expect(ef.converted_request_type, 'expected responses: ' + pm.response.text()).to.eql('responses');",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(rr.input, 'outbound body is not Responses-shaped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('array');",
+                  "});",
+                  "if (!rr) { return; }",
+                  "pm.test('590.1 tools and reasoning effort low survive the replay', function () {",
+                  "  pm.expect(rr.reasoning, 'reasoning was dropped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('object');",
+                  "  pm.expect(rr.reasoning.effort).to.eql('low');",
+                  "  pm.expect(rr.tools, 'tools were dropped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(rr.tools[0].name).to.eql('get_weather');",
+                  "});",
+                  "pm.test('590.1 required get_weather call comes back as a chat tool call', function () {",
+                  "  var msg = body.choices && body.choices[0] && body.choices[0].message;",
+                  "  pm.expect(msg, 'assistant message missing: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(msg.tool_calls, 'tool_calls missing: ' + pm.response.text()).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(msg.tool_calls[0].function.name).to.eql('get_weather');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-6-luna\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call get_weather for Paris. Do not answer directly.\"\n    }\n  ],\n  \"reasoning_effort\": \"low\",\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_weather\",\n        \"description\": \"Get current weather for a city\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"city\": {\n              \"type\": \"string\"\n            }\n          },\n          \"required\": [\n            \"city\"\n          ],\n          \"additionalProperties\": false\n        },\n        \"strict\": true\n      }\n    }\n  ],\n  \"tool_choice\": \"required\",\n  \"max_completion_tokens\": 512\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "590.2 openai/gpt-6-luna chat stream with tools and reasoning_effort is replayed through Responses - responses-required-replay - #7275",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('590.2 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var text = pm.response.text();",
+                  "var converted = false, toolName = null, sawDone = false, lastEvent = null, sawError = false, rr = null;",
+                  "text.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data: ') !== 0) { return; }",
+                  "  var data = line.slice(6).trim();",
+                  "  if (data !== '') { lastEvent = data; }",
+                  "  if (data === '[DONE]') { sawDone = true; return; }",
+                  "  var chunk;",
+                  "  try { chunk = JSON.parse(data); } catch (e) { return; }",
+                  "  if (chunk.error) { sawError = true; }",
+                  "  if ((chunk.extra_fields || {}).converted_request_type === 'responses') { converted = true; }",
+                  "  if ((chunk.extra_fields || {}).raw_request) { rr = chunk.extra_fields.raw_request; }",
+                  "  (chunk.choices || []).forEach(function (ch) {",
+                  "    ((ch.delta || {}).tool_calls || []).forEach(function (t) {",
+                  "      if (t.function && t.function.name) { toolName = t.function.name; }",
+                  "    });",
+                  "  });",
+                  "});",
+                  "pm.test('590.2 stream carries no error event', function () {",
+                  "  pm.expect(sawError, 'error chunk in stream: ' + text.slice(0, 1500)).to.equal(false);",
+                  "});",
+                  "pm.test('590.2 stream chunks report the replay through Responses', function () {",
+                  "  pm.expect(converted, 'no chunk carried converted_request_type=responses: ' + text.slice(0, 1500)).to.equal(true);",
+                  "});",
+                  "pm.test('590.2 required get_weather call streams back as a chat tool-call delta', function () {",
+                  "  pm.expect(toolName, 'no tool-call delta: ' + text.slice(0, 1500)).to.eql('get_weather');",
+                  "});",
+                  "pm.test('590.2 stream terminates with [DONE]', function () {",
+                  "  pm.expect(sawDone, 'missing [DONE]: ' + text.slice(-800)).to.equal(true);",
+                  "  pm.expect(lastEvent, 'events after [DONE]: ' + text.slice(-800)).to.equal('[DONE]');",
+                  "});",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('590.2 tools and reasoning effort low survive the replay', function () {",
+                  "  pm.expect(rr, 'raw_request missing from every chunk: ' + text.slice(-1500)).to.be.an('object');",
+                  "  pm.expect(rr && rr.input, 'outbound body is not Responses-shaped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('array');",
+                  "  pm.expect(rr && rr.reasoning, 'reasoning was dropped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('object');",
+                  "  pm.expect(rr.reasoning.effort).to.eql('low');",
+                  "  pm.expect(rr.tools, 'tools were dropped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-6-luna\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call get_weather for Paris. Do not answer directly.\"\n    }\n  ],\n  \"reasoning_effort\": \"low\",\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_weather\",\n        \"description\": \"Get current weather for a city\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"city\": {\n              \"type\": \"string\"\n            }\n          },\n          \"required\": [\n            \"city\"\n          ],\n          \"additionalProperties\": false\n        },\n        \"strict\": true\n      }\n    }\n  ],\n  \"tool_choice\": \"required\",\n  \"max_completion_tokens\": 512,\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] 590.3 openai/gpt-6-luna chat with seed keeps the provider error instead of a replay - responses-required-replay - #7275",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('590.3 exact status 400: the provider error is returned, not replayed', function () {",
+                  "  pm.expect(pm.response.code, 'expected the provider 400: ' + pm.response.text()).to.equal(400);",
+                  "});",
+                  "var text = pm.response.text();",
+                  "pm.test('590.3 the error is the provider asking for /v1/responses', function () {",
+                  "  pm.expect(text, 'unexpected error: ' + text.slice(0, 1500)).to.include('/v1/responses');",
+                  "});",
+                  "pm.test('590.3 no chat answer was served through Responses without seed', function () {",
+                  "  var body = {};",
+                  "  try { body = JSON.parse(text) || {}; } catch (e) { body = {}; }",
+                  "  pm.expect(body.choices, 'a replayed answer dropped seed: ' + text.slice(0, 1500)).to.equal(undefined);",
+                  "  pm.expect((body.extra_fields || {}).converted_request_type, 'request was converted: ' + text.slice(0, 1500)).to.not.eql('responses');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-6-luna\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call get_weather for Paris. Do not answer directly.\"\n    }\n  ],\n  \"reasoning_effort\": \"low\",\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_weather\",\n        \"description\": \"Get current weather for a city\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"city\": {\n              \"type\": \"string\"\n            }\n          },\n          \"required\": [\n            \"city\"\n          ],\n          \"additionalProperties\": false\n        },\n        \"strict\": true\n      }\n    }\n  ],\n  \"tool_choice\": \"required\",\n  \"max_completion_tokens\": 512,\n  \"seed\": 7\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "590.4 openai/gpt-5.6-luna chat stream with tools and reasoning_effort is replayed through Responses from a cold start - responses-required-replay - #7275",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('590.4 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var text = pm.response.text();",
+                  "var converted = false, toolName = null, sawDone = false, lastEvent = null, sawError = false, rr = null;",
+                  "text.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data: ') !== 0) { return; }",
+                  "  var data = line.slice(6).trim();",
+                  "  if (data !== '') { lastEvent = data; }",
+                  "  if (data === '[DONE]') { sawDone = true; return; }",
+                  "  var chunk;",
+                  "  try { chunk = JSON.parse(data); } catch (e) { return; }",
+                  "  if (chunk.error) { sawError = true; }",
+                  "  if ((chunk.extra_fields || {}).converted_request_type === 'responses') { converted = true; }",
+                  "  if ((chunk.extra_fields || {}).raw_request) { rr = chunk.extra_fields.raw_request; }",
+                  "  (chunk.choices || []).forEach(function (ch) {",
+                  "    ((ch.delta || {}).tool_calls || []).forEach(function (t) {",
+                  "      if (t.function && t.function.name) { toolName = t.function.name; }",
+                  "    });",
+                  "  });",
+                  "});",
+                  "pm.test('590.4 stream carries no error event', function () {",
+                  "  pm.expect(sawError, 'error chunk in stream: ' + text.slice(0, 1500)).to.equal(false);",
+                  "});",
+                  "pm.test('590.4 stream chunks report the replay through Responses', function () {",
+                  "  pm.expect(converted, 'no chunk carried converted_request_type=responses: ' + text.slice(0, 1500)).to.equal(true);",
+                  "});",
+                  "pm.test('590.4 required get_weather call streams back as a chat tool-call delta', function () {",
+                  "  pm.expect(toolName, 'no tool-call delta: ' + text.slice(0, 1500)).to.eql('get_weather');",
+                  "});",
+                  "pm.test('590.4 stream terminates with [DONE]', function () {",
+                  "  pm.expect(sawDone, 'missing [DONE]: ' + text.slice(-800)).to.equal(true);",
+                  "  pm.expect(lastEvent, 'events after [DONE]: ' + text.slice(-800)).to.equal('[DONE]');",
+                  "});",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('590.4 tools and reasoning effort low survive the replay', function () {",
+                  "  pm.expect(rr, 'raw_request missing from every chunk: ' + text.slice(-1500)).to.be.an('object');",
+                  "  pm.expect(rr && rr.input, 'outbound body is not Responses-shaped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('array');",
+                  "  pm.expect(rr && rr.reasoning, 'reasoning was dropped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('object');",
+                  "  pm.expect(rr.reasoning.effort).to.eql('low');",
+                  "  pm.expect(rr.tools, 'tools were dropped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-5.6-luna\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call get_weather for Paris. Do not answer directly.\"\n    }\n  ],\n  \"reasoning_effort\": \"low\",\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_weather\",\n        \"description\": \"Get current weather for a city\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"city\": {\n              \"type\": \"string\"\n            }\n          },\n          \"required\": [\n            \"city\"\n          ],\n          \"additionalProperties\": false\n        },\n        \"strict\": true\n      }\n    }\n  ],\n  \"tool_choice\": \"required\",\n  \"max_completion_tokens\": 512,\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "591. Bedrock Responses tool_choice none reaches Claude with the tools kept (bedrock tool choice none mock) - #11064 / PR #11163",
+      "description": "Bedrock Converse has no typed toolChoice \"none\", so a Responses request that asks for tool_choice none used to keep its tools and lose the instruction, leaving Claude on the default auto and free to call a tool again on a turn meant to summarize earlier results. The fix carries {\"type\":\"none\"} through additionalModelRequestFields for Anthropic models and leaves toolConfig.tools in place, since replaying earlier toolUse/toolResult blocks needs those definitions. The typed toolConfig.toolChoice has no \"none\" member and must stay unset. Local fixture only: run tests/e2e/api/runners/bedrock-endpoint-fixture.mjs --app-dir <dir>, start Bifrost against that directory, and set bedrockEndpointFixture=1; every case is skipped otherwise. The cases read the Converse body the gateway built from extra_fields.raw_request, so they need no live AWS call. Case 591.1 pins a plain tools plus tool_choice none request; case 591.2 pins the replay shape with an earlier function_call and function_call_output in the history.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.variables.get('bedrockEndpointFixture') !== '1') { pm.execution.skipRequest(); }",
+              "pm.request.headers.upsert({key: 'Content-Type', value: 'application/json'});"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var txt = pm.response.text();",
+              "var sent = JSON.parse(pm.request.body.raw);",
+              "var response = pm.response.json();",
+              "var rr = (response.extra_fields || {}).raw_request;",
+              "if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+              "pm.test('Converse carries tool_choice none and keeps the tools', function () {",
+              "  pm.expect(pm.response.code, 'failed: ' + txt).to.equal(200);",
+              "  pm.expect(rr, 'missing raw_request: ' + txt).to.be.an('object');",
+              "  var fields = rr.additionalModelRequestFields || {};",
+              "  var choice = fields.tool_choice;",
+              "  if (typeof choice === 'string') { choice = JSON.parse(choice); }",
+              "  pm.expect(choice, 'tool_choice not forwarded, outbound request: ' + JSON.stringify(rr)).to.be.an('object');",
+              "  pm.expect(choice.type, 'tool_choice not forwarded, outbound request: ' + JSON.stringify(rr)).to.equal('none');",
+              "  var tools = (rr.toolConfig || {}).tools || [];",
+              "  pm.expect(tools.some(function (t) { return t.toolSpec && t.toolSpec.name === 'get_weather'; }), 'tools dropped from toolConfig: ' + JSON.stringify(rr)).to.equal(true);",
+              "  pm.expect(rr.toolConfig || {}, 'typed toolChoice must stay unset: ' + JSON.stringify(rr)).not.to.have.property('toolChoice');",
+              "});",
+              "pm.test('mock completion returns through Bifrost', function () {",
+              "  var answered = (response.output || []).some(function (item) {",
+              "    return (item.content || []).some(function (block) { return block.text === 'OK'; });",
+              "  });",
+              "  pm.expect(answered, 'missing mock completion: ' + txt).to.equal(true);",
+              "});"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "591.1 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice none keeps the tool spec - #11064",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/v1/responses",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"input\":\"What is 2+2? Answer in one word.\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for a city.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"City name\"}},\"required\":[\"city\"],\"additionalProperties\":false},\"strict\":false}],\"tool_choice\":\"none\",\"max_output_tokens\":64}"
+            }
+          }
+        },
+        {
+          "name": "591.2 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool history replay with tool_choice none - #11064",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/v1/responses",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"What is the weather in Paris?\"}]},{\"type\":\"function_call\",\"call_id\":\"call_weather_1\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_weather_1\",\"output\":\"{\\\"temperature_c\\\":18,\\\"sky\\\":\\\"clear\\\"}\"},{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Summarize that result in one sentence. Do not call any tool.\"}]}],\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for a city.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"City name\"}},\"required\":[\"city\"],\"additionalProperties\":false},\"strict\":false}],\"tool_choice\":\"none\",\"max_output_tokens\":256}"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "592. Bedrock Responses tool_choice none reaches the live Claude model with the tools kept (bedrock tool choice none live) - #11064 / PR #11163",
+      "description": "Bedrock Converse has no typed toolChoice \"none\", so a Responses request that asks for tool_choice none used to keep its tools and lose the instruction, leaving Claude on the default auto and free to call a tool again on a turn meant to summarize earlier results. The fix carries {\"type\":\"none\"} through additionalModelRequestFields for Anthropic models and leaves toolConfig.tools in place, since replaying earlier toolUse/toolResult blocks needs those definitions; the typed toolConfig.toolChoice has no \"none\" member and stays unset. The live counterpart of folder 591, which reads the Converse body from a local fixture: these rows hit the production /v1/responses path against the real model and assert both the wire and what came back. 592.1 pins the non-streaming turn, 592.2 the streamed turn (response.completed, no function_call delta), and 592.3 a turn replayed after a tool round trip, where the rebuilt tool history has to survive tool_choice none.",
+      "item": [
+        {
+          "name": "592.1 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice=none sends native none, keeps the tools, no function_call (bedrock tool choice none live) - #11064",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('592.1 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.json() || {};",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('592.1 native none reaches Converse and the tools stay', function () {",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 500)).to.be.an('object');",
+                  "  pm.expect((rr.additionalModelRequestFields || {}).tool_choice, 'additionalModelRequestFields.tool_choice: ' + wire.slice(0, 1500)).to.eql({\"type\":\"none\"});",
+                  "  pm.expect((rr.toolConfig || {}).toolChoice, 'toolConfig.toolChoice: ' + wire.slice(0, 1500)).to.eql(undefined);",
+                  "  pm.expect(((rr.toolConfig || {}).tools || []).length, 'toolConfig.tools: ' + wire.slice(0, 1500)).to.equal(1);",
+                  "});",
+                  "var calls = (body.output || []).filter(function (o) { return o && o.type === 'function_call'; }).length;",
+                  "var text = (body.output || []).filter(function (o) { return o && o.type === 'message'; }).map(function (m) {",
+                  "  return (m.content || []).map(function (c) { return c.text || ''; }).join('');",
+                  "}).join('');",
+                  "pm.test('592.1 answer is text and no function_call comes back', function () {",
+                  "  pm.expect(calls, 'tool call despite tool_choice none: ' + pm.response.text().slice(0, 1500)).to.equal(0);",
+                  "  pm.expect(text.length, 'empty text: ' + pm.response.text().slice(0, 1500)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"max_output_tokens\":64,\"input\":\"What is 2 + 2? Answer with the number only.\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for one city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}],\"tool_choice\":\"none\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "592.2 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses stream tool_choice=none sends native none, keeps the tools, no function_call (bedrock tool choice none live) - #11064",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('592.2 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var text = pm.response.text();",
+                  "var frames = [];",
+                  "text.split(/\\r?\\n/).forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data || data === '[DONE]') { return; }",
+                  "  try { frames.push(JSON.parse(data)); } catch (e) {}",
+                  "});",
+                  "var rr = null;",
+                  "frames.forEach(function (f) {",
+                  "  var ef = f.extra_fields || (f.response || {}).extra_fields || {};",
+                  "  if (ef.raw_request) { rr = ef.raw_request; }",
+                  "});",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('592.2 native none reaches Converse and the tools stay', function () {",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 500)).to.be.an('object');",
+                  "  pm.expect((rr.additionalModelRequestFields || {}).tool_choice, 'additionalModelRequestFields.tool_choice: ' + wire.slice(0, 1500)).to.eql({\"type\":\"none\"});",
+                  "  pm.expect((rr.toolConfig || {}).toolChoice, 'toolConfig.toolChoice: ' + wire.slice(0, 1500)).to.eql(undefined);",
+                  "  pm.expect(((rr.toolConfig || {}).tools || []).length, 'toolConfig.tools: ' + wire.slice(0, 1500)).to.equal(1);",
+                  "});",
+                  "var calls = frames.filter(function (f) { return f.type === 'response.output_item.done' && (f.item || {}).type === 'function_call'; }).length;",
+                  "var textOut = frames.filter(function (f) { return f.type === 'response.output_text.delta'; }).map(function (f) { return f.delta || ''; }).join('');",
+                  "pm.test('592.2 stream reaches response.completed', function () {",
+                  "  pm.expect(frames.some(function (f) { return f.type === 'response.completed'; }), 'missing response.completed: ' + text.slice(-800)).to.equal(true);",
+                  "});",
+                  "pm.test('592.2 answer is text and no function_call streams back', function () {",
+                  "  pm.expect(calls, 'tool call despite tool_choice none: ' + text.slice(0, 1500)).to.equal(0);",
+                  "  pm.expect(textOut.length, 'empty text: ' + text.slice(0, 1500)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"max_output_tokens\":64,\"input\":\"What is 2 + 2? Answer with the number only.\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for one city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}],\"tool_choice\":\"none\",\"stream\":true}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "592.3 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice=none after a tool turn keeps the rebuilt tools, no function_call (bedrock tool choice none live) - #11064",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('592.3 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.json() || {};",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('592.3 replayed tool history reaches Converse', function () {",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 500)).to.be.an('object');",
+                  "  pm.expect(wire.indexOf('toolResult') !== -1, 'no toolResult in the replayed messages: ' + wire.slice(0, 1500)).to.equal(true);",
+                  "});",
+                  "pm.test('592.3 native none survives the replay and the rebuilt tools stay', function () {",
+                  "  pm.expect((rr.additionalModelRequestFields || {}).tool_choice, 'additionalModelRequestFields.tool_choice: ' + wire.slice(0, 1500)).to.eql({\"type\":\"none\"});",
+                  "  pm.expect((rr.toolConfig || {}).toolChoice, 'toolConfig.toolChoice: ' + wire.slice(0, 1500)).to.eql(undefined);",
+                  "  pm.expect(((rr.toolConfig || {}).tools || []).length, 'toolConfig.tools: ' + wire.slice(0, 1500)).to.equal(1);",
+                  "});",
+                  "var calls = (body.output || []).filter(function (o) { return o && o.type === 'function_call'; }).length;",
+                  "var text = (body.output || []).filter(function (o) { return o && o.type === 'message'; }).map(function (m) {",
+                  "  return (m.content || []).map(function (c) { return c.text || ''; }).join('');",
+                  "}).join('');",
+                  "pm.test('592.3 answer is text and no function_call comes back', function () {",
+                  "  pm.expect(calls, 'tool call despite tool_choice none: ' + pm.response.text().slice(0, 1500)).to.equal(0);",
+                  "  pm.expect(text.length, 'empty text: ' + pm.response.text().slice(0, 1500)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"max_output_tokens\":64,\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":\"What is the weather in Paris? Answer with the temperature only.\"},{\"type\":\"function_call\",\"call_id\":\"call_replay_23240\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_replay_23240\",\"output\":\"{\\\"temperature\\\":\\\"18\\\",\\\"unit\\\":\\\"celsius\\\"}\"}],\"tool_choice\":\"none\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "593. Rerank results from a Voyage-style data array (voyage rerank data) (provider error fixture) (#10769)",
+      "description": "Local fixture regression, no live provider calls. Voyage's rerank API returns the ranked list under `data` instead of `results`, and the OpenAI-compatible rerank converter only read `results`, so a custom OpenAI-compatible provider pointed at it returned an empty result list although the upstream call succeeded. The `voyage_fixture` custom provider in `provider_config/provider-error-fixture.config.json` points at `runners/provider-error-fixture.mjs`, whose `/v1/rerank` answers `upstream-rerank-voyage` in Voyage's shape. Run the fixture and a gateway on that config as described for folder 154, with `providerErrorFixture=1`.",
+      "item": [
+        {
+          "name": "593.1 voyage_fixture/upstream-rerank-voyage OpenAI-compatible /v1/rerank reads results from a Voyage-style data array (voyage rerank data) - #10769",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"593.1 voyage_fixture/upstream-rerank-voyage OpenAI-compatible /v1/rerank reads results from a Voyage-style data array (voyage rerank data) - #10769 succeeds\", function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.json();",
+                  "pm.test('the data array becomes the rerank results, highest score first (#10769)', function () {",
+                  "  pm.expect(body.results, 'results missing: ' + pm.response.text()).to.be.an('array').with.lengthOf(2);",
+                  "  pm.expect(body.results[0].index, 'top result: ' + JSON.stringify(body.results[0])).to.equal(1);",
+                  "  pm.expect(body.results[0].relevance_score, 'top score: ' + JSON.stringify(body.results[0])).to.be.closeTo(0.9, 1e-9);",
+                  "  pm.expect(body.results[1].index, 'second result: ' + JSON.stringify(body.results[1])).to.equal(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"voyage_fixture/upstream-rerank-voyage\",\n  \"query\": \"What is Bifrost?\",\n  \"documents\": [\n    \"doc A\",\n    \"doc B\"\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/rerank",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "rerank"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "594. Anonymous model listing is refused once when inference auth is enforced (anonymous-model-listing) (PR #10891) [SERIAL]",
+      "description": "With enforce_auth_on_inference on, a model listing that presented no credential used to be fanned out to every configured provider and refused by governance once per provider; the client got the 401 virtual_key_required refusal of whichever provider answered first (extra_fields.provider set to that provider, extra_fields.request_type list_models) and the gateway logged one failed to list models for provider warning per provider. GET /v1/models and the drop-in listings (/openai/v1/models, /anthropic/v1/models, /genai/v1beta/models) now refuse it once, before the fan-out, with the same virtual_key_required 401. Cases: save the client config, turn inference auth on, an anonymous GET /v1/models and GET /openai/v1/models are refused with virtual_key_required and no provider attribution, a listing with the harness virtual key is still served, then restore and verify the saved config.",
+      "item": [
+        {
+          "name": "[EXPECT-200] openai anonymous-model-listing read current config - #10891",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('anonymous-model-listing: read the stored client config', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var cc = pm.response.json().client_config;",
+                  "  pm.expect(cc, pm.response.text()).to.be.an('object');",
+                  "  pm.collectionVariables.set('anonListingClientConfig', JSON.stringify(cc));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config?from_db=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ],
+              "query": [
+                {
+                  "key": "from_db",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] openai anonymous-model-listing turn inference auth on - #10891",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cc = JSON.parse(pm.collectionVariables.get('anonListingClientConfig') || '{}');",
+                  "cc.enforce_auth_on_inference = true;",
+                  "pm.variables.set('anonListingBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('anonymous-model-listing: inference auth turned on', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{anonListingBody}}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-401] openai GET /v1/models with no credential is refused once with virtual_key_required - anonymous-model-listing - #10891",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "var json = {}; try { json = pm.response.json() || {}; } catch (e) { json = {}; }",
+                  "pm.test('anonymous listing: 401 virtual_key_required', function () {",
+                  "  pm.expect(pm.response.code, text).to.eql(401);",
+                  "  pm.expect(json.type, text).to.eql('virtual_key_required');",
+                  "});",
+                  "// Refused before the fan-out: no provider was asked, so none is named on the refusal.",
+                  "pm.test('anonymous listing: the refusal names no provider', function () {",
+                  "  pm.expect((json.extra_fields || {}).provider || '', text).to.eql('');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/models",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "models"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-401] openai GET /openai/v1/models with no credential is refused once with virtual_key_required - anonymous-model-listing - #10891",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "var json = {}; try { json = pm.response.json() || {}; } catch (e) { json = {}; }",
+                  "pm.test('anonymous drop-in listing: 401 virtual_key_required', function () {",
+                  "  pm.expect(pm.response.code, text).to.eql(401);",
+                  "  pm.expect(json.type, text).to.eql('virtual_key_required');",
+                  "});",
+                  "// Refused before the fan-out: no provider was asked, so none is named on the refusal.",
+                  "pm.test('anonymous drop-in listing: the refusal names no provider', function () {",
+                  "  pm.expect((json.extra_fields || {}).provider || '', text).to.eql('');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/models",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "models"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai GET /v1/models with a virtual key is still served while inference auth is on (gpt-4o-mini) - anonymous-model-listing - #10891",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('keyed listing: served with models', function () {",
+                  "  pm.expect(pm.response.code, text).to.eql(200);",
+                  "  var data = (pm.response.json() || {}).data || [];",
+                  "  pm.expect(data.length, text).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "sk-bf-test-key"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/models",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "models"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] openai anonymous-model-listing restore original config - #10891",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('anonListingBody', JSON.stringify({ client_config: JSON.parse(pm.collectionVariables.get('anonListingClientConfig') || '{}') }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('anonymous-model-listing: original config written back', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{anonListingBody}}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] openai anonymous-model-listing original config restored - #10891",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('anonymous-model-listing: enforce_auth_on_inference is back to what it was', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var cc = pm.response.json().client_config || {};",
+                  "  var saved = JSON.parse(pm.collectionVariables.get('anonListingClientConfig') || '{}');",
+                  "  pm.expect(cc.enforce_auth_on_inference === true, pm.response.text()).to.eql(saved.enforce_auth_on_inference === true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config?from_db=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ],
+              "query": [
+                {
+                  "key": "from_db",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "595. Virtual key model listing pages past pages it filters to empty (list-models-vk-paging) (PR #10275)",
+      "description": "The unscoped GET /v1/models walks each provider's listing 1,000 rows a page, and governance filters every page to the models the virtual key allows after the provider has paginated it. The walk used to stop at the first page that came back empty, so a key whose allowed models sit past row 1,000 got an empty or truncated listing, although the page still carried a next_page_token. The case walks the provider-scoped huggingface listing (the largest catalog in the integration profile, as in folder 262), creates a virtual key whose huggingface allowlist names only the last model of that listing, lists the unscoped /v1/models with the key, and asserts the listing is exactly that model. It fails on a gateway that stops at an empty filtered page and passes with PR #10275.",
+      "item": [
+        {
+          "name": "/v1/models - virtual key allowing one huggingface model past row 1,000 lists it - huggingface - #10275",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "exec": [
+                  "// ---- in-script management calls ----",
+                  "// Walk the provider-scoped huggingface listing (1,000 rows a page, the size the aggregate walks",
+                  "// each provider with), pick its last model, and create a virtual key whose huggingface allowlist",
+                  "// names only that model. Every earlier page of the unscoped listing then filters to empty.",
+                  "var BASE = pm.variables.get('baseUrl');",
+                  "var run = 'run-' + Date.now() + '-' + Math.floor(Math.random() * 1e9);",
+                  "pm.collectionVariables.unset('listPagingVkId');",
+                  "pm.collectionVariables.unset('listPagingVkValue');",
+                  "pm.collectionVariables.unset('listPagingModel');",
+                  "var scoped = [];",
+                  "var pages = 0;",
+                  "function fail(msg) { pm.test('setup: ' + msg, function () { pm.expect.fail(msg); }); }",
+                  "function createKey() {",
+                  "  if (scoped.length <= 1000) { return fail('scoped huggingface listing has ' + scoped.length + ' rows; the case needs more than one 1,000-row page'); }",
+                  "  var id = scoped[scoped.length - 1];",
+                  "  var model = id.indexOf('huggingface/') === 0 ? id.slice('huggingface/'.length) : id;",
+                  "  pm.collectionVariables.set('listPagingModel', 'huggingface/' + model);",
+                  "  pm.sendRequest({",
+                  "    url: BASE + '/api/governance/virtual-keys',",
+                  "    method: 'POST',",
+                  "    header: { 'Content-Type': 'application/json' },",
+                  "    body: { mode: 'raw', raw: JSON.stringify({",
+                  "      name: 'harness-list-paging-' + run,",
+                  "      provider_configs: [{ provider: 'huggingface', allowed_models: [model], key_ids: ['*'] }]",
+                  "    }) }",
+                  "  }, function (err, res) {",
+                  "    var j = null; try { j = res.json(); } catch (e) { j = null; }",
+                  "    var vk = (j || {}).virtual_key || {};",
+                  "    var value = (vk.value && typeof vk.value === 'object') ? vk.value.value : vk.value;",
+                  "    pm.test('setup: virtual key allowing one huggingface model from row ' + scoped.length + ' created', function () {",
+                  "      pm.expect(err, String(err)).to.not.be.ok;",
+                  "      pm.expect(res && res.code, 'unexpected status: ' + (res ? res.text() : 'no response')).to.eql(200);",
+                  "      pm.expect(value, res ? res.text() : 'no response').to.be.a('string').and.not.empty;",
+                  "    });",
+                  "    pm.collectionVariables.set('listPagingVkId', vk.id || '');",
+                  "    pm.collectionVariables.set('listPagingVkValue', value || '');",
+                  "  });",
+                  "}",
+                  "function walk(token) {",
+                  "  var url = BASE + '/v1/models?provider=huggingface&page_size=1000' + (token ? '&page_token=' + encodeURIComponent(token) : '');",
+                  "  pm.sendRequest({ url: url, method: 'GET' }, function (err, res) {",
+                  "    if (err) { return fail('scoped listing request error: ' + err); }",
+                  "    if (res.code !== 200) { return fail('scoped page ' + (pages + 1) + ' returned ' + res.code + ': ' + res.text().slice(0, 2000)); }",
+                  "    pages++;",
+                  "    var body = res.json();",
+                  "    (body.data || []).forEach(function (m) { scoped.push(m.id); });",
+                  "    if (body.next_page_token) {",
+                  "      if (pages < 20) { return walk(body.next_page_token); }",
+                  "      return fail('scoped listing still had a next_page_token after ' + pages + ' pages');",
+                  "    }",
+                  "    createKey();",
+                  "  });",
+                  "}",
+                  "walk('');"
+                ],
+                "type": "text/javascript"
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var BASE = pm.variables.get('baseUrl');",
+                  "var vkId = pm.collectionVariables.get('listPagingVkId');",
+                  "var model = pm.collectionVariables.get('listPagingModel');",
+                  "try {",
+                  "  pm.test('unscoped /v1/models with the virtual key answers 200', function () {",
+                  "    pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 2000)).to.equal(200);",
+                  "  });",
+                  "  pm.test('the allowed model past the first 1,000 rows is listed, and nothing else', function () {",
+                  "    pm.expect(model, 'setup did not pick a model').to.be.a('string').and.not.empty;",
+                  "    var data = pm.response.json().data;",
+                  "    pm.expect(data, 'data is not an array: ' + pm.response.text().slice(0, 2000)).to.be.an('array');",
+                  "    var ids = data.map(function (m) { return m && m.id; });",
+                  "    pm.expect(ids, 'listed: ' + JSON.stringify(ids.slice(0, 20))).to.eql([model]);",
+                  "  });",
+                  "} finally {",
+                  "  // Reused gateways and persistent config stores would otherwise keep the key.",
+                  "  if (vkId) {",
+                  "    pm.sendRequest({ url: BASE + '/api/governance/virtual-keys/' + encodeURIComponent(vkId), method: 'DELETE' }, function (err, res) {",
+                  "      // A failed cleanup is logged, never a failure of the listing case itself.",
+                  "      if (err || !res || res.code !== 200) { console.error('[CLEANUP ERROR] virtual key ' + vkId + ' not deleted: ' + (res ? res.code + ' ' + res.text() : String(err))); }",
+                  "    });",
+                  "  }",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{listPagingVkValue}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/models",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "models"
+              ]
+            }
+          },
+          "response": []
         }
       ]
     },
