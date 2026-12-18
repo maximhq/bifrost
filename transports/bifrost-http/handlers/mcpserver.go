@@ -156,8 +156,9 @@ func NewMCPServerHandler(ctx context.Context, config *lib.Config, toolExecutor M
 	handler.mcpServer = handler.buildServer()
 	handler.transport = newMCPTransport(handler.mcpServer)
 	handler.UpdateServerMaxProtocolVersion(config.ClientSettings().MCPServerMaxProtocolVersion)
+	// The shared tools are installed whatever a per-caller read returns; a later sync retries it.
 	if err := handler.SyncMCPServer(ctx); err != nil {
-		return nil, fmt.Errorf("failed to sync all MCP servers: %w", err)
+		logger.Warn("[mcp-server] %v", err)
 	}
 
 	// Warm the signing-key cache when OAuth discovery is enabled: this creates the
@@ -343,6 +344,9 @@ func runMCPStreamCompleter(completerSlot *atomic.Value) []schemas.PluginLogEntry
 // and a client with per_user_discovery on would otherwise publish that admin's own discovery to
 // every caller. Such a client is served through placeholders instead (see mcpserverpercaller.go).
 //
+// A failed read of the per-user discovery names still installs the shared tools, keeping the
+// per-caller names already installed, and returns the read error so a caller can retry.
+//
 // A nil handler syncs nothing and returns nil: an MCP client change can be applied before the
 // server builds its handler (while it boots), and building the handler syncs every MCP server,
 // so the change is not lost.
@@ -356,10 +360,12 @@ func (h *MCPServerHandler) SyncMCPServer(_ context.Context) error {
 	perCaller, err := h.loadPerCallerEntries(ctx)
 	if err != nil {
 		// The shared tools still refresh; the placeholders already installed stay until a read succeeds.
-		logger.Warn("[mcp-server] %v; keeping the per-caller names already installed", err)
 		perCaller = perCaller.union(h.perCaller.Load())
 	}
 	h.install(perCaller)
+	if err != nil {
+		return fmt.Errorf("%w; keeping the per-caller names already installed", err)
+	}
 	return nil
 }
 

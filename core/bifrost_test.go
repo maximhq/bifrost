@@ -9771,6 +9771,33 @@ func TestInit_RefusesInvalidCodeModeEngines(t *testing.T) {
 	}
 }
 
+// TestCodeModeConfigReturnsACopy: the record Bifrost.CodeModeConfig returns shares nothing with
+// the record the client keeps or runs, with no manager yet and with one, so changing it, its
+// limits included, changes no request.
+func TestCodeModeConfigReturnsACopy(t *testing.T) {
+	b, err := Init(context.Background(), schemas.BifrostConfig{Account: NewMockAccount(), Logger: NewNoOpLogger()})
+	if err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer b.Shutdown()
+	if err := b.UpdateCodeModeConfig(&mcp.CodeModeConfig{ToolExecutionTimeout: 7 * time.Second}); err != nil {
+		t.Fatalf("storing the record: %v", err)
+	}
+	for _, stage := range []string{"kept for a later manager", "run by the manager"} {
+		if stage == "run by the manager" {
+			b.ensureLazyMCPManager()
+		}
+		got := b.CodeModeConfig()
+		got.ToolExecutionTimeout = time.Hour
+		got.BindingLevel = schemas.CodeModeBindingLevelTool
+		got.Limits.MaxToolCalls = 1
+		again := b.CodeModeConfig()
+		if again.ToolExecutionTimeout != 7*time.Second || again.BindingLevel != schemas.CodeModeBindingLevelServer || again.Limits.MaxToolCalls == 1 {
+			t.Fatalf("%s: a returned record changed the client's: %+v, limits %+v", stage, again, *again.Limits)
+		}
+	}
+}
+
 // TestCodeModeSetters_KeepTheFieldsTheyDoNotOwn: the tool manager update owns the binding level and
 // the timeout, the limits update owns the limits. Each merges onto the current record, so neither
 // resets the fields the other or UpdateCodeModeConfig set.

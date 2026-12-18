@@ -1141,6 +1141,1348 @@
           }
         }
       ]
+    },
+    {
+      "name": "JavaScript smoke",
+      "description": "Switches mcp_code_mode_language to javascript, reads a TypeScript stub, runs a script that calls echo, and switches back to starlark.",
+      "item": [
+        {
+          "name": "Set mcp_code_mode_language javascript",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var language = 'javascript';",
+                  "pm.sendRequest({ url: pm.variables.get('base_url') + '/api/config', method: 'GET', header: { 'X-Bifrost-Setup-Token': pm.variables.get('setup_token') } }, function (err, res) {",
+                  "  if (err) { throw err; }",
+                  "  var current = res.json();",
+                  "  var clientConfig = current.client_config;",
+                  "  clientConfig.mcp_code_mode_language = language;",
+                  "  pm.collectionVariables.set('js_smoke_config', JSON.stringify({ client_config: clientConfig }));",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response.code;",
+                  "pm.test('status is 200', function () {",
+                  "  pm.expect(code, pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Bifrost-Setup-Token",
+                "value": "{{setup_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{js_smoke_config}}"
+            }
+          }
+        },
+        {
+          "name": "readToolFile describes TypeScript",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response.code;",
+                  "pm.test('status is 200', function () {",
+                  "  pm.expect(code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var content = String(body.content || '');",
+                  "pm.test('the stub is TypeScript', function () {",
+                  "  pm.expect(content, pm.response.text()).to.include('```typescript');",
+                  "  pm.expect(content, pm.response.text()).to.include('declare const codemcp');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/mcp/tool/execute",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "mcp",
+                "tool",
+                "execute"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\": \"cm-js-read\", \"type\": \"function\", \"function\": {\"name\": \"readToolFile\", \"arguments\": \"{\\\"fileName\\\": \\\"servers/codemcp.d.ts\\\"}\"}}"
+            }
+          }
+        },
+        {
+          "name": "JavaScript calls echo and returns a value",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response.code;",
+                  "pm.test('status is 200', function () {",
+                  "  pm.expect(code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var content = String(body.content || '');",
+                  "pm.test('the run is not an error', function () {",
+                  "  pm.expect(body.is_error === true, pm.response.text()).to.equal(false);",
+                  "});",
+                  "pm.test('echo ran and the JavaScript value came back', function () {",
+                  "  pm.expect(content, pm.response.text()).to.include('Return value: {\"doubled\":[2,4,6],\"echo\":\"Echo: hi-js\"}');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/mcp/tool/execute",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "mcp",
+                "tool",
+                "execute"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\": \"cm-js-echo\", \"type\": \"function\", \"function\": {\"name\": \"executeToolCode\", \"arguments\": \"{\\\"code\\\": \\\"const r = codemcp.echo({message: \\\\\\\"hi-js\\\\\\\"});\\\\nconst doubled = [1, 2, 3].map((n) => n * 2);\\\\nreturn {echo: r, doubled};\\\"}\"}}"
+            }
+          }
+        },
+        {
+          "name": "Set mcp_code_mode_language starlark",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var language = 'starlark';",
+                  "pm.sendRequest({ url: pm.variables.get('base_url') + '/api/config', method: 'GET', header: { 'X-Bifrost-Setup-Token': pm.variables.get('setup_token') } }, function (err, res) {",
+                  "  if (err) { throw err; }",
+                  "  var current = res.json();",
+                  "  var clientConfig = current.client_config;",
+                  "  clientConfig.mcp_code_mode_language = language;",
+                  "  pm.collectionVariables.set('js_smoke_config', JSON.stringify({ client_config: clientConfig }));",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response.code;",
+                  "pm.test('status is 200', function () {",
+                  "  pm.expect(code, pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Bifrost-Setup-Token",
+                "value": "{{setup_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{js_smoke_config}}"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "JavaScript (every request again)",
+      "description": "Every request above that runs or reads code mode, again with mcp_code_mode_language set to \"javascript\" (set and restored through PUT /api/config with the setup token). Discovery reads .d.ts files, scripts are JavaScript, a parse error is a syntax error, and unattended JavaScript is approved as Starlark is: a script naming only auto-executable tools runs, one naming add comes back for approval, and one reaching add through a computed name is refused at the call, which ends the run.",
+      "item": [
+        {
+          "name": "Set mcp_code_mode_language javascript",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var language = 'javascript';",
+                  "pm.sendRequest({ url: pm.variables.get('base_url') + '/api/config', method: 'GET', header: { 'X-Bifrost-Setup-Token': pm.variables.get('setup_token') } }, function (err, res) {",
+                  "  if (err) { throw err; }",
+                  "  var current = res.json();",
+                  "  var clientConfig = current.client_config;",
+                  "  clientConfig.mcp_code_mode_language = language;",
+                  "  pm.collectionVariables.set('js_all_config', JSON.stringify({ client_config: clientConfig }));",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response.code;",
+                  "pm.test('status is 200', function () {",
+                  "  pm.expect(code, pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Bifrost-Setup-Token",
+                "value": "{{setup_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{js_all_config}}"
+            }
+          }
+        },
+        {
+          "name": "JavaScript: listToolFiles lists the codemcp server file",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response.code;",
+                  "pm.test('status is 200', function () {",
+                  "  pm.expect(code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var content = String(body.content || '');",
+                  "pm.test('returns a tool message', function () {",
+                  "  pm.expect(body.role, pm.response.text()).to.equal('tool');",
+                  "});",
+                  "pm.test('lists servers/codemcp.d.ts', function () {",
+                  "  pm.expect(content, pm.response.text()).to.include('servers/');",
+                  "  pm.expect(content, pm.response.text()).to.include('codemcp.d.ts');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\": \"cm-list\", \"type\": \"function\", \"function\": {\"name\": \"listToolFiles\", \"arguments\": \"{}\"}}"
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/mcp/tool/execute",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "mcp",
+                "tool",
+                "execute"
+              ]
+            }
+          }
+        },
+        {
+          "name": "JavaScript: readToolFile shows only tools_to_execute tools",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response.code;",
+                  "pm.test('status is 200', function () {",
+                  "  pm.expect(code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var content = String(body.content || '');",
+                  "pm.test('returns a tool message', function () {",
+                  "  pm.expect(body.role, pm.response.text()).to.equal('tool');",
+                  "});",
+                  "pm.test('declares add and echo', function () {",
+                  "  pm.expect(content, pm.response.text()).to.include('add(args:');",
+                  "  pm.expect(content, pm.response.text()).to.include('echo(args:');",
+                  "});",
+                  "pm.test('greet is hidden (not in tools_to_execute)', function () {",
+                  "  pm.expect(content, pm.response.text()).to.not.include('greet');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\": \"cm-read\", \"type\": \"function\", \"function\": {\"name\": \"readToolFile\", \"arguments\": \"{\\\"fileName\\\": \\\"servers/codemcp.d.ts\\\"}\"}}"
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/mcp/tool/execute",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "mcp",
+                "tool",
+                "execute"
+              ]
+            }
+          }
+        },
+        {
+          "name": "JavaScript: getToolDocs documents codemcp.add",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response.code;",
+                  "pm.test('status is 200', function () {",
+                  "  pm.expect(code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var content = String(body.content || '');",
+                  "pm.test('returns a tool message', function () {",
+                  "  pm.expect(body.role, pm.response.text()).to.equal('tool');",
+                  "});",
+                  "pm.test('docs name the tool and its description', function () {",
+                  "  pm.expect(content, pm.response.text()).to.include('codemcp.add');",
+                  "  pm.expect(content, pm.response.text()).to.include('Add two numbers');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\": \"cm-docs\", \"type\": \"function\", \"function\": {\"name\": \"getToolDocs\", \"arguments\": \"{\\\"server\\\": \\\"codemcp\\\", \\\"tool\\\": \\\"add\\\"}\"}}"
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/mcp/tool/execute",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "mcp",
+                "tool",
+                "execute"
+              ]
+            }
+          }
+        },
+        {
+          "name": "JavaScript: Plain logic without tool calls",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response.code;",
+                  "pm.test('status is 200', function () {",
+                  "  pm.expect(code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var content = String(body.content || '');",
+                  "pm.test('returns a tool message', function () {",
+                  "  pm.expect(body.role, pm.response.text()).to.equal('tool');",
+                  "});",
+                  "pm.test('returns 42', function () {",
+                  "  pm.expect(content, pm.response.text()).to.include('Execution completed successfully');",
+                  "  pm.expect(content, pm.response.text()).to.include('Return value: 42');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\": \"cm-pure\", \"type\": \"function\", \"function\": {\"name\": \"executeToolCode\", \"arguments\": \"{\\\"code\\\": \\\"return 6 * 7\\\"}\"}}"
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/mcp/tool/execute",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "mcp",
+                "tool",
+                "execute"
+              ]
+            }
+          }
+        },
+        {
+          "name": "JavaScript: Calls echo (on both allow-lists)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response.code;",
+                  "pm.test('status is 200', function () {",
+                  "  pm.expect(code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var content = String(body.content || '');",
+                  "pm.test('returns a tool message', function () {",
+                  "  pm.expect(body.role, pm.response.text()).to.equal('tool');",
+                  "});",
+                  "pm.test('echo ran', function () {",
+                  "  pm.expect(content, pm.response.text()).to.include('Return value: \"Echo: hi-echo\"');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\": \"cm-echo\", \"type\": \"function\", \"function\": {\"name\": \"executeToolCode\", \"arguments\": \"{\\\"code\\\": \\\"return codemcp.echo({message: \\\\\\\"hi-echo\\\\\\\"})\\\"}\"}}"
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/mcp/tool/execute",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "mcp",
+                "tool",
+                "execute"
+              ]
+            }
+          }
+        },
+        {
+          "name": "JavaScript: Calls add (executable, not auto-executable) - approved run is not denied",
+          "description": "Regression for PR #5766 review 4083464953: tools_to_auto_execute means 'needs approval', never 'denied'. A call through /v1/mcp/tool/execute is the approved path.",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response.code;",
+                  "pm.test('status is 200', function () {",
+                  "  pm.expect(code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var content = String(body.content || '');",
+                  "pm.test('returns a tool message', function () {",
+                  "  pm.expect(body.role, pm.response.text()).to.equal('tool');",
+                  "});",
+                  "pm.test('add ran', function () {",
+                  "  pm.expect(content, pm.response.text()).to.include('Return value: \"2 + 3 = 5\"');",
+                  "});",
+                  "pm.test('tools_to_auto_execute does not deny an approved run', function () {",
+                  "  pm.expect(content, pm.response.text()).to.not.include('requires approval');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\": \"cm-add\", \"type\": \"function\", \"function\": {\"name\": \"executeToolCode\", \"arguments\": \"{\\\"code\\\": \\\"return codemcp.add({a: 2, b: 3})\\\"}\"}}"
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/mcp/tool/execute",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "mcp",
+                "tool",
+                "execute"
+              ]
+            }
+          }
+        },
+        {
+          "name": "JavaScript: Calls add via getattr - approved run is not denied",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response.code;",
+                  "pm.test('status is 200', function () {",
+                  "  pm.expect(code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var content = String(body.content || '');",
+                  "pm.test('returns a tool message', function () {",
+                  "  pm.expect(body.role, pm.response.text()).to.equal('tool');",
+                  "});",
+                  "pm.test('add ran through getattr', function () {",
+                  "  pm.expect(content, pm.response.text()).to.include('Return value: \"4 + 5 = 9\"');",
+                  "  pm.expect(content, pm.response.text()).to.not.include('requires approval');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\": \"cm-getattr-add\", \"type\": \"function\", \"function\": {\"name\": \"executeToolCode\", \"arguments\": \"{\\\"code\\\": \\\"return codemcp[\\\\\\\"add\\\\\\\"]({a: 4, b: 5})\\\"}\"}}"
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/mcp/tool/execute",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "mcp",
+                "tool",
+                "execute"
+              ]
+            }
+          }
+        },
+        {
+          "name": "JavaScript: Calls add from a user-defined function",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response.code;",
+                  "pm.test('status is 200', function () {",
+                  "  pm.expect(code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var content = String(body.content || '');",
+                  "pm.test('returns a tool message', function () {",
+                  "  pm.expect(body.role, pm.response.text()).to.equal('tool');",
+                  "});",
+                  "pm.test('helper() ran and called add', function () {",
+                  "  pm.expect(content, pm.response.text()).to.include('Return value: \"7 + 10 = 17\"');",
+                  "  pm.expect(content, pm.response.text()).to.not.include('requires approval');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\": \"cm-def-add\", \"type\": \"function\", \"function\": {\"name\": \"executeToolCode\", \"arguments\": \"{\\\"code\\\": \\\"function helper(x) {\\\\n  return codemcp.add({a: x, b: 10})\\\\n}\\\\nreturn helper(7)\\\"}\"}}"
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/mcp/tool/execute",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "mcp",
+                "tool",
+                "execute"
+              ]
+            }
+          }
+        },
+        {
+          "name": "JavaScript: Responses format calls add",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response.code;",
+                  "pm.test('status is 200', function () {",
+                  "  pm.expect(code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "pm.test('returns a function_call_output for the same call_id', function () {",
+                  "  pm.expect(body.type, pm.response.text()).to.equal('function_call_output');",
+                  "  pm.expect(body.call_id, pm.response.text()).to.equal('cm-resp-add');",
+                  "});",
+                  "pm.test('add ran', function () {",
+                  "  pm.expect(String(body.output || ''), pm.response.text()).to.include('Return value: \"2 + 3 = 5\"');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"type\": \"function_call\", \"call_id\": \"cm-resp-add\", \"name\": \"executeToolCode\", \"arguments\": \"{\\\"code\\\": \\\"return codemcp.add({a: 2, b: 3})\\\"}\"}"
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/mcp/tool/execute?format=responses",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "mcp",
+                "tool",
+                "execute"
+              ],
+              "query": [
+                {
+                  "key": "format",
+                  "value": "responses"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "JavaScript: Calls greet (not in tools_to_execute)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response.code;",
+                  "pm.test('status is 200', function () {",
+                  "  pm.expect(code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var content = String(body.content || '');",
+                  "pm.test('returns a tool message', function () {",
+                  "  pm.expect(body.role, pm.response.text()).to.equal('tool');",
+                  "});",
+                  "pm.test('greet is not bound in the sandbox', function () {",
+                  "  pm.expect(content, pm.response.text()).to.include('Execution runtime error');",
+                  "  pm.expect(content, pm.response.text()).to.include('greet');",
+                  "});",
+                  "pm.test('greet never ran', function () {",
+                  "  pm.expect(content, pm.response.text()).to.not.include('[TOOL] codemcp.greet');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\": \"cm-greet\", \"type\": \"function\", \"function\": {\"name\": \"executeToolCode\", \"arguments\": \"{\\\"code\\\": \\\"return codemcp.greet({name: \\\\\\\"bob\\\\\\\"})\\\"}\"}}"
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/mcp/tool/execute",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "mcp",
+                "tool",
+                "execute"
+              ]
+            }
+          }
+        },
+        {
+          "name": "JavaScript: Calls greet via getattr (not in tools_to_execute)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response.code;",
+                  "pm.test('status is 200', function () {",
+                  "  pm.expect(code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var content = String(body.content || '');",
+                  "pm.test('returns a tool message', function () {",
+                  "  pm.expect(body.role, pm.response.text()).to.equal('tool');",
+                  "});",
+                  "pm.test('getattr cannot reach greet', function () {",
+                  "  pm.expect(content, pm.response.text()).to.include('Execution runtime error');",
+                  "  pm.expect(content, pm.response.text()).to.include('greet');",
+                  "  pm.expect(content, pm.response.text()).to.not.include('[TOOL] codemcp.greet');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\": \"cm-getattr-greet\", \"type\": \"function\", \"function\": {\"name\": \"executeToolCode\", \"arguments\": \"{\\\"code\\\": \\\"return codemcp[\\\\\\\"greet\\\\\\\"]({name: \\\\\\\"bob\\\\\\\"})\\\"}\"}}"
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/mcp/tool/execute",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "mcp",
+                "tool",
+                "execute"
+              ]
+            }
+          }
+        },
+        {
+          "name": "JavaScript: Syntax error is reported and runs no tool",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response.code;",
+                  "pm.test('status is 200', function () {",
+                  "  pm.expect(code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var content = String(body.content || '');",
+                  "pm.test('returns a tool message', function () {",
+                  "  pm.expect(body.role, pm.response.text()).to.equal('tool');",
+                  "});",
+                  "pm.test('reports the parse error with its location', function () {",
+                  "  pm.expect(content, pm.response.text()).to.include('Execution syntax error');",
+                  "  pm.expect(content, pm.response.text()).to.include('code.js:1');",
+                  "});",
+                  "pm.test('no tool ran', function () {",
+                  "  pm.expect(content, pm.response.text()).to.not.include('[TOOL]');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\": \"cm-syntax\", \"type\": \"function\", \"function\": {\"name\": \"executeToolCode\", \"arguments\": \"{\\\"code\\\": \\\"return codemcp.add({a: 1,\\\"}\"}}"
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/mcp/tool/execute",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "mcp",
+                "tool",
+                "execute"
+              ]
+            }
+          }
+        },
+        {
+          "name": "JavaScript: Auto-executable echo runs unattended",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response.code;",
+                  "pm.test('status is 200', function () {",
+                  "  pm.expect(code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var choice = (body.choices || [])[0] || {};",
+                  "var message = choice.message || {};",
+                  "function fixtureRequests(scenario, done) {",
+                  "  var url = pm.variables.get('llm_fixture_url') + '/__requests?scenario=' + scenario + '&nonce=' + encodeURIComponent(pm.variables.get('run_nonce'));",
+                  "  pm.sendRequest({ url: url, method: 'GET' }, function (err, res) {",
+                  "    pm.test('LLM fixture answered /__requests', function () {",
+                  "      pm.expect(err, String(err)).to.equal(null);",
+                  "      pm.expect(res.code, res.text()).to.equal(200);",
+                  "    });",
+                  "    done(err ? [] : (res.json().requests || []));",
+                  "  });",
+                  "}",
+                  "function toolMessages(req) {",
+                  "  return (req.messages || []).filter(function (m) { return m.role === 'tool'; }).map(function (m) { return String(m.content || ''); });",
+                  "}",
+                  "pm.test('loop finished with the model final answer', function () {",
+                  "  pm.expect(message.content, pm.response.text()).to.equal('done:agent_auto_echo_js');",
+                  "});",
+                  "fixtureRequests('agent_auto_echo_js', function (reqs) {",
+                  "  pm.test('model was called twice (tool call, then final)', function () {",
+                  "    pm.expect(reqs.length, JSON.stringify(reqs)).to.equal(2);",
+                  "  });",
+                  "  pm.test('model sees only the Code Mode tools, not raw codemcp-* tools', function () {",
+                  "    var names = ((reqs[0] || {}).tools || []).map(function (t) { return t.function && t.function.name; });",
+                  "    pm.expect(names, JSON.stringify(names)).to.include('executeToolCode');",
+                  "    pm.expect(names.filter(function (n) { return String(n).indexOf('codemcp') === 0; }), JSON.stringify(names)).to.have.length(0);",
+                  "  });",
+                  "  pm.test('echo result was fed back to the model', function () {",
+                  "    var tools = toolMessages(reqs[1] || {});",
+                  "    pm.expect(tools.join('\\n'), JSON.stringify(tools)).to.include('Echo: agent-auto');",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"openai/gpt-4o-mini\", \"messages\": [{\"role\": \"user\", \"content\": \"Run the Code Mode scenario [scenario:agent_auto_echo_js] nonce={{run_nonce}}\"}]}"
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "JavaScript: Direct call to add is returned for approval",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response.code;",
+                  "pm.test('status is 200', function () {",
+                  "  pm.expect(code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var choice = (body.choices || [])[0] || {};",
+                  "var message = choice.message || {};",
+                  "function fixtureRequests(scenario, done) {",
+                  "  var url = pm.variables.get('llm_fixture_url') + '/__requests?scenario=' + scenario + '&nonce=' + encodeURIComponent(pm.variables.get('run_nonce'));",
+                  "  pm.sendRequest({ url: url, method: 'GET' }, function (err, res) {",
+                  "    pm.test('LLM fixture answered /__requests', function () {",
+                  "      pm.expect(err, String(err)).to.equal(null);",
+                  "      pm.expect(res.code, res.text()).to.equal(200);",
+                  "    });",
+                  "    done(err ? [] : (res.json().requests || []));",
+                  "  });",
+                  "}",
+                  "function toolMessages(req) {",
+                  "  return (req.messages || []).filter(function (m) { return m.role === 'tool'; }).map(function (m) { return String(m.content || ''); });",
+                  "}",
+                  "var calls = message.tool_calls || [];",
+                  "pm.test('executeToolCode is returned to the caller, not run', function () {",
+                  "  pm.expect(choice.finish_reason, pm.response.text()).to.equal('tool_calls');",
+                  "  pm.expect(calls.length, pm.response.text()).to.equal(1);",
+                  "  pm.expect(calls[0].function.name, pm.response.text()).to.equal('executeToolCode');",
+                  "  pm.expect(calls[0].function.arguments, pm.response.text()).to.include('codemcp.add');",
+                  "});",
+                  "// Hand the exact call to the next request, as a client does after a human approves it.",
+                  "pm.collectionVariables.set('approved_tool_call', calls.length ? JSON.stringify({ id: calls[0].id, type: 'function', function: calls[0].function }) : '');",
+                  "fixtureRequests('agent_direct_add_js', function (reqs) {",
+                  "  pm.test('model was called once (nothing ran, so no follow-up turn)', function () {",
+                  "    pm.expect(reqs.length, JSON.stringify(reqs)).to.equal(1);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"openai/gpt-4o-mini\", \"messages\": [{\"role\": \"user\", \"content\": \"Run the Code Mode scenario [scenario:agent_direct_add_js] nonce={{run_nonce}}\"}]}"
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "JavaScript: Approved executeToolCode from the agent runs add",
+          "description": "End-to-end approval flow: re-submits the tool call the previous request returned for approval. Regression for PR #5766 review 4083464953.",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response.code;",
+                  "pm.test('status is 200', function () {",
+                  "  pm.expect(code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var content = String(body.content || '');",
+                  "pm.test('returns a tool message', function () {",
+                  "  pm.expect(body.role, pm.response.text()).to.equal('tool');",
+                  "});",
+                  "pm.test('approved code ran add', function () {",
+                  "  pm.expect(content, pm.response.text()).to.include('Return value: \"2 + 3 = 5\"');",
+                  "  pm.expect(content, pm.response.text()).to.not.include('requires approval');",
+                  "});",
+                  "pm.test('answers the approved call id', function () {",
+                  "  pm.expect(body.tool_call_id, pm.response.text()).to.equal('call_agent_direct_add_js');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{{approved_tool_call}}"
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/mcp/tool/execute",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "mcp",
+                "tool",
+                "execute"
+              ]
+            }
+          }
+        },
+        {
+          "name": "JavaScript: Hidden add via a computed name is refused at invocation and ends the run",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response.code;",
+                  "pm.test('status is 200', function () {",
+                  "  pm.expect(code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var choice = (body.choices || [])[0] || {};",
+                  "var message = choice.message || {};",
+                  "function fixtureRequests(scenario, done) {",
+                  "  var url = pm.variables.get('llm_fixture_url') + '/__requests?scenario=' + scenario + '&nonce=' + encodeURIComponent(pm.variables.get('run_nonce'));",
+                  "  pm.sendRequest({ url: url, method: 'GET' }, function (err, res) {",
+                  "    pm.test('LLM fixture answered /__requests', function () {",
+                  "      pm.expect(err, String(err)).to.equal(null);",
+                  "      pm.expect(res.code, res.text()).to.equal(200);",
+                  "    });",
+                  "    done(err ? [] : (res.json().requests || []));",
+                  "  });",
+                  "}",
+                  "function toolMessages(req) {",
+                  "  return (req.messages || []).filter(function (m) { return m.role === 'tool'; }).map(function (m) { return String(m.content || ''); });",
+                  "}",
+                  "pm.test('loop continued to the model final answer', function () {",
+                  "  pm.expect(message.content, pm.response.text()).to.equal('done:agent_getattr_add_js');",
+                  "});",
+                  "fixtureRequests('agent_getattr_add_js', function (reqs) {",
+                  "  pm.test('model was called twice (code auto-ran, then final)', function () {",
+                  "    pm.expect(reqs.length, JSON.stringify(reqs)).to.equal(2);",
+                  "  });",
+                  "  var tools = toolMessages(reqs[1] || {}).join('\\n');",
+                  "  pm.test('nested add was refused as requiring approval', function () {",
+                  "    pm.expect(tools, tools).to.include('tool \"codemcp-add\" requires approval');",
+                  "  });",
+                  "  pm.test('add never ran', function () {",
+                  "    pm.expect(tools, tools).to.not.include('2 + 3 = 5');",
+                  "  });",
+                  "  pm.test('the script could not catch the refusal', function () {",
+                  "    pm.expect(tools, tools).to.include('Execution runtime error');",
+                  "    pm.expect(tools, tools).to.not.include('caught');",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"openai/gpt-4o-mini\", \"messages\": [{\"role\": \"user\", \"content\": \"Run the Code Mode scenario [scenario:agent_getattr_add_js] nonce={{run_nonce}}\"}]}"
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "JavaScript: add inside a function is returned for approval",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response.code;",
+                  "pm.test('status is 200', function () {",
+                  "  pm.expect(code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var choice = (body.choices || [])[0] || {};",
+                  "var message = choice.message || {};",
+                  "function fixtureRequests(scenario, done) {",
+                  "  var url = pm.variables.get('llm_fixture_url') + '/__requests?scenario=' + scenario + '&nonce=' + encodeURIComponent(pm.variables.get('run_nonce'));",
+                  "  pm.sendRequest({ url: url, method: 'GET' }, function (err, res) {",
+                  "    pm.test('LLM fixture answered /__requests', function () {",
+                  "      pm.expect(err, String(err)).to.equal(null);",
+                  "      pm.expect(res.code, res.text()).to.equal(200);",
+                  "    });",
+                  "    done(err ? [] : (res.json().requests || []));",
+                  "  });",
+                  "}",
+                  "function toolMessages(req) {",
+                  "  return (req.messages || []).filter(function (m) { return m.role === 'tool'; }).map(function (m) { return String(m.content || ''); });",
+                  "}",
+                  "var calls = message.tool_calls || [];",
+                  "pm.test('executeToolCode is returned to the caller, not run', function () {",
+                  "  pm.expect(choice.finish_reason, pm.response.text()).to.equal('tool_calls');",
+                  "  pm.expect(calls.length, pm.response.text()).to.equal(1);",
+                  "  pm.expect(calls[0].function.arguments, pm.response.text()).to.include('function helper');",
+                  "});",
+                  "fixtureRequests('agent_def_add_js', function (reqs) {",
+                  "  pm.test('model was called once', function () {",
+                  "    pm.expect(reqs.length, JSON.stringify(reqs)).to.equal(1);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"openai/gpt-4o-mini\", \"messages\": [{\"role\": \"user\", \"content\": \"Run the Code Mode scenario [scenario:agent_def_add_js] nonce={{run_nonce}}\"}]}"
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Set mcp_code_mode_language starlark",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var language = 'starlark';",
+                  "pm.sendRequest({ url: pm.variables.get('base_url') + '/api/config', method: 'GET', header: { 'X-Bifrost-Setup-Token': pm.variables.get('setup_token') } }, function (err, res) {",
+                  "  if (err) { throw err; }",
+                  "  var current = res.json();",
+                  "  var clientConfig = current.client_config;",
+                  "  clientConfig.mcp_code_mode_language = language;",
+                  "  pm.collectionVariables.set('js_all_config', JSON.stringify({ client_config: clientConfig }));",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response.code;",
+                  "pm.test('status is 200', function () {",
+                  "  pm.expect(code, pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Bifrost-Setup-Token",
+                "value": "{{setup_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{js_all_config}}"
+            }
+          }
+        }
+      ]
     }
   ]
 }

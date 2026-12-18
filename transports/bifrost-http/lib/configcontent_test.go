@@ -13,7 +13,7 @@ import (
 // configContentJSON declares one entry of each content kind config.json can hold that a boot test
 // can build without a running dependency: every list bootConfig keeps, governance's lists one by
 // one, and the client settings.
-const configContentJSON = `"client": {"log_retention_days": 11},
+const configContentJSON = `"client": {"log_retention_days": 11, "mcp_code_mode_language": "javascript"},
 	"providers": {"openai": {"keys": [
 		{"id": "k1", "name": "first", "value": "sk-1", "models": ["*"], "weight": 1}
 	]}},
@@ -106,6 +106,7 @@ func TestConfigJSONContentPerMode(t *testing.T) {
 		client, loaded := settings.ClientSettings.Collection.Get(livestore.SettingsID)
 		require.True(t, loaded, "%s: the client settings load as a record", tc.mode)
 		require.Equal(t, 11, client.LogRetentionDays, "%s: the client settings record holds config.json's client section", tc.mode)
+		require.Equal(t, "javascript", client.MCPCodeModeLanguage, "%s: the client settings record holds the code mode language", tc.mode)
 		require.Same(t, client, tc.config.ClientSettings(), "%s: the accessor reads the record", tc.mode)
 		require.NotNil(t, settings.FrameworkSettings.Get(), "%s: the framework settings load as a record", tc.mode)
 	}

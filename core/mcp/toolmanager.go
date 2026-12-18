@@ -1663,12 +1663,7 @@ func (m *ToolsManager) UpdateConfig(config *schemas.MCPToolManagerConfig) {
 	if config == nil {
 		return
 	}
-	if config.ToolExecutionTimeout > 0 {
-		m.toolExecutionTimeout.Store(time.Duration(config.ToolExecutionTimeout))
-	}
-	if config.MaxAgentDepth > 0 {
-		m.maxAgentDepth.Store(int32(config.MaxAgentDepth))
-	}
+	m.UpdateSettings(config)
 
 	// Update CodeMode configuration — propagate whenever any field is set
 	if m.codeMode != nil && (config.CodeModeBindingLevel != "" || config.ToolExecutionTimeout > 0 || config.CodeModeLimits != nil) {
@@ -1679,11 +1674,25 @@ func (m *ToolsManager) UpdateConfig(config *schemas.MCPToolManagerConfig) {
 		})
 	}
 
+	m.logger.Info("%s tool manager configuration updated with tool execution timeout: %v, max agent depth: %d, and code mode binding level: %s", MCPLogPrefix, config.ToolExecutionTimeout.D(), config.MaxAgentDepth, config.CodeModeBindingLevel)
+}
+
+// UpdateSettings updates the tool manager's own settings (the tool execution timeout of direct
+// tool calls, the agent depth, auto tool injection and the instruction caps) and leaves the code
+// mode record as it is: a caller that publishes that record whole uses this beside it.
+func (m *ToolsManager) UpdateSettings(config *schemas.MCPToolManagerConfig) {
+	if config == nil {
+		return
+	}
+	if config.ToolExecutionTimeout > 0 {
+		m.toolExecutionTimeout.Store(time.Duration(config.ToolExecutionTimeout))
+	}
+	if config.MaxAgentDepth > 0 {
+		m.maxAgentDepth.Store(int32(config.MaxAgentDepth))
+	}
 	m.disableAutoToolInject.Store(config.DisableAutoToolInject)
 	m.maxInstructionsPerClient.Store(int64(config.MaxInstructionsPerClient))
 	m.maxInstructionsTotal.Store(int64(config.MaxInstructionsTotal))
-
-	m.logger.Info("%s tool manager configuration updated with tool execution timeout: %v, max agent depth: %d, and code mode binding level: %s", MCPLogPrefix, config.ToolExecutionTimeout.D(), config.MaxAgentDepth, config.CodeModeBindingLevel)
 }
 
 // instructionCaps reports the configured byte bounds; zero fields fall back to the defaults.

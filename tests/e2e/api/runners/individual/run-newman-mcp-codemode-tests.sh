@@ -32,6 +32,9 @@ REPO_ROOT="$(cd "$API_DIR/../../.." && pwd)"
 cd "$API_DIR"
 
 COLLECTION="collections/bifrost-v1-mcp-codemode.postman_collection.json"
+# The /api surface stays locked without dashboard auth; the JavaScript smoke folder switches the
+# code mode language through /api/config with this setup token.
+SETUP_TOKEN="${BIFROST_SETUP_TOKEN:-bifrost-mcp-codemode-setup-token}"
 REPORT_DIR="newman-reports/mcp-codemode"
 MCP_UPSTREAM_DIR="$REPO_ROOT/examples/mcps/http-no-ping-server"
 LLM_FIXTURE="$API_DIR/runners/codemode-llm-fixture.mjs"
@@ -217,7 +220,7 @@ start_bifrost() {
     SERVER_DIR="$(mktemp -d)"
     write_config "$SERVER_DIR"
     local log="$SERVER_DIR/server.log"
-    "$BIFROST_BINARY" --app-dir "$SERVER_DIR" --port "$PORT" --log-level info > "$log" 2>&1 &
+    BIFROST_SETUP_TOKEN="$SETUP_TOKEN" "$BIFROST_BINARY" --app-dir "$SERVER_DIR" --port "$PORT" --log-level info > "$log" 2>&1 &
     SERVER_PID=$!
     local elapsed=0
     while [ $elapsed -lt 60 ]; do
@@ -241,6 +244,7 @@ start_bifrost
 cmd=(newman run "$COLLECTION"
     --env-var "base_url=http://localhost:$PORT"
     --env-var "llm_fixture_url=http://127.0.0.1:$LLM_FIXTURE_PORT"
+    --env-var "setup_token=$SETUP_TOKEN"
     --timeout-script 60000 --timeout 120000
     -r "$REPORTERS")
 [[ "$REPORTERS" == *"html"* ]] && cmd+=(--reporter-html-export "${REPORT_DIR}/report.html")

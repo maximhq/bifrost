@@ -24551,6 +24551,40 @@ func TestCodeModeLimitsFromConfigFile(t *testing.T) {
 	assert.Equal(t, fromToolManager, mcpCfg.ToolManagerConfig.CodeModeLimits, "bifrost.Init must receive the configured limits")
 }
 
+// TestCodeModeLanguageFromConfigFile pins how the code mode language flows from config.json:
+// tool_manager_config.code_mode_language wins when set and an omitted one keeps client_config's,
+// boot writes the default when neither sets it, the value reaches bifrost.Init's record, and a
+// value outside the enum stops startup with the API's message.
+func TestCodeModeLanguageFromConfigFile(t *testing.T) {
+	cc := &configstore.ClientConfig{MCPCodeModeLanguage: "javascript"}
+	applyToolManagerToClientConfig(cc, &schemas.MCPToolManagerConfig{MaxAgentDepth: 5})
+	assert.Equal(t, "javascript", cc.MCPCodeModeLanguage, "a tool_manager_config without code_mode_language must keep client_config's")
+	applyToolManagerToClientConfig(cc, &schemas.MCPToolManagerConfig{MaxAgentDepth: 5, CodeModeLanguage: schemas.CodeModeLanguageStarlark})
+	assert.Equal(t, "starlark", cc.MCPCodeModeLanguage, "tool_manager_config.code_mode_language must win when set")
+
+	unset := &configstore.ClientConfig{}
+	assert.True(t, applyClientConfigDefaults(unset), "an unset language must be filled in")
+	assert.Equal(t, "starlark", unset.MCPCodeModeLanguage, "boot writes the default explicitly")
+
+	initTestLogger()
+	store := createTestSQLiteConfigStore(t, t.TempDir())
+	ctx := context.Background()
+	cc.MCPCodeModeLanguage = "javascript"
+	require.NoError(t, store.UpdateClientConfig(ctx, cc))
+	cfg := &Config{ConfigStore: store, boot: &bootConfig{client: cc}}
+	mcpCfg := &schemas.MCPConfig{}
+	applyMCPGlobalSettingsToClientConfig(ctx, cfg, mcpCfg, false)
+	require.NotNil(t, mcpCfg.ToolManagerConfig)
+	assert.Equal(t, schemas.CodeModeLanguageJavaScript, mcpCfg.ToolManagerConfig.CodeModeLanguage, "bifrost.Init must receive the configured language")
+	record := CodeModeConfigFromClientSettings(cc)
+	assert.Equal(t, schemas.CodeModeLanguageJavaScript, record.Language)
+
+	require.NoError(t, validateClientConfig(&configstore.ClientConfig{MCPCodeModeLanguage: "javascript"}))
+	err := validateClientConfig(&configstore.ClientConfig{MCPCodeModeLanguage: "python"})
+	require.Error(t, err)
+	assert.Equal(t, "mcp_code_mode_language must be 'starlark' or 'javascript'", err.Error())
+}
+
 // TestOAuthPrivateAllowlistFromConfigFile pins how the MCP OAuth private-target
 // allowlist flows from config.json: tool_manager_config.oauth_private_allowlist
 // wins when set and an omitted one keeps client_config's, the value round-trips
@@ -24648,13 +24682,19 @@ func TestLoadClientConfig_ToolManagerOnlyFileReconciles(t *testing.T) {
 // hash as a file edit, whether or not the file sets the timeout.
 func TestLoadClientConfig_ToolManagerOnlyFileKeepsDashboardEditsAcrossHashChange(t *testing.T) {
 	initTestLogger()
-	for name, fileTM := range map[string]schemas.MCPToolManagerConfig{
-		"file omits the timeout": {MaxAgentDepth: 5},
-		"file sets the timeout":  {MaxAgentDepth: 5, ToolExecutionTimeout: schemas.Duration(60 * time.Second)},
+	// Each digest is the hash the previous release stored for the file, computed once with that
+	// release's code (a41ef9fa79), never recomputed from today's defaults.
+	for name, tc := range map[string]struct {
+		tm         schemas.MCPToolManagerConfig
+		legacyHash string
+	}{
+		"file omits the timeout": {schemas.MCPToolManagerConfig{MaxAgentDepth: 5}, "f25f0b219535ec2fa0cb803471f9a15c88cea0aee8cd2a911bdd078a2795c689"},
+		"file sets the timeout":  {schemas.MCPToolManagerConfig{MaxAgentDepth: 5, ToolExecutionTimeout: schemas.Duration(60 * time.Second)}, "123c3b4eb748e6f7501441e60ec3cb721d0b972920aab479049363fde602065c"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			store := createTestSQLiteConfigStore(t, t.TempDir())
 			ctx := context.Background()
+			fileTM := tc.tm
 			tm := &fileTM
 			start := func() *configstore.ClientConfig {
 				t.Helper()
@@ -24672,13 +24712,7 @@ func TestLoadClientConfig_ToolManagerOnlyFileKeepsDashboardEditsAcrossHashChange
 
 			// Rewrite the row as the previous release left it: its hash, plus a timeout and
 			// an agent depth the dashboard set afterwards.
-			legacy := new(DefaultClientConfig)
-			applyToolManagerToClientConfig(legacy, tm)
-			if tm.ToolExecutionTimeout.D() <= 0 {
-				legacy.MCPToolExecutionTimeout = legacyDefaultMCPToolExecutionTimeout
-			}
-			legacyHash, err := legacy.GenerateClientConfigHashWithToolManager(tm)
-			require.NoError(t, err)
+			legacyHash := tc.legacyHash
 			currentHash, err := toolManagerOnlyHash(tm)
 			require.NoError(t, err)
 			require.NotEqual(t, currentHash, legacyHash, "the hash must have changed, or this test proves nothing")
@@ -29295,5 +29329,82 @@ func TestValidateRoutingRoles(t *testing.T) {
 		require.ErrorContains(t, err, "routers --config")
 		migrated := strings.ReplaceAll(file, "RoutingRules", "Routers")
 		require.NoError(t, validateRoutingConfig(routingConfigFile(t, migrated), &ConfigData{}, "config.json"))
+	}
+}
+
+// TestLoadClientConfig_UpgradeKeepsDashboardEditsForAnUnchangedFile pins that a config.json
+// without code mode settings hashes as the previous release (a41ef9fa79) stored it, for a client
+// section alone, a client section with a tool_manager_config and a tool_manager_config alone. A
+// changed hash would read as a file edit on the first start after an upgrade and replace what
+// the dashboard saved; an unchanged one keeps it.
+func TestLoadClientConfig_UpgradeKeepsDashboardEditsForAnUnchangedFile(t *testing.T) {
+	initTestLogger()
+	client := func() *configstore.ClientConfig {
+		return &configstore.ClientConfig{
+			InitialPoolSize:         300,
+			LogRetentionDays:        30,
+			MCPAgentDepth:           5,
+			MCPToolExecutionTimeout: 60,
+			MCPCodeModeBindingLevel: string(schemas.CodeModeBindingLevelTool),
+		}
+	}
+	toolManager := func() *schemas.MCPToolManagerConfig {
+		return &schemas.MCPToolManagerConfig{
+			MaxAgentDepth:        6,
+			ToolExecutionTimeout: schemas.Duration(90 * time.Second),
+			CodeModeBindingLevel: schemas.CodeModeBindingLevelTool,
+		}
+	}
+	// Each digest is the hash the previous release stored for the file, computed once with that
+	// release's code, never recomputed from today's code.
+	for name, tc := range map[string]struct {
+		file       func() *ConfigData
+		storedHash string
+	}{
+		"client section": {
+			file:       func() *ConfigData { return &ConfigData{Client: client()} },
+			storedHash: "021b261b8240c4321a41d649d2e111c1d94083fbcdc12b82a9b4fef8b5f8cf98:inference-auth-default",
+		},
+		"client section and tool_manager_config": {
+			file: func() *ConfigData {
+				return &ConfigData{Client: client(), MCP: &MCPFileConfig{MCPConfig: schemas.MCPConfig{ToolManagerConfig: toolManager()}}}
+			},
+			storedHash: "b6c7ad5d737ade534d4950a6b2884e25a777fd8523f6a73ac4877ea5438cbdf5:inference-auth-default",
+		},
+		"tool_manager_config only": {
+			file: func() *ConfigData {
+				return &ConfigData{MCP: &MCPFileConfig{MCPConfig: schemas.MCPConfig{ToolManagerConfig: toolManager()}}}
+			},
+			storedHash: "8d82738fe99a5a883234d579ba14a004e156ac5aa4521beb20674338cce2f565",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := createTestSQLiteConfigStore(t, t.TempDir())
+			ctx := context.Background()
+			start := func() *configstore.ClientConfig {
+				t.Helper()
+				cfg := &Config{ConfigStore: store, boot: &bootConfig{}}
+				require.NoError(t, loadClientConfig(ctx, cfg, tc.file()))
+				stored, err := store.GetClientConfig(ctx)
+				require.NoError(t, err)
+				return stored
+			}
+
+			first := start()
+			assert.Equal(t, tc.storedHash, first.ConfigHash, "a file without code mode settings must hash as the previous release stored it")
+
+			// A row the previous release stored for the same file, with edits the dashboard made.
+			first.ConfigHash = tc.storedHash
+			first.MCPAgentDepth = 9
+			first.MCPToolExecutionTimeout = 45
+			first.MCPCodeModeBindingLevel = string(schemas.CodeModeBindingLevelServer)
+			require.NoError(t, store.UpdateClientConfig(ctx, first))
+
+			upgraded := start()
+			assert.Equal(t, 9, upgraded.MCPAgentDepth, "an unchanged file must keep the dashboard's agent depth")
+			assert.Equal(t, 45, upgraded.MCPToolExecutionTimeout, "an unchanged file must keep the dashboard's tool timeout")
+			assert.Equal(t, string(schemas.CodeModeBindingLevelServer), upgraded.MCPCodeModeBindingLevel, "an unchanged file must keep the dashboard's binding level")
+			assert.Equal(t, tc.storedHash, upgraded.ConfigHash)
+		})
 	}
 }

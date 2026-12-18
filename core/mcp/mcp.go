@@ -544,6 +544,12 @@ func (m *MCPManager) UpdateToolManagerConfig(config *schemas.MCPToolManagerConfi
 	m.toolsManager.UpdateConfig(config)
 }
 
+// UpdateToolManagerSettings updates the tool manager's own settings and leaves the code mode
+// record as it is (see ToolsManager.UpdateSettings).
+func (m *MCPManager) UpdateToolManagerSettings(config *schemas.MCPToolManagerConfig) {
+	m.toolsManager.UpdateSettings(config)
+}
+
 // UpdateToolSyncInterval replaces the global tool sync interval at runtime and
 // re-times every running connection checker against it. Clients with an
 // explicit per-client interval resolve to the same cadence as before, so the

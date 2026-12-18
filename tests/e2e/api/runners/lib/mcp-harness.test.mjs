@@ -2,6 +2,7 @@
 //   node --test tests/e2e/api/runners/lib/mcp-harness.test.mjs
 
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { A, AUTH, CHAOS, MCP_ACCEPT, O, PU_FLOWS, asServer, clientState, consentAs, credKind, credStatus, displayLit, flowStart, folder, identityCalls, identityCallsAre, lit, locationEnds, mockPost, puConnect, request, rpc, rpcError, rpcResultEquals, schemasLack, statusIs, toolNamesAre, toolNamesInList, toolResultError, vkCreate } from "./mcp-harness.mjs";
 
@@ -173,4 +174,93 @@ test("assertion titles and request names show their values as JSON text, quotes,
   const cfg = { issuer: v };
   const named = asServer("T-10", "srv", cfg).at(-1);
   assert.equal(named.name, `T-10 setup: srv is an OAuth protected resource with its own authorization server (${JSON.stringify(cfg)})`);
+});
+
+// The JavaScript twin check: build the whole harness, then every folder with a step that runs or reads Starlark code
+// mode must hold that step's JavaScript copy (a step named "<ID> javascript: ...", which twinFolder only builds when
+// every Starlark step it clones translates), or JS_ABSENT must name the folder. The JavaScript folders themselves
+// (INF-90 to INF-98, SET-38 to SET-40) send Starlark on purpose, to check what a script in the other language gets.
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { JS_ABSENT, TWIN_OF, hasStarlark, twinFolder } from "./codemode-twins.mjs";
+
+const JAVASCRIPT_FOLDERS = /^(INF-9[0-8]|INF-101|SET-3[89]|SET-40)$/;
+
+// buildHarness runs the builder into a temporary file and returns the collection. A builder failure fails the test
+// with the builder's own error output, so a syntax error in the builder is never hidden.
+function buildHarness() {
+  const dir = mkdtempSync(join(tmpdir(), "mcp-harness-"));
+  try {
+    const out = join(dir, "mcp-harness.json");
+    try {
+      execFileSync(process.execPath, [fileURLToPath(new URL("../build-mcp-harness.mjs", import.meta.url)), "--out", out], { stdio: ["ignore", "ignore", "pipe"] });
+    } catch (err) {
+      throw new Error(`the harness builder failed:\n${err.stderr ? err.stderr.toString() : err.message}`);
+    }
+    return JSON.parse(readFileSync(out, "utf8"));
+  } finally {
+    // A cleanup failure is logged, never thrown over the builder's result or error.
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch (err) {
+      console.error(`could not remove ${dir}: ${err.message}`);
+    }
+  }
+}
+
+test("every Starlark code mode step has its JavaScript copy or a JS_ABSENT reason", () => {
+  const collection = buildHarness();
+  const names = new Set();
+  const twinned = new Set();
+  for (const section of collection.item) {
+    for (const f of section.item) {
+      for (const item of f.item) {
+        names.add(item.name);
+        if (typeof item.description === "string" && item.description.startsWith(TWIN_OF)) twinned.add(item.description.slice(TWIN_OF.length));
+      }
+    }
+  }
+  const missing = [];
+  const stale = [];
+  for (const section of collection.item) {
+    for (const f of section.item) {
+      const id = f.name.split(" ")[0];
+      if (JAVASCRIPT_FOLDERS.test(id)) continue;
+      const starlark = f.item.filter((item) => !item.name.startsWith(`${id} javascript: `) && hasStarlark(JSON.stringify(item)));
+      const absent = JS_ABSENT[id];
+      if (absent) {
+        const held = starlark.map((item) => item.name.slice(id.length + 1)).sort();
+        const listed = [...absent.steps].sort();
+        if (JSON.stringify(held) !== JSON.stringify(listed)) {
+          stale.push(`${id}: Starlark steps ${JSON.stringify(held)}, JS_ABSENT lists ${JSON.stringify(listed)}`);
+        }
+        continue;
+      }
+      for (const item of starlark) {
+        if (!twinned.has(item.name) && !JS_ABSENT[item.name]) missing.push(item.name);
+      }
+    }
+  }
+  assert.deepEqual(missing, [], "Starlark code mode steps with no JavaScript copy; twin them with twinFolder or name them in JS_ABSENT");
+  assert.deepEqual(stale, [], "a folder JS_ABSENT names holds other Starlark steps than it lists; twin the new ones or update its steps and reason");
+  const unnamed = [];
+  for (const [key, entry] of Object.entries(JS_ABSENT)) {
+    const reason = typeof entry === "string" ? entry : entry.reason;
+    const nearest = /nearest: (.+)$/.exec(reason);
+    if ((reason.startsWith("not twinned yet") || typeof entry === "string") && !(nearest && names.has(nearest[1]))) unnamed.push(key);
+  }
+  assert.deepEqual(unnamed, [], "JS_ABSENT reasons must end with \"nearest: <a JavaScript step the harness holds>\"");
+});
+
+test("twinFolder translates every Starlark step and refuses one it cannot", () => {
+  const step = (name, code) => request("T-90", name, "POST", "/v1/mcp/tool/execute", { body: { function: { name: "executeToolCode", arguments: JSON.stringify({ code }) } } });
+  const f = folder("T-90 twin", "", [request("T-90", "setup: a", "GET", "/x"), step("run", "result = 1"), request("T-90", "teardown: delete", "DELETE", "/x")]);
+  const on = [request("T-90", "on", "GET", "/on")];
+  const off = request("T-90", "off", "GET", "/off");
+  const twinned = twinFolder(f, { id: "T-90", on, off, code: [["result = 1", "return 1"]] });
+  assert.deepEqual(twinned.item.map((i) => i.name), ["T-90 setup: a", "T-90 run", "T-90 on", "T-90 javascript: run", "T-90 teardown: delete", "T-90 off"]);
+  assert.ok(twinned.item[3].request.body.raw.includes("return 1"));
+  assert.throws(() => twinFolder(f, { id: "T-90", on, off }), /still holds Starlark/);
 });

@@ -353,6 +353,7 @@ func (s *RDBConfigStore) UpdateClientConfig(ctx context.Context, config *ClientC
 		A2APrivateAllowlist:                       config.A2APrivateAllowlist,
 		MCPToolExecutionTimeout:                   config.MCPToolExecutionTimeout,
 		MCPCodeModeBindingLevel:                   config.MCPCodeModeBindingLevel,
+		MCPCodeModeLanguage:                       config.MCPCodeModeLanguage,
 		MCPToolSyncInterval:                       config.MCPToolSyncInterval,
 		MCPMaxProtocolVersion:                     config.MCPMaxProtocolVersion,
 		MCPServerMaxProtocolVersion:               config.MCPServerMaxProtocolVersion,
@@ -700,6 +701,7 @@ func ReadClientConfig(ctx context.Context, db *gorm.DB) (*ClientConfig, error) {
 		A2APrivateAllowlist:                     dbConfig.A2APrivateAllowlist,
 		MCPToolExecutionTimeout:                 dbConfig.MCPToolExecutionTimeout,
 		MCPCodeModeBindingLevel:                 dbConfig.MCPCodeModeBindingLevel,
+		MCPCodeModeLanguage:                     dbConfig.MCPCodeModeLanguage,
 		MCPToolSyncInterval:                     dbConfig.MCPToolSyncInterval,
 		MCPMaxProtocolVersion:                   dbConfig.MCPMaxProtocolVersion,
 		MCPServerMaxProtocolVersion:             dbConfig.MCPServerMaxProtocolVersion,
@@ -1585,6 +1587,7 @@ func (s *RDBConfigStore) GetMCPConfig(ctx context.Context) (*schemas.MCPConfig, 
 		CodeModeLimits:           clientConfig.MCPCodeModeLimits,
 		OAuthPrivateAllowlist:    clientConfig.MCPOAuthPrivateAllowlist,
 		CodeModeBindingLevel:     schemas.CodeModeBindingLevel(clientConfig.MCPCodeModeBindingLevel),
+		CodeModeLanguage:         schemas.CodeModeLanguage(clientConfig.MCPCodeModeLanguage),
 		DisableAutoToolInject:    clientConfig.MCPDisableAutoToolInject,
 	}
 	return &schemas.MCPConfig{

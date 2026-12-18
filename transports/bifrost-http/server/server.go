@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/agent"
+	"github.com/maximhq/bifrost/core/mcp/codemode/quickjs"
 	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -153,6 +155,7 @@ type BifrostHTTPServer struct {
 	RSSFeedsHandler      *handlers.RSSFeedsHandler
 	WarpHandler          *handlers.WarpHandler
 	MCPServerHandler     *handlers.MCPServerHandler
+	codeModeSyncPending  atomic.Bool                   // a sync of the MCP servers after a code mode change failed, so the next reload retries it
 	BifrostMCP           *handlers.BifrostMCP          // the gateway's API as MCP tools on /v1/mcp; its server loads after boot
 	BifrostMCPToolAccess handlers.BifrostMCPToolAccess // set before StartBifrostMCP to shape tools/list per caller
 	bifrostMCPExec       *handlers.BifrostMCPExecutor
@@ -1633,7 +1636,21 @@ func (s *BifrostHTTPServer) ReloadClientConfigFromConfigStore(ctx context.Contex
 	}
 	// Reloading config in bifrost client. The MCP settings reach the running tool manager below;
 	// the boot MCPConfig carries only the handles and boot-time fields core was started with.
+	var codeModeErr error
+	syncServers := false
 	if s.Client != nil {
+		// The code mode record goes first and whole: language, limits, timeout and binding level
+		// in one publish. Its error is the reload's, so the save answers saved but not applied.
+		previous := s.Client.CodeModeConfig()
+		codeModeErr = s.Client.UpdateCodeModeConfig(lib.CodeModeConfigFromClientSettings(config))
+		if codeModeErr != nil {
+			logger.Warn("failed to apply the code mode settings during client config reload: %v", codeModeErr)
+		} else if current := s.Client.CodeModeConfig(); s.MCPServerHandler != nil {
+			// The MCP servers on /mcp and the slug routes installed their tool definitions when
+			// they were synced: a changed language or binding level syncs them again, which tells
+			// their clients the list changed, and so does a sync an earlier reload could not finish.
+			syncServers = current.Language != previous.Language || current.BindingLevel != previous.BindingLevel || s.codeModeSyncPending.Load()
+		}
 		account := lib.NewBaseAccount(s.Config)
 		s.Client.ReloadConfig(schemas.BifrostConfig{
 			Account:            account,
@@ -1648,18 +1665,16 @@ func (s *BifrostHTTPServer) ReloadClientConfigFromConfigStore(ctx context.Contex
 
 			UsageEstimationTokenizers: config.UsageEstimationTokenizers,
 		})
-		if err := s.Client.UpdateToolManagerConfig(
+		// The code mode record went whole above; this sets the tool manager's own settings and
+		// publishes no record, so a refused record is never half applied.
+		if err := s.Client.UpdateToolManagerSettings(
 			config.MCPAgentDepth,
 			config.MCPToolExecutionTimeout,
-			config.MCPCodeModeBindingLevel,
 			config.MCPDisableAutoToolInject,
 			config.MCPMaxInstructionsPerClient,
 			config.MCPMaxInstructionsTotal,
 		); err != nil {
 			logger.Warn("failed to sync MCP tool manager config during client config reload: %v", err)
-		}
-		if err := s.Client.UpdateCodeModeLimits(config.MCPCodeModeLimits); err != nil {
-			logger.Warn("failed to sync code mode limits during client config reload: %v", err)
 		}
 		// The global tool sync interval is client-config-backed too (minutes).
 		// Re-time the checkers of every client that follows it. This path also
@@ -1673,7 +1688,19 @@ func (s *BifrostHTTPServer) ReloadClientConfigFromConfigStore(ctx context.Contex
 			logger.Warn("failed to sync MCP max protocol version during client config reload: %v", err)
 		}
 	}
-	return nil
+	// A sync that fails is the reload's error, so the save answers saved but not applied, and the
+	// next reload retries it even when the record did not change again.
+	var syncErr error
+	if syncServers {
+		if err := s.MCPServerHandler.SyncMCPServer(ctx); err != nil {
+			s.codeModeSyncPending.Store(true)
+			syncErr = fmt.Errorf("sync the MCP servers after the code mode settings changed: %w", err)
+			logger.Warn("failed to %v", syncErr)
+		} else {
+			s.codeModeSyncPending.Store(false)
+		}
+	}
+	return lib.NotApplied(livestore.KindClientSettings, livestore.SettingsID, errors.Join(codeModeErr, syncErr))
 }
 
 // ReloadAuthConfig re-reads the auth settings record after its rows were written, through
@@ -4010,10 +4037,20 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 		MCPPerUserDiscoveryStore: perUserDiscoveryStore,
 
 		UsageEstimationTokenizers: clientSettings.UsageEstimationTokenizers,
+
+		// The gateway runs JavaScript code mode beside the built-in Starlark.
+		CodeModeEngines: []schemas.CodeModeEngine{quickjs.Engine()},
 	})
 	if err != nil {
 		tracer.Stop()
 		return fmt.Errorf("failed to initialize bifrost: %v", err)
+	}
+	// Without an mcp block Init keeps the default record; the stored settings apply to the manager
+	// created for the first client. A language the build cannot run falls back to Starlark.
+	if mcpConfig == nil {
+		if err := s.Client.UpdateCodeModeConfig(lib.CodeModeConfigFromClientSettings(clientSettings)); err != nil {
+			logger.Warn("code mode settings not applied at boot, keeping the defaults: %v", err)
+		}
 	}
 	s.Client.SetMCPInProcessServerFactory(openAPIFactory)
 	logger.Info("bifrost client initialized")

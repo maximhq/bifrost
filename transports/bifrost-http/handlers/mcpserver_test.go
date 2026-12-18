@@ -2129,7 +2129,10 @@ func TestMCPGateway_AFailedNamesReadKeepsTheInstalledPlaceholders(t *testing.T) 
 	assert.Same(t, installed, h.perCaller.Load(), "a failed read replaces nothing")
 	assert.Contains(t, toolNamesOf(listedTools(t, h, callerContext("bob"))), "notes-export")
 
-	require.NoError(t, h.SyncMCPServer(context.Background()))
+	// A sync during the failure installs the shared tools, keeps the names it knew, and reports the read error.
+	syncErr := h.SyncMCPServer(context.Background())
+	require.Error(t, syncErr)
+	assert.Contains(t, syncErr.Error(), "keeping the per-caller names already installed")
 	assert.Contains(t, toolNamesOf(listedTools(t, h, callerContext("bob"))), "notes-export", "a sync during the failure keeps the names it knew")
 	_, rpcErr := gatewayRequest(t, h, callerContext("bob"), "tools/call", map[string]any{"name": "notes-export", "arguments": map[string]any{}})
 	require.Nil(t, rpcErr)

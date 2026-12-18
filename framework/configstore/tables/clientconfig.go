@@ -74,6 +74,7 @@ type TableClientConfig struct {
 	MCPAgentDepth                           int                            `gorm:"default:10" json:"mcp_agent_depth"`
 	MCPToolExecutionTimeout                 int                            `gorm:"default:180" json:"mcp_tool_execution_timeout"`                      // Timeout for individual tool execution in seconds (default: 180)
 	MCPCodeModeBindingLevel                 string                         `gorm:"default:server" json:"mcp_code_mode_binding_level"`                  // How tools are exposed in VFS: "server" or "tool"
+	MCPCodeModeLanguage                     string                         `gorm:"default:starlark" json:"mcp_code_mode_language"`                     // Language code mode scripts are written in: "starlark" or "javascript"
 	MCPToolSyncInterval                     int                            `gorm:"default:10" json:"mcp_tool_sync_interval"`                           // Global tool sync interval in minutes (default: 10, 0 = built-in default)
 	MCPMaxProtocolVersion                   string                         `gorm:"type:varchar(20);default:''" json:"mcp_max_protocol_version"`        // Global cap on the MCP protocol version ("" or "auto" = newest)
 	MCPServerMaxProtocolVersion             string                         `gorm:"type:varchar(20);default:''" json:"mcp_server_max_protocol_version"` // Cap on the MCP protocol version Bifrost's /mcp serves ("" or "auto" = newest)
