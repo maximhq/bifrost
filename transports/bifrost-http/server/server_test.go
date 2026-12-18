@@ -4006,6 +4006,48 @@ func TestGatewayServerOversizedBodyAnswered413BeforeBody(t *testing.T) {
 	}
 }
 
+// TestGatewayServerSendsNoServerHeader checks that the gateway's responses carry no Server header,
+// on a handled request and on fasthttp's own error reply for a malformed one.
+func TestGatewayServerSendsNoServerHeader(t *testing.T) {
+	client := gatewayTestServer(t, 1, func(ctx *fasthttp.RequestCtx) { ctx.SetBodyString("ok") }, false)
+	req, resp := fasthttp.AcquireRequest(), fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseRequest(req)
+	defer fasthttp.ReleaseResponse(resp)
+	req.SetRequestURI("http://bifrost/health")
+	if err := client.Do(req, resp); err != nil {
+		t.Fatal(err)
+	}
+	if server := resp.Header.Peek(fasthttp.HeaderServer); server != nil {
+		t.Errorf("handled request: Server header %q, want none", server)
+	}
+
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{MaxRequestBodySizeMB: 1}})
+	srv := newFastHTTPServer(handlers.ServerRootHandler(handlers.NewCorsMiddleware(config), config, func(*fasthttp.RequestCtx) {}), 1, 64<<10, nil)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.Serve(ln) //nolint:errcheck
+	defer ln.Close()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprint(conn, "GET / HTTP/1.1\r\nContent-Length: nope\r\n\r\n")
+	errResp := &fasthttp.Response{}
+	if err := errResp.Read(bufio.NewReader(conn)); err != nil {
+		t.Fatalf("no error reply: %v", err)
+	}
+	if errResp.StatusCode() != fasthttp.StatusBadRequest {
+		t.Fatalf("malformed request: status %d, want 400 from fasthttp", errResp.StatusCode())
+	}
+	if server := errResp.Header.Peek(fasthttp.HeaderServer); server != nil {
+		t.Errorf("malformed request: Server header %q, want none", server)
+	}
+}
+
 // TestReloadTeamKeepsMemoryUsageAndWritesNothing checks that a team reload keeps the usage and last
 // resets memory counts for the team's limits, whatever the rows' last resets say, and writes
 // nothing back to the rows.
