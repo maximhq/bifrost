@@ -337,6 +337,24 @@ Start the fixture and the isolated gateway as in
 make run-provider-harness-test PROVIDER=openai FEATURE="zero provider cost" BASE_URL=http://localhost:8790 ENV_FILE=tmp/content-length-truncation.env.json COMPAT=off DB_VERIFY=0 SKIP_STREAM_CANCEL=1
 ```
 
+## Request timeout and stream idle timeout headers
+
+Folder 598 pins the two per-request timeout headers. `x-bf-request-timeout` sets one total
+deadline: the fixture model `upstream-slow` answers after 2 seconds, so a 1 second deadline
+fails a non-streaming request with `504 request_timed_out`. `upstream-stall` sends its first
+content chunk at once and the rest after 3 seconds, so a 1 second deadline ends the stream with a
+`request_timed_out` error frame and no `[DONE]`, while a 30 second one lets it finish.
+`x-bf-stream-idle-timeout` can only shorten the provider's configured idle timeout: 1 second cuts
+the stalled stream, and 1 hour leaves the configured timeout in place. These cases make no live
+provider calls and are skipped unless `providerErrorFixture=1`.
+
+Start the fixture and the isolated gateway as in
+[Fixed-length response truncation](#fixed-length-response-truncation), then run:
+
+```bash
+make run-provider-harness-test PROVIDER=openai FEATURE="request timeout headers" BASE_URL=http://localhost:8790 ENV_FILE=tmp/content-length-truncation.env.json COMPAT=off DB_VERIFY=0 SKIP_STREAM_CANCEL=1
+```
+
 ## Streams the provider fails bill nothing
 
 Folder 430 pins that the turn a provider fails mid-stream is not billed for the usage it

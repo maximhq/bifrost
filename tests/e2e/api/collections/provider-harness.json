@@ -381329,6 +381329,313 @@
           }
         }
       ]
+    },
+    {
+      "name": "598. Request timeout and stream idle timeout headers (request timeout headers) (provider error fixture) (PR #6035)",
+      "description": "Local fixture regression, no live provider calls. Start provider-error-fixture.mjs and an isolated gateway on provider-error-fixture.config.json, and run with providerErrorFixture=1; every case is skipped otherwise. upstream-slow answers after 2s; upstream-stall sends its first content chunk at once and the rest after 3s. x-bf-request-timeout sets one total deadline for the request or stream: a non-streaming request past it fails with 504 request_timed_out, a stream past it ends with a request_timed_out error frame and no [DONE], and a generous value lets both finish. x-bf-stream-idle-timeout can only shorten the provider's configured idle timeout (here the 120s default): 1s cuts the stalled stream, and 1h leaves the configured timeout in place, so the 3s stall finishes.",
+      "item": [
+        {
+          "name": "598.1 [EXPECT-504] openai openai/upstream-slow x-bf-request-timeout 1s fails with 504 request_timed_out before the upstream answers (request timeout headers)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('598.1: the deadline is a 504 request_timed_out', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + raw).to.equal(504);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.error && j.error.type, raw).to.equal('request_timed_out');",
+                  "});",
+                  "pm.test('598.1: the gateway answered at the deadline, not after the 2s upstream', function () {",
+                  "  pm.expect(pm.response.responseTime, 'took ' + pm.response.responseTime + 'ms').to.be.below(1900);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-request-timeout",
+                "value": "1s"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/upstream-slow\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ],\n  \"max_tokens\": 8\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "598.2 openai openai/upstream-stall stream x-bf-request-timeout 1s ends with a request_timed_out error and no [DONE] (request timeout headers)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('598.2: the stream started with the fixture content', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + raw).to.equal(200);",
+                  "  pm.expect(raw, 'fixture content missing: ' + raw).to.include('hello');",
+                  "});",
+                  "pm.test('598.2: the deadline ends the stream with request_timed_out, not [DONE]', function () {",
+                  "  pm.expect(raw, 'no timeout frame: ' + raw).to.include('request_timed_out');",
+                  "  pm.expect(raw, 'timed-out stream reported as complete: ' + raw).to.not.include('[DONE]');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-request-timeout",
+                "value": "1s"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/upstream-stall\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ],\n  \"max_tokens\": 8,\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "598.3 openai openai/upstream-stall stream x-bf-request-timeout 30s finishes normally (request timeout headers)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('598.3: a generous deadline lets the stalled stream finish', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + raw).to.equal(200);",
+                  "  pm.expect(raw, 'fixture content missing: ' + raw).to.include('hello');",
+                  "  pm.expect(raw, 'stream did not finish: ' + raw).to.include('[DONE]');",
+                  "  pm.expect(raw, 'unexpected timeout: ' + raw).to.not.include('request_timed_out');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-request-timeout",
+                "value": "30s"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/upstream-stall\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ],\n  \"max_tokens\": 8,\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "598.4 openai openai/upstream-stall stream x-bf-stream-idle-timeout 1s cuts the stalled stream (request timeout headers)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('598.4: the stream started with the fixture content', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + raw).to.equal(200);",
+                  "  pm.expect(raw, 'fixture content missing: ' + raw).to.include('hello');",
+                  "});",
+                  "pm.test('598.4: the shorter idle timeout ends the stream with an error, not [DONE]', function () {",
+                  "  pm.expect(raw, 'no idle timeout error: ' + raw).to.include('stream idle timeout');",
+                  "  pm.expect(raw, 'idle-cut stream reported as complete: ' + raw).to.not.include('[DONE]');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-stream-idle-timeout",
+                "value": "1s"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/upstream-stall\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ],\n  \"max_tokens\": 8,\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "598.5 openai openai/upstream-stall stream x-bf-stream-idle-timeout 1h keeps the configured idle timeout and finishes (request timeout headers)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('598.5: a longer idle value leaves the configured timeout, which the 3s stall stays inside', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + raw).to.equal(200);",
+                  "  pm.expect(raw, 'fixture content missing: ' + raw).to.include('hello');",
+                  "  pm.expect(raw, 'stream did not finish: ' + raw).to.include('[DONE]');",
+                  "  pm.expect(raw, 'unexpected idle timeout: ' + raw).to.not.include('stream idle timeout');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-stream-idle-timeout",
+                "value": "1h"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/upstream-stall\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ],\n  \"max_tokens\": 8,\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

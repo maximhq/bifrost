@@ -43,6 +43,8 @@
             "upstream-zero-cost",
             "upstream-transcribe-empty",
             "upstream-transcribe-newline",
+            "upstream-slow",
+            "upstream-stall",
             "gpt-5-pro"
           ],
           "weight": 1
@@ -57,7 +59,7 @@
     "azure": {
       "keys": [
         {
-          "name": "local-error-fixture",
+          "name": "local-error-fixture-azure",
           "value": "test-key",
           "models": [
             "azure-filtered"
