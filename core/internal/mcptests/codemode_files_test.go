@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/maximhq/bifrost/core/internal/mcpattach"
+	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,41 +23,43 @@ func TestListToolFiles_ServerBinding(t *testing.T) {
 	if config.HTTPServerURL == "" {
 		t.Skip("MCP_HTTP_URL not set")
 	}
+	forEachCodeModeLanguage(t, func(t *testing.T, language schemas.CodeModeLanguage) {
 
-	// Setup code mode client with CodeModeBindingLevel = "server"
-	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
-	httpClient := GetSampleHTTPClientConfig(config.HTTPServerURL)
-	httpClient.ID = "testserver"
-	httpClient.ToolsToExecute = []string{"*"}
+		// Setup code mode client with CodeModeBindingLevel = "server"
+		codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
+		httpClient := GetSampleHTTPClientConfig(config.HTTPServerURL)
+		httpClient.ID = "testserver"
+		httpClient.ToolsToExecute = []string{"*"}
 
-	manager := setupMCPManager(t, codeModeClient, httpClient)
-	bifrost := setupBifrost(t)
-	require.NoError(t, mcpattach.Attach(bifrost, manager))
+		manager := setupMCPManagerIn(t, language, codeModeClient, httpClient)
+		bifrost := setupBifrost(t)
+		require.NoError(t, mcpattach.Attach(bifrost, manager))
 
-	ctx := createTestContext()
+		ctx := createTestContext()
 
-	// Call listToolFiles
-	toolCall := schemas.ChatAssistantMessageToolCall{
-		ID:   schemas.Ptr("call-list-files"),
-		Type: schemas.Ptr("function"),
-		Function: schemas.ChatAssistantMessageToolCallFunction{
-			Name:      schemas.Ptr("listToolFiles"),
-			Arguments: `{}`,
-		},
-	}
+		// Call listToolFiles
+		toolCall := schemas.ChatAssistantMessageToolCall{
+			ID:   schemas.Ptr("call-list-files"),
+			Type: schemas.Ptr("function"),
+			Function: schemas.ChatAssistantMessageToolCallFunction{
+				Name:      schemas.Ptr("listToolFiles"),
+				Arguments: `{}`,
+			},
+		}
 
-	result, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &toolCall)
-	require.Nil(t, bifrostErr)
-	require.NotNil(t, result)
+		result, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &toolCall)
+		require.Nil(t, bifrostErr)
+		require.NotNil(t, result)
 
-	// listToolFiles returns a text tree structure, not JSON
-	content := *result.Content.ContentStr
-	assert.NotEmpty(t, content)
+		// listToolFiles returns a text tree structure, not JSON
+		content := *result.Content.ContentStr
+		assert.NotEmpty(t, content)
 
-	// Verify returns servers/<name>.pyi structure in tree format
-	assert.Contains(t, content, "servers/", "should contain servers/ directory")
-	assert.Contains(t, content, ".pyi", "should contain .pyi files")
-	t.Logf("Tree structure:\n%s", content)
+		// Verify returns servers/<name>.pyi structure in tree format
+		assert.Contains(t, content, "servers/", "should contain servers/ directory")
+		assert.Contains(t, content, stubFile(language, ".pyi"), stubFile(language, "should contain .pyi files"))
+		t.Logf("Tree structure:\n%s", content)
+	})
 }
 
 func TestListToolFiles_ToolBinding(t *testing.T) {
@@ -66,44 +69,48 @@ func TestListToolFiles_ToolBinding(t *testing.T) {
 	if config.HTTPServerURL == "" {
 		t.Skip("MCP_HTTP_URL not set")
 	}
+	forEachCodeModeLanguage(t, func(t *testing.T, language schemas.CodeModeLanguage) {
 
-	// Setup code mode client with CodeModeBindingLevel = "tool"
-	// Note: This would need to be configured on the ToolsManager
-	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
-	httpClient := GetSampleHTTPClientConfig(config.HTTPServerURL)
-	httpClient.ID = "toolserver"
-	httpClient.ToolsToExecute = []string{"*"}
+		// Setup code mode client with CodeModeBindingLevel = "tool"
+		// Note: This would need to be configured on the ToolsManager
+		codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
+		httpClient := GetSampleHTTPClientConfig(config.HTTPServerURL)
+		httpClient.ID = "toolserver"
+		httpClient.ToolsToExecute = []string{"*"}
 
-	manager := setupMCPManager(t, codeModeClient, httpClient)
-	bifrost := setupBifrost(t)
-	require.NoError(t, mcpattach.Attach(bifrost, manager))
+		manager := setupMCPManagerIn(t, language, codeModeClient, httpClient)
+		require.NoError(t, manager.UpdateCodeModeConfig(&mcp.CodeModeConfig{BindingLevel: schemas.CodeModeBindingLevelTool, Language: language}))
+		bifrost := setupBifrost(t)
+		require.NoError(t, mcpattach.Attach(bifrost, manager))
 
-	ctx := createTestContext()
+		ctx := createTestContext()
 
-	// Call listToolFiles
-	toolCall := schemas.ChatAssistantMessageToolCall{
-		ID:   schemas.Ptr("call-list-tool-files"),
-		Type: schemas.Ptr("function"),
-		Function: schemas.ChatAssistantMessageToolCallFunction{
-			Name:      schemas.Ptr("listToolFiles"),
-			Arguments: `{}`,
-		},
-	}
+		// Call listToolFiles
+		toolCall := schemas.ChatAssistantMessageToolCall{
+			ID:   schemas.Ptr("call-list-tool-files"),
+			Type: schemas.Ptr("function"),
+			Function: schemas.ChatAssistantMessageToolCallFunction{
+				Name:      schemas.Ptr("listToolFiles"),
+				Arguments: `{}`,
+			},
+		}
 
-	result, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &toolCall)
-	require.Nil(t, bifrostErr)
-	require.NotNil(t, result)
+		result, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &toolCall)
+		require.Nil(t, bifrostErr)
+		require.NotNil(t, result)
 
-	// listToolFiles returns a text tree structure, not JSON
-	content := *result.Content.ContentStr
-	assert.NotEmpty(t, content)
-	t.Logf("Files listed:\n%s", content)
+		// listToolFiles returns a text tree structure, not JSON
+		content := *result.Content.ContentStr
+		assert.NotEmpty(t, content)
+		t.Logf("Files listed:\n%s", content)
 
-	// Verify returns tree structure with servers/<name> entries
-	// The binding level determines the structure
-	// Default is "server" so we expect servers/<name>.pyi
-	assert.Contains(t, content, "servers/", "should contain servers/ directory")
-	assert.Contains(t, content, ".pyi", "should contain .pyi files")
+		// At tool binding each tool has its own file under a directory named after its server, so
+		// the server is a directory, not a file of its own.
+		assert.Contains(t, content, "servers/", "should contain servers/ directory")
+		assert.Contains(t, content, "TestCodeModeServer/", "tool binding lists the server as a directory")
+		assert.NotContains(t, content, stubFile(language, "TestCodeModeServer.pyi"), "tool binding lists no server-level stub")
+		assert.Contains(t, content, stubFile(language, ".pyi"), stubFile(language, "should contain .pyi files"))
+	})
 }
 
 func TestListToolFiles_WithFiltering(t *testing.T) {
@@ -208,46 +215,43 @@ func TestReadToolFile_Basic(t *testing.T) {
 	if config.HTTPServerURL == "" {
 		t.Skip("MCP_HTTP_URL not set")
 	}
+	forEachCodeModeLanguage(t, func(t *testing.T, language schemas.CodeModeLanguage) {
 
-	// Setup code mode client
-	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
-	httpClient := GetSampleHTTPClientConfig(config.HTTPServerURL)
-	httpClient.ID = "myserver"
-	httpClient.ToolsToExecute = []string{"*"}
+		// Setup code mode client
+		codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
+		httpClient := GetSampleHTTPClientConfig(config.HTTPServerURL)
+		httpClient.ID = "myserver"
+		httpClient.ToolsToExecute = []string{"*"}
 
-	manager := setupMCPManager(t, codeModeClient, httpClient)
-	bifrost := setupBifrost(t)
-	require.NoError(t, mcpattach.Attach(bifrost, manager))
+		manager := setupMCPManagerIn(t, language, codeModeClient, httpClient)
+		bifrost := setupBifrost(t)
+		require.NoError(t, mcpattach.Attach(bifrost, manager))
 
-	ctx := createTestContext()
+		ctx := createTestContext()
 
-	// Read a known tool file directly
-	readCall := schemas.ChatAssistantMessageToolCall{
-		ID:   schemas.Ptr("call-read"),
-		Type: schemas.Ptr("function"),
-		Function: schemas.ChatAssistantMessageToolCallFunction{
-			Name:      schemas.Ptr("readToolFile"),
-			Arguments: `{"fileName": "servers/TestCodeModeServer.pyi"}`,
-		},
-	}
+		// Read a known tool file directly
+		readCall := schemas.ChatAssistantMessageToolCall{
+			ID:   schemas.Ptr("call-read"),
+			Type: schemas.Ptr("function"),
+			Function: schemas.ChatAssistantMessageToolCallFunction{
+				Name:      schemas.Ptr("readToolFile"),
+				Arguments: stubFile(language, `{"fileName": "servers/TestCodeModeServer.pyi"}`),
+			},
+		}
 
-	readResult, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &readCall)
-	require.Nil(t, bifrostErr)
-	require.NotNil(t, readResult)
+		readResult, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &readCall)
+		require.Nil(t, bifrostErr)
+		require.NotNil(t, readResult)
 
-	// readToolFile returns text content (Python stub definitions)
-	content := *readResult.Content.ContentStr
-	assert.NotEmpty(t, content)
+		// readToolFile returns text content (Python stub definitions)
+		content := *readResult.Content.ContentStr
+		assert.NotEmpty(t, content)
 
-	// Should contain Python stub declarations
-	assert.True(t,
-		strings.Contains(content, "def") ||
-			strings.Contains(content, "class") ||
-			strings.Contains(content, "->") ||
-			strings.Contains(content, ":"),
-		"content should contain Python stub declarations")
+		// Should contain the language's stub declarations
+		assert.True(t, declaresTools(language, content), "content should contain stub declarations: %s", content)
 
-	t.Logf("Read %d characters of Python stub definitions", len(content))
+		t.Logf("Read %d characters of stub definitions", len(content))
+	})
 }
 
 func TestReadToolFile_WithFiltering(t *testing.T) {
@@ -257,37 +261,39 @@ func TestReadToolFile_WithFiltering(t *testing.T) {
 	if config.HTTPServerURL == "" {
 		t.Skip("MCP_HTTP_URL not set")
 	}
+	forEachCodeModeLanguage(t, func(t *testing.T, language schemas.CodeModeLanguage) {
 
-	// Setup with ToolsToExecute filtering
-	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
-	httpClient := GetSampleHTTPClientConfig(config.HTTPServerURL)
-	httpClient.ID = "restricted"
-	httpClient.ToolsToExecute = []string{"echo"} // Only echo
+		// Setup with ToolsToExecute filtering
+		codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
+		httpClient := GetSampleHTTPClientConfig(config.HTTPServerURL)
+		httpClient.ID = "restricted"
+		httpClient.ToolsToExecute = []string{"echo"} // Only echo
 
-	manager := setupMCPManager(t, codeModeClient, httpClient)
-	bifrost := setupBifrost(t)
-	require.NoError(t, mcpattach.Attach(bifrost, manager))
+		manager := setupMCPManagerIn(t, language, codeModeClient, httpClient)
+		bifrost := setupBifrost(t)
+		require.NoError(t, mcpattach.Attach(bifrost, manager))
 
-	ctx := createTestContext()
+		ctx := createTestContext()
 
-	// Read file for server (should work - files can be read even with filtering)
-	readCall := schemas.ChatAssistantMessageToolCall{
-		ID:   schemas.Ptr("call-read"),
-		Type: schemas.Ptr("function"),
-		Function: schemas.ChatAssistantMessageToolCallFunction{
-			Name:      schemas.Ptr("readToolFile"),
-			Arguments: `{"fileName": "servers/TestCodeModeServer.pyi"}`,
-		},
-	}
+		// Read file for server (should work - files can be read even with filtering)
+		readCall := schemas.ChatAssistantMessageToolCall{
+			ID:   schemas.Ptr("call-read"),
+			Type: schemas.Ptr("function"),
+			Function: schemas.ChatAssistantMessageToolCallFunction{
+				Name:      schemas.Ptr("readToolFile"),
+				Arguments: stubFile(language, `{"fileName": "servers/TestCodeModeServer.pyi"}`),
+			},
+		}
 
-	readResult, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &readCall)
-	require.Nil(t, bifrostErr)
-	require.NotNil(t, readResult)
+		readResult, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &readCall)
+		require.Nil(t, bifrostErr)
+		require.NotNil(t, readResult)
 
-	content := *readResult.Content.ContentStr
-	// Content should show Python stub definitions, filtering is applied at execution time
-	assert.NotEmpty(t, content, "should have readable file content")
-	t.Logf("Read file content length: %d", len(content))
+		content := *readResult.Content.ContentStr
+		// Content should show Python stub definitions, filtering is applied at execution time
+		assert.NotEmpty(t, content, "should have readable file content")
+		t.Logf("Read file content length: %d", len(content))
+	})
 }
 
 func TestReadToolFile_NotFound(t *testing.T) {
@@ -297,48 +303,50 @@ func TestReadToolFile_NotFound(t *testing.T) {
 	if config.HTTPServerURL == "" {
 		t.Skip("MCP_HTTP_URL not set")
 	}
+	forEachCodeModeLanguage(t, func(t *testing.T, language schemas.CodeModeLanguage) {
 
-	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
-	httpClient := GetSampleHTTPClientConfig(config.HTTPServerURL)
-	httpClient.ID = "server"
-	httpClient.ToolsToExecute = []string{"*"}
+		codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
+		httpClient := GetSampleHTTPClientConfig(config.HTTPServerURL)
+		httpClient.ID = "server"
+		httpClient.ToolsToExecute = []string{"*"}
 
-	manager := setupMCPManager(t, codeModeClient, httpClient)
-	bifrost := setupBifrost(t)
-	require.NoError(t, mcpattach.Attach(bifrost, manager))
+		manager := setupMCPManagerIn(t, language, codeModeClient, httpClient)
+		bifrost := setupBifrost(t)
+		require.NoError(t, mcpattach.Attach(bifrost, manager))
 
-	ctx := createTestContext()
+		ctx := createTestContext()
 
-	// Try to read non-existent file
-	readCall := schemas.ChatAssistantMessageToolCall{
-		ID:   schemas.Ptr("call-read-404"),
-		Type: schemas.Ptr("function"),
-		Function: schemas.ChatAssistantMessageToolCallFunction{
-			Name:      schemas.Ptr("readToolFile"),
-			Arguments: `{"fileName": "servers/nonexistent.pyi"}`,
-		},
-	}
-
-	result, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &readCall)
-
-	// The tool returns an error or informational message about the non-existent file
-	if bifrostErr != nil {
-		if bifrostErr.Error != nil {
-			assert.Contains(t, bifrostErr.Error.Message, "not found")
+		// Try to read non-existent file
+		readCall := schemas.ChatAssistantMessageToolCall{
+			ID:   schemas.Ptr("call-read-404"),
+			Type: schemas.Ptr("function"),
+			Function: schemas.ChatAssistantMessageToolCallFunction{
+				Name:      schemas.Ptr("readToolFile"),
+				Arguments: stubFile(language, `{"fileName": "servers/nonexistent.pyi"}`),
+			},
 		}
-		t.Log("✓ Error returned for non-existent file")
-	} else {
-		require.NotNil(t, result)
-		content := *result.Content.ContentStr
-		// The tool may return an error message instead of empty content
-		// Check that the content indicates the file was not found
-		assert.True(t,
-			strings.Contains(content, "not found") ||
-				strings.Contains(content, "No server found") ||
-				strings.Contains(content, "nonexistent"),
-			"content should indicate file not found")
-		t.Log("✓ Error message returned for non-existent file")
-	}
+
+		result, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &readCall)
+
+		// The tool returns an error or informational message about the non-existent file
+		if bifrostErr != nil {
+			if bifrostErr.Error != nil {
+				assert.Contains(t, bifrostErr.Error.Message, "not found")
+			}
+			t.Log("✓ Error returned for non-existent file")
+		} else {
+			require.NotNil(t, result)
+			content := *result.Content.ContentStr
+			// The tool may return an error message instead of empty content
+			// Check that the content indicates the file was not found
+			assert.True(t,
+				strings.Contains(content, "not found") ||
+					strings.Contains(content, "No server found") ||
+					strings.Contains(content, "nonexistent"),
+				"content should indicate file not found")
+			t.Log("✓ Error message returned for non-existent file")
+		}
+	})
 }
 
 func TestReadToolFile_TypescriptDefinitions(t *testing.T) {
@@ -348,48 +356,45 @@ func TestReadToolFile_TypescriptDefinitions(t *testing.T) {
 	if config.HTTPServerURL == "" {
 		t.Skip("MCP_HTTP_URL not set")
 	}
+	forEachCodeModeLanguage(t, func(t *testing.T, language schemas.CodeModeLanguage) {
 
-	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
-	httpClient := GetSampleHTTPClientConfig(config.HTTPServerURL)
-	httpClient.ID = "typeserver"
-	httpClient.ToolsToExecute = []string{"*"}
+		codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
+		httpClient := GetSampleHTTPClientConfig(config.HTTPServerURL)
+		httpClient.ID = "typeserver"
+		httpClient.ToolsToExecute = []string{"*"}
 
-	manager := setupMCPManager(t, codeModeClient, httpClient)
-	bifrost := setupBifrost(t)
-	require.NoError(t, mcpattach.Attach(bifrost, manager))
+		manager := setupMCPManagerIn(t, language, codeModeClient, httpClient)
+		bifrost := setupBifrost(t)
+		require.NoError(t, mcpattach.Attach(bifrost, manager))
 
-	ctx := createTestContext()
+		ctx := createTestContext()
 
-	// Read a known server file
-	readCall := schemas.ChatAssistantMessageToolCall{
-		ID:   schemas.Ptr("call-read"),
-		Type: schemas.Ptr("function"),
-		Function: schemas.ChatAssistantMessageToolCallFunction{
-			Name:      schemas.Ptr("readToolFile"),
-			Arguments: `{"fileName": "servers/TestCodeModeServer.pyi"}`,
-		},
-	}
+		// Read a known server file
+		readCall := schemas.ChatAssistantMessageToolCall{
+			ID:   schemas.Ptr("call-read"),
+			Type: schemas.Ptr("function"),
+			Function: schemas.ChatAssistantMessageToolCallFunction{
+				Name:      schemas.Ptr("readToolFile"),
+				Arguments: stubFile(language, `{"fileName": "servers/TestCodeModeServer.pyi"}`),
+			},
+		}
 
-	readResult, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &readCall)
-	require.Nil(t, bifrostErr)
-	require.NotNil(t, readResult)
+		readResult, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &readCall)
+		require.Nil(t, bifrostErr)
+		require.NotNil(t, readResult)
 
-	content := *readResult.Content.ContentStr
-	assert.NotEmpty(t, content)
+		content := *readResult.Content.ContentStr
+		assert.NotEmpty(t, content)
 
-	// Verify Python stub is well-formed
-	// Should have function signatures
-	assert.Contains(t, content, "(", "should contain function calls")
+		// Verify Python stub is well-formed
+		// Should have function signatures
+		assert.Contains(t, content, "(", "should contain function calls")
 
-	// Check for Python stub keywords
-	hasPythonStub := strings.Contains(content, "def") ||
-		strings.Contains(content, "class") ||
-		strings.Contains(content, "->") ||
-		strings.Contains(content, ":")
+		// Check for the language's stub declarations
+		assert.True(t, declaresTools(language, content), "should contain stub declarations: %s", content)
 
-	assert.True(t, hasPythonStub, "should contain Python stub declarations")
-
-	t.Logf("Python stub definitions:\n%s", content)
+		t.Logf("Stub definitions:\n%s", content)
+	})
 }
 
 // =============================================================================
@@ -403,23 +408,24 @@ func TestCodeModeFiles_ListInCode(t *testing.T) {
 	if config.HTTPServerURL == "" {
 		t.Skip("MCP_HTTP_URL not set")
 	}
+	forEachCodeModeLanguage(t, func(t *testing.T, language schemas.CodeModeLanguage) {
 
-	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
-	httpClient := GetSampleHTTPClientConfig(config.HTTPServerURL)
-	httpClient.ID = "codeserver"
-	httpClient.ToolsToExecute = []string{"*"}
+		codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
+		httpClient := GetSampleHTTPClientConfig(config.HTTPServerURL)
+		httpClient.ID = "codeserver"
+		httpClient.ToolsToExecute = []string{"*"}
 
-	manager := setupMCPManager(t, codeModeClient, httpClient)
-	bifrost := setupBifrost(t)
-	require.NoError(t, mcpattach.Attach(bifrost, manager))
+		manager := setupMCPManagerIn(t, language, codeModeClient, httpClient)
+		bifrost := setupBifrost(t)
+		require.NoError(t, mcpattach.Attach(bifrost, manager))
 
-	ctx := createTestContext()
+		ctx := createTestContext()
 
-	// Execute code that calls listToolFiles
-	// Note: listToolFiles might not be directly callable from code execution context
-	// This tests if the tool is available in the environment
-	// In Starlark, dir() requires an argument - we check TestCodeModeServer which is bound
-	code := `
+		// Execute code that calls listToolFiles
+		// Note: listToolFiles might not be directly callable from code execution context
+		// This tests if the tool is available in the environment
+		// In Starlark, dir() requires an argument - we check TestCodeModeServer which is bound
+		code := `
 # Check if TestCodeModeServer exists and has methods
 # TestCodeModeServer is the code mode client and should be bound
 server_methods = dir(TestCodeModeServer)
@@ -432,30 +438,31 @@ result = {
 }
 `
 
-	toolCall := schemas.ChatAssistantMessageToolCall{
-		ID:   schemas.Ptr("call-list-in-code"),
-		Type: schemas.Ptr("function"),
-		Function: schemas.ChatAssistantMessageToolCallFunction{
-			Name:      schemas.Ptr("executeToolCode"),
-			Arguments: fmt.Sprintf(`{"code": %s}`, mustJSONString(code)),
-		},
-	}
+		toolCall := schemas.ChatAssistantMessageToolCall{
+			ID:   schemas.Ptr("call-list-in-code"),
+			Type: schemas.Ptr("function"),
+			Function: schemas.ChatAssistantMessageToolCallFunction{
+				Name:      schemas.Ptr("executeToolCode"),
+				Arguments: fmt.Sprintf(`{"code": %s}`, mustJSONString(scriptFor(t, language, code))),
+			},
+		}
 
-	result, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &toolCall)
-	require.Nil(t, bifrostErr)
-	require.NotNil(t, result)
+		result, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &toolCall)
+		require.Nil(t, bifrostErr)
+		require.NotNil(t, result)
 
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
-	require.False(t, hasError, "should not have execution error: %s", errorMsg)
+		returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+		require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
-	resultObj, ok := returnValue.(map[string]interface{})
-	require.True(t, ok)
+		resultObj, ok := returnValue.(map[string]interface{})
+		require.True(t, ok)
 
-	// Verify TestCodeModeServer is available in code execution context
-	servers := resultObj["availableServers"].([]interface{})
-	t.Logf("Available servers in code: %v", servers)
-	assert.NotEmpty(t, servers)
-	assert.True(t, resultObj["hasTestCodeModeServer"].(bool), "TestCodeModeServer should have methods")
+		// Verify TestCodeModeServer is available in code execution context
+		servers := resultObj["availableServers"].([]interface{})
+		t.Logf("Available servers in code: %v", servers)
+		assert.NotEmpty(t, servers)
+		assert.True(t, resultObj["hasTestCodeModeServer"].(bool), "TestCodeModeServer should have methods")
+	})
 }
 
 func TestCodeModeFiles_ReadInCode(t *testing.T) {
@@ -465,17 +472,18 @@ func TestCodeModeFiles_ReadInCode(t *testing.T) {
 	if config.HTTPServerURL == "" {
 		t.Skip("MCP_HTTP_URL not set")
 	}
+	forEachCodeModeLanguage(t, func(t *testing.T, language schemas.CodeModeLanguage) {
 
-	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
+		codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
 
-	manager := setupMCPManager(t, codeModeClient)
-	bifrost := setupBifrost(t)
-	require.NoError(t, mcpattach.Attach(bifrost, manager))
+		manager := setupMCPManagerIn(t, language, codeModeClient)
+		bifrost := setupBifrost(t)
+		require.NoError(t, mcpattach.Attach(bifrost, manager))
 
-	ctx := createTestContext()
+		ctx := createTestContext()
 
-	// Execute code that explores available server methods
-	code := `
+		// Execute code that explores available server methods
+		code := `
 # Check what methods are available on the server object in Starlark
 # Use dir() to list attributes and filter for callable methods
 methods = [attr for attr in dir(TestCodeModeServer) if not attr.startswith("_")]
@@ -486,30 +494,31 @@ result = {
 }
 `
 
-	toolCall := schemas.ChatAssistantMessageToolCall{
-		ID:   schemas.Ptr("call-read-in-code"),
-		Type: schemas.Ptr("function"),
-		Function: schemas.ChatAssistantMessageToolCallFunction{
-			Name:      schemas.Ptr("executeToolCode"),
-			Arguments: fmt.Sprintf(`{"code": %s}`, mustJSONString(code)),
-		},
-	}
+		toolCall := schemas.ChatAssistantMessageToolCall{
+			ID:   schemas.Ptr("call-read-in-code"),
+			Type: schemas.Ptr("function"),
+			Function: schemas.ChatAssistantMessageToolCallFunction{
+				Name:      schemas.Ptr("executeToolCode"),
+				Arguments: fmt.Sprintf(`{"code": %s}`, mustJSONString(scriptFor(t, language, code))),
+			},
+		}
 
-	result, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &toolCall)
-	require.Nil(t, bifrostErr)
-	require.NotNil(t, result)
+		result, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &toolCall)
+		require.Nil(t, bifrostErr)
+		require.NotNil(t, result)
 
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
-	require.False(t, hasError, "should not have execution error: %s", errorMsg)
+		returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+		require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
-	resultObj, ok := returnValue.(map[string]interface{})
-	require.True(t, ok)
+		resultObj, ok := returnValue.(map[string]interface{})
+		require.True(t, ok)
 
-	// Verify tool methods are accessible
-	assert.NotNil(t, resultObj["serverMethods"])
-	assert.Greater(t, resultObj["methodCount"], float64(0), "should have at least one method")
-	assert.Equal(t, true, resultObj["hasTools"])
-	t.Logf("Server methods: %v", resultObj["serverMethods"])
+		// Verify tool methods are accessible
+		assert.NotNil(t, resultObj["serverMethods"])
+		assert.Greater(t, resultObj["methodCount"], float64(0), "should have at least one method")
+		assert.Equal(t, true, resultObj["hasTools"])
+		t.Logf("Server methods: %v", resultObj["serverMethods"])
+	})
 }
 
 // =============================================================================
@@ -611,85 +620,88 @@ func TestCodeModeFiles_FullWorkflow(t *testing.T) {
 	if config.HTTPServerURL == "" {
 		t.Skip("MCP_HTTP_URL not set")
 	}
+	forEachCodeModeLanguage(t, func(t *testing.T, language schemas.CodeModeLanguage) {
 
-	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
-	// Create a second code mode client to also be available in code execution
-	codeModeClient2 := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
-	codeModeClient2.ID = "workflowserver"
-	codeModeClient2.Name = "TestHTTPServer"
+		codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
+		// Create a second code mode client to also be available in code execution
+		codeModeClient2 := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
+		codeModeClient2.ID = "workflowserver"
+		codeModeClient2.Name = "TestHTTPServer"
 
-	manager := setupMCPManager(t, codeModeClient, codeModeClient2)
-	bifrost := setupBifrost(t)
-	require.NoError(t, mcpattach.Attach(bifrost, manager))
+		manager := setupMCPManagerIn(t, language, codeModeClient, codeModeClient2)
+		bifrost := setupBifrost(t)
+		require.NoError(t, mcpattach.Attach(bifrost, manager))
 
-	ctx := createTestContext()
+		ctx := createTestContext()
 
-	// Step 1: List tool files (returns a tree structure as text)
-	listCall := schemas.ChatAssistantMessageToolCall{
-		ID:   schemas.Ptr("call-1-list"),
-		Type: schemas.Ptr("function"),
-		Function: schemas.ChatAssistantMessageToolCallFunction{
-			Name:      schemas.Ptr("listToolFiles"),
-			Arguments: `{}`,
-		},
-	}
+		// Step 1: List tool files (returns a tree structure as text)
+		listCall := schemas.ChatAssistantMessageToolCall{
+			ID:   schemas.Ptr("call-1-list"),
+			Type: schemas.Ptr("function"),
+			Function: schemas.ChatAssistantMessageToolCallFunction{
+				Name:      schemas.Ptr("listToolFiles"),
+				Arguments: `{}`,
+			},
+		}
 
-	listResult, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &listCall)
-	require.Nil(t, bifrostErr)
-	require.NotNil(t, listResult)
-	require.NotNil(t, listResult.Content)
+		listResult, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &listCall)
+		require.Nil(t, bifrostErr)
+		require.NotNil(t, listResult)
+		require.NotNil(t, listResult.Content)
 
-	treeOutput := *listResult.Content.ContentStr
-	assert.NotEmpty(t, treeOutput, "listToolFiles should return a non-empty tree structure")
-	assert.Contains(t, treeOutput, "servers/", "tree output should contain servers directory")
-	t.Logf("Step 1: Listed available files:\n%s", treeOutput)
+		treeOutput := *listResult.Content.ContentStr
+		assert.NotEmpty(t, treeOutput, "listToolFiles should return a non-empty tree structure")
+		assert.Contains(t, treeOutput, "servers/", "tree output should contain servers directory")
+		t.Logf("Step 1: Listed available files:\n%s", treeOutput)
 
-	// Step 2: Read a tool file using readToolFile
-	// Extract a filename from the tree output (e.g., "servers/TestCodeModeServer.pyi")
-	readCall := schemas.ChatAssistantMessageToolCall{
-		ID:   schemas.Ptr("call-2-read"),
-		Type: schemas.Ptr("function"),
-		Function: schemas.ChatAssistantMessageToolCallFunction{
-			Name:      schemas.Ptr("readToolFile"),
-			Arguments: `{"fileName": "servers/TestCodeModeServer.pyi"}`,
-		},
-	}
+		// Step 2: Read the server's stub by the name the listing gave it.
+		listedFile := stubFile(language, "TestCodeModeServer.pyi")
+		require.Contains(t, treeOutput, listedFile, "the listing must name the server's stub")
+		readCall := schemas.ChatAssistantMessageToolCall{
+			ID:   schemas.Ptr("call-2-read"),
+			Type: schemas.Ptr("function"),
+			Function: schemas.ChatAssistantMessageToolCallFunction{
+				Name:      schemas.Ptr("readToolFile"),
+				Arguments: fmt.Sprintf(`{"fileName": %s}`, mustJSONString("servers/"+listedFile)),
+			},
+		}
 
-	readResult, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &readCall)
-	require.Nil(t, bifrostErr)
-	require.NotNil(t, readResult)
-	require.NotNil(t, readResult.Content)
+		readResult, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &readCall)
+		require.Nil(t, bifrostErr)
+		require.NotNil(t, readResult)
+		require.NotNil(t, readResult.Content)
 
-	fileContent := *readResult.Content.ContentStr
-	assert.NotEmpty(t, fileContent, "readToolFile should return file content")
-	t.Logf("Step 2: Read file content (%d chars)", len(fileContent))
+		fileContent := *readResult.Content.ContentStr
+		assert.NotEmpty(t, fileContent, "readToolFile should return file content")
+		t.Logf("Step 2: Read file content (%d chars)", len(fileContent))
 
-	// Step 3: Execute code that uses the tools
-	// Just verify we can execute code with available servers
-	// In Starlark, dir() requires an argument, so we check a known server
-	code := `server_methods = dir(TestCodeModeServer)
+		// Step 3: Execute code that uses the tools
+		// Just verify we can execute code with available servers
+		// In Starlark, dir() requires an argument, so we check a known server
+		code := `server_methods = dir(TestCodeModeServer)
 result = {"completed": True, "servers": ["TestCodeModeServer"], "methodCount": len(server_methods)}`
 
-	execCall := schemas.ChatAssistantMessageToolCall{
-		ID:   schemas.Ptr("call-3-execute"),
-		Type: schemas.Ptr("function"),
-		Function: schemas.ChatAssistantMessageToolCallFunction{
-			Name:      schemas.Ptr("executeToolCode"),
-			Arguments: fmt.Sprintf(`{"code": %s}`, mustJSONString(code)),
-		},
-	}
+		execCall := schemas.ChatAssistantMessageToolCall{
+			ID:   schemas.Ptr("call-3-execute"),
+			Type: schemas.Ptr("function"),
+			Function: schemas.ChatAssistantMessageToolCallFunction{
+				Name:      schemas.Ptr("executeToolCode"),
+				Arguments: fmt.Sprintf(`{"code": %s}`, mustJSONString(scriptFor(t, language, code))),
+			},
+		}
 
-	execResult, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &execCall)
-	require.Nil(t, bifrostErr)
-	require.NotNil(t, execResult)
+		execResult, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &execCall)
+		require.Nil(t, bifrostErr)
+		require.NotNil(t, execResult)
 
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *execResult.Content.ContentStr)
-	require.False(t, hasError, "should not have execution error: %s", errorMsg)
+		returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *execResult.Content.ContentStr)
+		require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
-	resultObj, ok := returnValue.(map[string]interface{})
-	require.True(t, ok)
-	assert.True(t, resultObj["completed"].(bool))
-	assert.NotNil(t, resultObj["servers"])
+		resultObj, ok := returnValue.(map[string]interface{})
+		require.True(t, ok)
+		assert.True(t, resultObj["completed"].(bool))
+		assert.NotNil(t, resultObj["servers"])
 
-	t.Log("Step 3: Successfully executed code and discovered servers")
+		t.Log("Step 3: Successfully executed code and discovered servers")
+	})
 }

@@ -1,0 +1,34 @@
+# Code mode tests that run Starlark with no JavaScript twin, checked by
+# TestEveryStarlarkCodeModeTestHasAJavaScriptTwin. One entry per line, tab-separated:
+# <package>.<test>, a group and the reason. Groups: na (the behavior cannot exist in JavaScript;
+# the reason ends with "nearest: <package>.<test>", the JavaScript test of the nearest behavior),
+# neutral (the test never reaches an engine or a profile, so it runs once), blocked (a twin cannot
+# be proved locally yet: the test needs MCP_HTTP_URL, or the dev fixture fails it in both languages).
+
+core/internal/mcptests.TestCodeMode_FailedCallIsAnErrorValue	na	a failed call throws in JavaScript, so there is no error value to read or return; nearest: core/internal/mcptests.TestCodeMode_FailedCallThrowsInJavaScript
+core/mcp.TestBuildIntegrationDuplicateCheckMap_ClaudeCLI_MultipleServers	neutral	names executeToolCode in a tool list; no script runs and no stub is read
+core/mcp.TestCodeModeCallHint_UsesTheCodeModeCallExample	neutral	checks both call forms itself, the JavaScript one included
+core/mcp.TestCodeModeRecord_PinnedPerRequest	neutral	pins the record, whatever its language; the language pin is TestJavaScriptCodeMode_LanguagePinnedAcrossASwitch
+core/mcp.TestGetAvailableTools_FollowsServerTypeOnSlug	neutral	lists the code mode tools; no script runs and no stub is read
+core/mcp.TestPrepareToolExecution_CodeModeToolFollowsServerTypeOnSlug	neutral	checks whether executeToolCode is callable; no script runs
+core/mcp.TestPrepareToolExecution_CodeModeToolNeedsAReachableCodeModeClient	neutral	checks whether executeToolCode is callable; no script runs
+core/mcp.TestToolClientName	neutral	maps tool names to clients; no script runs
+core/mcp/codemode.TestCreateToolResponseMessageMarksError	neutral	builds a reply message; no engine and no profile
+core/mcp/codemode.TestHostCodeModeConfigIsACopy	neutral	checks that the record the host hands out is a copy, whatever its language; it runs no script
+core/mcp/codemode.TestPublicCallErrorPassesOnlyTheRunsOwnEnd	neutral	checks the host's rule for a failed call's error, which every language shares; it runs no script
+core/mcp/codemode/starlark.TestCodeModeMemoryBudget	na	drives the Starlark thread's allocation counter directly; the shared cases run the same allocations through both engines; nearest: core/mcp/codemode/quickjs.TestConformance
+core/mcp/codemode/starlark.TestCodeModeRuntimeErrorsNameTheFailingLine	na	the Python traceback layout is Starlark's own; nearest: core/mcp/codemode/quickjs.TestErrorPositionsUseTheScriptsLines
+core/mcp/codemode/starlark.TestExceptionHandlingHintCatchesAFailedCall	na	JavaScript has no error value to check: a failed call throws; nearest: core/mcp/codemode/quickjs.TestConformance
+core/mcp/codemode/starlark.TestExecuteToolCodeDescriptionMatchesTheSandbox	na	the Starlark description's own builtins and modules; nearest: core/mcp/codemode/quickjs.TestExecuteToolCodeDescriptionMatchesTheSandbox
+core/mcp/codemode/starlark.TestStarlarkDialectOptions	na	Starlark dialect flags; the shared cases run the same constructs in both languages; nearest: core/mcp/codemode/quickjs.TestConformance
+core/mcp/codemode/starlark.TestStarlarkStringEscapePreservation	na	Starlark parser options; the shared cases run the same escapes in both languages; nearest: core/mcp/codemode/quickjs.TestConformance
+core/mcp/codemode/starlark.TestStarlarkUnsupportedFeatures	na	try, raise and class are JavaScript statements; nearest: core/mcp/codemode/quickjs.TestConformance
+transports/bifrost-http/handlers.TestLiveAliasedPostHooksPreserveModelIdentity	neutral	names executeToolCode in a model reply; no script runs
+transports/bifrost-http/handlers.TestMCPGateway_ServesTheCodeModeToolsOfAPerCallerClient	neutral	lists and calls executeToolCode with empty arguments; no script runs
+core/mcp/codemode/starlark.TestStarlarkHintsJavaScriptLookingSource	na	the Starlark hint for JavaScript-looking source; its mirror, the JavaScript hint for Python-looking source, is tested in the JavaScript engine; nearest: core/mcp/codemode/quickjs.TestCrossLanguageHintReadsOnlyCode
+core/mcp.TestExtractToolCallsFromStarlarkReadsDottedCallsOnly	na	the Starlark approval scan reads dotted calls only; the JavaScript scan, which also reads bracketed and servers[...] calls, has its own test; nearest: core/mcp.TestExtractToolCallsFromCodeReadsEveryCallForm
+core/mcp/codemode/starlark.TestStarlarkEngineContainsToolCallerPanics	na	the Starlark engine's own recovery of a panicking tool caller; the JavaScript engine recovers its panics in its own test; nearest: core/mcp/codemode/quickjs.TestEnginePanicIsAnInternalError
+core/mcp/codemode/starlark.TestStarlarkEngineBindsNoToolWithoutACaller	na	the Starlark engine's rule that a run without a caller binds no tool; the JavaScript engine has the same rule in its own test; nearest: core/mcp/codemode/quickjs.TestRunnerBindsNoToolWithoutACaller
+core/mcp.TestAgentTurnReadsOneCodeModeRecord	neutral	the record turns from JavaScript to Starlark during the turn, so the test covers both languages in one run
+core/mcp/codemode.TestHostChargesANestedToolResultToTheRun	neutral	a fake engine makes the nested call and only borrows the Starlark engine's profile, so the host path it checks is the same in every language
+core/mcp/codemode.TestExecuteToolCodeKeepsTheUpstreamTextOutOfARewrittenFailure	neutral	a fake engine makes the nested call and only borrows the Starlark engine's profile, so the host path it checks is the same in every language

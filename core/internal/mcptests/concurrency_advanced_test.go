@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/core/internal/mcpattach"
+	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -23,111 +24,134 @@ import (
 func TestConcurrent_CodeModeExecution(t *testing.T) {
 	t.Parallel()
 
-	config := GetTestConfig(t)
-	if config.HTTPServerURL == "" {
-		t.Skip("MCP_HTTP_URL not set")
-	}
+	forEachCodeModeLanguage(t, func(t *testing.T, language schemas.CodeModeLanguage) {
+		config := GetTestConfig(t)
+		if config.HTTPServerURL == "" {
+			t.Skip("MCP_HTTP_URL not set")
+		}
 
-	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
-	manager := setupMCPManager(t, codeModeClient)
-	bifrost := setupBifrost(t)
-	require.NoError(t, mcpattach.Attach(bifrost, manager))
+		codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
+		manager := setupMCPManagerIn(t, language, codeModeClient)
+		bifrost := setupBifrost(t)
+		require.NoError(t, mcpattach.Attach(bifrost, manager))
 
-	const numConcurrent = 50
-	var wg sync.WaitGroup
-	errors := make(chan error, numConcurrent)
-	successCount := atomic.Int32{}
+		const numConcurrent = 50
+		var wg sync.WaitGroup
+		errors := make(chan error, numConcurrent)
+		successCount := atomic.Int32{}
 
-	for i := 0; i < numConcurrent; i++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
+		for i := 0; i < numConcurrent; i++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
 
-			ctx := createTestContext()
-			toolCall := CreateExecuteToolCodeCall(
-				fmt.Sprintf("call-%d", id),
-				fmt.Sprintf("return %d * 2", id),
-			)
+				ctx := createTestContext()
+				toolCall := CreateExecuteToolCodeCallFor(language,
+					fmt.Sprintf("call-%d", id),
+					Src{Starlark: fmt.Sprintf("result = %d * 2", id), JavaScript: fmt.Sprintf("return %d * 2", id)},
+				)
 
-			result, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &toolCall)
-			if bifrostErr != nil {
-				errors <- fmt.Errorf("execution %d failed: %v", id, bifrostErr.Error.Message)
-				return
-			}
-			if result == nil {
-				errors <- fmt.Errorf("execution %d returned nil result", id)
-				return
-			}
+				result, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &toolCall)
+				if bifrostErr != nil {
+					errors <- fmt.Errorf("execution %d failed: %v", id, bifrostErr.Error.Message)
+					return
+				}
+				if result == nil {
+					errors <- fmt.Errorf("execution %d returned nil result", id)
+					return
+				}
 
-			successCount.Add(1)
-		}(i)
-	}
+				if result.Content == nil || result.Content.ContentStr == nil || !strings.Contains(*result.Content.ContentStr, fmt.Sprintf("Return value: %d", id*2)) {
+					errors <- fmt.Errorf("execution %d did not return %d", id, id*2)
+					return
+				}
+				successCount.Add(1)
+			}(i)
+		}
 
-	wg.Wait()
-	close(errors)
+		wg.Wait()
+		close(errors)
 
-	// Collect errors
-	var errorList []error
-	for err := range errors {
-		errorList = append(errorList, err)
-	}
+		// Collect errors
+		var errorList []error
+		for err := range errors {
+			errorList = append(errorList, err)
+		}
 
-	// Should have high success rate (at least 80%)
-	successRate := float64(successCount.Load()) / float64(numConcurrent)
-	assert.Greater(t, successRate, 0.8, "Should have at least 80%% success rate, got %.2f%%, errors: %v", successRate*100, errorList)
+		// Should have high success rate (at least 80%)
+		successRate := float64(successCount.Load()) / float64(numConcurrent)
+		assert.Greater(t, successRate, 0.8, "Should have at least 80%% success rate, got %.2f%%, errors: %v", successRate*100, errorList)
+	})
 }
 
 func TestConcurrent_CodeModeExecutionWithToolCalls(t *testing.T) {
 	t.Parallel()
+	forEachCodeModeLanguage(t, func(t *testing.T, language schemas.CodeModeLanguage) {
+		// Use InProcess tools for reliable concurrent testing, served in code mode by core's own
+		// client, which takes its configuration from the account record served for it.
+		manager := setupMCPManagerIn(t, language, schemas.MCPClientConfig{
+			ID:               mcp.BifrostMCPClientKey,
+			Name:             mcp.BifrostMCPClientKey,
+			ConnectionType:   schemas.MCPConnectionTypeInProcess,
+			IsCodeModeClient: true,
+			ToolsToExecute:   []string{"*"},
+		})
+		require.NoError(t, RegisterEchoTool(manager))
+		require.NoError(t, RegisterCalculatorTool(manager))
+		require.NoError(t, RegisterGetTimeTool(manager))
 
-	// Use InProcess tools for reliable concurrent testing
-	manager := setupMCPManager(t)
+		bifrost := setupBifrost(t)
+		require.NoError(t, mcpattach.Attach(bifrost, manager))
 
-	// Register multiple tools
-	require.NoError(t, RegisterEchoTool(manager))
-	require.NoError(t, RegisterCalculatorTool(manager))
-	require.NoError(t, RegisterGetTimeTool(manager))
+		const numConcurrent = 30
+		var wg sync.WaitGroup
+		errors := make(chan error, numConcurrent)
 
-	bifrost := setupBifrost(t)
-	require.NoError(t, mcpattach.Attach(bifrost, manager))
+		for i := 0; i < numConcurrent; i++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
 
-	const numConcurrent = 30
-	var wg sync.WaitGroup
-	errors := make(chan error, numConcurrent)
+				ctx := createTestContext()
+				// Different code for each goroutine, and what its reply must carry
+				var code Src
+				var want string
+				switch id % 3 {
+				case 0:
+					code = Src{Starlark: fmt.Sprintf(`result = bifrostInternal.echo(message="test-%d")`, id), JavaScript: fmt.Sprintf(`return bifrostInternal.echo({message: "test-%d"})`, id)}
+					want = fmt.Sprintf("test-%d", id)
+				case 1:
+					code = Src{Starlark: fmt.Sprintf(`result = bifrostInternal.calculator(operation="add", x=%d, y=10)`, id), JavaScript: fmt.Sprintf(`return bifrostInternal.calculator({operation: "add", x: %d, y: 10})`, id)}
+					want = fmt.Sprintf("%d", id+10)
+				case 2:
+					code = Src{Starlark: `result = bifrostInternal.get_time(timezone="UTC")`, JavaScript: `return bifrostInternal.get_time({timezone: "UTC"})`}
+					want = "2024-01-15T10:30:00Z"
+				}
 
-	for i := 0; i < numConcurrent; i++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
+				toolCall := CreateExecuteToolCodeCallFor(language, fmt.Sprintf("call-%d", id), code)
+				result, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &toolCall)
+				if bifrostErr != nil {
+					errors <- fmt.Errorf("execution %d failed: %v", id, bifrostErr.Error.Message)
+					return
+				}
+				if result == nil || result.Content == nil || result.Content.ContentStr == nil {
+					errors <- fmt.Errorf("execution %d returned no reply", id)
+					return
+				}
+				if reply := *result.Content.ContentStr; !strings.Contains(reply, "Execution completed successfully") || !strings.Contains(reply, want) {
+					errors <- fmt.Errorf("execution %d: reply lacks %q:\n%s", id, want, reply)
+				}
+			}(i)
+		}
 
-			ctx := createTestContext()
-			// Different code for each goroutine
-			var code string
-			switch id % 3 {
-			case 0:
-				code = fmt.Sprintf(`await bifrostInternal.echo({message: "test-%d"})`, id)
-			case 1:
-				code = fmt.Sprintf(`await bifrostInternal.calculator({operation: "add", x: %d, y: 10})`, id)
-			case 2:
-				code = `await bifrostInternal.get_time({timezone: "UTC"})`
-			}
+		wg.Wait()
+		close(errors)
 
-			toolCall := CreateExecuteToolCodeCall(fmt.Sprintf("call-%d", id), code)
-			_, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &toolCall)
-
-			if bifrostErr != nil {
-				errors <- fmt.Errorf("execution %d failed: %v", id, bifrostErr.Error.Message)
-			}
-		}(i)
-	}
-
-	wg.Wait()
-	close(errors)
-
-	// Check for errors
-	for err := range errors {
-		t.Errorf("Concurrent execution error: %v", err)
-	}
+		// Check for errors
+		for err := range errors {
+			t.Errorf("Concurrent execution error: %v", err)
+		}
+	})
 }
 
 // =============================================================================

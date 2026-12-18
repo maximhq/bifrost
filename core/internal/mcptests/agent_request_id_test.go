@@ -544,37 +544,39 @@ func (r *mcpLogIDRecorder) PostMCPHook(_ *schemas.BifrostContext, resp *schemas.
 // writes one entry per call; nested calls inherited executeToolCode's, every one of them was keyed
 // by the same id, and the log store kept the first and dropped the rest as duplicates.
 func TestCodeMode_NestedCallsGetTheirOwnMCPLogID(t *testing.T) {
-	manager := setupMCPManager(t)
-	require.NoError(t, RegisterEchoTool(manager))
-	require.NoError(t, editInternalClient(manager, func(config *schemas.MCPClientConfig) {
-		config.IsCodeModeClient = true
-	}))
+	forEachCodeModeLanguage(t, func(t *testing.T, language schemas.CodeModeLanguage) {
+		manager := setupMCPManagerIn(t, language)
+		require.NoError(t, RegisterEchoTool(manager))
+		require.NoError(t, editInternalClient(manager, func(config *schemas.MCPClientConfig) {
+			config.IsCodeModeClient = true
+		}))
 
-	recorder := &mcpLogIDRecorder{ids: map[string][]string{}}
-	bf, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
-		Account:    &testAccount{},
-		MCPPlugins: []schemas.MCPPlugin{recorder},
-		Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
+		recorder := &mcpLogIDRecorder{ids: map[string][]string{}}
+		bf, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+			Account:    &testAccount{},
+			MCPPlugins: []schemas.MCPPlugin{recorder},
+			Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
+		})
+		require.NoError(t, err)
+		t.Cleanup(bf.Shutdown)
+		require.NoError(t, mcpattach.Attach(bf, manager))
+
+		// What agent mode puts on the context of the executeToolCode call it runs.
+		ctx := createTestContext()
+		ctx.SetValue(schemas.BifrostContextKeyMCPLogID, "agent-call-log-id")
+		toolCall := createCodeCallIn(t, language, "call-nested", "a = bifrostInternal.echo(message=\"one\")\nb = bifrostInternal.echo(message=\"two\")\nresult = [a, b]")
+		result, bifrostErr := bf.ExecuteChatMCPTool(ctx, &toolCall)
+		require.Nil(t, bifrostErr)
+		require.NotNil(t, result)
+
+		recorder.mu.Lock()
+		defer recorder.mu.Unlock()
+		nested := recorder.ids["bifrostInternal-echo"]
+		require.Len(t, nested, 2, "both nested calls reach the plugins")
+		assert.NotEqual(t, nested[0], nested[1], "each nested call is logged under its own id")
+		for _, id := range nested {
+			assert.NotEmpty(t, id)
+			assert.NotEqual(t, "agent-call-log-id", id, "a nested call does not reuse the executeToolCode call's id")
+		}
 	})
-	require.NoError(t, err)
-	t.Cleanup(bf.Shutdown)
-	require.NoError(t, mcpattach.Attach(bf, manager))
-
-	// What agent mode puts on the context of the executeToolCode call it runs.
-	ctx := createTestContext()
-	ctx.SetValue(schemas.BifrostContextKeyMCPLogID, "agent-call-log-id")
-	toolCall := CreateExecuteToolCodeCall("call-nested", "a = bifrostInternal.echo(message=\"one\")\nb = bifrostInternal.echo(message=\"two\")\nresult = [a, b]")
-	result, bifrostErr := bf.ExecuteChatMCPTool(ctx, &toolCall)
-	require.Nil(t, bifrostErr)
-	require.NotNil(t, result)
-
-	recorder.mu.Lock()
-	defer recorder.mu.Unlock()
-	nested := recorder.ids["bifrostInternal-echo"]
-	require.Len(t, nested, 2, "both nested calls reach the plugins")
-	assert.NotEqual(t, nested[0], nested[1], "each nested call is logged under its own id")
-	for _, id := range nested {
-		assert.NotEmpty(t, id)
-		assert.NotEqual(t, "agent-call-log-id", id, "a nested call does not reuse the executeToolCode call's id")
-	}
 }

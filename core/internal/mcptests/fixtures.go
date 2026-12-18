@@ -15,6 +15,8 @@ import (
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/mcp"
+	"github.com/maximhq/bifrost/core/mcp/codemode"
+	"github.com/maximhq/bifrost/core/mcp/codemode/quickjs"
 	"github.com/maximhq/bifrost/core/mcp/codemode/starlark"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
@@ -38,9 +40,16 @@ var (
 	}
 )
 
+// mcpServerPathsMu serializes InitMCPServerPaths.
+var mcpServerPathsMu sync.Mutex
+
 // InitMCPServerPaths initializes the global MCP server paths
 // Call this in tests that need STDIO MCP servers
 func InitMCPServerPaths(t *testing.T) {
+	// Parallel tests call this on first use: every caller waits for the one that fills the paths,
+	// so none reads them half written.
+	mcpServerPathsMu.Lock()
+	defer mcpServerPathsMu.Unlock()
 	if mcpServerPaths.BifrostRoot != "" {
 		return // Already initialized
 	}
@@ -1661,6 +1670,13 @@ func (n *noopPluginPipeline) RunMCPPostHooks(ctx *schemas.BifrostContext, mcpRes
 // account serves as records.
 func setupMCPManager(t *testing.T, clientConfigs ...schemas.MCPClientConfig) *mcp.MCPManager {
 	t.Helper()
+	return setupMCPManagerWithCodeMode(t, nil, clientConfigs...)
+}
+
+// setupMCPManagerWithCodeMode is setupMCPManager with codeMode as the manager's code mode; nil
+// is Starlark.
+func setupMCPManagerWithCodeMode(t *testing.T, codeMode mcp.CodeMode, clientConfigs ...schemas.MCPClientConfig) *mcp.MCPManager {
+	t.Helper()
 
 	// The records point into clientConfigs, which the test must not change afterwards: a record is
 	// read-only once set.
@@ -1678,7 +1694,7 @@ func setupMCPManager(t *testing.T, clientConfigs ...schemas.MCPClientConfig) *mc
 		ReleasePluginPipeline: func(pipeline interface{}) {},
 	}
 
-	manager := newTestManager(t, mcpConfig, account)
+	manager := newTestManagerWithCodeMode(t, mcpConfig, account, codeMode)
 	// Construction never dials; connect the clients the account lists explicitly.
 	manager.ConnectConfiguredClients(context.Background(), nil)
 
@@ -1689,11 +1705,19 @@ func setupMCPManager(t *testing.T, clientConfigs ...schemas.MCPClientConfig) *mc
 // and removes every client once the test ends.
 func newTestManager(t *testing.T, mcpConfig schemas.MCPConfig, account *testAccount) *mcp.MCPManager {
 	t.Helper()
+	return newTestManagerWithCodeMode(t, mcpConfig, account, nil)
+}
+
+// newTestManagerWithCodeMode is newTestManager with codeMode as the manager's code mode; nil is
+// Starlark.
+func newTestManagerWithCodeMode(t *testing.T, mcpConfig schemas.MCPConfig, account *testAccount, codeMode mcp.CodeMode) *mcp.MCPManager {
+	t.Helper()
 
 	logger := newTestLogger(t)
 
-	// Create Starlark CodeMode
-	codeMode := starlark.NewStarlarkCodeMode(nil, logger)
+	if codeMode == nil {
+		codeMode = starlark.NewStarlarkCodeMode(nil, logger)
+	}
 
 	// Create MCP manager - dependencies are injected automatically
 	manager := mcp.NewMCPManager(context.Background(), mcpConfig, account, nil, logger, codeMode)
@@ -1935,6 +1959,48 @@ func CreateExecuteToolCodeCall(callID string, code string) schemas.ChatAssistant
 	}
 }
 
+// Src is one script written in each code mode language.
+type Src struct {
+	Starlark   string
+	JavaScript string
+}
+
+// For returns the script written in language.
+func (s Src) For(language schemas.CodeModeLanguage) string {
+	if language == schemas.CodeModeLanguageJavaScript {
+		return s.JavaScript
+	}
+	return s.Starlark
+}
+
+// codeModeLanguages lists every language a code mode test runs in.
+var codeModeLanguages = []schemas.CodeModeLanguage{schemas.CodeModeLanguageStarlark, schemas.CodeModeLanguageJavaScript}
+
+// forEachCodeModeLanguage runs f once per code mode language, each as a subtest.
+func forEachCodeModeLanguage(t *testing.T, f func(t *testing.T, language schemas.CodeModeLanguage)) {
+	t.Helper()
+	for _, language := range codeModeLanguages {
+		t.Run(string(language), func(t *testing.T) { f(t, language) })
+	}
+}
+
+// codeModeIn builds a server-level code mode that runs language, with both engines registered as
+// a gateway build registers them.
+func codeModeIn(t *testing.T, language schemas.CodeModeLanguage) mcp.CodeMode {
+	return codemode.New(&mcp.CodeModeConfig{Language: language}, newTestLogger(t), starlark.Engine(), quickjs.Engine())
+}
+
+// setupMCPManagerIn is setupMCPManager with a code mode that runs language.
+func setupMCPManagerIn(t *testing.T, language schemas.CodeModeLanguage, clientConfigs ...schemas.MCPClientConfig) *mcp.MCPManager {
+	t.Helper()
+	return setupMCPManagerWithCodeMode(t, codeModeIn(t, language), clientConfigs...)
+}
+
+// CreateExecuteToolCodeCallFor is CreateExecuteToolCodeCall with the script written in language.
+func CreateExecuteToolCodeCallFor(language schemas.CodeModeLanguage, callID string, src Src) schemas.ChatAssistantMessageToolCall {
+	return CreateExecuteToolCodeCall(callID, src.For(language))
+}
+
 // CreateExecuteToolCodeCallResponses creates executeToolCode tool call for Responses API
 func CreateExecuteToolCodeCallResponses(callID string, code string) schemas.ResponsesToolMessage {
 	codeJSON, _ := json.Marshal(code)
@@ -2099,50 +2165,38 @@ func GenerateInvalidJSON() []string {
 	}
 }
 
-// GenerateValidCode generates valid TypeScript/JavaScript code for testing
-func GenerateValidCode(codeType string) string {
-	switch codeType {
-	case "simple_return":
-		return "result = 42"
-	case "string_return":
-		return `result = "Hello, World!"`
-	case "calculation":
-		return "x = 10\ny = 20\nresult = x + y"
-	case "object_return":
-		return `result = {"status": "success", "value": 42}`
-	case "array_return":
-		return `result = [1, 2, 3, 4, 5]`
-	case "with_console_log":
-		return `print("test")\nresult = "done"`
-	case "async_operation":
-		return `result = 42`
-	default:
-		return "result = 'default'"
+// GenerateValidCode returns a valid script of codeType written in language.
+func GenerateValidCode(language schemas.CodeModeLanguage, codeType string) string {
+	sources := map[string]Src{
+		"simple_return":    {Starlark: "result = 42", JavaScript: "return 42"},
+		"string_return":    {Starlark: `result = "Hello, World!"`, JavaScript: `return "Hello, World!"`},
+		"calculation":      {Starlark: "x = 10\ny = 20\nresult = x + y", JavaScript: "const x = 10\nconst y = 20\nreturn x + y"},
+		"object_return":    {Starlark: `result = {"status": "success", "value": 42}`, JavaScript: `return {status: "success", value: 42}`},
+		"array_return":     {Starlark: `result = [1, 2, 3, 4, 5]`, JavaScript: `return [1, 2, 3, 4, 5]`},
+		"with_console_log": {Starlark: "print(\"test\")\nresult = \"done\"", JavaScript: "console.log(\"test\")\nreturn \"done\""},
 	}
+	if src, ok := sources[codeType]; ok {
+		return src.For(language)
+	}
+	return Src{Starlark: "result = 'default'", JavaScript: "return 'default'"}.For(language)
 }
 
-// GenerateInvalidCode generates invalid Starlark code for testing
-func GenerateInvalidCode(errorType string) string {
-	switch errorType {
-	case "syntax_error":
-		return "x = "
-	case "missing_semicolon":
-		return "x = 10 y = 20"
-	case "unclosed_brace":
-		return "def foo():\n    return 42"
-	case "unclosed_bracket":
-		return "arr = [1, 2, 3"
-	case "invalid_keyword":
-		return "123invalid = 'value'"
-	case "runtime_error":
-		return "fail('test error')"
-	case "undefined_variable":
-		return "result = undefinedVariable"
-	case "null_reference":
-		return "x = None\nresult = x.property"
-	default:
-		return "result = invalid syntax {"
+// GenerateInvalidCode returns a script of errorType written in language that fails to run.
+func GenerateInvalidCode(language schemas.CodeModeLanguage, errorType string) string {
+	sources := map[string]Src{
+		"syntax_error":       {Starlark: "x = ", JavaScript: "const x = "},
+		"missing_semicolon":  {Starlark: "x = 10 y = 20", JavaScript: "const x = 10 const y = 20"},
+		"unclosed_brace":     {Starlark: "def foo(:\n    return 42", JavaScript: "function foo() { return 42"},
+		"unclosed_bracket":   {Starlark: "arr = [1, 2, 3", JavaScript: "const arr = [1, 2, 3"},
+		"invalid_keyword":    {Starlark: "123invalid = 'value'", JavaScript: "const 123invalid = 'value'"},
+		"runtime_error":      {Starlark: "fail('test error')", JavaScript: "throw new Error('test error')"},
+		"undefined_variable": {Starlark: "result = undefinedVariable", JavaScript: "return undefinedVariable"},
+		"null_reference":     {Starlark: "x = None\nresult = x.property", JavaScript: "const x = null\nreturn x.property"},
 	}
+	if src, ok := sources[errorType]; ok {
+		return src.For(language)
+	}
+	return Src{Starlark: "result = invalid syntax {", JavaScript: "return invalid syntax {"}.For(language)
 }
 
 // GeneratePathTraversalAttempts generates various path traversal attack strings
@@ -2258,8 +2312,11 @@ func ParseCodeModeResponse(t *testing.T, responseText string) (returnValue inter
 
 	t.Logf("Response text: %s", responseText)
 
-	// Check for execution failure indicators
-	if strings.Contains(responseText, "Execution failed:") || strings.Contains(responseText, "Execution runtime error:") || strings.Contains(responseText, "Execution validation error:") {
+	// Check for execution failure indicators: every "Execution <kind> error:" heading the host
+	// writes (runtime, syntax, compile, validation), and the older "Execution failed:".
+	if strings.Contains(responseText, "Execution failed:") || strings.Contains(responseText, "Execution runtime error:") ||
+		strings.Contains(responseText, "Execution syntax error:") || strings.Contains(responseText, "Execution compile error:") ||
+		strings.Contains(responseText, "Execution validation error:") {
 		return nil, true, responseText
 	}
 
@@ -3107,4 +3164,18 @@ func CreateResponsesToolCallForExecution(callID string, toolName string, args ma
 		Name:      &prefixedToolName,
 		Arguments: &argsStr,
 	}
+}
+
+// undefinedName is the error text each language gives a name that is not defined.
+func undefinedName(language schemas.CodeModeLanguage, name string) string {
+	if language == schemas.CodeModeLanguageJavaScript {
+		return name + " is not defined"
+	}
+	return "undefined: " + name
+}
+
+// codeArgs is the executeToolCode arguments carrying src written in language.
+func codeArgs(language schemas.CodeModeLanguage, src Src) string {
+	code, _ := json.Marshal(src.For(language))
+	return fmt.Sprintf(`{"code": %s}`, code)
 }

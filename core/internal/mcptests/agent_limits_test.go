@@ -227,14 +227,14 @@ func TestAgent_MaxDepthReached_ResponsesFormat(t *testing.T) {
 			CreateResponsesResponseWithToolCalls([]schemas.ResponsesToolMessage{
 				{
 					CallID:    schemas.Ptr("call-1"),
-					Name: schemas.Ptr("bifrostInternal-echo"),
+					Name:      schemas.Ptr("bifrostInternal-echo"),
 					Arguments: schemas.Ptr(`{"message": "first"}`),
 				},
 			}),
 			CreateResponsesResponseWithToolCalls([]schemas.ResponsesToolMessage{
 				{
 					CallID:    schemas.Ptr("call-2"),
-					Name: schemas.Ptr("bifrostInternal-echo"),
+					Name:      schemas.Ptr("bifrostInternal-echo"),
 					Arguments: schemas.Ptr(`{"message": "second"}`),
 				},
 			}),
@@ -278,223 +278,229 @@ func TestAgent_MaxDepthReached_ResponsesFormat(t *testing.T) {
 func TestAgent_MaxDepth_CodeMode(t *testing.T) {
 	t.Parallel()
 
-	// Code mode client
-	codeModeClient := GetSampleCodeModeClientConfig(t, GetTestConfig(t).HTTPServerURL)
-	// Regular HTTP client with tools
-	httpClient := GetSampleHTTPClientConfig(GetTestConfig(t).HTTPServerURL)
-	httpClient.ID = "mcpserver"
-	httpClient.ToolsToExecute = []string{"*"}
-	httpClient.ToolsToAutoExecute = []string{"echo"}
+	forEachCodeModeLanguage(t, func(t *testing.T, language schemas.CodeModeLanguage) {
+		// Code mode client
+		codeModeClient := GetSampleCodeModeClientConfig(t, GetTestConfig(t).HTTPServerURL)
+		// Regular HTTP client with tools
+		httpClient := GetSampleHTTPClientConfig(GetTestConfig(t).HTTPServerURL)
+		httpClient.ID = "mcpserver"
+		httpClient.ToolsToExecute = []string{"*"}
+		httpClient.ToolsToAutoExecute = []string{"echo"}
 
-	manager := setupMCPManager(t, codeModeClient, httpClient)
-	manager.UpdateToolManagerConfig(&schemas.MCPToolManagerConfig{
-		MaxAgentDepth:        3,
-		ToolExecutionTimeout: schemas.Duration(30 * time.Second),
-	}) // Max depth = 3
+		manager := setupMCPManagerIn(t, language, codeModeClient, httpClient)
+		manager.UpdateToolManagerConfig(&schemas.MCPToolManagerConfig{
+			MaxAgentDepth:        3,
+			ToolExecutionTimeout: schemas.Duration(30 * time.Second),
+		}) // Max depth = 3
 
-	ctx := createTestContext()
+		ctx := createTestContext()
 
-	// Mock LLM that returns executeToolCode calls multiple times
-	mockLLM := &MockLLMCaller{
-		chatResponses: []*schemas.BifrostChatResponse{
-			CreateChatResponseWithToolCalls([]schemas.ChatAssistantMessageToolCall{
-				{
-					ID:   schemas.Ptr("call-1"),
-					Type: schemas.Ptr("function"),
-					Function: schemas.ChatAssistantMessageToolCallFunction{
-						Name:      schemas.Ptr("executeToolCode"),
-						Arguments: `{"code": "await mcpserver.echo({message: 'iter 1'}); return 'done1';"}`,
+		// Mock LLM that returns executeToolCode calls multiple times
+		mockLLM := &MockLLMCaller{
+			chatResponses: []*schemas.BifrostChatResponse{
+				CreateChatResponseWithToolCalls([]schemas.ChatAssistantMessageToolCall{
+					{
+						ID:   schemas.Ptr("call-1"),
+						Type: schemas.Ptr("function"),
+						Function: schemas.ChatAssistantMessageToolCallFunction{
+							Name:      schemas.Ptr("executeToolCode"),
+							Arguments: codeArgs(language, Src{Starlark: "mcpserver.echo(message='iter 1')\nresult = 'done1'", JavaScript: "mcpserver.echo({message: 'iter 1'})\nreturn 'done1'"}),
+						},
 					},
-				},
-			}),
-			CreateChatResponseWithToolCalls([]schemas.ChatAssistantMessageToolCall{
-				{
-					ID:   schemas.Ptr("call-2"),
-					Type: schemas.Ptr("function"),
-					Function: schemas.ChatAssistantMessageToolCallFunction{
-						Name:      schemas.Ptr("executeToolCode"),
-						Arguments: `{"code": "await mcpserver.echo({message: 'iter 2'}); return 'done2';"}`,
+				}),
+				CreateChatResponseWithToolCalls([]schemas.ChatAssistantMessageToolCall{
+					{
+						ID:   schemas.Ptr("call-2"),
+						Type: schemas.Ptr("function"),
+						Function: schemas.ChatAssistantMessageToolCallFunction{
+							Name:      schemas.Ptr("executeToolCode"),
+							Arguments: codeArgs(language, Src{Starlark: "mcpserver.echo(message='iter 2')\nresult = 'done2'", JavaScript: "mcpserver.echo({message: 'iter 2'})\nreturn 'done2'"}),
+						},
 					},
-				},
-			}),
-			CreateChatResponseWithToolCalls([]schemas.ChatAssistantMessageToolCall{
-				{
-					ID:   schemas.Ptr("call-3"),
-					Type: schemas.Ptr("function"),
-					Function: schemas.ChatAssistantMessageToolCallFunction{
-						Name:      schemas.Ptr("executeToolCode"),
-						Arguments: `{"code": "await mcpserver.echo({message: 'iter 3'}); return 'done3';"}`,
+				}),
+				CreateChatResponseWithToolCalls([]schemas.ChatAssistantMessageToolCall{
+					{
+						ID:   schemas.Ptr("call-3"),
+						Type: schemas.Ptr("function"),
+						Function: schemas.ChatAssistantMessageToolCallFunction{
+							Name:      schemas.Ptr("executeToolCode"),
+							Arguments: codeArgs(language, Src{Starlark: "mcpserver.echo(message='iter 3')\nresult = 'done3'", JavaScript: "mcpserver.echo({message: 'iter 3'})\nreturn 'done3'"}),
+						},
 					},
-				},
-			}),
-			CreateChatResponseWithText("Should not reach - max depth hit"),
-		},
-	}
+				}),
+				CreateChatResponseWithText("Should not reach - max depth hit"),
+			},
+		}
 
-	initialResponse := mockLLM.chatResponses[0]
-	mockLLM.chatCallCount = 1
+		initialResponse := mockLLM.chatResponses[0]
+		mockLLM.chatCallCount = 1
 
-	originalReq := &schemas.BifrostChatRequest{
-		Provider: schemas.OpenAI,
-		Model:    "gpt-4",
-		Input: []schemas.ChatMessage{
-			{
-				Role: schemas.ChatMessageRoleUser,
-				Content: &schemas.ChatMessageContent{
-					ContentStr: schemas.Ptr("Code mode test"),
+		originalReq := &schemas.BifrostChatRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-4",
+			Input: []schemas.ChatMessage{
+				{
+					Role: schemas.ChatMessageRoleUser,
+					Content: &schemas.ChatMessageContent{
+						ContentStr: schemas.Ptr("Code mode test"),
+					},
 				},
 			},
-		},
-	}
+		}
 
-	result, err := manager.CheckAndExecuteAgentForChatRequest(
-		ctx,
-		originalReq,
-		initialResponse,
-		mockLLM.MakeChatRequest,
-	)
+		result, err := manager.CheckAndExecuteAgentForChatRequest(
+			ctx,
+			originalReq,
+			initialResponse,
+			mockLLM.MakeChatRequest,
+		)
 
-	require.Nil(t, err)
-	require.NotNil(t, result)
-	assert.LessOrEqual(t, mockLLM.chatCallCount, 2, "max depth should apply to code mode")
-	t.Logf("Code mode agent stopped with %d calls", mockLLM.chatCallCount)
+		require.Nil(t, err)
+		require.NotNil(t, result)
+		assert.LessOrEqual(t, mockLLM.chatCallCount, 2, "max depth should apply to code mode")
+		t.Logf("Code mode agent stopped with %d calls", mockLLM.chatCallCount)
+	})
 }
 
 func TestAgent_MaxDepth_CodeMode_ChatFormat(t *testing.T) {
 	t.Parallel()
 
-	codeModeClient := GetSampleCodeModeClientConfig(t, GetTestConfig(t).HTTPServerURL)
-	httpClient := GetSampleHTTPClientConfig(GetTestConfig(t).HTTPServerURL)
-	httpClient.ID = "server"
-	httpClient.ToolsToExecute = []string{"*"}
-	httpClient.ToolsToAutoExecute = []string{"*"}
+	forEachCodeModeLanguage(t, func(t *testing.T, language schemas.CodeModeLanguage) {
+		codeModeClient := GetSampleCodeModeClientConfig(t, GetTestConfig(t).HTTPServerURL)
+		httpClient := GetSampleHTTPClientConfig(GetTestConfig(t).HTTPServerURL)
+		httpClient.ID = "server"
+		httpClient.ToolsToExecute = []string{"*"}
+		httpClient.ToolsToAutoExecute = []string{"*"}
 
-	manager := setupMCPManager(t, codeModeClient, httpClient)
-	manager.UpdateToolManagerConfig(&schemas.MCPToolManagerConfig{
-		MaxAgentDepth:        2,
-		ToolExecutionTimeout: schemas.Duration(30 * time.Second),
-	})
+		manager := setupMCPManagerIn(t, language, codeModeClient, httpClient)
+		manager.UpdateToolManagerConfig(&schemas.MCPToolManagerConfig{
+			MaxAgentDepth:        2,
+			ToolExecutionTimeout: schemas.Duration(30 * time.Second),
+		})
 
-	ctx := createTestContext()
+		ctx := createTestContext()
 
-	mockLLM := &MockLLMCaller{
-		chatResponses: []*schemas.BifrostChatResponse{
-			CreateChatResponseWithToolCalls([]schemas.ChatAssistantMessageToolCall{
-				{
-					ID:   schemas.Ptr("call-1"),
-					Type: schemas.Ptr("function"),
-					Function: schemas.ChatAssistantMessageToolCallFunction{
-						Name:      schemas.Ptr("executeToolCode"),
-						Arguments: `{"code": "return 'test1';"}`,
+		mockLLM := &MockLLMCaller{
+			chatResponses: []*schemas.BifrostChatResponse{
+				CreateChatResponseWithToolCalls([]schemas.ChatAssistantMessageToolCall{
+					{
+						ID:   schemas.Ptr("call-1"),
+						Type: schemas.Ptr("function"),
+						Function: schemas.ChatAssistantMessageToolCallFunction{
+							Name:      schemas.Ptr("executeToolCode"),
+							Arguments: codeArgs(language, Src{Starlark: "result = 'test1'", JavaScript: "return 'test1'"}),
+						},
 					},
-				},
-			}),
-			CreateChatResponseWithToolCalls([]schemas.ChatAssistantMessageToolCall{
-				{
-					ID:   schemas.Ptr("call-2"),
-					Type: schemas.Ptr("function"),
-					Function: schemas.ChatAssistantMessageToolCallFunction{
-						Name:      schemas.Ptr("executeToolCode"),
-						Arguments: `{"code": "return 'test2';"}`,
+				}),
+				CreateChatResponseWithToolCalls([]schemas.ChatAssistantMessageToolCall{
+					{
+						ID:   schemas.Ptr("call-2"),
+						Type: schemas.Ptr("function"),
+						Function: schemas.ChatAssistantMessageToolCallFunction{
+							Name:      schemas.Ptr("executeToolCode"),
+							Arguments: codeArgs(language, Src{Starlark: "result = 'test2'", JavaScript: "return 'test2'"}),
+						},
 					},
-				},
-			}),
-			CreateChatResponseWithText("Done"),
-		},
-	}
+				}),
+				CreateChatResponseWithText("Done"),
+			},
+		}
 
-	initialResponse := mockLLM.chatResponses[0]
-	mockLLM.chatCallCount = 1
+		initialResponse := mockLLM.chatResponses[0]
+		mockLLM.chatCallCount = 1
 
-	originalReq := &schemas.BifrostChatRequest{
-		Provider: schemas.OpenAI,
-		Model:    "gpt-4",
-		Input: []schemas.ChatMessage{
-			{
-				Role: schemas.ChatMessageRoleUser,
-				Content: &schemas.ChatMessageContent{
-					ContentStr: schemas.Ptr("Test"),
+		originalReq := &schemas.BifrostChatRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-4",
+			Input: []schemas.ChatMessage{
+				{
+					Role: schemas.ChatMessageRoleUser,
+					Content: &schemas.ChatMessageContent{
+						ContentStr: schemas.Ptr("Test"),
+					},
 				},
 			},
-		},
-	}
+		}
 
-	result, err := manager.CheckAndExecuteAgentForChatRequest(
-		ctx,
-		originalReq,
-		initialResponse,
-		mockLLM.MakeChatRequest,
-	)
+		result, err := manager.CheckAndExecuteAgentForChatRequest(
+			ctx,
+			originalReq,
+			initialResponse,
+			mockLLM.MakeChatRequest,
+		)
 
-	require.Nil(t, err)
-	require.NotNil(t, result)
-	t.Logf("Code mode Chat format test completed")
+		require.Nil(t, err)
+		require.NotNil(t, result)
+		t.Logf("Code mode Chat format test completed")
+	})
 }
 
 func TestAgent_MaxDepth_CodeMode_ResponsesFormat(t *testing.T) {
 	t.Parallel()
 
-	codeModeClient := GetSampleCodeModeClientConfig(t, GetTestConfig(t).HTTPServerURL)
-	httpClient := GetSampleHTTPClientConfig(GetTestConfig(t).HTTPServerURL)
-	httpClient.ID = "server"
-	httpClient.ToolsToExecute = []string{"*"}
-	httpClient.ToolsToAutoExecute = []string{"*"}
+	forEachCodeModeLanguage(t, func(t *testing.T, language schemas.CodeModeLanguage) {
+		codeModeClient := GetSampleCodeModeClientConfig(t, GetTestConfig(t).HTTPServerURL)
+		httpClient := GetSampleHTTPClientConfig(GetTestConfig(t).HTTPServerURL)
+		httpClient.ID = "server"
+		httpClient.ToolsToExecute = []string{"*"}
+		httpClient.ToolsToAutoExecute = []string{"*"}
 
-	manager := setupMCPManager(t, codeModeClient, httpClient)
-	manager.UpdateToolManagerConfig(&schemas.MCPToolManagerConfig{
-		MaxAgentDepth:        2,
-		ToolExecutionTimeout: schemas.Duration(30 * time.Second),
-	})
+		manager := setupMCPManagerIn(t, language, codeModeClient, httpClient)
+		manager.UpdateToolManagerConfig(&schemas.MCPToolManagerConfig{
+			MaxAgentDepth:        2,
+			ToolExecutionTimeout: schemas.Duration(30 * time.Second),
+		})
 
-	ctx := createTestContext()
+		ctx := createTestContext()
 
-	mockLLM := &MockLLMCaller{
-		responsesResponses: []*schemas.BifrostResponsesResponse{
-			CreateResponsesResponseWithToolCalls([]schemas.ResponsesToolMessage{
+		mockLLM := &MockLLMCaller{
+			responsesResponses: []*schemas.BifrostResponsesResponse{
+				CreateResponsesResponseWithToolCalls([]schemas.ResponsesToolMessage{
+					{
+						CallID:    schemas.Ptr("call-1"),
+						Name:      schemas.Ptr("executeToolCode"),
+						Arguments: schemas.Ptr(codeArgs(language, Src{Starlark: "result = 'test1'", JavaScript: "return 'test1'"})),
+					},
+				}),
+				CreateResponsesResponseWithToolCalls([]schemas.ResponsesToolMessage{
+					{
+						CallID:    schemas.Ptr("call-2"),
+						Name:      schemas.Ptr("executeToolCode"),
+						Arguments: schemas.Ptr(codeArgs(language, Src{Starlark: "result = 'test2'", JavaScript: "return 'test2'"})),
+					},
+				}),
+				CreateResponsesResponseWithText("Done"),
+			},
+		}
+
+		initialResponse := mockLLM.responsesResponses[0]
+		mockLLM.responsesCallCount = 1
+
+		originalReq := &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-4",
+			Input: []schemas.ResponsesMessage{
 				{
-					CallID:    schemas.Ptr("call-1"),
-					Name:      schemas.Ptr("executeToolCode"),
-					Arguments: schemas.Ptr(`{"code": "return 'test1';"}`),
-				},
-			}),
-			CreateResponsesResponseWithToolCalls([]schemas.ResponsesToolMessage{
-				{
-					CallID:    schemas.Ptr("call-2"),
-					Name:      schemas.Ptr("executeToolCode"),
-					Arguments: schemas.Ptr(`{"code": "return 'test2';"}`),
-				},
-			}),
-			CreateResponsesResponseWithText("Done"),
-		},
-	}
-
-	initialResponse := mockLLM.responsesResponses[0]
-	mockLLM.responsesCallCount = 1
-
-	originalReq := &schemas.BifrostResponsesRequest{
-		Provider: schemas.OpenAI,
-		Model:    "gpt-4",
-		Input: []schemas.ResponsesMessage{
-			{
-				Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage),
-				Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
-				Content: &schemas.ResponsesMessageContent{
-					ContentStr: schemas.Ptr("Test"),
+					Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+					Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+					Content: &schemas.ResponsesMessageContent{
+						ContentStr: schemas.Ptr("Test"),
+					},
 				},
 			},
-		},
-	}
+		}
 
-	result, err := manager.CheckAndExecuteAgentForResponsesRequest(
-		ctx,
-		originalReq,
-		initialResponse,
-		mockLLM.MakeResponsesRequest,
-	)
+		result, err := manager.CheckAndExecuteAgentForResponsesRequest(
+			ctx,
+			originalReq,
+			initialResponse,
+			mockLLM.MakeResponsesRequest,
+		)
 
-	require.Nil(t, err)
-	require.NotNil(t, result)
-	t.Logf("Code mode Responses format test completed")
+		require.Nil(t, err)
+		require.NotNil(t, result)
+		t.Logf("Code mode Responses format test completed")
+	})
 }
 
 // =============================================================================
@@ -751,7 +757,7 @@ func TestAgent_ErrorPropagation(t *testing.T) {
 					ID:   schemas.Ptr("call-error"),
 					Type: schemas.Ptr("function"),
 					Function: schemas.ChatAssistantMessageToolCallFunction{
-						Name: schemas.Ptr("bifrostInternal-nonexistent_tool"),
+						Name:      schemas.Ptr("bifrostInternal-nonexistent_tool"),
 						Arguments: `{}`,
 					},
 				},
@@ -815,7 +821,7 @@ func TestAgent_ErrorInMiddleOfLoop(t *testing.T) {
 					ID:   schemas.Ptr("call-2"),
 					Type: schemas.Ptr("function"),
 					Function: schemas.ChatAssistantMessageToolCallFunction{
-						Name: schemas.Ptr("bifrostInternal-nonexistent"),
+						Name:      schemas.Ptr("bifrostInternal-nonexistent"),
 						Arguments: `{}`,
 					},
 				},
