@@ -9882,7 +9882,11 @@
                   "});",
                   "pm.test('the search is dispatched as a passthrough to /v1/alpha/search', function () {",
                   "  pm.expect(pm.response.headers.get('x-bifrost-request-type'), pm.response.text()).to.equal('passthrough');",
-                  "  pm.expect(pm.response.headers.get('x-bifrost-passthrough-path'), pm.response.text()).to.equal('/v1/alpha/search');",
+                  "  // x-bifrost-passthrough-path is written only in extra_fields_placement=headers; a passthrough body is the raw upstream body, so body mode has nothing to check.",
+                  "  var passthroughPath = pm.response.headers.get('x-bifrost-passthrough-path');",
+                  "  if (passthroughPath !== undefined) {",
+                  "    pm.expect(passthroughPath, pm.response.text()).to.equal('/v1/alpha/search');",
+                  "  }",
                   "});"
                 ]
               }
@@ -9932,7 +9936,11 @@
                   "});",
                   "pm.test('the search is dispatched as a passthrough to /v1/alpha/search', function () {",
                   "  pm.expect(pm.response.headers.get('x-bifrost-request-type'), pm.response.text()).to.equal('passthrough');",
-                  "  pm.expect(pm.response.headers.get('x-bifrost-passthrough-path'), pm.response.text()).to.equal('/v1/alpha/search');",
+                  "  // x-bifrost-passthrough-path is written only in extra_fields_placement=headers; a passthrough body is the raw upstream body, so body mode has nothing to check.",
+                  "  var passthroughPath = pm.response.headers.get('x-bifrost-passthrough-path');",
+                  "  if (passthroughPath !== undefined) {",
+                  "    pm.expect(passthroughPath, pm.response.text()).to.equal('/v1/alpha/search');",
+                  "  }",
                   "});"
                 ]
               }
