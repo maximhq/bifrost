@@ -1,3 +1,4 @@
+- fix: Mistral - chat requests keep prompt_cache_key, which Mistral uses to route requests to its prompt cache, unless the datasheet row marks the field unsupported (#11450)
 - fix: mcp - a code mode (executeToolCode) tool call that hits a dead MCP session (an upstream 404 after a restart) or an upstream auth rejection now reconnects the client, as a direct tool call does, instead of failing on every later call until a manual reconnect; the call is retried once only when the tool is retry-safe (read-only, non-destructive or idempotent), while unannotated tools and destructive, non-idempotent tools reconnect without an automatic replay (#11104)
 - fix: vLLM - filter discovered models by the served name configured on each key
 - fix: vLLM - share the configured model and alias check between routing and model listing

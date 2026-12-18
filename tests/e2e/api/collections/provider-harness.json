@@ -380278,6 +380278,187 @@
           }
         }
       ]
+    },
+    {
+      "name": "593. Mistral chat requests keep prompt_cache_key (mistral-prompt-cache-key) (#11450 / PR #11458)",
+      "description": "Mistral uses prompt_cache_key to route requests to its prompt cache, but ToOpenAIChatRequest ran the generic OpenAI-specific filter on Mistral chat requests and always dropped the field. The Mistral branch now keeps it unless the model's datasheet marks prompt_cache_key unsupported. Each case asserts the outbound body via x-bf-send-back-raw-request. 593.1 pins /v1/chat/completions, 593.2 the streaming handler (raw_request read off the stream's final chunk), and 593.3 /v1/responses, which Mistral serves through the chat fallback (ToChatRequest -> ChatCompletion). The datasheet opt-out branch is pinned by the Go unit test only: no live Mistral model publishes prompt_cache_key as unsupported, so it has no deterministic live case.",
+      "item": [
+        {
+          "name": "593.1 mistral/mistral-small-latest /v1/chat/completions prompt_cache_key reaches Mistral (mistral-prompt-cache-key) - #11450",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'request failed: ' + txt.slice(0, 800)).to.equal(200);",
+                  "});",
+                  "var raw = (pm.response.json().extra_fields || {}).raw_request;",
+                  "if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch (e) { raw = null; } }",
+                  "pm.test('Mistral receives prompt_cache_key', function () {",
+                  "  pm.expect(raw, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(-800)).to.be.an('object');",
+                  "  pm.expect(raw.prompt_cache_key, 'outbound body: ' + JSON.stringify(raw)).to.equal('session-1');",
+                  "});",
+                  "pm.test('Mistral returns a completion message', function () {",
+                  "  var choices = pm.response.json().choices;",
+                  "  pm.expect(choices, 'no choices: ' + txt).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(choices[0].message.role, 'choices[0].message.role: ' + txt).to.equal('assistant');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"mistral/mistral-small-latest\",\"prompt_cache_key\":\"session-1\",\"max_tokens\":32,\"messages\":[{\"role\":\"user\",\"content\":\"Say ok.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "593.2 mistral/mistral-small-latest /v1/chat/completions streaming prompt_cache_key reaches Mistral (mistral-prompt-cache-key) - #11450",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'request failed: ' + txt.slice(0, 800)).to.equal(200);",
+                  "});",
+                  "var events = [];",
+                  "txt.split('\\n').forEach(function (l) {",
+                  "  if (l.indexOf('data:') !== 0) { return; }",
+                  "  var d = l.slice(5).trim();",
+                  "  if (!d || d === '[DONE]') { return; }",
+                  "  try { events.push(JSON.parse(d)); } catch (e) {}",
+                  "});",
+                  "pm.test('stream carries content and finishes', function () {",
+                  "  var finished = events.some(function (ev) { return ev.choices && ev.choices.some(function (c) { return !!c.finish_reason; }); });",
+                  "  pm.expect(events.length, 'no SSE chunks: ' + txt.slice(0, 800)).to.be.above(0);",
+                  "  pm.expect(finished, 'no chunk carried a finish_reason: ' + txt.slice(-800)).to.equal(true);",
+                  "});",
+                  "var raw = null;",
+                  "events.forEach(function (ev) { if (ev.extra_fields && ev.extra_fields.raw_request) { raw = ev.extra_fields.raw_request; } });",
+                  "if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch (e) { raw = null; } }",
+                  "pm.test('Mistral receives prompt_cache_key on the streaming path', function () {",
+                  "  pm.expect(raw, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(-800)).to.be.an('object');",
+                  "  pm.expect(raw.prompt_cache_key, 'outbound body: ' + JSON.stringify(raw)).to.equal('session-1');",
+                  "  pm.expect(raw.stream, 'outbound body: ' + JSON.stringify(raw)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"mistral/mistral-small-latest\",\"stream\":true,\"prompt_cache_key\":\"session-1\",\"max_tokens\":32,\"messages\":[{\"role\":\"user\",\"content\":\"Say ok.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "593.3 mistral/mistral-small-latest /v1/responses prompt_cache_key reaches Mistral through the chat fallback (mistral-prompt-cache-key) - #11450",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'request failed: ' + txt.slice(0, 800)).to.equal(200);",
+                  "});",
+                  "var raw = (pm.response.json().extra_fields || {}).raw_request;",
+                  "if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch (e) { raw = null; } }",
+                  "pm.test('Mistral receives prompt_cache_key from a Responses request', function () {",
+                  "  pm.expect(raw, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(-800)).to.be.an('object');",
+                  "  pm.expect(raw.prompt_cache_key, 'outbound body: ' + JSON.stringify(raw)).to.equal('session-1');",
+                  "});",
+                  "pm.test('Mistral returns a Responses output', function () {",
+                  "  var output = pm.response.json().output;",
+                  "  pm.expect(output, 'no output: ' + txt).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"mistral/mistral-small-latest\",\"prompt_cache_key\":\"session-1\",\"max_output_tokens\":32,\"input\":\"Say ok.\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

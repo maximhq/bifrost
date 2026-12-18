@@ -727,6 +727,68 @@ func TestToOpenAIChatRequest_MistralReasoningEffortFollowsDatasheet(t *testing.T
 	}
 }
 
+// TestToOpenAIChatRequest_MistralKeepsPromptCacheKey pins that prompt_cache_key
+// reaches Mistral, which uses it to route requests to its prompt cache, unless
+// the datasheet row marks the field unsupported.
+func TestToOpenAIChatRequest_MistralKeepsPromptCacheKey(t *testing.T) {
+	optedOut := &schemas.ModelCapabilities{UnsupportedFields: map[string]bool{schemas.FieldPromptCacheKey: true}}
+	schemas.SetCapabilityResolver(func(p schemas.ModelProvider, m string) *schemas.ModelCapabilities {
+		if p == schemas.Mistral && m == "mistral-opted-out" {
+			return optedOut
+		}
+		return nil
+	})
+	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+
+	tests := []struct {
+		name  string
+		model string
+		kept  bool
+	}{
+		{name: "no datasheet entry keeps key", model: "mistral-large-latest", kept: true},
+		{name: "datasheet opt-out strips key", model: "mistral-opted-out", kept: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out := ToOpenAIChatRequest(schemas.NewBifrostContext(nil, schemas.NoDeadline), &schemas.BifrostChatRequest{
+				Provider: schemas.Mistral,
+				Model:    tt.model,
+				Input: []schemas.ChatMessage{{
+					Role:    schemas.ChatMessageRoleUser,
+					Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")},
+				}},
+				Params: &schemas.ChatParameters{PromptCacheKey: schemas.Ptr("session-1")},
+			})
+			require.NotNil(t, out)
+			if tt.kept {
+				require.NotNil(t, out.PromptCacheKey)
+				require.Equal(t, "session-1", *out.PromptCacheKey)
+			} else {
+				require.Nil(t, out.PromptCacheKey)
+			}
+		})
+	}
+
+	// /v1/responses reaches Mistral through the chat fallback, so the key must survive that conversion too.
+	t.Run("responses ingress keeps key", func(t *testing.T) {
+		chatReq := (&schemas.BifrostResponsesRequest{
+			Provider: schemas.Mistral,
+			Model:    "mistral-large-latest",
+			Input: []schemas.ResponsesMessage{{
+				Type:    schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+				Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
+			}},
+			Params: &schemas.ResponsesParameters{PromptCacheKey: schemas.Ptr("session-1")},
+		}).ToChatRequest()
+		out := ToOpenAIChatRequest(schemas.NewBifrostContext(nil, schemas.NoDeadline), chatReq)
+		require.NotNil(t, out)
+		require.NotNil(t, out.PromptCacheKey)
+		require.Equal(t, "session-1", *out.PromptCacheKey)
+	})
+}
+
 // TestToOpenAIChatRequest_StripsUnsupportedSamplingParams pins that sampling fields
 // OpenAI rejects at the effective reasoning effort are dropped for OpenAI and Azure.
 func TestToOpenAIChatRequest_StripsUnsupportedSamplingParams(t *testing.T) {

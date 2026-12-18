@@ -238,7 +238,13 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 		openaiReq.ServiceTier = nil
 		return openaiReq
 	case schemas.Mistral:
+		// Mistral accepts prompt_cache_key for cache routing; keep it unless the
+		// datasheet marks the model unsupported (the generic filter strips by default).
+		promptCacheKey := openaiReq.ChatParameters.PromptCacheKey
 		openaiReq.filterOpenAISpecificParameters(caps)
+		if !caps.FieldUnsupported(schemas.FieldPromptCacheKey, false) {
+			openaiReq.ChatParameters.PromptCacheKey = promptCacheKey
+		}
 		openaiReq.applyMistralCompatibility(caps)
 		return openaiReq
 	case schemas.MiniMax:
