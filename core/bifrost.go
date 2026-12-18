@@ -27,6 +27,7 @@ import (
 	"github.com/maximhq/bifrost/core/internal/mcpattach"
 	"github.com/maximhq/bifrost/core/keyselectors"
 	"github.com/maximhq/bifrost/core/mcp"
+	"github.com/maximhq/bifrost/core/mcp/codemode"
 	"github.com/maximhq/bifrost/core/mcp/codemode/starlark"
 	"github.com/maximhq/bifrost/core/mcp/credstore"
 	"github.com/maximhq/bifrost/core/providers/anthropic"
@@ -176,6 +177,7 @@ type Bifrost struct {
 	mcpInitOnce                sync.Once                             // Ensures MCP manager is initialized only once
 	mcpFactoryMu               sync.Mutex                            // Orders factory registration against lazy MCP manager creation
 	mcpDiscoveryChangeCallback mcpDiscoveryChangeFunc                // Installed on a lazily created or injected manager; guarded by mcpFactoryMu
+	codeModeConfig             atomic.Pointer[mcp.CodeModeConfig]    // Effective code mode record, kept with or without an MCP manager; written under mcpFactoryMu
 	dropExcessRequests         atomic.Bool                           // If true, in cases where the queue is full, requests will not wait for the queue to be empty and will be dropped instead.
 	keySelector                schemas.KeySelector                   // Custom key selector function
 	keyPoolFilter              schemas.KeyPoolFilter                 // optional hook to veto keys before selection (nil = all eligible)
@@ -458,7 +460,7 @@ func Init(ctx context.Context, config schemas.BifrostConfig) (*Bifrost, error) {
 					bifrost.releasePluginPipeline(pp)
 				}
 			}
-			// Create Starlark CodeMode for code execution
+			// Create the CodeMode for code execution from the configured record
 			var codeModeConfig *mcp.CodeModeConfig
 			if mcpConfig.ToolManagerConfig != nil {
 				codeModeConfig = &mcp.CodeModeConfig{
@@ -467,7 +469,7 @@ func Init(ctx context.Context, config schemas.BifrostConfig) (*Bifrost, error) {
 					Limits:               mcpConfig.ToolManagerConfig.CodeModeLimits,
 				}
 			}
-			codeMode := starlark.NewStarlarkCodeMode(codeModeConfig, bifrost.logger)
+			codeMode := bifrost.newCodeMode(codeModeConfig)
 			bifrost.mcpManager = mcp.NewMCPManager(bifrostCtx, mcpConfig, bifrost.account, bifrost.mcpCredStore, bifrost.logger, codeMode)
 			bifrost.logger.Info("MCP integration initialized successfully")
 		})
@@ -5021,6 +5023,79 @@ func (bifrost *Bifrost) SetMCPInProcessServerFactory(factory schemas.InProcessSe
 	}
 }
 
+// codeModeEngines returns the code mode engines this build runs, the default language first.
+func codeModeEngines() []codemode.Engine {
+	return []codemode.Engine{starlark.Engine()}
+}
+
+// newCodeMode builds the CodeMode from config (nil for the defaults) with every engine of this
+// build, and keeps the record it runs as the effective one. The caller holds mcpFactoryMu or
+// runs before the client is shared (Init).
+func (bifrost *Bifrost) newCodeMode(config *mcp.CodeModeConfig) mcp.CodeMode {
+	codeMode := codemode.New(config, bifrost.logger, codeModeEngines()...)
+	bifrost.codeModeConfig.Store(codeMode.CodeModeConfig())
+	return codeMode
+}
+
+// currentCodeModeConfig returns the effective code mode record: the running code mode's own when
+// a manager exists, else the one kept for a manager created later, else the defaults. The
+// caller holds mcpFactoryMu.
+func (bifrost *Bifrost) currentCodeModeConfig() *mcp.CodeModeConfig {
+	if bifrost.mcpManager != nil {
+		if config := bifrost.mcpManager.CodeModeConfig(); config != nil {
+			return config
+		}
+	}
+	if config := bifrost.codeModeConfig.Load(); config != nil {
+		return config
+	}
+	return mcp.MergeCodeModeConfig(nil, nil)
+}
+
+// UpdateCodeModeConfig replaces the whole code mode record (language, limits, tool execution
+// timeout and binding level) in one atomic publish, with or without an MCP manager: a manager
+// created later is built from it. A zero field takes its default. It refuses a language this
+// build has no engine for, an unknown binding level and invalid limits, and keeps the current
+// record. Requests already running keep the record they pinned. A request pins the record on its
+// BifrostContext the first time it reaches code mode, for the life of that context: a caller that
+// reuses one context across requests keeps that record and should use a new context per request.
+func (bifrost *Bifrost) UpdateCodeModeConfig(config *mcp.CodeModeConfig) error {
+	if config == nil {
+		config = &mcp.CodeModeConfig{}
+	}
+	if config.Limits != nil {
+		if err := config.Limits.Validate(); err != nil {
+			return err
+		}
+	}
+	switch config.BindingLevel {
+	case "", schemas.CodeModeBindingLevelServer, schemas.CodeModeBindingLevelTool:
+	default:
+		return fmt.Errorf("code mode binding level must be %q or %q", schemas.CodeModeBindingLevelServer, schemas.CodeModeBindingLevelTool)
+	}
+	record := mcp.MergeCodeModeConfig(nil, config)
+	available := false
+	for _, engine := range codeModeEngines() {
+		if engine.Language() == record.Language {
+			available = true
+			break
+		}
+	}
+	if !available {
+		return fmt.Errorf("%s code mode is not available in this build", record.Language)
+	}
+
+	bifrost.mcpFactoryMu.Lock()
+	defer bifrost.mcpFactoryMu.Unlock()
+	if bifrost.mcpManager != nil {
+		if err := bifrost.mcpManager.UpdateCodeModeConfig(record); err != nil {
+			return err
+		}
+	}
+	bifrost.codeModeConfig.Store(record)
+	return nil
+}
+
 // ensureLazyMCPManager creates the MCP manager on first use when Init did not
 // (no mcp block in the config). Callers run it before reading mcpManager, so
 // the sync.Once publishes the manager to every caller; a manager core's tests
@@ -5032,7 +5107,7 @@ func (bifrost *Bifrost) ensureLazyMCPManager() {
 		if bifrost.mcpManager != nil {
 			return
 		}
-		bifrost.mcpManager = mcp.NewMCPManager(bifrost.ctx, bifrost.lazyMCPConfig(), bifrost.account, bifrost.mcpCredStore, bifrost.logger, starlark.NewStarlarkCodeMode(nil, bifrost.logger))
+		bifrost.mcpManager = mcp.NewMCPManager(bifrost.ctx, bifrost.lazyMCPConfig(), bifrost.account, bifrost.mcpCredStore, bifrost.logger, bifrost.newCodeMode(bifrost.codeModeConfig.Load()))
 		if bifrost.mcpDiscoveryChangeCallback != nil {
 			bifrost.mcpManager.SetDiscoveryChangeCallback(bifrost.mcpDiscoveryChangeCallback)
 		}
@@ -5108,6 +5183,11 @@ func (bifrost *Bifrost) attachMCPManager(manager *mcp.MCPManager) {
 	// with the injection reaches the injected manager.
 	bifrost.mcpFactoryMu.Lock()
 	bifrost.mcpManager = manager
+	if manager != nil {
+		if config := manager.CodeModeConfig(); config != nil {
+			bifrost.codeModeConfig.Store(config)
+		}
+	}
 	if manager != nil && bifrost.mcpInProcessServerFactory != nil {
 		manager.SetInProcessServerFactory(bifrost.mcpInProcessServerFactory)
 	}
@@ -5246,11 +5326,21 @@ func (bifrost *Bifrost) SetClientDiscovery(clientID string, discovery *schemas.M
 // This allows for hot-reloading of the tool manager config at runtime.
 // Pass the current value of disableAutoToolInject whenever only other fields change, so it
 // is not silently reset to its zero value.
+//
+// The code mode fields (the binding level and the tool execution timeout) are merged onto the
+// effective code mode record, which keeps the fields this call does not set, and the merged
+// record is published whole.
 func (bifrost *Bifrost) UpdateToolManagerConfig(maxAgentDepth int, toolExecutionTimeoutInSeconds int, codeModeBindingLevel string, disableAutoToolInject bool, maxInstructionsPerClient int, maxInstructionsTotal int) error {
+	bifrost.mcpFactoryMu.Lock()
+	defer bifrost.mcpFactoryMu.Unlock()
 	if bifrost.mcpManager == nil {
 		return fmt.Errorf("mcp is not configured in this bifrost instance")
 	}
 
+	record := mcp.MergeCodeModeConfig(bifrost.currentCodeModeConfig(), &mcp.CodeModeConfig{
+		BindingLevel:         schemas.CodeModeBindingLevel(codeModeBindingLevel),
+		ToolExecutionTimeout: time.Duration(toolExecutionTimeoutInSeconds) * time.Second,
+	})
 	bifrost.mcpManager.UpdateToolManagerConfig(&schemas.MCPToolManagerConfig{
 		MaxAgentDepth:            maxAgentDepth,
 		ToolExecutionTimeout:     schemas.Duration(time.Duration(toolExecutionTimeoutInSeconds) * time.Second),
@@ -5259,13 +5349,28 @@ func (bifrost *Bifrost) UpdateToolManagerConfig(maxAgentDepth int, toolExecution
 		MaxInstructionsPerClient: maxInstructionsPerClient,
 		MaxInstructionsTotal:     maxInstructionsTotal,
 	})
+	return bifrost.publishCodeModeConfig(record)
+}
+
+// publishCodeModeConfig makes record the effective code mode record and hands it to the MCP
+// manager whole, so the code mode holds exactly the record Bifrost keeps. The caller holds
+// mcpFactoryMu and has checked that the manager exists.
+func (bifrost *Bifrost) publishCodeModeConfig(record *mcp.CodeModeConfig) error {
+	if err := bifrost.mcpManager.UpdateCodeModeConfig(record); err != nil {
+		return err
+	}
+	bifrost.codeModeConfig.Store(record)
 	return nil
 }
 
 // UpdateCodeModeLimits hot-reloads the per-execution code mode limits. Zero fields
 // use their defaults and nil restores all defaults; invalid limits are rejected by
 // the code mode, which keeps its current limits.
+//
+// The limits are merged onto the effective code mode record, which keeps its other fields.
 func (bifrost *Bifrost) UpdateCodeModeLimits(limits *schemas.MCPCodeModeLimits) error {
+	bifrost.mcpFactoryMu.Lock()
+	defer bifrost.mcpFactoryMu.Unlock()
 	if bifrost.mcpManager == nil {
 		return fmt.Errorf("mcp is not configured in this bifrost instance")
 	}
@@ -5275,8 +5380,7 @@ func (bifrost *Bifrost) UpdateCodeModeLimits(limits *schemas.MCPCodeModeLimits) 
 	if err := limits.Validate(); err != nil {
 		return err
 	}
-	bifrost.mcpManager.UpdateCodeModeLimits(limits)
-	return nil
+	return bifrost.publishCodeModeConfig(mcp.MergeCodeModeConfig(bifrost.currentCodeModeConfig(), &mcp.CodeModeConfig{Limits: limits}))
 }
 
 // UpdateMCPToolSyncInterval hot-reloads the global MCP tool sync interval and

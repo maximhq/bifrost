@@ -9692,6 +9692,84 @@ func TestLazyMCPManager_ConcurrentFirstCallersDoNotRace(t *testing.T) {
 	}
 }
 
+// TestUpdateCodeModeConfig_LazyManagerBuildsFromTheStoredRecord: a deployment with no mcp block
+// has no manager when its code mode settings are applied. The record is kept, and the manager
+// created later for the first client runs it; a language this build has no engine for is refused
+// and leaves the record as it was.
+func TestUpdateCodeModeConfig_LazyManagerBuildsFromTheStoredRecord(t *testing.T) {
+	b, err := Init(context.Background(), schemas.BifrostConfig{Account: NewMockAccount(), Logger: NewNoOpLogger()})
+	if err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer b.Shutdown()
+	stored := &mcp.CodeModeConfig{
+		BindingLevel:         schemas.CodeModeBindingLevelTool,
+		ToolExecutionTimeout: 7 * time.Second,
+		Limits:               &schemas.MCPCodeModeLimits{MaxSourceBytes: 16},
+	}
+	if err := b.UpdateCodeModeConfig(stored); err != nil {
+		t.Fatalf("storing the record without a manager: %v", err)
+	}
+	if err := b.UpdateCodeModeConfig(&mcp.CodeModeConfig{Language: schemas.CodeModeLanguageJavaScript}); err == nil || !strings.Contains(err.Error(), "not available in this build") {
+		t.Fatalf("an unregistered language must be refused, got %v", err)
+	}
+	if b.mcpManager != nil {
+		t.Fatal("no manager is expected before the first client")
+	}
+	b.ensureLazyMCPManager()
+	got := b.mcpManager.CodeModeConfig()
+	if got == nil || got.BindingLevel != schemas.CodeModeBindingLevelTool || got.ToolExecutionTimeout != 7*time.Second ||
+		got.Limits.MaxSourceBytes != 16 || got.Language != schemas.CodeModeLanguageStarlark {
+		t.Fatalf("the lazy manager must run the stored record, got %+v", got)
+	}
+	if got.Limits.MaxToolCalls != schemas.DefaultCodeModeMaxToolCalls {
+		t.Fatalf("unset limits take their defaults, got %+v", *got.Limits)
+	}
+	if kept := b.codeModeConfig.Load(); kept == nil || kept.BindingLevel != got.BindingLevel || kept.ToolExecutionTimeout != got.ToolExecutionTimeout || *kept.Limits != *got.Limits {
+		t.Fatalf("Bifrost must keep the stored record beside the manager: %+v, the manager runs %+v", kept, got)
+	}
+}
+
+// TestCodeModeSetters_KeepTheFieldsTheyDoNotOwn: the tool manager update owns the binding level and
+// the timeout, the limits update owns the limits. Each merges onto the current record, so neither
+// resets the fields the other or UpdateCodeModeConfig set.
+func TestCodeModeSetters_KeepTheFieldsTheyDoNotOwn(t *testing.T) {
+	b, err := Init(context.Background(), schemas.BifrostConfig{Account: NewMockAccount(), Logger: NewNoOpLogger(),
+		MCPConfig: &schemas.MCPConfig{ToolManagerConfig: &schemas.MCPToolManagerConfig{CodeModeLimits: &schemas.MCPCodeModeLimits{MaxSourceBytes: 16}}}})
+	if err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer b.Shutdown()
+	if got := b.mcpManager.CodeModeConfig(); got.Limits.MaxSourceBytes != 16 {
+		t.Fatalf("boot limits not applied: %+v", *got.Limits)
+	}
+	if err := b.UpdateToolManagerConfig(schemas.DefaultMaxAgentDepth, 30, string(schemas.CodeModeBindingLevelTool), false, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	got := b.mcpManager.CodeModeConfig()
+	if got.BindingLevel != schemas.CodeModeBindingLevelTool || got.ToolExecutionTimeout != 30*time.Second || got.Limits.MaxSourceBytes != 16 {
+		t.Fatalf("the tool manager update must keep the limits: %+v %+v", got, *got.Limits)
+	}
+	if err := b.UpdateCodeModeLimits(&schemas.MCPCodeModeLimits{MaxSourceBytes: 64}); err != nil {
+		t.Fatal(err)
+	}
+	got = b.mcpManager.CodeModeConfig()
+	if got.BindingLevel != schemas.CodeModeBindingLevelTool || got.ToolExecutionTimeout != 30*time.Second || got.Limits.MaxSourceBytes != 64 {
+		t.Fatalf("the limits update must keep the binding level and timeout: %+v %+v", got, *got.Limits)
+	}
+	if err := b.UpdateToolManagerConfig(schemas.DefaultMaxAgentDepth, 0, "", false, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got = b.mcpManager.CodeModeConfig(); got.BindingLevel != schemas.CodeModeBindingLevelTool || got.ToolExecutionTimeout != 30*time.Second || got.Limits.MaxSourceBytes != 64 {
+		t.Fatalf("zero fields must keep the current values: %+v %+v", got, *got.Limits)
+	}
+	kept := b.codeModeConfig.Load()
+	if kept == nil || kept.BindingLevel != got.BindingLevel || kept.ToolExecutionTimeout != got.ToolExecutionTimeout ||
+		kept.Language != got.Language || *kept.Limits != *got.Limits {
+		t.Fatalf("Bifrost must keep the record the code mode runs: %+v, the code mode runs %+v", kept, got)
+	}
+}
+
 // TestUpdateMCPMaxProtocolVersion_LikeOtherGlobalMCPSettings: the global cap arrives through MCPConfig
 // and is hot-reloaded on the running manager, like the tool sync interval; without a manager the
 // update is refused, and an unsupported value is refused either way.
