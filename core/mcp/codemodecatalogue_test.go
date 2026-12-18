@@ -338,10 +338,19 @@ func TestCodeModeCallHint_NamesCollidingToolByItsCallableName(t *testing.T) {
 			"get_user_2":   "result = crm.get_user_2(...)",
 			"GET_USER_2":   "result = crm.get_user_2(...)",
 		} {
-			assert.Contains(t, codeModeCallHint(call, servers), want, "call %s, tools %s, %s", call, tools[0].Function.Name, tools[1].Function.Name)
+			assert.Contains(t, codeModeCallHint(call, servers, nil), want, "call %s, tools %s, %s", call, tools[0].Function.Name, tools[1].Function.Name)
 		}
-		assert.Contains(t, codeModeCallHint("crm", servers), "result = crm."+map[string]string{"crm-get-user": "get_user_2", "crm-get_user": "get_user"}[tools[0].Function.Name]+"(...)")
+		assert.Contains(t, codeModeCallHint("crm", servers, nil), "result = crm."+map[string]string{"crm-get-user": "get_user_2", "crm-get_user": "get_user"}[tools[0].Function.Name]+"(...)")
 	}
+}
+
+// A code mode that writes calls in its own language gets its form in the hint, with the same
+// callable name the Starlark form names.
+func TestCodeModeCallHint_UsesTheCodeModeCallExample(t *testing.T) {
+	servers := []codeModeServer{{name: "crm", tools: []schemas.ChatTool{{Function: &schemas.ChatToolFunction{Name: "crm-get_user"}}}}}
+	example := func(server, tool string) string { return "const r = " + server + "." + tool + "({...})" }
+	assert.Contains(t, codeModeCallHint("crm-get_user", servers, example), "for example: const r = crm.get_user({...})")
+	assert.Contains(t, codeModeCallHint("crm-get_user", servers, nil), "for example: result = crm.get_user(...)")
 }
 
 // Get-User and GET-USER both normalize to get_user: GET-USER (first in raw-name order) keeps it and
@@ -361,7 +370,7 @@ func TestCodeModeCallHint_ResolvesBoundAliasesToTheirTool(t *testing.T) {
 			"get_user":     "result = crm.get_user(...)",
 			"get_user_2":   "result = crm.get_user_2(...)",
 		} {
-			assert.Contains(t, codeModeCallHint(call, servers), want, "call %s, tools %s, %s", call, tools[0].Function.Name, tools[1].Function.Name)
+			assert.Contains(t, codeModeCallHint(call, servers, nil), want, "call %s, tools %s, %s", call, tools[0].Function.Name, tools[1].Function.Name)
 		}
 	}
 }

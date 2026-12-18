@@ -1,0 +1,3 @@
+[error]
+No server found matching 'gitlab'. Available servers: github
+Use servers/<server>.pyi as listed by listToolFiles.

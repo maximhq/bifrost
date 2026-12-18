@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -12,7 +13,21 @@ import (
 )
 
 type AgentModeExecutor struct {
-	logger schemas.Logger
+	logger   schemas.Logger
+	codeMode func() CodeMode // the tool manager's code mode, nil when none is set
+}
+
+// codeModeCallExample returns how the code mode on ctx writes a call to a server's tool, nil
+// for the Starlark default (see codeModeCallHint).
+func (a *AgentModeExecutor) codeModeCallExample(ctx context.Context) func(server, tool string) string {
+	if a.codeMode == nil {
+		return nil
+	}
+	exampler, ok := a.codeMode().(CodeModeCallExampler)
+	if !ok {
+		return nil
+	}
+	return func(server, tool string) string { return exampler.CallExample(ctx, server, tool) }
 }
 
 // ExecuteAgentForChatRequest handles the agent mode execution loop for Chat API.
@@ -283,7 +298,7 @@ func (a *AgentModeExecutor) executeAgent(
 						codeModeServers = codeModeServersFor(ctx, clientManager)
 						codeModeServersRead = true
 					}
-					if hint := codeModeCallHint(toolName, codeModeServers); hint != "" {
+					if hint := codeModeCallHint(toolName, codeModeServers, a.codeModeCallExample(ctx)); hint != "" {
 						a.logger.Debug("%s Tool %s points at code mode, answering with how to reach it", CodeModeLogPrefix, toolName)
 						guidedTools = append(guidedTools, toolCall)
 						guidedResults = append(guidedResults, createToolResultMessage(toolCall, "", errors.New(hint)))

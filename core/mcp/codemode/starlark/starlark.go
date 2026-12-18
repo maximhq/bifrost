@@ -101,11 +101,12 @@ func (s *StarlarkCodeMode) SetDependencies(deps *mcp.CodeModeDependencies) {
 // GetTools returns the code mode meta-tools for Starlark execution.
 // These tools allow LLMs to discover, read, and execute code against MCP servers.
 func (s *StarlarkCodeMode) GetTools() []schemas.ChatTool {
+	texts := s.engine.Profile().Texts(s.GetBindingLevel())
 	return []schemas.ChatTool{
-		s.createListToolFilesTool(),
-		s.createReadToolFileTool(),
+		s.createListToolFilesTool(texts),
+		s.createReadToolFileTool(texts),
 		s.createGetToolDocsTool(),
-		s.createExecuteToolCodeTool(),
+		s.createExecuteToolCodeTool(texts),
 	}
 }
 
@@ -138,6 +139,11 @@ func (s *StarlarkCodeMode) ExecuteTool(ctx *schemas.BifrostContext, toolCall sch
 	default:
 		return nil, fmt.Errorf("unknown code mode tool: %s", toolName)
 	}
+}
+
+// CallExample writes a call to a server's tool in the engine's language (see mcp.CodeModeCallExampler).
+func (s *StarlarkCodeMode) CallExample(_ context.Context, server, tool string) string {
+	return s.engine.Profile().CallExample(server, tool)
 }
 
 // IsCodeModeTool returns true if the given tool name is a code mode tool.

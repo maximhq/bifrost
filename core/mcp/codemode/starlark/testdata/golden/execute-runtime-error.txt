@@ -1,0 +1,12 @@
+[error]
+Execution runtime error:
+
+Traceback (most recent call last):
+  code.star:2:6: in <toplevel>
+Error: key "missing" not in dict
+
+Hints:
+The dict has no key "missing".
+List its keys with sorted(r.keys()), or read it with r.get("missing", default).
+
+Available servers: github

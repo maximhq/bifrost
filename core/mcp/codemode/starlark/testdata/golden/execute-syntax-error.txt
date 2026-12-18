@@ -1,0 +1,13 @@
+[error]
+Execution runtime error:
+
+code.star:1:1: got illegal token, want primary expression
+
+Hints:
+Starlark does NOT support try/except/finally/raise — there is no exception handling.
+A failed tool call returns an error value instead of raising. Check it:
+  r = server.tool(param="value")
+  if hasattr(r, "error"):
+    fail(r.error)  # or handle it and carry on
+
+Available servers: github

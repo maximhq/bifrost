@@ -237,6 +237,8 @@ func NewToolsManagerWithCodeMode(
 		credStore:             credStore,
 	}
 
+	agentModeExecutor.codeMode = manager.GetCodeMode
+
 	// Initialize atomic values
 	manager.toolExecutionTimeout.Store(time.Duration(config.ToolExecutionTimeout))
 	manager.maxAgentDepth.Store(int32(config.MaxAgentDepth))

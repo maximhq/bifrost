@@ -1,0 +1,11 @@
+[error]
+Execution completed but produced no data:
+
+The code executed without errors but returned no output (no print output and no result variable).
+
+Hints:
+Add print() statements throughout your code to debug and see what's happening at each step
+Assign the final value to 'result' variable if you want to return it: result = computed_value
+Check that your tool calls are actually executing and returning data
+
+Available servers: github

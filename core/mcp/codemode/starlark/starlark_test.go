@@ -6,10 +6,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -2788,7 +2791,7 @@ func TestCodeModeToolDescriptionsNameTheirStep(t *testing.T) {
 // The executeToolCode description is the one text every model reads before its first script, so
 // it must describe failed calls as values and list only names the sandbox resolves.
 func TestExecuteToolCodeDescriptionMatchesTheSandbox(t *testing.T) {
-	description := *newSearchCodeMode(searchToolSchema()).createExecuteToolCodeTool().Function.Description
+	description := *newSearchCodeMode(searchToolSchema()).createExecuteToolCodeTool(profile.Texts(schemas.CodeModeBindingLevelServer)).Function.Description
 
 	for _, want := range []string{`hasattr(r, "error")`, "fail(r.error)", "json.decode", "math."} {
 		if !strings.Contains(description, want) {
@@ -4666,5 +4669,112 @@ func TestExecuteToolCodeOutputIsCompact(t *testing.T) {
 	none := replyText(t)(bare.handleExecuteToolCode(ctx, outputToolCall(t, "executeToolCode", map[string]interface{}{"code": "fail(\"stop\")"})))
 	if strings.Contains(none, "Available servers") || strings.Contains(none, "Environment:") {
 		t.Fatalf("expected no server footer without servers, got:\n%s", none)
+	}
+}
+
+// updateGolden rewrites the golden files from the current output instead of comparing.
+var updateGolden = flag.Bool("update-golden", false, "rewrite testdata/golden from the current output")
+
+// goldenCodeMode builds a Starlark code mode at level over one code mode server, github, with
+// instructions and two tools, through the public API only.
+func goldenCodeMode(level schemas.CodeModeBindingLevel) *StarlarkCodeMode {
+	mode := NewStarlarkCodeMode(&codemcp.CodeModeConfig{BindingLevel: level, ToolExecutionTimeout: time.Second}, nil)
+	properties := schemas.NewOrderedMap()
+	properties.Set("title", map[string]interface{}{"type": "string", "description": "Issue title"})
+	properties.Set("labels", map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}})
+	properties.Set("state", map[string]interface{}{"type": "string", "enum": []interface{}{"open", "closed"}})
+	manager := &testClientManager{
+		clients: map[string]*schemas.MCPClientState{
+			"github": {Name: "github", ExecutionConfig: &schemas.MCPClientConfig{ID: "github-id", Name: "github", IsCodeModeClient: true}},
+		},
+		tools: map[string][]schemas.ChatTool{"github": {
+			{Function: &schemas.ChatToolFunction{
+				Name:        "github-create_issue",
+				Description: schemas.Ptr("Create an issue in a repository. Returns the new issue."),
+				Parameters:  &schemas.ToolFunctionParameters{Type: "object", Properties: properties, Required: []string{"title"}},
+			}},
+			{Function: &schemas.ChatToolFunction{Name: "github-list-issues", Description: schemas.Ptr("List issues.")}},
+		}},
+		instructions: map[string]string{"github-id": "Always pass the repository owner.\nPrefer open issues."},
+	}
+	mode.SetDependencies(&codemcp.CodeModeDependencies{ClientManager: manager})
+	return mode
+}
+
+// goldenCall runs one code mode tool call through ExecuteTool and returns its reply text,
+// with "[error]" prepended when the reply is marked failed.
+func goldenCall(t *testing.T, mode *StarlarkCodeMode, tool, args string) string {
+	t.Helper()
+	msg, err := mode.ExecuteTool(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), schemas.ChatAssistantMessageToolCall{
+		ID:       schemas.Ptr("call-golden"),
+		Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(tool), Arguments: args},
+	})
+	if err != nil {
+		t.Fatalf("%s(%s): %v", tool, args, err)
+	}
+	text := *msg.Content.ContentStr
+	if msg.ChatToolMessage != nil && msg.ChatToolMessage.IsError != nil && *msg.ChatToolMessage.IsError {
+		text = "[error]\n" + text
+	}
+	return text
+}
+
+// goldenTools renders the four tool definitions as the model receives them.
+func goldenTools(t *testing.T, mode *StarlarkCodeMode) string {
+	t.Helper()
+	var sb strings.Builder
+	for _, tool := range mode.GetTools() {
+		raw, err := schemas.MarshalSorted(tool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sb.Write(raw)
+		sb.WriteString("\n")
+	}
+	return sb.String()
+}
+
+// TestCodeModeModelFacingTextIsUnchanged pins the text the model reads from code mode, the
+// four tool definitions at both binding levels, a listing, a stub, a docs page and the error
+// replies, byte for byte against text captured before the engine refactor.
+func TestCodeModeModelFacingTextIsUnchanged(t *testing.T) {
+	server := goldenCodeMode(schemas.CodeModeBindingLevelServer)
+	tool := goldenCodeMode(schemas.CodeModeBindingLevelTool)
+	cases := map[string]string{
+		"tools-server.txt":          goldenTools(t, server),
+		"tools-tool.txt":            goldenTools(t, tool),
+		"list-server.txt":           goldenCall(t, server, codemcp.ToolTypeListToolFiles, `{}`),
+		"list-tool.txt":             goldenCall(t, tool, codemcp.ToolTypeListToolFiles, `{}`),
+		"read-server.txt":           goldenCall(t, server, codemcp.ToolTypeReadToolFile, `{"fileName":"servers/github.pyi"}`),
+		"read-tool.txt":             goldenCall(t, tool, codemcp.ToolTypeReadToolFile, `{"fileName":"servers/github/create_issue.pyi"}`),
+		"read-slice.txt":            goldenCall(t, server, codemcp.ToolTypeReadToolFile, `{"fileName":"servers/github.pyi","startLine":1,"endLine":3}`),
+		"read-unknown-server.txt":   goldenCall(t, server, codemcp.ToolTypeReadToolFile, `{"fileName":"servers/gitlab.pyi"}`),
+		"read-unknown-tool.txt":     goldenCall(t, tool, codemcp.ToolTypeReadToolFile, `{"fileName":"servers/github/close_issue.pyi"}`),
+		"docs.txt":                  goldenCall(t, server, codemcp.ToolTypeGetToolDocs, `{"server":"github","tool":"create_issue"}`),
+		"docs-unknown-tool.txt":     goldenCall(t, server, codemcp.ToolTypeGetToolDocs, `{"server":"github","tool":"close_issue"}`),
+		"execute-no-data.txt":       goldenCall(t, server, codemcp.ToolTypeExecuteToolCode, `{"code":"x = 1"}`),
+		"execute-result.txt":        goldenCall(t, server, codemcp.ToolTypeExecuteToolCode, `{"code":"print(\"hi\")\nresult = {\"a\": [1, 2]}"}`),
+		"execute-syntax-error.txt":  goldenCall(t, server, codemcp.ToolTypeExecuteToolCode, `{"code":"try:\n    x = 1\nexcept:\n    pass"}`),
+		"execute-runtime-error.txt": goldenCall(t, server, codemcp.ToolTypeExecuteToolCode, `{"code":"r = {}\nx = r[\"missing\"]"}`),
+	}
+	dir := filepath.Join("testdata", "golden")
+	for name, got := range cases {
+		path := filepath.Join(dir, name)
+		if *updateGolden {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		want, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got != string(want) {
+			t.Errorf("%s changed.\n--- want\n%s\n--- got\n%s", name, want, got)
+		}
 	}
 }

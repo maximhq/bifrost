@@ -10,29 +10,15 @@ import (
 	"strings"
 
 	codemcp "github.com/maximhq/bifrost/core/mcp"
+	"github.com/maximhq/bifrost/core/mcp/codemode"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
 // createReadToolFileTool creates the readToolFile tool definition for code mode.
-// This tool allows reading virtual .pyi stub files for specific MCP servers/tools,
-// generating Python type stubs from the server's tool schemas.
-func (s *StarlarkCodeMode) createReadToolFileTool() schemas.ChatTool {
-	bindingLevel := s.GetBindingLevel()
-
-	var fileNameDescription, toolDescription string
-
-	const usage = "The def names are the exact names to call in executeToolCode as <server>.<tool>(param=value). " +
-		"Omit startLine and endLine to get the whole file, and once you have it do not read it again. " +
-		"If a signature is not enough to call a tool, use getToolDocs; otherwise go to executeToolCode."
-	if bindingLevel == schemas.CodeModeBindingLevelServer {
-		fileNameDescription = "Path exactly as listToolFiles lists it, e.g. servers/github.pyi."
-		toolDescription = "Code mode, step 2 of 4. Returns the Python signatures of every tool on one server, each with a short description, " +
-			"plus any usage rules the server publishes. Read a server's file before writing code for it. " + usage
-	} else {
-		fileNameDescription = "Path exactly as listToolFiles lists it, e.g. servers/github/create_issue.pyi."
-		toolDescription = "Code mode, step 2 of 4. Returns the Python signature of one tool with a short description, " +
-			"plus any usage rules its server publishes. Read a tool's file before writing code that calls it. " + usage
-	}
+// This tool reads the virtual stub file of an MCP server or tool, generated in the profile's
+// language from the server's tool schemas.
+func (s *StarlarkCodeMode) createReadToolFileTool(texts codemode.ToolTexts) schemas.ChatTool {
+	fileNameDescription, toolDescription := texts.ReadToolFileFileName, texts.ReadToolFile
 
 	readToolFileProps := schemas.NewOrderedMapFromPairs(
 		schemas.KV("fileName", map[string]interface{}{

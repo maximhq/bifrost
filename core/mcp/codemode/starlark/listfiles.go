@@ -9,27 +9,15 @@ import (
 	"strings"
 
 	codemcp "github.com/maximhq/bifrost/core/mcp"
+	"github.com/maximhq/bifrost/core/mcp/codemode"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
 // createListToolFilesTool creates the listToolFiles tool definition for code mode.
-// This tool allows listing all available virtual .pyi stub files for connected MCP servers.
-// The description is dynamically generated based on the configured CodeModeBindingLevel.
-func (s *StarlarkCodeMode) createListToolFilesTool() schemas.ChatTool {
-	bindingLevel := s.GetBindingLevel()
-	var description string
-
-	// Purpose and trigger first, then what comes back and the next step. The catalogue of the
-	// caller's code mode servers is appended per request (see codeModeCatalogue in core/mcp).
-	const trigger = "Those tools are not in your tool list, so call this first whenever a request may need an external system or service you have no direct tool for, " +
-		"and before telling the user something is unavailable. "
-	if bindingLevel == schemas.CodeModeBindingLevelServer {
-		description = "Code mode, step 1 of 4. Lists the connected MCP servers whose tools are reachable only through code mode. " + trigger +
-			"Returns one file per server: servers/<server>.pyi. Next: readToolFile on the server you need."
-	} else {
-		description = "Code mode, step 1 of 4. Lists the tools of the connected MCP servers that are reachable only through code mode. " + trigger +
-			"Returns one file per tool: servers/<server>/<tool>.pyi, where <tool> is the exact name to call. Next: readToolFile on the tool you need."
-	}
+// This tool lists the virtual stub files of the connected MCP servers in the profile's
+// language; the description follows the configured CodeModeBindingLevel.
+func (s *StarlarkCodeMode) createListToolFilesTool(texts codemode.ToolTexts) schemas.ChatTool {
+	description := texts.ListToolFiles
 
 	return schemas.ChatTool{
 		Type: schemas.ChatToolTypeFunction,

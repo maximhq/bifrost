@@ -132,7 +132,10 @@ func codeModePointer(names []string) string {
 //
 // Without it the loop has no tool to run for the call and ends the turn with the call unexecuted,
 // so the user gets no answer; with it the model learns how to reach what it was looking for.
-func codeModeCallHint(name string, servers []codeModeServer) string {
+//
+// example writes the call to a server's tool in the code mode language; nil writes it in
+// Starlark (defaultCodeModeCallExample).
+func codeModeCallHint(name string, servers []codeModeServer, example func(server, tool string) string) string {
 	if len(servers) == 0 {
 		return "" // not a code mode request
 	}
@@ -149,11 +152,20 @@ func codeModeCallHint(name string, servers []codeModeServer) string {
 		if tool == "" {
 			tool = firstModelVisibleTool(server)
 		}
+		if example == nil {
+			example = defaultCodeModeCallExample
+		}
 		return fmt.Sprintf("%s is an MCP server available through code mode, so it is not called as a tool. "+
-			"Find its tools with listToolFiles and readToolFile, then call one from executeToolCode, for example: result = %s.%s(...)",
-			server.name, server.name, tool)
+			"Find its tools with listToolFiles and readToolFile, then call one from executeToolCode, for example: %s",
+			server.name, example(server.name, tool))
 	}
 	return ""
+}
+
+// defaultCodeModeCallExample writes a call to a server's tool in Starlark, the language of a
+// CodeMode that does not implement CodeModeCallExampler.
+func defaultCodeModeCallExample(server, tool string) string {
+	return "result = " + server + "." + tool + "(...)"
 }
 
 // serverOfCall reports whether name points at server: the server's own name, the server name

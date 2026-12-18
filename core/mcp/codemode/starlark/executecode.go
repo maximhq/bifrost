@@ -179,37 +179,19 @@ func attachedMediaLine(media []mcp.Content) string {
 }
 
 // createExecuteToolCodeTool creates the executeToolCode tool definition for code mode.
-// This tool allows executing Python (Starlark) code in a sandboxed interpreter with access to MCP server tools.
-func (s *StarlarkCodeMode) createExecuteToolCodeTool() schemas.ChatTool {
+// This tool runs code in the profile's language in a sandbox with access to MCP server tools.
+func (s *StarlarkCodeMode) createExecuteToolCodeTool(texts codemode.ToolTexts) schemas.ChatTool {
 	executeToolCodeProps := schemas.NewOrderedMapFromPairs(
 		schemas.KV("code", map[string]interface{}{
 			"type":        "string",
-			"description": "Starlark code to run. Example:\nissues = github.list_issues(state=\"open\")\nresult = [i[\"title\"] for i in issues]",
+			"description": texts.ExecuteToolCodeCode,
 		}),
 	)
 	return schemas.ChatTool{
 		Type: schemas.ChatToolTypeFunction,
 		Function: &schemas.ChatToolFunction{
-			Name: codemcp.ToolTypeExecuteToolCode,
-			Description: schemas.Ptr(
-				"Code mode, step 4 of 4. Runs Starlark, a subset of Python, in a sandbox where each code mode server is a global object: " +
-					"r = github.create_issue(title=\"Bug\"). Use only the tool and parameter names you read with readToolFile. " +
-					"Every call starts in a fresh scope; nothing carries over between calls. " +
-					"Return a value by assigning it to result; print() output is returned too. " +
-
-					"DIFFERENCES FROM PYTHON: " +
-					"1. No try/except/raise. A failed tool call returns an error value: check hasattr(r, \"error\"), read r.error, and call fail(r.error) to stop the run. A timeout or a lost connection still ends the run. " +
-					"2. No classes, imports, async/await, f-strings or the is operator. Use dicts and functions, \"%s\" % value formatting, and ==. " +
-					"3. No direct network or file access; use MCP tools. " +
-					"4. Call tools with keyword arguments, and read results with r[\"key\"], not r.key. Strings work as in Python, including \"\\n\" and triple quotes. " +
-					"5. Tool calls are time-limited; avoid long loops. " +
-
-					"AVAILABLE BUILTINS: print, len, range, enumerate, zip, sorted, reversed, min, max, " +
-					"int, float, str, bool, list, dict, tuple, set, hasattr, getattr, type, chr, ord, any, all, hash, repr, fail. " +
-					"MODULES: json (json.decode(s), json.encode(v)), math (math.floor, math.sqrt and the like); a server named json or math takes that name. " +
-
-					"If the code fails, fix it and run again. Before rerunning code that already called tools, check what those calls changed so you do not repeat a write.",
-			),
+			Name:        codemcp.ToolTypeExecuteToolCode,
+			Description: schemas.Ptr(texts.ExecuteToolCode),
 
 			Parameters: &schemas.ToolFunctionParameters{
 				Type:       "object",
@@ -278,16 +260,13 @@ func (s *StarlarkCodeMode) handleExecuteToolCode(ctx *schemas.BifrostContext, to
 		if !hasLogs && !hasResult && !hasMedia {
 			executionSuccess = false
 			s.logger.Debug("%s Execution completed with no data (no logs, no result), marking as failure", codemcp.CodeModeLogPrefix)
-			hints := []string{
-				"Add print() statements throughout your code to debug and see what's happening at each step",
-				"Assign the final value to 'result' variable if you want to return it: result = computed_value",
-				"Check that your tool calls are actually executing and returning data",
-			}
+			profile := s.engine.Profile()
 			responseText = fmt.Sprintf(
 				"Execution completed but produced no data:\n\n"+
-					"The code executed without errors but returned no output (no print output and no result variable).\n\n"+
+					"The code executed without errors but returned no output (%s).\n\n"+
 					"Hints:\n%s",
-				strings.Join(hints, "\n"),
+				profile.NoDataDetail,
+				strings.Join(profile.NoDataHints, "\n"),
 			)
 			responseText += availableServersLine(result.Environment.ServerKeys)
 			s.logger.Debug("%s No-data failure response formatted. Response length: %d chars", codemcp.CodeModeLogPrefix, len(responseText))
