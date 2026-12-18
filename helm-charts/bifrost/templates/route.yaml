@@ -1,7 +1,13 @@
 {{- /* OpenShift Route for the gateway. OpenShift also turns a plain Ingress into a Route, so this is
        optional; it exposes Route-only settings such as TLS termination and the router timeout. */ -}}
-{{- with .Values.openshift.route }}
-{{- if .enabled }}
+{{- $openshift := .Values.openshift | default dict }}
+{{- $route := $openshift.route | default dict }}
+{{- if ($route.enabled | default false) }}
+{{- $basePath := .Values.bifrost.server.basePath | default "" }}
+{{- $routePath := $route.path | default "" }}
+{{- if and $basePath $routePath (not (hasPrefix $routePath $basePath)) }}
+{{- fail (printf "openshift.route.path %q must be a prefix of bifrost.server.basePath %q" $routePath $basePath) }}
+{{- end }}
 apiVersion: route.openshift.io/v1
 kind: Route
 metadata:
@@ -10,21 +16,25 @@ metadata:
   labels:
     {{- include "bifrost.labels" $ | nindent 4 }}
     app.kubernetes.io/component: server
-  {{- $annotations := deepCopy (.annotations | default dict) }}
+  {{- $annotations := deepCopy ($route.annotations | default dict) }}
+  {{- $timeout := "300s" }}
+  {{- if hasKey $route "timeout" }}
+  {{- $timeout = $route.timeout }}
+  {{- end }}
   {{- /* The router closes a connection after 30s without data by default, which cuts off slow LLM
          completions; the timeout here applies unless the annotations already set one. */}}
-  {{- if and .timeout (not (hasKey $annotations "haproxy.router.openshift.io/timeout")) }}
-  {{- $_ := set $annotations "haproxy.router.openshift.io/timeout" .timeout }}
+  {{- if and $timeout (not (hasKey $annotations "haproxy.router.openshift.io/timeout")) }}
+  {{- $_ := set $annotations "haproxy.router.openshift.io/timeout" $timeout }}
   {{- end }}
   {{- with $annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  {{- with .host }}
+  {{- with $route.host }}
   host: {{ . | quote }}
   {{- end }}
-  {{- with .path }}
+  {{- with $route.path }}
   path: {{ . | quote }}
   {{- end }}
   to:
@@ -34,13 +44,15 @@ spec:
   port:
     targetPort: http
   {{- /* Edge only: the gateway serves plain HTTP, so the router terminates TLS. */}}
-  {{- with .tls }}
-  {{- if .enabled }}
+  {{- $tls := $route.tls | default dict }}
+  {{- $tlsEnabled := true }}
+  {{- if hasKey $tls "enabled" }}
+  {{- $tlsEnabled = $tls.enabled }}
+  {{- end }}
+  {{- if $tlsEnabled }}
   tls:
     termination: edge
-    insecureEdgeTerminationPolicy: {{ .insecureEdgeTerminationPolicy | default "Redirect" }}
-  {{- end }}
+    insecureEdgeTerminationPolicy: {{ $tls.insecureEdgeTerminationPolicy | default "Redirect" }}
   {{- end }}
   wildcardPolicy: None
-{{- end }}
 {{- end }}

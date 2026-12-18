@@ -27,7 +27,7 @@ spec:
         prometheus.io/path: "/metrics"
       {{- end }}
     spec:
-      {{- with include "bifrost.podSecurityContext" (dict "root" . "sc" .Values.vectorStore.redis.master.podSecurityContext) }}
+      {{- with include "bifrost.podSecurityContext" (dict "root" . "sc" (.Values.vectorStore.redis.master.podSecurityContext | default dict)) }}
       securityContext:
         {{- . | nindent 8 }}
       {{- end }}
@@ -35,7 +35,7 @@ spec:
         - name: redis
           image: "{{ .Values.vectorStore.redis.image.repository }}:{{ .Values.vectorStore.redis.image.tag }}"
           imagePullPolicy: {{ .Values.vectorStore.redis.image.pullPolicy }}
-          {{- with include "bifrost.containerSecurityContext" (dict "root" . "sc" .Values.vectorStore.redis.master.containerSecurityContext) }}
+          {{- with include "bifrost.containerSecurityContext" (dict "root" . "sc" (.Values.vectorStore.redis.master.containerSecurityContext | default dict)) }}
           securityContext:
             {{- . | nindent 12 }}
           {{- end }}

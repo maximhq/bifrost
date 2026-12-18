@@ -1,5 +1,5 @@
 # Configuration: OpenShift Container Platform 4 under the default restricted-v2 SCC
-# Usage: helm install bifrost ./bifrost -n bifrost -f values-examples/openshift.yaml --set image.tag=<v1.6.4 or later>
+# Usage: helm install bifrost ./helm-charts/bifrost -n bifrost -f helm-charts/bifrost/values-examples/openshift.yaml --set image.tag=<v1.6.4 or later>
 #
 # Every pod runs with an SCC-assigned UID and fsGroup: no anyuid, nonroot-v2 or custom SCC is
 # granted. Combine with any other example (postgres, redis, qdrant, weaviate); the bundled

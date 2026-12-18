@@ -21,7 +21,7 @@ spec:
         {{- include "bifrost.labels" . | nindent 8 }}
         app.kubernetes.io/component: vectorstore-qdrant
     spec:
-      {{- with include "bifrost.podSecurityContext" (dict "root" . "sc" .Values.vectorStore.qdrant.podSecurityContext) }}
+      {{- with include "bifrost.podSecurityContext" (dict "root" . "sc" (.Values.vectorStore.qdrant.podSecurityContext | default dict)) }}
       securityContext:
         {{- . | nindent 8 }}
       {{- end }}
@@ -29,11 +29,12 @@ spec:
         - name: qdrant
           image: "{{ .Values.vectorStore.qdrant.image.repository }}:{{ .Values.vectorStore.qdrant.image.tag }}"
           imagePullPolicy: {{ .Values.vectorStore.qdrant.image.pullPolicy }}
-          {{- with include "bifrost.containerSecurityContext" (dict "root" . "sc" .Values.vectorStore.qdrant.containerSecurityContext) }}
+          {{- with include "bifrost.containerSecurityContext" (dict "root" . "sc" (.Values.vectorStore.qdrant.containerSecurityContext | default dict)) }}
           securityContext:
             {{- . | nindent 12 }}
           {{- end }}
-          {{- if .Values.openshift.enabled }}
+          {{- $openshift := .Values.openshift | default dict }}
+          {{- if ($openshift.enabled | default false) }}
           {{- /* The image's /qdrant working directory belongs to its build user, so an SCC-assigned UID
                  cannot create ./snapshots (qdrant panics at startup) or ./.qdrant-initialized there.
                  Both move onto the data volume, which the SCC's fsGroup makes writable. */}}

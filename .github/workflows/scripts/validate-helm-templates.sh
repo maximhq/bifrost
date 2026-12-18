@@ -609,6 +609,43 @@ expect_render_failure() {
   fi
 }
 
+# check_notes renders NOTES.txt offline by wrapping it in a temporary ConfigMap template. Helm
+# template intentionally omits a chart's NOTES.txt, while an install dry-run still contacts the
+# cluster with the Helm version used in CI.
+check_notes() {
+  local test_name=$1 expected=$2
+  shift 2
+  local notes_dir notes
+  notes_dir=$(mktemp -d)
+  cp -a ./helm-charts/bifrost "$notes_dir/chart"
+  mv "$notes_dir/chart/templates/NOTES.txt" "$notes_dir/NOTES.txt"
+  {
+    echo '{{- define "bifrost.notes-test" -}}'
+    sed -n '1,$p' "$notes_dir/NOTES.txt"
+    echo '{{- end -}}'
+    echo 'apiVersion: v1'
+    echo 'kind: ConfigMap'
+    echo 'metadata:'
+    echo '  name: notes-test'
+    echo 'data:'
+    echo '  notes: {{ include "bifrost.notes-test" . | toJson }}'
+  } > "$notes_dir/chart/templates/notes-test.yaml"
+  if notes=$(helm template bifrost "$notes_dir/chart" --show-only templates/notes-test.yaml \
+      --set image.tag=v1.0.0 "$@" | yq '.data.notes'); then
+    if [[ "$notes" == *"$expected"* ]]; then
+      report_result "$test_name" 0
+    else
+      report_result "$test_name" 1
+      echo -e "${YELLOW}  NOTES did not contain: $expected${NC}"
+      echo "$notes" | tail -10 | sed 's/^/    /'
+    fi
+  else
+    report_result "$test_name" 1
+    echo -e "${YELLOW}  NOTES render failed${NC}"
+  fi
+  rm -rf "$notes_dir"
+}
+
 cat > "$VALUES_DIR/tsc-values.yaml" << 'VALS'
 topologySpreadConstraints:
   - maxSkew: 1
@@ -1867,7 +1904,12 @@ check_docs "openshift disabled: default render keeps the UID 1000 and fsGroup pi
   'w = [d for d in docs if d.get("kind") == "StatefulSet"][0]["spec"]["template"]["spec"]
 assert w["securityContext"] == {"fsGroup": 1000, "runAsUser": 1000, "runAsNonRoot": True, "seccompProfile": {"type": "RuntimeDefault"}}, "pod: %r" % w["securityContext"]
 assert w["containers"][0]["securityContext"]["runAsUser"] == 1000, "container: %r" % w["containers"][0]["securityContext"]
+assert w["containers"][0]["securityContext"]["allowPrivilegeEscalation"] is False, "container: %r" % w["containers"][0]["securityContext"]
 assert not by_kind("Route"), "Route rendered without openshift.route.enabled"'
+check_docs "openshift disabled: Deployment keeps allowPrivilegeEscalation false" \
+  'w = [d for d in docs if d.get("kind") == "Deployment" and d["metadata"]["name"] == "bifrost"][0]["spec"]["template"]["spec"]
+assert w["containers"][0]["securityContext"]["allowPrivilegeEscalation"] is False, "container: %r" % w["containers"][0]["securityContext"]' \
+  --set storage.persistence.enabled=false
 check_docs "openshift disabled: bundled PostgreSQL keeps fsGroup 999 and no container securityContext" \
   'p = [d for d in by_kind("Deployment") if d["metadata"]["name"] == "bifrost-postgresql"][0]["spec"]["template"]["spec"]
 assert p["securityContext"] == {"fsGroup": 999}, "pod: %r" % p["securityContext"]
@@ -1892,6 +1934,26 @@ assert "tls" not in r["spec"], r["spec"]' \
   --set openshift.route.enabled=true --set openshift.route.host=bifrost.apps.example.com \
   --set openshift.route.tls.enabled=false \
   --set-string 'openshift.route.annotations.haproxy\.router\.openshift\.io/timeout=1h'
+check_docs "openshift: an explicitly empty Route timeout omits the annotation" \
+  'r = by_kind("Route")[0]
+assert "annotations" not in r["metadata"], r["metadata"]' \
+  --set openshift.route.enabled=true --set-string openshift.route.timeout=
+expect_render_failure "openshift: Route path must prefix the Bifrost base path" \
+  'openshift.route.path "/route" must be a prefix of bifrost.server.basePath "/api"' \
+  --set openshift.route.enabled=true --set openshift.route.path=/route \
+  --set bifrost.server.basePath=/api
+check_notes "openshift: NOTES explicit Route host includes the Route path" \
+  'https://bifrost.apps.example.com/route' \
+  --set openshift.route.enabled=true --set openshift.route.host=bifrost.apps.example.com \
+  --set openshift.route.path=/route
+check_notes "openshift: NOTES generated Route host includes the Route path" \
+  '$(oc get route bifrost -n default -o jsonpath='"'"'{.spec.host}'"'"')/route' \
+  --set openshift.route.enabled=true --set openshift.route.path=/route
+check_notes "openshift: NOTES prefers the Bifrost base path over the Route path" \
+  'https://bifrost.apps.example.com/route/api' \
+  --set openshift.route.enabled=true --set openshift.route.host=bifrost.apps.example.com \
+  --set openshift.route.path=/route \
+  --set bifrost.server.basePath=/route/api
 
 # Cleanup
 rm -f /tmp/helm-template-output.yaml

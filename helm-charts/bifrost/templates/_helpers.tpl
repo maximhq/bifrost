@@ -39,7 +39,7 @@ app.kubernetes.io/component: server
 {{- end }}
 
 {{- /* OpenShift restricted-v2 security contexts, shared by the gateway and every bundled backend.
-       Call with (dict "root" $ "sc" <securityContext map>).
+       Call with (dict "root" $ "sc" <securityContext map>), optionally adding a "defaults" map.
        restricted-v2 assigns runAsUser (MustRunAsRange) and fsGroup (MustRunAs) from the namespace's
        openshift.io/sa.scc.uid-range and supplemental-groups annotations, and rejects any value outside
        them, so with openshift.enabled the pins are dropped and the SCC fills them in. The remaining
@@ -49,7 +49,9 @@ app.kubernetes.io/component: server
        as given. */ -}}
 {{- define "bifrost.podSecurityContext" -}}
 {{- $sc := deepCopy (.sc | default dict) }}
-{{- if .root.Values.openshift.enabled }}
+{{- $sc = merge $sc (deepCopy (.defaults | default dict)) }}
+{{- $openshift := .root.Values.openshift | default dict }}
+{{- if ($openshift.enabled | default false) }}
 {{- $sc = merge (omit $sc "runAsUser" "runAsGroup" "fsGroup") (dict "runAsNonRoot" true "seccompProfile" (dict "type" "RuntimeDefault")) }}
 {{- end }}
 {{- with $sc }}{{ toYaml . }}{{ end }}
@@ -57,7 +59,9 @@ app.kubernetes.io/component: server
 
 {{- define "bifrost.containerSecurityContext" -}}
 {{- $sc := deepCopy (.sc | default dict) }}
-{{- if .root.Values.openshift.enabled }}
+{{- $sc = merge $sc (deepCopy (.defaults | default dict)) }}
+{{- $openshift := .root.Values.openshift | default dict }}
+{{- if ($openshift.enabled | default false) }}
 {{- $sc = merge (omit $sc "runAsUser" "runAsGroup") (dict "allowPrivilegeEscalation" false "capabilities" (dict "drop" (list "ALL"))) }}
 {{- end }}
 {{- with $sc }}{{ toYaml . }}{{ end }}
