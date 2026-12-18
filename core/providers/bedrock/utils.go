@@ -2409,16 +2409,29 @@ func convertMessage(ctx context.Context, model string, msg schemas.ChatMessage, 
 	if msg.ChatAssistantMessage != nil && len(msg.ChatAssistantMessage.ReasoningDetails) > 0 {
 		shape := converseReasoningShape(model)
 		for _, detail := range msg.ChatAssistantMessage.ReasoningDetails {
-			if shape == schemas.BedrockReasoningShapeRedacted {
-				// The encrypted blob replays as redactedContent. A model that also
-				// verifies signatures (Grok) answers with signed reasoningText too, which
-				// takes the text path below; the rest replays nothing.
-				if detail.Type == schemas.BifrostReasoningDetailsTypeEncrypted && detail.Data != nil && isConverseBlob(*detail.Data) {
-					contentBlocks = append(contentBlocks, BedrockContentBlock{
-						ReasoningContent: &BedrockReasoningContent{RedactedContent: detail.Data},
-					})
+			if detail.Type == schemas.BifrostReasoningDetailsTypeEncrypted {
+				// A redacted-thinking blob, the one replayable form of redacted
+				// reasoning. It goes back exactly as it arrived, as
+				// reasoningContent.redactedContent, whatever the model's reasoning
+				// text shape is: on the Chat path Claude hands the blob over in a
+				// redactedContent block of its own, so it is not a signature over
+				// thinking text and must not be turned into one.
+				if detail.Data == nil || !isConverseBlob(*detail.Data) {
+					// Not a Converse blob: it cannot even deserialize, and Bedrock
+					// fails the whole turn with an empty SerializationException that
+					// no reasoning fail-soft recognises. Drop it instead.
 					continue
 				}
+				contentBlocks = append(contentBlocks, BedrockContentBlock{
+					ReasoningContent: &BedrockReasoningContent{RedactedContent: detail.Data},
+				})
+				continue
+			}
+			if shape == schemas.BedrockReasoningShapeRedacted {
+				// The encrypted blob was handled above. A model that also verifies
+				// signatures (Grok) answers with signed reasoningText too, which takes
+				// the text path below; the rest reject reasoningText in every form with
+				// an opaque 500, so dropping it beats sending a shape they cannot accept.
 				if !converseRequiresSignedReasoning(model) {
 					continue
 				}
