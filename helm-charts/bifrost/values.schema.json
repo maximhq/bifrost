@@ -101,6 +101,49 @@
         "enabled": {
           "type": "boolean",
           "description": "Drop runAsUser/runAsGroup/fsGroup from all security contexts so the restricted-v2 SCC assigns them, and add restricted defaults (runAsNonRoot, seccompProfile RuntimeDefault, allowPrivilegeEscalation false, drop ALL capabilities)"
+        },
+        "route": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Create a route.openshift.io/v1 Route for the gateway Service"
+            },
+            "host": {
+              "type": "string",
+              "description": "Route hostname; empty lets the router generate one"
+            },
+            "path": {
+              "type": "string",
+              "description": "Path prefix to route; empty routes every path"
+            },
+            "timeout": {
+              "type": "string",
+              "pattern": "^([0-9]+(us|ms|s|m|h|d)?)?$",
+              "description": "haproxy.router.openshift.io/timeout for the Route; empty keeps the router default (30s)"
+            },
+            "annotations": {
+              "type": "object",
+              "additionalProperties": { "type": "string" },
+              "description": "Annotations for the Route"
+            },
+            "tls": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean",
+                  "description": "Terminate TLS at the router (edge termination)"
+                },
+                "insecureEdgeTerminationPolicy": {
+                  "type": "string",
+                  "enum": ["Redirect", "Allow", "None"],
+                  "description": "What the router does with plain-HTTP requests"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
         }
       },
       "additionalProperties": false

@@ -1,0 +1,46 @@
+{{- /* OpenShift Route for the gateway. OpenShift also turns a plain Ingress into a Route, so this is
+       optional; it exposes Route-only settings such as TLS termination and the router timeout. */ -}}
+{{- with .Values.openshift.route }}
+{{- if .enabled }}
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: {{ include "bifrost.fullname" $ }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "bifrost.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: server
+  {{- $annotations := deepCopy (.annotations | default dict) }}
+  {{- /* The router closes a connection after 30s without data by default, which cuts off slow LLM
+         completions; the timeout here applies unless the annotations already set one. */}}
+  {{- if and .timeout (not (hasKey $annotations "haproxy.router.openshift.io/timeout")) }}
+  {{- $_ := set $annotations "haproxy.router.openshift.io/timeout" .timeout }}
+  {{- end }}
+  {{- with $annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .host }}
+  host: {{ . | quote }}
+  {{- end }}
+  {{- with .path }}
+  path: {{ . | quote }}
+  {{- end }}
+  to:
+    kind: Service
+    name: {{ include "bifrost.fullname" $ }}
+    weight: 100
+  port:
+    targetPort: http
+  {{- /* Edge only: the gateway serves plain HTTP, so the router terminates TLS. */}}
+  {{- with .tls }}
+  {{- if .enabled }}
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: {{ .insecureEdgeTerminationPolicy | default "Redirect" }}
+  {{- end }}
+  {{- end }}
+  wildcardPolicy: None
+{{- end }}
+{{- end }}

@@ -77,6 +77,24 @@ podLabels: {}
 # Use Bifrost image v1.6.4 or later (group-0-writable data directory).
 openshift:
   enabled: false
+  # Route for the gateway (route.openshift.io/v1). Optional: OpenShift also converts the chart's
+  # Ingress into a Route; use this one for edge TLS and the router timeout.
+  route:
+    enabled: false
+    # Hostname; empty lets the router generate <name>-<namespace>.<apps domain>.
+    host: ""
+    # Path prefix to route, e.g. "/bifrost"; empty routes every path.
+    path: ""
+    # haproxy.router.openshift.io/timeout. The router default (30s) can cut off long, slow
+    # LLM completions. Empty leaves the router default. An annotation below takes precedence.
+    timeout: 300s
+    annotations: {}
+    tls:
+      # Edge termination: the router serves TLS with the ingress certificate (or the one set in
+      # annotations) and forwards plain HTTP to the gateway.
+      enabled: true
+      # Redirect, Allow or None for plain-HTTP requests.
+      insecureEdgeTerminationPolicy: Redirect
 
 # Pod-level security context. Defaults pin UID 1000 and chown fresh PVCs (fsGroup).
 # On OpenShift, set openshift.enabled: true, which drops runAsUser and fsGroup so the

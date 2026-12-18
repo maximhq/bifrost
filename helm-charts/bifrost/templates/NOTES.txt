@@ -6,7 +6,16 @@ Bifrost has been installed!
 {{- range $k, $v := .Values.ingress }}
 {{- if and (kindIs "map" $v) (hasKey $v "enabled") }}{{- $isLegacy = false }}{{- end }}
 {{- end }}
-{{- if and .Values.ingress $isLegacy .Values.ingress.enabled }}
+{{- if .Values.openshift.route.enabled }}
+
+1. Access Bifrost at:
+{{- if .Values.openshift.route.host }}
+   http{{ if .Values.openshift.route.tls.enabled }}s{{ end }}://{{ .Values.openshift.route.host }}{{ $basePath }}
+{{- else }}
+   echo "http{{ if .Values.openshift.route.tls.enabled }}s{{ end }}://$(oc get route {{ include "bifrost.fullname" . }} -n {{ .Release.Namespace }} -o jsonpath='{.spec.host}'){{ $basePath }}"
+{{- end }}
+
+{{- else if and .Values.ingress $isLegacy .Values.ingress.enabled }}
 
 1. Access Bifrost at:
 {{- range .Values.ingress.hosts }}
