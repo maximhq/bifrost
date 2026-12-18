@@ -1595,7 +1595,8 @@ func convertBifrostToolChoiceToCohereToolChoice(toolChoice schemas.ResponsesTool
 }
 
 // isResponsesToolChoiceNone reports whether the choice is "none", as a bare
-// string, a {"type":"none"} struct, or a mode-only struct with mode "none".
+// string, a {"type":"none"} struct, or an allowed_tools or mode-only struct with
+// mode "none".
 func isResponsesToolChoiceNone(toolChoice schemas.ResponsesToolChoice) bool {
 	if toolChoice.ResponsesToolChoiceStr != nil {
 		return schemas.ResponsesToolChoiceType(*toolChoice.ResponsesToolChoiceStr) == schemas.ResponsesToolChoiceTypeNone
@@ -1604,7 +1605,7 @@ func isResponsesToolChoiceNone(toolChoice schemas.ResponsesToolChoice) bool {
 		switch s.Type {
 		case schemas.ResponsesToolChoiceTypeNone:
 			return true
-		case "":
+		case schemas.ResponsesToolChoiceTypeAllowedTools, "":
 			return s.Mode != nil && schemas.ResponsesToolChoiceType(*s.Mode) == schemas.ResponsesToolChoiceTypeNone
 		}
 	}

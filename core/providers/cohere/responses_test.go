@@ -28,6 +28,7 @@ func TestToCohereResponsesRequestToolChoice(t *testing.T) {
 		{name: "struct none", toolChoice: `{"type":"none"}`, want: &none},
 		{name: "struct auto is omitted", toolChoice: `{"type":"auto"}`, want: nil},
 		{name: "allowed tools auto is omitted", toolChoice: `{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"get_weather"}]}`, want: nil},
+		{name: "allowed tools none", toolChoice: `{"type":"allowed_tools","mode":"none","tools":[{"type":"function","name":"get_weather"}]}`, want: &none},
 		{name: "allowed tools required", toolChoice: `{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"get_weather"}]}`, want: &required},
 	}
 
