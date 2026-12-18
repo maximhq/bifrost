@@ -891,6 +891,16 @@ export const cloudflareKeyConfigSchema = z
 		path: ["account_id"],
 	});
 
+// CoreWeave Forge key config schema
+export const coreweaveForgeKeyConfigSchema = z
+	.object({
+		project: z.string().optional(),
+	})
+	.transform((data) => {
+		const project = data.project?.trim();
+		return project ? { project } : undefined;
+	});
+
 // Databricks key config schema
 export const databricksKeyConfigSchema = z
 	.object({
@@ -1029,6 +1039,7 @@ export const modelProviderKeySchema = z
 		sgl_key_config: sglKeyConfigSchema.optional(),
 		databricks_key_config: databricksKeyConfigSchema.optional(),
 		cloudflare_key_config: cloudflareKeyConfigSchema.optional(),
+		coreweave_forge_key_config: coreweaveForgeKeyConfigSchema.optional(),
 		oauth_key_config: oauthKeyConfigSchema.optional(),
 		anthropic_key_config: anthropicKeyConfigSchema.optional(),
 		use_for_batch_api: z.boolean().optional(),
@@ -1821,7 +1832,7 @@ export const coreConfigSchema = z.object({
 	allowed_origins: z.array(z.string()).default(["*"]),
 	max_request_body_size_mb: z.number().min(1).default(100),
 	mcp_agent_depth: z.number().min(1).default(10),
-	mcp_tool_execution_timeout: z.number().min(1).default(30),
+	mcp_tool_execution_timeout: z.number().min(1).default(180),
 	mcp_code_mode_binding_level: z.enum(["server", "tool"]).default("server"),
 	mcp_disable_auto_tool_inject: z.boolean().default(false),
 	mcp_max_instructions_per_client: z.number().int().min(0).default(0),
