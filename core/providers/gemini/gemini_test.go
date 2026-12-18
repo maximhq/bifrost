@@ -3944,7 +3944,8 @@ func TestThinkingBudgetValidation_Chat(t *testing.T) {
 			tc := result.GenerationConfig.ThinkingConfig
 			switch {
 			case tt.wantDisabled:
-				assert.False(t, tc.IncludeThoughts, "IncludeThoughts should be false for budget=0")
+				require.NotNil(t, tc.IncludeThoughts)
+				assert.False(t, *tc.IncludeThoughts, "IncludeThoughts should be false for budget=0")
 				require.NotNil(t, tc.ThinkingBudget)
 				assert.Equal(t, int32(0), *tc.ThinkingBudget)
 			case tt.wantDynamic:
@@ -4055,7 +4056,8 @@ func TestThinkingBudgetValidation_Responses(t *testing.T) {
 			tc := result.GenerationConfig.ThinkingConfig
 			switch {
 			case tt.wantDisabled:
-				assert.False(t, tc.IncludeThoughts)
+				require.NotNil(t, tc.IncludeThoughts)
+				assert.False(t, *tc.IncludeThoughts)
 				require.NotNil(t, tc.ThinkingBudget)
 				assert.Equal(t, int32(0), *tc.ThinkingBudget)
 			case tt.wantDynamic:
@@ -4350,7 +4352,7 @@ func TestGenAIThinkingLevel_RoundTripPreservesLevelNotBudget(t *testing.T) {
 		Model: "gemini-3-flash-preview",
 		GenerationConfig: gemini.GenerationConfig{
 			ThinkingConfig: &gemini.GenerationConfigThinkingConfig{
-				IncludeThoughts: true,
+				IncludeThoughts: schemas.Ptr(true),
 				ThinkingLevel:   &level,
 			},
 		},
