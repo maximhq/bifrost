@@ -264,7 +264,8 @@ func (t *Table[K, V]) OnSet(fn func(k K, v V, writtenAt, expiresAt int64)) {
 	t.onSet.Store(&fn)
 }
 
-// OnDelete makes fn hear every later Delete that found k, expired or not, and every GetAndDelete
+// OnDelete makes fn hear every Delete that found k, expired or not, every successful DeleteIf,
+// and every GetAndDelete that returned a value. It replaces the previous observer. A nil fn removes it. fn runs
 // that returned a value, replacing the observer an earlier call installed; nil removes it. fn runs
 // on the deleting goroutine after the delete, outside every table lock, with the delete's time in
 // Unix nanoseconds. DeleteIfNewer does not reach it.
@@ -482,6 +483,28 @@ func (t *Table[K, V]) Delete(k K) {
 	if ok && fn != nil {
 		(*fn)(k, at)
 	}
+}
+
+// DeleteIf removes k only if its live value matches and reports whether it did.
+// The predicate runs under the shard lock and must not call back into the table.
+func (t *Table[K, V]) DeleteIf(k K, matches func(V) bool) bool {
+	sh := t.shard(k)
+	var at int64
+	deleted := func() bool {
+		sh.mu.Lock()
+		defer sh.mu.Unlock()
+		at = now().UnixNano()
+		e, ok := sh.get(k)
+		if !ok || !t.live(e, at) || !matches(e.v) {
+			return false
+		}
+		t.releaseLocked(sh, k)
+		return sh.del(k)
+	}()
+	if deleted {
+		t.notifyDelete(k, at)
+	}
+	return deleted
 }
 
 // GetAndDelete removes k and returns its value, so of two callers taking the same key only one

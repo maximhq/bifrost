@@ -968,3 +968,48 @@ func TestALabeledTableFilesEntriesUnderTheLabelsOfTheValueItStores(t *testing.T)
 		t.Fatalf("DeleteByLabel removed %d entries, want 1", n)
 	}
 }
+
+func TestTableDeleteIf(t *testing.T) {
+	s := newStore()
+	defer s.Close()
+	table, err := s.NewTable[string, string](context.Background(), "bindings", WithWriteTimes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	deletes := 0
+	table.OnDelete(func(k string, at int64) {
+		if _, ok := table.Get(k); ok || at == 0 {
+			t.Error("observer did not see a committed delete")
+		}
+		deletes++
+	})
+	table.PutWithTTL("session", "replacement", 0)
+	if table.DeleteIf("session", func(v string) bool { return v == "old" }) || deletes != 0 {
+		t.Fatal("stale deletion changed the binding or notified observers")
+	}
+	matches := func(v string) bool { return v == "replacement" }
+	if !table.DeleteIf("session", matches) || deletes != 1 {
+		t.Fatal("matching delete should notify exactly once")
+	}
+	if table.DeleteIf("session", matches) || deletes != 1 {
+		t.Fatal("missing binding must not notify")
+	}
+}
+
+func BenchmarkTableConditionalDelete(b *testing.B) {
+	s := newStore()
+	defer s.Close()
+	table, err := s.NewTable[string, string](context.Background(), "bench", WithWriteTimes())
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, current := range []string{"same", "replacement"} {
+		b.Run(current, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				table.PutWithTTL("session", current, time.Minute)
+				table.DeleteIf("session", func(v string) bool { return v == "same" })
+			}
+		})
+	}
+}
