@@ -1260,6 +1260,123 @@ type GenerationConfig struct {
 	ImageConfig *GeminiImageConfig `json:"imageConfig,omitempty"`
 }
 
+// flexibleInt decodes integer-valued JSON numbers (such as 10 or 10.0 emitted by
+// the google-genai Python SDK for GenerateContentConfig.top_k) while rejecting
+// fractional numbers, out-of-range values, and non-numeric types.
+type flexibleInt struct {
+	value int
+	valid bool
+}
+
+var flexibleNumberJSON = sonic.Config{UseNumber: true}.Froze()
+
+func (i *flexibleInt) UnmarshalJSON(data []byte) error {
+	var value any
+	if err := flexibleNumberJSON.Unmarshal(data, &value); err != nil {
+		return fmt.Errorf("invalid integer value: %w", err)
+	}
+
+	switch typedValue := value.(type) {
+	case nil:
+		i.value = 0
+		i.valid = false
+		return nil
+	case json.Number:
+		parsed, err := parseExactJSONInt(string(typedValue))
+		if err != nil {
+			return err
+		}
+		i.value = parsed
+		i.valid = true
+		return nil
+	default:
+		return fmt.Errorf("invalid integer value %v", typedValue)
+	}
+}
+
+func parseExactJSONInt(numStr string) (int, error) {
+	if parsed, err := strconv.ParseInt(numStr, 10, strconv.IntSize); err == nil {
+		return int(parsed), nil
+	}
+
+	neg := false
+	s := numStr
+	if strings.HasPrefix(s, "-") {
+		neg = true
+		s = s[1:]
+	}
+
+	mantissa := s
+	expStr := ""
+	if idx := strings.IndexAny(s, "eE"); idx >= 0 {
+		mantissa = s[:idx]
+		expStr = s[idx+1:]
+	}
+
+	intPart := mantissa
+	fracPart := ""
+	if dot := strings.IndexByte(mantissa, '.'); dot >= 0 {
+		intPart = mantissa[:dot]
+		fracPart = mantissa[dot+1:]
+	}
+
+	digits := strings.TrimLeft(intPart+fracPart, "0")
+	if digits == "" {
+		return 0, nil
+	}
+
+	trimmed := strings.TrimRight(digits, "0")
+	trailingZeros := len(digits) - len(trimmed)
+	digits = trimmed
+
+	var exp int64
+	if expStr != "" {
+		var err error
+		exp, err = strconv.ParseInt(expStr, 10, 64)
+		if err != nil {
+			if strings.HasPrefix(expStr, "-") {
+				return 0, fmt.Errorf("invalid integer value %q: fractional part is not allowed", numStr)
+			}
+			return 0, fmt.Errorf("invalid integer value %q: value out of range", numStr)
+		}
+	}
+
+	shift := int64(len(fracPart)) - int64(trailingZeros)
+	if exp < shift {
+		return 0, fmt.Errorf("invalid integer value %q: fractional part is not allowed", numStr)
+	}
+	// A 64-bit signed integer has at most 19 decimal digits; bound before building the string.
+	maxScale := int64(20 - len(digits))
+	if len(digits) > 20 || exp > maxScale+shift {
+		return 0, fmt.Errorf("invalid integer value %q: value out of range", numStr)
+	}
+
+	scale := int(exp - shift)
+	var buf strings.Builder
+	buf.Grow(len(digits) + scale + 1)
+	if neg {
+		buf.WriteByte('-')
+	}
+	buf.WriteString(digits)
+	for j := 0; j < scale; j++ {
+		buf.WriteByte('0')
+	}
+
+	parsed, err := strconv.ParseInt(buf.String(), 10, strconv.IntSize)
+	if err != nil {
+		return 0, fmt.Errorf("invalid integer value %q: %w", numStr, err)
+	}
+	return int(parsed), nil
+}
+
+func flexibleIntPtr(v *flexibleInt) *int {
+	if v == nil || !v.valid {
+		return nil
+	}
+	out := v.value
+	return &out
+}
+
 // UnmarshalJSON handles both camelCase and snake_case.
 //
 // The Gemini REST surface is protobuf-derived, and protobuf JSON accepts BOTH the lowerCamelCase
@@ -1295,7 +1412,8 @@ func (g *GenerationConfig) UnmarshalJSON(data []byte) error {
 		SpeechConfigSnake         *SpeechConfig                   `json:"speech_config,omitempty"`
 		StopSequencesSnake        []string                        `json:"stop_sequences,omitempty"`
 		ThinkingConfigSnake       *GenerationConfigThinkingConfig `json:"thinking_config,omitempty"`
-		TopKSnake                 *int                            `json:"top_k,omitempty"`
+		TopK                      *flexibleInt                    `json:"topK,omitempty"`
+		TopKSnake                 *flexibleInt                    `json:"top_k,omitempty"`
 		TopPSnake                 *float64                        `json:"top_p,omitempty"`
 	}{
 		Alias: (*Alias)(g),
@@ -1364,8 +1482,10 @@ func (g *GenerationConfig) UnmarshalJSON(data []byte) error {
 	if !hasJSONKey(data, "thinkingConfig") && aux.ThinkingConfigSnake != nil {
 		g.ThinkingConfig = aux.ThinkingConfigSnake
 	}
-	if !hasJSONKey(data, "topK") && aux.TopKSnake != nil {
-		g.TopK = aux.TopKSnake
+	if hasJSONKey(data, "topK") || aux.TopK != nil {
+		g.TopK = flexibleIntPtr(aux.TopK)
+	} else if hasJSONKey(data, "top_k") || aux.TopKSnake != nil {
+		g.TopK = flexibleIntPtr(aux.TopKSnake)
 	}
 	if !hasJSONKey(data, "topP") && aux.TopPSnake != nil {
 		g.TopP = aux.TopPSnake
