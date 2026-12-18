@@ -8,6 +8,7 @@ import { showLoadError } from "@/lib/utils/loadError";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { parseAsInteger, parseAsString, useQueryStates } from "nuqs";
 import { useEffect, useRef } from "react";
+import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
 const POLLING_INTERVAL = 5000;
@@ -18,6 +19,7 @@ const PAGE_SIZE = 25;
 // (`virtual_key_count`), so neither needs its own unpaginated list request; the
 // customer picker in the sheet fetches its own page on open.
 export function TeamsView() {
+	const { t } = useTranslation("governance");
 	const hasTeamsAccess = useRbac(RbacResource.Teams, RbacOperation.View);
 	const shownErrorsRef = useRef(new Set<string>());
 
@@ -25,6 +27,8 @@ export function TeamsView() {
 		{
 			search: parseAsSafeString.withDefault(""),
 			offset: parseAsInteger.withDefault(0),
+			sort_by: parseAsString.withDefault(""),
+			order: parseAsString.withDefault(""),
 			selected_team: parseAsString.withDefault(""),
 		},
 		{ history: "push" },
@@ -42,6 +46,8 @@ export function TeamsView() {
 			limit: PAGE_SIZE,
 			offset: urlState.offset,
 			search: debouncedSearch || undefined,
+			sort_by: urlState.sort_by || undefined,
+			order: urlState.order === "desc" ? "desc" : urlState.order === "asc" ? "asc" : undefined,
 		},
 		{
 			skip: !hasTeamsAccess,
@@ -68,7 +74,7 @@ export function TeamsView() {
 		const errorKey = `${!!teamsError}`;
 		if (shownErrorsRef.current.has(errorKey)) return;
 		shownErrorsRef.current.add(errorKey);
-		toast.error(`Failed to load teams: ${getErrorMessage(teamsError)}`);
+		toast.error(t("teams.loadFailed", { message: getErrorMessage(teamsError) }));
 	}, [teamsError]);
 
 	if (teamsLoading) {
@@ -89,6 +95,9 @@ export function TeamsView() {
 			offset={urlState.offset}
 			limit={PAGE_SIZE}
 			onOffsetChange={(newOffset) => setUrlState({ offset: newOffset })}
+			sortBy={urlState.sort_by}
+			order={urlState.order}
+			onSortChange={(sortBy, order) => setUrlState({ sort_by: sortBy || null, order: order || null, offset: 0 })}
 			selectedTeamId={urlState.selected_team || null}
 			onTeamAdd={() => setUrlState({ selected_team: "new" })}
 			onTeamSelect={(team) => {

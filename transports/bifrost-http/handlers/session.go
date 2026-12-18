@@ -13,6 +13,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
@@ -21,24 +22,61 @@ import (
 type SessionHandler struct {
 	configStore   configstore.ConfigStore
 	wsTicketStore *WSTicketStore
+	// live holds the client settings, read for the inference auth status.
+	live *livestore.Store
 	// setupLock is the OSS setup-lock gate (see AuthMiddleware.SetupLockMiddleware). Nil
 	// when the gate is not installed (enterprise, or no config store), in which case
 	// is-auth-enabled never reports setup_required.
 	setupLock *AuthMiddleware
+	// sockets closes a session's open dashboard sockets when logout ends it. Nil leaves them open.
+	sockets DashboardSockets
 }
 
-// NewSessionHandler creates a new session handler instance
-func NewSessionHandler(configStore configstore.ConfigStore, wsTicketStore *WSTicketStore) *SessionHandler {
+// NewSessionHandler creates a new session handler instance. configStore and wsTicketStore are nil
+// when the config store is disabled: the auth routes then report that authentication is not
+// enabled, and the WebSocket ticket route answers 503. live is the live store the client
+// settings are read from and is required.
+func NewSessionHandler(configStore configstore.ConfigStore, wsTicketStore *WSTicketStore, live *livestore.Store) (*SessionHandler, error) {
+	if live == nil {
+		return nil, MissingDependency("session", "live")
+	}
+	if live.Singletons.ClientSettings.Get() == nil {
+		return nil, fmt.Errorf("session handler: %w", livestore.ErrNoClientSettings)
+	}
 	return &SessionHandler{
 		configStore:   configStore,
 		wsTicketStore: wsTicketStore,
-	}
+		live:          live,
+	}, nil
 }
 
 // SetSetupLock tells the handler the OSS setup-lock gate is installed, so is-auth-enabled
 // reports setup_required / setup_token_configured and ws-ticket issues setup-token tickets.
 func (h *SessionHandler) SetSetupLock(m *AuthMiddleware) {
 	h.setupLock = m
+}
+
+// SetDashboardSockets gives the handler the dashboard sockets logout closes with the session.
+func (h *SessionHandler) SetDashboardSockets(sockets DashboardSockets) {
+	h.sockets = sockets
+}
+
+// setSessionTokenCookie writes (or, with an empty value in the past, expires) the HttpOnly
+// dashboard session cookie. Path stays "/" even under server.base_path: requests are
+// accepted with or without the prefix, so the cookie must ride both spellings.
+func setSessionTokenCookie(ctx *fasthttp.RequestCtx, value string, expires time.Time) {
+	cookie := fasthttp.AcquireCookie()
+	defer fasthttp.ReleaseCookie(cookie)
+	cookie.SetKey("token")
+	cookie.SetValue(value)
+	cookie.SetExpire(expires)
+	cookie.SetPath("/")
+	cookie.SetHTTPOnly(true)
+	cookie.SetSameSite(fasthttp.CookieSameSiteLaxMode)
+	if lib.RequestIsHTTPS(ctx) {
+		cookie.SetSecure(true)
+	}
+	ctx.Response.Header.SetCookie(cookie)
 }
 
 // setSetupSessionCookie writes (or, with an empty value, expires) the HttpOnly setup session
@@ -52,7 +90,7 @@ func setSetupSessionCookie(ctx *fasthttp.RequestCtx, value string, expires time.
 	cookie.SetPath("/")
 	cookie.SetHTTPOnly(true)
 	cookie.SetSameSite(fasthttp.CookieSameSiteStrictMode)
-	if ctx.IsTLS() || string(ctx.Request.Header.Peek("X-Forwarded-Proto")) == "https" {
+	if lib.RequestIsHTTPS(ctx) {
 		cookie.SetSecure(true)
 	}
 	ctx.Response.Header.SetCookie(cookie)
@@ -117,10 +155,7 @@ func (h *SessionHandler) isAuthEnabled(ctx *fasthttp.RequestCtx) {
 	// dashboard auth (this endpoint's main subject) that gates /v1/* instead of the
 	// dashboard/admin API. Surfaced here so a locked dashboard doesn't look like the whole
 	// gateway is secured when this second, easily-missed control is still off.
-	inferenceAuthEnforced := false
-	if clientConfig, err := h.configStore.GetClientConfig(ctx); err == nil && clientConfig != nil {
-		inferenceAuthEnforced = clientConfig.EnforceAuthOnInference
-	}
+	inferenceAuthEnforced := h.live.Singletons.ClientSettings.Get().EnforceAuthOnInference
 	authConfig, err := h.configStore.GetAuthConfig(ctx)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to get auth config: %v", err))
@@ -227,20 +262,7 @@ func (h *SessionHandler) login(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	// Setting cookies
-	cookie := fasthttp.AcquireCookie()
-	defer fasthttp.ReleaseCookie(cookie)
-	cookie.SetKey("token")
-	cookie.SetValue(token)
-	cookie.SetExpire(time.Now().Add(time.Hour * 24 * 30))
-	cookie.SetPath("/")
-	cookie.SetHTTPOnly(true)
-	cookie.SetSameSite(fasthttp.CookieSameSiteLaxMode)
-	// Check if source is https then set secure
-	if string(ctx.Request.Header.Peek("X-Forwarded-Proto")) == "https" {
-		cookie.SetSecure(true)
-	}
-	ctx.Response.Header.SetCookie(cookie)
+	setSessionTokenCookie(ctx, token, time.Now().Add(time.Hour*24*30))
 
 	SendJSON(ctx, map[string]any{
 		"message": "Login successful",
@@ -253,33 +275,32 @@ func (h *SessionHandler) logout(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusForbidden, "Authentication is not enabled")
 		return
 	}
-	// Get token from Authorization header
-	token := string(ctx.Request.Header.Peek("Authorization"))
-	token = strings.TrimPrefix(token, "Bearer ")
-
-	// If no token in header, try to get from cookie
+	// The Authorization header carries its own credential and ends the session it names, from
+	// anywhere. The browser's cookies (the dashboard session, whose session this ends when no
+	// header is sent, and the setup session) ride on requests any same-site page makes, so using
+	// them as the credential or expiring them must come from the dashboard. A request with a
+	// header from another site ends that session and leaves the cookies alone. With no header
+	// and neither cookie there is nothing to end or expire, and the logout is a no-op.
+	token := strings.TrimPrefix(string(ctx.Request.Header.Peek("Authorization")), "Bearer ")
+	cookieToken := string(ctx.Request.Header.Cookie("token"))
+	if cookieToken != "" || len(ctx.Request.Header.Cookie(SetupSessionCookie)) > 0 {
+		if !isCookieSessionOtherOrigin(ctx, h.live.Singletons.ClientSettings.Get().AllowedOrigins) {
+			setSessionTokenCookie(ctx, "", time.Now().Add(-time.Hour*24*30))
+			// Drop any setup session as well, so a later return to the setup lock (auth
+			// disabled again) cannot be re-entered with a cookie from before.
+			setSetupSessionCookie(ctx, "", time.Now().Add(-time.Hour))
+		} else if token == "" {
+			message := cookieSessionOtherOriginMessage
+			if cookieToken == "" {
+				message = setupSessionOtherOriginMessage
+			}
+			SendError(ctx, fasthttp.StatusForbidden, message)
+			return
+		}
+	}
 	if token == "" {
-		token = string(ctx.Request.Header.Cookie("token"))
+		token = cookieToken
 	}
-
-	// clear token from cookies
-	cookie := fasthttp.AcquireCookie()
-	defer fasthttp.ReleaseCookie(cookie)
-	cookie.SetKey("token")
-	cookie.SetValue("")
-	cookie.SetExpire(time.Now().Add(-time.Hour * 24 * 30))
-	cookie.SetPath("/")
-	cookie.SetHTTPOnly(true)
-	cookie.SetSameSite(fasthttp.CookieSameSiteLaxMode)
-	// Check if source is https then set secure
-	if string(ctx.Request.Header.Peek("X-Forwarded-Proto")) == "https" {
-		cookie.SetSecure(true)
-	}
-	ctx.Response.Header.SetCookie(cookie)
-
-	// Drop any setup session as well, so a later return to the setup lock (auth disabled
-	// again) cannot be re-entered with a cookie from before.
-	setSetupSessionCookie(ctx, "", time.Now().Add(-time.Hour))
 
 	// delete session from database if token exists
 	if token != "" {
@@ -288,6 +309,10 @@ func (h *SessionHandler) logout(ctx *fasthttp.RequestCtx) {
 			logger.Error("failed to delete session during logout: %v", err)
 			SendError(ctx, fasthttp.StatusInternalServerError, "Failed to invalidate session. Please try again.")
 			return
+		}
+		// Sockets authenticate only at the upgrade, so the session's sockets end here with its row.
+		if h.sockets != nil {
+			h.sockets.CloseSessionClients(token)
 		}
 	}
 

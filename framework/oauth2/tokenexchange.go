@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
 )
@@ -82,6 +83,26 @@ func (p *OAuth2Provider) tokenExchangeIdPResolver() schemas.TokenExchangeIdPReso
 func (p *OAuth2Provider) TokenExchangeAvailable() bool {
 	r := p.tokenExchangeIdPResolver()
 	return r != nil && r.Available()
+}
+
+// TokenExchangeConfigValidator is optionally implemented by a
+// TokenExchangeIdPResolver to check an MCP client's token_exchange settings
+// when the client is created or edited, without exchanging a token. An error
+// refuses the save, and its text is returned to the editor.
+type TokenExchangeConfigValidator interface {
+	ValidateTokenExchangeConfig(ctx context.Context, cfg *schemas.MCPTokenExchangeConfig) error
+}
+
+// ValidateTokenExchangeConfig checks cfg with the installed resolver when it
+// implements TokenExchangeConfigValidator, so the create and edit paths can
+// refuse settings before they are saved. With no resolver, or one that does
+// not validate, it returns nil.
+func (p *OAuth2Provider) ValidateTokenExchangeConfig(ctx context.Context, cfg *schemas.MCPTokenExchangeConfig) error {
+	v, ok := p.tokenExchangeIdPResolver().(TokenExchangeConfigValidator)
+	if !ok {
+		return nil
+	}
+	return v.ValidateTokenExchangeConfig(ctx, cfg)
 }
 
 // GetExchangedAccessToken returns an upstream access token for a
@@ -234,13 +255,15 @@ func isExchangeBackedTokenRow(token *tables.TableMCPOauthToken) bool {
 // through verify-exchange, which exchanges their own token again (the same
 // repair contract per-user OAuth's dead refresh tokens have).
 func (p *OAuth2Provider) refreshExchangeAdminToken(ctx context.Context, token *tables.TableMCPOauthToken) error {
-	clientConfig, err := p.configStore.GetMCPClientConfigByID(ctx, token.MCPClientID)
+	row, err := p.configStore.GetMCPClientByID(ctx, token.MCPClientID)
 	if err != nil {
 		return fmt.Errorf("failed to load MCP client for admin exchange refresh: %w", err)
 	}
-	if clientConfig == nil || clientConfig.AuthType != schemas.MCPAuthTypeTokenExchange {
+	if row == nil || schemas.MCPAuthType(row.AuthType) != schemas.MCPAuthTypeTokenExchange {
 		return fmt.Errorf("admin token row %s is not backed by a token_exchange client", token.ID)
 	}
+	stored := configstore.MCPClientConfigFromTable(row)
+	clientConfig := &stored
 	if err := validateExchangeConfig(clientConfig); err != nil {
 		return err
 	}

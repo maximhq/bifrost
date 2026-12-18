@@ -31,9 +31,12 @@ const sampleLog: RelayLog = {
 	units: 125,
 	billed_units: 125,
 	user_agent: "curl/8.0",
+	client_ip: "10.0.0.5",
+	user_email: "ada@example.com",
 	virtual_key_id: "vk-1",
 	virtual_key_name: "prod",
 	team_id: "team-1",
+	session_id: "sess-1",
 	request_id: "0b1f7a6e-2b1c-4f8e-9d6a-1f2e3d4c5b6a",
 	request_headers: { authorization: "Bearer sk-secret" },
 	request_body: '{"text":"super secret prompt"}',
@@ -49,6 +52,9 @@ describe("relayLogsToCSV", () => {
 		expect(row[RELAY_LOGS_CSV_HEADERS.indexOf("Request ID")]).toBe(sampleLog.request_id);
 		expect(row[RELAY_LOGS_CSV_HEADERS.indexOf("Cost ($)")]).toBe(0.0125);
 		expect(row).toHaveLength(RELAY_LOGS_CSV_HEADERS.length);
+		expect(row[RELAY_LOGS_CSV_HEADERS.indexOf("Client IP")]).toBe("10.0.0.5");
+		expect(RELAY_LOGS_CSV_HEADERS).not.toContain("Forwarded For");
+		expect(row[RELAY_LOGS_CSV_HEADERS.indexOf("User Email")]).toBe("ada@example.com");
 		expect(row[RELAY_LOGS_CSV_HEADERS.indexOf("Relay")]).toBe("voice");
 		expect(row[RELAY_LOGS_CSV_HEADERS.indexOf("Status")]).toBe("success");
 		// The HTTP code stays in the detail sheet; the export carries the status only, as the LLM export does.
@@ -56,11 +62,19 @@ describe("relayLogsToCSV", () => {
 		expect(row[RELAY_LOGS_CSV_HEADERS.indexOf("Billable")]).toBe("true");
 		expect(row[RELAY_LOGS_CSV_HEADERS.indexOf("Streamed")]).toBe("false");
 		expect(row[RELAY_LOGS_CSV_HEADERS.indexOf("Virtual Key")]).toBe("prod");
+		expect(row[RELAY_LOGS_CSV_HEADERS.indexOf("Session ID")]).toBe("sess-1");
 		// Falls back to the id when no name is on the row.
 		expect(row[RELAY_LOGS_CSV_HEADERS.indexOf("Team")]).toBe("team-1");
 		// Absent optional numbers are empty cells, not "undefined".
 		expect(row[RELAY_LOGS_CSV_HEADERS.indexOf("Input Tokens")]).toBe("");
 		expect(row[RELAY_LOGS_CSV_HEADERS.indexOf("Job ID")]).toBe("");
+	});
+
+	it("leaves the caller identity cells empty when the row has none", () => {
+		const row = relayLogToCSVRow({ ...sampleLog, user_email: undefined, client_ip: undefined });
+		expect(row).toHaveLength(RELAY_LOGS_CSV_HEADERS.length);
+		expect(row[RELAY_LOGS_CSV_HEADERS.indexOf("User Email")]).toBe("");
+		expect(row[RELAY_LOGS_CSV_HEADERS.indexOf("Client IP")]).toBe("");
 	});
 
 	it("starts with the header row and never includes bodies or headers", () => {
@@ -99,7 +113,7 @@ describe("formatRelayActiveFiltersSummary", () => {
 			request_id: "req-1",
 			search: "tts",
 			relay_names: ["voice", "search"],
-			statuses: ["error"],
+			status: ["error"],
 			billable: false,
 			min_cost: 0,
 			max_cost: 2,
@@ -132,5 +146,39 @@ describe("normalizeRelayExportFilters", () => {
 
 		const fixed = { start_time: "2026-01-01T00:00:00Z", end_time: "2026-01-02T00:00:00Z" };
 		expect(normalizeRelayExportFilters(fixed)).toBe(fixed);
+	});
+});
+
+describe("job rows in the export", () => {
+	const base = {
+		id: "j",
+		request_id: "j",
+		timestamp: "2026-11-24T10:00:00Z",
+		relay_name: "r",
+		kind: "job",
+		method: "",
+		path: "",
+		status: "success",
+		status_code: 0,
+		billable: true,
+		streamed: false,
+		bytes_out: 0,
+		job_id: "job-1",
+		job_status: "IN_PROGRESS",
+	} as unknown as RelayLog;
+	const col = (log: RelayLog, name: (typeof RELAY_LOGS_CSV_HEADERS)[number]) => relayLogToCSVRow(log)[RELAY_LOGS_CSV_HEADERS.indexOf(name)];
+	it("carries how a job ended and why it was not priced", () => {
+		const unpriced = {
+			...base,
+			error_details: { error: { type: "relay_job_timeout", message: "job did not finish" } },
+			job_debug: { outcome: "unpriced", polls: 3, settled_at: "2026-11-24T11:00:00Z" },
+		} as unknown as RelayLog;
+		expect(col(unpriced, "Job Status")).toBe("IN_PROGRESS");
+		expect(col(unpriced, "Job Outcome")).toBe("unpriced");
+		expect(col(unpriced, "Job Settled At")).toBe("2026-11-24T11:00:00Z");
+		expect(col(unpriced, "Unpriced Reason")).toBe("Did not finish before its timeout");
+		// A row written before job_debug had an outcome is read off its cost.
+		expect(col({ ...base, cost: 0.2 } as RelayLog, "Job Outcome")).toBe("succeeded");
+		expect(col({ ...base, kind: "call" } as RelayLog, "Job Outcome")).toBe("");
 	});
 });

@@ -4,9 +4,12 @@
  * (app/workspace/logs/utils/logsExport.ts).
  */
 
+import i18n from "@/lib/i18n";
+import type { ParseKeys } from "i18next";
 import { logAppDisplayName, mapAppToClientApp, mapUserAgentToApp } from "@/lib/constants/logs";
 import type { RelayLog, RelayLogFilters } from "@/lib/types/relays";
 import { buildCSV } from "@/lib/utils/csv";
+import { relayJobOutcome, relayJobReason } from "../relayJob";
 import { getRangeForPeriod } from "@/lib/utils/timeRange";
 
 // The column names and their order follow the LLM logs export (LOGS_CSV_HEADERS): time and request
@@ -38,6 +41,7 @@ export const RELAY_LOGS_CSV_HEADERS = [
 	"Input Tokens",
 	"Output Tokens",
 	"Total Tokens",
+	"Session ID",
 	"Virtual Key",
 	"Team",
 	"Customer",
@@ -45,6 +49,12 @@ export const RELAY_LOGS_CSV_HEADERS = [
 	"Business Unit",
 	"Project",
 	"Job ID",
+	"Job Status",
+	"Job Outcome",
+	"Job Settled At",
+	"Unpriced Reason",
+	"Client IP",
+	"User Email",
 ] as const;
 
 /** The client app for a row, resolved the way the table's App column resolves it. */
@@ -88,6 +98,7 @@ export function relayLogToCSVRow(log: RelayLog): unknown[] {
 		cell(log.input_tokens),
 		cell(log.output_tokens),
 		cell(log.total_tokens),
+		log.session_id || "",
 		log.virtual_key_name || log.virtual_key_id || "",
 		log.team_name || log.team_id || "",
 		log.customer_name || log.customer_id || "",
@@ -95,6 +106,12 @@ export function relayLogToCSVRow(log: RelayLog): unknown[] {
 		log.business_unit_name || log.business_unit_id || "",
 		log.project_name || log.project_id || "",
 		log.job_id || "",
+		log.kind === "job" ? log.job_status || "" : "",
+		log.kind === "job" ? relayJobOutcome(log) : "",
+		log.job_debug?.settled_at || "",
+		log.kind === "job" && relayJobOutcome(log) === "unpriced" ? relayJobReason(log) : "",
+		log.client_ip || "",
+		log.user_email || "",
 	];
 }
 
@@ -106,28 +123,33 @@ export function relayLogsToCSV(logs: RelayLog[]): string {
 /** A readable list of the filters in force, for the dialog's "Filters applied" line. */
 export function formatRelayActiveFiltersSummary(filters: RelayLogFilters): string[] {
 	const summary: string[] = [];
-	if (filters.request_id) summary.push(`request "${filters.request_id}"`);
-	if (filters.search) summary.push(`search "${filters.search}"`);
-	const counted: [string, string[] | undefined][] = [
-		["relays", filters.relay_names],
-		["methods", filters.methods],
-		["kinds", filters.kinds],
-		["virtual keys", filters.virtual_key_ids],
-		["users", filters.user_ids],
-		["teams", filters.team_ids],
-		["customers", filters.customer_ids],
-		["business units", filters.business_unit_ids],
-		["projects", filters.project_ids],
-		["apps", filters.apps],
+	const t = (key: ParseKeys<"observability">, options?: Record<string, unknown>) => i18n.t(key, { ns: "observability", ...options });
+	if (filters.request_id) summary.push(t("logs.export.summary.request", { value: filters.request_id }));
+	if (filters.search) summary.push(t("logs.export.summary.search", { value: filters.search }));
+	if (filters.job_id) summary.push(t("logs.export.summary.jobId", { value: filters.job_id }));
+	if (filters.session_id) summary.push(t("logs.export.summary.session", { value: filters.session_id }));
+	if (filters.unpriced) summary.push(t("relayLogs.filters.unpriced"));
+	const counted: [ParseKeys<"observability">, string[] | undefined][] = [
+		["logs.export.summary.relays", filters.relay_names],
+		["logs.export.summary.methods", filters.methods],
+		["logs.export.summary.kinds", filters.kinds],
+		["logs.export.summary.virtualKeys", filters.virtual_key_ids],
+		["logs.export.summary.users", filters.user_ids],
+		["logs.export.summary.teams", filters.team_ids],
+		["logs.export.summary.customers", filters.customer_ids],
+		["logs.export.summary.businessUnits", filters.business_unit_ids],
+		["logs.export.summary.projects", filters.project_ids],
+		["logs.export.summary.apps", filters.apps],
 	];
-	for (const [name, values] of counted) {
-		if (values && values.length > 0) summary.push(`${name} (${values.length})`);
+	for (const [key, values] of counted) {
+		if (values && values.length > 0) summary.push(t(key, { total: values.length }));
 	}
-	if (filters.statuses && filters.statuses.length > 0) summary.push(`status: ${filters.statuses.join(", ")}`);
-	if (filters.billable !== undefined) summary.push(filters.billable ? "billable only" : "non-billable only");
-	if (filters.min_cost !== undefined) summary.push(`min cost ${filters.min_cost}`);
-	if (filters.max_cost !== undefined) summary.push(`max cost ${filters.max_cost}`);
-	if (filters.period) summary.push(`period ${filters.period}`);
+	if (filters.status && filters.status.length > 0) summary.push(t("logs.export.summary.status", { value: filters.status.join(", ") }));
+	if (filters.billable !== undefined)
+		summary.push(t(filters.billable ? "logs.export.summary.billableOnly" : "logs.export.summary.nonBillableOnly"));
+	if (filters.min_cost !== undefined) summary.push(t("logs.export.summary.minCost", { value: filters.min_cost }));
+	if (filters.max_cost !== undefined) summary.push(t("logs.export.summary.maxCost", { value: filters.max_cost }));
+	if (filters.period) summary.push(t("logs.export.summary.period", { value: filters.period }));
 	return summary;
 }
 

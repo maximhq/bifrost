@@ -13,6 +13,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/sidekiq"
@@ -42,15 +43,18 @@ type WarpHandler struct {
 	// log rather than once at startup, so toggling the flag takes effect
 	// without a restart. Nil means ungated.
 	enabled func() bool
+	// live resolves Warp's own virtual key; see warpVirtualKey.
+	live *livestore.Store
 }
 
-// NewWarpLogReader adapts a log manager to what Warp reads through. Exported so
-// the server can rebind it when the logging plugin is reloaded.
-func NewWarpLogReader(manager logging.LogManager) warp.LogReader {
+// NewWarpLogReader adapts a log manager to what Warp reads through, reading model routers from
+// live as the logs API does. Exported so the server can rebind it when the logging plugin is
+// reloaded.
+func NewWarpLogReader(manager logging.LogManager, live *livestore.Store) warp.LogReader {
 	if manager == nil {
 		return nil
 	}
-	return warpLogReader{manager}
+	return warpLogReader{LogManager: manager, live: live}
 }
 
 // WarpResolvers are the governance overlays the server may have, handed to Warp
@@ -117,7 +121,8 @@ func warpVirtualKeyDecorator(store vkModelConfigReader, resolvers WarpResolvers)
 	}
 }
 
-// NewWarpHandler builds the handler and the service behind it.
+// NewWarpHandler builds the handler and the service behind it. live is where
+// Warp resolves the virtual key its settings name.
 //
 // A nil loggerPlugin is a supported deployment (logging disabled): Warp then
 // serves only its configuration routes, because its tools would have nothing to
@@ -130,8 +135,12 @@ func warpVirtualKeyDecorator(store vkModelConfigReader, resolvers WarpResolvers)
 // enabled is the Warp feature flag. The service is still built when it is off,
 // because the flag can be switched on at runtime and routes are only
 // registered once; what the flag withholds is every route and the indexing of
-// new logs.
-func NewWarpHandler(store configstore.ConfigStore, loggerPlugin *logging.LoggerPlugin, client *bifrost.Bifrost, logsStore logstore.LogStore, vectors vectorstore.VectorStore, runner *sidekiq.Runner, catalog *modelcatalog.ModelCatalog, logger schemas.Logger, enabled func() bool, resolvers WarpResolvers) *WarpHandler {
+// new logs. live, which is required, holds the service's runtime state; Shutdown
+// releases it, so a reload builds the next handler on the same store.
+func NewWarpHandler(store configstore.ConfigStore, live *livestore.Store, loggerPlugin *logging.LoggerPlugin, client *bifrost.Bifrost, logsStore logstore.LogStore, vectors vectorstore.VectorStore, runner *sidekiq.Runner, catalog *modelcatalog.ModelCatalog, logger schemas.Logger, enabled func() bool, resolvers WarpResolvers) (*WarpHandler, error) {
+	if live == nil {
+		return nil, MissingDependency("warp", "live store")
+	}
 	opts := []warp.Option{warp.WithLogger(logger), warp.WithModelCatalog(catalog), warp.WithVectorStore(vectors)}
 	if store != nil {
 		opts = append(opts, warp.WithVirtualKeyDecorator(warpVirtualKeyDecorator(store, resolvers)))
@@ -146,12 +155,16 @@ func NewWarpHandler(store configstore.ConfigStore, loggerPlugin *logging.LoggerP
 		opts = append(opts, warp.WithEmbeddingExecutor(client.EmbeddingRequest), warp.WithResponsesExecutor(warp.StreamedResponses(client.ResponsesStreamRequest)))
 	}
 	if loggerPlugin != nil {
-		opts = append(opts, warp.WithLogReader(warpLogReader{loggerPlugin.GetPluginLogManager()}))
+		opts = append(opts, warp.WithLogReader(warpLogReader{LogManager: loggerPlugin.GetPluginLogManager(), live: live}))
 	}
 	if logsStore != nil {
 		opts = append(opts, warp.WithConversationStore(logsStore))
 	}
-	handler := &WarpHandler{service: warp.NewService(store, opts...), sidekiqRunner: runner, enabled: enabled}
+	service, err := warp.NewService(store, live, opts...)
+	if err != nil {
+		return nil, err
+	}
+	handler := &WarpHandler{service: service, sidekiqRunner: runner, enabled: enabled, live: live}
 	handler.backfillStore, _ = store.(warpBackfillJobStore)
 	handler.service.RegisterBackfill(runner)
 	if loggerPlugin != nil {
@@ -164,7 +177,7 @@ func NewWarpHandler(store configstore.ConfigStore, loggerPlugin *logging.LoggerP
 	// store, and Shutdown stops it.
 	handler.service.StartHistoryCleanup()
 	handler.service.StartTopicUpkeep()
-	return handler
+	return handler, nil
 }
 
 // Shutdown stops the service's background work and log subscription.
@@ -196,8 +209,20 @@ func (h *WarpHandler) isEnabled() bool {
 // a feature nobody can use should not be paying for them. Logs written while it
 // was off can be indexed afterwards with a backfill.
 func (h *WarpHandler) indexLog(ctx context.Context, entry *logstore.Log) {
-	if !h.isEnabled() {
+	// With no indexer (Warp enabled without a vector store) IndexLog does nothing,
+	// so there is no reason to parse the row below.
+	if !h.isEnabled() || !h.service.IndexesLogs() {
 		return
+	}
+	// The logging writer serializes a row and drops its parsed payloads when it
+	// queues it. The indexer builds its text from the parsed messages and, without
+	// them, falls back to the stored search summary, so rebuild them here. Only for
+	// rows the indexer could embed: an embedding or image request would be parsed
+	// in full and then rejected.
+	if warp.IndexableLog(entry) {
+		if err := entry.DeserializeFields(); err != nil {
+			return
+		}
 	}
 	h.service.IndexLog(ctx, entry)
 }
@@ -213,6 +238,15 @@ func (h *WarpHandler) gated(next fasthttp.RequestHandler) fasthttp.RequestHandle
 		}
 		next(ctx)
 	}
+}
+
+// SearchLogs serves GET /api/logs/search from Warp's log index. It needs the
+// Warp feature flag on; the index itself reports when it is not set up.
+func (h *WarpHandler) SearchLogs(ctx context.Context, queries []string, filters *logstore.SearchFilters, limit int) (warp.SemanticSearchResult, error) {
+	if !h.isEnabled() {
+		return warp.SemanticSearchResult{}, warp.ErrUnavailable
+	}
+	return h.service.SearchLogs(ctx, queries, filters, limit)
 }
 
 // Service exposes the underlying service to in-process callers.

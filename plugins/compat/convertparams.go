@@ -1,6 +1,8 @@
 package compat
 
 import (
+	"strings"
+
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
@@ -48,6 +50,27 @@ func (p *CompatPlugin) convertUnsupportedParamValues(req *schemas.BifrostRequest
 		*budget = fittedBudget
 	}
 	return changes
+}
+
+// supportedParametersFor resolves aliases before looking up the allowlist.
+// Try a provider prefix only for namespaced model IDs such as OpenRouter's.
+// Plain model names retain the legacy lookup because the qualified row can
+// describe a different endpoint (for example, image generation).
+// The datasheet index needs provider and mode metadata before this can be
+// extended safely to plain names.
+func (p *CompatPlugin) supportedParametersFor(provider schemas.ModelProvider, model string) []string {
+	canonical := p.canonicalModel(provider, model)
+	if provider != "" && strings.Contains(canonical, "/") {
+		if params := p.modelCatalog.GetSupportedParameters(string(provider) + "/" + canonical); params != nil {
+			return params
+		}
+	}
+	if canonical != model {
+		if params := p.modelCatalog.GetSupportedParameters(canonical); params != nil {
+			return params
+		}
+	}
+	return p.modelCatalog.GetSupportedParameters(model)
 }
 
 // canonicalModel resolves a key alias to the model it names, so capability

@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -193,6 +194,43 @@ func ResolveSessionIDFromHeaders(headers map[string]string) string {
 	return ResolveHarnessSessionID(headers)
 }
 
+// ApplySessionTTLHeader applies an x-bf-session-ttl value to ctx: a Go
+// duration or a whole number of seconds. A value that is neither, is not
+// positive, or is more seconds than a duration holds is ignored so the default
+// session TTL applies. HTTP requests and WebSocket session setup both read the
+// header through this function.
+func ApplySessionTTLHeader(ctx *schemas.BifrostContext, value string) {
+	value = strings.TrimSpace(value)
+	ttl, err := time.ParseDuration(value)
+	if err != nil {
+		seconds, parseErr := strconv.ParseInt(value, 10, 64)
+		if parseErr != nil || seconds <= 0 || seconds > int64(math.MaxInt64/time.Second) {
+			return
+		}
+		ttl = time.Duration(seconds) * time.Second
+	}
+	if ttl > 0 {
+		ctx.SetValue(schemas.BifrostContextKeySessionTTL, ttl)
+	}
+}
+
+// ApplySessionAffinityHeader applies an x-bf-session-affinity value to ctx:
+// on/true/1 or off/false/0 in any case. Off keeps the session id for logs
+// without letting it pin the request; anything else is ignored. HTTP requests
+// and WebSocket session setup both read the header through this function.
+func ApplySessionAffinityHeader(ctx *schemas.BifrostContext, value string) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "on", "true", "1":
+		ctx.SetValue(schemas.BifrostContextKeySessionAffinity, true)
+	case "off", "false", "0":
+		ctx.SetValue(schemas.BifrostContextKeySessionAffinity, false)
+	default:
+		if logger != nil {
+			logger.Warn("x-bf-session-affinity is not on or off, ignoring")
+		}
+	}
+}
+
 // ResolveSessionIDFromRequest is ResolveSessionIDFromHeaders for callers that
 // hold a fasthttp header rather than the lowercased header map
 // ConvertToBifrostContext builds, notably the tracing middleware, which runs
@@ -299,6 +337,33 @@ func ExtraFieldsInHeaders(ctx *fasthttp.RequestCtx) bool {
 //	// bifrostCtx now contains propagated header values including Prometheus metrics,
 //	// Maxim tracing data, MCP filters, governance keys, API keys, cache settings,
 //	// session stickiness, and extra headers
+
+// ClientForwardedIP returns the leftmost X-Forwarded-For entry, else X-Real-IP, else "".
+// Both headers are caller-controlled and not verified unless a trusted proxy overwrites them.
+func ClientForwardedIP(ctx *fasthttp.RequestCtx) string {
+	if xff := strings.TrimSpace(string(ctx.Request.Header.Peek("X-Forwarded-For"))); xff != "" {
+		if first, _, found := strings.Cut(xff, ","); found {
+			return strings.TrimSpace(first)
+		}
+		return xff
+	}
+	return strings.TrimSpace(string(ctx.Request.Header.Peek("X-Real-IP")))
+}
+
+// matchMCPHeaderAllowlist reports how the MCP clients' combined allowed_extra_headers covers
+// header: named when an entry other than "*" matches it, allowed when any entry does.
+func matchMCPHeaderAllowlist(allowlist schemas.WhiteList, header string) (named, allowed bool) {
+	for _, entry := range allowlist {
+		if entry == "*" {
+			allowed = true
+			continue
+		}
+		if schemas.MatchEntry(entry, header) {
+			return true, true
+		}
+	}
+	return false, allowed
+}
 
 func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*schemas.BifrostContext, context.CancelFunc) {
 	// "transport-context" overhead phase: building the request-scoped BifrostContext —
@@ -416,6 +481,7 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 		// prevent auth/key overrides via x-bf-eh-*
 		"x-api-key":       true,
 		"x-goog-api-key":  true,
+		"xi-api-key":      true,
 		"x-bf-api-key":    true,
 		"x-bf-api-key-id": true,
 		"x-bf-vk":         true,
@@ -517,7 +583,7 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 			}
 			return true
 		}
-		// Handle virtual key header (x-bf-vk, authorization, x-api-key, x-goog-api-key, api-key headers)
+		// Handle virtual key header (x-bf-vk, authorization, x-api-key, x-goog-api-key, api-key, xi-api-key headers)
 		if keyStr == string(schemas.BifrostContextKeyVirtualKey) {
 			bifrostCtx.SetValue(schemas.BifrostContextKeyVirtualKey, string(value))
 			return true
@@ -542,6 +608,10 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 			return true
 		}
 		if keyStr == "api-key" && strings.HasPrefix(strings.ToLower(string(value)), governance.VirtualKeyPrefix) {
+			bifrostCtx.SetValue(schemas.BifrostContextKeyVirtualKey, string(value))
+			return true
+		}
+		if keyStr == "xi-api-key" && strings.HasPrefix(strings.ToLower(string(value)), governance.VirtualKeyPrefix) {
 			bifrostCtx.SetValue(schemas.BifrostContextKeyVirtualKey, string(value))
 			return true
 		}
@@ -625,32 +695,12 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 		}
 		// Session stickiness: per-request TTL override (duration string or seconds integer)
 		if keyStr == "x-bf-session-ttl" {
-			valueStr := strings.TrimSpace(string(value))
-			var ttlDuration time.Duration
-			var err error
-			if ttlDuration, err = time.ParseDuration(valueStr); err != nil {
-				if seconds, parseErr := strconv.Atoi(valueStr); parseErr == nil && seconds > 0 {
-					ttlDuration = time.Duration(seconds) * time.Second
-					err = nil
-				}
-			}
-			if err == nil && ttlDuration > 0 {
-				bifrostCtx.SetValue(schemas.BifrostContextKeySessionTTL, ttlDuration)
-			}
+			ApplySessionTTLHeader(bifrostCtx, string(value))
 			return true
 		}
 		// Session affinity: whether this request lets its session decide where it goes.
 		if keyStr == "x-bf-session-affinity" {
-			switch strings.ToLower(strings.TrimSpace(string(value))) {
-			case "on", "true", "1":
-				bifrostCtx.SetValue(schemas.BifrostContextKeySessionAffinity, true)
-			case "off", "false", "0":
-				bifrostCtx.SetValue(schemas.BifrostContextKeySessionAffinity, false)
-			default:
-				if logger != nil {
-					logger.Warn("x-bf-session-affinity is not on or off, ignoring")
-				}
-			}
+			ApplySessionAffinityHeader(bifrostCtx, string(value))
 			return true
 		}
 		if labelName, ok := strings.CutPrefix(keyStr, "x-bf-eh-"); ok {
@@ -684,6 +734,15 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 			}
 			return true
 		}
+		mcpNamed, mcpAllowed := matchMCPHeaderAllowlist(mcpHeaderCombinedAllowlist, keyStr)
+		// A header an MCP client names always goes to MCP servers, and to providers
+		// only when the global allowlist names it too and the global filter passes it.
+		if mcpNamed {
+			mcpExtraHeaders[keyStr] = append(mcpExtraHeaders[keyStr], string(value))
+			if !matcher.NamesAllow(keyStr) {
+				return true
+			}
+		}
 		// Direct header forwarding: when allowlist is configured, any header explicitly
 		// in the allowlist can be forwarded directly without the x-bf-eh- prefix.
 		// This enables forwarding arbitrary headers like "anthropic-beta" directly.
@@ -707,11 +766,14 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 					logger.Debug("forwarding header via allowlist: %s", keyStr)
 				}
 				extraHeaders[keyStr] = append(extraHeaders[keyStr], string(value))
+				if mcpAllowed && !mcpNamed {
+					mcpExtraHeaders[keyStr] = append(mcpExtraHeaders[keyStr], string(value))
+				}
 				return true
 			}
 		}
 		// Handle MCP extra headers
-		if mcpHeaderCombinedAllowlist.IsAllowed(keyStr) {
+		if mcpAllowed {
 			mcpExtraHeaders[keyStr] = append(mcpExtraHeaders[keyStr], string(value))
 			return true
 		}
@@ -852,6 +914,15 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 	})
 	bifrostCtx.SetValue(schemas.BifrostContextKeyRequestHeaders, allHeaders)
 
+	// Same order as enterprise audit logs: the forwarding headers first, then the TCP peer.
+	if store != nil && store.ShouldCaptureClientIP() {
+		if clientIP := ClientForwardedIP(ctx); clientIP != "" {
+			bifrostCtx.SetValue(schemas.BifrostContextKeyClientIP, clientIP)
+		} else if ip := ctx.RemoteIP(); ip != nil && !ip.IsUnspecified() {
+			bifrostCtx.SetValue(schemas.BifrostContextKeyClientIP, ip.String())
+		}
+	}
+
 	// Session stickiness: an explicit x-bf-session-id wins, otherwise the
 	// harness's own session header applies, so Claude Code / Codex CLI /
 	// OpenCode traffic gets key stickiness without the caller renaming anything.
@@ -917,6 +988,8 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 // When externalBaseURL is non-empty (set via config/UI/API), it takes priority so that
 // deployments behind a reverse proxy advertise the proxy's public URL rather than the
 // internal Host header seen by Bifrost.
+// Otherwise it is derived from the request's scheme and Host, plus server.base_path,
+// since the browser reached Bifrost under that prefix even when the proxy strips it.
 func BuildBaseURL(ctx *fasthttp.RequestCtx, externalBaseURL string) string {
 	if override := strings.TrimRight(strings.TrimSpace(externalBaseURL), "/"); override != "" {
 		if configstore.ValidatePublicBaseURL(override) == nil {
@@ -924,24 +997,41 @@ func BuildBaseURL(ctx *fasthttp.RequestCtx, externalBaseURL string) string {
 		}
 	}
 	scheme := "http"
-	xfProto := strings.ToLower(strings.TrimSpace(string(ctx.Request.Header.Peek("X-Forwarded-Proto"))))
-	if comma := strings.IndexByte(xfProto, ','); comma >= 0 {
-		xfProto = strings.TrimSpace(xfProto[:comma])
-	}
-	// x-bf-forwarded-proto is honored for setups where a managed LB overwrites the
-	// standard X-Forwarded-Proto (e.g. AWS L4 NLB -> ALB hops); the edge injects it.
-	xbfProto := strings.ToLower(strings.TrimSpace(string(ctx.Request.Header.Peek("x-bf-forwarded-proto"))))
-	if comma := strings.IndexByte(xbfProto, ','); comma >= 0 {
-		xbfProto = strings.TrimSpace(xbfProto[:comma])
-	}
-	if ctx.IsTLS() || xfProto == "https" || xbfProto == "https" {
+	if RequestIsHTTPS(ctx) {
 		scheme = "https"
 	}
 	host := string(ctx.Host())
 	if host == "" {
 		return ""
 	}
-	return fmt.Sprintf("%s://%s", scheme, host)
+	return scheme + "://" + host + BasePath()
+}
+
+// RequestIsHTTPS reports whether the client reached Bifrost over HTTPS: directly
+// over TLS, or through a proxy that says so in a forwarded-proto header (first
+// value of a comma-separated chain). x-bf-forwarded-proto exists for setups where
+// a managed LB overwrites the standard header (e.g. AWS L4 NLB -> ALB hops); the
+// edge injects it with the scheme the client really used, so when it is present
+// it decides, and X-Forwarded-Proto is only consulted without it. Every
+// scheme-dependent decision (public URLs, HSTS, cookie Secure, trace attributes)
+// goes through here so they cannot disagree.
+func RequestIsHTTPS(ctx *fasthttp.RequestCtx) bool {
+	if ctx.IsTLS() {
+		return true
+	}
+	if edge := ctx.Request.Header.Peek("x-bf-forwarded-proto"); len(edge) > 0 {
+		return forwardedProtoIsHTTPS(edge)
+	}
+	return forwardedProtoIsHTTPS(ctx.Request.Header.Peek("X-Forwarded-Proto"))
+}
+
+// forwardedProtoIsHTTPS reports whether the first value of a forwarded-proto header is https.
+func forwardedProtoIsHTTPS(value []byte) bool {
+	proto := strings.TrimSpace(string(value))
+	if comma := strings.IndexByte(proto, ','); comma >= 0 {
+		proto = strings.TrimSpace(proto[:comma])
+	}
+	return strings.EqualFold(proto, "https")
 }
 
 // BuildHTTPRequestFromFastHTTP creates an HTTPRequest from fasthttp context for streaming handlers.
@@ -950,7 +1040,7 @@ func BuildBaseURL(ctx *fasthttp.RequestCtx, externalBaseURL string) string {
 func BuildHTTPRequestFromFastHTTP(ctx *fasthttp.RequestCtx) *schemas.HTTPRequest {
 	req := schemas.AcquireHTTPRequest()
 	req.Method = string(ctx.Method())
-	req.Path = string(ctx.Path())
+	req.Path = string(ctx.Request.URI().PathOriginal())
 
 	// Copy headers
 	for key, value := range ctx.Request.Header.All() {

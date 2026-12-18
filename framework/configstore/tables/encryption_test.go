@@ -1,6 +1,7 @@
 package tables
 
 import (
+	"github.com/bytedance/sonic"
 	"os"
 	"testing"
 	"time"
@@ -283,6 +284,113 @@ func TestTableKey_NoOAuthConfig_LeavesNil(t *testing.T) {
 	assert.Nil(t, found.OAuthKeyConfig, "a static key must not gain an empty oauth config on read")
 }
 
+// TestTableKey_AnthropicWorkloadIdentityEncryptDecrypt pins the anthropic_workload_identity_json
+// column: every field survives save and find, the identity token is never readable at rest, and an
+// env reference is stored as the reference rather than the value it resolves to.
+func TestTableKey_AnthropicWorkloadIdentityEncryptDecrypt(t *testing.T) {
+	db := setupTestDB(t)
+	t.Setenv("TEST_ANTHROPIC_WIF_ORG_ID", "8c1d0f5e-0000-4000-8000-000000000001")
+
+	const jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzeXN0ZW06c2VydmljZWFjY291bnQ6Ymlmcm9zdCJ9.c2lnbmF0dXJl"
+	key := &TableKey{
+		Name:       "anthropic-wif-key",
+		ProviderID: 1,
+		Provider:   "anthropic",
+		KeyID:      "anthropic-wif-uuid-1",
+		AnthropicKeyConfig: &schemas.AnthropicKeyConfig{
+			WorkloadIdentity: &schemas.AnthropicWorkloadIdentityConfig{
+				FederationRuleID: *schemas.NewSecretVar("fdrl_01abc"),
+				OrganizationID:   *schemas.NewSecretVar("env.TEST_ANTHROPIC_WIF_ORG_ID"),
+				ServiceAccountID: *schemas.NewSecretVar("svac_01def"),
+				WorkspaceID:      schemas.NewSecretVar("wrkspc_01ghi"),
+				IdentitySource:   &schemas.IdentitySource{Type: schemas.IdentitySourceInline, Token: schemas.NewSecretVar(jwt)},
+			},
+		},
+	}
+	require.NoError(t, db.Create(key).Error)
+
+	raw := rawRow(t, db, "config_keys", key.ID)
+	assert.Equal(t, "encrypted", raw["encryption_status"])
+	stored, _ := raw["anthropic_workload_identity_json"].(string)
+	require.NotEmpty(t, stored)
+	assert.NotContains(t, stored, jwt, "the identity token must be encrypted at rest")
+	assert.NotContains(t, stored, "fdrl_01abc", "the whole block is encrypted, not only the token")
+	plain, err := encrypt.Decrypt(stored)
+	require.NoError(t, err)
+	assert.Contains(t, plain, `"organization_id":"env.TEST_ANTHROPIC_WIF_ORG_ID"`)
+	assert.NotContains(t, plain, "8c1d0f5e", "the resolved env value must not be persisted")
+
+	var found TableKey
+	require.NoError(t, db.First(&found, key.ID).Error)
+	require.True(t, found.AnthropicKeyConfig.HasWorkloadIdentity())
+	got := found.AnthropicKeyConfig.WorkloadIdentity
+	assert.Equal(t, "fdrl_01abc", got.FederationRuleID.GetValue())
+	assert.True(t, got.OrganizationID.IsFromEnv(), "the env reference must survive persistence")
+	assert.Equal(t, "env.TEST_ANTHROPIC_WIF_ORG_ID", got.OrganizationID.GetRawRef())
+	assert.Equal(t, "8c1d0f5e-0000-4000-8000-000000000001", got.OrganizationID.GetValue())
+	assert.Equal(t, "svac_01def", got.ServiceAccountID.GetValue())
+	assert.Equal(t, "wrkspc_01ghi", secretVarPtrValue(got.WorkspaceID))
+	require.NotNil(t, got.IdentitySource)
+	assert.Equal(t, schemas.IdentitySourceInline, got.IdentitySource.Type)
+	assert.Equal(t, jwt, secretVarPtrValue(got.IdentitySource.Token))
+
+	// Clearing the block clears the column.
+	found.AnthropicKeyConfig = nil
+	require.NoError(t, db.Save(&found).Error)
+	assert.Nil(t, rawRow(t, db, "config_keys", key.ID)["anthropic_workload_identity_json"])
+	var cleared TableKey
+	require.NoError(t, db.First(&cleared, key.ID).Error)
+	assert.Nil(t, cleared.AnthropicKeyConfig)
+}
+
+func TestTableKey_AnthropicWorkloadIdentityOmitsUnsetFields(t *testing.T) {
+	db := setupTestDB(t)
+
+	key := &TableKey{
+		Name:       "anthropic-wif-file",
+		ProviderID: 1,
+		Provider:   "anthropic",
+		KeyID:      "anthropic-wif-uuid-2",
+		AnthropicKeyConfig: &schemas.AnthropicKeyConfig{
+			WorkloadIdentity: &schemas.AnthropicWorkloadIdentityConfig{
+				FederationRuleID: *schemas.NewSecretVar("fdrl_01abc"),
+				OrganizationID:   *schemas.NewSecretVar("org-uuid"),
+				ServiceAccountID: *schemas.NewSecretVar("svac_01def"),
+				IdentitySource:   &schemas.IdentitySource{Type: schemas.IdentitySourceFile, Path: schemas.NewSecretVar("/var/run/secrets/anthropic/token")},
+			},
+		},
+	}
+	require.NoError(t, db.Create(key).Error)
+
+	var found TableKey
+	require.NoError(t, db.First(&found, key.ID).Error)
+	require.True(t, found.AnthropicKeyConfig.HasWorkloadIdentity())
+	src := found.AnthropicKeyConfig.WorkloadIdentity.IdentitySource
+	require.NotNil(t, src)
+	assert.Equal(t, "/var/run/secrets/anthropic/token", secretVarPtrValue(src.Path))
+	assert.Nil(t, src.Token, "an unset identity token must round-trip as nil")
+	assert.Nil(t, found.AnthropicKeyConfig.WorkloadIdentity.WorkspaceID)
+	assert.NoError(t, found.AnthropicKeyConfig.WorkloadIdentity.Validate(), "the reloaded block must still validate")
+}
+
+func TestTableKey_NoAnthropicConfig_LeavesNil(t *testing.T) {
+	db := setupTestDB(t)
+
+	key := &TableKey{
+		Name:       "anthropic-static",
+		ProviderID: 1,
+		Provider:   "anthropic",
+		KeyID:      "anthropic-static-uuid-1",
+		Value:      *schemas.NewSecretVar("sk-ant-test"),
+	}
+	require.NoError(t, db.Create(key).Error)
+
+	assert.Nil(t, rawRow(t, db, "config_keys", key.ID)["anthropic_workload_identity_json"])
+	var found TableKey
+	require.NoError(t, db.First(&found, key.ID).Error)
+	assert.Nil(t, found.AnthropicKeyConfig, "a static key must not gain an empty anthropic config on read")
+}
+
 func TestTableKey_BedrockFieldsEncryptDecrypt(t *testing.T) {
 	db := setupTestDB(t)
 
@@ -348,6 +456,39 @@ func TestTableKey_BedrockFieldsEncryptDecrypt(t *testing.T) {
 	assert.Equal(t, "my-batch-bucket", found.BedrockKeyConfig.BatchS3Config.Buckets[0].BucketName)
 	assert.Equal(t, "jobs/", found.BedrockKeyConfig.BatchS3Config.Buckets[0].Prefix)
 	assert.True(t, found.BedrockKeyConfig.BatchS3Config.Buckets[0].IsDefault)
+}
+
+// batch_s3_config is stored as one JSON column, so allow_any_bucket travels in it with the bucket
+// list: written, encrypted, read back, with and without a list.
+func TestTableKey_BedrockAllowAnyBucketRoundTrips(t *testing.T) {
+	for name, batch := range map[string]string{
+		"alone":         `{"allow_any_bucket":true}`,
+		"beside a list": `{"buckets":[{"bucket_name":"team-files","prefix":"uploads/"}],"allow_any_bucket":true}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := setupTestDB(t)
+			var cfg schemas.BatchS3Config
+			require.NoError(t, sonic.Unmarshal([]byte(batch), &cfg))
+			key := &TableKey{
+				Name: "bedrock-opt-out", ProviderID: 1, Provider: "bedrock", KeyID: "bedrock-opt-out-" + name,
+				BedrockKeyConfig: &schemas.BedrockKeyConfig{
+					AccessKey:     *schemas.NewSecretVar("AKIAIOSFODNN7EXAMPLE"),
+					SecretKey:     *schemas.NewSecretVar("secret"),
+					Region:        schemas.NewSecretVar("us-east-1"),
+					BatchS3Config: &cfg,
+				},
+			}
+			require.NoError(t, db.Create(key).Error)
+
+			var found TableKey
+			require.NoError(t, db.First(&found, key.ID).Error)
+			require.NotNil(t, found.BedrockKeyConfig)
+			require.NotNil(t, found.BedrockKeyConfig.BatchS3Config, "the batch config was lost on read")
+			data, err := sonic.Marshal(found.BedrockKeyConfig.BatchS3Config)
+			require.NoError(t, err)
+			assert.Contains(t, string(data), `"allow_any_bucket":true`, "allow_any_bucket did not survive the key JSON column")
+		})
+	}
 }
 
 func TestTableKey_SecretVarNotEncrypted(t *testing.T) {
@@ -2306,6 +2447,44 @@ func TestTableKey_CloudflareUnresolvedSecretVar_RoundTrip(t *testing.T) {
 	require.NotNil(t, found.CloudflareKeyConfig, "CloudflareKeyConfig was wiped on reload")
 	assert.Equal(t, "env.FAKE_CLOUDFLARE_ACCOUNT_ID_FOR_TEST", found.CloudflareKeyConfig.AccountID.GetRawRef())
 	assert.True(t, found.CloudflareKeyConfig.AccountID.IsFromSecret())
+}
+
+func TestTableKey_CoreWeaveForgeProject_PlainTextRoundTrip(t *testing.T) {
+	db := setupTestDB(t)
+
+	key := &TableKey{
+		Name:       "coreweave-forge-key",
+		ProviderID: 1,
+		Provider:   "coreweave_forge",
+		KeyID:      "coreweave-forge-uuid-1",
+		Value:      *schemas.NewSecretVar("cw-secret-token"),
+		CoreWeaveForgeKeyConfig: &schemas.CoreWeaveForgeKeyConfig{
+			Project: "acme-team/prod-inference",
+		},
+	}
+
+	require.NoError(t, db.Create(key).Error)
+
+	// Verify stored column is plain text (not encrypted).
+	var rawProject *string
+	require.NoError(t, db.Raw("SELECT coreweave_forge_project FROM config_keys WHERE id = ?", key.ID).Scan(&rawProject).Error)
+	require.NotNil(t, rawProject)
+	assert.Equal(t, "acme-team/prod-inference", *rawProject)
+
+	// Verify AfterFind rebuilds CoreWeaveForgeKeyConfig.
+	var found TableKey
+	require.NoError(t, db.First(&found, key.ID).Error)
+	require.NotNil(t, found.CoreWeaveForgeKeyConfig)
+	assert.Equal(t, "acme-team/prod-inference", found.CoreWeaveForgeKeyConfig.Project)
+
+	// Clearing the config clears the column and reloads as nil.
+	found.CoreWeaveForgeKeyConfig = nil
+	require.NoError(t, db.Save(&found).Error)
+
+	var cleared TableKey
+	require.NoError(t, db.First(&cleared, key.ID).Error)
+	assert.Nil(t, cleared.CoreWeaveForgeProject)
+	assert.Nil(t, cleared.CoreWeaveForgeKeyConfig)
 }
 
 // TestTableKey_VertexPlainValue_RoundTrip is a sanity check ensuring that plain

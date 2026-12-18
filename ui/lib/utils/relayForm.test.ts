@@ -1,16 +1,24 @@
-import { describe, expect, it } from "vitest";
-import type { Relay } from "@/lib/types/relays";
-import { relayAuthSchema, relayFormSchema, relayNetworkFormSchema, relayUsageBaseSchema } from "@/lib/types/schemas";
+import { readFileSync } from "node:fs";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Relay, RelayRouteConfig } from "@/lib/types/relays";
+import { parseJSONExact, relayAuthSchema, relayFormSchema, relayNetworkFormSchema, relayUsageBaseSchema } from "@/lib/types/schemas";
 import {
+	displayOrder,
+	hasRoundedBodyOverride,
 	cleanJob,
 	cleanUsage,
 	describePricing,
 	emptyNetworkForm,
 	emptyRelayForm,
 	emptyUsageForm,
+	locateRoute,
 	mergeUsage,
+	routeKey,
+	toBodyOverridePairs,
+	toBodyOverrides,
 	toRelayConfig,
 	toRelayForm,
+	relayGatewayPath,
 } from "./relayForm";
 
 const stored: Relay = {
@@ -28,19 +36,89 @@ const stored: Relay = {
 };
 
 describe("relay form", () => {
-	it("round-trips an endpoint, keeping route overrides and the redacted secret", () => {
-		const back = toRelayConfig(toRelayForm(stored));
-		expect(back.credential?.value?.value).toBe("tvly-*******6789");
-		expect(back.extra_headers?.["X-Tenant"].value).toBe("acme");
-		expect(back.routes?.[1].usage).toEqual({ cost_per_request: 0, cost_per_unit: 0.016 });
-		expect(back.routes?.[2].billable).toBe(true);
-		expect(back.routes?.[2].headers).toEqual({ "X-Kind": "poll" });
-		expect(back.routes?.[0].billable).toBeUndefined();
-		expect(back.routes?.[2].enabled).toBe(false);
-		expect(back.routes?.[0].enabled).toBeUndefined();
+	it("round-trips body overrides on the relay and its routes as JSON values", () => {
+		const withOverrides: Relay = {
+			...stored,
+			body_overrides: { include_usage: true },
+			routes: [
+				{ method: "POST", path: "/search", body_overrides: { "options.depth": "advanced", limits: { max: 3 }, tags: [1, 2], none: null } },
+				{ method: "POST", path: "/extract" },
+			],
+		};
+		const form = toRelayForm(withOverrides);
+		expect(form.body_overrides).toEqual([{ name: "include_usage", value: "true" }]);
+		expect(form.routes[0].body_overrides).toContainEqual({ name: "options.depth", value: '"advanced"' });
+		const back = toRelayConfig(form);
+		expect(back.body_overrides).toEqual({ include_usage: true });
+		expect(back.routes?.find((r) => r.path === "/search")?.body_overrides).toEqual({
+			"options.depth": "advanced",
+			limits: { max: 3 },
+			tags: [1, 2],
+			none: null,
+		});
+		expect(back.routes?.find((r) => r.path === "/extract")).not.toHaveProperty("body_overrides");
 	});
 
-	it("keeps settings the form does not edit, and tells an explicit direct proxy from inheriting", () => {
+	it("keeps a __proto__ path as a field", () => {
+		const out = toBodyOverrides([{ name: "__proto__", value: "true" }]);
+		expect(out && Object.keys(out)).toEqual(["__proto__"]);
+		expect(JSON.stringify(out)).toBe('{"__proto__":true}');
+	});
+
+	it("saves no body_overrides when every row is blank", () => {
+		expect(toBodyOverrides([{ name: "", value: "" }])).toBeUndefined();
+		expect(toBodyOverrides(undefined)).toBeUndefined();
+		expect(toBodyOverridePairs(undefined)).toEqual([]);
+		expect(toRelayConfig(toRelayForm(stored)).body_overrides).toBeUndefined();
+	});
+
+	it("saves a route's switch that turns the relay's enforced fields off, and leaves it out when on", () => {
+		const relay = {
+			...stored,
+			body_overrides: { include_usage: true },
+			routes: [
+				{ method: "POST" as const, path: "/off", inherit_body_overrides: false },
+				{ method: "POST" as const, path: "/on", inherit_body_overrides: true },
+			],
+		};
+		const back = toRelayConfig(toRelayForm(relay));
+		expect(back.routes?.find((r) => r.path === "/off")?.inherit_body_overrides).toBe(false);
+		expect(back.routes?.find((r) => r.path === "/on")).not.toHaveProperty("inherit_body_overrides");
+	});
+
+	it("round-trips an endpoint, keeping route overrides and the redacted secret", () => {
+		const back = toRelayConfig(toRelayForm(stored));
+		const route = (path: string) => back.routes?.find((r) => r.path === path);
+		expect(back.credential?.value?.value).toBe("tvly-*******6789");
+		expect(back.extra_headers?.["X-Tenant"].value).toBe("acme");
+		expect(route("/extract")?.usage).toEqual({ cost_per_request: 0, cost_per_unit: 0.016 });
+		expect(route("/jobs/*")?.billable).toBe(true);
+		expect(route("/jobs/*")?.headers).toEqual({ "X-Kind": "poll" });
+		expect(route("/search")?.billable).toBeUndefined();
+		expect(route("/jobs/*")?.enabled).toBe(false);
+		expect(route("/search")?.enabled).toBeUndefined();
+	});
+
+	it("drops the hidden price of a route that is not billed, keeping its model and token mapping", () => {
+		const routes: RelayRouteConfig[] = [
+			{ method: "GET", path: "/status", usage: { cost_per_request: 0.5 } },
+			{
+				method: "POST",
+				path: "/free",
+				billable: false,
+				usage: { cost_per_unit: 0.01, units_path: "u", model_path: "model", model_source: "query", total_tokens_path: "usage.total" },
+			},
+			{ method: "POST", path: "/search", usage: { cost_per_request: 0.02 } },
+		];
+		const back = toRelayConfig(toRelayForm({ ...stored, routes }));
+		const route = (path: string) => back.routes?.find((r) => r.path === path);
+		expect(route("/status")?.usage).toBeUndefined();
+		// The gateway reads the model and tokens on every call, billed or not; only pricing is dropped.
+		expect(route("/free")?.usage).toEqual({ model_path: "model", model_source: "query", total_tokens_path: "usage.total" });
+		expect(route("/search")?.usage).toEqual({ cost_per_request: 0.02 });
+	});
+
+	it("keeps settings the form does not edit, and saves a none proxy as unset, as for providers", () => {
 		const aws: Relay = {
 			...stored,
 			auth: { type: "aws_sigv4", aws: { service: "textract" } },
@@ -53,8 +131,9 @@ describe("relay form", () => {
 		expect(back.credential?.aws?.session_name?.value).toBe("bifrost");
 		expect(back.proxy_config?.ca_cert_pem?.value).toBe("<REDACTED>");
 
-		const direct = toRelayConfig(toRelayForm({ ...stored, proxy_config: { type: "none" } }));
-		expect(direct.proxy_config).toEqual({ type: "none" });
+		// "none" is an unconfigured proxy: it inherits the global proxy exactly as an unset one does.
+		const none = toRelayConfig(toRelayForm({ ...stored, proxy_config: { type: "none" } }));
+		expect(none.proxy_config).toBeUndefined();
 		const inherits = toRelayConfig(toRelayForm({ ...stored, proxy_config: undefined }));
 		expect(inherits.proxy_config).toBeUndefined();
 	});
@@ -108,7 +187,7 @@ describe("relay form", () => {
 			succeeded: ["SUCCEEDED"],
 			failed: [],
 			interval_seconds: 30,
-			timeout_seconds: undefined,
+			timeout_seconds: null,
 			usage: { units_path: "DocumentMetadata.Pages", cost_per_unit: 0.0015, cost_per_request: undefined },
 		});
 		expect(job).toEqual({
@@ -119,6 +198,12 @@ describe("relay form", () => {
 			interval_seconds: 30,
 			usage: { units_path: "DocumentMetadata.Pages", cost_per_unit: 0.0015 },
 		});
+	});
+
+	it("keeps a job's reused id switch, which only the API used to set", () => {
+		const job = { id_path: "id", poll: { path: "/jobs/{{job.id}}" }, status_path: "status", succeeded: ["done"] };
+		expect(cleanJob({ ...job, reused_id_is_new_job: true }).reused_id_is_new_job).toBe(true);
+		expect(cleanJob({ ...job, reused_id_is_new_job: false })).not.toHaveProperty("reused_id_is_new_job");
 	});
 
 	it("leaves the reported cost out of the price when the relay ignores it", () => {
@@ -200,5 +285,103 @@ describe("usage form defaults", () => {
 		const back = toRelayConfig(form);
 		expect(back.network).toEqual({ timeout_seconds: 30 });
 		expect(back.auth).toEqual({ type: "header", header_name: "X-Key" });
+	});
+
+	it("treats a cleared (null) field as unset when merging and saving", () => {
+		expect(mergeUsage({ cost_per_request: 0.01, units_path: "u" }, { cost_per_request: null, units_path: "" })).toEqual({
+			cost_per_request: 0.01,
+			units_path: "u",
+		});
+		expect(cleanUsage({ ...emptyUsageForm(), cost_per_unit: null, cost_per_request: 0 }, true)).toEqual({ cost_per_request: 0 });
+	});
+});
+
+describe("relayGatewayPath", () => {
+	afterEach(() => {
+		vi.unstubAllGlobals();
+	});
+
+	it("is the server's path, or /relay/<name> without one, at the domain root", () => {
+		expect(relayGatewayPath({ name: "tavily", url: "/relay/tavily" })).toBe("/relay/tavily");
+		expect(relayGatewayPath({ name: "tavily" })).toBe("/relay/tavily");
+	});
+
+	it("carries server.base_path, since the copied path is what a client sends through the proxy", () => {
+		vi.stubGlobal("window", { __BIFROST_BASE_PATH__: "/bifrost" });
+		expect(relayGatewayPath({ name: "tavily", url: "/relay/tavily" })).toBe("/bifrost/relay/tavily");
+		expect(relayGatewayPath({ name: "tavily" })).toBe("/bifrost/relay/tavily");
+	});
+});
+
+describe("locateRoute", () => {
+	const r = (path: string) => ({ method: "GET", path, headers: [] });
+
+	it("follows the opened route when the list reorders", () => {
+		expect(locateRoute([r("/a"), r("/b")], 0, routeKey(r("/b")))).toBe(1);
+	});
+
+	it("keeps the position of an identical duplicate", () => {
+		expect(locateRoute([r("/a"), r("/a")], 1, routeKey(r("/a")))).toBe(1);
+	});
+
+	it("reports a route that is gone", () => {
+		expect(locateRoute([r("/a")], 0, routeKey(r("/b")))).toBe(-1);
+	});
+
+	it("treats header matchers as part of the route", () => {
+		const start = { ...r("/"), headers: [{ name: "X-Target", value: "Start" }] };
+		const get = { ...r("/"), headers: [{ name: "x-target", value: "Get" }] };
+		expect(locateRoute([get, start], 0, routeKey(start))).toBe(1);
+	});
+
+	it("never takes another route whose headers read the same when glued together", () => {
+		const one = { ...r("/"), headers: [{ name: "x", value: "a y: b" }] };
+		const two = {
+			...r("/"),
+			headers: [
+				{ name: "x", value: "a" },
+				{ name: "y", value: "b" },
+			],
+		};
+		expect(routeKey(one)).not.toBe(routeKey(two));
+		expect(locateRoute([two], 0, routeKey(one)), "the opened route is gone, so nothing is overwritten").toBe(-1);
+	});
+});
+
+describe("exact body override numbers", () => {
+	it("keeps digits a double cannot hold, from the API and from the form", () => {
+		const loaded = parseJSONExact('{"tenant":9007199254740993,"limit":5,"nested":{"id":12345678901234567891}}');
+		expect(JSON.stringify(loaded)).toBe('{"tenant":9007199254740993,"limit":5,"nested":{"id":12345678901234567891}}');
+		const pairs = toBodyOverridePairs(loaded as { tenant: unknown; limit: unknown } as Record<string, unknown>);
+		expect(pairs.find((p) => p.name === "tenant")?.value).toBe("9007199254740993");
+		expect(JSON.stringify(toBodyOverrides(pairs))).toContain('"tenant":9007199254740993');
+	});
+});
+
+describe("hasRoundedBodyOverride", () => {
+	const relay = (overrides: Record<string, unknown>, routeOverrides?: Record<string, unknown>) =>
+		({
+			name: "r",
+			body_overrides: overrides,
+			routes: routeOverrides ? [{ method: "POST", path: "/", body_overrides: routeOverrides }] : [],
+		}) as unknown as Relay;
+	it("flags a whole number past 2^53 read by a browser without JSON.rawJSON", () => {
+		expect(hasRoundedBodyOverride(relay({ seed: 9007199254740992 }), false)).toBe(true);
+		expect(hasRoundedBodyOverride(relay({}, { nested: { ids: [1, 9007199254740992] } }), false)).toBe(true);
+	});
+	it("leaves ordinary numbers alone", () => {
+		expect(hasRoundedBodyOverride(relay({ max: 50, ratio: 0.5, big: 9007199254740991 }), false)).toBe(false);
+		expect(hasRoundedBodyOverride(relay({ huge: Infinity }), false), "a number past a double's range").toBe(true);
+	});
+	it("never flags in a browser that keeps exact digits", () => {
+		expect(hasRoundedBodyOverride(relay({ seed: 9007199254740992 }), true)).toBe(false);
+	});
+});
+
+describe("displayOrder", () => {
+	it("follows the gateway's match_order, and falls back to the saved order when it is unusable", () => {
+		expect(displayOrder([2, 1, 0], 3)).toEqual([2, 1, 0]);
+		for (const bad of [undefined, [0, 1], [0, 0, 1], [0, 1.5, 2], [0, 1, 3], [-1, 0, 1]])
+			expect(displayOrder(bad, 3), JSON.stringify(bad)).toEqual([0, 1, 2]);
 	});
 });

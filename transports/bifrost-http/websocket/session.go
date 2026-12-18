@@ -42,6 +42,8 @@ type Session struct {
 
 	// realtimeOutputText accumulates assistant/provider turn text until the terminal event.
 	realtimeOutputText string
+	// realtimeInterimUsage totals the generations of the current turn that did not end it.
+	realtimeInterimUsage *schemas.BifrostLLMUsage
 
 	// realtimeTurnInputs accumulates finalized user/tool inputs in arrival order so the
 	// completed assistant turn can persist the full turn history instead of only the
@@ -55,11 +57,18 @@ type Session struct {
 
 	// realtimeVoice holds the voice from the latest session configuration.
 	realtimeVoice string
+	// realtimeVoiceType holds that voice's type, such as Azure Voice Live's "azure-standard".
+	realtimeVoiceType string
 
 	// realtimeTurnHooks tracks the active turn-scoped plugin pipeline between
 	// response.create and response.done.
 	realtimeTurnHooks *RealtimeTurnPluginState
 	realtimeTurnBusy  bool
+
+	realtimeAvatar RealtimeAvatar // realtime avatar time and the unit that bills it
+
+	realtimeTranslator   schemas.RealtimeTranslator // nil when the provider's frames map event by event
+	realtimeTranslatorMu sync.Mutex                 // orders translation and the provider writes it produces
 
 	closed bool
 }
@@ -85,6 +94,91 @@ type RealtimeTurnPluginState struct {
 	PreHookValues  map[any]any
 	TraceID        string
 	RawStore       bool
+}
+
+// RealtimeAvatar is the billable time of a realtime avatar on a session and the unit that bills it. Time
+// runs from Start until Stop; a provider that stops billing an idle avatar sets IdleLimit, and time past
+// that limit after the avatar went idle is not billed.
+type RealtimeAvatar struct {
+	Unit      *RealtimeTurnPluginState // admitted when the avatar starts, settled when its billing ends
+	Custom    bool                     // the configured avatar is a custom avatar
+	IdleLimit time.Duration            // billing stops this long after the avatar goes idle; zero for never
+	Since     time.Time                // when the running avatar started; zero while none runs
+	IdleSince time.Time                // when the running avatar went idle; zero while it speaks
+	Active    time.Duration            // billable time of runs that ended
+}
+
+// Running reports whether the avatar is being timed.
+func (a *RealtimeAvatar) Running() bool {
+	return !a.Since.IsZero()
+}
+
+// Start starts timing at now unless the avatar already runs. An avatar starts idle.
+func (a *RealtimeAvatar) Start(now time.Time) {
+	if !a.Running() {
+		a.Since, a.IdleSince = now, now
+	}
+}
+
+// Idle marks the running avatar idle at now, unless it already is.
+func (a *RealtimeAvatar) Idle(now time.Time) {
+	if a.Running() && a.IdleSince.IsZero() {
+		a.IdleSince = now
+	}
+}
+
+// Speaking marks the running avatar speaking at now. Speech after the idle limit ran out starts a new run.
+func (a *RealtimeAvatar) Speaking(now time.Time) {
+	if !a.Running() {
+		return
+	}
+	if a.idleExpired(now) {
+		a.Stop(now)
+		a.Since = now
+	}
+	a.IdleSince = time.Time{}
+}
+
+// Stop ends the running avatar's billable time at now, or where its idle limit ran out if earlier.
+func (a *RealtimeAvatar) Stop(now time.Time) {
+	if !a.Running() {
+		return
+	}
+	end := now
+	if a.idleExpired(now) {
+		end = a.IdleSince.Add(a.IdleLimit)
+	}
+	if d := end.Sub(a.Since); d > 0 {
+		a.Active += d
+	}
+	a.Since, a.IdleSince = time.Time{}, time.Time{}
+}
+
+// Configure sets the avatar's kind and idle limit. When the kind changes after time accrued under the
+// old one, it returns that time and its unit to settle, and a running avatar goes on under the new kind
+// as the same avatar: speaking if it was, or idle since when it went idle.
+func (a *RealtimeAvatar) Configure(custom bool, idleLimit time.Duration, now time.Time) (ended RealtimeAvatar, split bool) {
+	a.IdleLimit = idleLimit
+	if a.Custom == custom {
+		return RealtimeAvatar{}, false
+	}
+	if a.Unit == nil && a.Active == 0 && !a.Running() {
+		a.Custom = custom
+		return RealtimeAvatar{}, false
+	}
+	running, idleSince := a.Running(), a.IdleSince
+	a.Stop(now)
+	ended = RealtimeAvatar{Unit: a.Unit, Custom: a.Custom, Active: a.Active}
+	*a = RealtimeAvatar{Custom: custom, IdleLimit: idleLimit}
+	if running {
+		a.Since, a.IdleSince = now, idleSince
+	}
+	return ended, true
+}
+
+// idleExpired reports whether the avatar has been idle past its idle limit at now.
+func (a *RealtimeAvatar) idleExpired(now time.Time) bool {
+	return a.IdleLimit > 0 && !a.IdleSince.IsZero() && now.After(a.IdleSince.Add(a.IdleLimit))
 }
 
 // NewSession creates a new session for a client WebSocket connection.
@@ -243,6 +337,56 @@ func (s *Session) RealtimeVoice() string {
 	return s.realtimeVoice
 }
 
+// SetRealtimeVoiceType updates the tracked voice type from session configuration.
+func (s *Session) SetRealtimeVoiceType(voiceType string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.realtimeVoiceType = voiceType
+}
+
+// RealtimeVoiceType returns the current session voice's type, or empty string.
+func (s *Session) RealtimeVoiceType() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.realtimeVoiceType
+}
+
+// UpdateRealtimeAvatar applies update to the session's avatar under the session lock. The avatar outlives
+// Close: the relay that started it settles it when it ends, so a session closed by a shutdown still bills it.
+func (s *Session) UpdateRealtimeAvatar(update func(a *RealtimeAvatar)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	update(&s.realtimeAvatar)
+}
+
+// SetRealtimeTranslator pins the provider's translator to this session. Call it before the relays start.
+func (s *Session) SetRealtimeTranslator(translator schemas.RealtimeTranslator) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.realtimeTranslator = translator
+}
+
+// RealtimeTranslator returns the session's translator, or nil when the provider's frames map event by event.
+func (s *Session) RealtimeTranslator() schemas.RealtimeTranslator {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.realtimeTranslator
+}
+
+// LockRealtimeTranslator starts one translation step. Hold it from the translate call until the frames
+// it produced for the provider are written, so both relay directions keep the translator's frame order.
+func (s *Session) LockRealtimeTranslator() {
+	s.realtimeTranslatorMu.Lock()
+}
+
+// UnlockRealtimeTranslator ends the step started by LockRealtimeTranslator.
+func (s *Session) UnlockRealtimeTranslator() {
+	s.realtimeTranslatorMu.Unlock()
+}
+
 // AppendRealtimeOutputText appends provider output content for the current realtime turn.
 func (s *Session) AppendRealtimeOutputText(text string) {
 	if text == "" {
@@ -254,6 +398,32 @@ func (s *Session) AppendRealtimeOutputText(text string) {
 		return
 	}
 	s.realtimeOutputText += text
+}
+
+// AddRealtimeInterimUsage adds the usage of a generation that did not end the turn.
+func (s *Session) AddRealtimeInterimUsage(usage *schemas.BifrostLLMUsage) {
+	if usage == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	if s.realtimeInterimUsage == nil {
+		s.realtimeInterimUsage = usage.DeepCopy()
+		return
+	}
+	s.realtimeInterimUsage.AddTokenCounts(usage)
+}
+
+// ConsumeRealtimeInterimUsage returns the usage added since the last turn ended and clears it.
+func (s *Session) ConsumeRealtimeInterimUsage() *schemas.BifrostLLMUsage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	usage := s.realtimeInterimUsage
+	s.realtimeInterimUsage = nil
+	return usage
 }
 
 // ConsumeRealtimeOutputText returns the accumulated provider output and clears it.
@@ -282,7 +452,13 @@ func (s *Session) AddRealtimeInput(summary, raw string) {
 // RecordRealtimeInput stores or updates a finalized user turn event keyed by item ID.
 // Completion events must use UpdateRealtimeTurnInput so they cannot introduce an old item.
 func (s *Session) RecordRealtimeInput(itemID, summary, raw string) {
-	s.recordRealtimeTurnInput(RealtimeTurnInput{ItemID: itemID, Role: string(schemas.ChatMessageRoleUser), Summary: summary, Raw: raw}, true)
+	s.recordRealtimeTurnInput(RealtimeTurnInput{ItemID: itemID, Role: string(schemas.ChatMessageRoleUser), Summary: summary, Raw: raw}, true, false)
+}
+
+// RecordRealtimeEchoedInput stores a user item the provider announced. The announcement of text that a message
+// the client sent without an id is still waiting with answers that message, so it takes its place.
+func (s *Session) RecordRealtimeEchoedInput(itemID, summary, raw string) {
+	s.recordRealtimeTurnInput(RealtimeTurnInput{ItemID: itemID, Role: string(schemas.ChatMessageRoleUser), Summary: summary, Raw: raw}, true, true)
 }
 
 // AddRealtimeToolOutput stores a pending tool result for the next assistant turn.
@@ -302,17 +478,17 @@ func (s *Session) AddRealtimeToolOutput(summary, raw string) {
 // RecordRealtimeToolOutput stores or updates a finalized tool result keyed by item ID.
 // Provider echoes must use UpdateRealtimeTurnInput after the client introduces the result.
 func (s *Session) RecordRealtimeToolOutput(itemID, summary, raw string) {
-	s.recordRealtimeTurnInput(RealtimeTurnInput{ItemID: itemID, Role: string(schemas.ChatMessageRoleTool), Summary: summary, Raw: raw}, true)
+	s.recordRealtimeTurnInput(RealtimeTurnInput{ItemID: itemID, Role: string(schemas.ChatMessageRoleTool), Summary: summary, Raw: raw}, true, false)
 }
 
 // UpdateRealtimeTurnInput updates only an existing pending item under the consume lock.
 // It reports whether the item matched and whether the session has already closed.
 func (s *Session) UpdateRealtimeTurnInput(input RealtimeTurnInput) (updated, closed bool) {
-	return s.recordRealtimeTurnInput(input, false)
+	return s.recordRealtimeTurnInput(input, false, false)
 }
 
 // recordRealtimeTurnInput merges pending state without retaining completed-item history.
-func (s *Session) recordRealtimeTurnInput(input RealtimeTurnInput, allowNew bool) (updated, closed bool) {
+func (s *Session) recordRealtimeTurnInput(input RealtimeTurnInput, allowNew, claimsEcho bool) (updated, closed bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -339,6 +515,19 @@ func (s *Session) recordRealtimeTurnInput(input RealtimeTurnInput, allowNew bool
 			}
 			pending.TranscriptComplete = input.TranscriptComplete
 			return true, false
+		}
+		if summary := strings.TrimSpace(input.Summary); claimsEcho && summary != "" {
+			for idx := range s.realtimeTurnInputs {
+				pending := &s.realtimeTurnInputs[idx]
+				if pending.ItemID != "" || pending.Role != input.Role || strings.TrimSpace(pending.Summary) != summary {
+					continue
+				}
+				pending.ItemID = input.ItemID
+				if strings.TrimSpace(input.Raw) != "" {
+					pending.Raw = input.Raw
+				}
+				return true, false
+			}
 		}
 	}
 	if allowNew {
@@ -449,7 +638,9 @@ func (s *Session) Close() {
 	s.realtimeTurnInputs = nil
 	s.realtimeSessionTools = nil
 	s.realtimeVoice = ""
+	s.realtimeVoiceType = ""
 	s.realtimeOutputText = ""
+	s.realtimeInterimUsage = nil
 
 	if s.clientConn != nil {
 		_ = s.clientConn.Close()

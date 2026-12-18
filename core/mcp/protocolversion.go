@@ -6,8 +6,10 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
-// errReconnectInProgress is returned when another exclusive operation already holds the client.
-var errReconnectInProgress = errors.New("reconnect already in progress for this client")
+// ErrMCPClientBusy is returned when another operation already holds the client (a reconnect, a
+// credential update, an edit or a rebuild): nothing was changed, and the same call can be made again
+// once that operation ends. A caller that retries matches it with errors.Is, never by its text.
+var ErrMCPClientBusy = errors.New("another operation is already in progress for this client")
 
 // renegotiateAttempts bounds how many busy reconnects renegotiate waits out.
 const renegotiateAttempts = 3
@@ -55,7 +57,7 @@ func (m *MCPManager) UpdateMaxProtocolVersion(version string) {
 	var reconnect []string
 	m.mu.RLock()
 	for id, state := range m.clientMap {
-		config := state.ExecutionConfig
+		config := m.config(id)
 		if id == BifrostMCPClientKey || config == nil || config.MaxProtocolVersion != "" {
 			continue
 		}
@@ -80,7 +82,7 @@ func (m *MCPManager) renegotiate(id string) {
 		var err error
 		for range renegotiateAttempts {
 			m.AwaitReconnect(id, MCPClientConnectionEstablishTimeout)
-			if err = m.ReconnectClient(id); !errors.Is(err, errReconnectInProgress) {
+			if err = m.ReconnectClient(id); !errors.Is(err, ErrMCPClientBusy) {
 				break
 			}
 		}

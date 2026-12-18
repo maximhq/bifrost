@@ -12,6 +12,7 @@ import { isSecretVarSet, type SecretVar } from "@/lib/types/schemas";
 import { Info, TriangleAlert } from "lucide-react";
 import type { Control } from "react-hook-form";
 import { useFormContext, useWatch } from "react-hook-form";
+import { useTranslation } from "react-i18next";
 
 /**
  * tokenExchangeProfilePayload returns the Cross App Access (id_jag) fields of a
@@ -159,6 +160,7 @@ export function TokenExchangeFields({
 	scopes,
 	gridClassName = "grid grid-cols-1 gap-4 md:grid-cols-2",
 }: TokenExchangeFieldsProps) {
+	const { t } = useTranslation("mcp");
 	const useIdPCredentials = useWatch({ control, name: "token_exchange.use_idp_credentials" });
 	const profile = useWatch({ control, name: "token_exchange.profile" });
 	const isIDJAG = profile === "id_jag";
@@ -177,17 +179,17 @@ export function TokenExchangeFields({
 						name="token_exchange.profile"
 						render={({ field }) => (
 							<FormItem className={`flex flex-col gap-2 ${fullRow}`}>
-								<FormLabel>How the upstream token is obtained</FormLabel>
+								<FormLabel>{t("registry.tokenExchange.profileLabel")}</FormLabel>
 								<FormControl>
 									<div
 										className="bg-muted inline-flex w-fit gap-0.5 rounded-md p-0.5"
 										role="radiogroup"
-										aria-label="Token exchange profile"
+										aria-label={t("registry.tokenExchange.profileAria")}
 									>
 										{(
 											[
-												["", "Identity provider issues it"],
-												["id_jag", "Cross App Access (ID-JAG)"],
+												["", t("registry.tokenExchange.profileDirect")],
+												["id_jag", t("registry.tokenExchange.profileIdJag")],
 											] as const
 										).map(([value, label]) => {
 											const selected = (field.value ?? "") === value;
@@ -215,9 +217,7 @@ export function TokenExchangeFields({
 									</div>
 								</FormControl>
 								<p className="text-muted-foreground text-xs">
-									{isIDJAG
-										? "Cross App Access (ID-JAG), for example Okta XAA: the identity provider issues an identity assertion (ID-JAG) for the upstream authorization server named in Audience, and that server exchanges it for its own token. Users must have signed in to Bifrost through the identity provider. Bifrost asks as your SSO login application, the only app the identity provider accepts the user's sign-in token from."
-										: "The identity provider exchanges the caller's token for one scoped to the audience. Use this for internal servers that trust your identity provider."}
+									{isIDJAG ? t("registry.tokenExchange.profileIdJagDesc") : t("registry.tokenExchange.profileDirectDesc")}
 								</p>
 							</FormItem>
 						)}
@@ -257,7 +257,7 @@ export function TokenExchangeFields({
 												aria-checked={!checked}
 												data-testid={`${useIdPCredentialsTestId}-dedicated`}
 											>
-												Dedicated application
+												{t("registry.tokenExchange.dedicatedApplication")}
 											</Button>
 											<Button
 												type="button"
@@ -274,7 +274,7 @@ export function TokenExchangeFields({
 												aria-checked={checked}
 												data-testid={`${useIdPCredentialsTestId}-idp`}
 											>
-												Identity provider application
+												{t("registry.tokenExchange.idpApplication")}
 											</Button>
 										</div>
 									</FormControl>
@@ -383,7 +383,7 @@ export function TokenExchangeFields({
 										field.onChange(e);
 										onAudienceTouched?.();
 									}}
-									placeholder="api://my-mcp-server"
+									placeholder={t("registry.tokenExchange.audiencePlaceholder")}
 									data-testid={audienceTestId}
 								/>
 							</FormControl>
@@ -414,7 +414,7 @@ export function TokenExchangeFields({
 									{...field}
 									value={field.value ?? ""}
 									disabled={disabled}
-									placeholder="https://your-domain.okta.com/oauth2/your-auth-server-id"
+									placeholder={t("registry.tokenExchange.authServerUrlPlaceholder")}
 									data-testid={authServerUrlTestId}
 								/>
 							</FormControl>
@@ -430,11 +430,11 @@ export function TokenExchangeFields({
 							name="token_exchange.resource_client_id"
 							render={({ field }) => (
 								<FormItem className="flex flex-col gap-2">
-									<FormLabel>Client ID at the upstream server</FormLabel>
+									<FormLabel>{t("registry.tokenExchange.resourceClientId")}</FormLabel>
 									<FormControl>
 										<SecretVarInput
 											data-testid="token-exchange-resource-client-id-input"
-											placeholder="Bifrost's client ID registered with the MCP server's authorization server"
+											placeholder={t("registry.tokenExchange.resourceClientIdPlaceholder")}
 											disabled={disabled}
 											redactNonEnvValue={clientIdRedactNonEnvValue}
 											value={field.value}
@@ -445,8 +445,10 @@ export function TokenExchangeFields({
 								</FormItem>
 							)}
 						/>
-						<ResourceClientAuthFields
+						<UpstreamClientAuthFields
 							control={control}
+							names={idjagAuthNames}
+							testIdPrefix="token-exchange-resource"
 							disabled={disabled}
 							hideValueWhenEnv={clientSecretHideValueWhenEnv}
 							maskNonEnvValue={clientSecretMaskNonEnvValue}
@@ -457,17 +459,17 @@ export function TokenExchangeFields({
 							name="token_exchange.resource_token_endpoint"
 							render={({ field }) => (
 								<FormItem className="flex flex-col gap-2">
-									<FormLabel>Upstream token endpoint (optional)</FormLabel>
+									<FormLabel>{t("registry.tokenExchange.resourceTokenEndpoint")}</FormLabel>
 									<FormControl>
 										<Input
 											{...field}
 											value={field.value ?? ""}
 											disabled={disabled}
-											placeholder="Discovered from the audience"
+											placeholder={t("registry.tokenExchange.resourceTokenEndpointPlaceholder")}
 											data-testid="token-exchange-resource-token-endpoint-input"
 										/>
 									</FormControl>
-									<p className="text-muted-foreground text-xs">Leave empty to discover it from the audience; the server must support the jwt-bearer grant.</p>
+									<p className="text-muted-foreground text-xs">{t("registry.tokenExchange.resourceTokenEndpointHelp")}</p>
 									<FormMessage />
 								</FormItem>
 							)}
@@ -477,13 +479,13 @@ export function TokenExchangeFields({
 							name="token_exchange.resource"
 							render={({ field }) => (
 								<FormItem className="flex flex-col gap-2">
-									<FormLabel>Resource (optional)</FormLabel>
+									<FormLabel>{t("registry.tokenExchange.resourceOptional")}</FormLabel>
 									<FormControl>
 										<Input
 											{...field}
 											value={field.value ?? ""}
 											disabled={disabled}
-											placeholder="Only if your IdP connection defines one"
+											placeholder={t("registry.tokenExchange.resourcePlaceholder")}
 											data-testid="token-exchange-resource-input"
 										/>
 									</FormControl>
@@ -502,7 +504,7 @@ export function TokenExchangeFields({
 								value={scopes.value}
 								disabled={scopes.disabled ?? disabled}
 								onChange={(e) => scopes.onChange(e.target.value)}
-								placeholder="jira.read, jira.write, offline_access"
+								placeholder={t("registry.tokenExchange.scopesPlaceholder")}
 								data-testid={scopes.testId}
 							/>
 						</FormControl>
@@ -519,7 +521,7 @@ export function TokenExchangeFields({
 						<Textarea
 							aria-labelledby="mcp-token-exchange-scopes-label"
 							className="h-20"
-							placeholder="jira.read, jira.write, offline_access"
+							placeholder={t("registry.tokenExchange.scopesPlaceholder")}
 							value={scopes.value}
 							disabled={scopes.disabled ?? disabled}
 							onChange={(e) => scopes.onChange(e.target.value)}
@@ -532,11 +534,47 @@ export function TokenExchangeFields({
 	);
 }
 
-// Radix Select can't hold an empty value; this stands in for "" (follow discovery).
-const AUTO_CLIENT_AUTH = "auto";
+// Radix Select can't hold an empty value; this stands in for "" (follow discovery,
+// or for the signing algorithm, choose from the key).
+const AUTO = "auto";
 
-interface ResourceClientAuthFieldsProps {
+/** The form field names one upstream client authentication is stored under. */
+export interface UpstreamClientAuthNames {
+	mode: string;
+	secret: string;
+	method: string;
+	key: string;
+	keyId: string;
+	alg: string;
+	audience: string;
+}
+
+const idjagAuthNames: UpstreamClientAuthNames = {
+	mode: "token_exchange.resource_auth_mode",
+	secret: "token_exchange.resource_client_secret",
+	method: "token_exchange.resource_client_auth_method",
+	key: "token_exchange.resource_private_key",
+	keyId: "token_exchange.resource_key_id",
+	alg: "token_exchange.resource_signing_algorithm",
+	audience: "token_exchange.resource_assertion_audience",
+};
+
+/** Labels that differ between surfaces; each defaults to the id_jag wording. */
+export interface UpstreamClientAuthLabels {
+	mode?: string;
+	secretOption?: string;
+	secret?: string;
+	secretPlaceholder?: string;
+	privateKeyHelp?: string;
+}
+
+interface UpstreamClientAuthFieldsProps {
 	control: Control<any>;
+	names: UpstreamClientAuthNames;
+	testIdPrefix: string;
+	labels?: UpstreamClientAuthLabels;
+	/** Offers "Automatic" for the signing algorithm, sent as "" so the server picks it from the key. */
+	autoAlgorithm?: boolean;
 	disabled?: boolean;
 	hideValueWhenEnv?: boolean;
 	maskNonEnvValue?: boolean;
@@ -544,47 +582,52 @@ interface ResourceClientAuthFieldsProps {
 }
 
 /**
- * ResourceClientAuthFields picks how Bifrost authenticates to the upstream
- * authorization server when redeeming an ID-JAG: a client secret, or a client
- * assertion signed with a private key (private_key_jwt). Switching clears the
- * other method's settings, since the backend refuses both together. The fields
- * themselves are registered by their FormFields; this only watches and clears.
+ * UpstreamClientAuthFields picks how Bifrost authenticates at an upstream token
+ * endpoint: a client secret, or a client assertion signed with a private key
+ * (private_key_jwt). Switching clears the other method's settings, since the
+ * backend refuses both together. Shared by the id_jag profile of token exchange
+ * and by client_credentials.
  */
-function ResourceClientAuthFields({
+export function UpstreamClientAuthFields({
 	control,
+	names,
+	testIdPrefix,
+	labels,
+	autoAlgorithm,
 	disabled,
 	hideValueWhenEnv,
 	maskNonEnvValue,
 	redactNonEnvValue,
-}: ResourceClientAuthFieldsProps) {
+}: UpstreamClientAuthFieldsProps) {
+	const { t } = useTranslation("mcp");
 	const { setValue } = useFormContext();
-	const key = useWatch({ control, name: "token_exchange.resource_private_key" }) as SecretVar | undefined;
-	const mode = useWatch({ control, name: "token_exchange.resource_auth_mode" }) as MCPResourceAuthMode | undefined;
+	const key = useWatch({ control, name: names.key }) as SecretVar | undefined;
+	const mode = useWatch({ control, name: names.mode }) as MCPResourceAuthMode | undefined;
 	// The choice lives in the form so validation can require a key for it; a
 	// form seeded without one goes by whether a key is stored.
 	const method: MCPResourceAuthMode = mode ?? (isSecretVarSet(key) ? "private_key" : "secret");
 
 	const choose = (next: MCPResourceAuthMode) => {
-		setValue("token_exchange.resource_auth_mode", next, { shouldDirty: true });
-		const clear = (name: string) => setValue(`token_exchange.${name}`, undefined, { shouldDirty: true });
+		setValue(names.mode, next, { shouldDirty: true });
+		const clear = (name: string) => setValue(name, undefined, { shouldDirty: true });
 		if (next === "private_key") {
-			["resource_client_secret", "resource_client_auth_method"].forEach(clear);
+			[names.secret, names.method].forEach(clear);
 		} else {
-			["resource_private_key", "resource_key_id", "resource_signing_algorithm", "resource_assertion_audience"].forEach(clear);
+			[names.key, names.keyId, names.alg, names.audience].forEach(clear);
 		}
 	};
 
 	return (
 		<>
 			<FormItem className="flex flex-col gap-2">
-				<FormLabel>Authentication at the upstream server</FormLabel>
+				<FormLabel>{labels?.mode ?? t("registry.tokenExchange.resourceAuth")}</FormLabel>
 				<Select value={method} onValueChange={(v) => choose(v as MCPResourceAuthMode)} disabled={disabled}>
-					<SelectTrigger className="w-full" data-testid="token-exchange-resource-auth-method-select">
+					<SelectTrigger className="w-full" data-testid={`${testIdPrefix}-auth-method-select`}>
 						<SelectValue />
 					</SelectTrigger>
 					<SelectContent>
-						<SelectItem value="secret">Client secret, or none for a public client</SelectItem>
-						<SelectItem value="private_key">Private key (private_key_jwt)</SelectItem>
+						<SelectItem value="secret">{labels?.secretOption ?? t("registry.tokenExchange.resourceAuthSecret")}</SelectItem>
+						<SelectItem value="private_key">{t("registry.tokenExchange.resourceAuthPrivateKey")}</SelectItem>
 					</SelectContent>
 				</Select>
 			</FormItem>
@@ -592,14 +635,14 @@ function ResourceClientAuthFields({
 				<>
 					<FormField
 						control={control}
-						name="token_exchange.resource_client_secret"
+						name={names.secret}
 						render={({ field }) => (
 							<FormItem className="flex flex-col gap-2">
-								<FormLabel>Client secret at the upstream server</FormLabel>
+								<FormLabel>{labels?.secret ?? t("registry.tokenExchange.resourceClientSecret")}</FormLabel>
 								<FormControl>
 									<SecretVarInput
-										data-testid="token-exchange-resource-client-secret-input"
-										placeholder="Leave empty for a public client"
+										data-testid={`${testIdPrefix}-client-secret-input`}
+										placeholder={labels?.secretPlaceholder ?? t("registry.tokenExchange.resourceClientSecretPlaceholder")}
 										disabled={disabled}
 										hideValueWhenEnv={hideValueWhenEnv}
 										maskNonEnvValue={maskNonEnvValue}
@@ -614,30 +657,23 @@ function ResourceClientAuthFields({
 					/>
 					<FormField
 						control={control}
-						name="token_exchange.resource_client_auth_method"
+						name={names.method}
 						render={({ field }) => (
 							<FormItem className="flex flex-col gap-2">
-								<FormLabel>Send the secret</FormLabel>
-								<Select
-									value={field.value || AUTO_CLIENT_AUTH}
-									onValueChange={(v) => field.onChange(v === AUTO_CLIENT_AUTH ? "" : v)}
-									disabled={disabled}
-								>
+								<FormLabel>{t("registry.tokenExchange.sendSecret")}</FormLabel>
+								<Select value={field.value || AUTO} onValueChange={(v) => field.onChange(v === AUTO ? "" : v)} disabled={disabled}>
 									<FormControl>
-										<SelectTrigger className="w-full" data-testid="token-exchange-resource-client-auth-method-select">
+										<SelectTrigger className="w-full" data-testid={`${testIdPrefix}-client-auth-method-select`}>
 											<SelectValue />
 										</SelectTrigger>
 									</FormControl>
 									<SelectContent>
-										<SelectItem value={AUTO_CLIENT_AUTH}>Automatic</SelectItem>
-										<SelectItem value="client_secret_basic">HTTP Basic (client_secret_basic)</SelectItem>
-										<SelectItem value="client_secret_post">Request body (client_secret_post)</SelectItem>
+										<SelectItem value={AUTO}>{t("registry.tokenExchange.authMethodAutomatic")}</SelectItem>
+										<SelectItem value="client_secret_basic">{t("registry.tokenExchange.authMethodBasic")}</SelectItem>
+										<SelectItem value="client_secret_post">{t("registry.tokenExchange.authMethodPost")}</SelectItem>
 									</SelectContent>
 								</Select>
-								<p className="text-muted-foreground text-xs">
-									Automatic uses the request body when the server&apos;s metadata lists only client_secret_post, otherwise HTTP Basic.
-									Choose one when you set the token endpoint yourself.
-								</p>
+								<p className="text-muted-foreground text-xs">{t("registry.tokenExchange.authMethodHelp")}</p>
 								<FormMessage />
 							</FormItem>
 						)}
@@ -647,16 +683,16 @@ function ResourceClientAuthFields({
 				<>
 					<FormField
 						control={control}
-						name="token_exchange.resource_private_key"
+						name={names.key}
 						render={({ field }) => (
 							<FormItem className="flex flex-col gap-2">
-								<FormLabel>Private key</FormLabel>
+								<FormLabel>{t("registry.tokenExchange.privateKey")}</FormLabel>
 								<FormControl>
 									<SecretVarInput
-										data-testid="token-exchange-resource-private-key-input"
+										data-testid={`${testIdPrefix}-private-key-input`}
 										variant="textarea"
 										rows={4}
-										placeholder="-----BEGIN PRIVATE KEY----- or env.UPSTREAM_PRIVATE_KEY"
+										placeholder={t("registry.tokenExchange.privateKeyPlaceholder")}
 										disabled={disabled}
 										hideValueWhenEnv={hideValueWhenEnv}
 										maskNonEnvValue={maskNonEnvValue}
@@ -665,27 +701,24 @@ function ResourceClientAuthFields({
 										onChange={field.onChange}
 									/>
 								</FormControl>
-								<p className="text-muted-foreground text-xs">
-									RSA or EC key in PEM form. Bifrost signs a client assertion with it for each redemption; register the public key with the
-									upstream server.
-								</p>
+								<p className="text-muted-foreground text-xs">{labels?.privateKeyHelp ?? t("registry.tokenExchange.privateKeyHelp")}</p>
 								<FormMessage />
 							</FormItem>
 						)}
 					/>
 					<FormField
 						control={control}
-						name="token_exchange.resource_key_id"
+						name={names.keyId}
 						render={({ field }) => (
 							<FormItem className="flex flex-col gap-2">
-								<FormLabel>Key ID (optional)</FormLabel>
+								<FormLabel>{t("registry.tokenExchange.keyIdOptional")}</FormLabel>
 								<FormControl>
 									<Input
 										{...field}
 										value={field.value ?? ""}
 										disabled={disabled}
-										placeholder="The kid the upstream server registered for this key"
-										data-testid="token-exchange-resource-key-id-input"
+										placeholder={t("registry.tokenExchange.keyIdPlaceholder")}
+										data-testid={`${testIdPrefix}-key-id-input`}
 									/>
 								</FormControl>
 								<FormMessage />
@@ -694,17 +727,22 @@ function ResourceClientAuthFields({
 					/>
 					<FormField
 						control={control}
-						name="token_exchange.resource_signing_algorithm"
+						name={names.alg}
 						render={({ field }) => (
 							<FormItem className="flex flex-col gap-2">
-								<FormLabel>Signing algorithm</FormLabel>
-								<Select value={field.value || "RS256"} onValueChange={field.onChange} disabled={disabled}>
+								<FormLabel>{t("registry.tokenExchange.signingAlgorithm")}</FormLabel>
+								<Select
+									value={field.value || (autoAlgorithm ? AUTO : "RS256")}
+									onValueChange={(v) => field.onChange(v === AUTO ? "" : v)}
+									disabled={disabled}
+								>
 									<FormControl>
-										<SelectTrigger className="w-full" data-testid="token-exchange-resource-signing-algorithm-select">
+										<SelectTrigger className="w-full" data-testid={`${testIdPrefix}-signing-algorithm-select`}>
 											<SelectValue />
 										</SelectTrigger>
 									</FormControl>
 									<SelectContent>
+										{autoAlgorithm && <SelectItem value={AUTO}>{t("registry.clientCredentials.algorithmFromKey")}</SelectItem>}
 										{OAuthSigningAlgorithms.map((alg) => (
 											<SelectItem key={alg} value={alg}>
 												{alg}
@@ -718,22 +756,20 @@ function ResourceClientAuthFields({
 					/>
 					<FormField
 						control={control}
-						name="token_exchange.resource_assertion_audience"
+						name={names.audience}
 						render={({ field }) => (
 							<FormItem className="flex flex-col gap-2">
-								<FormLabel>Assertion audience (optional)</FormLabel>
+								<FormLabel>{t("registry.tokenExchange.assertionAudience")}</FormLabel>
 								<FormControl>
 									<Input
 										{...field}
 										value={field.value ?? ""}
 										disabled={disabled}
-										placeholder="Defaults to the upstream token endpoint"
-										data-testid="token-exchange-resource-assertion-audience-input"
+										placeholder={t("registry.tokenExchange.assertionAudiencePlaceholder")}
+										data-testid={`${testIdPrefix}-assertion-audience-input`}
 									/>
 								</FormControl>
-								<p className="text-muted-foreground text-xs">
-									Set this only when the upstream server expects a different aud, such as its issuer URL.
-								</p>
+								<p className="text-muted-foreground text-xs">{t("registry.tokenExchange.assertionAudienceHelp")}</p>
 								<FormMessage />
 							</FormItem>
 						)}

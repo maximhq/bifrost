@@ -150,7 +150,7 @@ func (provider *OpenAIProvider) realtimeWebRTCUpstreamError(ctx *schemas.Bifrost
 	// the deprecated Provider in sync per its backward-compatibility contract.
 	bifrostErr.ExtraFields.RoutingInfo.Provider = provider.GetProviderKey()
 	bifrostErr.ExtraFields.Provider = provider.GetProviderKey()
-	if !providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse) {
+	if !providerUtils.ShouldCaptureRawResponseOnError(ctx, provider.sendBackRawResponse) {
 		bifrostErr.ExtraFields.RawResponse = nil
 	}
 	providerUtils.ApplyRetryAfter(bifrostErr, &resp.Header)
@@ -1091,6 +1091,19 @@ func ExtractNestedVoice(audioRaw json.RawMessage) string {
 	}
 	if err := json.Unmarshal(audioRaw, &audio); err == nil {
 		return audio.Output.Voice.GetName()
+	}
+	return ""
+}
+
+// ExtractNestedVoiceType returns the type of the session.audio.output.voice object, or empty.
+func ExtractNestedVoiceType(audioRaw json.RawMessage) string {
+	var audio struct {
+		Output struct {
+			Voice schemas.RealtimeVoice `json:"voice"`
+		} `json:"output"`
+	}
+	if err := json.Unmarshal(audioRaw, &audio); err == nil {
+		return audio.Output.Voice.GetType()
 	}
 	return ""
 }

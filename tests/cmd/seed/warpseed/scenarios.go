@@ -339,7 +339,9 @@ func buildSlowestLog(rng *rand.Rand, now time.Time) logstore.Log {
 	userText := "Generate a comprehensive security audit report covering every service in our payments platform, with findings ranked by severity."
 	assistantText := "Here is the security audit report, organised by severity. Critical: the payments webhook accepts unsigned callbacks. High: two services log full card numbers at debug level. Medium: session tokens do not rotate after a password change."
 	l := buildPinnedSuccess(rng, ts, anthropicKey, "claude-3-opus-20240229", userText, assistantText, 1_800, 900)
-	latency := 45_000.0
+	// Warp's own model calls land in the same logs table, and one can run up to the provider's 300s default request
+	// timeout. 750s stays above any of them, and an odd 12.5 minutes is a value no unrelated figure in an answer matches.
+	latency := 750_000.0
 	l.Latency = &latency
 	return l
 }
