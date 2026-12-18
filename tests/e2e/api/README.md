@@ -105,7 +105,7 @@ responses route with a phase `commentary` message followed by a phase
 function call; or, with `x-bf-eh-fixture-scenario: diverge`, a commentary preamble
 followed by a different final_answer text; or, with
 `x-bf-eh-fixture-scenario: done-without-terminal`, a commentary preamble after
-which the body ends on `[DONE]` with no `response.completed`). The cases send a streaming chat completion with
+which the body ends on `[DONE]`, 20 ms after the last event, with no `response.completed`). The cases send a streaming chat completion with
 `x-bf-compat: ["convert_chat_to_responses"]` and pin that the converted chat
 stream contains the duplicated text once, keeps pre-tool-call commentary as
 reply content, sends a divergent preamble before its final text, and still

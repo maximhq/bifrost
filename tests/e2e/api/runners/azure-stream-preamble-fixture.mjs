@@ -57,8 +57,9 @@ const openaiResponsesFailure = [
 // carries its normal text and the final_answer's only delta carries no text but
 // one logprob, which must survive the conversion while the commentary text is
 // sent once. With fixture-scenario: done-without-terminal the commentary is
-// the last item and the body ends on [DONE] with no response.completed, and the
-// held commentary must still reach the client. Bifrost forwards
+// the last item and the body ends on [DONE] with no response.completed (sent
+// 20 ms after the last event, so the closing chunk's latency is above 0), and
+// the held commentary must still reach the client. Bifrost forwards
 // x-bf-eh-fixture-scenario as fixture-scenario.
 const codexText = "The capital of France is Paris.";
 const codexDeltas = ["The capital ", "of France is Paris."];
@@ -170,7 +171,12 @@ const server = http.createServer(async (req, res) => {
 			}
 			res.writeHead(200, { "Content-Type": "text/event-stream" });
 			res.flushHeaders();
-			for (const event of codexStream(req.headers["fixture-scenario"])) res.write(`data: ${event}\n\n`);
+			const scenario = req.headers["fixture-scenario"];
+			for (const event of codexStream(scenario)) res.write(`data: ${event}\n\n`);
+			// The [DONE] close stamps the held commentary with the whole attempt's
+			// latency in milliseconds; without a pause this local round trip can
+			// finish in under 1 ms and report 0.
+			if (scenario === "done-without-terminal") await new Promise((resolve) => setTimeout(resolve, 20));
 			res.end("data: [DONE]\n\n");
 			return;
 		}
