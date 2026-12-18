@@ -191,6 +191,10 @@ A project opens up MCP access two ways, and both only ever add: where they overl
 
 Tool allowlists union within the project, and then compose with the caller's own MCP access through the project's access rule: `intersect` caps what the caller may execute while inside the project, `union` extends it.
 
+### Agents
+
+A project can grant [Agent Gateway agents](/features/agent-gateway/access-control#enterprise-projects). Set them with `agent_grants`: the API names each agent by its `agent_id`, which stays with the agent through a rename, and `config.json` by its `agent_name`. The grants compose with the caller's own agent access through the project's access rule. The project's detail view lists its agents on the **Agents** tab.
+
 ### Relays
 
 A project can grant [relays](/relays/overview), one by one, on all of their routes or only some (see [route IDs](/relays/routes#route-ids)). A project with no relays grants none. Over the API and in `config.json`, set them with `relay_configs`, which works as on a [virtual key](/features/governance/virtual-keys#relay-access): the API names each relay by its `relay_id`, and `config.json` by its `relay_name`. The deprecated `relay_grants` still grants each relay it names on every route and is ignored when `relay_configs` is set. The grants compose with the caller's own relay access through the project's access rule, the same way MCP access does. A refused call names the project, for example `Relay 'web-search' is not allowed for project 'q3-research'`.

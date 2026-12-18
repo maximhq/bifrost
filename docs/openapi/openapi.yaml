@@ -1483,15 +1483,15 @@ paths:
   # Agent Gateway
   /api/agents:
     $ref: "./paths/management/agents.yaml#/agents"
-  /api/agents/{name}:
+  /api/agents/{id}:
     $ref: "./paths/management/agents.yaml#/agent"
   /api/agents/inspect:
     $ref: "./paths/management/agents.yaml#/inspect-agent"
-  /api/agents/{name}/inspect:
+  /api/agents/{id}/inspect:
     $ref: "./paths/management/agents.yaml#/inspect-saved-agent"
   /api/agents/push-configs:
     $ref: "./paths/management/agents.yaml#/agent-push-configs"
-  /api/agents/push-configs/{agent}/{task}/{config}:
+  /api/agents/push-configs/{agent_id}/{task}/{config}:
     $ref: "./paths/management/agents.yaml#/agent-push-config"
   /api/agents/history:
     $ref: "./paths/management/agents.yaml#/agent-history"

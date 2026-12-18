@@ -32,7 +32,7 @@ Authorization: Bearer <your-callback-credential>
 Use an absolute HTTP or HTTPS callback URL without credentials embedded in the URL.
 
 <Accordion title="What happens during registration?">
-  Bifrost replaces your callback URL and credentials with its own callback URL and a separate notification token before calling the upstream agent. It stores your original callback configuration so it can deliver updates to your application.
+  Bifrost replaces your callback URL and credentials with its own callback URL and a separate notification token before calling the upstream agent. Its callback URL names the agent by its ID, `<base-url>/agents/a2a/<agent-id>/push/callback`, so [renaming the agent](./configuration#rename-an-agent) does not break it. Bifrost stores your original callback configuration so it can deliver updates to your application.
 
   An explicit create operation registers the upstream configuration first, then saves the local configuration. If local storage fails, Bifrost attempts to remove the upstream registration and returns an error.
 
@@ -67,6 +67,8 @@ Configure the **same encryption key** on every Bifrost node that saves registrat
   1. Stop every node that runs an earlier release, including nodes that only deliver updates, before the upgraded nodes accept traffic. Earlier nodes still resolve such values.
   2. For each suspended registration, call the A2A create-task-push-configuration operation **through Bifrost** again with the same task ID and **the same config ID**, plus the callback URL and callback authentication. Reusing the config ID replaces the suspended registration instead of adding a second one.
   3. Deliveries that already stopped are not retried. Read the task's current state with the A2A get-task operation; later updates are delivered normally. An identical update sent again by the agent counts as a duplicate and is not delivered again.
+
+  Callback URLs that earlier releases registered with an agent name the agent by its name instead of its ID. Bifrost still accepts them while the agent keeps that name. Before renaming such an agent, register each of its push configurations again through Bifrost with the same task ID and config ID, so the agent server receives a callback URL that names the agent by its ID.
 
   Earlier releases with vault writes stored callback secrets in shared vault entries named `<vault prefix>/config_agent_push_configs/<agent name>/token` and `.../auth_credentials` (the prefix is `bifrost` by default). Bifrost never deletes them. Once no node runs an earlier release, remove them with your vault's own tools.
 </Accordion>

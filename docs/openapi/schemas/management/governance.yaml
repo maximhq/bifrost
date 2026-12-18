@@ -583,14 +583,16 @@ VirtualKey:
         properties:
           virtual_key_id:
             type: string
-          agent_name:
+          agent_id:
             type: string
+            format: uuid
+            description: ID of the agent.
           created_at:
             type: string
             format: date-time
         required:
           - virtual_key_id
-          - agent_name
+          - agent_id
     rate_limit_id:
       type: string
     calendar_aligned:
@@ -801,14 +803,16 @@ CreateVirtualKeyRequest:
       description: Owning business unit. At most one of team_id, customer_id and business_unit_id may be set.
     agent_grants:
       type: array
-      description: Agents this virtual key may use (empty or omitted means no agents allowed, deny-by-default). Duplicate or unknown agent names are rejected with 400.
+      description: Agents this virtual key may use (empty or omitted means no agents allowed, deny-by-default). Each agent_id must be the ID of an existing agent; a blank, duplicate or unknown agent_id, or an entry that names only agent_name, is rejected with 400.
       items:
         type: object
         required:
-          - agent_name
+          - agent_id
         properties:
-          agent_name:
+          agent_id:
             type: string
+            format: uuid
+            description: ID of the agent.
     budgets:
       type: array
       description: Budget quotas assigned directly to this virtual key. Use this array instead of the removed singular `budget` or `budget_id` fields.
@@ -992,14 +996,16 @@ UpdateVirtualKeyRequest:
       description: Owning business unit. Setting it clears team_id and customer_id; null or "" clears the owner.
     agent_grants:
       type: array
-      description: Agents this virtual key may use. Omit to leave grants unchanged; send [] to clear all grants. Duplicate or unknown agent names are rejected with 400.
+      description: Agents this virtual key may use. Omit to leave grants unchanged; send [] to clear all grants. Each agent_id must be the ID of an existing agent; a blank, duplicate or unknown agent_id, or an entry that names only agent_name, is rejected with 400.
       items:
         type: object
         required:
-          - agent_name
+          - agent_id
         properties:
-          agent_name:
+          agent_id:
             type: string
+            format: uuid
+            description: ID of the agent.
     budgets:
       type: array
       description: Budget quotas assigned directly to this virtual key. Replaces all direct virtual-key budgets when provided; the removed singular `budget` and `budget_id` fields are not request fields.

@@ -36,6 +36,16 @@ You can also edit a virtual key's **Agent access** and add the agent by its regi
   />
 </Frame>
 
+Over the API, send `agent_grants` with [Create virtual key](/api-reference/governance/create-virtual-key) or [Update virtual key](/api-reference/governance/update-virtual-key). Each entry names the agent by its `id`, which [List agents](/api-reference/agent-gateway/list-agents) returns, so a grant stays with its agent through a [rename](./configuration#rename-an-agent):
+
+```json
+{
+  "agent_grants": [
+    { "agent_id": "8d3c6a1e-5f2b-4c7d-9e0a-1b2c3d4e5f60" }
+  ]
+}
+```
+
 Send that key on your client requests:
 
 ```http
@@ -101,7 +111,7 @@ bifrost:
 
 The keys must already exist. Keep the rest of your agent registration, such as authentication, in the same declaration. `allow_by_default: true` enables default access while retaining `virtual_key_ids`.
 
-For `config.json`, a virtual key can alternatively declare `agent_grants: [{ "agent_name": "library-research" }]` under `governance.virtual_keys`. In Helm, use the agent's `virtual_key_ids` as shown above; the virtual-key values renderer does not currently copy `agent_grants`.
+For `config.json`, a virtual key can alternatively declare `agent_grants: [{ "agent_name": "library-research" }]` under `governance.virtual_keys`. The file names the agent by `agent_name`; Bifrost resolves it to the agent's ID at startup and drops a grant naming no registered agent, with a warning in the server log. Virtual keys load before agents, so on the first startup a grant naming an agent declared in the same file is dropped too: grant that agent with its `virtual_key_ids` instead. In Helm, use the agent's `virtual_key_ids` as shown above; the virtual-key values renderer does not currently copy `agent_grants`.
 </Accordion>
 
 ## Enterprise access profiles
@@ -154,6 +164,8 @@ bifrost:
 ```
 </Tab>
 </Tabs>
+
+`config.json` and Helm name each agent by `agent_name`, and Bifrost resolves it to the agent's ID at startup; a profile naming an agent that is not registered is skipped with a warning in the server log. Over the API, `agent_grants` on [Create access profile](/api-reference/access-profiles/create-access-profile) and [Update access profile](/api-reference/access-profiles/update-access-profile) names each agent by its `agent_id` instead, as on a virtual key.
 
 Assign the profile through the dashboard or your existing provisioning configuration. See [access profiles](/enterprise/access-profiles) for assignment and propagation.
 </Accordion>
@@ -222,6 +234,8 @@ bifrost:
 ```
 </Tab>
 </Tabs>
+
+`config.json` and Helm name each agent by `agent_name`, and Bifrost resolves it to the agent's ID at startup; a project naming an agent that is not registered is skipped with a warning in the server log. Over the API, `agent_grants` on [Create project](/api-reference/projects/create-project) and [Update project](/api-reference/projects/update-project) names each agent by its `agent_id` instead, as on a virtual key.
 
 Keep other project settings and grants in the same declaration. See [projects](/enterprise/projects) for membership and accounting modes.
 </Accordion>

@@ -308,6 +308,10 @@ Under **Automatic key rotation**, pick **Every 7 / 30 / 90 days** or **Custom** 
 	only carry a list of allowed tools per server; "everything except X" can't be represented. List the tools you want instead.
 </Warning>
 
+### Configure agent access
+
+Under **Agent access**, pick each [agent](/features/agent-gateway/access-control#enterprise-access-profiles) that holders of the profile may call at `/agents/a2a/<name>/...`. A profile with no agents grants none, though an agent that allows any virtual key stays available. Through the API, `agent_grants` on [Update access profile](/api-reference/access-profiles/update-access-profile) replaces the list; leave it out to keep the current access, or send `[]` to remove it all. Each entry names an agent by its `agent_id` (the agent's `id`, so the grant stays with it through a rename); `config.json` and Helm name it by `agent_name`. To push a change to the users' copies, include `agent_grants` in the propagation fields.
+
 ### Configure relay access
 
 <Frame>

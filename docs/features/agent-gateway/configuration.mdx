@@ -23,6 +23,12 @@ The upstream card's eligible interface order determines the initial choice. See 
 
 The gateway accepts A2A v1. An explicitly incompatible `A2A-Version` is rejected. Let an A2A v1 SDK negotiate the wire format, or use the v1 method and field names in the [registration example](./registration#make-your-first-request).
 
+### Rename an agent
+
+These endpoints use the agent's name. To rename an agent, open it in **Agents → Agent Catalog**, change its name, and save, or send the new `name` with [Replace agent](/api-reference/agent-gateway/replace-agent). That request replaces the whole registration, so send the agent's other settings with it, its authentication and `virtual_key_ids` included: a setting the body leaves out is removed. The name must be unique among agents; a name another agent holds is refused with `409`.
+
+Renaming moves the agent's gateway address, `/agents/a2a/<name>`, and its gRPC hostname to the new name. The old name no longer serves the agent, so give your clients the new endpoints. The agent keeps its ID, its grants (from virtual keys and, in Enterprise, from access profiles and projects), and its push configurations. A push callback URL registered by an earlier release names the agent by its old name, so [register those push configurations again](./push-notifications) before renaming.
+
 ## Set the public base URL
 
 Set **External Client URL** to enable Agent Gateway protocol operations. Use Bifrost's public base URL, reachable by your clients and upstream agents. Bifrost uses it for endpoints advertised in served agent cards and for push-notification callback URLs, including behind a reverse proxy.
@@ -81,7 +87,7 @@ sequenceDiagram
     App-->>BF: HTTP 2xx acknowledges delivery
 ```
 
-Bifrost constructs the agent's callback URL as `<base-url>/agents/a2a/<agent-name>/push/callback`. Allow the upstream agent to reach this route through your proxy or ingress.
+Bifrost constructs the agent's callback URL as `<base-url>/agents/a2a/<agent-id>/push/callback`, with the agent's ID rather than its name, so the callback keeps reaching the agent after a [rename](#rename-an-agent). The route also accepts the agent's current name in place of its ID. Allow the upstream agent to reach this route through your proxy or ingress.
 
 For example, a research agent can notify your application's `/callbacks/research` endpoint when a report is ready. The agent receives Bifrost's callback URL, and Bifrost forwards the updates to `/callbacks/research`. This keeps push notifications and delivery attempts observable through the gateway.
 
@@ -245,5 +251,7 @@ See [raw capture and timing](./observability#inspect-raw-capture) for how to rea
 Registrations can be declared in [config.json or Helm](./registration#register-from-deployment-configuration). Authentication, credential forwarding, and explicit virtual-key IDs are registration fields. Extension declarations are discovered from the upstream agent card.
 
 The [source of truth](/deployment-guides/config-json/source-of-truth) determines whether file declarations merge with stored configuration or replace it. Choose it deliberately before editing the same agent in both places.
+
+Declarations are matched by name, so changing an agent's name in `config.json` or Helm declares a new agent rather than renaming the stored one. To rename an agent and keep its grants and push configurations, [rename it](#rename-an-agent) in the dashboard or through the API, then change the name in the file to match, together with every `agent_name` in the file that grants it, since the next sync resolves those names. A changed entry is applied whole, so its `virtual_key_ids` become the agent's virtual key grants: list every key that should keep access, including grants made in the dashboard or over the API. Change the file before the next restart, in either mode: a sync that still reads the old name creates a new agent under it. With `config.json` as the source of truth it also deletes the renamed agent with its grants and push configurations; otherwise both stay, and the new agent remains after the file is fixed until you delete it.
 
 Next, read [Transport selection and recovery](./transports-and-recovery) to understand upstream choice and failure handling.

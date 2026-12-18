@@ -3,7 +3,9 @@ agents:
     operationId: agents_post
     summary: Register agent
     description: Fetch and validate an upstream A2A v1 Agent Card, then persist the registration. Enabled
-      defaults to true. A name another registration already has answers 409. Uses management authentication.
+      defaults to true. A name another registration already has answers 409. The response carries the ID
+      Bifrost assigns to the agent, which the management API and grants use to name it. Uses management
+      authentication.
     tags:
     - Agent Gateway
     security:
@@ -93,7 +95,7 @@ agent:
   get:
     operationId: agent_get
     summary: Get agent
-    description: Read a registration with secret values redacted.
+    description: Read a registration by its ID with secret values redacted. An unknown ID answers 404.
     tags:
     - Agent Gateway
     security:
@@ -115,11 +117,13 @@ agent:
       '500':
         $ref: ../../openapi.yaml#/components/responses/InternalError
     parameters:
-    - name: name
+    - name: id
       in: path
       required: true
+      description: Agent ID
       schema:
         type: string
+        format: uuid
     x-mint:
       content: '**Required Permissions**
 
@@ -138,7 +142,10 @@ agent:
     operationId: agent_put
     summary: Replace agent
     description: Replace the full registration. agent_card_url and enabled must be supplied. Omitted optional
-      fields are cleared. A masked secret placeholder preserves its stored value.
+      fields are cleared. A masked secret placeholder preserves its stored value. The agent keeps its ID
+      whatever `id` the body sends. `name` may be omitted to keep the agent's name, or changed to rename it;
+      the agent is then served at `/agents/a2a/{name}` under the new name only, its grants and push configurations
+      stay with it, and a name another agent holds answers 409. An unknown ID answers 404.
     tags:
     - Agent Gateway
     security:
@@ -159,14 +166,18 @@ agent:
         $ref: ../../openapi.yaml#/components/responses/Forbidden
       '404':
         $ref: ../../openapi.yaml#/components/responses/NotFound
+      '409':
+        $ref: ../../openapi.yaml#/components/responses/Conflict
       '500':
         $ref: ../../openapi.yaml#/components/responses/SavedNotApplied
     parameters:
-    - name: name
+    - name: id
       in: path
       required: true
+      description: Agent ID
       schema:
         type: string
+        format: uuid
     requestBody:
       required: true
       content:
@@ -190,7 +201,7 @@ agent:
   delete:
     operationId: agent_delete
     summary: Delete agent
-    description: Remove the registration and its virtual key grants.
+    description: Remove the registration, by its ID, and its virtual key grants. An unknown ID answers 404.
     tags:
     - Agent Gateway
     security:
@@ -208,11 +219,13 @@ agent:
       '500':
         $ref: ../../openapi.yaml#/components/responses/SavedNotApplied
     parameters:
-    - name: name
+    - name: id
       in: path
       required: true
+      description: Agent ID
       schema:
         type: string
+        format: uuid
     x-mint:
       content: '**Required Permissions**
 
@@ -234,7 +247,7 @@ inspect-agent:
     description: Fetch and validate an upstream A2A v1 card without registering the agent. Returns interfaces,
       capabilities, skills, security requirements, and warnings. Discovery credentials are used only for
       this fetch and are sent as submitted, so masked placeholders are never replaced with stored values.
-      To refetch the card of a saved agent, use POST /api/agents/{name}/inspect.
+      To refetch the card of a saved agent, use POST /api/agents/{id}/inspect.
     tags:
     - Agent Gateway
     security:
@@ -281,7 +294,7 @@ inspect-saved-agent:
     summary: Inspect saved agent card
     description: Refetch and validate the upstream A2A v1 card of a saved agent without changing its registration.
       Takes the same body as POST /api/agents/inspect. A masked credential placeholder in discovery_auth,
-      as returned by GET /api/agents/{name}, is replaced with the stored value before the fetch.
+      as returned by GET /api/agents/{id}, is replaced with the stored value before the fetch.
     tags:
     - Agent Gateway
     security:
@@ -305,11 +318,13 @@ inspect-saved-agent:
       '500':
         $ref: ../../openapi.yaml#/components/responses/InternalError
     parameters:
-    - name: name
+    - name: id
       in: path
       required: true
+      description: Agent ID
       schema:
         type: string
+        format: uuid
     requestBody:
       required: true
       content:
@@ -353,10 +368,22 @@ agent-push-configs:
                   type: array
                   items:
                     $ref: ../../schemas/management/agents.yaml#/AgentPushConfigView
-                agent_names:
+                agents:
                   type: array
+                  description: Every agent with at least one stored push configuration, for the agent filter.
                   items:
-                    type: string
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                        format: uuid
+                        description: The agent's ID, as `agent_ids` takes it.
+                      name:
+                        type: string
+                        description: The agent's current name.
+                    required:
+                    - id
+                    - name
                 count:
                   type: integer
                 total_count:
@@ -372,12 +399,12 @@ agent-push-configs:
       '500':
         $ref: ../../openapi.yaml#/components/responses/InternalError
     parameters:
-    - name: agent_names
+    - name: agent_ids
       in: query
       required: false
       schema:
         type: string
-      description: Comma-separated agent names.
+      description: Comma-separated agent IDs.
     - name: task_id
       in: query
       required: false
@@ -428,7 +455,7 @@ agent-push-config:
   delete:
     operationId: agent_push_config_delete
     summary: Delete stored push configuration
-    description: Delete one downstream callback configuration by agent, task, and configuration ID.
+    description: Delete one downstream callback configuration by agent ID, task ID, and configuration ID.
     tags:
     - Agent Gateway
     security:
@@ -448,11 +475,13 @@ agent-push-config:
       '500':
         $ref: ../../openapi.yaml#/components/responses/InternalError
     parameters:
-    - name: agent
+    - name: agent_id
       in: path
       required: true
+      description: Agent ID
       schema:
         type: string
+        format: uuid
     - name: task
       in: path
       required: true
@@ -2512,7 +2541,9 @@ agent-push-callback:
     summary: Receive upstream push notification
     description: Upstream-only callback. Present the per-configuration token minted by Bifrost in A2A-Notification-Token.
       Bifrost verifies the event and task, then queues delivery to the registered downstream callback.
-      Retransmissions are deduplicated. A downstream virtual key does not authenticate this endpoint.
+      Retransmissions are deduplicated. A downstream virtual key does not authenticate this endpoint. The
+      callback URL Bifrost hands the upstream agent names the agent by its ID, so it keeps reaching the agent
+      after a rename.
     tags:
     - Agent Gateway
     security:
@@ -2540,6 +2571,7 @@ agent-push-callback:
     - name: name
       in: path
       required: true
+      description: The agent's ID, as in the callback URL Bifrost builds. The agent's current name is also accepted.
       schema:
         type: string
     requestBody:

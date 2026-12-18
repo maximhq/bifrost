@@ -487,6 +487,18 @@ ProjectMember:
       format: date-time
       readOnly: true
 
+ProjectAgentGrant:
+  type: object
+  description: One agent, by ID, that requests scoped to the project may call at /agents/a2a/{name}.
+  required:
+    - agent_id
+  properties:
+    agent_id:
+      type: string
+      format: uuid
+      description: ID of an existing agent.
+  additionalProperties: false
+
 ProjectRelayConfig:
   type: object
   description: One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.
@@ -607,6 +619,11 @@ Project:
       type: array
       items:
         $ref: '#/ProjectVirtualMCP'
+    agent_grants:
+      type: array
+      description: Agents that requests scoped to this project may call. They compose with the caller's own agent access through the project's access_rule.
+      items:
+        $ref: '#/ProjectAgentGrant'
     relay_configs:
       type: array
       description: Relays that requests scoped to this project may call, and which of their routes. With access_rule intersect, none allows no relay; with union, the caller's own relay access remains available and these only add to it.
@@ -712,6 +729,11 @@ CreateProjectRequest:
       type: array
       items:
         $ref: '#/ProjectVirtualMCP'
+    agent_grants:
+      type: array
+      description: Agents that requests scoped to this project may call. Each agent_id must be the ID of an existing agent; a blank, duplicate or unknown agent_id is rejected with 400.
+      items:
+        $ref: '#/ProjectAgentGrant'
     relay_configs:
       type: array
       description: Relays that requests scoped to this project may call, and which of their routes. Each relay_id must be the ID of an existing relay and each route ID one of its routes.
@@ -731,13 +753,14 @@ UpdateProjectRequest:
     Read-then-patch. A field this body omits is left as stored. For
     `description`, `expires_at`, `disable_content_logging`, `rate_limit`,
     `budgets`, `provider_configs`, `mcp_configs`, `virtual_mcps`,
-    `relay_configs` and `relay_grants`, an explicit `null` clears what is
+    `agent_grants`, `relay_configs` and `relay_grants`, an explicit `null` clears what is
     stored, and for the list fields that means deleting every stored child. A
     `null` `relay_configs` sent with a `relay_grants` list lets `relay_grants`
     apply instead. The remaining fields cannot be cleared: `null` reads the
     same as omitted. Child
     lists are matched to their stored rows by `id`, so restate the ids you read;
-    a stored child the body does not name is deleted. A `members` field is
+    a stored child the body does not name is deleted. `agent_grants` entries
+    have no `id` of their own: each names its agent by `agent_id`. A `members` field is
     ignored rather than refused.
   properties:
     name:
@@ -805,6 +828,12 @@ UpdateProjectRequest:
       nullable: true
       items:
         $ref: '#/ProjectVirtualMCP'
+    agent_grants:
+      type: array
+      nullable: true
+      description: Replaces the project's agent access. Omit to leave it unchanged; [] or null clears it. Each agent_id must be the ID of an existing agent; a blank, duplicate or unknown agent_id is rejected with 400.
+      items:
+        $ref: '#/ProjectAgentGrant'
     relay_configs:
       type: array
       nullable: true

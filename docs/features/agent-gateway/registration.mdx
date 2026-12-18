@@ -18,7 +18,7 @@ We used our `library-research` agent, which answers questions about software lib
 <Step title="Open the Agent Catalog">
 Open **Agents → Agent Catalog** and select **New Agent**.
 
-Give the registration a name such as `library-research`. Use lowercase letters, digits, and single hyphens. The name becomes part of the gateway URL.
+Give the registration a name such as `library-research`. Use lowercase letters, digits, and single hyphens. The name must be unique among agents and becomes part of the gateway URL. You can [rename the agent](./configuration#rename-an-agent) later.
 
 <Note>
 For gRPC, agent names must be **63 characters or fewer** because the name becomes a DNS label, such as `library-research` in `library-research.a2a.example.com`. Longer names can still use JSON-RPC and REST.
@@ -155,10 +155,12 @@ Supply `RESEARCH_AGENT_AUTHORIZATION` as the complete header value, such as `Bea
 
 Declarations reconcile by registration name at startup. Under the default `split` source of truth, removing an entry from the file does not delete its stored registration. With `source_of_truth: "config.json"`, a present `agents` list is authoritative. See [source of truth](/deployment-guides/config-json/source-of-truth) before mixing file and dashboard changes.
 
+Since entries are matched by name, changing an agent's name in the file declares a new agent rather than renaming the stored one. To rename an agent and keep its grants and push configurations, [rename it](./configuration#rename-an-agent) in the dashboard or through the API, then change the name in the file to match, together with every `agent_name` in the file that grants it, since the next sync resolves those names. A changed entry is applied whole, so its `virtual_key_ids` become the agent's virtual key grants: list every key that should keep access, including grants made in the dashboard or over the API. Change the file before the next restart, in either mode: a sync that still reads the old name creates a new agent under it. With `config.json` as the source of truth it also deletes the renamed agent with its grants and push configurations; otherwise both stay, and the new agent remains after the file is fixed until you delete it.
+
 <Accordion title="Manage registrations through the API">
 The [API reference](/api-reference/agent-gateway/register-agent) documents registration and card inspection endpoints. Management requests use dashboard or API authentication; that is separate from the credential used to call an agent.
 
-`PUT /api/agents/{name}` replaces the registration. Include the settings and collections you intend to keep. Omitting authentication or virtual-key IDs can remove them. The registration name stays fixed; use a new registration if you need a different route name.
+The management API addresses an agent by the `id` that registration and [List agents](/api-reference/agent-gateway/list-agents) return, not by its name. `PUT /api/agents/{id}` replaces the registration. Include the settings and collections you intend to keep. Omitting authentication or virtual-key IDs can remove them. Omit `name` to keep the agent's name, or send a different one to [rename the agent](./configuration#rename-an-agent); a name another agent holds is refused with `409`.
 </Accordion>
 
 ## Make your first request

@@ -66129,6 +66129,25 @@
                               }
                             }
                           },
+                          "agent_grants": {
+                            "type": "array",
+                            "description": "Agents that holders of this profile may call. With none, the profile grants no agent.",
+                            "items": {
+                              "type": "object",
+                              "description": "One agent, by ID, the holder may call at /agents/a2a/{name}.",
+                              "required": [
+                                "agent_id"
+                              ],
+                              "properties": {
+                                "agent_id": {
+                                  "type": "string",
+                                  "format": "uuid",
+                                  "description": "ID of an existing agent."
+                                }
+                              },
+                              "additionalProperties": false
+                            }
+                          },
                           "relay_configs": {
                             "type": "array",
                             "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
@@ -66667,6 +66686,25 @@
                       }
                     }
                   },
+                  "agent_grants": {
+                    "type": "array",
+                    "description": "Agents that holders of this profile may call. Each agent_id must be the ID of an existing agent; a blank, duplicate or unknown agent_id is rejected with 400.",
+                    "items": {
+                      "type": "object",
+                      "description": "One agent, by ID, the holder may call at /agents/a2a/{name}.",
+                      "required": [
+                        "agent_id"
+                      ],
+                      "properties": {
+                        "agent_id": {
+                          "type": "string",
+                          "format": "uuid",
+                          "description": "ID of an existing agent."
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
                   "relay_configs": {
                     "type": "array",
                     "description": "Relays that keys governed by this profile may call, and which of their routes. Each relay_id must be the ID of an existing relay and each route ID one of its routes.",
@@ -67170,6 +67208,25 @@
                                 "description": "Virtual MCP ID, as an alternative to virtual_mcp_name. Wins when both are set."
                               }
                             }
+                          }
+                        },
+                        "agent_grants": {
+                          "type": "array",
+                          "description": "Agents that holders of this profile may call. With none, the profile grants no agent.",
+                          "items": {
+                            "type": "object",
+                            "description": "One agent, by ID, the holder may call at /agents/a2a/{name}.",
+                            "required": [
+                              "agent_id"
+                            ],
+                            "properties": {
+                              "agent_id": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "ID of an existing agent."
+                              }
+                            },
+                            "additionalProperties": false
                           }
                         },
                         "relay_configs": {
@@ -67736,6 +67793,25 @@
                                 "description": "Virtual MCP ID, as an alternative to virtual_mcp_name. Wins when both are set."
                               }
                             }
+                          }
+                        },
+                        "agent_grants": {
+                          "type": "array",
+                          "description": "Agents that holders of this profile may call. With none, the profile grants no agent.",
+                          "items": {
+                            "type": "object",
+                            "description": "One agent, by ID, the holder may call at /agents/a2a/{name}.",
+                            "required": [
+                              "agent_id"
+                            ],
+                            "properties": {
+                              "agent_id": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "ID of an existing agent."
+                              }
+                            },
+                            "additionalProperties": false
                           }
                         },
                         "relay_configs": {
@@ -68320,6 +68396,25 @@
                       }
                     }
                   },
+                  "agent_grants": {
+                    "type": "array",
+                    "description": "Replaces the profile's agent access. Omit to leave it unchanged; [] clears it. Each agent_id must be the ID of an existing agent; a blank, duplicate or unknown agent_id is rejected with 400.",
+                    "items": {
+                      "type": "object",
+                      "description": "One agent, by ID, the holder may call at /agents/a2a/{name}.",
+                      "required": [
+                        "agent_id"
+                      ],
+                      "properties": {
+                        "agent_id": {
+                          "type": "string",
+                          "format": "uuid",
+                          "description": "ID of an existing agent."
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
                   "relay_configs": {
                     "type": "array",
                     "description": "Replaces the profile's relay access. Omit to leave it unchanged; [] clears it. Each relay_id must be the ID of an existing relay and each route ID one of its routes.",
@@ -68823,6 +68918,25 @@
                                 "description": "Virtual MCP ID, as an alternative to virtual_mcp_name. Wins when both are set."
                               }
                             }
+                          }
+                        },
+                        "agent_grants": {
+                          "type": "array",
+                          "description": "Agents that holders of this profile may call. With none, the profile grants no agent.",
+                          "items": {
+                            "type": "object",
+                            "description": "One agent, by ID, the holder may call at /agents/a2a/{name}.",
+                            "required": [
+                              "agent_id"
+                            ],
+                            "properties": {
+                              "agent_id": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "ID of an existing agent."
+                              }
+                            },
+                            "additionalProperties": false
                           }
                         },
                         "relay_configs": {
@@ -69458,6 +69572,25 @@
                             }
                           }
                         },
+                        "agent_grants": {
+                          "type": "array",
+                          "description": "Agents that holders of this profile may call. With none, the profile grants no agent.",
+                          "items": {
+                            "type": "object",
+                            "description": "One agent, by ID, the holder may call at /agents/a2a/{name}.",
+                            "required": [
+                              "agent_id"
+                            ],
+                            "properties": {
+                              "agent_id": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "ID of an existing agent."
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
                         "relay_configs": {
                           "type": "array",
                           "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
@@ -70012,6 +70145,25 @@
                                 "description": "Virtual MCP ID, as an alternative to virtual_mcp_name. Wins when both are set."
                               }
                             }
+                          }
+                        },
+                        "agent_grants": {
+                          "type": "array",
+                          "description": "Agents that holders of this profile may call. With none, the profile grants no agent.",
+                          "items": {
+                            "type": "object",
+                            "description": "One agent, by ID, the holder may call at /agents/a2a/{name}.",
+                            "required": [
+                              "agent_id"
+                            ],
+                            "properties": {
+                              "agent_id": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "ID of an existing agent."
+                              }
+                            },
+                            "additionalProperties": false
                           }
                         },
                         "relay_configs": {
@@ -70588,6 +70740,25 @@
                                 "description": "Virtual MCP ID, as an alternative to virtual_mcp_name. Wins when both are set."
                               }
                             }
+                          }
+                        },
+                        "agent_grants": {
+                          "type": "array",
+                          "description": "Agents that holders of this profile may call. With none, the profile grants no agent.",
+                          "items": {
+                            "type": "object",
+                            "description": "One agent, by ID, the holder may call at /agents/a2a/{name}.",
+                            "required": [
+                              "agent_id"
+                            ],
+                            "properties": {
+                              "agent_id": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "ID of an existing agent."
+                              }
+                            },
+                            "additionalProperties": false
                           }
                         },
                         "relay_configs": {
@@ -72828,6 +72999,25 @@
                               "additionalProperties": false
                             }
                           },
+                          "agent_grants": {
+                            "type": "array",
+                            "description": "Agents that requests scoped to this project may call. They compose with the caller's own agent access through the project's access_rule.",
+                            "items": {
+                              "type": "object",
+                              "description": "One agent, by ID, that requests scoped to the project may call at /agents/a2a/{name}.",
+                              "required": [
+                                "agent_id"
+                              ],
+                              "properties": {
+                                "agent_id": {
+                                  "type": "string",
+                                  "format": "uuid",
+                                  "description": "ID of an existing agent."
+                                }
+                              },
+                              "additionalProperties": false
+                            }
+                          },
                           "relay_configs": {
                             "type": "array",
                             "description": "Relays that requests scoped to this project may call, and which of their routes. With access_rule intersect, none allows no relay; with union, the caller's own relay access remains available and these only add to it.",
@@ -73938,6 +74128,25 @@
                       "additionalProperties": false
                     }
                   },
+                  "agent_grants": {
+                    "type": "array",
+                    "description": "Agents that requests scoped to this project may call. Each agent_id must be the ID of an existing agent; a blank, duplicate or unknown agent_id is rejected with 400.",
+                    "items": {
+                      "type": "object",
+                      "description": "One agent, by ID, that requests scoped to the project may call at /agents/a2a/{name}.",
+                      "required": [
+                        "agent_id"
+                      ],
+                      "properties": {
+                        "agent_id": {
+                          "type": "string",
+                          "format": "uuid",
+                          "description": "ID of an existing agent."
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
                   "relay_configs": {
                     "type": "array",
                     "description": "Relays that requests scoped to this project may call, and which of their routes. Each relay_id must be the ID of an existing relay and each route ID one of its routes.",
@@ -74660,6 +74869,25 @@
                                 "type": "integer",
                                 "minimum": 1,
                                 "description": "Virtual MCP ID, as an alternative to virtual_mcp_name. Wins when both are set."
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "agent_grants": {
+                          "type": "array",
+                          "description": "Agents that requests scoped to this project may call. They compose with the caller's own agent access through the project's access_rule.",
+                          "items": {
+                            "type": "object",
+                            "description": "One agent, by ID, that requests scoped to the project may call at /agents/a2a/{name}.",
+                            "required": [
+                              "agent_id"
+                            ],
+                            "properties": {
+                              "agent_id": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "ID of an existing agent."
                               }
                             },
                             "additionalProperties": false
@@ -75787,6 +76015,25 @@
                             "additionalProperties": false
                           }
                         },
+                        "agent_grants": {
+                          "type": "array",
+                          "description": "Agents that requests scoped to this project may call. They compose with the caller's own agent access through the project's access_rule.",
+                          "items": {
+                            "type": "object",
+                            "description": "One agent, by ID, that requests scoped to the project may call at /agents/a2a/{name}.",
+                            "required": [
+                              "agent_id"
+                            ],
+                            "properties": {
+                              "agent_id": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "ID of an existing agent."
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
                         "relay_configs": {
                           "type": "array",
                           "description": "Relays that requests scoped to this project may call, and which of their routes. With access_rule intersect, none allows no relay; with union, the caller's own relay access remains available and these only add to it.",
@@ -76241,7 +76488,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Read-then-patch. A field this body omits is left as stored. For `description`, `expires_at`, `disable_content_logging`, `rate_limit`, `budgets`, `provider_configs`, `mcp_configs`, `virtual_mcps`, `relay_configs` and `relay_grants`, an explicit `null` clears what is stored, and for the list fields that means deleting every stored child. A `null` `relay_configs` sent with a `relay_grants` list lets `relay_grants` apply instead. The remaining fields cannot be cleared: `null` reads the same as omitted. Child lists are matched to their stored rows by `id`, so restate the ids you read; a stored child the body does not name is deleted. A `members` field is ignored rather than refused.",
+                "description": "Read-then-patch. A field this body omits is left as stored. For `description`, `expires_at`, `disable_content_logging`, `rate_limit`, `budgets`, `provider_configs`, `mcp_configs`, `virtual_mcps`, `agent_grants`, `relay_configs` and `relay_grants`, an explicit `null` clears what is stored, and for the list fields that means deleting every stored child. A `null` `relay_configs` sent with a `relay_grants` list lets `relay_grants` apply instead. The remaining fields cannot be cleared: `null` reads the same as omitted. Child lists are matched to their stored rows by `id`, so restate the ids you read; a stored child the body does not name is deleted. `agent_grants` entries have no `id` of their own: each names its agent by `agent_id`. A `members` field is ignored rather than refused.",
                 "properties": {
                   "name": {
                     "type": "string"
@@ -76892,6 +77139,26 @@
                           "type": "integer",
                           "minimum": 1,
                           "description": "Virtual MCP ID, as an alternative to virtual_mcp_name. Wins when both are set."
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "agent_grants": {
+                    "type": "array",
+                    "nullable": true,
+                    "description": "Replaces the project's agent access. Omit to leave it unchanged; [] or null clears it. Each agent_id must be the ID of an existing agent; a blank, duplicate or unknown agent_id is rejected with 400.",
+                    "items": {
+                      "type": "object",
+                      "description": "One agent, by ID, that requests scoped to the project may call at /agents/a2a/{name}.",
+                      "required": [
+                        "agent_id"
+                      ],
+                      "properties": {
+                        "agent_id": {
+                          "type": "string",
+                          "format": "uuid",
+                          "description": "ID of an existing agent."
                         }
                       },
                       "additionalProperties": false
@@ -77625,6 +77892,25 @@
                                 "type": "integer",
                                 "minimum": 1,
                                 "description": "Virtual MCP ID, as an alternative to virtual_mcp_name. Wins when both are set."
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "agent_grants": {
+                          "type": "array",
+                          "description": "Agents that requests scoped to this project may call. They compose with the caller's own agent access through the project's access_rule.",
+                          "items": {
+                            "type": "object",
+                            "description": "One agent, by ID, that requests scoped to the project may call at /agents/a2a/{name}.",
+                            "required": [
+                              "agent_id"
+                            ],
+                            "properties": {
+                              "agent_id": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "ID of an existing agent."
                               }
                             },
                             "additionalProperties": false
@@ -80424,6 +80710,25 @@
                                   "type": "integer",
                                   "minimum": 1,
                                   "description": "Virtual MCP ID, as an alternative to virtual_mcp_name. Wins when both are set."
+                                }
+                              },
+                              "additionalProperties": false
+                            }
+                          },
+                          "agent_grants": {
+                            "type": "array",
+                            "description": "Agents that requests scoped to this project may call. They compose with the caller's own agent access through the project's access_rule.",
+                            "items": {
+                              "type": "object",
+                              "description": "One agent, by ID, that requests scoped to the project may call at /agents/a2a/{name}.",
+                              "required": [
+                                "agent_id"
+                              ],
+                              "properties": {
+                                "agent_id": {
+                                  "type": "string",
+                                  "format": "uuid",
+                                  "description": "ID of an existing agent."
                                 }
                               },
                               "additionalProperties": false
@@ -85595,6 +85900,25 @@
                               }
                             }
                           },
+                          "agent_grants": {
+                            "type": "array",
+                            "description": "Agents that holders of this profile may call. With none, the profile grants no agent.",
+                            "items": {
+                              "type": "object",
+                              "description": "One agent, by ID, the holder may call at /agents/a2a/{name}.",
+                              "required": [
+                                "agent_id"
+                              ],
+                              "properties": {
+                                "agent_id": {
+                                  "type": "string",
+                                  "format": "uuid",
+                                  "description": "ID of an existing agent."
+                                }
+                              },
+                              "additionalProperties": false
+                            }
+                          },
                           "relay_configs": {
                             "type": "array",
                             "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
@@ -86136,6 +86460,25 @@
                       }
                     }
                   },
+                  "agent_grants": {
+                    "type": "array",
+                    "description": "Agents that holders of this profile may call. Each agent_id must be the ID of an existing agent; a blank, duplicate or unknown agent_id is rejected with 400.",
+                    "items": {
+                      "type": "object",
+                      "description": "One agent, by ID, the holder may call at /agents/a2a/{name}.",
+                      "required": [
+                        "agent_id"
+                      ],
+                      "properties": {
+                        "agent_id": {
+                          "type": "string",
+                          "format": "uuid",
+                          "description": "ID of an existing agent."
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
                   "relay_configs": {
                     "type": "array",
                     "description": "Relays that keys governed by this profile may call, and which of their routes. Each relay_id must be the ID of an existing relay and each route ID one of its routes.",
@@ -86639,6 +86982,25 @@
                                 "description": "Virtual MCP ID, as an alternative to virtual_mcp_name. Wins when both are set."
                               }
                             }
+                          }
+                        },
+                        "agent_grants": {
+                          "type": "array",
+                          "description": "Agents that holders of this profile may call. With none, the profile grants no agent.",
+                          "items": {
+                            "type": "object",
+                            "description": "One agent, by ID, the holder may call at /agents/a2a/{name}.",
+                            "required": [
+                              "agent_id"
+                            ],
+                            "properties": {
+                              "agent_id": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "ID of an existing agent."
+                              }
+                            },
+                            "additionalProperties": false
                           }
                         },
                         "relay_configs": {
@@ -87208,6 +87570,25 @@
                                 "description": "Virtual MCP ID, as an alternative to virtual_mcp_name. Wins when both are set."
                               }
                             }
+                          }
+                        },
+                        "agent_grants": {
+                          "type": "array",
+                          "description": "Agents that holders of this profile may call. With none, the profile grants no agent.",
+                          "items": {
+                            "type": "object",
+                            "description": "One agent, by ID, the holder may call at /agents/a2a/{name}.",
+                            "required": [
+                              "agent_id"
+                            ],
+                            "properties": {
+                              "agent_id": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "ID of an existing agent."
+                              }
+                            },
+                            "additionalProperties": false
                           }
                         },
                         "relay_configs": {
@@ -87795,6 +88176,25 @@
                       }
                     }
                   },
+                  "agent_grants": {
+                    "type": "array",
+                    "description": "Replaces the profile's agent access. Omit to leave it unchanged; [] clears it. Each agent_id must be the ID of an existing agent; a blank, duplicate or unknown agent_id is rejected with 400.",
+                    "items": {
+                      "type": "object",
+                      "description": "One agent, by ID, the holder may call at /agents/a2a/{name}.",
+                      "required": [
+                        "agent_id"
+                      ],
+                      "properties": {
+                        "agent_id": {
+                          "type": "string",
+                          "format": "uuid",
+                          "description": "ID of an existing agent."
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
                   "relay_configs": {
                     "type": "array",
                     "description": "Replaces the profile's relay access. Omit to leave it unchanged; [] clears it. Each relay_id must be the ID of an existing relay and each route ID one of its routes.",
@@ -88298,6 +88698,25 @@
                                 "description": "Virtual MCP ID, as an alternative to virtual_mcp_name. Wins when both are set."
                               }
                             }
+                          }
+                        },
+                        "agent_grants": {
+                          "type": "array",
+                          "description": "Agents that holders of this profile may call. With none, the profile grants no agent.",
+                          "items": {
+                            "type": "object",
+                            "description": "One agent, by ID, the holder may call at /agents/a2a/{name}.",
+                            "required": [
+                              "agent_id"
+                            ],
+                            "properties": {
+                              "agent_id": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "ID of an existing agent."
+                              }
+                            },
+                            "additionalProperties": false
                           }
                         },
                         "relay_configs": {
@@ -88939,6 +89358,25 @@
                             }
                           }
                         },
+                        "agent_grants": {
+                          "type": "array",
+                          "description": "Agents that holders of this profile may call. With none, the profile grants no agent.",
+                          "items": {
+                            "type": "object",
+                            "description": "One agent, by ID, the holder may call at /agents/a2a/{name}.",
+                            "required": [
+                              "agent_id"
+                            ],
+                            "properties": {
+                              "agent_id": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "ID of an existing agent."
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
                         "relay_configs": {
                           "type": "array",
                           "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
@@ -89496,6 +89934,25 @@
                                 "description": "Virtual MCP ID, as an alternative to virtual_mcp_name. Wins when both are set."
                               }
                             }
+                          }
+                        },
+                        "agent_grants": {
+                          "type": "array",
+                          "description": "Agents that holders of this profile may call. With none, the profile grants no agent.",
+                          "items": {
+                            "type": "object",
+                            "description": "One agent, by ID, the holder may call at /agents/a2a/{name}.",
+                            "required": [
+                              "agent_id"
+                            ],
+                            "properties": {
+                              "agent_id": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "ID of an existing agent."
+                              }
+                            },
+                            "additionalProperties": false
                           }
                         },
                         "relay_configs": {
@@ -90075,6 +90532,25 @@
                                 "description": "Virtual MCP ID, as an alternative to virtual_mcp_name. Wins when both are set."
                               }
                             }
+                          }
+                        },
+                        "agent_grants": {
+                          "type": "array",
+                          "description": "Agents that holders of this profile may call. With none, the profile grants no agent.",
+                          "items": {
+                            "type": "object",
+                            "description": "One agent, by ID, the holder may call at /agents/a2a/{name}.",
+                            "required": [
+                              "agent_id"
+                            ],
+                            "properties": {
+                              "agent_id": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "ID of an existing agent."
+                              }
+                            },
+                            "additionalProperties": false
                           }
                         },
                         "relay_configs": {
@@ -123797,7 +124273,7 @@
       "post": {
         "operationId": "agents_post",
         "summary": "Register agent",
-        "description": "Fetch and validate an upstream A2A v1 Agent Card, then persist the registration. Enabled defaults to true. A name another registration already has answers 409. Uses management authentication.",
+        "description": "Fetch and validate an upstream A2A v1 Agent Card, then persist the registration. Enabled defaults to true. A name another registration already has answers 409. The response carries the ID Bifrost assigns to the agent, which the management API and grants use to name it. Uses management authentication.",
         "tags": [
           "Agent Gateway"
         ],
@@ -123958,11 +124434,11 @@
         }
       }
     },
-    "/api/agents/{name}": {
+    "/api/agents/{id}": {
       "get": {
         "operationId": "agent_get",
         "summary": "Get agent",
-        "description": "Read a registration with secret values redacted.",
+        "description": "Read a registration by its ID with secret values redacted. An unknown ID answers 404.",
         "tags": [
           "Agent Gateway"
         ],
@@ -124028,11 +124504,13 @@
         },
         "parameters": [
           {
-            "name": "name",
+            "name": "id",
             "in": "path",
             "required": true,
+            "description": "Agent ID",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "format": "uuid"
             }
           }
         ],
@@ -124043,7 +124521,7 @@
       "put": {
         "operationId": "agent_put",
         "summary": "Replace agent",
-        "description": "Replace the full registration. agent_card_url and enabled must be supplied. Omitted optional fields are cleared. A masked secret placeholder preserves its stored value.",
+        "description": "Replace the full registration. agent_card_url and enabled must be supplied. Omitted optional fields are cleared. A masked secret placeholder preserves its stored value. The agent keeps its ID whatever `id` the body sends. `name` may be omitted to keep the agent's name, or changed to rename it; the agent is then served at `/agents/a2a/{name}` under the new name only, its grants and push configurations stay with it, and a name another agent holds answers 409. An unknown ID answers 404.",
         "tags": [
           "Agent Gateway"
         ],
@@ -124106,6 +124584,16 @@
               }
             }
           },
+          "409": {
+            "description": "Conflict with the current state of the resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
@@ -124119,11 +124607,13 @@
         },
         "parameters": [
           {
-            "name": "name",
+            "name": "id",
             "in": "path",
             "required": true,
+            "description": "Agent ID",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "format": "uuid"
             }
           }
         ],
@@ -124144,7 +124634,7 @@
       "delete": {
         "operationId": "agent_delete",
         "summary": "Delete agent",
-        "description": "Remove the registration and its virtual key grants.",
+        "description": "Remove the registration, by its ID, and its virtual key grants. An unknown ID answers 404.",
         "tags": [
           "Agent Gateway"
         ],
@@ -124203,11 +124693,13 @@
         },
         "parameters": [
           {
-            "name": "name",
+            "name": "id",
             "in": "path",
             "required": true,
+            "description": "Agent ID",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "format": "uuid"
             }
           }
         ],
@@ -124220,7 +124712,7 @@
       "post": {
         "operationId": "inspect_agent_post",
         "summary": "Inspect agent card",
-        "description": "Fetch and validate an upstream A2A v1 card without registering the agent. Returns interfaces, capabilities, skills, security requirements, and warnings. Discovery credentials are used only for this fetch and are sent as submitted, so masked placeholders are never replaced with stored values. To refetch the card of a saved agent, use POST /api/agents/{name}/inspect.",
+        "description": "Fetch and validate an upstream A2A v1 card without registering the agent. Returns interfaces, capabilities, skills, security requirements, and warnings. Discovery credentials are used only for this fetch and are sent as submitted, so masked placeholders are never replaced with stored values. To refetch the card of a saved agent, use POST /api/agents/{id}/inspect.",
         "tags": [
           "Agent Gateway"
         ],
@@ -124299,11 +124791,11 @@
         }
       }
     },
-    "/api/agents/{name}/inspect": {
+    "/api/agents/{id}/inspect": {
       "post": {
         "operationId": "inspect_saved_agent_post",
         "summary": "Inspect saved agent card",
-        "description": "Refetch and validate the upstream A2A v1 card of a saved agent without changing its registration. Takes the same body as POST /api/agents/inspect. A masked credential placeholder in discovery_auth, as returned by GET /api/agents/{name}, is replaced with the stored value before the fetch.",
+        "description": "Refetch and validate the upstream A2A v1 card of a saved agent without changing its registration. Takes the same body as POST /api/agents/inspect. A masked credential placeholder in discovery_auth, as returned by GET /api/agents/{id}, is replaced with the stored value before the fetch.",
         "tags": [
           "Agent Gateway"
         ],
@@ -124379,11 +124871,13 @@
         },
         "parameters": [
           {
-            "name": "name",
+            "name": "id",
             "in": "path",
             "required": true,
+            "description": "Agent ID",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "format": "uuid"
             }
           }
         ],
@@ -124432,10 +124926,26 @@
                         "$ref": "#/components/schemas/AgentPushConfigView"
                       }
                     },
-                    "agent_names": {
+                    "agents": {
                       "type": "array",
+                      "description": "Every agent with at least one stored push configuration, for the agent filter.",
                       "items": {
-                        "type": "string"
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "format": "uuid",
+                            "description": "The agent's ID, as `agent_ids` takes it."
+                          },
+                          "name": {
+                            "type": "string",
+                            "description": "The agent's current name."
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "name"
+                        ]
                       }
                     },
                     "count": {
@@ -124488,13 +124998,13 @@
         },
         "parameters": [
           {
-            "name": "agent_names",
+            "name": "agent_ids",
             "in": "query",
             "required": false,
             "schema": {
               "type": "string"
             },
-            "description": "Comma-separated agent names."
+            "description": "Comma-separated agent IDs."
           },
           {
             "name": "task_id",
@@ -124549,11 +125059,11 @@
         }
       }
     },
-    "/api/agents/push-configs/{agent}/{task}/{config}": {
+    "/api/agents/push-configs/{agent_id}/{task}/{config}": {
       "delete": {
         "operationId": "agent_push_config_delete",
         "summary": "Delete stored push configuration",
-        "description": "Delete one downstream callback configuration by agent, task, and configuration ID.",
+        "description": "Delete one downstream callback configuration by agent ID, task ID, and configuration ID.",
         "tags": [
           "Agent Gateway"
         ],
@@ -124622,11 +125132,13 @@
         },
         "parameters": [
           {
-            "name": "agent",
+            "name": "agent_id",
             "in": "path",
             "required": true,
+            "description": "Agent ID",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "format": "uuid"
             }
           },
           {
@@ -127918,7 +128430,7 @@
       "post": {
         "operationId": "agent_push_callback_post",
         "summary": "Receive upstream push notification",
-        "description": "Upstream-only callback. Present the per-configuration token minted by Bifrost in A2A-Notification-Token. Bifrost verifies the event and task, then queues delivery to the registered downstream callback. Retransmissions are deduplicated. A downstream virtual key does not authenticate this endpoint.",
+        "description": "Upstream-only callback. Present the per-configuration token minted by Bifrost in A2A-Notification-Token. Bifrost verifies the event and task, then queues delivery to the registered downstream callback. Retransmissions are deduplicated. A downstream virtual key does not authenticate this endpoint. The callback URL Bifrost hands the upstream agent names the agent by its ID, so it keeps reaching the agent after a rename.",
         "tags": [
           "Agent Gateway"
         ],
@@ -127997,6 +128509,7 @@
             "name": "name",
             "in": "path",
             "required": true,
+            "description": "The agent's ID, as in the callback URL Bifrost builds. The agent's current name is also accepted.",
             "schema": {
               "type": "string"
             }
@@ -131553,7 +132066,8 @@
           "name": {
             "type": "string",
             "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
-            "maxLength": 255
+            "maxLength": 255,
+            "description": "Served at `/agents/a2a/{name}`. Unique among agents; an update may change it, and the agent keeps its ID, grants and push configurations."
           },
           "agent_card_url": {
             "type": "string",
@@ -131869,6 +132383,12 @@
       "AgentUpdateRequest": {
         "type": "object",
         "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+            "maxLength": 255,
+            "description": "Omit to keep the agent's name, or send a different name to rename the agent, which then serves at `/agents/a2a/{name}` under the new name only. A name another agent holds answers 409."
+          },
           "agent_card_url": {
             "type": "string",
             "description": "Absolute HTTP(S) Agent Card URL without URL user information."
@@ -131916,7 +132436,7 @@
           "agent_card_url",
           "enabled"
         ],
-        "description": "Full replacement. Omitted optional fields are cleared. Masked credential placeholders preserve stored secrets."
+        "description": "Full replacement. Omitted optional fields are cleared, except `name`, which is kept when omitted. Masked credential placeholders preserve stored secrets. The agent keeps its ID whatever `id` the body sends."
       },
       "AgentInspectRequest": {
         "type": "object",
@@ -132418,10 +132938,17 @@
       "AgentRegistrationView": {
         "type": "object",
         "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "readOnly": true,
+            "description": "The agent's ID, assigned when it is registered and kept by every update and rename. The management API addresses the agent by it, and grants and push configurations name the agent by it, so an agent registered again under a deleted agent's name is a new agent with a new ID that no grant of the deleted agent reaches.\n"
+          },
           "name": {
             "type": "string",
             "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
-            "maxLength": 255
+            "maxLength": 255,
+            "description": "Served at `/agents/a2a/{name}`. Unique among agents; an update may change it."
           },
           "agent_card_url": {
             "type": "string",
@@ -132475,6 +133002,7 @@
           }
         },
         "required": [
+          "id",
           "name",
           "agent_card_url",
           "enabled",
@@ -132489,8 +133017,14 @@
       "AgentPushConfigView": {
         "type": "object",
         "properties": {
+          "agent_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID of the agent the configuration belongs to."
+          },
           "agent_name": {
-            "type": "string"
+            "type": "string",
+            "description": "The agent's current name."
           },
           "task_id": {
             "type": "string"
@@ -132514,6 +133048,7 @@
           }
         },
         "required": [
+          "agent_id",
           "agent_name",
           "task_id",
           "config_id",
@@ -158830,8 +159365,10 @@
                 "virtual_key_id": {
                   "type": "string"
                 },
-                "agent_name": {
-                  "type": "string"
+                "agent_id": {
+                  "type": "string",
+                  "format": "uuid",
+                  "description": "ID of the agent."
                 },
                 "created_at": {
                   "type": "string",
@@ -158840,7 +159377,7 @@
               },
               "required": [
                 "virtual_key_id",
-                "agent_name"
+                "agent_id"
               ]
             }
           },
@@ -159490,15 +160027,17 @@
           },
           "agent_grants": {
             "type": "array",
-            "description": "Agents this virtual key may use (empty or omitted means no agents allowed, deny-by-default). Duplicate or unknown agent names are rejected with 400.",
+            "description": "Agents this virtual key may use (empty or omitted means no agents allowed, deny-by-default). Each agent_id must be the ID of an existing agent; a blank, duplicate or unknown agent_id, or an entry that names only agent_name, is rejected with 400.",
             "items": {
               "type": "object",
               "required": [
-                "agent_name"
+                "agent_id"
               ],
               "properties": {
-                "agent_name": {
-                  "type": "string"
+                "agent_id": {
+                  "type": "string",
+                  "format": "uuid",
+                  "description": "ID of the agent."
                 }
               }
             }
@@ -159772,15 +160311,17 @@
           },
           "agent_grants": {
             "type": "array",
-            "description": "Agents this virtual key may use. Omit to leave grants unchanged; send [] to clear all grants. Duplicate or unknown agent names are rejected with 400.",
+            "description": "Agents this virtual key may use. Omit to leave grants unchanged; send [] to clear all grants. Each agent_id must be the ID of an existing agent; a blank, duplicate or unknown agent_id, or an entry that names only agent_name, is rejected with 400.",
             "items": {
               "type": "object",
               "required": [
-                "agent_name"
+                "agent_id"
               ],
               "properties": {
-                "agent_name": {
-                  "type": "string"
+                "agent_id": {
+                  "type": "string",
+                  "format": "uuid",
+                  "description": "ID of the agent."
                 }
               }
             }
