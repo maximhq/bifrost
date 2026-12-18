@@ -246,7 +246,6 @@
 		"concurrencyMustBeLessThan100000": "並行數必須小於 100000",
 		"bufferSizeMustBeANumber": "緩衝區大小必須是數字",
 		"bufferSizeMustBeLessThan100000": "緩衝區大小必須小於 100000",
-		"concurrencyMustBeLessThanOrEqualToBufferSize": "並行數必須小於或等於緩衝區大小",
 		"pleaseSelectATraceType": "請選擇追蹤類型",
 		"pleaseSelectAProtocol": "請選擇協定",
 		"portMustBeBetween1And65535": "連接埠必須介於 1 到 65535 之間",
