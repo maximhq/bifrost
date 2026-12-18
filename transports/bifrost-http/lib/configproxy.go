@@ -212,7 +212,8 @@ func generateGlobalProxyConfigHash(c configstoreTables.GlobalProxyConfig) (strin
 // dashboard saves that row whole: a hash inside it would be wiped by the first edit, and the next
 // boot would re-apply the file over the edit. An absent proxy_config leaves the stored proxy alone.
 //
-// Config.ProxyConfig ends up holding the proxy in effect: the stored one, or the file's once applied.
+// The boot proxy settings end up holding the proxy in effect: the stored one, or the file's once
+// applied. With a config store the proxy settings record is then read from the row this leaves.
 func loadProxyConfig(ctx context.Context, config *Config, configData *ConfigData) {
 	var stored *configstoreTables.GlobalProxyConfig
 	if config.ConfigStore != nil {
@@ -222,7 +223,7 @@ func loadProxyConfig(ctx context.Context, config *Config, configData *ConfigData
 			logger.Warn("failed to read the stored proxy config: %v", err)
 			return
 		}
-		config.ProxyConfig = stored
+		config.boot.proxy = stored
 	}
 	if configData == nil || configData.ProxyConfig == nil {
 		return
@@ -233,7 +234,7 @@ func loadProxyConfig(ctx context.Context, config *Config, configData *ConfigData
 		return
 	}
 	if config.ConfigStore == nil {
-		config.ProxyConfig = &declared
+		config.boot.proxy = &declared
 		return
 	}
 	fileHash, err := generateGlobalProxyConfigHash(declared)
@@ -272,5 +273,5 @@ func loadProxyConfig(ctx context.Context, config *Config, configData *ConfigData
 		logger.Warn("failed to record the proxy config hash: %v", err)
 	}
 	logger.Info("proxy config synced from config.json (enabled=%t)", declared.Enabled)
-	config.ProxyConfig = &declared
+	config.boot.proxy = &declared
 }

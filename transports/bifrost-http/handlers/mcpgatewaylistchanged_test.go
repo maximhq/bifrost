@@ -17,6 +17,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -76,7 +77,7 @@ func TestMCPGateway_UpstreamToolChangeReachesListeners(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(b.Shutdown)
 
-	h, err := NewMCPServerHandler(ctx, &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{}}, coreToolManager{b}, nil, nil)
+	h, err := NewMCPServerHandler(ctx, libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t)}, libtest.Settings{Client: &configstore.ClientConfig{}}), coreToolManager{b}, nil, nil)
 	require.NoError(t, err)
 	// As the HTTP server wires it: a discovery change re-syncs the served /mcp server.
 	b.SetMCPDiscoveryChangeCallback(func(string, string, *schemas.MCPDiscovery) { go func() { _ = h.SyncMCPServer(ctx) }() })

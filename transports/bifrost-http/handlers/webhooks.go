@@ -304,30 +304,23 @@ func (h *WebhookHandler) updateWebhookEndpoint(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "Invalid request payload")
 		return
 	}
-	// Masked header values round-tripped from a read are placeholders, not
-	// real values — restore the stored value so an edit that touches other
-	// fields cannot corrupt the headers.
-	existing, hasExisting := h.store.WebhookEndpointByID(id)
-	var before json.RawMessage
-	if hasExisting {
-		before = auditWebhookEndpoint(existing)
-	}
-	if len(req.Headers) > 0 && hasExisting {
-		for name, value := range req.Headers {
-			if value.IsMaskedPlaceholder() {
-				if stored, found := existing.Headers[name]; found {
-					req.Headers[name] = stored
-				}
-			}
+	// The stored row, not the live record, is what the update replaces: it gives the audit's
+	// before and the private-network gate. Masked header values round-tripped from a read are
+	// restored from the stored row inside the update's own transaction.
+	existing, err := h.store.ConfigStore.GetWebhookEndpointByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, configstore.ErrNotFound) {
+			SendError(ctx, fasthttp.StatusNotFound, "Webhook endpoint not found")
+			return
 		}
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to read webhook endpoint: %v", err))
+		return
 	}
+	before := auditWebhookEndpoint(existing)
 	endpoint := req.toTable(id)
 	if err := endpoint.Validate(); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
-	}
-	if !hasExisting {
-		existing = nil
 	}
 	if requireGenuineAuthForPrivateNetworkEndpoint(ctx, existing, endpoint) {
 		return

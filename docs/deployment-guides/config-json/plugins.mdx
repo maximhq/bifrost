@@ -24,7 +24,7 @@ These plugins start automatically. You do **not** add them to the `plugins` arra
 |--------|---------------|-----------------|
 | **Telemetry** (Prometheus `/metrics`) | Yes, always | `client.prometheus_labels` for custom labels; push gateway via `plugins` entry once DB-backed mode is running |
 | **Logging** | When `client.enable_logging: true` and `logs_store` is configured | `client.enable_logging`, `client.disable_content_logging`, `client.logging_headers` |
-| **Governance** | Yes, always (OSS) | `client.enforce_auth_on_inference` for VK enforcement; `governance.*` for virtual keys / budgets / routing rules |
+| **Governance** | Yes, always (OSS) | `client.enforce_auth_on_inference` for VK enforcement; `governance.*` for virtual keys / budgets / rate limits |
 
 See [Client Configuration](/deployment-guides/config-json/client) and [Governance](/deployment-guides/config-json/governance) for full details.
 
@@ -133,6 +133,7 @@ Exports distributed traces to any OTel-compatible collector (Jaeger, Zipkin, Tem
 | `config.metrics_enabled` | No | `false` | Enable push-based OTLP metrics export |
 | `config.metrics_endpoint` | Yes (if `metrics_enabled`) | - | OTLP metrics endpoint URL |
 | `config.metrics_push_interval` | No | `15` | Metrics push interval in seconds |
+| `config.custom_labels` | No | - | Extra label names added to pushed metrics, filled per request from the `x-bf-dim-<label>` header or a plugin-set value. Requires `metrics_enabled` |
 | `config.headers` | No | - | Custom headers sent to both the trace and metrics endpoints (supports `env.` prefix) |
 | `config.trace_headers` | No | - | Extra headers sent only to the trace endpoint, overlaid on `headers` (supports `env.` prefix) |
 | `config.metrics_headers` | No | - | Extra headers sent only to the metrics endpoint, overlaid on `headers` (supports `env.` prefix) |

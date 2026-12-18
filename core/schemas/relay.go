@@ -2,6 +2,7 @@ package schemas
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/google/uuid"
 	"golang.org/x/net/http/httpguts"
 )
 
@@ -253,6 +255,7 @@ func RelayUpstreamJobID(scoped string) string {
 
 // RelayRouteConfig overrides the endpoint defaults for one upstream operation.
 type RelayRouteConfig struct {
+	ID                   string                     `json:"id,omitempty"`                     // stable UUID that grants name; assigned on save, kept across edits
 	Method               string                     `json:"method"`                           // GET | POST | PUT | PATCH | DELETE | HEAD
 	Path                 string                     `json:"path"`                             // segment glob; a trailing /** matches the prefix and everything below
 	Headers              map[string]string          `json:"headers,omitempty"`                // request headers that must also match: name (case-insensitive) to value glob (X-Amz-Target: Textract.Get*)
@@ -277,10 +280,28 @@ func (r RelayRouteConfig) EffectiveBodyOverrides(relay map[string]json.RawMessag
 	return MergeRelayBodyOverrides(relay, r.BodyOverrides)
 }
 
+// RelaysConfig has Init build the relay runtime over the relays the account serves
+// (GetConfiguredRelays, GetConfigForRelay), reached through the Bifrost relay methods (ServeRelay,
+// ReloadRelay, RemoveRelay, ReloadRelays, ...).
+//
+// GlobalProxy returns the proxy a relay with no proxy_config of its own inherits, nil for none. It
+// is read each time such a relay is built, so a change reaches the relays on their next rebuild
+// (ReloadRelays). An error refuses those relays rather than letting them connect directly around a
+// proxy that is on but cannot be read.
+//
+// JobLookup reports whether relayName started a job, open or settled, read by the status check
+// routeKey names, with this upstream id, so only such a call is relayed free and can settle the
+// job. A lookup that could not answer returns its error, never a plain false, so a real status
+// check is not charged or refused over a blip.
+type RelaysConfig struct {
+	GlobalProxy func() (*ProxyConfig, error)                                               // proxy a relay without its own inherits; nil inherits none
+	JobLookup   func(ctx context.Context, relayName, routeKey, jobID string) (bool, error) // whether a call is a job's status check; nil treats none as one
+}
+
 // RelayConfig is one relay: a raw HTTP relay to a non-LLM API served at
 // /relay/{name}/{path}. Bifrost injects the endpoint's single credential, strips the caller's,
 // pins the upstream host, prices each call with the usage mapping, and charges the result to the
-// caller's overall budgets. It is not a provider: no key selection, routing rules or model budgets.
+// caller's overall budgets. It is not a provider: no key selection, model routers or model budgets.
 type RelayConfig struct {
 	Name               string                     `json:"name"`                           // served at /relay/{name}; immutable once created
 	Description        string                     `json:"description,omitempty"`          // free text shown in the UI
@@ -504,6 +525,89 @@ func routeIdentity(route RelayRouteConfig) string {
 	return string(key)
 }
 
+// validateRelayRouteID accepts only a canonical lowercase UUID, so a grant naming the route
+// compares equal to it byte for byte.
+func validateRelayRouteID(id string) error {
+	parsed, err := uuid.Parse(id)
+	if err != nil || parsed.String() != id {
+		return fmt.Errorf("%q must be a lowercase UUID", id)
+	}
+	return nil
+}
+
+// ValidateRelayRouteIDs refuses route IDs that are not lowercase UUIDs or that repeat.
+func ValidateRelayRouteIDs(routes []RelayRouteConfig) error {
+	seen := make(map[string]int, len(routes))
+	for i, route := range routes {
+		if route.ID == "" {
+			continue
+		}
+		if err := validateRelayRouteID(route.ID); err != nil {
+			return fmt.Errorf("routes[%d].id: %w", i, err)
+		}
+		if j, dup := seen[route.ID]; dup {
+			return fmt.Errorf("routes[%d].id repeats routes[%d].id %q", i, j, route.ID)
+		}
+		seen[route.ID] = i
+	}
+	return nil
+}
+
+// CheckRelayRouteIDsExist refuses a route ID that is not one of prev's. An API update keeps a route
+// by sending its ID back, as provider keys are updated by ID; one sent without an ID is matched by
+// method, path and headers (MatchRelayRouteIDs).
+func CheckRelayRouteIDsExist(prev, next []RelayRouteConfig) error {
+	known := make(map[string]bool, len(prev))
+	for _, route := range prev {
+		known[route.ID] = true
+	}
+	for i, route := range next {
+		if route.ID != "" && !known[route.ID] {
+			return fmt.Errorf("routes[%d].id %q is not a route of this relay; send a new route without an id", i, route.ID)
+		}
+	}
+	return nil
+}
+
+// FillRelayRouteIDs gives every route without an ID a new UUID and keeps the IDs sent.
+func FillRelayRouteIDs(routes []RelayRouteConfig) {
+	for i := range routes {
+		if routes[i].ID == "" {
+			routes[i].ID = uuid.NewString()
+		}
+	}
+}
+
+// MatchRelayRouteIDs fills in the IDs a config.json reload or API update leaves out: a route without
+// one takes the ID of an unclaimed stored route with the same method, path and headers, its natural
+// key, as config.json entities without an ID are matched by name. Pinned IDs are kept, and the rest
+// get new UUIDs.
+func MatchRelayRouteIDs(prev, next []RelayRouteConfig) {
+	claimed := make(map[string]bool, len(next))
+	for _, route := range next {
+		if route.ID != "" {
+			claimed[route.ID] = true
+		}
+	}
+	byIdentity := make(map[string][]string, len(prev))
+	for _, route := range prev {
+		if route.ID != "" && !claimed[route.ID] {
+			key := routeIdentity(route)
+			byIdentity[key] = append(byIdentity[key], route.ID)
+		}
+	}
+	for i := range next {
+		if next[i].ID != "" {
+			continue
+		}
+		key := routeIdentity(next[i])
+		if ids := byIdentity[key]; len(ids) > 0 {
+			next[i].ID, byIdentity[key] = ids[0], ids[1:]
+		}
+	}
+	FillRelayRouteIDs(next)
+}
+
 // Validate checks a relay's routes, usage mapping, streaming paths, async jobs and forced body
 // fields; ValidateEndpoint adds the endpoint-level fields.
 func (c *RelayConfig) Validate() error {
@@ -526,7 +630,17 @@ func (c *RelayConfig) Validate() error {
 			}
 		}
 	}
+	seenIDs := make(map[string]int, len(c.Routes))
 	for i, route := range c.Routes {
+		if route.ID != "" {
+			if err := validateRelayRouteID(route.ID); err != nil {
+				return fmt.Errorf("routes[%d].id: %w", i, err)
+			}
+			if j, dup := seenIDs[route.ID]; dup {
+				return fmt.Errorf("routes[%d].id repeats routes[%d].id %q", i, j, route.ID)
+			}
+			seenIDs[route.ID] = i
+		}
 		if _, ok := endpointRouteMethods[strings.ToUpper(route.Method)]; !ok {
 			return fmt.Errorf("routes[%d]: unsupported method %q", i, route.Method)
 		}

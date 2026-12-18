@@ -1,10 +1,12 @@
 package handlers
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
 
+	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -74,4 +76,45 @@ func TestSessionCookies_PathStaysRootUnderBasePath(t *testing.T) {
 		assert.Contains(t, strings.ToLower(c), "; path=/;", c)
 		assert.NotContains(t, strings.ToLower(c), "path=/bifrost", c)
 	}
+}
+
+// recordingDashboardSockets records which dashboard sockets a handler asked to close.
+type recordingDashboardSockets struct {
+	closedSessions []string
+	closedAll      int
+}
+
+// CloseSessionClients records the session whose sockets were closed.
+func (r *recordingDashboardSockets) CloseSessionClients(token string) {
+	r.closedSessions = append(r.closedSessions, token)
+}
+
+// CloseAllClients records a close of every socket.
+func (r *recordingDashboardSockets) CloseAllClients() {
+	r.closedAll++
+}
+
+// TestLogoutClosesTheSessionsSockets checks logout ends the session's open dashboard sockets along
+// with its row, so a socket opened before the logout stops receiving events.
+func TestLogoutClosesTheSessionsSockets(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	require.NoError(t, store.CreateSession(context.Background(), &configstoreTables.SessionsTable{
+		Token: "session-token", ExpiresAt: time.Now().Add(time.Hour),
+	}))
+	sockets := &recordingDashboardSockets{}
+	h := &SessionHandler{configStore: store}
+	h.SetDashboardSockets(sockets)
+
+	var req fasthttp.Request
+	req.Header.SetMethod(fasthttp.MethodPost)
+	req.Header.Set("Authorization", "Bearer session-token")
+	ctx := initCtx(&req)
+	h.logout(ctx)
+
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	session, _ := store.GetSession(context.Background(), "session-token")
+	require.Nil(t, session, "the session row is gone")
+	require.Equal(t, []string{"session-token"}, sockets.closedSessions, "the session's sockets are closed")
+	require.Zero(t, sockets.closedAll, "other sessions' sockets stay open")
 }

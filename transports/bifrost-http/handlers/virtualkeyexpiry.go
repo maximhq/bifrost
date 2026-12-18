@@ -137,12 +137,9 @@ func (h *GovernanceHandler) runVKExpiryCleanupJob(ctx context.Context, job confi
 		handled[id] = struct{}{}
 	}
 	now := h.clock()
-	// Keys without an explicit flag follow the client-wide default, read from the store
-	// so every node agrees and a settings change applies to the next run.
-	deleteByDefault, err := h.deleteExpiredVirtualKeysByDefault(ctx)
-	if err != nil {
-		return job.Metadata, fmt.Errorf("failed to load client config: %w", err)
-	}
+	// Keys without an explicit flag follow the client-wide default, read from the client
+	// settings record every node keeps current, so a settings change applies to the next run.
+	deleteByDefault := h.live.Singletons.ClientSettings.Get().DeleteExpiredVirtualKeys
 	candidates, err := h.configStore.ListExpiredVirtualKeysForDeletion(ctx, now, deleteByDefault)
 	if err != nil {
 		return job.Metadata, fmt.Errorf("failed to list expired virtual keys: %w", err)
@@ -197,16 +194,6 @@ func (h *GovernanceHandler) runVKExpiryCleanupJob(ctx context.Context, job confi
 		h.publishExpiryCleanupNotification(ctx, meta)
 	}
 	return marshalVKExpiryCleanupMeta(meta), nil
-}
-
-// deleteExpiredVirtualKeysByDefault reads client.delete_expired_virtual_keys from the store.
-// No client config row means the default, false.
-func (h *GovernanceHandler) deleteExpiredVirtualKeysByDefault(ctx context.Context) (bool, error) {
-	cfg, err := h.configStore.GetClientConfig(ctx)
-	if err != nil {
-		return false, err
-	}
-	return cfg != nil && cfg.DeleteExpiredVirtualKeys, nil
 }
 
 // marshalVKExpiryCleanupMeta encodes the metadata, falling back to "{}" so the job

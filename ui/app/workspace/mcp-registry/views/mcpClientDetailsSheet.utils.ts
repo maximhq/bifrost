@@ -48,7 +48,7 @@ export function mcpGlobalSettings(
 		// Zero tells the server to use its built-in interval.
 		toolSyncIntervalMinutes: clientConfig?.mcp_tool_sync_interval || 10,
 		maxProtocolVersion: clientConfig?.mcp_max_protocol_version || "auto",
-		toolExecutionTimeoutSeconds: clientConfig?.mcp_tool_execution_timeout ?? 30,
+		toolExecutionTimeoutSeconds: clientConfig?.mcp_tool_execution_timeout ?? 180,
 		maxInstructionsLength: clientConfig?.mcp_max_instructions_per_client || 4096,
 	};
 }
@@ -231,6 +231,7 @@ export function settingsRows(config: MCPClientConfig, globals: MCPClientGlobalSe
 
 	// Unset reads as on, as the edit form defaults it.
 	const rows: MCPClientDetailRow[] = [
+		{ key: "description", label: i18n.t("registry.sheet.descriptionLabel", { ns: "mcp" }), value: config.description || notSet() },
 		{ key: "ping", label: i18n.t("registry.view.pingHealthCheck", { ns: "mcp" }), value: onOff(config.is_ping_available !== false) },
 	];
 	if (config.connection_type === "http" && !PER_USER_AUTH_TYPES.has(config.auth_type ?? "")) {

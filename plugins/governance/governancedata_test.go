@@ -2,7 +2,7 @@ package governance
 
 import (
 	"context"
-	"encoding/json"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,13 +14,13 @@ import (
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestGovernanceDataFromRowsServesFullRowsWithLiveUsage checks the snapshot admin reads serve: rows
 // carry every column the config store holds (a key's description and creation time, a team's
-// customer), keys are listed under their value and, during a rotation's grace period, their previous
-// value, teams count their keys, and budgets carry the usage charged since the rows were read.
+// customer), every key is listed once under its ID, during a rotation's grace period and when its
+// value names an environment variable that no longer resolves too, teams count each of their keys
+// once, and budgets carry the usage charged since the rows were read.
 func TestGovernanceDataFromRowsServesFullRowsWithLiveUsage(t *testing.T) {
 	ctx := context.Background()
 	customer := buildCustomer("cust-1", "Acme", nil)
@@ -33,25 +33,28 @@ func TestGovernanceDataFromRowsServesFullRowsWithLiveUsage(t *testing.T) {
 	grace := time.Now().Add(time.Hour)
 	vk.PreviousValue = *schemas.NewSecretVar("sk-bf-previous")
 	vk.PreviousValueExpiresAt = &grace
+	t.Setenv("GOVERNANCE_TEST_KEY_VALUE", "sk-bf-from-env")
+	fromEnv := buildVirtualKey("vk-env", "env.GOVERNANCE_TEST_KEY_VALUE", "key read from the environment", true)
 
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		Customers:   []configstoreTables.TableCustomer{*customer},
 		Teams:       []configstoreTables.TableTeam{*team},
-		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+		VirtualKeys: []configstoreTables.TableVirtualKey{*vk, *fromEnv},
 		Budgets:     []configstoreTables.TableBudget{*budget},
 	}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
 	require.NoError(t, store.BumpBudgetUsage(ctx, budget.ID, 12.5))
+	require.NoError(t, os.Unsetenv("GOVERNANCE_TEST_KEY_VALUE"))
 
-	usage := store.GetGovernanceUsageData(ctx)
-	data, err := GovernanceDataFromRows(ctx, h.configStore, usage.Budgets, usage.RateLimits)
+	budgets, rateLimits := store.GetGovernanceUsageData(ctx)
+	data, err := GovernanceDataFromRows(ctx, h.configStore, budgets, rateLimits)
 	require.NoError(t, err)
 
-	current, ok := data.VirtualKeys["sk-bf-current"]
-	require.True(t, ok, "a key is listed under its value")
-	previous, ok := data.VirtualKeys["sk-bf-previous"]
-	require.True(t, ok, "a rotating key is also listed under its previous value during the grace period")
-	assert.Equal(t, current.ID, previous.ID)
+	current, ok := data.VirtualKeys["vk-1"]
+	require.True(t, ok, "a key is listed under its ID")
+	assert.Equal(t, "sk-bf-current", current.Value.GetValue())
+	require.Contains(t, data.VirtualKeys, "vk-env", "a key whose environment variable no longer resolves is listed, as the database lists it")
+	assert.Len(t, data.VirtualKeys, 2, "each key is listed once, a rotating key too")
 	assert.Equal(t, "kept in the row only", current.Description, "the row's columns are served")
 	assert.False(t, current.CreatedAt.IsZero(), "the row's creation time is served")
 	require.Len(t, current.Budgets, 1)
@@ -59,7 +62,7 @@ func TestGovernanceDataFromRowsServesFullRowsWithLiveUsage(t *testing.T) {
 	require.NotNil(t, current.Team)
 	assert.Equal(t, "Platform", current.Team.Name)
 	require.Contains(t, data.Teams, "team-1")
-	assert.Equal(t, int64(2), data.Teams["team-1"].VirtualKeyCount, "a team counts each listing of its keys, as the in-memory snapshot did")
+	assert.Equal(t, int64(1), data.Teams["team-1"].VirtualKeyCount, "a team counts each of its keys once")
 	require.NotNil(t, data.Teams["team-1"].Customer)
 	assert.Equal(t, "Acme", data.Teams["team-1"].Customer.Name)
 	assert.Equal(t, 12.5, data.Budgets[budget.ID].CurrentUsage)
@@ -227,55 +230,60 @@ func TestLimitHooksWrapLimitChanges(t *testing.T) {
 	require.False(t, lock.held)
 }
 
-// TestVirtualKeyViewNamesGrantedKeysAsTheProviderHoldsThem checks the keys a key's view lists for
-// a provider config: each key the grant names, with the row ID, name, key_id, models and provider
-// the provider's record holds now, as the config's own read of them showed. A key renamed after
-// the virtual key was read shows its new name, a key the provider no longer holds is left out, and
-// a grant of every key lists none.
-func TestVirtualKeyViewNamesGrantedKeysAsTheProviderHoldsThem(t *testing.T) {
-	h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
-	h.setProviders(map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, map[schemas.ModelProvider][]schemas.Key{schemas.OpenAI: {
-		{ID: "k1", Name: "one", Value: *schemas.NewSecretVar("sk-1"), Models: schemas.WhiteList{"gpt-4o"}, Weight: 1},
-		{ID: "k2", Name: "two", Value: *schemas.NewSecretVar("sk-2"), Models: schemas.WhiteList{"*"}, Weight: 1},
-	}})
-	h.putVirtualKey(buildVirtualKeyWithProviders("vk-1", "sk-bf-1", "named", []configstoreTables.TableVirtualKeyProviderConfig{{
-		Provider: string(schemas.OpenAI), AllowedModels: schemas.WhiteList{"*"}, Keys: []configstoreTables.TableKey{{KeyID: "k1"}},
-	}}))
-	h.putVirtualKey(buildVirtualKeyWithProviders("vk-2", "sk-bf-2", "every", openAIConfig()))
-	gs := h.mustGovernanceStore(NewMockLogger(), nil)
-	config := func(value string) configstoreTables.TableVirtualKeyProviderConfig {
-		t.Helper()
-		vk := gs.GetGovernanceData(context.Background()).VirtualKeys[value]
-		require.NotNil(t, vk)
-		require.Len(t, vk.ProviderConfigs, 1)
-		return vk.ProviderConfigs[0]
+// TestGetGovernanceDataHoldsTheRecords checks the snapshot a governance store hands out: the
+// collections' own records of every key, team, customer and model config, each list in ID order and
+// a key whose value could not be resolved included, and every budget and rate limit with the usage
+// charged since it was loaded.
+func TestGetGovernanceDataHoldsTheRecords(t *testing.T) {
+	const valueEnv = "BIFROST_GOVERNANCE_SNAPSHOT_TEST_KEY_VALUE"
+	t.Setenv(valueEnv, "sk-bf-from-env")
+	ctx := context.Background()
+	budget := buildBudget("vk-budget", 100, "1d")
+	rateLimit := buildRateLimit("mc-rate-limit", 1000, 10)
+	h := newLiveHarness(t, &configstore.GovernanceConfig{
+		Customers: []configstoreTables.TableCustomer{*buildCustomer("cust-2", "Second", nil), *buildCustomer("cust-1", "First", nil)},
+		Teams:     []configstoreTables.TableTeam{*buildTeam("team-2", "Second", nil), *buildTeam("team-1", "First", nil)},
+		VirtualKeys: []configstoreTables.TableVirtualKey{
+			*buildVirtualKeyWithBudget("vk-2", "sk-bf-resolved", "resolved", budget),
+			*buildVirtualKey("vk-1", "env."+valueEnv, "from env", true),
+		},
+		ModelConfigs: []configstoreTables.TableModelConfig{*buildModelConfig("mc-1", "gpt-4o", nil, nil, rateLimit)},
+		Budgets:      []configstoreTables.TableBudget{*budget},
+		RateLimits:   []configstoreTables.TableRateLimit{*rateLimit},
+	}, nil)
+	require.NoError(t, os.Unsetenv(valueEnv))
+	h.refresh(livestore.Ref{Kind: livestore.KindVirtualKey, ID: "vk-1"})
+	store := h.mustGovernanceStore(NewMockLogger(), nil)
+	require.NoError(t, store.BumpBudgetUsage(ctx, budget.ID, 12.5))
+
+	snapshot := store.GetGovernanceData(ctx)
+	require.NotNil(t, snapshot)
+	collections := h.live.Collections
+	require.Len(t, snapshot.VirtualKeys, 2)
+	for i, id := range []string{"vk-1", "vk-2"} {
+		record, ok := collections.VirtualKeys.Get(id)
+		require.True(t, ok, id)
+		assert.Same(t, record, snapshot.VirtualKeys[i], "the snapshot holds the collection's own record of %s, in ID order", id)
 	}
+	assert.Empty(t, snapshot.VirtualKeys[0].Value, "a key whose value could not be resolved is still held")
+	require.Len(t, snapshot.Teams, 2)
+	for i, id := range []string{"team-1", "team-2"} {
+		record, ok := collections.Teams.Get(id)
+		require.True(t, ok, id)
+		assert.Same(t, record, snapshot.Teams[i], "team %s", id)
+	}
+	require.Len(t, snapshot.Customers, 2)
+	for i, id := range []string{"cust-1", "cust-2"} {
+		record, ok := collections.Customers.Get(id)
+		require.True(t, ok, id)
+		assert.Same(t, record, snapshot.Customers[i], "customer %s", id)
+	}
+	require.Len(t, snapshot.ModelConfigs, 1)
+	modelConfig, ok := collections.ModelConfigs.Get("mc-1")
+	require.True(t, ok)
+	assert.Same(t, modelConfig, snapshot.ModelConfigs[0])
 
-	var read configstoreTables.TableVirtualKeyProviderConfig
-	require.NoError(t, h.db.Preload("Keys", func(k *gorm.DB) *gorm.DB { return k.Select("id, name, key_id, models_json, provider") }).
-		Where("virtual_key_id = ?", "vk-1").First(&read).Error)
-	require.Len(t, read.Keys, 1)
-	row := read.Keys[0]
-	want, err := json.Marshal(read.Keys)
-	require.NoError(t, err)
-	got, err := json.Marshal(config("sk-bf-1").Keys)
-	require.NoError(t, err)
-	require.JSONEq(t, string(want), string(got), "the key as the config's read of it shows it")
-	require.False(t, config("sk-bf-1").AllowAllKeys)
-
-	every := config("sk-bf-2")
-	require.True(t, every.AllowAllKeys)
-	require.NotNil(t, every.Keys)
-	require.Empty(t, every.Keys, "a grant of every key lists none")
-
-	require.NoError(t, h.db.Model(&configstoreTables.TableKey{}).Where("key_id = ?", "k1").UpdateColumn("name", "renamed").Error)
-	h.refresh(livestore.Ref{Kind: livestore.KindProvider, ID: string(schemas.OpenAI)})
-	keys := config("sk-bf-1").Keys
-	require.Len(t, keys, 1)
-	require.Equal(t, "renamed", keys[0].Name, "the key as the provider holds it now")
-	require.Equal(t, row.ID, keys[0].ID)
-
-	require.NoError(t, h.db.Where("key_id = ?", "k1").Delete(&configstoreTables.TableKey{}).Error)
-	h.refresh(livestore.Ref{Kind: livestore.KindProvider, ID: string(schemas.OpenAI)})
-	require.Empty(t, config("sk-bf-1").Keys, "a key the provider no longer holds is left out")
+	require.Contains(t, snapshot.Budgets, budget.ID)
+	assert.Equal(t, 12.5, snapshot.Budgets[budget.ID].CurrentUsage, "budgets carry live usage")
+	assert.Contains(t, snapshot.RateLimits, rateLimit.ID)
 }

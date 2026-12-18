@@ -22,6 +22,7 @@ interface PrometheusFormFragmentProps {
 		metrics_enabled?: boolean;
 		overhead_breakdown_enabled?: boolean;
 		user_labels_enabled?: boolean;
+		virtual_key_labels_enabled?: boolean;
 		push_gateway_enabled?: boolean;
 		push_gateway_url?: string | SecretVar;
 		job_name?: string;
@@ -46,6 +47,7 @@ const buildDefaults = (initialConfig?: PrometheusFormFragmentProps["currentConfi
 	metrics_enabled: initialConfig?.metrics_enabled ?? true,
 	overhead_breakdown_enabled: initialConfig?.overhead_breakdown_enabled ?? false,
 	user_labels_enabled: initialConfig?.user_labels_enabled ?? false,
+	virtual_key_labels_enabled: initialConfig?.virtual_key_labels_enabled ?? false,
 	push_gateway_enabled: initialConfig?.push_gateway_enabled ?? false,
 	prometheus_config: {
 		push_gateway_url: toSecretVarFormValue(initialConfig?.push_gateway_url),
@@ -229,6 +231,31 @@ export function PrometheusFormFragment({
 										onCheckedChange={field.onChange}
 										disabled={!hasPrometheusAccess}
 										data-testid="prometheus-user-labels-toggle"
+									/>
+								</FormControl>
+							</FormItem>
+						)}
+					/>
+				</div>
+
+				<div className="flex items-center justify-between gap-4">
+					<div className="flex flex-col gap-1">
+						<h3 className="text-sm font-medium">{t("connectors.prometheus.virtualKeyLabels")}</h3>
+						<p className="text-muted-foreground text-xs">{t("connectors.prometheus.virtualKeyLabelsHelp")}</p>
+					</div>
+					<FormField
+						control={form.control}
+						name="virtual_key_labels_enabled"
+						render={({ field }) => (
+							<FormItem className="flex items-center gap-2">
+								<FormLabel className="text-muted-foreground text-sm font-medium">{t("connectors.enabled")}</FormLabel>
+								<FormControl>
+									<Switch
+										checked={field.value}
+										onCheckedChange={field.onChange}
+										disabled={!hasPrometheusAccess}
+										aria-label={t("connectors.prometheus.virtualKeyLabels")}
+										data-testid="prometheus-virtual-key-labels-toggle"
 									/>
 								</FormControl>
 							</FormItem>

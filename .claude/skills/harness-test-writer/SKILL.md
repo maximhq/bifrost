@@ -28,8 +28,8 @@ plugin's config, the vector stores) is tested in
 `.claude/skills/semantic-cache-wiring/SKILL.md` for those cases. Only a change to what a
 provider receives or returns on a request the cache does not answer belongs here.
 
-Nor is it the routing harness. Routing behaviour (routing rules, model routers and the
-complexity router, the model catalog and key aliases, virtual key routing and governance
+Nor is it the routing harness. Routing behaviour (model routers, conditional and
+classifier, the model catalog and key aliases, virtual key routing and governance
 load balancing, key selection, key pins and direct keys, session affinity, fallbacks and
 retries, `routing_info` and the routing log) is tested in
 `tests/e2e/api/runners/build-routing-wiring.mjs` and `build-model-catalog-wiring.mjs`: use
@@ -37,6 +37,20 @@ retries, `routing_info` and the routing log) is tested in
 `provider-harness.json` stay, and a change that alters what one of them pins updates it
 here; add no new routing folders. Only a change to how a provider converts the request it
 was routed to, or the response it returns, belongs here.
+
+Relay changes (`/relay/{name}/{path}`, `/api/relays`, `/api/relay-logs`) do not go in
+`provider-harness.json`. Their cases live in the generated relay harness: add an `item({...})`
+to the topic module in `tests/e2e/api/runners/relay-harness/` (or a row to a table in
+`runners/lib/relay-harness.mjs`), follow the folder's existing cases for the request id,
+fixture checks and status tags, and validate with:
+
+```bash
+node tests/e2e/api/runners/build-relay-harness.mjs --out /tmp/relay-harness.json
+node tests/e2e/api/runners/lib/relay-harness.test.mjs
+```
+
+The live command is `make run-relay-harness-test [FOLDER="<folder>"]`. It boots its own
+gateway and the local relay fixture and calls no third party, so it costs nothing.
 
 ## Step 1 - Resolve the reference
 

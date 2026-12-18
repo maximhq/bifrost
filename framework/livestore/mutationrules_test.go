@@ -181,8 +181,8 @@ func TestRetryErrorsWithinNeverRetriesOnceTheContextEnds(t *testing.T) {
 }
 
 // TestRetryErrorsWithinComposesWithTheOtherRetries checks that a missing row read after a failed
-// read is still kept and reported under RetryMissing, whichever order the two come in, and that of
-// RetryErrors and RetryErrorsWithin the one given last applies.
+// read is still kept and reported under KeepMissing, whichever order the options come in, and that
+// of RetryErrors and RetryErrorsWithin the one given last applies.
 func TestRetryErrorsWithinComposesWithTheOtherRetries(t *testing.T) {
 	f := newFixture(t)
 	f.seed(t)
@@ -191,8 +191,8 @@ func TestRetryErrorsWithinComposesWithTheOtherRetries(t *testing.T) {
 
 	f.mustExec(t, f.db.Delete(&groupRow{ID: "g2"}))
 	for _, opts := range [][]RefreshOption{
-		{RetryErrorsWithin(time.Minute, time.Millisecond), RetryMissing(1, time.Millisecond)},
-		{RetryMissing(1, time.Millisecond), RetryErrorsWithin(time.Minute, time.Millisecond)},
+		{RetryErrorsWithin(time.Minute, time.Millisecond), KeepMissing(), RetryMissing(1, time.Millisecond)},
+		{KeepMissing(), RetryMissing(1, time.Millisecond), RetryErrorsWithin(time.Minute, time.Millisecond)},
 	} {
 		failReads(f, 1, nil)
 		err := f.s.Refresh(ctx, []Ref{{Kind: "group", ID: "g2"}}, opts...)
@@ -201,7 +201,7 @@ func TestRetryErrorsWithinComposesWithTheOtherRetries(t *testing.T) {
 			t.Fatalf("a missing row read after a failed read = %v, want a MissingError", err)
 		}
 		if _, ok := f.groups.Get("g2"); !ok {
-			t.Fatal("RetryMissing must still keep the record when RetryErrorsWithin is given too")
+			t.Fatal("KeepMissing must still keep the record when RetryErrorsWithin is given too")
 		}
 	}
 
