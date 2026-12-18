@@ -2553,7 +2553,7 @@ func TestHeldCommentaryCountsAsFirstTokenOutput(t *testing.T) {
 			assert.Empty(t, released, "an error must drop held commentary")
 			// Nothing is held anymore, so a clean close that follows sends nothing.
 			sent := make(chan *schemas.BifrostStreamChunk, 1)
-			providerUtils.SendHeldStreamOutput(ctx, runner, sent, nil)
+			providerUtils.SendHeldStreamOutput(ctx, runner, sent, nil, 0)
 			assert.Empty(t, sent, "no held text is left to send after an error")
 		})
 	}
@@ -2612,7 +2612,7 @@ func TestConvertedStreamCleanDoneWritesHeldCommentary(t *testing.T) {
 			runner(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: event}, nil)
 		}
 		sent := make(chan *schemas.BifrostStreamChunk, 1)
-		providerUtils.SendHeldStreamOutput(ctx, runner, sent, nil)
+		providerUtils.SendHeldStreamOutput(ctx, runner, sent, nil, 250*time.Millisecond)
 		close(sent)
 		last = <-sent
 		if last != nil {
@@ -2627,6 +2627,7 @@ func TestConvertedStreamCleanDoneWritesHeldCommentary(t *testing.T) {
 		require.NotNil(t, last.BifrostChatResponse)
 		assert.Equal(t, "Hello", text)
 		assert.Equal(t, []string{"Hello"}, tokens, "the held logprobs go out with the text")
+		assert.Equal(t, int64(250), last.BifrostChatResponse.ExtraFields.Latency, "the closing chunk carries the elapsed stream latency")
 	})
 
 	t.Run("a final_answer still matching the commentary releases the commentary", func(t *testing.T) {

@@ -2660,7 +2660,7 @@ func HandleOpenAIResponsesStreaming(
 		if !providerUtils.SSEStreamEndedOnMarker(sseReader) {
 			providerUtils.SendStreamTruncatedError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody)
 		} else {
-			providerUtils.SendHeldStreamOutput(ctx, postHookRunner, responseChan, postHookSpanFinalizer)
+			providerUtils.SendHeldStreamOutput(ctx, postHookRunner, responseChan, postHookSpanFinalizer, time.Since(startTime))
 		}
 	}()
 

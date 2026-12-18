@@ -152161,6 +152161,7 @@
                   "  var body = pm.response.text();",
                   "  var text = '';",
                   "  var converted = false;",
+                  "  var contentLatencies = [];",
                   "  body.split('\\n').forEach(function (line) {",
                   "    if (line.indexOf('data:') !== 0) return;",
                   "    var data = line.slice(5).trim();",
@@ -152169,11 +152170,19 @@
                   "    pm.expect(chunk.error, data).not.to.be.ok;",
                   "    if (chunk.extra_fields && chunk.extra_fields.converted_request_type === 'responses') converted = true;",
                   "    (chunk.choices || []).forEach(function (choice) {",
-                  "      if (choice.delta && choice.delta.content) text += choice.delta.content;",
+                  "      if (choice.delta && choice.delta.content) {",
+                  "        text += choice.delta.content;",
+                  "        contentLatencies.push(chunk.extra_fields ? chunk.extra_fields.latency : undefined);",
+                  "      }",
                   "    });",
                   "  });",
                   "  pm.expect(converted, 'chat->responses conversion did not fire, so this row proves nothing: ' + body).to.equal(true);",
                   "  pm.expect(text, 'held commentary must reach the client when the body ends on [DONE] without response.completed: ' + body).to.equal('Let me check the weather.');",
+                  "  pm.expect(contentLatencies.length, 'no chunk carried the held commentary text: ' + body).to.be.above(0);",
+                  "  contentLatencies.forEach(function (latency) {",
+                  "    pm.expect(latency, 'the chunk carrying held commentary must report extra_fields.latency > 0: ' + body).to.be.a('number');",
+                  "    pm.expect(latency, 'the chunk carrying held commentary must report extra_fields.latency > 0: ' + body).to.be.above(0);",
+                  "  });",
                   "});"
                 ]
               }

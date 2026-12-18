@@ -4240,12 +4240,15 @@ func SetStreamHoldsOutput(ctx *schemas.BifrostContext, holds bool) {
 // never reaches the client and no error says why. It sends one final chunk, an
 // empty output_text delta, through the post-hooks: the converter writes the
 // held text on it. A stream that holds nothing gets no extra chunk, so a plain
-// Responses client sees the same output as before.
+// Responses client sees the same output as before. elapsed is the stream's
+// duration so far; it stamps the closing chunk's latency as a terminal event's
+// would be.
 func SendHeldStreamOutput(
 	ctx *schemas.BifrostContext,
 	postHookRunner schemas.PostHookRunner,
 	responseChan chan *schemas.BifrostStreamChunk,
 	postHookSpanFinalizer func(context.Context),
+	elapsed time.Duration,
 ) {
 	if ctx == nil || postHookRunner == nil {
 		return
@@ -4255,6 +4258,7 @@ func SendHeldStreamOutput(
 	}
 	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 	event := &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputTextDelta}
+	event.ExtraFields.Latency = elapsed.Milliseconds()
 	ProcessAndSendResponse(ctx, postHookRunner, GetBifrostResponseForStreamResponse(nil, nil, event, nil, nil, nil), responseChan, postHookSpanFinalizer)
 }
 
