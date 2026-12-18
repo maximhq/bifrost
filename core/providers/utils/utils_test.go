@@ -242,7 +242,9 @@ func TestLargePayloadStoreFalseReaderNonObjectLength(t *testing.T) {
 
 // BenchmarkApplyLargePayloadRequestBodyDisableStore streams a 1 MiB large payload upstream with
 // disable_store off and on, and a request outside large payload mode, to record what the store
-// rewrite adds to the passthrough.
+// rewrite adds to the passthrough. The large payload reader exposes only Read, so both large
+// payload cases drain the body through Read and report throughput for the bytes they read; the
+// case outside large payload mode reads no body and reports only its setup cost.
 func BenchmarkApplyLargePayloadRequestBodyDisableStore(b *testing.B) {
 	body := `{"model":"gpt-5","input":"` + strings.Repeat("x", 1<<20) + `","store":true}`
 	cases := []struct {
@@ -256,12 +258,15 @@ func BenchmarkApplyLargePayloadRequestBodyDisableStore(b *testing.B) {
 	for _, c := range cases {
 		b.Run(c.name, func(b *testing.B) {
 			b.ReportAllocs()
-			b.SetBytes(int64(len(body)))
+			if c.largePayload {
+				b.SetBytes(int64(len(body)))
+			}
 			for b.Loop() {
 				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 				if c.largePayload {
 					ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
-					ctx.SetValue(schemas.BifrostContextKeyLargePayloadReader, strings.NewReader(body))
+					// Hide strings.Reader's WriteTo so the body is drained through Read, as a client's body stream is.
+					ctx.SetValue(schemas.BifrostContextKeyLargePayloadReader, struct{ io.Reader }{strings.NewReader(body)})
 					ctx.SetValue(schemas.BifrostContextKeyLargePayloadContentLength, len(body))
 					ctx.SetValue(schemas.BifrostContextKeyLargePayloadContentType, "application/json")
 				}
