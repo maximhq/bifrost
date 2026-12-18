@@ -94,6 +94,70 @@ func TestListOauthUserTokens_NoFilters(t *testing.T) {
 	require.Len(t, got, 3)
 }
 
+// TestListSessions_RelayRowsCarryNoMCPClient pins that a row whose target is a relay never carries
+// the MCP client whose client_id equals the relay's name, in any of the four sessions lists, while
+// the MCP client's own rows still do.
+func TestListSessions_RelayRowsCarryNoMCPClient(t *testing.T) {
+	store := setupMCPSessionsTestStore(t)
+	seedMCPSessionsFixture(t, store)
+	ctx := context.Background()
+	vkID := "vk-alpha"
+	relay := schemas.CredentialTargetRelay
+	require.NoError(t, store.DB().WithContext(ctx).Create(&tables.TableMCPOauthToken{
+		ID: "tok-relay", TargetKind: relay, TargetID: "github-prod", VirtualKeyID: &vkID, AuthMode: "vk",
+		Status: "active", AccessToken: "x", TokenType: "Bearer", OauthConfigID: "cfg-1",
+	}).Error)
+	require.NoError(t, store.DB().WithContext(ctx).Create(&tables.TableMCPOauthFlow{
+		ID: "flow-relay", State: "state-flow-relay", TargetKind: relay, TargetID: "github-prod", OauthConfigID: "cfg-1",
+		FlowMode: "vk", Status: "pending", VirtualKeyID: &vkID, ExpiresAt: time.Now().Add(time.Hour),
+	}).Error)
+	require.NoError(t, store.DB().WithContext(ctx).Create(&tables.TableMCPPerUserHeaderCredential{
+		ID: "cred-relay", TargetKind: relay, TargetID: "github-prod", SessionID: "sess-relay", AuthMode: "session",
+		Status: "active", HeadersJSON: "{}",
+	}).Error)
+	require.NoError(t, store.DB().WithContext(ctx).Create(&tables.TableMCPPerUserHeaderFlow{
+		ID: "hf-relay", TargetKind: relay, TargetID: "github-prod", FlowMode: "vk", Status: "pending",
+		VirtualKeyID: &vkID, ExpiresAt: time.Now().Add(time.Hour),
+	}).Error)
+
+	check := func(id string, kind schemas.CredentialTargetKind, client *tables.TableMCPClient) {
+		t.Helper()
+		if kind == relay {
+			require.Nil(t, client, "relay row %s must not carry an MCP client", id)
+			return
+		}
+		require.NotNil(t, client, "MCP row %s must carry its MCP client", id)
+		require.Equal(t, "github-prod", client.ClientID)
+	}
+	tokens, err := store.ListOauthUserTokens(ctx, MCPSessionsFilterParams{})
+	require.NoError(t, err)
+	require.Len(t, tokens, 4)
+	for _, r := range tokens {
+		check(r.ID, r.TargetKind, r.MCPClient)
+	}
+	flows, err := store.ListPendingOauthUserSessions(ctx, MCPSessionsFilterParams{})
+	require.NoError(t, err)
+	require.Len(t, flows, 2)
+	for _, r := range flows {
+		check(r.ID, r.TargetKind, r.MCPClient)
+	}
+	creds, err := store.ListMCPPerUserHeaderCredentials(ctx, MCPSessionsFilterParams{})
+	require.NoError(t, err)
+	require.Len(t, creds, 2)
+	for _, r := range creds {
+		check(r.ID, r.TargetKind, r.MCPClient)
+	}
+	headerFlows, err := store.ListPendingMCPPerUserHeaderFlows(ctx, MCPSessionsFilterParams{})
+	require.NoError(t, err)
+	require.Len(t, headerFlows, 2)
+	for _, r := range headerFlows {
+		check(r.ID, r.TargetKind, r.MCPClient)
+	}
+	headerFlow, err := store.GetMCPPerUserHeaderFlowByID(ctx, "hf-relay")
+	require.NoError(t, err)
+	require.Nil(t, headerFlow.MCPClient, "a relay header flow read by ID must not carry an MCP client")
+}
+
 func TestListOauthUserTokens_FilterByStatus(t *testing.T) {
 	store := setupMCPSessionsTestStore(t)
 	seedMCPSessionsFixture(t, store)

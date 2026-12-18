@@ -14,7 +14,7 @@ import (
 const defaultCredentialCacheCapacity = 4096
 
 // cachedHeaderCredential is the value cached per (auth mode, identity,
-// mcp client) binding: the row ID (for targeted eviction) and the parsed
+// target) binding: the row ID (for targeted eviction) and the parsed
 // credential. Header credentials carry no expiry and have no refresh
 // machinery, so there is no expiry-as-miss logic; explicit eviction is the
 // only way a cached entry stops being served. The credential pointer is
@@ -25,11 +25,11 @@ type cachedHeaderCredential struct {
 	credential   *schemas.MCPHeadersUserCredential
 }
 
-// headerCredentialCache adapts lrucache.Cache to per-user MCP header
+// headerCredentialCache adapts lrucache.Cache to per-caller header
 // credential lookups: it owns the binding-key scheme, registers each entry
 // under its credential row ID for targeted eviction (upsert, delete,
 // revoke), and provides the scoped bulk evictions the credential lifecycle
-// needs (by MCP client, virtual key, and user). No validator is installed:
+// needs (by target, virtual key, and user). No validator is installed:
 // header credentials never expire, so explicit eviction is the only
 // invalidation.
 type headerCredentialCache struct {
@@ -37,24 +37,25 @@ type headerCredentialCache struct {
 }
 
 // headerCredentialCacheKey builds the cache key for a (mode, identity,
-// mcp client) binding. identity is a caller-asserted string with no
+// target) binding. The target's kind is part of the key, so an MCP client and
+// a relay with the same ID never share an entry. identity is a caller-asserted string with no
 // charset restriction, so this goes through lrucache.EncodeKey rather than
 // a plain separator join — see its doc comment for why a naive join lets
 // an identity value forge a component boundary and alias two distinct
 // bindings onto one cache entry. Admin-mode bindings carry an empty
 // identity component by design.
-func headerCredentialCacheKey(mode schemas.MCPAuthMode, identity, mcpClientID string) string {
-	return lrucache.EncodeKey(string(mode), identity, mcpClientID)
+func headerCredentialCacheKey(mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) string {
+	return lrucache.EncodeKey(string(mode), identity, string(target.Kind), target.ID)
 }
 
 // splitHeaderCredentialCacheKey is headerCredentialCacheKey's inverse, for
 // the scoped eviction predicates.
-func splitHeaderCredentialCacheKey(key string) (mode, identity, clientID string, ok bool) {
-	parts, ok := lrucache.DecodeKey(key, 3)
+func splitHeaderCredentialCacheKey(key string) (mode, identity string, target schemas.CredentialTarget, ok bool) {
+	parts, ok := lrucache.DecodeKey(key, 4)
 	if !ok {
-		return "", "", "", false
+		return "", "", schemas.CredentialTarget{}, false
 	}
-	return parts[0], parts[1], parts[2], true
+	return parts[0], parts[1], schemas.CredentialTarget{Kind: schemas.CredentialTargetKind(parts[2]), ID: parts[3]}, true
 }
 
 func newHeaderCredentialCache(capacity int) *headerCredentialCache {
@@ -106,24 +107,24 @@ func (c *headerCredentialCache) EvictByCredentialID(credentialID string) {
 	c.cache.EvictByIndex(credentialID)
 }
 
-// EvictByMCPClient removes every cached entry bound to the given MCP client,
-// across all auth modes and identities, including the admin-mode binding
-// (whose identity component is empty). Used when a client-level change
-// invalidates its credential rows as a set, such as a header schema change
-// or client deletion. A linear sweep is fine here: these are rare admin
-// operations and the cache is bounded.
-func (c *headerCredentialCache) EvictByMCPClient(mcpClientID string) {
-	if c == nil || mcpClientID == "" {
+// EvictByTarget removes every cached entry bound to target, across all auth
+// modes and identities, including the admin-mode binding (whose identity
+// component is empty). Used when a target-level change invalidates its
+// credential rows as a set, such as a header schema change or the target's
+// deletion. A linear sweep is fine here: these are rare admin operations and
+// the cache is bounded.
+func (c *headerCredentialCache) EvictByTarget(target schemas.CredentialTarget) {
+	if c == nil || !target.IsSet() {
 		return
 	}
 	c.cache.EvictWhere(func(key string) bool {
-		_, _, clientID, ok := splitHeaderCredentialCacheKey(key)
-		return ok && clientID == mcpClientID
+		_, _, keyTarget, ok := splitHeaderCredentialCacheKey(key)
+		return ok && keyTarget.Kind == target.Kind && keyTarget.ID == target.ID
 	})
 }
 
 // EvictByVirtualKey removes every cached vk-mode entry bound to the given
-// virtual key, across all MCP clients. Used when a virtual key change
+// virtual key, across all targets. Used when a virtual key change
 // orphans or deletes its credential rows as a set.
 func (c *headerCredentialCache) EvictByVirtualKey(virtualKeyID string) {
 	if c == nil || virtualKeyID == "" {
@@ -136,7 +137,7 @@ func (c *headerCredentialCache) EvictByVirtualKey(virtualKeyID string) {
 }
 
 // EvictByUser removes every cached user-mode entry bound to the given user,
-// across all MCP clients. Used when a user-level change orphans or deletes
+// across all targets. Used when a user-level change orphans or deletes
 // the user's credential rows as a set.
 func (c *headerCredentialCache) EvictByUser(userID string) {
 	if c == nil || userID == "" {

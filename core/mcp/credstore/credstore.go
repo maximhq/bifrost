@@ -8,6 +8,7 @@ package credstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -187,4 +188,15 @@ func (s *CredStore) resolverFor(config *schemas.MCPClientConfig) (resolver, erro
 		return r, nil
 	}
 	return nil, fmt.Errorf("unsupported MCP auth type %q for client %q", config.AuthType, config.Name)
+}
+
+// mcpAuthRequired turns the shared resolvers' *schemas.CallerAuthRequiredError
+// into the *schemas.MCPAuthRequiredError MCP callers receive, adding the
+// client's static header names; any other error passes through.
+func mcpAuthRequired(err error, config *schemas.MCPClientConfig) error {
+	var authRequired *schemas.CallerAuthRequiredError
+	if errors.As(err, &authRequired) {
+		return authRequired.ToMCP(adminHeaderKeyNames(config))
+	}
+	return err
 }

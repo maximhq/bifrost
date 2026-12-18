@@ -47,7 +47,7 @@ const (
 // plaintext — encryption at rest is the configstore's responsibility.
 type MCPHeadersUserCredential struct {
 	ID           string
-	MCPClientID  string
+	Target       CredentialTarget // kind and ID of what the values are for
 	AuthMode     MCPAuthMode
 	UserID       *string
 	VirtualKeyID *string
@@ -81,10 +81,10 @@ type MCPHeadersProvider interface {
 	// orphaned rows are filtered out at the store layer. The runtime
 	// resolver's missing-keys check distinguishes usable from re-submission-
 	// required rows, so the caller doesn't need to inspect Status itself.
-	GetCredentialByMode(ctx context.Context, mode MCPAuthMode, identity, mcpClientID string) (*MCPHeadersUserCredential, error)
+	GetCredentialByMode(ctx context.Context, mode MCPAuthMode, identity string, target CredentialTarget) (*MCPHeadersUserCredential, error)
 
 	// UpsertCredential persists a user-submitted set of header values for the
-	// (mode, identity, mcp_client_id) triple after a successful verify. The
+	// (mode, identity, target) triple after a successful verify. The
 	// caller is expected to have run VerifyHeadersConnection before invoking
 	// this — the provider does not re-test the upstream connection.
 	UpsertCredential(ctx context.Context, cred *MCPHeadersUserCredential) error
@@ -93,7 +93,7 @@ type MCPHeadersProvider interface {
 	DeleteCredential(ctx context.Context, id string) error
 
 	// InitiateUserSubmissionFlow creates a pending mcp_per_user_header_flows
-	// row keyed by (mode, identity, mcp_client_id), mints a mcp_headers_auth
+	// row keyed by (mode, identity, target), mints a mcp_headers_auth
 	// temp-token bound to the new row's ID, and returns the auth-page URL
 	// with the token embedded as a `#t=<token>` fragment. Mirrors
 	// OAuth2Provider.InitiateUserOAuthFlow's role: the resolver calls this
@@ -104,5 +104,5 @@ type MCPHeadersProvider interface {
 	// resolver pulls it from BifrostContextKeyMCPCallbackBaseURL and passes
 	// it in so the provider can construct the frontend URL without
 	// reaching into the BifrostContext itself.
-	InitiateUserSubmissionFlow(ctx context.Context, mode MCPAuthMode, identity, mcpClientID, baseURL string) (*MCPHeadersFlowInitiation, error)
+	InitiateUserSubmissionFlow(ctx context.Context, mode MCPAuthMode, identity string, target CredentialTarget, baseURL string) (*MCPHeadersFlowInitiation, error)
 }

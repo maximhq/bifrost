@@ -25,7 +25,7 @@ func (s *testConfigStore) GetOauthUserTokenByMode(_ context.Context, mode schema
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, token := range s.oauthTokens {
-		if token.TargetID != target.ID || token.Status != "active" {
+		if token.TargetKind != target.Kind || token.TargetID != target.ID || token.Status != "active" {
 			continue
 		}
 		switch mode {

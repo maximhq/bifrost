@@ -143,12 +143,12 @@ func (p *OAuth2Provider) GetExchangedAccessToken(ctx *schemas.BifrostContext, co
 		// credential validated on this request, not just the (mode, identity)
 		// binding — see userTokenCacheKey's doc comment on subjectDiscriminator
 		// for why MCPAuthModeVK's identity alone isn't enough here.
-		key = userTokenCacheKey(mode, identity, config.ID, subjectTokenFingerprint(subjectToken))
+		key = userTokenCacheKey(mode, identity, schemas.MCPClientCredentialTarget(config.ID), subjectTokenFingerprint(subjectToken))
 		fill = func() (cachedUserToken, error) {
 			return p.performExchange(ctx, config, subjectExchangeForm(config, subjectToken))
 		}
 	case mode == schemas.MCPAuthModeUser && storedSubjectAllowed(ctx, identity):
-		key = userTokenCacheKey(mode, identity, config.ID, storedSubjectDiscriminator)
+		key = userTokenCacheKey(mode, identity, schemas.MCPClientCredentialTarget(config.ID), storedSubjectDiscriminator)
 		fill = func() (cachedUserToken, error) {
 			response, err := p.exchangeStoredSubject(ctx, config, identity)
 			if err != nil {
@@ -244,7 +244,7 @@ func (p *OAuth2Provider) RetainExchangeAdminCredential(ctx context.Context, conf
 // template behind it. Such rows refresh through the identity-provider
 // integration (refreshExchangeAdminToken) rather than a template config.
 func isExchangeBackedTokenRow(token *tables.TableMCPOauthToken) bool {
-	return token != nil && token.AuthMode == "admin" && token.TargetID != "" && token.OauthConfigID == ""
+	return token != nil && token.AuthMode == "admin" && token.TargetKind == schemas.CredentialTargetMCPClient && token.TargetID != "" && token.OauthConfigID == ""
 }
 
 // refreshExchangeAdminToken is RefreshAccessToken's branch for
@@ -336,7 +336,7 @@ func (p *OAuth2Provider) markExchangeAdminNeedsReauth(token *tables.TableMCPOaut
 // (ForceRefreshAccessToken) knows the binding but not a specific token's
 // fingerprint.
 func (p *OAuth2Provider) EvictExchangedToken(mode schemas.MCPAuthMode, identity, mcpClientID string) {
-	p.userTokens.EvictByBinding(mode, identity, mcpClientID)
+	p.userTokens.EvictByBinding(mode, identity, schemas.MCPClientCredentialTarget(mcpClientID))
 	// A forced refresh follows an upstream rejection: drop the held ID-JAG too
 	// so the identity provider re-evaluates its policy on the next call.
 	if mode == schemas.MCPAuthModeUser {

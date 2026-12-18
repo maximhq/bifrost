@@ -204,14 +204,22 @@ func (l *evictionLog) logged() []string {
 }
 
 func (l *evictionLog) EvictOauthTokenCacheByID(_ context.Context, id string) { l.add("token " + id) }
-func (l *evictionLog) EvictOauthTokenCacheByMCPClient(_ context.Context, id string) {
-	l.add("tokens of " + id)
+func (l *evictionLog) EvictOauthTokenCacheByTarget(_ context.Context, target schemas.CredentialTarget) {
+	l.add("tokens of " + evictedTargetLabel(target))
 }
 func (l *evictionLog) EvictMCPHeaderCredentialCacheByID(_ context.Context, id string) {
 	l.add("header credential " + id)
 }
-func (l *evictionLog) EvictMCPHeaderCredentialCacheByMCPClient(_ context.Context, id string) {
-	l.add("header credentials of " + id)
+func (l *evictionLog) EvictHeaderCredentialCacheByTarget(_ context.Context, target schemas.CredentialTarget) {
+	l.add("header credentials of " + evictedTargetLabel(target))
+}
+
+// evictedTargetLabel names an evicted target in the log: an MCP client by its ID, any other kind as kind/ID.
+func evictedTargetLabel(target schemas.CredentialTarget) string {
+	if target.Kind == schemas.CredentialTargetMCPClient {
+		return target.ID
+	}
+	return string(target.Kind) + "/" + target.ID
 }
 func (l *evictionLog) EvictMCPPerUserDiscoveryCache(_ context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) {
 	l.add("discovery " + string(mode) + "/" + identity + "/" + mcpClientID)
@@ -412,6 +420,39 @@ func callList(t *testing.T, h *MCPSessionsHandler, query string) mcpSessionsList
 	var page mcpSessionsListResponse
 	require.NoError(t, json.Unmarshal(ctx.Response.Body(), &page))
 	return page
+}
+
+// TestMCPSessionsList_RelayRowsNameNoMCPClient: a credential held for a relay whose name equals an
+// MCP client's client_id is listed without that MCP client, and without the client's discovery,
+// while the client's own credential still names it.
+func TestMCPSessionsList_RelayRowsNameNoMCPClient(t *testing.T) {
+	cfg, store := newSignInConfig(t)
+	ctx := context.Background()
+	notes := headersNotesClient()
+	createSignInClient(t, store, notes, true)
+
+	for _, kind := range []schemas.CredentialTargetKind{schemas.CredentialTargetMCPClient, schemas.CredentialTargetRelay} {
+		require.NoError(t, store.UpsertMCPPerUserHeaderCredential(ctx, &tables.TableMCPPerUserHeaderCredential{
+			TargetKind: kind, TargetID: notes.ID, AuthMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("alice"),
+			Status: "active", HeadersJSON: `{"x-api-key":"k"}`,
+		}))
+	}
+	seedDiscovery(t, store, schemas.MCPAuthModeUser, "alice", notes.ID)
+
+	h := NewMCPSessionsHandler(cfg, &evictionLog{}, gatewayCredentials{})
+	var withClient, withoutClient int
+	for _, row := range callList(t, h, "").Sessions {
+		if row.MCPClient == nil {
+			withoutClient++
+			assert.Nil(t, row.Discovery, "a relay credential carries no MCP discovery")
+			assert.False(t, row.CanRefresh, "a relay credential has no MCP tools to refresh")
+			continue
+		}
+		withClient++
+		assert.Equal(t, notes.ID, row.MCPClient.ClientID)
+	}
+	assert.Equal(t, 1, withClient, "the MCP client's own credential names it")
+	assert.Equal(t, 1, withoutClient, "the relay's credential names no MCP client")
 }
 
 // TestMCPSessionsList_CarriesEachCallersDiscovery lists credential rows with the
