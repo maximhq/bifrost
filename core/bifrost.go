@@ -5701,10 +5701,19 @@ func (bifrost *Bifrost) RunPreRequestHooks(ctx *schemas.BifrostContext, req *sch
 		ctx.SetValue(schemas.BifrostContextKeyRequestID, uuid.New().String())
 	}
 	bifrost.setModelCatalogOnContext(ctx)
+	// Record what the caller asked for before a hook rewrites it. When the transport hands this
+	// context to the inference path next, that path skips the hooks and keeps this route as the
+	// requested one instead of the rewritten provider/model the request now carries.
+	if req != nil {
+		provider, model, _ := req.GetRequestFields()
+		stampRequestedRoute(ctx, schemas.Route{Provider: provider, Model: model})
+	}
 
 	pipeline := bifrost.getPluginPipeline()
 	defer bifrost.releasePluginPipeline(pipeline)
 	pipeline.RunPreRequestHooks(ctx, req)
+	// A transport that hands this context to the inference path next must not route it twice.
+	ctx.MarkPreRequestHooksDone()
 	// This path has no downstream post-hook cleanup, so drain any plugin logs
 	// emitted by PreRequestHook here to avoid them bleeding into a later request
 	// on a reused/long-lived context (e.g. realtime WS connections).
@@ -6348,7 +6357,10 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	// An MCP agent loop's later turn continues a request that was already routed: it keeps
 	// turn 1's requested route rather than stamping the rewritten model it now carries.
 	continuation := agentContinuationRoute(ctx)
-	if continuation != nil {
+	// A transport that already ran the hooks (Bifrost.RunPreRequestHooks) stamped the caller's
+	// route before they rewrote it; keep that one.
+	transportRouted := continuation == nil && ctx.PreRequestHooksDone()
+	if continuation != nil || transportRouted {
 		requested = requestedRouteFromContext(ctx)
 	}
 	// Read now: the first fallback clears a direct key from the context.
@@ -6358,7 +6370,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	defer func() {
 		bifrost.observeSessionOutcome(ctx, requested, served, servedFallback, directKey, bifrostErr)
 	}()
-	if continuation == nil {
+	if continuation == nil && !transportRouted {
 		stampRequestedRoute(ctx, requested)
 	}
 
@@ -6640,6 +6652,12 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	// What the caller asked for, before any hook rewrites it: the name under which a session
 	// remembers where these requests were served. Reported back with how the request ended.
 	requested := schemas.Route{Provider: provider, Model: model}
+	// A transport that already ran the hooks (Bifrost.RunPreRequestHooks, e.g. the WebSocket
+	// Responses HTTP bridge) stamped the caller's route before they rewrote it; keep that one.
+	transportRouted := ctx.PreRequestHooksDone()
+	if transportRouted {
+		requested = requestedRouteFromContext(ctx)
+	}
 	// Read now: the first fallback clears a direct key from the context.
 	_, directKey := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key)
 	var served *schemas.Route
@@ -6647,7 +6665,9 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	defer func() {
 		bifrost.observeSessionOutcome(ctx, requested, served, servedFallback, directKey, bifrostErr)
 	}()
-	stampRequestedRoute(ctx, requested)
+	if !transportRouted {
+		stampRequestedRoute(ctx, requested)
+	}
 
 	ctx.ResetUpstreamLatency()
 	ctx.ResetStreamOverhead()
@@ -10623,10 +10643,17 @@ func (p *PluginPipeline) RunLLMPreHooks(ctx *schemas.BifrostContext, req *schema
 // successfully resolved a provider.
 //
 // Per-request semantics: unlike PreLLMHook (which runs again on every fallback), PreRequestHook
-// runs exactly once at the top of handleRequest/handleStreamRequest, before any fan-out.
+// runs exactly once at the top of handleRequest/handleStreamRequest, before any fan-out. When a
+// transport already ran the phase on the same context through Bifrost.RunPreRequestHooks (e.g.
+// the WebSocket Responses handler before its HTTP bridge), the next pass consumes that mark and is
+// skipped: the routing decision the transport committed stands, and a rule chain such as
+// A -> B, B -> C cannot advance a second hop.
 func (p *PluginPipeline) RunPreRequestHooks(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) {
 	// If the skip plugin pipeline flag is set, skip the plugin pipeline
 	if skipPluginPipeline, ok := ctx.Value(schemas.BifrostContextKeySkipPluginPipeline).(bool); ok && skipPluginPipeline {
+		return
+	}
+	if ctx.TakePreRequestHooksDone() {
 		return
 	}
 	ctx.BlockRestrictedWrites()
