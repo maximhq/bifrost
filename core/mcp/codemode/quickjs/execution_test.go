@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -276,12 +278,85 @@ func TestErrorRenderingIsBounded(t *testing.T) {
 		`throw "plain"`:                               "plain",
 		`throw {toString() { return "custom" }}`:      "custom",
 		`throw {toString() { throw new Error("x") }}`: "<object>",
+		// Each conversion hook is read once: a getter that only answers its first read still converts.
+		`let n = 0; throw { get toString() { if (n++) throw new Error("read twice"); return () => "custom"; } }`:                "custom",
+		`let n = 0; throw { get [Symbol.toPrimitive]() { if (n++) throw new Error("read twice"); return () => "primitive"; } }`: "primitive",
+		// An Error's name is converted before its message is read, as Error.prototype.toString does.
+		`const e = new Error("old"); e.name = { toString() { e.message = "new"; return "N"; } }; throw e`: "N: new",
+		`throw {valueOf() { return "from valueOf" }, toString: undefined}`:                                "from valueOf",
 	} {
 		_, err := runScript(t, context.Background(), source, nil)
 		if err == nil || !strings.HasPrefix(err.Error(), want) {
 			t.Errorf("%s: %v, want it to start with %q", source, err, want)
 		}
 	}
+}
+
+// TestErrorRenderingCopiesABoundedPrefix checks that describing an uncaught exception costs the
+// host a bounded prefix of its message and stack, whatever their size: a multi-megabyte message, a
+// thrown multi-megabyte string, a stack of a million lines and one of many script frames each cost
+// at most a small multiple of the model-facing cap. The script returns a function that throws the
+// value, and the test describes what that call throws, measuring the description alone against
+// the description of a small error.
+func TestErrorRenderingCopiesABoundedPrefix(t *testing.T) {
+	if raceBuild() {
+		t.Skip("the race detector allocates on its own; allocation counts are measured without it")
+	}
+	describe := func(setup string) (error, uint64) {
+		var described error
+		var allocated uint64
+		err := execute(context.Background(), options{
+			limits: schemas.MCPCodeModeLimits{}.WithDefaults(),
+			source: setup + " return () => { throw v }",
+			finish: func(e *execution, thrower qjs.Value) error {
+				_, thrown := thrower.CallContext(e.ctx)
+				allocated = ^uint64(0)
+				for range 3 { // the least of three: the first call also warms the engine's caches
+					runtime.GC()
+					var before, after runtime.MemStats
+					runtime.ReadMemStats(&before)
+					described = e.describe(thrown)
+					runtime.ReadMemStats(&after)
+					allocated = min(allocated, after.TotalAlloc-before.TotalAlloc)
+				}
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", setup, err)
+		}
+		return described, allocated
+	}
+	_, baseline := describe(`const v = new Error("m");`)
+	for _, c := range []struct{ setup, want string }{
+		{`const v = new Error("x".repeat(4 << 20));`, "Error: xxxx"},
+		{`const v = "x".repeat(4 << 20);`, "xxxx"},
+		{`const v = new Error("code.js:1:1 ".repeat(1 << 18));`, "Error: code.js:1:1 code.js:1:1"},
+		{`const v = new Error("m"); v.stack = "\n".repeat(1 << 20);`, "Error: m"},
+		{`const v = new Error("m"); v.stack = "    at f (code.js:9:1)\n".repeat(1 << 16);`, "Error: m\n    at f (code.js:1:1)"},
+	} {
+		described, allocated := describe(c.setup)
+		if described == nil || !strings.HasPrefix(described.Error(), c.want) || len(described.Error()) > maxErrorBytes {
+			t.Errorf("%s: %v, want a capped error starting with %q", c.setup, described, c.want)
+		}
+		if allocated > baseline+32*maxErrorBytes {
+			t.Errorf("%s: describing it allocated %d bytes, a small error %d, want at most %d more", c.setup, allocated, baseline, 32*maxErrorBytes)
+		}
+	}
+}
+
+// raceBuild reports whether the test binary was built with the race detector.
+func raceBuild() bool {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, setting := range info.Settings {
+		if setting.Key == "-race" {
+			return setting.Value == "true"
+		}
+	}
+	return false
 }
 
 // FuzzExecute runs hostile sources: none may panic, hang or leak a Go path or stack.
@@ -328,4 +403,23 @@ var fuzzSeeds = []string{
 	`return import("x")`, `return (async () => { for(;;){} })()`, `Promise.resolve().then(() => { for(;;){} }); return 1`,
 	"\x00\xff\xfe", `return [].constructor.constructor("return this")()`, `return eval`, `debugger; return 1`,
 	`return Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)`, `const a = []; a[1e9] = 1; return a.length`,
+}
+
+// BenchmarkErrorRendering measures a run that ends on an uncaught exception, from the throw to the
+// model-facing error: a small error, a message far past the cap, and a stack of many frames.
+func BenchmarkErrorRendering(b *testing.B) {
+	for _, bc := range []struct{ name, source string }{
+		{"small", `throw new Error("small")`},
+		{"huge message", `throw new Error("x".repeat(1 << 20))`},
+		{"deep stack", `function f(n) { if (n === 0) throw new Error("deep"); return f(n - 1) } f(2000)`},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, err := runScript(b, context.Background(), bc.source, nil); err == nil {
+					b.Fatal("the script must fail")
+				}
+			}
+		})
+	}
 }
