@@ -137,6 +137,13 @@ func openLiveHarness(t testing.TB, configStore configstore.ConfigStore, cfg *con
 		}
 	}
 	h := &liveHarness{t: t, ctx: context.Background(), configStore: configStore, db: configStore.DB()}
+	if settings, err := configStore.GetClientConfig(h.ctx); err != nil {
+		return nil, fmt.Errorf("read client settings: %w", err)
+	} else if settings == nil {
+		if err := configStore.UpdateClientConfig(h.ctx, &configstore.ClientConfig{EnforceVKObjectOwnership: true}); err != nil {
+			return nil, fmt.Errorf("write client settings: %w", err)
+		}
+	}
 	if err := h.writeFixture(fixture); err != nil {
 		return nil, fmt.Errorf("write fixture: %w", err)
 	}
@@ -160,7 +167,7 @@ func openLiveHarness(t testing.TB, configStore configstore.ConfigStore, cfg *con
 		return nil, err
 	}
 	h.live = live
-	harnessDBs.Store(live, h.db)
+	harnessDBs.Store(live, h.configStore)
 	t.Cleanup(func() { harnessDBs.Delete(live) })
 	return h, nil
 }
@@ -183,7 +190,7 @@ func recordCalendarFlag(tb testing.TB, store *LocalGovernanceStore, kind livesto
 		tb.Errorf("the store's live store was not built by a live harness")
 		return
 	}
-	db := value.(*gorm.DB)
+	db := value.(configstore.ConfigStore).DB()
 	table := harnessRateLimitFlags
 	if kind == livestore.KindBudget {
 		table = harnessBudgetFlags
@@ -199,8 +206,8 @@ func recordCalendarFlag(tb testing.TB, store *LocalGovernanceStore, kind livesto
 	}
 }
 
-// harnessDBs finds the database a harness's live store reads, for helpers given only a store.
-var harnessDBs sync.Map // *livestore.Store -> *gorm.DB
+// harnessDBs finds the config store a harness's live store reads, for helpers given only a store.
+var harnessDBs sync.Map // *livestore.Store -> configstore.ConfigStore
 
 // harnessDB returns the database store's live store reads, failing the test when the store was
 // not built over a harness.
@@ -208,7 +215,17 @@ func harnessDB(tb testing.TB, store *LocalGovernanceStore) *gorm.DB {
 	tb.Helper()
 	value, ok := harnessDBs.Load(store.live)
 	require.True(tb, ok, "the store's live store was not built by a live harness")
-	return value.(*gorm.DB)
+	return value.(configstore.ConfigStore).DB()
+}
+
+// saveClientSettings writes settings to the database live reads and refreshes their record, as a
+// settings save does.
+func saveClientSettings(tb testing.TB, live *livestore.Store, settings configstore.ClientConfig) {
+	tb.Helper()
+	value, ok := harnessDBs.Load(live)
+	require.True(tb, ok, "the live store was not built by a live harness")
+	require.NoError(tb, value.(configstore.ConfigStore).UpdateClientConfig(tb.Context(), &settings))
+	require.NoError(tb, live.Refresh(tb.Context(), []livestore.Ref{{Kind: livestore.KindClientSettings, ID: livestore.SettingsID}}))
 }
 
 // newTestGovernanceStore is a governance store over a live store loaded from cfg and fixture. Usage
@@ -506,7 +523,7 @@ func (h *liveHarness) ensureMCPClient(clientID, name, slug string, allowByDefaul
 		ID: clientID, Name: name, EndpointSlug: slug, AllowByDefault: allowByDefault,
 		ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("https://" + clientID + ".example/mcp"),
 		AuthType: schemas.MCPAuthTypeNone, ToolsToExecute: schemas.WhiteList{"*"},
-	}); err != nil {
+	}, nil); err != nil {
 		return 0, err
 	}
 	if err := h.db.Select("id").Where("client_id = ?", clientID).First(&row).Error; err != nil {
@@ -830,11 +847,11 @@ func (h *liveHarness) writeVirtualKey(vk *configstoreTables.TableVirtualKey, lis
 			return err
 		}
 	}
-	for _, g := range vk.RelayGrants {
+	for _, g := range vk.DeclaredRelayConfigs() {
 		if err := h.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&configstoreTables.TableRelay{Name: g.RelayName, ConfigJSON: "{}"}).Error; err != nil {
 			return err
 		}
-		if err := h.db.Omit(clause.Associations).Create(&configstoreTables.TableVirtualKeyRelayGrant{VirtualKeyID: vk.ID, RelayName: g.RelayName}).Error; err != nil {
+		if err := h.db.Omit(clause.Associations).Create(&configstoreTables.TableVirtualKeyRelayGrant{VirtualKeyID: vk.ID, RelayName: g.RelayName, Routes: g.Routes}).Error; err != nil {
 			return err
 		}
 	}

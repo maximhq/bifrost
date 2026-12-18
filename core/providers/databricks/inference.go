@@ -396,6 +396,7 @@ func withResponsesWireModel(ctx *schemas.BifrostContext, key schemas.Key, reques
 func (provider *DatabricksProvider) ChatCompletion(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
 	request = stripUnsupportedChatFields(ctx, request)
 	request = mergeGeminiSystemPrompts(ctx, request)
+	request = withThoughtSignatures(ctx, request)
 	request, bErr := inlineChatImageURLs(ctx, request)
 	if bErr != nil {
 		return nil, bErr
@@ -427,6 +428,7 @@ func (provider *DatabricksProvider) ChatCompletion(ctx *schemas.BifrostContext, 
 func (provider *DatabricksProvider) ChatCompletionStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	request = stripUnsupportedChatFields(ctx, request)
 	request = mergeGeminiSystemPrompts(ctx, request)
+	request = withThoughtSignatures(ctx, request)
 	request, bErr := inlineChatImageURLs(ctx, request)
 	if bErr != nil {
 		return nil, bErr

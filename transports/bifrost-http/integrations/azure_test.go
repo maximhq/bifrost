@@ -130,6 +130,26 @@ func (a azureRouteTestAccount) GetConfigForMCPClientByName(string) (*schemas.MCP
 	return nil, nil
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a azureRouteTestAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a azureRouteTestAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a azureRouteTestAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a azureRouteTestAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 func newAzureRouteTestRouter(t *testing.T, account azureRouteTestAccount, plugins ...schemas.LLMPlugin) *router.Router {
 	t.Helper()
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{

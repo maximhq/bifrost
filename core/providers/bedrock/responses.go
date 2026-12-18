@@ -3,6 +3,7 @@ package bedrock
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -312,6 +313,17 @@ func recordBedrockReasoningSignature(state *BedrockResponsesStreamState, outputI
 	}
 }
 
+// sortedReasoningContentIndices appends the stream's reasoning content indices to dst in the order
+// the blocks arrived, so blocks still open close in that order; ranging over the map closed two
+// of them in random order. Callers pass a small stack buffer, so a turn allocates nothing here.
+func sortedReasoningContentIndices(dst []int, indices map[int]bool) []int {
+	for idx := range indices {
+		dst = append(dst, idx)
+	}
+	slices.Sort(dst)
+	return dst
+}
+
 // takeBedrockReasoningSummary builds the completed reasoning item's summary and replay
 // token from what the block accumulated, clearing both.
 //
@@ -475,7 +487,7 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 			var responses []*schemas.BifrostResponsesStreamResponse
 
 			// Close any open reasoning blocks first (Anthropic sends content_block_stop before starting new blocks)
-			for prevContentIndex := range state.ReasoningContentIndices {
+			for _, prevContentIndex := range sortedReasoningContentIndices(make([]int, 0, 8), state.ReasoningContentIndices) {
 				prevOutputIndex, prevExists := state.ContentIndexToOutputIndex[prevContentIndex]
 				if !prevExists {
 					continue
@@ -799,7 +811,7 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 
 			// If this is a text delta with a new content block index, close any open reasoning blocks
 			if isTextBlock && contentBlockIndex > 0 {
-				for prevContentIndex := range state.ReasoningContentIndices {
+				for _, prevContentIndex := range sortedReasoningContentIndices(make([]int, 0, 8), state.ReasoningContentIndices) {
 					if prevContentIndex < contentBlockIndex {
 						prevOutputIndex, prevExists := state.ContentIndexToOutputIndex[prevContentIndex]
 						if !prevExists {
@@ -1486,7 +1498,7 @@ func FinalizeBedrockStream(state *BedrockResponsesStreamState, sequenceNumber in
 	}
 
 	// Close any open reasoning items
-	for contentIndex := range state.ReasoningContentIndices {
+	for _, contentIndex := range sortedReasoningContentIndices(make([]int, 0, 8), state.ReasoningContentIndices) {
 		outputIndex, exists := state.ContentIndexToOutputIndex[contentIndex]
 		if !exists {
 			continue
@@ -1949,6 +1961,8 @@ func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 		if bifrostResp.Response != nil {
 			event.Usage = buildBedrockTokenUsage(bifrostResp.Response.Usage)
 		}
+		// metrics is required on the Converse metadata event; final chunk latency is the stream total.
+		event.Metrics = &BedrockConverseMetrics{LatencyMs: bifrostResp.ExtraFields.Latency}
 
 		// Restore guardrail trace from provider extra fields
 		if bifrostResp.Response != nil && bifrostResp.Response.ProviderExtraFields != nil {
@@ -2320,6 +2334,7 @@ func (request *BedrockConverseRequest) ToBifrostResponsesRequest(ctx *schemas.Bi
 								Summary: summary,
 							}
 						}
+						bifrostReq.Params.Reasoning.BlockBinding = converseThinkingBlockBinding(reasoningConfigMap["block_binding"])
 					} else if typeStr == "between_tools" {
 						bifrostReq.Params.Reasoning = &schemas.ResponsesParametersReasoning{
 							Type: schemas.Ptr("between_tools"),
@@ -2803,7 +2818,6 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 				}
 			}
 		}
-		applyBedrockThinkingBlockBinding(bedrockReq.AdditionalModelRequestFields, anthropic.NativeThinkingBlockBinding(ctx))
 		if bifrostReq.Params.Text != nil {
 			if outputConfig := responsesNativeOutputConfig(ctx, caps, bifrostReq.Model, bifrostReq.Params, bedrockReq.Messages); outputConfig != nil {
 				bedrockReq.OutputConfig = outputConfig
@@ -2834,6 +2848,15 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 				bedrockReq.ExtraParams = nil
 			}
 		}
+		// After the merge above, which replaces thinking whole when the caller sends one.
+		var blockBinding *schemas.ReasoningBlockBinding
+		if bifrostReq.Params.Reasoning != nil {
+			blockBinding = bifrostReq.Params.Reasoning.BlockBinding
+		}
+		if blockBinding == nil {
+			blockBinding = (*schemas.ReasoningBlockBinding)(anthropic.NativeThinkingBlockBinding(ctx))
+		}
+		applyBedrockThinkingBlockBinding(bedrockReq.AdditionalModelRequestFields, blockBinding)
 		if bedrockReq.OutputConfig != nil {
 			setNativeStructuredOutputStrict(ctx, bifrostReq.Model, bedrockReq)
 		}
@@ -3030,13 +3053,21 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 	// Ensure tool config is present when tool content exists (similar to Chat Completions)
 	ensureResponsesToolConfigForConversation(ctx, bifrostReq, bedrockReq)
 
+	// Bedrock Converse has no typed toolChoice "none", and dropping toolConfig outright
+	// would also drop the tool definitions that replaying earlier toolUse/toolResult
+	// blocks needs. Claude on Converse reads Anthropic's native tool_choice through
+	// additionalModelRequestFields, so carry the explicit "none" there and leave the
+	// typed field unset. A synthetic structured-output tool is a forced choice of its
+	// own, so that path is left alone.
+	if bifrostReq.Params != nil && responsesStructuredOutputTool == nil &&
+		toolChoiceIsNone(bifrostReq.Params.ToolChoice) && schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
+		applyBedrockToolChoiceNone(bedrockReq)
+	}
+
 	// After the history rebuild, so the flag also covers tools rebuilt from it.
 	if bifrostReq.Params != nil && bifrostReq.Params.ParallelToolCalls != nil && !*bifrostReq.Params.ParallelToolCalls &&
 		schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
-		tc := bifrostReq.Params.ToolChoice
-		none := tc != nil && ((tc.ResponsesToolChoiceStr != nil && *tc.ResponsesToolChoiceStr == string(schemas.ResponsesToolChoiceTypeNone)) ||
-			(tc.ResponsesToolChoiceStruct != nil && tc.ResponsesToolChoiceStruct.Type == schemas.ResponsesToolChoiceTypeNone))
-		if !none {
+		if !toolChoiceIsNone(bifrostReq.Params.ToolChoice) {
 			applyBedrockParallelToolUse(bedrockReq)
 		}
 	}
@@ -4809,7 +4840,16 @@ func createTextMessage(
 // bedrockDocumentContentJSON renders custom document content as the neutral file_content array,
 // [{"text":...,"type":"text"}] with sorted keys, without a fallible marshal step that could drop it.
 func bedrockDocumentContentJSON(parts []BedrockDocumentContentBlock) json.RawMessage {
-	out := append(make([]byte, 0, 32*len(parts)+2), '[')
+	// Each part takes {"text":,"type":"text"} (23 bytes) besides its quoted text; sizing the buffer from
+	// the texts keeps the common case to one allocation.
+	size := 2
+	for _, part := range parts {
+		size += 26
+		if part.Text != nil {
+			size += len(*part.Text)
+		}
+	}
+	out := append(make([]byte, 0, size), '[')
 	for i, part := range parts {
 		if i > 0 {
 			out = append(out, ',')
@@ -6135,8 +6175,18 @@ func bedrockDocumentToFileBlock(doc *BedrockDocumentSource) schemas.ResponsesMes
 			// An Anthropic url source from the invoke ingress; the Converse egress fetches it.
 			fileBlock.ResponsesInputMessageContentBlockFile.FileURL = doc.Source.URL
 		} else if doc.Source.Text != nil {
-			// Plain text content
-			fileBlock.ResponsesInputMessageContentBlockFile.FileData = doc.Source.Text
+			// Encode literal text so a leading "data:" is not parsed as a data URL.
+			textMediaType := "text/plain"
+			if doc.Format != "" {
+				textMediaType = fileType
+			}
+			// Encoded into one buffer: the text can be large.
+			prefix := "data:" + textMediaType + ";base64,"
+			buf := make([]byte, len(prefix)+base64.StdEncoding.EncodedLen(len(*doc.Source.Text)))
+			copy(buf, prefix)
+			base64.StdEncoding.Encode(buf[len(prefix):], []byte(*doc.Source.Text))
+			textDataURL := string(buf)
+			fileBlock.ResponsesInputMessageContentBlockFile.FileData = &textDataURL
 		} else if doc.Source.Bytes != nil {
 			// Base64 encoded bytes (PDF)
 			fileDataURL := *doc.Source.Bytes
@@ -6144,7 +6194,21 @@ func bedrockDocumentToFileBlock(doc *BedrockDocumentSource) schemas.ResponsesMes
 				fileDataURL = fmt.Sprintf("data:%s;base64,%s", fileType, fileDataURL)
 			}
 			fileBlock.ResponsesInputMessageContentBlockFile.FileData = &fileDataURL
+		} else if doc.Source.S3Location != nil {
+			fileBlock.ResponsesInputMessageContentBlockFile.FileURL = &doc.Source.S3Location.URI
+		} else if doc.Source.Content != nil {
+			// Custom content: the document given as text blocks.
+			fileBlock.ResponsesInputMessageContentBlockFile.FileContent = bedrockDocumentContentJSON(doc.Source.Content)
 		}
+	}
+	if doc.Citations != nil {
+		// One allocation for the struct and the flag it points to.
+		citations := &struct {
+			schemas.Citations
+			enabled bool
+		}{enabled: doc.Citations.Enabled}
+		citations.Enabled = &citations.enabled
+		fileBlock.Citations = &citations.Citations
 	}
 	return fileBlock
 }

@@ -430,3 +430,35 @@ func TestEmulateDecisionRejectsNonTextInput(t *testing.T) {
 		}
 	}
 }
+
+func TestSafeguardIncompleteEmulation(t *testing.T) {
+	for _, detailsOnly := range []bool{false, true} {
+		response := emulationFunctionCallResponse(`{"approve":{"value":0.9,"confidence":0.8},"category":{"choice":"billing","confidence":0.7,"probabilities":{"billing":0.7,"bug":0.1,"support":0.1,"other":0.1}},"urgency":{"value":2,"confidence":0.6,"probabilities":{"0":0.1,"1":0.1,"2":0.8}}}`)
+		if detailsOnly {
+			response.IncompleteDetails = &schemas.ResponsesResponseIncompleteDetails{}
+		} else {
+			response.Status = schemas.Ptr("incomplete")
+		}
+		req := structuredDecisionRequest()
+		req.SafeguardStage = 1
+		var b Bifrost
+		if _, err := b.emulateDecisionViaResponses(nil, &decisionEmulationProvider{response: response}, schemas.Key{}, req); err == nil {
+			t.Errorf("accepted incomplete classifier response (detailsOnly=%v)", detailsOnly)
+		}
+	}
+}
+
+func TestSafeguardLargeResponseThreshold(t *testing.T) {
+	// Gateway review leaves large-response handling as configured.
+	for _, enabled := range []bool{true, false} {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyLargeResponseThreshold, int64(128))
+		_, err := prepareResponsesRequest(ctx, nil, stubProvider{key: schemas.OpenAI}, schemas.Key{}, &schemas.BifrostResponsesRequest{Model: "generator", GatewaySafeguardReview: enabled})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := ctx.Value(schemas.BifrostContextKeyLargeResponseThreshold); got != int64(128) {
+			t.Errorf("review=%v: threshold %v, want 128", enabled, got)
+		}
+	}
+}

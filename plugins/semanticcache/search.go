@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -154,7 +155,7 @@ func (plugin *Plugin) generateEmbedding(ctx *schemas.BifrostContext, text string
 	}
 	response, err := plugin.embeddingRequestExecutor(embeddingCtx, embeddingReq)
 	if err != nil {
-		return nil, 0, fmt.Errorf("failed to generate embedding: %v", err)
+		return nil, 0, newEmbeddingRequestError(err)
 	}
 
 	if len(response.Data) == 0 {
@@ -453,4 +454,228 @@ func (plugin *Plugin) stampCacheMetadataForHit(
 		cacheMetadata.Similarity = nil
 		cacheMetadata.InputTokens = nil
 	}
+}
+
+// maxEmbeddingErrorTextLen bounds how much of a failed embedding call's
+// type, code and message the category fallback reads.
+const maxEmbeddingErrorTextLen = 256
+
+// embeddingRequestError is the bounded form of a failed embedding call. It
+// keeps only the HTTP status code, Bifrost's own error type (a closed
+// vocabulary, never the provider's type or code) and a category from a fixed
+// list, so the warning it produces never repeats text the embedding provider
+// sent back (messages, params, types, codes, raw request or response).
+type embeddingRequestError struct {
+	category   string
+	statusCode int               // 0 when the error carried none
+	errorType  schemas.ErrorType // empty when no rule matched
+}
+
+// noEligibleKeysMarker is the type core stamps on a 503 when its key selector
+// filtered out every candidate key, before any provider was called.
+const noEligibleKeysMarker = "no_eligible_keys"
+
+// maxEmbeddingErrorCauseDepth bounds how many wrapped errors the cause check
+// unwraps while looking for a network error.
+const maxEmbeddingErrorCauseDepth = 8
+
+// newEmbeddingRequestError reduces a provider error to an
+// embeddingRequestError. It runs only when the embedding call fails, never on
+// a successful embedding. Its cost there: a fixed number of field reads and
+// string compares (schemas.ClassifyErrorType included); when the error wraps a
+// Go cause, two errors.Is walks of its chain and a type-assertion walk of at
+// most maxEmbeddingErrorCauseDepth links, none of which allocates; and, only
+// when no typed check decides, one strings.ToLower call per field (message,
+// type, code) on an input prefix of at most maxEmbeddingErrorTextLen bytes of
+// that field. The returned value is one heap
+// allocation, and its Error method builds the warning text with a
+// strings.Builder.
+func newEmbeddingRequestError(err *schemas.BifrostError) *embeddingRequestError {
+	out := &embeddingRequestError{category: "upstream error"}
+	if err == nil {
+		return out
+	}
+	if err.StatusCode != nil {
+		out.statusCode = *err.StatusCode
+	}
+	errorType := schemas.ClassifyErrorType(err, schemas.EmbeddingRequest)
+	category, keepType := classifyEmbeddingFailure(err, out.statusCode, errorType)
+	out.category = category
+	if keepType && errorType != schemas.ErrorTypeOther {
+		out.errorType = errorType
+	}
+	return out
+}
+
+// classifyEmbeddingFailure maps a failed embedding call to one category from
+// a fixed list, and reports whether Bifrost's error type agrees with it. Gateway
+// markers decide first (a key pool with no key for the model or no eligible
+// key, a cancelled, timed out, dropped or unconnected request), then a Go
+// cause, then the status code, and last keywords in a bounded, lowercased
+// prefix of the type, code and message. Only the category is reported, never
+// the text it was derived from. keepType is false when the category comes
+// from a key selection marker and the error type would only restate the
+// status code, which for those markers names a fault the request never
+// reached (a 503 read as provider_overloaded, a 400 as caller_invalid_request).
+func classifyEmbeddingFailure(err *schemas.BifrostError, statusCode int, errorType schemas.ErrorType) (category string, keepType bool) {
+	var errType, errCode, message string
+	var cause error
+	if err.Error != nil {
+		message = err.Error.Message
+		cause = err.Error.Error
+		if err.Error.Type != nil {
+			errType = *err.Error.Type
+		}
+		if err.Error.Code != nil {
+			errCode = *err.Error.Code
+		}
+	}
+	topType := ""
+	if err.Type != nil {
+		topType = *err.Type
+	}
+	declared := err.ExtraFields.ErrorType != ""
+	for _, marker := range [2]string{topType, errType} {
+		switch marker {
+		case noEligibleKeysMarker:
+			return "no eligible key", declared
+		case schemas.NoKeySupportsModel:
+			return "provider or key not configured", declared
+		case schemas.RequestCancelled:
+			return "request cancelled", true
+		case schemas.RequestTimedOut:
+			return "timeout", true
+		case schemas.RequestDropped:
+			return "gateway queue full", true
+		case schemas.ProviderConnectionFailed:
+			return "connection failed", true
+		}
+	}
+	switch errorType {
+	case schemas.ErrorTypeCallerModelNotAvailable:
+		return "provider or key not configured", true
+	case schemas.ErrorTypeProviderCredentialsExhausted:
+		return "authentication failed", true
+	}
+	if cause != nil {
+		if category := classifyEmbeddingFailureCause(cause); category != "" {
+			return category, true
+		}
+	}
+	switch {
+	case statusCode == 429:
+		return "rate limit", true
+	case statusCode == 401:
+		return "authentication failed", true
+	case statusCode == 403:
+		return "permission denied", true
+	case statusCode == 408 || statusCode == 504:
+		return "timeout", true
+	case statusCode == 499:
+		return "request cancelled", true
+	case statusCode == 404:
+		return "not found", true
+	case statusCode == 400 || statusCode == 413 || statusCode == 422:
+		return "bad request", true
+	case statusCode >= 500 && statusCode <= 599:
+		return "upstream unavailable", true
+	}
+	for _, text := range [3]string{message, errType, errCode} {
+		if category := classifyEmbeddingFailureText(boundedLower(text)); category != "" {
+			return category, true
+		}
+	}
+	return "upstream error", true
+}
+
+// classifyEmbeddingFailureCause maps a Go cause to a category, or returns ""
+// when it is none of a context deadline, a cancellation or a network error.
+// It does not allocate: errors.Is compares against sentinels, and the network
+// check type-asserts each of at most maxEmbeddingErrorCauseDepth links.
+func classifyEmbeddingFailureCause(cause error) string {
+	switch {
+	case errors.Is(cause, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(cause, context.Canceled):
+		return "request cancelled"
+	}
+	for depth, e := 0, cause; e != nil && depth < maxEmbeddingErrorCauseDepth; depth, e = depth+1, errors.Unwrap(e) {
+		if netErr, ok := e.(net.Error); ok {
+			if netErr.Timeout() {
+				return "timeout"
+			}
+			return "connection failed"
+		}
+	}
+	return ""
+}
+
+// classifyEmbeddingFailureText maps keywords in lowercased error text to a
+// category, or returns "" when none matches.
+func classifyEmbeddingFailureText(text string) string {
+	switch {
+	case text == "":
+		return ""
+	case containsAny(text, "no keys", "not configured", "failed to get config for provider", "config is nil for provider",
+		"unsupported provider", "request queue not found", "not found in request queues", "provider not found"):
+		return "provider or key not configured"
+	case containsAny(text, "rate limit", "rate_limit", "too many requests", "quota"):
+		return "rate limit"
+	case containsAny(text, "unauthorized", "unauthenticated", "authentication", "invalid api key", "invalid_api_key"):
+		return "authentication failed"
+	case containsAny(text, "forbidden", "permission"):
+		return "permission denied"
+	case containsAny(text, "timeout", "timed out", "deadline exceeded"):
+		return "timeout"
+	case containsAny(text, "cancelled", "canceled"):
+		return "request cancelled"
+	case containsAny(text, "connection refused", "connection reset", "no such host", "broken pipe", "unexpected eof"):
+		return "connection failed"
+	}
+	return ""
+}
+
+// boundedLower lowercases an input prefix of s of at most
+// maxEmbeddingErrorTextLen bytes, so classifying an error never reads an
+// unbounded upstream body.
+func boundedLower(s string) string {
+	if len(s) > maxEmbeddingErrorTextLen {
+		s = s[:maxEmbeddingErrorTextLen]
+	}
+	return strings.ToLower(s)
+}
+
+// containsAny reports whether s contains any of the substrings.
+func containsAny(s string, substrs ...string) bool {
+	for _, sub := range substrs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// Error renders the category followed by the status code and Bifrost's error
+// type when they are known, for example
+// "rate limit (status=429 type=provider_rate_limited)".
+func (e *embeddingRequestError) Error() string {
+	var b strings.Builder
+	b.WriteString(e.category)
+	if e.statusCode == 0 && e.errorType == "" {
+		return b.String()
+	}
+	b.WriteString(" (")
+	if e.statusCode != 0 {
+		b.WriteString("status=")
+		b.WriteString(strconv.Itoa(e.statusCode))
+		if e.errorType != "" {
+			b.WriteByte(' ')
+		}
+	}
+	if e.errorType != "" {
+		b.WriteString("type=")
+		b.WriteString(string(e.errorType))
+	}
+	b.WriteByte(')')
+	return b.String()
 }

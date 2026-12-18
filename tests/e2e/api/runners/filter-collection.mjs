@@ -389,6 +389,15 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   const isMachGen = haystack.includes("machgen");
   if (provider === "machgen") return isMachGen;
   if (isMachGen) return false;
+  // CoreWeave Forge model ids carry the upstream vendor ("coreweave_forge/openai/gpt-oss-120b",
+  // "coreweave_forge/meta-llama/..."), so the openai partition would claim them too. Route them
+  // exclusively to coreweave_forge, which is opt-in via PROVIDER=coreweave_forge. A Forge row is
+  // known by its model prefix, name, URL or folder; prose in a request body is not identity.
+  const isCoreWeaveForge =
+    /"model"\s*:\s*"coreweave_forge\//.test(item.request?.body?.raw || "") ||
+    buildHaystack({ ...item, request: { ...item.request, body: undefined } }, ancestorNames).includes("coreweave_forge");
+  if (provider === "coreweave_forge") return isCoreWeaveForge;
+  if (isCoreWeaveForge) return false;
 
   // Soniox rows on the OpenAI drop-in routes carry the openai keywords in their URL, so route them exclusively to soniox.
   // A Soniox row is known by its model prefix, name, URL or folder; prose in a request body is not identity.
@@ -459,6 +468,8 @@ const itemMatchesSmoke = (item, ancestorNames) => {
     const manifest = JSON.parse(readFileSync(SMOKE, "utf8"));
     smokeKeys = new Set();
     for (const pillar of manifest.pillars || []) {
+      // A pillar with its own harness (the relay pillar) names rows of that harness's collection.
+      if (pillar.harness) continue;
       for (const req of pillar.requests || []) smokeKeys.add(smokeKey(req.folder, req.name));
     }
     console.error(`[filter-collection] smoke: ${smokeKeys.size} folder+name key(s) from ${SMOKE}`);
@@ -612,12 +623,14 @@ const expandWithProducers = (selected, entries) => {
       pulled.push(`${item.name} <- ${variable} <- ${producer}`);
     }
   }
-  // An "interactions cleanup" step whose every producer already runs is kept too, although it comes
-  // later: producers are pulled in for any consumer, so a filtered run creates the stored run and
-  // would otherwise never delete it. It is added alone, never expanded, so it brings in no other
-  // request. Scoped to the Interactions folders; other suites keep their own cleanup arrangements.
+  // A cleanup step whose every producer already runs is kept too, although it comes later:
+  // producers are pulled in for any consumer, so a filtered run creates the run-scoped keys and
+  // stored objects it reads and would otherwise never delete them. A cleanup step is a row named
+  // "cleanup: ..." or an Interactions "... interactions cleanup: ..." row. It is added alone, never
+  // expanded, so it brings in no other request, and a cleanup of a producer that did not run stays out.
+  const isCleanupStep = (name) => /^cleanup:/i.test(name) || /interactions cleanup:/i.test(name);
   for (const { item, ancestors } of entries) {
-    if (keep.has(item) || !/interactions cleanup:/i.test(item.name || "")) continue;
+    if (keep.has(item) || !isCleanupStep(item.name || "")) continue;
     // An explicit exclusion still wins: the cleanup is added for its producers, not re-selected.
     if (itemIsExcluded(item, ancestors)) continue;
     const deps = depsOf(item);

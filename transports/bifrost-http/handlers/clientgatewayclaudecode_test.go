@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"testing"
 
+	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -19,10 +21,12 @@ func TestClaudeCodeGateway_ManagedSettings(t *testing.T) {
 		assert.Equal(t, fasthttp.StatusNotFound, ctx.Response.StatusCode())
 	})
 
-	cfg.ClientConfig.OAuth2ServerConfig.Gateways.ClaudeCode.ManagedSettings = map[string]any{
-		"permissions": map[string]any{"deny": []any{"Bash(curl <url>)"}},
-		"env":         map[string]any{"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1"},
-	}
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) {
+		s.OAuth2ServerConfig.Gateways.ClaudeCode.ManagedSettings = map[string]any{
+			"permissions": map[string]any{"deny": []any{"Bash(curl <url>)"}},
+			"env":         map[string]any{"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1"},
+		}
+	})
 	// The checksum Claude Code computes: sha256 over key-sorted JSON with no
 	// whitespace and no HTML escaping.
 	canonical := `{"env":{"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY":"1"},"permissions":{"deny":["Bash(curl <url>)"]}}`
@@ -48,7 +52,9 @@ func TestClaudeCodeGateway_ManagedSettings(t *testing.T) {
 	})
 
 	t.Run("an empty policy is still a policy", func(t *testing.T) {
-		cfg.ClientConfig.OAuth2ServerConfig.Gateways.ClaudeCode.ManagedSettings = map[string]any{}
+		libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) {
+			s.OAuth2ServerConfig.Gateways.ClaudeCode.ManagedSettings = map[string]any{}
+		})
 		ctx := getCtx("/gateway/claude-code/managed/settings")
 		claudeCodeProfile{}.managedSettingsHandler(h.store)(ctx)
 		assert.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode())

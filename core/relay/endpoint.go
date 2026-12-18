@@ -4,7 +4,7 @@
 // the caller's, pins the upstream host, prices each counted call with the mapping and hands the
 // result to the Relays hooks, where governance charges the caller's overall budgets
 // and logging writes the Relay Logs row. Endpoints are not providers: there is no key
-// selection, no routing rule and no model budget on this path.
+// selection, no model router and no model budget on this path.
 package relay
 
 import (
@@ -44,12 +44,9 @@ type endpoint struct {
 }
 
 // newEndpoint validates cfg and compiles it. proxy is the effective proxy (the endpoint's own, or
-// the inherited global one), resolved by the caller.
+// the inherited global one), resolved by the caller. The endpoint keeps cfg itself and never
+// changes it: an unset auth type reads as bearer through cfg.AuthType.
 func newEndpoint(cfg *schemas.RelayConfig, proxy *schemas.ProxyConfig) (*endpoint, error) {
-	cfg = cfg.Clone()
-	if cfg.Auth.Type == "" {
-		cfg.Auth.Type = schemas.RelayAuthBearer
-	}
 	if err := cfg.ValidateEndpoint(); err != nil {
 		return nil, err
 	}
@@ -81,14 +78,14 @@ func newEndpoint(cfg *schemas.RelayConfig, proxy *schemas.ProxyConfig) (*endpoin
 		e.streamIdle = cfg.Network.StreamIdleTimeoutInSeconds
 	}
 	e.indexRoutes()
-	if cfg.Auth.Type == schemas.RelayAuthAWSSigV4 && cfg.Credential != nil && cfg.Credential.AWS != nil {
+	if cfg.AuthType() == schemas.RelayAuthAWSSigV4 && cfg.Credential != nil && cfg.Credential.AWS != nil {
 		e.awsKey = bedrockKeyConfig(cfg.Credential.AWS)
 		e.awsRegion = cfg.Credential.AWS.Region.GetValue()
 	}
 	return e, nil
 }
 
-// indexRoutes notes the job routes, ranked once so a status check only walks the order, and whether
+// indexRoutes notes the job routes, ranked once so a status check only walks the order, whether
 // any route is disabled.
 func (e *endpoint) indexRoutes() {
 	for i := range e.routes {
@@ -119,6 +116,7 @@ type plan struct {
 	statusJobID   string
 	statusMatches []schemas.RelayJobMatch // the started jobs' routes whose templates the status check matched
 	statusKey     string                  // the candidate set the job lookup ran on
+	shadowIDs     []string                // routes a variant of the path matches instead; see BifrostRelayRequest.ShadowRouteIDs
 }
 
 // readsReplyBody reports whether a billable call reads something from its reply's body: a priced
@@ -165,6 +163,7 @@ func (e *endpoint) plan(method, path string, headers map[string]string) plan {
 		p.usage, p.billing, p.body = route.usage, route.billable, route.bodyOverrides
 		p.index = route.configIndex
 	}
+	p.shadowIDs = e.shadowRouteIDs(method, path, headers, route)
 	p.stream = e.streamMode(route, path)
 	return p
 }
@@ -334,7 +333,7 @@ func (e *endpoint) dropsCallerHeader(name string, internal, extra bool) bool {
 	if _, override := relayMethodOverrideHeaders[lower]; override && !internal {
 		return true
 	}
-	return !internal && e.cfg.Auth.Type == schemas.RelayAuthAWSSigV4 && strings.HasPrefix(lower, "x-amz-") && lower != "x-amz-target"
+	return !internal && e.cfg.AuthType() == schemas.RelayAuthAWSSigV4 && strings.HasPrefix(lower, "x-amz-") && lower != "x-amz-target"
 }
 
 // relayMethodOverrideHeaders are the headers some APIs (Google's among them) read to run a call as

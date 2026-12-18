@@ -10623,3 +10623,38 @@ func BenchmarkToBifrostResponsesRequestToolResult(b *testing.B) {
 		})
 	}
 }
+
+// The Converse converters lift Bedrock extra params (stop, guardrailConfig, request and response
+// field paths, performanceConfig, promptVariables, requestMetadata) into typed fields without
+// writing the caller's map, so a retry, a fallback or key selection that converts the same request
+// again builds the same body.
+func TestConverseLiftedExtraParamsLeaveTheRequestUnchanged(t *testing.T) {
+	extra := func() map[string]any {
+		return map[string]any{
+			"stop":                              []string{"END"},
+			"guardrailConfig":                   map[string]any{"guardrailIdentifier": "g", "guardrailVersion": "1"},
+			"additionalModelRequestFieldPaths":  map[string]any{"top_k": 5},
+			"additionalModelResponseFieldPaths": []string{"/stop_sequence"},
+			"performanceConfig":                 map[string]any{"latency": "optimized"},
+			"promptVariables":                   map[string]any{"name": map[string]any{"text": "v"}},
+			"requestMetadata":                   map[string]any{"team": "a"},
+		}
+	}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	user := schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}
+	chat := &schemas.BifrostChatRequest{Provider: schemas.Bedrock, Model: "us.amazon.nova-pro-v1:0", Input: []schemas.ChatMessage{user},
+		Params: &schemas.ChatParameters{ExtraParams: extra()}}
+	responses := &schemas.BifrostResponsesRequest{Provider: schemas.Bedrock, Model: "us.amazon.nova-pro-v1:0",
+		Input:  []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")}}},
+		Params: &schemas.ResponsesParameters{ExtraParams: extra()}}
+	for range 2 {
+		first, err := bedrock.ToBedrockChatCompletionRequest(ctx, chat)
+		require.NoError(t, err)
+		require.NotNil(t, first.AdditionalModelRequestFields)
+		require.NotNil(t, first.GuardrailConfig)
+		_, err = bedrock.ToBedrockResponsesRequest(ctx, responses)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, extra(), chat.Params.ExtraParams, "chat")
+	assert.Equal(t, extra(), responses.Params.ExtraParams, "responses")
+}

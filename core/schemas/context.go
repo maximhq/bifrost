@@ -40,6 +40,7 @@ var reservedKeys = map[BifrostContextKey]struct{}{
 	BifrostContextKeyDeferTraceCompletion:    {},
 	BifrostContextKeyAttemptTrail:            {},
 	BifrostContextKeyThinkingDropBlockRetry:  {},
+	BifrostContextKeyThinkingDropBlockNoop:   {},
 	BifrostContextKeyStreamGated:             {},
 	BifrostContextKeyStreamAttemptAbort:      {},
 	BifrostContextKeyStreamCommitWatch:       {},
@@ -69,6 +70,18 @@ var reservedKeys = map[BifrostContextKey]struct{}{
 	BifrostContextKeyClientIP:                {},
 
 	BifrostContextKeyPassthroughModelListFilter: {},
+
+	BifrostContextKeyRestrictCallerStorageLocations: {},
+}
+
+// RestrictsCallerStorageLocations reports whether governance marked the request's caller as one who
+// may name only the storage locations a provider key allows. A nil context is not restricted.
+func RestrictsCallerStorageLocations(ctx *BifrostContext) bool {
+	if ctx == nil {
+		return false
+	}
+	restricted, _ := ctx.Value(BifrostContextKeyRestrictCallerStorageLocations).(bool)
+	return restricted
 }
 
 // isReservedKey reports whether key is a reserved context key whose writes are
@@ -81,6 +94,12 @@ func isReservedKey(key any) bool {
 	}
 	_, ok = reservedKeys[contextKey]
 	return ok
+}
+
+// writeDropped reports whether a public write to key is dropped: always for the storage restriction
+// (only RestrictCallerStorageLocations writes it), and for a reserved key while writes are blocked.
+func (bc *BifrostContext) writeDropped(key any) bool {
+	return key == any(BifrostContextKeyRestrictCallerStorageLocations) || bc.blockRestrictedWrites.Load() && isReservedKey(key)
 }
 
 // pluginLogStore holds plugin log entries accumulated during request processing.
@@ -115,6 +134,7 @@ type BifrostContext struct {
 	valuesMu              sync.RWMutex
 	blockRestrictedWrites atomic.Bool
 	grant                 atomic.Pointer[Grant] // what the request has been granted; installed by the transport, root contexts only
+	preRequestHooksDone   atomic.Bool           // a transport ran PreRequestHook for this request; set and consumed by core, root contexts only, not inherited
 
 	// Plugin scoping fields
 	pluginScope   *string                        // Non-nil when this is a scoped plugin context
@@ -255,12 +275,14 @@ func (bc *BifrostContext) Grant() Grant {
 	if g := root.grant.Load(); g != nil {
 		return *g
 	}
-	ancestor := root.inheritedGrant()
-	if ancestor == nil {
+	found := root.inheritedGrant()
+	if found == nil {
 		return nil
 	}
 	// Remembered here so the next read does not walk the chain again. Shared, not copied: a
-	// request and the contexts derived from it are one request, with one answer.
+	// request and the contexts derived from it are one request, with one answer. The stored
+	// copy is declared only once a grant is found, so a request without one allocates nothing.
+	ancestor := found
 	root.grant.CompareAndSwap(nil, &ancestor)
 	if g := root.grant.Load(); g != nil {
 		return *g
@@ -536,7 +558,7 @@ func (bc *BifrostContext) SetValue(key, value any) {
 		return
 	}
 	// Check if the key is a reserved key
-	if bc.blockRestrictedWrites.Load() && isReservedKey(key) {
+	if bc.writeDropped(key) {
 		// we silently drop writes for these reserved keys
 		return
 	}
@@ -559,7 +581,7 @@ func (bc *BifrostContext) SetValueForRealtimeTurns(key, value any) {
 		bc.valueDelegate.SetValueForRealtimeTurns(key, value)
 		return
 	}
-	if bc.blockRestrictedWrites.Load() && isReservedKey(key) {
+	if bc.writeDropped(key) {
 		return
 	}
 	bc.valuesMu.Lock()
@@ -674,6 +696,14 @@ func (bc *BifrostContext) GetOrStoreOpencodeSession(supplier func() string) stri
 	return value
 }
 
+// RestrictCallerStorageLocations marks the request's caller as one who may name only the storage
+// locations a provider key allows. Governance calls it from the pre-request hooks, past the reserved
+// write block. It only turns the restriction on: public writers never write the key (writeDropped).
+// Bifrost-internal (set by governance - DO NOT CALL THIS MANUALLY).
+func (bc *BifrostContext) RestrictCallerStorageLocations() {
+	bc.setReservedValue(BifrostContextKeyRestrictCallerStorageLocations, true)
+}
+
 // ReadyStreamCommitWatch records that a held stream attempt produced the chunk its first-chunk
 // check would commit on, so the pause/resume gate holding that chunk signals the check with
 // StreamCommitMarker instead. Startup events the check withholds must not call it: a commit
@@ -719,6 +749,40 @@ func (bc *BifrostContext) SetFallbackPinnedAPIKeyID(keyID string) {
 	bc.setReservedValue(BifrostContextKeyAPIKeyID, keyID)
 }
 
+// MarkPreRequestHooksDone records that a transport ran the PreRequestHook phase for the request
+// this context carries (set by core - DO NOT SET THIS MANUALLY). The next pass of the phase over
+// the same context consumes the mark and is skipped, so a transport that routes a request itself
+// and then hands the context to the inference path (e.g. the WebSocket Responses HTTP bridge)
+// runs the phase once. Later passes, such as the follow-up calls of MCP agent mode, run it again.
+// The mark lives on the root context and is not inherited by contexts derived from it.
+func (bc *BifrostContext) MarkPreRequestHooksDone() {
+	if bc.valueDelegate != nil {
+		bc.valueDelegate.MarkPreRequestHooksDone()
+		return
+	}
+	bc.preRequestHooksDone.Store(true)
+}
+
+// PreRequestHooksDone reports whether a transport already ran the PreRequestHook phase for the
+// request this context carries, without clearing the mark (used by core - DO NOT CALL THIS
+// MANUALLY). See MarkPreRequestHooksDone.
+func (bc *BifrostContext) PreRequestHooksDone() bool {
+	if bc.valueDelegate != nil {
+		return bc.valueDelegate.PreRequestHooksDone()
+	}
+	return bc.preRequestHooksDone.Load()
+}
+
+// TakePreRequestHooksDone reports whether a transport already ran the PreRequestHook phase for
+// the request this context carries, and clears the mark (used by core - DO NOT CALL THIS
+// MANUALLY). See MarkPreRequestHooksDone.
+func (bc *BifrostContext) TakePreRequestHooksDone() bool {
+	if bc.valueDelegate != nil {
+		return bc.valueDelegate.TakePreRequestHooksDone()
+	}
+	return bc.preRequestHooksDone.Swap(false)
+}
+
 // ClearValue clears a value from the internal userValues map.
 // For scoped contexts, delegates to the root context via valueDelegate.
 func (bc *BifrostContext) ClearValue(key any) {
@@ -727,7 +791,7 @@ func (bc *BifrostContext) ClearValue(key any) {
 		return
 	}
 	// Check if the key is a reserved key
-	if bc.blockRestrictedWrites.Load() && isReservedKey(key) {
+	if bc.writeDropped(key) {
 		// we silently drop writes for these reserved keys
 		return
 	}
@@ -753,7 +817,7 @@ func (bc *BifrostContext) GetAndSetValue(key any, value any) any {
 	bc.valuesMu.Lock()
 	defer bc.valuesMu.Unlock()
 	// Check if the key is a reserved key
-	if bc.blockRestrictedWrites.Load() && isReservedKey(key) {
+	if bc.writeDropped(key) {
 		// we silently drop writes for these reserved keys
 		return bc.userValues[key]
 	}
@@ -773,7 +837,7 @@ func (bc *BifrostContext) updateValue(key any, update func(current any) any) {
 		bc.valueDelegate.updateValue(key, update)
 		return
 	}
-	if bc.blockRestrictedWrites.Load() && isReservedKey(key) {
+	if bc.writeDropped(key) {
 		return
 	}
 	bc.valuesMu.Lock()
@@ -1103,7 +1167,7 @@ func (bc *BifrostContext) CalculateCostBreakdown(resp *BifrostResponse) *Bifrost
 // AppendRoutingEngineLog appends a routing engine log entry to the context.
 // Parameters:
 //   - ctx: The Bifrost context
-//   - engineName: Name of the routing engine (e.g., "governance", "routing-rule")
+//   - engineName: Name of the routing engine (e.g., "governance", "model-router")
 //   - message: Human-readable log message describing the decision/action
 func (bc *BifrostContext) AppendRoutingEngineLog(engineName string, level LogLevel, message string) {
 	entry := RoutingEngineLogEntry{

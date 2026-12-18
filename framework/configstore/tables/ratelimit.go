@@ -20,6 +20,18 @@ type TableRateLimit struct {
 	// TokenUsageResetEpoch records an actual usage clear, not calendar adoption.
 	TokenUsageResetEpoch int64 `gorm:"type:bigint;not null;default:0" json:"token_usage_reset_epoch"`
 
+	// ExcludeCachedReadTokens leaves the tokens a provider served from its prompt
+	// cache out of the token count this limit charges: a request is charged its
+	// total tokens minus its cached read tokens. Cache writes always count. False
+	// (the default) charges the total.
+	ExcludeCachedReadTokens bool `gorm:"not null;default:false" json:"exclude_cached_read_tokens"`
+
+	// KeepStoredExcludeCachedReadTokens asks an update of this row to keep the stored
+	// ExcludeCachedReadTokens, read under the update's row lock, instead of the value
+	// on this struct. A write whose request leaves the flag out sets it, so a flag saved
+	// after that write read the row survives. Never persisted or serialized.
+	KeepStoredExcludeCachedReadTokens bool `gorm:"-" json:"-"`
+
 	// Request limits with flexible duration
 	RequestMaxLimit      *int64    `gorm:"default:null" json:"request_max_limit,omitempty"`          // Maximum requests allowed
 	RequestResetDuration *string   `gorm:"type:varchar(50)" json:"request_reset_duration,omitempty"` // e.g., "30s", "5m", "1h", "1d", "1w", "1M", "1Y"

@@ -246,6 +246,27 @@ func TestNormalizeReasoningEffortHonorsProviderCapabilityRecord(t *testing.T) {
 	}
 }
 
+// TestOpenAIRequestsOmitReasoningBlockBinding: reasoning.block_binding is Anthropic's
+// thinking.block_binding, so neither OpenAI wire shape may carry it.
+func TestOpenAIRequestsOmitReasoningBlockBinding(t *testing.T) {
+	binding := &schemas.ReasoningBlockBinding{PrefixMismatchBehavior: schemas.Ptr("drop_block")}
+	responses, err := (&OpenAIResponsesRequest{
+		Model: "gpt-5", Input: OpenAIResponsesRequestInput{OpenAIResponsesRequestInputStr: schemas.Ptr("hi")},
+		ResponsesParameters: schemas.ResponsesParameters{Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("high"), BlockBinding: binding}},
+	}).MarshalJSON()
+	require.NoError(t, err)
+	require.Equal(t, "high", gjson.GetBytes(responses, "reasoning.effort").String())
+	require.False(t, gjson.GetBytes(responses, "reasoning.block_binding").Exists(), "responses body: %s", responses)
+
+	chat, err := (&OpenAIChatRequest{
+		Model: "gpt-5", Messages: []OpenAIMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+		ChatParameters: schemas.ChatParameters{Reasoning: &schemas.ChatReasoning{Effort: schemas.Ptr("high"), BlockBinding: binding}},
+	}).MarshalJSON()
+	require.NoError(t, err)
+	require.Equal(t, "high", gjson.GetBytes(chat, "reasoning_effort").String())
+	require.False(t, strings.Contains(string(chat), "block_binding"), "chat body: %s", chat)
+}
+
 func TestOpenAIResponsesRequest_MarshalJSON_InputStringForm(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -3187,6 +3208,62 @@ func TestOpenAIResponsesRequest_MarshalJSON_StripsMediaResolution(t *testing.T) 
 	}
 }
 
+// Gemini's per-part video_metadata rides on the same shared block as media_resolution, so a
+// /genai video request that falls back to OpenAI must have it stripped for the same reason.
+func TestOpenAIResponsesRequest_MarshalJSON_StripsVideoMetadata(t *testing.T) {
+	messageType := schemas.ResponsesMessageTypeMessage
+	role := schemas.ResponsesInputMessageRoleUser
+	fileURL := "https://www.youtube.com/watch?v=abc123"
+	callID := "call_1"
+	videoBlock := func() schemas.ResponsesMessageContentBlock {
+		return schemas.ResponsesMessageContentBlock{
+			Type:                                  schemas.ResponsesInputMessageContentBlockTypeFile,
+			ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{FileURL: &fileURL},
+			VideoMetadata:                         &schemas.VideoMetadata{StartOffset: new("2s"), EndOffset: new("12s")},
+		}
+	}
+
+	input := OpenAIResponsesRequestInput{
+		OpenAIResponsesRequestInputArray: []schemas.ResponsesMessage{
+			{
+				Type:    &messageType,
+				Role:    &role,
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{videoBlock()}},
+			},
+			{
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: &callID,
+					Output: &schemas.ResponsesToolMessageOutputStruct{
+						ResponsesFunctionToolCallOutputBlocks: []schemas.ResponsesMessageContentBlock{videoBlock()},
+					},
+				},
+			},
+		},
+	}
+
+	data, err := input.MarshalJSON()
+	if err != nil {
+		t.Fatalf("MarshalJSON returned error: %v", err)
+	}
+	if strings.Contains(string(data), "video_metadata") {
+		t.Errorf("video_metadata must not reach OpenAI's wire, got: %s", string(data))
+	}
+	// Each block is checked at its own path, so dropping either one fails.
+	for _, path := range []string{"0.content.0.file_url", "1.output.0.file_url"} {
+		if got := gjson.GetBytes(data, path).String(); got != fileURL {
+			t.Errorf("%s = %q, want %q: stripping video_metadata must not drop the file, got: %s", path, got, fileURL, string(data))
+		}
+	}
+	// The source request is shared across retries and fallbacks, so neither block may be mutated.
+	if input.OpenAIResponsesRequestInputArray[0].Content.ContentBlocks[0].VideoMetadata == nil {
+		t.Error("sanitization must not mutate the caller's message block")
+	}
+	if input.OpenAIResponsesRequestInputArray[1].ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks[0].VideoMetadata == nil {
+		t.Error("sanitization must not mutate the caller's tool-output block")
+	}
+}
+
 // TestToOpenAIResponsesRequest_ForwardsOpenAIToolFields pins that async,
 // output_schema and tunnel_id reach the OpenAI wire unchanged.
 func TestToOpenAIResponsesRequest_ForwardsOpenAIToolFields(t *testing.T) {
@@ -3905,4 +3982,51 @@ func TestClaudeHistoryLongMessageID(t *testing.T) {
 	require.Contains(t, string(raw), short)
 	require.Contains(t, string(raw), "Earlier answer")
 	require.Equal(t, long, *req.Input[0].ID)
+}
+
+// BenchmarkOpenAIResponsesInputMarshal measures the input marshal, which strips Gemini-only block
+// fields, on a message and a tool output without them and with video_metadata.
+func BenchmarkOpenAIResponsesInputMarshal(b *testing.B) {
+	build := func(vm *schemas.VideoMetadata) OpenAIResponsesRequestInput {
+		fileURL, text, callID := "https://example.com/clip.mp4", "describe", "call_1"
+		file := func() schemas.ResponsesMessageContentBlock {
+			return schemas.ResponsesMessageContentBlock{
+				Type:                                  schemas.ResponsesInputMessageContentBlockTypeFile,
+				ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{FileURL: &fileURL},
+				VideoMetadata:                         vm,
+			}
+		}
+		return OpenAIResponsesRequestInput{OpenAIResponsesRequestInputArray: []schemas.ResponsesMessage{
+			{
+				Type: new(schemas.ResponsesMessageTypeMessage),
+				Role: new(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+					{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: &text}, file(),
+				}},
+			},
+			{
+				Type: new(schemas.ResponsesMessageTypeFunctionCallOutput),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: &callID,
+					Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesFunctionToolCallOutputBlocks: []schemas.ResponsesMessageContentBlock{file()}},
+				},
+			},
+		}}
+	}
+	for _, c := range []struct {
+		name  string
+		input OpenAIResponsesRequestInput
+	}{
+		{"no_gemini_fields", build(nil)},
+		{"video_metadata", build(&schemas.VideoMetadata{StartOffset: new("2s"), EndOffset: new("12s")})},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := c.input.MarshalJSON(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

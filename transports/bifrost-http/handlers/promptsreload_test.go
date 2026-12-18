@@ -23,6 +23,8 @@ type promptReloadStore struct {
 func (s *promptReloadStore) GetFolderByID(context.Context, string) (*tables.TableFolder, error) {
 	return &tables.TableFolder{ID: "folder-1", Name: "folder"}, nil
 }
+
+// DeleteFolder answers writeErr.
 func (s *promptReloadStore) DeleteFolder(context.Context, string) error { return s.writeErr }
 func (s *promptReloadStore) GetPrompts(context.Context, *string) ([]tables.TablePrompt, error) {
 	return []tables.TablePrompt{{ID: "prompt-1", Name: "prompt"}}, nil
@@ -40,6 +42,8 @@ func (s *promptReloadStore) DeletePrompt(context.Context, string) error { return
 func (s *promptReloadStore) CreatePromptVersion(context.Context, *tables.TablePromptVersion) error {
 	return s.writeErr
 }
+
+// DeletePromptVersion answers writeErr.
 func (s *promptReloadStore) DeletePromptVersion(context.Context, uint) error { return s.writeErr }
 func (s *promptReloadStore) GetPromptVersionByID(context.Context, uint) (*tables.TablePromptVersion, error) {
 	return &tables.TablePromptVersion{ID: 1, PromptID: "prompt-1", VersionNumber: 1}, nil
@@ -66,16 +70,27 @@ func (s *promptReloadStore) DeletePromptSession(context.Context, uint) error { r
 // promptTestMessage is the smallest valid message body; a zero PromptMessage fails to marshal.
 var promptTestMessage = tables.PromptMessage(`{"role":"user","content":"hi"}`)
 
+// countingPromptReloader records the prompt manager calls a write makes and answers each with err.
 type countingPromptReloader struct {
-	calls   int
-	ids     []string
-	removed bool
-	err     error
+	calls         int
+	ids           []string
+	removed       bool
+	folderID      string
+	folderRemoved bool
+	err           error
 }
 
+// RefreshPrompts records the prompts named and whether they were removed.
 func (r *countingPromptReloader) RefreshPrompts(_ context.Context, promptIDs []string, removed bool, opts ...livestore.RefreshOption) error {
 	r.calls++
 	r.ids, r.removed = promptIDs, removed
+	return r.err
+}
+
+// RefreshFolder records the folder named and whether it was removed.
+func (r *countingPromptReloader) RefreshFolder(_ context.Context, id string, removed bool, _ ...livestore.RefreshOption) error {
+	r.calls++
+	r.folderID, r.folderRemoved = id, removed
 	return r.err
 }
 
@@ -225,18 +240,20 @@ func TestPromptMutationsReportReloaderProblems(t *testing.T) {
 	})
 }
 
-// Each write names the prompts it changed: a prompt or version write its prompt, a folder delete
-// the folder's prompts (removed), and a session write none.
+// Each write names what it changed: a prompt or version write its prompt, a folder delete the
+// folder, removed, whose prompts the live store removes with it, and a session write none.
 func TestPromptMutationsNameTheirPrompts(t *testing.T) {
 	SetLogger(&mockLogger{})
 	want := map[string]struct {
-		ids     []string
-		removed bool
+		ids           []string
+		removed       bool
+		folderID      string
+		folderRemoved bool
 	}{
-		"deleteFolder":  {[]string{"prompt-1"}, true},
-		"deletePrompt":  {[]string{"prompt-1"}, true},
-		"deleteVersion": {[]string{"prompt-1"}, false},
-		"createSession": {nil, false},
+		"deleteFolder":  {folderID: "folder-1", folderRemoved: true},
+		"deletePrompt":  {ids: []string{"prompt-1"}, removed: true},
+		"deleteVersion": {ids: []string{"prompt-1"}},
+		"createSession": {},
 	}
 	for _, m := range promptMutations() {
 		w, ok := want[m.name]
@@ -254,6 +271,8 @@ func TestPromptMutationsNameTheirPrompts(t *testing.T) {
 			require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
 			require.Equal(t, w.ids, reloader.ids)
 			require.Equal(t, w.removed, reloader.removed)
+			require.Equal(t, w.folderID, reloader.folderID)
+			require.Equal(t, w.folderRemoved, reloader.folderRemoved)
 		})
 	}
 }

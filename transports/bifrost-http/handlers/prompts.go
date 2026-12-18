@@ -25,6 +25,9 @@ type PromptManager interface {
 	// drops them when removed is set, and tells listeners the repository changed. With no IDs it
 	// refreshes nothing: a session write changes nothing memory holds.
 	RefreshPrompts(ctx context.Context, promptIDs []string, removed bool, opts ...livestore.RefreshOption) error
+	// RefreshFolder brings a created folder into memory, or drops a deleted one when removed is set;
+	// the folder's prompts, with their versions, go with it.
+	RefreshFolder(ctx context.Context, id string, removed bool, opts ...livestore.RefreshOption) error
 }
 
 // PromptsHandler handles prompt repository endpoints
@@ -252,6 +255,11 @@ func (h *PromptsHandler) createFolder(ctx *fasthttp.RequestCtx) {
 	}
 
 	lib.RecordAuditChange(ctx, "prompt_folder.created", "prompt_folder", folder.ID, folder.Name, nil, auditPromptFolder(folder))
+	if err := h.manager.RefreshFolder(ctx, folder.ID, false); err != nil {
+		logger.Error("failed to reload folder %s after it was created: %v", folder.ID, err)
+		SendReloadFailure(ctx, "Folder created")
+		return
+	}
 	SendJSON(ctx, map[string]any{
 		"folder": folder,
 	})
@@ -321,17 +329,7 @@ func (h *PromptsHandler) deleteFolder(ctx *fasthttp.RequestCtx) {
 	}
 
 	existing, _ := h.store.GetFolderByID(ctx, id)
-	// The delete takes the folder's prompts with it, so they are listed first to be dropped after.
-	var promptIDs []string
-	prompts, err := h.store.GetPrompts(ctx, &id)
-	if err != nil {
-		logger.Error("failed to list the prompts of folder %s: %v", id, err)
-		SendError(ctx, fasthttp.StatusInternalServerError, "failed to list the folder's prompts")
-		return
-	}
-	for i := range prompts {
-		promptIDs = append(promptIDs, prompts[i].ID)
-	}
+	// The delete takes the folder's prompts with it; memory drops them with the folder.
 	if err := h.store.DeleteFolder(ctx, id); err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, "folder not found")
@@ -351,7 +349,9 @@ func (h *PromptsHandler) deleteFolder(ctx *fasthttp.RequestCtx) {
 		name = existing.Name
 	}
 	lib.RecordAuditChange(ctx, "prompt_folder.deleted", "prompt_folder", id, name, auditPromptFolder(existing), nil)
-	if !h.refreshPrompts(ctx, "Folder", "deleted", promptIDs, true) {
+	if err := h.manager.RefreshFolder(ctx, id, true); err != nil {
+		logger.Error("failed to remove folder %s from memory after its delete: %v", id, err)
+		SendReloadFailure(ctx, "Folder deleted")
 		return
 	}
 	SendJSON(ctx, map[string]any{

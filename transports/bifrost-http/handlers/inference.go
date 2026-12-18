@@ -25,6 +25,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/providers/typesafe"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
@@ -62,7 +63,7 @@ func NewInferenceHandler(accessResolver AccessResolver, client *bifrost.Bifrost,
 
 // resolveModelAndProvider parses the model string. An empty provider is allowed here —
 // the ModelCatalogResolver built-in PreRequestHook plugin fills it in as the last routing
-// layer when no other routing plugin (governance routing rules, governance VK LB, enterprise
+// layer when no other routing plugin (model routers, governance VK LB, enterprise
 // LB) picked one. The empty-provider validation in handleRequest/handleStreamRequest catches
 // the case where catalog resolution also fails.
 func resolveModelAndProvider(_ *fasthttp.RequestCtx, _ *lib.Config, model string) (schemas.ModelProvider, string, error) {
@@ -999,6 +1000,12 @@ func (h *CompletionHandler) listModels(ctx *fasthttp.RequestCtx) {
 	defer cancel() // Ensure cleanup on function exit
 	if bifrostCtx == nil {
 		SendError(ctx, fasthttp.StatusBadRequest, "Failed to convert context")
+		return
+	}
+	// Refuse an anonymous listing once here: past this point governance refuses it again for every
+	// configured provider and core logs one warning per provider.
+	if refusal := governance.AnonymousListingRefusal(bifrostCtx, h.config.ClientSettings().EnforceAuthOnInference); refusal != nil {
+		SendBifrostError(ctx, refusal)
 		return
 	}
 	if provider == "" {

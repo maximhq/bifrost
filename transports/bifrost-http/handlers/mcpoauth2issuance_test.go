@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/big"
 	"net/url"
 	"path/filepath"
@@ -19,7 +20,9 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -282,7 +285,9 @@ func TestHandleAuthorize(t *testing.T) {
 
 	t.Run("browser_base_url hosts the consent page", func(t *testing.T) {
 		h, store, cfg := newIssuanceHandler(t)
-		cfg.ClientConfig.OAuth2ServerConfig.BrowserBaseURL = schemas.NewSecretVar(testBrowserBase)
+		libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) {
+			s.OAuth2ServerConfig.BrowserBaseURL = schemas.NewSecretVar(testBrowserBase)
+		})
 		cid := seedClient(t, store, []string{"http://127.0.0.1:1234/cb"})
 		// The resource is still the issuer's /mcp, so the request is accepted.
 		ctx := getCtx("/oauth2/authorize?" + base(cid, "http://127.0.0.1:1234/cb").Encode())
@@ -294,7 +299,7 @@ func TestHandleAuthorize(t *testing.T) {
 
 	t.Run("an additional issuer's resource is accepted on another hostname", func(t *testing.T) {
 		h, store, cfg := newIssuanceHandler(t)
-		withTunnelIssuer(cfg)
+		withTunnelIssuer(t, cfg)
 		cid := seedClient(t, store, []string{"http://127.0.0.1:1234/cb"})
 		for resource, stored := range map[string]string{testTunnelIssuer + "/mcp": testTunnelIssuer + "/mcp", "": testMCPResource} {
 			v := base(cid, "http://127.0.0.1:1234/cb")
@@ -769,7 +774,7 @@ func TestHandleToken_RefreshVKIdentityDisabled(t *testing.T) {
 	t.Run("vk refresh rejected when disabled and user mode available", func(t *testing.T) {
 		store := newRealOAuth2Store(t)
 		cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeOAuth, false)
-		cfg.ClientConfig.OAuth2ServerConfig.DisableVKIdentity = true
+		libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.OAuth2ServerConfig.DisableVKIdentity = true })
 		h, err := NewOAuth2IssuanceHandler(cfg, nil, &fakeResolver{userModeAvailable: true})
 		require.NoError(t, err)
 		seedClient(t, store, []string{"http://127.0.0.1/cb"})
@@ -786,7 +791,7 @@ func TestHandleToken_RefreshVKIdentityDisabled(t *testing.T) {
 	t.Run("vk refresh not blocked by flag when user mode unavailable", func(t *testing.T) {
 		store := newRealOAuth2Store(t)
 		cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeOAuth, false)
-		cfg.ClientConfig.OAuth2ServerConfig.DisableVKIdentity = true
+		libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.OAuth2ServerConfig.DisableVKIdentity = true })
 		// nil resolver → user mode unavailable → the flag is ignored and the flow
 		// falls through to the VK liveness check, which rejects the (unseeded) VK
 		// with a different message. That proves the cutoff did not fire.
@@ -873,7 +878,7 @@ func TestHandleToken_RefreshVKLiveness(t *testing.T) {
 func TestHandleToken_AdditionalIssuer(t *testing.T) {
 	const verifier = "test-verifier-string-of-sufficient-length-1234567890"
 	h, store, cfg := newIssuanceHandler(t)
-	withTunnelIssuer(cfg)
+	withTunnelIssuer(t, cfg)
 	cid := seedClient(t, store, []string{"http://127.0.0.1/cb"})
 	seedConsentedRequestFor(t, store, testTunnelIssuer+"/mcp", "req-tunnel", cid, "code-tunnel", pkceChallenge(verifier), "session", "sess-1", time.Now().Add(time.Minute))
 	seedConsentedRequestFor(t, store, testTunnelIssuer+"/mcp", "req-removed", cid, "code-removed", pkceChallenge(verifier), "session", "sess-1", time.Now().Add(time.Minute))
@@ -911,7 +916,7 @@ func TestHandleToken_AdditionalIssuer(t *testing.T) {
 	h.handleToken(renewed)
 	_, refresh = tokens(renewed)
 
-	cfg.ClientConfig.OAuth2ServerConfig.AdditionalIssuerURLs = nil
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.OAuth2ServerConfig.AdditionalIssuerURLs = nil })
 	ended := formPostCtx(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh}, "client_id": {cid}}.Encode())
 	h.handleToken(ended)
 	assert.Equal(t, fasthttp.StatusBadRequest, ended.Response.StatusCode())
@@ -1143,10 +1148,7 @@ func TestUpdateConfig_RejectsMissingIssuerURLForDiscovery(t *testing.T) {
 		t.Run(string(mode), func(t *testing.T) {
 			SetLogger(&mockLogger{})
 			store := newRealOAuth2Store(t)
-			cfg := &lib.Config{
-				ConfigStore:  store,
-				ClientConfig: &configstore.ClientConfig{MCPServerAuthMode: configtables.MCPServerAuthModeHeaders},
-			}
+			cfg := libtest.WithSettings(t, &lib.Config{ConfigStore: store}, libtest.Settings{Client: &configstore.ClientConfig{MCPServerAuthMode: configtables.MCPServerAuthModeHeaders}})
 			h := &ConfigHandler{store: cfg}
 
 			for name, body := range map[string]string{
@@ -1177,10 +1179,7 @@ func TestUpdateConfig_ClaudeCodeGatewayRequiresIssuerURL(t *testing.T) {
 		"issuer cleared later": `{"client_config":{"oauth2_server_config":{"issuer_url":"","gateways":{"claude_code":{"enabled":true}}}}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			cfg := &lib.Config{
-				ConfigStore:  newRealOAuth2Store(t),
-				ClientConfig: &configstore.ClientConfig{MCPServerAuthMode: configtables.MCPServerAuthModeHeaders},
-			}
+			cfg := libtest.WithSettings(t, &lib.Config{ConfigStore: newRealOAuth2Store(t)}, libtest.Settings{Client: &configstore.ClientConfig{MCPServerAuthMode: configtables.MCPServerAuthModeHeaders}})
 			h := &ConfigHandler{store: cfg}
 			ctx := putConfigCtx(body)
 			h.updateConfig(ctx)
@@ -1211,10 +1210,7 @@ func TestUpdateConfig_ClientGatewayTelemetryValidated(t *testing.T) {
 		"valid":              {gateway(`{"enabled":true,"destinations":[{"endpoint":"https://otel.example.com","headers":{"authorization":"env.BIFROST_TEST_OTEL_TOKEN"}}],"drop_attributes":["prompt"]}`), ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			cfg := &lib.Config{
-				ConfigStore:  newRealOAuth2Store(t),
-				ClientConfig: &configstore.ClientConfig{MCPServerAuthMode: configtables.MCPServerAuthModeHeaders},
-			}
+			cfg := libtest.WithSettings(t, &lib.Config{ConfigStore: newRealOAuth2Store(t)}, libtest.Settings{Client: &configstore.ClientConfig{MCPServerAuthMode: configtables.MCPServerAuthModeHeaders}})
 			h := &ConfigHandler{store: cfg}
 			ctx := putConfigCtx(tc.body)
 			h.updateConfig(ctx)
@@ -1248,7 +1244,7 @@ func TestHandleAuthorize_AuthCodeTTLResolution(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h, store, cfg := newIssuanceHandler(t)
-			cfg.ClientConfig.OAuth2ServerConfig.AuthCodeTTL = tc.configured
+			libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.OAuth2ServerConfig.AuthCodeTTL = tc.configured })
 			cid := seedClient(t, store, []string{"http://127.0.0.1:1234/cb"})
 
 			v := url.Values{}
@@ -1397,7 +1393,9 @@ func TestHandleRegister_RedirectPolicy(t *testing.T) {
 
 func TestHandleRegister_ApprovedRemoteCallback(t *testing.T) {
 	h, _, cfg := newIssuanceHandler(t)
-	cfg.ClientConfig.OAuth2ServerConfig.AllowedRedirectURIs = []string{"https://app.example/cb"}
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) {
+		s.OAuth2ServerConfig.AllowedRedirectURIs = []string{"https://app.example/cb"}
+	})
 	for _, tc := range []struct {
 		uri    string
 		status int
@@ -1416,7 +1414,7 @@ func TestHandleRegister_ApprovedRemoteCallback(t *testing.T) {
 
 func TestHandleRegister_WildcardCallback(t *testing.T) {
 	h, _, cfg := newIssuanceHandler(t)
-	cfg.ClientConfig.OAuth2ServerConfig.AllowedRedirectURIs = []string{"*"}
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.OAuth2ServerConfig.AllowedRedirectURIs = []string{"*"} })
 	for _, tc := range []struct {
 		uri    string
 		status int
@@ -1445,7 +1443,7 @@ func TestHandleAuthorize_WildcardAllowsRegisteredCallback(t *testing.T) {
 		return ctx
 	}
 	require.Equal(t, 400, authorize().Response.StatusCode())
-	cfg.ClientConfig.OAuth2ServerConfig.AllowedRedirectURIs = []string{"*"}
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.OAuth2ServerConfig.AllowedRedirectURIs = []string{"*"} })
 	ctx := authorize()
 	require.NotEqual(t, 400, ctx.Response.StatusCode(), string(ctx.Response.Body()))
 }
@@ -1461,11 +1459,11 @@ func TestHandleAuthorize_WildcardRefusesPrivateUseCallback(t *testing.T) {
 		h.handleAuthorize(ctx)
 		return ctx
 	}
-	cfg.ClientConfig.OAuth2ServerConfig.AllowedRedirectURIs = []string{callback}
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.OAuth2ServerConfig.AllowedRedirectURIs = []string{callback} })
 	ctx := authorize()
 	require.NotEqual(t, 400, ctx.Response.StatusCode(), string(ctx.Response.Body()))
 
-	cfg.ClientConfig.OAuth2ServerConfig.AllowedRedirectURIs = []string{"*"}
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.OAuth2ServerConfig.AllowedRedirectURIs = []string{"*"} })
 	ctx = authorize()
 	require.Equal(t, 400, ctx.Response.StatusCode(), string(ctx.Response.Body()))
 	require.Empty(t, ctx.Response.Header.Peek("Location"))
@@ -1473,19 +1471,19 @@ func TestHandleAuthorize_WildcardRefusesPrivateUseCallback(t *testing.T) {
 
 func TestUpdateConfig_RedirectPolicyWildcard(t *testing.T) {
 	_, _, cfg := newIssuanceHandler(t)
-	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
 
 	ctx := putConfigCtx(`{"client_config":{"log_retention_days":7,"oauth2_server_config":{"issuer_url":"https://bifrost.test","allowed_redirect_uris":["*"]}}}`)
 	h.updateConfig(ctx)
 	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
-	require.Equal(t, []string{"*"}, cfg.ClientConfig.OAuth2ServerConfig.AllowedRedirectURIs)
+	require.Equal(t, []string{"*"}, cfg.ClientSettings().OAuth2ServerConfig.AllowedRedirectURIs)
 
 	// Only a bare "*" is a wildcard; a partial pattern would silently match nothing.
 	for _, uri := range []string{"https://*.example.com/cb", "https://app.example.com/*", "**"} {
 		ctx := putConfigCtx(`{"client_config":{"log_retention_days":7,"oauth2_server_config":{"issuer_url":"https://bifrost.test","allowed_redirect_uris":["` + uri + `"]}}}`)
 		h.updateConfig(ctx)
 		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), "%s: %s", uri, string(ctx.Response.Body()))
-		require.Equal(t, []string{"*"}, cfg.ClientConfig.OAuth2ServerConfig.AllowedRedirectURIs)
+		require.Equal(t, []string{"*"}, cfg.ClientSettings().OAuth2ServerConfig.AllowedRedirectURIs)
 	}
 }
 
@@ -1505,14 +1503,14 @@ func TestUpdateConfig_RedirectPolicyRequiresAdmin(t *testing.T) {
 	ctx.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
 	h.updateConfig(ctx)
 	require.Equal(t, 403, ctx.Response.StatusCode(), string(ctx.Response.Body()))
-	require.Empty(t, cfg.ClientConfig.OAuth2ServerConfig.AllowedRedirectURIs)
+	require.Empty(t, cfg.ClientSettings().OAuth2ServerConfig.AllowedRedirectURIs)
 }
 
 // TestUpdateConfig_ConcurrentSavesAreSerialized runs under -race: overlapping saves
 // must not snapshot the live config while another save publishes it.
 func TestUpdateConfig_ConcurrentSavesAreSerialized(t *testing.T) {
 	_, _, cfg := newIssuanceHandler(t)
-	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
 
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -1540,7 +1538,7 @@ func TestUpdateConfig_ConcurrentSavesAreSerialized(t *testing.T) {
 // authenticated save publishes a new allowlist while an OAuth flow step reads it.
 func TestUpdateConfig_RedirectPolicyPublishRacesNoReader(t *testing.T) {
 	_, _, cfg := newIssuanceHandler(t)
-	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
 
 	stop := make(chan struct{})
 	done := make(chan struct{})
@@ -1647,7 +1645,7 @@ func okGrant(ctx *fasthttp.RequestCtx, issuer OAuth2TokenIssuer) {
 // grant with its extension, and the extension only with a pinned issuer.
 func TestHandleToken_GrantsFollowTheirFeature(t *testing.T) {
 	h, _, cfg := newIssuanceHandler(t)
-	cfg.ClientConfig.MCPServerAuthMode = configtables.MCPServerAuthModeHeaders
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.MCPServerAuthMode = configtables.MCPServerAuthModeHeaders })
 	h.SetExtensions(fakeGrantExtension{grantType: "urn:test:grant", grant: okGrant})
 
 	ext := formPostCtx(url.Values{"grant_type": {"urn:test:grant"}}.Encode())
@@ -1666,19 +1664,19 @@ func TestHandleToken_GrantsFollowTheirFeature(t *testing.T) {
 	h.handleAuthorize(authorize)
 	assert.Equal(t, fasthttp.StatusNotFound, authorize.Response.StatusCode(), "authorize needs MCP OAuth")
 
-	issuer := cfg.ClientConfig.OAuth2ServerConfig.IssuerURL
-	cfg.ClientConfig.OAuth2ServerConfig.IssuerURL = nil
+	issuer := cfg.ClientSettings().OAuth2ServerConfig.IssuerURL
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.OAuth2ServerConfig.IssuerURL = nil })
 	unpinned := formPostCtx(url.Values{"grant_type": {"urn:test:grant"}}.Encode())
 	h.handleToken(unpinned)
 	assert.Equal(t, fasthttp.StatusNotFound, unpinned.Response.StatusCode(), "an extension never runs on a Host-derived issuer")
-	cfg.ClientConfig.OAuth2ServerConfig.IssuerURL = issuer
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.OAuth2ServerConfig.IssuerURL = issuer })
 
 	h.SetExtensions(fakeGrantExtension{grantType: "urn:test:grant", grant: okGrant, off: true})
 	off := formPostCtx(url.Values{"grant_type": {"urn:test:grant"}}.Encode())
 	h.handleToken(off)
 	assert.Equal(t, fasthttp.StatusNotFound, off.Response.StatusCode(), "nothing is served with both features off")
 
-	cfg.ClientConfig.MCPServerAuthMode = configtables.MCPServerAuthModeBoth
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.MCPServerAuthMode = configtables.MCPServerAuthModeBoth })
 	refused := formPostCtx(url.Values{"grant_type": {"urn:test:grant"}}.Encode())
 	h.handleToken(refused)
 	assert.Equal(t, fasthttp.StatusBadRequest, refused.Response.StatusCode())
@@ -1862,4 +1860,98 @@ func TestConsentFlowSubmit_ConcurrentSubmitsMintOneCode(t *testing.T) {
 	}.Encode())
 	h.handleToken(exchange)
 	assert.Equal(t, fasthttp.StatusOK, exchange.Response.StatusCode(), string(exchange.Response.Body()))
+}
+
+// The registration limit keeps its windows in a live-store table, so it is attached to the one
+// handler that serves /oauth2/register rather than made by every handler: a live store holds one
+// table of a name. Without a live store the limit cannot be kept, and that is an error, never a
+// handler that registers without a limit.
+func TestLimitRegistrationsAttachesTheLimitOncePerLiveStore(t *testing.T) {
+	h, _, _ := newIssuanceHandler(t)
+	require.Nil(t, h.registerLimiter, "a new handler carries no limit until it is attached")
+
+	require.ErrorIs(t, h.LimitRegistrations(nil), livestore.ErrNoLiveStore)
+	require.Nil(t, h.registerLimiter)
+
+	live := liveStoreForTest(t)
+	require.NoError(t, h.LimitRegistrations(live))
+	require.NotNil(t, h.registerLimiter)
+
+	other, _, _ := newIssuanceHandler(t)
+	require.Error(t, other.LimitRegistrations(live), "a second handler on the same live store cannot take the same table")
+	require.Nil(t, other.registerLimiter)
+}
+
+// Dynamic client registration is open by design (RFC 7591), and every accepted
+// registration is a stored row. One address can register a bounded number of
+// clients per window; past that it is told to retry later and nothing is stored.
+func TestHandleRegister_BoundsRegistrationsPerAddress(t *testing.T) {
+	h, store, _ := newIssuanceHandler(t)
+	limiter, err := newIPRateLimiter(liveStoreForTest(t), "windows", 3, time.Hour)
+	require.NoError(t, err)
+	h.registerLimiter = limiter
+
+	const valid = `{"client_name":"limited","redirect_uris":["http://127.0.0.1:1234/cb"]}`
+	register := func(body string) *fasthttp.RequestCtx {
+		var req fasthttp.Request
+		req.Header.SetMethod(fasthttp.MethodPost)
+		req.Header.SetContentType("application/json")
+		req.SetBodyString(body)
+		ctx := initCtx(&req)
+		h.handleRegister(ctx)
+		return ctx
+	}
+	storedClients := func() int64 {
+		var n int64
+		require.NoError(t, store.DB().Model(&configtables.TableOAuth2Client{}).Count(&n).Error)
+		return n
+	}
+
+	// A request that is not a valid registration is answered 400 and does not count.
+	for range 5 {
+		require.Equal(t, fasthttp.StatusBadRequest, register(`{"client_name":"no redirect uris"}`).Response.StatusCode())
+	}
+	for i := range 3 {
+		ctx := register(valid)
+		require.Equal(t, fasthttp.StatusCreated, ctx.Response.StatusCode(), "registration %d: %s", i+1, ctx.Response.Body())
+	}
+	require.EqualValues(t, 3, storedClients())
+
+	refused := register(valid)
+	require.Equal(t, fasthttp.StatusTooManyRequests, refused.Response.StatusCode(), string(refused.Response.Body()))
+	assert.NotEmpty(t, string(refused.Response.Header.Peek("Retry-After")))
+	assert.NotContains(t, string(refused.Response.Body()), "client_id")
+	assert.EqualValues(t, 3, storedClients(), "a refused registration stores nothing")
+}
+
+// The registration limiter runs on every valid registration. The benchmark covers an address
+// inside its allowance and one past it; both are a map lookup under one mutex.
+func BenchmarkRegisterLimiterAllow(b *testing.B) {
+	now := time.Now()
+	b.Run("within the limit", func(b *testing.B) {
+		// The allowance cannot be sized from b.N: with b.Loop it is only final after the loop.
+		l, err := newIPRateLimiter(liveStoreForTest(b), "windows", math.MaxInt, time.Hour)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			if !l.allow("203.0.113.10", now) {
+				b.Fatal("a call inside the allowance was refused")
+			}
+		}
+	})
+	b.Run("past the limit", func(b *testing.B) {
+		l, err := newIPRateLimiter(liveStoreForTest(b), "windows", 1, time.Hour)
+		if err != nil {
+			b.Fatal(err)
+		}
+		l.allow("203.0.113.10", now)
+		b.ReportAllocs()
+		for b.Loop() {
+			if l.allow("203.0.113.10", now) {
+				b.Fatal("a call past the allowance was allowed")
+			}
+		}
+	})
 }

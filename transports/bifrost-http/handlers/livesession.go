@@ -56,7 +56,7 @@ type liveAdmission struct {
 
 // refuseAnonymous reports the refusal for a caller that presented no credential, when auth is enforced.
 func (g *liveGateway) refuseAnonymous(preReqCtx *schemas.BifrostContext) *schemas.BifrostError {
-	if g.config.ClientConfig.EnforceAuthOnInference && !governance.PresentedAnyCredential(preReqCtx) {
+	if g.config.ClientSettings().EnforceAuthOnInference && !governance.PresentedAnyCredential(preReqCtx) {
 		return newRealtimeWireBifrostError(401, "invalid_request_error", liveAuthRefusalMessage)
 	}
 	return nil
@@ -121,7 +121,7 @@ func (g *liveGateway) resolveSession(ctx *fasthttp.RequestCtx, req *liveRequest)
 		RequestType:      schemas.LiveRequest,
 		ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: providerKey},
 	})
-	if g.config.ClientConfig.EnforceAuthOnInference && !governance.PresentedCredentialResolved(req.preReqCtx) {
+	if g.config.ClientSettings().EnforceAuthOnInference && !governance.PresentedCredentialResolved(req.preReqCtx) {
 		return refuse(newRealtimeWireBifrostError(401, "invalid_request_error", realtimeUnresolvedCredentialMessage))
 	}
 	if bifrostErr := g.checkLiveSessionOwner(req.preReqCtx, providerKey, req.sessionID); bifrostErr != nil {
@@ -265,7 +265,7 @@ func (g *liveGateway) resolveTarget(preReqCtx *schemas.BifrostContext, path stri
 		ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: providerKey, Model: voiceModel},
 	}
 	g.client.RunPreRequestHooks(preReqCtx, preReq)
-	if g.config.ClientConfig.EnforceAuthOnInference && !governance.PresentedCredentialResolved(preReqCtx) {
+	if g.config.ClientSettings().EnforceAuthOnInference && !governance.PresentedCredentialResolved(preReqCtx) {
 		return liveTarget{}, newRealtimeWireBifrostError(401, "invalid_request_error", realtimeUnresolvedCredentialMessage)
 	}
 	providerKey, voiceModel, _ = preReq.GetRequestFields()

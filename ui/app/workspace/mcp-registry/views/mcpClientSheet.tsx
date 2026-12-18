@@ -116,7 +116,7 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 	const { data: bifrostConfig } = useGetCoreConfigQuery({ fromDB: true });
 	const globalToolSyncInterval = mcpGlobalSettings(bifrostConfig?.client_config).toolSyncIntervalMinutes;
 	const globalMaxProtocolVersion = bifrostConfig?.client_config?.mcp_max_protocol_version || "auto";
-	const globalToolExecutionTimeout = bifrostConfig?.client_config?.mcp_tool_execution_timeout ?? 30;
+	const globalToolExecutionTimeout = bifrostConfig?.client_config?.mcp_tool_execution_timeout ?? 180;
 	const globalMaxInstructionsLength = bifrostConfig?.client_config?.mcp_max_instructions_per_client || 4096;
 
 	const allToolNames = useMemo(() => mcpClient.tools?.map((t) => t.name) ?? [], [mcpClient.tools]);
@@ -388,6 +388,7 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 		mode: "onBlur",
 		defaultValues: {
 			name: mcpClient.config.name,
+			description: mcpClient.config.description ?? "",
 			is_code_mode_client: mcpClient.config.is_code_mode_client || false,
 			server_type_on_slug: mcpClient.config.server_type_on_slug ?? "inherit",
 			is_ping_available: mcpClient.config.is_ping_available === true || mcpClient.config.is_ping_available === undefined,
@@ -473,6 +474,7 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 	useEffect(() => {
 		form.reset({
 			name: mcpClient.config.name,
+			description: mcpClient.config.description ?? "",
 			is_code_mode_client: mcpClient.config.is_code_mode_client || false,
 			server_type_on_slug: mcpClient.config.server_type_on_slug ?? "inherit",
 			is_ping_available: mcpClient.config.is_ping_available === true || mcpClient.config.is_ping_available === undefined,
@@ -755,6 +757,8 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 				id: mcpClient.config.client_id,
 				data: {
 					name: data.name,
+					// Sent only when edited: PUT has PATCH semantics, and "" clears it.
+					description: form.formState.dirtyFields.description ? (data.description ?? "") : undefined,
 					is_code_mode_client: data.is_code_mode_client,
 					server_type_on_slug: data.server_type_on_slug,
 					is_ping_available: data.is_ping_available,
@@ -1017,6 +1021,27 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 															<FormControl>
 																<Input placeholder={t("registry.sheet.clientNamePlaceholder")} {...field} value={field.value || ""} />
 															</FormControl>
+															<FormMessage />
+														</div>
+													</FormItem>
+												)}
+											/>
+											<FormField
+												control={form.control}
+												name="description"
+												render={({ field }) => (
+													<FormItem className="flex flex-col gap-3">
+														<FormLabel>{t("registry.sheet.descriptionLabel")}</FormLabel>
+														<div className="space-y-1">
+															<FormControl>
+																<Input
+																	placeholder={t("registry.sheet.descriptionPlaceholder")}
+																	data-testid="mcp-client-description-input"
+																	{...field}
+																	value={field.value || ""}
+																/>
+															</FormControl>
+															<p className="text-muted-foreground text-xs">{t("registry.sheet.descriptionHelp")}</p>
 															<FormMessage />
 														</div>
 													</FormItem>
