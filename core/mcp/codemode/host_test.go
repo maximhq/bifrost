@@ -1859,6 +1859,7 @@ type mediaClientManager struct {
 	testClientManager
 	conn     *client.Client
 	postHook func(*schemas.BifrostMCPResponse)
+	hooks    func(op func() (*schemas.BifrostMCPResponse, error)) (*schemas.BifrostMCPResponse, *schemas.BifrostError) // the pipeline around the op, when set
 }
 
 func (m *mediaClientManager) AcquireClientConn(_ *schemas.BifrostContext, _ *schemas.MCPClientState) (*client.Client, func(), error) {
@@ -1866,9 +1867,12 @@ func (m *mediaClientManager) AcquireClientConn(_ *schemas.BifrostContext, _ *sch
 }
 
 func (m *mediaClientManager) RunWithPluginPipeline(ctx *schemas.BifrostContext, req *schemas.BifrostMCPRequest, op codemcp.MCPOpFunc) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
+	if m.hooks != nil {
+		return m.hooks(func() (*schemas.BifrostMCPResponse, error) { return op(req) })
+	}
 	resp, err := op(req)
 	if err != nil {
-		return nil, &schemas.BifrostError{IsBifrostError: false, Error: &schemas.ErrorField{Message: err.Error()}}
+		return nil, &schemas.BifrostError{IsBifrostError: false, Error: &schemas.ErrorField{Message: err.Error(), Error: err}}
 	}
 	if m.postHook != nil {
 		m.postHook(resp)
@@ -1887,7 +1891,11 @@ func mediaModeFunc(t testing.TB, next func() *mcp.CallToolResult) (*codemode.Hos
 	const clientName, toolName = "shots", "capture"
 	srv := server.NewMCPServer("media-test", "1.0.0", server.WithToolCapabilities(true))
 	srv.AddTool(mcp.NewTool(toolName), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		return next(), nil
+		// A nil result is an upstream failure whose text names a private path.
+		if result := next(); result != nil {
+			return result, nil
+		}
+		return nil, errors.New("dial unix /srv/private/mcp.sock: connection refused")
 	})
 	conn, err := client.NewInProcessClient(srv)
 	if err != nil {
@@ -2884,6 +2892,104 @@ func TestHostChargesANestedToolResultToTheRun(t *testing.T) {
 		}
 		if failed := result.Errors != nil && strings.Contains(result.Errors.Message, "budget spent"); failed != refuse {
 			t.Fatalf("refuse=%v: result %+v", refuse, result.Errors)
+		}
+	}
+}
+
+// publicReasonEngine is the Starlark engine with Run replaced: one nested call to shots.capture,
+// whose error it reports as an engine that shows a model only public text does.
+type publicReasonEngine struct{ codemode.Engine }
+
+// Run makes the one nested call and reports what a model may see of its error.
+func (publicReasonEngine) Run(ctx context.Context, run codemode.Run) codemode.Result {
+	value, err := run.Call(ctx, codemode.ToolCall{Server: "shots", Tool: "shots-capture", Args: map[string]interface{}{}, Log: func(string) {}})
+	var public *codemode.PublicError
+	var upstream *codemode.UpstreamError
+	switch {
+	case err == nil:
+		return codemode.Failure(fmt.Sprintf("result: %v", value))
+	case errors.As(err, &public):
+		return codemode.Failure(public.Message)
+	case errors.As(err, &upstream):
+		return codemode.Failure(upstream.PublicMessage())
+	}
+	return codemode.Failure("unexpected: " + fmt.Sprint(err))
+}
+
+// failWith is a pipeline error whose message and error are both msg, as a hook that replaces an error.
+func failWith(msg string) *schemas.BifrostError {
+	return &schemas.BifrostError{Error: &schemas.ErrorField{Message: msg, Error: errors.New(msg)}}
+}
+
+// pipelineCases are the plugin outcomes around a nested call: whether the upstream answers, what the
+// hooks do with the op, and the message the engine must get (a result is "result: <text>").
+func pipelineCases() []struct {
+	name, want string
+	upstreamOK bool
+	hooks      func(op func() (*schemas.BifrostMCPResponse, error)) (*schemas.BifrostMCPResponse, *schemas.BifrostError)
+} {
+	const private = "tool call failed for shots.capture: the upstream call failed"
+	rewrite := func(edit func(string) string) func(func() (*schemas.BifrostMCPResponse, error)) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
+		return func(op func() (*schemas.BifrostMCPResponse, error)) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
+			resp, err := op()
+			if err != nil {
+				return nil, failWith(edit(err.Error()))
+			}
+			return resp, nil
+		}
+	}
+	return []struct {
+		name, want string
+		upstreamOK bool
+		hooks      func(op func() (*schemas.BifrostMCPResponse, error)) (*schemas.BifrostMCPResponse, *schemas.BifrostError)
+	}{
+		{"error passed on in own words", private, false, func(op func() (*schemas.BifrostMCPResponse, error)) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
+			_, err := op()
+			return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "the plugin's own reason", Error: err}}
+		}},
+		{"replaced with the whole diagnostic", private, false, rewrite(func(m string) string { return "plugin note: " + m })},
+		{"replaced with a shortened multiline rewrite", private, false, rewrite(func(m string) string {
+			_, tail, _ := strings.Cut(m, "dial ")
+			return "upstream refused:\n  " + strings.ReplaceAll(tail, ": ", "\n  ")
+		})},
+		{"replaced in own words after an upstream failure", private, false, rewrite(func(string) string { return "the plugin's own reason" })},
+		{"pre-hook denial", "denied by policy", true, func(func() (*schemas.BifrostMCPResponse, error)) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
+			return nil, failWith("denied by policy")
+		}},
+		{"post-hook error on a successful call", "result rejected by policy", true, func(op func() (*schemas.BifrostMCPResponse, error)) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
+			if _, err := op(); err != nil {
+				return nil, failWith("unexpected op error: " + err.Error())
+			}
+			return nil, failWith("result rejected by policy")
+		}},
+		{"post-hook recovery after an upstream failure", "result: recovered", false, func(op func() (*schemas.BifrostMCPResponse, error)) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
+			if _, err := op(); err == nil {
+				return nil, failWith("the upstream call did not fail")
+			}
+			return &schemas.BifrostMCPResponse{ChatMessage: &schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("recovered")}}}, nil
+		}},
+	}
+}
+
+// TestExecuteToolCodeKeepsTheUpstreamTextOutOfARewrittenFailure checks the plugin pipeline's effect on
+// what an engine is shown of a nested call: after an upstream failure, any error a hook returns gives
+// the host's fixed public reason, never the hook's text, which may carry the upstream's diagnostic in
+// any form; a hook that recovers supplies its response; an error a hook authors with no failure under
+// it (a pre-hook denial, a post-hook refusing a successful result) is public as written.
+func TestExecuteToolCodeKeepsTheUpstreamTextOutOfARewrittenFailure(t *testing.T) {
+	for _, tc := range pipelineCases() {
+		media, manager := mediaModeFunc(t, func() *mcp.CallToolResult {
+			if tc.upstreamOK {
+				return &mcp.CallToolResult{Content: []mcp.Content{mcp.NewTextContent("fine")}}
+			}
+			return nil
+		})
+		manager.hooks = tc.hooks
+		mode := codemode.New(&codemcp.CodeModeConfig{BindingLevel: schemas.CodeModeBindingLevelServer, ToolExecutionTimeout: 5 * time.Second}, nil, publicReasonEngine{starlarkcm.Engine()})
+		mode.SetClientManagerForTest(media.ClientManagerForTest())
+		result := mode.ExecuteCode(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), "run")
+		if result.Errors == nil || result.Errors.Message != tc.want {
+			t.Fatalf("%s: want %q, got %+v", tc.name, tc.want, result.Errors)
 		}
 	}
 }

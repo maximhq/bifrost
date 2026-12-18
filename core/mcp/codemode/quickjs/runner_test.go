@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	qjs "github.com/go-quickjs/go-quickjs"
 	"github.com/maximhq/bifrost/core/mcp/codemode"
 	"github.com/maximhq/bifrost/core/schemas"
 )
@@ -40,6 +41,19 @@ func (l *ledger) gateway(ctx context.Context, call codemode.ToolCall) (interface
 	switch {
 	case strings.HasSuffix(call.Tool, "fail"):
 		return nil, errors.New("tool call failed for srv.fail: upstream said no")
+	case strings.HasSuffix(call.Tool, "secret"):
+		return nil, &codemode.UpstreamError{Server: call.Server, Tool: "secret", Public: "the upstream call failed",
+			Cause: errors.New("dial unix /home/ops/private/mcp.sock: connect: no such file\ngoroutine 7 [running]:\nmain.dial(/home/ops/src/main.go:12)")}
+	case strings.HasSuffix(call.Tool, "public"):
+		return nil, &codemode.PublicError{Message: `tool "srv-public" is not in tools_to_execute for this client`}
+	case strings.HasSuffix(call.Tool, "rewritten"):
+		// A post-hook rewrote the failure's message and kept the upstream error as its cause.
+		return nil, &codemode.PublicError{Message: "the plugin's own reason", Cause: &codemode.UpstreamError{Server: call.Server, Tool: "rewritten",
+			Public: "the upstream call failed", Cause: errors.New("dial unix /home/ops/private/mcp.sock")}}
+	case strings.HasSuffix(call.Tool, "multiline"):
+		return nil, errors.New("plugin refused the call\n/home/ops/private/plugin.go:40")
+	case strings.HasSuffix(call.Tool, "reported"):
+		return nil, &codemode.ToolReportedError{Message: "quota exceeded"}
 	case strings.HasSuffix(call.Tool, "failed"):
 		return codemode.ToolError{Message: "contact 7 not found"}, nil
 	case strings.HasSuffix(call.Tool, "big"):
@@ -122,7 +136,7 @@ func TestRunnerFailedCallsAreCatchable(t *testing.T) {
 	}
 	for _, source := range []string{`srv.fail({}); return 1`, `try { srv.fail({}) } catch (e) { return "caught" } finally { return "finally" }`} {
 		result, l = runJS(t, context.Background(), schemas.MCPCodeModeLimits{}, srvTools, source)
-		if result.Errors == nil || result.Errors.Message != "tool call failed for srv.fail: upstream said no" || result.HasResult || result.FailedToolCalls != 1 || l.count() != 1 {
+		if result.Errors == nil || result.Errors.Message != "tool call failed for srv.fail" || result.HasResult || result.FailedToolCalls != 1 || l.count() != 1 {
 			t.Errorf("%s: a call the host could not complete must end the run: %+v", source, result)
 		}
 	}
@@ -134,6 +148,13 @@ func TestRunnerToolArgumentsAreOnePlainObject(t *testing.T) {
 		result, l := mustJS(t, `try { `+call+`; return "sent" } catch (e) { return e.name + ": " + e.message }`)
 		if got := resultJSON(t, result); !strings.Contains(got, "object argument") || l.count() != 0 {
 			t.Errorf("%s: %s, ledger %q", call, got, l.calls)
+		}
+	}
+	// An argument whose JSON form is not an object is refused before dispatch, never sent as {}.
+	for _, arg := range []string{`{toJSON() { return [1, 2] }}`, `{toJSON() { return "s" }}`, `{toJSON() { return undefined }}`, `{toJSON() { return null }}`} {
+		result, l := mustJS(t, `try { srv.echo(`+arg+`); return "sent" } catch (e) { return e.message }`)
+		if got := resultJSON(t, result); !strings.Contains(got, "plain object argument") || l.count() != 0 {
+			t.Errorf("%s: %s, ledger %q", arg, got, l.calls)
 		}
 	}
 	// A plain object whose toJSON gives an object sends that object.
@@ -225,6 +246,28 @@ func TestRunnerToolCallsOnlyFromTheBody(t *testing.T) {
 	}
 }
 
+// A call the host could not complete ends the run with what a model may see: an upstream
+// failure's public reason, never its own text (paths, stacks), and the first line of any other
+// error. A tool that reported a failure in its text throws an Error the script can catch.
+func TestRunnerHostErrorsArePublic(t *testing.T) {
+	tools := map[string][]string{"srv": {"srv-secret", "srv-multiline", "srv-public", "srv-rewritten", "srv-reported", "srv-echo"}}
+	for tool, want := range map[string]string{
+		"rewritten": "the plugin's own reason",
+		"secret":    "tool call failed for srv.secret: the upstream call failed",
+		"multiline": "tool call failed for srv.multiline",
+		"public":    "tool \"srv-public\" is not in tools_to_execute for this client",
+	} {
+		result, l := runJS(t, context.Background(), schemas.MCPCodeModeLimits{}, tools, `try { srv.`+tool+`({}) } catch (e) { srv.echo({}) } return 1`)
+		if result.Errors == nil || result.Errors.Message != want || strings.Contains(result.Errors.Message, "/home") || result.FailedToolCalls != 1 || l.count() != 1 {
+			t.Errorf("%s: %+v, ledger %q", tool, result.Errors, l.calls)
+		}
+	}
+	result, _ := runJS(t, context.Background(), schemas.MCPCodeModeLimits{}, tools, `try { srv.reported({}) } catch (e) { return [e instanceof Error, e.message] }`)
+	if result.Errors != nil || resultJSON(t, result) != `[true,"quota exceeded"]` || result.FailedToolCalls != 1 {
+		t.Fatalf("a reported failure: %+v %v", result.Errors, result.Result)
+	}
+}
+
 // Every budget ends the run through try/catch/finally: neither runs, later calls never reach
 // the gateway, and the fatal cause replaces the script's value.
 func TestRunnerBudgetsAreFatal(t *testing.T) {
@@ -294,8 +337,10 @@ func TestRunnerServerObjects(t *testing.T) {
 	}
 }
 
-// FuzzRunner runs hostile scripts against a gateway that records what reaches it: no run may
-// panic, hang, or reach the gateway from outside the body.
+// FuzzRunner runs hostile scripts against a gateway that checks, at every call, that the call
+// came from the script body (the runner is awaiting the tool on an open runtime), within the
+// tool call budget, with an object argument; and after the run, that nothing reached it once the
+// run ended. No run may panic, hang, or leak a Go path into its error.
 func FuzzRunner(f *testing.F) {
 	for _, seed := range append(fuzzSeeds,
 		`srv.echo({ get x() { return srv.echo({}) } })`, `return { toJSON() { return srv.echo({}) } }`,
@@ -304,12 +349,43 @@ func FuzzRunner(f *testing.F) {
 	) {
 		f.Add(seed)
 	}
+	limits := schemas.MCPCodeModeLimits{MaxMemoryBytes: 8 << 20, MaxToolCalls: 4}.WithDefaults()
 	f.Fuzz(func(t *testing.T, source string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		defer cancel()
-		result, _ := runJS(t, ctx, schemas.MCPCodeModeLimits{MaxMemoryBytes: 8 << 20, MaxToolCalls: 4}, srvTools, source)
-		if result.Errors != nil && leaksHostDiagnostics(result.Errors.Message, source) {
-			t.Fatalf("model-facing error leaks: %s", result.Errors.Message)
+		l := &ledger{}
+		var r *runner
+		ended, finishing := false, false
+		// origins holds the phase each call still in callTool came from, innermost last, read at
+		// entry, before callTool changes anything: the call reaching the gateway is the innermost.
+		var origins []phase
+		r = newRunner(codemode.Run{Source: source, Limits: limits, Bindings: srvTools, Call: func(callCtx context.Context, call codemode.ToolCall) (interface{}, error) {
+			switch {
+			case ended || finishing:
+				t.Errorf("a call reached the gateway after the body returned")
+			case len(origins) == 0 || origins[len(origins)-1] != phaseBody:
+				t.Errorf("a call that started outside the body reached the gateway (origins %v)", origins)
+			case r.e == nil || r.e.phase != phaseAwaitingTool || r.e.closed:
+				t.Errorf("a call reached the gateway outside the body")
+			case r.calls > limits.MaxToolCalls:
+				t.Errorf("call %d passed max_tool_calls %d", r.calls, limits.MaxToolCalls)
+			case call.Args == nil:
+				t.Errorf("a call reached the gateway without an object argument")
+			}
+			return l.gateway(callCtx, call)
+		}})
+		r.entered = func(origin phase) func() {
+			origins = append(origins, origin)
+			return func() { origins = origins[:len(origins)-1] }
+		}
+		finish := func(e *execution, v qjs.Value) error { finishing = true; return r.finish(e, v) }
+		err := execute(ctx, options{limits: limits, source: source, install: r.install, finish: finish})
+		ended = true
+		if err != nil && leaksHostDiagnostics(err.Error(), source) {
+			t.Fatalf("model-facing error leaks: %s", err)
+		}
+		if l.count() > limits.MaxToolCalls {
+			t.Fatalf("%d calls reached the gateway, past max_tool_calls %d", l.count(), limits.MaxToolCalls)
 		}
 	})
 }

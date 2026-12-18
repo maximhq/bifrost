@@ -64,6 +64,7 @@ type runner struct {
 	toolLogOmitted bool
 	value          interface{}
 	hasValue       bool
+	entered        func(origin phase) (left func()) // observes each callTool entry; tests only, nil otherwise
 }
 
 // newRunner builds the bindings of run, none without a caller: each server's callable names from
@@ -167,6 +168,9 @@ func (r *runner) thrown(message string) error {
 // complete, a budget breach, the deadline or a cancellation ends the run.
 func (r *runner) callTool(id, argument, count qjs.Value) (qjs.Value, error) {
 	e := r.e
+	if r.entered != nil {
+		defer r.entered(e.phase)()
+	}
 	if e.fatal != nil || e.closed {
 		return r.refuse()
 	}
@@ -215,9 +219,12 @@ func (r *runner) callTool(id, argument, count qjs.Value) (qjs.Value, error) {
 			e.phase = phaseBody
 			return qjs.Value{}, err
 		}
-		if decoded, ok := value.(map[string]interface{}); ok && decoded != nil {
-			args = decoded
+		decoded, isObject := value.(map[string]interface{})
+		if !isObject || decoded == nil {
+			e.phase = phaseBody
+			return qjs.Value{}, r.thrown(fmt.Sprintf("%s takes one plain object argument, e.g. %s({...})", name, name))
 		}
+		args = decoded
 	}
 
 	e.phase = phaseAwaitingTool
@@ -233,9 +240,8 @@ func (r *runner) callTool(id, argument, count qjs.Value) (qjs.Value, error) {
 		return r.fatal(callErr.Error())
 	}
 	if callErr != nil {
-		// The host could not complete the call: the run ends, as a Starlark run does.
 		r.failed++
-		return r.fatal(callErr.Error())
+		return r.callFailed(name, callErr)
 	}
 	if toolErr, ok := result.(codemode.ToolError); ok {
 		// The host counted it when it handed the error result over.
@@ -296,4 +302,32 @@ func (r *runner) finish(e *execution, value qjs.Value) error {
 	}
 	r.value, r.hasValue = converted, ok
 	return nil
+}
+
+// callFailed answers a call to the tool name (server.tool) the host returned an error for. A
+// tool that reported a failure in its text throws an Error the script can catch, as an error
+// result does. Any other error is a call the host could not complete and ends the run, as it
+// ends a Starlark run, with a message a model may see: an upstream failure's public reason,
+// never the upstream's own text; a refusal the host marked public (PublicError) as it is; and
+// for anything else only that the call failed. The diagnostics go to the debug log.
+func (r *runner) callFailed(name string, callErr error) (qjs.Value, error) {
+	var reported *codemode.ToolReportedError
+	if errors.As(callErr, &reported) {
+		r.e.phase = phaseBody
+		return qjs.Value{}, r.thrown(reported.Message)
+	}
+	// A public refusal or rewrite wins over the upstream failure it may keep as its cause.
+	var public *codemode.PublicError
+	if errors.As(callErr, &public) {
+		return r.fatal(public.Message)
+	}
+	var upstream *codemode.UpstreamError
+	if errors.As(callErr, &upstream) {
+		r.e.debug("code mode tool call failed: %v", callErr)
+		return r.fatal(upstream.PublicMessage())
+	}
+	// Anything else may carry what only the operator should read: the model sees that the call
+	// failed, and the debug log has why.
+	r.e.debug("code mode tool call for %s failed: %v", name, callErr)
+	return r.fatal("tool call failed for " + name)
 }

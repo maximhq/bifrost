@@ -4,6 +4,7 @@ package codemode
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -329,8 +330,13 @@ func (s *Host) executeCode(ctx *schemas.BifrostContext, code string) Result {
 	if gateway, _ := ctx.Value(schemas.BifrostContextKeyIsMCPGateway).(bool); gateway {
 		media = &mediaCollector{}
 	}
-	result := s.engineFor(config).Run(timeoutCtx, Run{Source: code, Limits: limits, Bindings: bindings, Logger: s.logger, Call: func(callCtx context.Context, call ToolCall) (interface{}, error) {
-		return s.callMCPTool(schemas.NewBifrostContext(callCtx, schemas.NoDeadline), call, config, media, func() { failedCalls++ })
+	engine := s.engineFor(config)
+	// An engine that decodes JSON itself gets a result as bounded text, so no Go value graph is
+	// built for it here.
+	textEngine, asText := engine.(JSONTextEngine)
+	asText = asText && textEngine.TakesJSONText()
+	result := engine.Run(timeoutCtx, Run{Source: code, Limits: limits, Bindings: bindings, Logger: s.logger, Call: func(callCtx context.Context, call ToolCall) (interface{}, error) {
+		return s.callMCPTool(schemas.NewBifrostContext(callCtx, schemas.NoDeadline), call, config, media, func() { failedCalls++ }, asText)
 	}})
 	// An engine whose script can catch a failed call counts the failures it raised; the
 	// host counts the error results it handed over.
@@ -361,16 +367,21 @@ func completionLine(failedCalls int) string {
 // result bytes to the run's budget. media, when set, collects the result's image/audio blocks for the gateway reply.
 // onToolError is called when the tool answers with an error result that is handed to the
 // script rather than raised.
-func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *codemcp.CodeModeConfig, media *mediaCollector, onToolError func()) (interface{}, error) {
+func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *codemcp.CodeModeConfig, media *mediaCollector, onToolError func(), asText bool) (interface{}, error) {
 	limits := *config.Limits
 	clientName, toolName, args, appendLog := call.Server, call.Tool, call.Args, call.Log
+	// An engine that takes JSON text gets it checked no deeper than its nesting limit.
+	textDepth := 0
+	if asText {
+		textDepth = max(limits.MaxNestingDepth, 1)
+	}
 	// Get available tools per client
 	availableToolsPerClient := s.clientManager.GetToolPerClient(codemcp.WithModelToolsOnly(ctx))
 
 	// Find the client by name
 	tools, exists := availableToolsPerClient[clientName]
 	if !exists || len(tools) == 0 {
-		return nil, fmt.Errorf("client not found for server name: %s", clientName)
+		return nil, &PublicError{Message: fmt.Sprintf("client not found for server name: %s", clientName)}
 	}
 
 	// Get client and discovery using a tool from this client
@@ -386,7 +397,7 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *c
 	}
 
 	if client == nil {
-		return nil, fmt.Errorf("client not found for server name: %s", clientName)
+		return nil, &PublicError{Message: fmt.Sprintf("client not found for server name: %s", clientName)}
 	}
 
 	// Enforce the allow-lists at the actual invocation chokepoint, not just via the
@@ -399,7 +410,7 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *c
 	// applies only to unattended (agent loop) runs; approved runs are bound by
 	// ToolsToExecute. A pre-hook rename is re-checked inside the op closure below.
 	if err := codemcp.AuthorizeCodeModeToolCall(ctx, toolName, client.ExecutionConfig); err != nil {
-		return nil, err
+		return nil, &PublicError{Message: err.Error(), Cause: err}
 	}
 
 	// Strip the client name prefix from tool name before calling MCP server
@@ -462,7 +473,8 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *c
 	// closure only performs the wire CallTool.
 	conn, release, err := s.clientManager.AcquireClientConn(nestedCtx, client)
 	if err != nil {
-		return nil, err
+		s.logger.Debug("%s Connection for %s.%s failed: %v", codemcp.CodeModeLogPrefix, clientName, originalToolName, err)
+		return nil, connectError(clientName, originalToolName, err)
 	}
 	defer release()
 
@@ -488,7 +500,10 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *c
 		// A pre-hook short circuit skips the op below; it must not inherit an earlier call's names.
 		media.stage(nil)
 	}
-	finalResp, finalErr := s.clientManager.RunWithPluginPipeline(nestedCtx, mcpRequest, func(preReq *schemas.BifrostMCPRequest) (*schemas.BifrostMCPResponse, error) {
+	// The op's own failure, kept here too: a post-hook may hand back a copy of it that lost its type.
+	var opErr error
+	finalResp, finalErr := s.clientManager.RunWithPluginPipeline(nestedCtx, mcpRequest, func(preReq *schemas.BifrostMCPRequest) (resp *schemas.BifrostMCPResponse, err error) {
+		defer func() { opErr = err }()
 		// Honor any pre-hook mutation of tool name + arguments before the wire
 		// call. Mirrors ToolsManager.executeToolInternal (toolmanager.go:648–670):
 		// mutated name has its client prefix stripped using the ORIGINAL client
@@ -506,7 +521,7 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *c
 				// The pre-hook may have rewritten the name: authorize the tool that
 				// CallTool will actually invoke, not only the one the code asked for.
 				if err := codemcp.AuthorizeCodeModeToolCall(nestedCtx, effectivePrefixedName, client.ExecutionConfig); err != nil {
-					return nil, err
+					return nil, &PublicError{Message: err.Error(), Cause: err}
 				}
 			}
 			if strings.TrimSpace(toolCallReq.Function.Arguments) == "" {
@@ -554,8 +569,10 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *c
 		toolWait := schemas.BeginUpstreamWait(nestedCtx)
 		toolResponse, callErr := codemcp.CallUpstreamTool(toolCtx, conn, callRequest, false)
 		toolWait.End()
+		public := "the upstream call failed"
 		if callErr != nil && toolCtx.Err() == context.DeadlineExceeded {
 			callErr = fmt.Errorf("MCP tool call timed out after %v: %s", toolExecutionTimeout, effectiveToolName)
+			public = callErr.Error()
 		} else if callErr != nil && s.recoverToolCall != nil {
 			// A dead session or an auth rejection: reconnect and retry once, as a direct
 			// tool call does, inside what is left of this call's budget.
@@ -564,6 +581,7 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *c
 				toolResponse, callErr = retryResponse, nil
 			} else if budgetExhausted {
 				callErr = fmt.Errorf("MCP tool call for %s ran out of time during recovery: %v", effectiveToolName, callErr)
+				public = fmt.Sprintf("MCP tool call for %s ran out of time during recovery", effectiveToolName)
 			}
 		}
 		latency := time.Since(startTime).Milliseconds()
@@ -574,9 +592,9 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *c
 			s.logger.Debug("%s Tool call failed: %s.%s - %v", codemcp.CodeModeLogPrefix, clientName, effectiveToolName, callErr)
 			appendLog(fmt.Sprintf("[TOOL] %s.%s call failed", clientName, effectiveToolName))
 			if explained, ok := codemcp.DescribeUnservableInput(callErr, clientName); ok {
-				return nil, fmt.Errorf("tool call failed for %s.%s: %s", clientName, effectiveToolName, explained)
+				return nil, &UpstreamError{Server: clientName, Tool: effectiveToolName, Public: explained, Cause: errors.New(explained)}
 			}
-			return nil, fmt.Errorf("tool call failed for %s.%s: %v", clientName, effectiveToolName, callErr)
+			return nil, &UpstreamError{Server: clientName, Tool: effectiveToolName, Public: public, Cause: callErr}
 		}
 
 		rawResult, err := extractTextFromMCPResponse(toolResponse, effectiveToolName, limits.MaxValueBytes)
@@ -610,7 +628,11 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *c
 	if finalErr != nil {
 		// Rejected by the pipeline: its content must not reach the caller via the log.
 		if finalErr.Error != nil {
-			return nil, fmt.Errorf("%s", finalErr.Error.Message)
+			// An upstream or connection failure stays private whatever error a hook returns over it.
+			if opErr != nil && keepsOpError(finalErr.Error, opErr) {
+				return nil, opErr
+			}
+			return nil, &PublicError{Message: finalErr.Error.Message, Cause: finalErr.Error.Error}
 		}
 		return nil, fmt.Errorf("tool execution failed")
 	}
@@ -631,7 +653,7 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *c
 		// Legacy "Error: " text the server did not flag with isError is raised into the
 		// script, as it always has been.
 		if after, ok := strings.CutPrefix(text, "Error: "); ok && !(flagged && wireIsError) {
-			return nil, fmt.Errorf("%s", truncateDiagnostic(after))
+			return nil, &ToolReportedError{Message: truncateDiagnostic(after)}
 		}
 		// An isError result (set above from CallToolResult.IsError, and left to post-hooks
 		// to clear) reaches the script as an error value rather than raising, so the script
@@ -654,7 +676,7 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *c
 		if media != nil {
 			media.collect(msg)
 		}
-		return extractResultFromChatMessage(msg), nil
+		return extractResultFromChatMessage(msg, textDepth), nil
 	}
 
 	if finalResp.ResponsesMessage != nil {
@@ -675,7 +697,7 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *c
 				return nil, err
 			}
 		}
-		result, err := extractResultFromResponsesMessage(finalResp.ResponsesMessage)
+		result, err := extractResultFromResponsesMessage(finalResp.ResponsesMessage, textDepth)
 		if err != nil {
 			return nil, err
 		}
@@ -685,6 +707,25 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *c
 	}
 
 	return nil, fmt.Errorf("plugin post-hooks returned invalid response")
+}
+
+// keepsOpError reports whether a failed call's pipeline error stands for the op's own failure: always
+// when the op failed upstream or could not connect, since no text a hook writes over that failure can
+// be shown to be free of it; otherwise only when the pipeline passed the op's error on.
+func keepsOpError(field *schemas.ErrorField, opErr error) bool {
+	var upstream *UpstreamError
+	return errors.As(opErr, &upstream) || field.Message == opErr.Error() || (field.Error != nil && errors.Is(field.Error, opErr))
+}
+
+// connectError is a nested call whose connection could not be set up. Its Error is the cause's own
+// text; the model is shown that the server could not be reached, or a sign-in request's own message.
+func connectError(server, tool string, err error) *UpstreamError {
+	public := "could not connect to the server"
+	var authRequired *schemas.MCPAuthRequiredError
+	if errors.As(err, &authRequired) && authRequired.Message != "" {
+		public = authRequired.Message
+	}
+	return &UpstreamError{Server: server, Tool: tool, Public: public, Cause: err, connect: true}
 }
 
 // recoverFailedToolCall runs the dead-session and auth recovery for a nested tool call that
