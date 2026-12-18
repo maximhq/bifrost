@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"runtime/debug"
 	"sort"
 	"strings"
@@ -241,6 +242,10 @@ func runStarlark(ctx context.Context, limits schemas.MCPCodeModeLimits, code str
 		} else {
 			hints = generatePythonErrorHints(err.Error(), servers)
 		}
+		if javaScriptPattern.MatchString(starlarkCodeOnly(code)) {
+			// A conversation that started before the code mode language changed sends the other one.
+			hints = append([]string{javaScriptHint}, hints...)
+		}
 		result.Errors = &codemode.ExecutionError{Kind: kind, Message: withTraceback(err), Hints: hints}
 	}
 	return result
@@ -283,4 +288,52 @@ func withTraceback(err error) string {
 	sb.WriteString("Error: ")
 	sb.WriteString(err.Error())
 	return sb.String()
+}
+
+// javaScriptHint answers a failed script that looks like JavaScript.
+const javaScriptHint = "This code looks like JavaScript, but executeToolCode runs Starlark (a subset of Python) now: read the .pyi files again and write the code in Starlark."
+
+// javaScriptPattern matches what only JavaScript would write: declarations, arrows, strict
+// equality, braces after a condition, and statements ended by semicolons. It is matched against
+// the code with its strings and comments blanked (starlarkCodeOnly).
+var javaScriptPattern = regexp.MustCompile(`(?m)\b(const|let|var)\s+[A-Za-z_$][\w$]*\s*=|=>|===|!==|\bfunction\s*[\w$]*\s*\(|\)\s*\{\s*$|^\s*return\b[^\n]*;\s*$|console\.log\(`)
+
+// starlarkCodeOnly returns code with the contents of its string literals (triple-quoted ones
+// included) and comments blanked to spaces, line breaks kept, so a scan reads only code.
+func starlarkCodeOnly(code string) string {
+	out := []byte(code)
+	blank := func(from, to int) {
+		for j := from; j < to && j < len(out); j++ {
+			if out[j] != '\n' {
+				out[j] = ' '
+			}
+		}
+	}
+	for i := 0; i < len(code); i++ {
+		switch c := code[i]; {
+		case c == '#':
+			end := strings.IndexByte(code[i:], '\n')
+			if end < 0 {
+				end = len(code) - i
+			}
+			blank(i, i+end)
+			i += end - 1
+		case c == '"' || c == '\'':
+			quote := string(c)
+			if strings.HasPrefix(code[i:], strings.Repeat(quote, 3)) {
+				quote = strings.Repeat(quote, 3)
+			}
+			start := i + len(quote)
+			end := start
+			for end < len(code) && !strings.HasPrefix(code[end:], quote) {
+				if code[end] == '\\' {
+					end++
+				}
+				end++
+			}
+			blank(start, end)
+			i = end + len(quote) - 1
+		}
+	}
+	return string(out)
 }

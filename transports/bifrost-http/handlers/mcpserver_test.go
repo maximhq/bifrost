@@ -24,6 +24,8 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 	bifrost "github.com/maximhq/bifrost/core"
 	coremcp "github.com/maximhq/bifrost/core/mcp"
+	"github.com/maximhq/bifrost/core/mcp/codemode"
+	"github.com/maximhq/bifrost/core/mcp/codemode/quickjs"
 	"github.com/maximhq/bifrost/core/mcp/codemode/starlark"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -2288,10 +2290,11 @@ func newAppsGateway(tb testing.TB) *MCPServerHandler {
 	return h
 }
 
-// newCodeModeGateway serves two upstream servers through a real core manager with Starlark code mode, on
+// newCodeModeGateway serves two upstream servers through a real core manager with code mode in language
+// (Starlark when none is given), on
 // /mcp, both client slugs and the Virtual MCP slug "bundle": github (is_code_mode_client codeMode,
 // server_type_on_slug slug) and slack (direct).
-func newCodeModeGateway(tb testing.TB, codeMode bool, slug schemas.MCPServerTypeOnSlug) *MCPServerHandler {
+func newCodeModeGateway(tb testing.TB, codeMode bool, slug schemas.MCPServerTypeOnSlug, language ...schemas.CodeModeLanguage) *MCPServerHandler {
 	tb.Helper()
 	upstream := func(tool string) string {
 		srv := server.NewMCPServer(tool+"-upstream", "1.0.0", server.WithToolCapabilities(true))
@@ -2316,7 +2319,11 @@ func newCodeModeGateway(tb testing.TB, codeMode bool, slug schemas.MCPServerType
 	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
 	cfg := libtest.WithSettings(tb, &lib.Config{LiveStore: liveStoreForTest(tb), MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}})
 	libtest.MCPClients(tb, cfg, github, slack)
-	m := coremcp.NewMCPManager(ctx, schemas.MCPConfig{}, lib.NewBaseAccount(cfg), nil, logger, starlark.NewStarlarkCodeMode(nil, logger))
+	lang := schemas.CodeModeLanguageStarlark
+	if len(language) > 0 {
+		lang = language[0]
+	}
+	m := coremcp.NewMCPManager(ctx, schemas.MCPConfig{}, lib.NewBaseAccount(cfg), nil, logger, codeModeIn(lang, logger))
 	tb.Cleanup(func() { _ = m.Cleanup() })
 	require.NoError(tb, m.AddClient(ctx, github.ID))
 	require.NoError(tb, m.AddClient(ctx, slack.ID))
@@ -2379,67 +2386,69 @@ func TestMCPGateway_ServerTypeOnSlug(t *testing.T) {
 			exec: map[string]string{"/mcp": "runs", "/mcp/github": "runs", "/mcp/slack": "not permitted"},
 		},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			baseURL := startGateway(t, newCodeModeGateway(t, tc.codeMode, tc.slug))
-			connect := func(path string) *client.Client {
-				tr, err := transport.NewStreamableHTTP(baseURL + path)
-				require.NoError(t, err)
-				c := client.NewClient(tr)
-				require.NoError(t, c.Start(ctx))
-				t.Cleanup(func() { _ = c.Close() })
-				init := mcp.InitializeRequest{}
-				init.Params.ProtocolVersion = mcp.LATEST_PROTOCOL_VERSION
-				_, err = c.Initialize(ctx, init)
-				require.NoError(t, err)
-				return c
-			}
-			for path, want := range tc.listed {
-				tools, err := connect(path).ListTools(ctx, mcp.ListToolsRequest{})
-				require.NoError(t, err, path)
-				got := []string{}
-				for _, tool := range tools.Tools {
-					got = append(got, tool.Name)
+	for _, language := range []schemas.CodeModeLanguage{schemas.CodeModeLanguageStarlark, schemas.CodeModeLanguageJavaScript} {
+		for _, tc := range cases {
+			t.Run(string(language)+"/"+tc.name, func(t *testing.T) {
+				baseURL := startGateway(t, newCodeModeGateway(t, tc.codeMode, tc.slug, language))
+				connect := func(path string) *client.Client {
+					tr, err := transport.NewStreamableHTTP(baseURL + path)
+					require.NoError(t, err)
+					c := client.NewClient(tr)
+					require.NoError(t, c.Start(ctx))
+					t.Cleanup(func() { _ = c.Close() })
+					init := mcp.InitializeRequest{}
+					init.Params.ProtocolVersion = mcp.LATEST_PROTOCOL_VERSION
+					_, err = c.Initialize(ctx, init)
+					require.NoError(t, err)
+					return c
 				}
-				assert.Equal(t, want, with(got...), "tools/list on %s", path)
-			}
-			for path, runs := range tc.runs {
-				c := connect(path)
-				for _, name := range []string{"github-create_issue", "create_issue", "slack-post"} {
-					if path == "/mcp/github" && name == "slack-post" {
-						continue // outside the slug's grant either way
+				for path, want := range tc.listed {
+					tools, err := connect(path).ListTools(ctx, mcp.ListToolsRequest{})
+					require.NoError(t, err, path)
+					got := []string{}
+					for _, tool := range tools.Tools {
+						got = append(got, tool.Name)
 					}
+					assert.Equal(t, want, with(got...), "tools/list on %s", path)
+				}
+				for path, runs := range tc.runs {
+					c := connect(path)
+					for _, name := range []string{"github-create_issue", "create_issue", "slack-post"} {
+						if path == "/mcp/github" && name == "slack-post" {
+							continue // outside the slug's grant either way
+						}
+						request := mcp.CallToolRequest{}
+						request.Params.Name = name
+						result, err := c.CallTool(ctx, request)
+						if slices.Contains(runs, name) {
+							require.NoError(t, err, "%s on %s", name, path)
+							require.False(t, result.IsError, "%s on %s: %+v", name, path, result.Content)
+							continue
+						}
+						require.Error(t, err, "%s on %s must answer as an unknown tool", name, path)
+						assert.Contains(t, err.Error(), "not found", "%s on %s", name, path)
+					}
+				}
+				for path, want := range tc.exec {
 					request := mcp.CallToolRequest{}
-					request.Params.Name = name
-					result, err := c.CallTool(ctx, request)
-					if slices.Contains(runs, name) {
-						require.NoError(t, err, "%s on %s", name, path)
-						require.False(t, result.IsError, "%s on %s: %+v", name, path, result.Content)
-						continue
+					request.Params.Name = "executeToolCode"
+					request.Params.Arguments = map[string]any{"code": map[schemas.CodeModeLanguage]string{schemas.CodeModeLanguageStarlark: "result = 1", schemas.CodeModeLanguageJavaScript: "return 1"}[language]}
+					result, err := connect(path).CallTool(ctx, request)
+					switch want {
+					case "runs":
+						require.NoError(t, err, "executeToolCode on %s", path)
+						assert.False(t, result.IsError, "executeToolCode on %s: %+v", path, result.Content)
+					case "not permitted":
+						require.NoError(t, err, "executeToolCode on %s", path)
+						require.True(t, result.IsError, "executeToolCode on %s must be refused", path)
+						assert.Contains(t, result.Content[0].(mcp.TextContent).Text, "not permitted", "executeToolCode on %s", path)
+					default:
+						require.Error(t, err, "executeToolCode on %s must answer as an unknown tool", path)
+						assert.Contains(t, err.Error(), "not found", "executeToolCode on %s", path)
 					}
-					require.Error(t, err, "%s on %s must answer as an unknown tool", name, path)
-					assert.Contains(t, err.Error(), "not found", "%s on %s", name, path)
 				}
-			}
-			for path, want := range tc.exec {
-				request := mcp.CallToolRequest{}
-				request.Params.Name = "executeToolCode"
-				request.Params.Arguments = map[string]any{"code": "result = 1"}
-				result, err := connect(path).CallTool(ctx, request)
-				switch want {
-				case "runs":
-					require.NoError(t, err, "executeToolCode on %s", path)
-					assert.False(t, result.IsError, "executeToolCode on %s: %+v", path, result.Content)
-				case "not permitted":
-					require.NoError(t, err, "executeToolCode on %s", path)
-					require.True(t, result.IsError, "executeToolCode on %s must be refused", path)
-					assert.Contains(t, result.Content[0].(mcp.TextContent).Text, "not permitted", "executeToolCode on %s", path)
-				default:
-					require.Error(t, err, "executeToolCode on %s must answer as an unknown tool", path)
-					assert.Contains(t, err.Error(), "not found", "executeToolCode on %s", path)
-				}
-			}
-		})
+			})
+		}
 	}
 }
 
@@ -2902,67 +2911,74 @@ func TestMCPGateway_ServerGivenNamesForPerCallerClients(t *testing.T) {
 // A tool of an OpenAPI-generated server is called through /mcp, under its prefixed name or from an
 // executeToolCode script, and reaches the REST upstream whichever protocol revision the caller speaks.
 func TestMCPGateway_CallsAnOpenAPIServersTool(t *testing.T) {
-	ctx := context.Background()
-	var upstreamCalls atomic.Int64
-	rest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		upstreamCalls.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"path":"`+r.URL.Path+`"}`)
-	}))
-	t.Cleanup(rest.Close)
-	spec := `{"openapi":"3.0.3","info":{"title":"Traces","version":"1.0.0"},"paths":{"/traces":{"get":{"operationId":"trace_list","responses":{"200":{"description":"ok"}}}}}}`
+	for _, language := range []schemas.CodeModeLanguage{schemas.CodeModeLanguageStarlark, schemas.CodeModeLanguageJavaScript} {
+		t.Run(string(language), func(t *testing.T) {
+			ctx := context.Background()
+			var upstreamCalls atomic.Int64
+			rest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upstreamCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"path":"`+r.URL.Path+`"}`)
+			}))
+			t.Cleanup(rest.Close)
+			spec := `{"openapi":"3.0.3","info":{"title":"Traces","version":"1.0.0"},"paths":{"/traces":{"get":{"operationId":"trace_list","responses":{"200":{"description":"ok"}}}}}}`
 
-	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
-	openAPIClient := func(name string, codeMode bool) *schemas.MCPClientConfig {
-		return &schemas.MCPClientConfig{
-			ID: name, Name: name, EndpointSlug: name, ConnectionType: schemas.MCPConnectionTypeOpenAPI, IsCodeModeClient: codeMode,
-			ToolsToExecute: []string{"*"}, OpenAPIConfig: &schemas.MCPOpenAPIConfig{Spec: spec, BaseURL: &rest.URL},
-		}
-	}
-	traces, scripted := openAPIClient("traces", false), openAPIClient("scripted", true)
-	cfg := libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t), MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}})
-	libtest.MCPClients(t, cfg, traces, scripted)
-	m := coremcp.NewMCPManager(ctx, schemas.MCPConfig{InProcessServerFactory: openapimcp.Factory()}, lib.NewBaseAccount(cfg), nil, logger, starlark.NewStarlarkCodeMode(nil, logger))
-	t.Cleanup(func() { _ = m.Cleanup() })
-	require.NoError(t, m.AddClient(ctx, traces.ID))
-	require.NoError(t, m.AddClient(ctx, scripted.ID))
-	h, err := NewMCPServerHandler(ctx, cfg, coreGatewayManager{m}, slugAdmitter{clients: map[string][]string{"traces": {"traces-*"}, "scripted": {"scripted-*"}}}, nil)
-	require.NoError(t, err)
-	baseURL := startGateway(t, h)
-
-	for _, version := range []string{mcp.ProtocolVersion20260728, mcp.ProtocolVersion20251125} {
-		t.Run(version, func(t *testing.T) {
-			tr, err := transport.NewStreamableHTTP(baseURL + "/mcp")
-			require.NoError(t, err)
-			c := client.NewClient(tr, client.WithProtocolVersion(version))
-			require.NoError(t, c.Start(ctx))
-			t.Cleanup(func() { _ = c.Close() })
-			init := mcp.InitializeRequest{}
-			init.Params.ProtocolVersion = version
-			_, err = c.Initialize(ctx, init)
-			require.NoError(t, err)
-
-			calls := []struct {
-				name, tool string
-				args       map[string]any
-				want       string
-			}{
-				{"direct", "traces-trace_list", nil, `{"path":"/traces"}`},
-				{"code mode", "executeToolCode", map[string]any{"code": "r = scripted.trace_list()\nresult = r[\"path\"]"}, `Return value: "/traces"`},
+			logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
+			openAPIClient := func(name string, codeMode bool) *schemas.MCPClientConfig {
+				return &schemas.MCPClientConfig{
+					ID: name, Name: name, EndpointSlug: name, ConnectionType: schemas.MCPConnectionTypeOpenAPI, IsCodeModeClient: codeMode,
+					ToolsToExecute: []string{"*"}, OpenAPIConfig: &schemas.MCPOpenAPIConfig{Spec: spec, BaseURL: &rest.URL},
+				}
 			}
-			for _, tc := range calls {
-				t.Run(tc.name, func(t *testing.T) {
-					before := upstreamCalls.Load()
-					req := mcp.CallToolRequest{}
-					req.Params.Name = tc.tool
-					req.Params.Arguments = tc.args
-					result, err := c.CallTool(ctx, req)
+			traces, scripted := openAPIClient("traces", false), openAPIClient("scripted", true)
+			cfg := libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t), MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}})
+			libtest.MCPClients(t, cfg, traces, scripted)
+			m := coremcp.NewMCPManager(ctx, schemas.MCPConfig{InProcessServerFactory: openapimcp.Factory()}, lib.NewBaseAccount(cfg), nil, logger, codeModeIn(language, logger))
+			t.Cleanup(func() { _ = m.Cleanup() })
+			require.NoError(t, m.AddClient(ctx, traces.ID))
+			require.NoError(t, m.AddClient(ctx, scripted.ID))
+			h, err := NewMCPServerHandler(ctx, cfg, coreGatewayManager{m}, slugAdmitter{clients: map[string][]string{"traces": {"traces-*"}, "scripted": {"scripted-*"}}}, nil)
+			require.NoError(t, err)
+			baseURL := startGateway(t, h)
+
+			for _, version := range []string{mcp.ProtocolVersion20260728, mcp.ProtocolVersion20251125} {
+				t.Run(version, func(t *testing.T) {
+					tr, err := transport.NewStreamableHTTP(baseURL + "/mcp")
 					require.NoError(t, err)
-					require.Len(t, result.Content, 1)
-					text := result.Content[0].(mcp.TextContent).Text
-					assert.False(t, result.IsError, text)
-					assert.Contains(t, text, tc.want)
-					assert.Equal(t, before+1, upstreamCalls.Load(), "the REST upstream is called once")
+					c := client.NewClient(tr, client.WithProtocolVersion(version))
+					require.NoError(t, c.Start(ctx))
+					t.Cleanup(func() { _ = c.Close() })
+					init := mcp.InitializeRequest{}
+					init.Params.ProtocolVersion = version
+					_, err = c.Initialize(ctx, init)
+					require.NoError(t, err)
+
+					calls := []struct {
+						name, tool string
+						args       map[string]any
+						want       string
+					}{
+						{"direct", "traces-trace_list", nil, `{"path":"/traces"}`},
+						{"code mode", "executeToolCode", map[string]any{"code": map[schemas.CodeModeLanguage]string{
+							schemas.CodeModeLanguageStarlark:   "r = scripted.trace_list()\nresult = r[\"path\"]",
+							schemas.CodeModeLanguageJavaScript: "const r = scripted.trace_list({})\nreturn r.path",
+						}[language]}, `Return value: "/traces"`},
+					}
+					for _, tc := range calls {
+						t.Run(tc.name, func(t *testing.T) {
+							before := upstreamCalls.Load()
+							req := mcp.CallToolRequest{}
+							req.Params.Name = tc.tool
+							req.Params.Arguments = tc.args
+							result, err := c.CallTool(ctx, req)
+							require.NoError(t, err)
+							require.Len(t, result.Content, 1)
+							text := result.Content[0].(mcp.TextContent).Text
+							assert.False(t, result.IsError, text)
+							assert.Contains(t, text, tc.want)
+							assert.Equal(t, before+1, upstreamCalls.Load(), "the REST upstream is called once")
+						})
+					}
 				})
 			}
 		})
@@ -3033,4 +3049,10 @@ func TestSyncMCPServerOnANilHandlerDoesNothing(t *testing.T) {
 	if err := h.SyncMCPServer(context.Background()); err != nil {
 		t.Fatalf("SyncMCPServer on a nil handler = %v, want nil", err)
 	}
+}
+
+// codeModeIn builds a code mode that runs language, with both engines registered as a gateway
+// build registers them.
+func codeModeIn(language schemas.CodeModeLanguage, logger schemas.Logger) coremcp.CodeMode {
+	return codemode.New(&coremcp.CodeModeConfig{Language: language}, logger, starlark.Engine(), quickjs.Engine())
 }

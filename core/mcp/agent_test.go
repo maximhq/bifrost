@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -534,6 +536,28 @@ func BenchmarkExecuteAgentForChatRequest_CallersOwnTool(b *testing.B) {
 	}
 }
 
+// TestExecuteAgentForChatRequest_TurnWithoutJavaScriptAllocatesNothingForIt checks that a turn
+// that pins no JavaScript run (here a call the caller offered, handed back unexecuted) allocates
+// what it did before the JavaScript language existed: nothing for the pinned positions or the
+// bindings an approved JavaScript run would get.
+func TestExecuteAgentForChatRequest_TurnWithoutJavaScriptAllocatesNothingForIt(t *testing.T) {
+	req := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4", Params: &schemas.ChatParameters{
+		Tools: []schemas.ChatTool{{Type: "function", Function: &schemas.ChatToolFunction{Name: "send_email"}}},
+	}}
+	response := chatToolCallResponse("send_email")
+	executor := &AgentModeExecutor{logger: &MockLogger{}}
+	clients := &codeModeAgentClients{}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	allocs := testing.AllocsPerRun(200, func() {
+		if _, err := executor.ExecuteAgentForChatRequest(ctx, 10, req, response, nil, nil, nil, clients); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs > 9 {
+		t.Fatalf("a turn with no JavaScript run allocated %.0f times, want at most 9", allocs)
+	}
+}
+
 // The Responses API runs the same loop: the hint goes back as the call's output.
 func TestExecuteAgentForResponsesRequest_AnswersCallsThatPointAtCodeMode(t *testing.T) {
 	call := &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{{
@@ -831,7 +855,7 @@ func TestAutoExecuteAllowListResolvesCollidingCallableNames(t *testing.T) {
 		{allowed: []string{"get_user"}, allow: []string{"get_user"}, block: []string{"get_user_2"}},
 		{allowed: []string{"get-user", "get_user"}, allow: []string{"get_user", "get_user_2"}},
 	} {
-		clientNames, allowed := buildAllowedAutoExecutionTools(ctx, &collidingCodeModeClientManager{autoExecute: tc.allowed}, map[string]bool{"crm": true})
+		clientNames, allowed := buildAllowedAutoExecutionTools(ctx, &collidingCodeModeClientManager{autoExecute: tc.allowed}, (&collidingCodeModeClientManager{}).GetToolPerClient(ctx), map[string]bool{"crm": true})
 		for _, name := range tc.allow {
 			if !isToolCallAllowedForCodeMode("crm", name, clientNames, allowed) {
 				t.Errorf("tools_to_auto_execute %v: crm.%s was not auto-executable (allowed: %v)", tc.allowed, name, allowed)
@@ -1397,6 +1421,355 @@ func TestExecutedToolSummaryNamesMedia(t *testing.T) {
 		}
 		if !strings.Contains(string(data), "[image/png") {
 			t.Errorf("%s: expected the image placeholder in the summary; got %s", name, data)
+		}
+	}
+}
+
+// javaScriptCodeMode is a code mode whose record runs JavaScript: it writes calls the way the
+// JavaScript profile does, so the agent loop's hints and approvals follow JavaScript.
+type javaScriptCodeMode struct {
+	*catalogueCodeMode
+}
+
+// CodeModeConfig returns a JavaScript record.
+func (javaScriptCodeMode) CodeModeConfig() *CodeModeConfig {
+	return MergeCodeModeConfig(nil, &CodeModeConfig{Language: schemas.CodeModeLanguageJavaScript})
+}
+
+// SetCodeModeConfig accepts any record; the language stays JavaScript.
+func (javaScriptCodeMode) SetCodeModeConfig(*CodeModeConfig) error { return nil }
+
+// GetToolsFor returns the code mode tools for any record.
+func (c javaScriptCodeMode) GetToolsFor(*CodeModeConfig) []schemas.ChatTool { return c.GetTools() }
+
+// CallExample writes a call as the JavaScript profile does.
+func (javaScriptCodeMode) CallExample(_ context.Context, server, tool string) string {
+	return javaScriptCallExample(server, tool)
+}
+
+// javaScriptCallExample is the JavaScript profile's call form.
+func javaScriptCallExample(server, tool string) string {
+	return "const result = " + server + "." + tool + "({...})"
+}
+
+// javaScriptExecutor is an agent executor whose code mode runs JavaScript.
+func javaScriptExecutor() *AgentModeExecutor {
+	mode := javaScriptCodeMode{catalogueCodeMode: newCatalogueCodeMode()}
+	return &AgentModeExecutor{logger: &MockLogger{}, codeMode: func() CodeMode { return mode }}
+}
+
+// The hint for a call that points at code mode writes the call in JavaScript when the code mode
+// runs JavaScript, with the same callable names the Starlark form names.
+func TestExecuteAgentForChatRequest_AnswersCallsThatPointAtCodeMode_JavaScript(t *testing.T) {
+	answer := &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+		FinishReason: schemas.Ptr("stop"),
+		ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{Message: &schemas.ChatMessage{
+			Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("done")},
+		}},
+	}}}
+	for _, tc := range []struct {
+		name, call   string
+		offered      []string
+		wantContinue bool
+		wantHint     string
+	}{
+		{name: "server called as a tool", call: "tavily", wantContinue: true, wantHint: "tavily is an MCP server available through code mode"},
+		{name: "server and tool joined", call: "tavily.search", wantContinue: true, wantHint: "const result = tavily.tavily_search({...})"},
+		{name: "server tool called directly", call: "tavily_search", wantContinue: true, wantHint: "const result = tavily.tavily_search({...})"},
+		{name: "code mode tool in the wrong case", call: "ListToolFiles", wantContinue: true, wantHint: "call listToolFiles instead"},
+		{name: "the caller offered that name", call: "tavily", offered: []string{"tavily"}},
+		{name: "a name that points at nothing", call: "send_email"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sent []*schemas.BifrostChatRequest
+			llm := &MockLLMCaller{chatResponses: []*schemas.BifrostChatResponse{answer}}
+			makeReq := func(ctx *schemas.BifrostContext, req *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+				sent = append(sent, req)
+				return llm.ChatCompletionRequest(ctx, req)
+			}
+			req := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4", Params: &schemas.ChatParameters{},
+				Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("search the web")}}}}
+			for _, name := range tc.offered {
+				req.Params.Tools = append(req.Params.Tools, schemas.ChatTool{Type: "function", Function: &schemas.ChatToolFunction{Name: name}})
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			result, err := javaScriptExecutor().ExecuteAgentForChatRequest(ctx, 10, req, chatToolCallResponse(tc.call), makeReq, nil, nil, &codeModeAgentClients{})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !tc.wantContinue {
+				if len(sent) != 0 {
+					t.Fatalf("expected the call handed back without another model call, got %d calls", len(sent))
+				}
+				return
+			}
+			if len(sent) != 1 || result != answer {
+				t.Fatalf("expected the loop to continue to the model's answer, got %d calls", len(sent))
+			}
+			var toolResult *schemas.ChatMessage
+			for i := range sent[0].Input {
+				if sent[0].Input[i].Role == schemas.ChatMessageRoleTool {
+					toolResult = &sent[0].Input[i]
+				}
+			}
+			if toolResult == nil || toolResult.ChatToolMessage == nil || toolResult.ChatToolMessage.IsError == nil || !*toolResult.ChatToolMessage.IsError {
+				t.Fatalf("expected an error tool result for call_1, got %+v", sent[0].Input)
+			}
+			content := *toolResult.Content.ContentStr
+			if !strings.Contains(content, tc.wantHint) {
+				t.Errorf("tool result %q does not contain %q", content, tc.wantHint)
+			}
+			if strings.Contains(content, "result = tavily.tavily_search(...)") {
+				t.Errorf("tool result %q writes the call in Starlark", content)
+			}
+		})
+	}
+}
+
+// The Responses API runs the same loop in JavaScript: the hint goes back as the call's output.
+func TestExecuteAgentForResponsesRequest_AnswersCallsThatPointAtCodeMode_JavaScript(t *testing.T) {
+	call := &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{{
+		Type:                 schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+		Role:                 schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("call_1"), Name: schemas.Ptr("tavily_search"), Arguments: schemas.Ptr(`{}`)},
+	}}}
+	answer := &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{{
+		Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("done")},
+	}}}
+	var sent []*schemas.BifrostResponsesRequest
+	llm := &MockLLMCaller{responsesResponses: []*schemas.BifrostResponsesResponse{answer}}
+	makeReq := func(ctx *schemas.BifrostContext, req *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+		sent = append(sent, req)
+		return llm.ResponsesRequest(ctx, req)
+	}
+	req := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-4", Input: []schemas.ResponsesMessage{{
+		Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("search the web")},
+	}}}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	if _, err := javaScriptExecutor().ExecuteAgentForResponsesRequest(ctx, 10, req, call, makeReq, nil, nil, &codeModeAgentClients{}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(sent) != 1 {
+		t.Fatalf("expected the loop to continue to the model's answer, got %d calls", len(sent))
+	}
+	body, _ := json.Marshal(sent[0].Input)
+	if !strings.Contains(string(body), "const result = tavily.tavily_search({...})") {
+		t.Fatalf("the Responses hint does not write the call in JavaScript: %s", body)
+	}
+}
+
+// Unattended JavaScript is approved as Starlark is, from the calls its source names, in every
+// form a script writes a call: get-user and get_user both exist, so allowing only get-user lets
+// get_user_2 run unattended and hands get_user back for approval, however the script reaches
+// it. A script that calls no tool runs. An approved run binds every tool of the caller's code
+
+// growingCodeModeClientManager is collidingCodeModeClientManager whose discovery gains a delete
+// tool after the first read, as a refresh between two reads would.
+type growingCodeModeClientManager struct {
+	collidingCodeModeClientManager
+	reads atomic.Int32
+}
+
+// GetToolPerClient returns crm's tools, with delete added after the first read.
+func (m *growingCodeModeClientManager) GetToolPerClient(ctx context.Context) map[string][]schemas.ChatTool {
+	tools := m.collidingCodeModeClientManager.GetToolPerClient(ctx)
+	if m.reads.Add(1) > 1 {
+		tools["crm"] = append(tools["crm"], schemas.ChatTool{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "crm-delete"}})
+	}
+	return tools
+}
+
+// An approved unattended JavaScript run binds the one snapshot of the caller's tools the approval
+// read, also when discovery changes between reads and when the call has no ID. The snapshot is kept
+// where no plugin reaches it, and a copy handed out cannot change what another run reads.
+func TestUnattendedJavaScriptBindsTheApprovedSnapshot(t *testing.T) {
+	for _, id := range []*string{schemas.Ptr("call_code"), nil} {
+		manager := &growingCodeModeClientManager{collidingCodeModeClientManager: collidingCodeModeClientManager{autoExecute: []string{"get-user"}}}
+		var bound map[string][]string
+		var listed []any
+		executeTool := func(ctx *schemas.BifrostContext, req *schemas.BifrostMCPRequest) (*schemas.BifrostMCPResponse, error) {
+			bound, _ = PinnedCodeModeBindings(ctx)
+			for _, value := range ctx.GetUserValues() {
+				listed = append(listed, value)
+			}
+			if copied, ok := PinnedCodeModeBindings(ctx); ok {
+				copied["crm"] = append(copied["crm"], "crm-injected")
+			}
+			again, _ := PinnedCodeModeBindings(ctx)
+			if len(again["crm"]) != len(bound["crm"]) {
+				t.Errorf("a copy changed the pinned bindings: %v", again)
+			}
+			return &schemas.BifrostMCPResponse{ChatMessage: &schemas.ChatMessage{Role: schemas.ChatMessageRoleTool,
+				ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: req.ChatAssistantMessageToolCall.ID},
+				Content:         &schemas.ChatMessageContent{ContentStr: schemas.Ptr("ok")}}}, nil
+		}
+		finish := func(*schemas.BifrostContext, *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+			return &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{FinishReason: schemas.Ptr("stop"),
+				ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{Message: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("done")}}}}}}, nil
+		}
+		arguments, _ := json.Marshal(map[string]string{"code": "return crm.get_user_2({})"})
+		response := &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{FinishReason: schemas.Ptr("tool_calls"),
+			ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{Message: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant,
+				ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{{ID: id,
+					Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(ToolTypeExecuteToolCode), Arguments: string(arguments)}}}}}}}}}
+		request := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("look up a user")}}}}
+		if _, err := javaScriptExecutor().ExecuteAgentForChatRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), 10, request, response, finish, nil, executeTool, manager); err != nil {
+			t.Fatalf("agent loop failed: %v", err)
+		}
+		if len(bound["crm"]) != 2 || slices.Contains(bound["crm"], "crm-delete") {
+			t.Errorf("id %v: the run binds %v, want the two crm tools the approval read", id, bound)
+		}
+		for _, value := range listed {
+			if _, isBindings := value.(map[string][]string); isBindings {
+				t.Errorf("id %v: GetUserValues lists the pinned bindings", id)
+			}
+		}
+	}
+}
+
+// switchingCodeMode is a JavaScript code mode whose current record turns Starlark after its first
+// read, as a configuration change in the middle of a turn would; reads counts the reads.
+type switchingCodeMode struct {
+	javaScriptCodeMode
+	reads *atomic.Int32
+}
+
+// CodeModeConfig returns the JavaScript record on the first read and a Starlark one after it.
+func (c switchingCodeMode) CodeModeConfig() *CodeModeConfig {
+	if c.reads.Add(1) == 1 {
+		return MergeCodeModeConfig(nil, &CodeModeConfig{Language: schemas.CodeModeLanguageJavaScript})
+	}
+	return MergeCodeModeConfig(nil, &CodeModeConfig{Language: schemas.CodeModeLanguageStarlark})
+}
+
+// TestAgentTurnReadsOneCodeModeRecord checks that a turn with no pinned record pins the current
+// one when it first reads the language, so the approval scan, the binding decision and the
+// unattended run all follow that record although the configuration changes during the turn.
+func TestAgentTurnReadsOneCodeModeRecord(t *testing.T) {
+	reads := &atomic.Int32{}
+	mode := switchingCodeMode{javaScriptCodeMode: javaScriptCodeMode{catalogueCodeMode: newCatalogueCodeMode()}, reads: reads}
+	executor := &AgentModeExecutor{logger: &MockLogger{}, codeMode: func() CodeMode { return mode }}
+	manager := &growingCodeModeClientManager{collidingCodeModeClientManager: collidingCodeModeClientManager{autoExecute: []string{"get-user"}}}
+	var bound map[string][]string
+	var language schemas.CodeModeLanguage
+	executeTool := func(ctx *schemas.BifrostContext, req *schemas.BifrostMCPRequest) (*schemas.BifrostMCPResponse, error) {
+		bound, _ = PinnedCodeModeBindings(ctx)
+		if pinned := PinnedCodeModeConfig(ctx); pinned != nil {
+			language = pinned.Language
+		}
+		return &schemas.BifrostMCPResponse{ChatMessage: &schemas.ChatMessage{Role: schemas.ChatMessageRoleTool,
+			ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: req.ChatAssistantMessageToolCall.ID},
+			Content:         &schemas.ChatMessageContent{ContentStr: schemas.Ptr("ok")}}}, nil
+	}
+	finish := func(*schemas.BifrostContext, *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+		return &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{FinishReason: schemas.Ptr("stop"),
+			ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{Message: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("done")}}}}}}, nil
+	}
+	arguments, _ := json.Marshal(map[string]string{"code": "return crm.get_user_2({})"})
+	response := &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{FinishReason: schemas.Ptr("tool_calls"),
+		ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{Message: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant,
+			ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{{ID: schemas.Ptr("call_code"),
+				Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(ToolTypeExecuteToolCode), Arguments: string(arguments)}}}}}}}}}
+	request := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("look up a user")}}}}
+	if _, err := executor.ExecuteAgentForChatRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), 10, request, response, finish, nil, executeTool, manager); err != nil {
+		t.Fatalf("agent loop failed: %v", err)
+	}
+	if reads.Load() != 1 {
+		t.Errorf("the turn read the current record %d times, want once", reads.Load())
+	}
+	if language != schemas.CodeModeLanguageJavaScript || len(bound["crm"]) != 2 {
+		t.Errorf("the run must follow the record the turn read first: language %q, bindings %v", language, bound)
+	}
+}
+
+// TestAutoExecuteAllowListResolvesCollidingCallableNames_JavaScript checks that the approval scan
+// reads a JavaScript script with the JavaScript call forms (dotted, bracketed, servers[...]) against
+// the callable names of the code mode servers, built once, and each call is still held to
+// tools_to_auto_execute when invoked.
+func TestAutoExecuteAllowListResolvesCollidingCallableNames_JavaScript(t *testing.T) {
+	for _, tc := range []struct {
+		code    string
+		allowed schemas.WhiteList
+		runs    bool
+	}{
+		{code: "return crm.get_user_2({})", allowed: []string{"get-user"}, runs: true},
+		{code: "return crm.get_user({})", allowed: []string{"get-user"}, runs: false},
+		{code: "const x = []\nx.push(1)\nreturn x", allowed: []string{"get-user"}, runs: true},
+		{code: `return crm["get_user"]({})`, allowed: []string{"get-user"}, runs: false},
+		{code: `return crm['get_user_2']({})`, allowed: []string{"get-user"}, runs: true},
+		{code: `return servers["crm"].get_user({})`, allowed: []string{"get-user"}, runs: false},
+		{code: `return servers['crm']["get_user"]({})`, allowed: []string{"get-user"}, runs: false},
+		{code: `return servers["crm"]["get_user_2"]({})`, allowed: []string{"get-user"}, runs: true},
+		{code: "return crm.get_user({})", allowed: []string{"get-user", "get_user"}, runs: true},
+	} {
+		executed := false
+		var bound map[string][]string
+		executeTool := func(ctx *schemas.BifrostContext, req *schemas.BifrostMCPRequest) (*schemas.BifrostMCPResponse, error) {
+			executed = true
+			bound, _ = PinnedCodeModeBindings(ctx)
+			return &schemas.BifrostMCPResponse{ChatMessage: &schemas.ChatMessage{
+				Role:            schemas.ChatMessageRoleTool,
+				ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: req.ChatAssistantMessageToolCall.ID},
+				Content:         &schemas.ChatMessageContent{ContentStr: schemas.Ptr("ok")},
+			}}, nil
+		}
+		finish := func(*schemas.BifrostContext, *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+			return &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+				FinishReason:                schemas.Ptr("stop"),
+				ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{Message: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("done")}}},
+			}}}, nil
+		}
+		arguments, _ := json.Marshal(map[string]string{"code": tc.code})
+		response := &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+			FinishReason: schemas.Ptr("tool_calls"),
+			ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{Message: &schemas.ChatMessage{
+				Role: schemas.ChatMessageRoleAssistant,
+				ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{{
+					ID:       schemas.Ptr("call_code"),
+					Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(ToolTypeExecuteToolCode), Arguments: string(arguments)},
+				}}},
+			}},
+		}}}
+		request := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("look up a user")}}}}
+		if _, err := javaScriptExecutor().ExecuteAgentForChatRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), 10, request, response, finish, nil, executeTool,
+			&collidingCodeModeClientManager{autoExecute: tc.allowed}); err != nil {
+			t.Fatalf("%s: agent loop failed: %v", tc.code, err)
+		}
+		if executed != tc.runs {
+			t.Errorf("%s with tools_to_auto_execute %v: executed = %v, want %v", tc.code, tc.allowed, executed, tc.runs)
+		}
+		if executed && len(bound["crm"]) != 2 {
+			t.Errorf("%s: the run binds %v, want both crm tools", tc.code, bound)
+		}
+	}
+}
+
+// BenchmarkExecuteAgentForChatRequest_ExecuteToolCodeCheck_JavaScript measures the same check as
+// its Starlark twin when the code mode runs JavaScript: the source scan over the 8 servers and
+// 800 tools names a tool that is not auto-executable, so the turn is handed back for approval and
+// nothing runs.
+func BenchmarkExecuteAgentForChatRequest_ExecuteToolCodeCheck_JavaScript(b *testing.B) {
+	arguments, _ := json.Marshal(map[string]string{"code": "return server3.tool_1({})"})
+	response := &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+		FinishReason: schemas.Ptr("tool_calls"),
+		ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{Message: &schemas.ChatMessage{
+			Role: schemas.ChatMessageRoleAssistant,
+			ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{{
+				ID:       schemas.Ptr("call_code"),
+				Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(ToolTypeExecuteToolCode), Arguments: string(arguments)},
+			}}},
+		}},
+	}}}
+	req := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4"}
+	executor := javaScriptExecutor()
+	clients := newManyCodeModeClients()
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := executor.ExecuteAgentForChatRequest(ctx, 10, req, response, nil, nil, nil, clients); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

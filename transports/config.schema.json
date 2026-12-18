@@ -11894,6 +11894,15 @@
           "description": "Byte bound on the whole forwarded aggregate across every visible MCP server. Rides on every MCP-bearing request that carries tools, so raising it raises per-request tokens. 0 uses the built-in default of 16384.",
           "default": 0
         },
+        "code_mode_language": {
+          "type": "string",
+          "enum": [
+            "starlark",
+            "javascript"
+          ],
+          "default": "starlark",
+          "description": "Language code mode scripts are written in: starlark (a subset of Python, the default) or javascript (run by an embedded QuickJS engine). Applies without a restart; requests already running keep the language they started with."
+        },
         "code_mode_limits": {
           "$ref": "#/$defs/mcp_code_mode_limits"
         },

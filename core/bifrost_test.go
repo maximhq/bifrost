@@ -22,6 +22,8 @@ import (
 	"github.com/maximhq/bifrost/core/internal/memtest"
 	"github.com/maximhq/bifrost/core/keyselectors"
 	"github.com/maximhq/bifrost/core/mcp"
+	"github.com/maximhq/bifrost/core/mcp/codemode/quickjs"
+	starlarkcm "github.com/maximhq/bifrost/core/mcp/codemode/starlark"
 	mistralprovider "github.com/maximhq/bifrost/core/providers/mistral"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -9727,6 +9729,45 @@ func TestUpdateCodeModeConfig_LazyManagerBuildsFromTheStoredRecord(t *testing.T)
 	}
 	if kept := b.codeModeConfig.Load(); kept == nil || kept.BindingLevel != got.BindingLevel || kept.ToolExecutionTimeout != got.ToolExecutionTimeout || *kept.Limits != *got.Limits {
 		t.Fatalf("Bifrost must keep the stored record beside the manager: %+v, the manager runs %+v", kept, got)
+	}
+}
+
+// notAnEngine names a language but is not a codemode.Engine.
+type notAnEngine struct{}
+
+// Language reports JavaScript.
+func (notAnEngine) Language() schemas.CodeModeLanguage { return schemas.CodeModeLanguageJavaScript }
+
+// TestInit_RefusesInvalidCodeModeEngines pins Init's check of BifrostConfig.CodeModeEngines: an
+// entry that is nil or not a codemode.Engine, two engines for one language, and an engine for the
+// built-in Starlark are refused; one engine per extra language is accepted.
+func TestInit_RefusesInvalidCodeModeEngines(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		engines []schemas.CodeModeEngine
+		want    string
+	}{
+		{"a nil engine", []schemas.CodeModeEngine{nil}, "is not a codemode.Engine"},
+		{"not an engine", []schemas.CodeModeEngine{notAnEngine{}}, "is not a codemode.Engine"},
+		{"one language twice", []schemas.CodeModeEngine{quickjs.Engine(), quickjs.Engine()}, "which another engine already runs"},
+		{"the built-in Starlark again", []schemas.CodeModeEngine{starlarkcm.Engine()}, "which another engine already runs"},
+		{"one extra language", []schemas.CodeModeEngine{quickjs.Engine()}, ""},
+	} {
+		b, err := Init(context.Background(), schemas.BifrostConfig{Account: NewMockAccount(), Logger: NewNoOpLogger(), CodeModeEngines: tc.engines})
+		if tc.want == "" {
+			if err != nil {
+				t.Errorf("%s: Init refused a valid engine list: %v", tc.name, err)
+			} else {
+				b.Shutdown()
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			if b != nil {
+				b.Shutdown()
+			}
+			t.Errorf("%s: want an error containing %q, got %v", tc.name, tc.want, err)
+		}
 	}
 }
 

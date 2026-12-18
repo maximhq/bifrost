@@ -1057,3 +1057,22 @@ func TestSchemaConformance(t *testing.T) {
 		return map[string]string{"fresh": jsonSchemaToPython(plainSchema(decoded)), "restored": jsonSchemaToPython(restored)}
 	})
 }
+
+// A failed script that looks like JavaScript gets a hint naming Starlark first; Starlark that
+// fails gets no such hint, also when its strings or comments hold JavaScript.
+func TestStarlarkHintsJavaScriptLookingSource(t *testing.T) {
+	limits := schemas.MCPCodeModeLimits{}.WithDefaults()
+	for _, source := range []string{"return cm.echo({text: \"hi\"});", "const r = 1\nresult = r", "result = [1].map((x) => x)"} {
+		result := runSandbox(context.Background(), limits, source, nil, nil)
+		if result.Errors == nil || len(result.Errors.Hints) == 0 || result.Errors.Hints[0] != javaScriptHint {
+			t.Errorf("%q: want the JavaScript hint first, got %+v", source, result.Errors)
+		}
+	}
+	for _, source := range []string{"r = {}\nresult = r[\"missing\"]", "x = \"a => b === c\"\nresult = missing", "# const a = 1\nresult = missing",
+		"s = \"\"\"console.log(\"x\")\n\"\"\"\nresult = missing", "s = 'function f() {'\nresult = missing"} {
+		result := runSandbox(context.Background(), limits, source, nil, nil)
+		if result.Errors == nil || slices.Contains(result.Errors.Hints, javaScriptHint) {
+			t.Errorf("%q: Starlark source must not get the JavaScript hint: %+v", source, result.Errors)
+		}
+	}
+}

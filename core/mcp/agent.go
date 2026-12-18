@@ -17,6 +17,49 @@ type AgentModeExecutor struct {
 	codeMode func() CodeMode // the tool manager's code mode, nil when none is set
 }
 
+// codeModeLanguage returns the language of the record the request on ctx pinned, pinning the current one first,
+// so a turn's extraction, binding decision and unattended runs read one record (Starlark for a CodeMode with none).
+func (a *AgentModeExecutor) codeModeLanguage(ctx *schemas.BifrostContext) schemas.CodeModeLanguage {
+	if a.codeMode != nil {
+		if holder, ok := a.codeMode().(CodeModeConfigHolder); ok {
+			if record := pinCodeModeConfig(ctx, holder.CodeModeConfig); record != nil {
+				return record.Language
+			}
+		}
+	}
+	if pinned := PinnedCodeModeConfig(ctx); pinned != nil {
+		return pinned.Language
+	}
+	return schemas.CodeModeLanguageStarlark
+}
+
+// CodeModeBindings returns the code mode bindings of toolsPerClient: server name -> raw tool names of
+// every code mode server the caller on ctx sees, nil when it sees none. An unattended JavaScript run
+// binds the snapshot its approval read, and each call is still held to tools_to_auto_execute and the
+// request's tool filter when it is made; any other run binds the caller's tools at its start.
+func CodeModeBindings(ctx *schemas.BifrostContext, clientManager ClientManager, toolsPerClient map[string][]schemas.ChatTool) map[string][]string {
+	var bindings map[string][]string // made on the first bound server, so a caller with none costs nothing
+	for clientName, tools := range toolsPerClient {
+		client := clientManager.GetClientByName(clientName)
+		if client == nil || client.ExecutionConfig == nil || !client.ExecutionConfig.CodeModeFor(ctx) {
+			continue
+		}
+		names := make([]string, 0, len(tools))
+		for _, tool := range tools {
+			if tool.Function != nil && tool.Function.Name != "" {
+				names = append(names, tool.Function.Name)
+			}
+		}
+		if len(names) > 0 {
+			if bindings == nil {
+				bindings = make(map[string][]string, len(toolsPerClient))
+			}
+			bindings[clientName] = names
+		}
+	}
+	return bindings
+}
+
 // codeModeCallExample returns how the code mode on ctx writes a call to a server's tool, nil
 // for the Starlark default (see codeModeCallHint).
 func (a *AgentModeExecutor) codeModeCallExample(ctx context.Context) func(server, tool string) string {
@@ -204,6 +247,10 @@ func (a *AgentModeExecutor) executeAgent(
 		var guidedResults []*schemas.ChatMessage
 		var codeModeServers []codeModeServer
 		codeModeServersRead := false
+		// One snapshot of the caller's tools per iteration, read before the first approval, which every approved JavaScript run binds.
+		var toolsSnapshot map[string][]schemas.ChatTool
+		var jsBindings map[string][]string
+		var pinned map[int]bool // positions in autoExecutableTools that run with jsBindings; made on first use
 
 		for _, toolCall := range toolCalls {
 			if toolCall.Function.Name == nil {
@@ -242,8 +289,11 @@ func (a *AgentModeExecutor) executeAgent(
 						continue
 					}
 
+					if toolsSnapshot == nil {
+						toolsSnapshot = clientManager.GetToolPerClient(WithModelToolsOnly(ctx))
+					}
 					// Step 1: Extract tool calls from the original source code during validation
-					extractedToolCalls, err := extractToolCallsFromCode(code)
+					extractedToolCalls, err := extractToolCallsFromCode(code, a.codeModeLanguage(ctx))
 					if err != nil {
 						a.logger.Debug("%s Failed to parse code for tool calls: %v", CodeModeLogPrefix, err)
 						nonAutoExecutableTools = append(nonAutoExecutableTools, toolCall)
@@ -260,7 +310,7 @@ func (a *AgentModeExecutor) executeAgent(
 						for _, extractedToolCall := range extractedToolCalls {
 							scriptServers[extractedToolCall.serverName] = true
 						}
-						allClientNames, allowedAutoExecutionTools := buildAllowedAutoExecutionTools(ctx, clientManager, scriptServers)
+						allClientNames, allowedAutoExecutionTools := buildAllowedAutoExecutionTools(ctx, clientManager, toolsSnapshot, scriptServers)
 						// No empty-map short-circuit: a script whose only dotted calls are on built-ins
 						// (x.append) builds no bindings, and isToolCallAllowedForCodeMode already rejects
 						// a known server missing from the map.
@@ -281,6 +331,15 @@ func (a *AgentModeExecutor) executeAgent(
 
 					// Add to appropriate list based on validation result
 					if canAutoExecute {
+						if a.codeModeLanguage(ctx) == schemas.CodeModeLanguageJavaScript {
+							if jsBindings == nil {
+								jsBindings = CodeModeBindings(ctx, clientManager, toolsSnapshot)
+							}
+							if pinned == nil {
+								pinned = make(map[int]bool, 1)
+							}
+							pinned[len(autoExecutableTools)] = true
+						}
 						autoExecutableTools = append(autoExecutableTools, toolCall)
 						a.logger.Debug("Tool %s can be auto-executed (validation passed)", toolName)
 					} else {
@@ -336,8 +395,9 @@ func (a *AgentModeExecutor) executeAgent(
 			channelToolResults := make(chan *schemas.ChatMessage, len(autoExecutableTools))
 			var authRequiredErr *schemas.MCPAuthRequiredError
 			var authRequiredOnce sync.Once
-			for _, toolCall := range autoExecutableTools {
-				go func(toolCall schemas.ChatAssistantMessageToolCall) {
+			for position, toolCall := range autoExecutableTools {
+				// The bindings go in as an argument, so the goroutine captures nothing that outlives the iteration.
+				go func(position int, toolCall schemas.ChatAssistantMessageToolCall, pin bool, bindings map[string][]string) {
 					defer wg.Done()
 					// Create a derived context with a unique MCP log ID so that the logging
 					// plugin can create separate log entries for each parallel tool call.
@@ -346,6 +406,10 @@ func (a *AgentModeExecutor) executeAgent(
 					// No human approved this call, so Code Mode must hold every nested
 					// tool invocation to tools_to_auto_execute (see AuthorizeCodeModeToolCall).
 					toolCtx.SetValue(schemas.BifrostContextKeyMCPUnattendedExecution, true)
+					if pin {
+						// The run binds the snapshot the approval read, frozen where no plugin reaches it.
+						pinCodeModeBindings(toolCtx, bindings)
+					}
 
 					// Create MCP request for this tool call
 					mcpRequest := &schemas.BifrostMCPRequest{
@@ -373,7 +437,7 @@ func (a *AgentModeExecutor) executeAgent(
 						// (either nil mcpResponse, missing execute-tool payload, or nil ChatMessage).
 						channelToolResults <- createToolResultMessage(toolCall, "", nil)
 					}
-				}(toolCall)
+				}(position, toolCall, pinned[position], jsBindings)
 			}
 			wg.Wait()
 			close(channelToolResults)
@@ -586,9 +650,8 @@ func createToolResultMessage(toolCall schemas.ChatAssistantMessageToolCall, resu
 // Returns:
 //   - []string: List of all client names
 //   - map[string][]string: Map of client names to their auto-executable tool names (as they appear in code)
-func buildAllowedAutoExecutionTools(ctx *schemas.BifrostContext, clientManager ClientManager, servers map[string]bool) ([]string, map[string][]string) {
+func buildAllowedAutoExecutionTools(ctx *schemas.BifrostContext, clientManager ClientManager, availableToolsPerClient map[string][]schemas.ChatTool, servers map[string]bool) ([]string, map[string][]string) {
 	allowedTools := make(map[string][]string)
-	availableToolsPerClient := clientManager.GetToolPerClient(WithModelToolsOnly(ctx))
 	allClientNames := []string{}
 
 	for clientName := range availableToolsPerClient {

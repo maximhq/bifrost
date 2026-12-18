@@ -49,6 +49,8 @@ type BifrostConfig struct {
 	MCPPerUserDiscoveryStore MCPDiscoveryStore
 
 	UsageEstimationTokenizers []string // Tokenizer families for cancelled-stream usage estimation; process-wide, see streamusage.Configure
+
+	CodeModeEngines []CodeModeEngine // Extra code mode languages (each a codemode.Engine) beside the built-in Starlark; read with or without MCPConfig
 }
 
 // ModelProvider represents the different AI model providers supported by Bifrost.

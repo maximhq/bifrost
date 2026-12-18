@@ -115,6 +115,10 @@ func (s *Host) handleReadToolFile(ctx context.Context, toolCall schemas.ChatAssi
 	}
 
 	servers := serverNames(availableToolsPerClient)
+	// A stub path in another language, from before the code mode language changed, reads the
+	// same server or tool in this one, and the reply says so.
+	requested := fileName
+	fileName, translated := s.translateStubPath(fileName, profile, servers)
 	if resp := match(servers); resp != nil {
 		return resp, nil
 	}
@@ -202,7 +206,47 @@ func (s *Host) handleReadToolFile(ctx context.Context, toolCall schemas.ChatAssi
 		fileContent = strings.Join(selectedLines, "\n")
 	}
 
-	return createToolResponseMessage(toolCall, fencedText(fileContent, profile.FenceLanguage), false), nil
+	reply := fencedText(fileContent, profile.FenceLanguage)
+	if translated {
+		reply = s.translationNote(requested, fileName, profile) + reply
+	}
+	return createToolResponseMessage(toolCall, reply, false), nil
+}
+
+// translateStubPath rewrites a path that ends in another language's stub extension (.pyi under JavaScript,
+// .d.ts under Starlark) to profile's, unless the path names a server as it is; translated reports a rewrite.
+func (s *Host) translateStubPath(path string, profile *Profile, servers []string) (rewritten string, translated bool) {
+	trimmed := strings.TrimSpace(path)
+	bare := strings.TrimPrefix(strings.TrimLeft(strings.TrimPrefix(trimmed, "./"), "/"), "servers/")
+	if isKnownServer(bare, servers) {
+		return path, false
+	}
+	for _, engine := range s.engines {
+		other := engine.Profile()
+		if other.StubExtension == profile.StubExtension {
+			continue
+		}
+		if base, ok := strings.CutSuffix(trimmed, other.StubExtension); ok {
+			return base + profile.StubExtension, true
+		}
+	}
+	return path, false
+}
+
+// translationNote opens a reply whose path was translated from another language's stub name.
+func (s *Host) translationNote(requested, rewritten string, profile *Profile) string {
+	return fmt.Sprintf("%s is a stub path of another code mode language; code mode runs %s now, so this is %s.\n",
+		requested, s.engineLanguage(profile), rewritten)
+}
+
+// engineLanguage names the language of the engine that has profile.
+func (s *Host) engineLanguage(profile *Profile) string {
+	for language, engine := range s.engines {
+		if engine.Profile() == profile {
+			return string(language)
+		}
+	}
+	return "another language"
 }
 
 // matchCodeModeServer finds the code mode server a file path or getToolDocs

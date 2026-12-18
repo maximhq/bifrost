@@ -178,6 +178,7 @@ type Bifrost struct {
 	mcpFactoryMu               sync.Mutex                            // Orders factory registration against lazy MCP manager creation
 	mcpDiscoveryChangeCallback mcpDiscoveryChangeFunc                // Installed on a lazily created or injected manager; guarded by mcpFactoryMu
 	codeModeConfig             atomic.Pointer[mcp.CodeModeConfig]    // Effective code mode record, kept with or without an MCP manager; written under mcpFactoryMu
+	codeModeExtraEngines       []codemode.Engine                     // BifrostConfig.CodeModeEngines, checked at Init; fixed for the client's life
 	dropExcessRequests         atomic.Bool                           // If true, in cases where the queue is full, requests will not wait for the queue to be empty and will be dropped instead.
 	keySelector                schemas.KeySelector                   // Custom key selector function
 	keyPoolFilter              schemas.KeyPoolFilter                 // optional hook to veto keys before selection (nil = all eligible)
@@ -323,6 +324,11 @@ func Init(ctx context.Context, config schemas.BifrostConfig) (*Bifrost, error) {
 		tracer = schemas.DefaultTracer()
 	}
 
+	extraEngines, err := checkCodeModeEngines(config.CodeModeEngines)
+	if err != nil {
+		return nil, err
+	}
+
 	bifrostCtx, cancel := schemas.NewBifrostContextWithCancel(ctx)
 	bifrost := &Bifrost{
 		ctx:           bifrostCtx,
@@ -342,6 +348,7 @@ func Init(ctx context.Context, config schemas.BifrostConfig) (*Bifrost, error) {
 		mcpSharedDiscoveryStore:  config.MCPSharedDiscoveryStore,
 		mcpPerUserDiscoveryStore: config.MCPPerUserDiscoveryStore,
 	}
+	bifrost.codeModeExtraEngines = extraEngines
 	bifrost.tracer.Store(&tracerWrapper{tracer: tracer})
 	if config.LLMPlugins == nil {
 		config.LLMPlugins = make([]schemas.LLMPlugin, 0)
@@ -467,6 +474,7 @@ func Init(ctx context.Context, config schemas.BifrostConfig) (*Bifrost, error) {
 					BindingLevel:         mcpConfig.ToolManagerConfig.CodeModeBindingLevel,
 					ToolExecutionTimeout: time.Duration(mcpConfig.ToolManagerConfig.ToolExecutionTimeout),
 					Limits:               mcpConfig.ToolManagerConfig.CodeModeLimits,
+					Language:             mcpConfig.ToolManagerConfig.CodeModeLanguage,
 				}
 			}
 			codeMode := bifrost.newCodeMode(codeModeConfig)
@@ -5023,16 +5031,35 @@ func (bifrost *Bifrost) SetMCPInProcessServerFactory(factory schemas.InProcessSe
 	}
 }
 
-// codeModeEngines returns the code mode engines this build runs, the default language first.
-func codeModeEngines() []codemode.Engine {
-	return []codemode.Engine{starlark.Engine()}
+// checkCodeModeEngines checks BifrostConfig.CodeModeEngines: each one must be a codemode.Engine
+// of a language no other engine runs, Starlark included.
+func checkCodeModeEngines(configured []schemas.CodeModeEngine) ([]codemode.Engine, error) {
+	engines := make([]codemode.Engine, 0, len(configured))
+	seen := map[schemas.CodeModeLanguage]bool{schemas.CodeModeLanguageStarlark: true}
+	for i, candidate := range configured {
+		engine, ok := candidate.(codemode.Engine)
+		if !ok || engine == nil {
+			return nil, fmt.Errorf("code mode engine %d (%T) is not a codemode.Engine", i, candidate)
+		}
+		if seen[engine.Language()] {
+			return nil, fmt.Errorf("code mode engine %d runs %s, which another engine already runs", i, engine.Language())
+		}
+		seen[engine.Language()] = true
+		engines = append(engines, engine)
+	}
+	return engines, nil
+}
+
+// codeModeEngines returns the code mode engines this client runs: Starlark, the default, then BifrostConfig.CodeModeEngines.
+func (bifrost *Bifrost) codeModeEngines() []codemode.Engine {
+	return append([]codemode.Engine{starlark.Engine()}, bifrost.codeModeExtraEngines...)
 }
 
 // newCodeMode builds the CodeMode from config (nil for the defaults) with every engine of this
 // build, and keeps the record it runs as the effective one. The caller holds mcpFactoryMu or
 // runs before the client is shared (Init).
 func (bifrost *Bifrost) newCodeMode(config *mcp.CodeModeConfig) mcp.CodeMode {
-	codeMode := codemode.New(config, bifrost.logger, codeModeEngines()...)
+	codeMode := codemode.New(config, bifrost.logger, bifrost.codeModeEngines()...)
 	bifrost.codeModeConfig.Store(codeMode.CodeModeConfig())
 	return codeMode
 }
@@ -5075,7 +5102,7 @@ func (bifrost *Bifrost) UpdateCodeModeConfig(config *mcp.CodeModeConfig) error {
 	}
 	record := mcp.MergeCodeModeConfig(nil, config)
 	available := false
-	for _, engine := range codeModeEngines() {
+	for _, engine := range bifrost.codeModeEngines() {
 		if engine.Language() == record.Language {
 			available = true
 			break

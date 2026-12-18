@@ -68,6 +68,15 @@ func TestMergeCodeModeConfig_FillsDefaultsAndKeepsUnsetFields(t *testing.T) {
 	assert.Equal(t, time.Second, base.ToolExecutionTimeout, "the base record must not change")
 	limits.MaxSourceBytes = 99
 	assert.Equal(t, 16, merged.Limits.MaxSourceBytes, "the record must not share the caller's limits")
+
+	// The language is a field like the others: an update sets it, and one that leaves it empty
+	// keeps the base's.
+	javaScript := MergeCodeModeConfig(base, &CodeModeConfig{Language: schemas.CodeModeLanguageJavaScript})
+	assert.Equal(t, schemas.CodeModeLanguageJavaScript, javaScript.Language)
+	assert.Equal(t, schemas.CodeModeBindingLevelTool, javaScript.BindingLevel)
+	kept := MergeCodeModeConfig(javaScript, &CodeModeConfig{ToolExecutionTimeout: 3 * time.Second})
+	assert.Equal(t, schemas.CodeModeLanguageJavaScript, kept.Language, "an update without a language must keep the base's")
+	assert.Equal(t, schemas.CodeModeLanguageStarlark, base.Language, "the base record must not change")
 }
 
 // A request keeps the record its code mode tools were first offered under: a configuration change
