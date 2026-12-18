@@ -97,9 +97,11 @@ func newStream(ctx *schemas.BifrostContext, e *endpoint, resp *http.Response, st
 // armIdleTimeout starts the idle guard, a timer, on the stream's way out of newStream: only once the
 // stream is built, so a panic while building it leaves no timer running.
 func (s *Stream) armIdleTimeout(ctx *schemas.BifrostContext, e *endpoint, resp *http.Response) {
-	_, s.limits.streamByCaller = ctx.Value(schemas.BifrostContextKeyStreamIdleTimeout).(time.Duration)
+	_, preset := ctx.Value(schemas.BifrostContextKeyStreamIdleTimeout).(time.Duration)
 	providerUtils.SetStreamIdleTimeoutIfEmpty(ctx, e.streamIdle)
 	idle := providerUtils.GetStreamIdleTimeout(ctx)
+	requested, _ := ctx.Value(schemas.BifrostContextKeyStreamIdleTimeoutRequested).(time.Duration)
+	s.limits.streamByCaller = preset || (requested > 0 && requested == idle)
 	// A caller may set its own idle timeout; the error names the one actually enforced.
 	s.limits.streamSeconds = max(1, int(idle.Round(time.Second)/time.Second))
 	s.reader, s.stop = providerUtils.NewIdleTimeoutReader(resp.Body, resp.Body, idle, ctx)

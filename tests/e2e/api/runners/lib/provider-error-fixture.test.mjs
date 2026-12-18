@@ -164,3 +164,32 @@ test("a rerank body that is not a JSON object is refused and the fixture keeps s
   assert.equal(ok.status, 200, "a valid rerank after the malformed ones");
   assert.deepEqual((await ok.json()).data.map((d) => d.index), [1, 0]);
 });
+
+// upstream-stall opens a stream, sends its first content chunk, and finishes only after a pause, so a
+// deadline shorter than the pause runs out with the stream open. A non-streamed request waits the pause.
+test("upstream-stall sends its first chunk at once and the rest after a pause", async (t) => {
+  const post = await startFixture(t);
+  const started = Date.now();
+  const streamed = await post({ model: "upstream-stall", messages: [{ role: "user", content: "hi" }], stream: true });
+  assert.equal(streamed.status, 200);
+  const reader = streamed.body.getReader();
+  let text = "";
+  while (!text.includes("hello")) {
+    const { value, done } = await reader.read();
+    assert.ok(!done, `the stream ended before its first content chunk: ${text}`);
+    text += new TextDecoder().decode(value);
+  }
+  assert.ok(Date.now() - started < 1000, "the first content chunk was not sent at once");
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    text += new TextDecoder().decode(value);
+  }
+  assert.ok(Date.now() - started >= 2500, "the stream finished without pausing");
+  assert.ok(text.includes("data: [DONE]"), `the stream did not finish: ${text}`);
+  const plainStarted = Date.now();
+  const plain = await post({ model: "upstream-stall", messages: [{ role: "user", content: "hi" }] });
+  assert.equal(plain.status, 200);
+  assert.ok(Date.now() - plainStarted >= 2500, "the non-streamed answer did not wait the pause");
+});
+

@@ -1309,6 +1309,12 @@ func (bifrost *Bifrost) ChatCompletionRequest(ctx *schemas.BifrostContext, req *
 		defer cancelCtx()
 	}
 
+	// One x-bf-request-timeout budget for the whole call, agent tool
+	// execution and later turns included; each turn's handleRequest nests
+	// under this arm instead of starting a fresh timer.
+	stopRequestTimeout, _ := armRequestTimeout(ctx)
+	defer stopRequestTimeout()
+
 	response, err := bifrost.makeChatCompletionRequest(ctx, req)
 	if err != nil {
 		return nil, err
@@ -1316,12 +1322,13 @@ func (bifrost *Bifrost) ChatCompletionRequest(ctx *schemas.BifrostContext, req *
 
 	// Check if we should enter agent mode.
 	if bifrost.mcpManager != nil && req.SafeguardStage == 0 {
-		return bifrost.mcpManager.CheckAndExecuteAgentForChatRequest(
+		result, agentErr := bifrost.mcpManager.CheckAndExecuteAgentForChatRequest(
 			ctx,
 			req,
 			response,
 			bifrost.makeChatCompletionRequest,
 		)
+		return finishAgentCall(ctx, schemas.ChatCompletionRequest, req.Provider, req.Model, response, result, agentErr)
 	}
 
 	return response, nil
@@ -1414,6 +1421,10 @@ func (bifrost *Bifrost) ResponsesRequest(ctx *schemas.BifrostContext, req *schem
 		defer cancelCtx()
 	}
 
+	// One budget for the whole call, agent turns included; see ChatCompletionRequest.
+	stopRequestTimeout, _ := armRequestTimeout(ctx)
+	defer stopRequestTimeout()
+
 	response, err := bifrost.makeResponsesRequest(ctx, req)
 	if err != nil {
 		return nil, err
@@ -1421,12 +1432,13 @@ func (bifrost *Bifrost) ResponsesRequest(ctx *schemas.BifrostContext, req *schem
 
 	// Check if we should enter agent mode.
 	if bifrost.mcpManager != nil {
-		return bifrost.mcpManager.CheckAndExecuteAgentForResponsesRequest(
+		result, agentErr := bifrost.mcpManager.CheckAndExecuteAgentForResponsesRequest(
 			ctx,
 			req,
 			response,
 			bifrost.makeResponsesRequest,
 		)
+		return finishAgentCall(ctx, schemas.ResponsesRequest, req.Provider, req.Model, response, result, agentErr)
 	}
 
 	return response, nil
@@ -6072,6 +6084,13 @@ func (bifrost *Bifrost) shouldTryFallbacks(ctx *schemas.BifrostContext, req *sch
 		return false
 	}
 
+	// The caller's total deadline already passed: a fallback would only run
+	// pre-hooks and routing on a cancelled context before failing too.
+	if requestTimeoutFired(ctx) {
+		bifrost.logger.Debug("request timeout fired, we should not try fallbacks")
+		return false
+	}
+
 	// Check if this is a short-circuit error that doesn't allow fallbacks
 	// Note: AllowFallbacks = nil is treated as true (allow fallbacks by default)
 	if primaryErr.AllowFallbacks != nil && !*primaryErr.AllowFallbacks {
@@ -6374,6 +6393,14 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 		stampRequestedRoute(ctx, requested)
 	}
 
+	// Arms once for the whole call, including every fallback attempt below --
+	// a caller's declared total-duration budget must not restart per attempt,
+	// or a request with N configured fallbacks could take up to N times the
+	// declared deadline. See armRequestTimeout's doc comment.
+	stopRequestTimeout, _ := armRequestTimeout(ctx)
+	defer stopRequestTimeout()
+	defer func() { bifrostErr = asRequestTimeoutError(ctx, bifrostErr) }()
+
 	// Reset first on turn 1 so a reused caller context starts clean. A later agent turn
 	// keeps turn 1's totals so earlier turns' provider time is not counted as overhead.
 	if continuation == nil {
@@ -6531,7 +6558,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 		tracer.EndSpan(handle, schemas.SpanStatusError, "fallback failed")
 
 		// Check if we should continue with more fallbacks
-		if !bifrost.shouldContinueWithFallbacks(fallback, fallbackErr) {
+		if requestTimeoutFired(ctx) || !bifrost.shouldContinueWithFallbacks(fallback, fallbackErr) {
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelError, fmt.Sprintf("Fallback %s/%s failed (%s); halting further fallbacks", fallback.Provider, fallback.Model, routingErrorSummary(fallbackErr)))
 			return nil, fallbackErr
 		}
@@ -6669,6 +6696,15 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 		stampRequestedRoute(ctx, requested)
 	}
 
+	// Arms once for the whole call, including every fallback attempt below.
+	// See the identical comment in handleRequest, and armRequestTimeout's doc
+	// comment, for why this must not restart per attempt. Every return path
+	// below either wraps the returned channel with wrapStreamForRequestTimeout
+	// (success: stop only once the caller has fully drained the stream) or
+	// calls stopRequestTimeout directly (error: nothing to wrap).
+	stopRequestTimeout, requestTimeoutArmed := armRequestTimeout(ctx)
+	defer func() { bifrostErr = asRequestTimeoutError(ctx, bifrostErr) }()
+
 	ctx.ResetUpstreamLatency()
 	ctx.ResetStreamOverhead()
 	// Whole-request start for overhead on the streaming short-circuit path; the
@@ -6702,6 +6738,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	validateErr := validateRequestAfterPreRequestHooks(req)
 	bifrost.endCoreSpan(preDispatchSpan)
 	if validateErr != nil {
+		stopRequestTimeout()
 		// Returning before tryStreamRequest skips the downstream log drain, so
 		// flush any PreRequestHook-emitted plugin logs here.
 		flushPluginLogs(ctx)
@@ -6737,10 +6774,12 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	// Check if we should proceed with fallbacks
 	shouldTryFallbacks := bifrost.shouldTryFallbacks(ctx, req, primaryErr)
 	if !shouldTryFallbacks {
-		if primaryErr == nil {
-			served = &schemas.Route{Provider: provider, Model: model}
+		if primaryErr != nil {
+			stopRequestTimeout()
+			return primaryResult, primaryErr
 		}
-		return primaryResult, primaryErr
+		served = &schemas.Route{Provider: provider, Model: model}
+		return wrapStreamForRequestTimeout(ctx, primaryResult, stopRequestTimeout, requestTimeoutArmed), nil
 	}
 
 	// Mirror handleRequest: register core on the engines-used list and post
@@ -6812,7 +6851,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 			tracer.EndSpan(handle, schemas.SpanStatusOk, "")
 			served = &schemas.Route{Provider: fallback.Provider, Model: fallback.Model}
 			servedFallback = true
-			return result, nil
+			return wrapStreamForRequestTimeout(ctx, result, stopRequestTimeout, requestTimeoutArmed), nil
 		}
 
 		// End span with error status
@@ -6822,7 +6861,8 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 		tracer.EndSpan(handle, schemas.SpanStatusError, "fallback failed")
 
 		// Check if we should continue with more fallbacks
-		if !bifrost.shouldContinueWithFallbacks(fallback, fallbackErr) {
+		if requestTimeoutFired(ctx) || !bifrost.shouldContinueWithFallbacks(fallback, fallbackErr) {
+			stopRequestTimeout()
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelError, fmt.Sprintf("Fallback %s/%s failed (%s); halting further fallbacks", fallback.Provider, fallback.Model, routingErrorSummary(fallbackErr)))
 			return nil, fallbackErr
 		}
@@ -6831,6 +6871,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 		fallbackAttempts = append(fallbackAttempts, fallbackAttemptOf(fallback, fallbackErr))
 	}
 
+	stopRequestTimeout()
 	ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelError, fmt.Sprintf("All %d fallback(s) exhausted; returning primary error (%s)", len(fallbacks), routingErrorSummary(primaryErr)))
 	// All providers failed, return the original error, with the provider headers it came with
 	restoreProviderResponseHeaders(ctx, primaryHeaders)

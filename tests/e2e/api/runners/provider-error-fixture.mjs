@@ -65,6 +65,11 @@ behaviours["upstream-usage-truncated"] = () => ({ ...behaviours["upstream-ok"]()
 // upstream-cut starts answering as upstream-ok does and drops the connection partway: a stream gets its first
 // content chunk and then a closed socket, a non-streamed request a closed socket.
 behaviours["upstream-cut"] = () => ({ ...behaviours["upstream-ok"](), cut: true });
+// upstream-stall starts answering as upstream-ok does and then goes quiet for STALL_MS before it finishes: a
+// stream gets its first content chunk, then the rest after the pause; a non-streamed request gets the whole
+// completion after the pause. It lets a case run a deadline out while a stream is open.
+const STALL_MS = 3000;
+behaviours["upstream-stall"] = () => ({ ...behaviours["upstream-ok"](), stallMs: STALL_MS });
 
 // A streamed chat request (stream: true) that a behaviour answers with a completion gets the same
 // answer as server-sent chunks: the role, the content, the finish reason, the usage when
@@ -385,6 +390,14 @@ const server = http.createServer((req, res) => {
 				res.write(first);
 				return setTimeout(() => req.socket.destroy(), 100);
 			}
+			if (r.stallMs && parsed.stream === true) {
+				const frames = streamChunks(JSON.parse(r.body), false).split("\n\n");
+				res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+				res.write(frames.slice(0, 2).join("\n\n") + "\n\n");
+				const rest = setTimeout(() => res.end(frames.slice(2).join("\n\n")), r.stallMs);
+				res.on("close", () => clearTimeout(rest));
+				return;
+			}
 			if (r.truncateAfterUsage && parsed.stream === true) {
 				const completion = JSON.parse(r.body);
 				const base = { id: completion.id, object: "chat.completion.chunk", created: completion.created, model: completion.model };
@@ -405,6 +418,9 @@ const server = http.createServer((req, res) => {
 		};
 		if (r.delayMs) {
 			return setTimeout(answer, r.delayMs);
+		}
+		if (r.stallMs && parsed.stream !== true) {
+			return setTimeout(answer, r.stallMs);
 		}
 		answer();
 	});
