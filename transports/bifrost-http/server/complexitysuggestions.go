@@ -281,7 +281,7 @@ func (s *BifrostHTTPServer) complexityImpactRouters() complexityImpactRouterStor
 // complexityImpactModels names the model each of a router's tiers is priced
 // at: its highest-weighted target that names both a provider and a model
 // (targets are read heaviest first). A tier without one is not priced, and a
-// router the store does not hold (the Complexity Router page's) has none. A
+// router the store does not hold has none. A
 // store that cannot be read fails the report rather than price nothing.
 func complexityImpactModels(ctx context.Context, store complexityImpactRouterStore, routerID string) (map[string]handlers.ComplexityImpactModel, error) {
 	models := map[string]handlers.ComplexityImpactModel{}
