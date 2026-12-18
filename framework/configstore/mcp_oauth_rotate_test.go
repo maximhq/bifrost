@@ -58,6 +58,7 @@ func baseRotateFields(clientID, clientSecret string) MCPOAuthConfigFields {
 func seedRotateToken(t *testing.T, s *RDBConfigStore, id, oauthConfigID, authMode, status string) {
 	t.Helper()
 	require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{
+		TargetKind:    schemas.CredentialTargetMCPClient,
 		ID:            id,
 		AuthMode:      authMode,
 		OauthConfigID: oauthConfigID,
@@ -509,7 +510,7 @@ func TestRecordOAuthFlowIssuer(t *testing.T) {
 	ctx := context.Background()
 	seedRotateOauthConfig(t, s, "cfg-flow", "client", "secret")
 	flow := &tables.TableMCPOauthFlow{
-		ID: "flow-1", MCPClientID: "mcp-1", OauthConfigID: "cfg-flow", State: "state-1", CodeVerifier: "verifier-1",
+		ID: "flow-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "mcp-1", OauthConfigID: "cfg-flow", State: "state-1", CodeVerifier: "verifier-1",
 		FlowMode: "admin", Status: "pending", ExpiresAt: time.Now().Add(time.Minute),
 	}
 	require.NoError(t, s.CreateOauthUserSession(ctx, flow))

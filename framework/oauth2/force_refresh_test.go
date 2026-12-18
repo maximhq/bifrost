@@ -21,11 +21,11 @@ import (
 // same name): scoped to (auth_mode, identity-for-that-mode, mcp_client_id)
 // and, mirroring the real implementation, only returns rows whose Status is
 // "active".
-func (s *testConfigStore) GetOauthUserTokenByMode(_ context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPOauthToken, error) {
+func (s *testConfigStore) GetOauthUserTokenByMode(_ context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) (*tables.TableMCPOauthToken, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, token := range s.oauthTokens {
-		if token.MCPClientID != mcpClientID || token.Status != "active" {
+		if token.TargetID != target.ID || token.Status != "active" {
 			continue
 		}
 		switch mode {
@@ -182,7 +182,8 @@ func TestForceRefreshAccessToken_PerUserOAuth_ResolvesAndRefreshesToken(t *testi
 	store.oauthTokens[userTokenID] = &tables.TableMCPOauthToken{
 		ID:            userTokenID,
 		AuthMode:      "session",
-		MCPClientID:   mcpClientID,
+		TargetKind:    schemas.CredentialTargetMCPClient,
+		TargetID:      mcpClientID,
 		OauthConfigID: oauthConfigID,
 		SessionID:     "sess-1",
 		Status:        "active",

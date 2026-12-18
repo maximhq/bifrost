@@ -175,11 +175,11 @@ func (w *OAuthTokenRefreshWorker) refreshExpiredTokens(ctx context.Context) {
 		// rejections are already surfaced by the token's Status flipping to
 		// "needs_reauth" inside RefreshAccessToken.
 		if err := w.provider.RefreshAccessToken(ctx, token.ID); err != nil {
-			w.logger.Debug("Failed to refresh token: token_id: %s, mcp_client_id: %s, error: %s", token.ID, token.MCPClientID, err.Error())
+			w.logger.Debug("Failed to refresh token: token_id: %s, mcp_client_id: %s, error: %s", token.ID, token.TargetID, err.Error())
 		} else {
 			w.logger.Debug("Successfully refreshed token: %s", token.ID)
-			if cb := w.onTokenRefreshed.Load(); cb != nil && token.MCPClientID != "" {
-				(*cb)(token.MCPClientID, token.AuthMode)
+			if cb := w.onTokenRefreshed.Load(); cb != nil && token.TargetID != "" {
+				(*cb)(token.TargetID, token.AuthMode)
 			}
 		}
 	}

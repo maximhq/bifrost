@@ -788,7 +788,8 @@ func TestTableMCPOauthFlow_EncryptDecrypt(t *testing.T) {
 
 	flow := &TableMCPOauthFlow{
 		ID:            "flow-1",
-		MCPClientID:   "mcp-1",
+		TargetKind:    schemas.CredentialTargetMCPClient,
+		TargetID:      "mcp-1",
 		OauthConfigID: "oauth-cfg-1",
 		State:         "csrf-state-token",
 		CodeVerifier:  "pkce-code-verifier-secret",
@@ -814,7 +815,8 @@ func TestTableMCPOauthFlow_EmptyCodeVerifier_NoError(t *testing.T) {
 
 	flow := &TableMCPOauthFlow{
 		ID:            "flow-empty",
-		MCPClientID:   "mcp-1",
+		TargetKind:    schemas.CredentialTargetMCPClient,
+		TargetID:      "mcp-1",
 		OauthConfigID: "oauth-cfg-1",
 		State:         "csrf-state-empty",
 		FlowMode:      "admin",
@@ -1879,7 +1881,8 @@ func TestTableMCPOauthFlow_EncryptionDisabled_StoresPlaintext(t *testing.T) {
 
 	flow := &TableMCPOauthFlow{
 		ID:            "flow-dis-1",
-		MCPClientID:   "mcp-1",
+		TargetKind:    schemas.CredentialTargetMCPClient,
+		TargetID:      "mcp-1",
 		OauthConfigID: "oauth-cfg-1",
 		State:         "csrf-state",
 		CodeVerifier:  "verifier-plain",

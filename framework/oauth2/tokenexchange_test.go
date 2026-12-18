@@ -569,7 +569,7 @@ func (s *testConfigStore) CreateOauthToken(_ context.Context, token *tables.Tabl
 	defer s.mu.Unlock()
 	// Mirror the real upsert: one admin row per MCP client.
 	for _, existing := range s.oauthTokens {
-		if existing.AuthMode == "admin" && token.AuthMode == "admin" && existing.MCPClientID == token.MCPClientID {
+		if existing.AuthMode == "admin" && token.AuthMode == "admin" && existing.TargetID == token.TargetID {
 			token.ID = existing.ID
 			break
 		}
@@ -2146,7 +2146,7 @@ func TestIDJAGAdminCredential_RenewsFromLiveSession(t *testing.T) {
 		store.mu.Lock()
 		defer store.mu.Unlock()
 		for _, tok := range store.oauthTokens {
-			if tok.AuthMode == "admin" && tok.MCPClientID == cfg.ID {
+			if tok.AuthMode == "admin" && tok.TargetID == cfg.ID {
 				return tok
 			}
 		}

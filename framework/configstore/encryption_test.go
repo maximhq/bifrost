@@ -100,8 +100,8 @@ func TestEncryptPlaintextRows_EncryptsAllTables(t *testing.T) {
 		"session-plaintext-token", future, now, now)
 
 	insertPlaintextRow(t, db,
-		`INSERT INTO mcp_oauth_tokens (id, auth_mode, access_token, refresh_token, token_type, encryption_status, expires_at, created_at, updated_at)
-		 VALUES (?, 'shared', ?, ?, 'Bearer', 'plain_text', ?, ?, ?)`,
+		`INSERT INTO mcp_oauth_tokens (id, auth_mode, target_kind, access_token, refresh_token, token_type, encryption_status, expires_at, created_at, updated_at)
+		 VALUES (?, 'shared', 'mcp_client', ?, ?, 'Bearer', 'plain_text', ?, ?, ?)`,
 		"tok-1", "plaintext-access-token", "plaintext-refresh-token", future, now, now)
 
 	insertPlaintextRow(t, db,
@@ -302,8 +302,8 @@ func TestEncryptPlaintextOAuthTokens(t *testing.T) {
 	future := time.Now().Add(time.Hour).UTC().Format("2006-01-02 15:04:05")
 
 	insertPlaintextRow(t, db,
-		`INSERT INTO mcp_oauth_tokens (id, auth_mode, access_token, refresh_token, token_type, encryption_status, expires_at, created_at, updated_at)
-		 VALUES (?, 'shared', ?, ?, 'Bearer', 'plain_text', ?, ?, ?)`,
+		`INSERT INTO mcp_oauth_tokens (id, auth_mode, target_kind, access_token, refresh_token, token_type, encryption_status, expires_at, created_at, updated_at)
+		 VALUES (?, 'shared', 'mcp_client', ?, ?, 'Bearer', 'plain_text', ?, ?, ?)`,
 		"tok-batch-1", "access-1", "refresh-1", future, now, now)
 
 	count, err := store.encryptPlaintextOAuthTokens(ctx)
@@ -1416,8 +1416,8 @@ func TestEncryptPlaintextOAuthTokens_EmptyRefreshToken(t *testing.T) {
 	future := time.Now().Add(time.Hour).UTC().Format("2006-01-02 15:04:05")
 
 	insertPlaintextRow(t, db,
-		`INSERT INTO mcp_oauth_tokens (id, auth_mode, access_token, refresh_token, token_type, encryption_status, expires_at, created_at, updated_at)
-		 VALUES (?, 'shared', ?, '', 'Bearer', 'plain_text', ?, ?, ?)`,
+		`INSERT INTO mcp_oauth_tokens (id, auth_mode, target_kind, access_token, refresh_token, token_type, encryption_status, expires_at, created_at, updated_at)
+		 VALUES (?, 'shared', 'mcp_client', ?, '', 'Bearer', 'plain_text', ?, ?, ?)`,
 		"tok-no-refresh", "access-only-startup", future, now, now)
 
 	count, err := store.encryptPlaintextOAuthTokens(ctx)

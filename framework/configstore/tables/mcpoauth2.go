@@ -214,24 +214,26 @@ type TableMCPOauthToken struct {
 	// oauth_config was deleted before the orphan-cleanup fix (see
 	// DeleteMCPClientConfig) may have no derivable client/config and is left
 	// with the empty string rather than rejected by a migration.
-	MCPClientID      string     `gorm:"type:varchar(255);index" json:"mcp_client_id"`             // Which MCP server
-	OauthConfigID    string     `gorm:"type:varchar(255);index" json:"oauth_config_id"`           // Template OAuth config (holds client_id, token_url, etc.)
-	SessionID        string     `gorm:"type:varchar(255);index" json:"session_id,omitempty"`      // Session-mode identity: client-asserted x-bf-mcp-session-id. Empty for shared/vk/user mode rows.
-	VirtualKeyID     *string    `gorm:"type:varchar(255);index" json:"virtual_key_id"`            // VK identity (vk-mode rows)
-	UserID           *string    `gorm:"type:varchar(255);index" json:"user_id"`                   // User identity (user-mode rows; populated by enterprise middleware/governance)
-	Status           string     `gorm:"type:varchar(20);not null;default:'active'" json:"status"` // 'active' | 'orphaned' | 'needs_reauth' — only 'active' satisfies a runtime lookup; the others are surfaced in the UI with distinct copy
-	StatusReason     string     `gorm:"type:text" json:"status_reason,omitempty"`                 // Why Status left 'active': the provider's refresh rejection (HTTP status plus the OAuth error and description), a credential rotation, or a failed admin exchange. Empty while active; cleared whenever the row becomes active again
-	AccessToken      string     `gorm:"type:text;not null" json:"-"`                              // Encrypted access token
-	RefreshToken     string     `gorm:"type:text" json:"-"`                                       // Encrypted refresh token (optional)
-	TokenType        string     `gorm:"type:varchar(50);not null" json:"token_type"`              // "Bearer"
-	ExpiresAt        *time.Time `gorm:"index" json:"expires_at,omitempty"`                        // Token expiration (nil means unknown/non-expiring)
-	Scopes           string     `gorm:"type:text" json:"scopes"`                                  // JSON array of granted scopes
-	LastRefreshedAt  *time.Time `gorm:"index" json:"last_refreshed_at,omitempty"`                 // Track when token was last refreshed
-	SignedInAt       *time.Time `gorm:"index" json:"signed_in_at,omitempty"`                      // When consent last completed for this row; unlike UpdatedAt, a refresh does not move it
-	StoodInAt        *time.Time `gorm:"index" json:"stood_in_at,omitempty"`                       // When this row last stood in for the client's dead admin credential on a tool-list refresh; NULL on every other row
-	EncryptionStatus string     `gorm:"type:varchar(20);default:'plain_text'" json:"-"`
-	CreatedAt        time.Time  `gorm:"index;not null" json:"created_at"`
-	UpdatedAt        time.Time  `gorm:"index;not null" json:"updated_at"`
+	MCPClientID      string                       `gorm:"type:varchar(255);index" json:"mcp_client_id"`                      // Which MCP server
+	TargetKind       schemas.CredentialTargetKind `gorm:"type:varchar(32);not null;default:'mcp_client'" json:"target_kind"` // Kind of target the credential is for; mcp_client on every row an older node wrote
+	TargetID         string                       `gorm:"type:varchar(255);not null;default:''" json:"target_id"`                                // The target's ID; for mcp_client rows the same as MCPClientID, which non-MCP rows leave empty
+	OauthConfigID    string                       `gorm:"type:varchar(255);index" json:"oauth_config_id"`                    // Template OAuth config (holds client_id, token_url, etc.)
+	SessionID        string                       `gorm:"type:varchar(255);index" json:"session_id,omitempty"`               // Session-mode identity: client-asserted x-bf-mcp-session-id. Empty for shared/vk/user mode rows.
+	VirtualKeyID     *string                      `gorm:"type:varchar(255);index" json:"virtual_key_id"`                     // VK identity (vk-mode rows)
+	UserID           *string                      `gorm:"type:varchar(255);index" json:"user_id"`                            // User identity (user-mode rows; populated by enterprise middleware/governance)
+	Status           string                       `gorm:"type:varchar(20);not null;default:'active'" json:"status"`          // 'active' | 'orphaned' | 'needs_reauth' — only 'active' satisfies a runtime lookup; the others are surfaced in the UI with distinct copy
+	StatusReason     string                       `gorm:"type:text" json:"status_reason,omitempty"`                          // Why Status left 'active': the provider's refresh rejection (HTTP status plus the OAuth error and description), a credential rotation, or a failed admin exchange. Empty while active; cleared whenever the row becomes active again
+	AccessToken      string                       `gorm:"type:text;not null" json:"-"`                                       // Encrypted access token
+	RefreshToken     string                       `gorm:"type:text" json:"-"`                                                // Encrypted refresh token (optional)
+	TokenType        string                       `gorm:"type:varchar(50);not null" json:"token_type"`                       // "Bearer"
+	ExpiresAt        *time.Time                   `gorm:"index" json:"expires_at,omitempty"`                                 // Token expiration (nil means unknown/non-expiring)
+	Scopes           string                       `gorm:"type:text" json:"scopes"`                                           // JSON array of granted scopes
+	LastRefreshedAt  *time.Time                   `gorm:"index" json:"last_refreshed_at,omitempty"`                          // Track when token was last refreshed
+	SignedInAt       *time.Time                   `gorm:"index" json:"signed_in_at,omitempty"`                               // When consent last completed for this row; unlike UpdatedAt, a refresh does not move it
+	StoodInAt        *time.Time                   `gorm:"index" json:"stood_in_at,omitempty"`                                // When this row last stood in for the client's dead admin credential on a tool-list refresh; NULL on every other row
+	EncryptionStatus string                       `gorm:"type:varchar(20);default:'plain_text'" json:"-"`
+	CreatedAt        time.Time                    `gorm:"index;not null" json:"created_at"`
+	UpdatedAt        time.Time                    `gorm:"index;not null" json:"updated_at"`
 
 	// Display-only relations (no DB-level FK constraint — "-:migration" skips
 	// both constraint creation and ordinary column migration for these two
@@ -263,6 +265,7 @@ func (TableMCPOauthToken) TableName() string {
 
 // BeforeSave hook
 func (t *TableMCPOauthToken) BeforeSave(tx *gorm.DB) error {
+	syncTargetColumns(t.TargetKind, &t.TargetID, &t.MCPClientID)
 	// Ensure token type is set
 	if t.TokenType == "" {
 		t.TokenType = "Bearer"
@@ -281,6 +284,7 @@ func (t *TableMCPOauthToken) BeforeSave(tx *gorm.DB) error {
 
 // AfterFind hook to decrypt sensitive fields
 func (t *TableMCPOauthToken) AfterFind(tx *gorm.DB) error {
+	fillTargetID(t.TargetKind, &t.TargetID, t.MCPClientID)
 	if t.EncryptionStatus == EncryptionStatusEncrypted {
 		if err := decryptString(&t.AccessToken); err != nil {
 			return fmt.Errorf("failed to decrypt oauth access token: %w", err)
@@ -290,6 +294,34 @@ func (t *TableMCPOauthToken) AfterFind(tx *gorm.DB) error {
 		}
 	}
 	return nil
+}
+
+// Target is the row's target with only its kind and ID set.
+func (t *TableMCPOauthToken) Target() schemas.CredentialTarget {
+	return schemas.CredentialTarget{Kind: t.TargetKind, ID: t.TargetID}
+}
+
+// syncTargetColumns keeps mcp_client_id and target_id in step before a write. An mcp_client row
+// holds its client's ID in both, so a node that reads only mcp_client_id finds every MCP row; a
+// row of any other kind leaves mcp_client_id empty, so no MCP lookup or index ever matches it.
+func syncTargetColumns(kind schemas.CredentialTargetKind, targetID, mcpClientID *string) {
+	if kind != "" && kind != schemas.CredentialTargetMCPClient {
+		*mcpClientID = ""
+		return
+	}
+	if *targetID == "" {
+		*targetID = *mcpClientID
+		return
+	}
+	*mcpClientID = *targetID
+}
+
+// fillTargetID gives an mcp_client row read without a target_id the ID in its mcp_client_id: a
+// node that predates target_id writes only mcp_client_id, and the column defaults the kind.
+func fillTargetID(kind schemas.CredentialTargetKind, targetID *string, mcpClientID string) {
+	if *targetID == "" && (kind == "" || kind == schemas.CredentialTargetMCPClient) {
+		*targetID = mcpClientID
+	}
 }
 
 // TableMCPOauthFlow tracks a single in-flight OAuth authorize attempt — the
@@ -317,9 +349,11 @@ func (t *TableMCPOauthToken) AfterFind(tx *gorm.DB) error {
 const MCPOauthFlowOriginHome = "home"
 
 type TableMCPOauthFlow struct {
-	ID            string `gorm:"type:varchar(255);primaryKey" json:"id"`                  // Flow UUID
-	MCPClientID   string `gorm:"type:varchar(255);not null;index" json:"mcp_client_id"`   // Which MCP server this auth is for
-	OauthConfigID string `gorm:"type:varchar(255);not null;index" json:"oauth_config_id"` // Template OAuth config (holds client_id, token_url, etc.)
+	ID            string                       `gorm:"type:varchar(255);primaryKey" json:"id"`                            // Flow UUID
+	MCPClientID   string                       `gorm:"type:varchar(255);not null;index" json:"mcp_client_id"`             // Which MCP server this auth is for
+	TargetKind    schemas.CredentialTargetKind `gorm:"type:varchar(32);not null;default:'mcp_client'" json:"target_kind"` // Kind of target the flow is for
+	TargetID      string                       `gorm:"type:varchar(255);not null;default:''" json:"target_id"`                                // The target's ID; for mcp_client rows the same as MCPClientID, which non-MCP rows leave empty
+	OauthConfigID string                       `gorm:"type:varchar(255);not null;index" json:"oauth_config_id"`           // Template OAuth config (holds client_id, token_url, etc.)
 	// State is the CSRF state token sent to the OAuth provider. It is UNIQUE:
 	// one state maps to exactly one flow. The tag used to declare a plain index
 	// under this same name, which made the raw CREATE UNIQUE INDEX IF NOT EXISTS
@@ -367,7 +401,9 @@ func (TableMCPOauthFlow) TableName() string {
 	return "mcp_oauth_flows"
 }
 
+// BeforeSave keeps the target columns in step, defaults Status to pending and encrypts the PKCE verifier.
 func (s *TableMCPOauthFlow) BeforeSave(tx *gorm.DB) error {
+	syncTargetColumns(s.TargetKind, &s.TargetID, &s.MCPClientID)
 	if s.Status == "" {
 		s.Status = "pending"
 	}
@@ -382,13 +418,20 @@ func (s *TableMCPOauthFlow) BeforeSave(tx *gorm.DB) error {
 	return nil
 }
 
+// AfterFind fills a missing target_id from mcp_client_id and decrypts the PKCE verifier.
 func (s *TableMCPOauthFlow) AfterFind(tx *gorm.DB) error {
+	fillTargetID(s.TargetKind, &s.TargetID, s.MCPClientID)
 	if s.EncryptionStatus == EncryptionStatusEncrypted && s.CodeVerifier != "" {
 		if err := decryptString(&s.CodeVerifier); err != nil {
 			return fmt.Errorf("failed to decrypt oauth flow code verifier: %w", err)
 		}
 	}
 	return nil
+}
+
+// Target is the row's target with only its kind and ID set.
+func (s *TableMCPOauthFlow) Target() schemas.CredentialTarget {
+	return schemas.CredentialTarget{Kind: s.TargetKind, ID: s.TargetID}
 }
 
 // ---------- Per-User OAuth Tables (deprecated) ----------

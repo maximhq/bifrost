@@ -44,7 +44,8 @@ func seedAccessToken(store *testConfigStore, oauthConfigID, authMode, tokenID, a
 		OauthConfigID: oauthConfigID,
 		// Admin rows are looked up by mcp_client_id (the key every admin row
 		// carries); the tests reuse the same identifier for both lookups.
-		MCPClientID:  oauthConfigID,
+		TargetKind:   schemas.CredentialTargetMCPClient,
+		TargetID:     oauthConfigID,
 		Status:       "active",
 		AccessToken:  accessToken,
 		RefreshToken: refreshToken,
@@ -246,7 +247,7 @@ func (s *testConfigStore) SetOauthStandInToken(_ context.Context, mcpClientID, t
 	defer s.mu.Unlock()
 	s.standInWrites++
 	for id, token := range s.oauthTokens {
-		if token.MCPClientID != mcpClientID {
+		if token.TargetID != mcpClientID {
 			continue
 		}
 		if id == tokenID {
@@ -263,7 +264,7 @@ func (s *testConfigStore) standIn(mcpClientID string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for id, token := range s.oauthTokens {
-		if token.MCPClientID == mcpClientID && token.StoodInAt != nil {
+		if token.TargetID == mcpClientID && token.StoodInAt != nil {
 			return id
 		}
 	}
@@ -277,7 +278,7 @@ func (s *testConfigStore) GetLastSignedInOauthUserTokens(_ context.Context, mcpC
 	defer s.mu.Unlock()
 	var rows []tables.TableMCPOauthToken
 	for _, token := range s.oauthTokens {
-		if token.MCPClientID != mcpClientID || token.Status != "active" {
+		if token.TargetID != mcpClientID || token.Status != "active" {
 			continue
 		}
 		switch token.AuthMode {
