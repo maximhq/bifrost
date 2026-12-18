@@ -459,13 +459,16 @@ function expandScenario(sc) {
         // A key is named "<provider>-<key>", which is how targets, fallbacks and pins refer to it.
         for (const k of step.keys || ["k1"]) {
           created.keys.push(`${step.ref}-${k}`);
-          mutation(`add key ${k} to provider ${step.ref}`, "POST", ["api", "providers", nameSeg(sid, step.ref), "keys"], {
+          const keyBody = {
             id: nameSeg(sid, `${step.ref}-${k}`),
             name: nameSeg(sid, `${step.ref}-${k}`),
             value: "test-key",
             models: (step.keyModels || {})[k] || providerModels,
             weight: (step.keyWeights || {})[k] ?? 1,
-          });
+          };
+          // evalKeys names the keys marked "use for evaluations", the only keys an evaluator's model calls run on.
+          if ((step.evalKeys || []).includes(k)) keyBody.use_for_evals = true;
+          mutation(`add key ${k} to provider ${step.ref}`, "POST", ["api", "providers", nameSeg(sid, step.ref), "keys"], keyBody);
         }
         if (step.readd) catalogWait([step.ref]);
         break;
@@ -601,6 +604,58 @@ function expandScenario(sc) {
         const name = uniq(step.label);
         items.push(item(nextId("send"), name, sendRequest({ ...step, as: varName }),
           events(requestIdPrerequest(varName), singleTest(name, sendAssertLines(step), cleanupTarget))));
+        break;
+      }
+      case "evalExecute": {
+        // Runs a draft AI evaluator whose judge is the provider and model the step names, and asserts the
+        // execution completed on the eval key it names with an ok score: the judge call reached the fixture
+        // through the gateway and answered the verdict the evaluator parses.
+        awaitCatalog();
+        const name = uniq(step.label);
+        const body = {
+          draft: {
+            type: "ai",
+            config: { instructions: "Answer whether the reply greets the reader.", grading_style: "yes_no", provider: nameSeg(sid, step.providerRef), model: step.model },
+          },
+          variables: {},
+          wait_ms: 60000,
+        };
+        items.push(item(nextId("eval-execute"), name, request("POST", url(["api", "evals", "evaluators", "execute"]), body), events(null, singleTest(name, [
+          "if (pm.response.code !== 200) { throw new Error('expected status 200 got ' + pm.response.code + ' body ' + pm.response.text().slice(0, 600)); }",
+          "var ex = (pm.response.json() || {}).execution || {};",
+          "if (ex.status !== 'completed') { throw new Error('execution status ' + ex.status + ': ' + JSON.stringify(ex).slice(0, 600)); }",
+          `var wantEvalKey = ${jsName(sid, step.keyRef)};`,
+          "if (ex.key_id !== wantEvalKey) { throw new Error('the execution ran on key ' + ex.key_id + ', expected the eval key ' + wantEvalKey); }",
+          "var score = (ex.result || {}).score || {};",
+          "if (score.status !== 'ok') { throw new Error('the judge call did not score: ' + JSON.stringify(ex.result).slice(0, 600)); }",
+          "if (ex.result.pass !== true) { throw new Error('the judge verdict did not pass: ' + JSON.stringify(ex.result).slice(0, 600)); }",
+        ], cleanupTarget))));
+        break;
+      }
+      case "evalLog": {
+        // The log rows of the scenario's evaluator model calls, told from its other requests by the user agent
+        // every judge call carries. They are listed under every provider the step names, so a call a router
+        // moved to another of them is listed too and fails the checks rather than going unseen.
+        const name = uniq(step.label);
+        const query = [{ key: "providers", value: step.providers.map((r) => nameSeg(sid, r)).join(",") }, { key: "limit", value: "50" }];
+        const e = step.expect;
+        items.push(item(nextId("eval-log"), name, request("GET", url(["api", "logs"], query), null),
+          events(pollPrerequest(0.3), pollTest(name, [
+            "if (pm.response.code !== 200) { throw new Error('logs status ' + pm.response.code + ' ' + pm.response.text().slice(0, 300)); }",
+            "var rows = ((pm.response.json() || {}).logs || []).filter(function (l) { return l.user_agent === 'bifrost-evals/1'; });",
+            "if (!rows.length) { throw new Error('no evaluator model call is logged yet'); }",
+            `var wantProvider = ${jsName(sid, e.provider)};`,
+            `var wantModel = ${resolved(e.model)};`,
+            `var wantKey = ${jsName(sid, e.keyRef)};`,
+            "rows.forEach(function (row) {",
+            "  if (row.status === 'processing') { throw new Error('the log row ' + row.id + ' is still processing'); }",
+            "  if (row.provider !== wantProvider) { throw new Error('an evaluator call was served by provider ' + row.provider + ', expected ' + wantProvider); }",
+            "  if (row.model !== wantModel) { throw new Error('an evaluator call was served by model ' + row.model + ', expected ' + wantModel); }",
+            "  if (row.selected_key_id !== wantKey) { throw new Error('an evaluator call was served by key ' + row.selected_key_id + ', expected the eval key ' + wantKey); }",
+            "  if (row.model_router_id) { throw new Error('an evaluator call names router ' + row.model_router_id + '; no router may take it'); }",
+            "  if (row.status !== 'success') { throw new Error('an evaluator call ended ' + row.status); }",
+            "});",
+          ], cleanupTarget))));
         break;
       }
       case "distribution": {
@@ -1070,6 +1125,20 @@ const SCENARIOS = [
       { type: "deleteRouter", ref: "r" },
       { type: "send", model: h.route("a", h.m("ok", "a")), expect: { provider: "a" }, label: "deleted: the requested model serves" },
       { type: "router", ref: "bad", cel: "model ==", priority: 10, targets: [h.target("b", h.m("ok", "b"))], expectStatus: 400, expectSubstr: "invalid CEL expression", label: "a condition that does not compile is refused on create" },
+      { type: "cleanup" },
+    ]),
+
+  scenario("eval-pin-locked", "An evaluation call keeps its eval key, provider and model when a router matches its model",
+    "A router takes every request for provider a's judge model and moves it to provider b on key b-k1. An ordinary request for that model follows the router. An AI evaluator whose judge is that model runs on a's eval key, the only key of a marked for evaluations, and its judge call is served there by a with the judge model: no router moves it. A judge call carries no x-mr-case header, so the router's condition is scoped to the scenario's run-scoped provider instead.",
+    (h) => [
+      { type: "provider", ref: "a", keys: ["k1", "eval"], evalKeys: ["eval"] },
+      { type: "provider", ref: "b" },
+      { type: "router", ref: "r", cel: `provider == "${h.p("a")}" && model == "${h.m("judge", "judge")}"`, priority: 10, targets: [h.target("b", h.m("ok", "routed"), { keyRef: "b-k1" })] },
+      { type: "send", model: h.route("a", h.m("judge", "judge")), expect: { provider: "b", model: h.m("ok", "routed"), keyRef: "b-k1" }, label: "an ordinary request for the judge model follows the router" },
+      { type: "log", expect: { router: "r", provider: "b" }, label: "its row names the router" },
+      { type: "evalExecute", providerRef: "a", model: h.m("judge", "judge"), keyRef: "a-eval", label: "an AI evaluator judging with the same model runs on a's eval key and scores" },
+      { type: "evalLog", providers: ["a", "b"], expect: { provider: "a", model: h.m("judge", "judge"), keyRef: "a-eval" }, label: "the judge call was served by a with the judge model on the eval key, and no router took it" },
+      { type: "send", model: h.route("a", h.m("judge", "judge")), expect: { provider: "b", model: h.m("ok", "routed"), keyRef: "b-k1" }, label: "an ordinary request after the evaluation still follows the router" },
       { type: "cleanup" },
     ]),
 
