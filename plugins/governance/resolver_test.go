@@ -1709,7 +1709,8 @@ func TestPassthroughLiteralModelKeepsTheKeyRestriction(t *testing.T) {
 // A Bedrock control-plane listing keeps an id only when a Get for it could be served: the virtual key allows
 // it as written and a key the request may use admits it the way key selection does (enabled, inside the
 // virtual key's key restriction, the pinned key when one is pinned, listed in its models and not
-// blacklisted). An id no such key serves would answer the Get with no key found.
+// blacklisted). An id no such key serves would answer the Get with no key found. A request that brings
+// its own key, or skips key selection, uses no configured key, so the virtual key alone decides for it.
 func TestPassthroughLiteralListingKeepsOnlyIdsAKeyServes(t *testing.T) {
 	const (
 		listed      = "us.vendor.listed-profile"      // k1 and k2 both name it
@@ -1744,11 +1745,14 @@ func TestPassthroughLiteralListingKeepsOnlyIdsAKeyServes(t *testing.T) {
 		name    string
 		literal bool
 		pin     string
+		bypass  string // "direct": the request brings its own key; "skip": it skips key selection
 		want    string
 	}{
-		{"literal", true, "", listed + "," + second},
-		{"literal pinned to k1", true, "k1", listed},
-		{"not literal", false, "", strings.Join([]string{listed, blacklisted, second, unserved}, ",")},
+		{"literal", true, "", "", listed + "," + second},
+		{"literal pinned to k1", true, "k1", "", listed},
+		{"not literal", false, "", "", strings.Join([]string{listed, blacklisted, second, unserved}, ",")},
+		{"literal with a direct key", true, "", "direct", strings.Join([]string{listed, blacklisted, second, unserved}, ",")},
+		{"literal skipping key selection", true, "", "skip", strings.Join([]string{listed, blacklisted, second, unserved}, ",")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := presentCtx(mcpTestVKValue)
@@ -1761,10 +1765,78 @@ func TestPassthroughLiteralListingKeepsOnlyIdsAKeyServes(t *testing.T) {
 			}
 			access, err := plugin.ResolveAccess(ctx)
 			require.NoError(t, err)
+			switch tc.bypass {
+			case "direct":
+				ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{ID: "direct", Models: schemas.WhiteList{"*"}})
+			case "skip":
+				ctx.SetValue(schemas.BifrostContextKeySkipKeySelection, true)
+			}
 			resp := &schemas.BifrostPassthroughResponse{StatusCode: 200, Body: []byte(list)}
 			plugin.filterPassthroughModelList(ctx, access, "bedrock", resp)
 			assert.Equal(t, tc.want, string(resp.Body))
 		})
+	}
+}
+
+// BenchmarkPassthroughLiteralListing measures the governance filter on a literal (Bedrock control-plane)
+// listing: a virtual key allowing 20 profiles, restricted to the provider's keys by name or allowed
+// every key, a listing where every tenth entry is one of them, and a provider holding 3 or 50 keys, the
+// last one on "*".
+func BenchmarkPassthroughLiteralListing(b *testing.B) {
+	for _, restrictKeys := range []bool{true, false} {
+		for _, keyCount := range []int{3, 50} {
+			for _, entries := range []int{10, 1000} {
+				b.Run(fmt.Sprintf("restricted=%v/keys=%d/entries=%d", restrictKeys, keyCount, entries), func(b *testing.B) {
+					allowed := make([]string, 20)
+					for i := range allowed {
+						allowed[i] = fmt.Sprintf("us.vendor.allowed-%02d", i)
+					}
+					keys := make([]schemas.Key, keyCount)
+					vkKeys := make([]configstoreTables.TableKey, keyCount)
+					for i := range keys {
+						keys[i] = schemas.Key{ID: fmt.Sprintf("k%d", i), Models: schemas.WhiteList{fmt.Sprintf("us.vendor.other-%d", i)}}
+						vkKeys[i] = configstoreTables.TableKey{KeyID: keys[i].ID}
+					}
+					keys[keyCount-1].Models = schemas.WhiteList{"*"}
+					store := &liveFixture{configuredProviders: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, providerKeys: map[schemas.ModelProvider][]schemas.Key{schemas.Bedrock: keys}}
+					pc := buildProviderConfig("bedrock", allowed)
+					if restrictKeys {
+						pc.Keys = vkKeys
+					} else {
+						pc = withAllKeys(pc)
+					}
+					vk := buildVirtualKeyWithProviders("vk-cp-bench", mcpTestVKValue, "cp-bench-vk", []configstoreTables.TableVirtualKeyProviderConfig{pc})
+					logger := NewMockLogger()
+					local, err := newTestGovernanceStore(b, logger, &configstore.GovernanceConfig{VirtualKeys: []configstoreTables.TableVirtualKey{*vk}}, nil, store)
+					require.NoError(b, err)
+					plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, catalogForTest(b, nil), nil, local.live)
+					require.NoError(b, err)
+					b.Cleanup(func() { require.NoError(b, plugin.Cleanup()) })
+
+					ids := make([]string, entries)
+					for i := range ids {
+						if i%10 == 0 {
+							ids[i] = allowed[(i/10)%len(allowed)]
+						} else {
+							ids[i] = fmt.Sprintf("us.vendor.listed-%d", i)
+						}
+					}
+					list := []byte(strings.Join(ids, ","))
+					ctx := presentCtx(mcpTestVKValue)
+					ctx.SetValue(schemas.BifrostContextKeyPassthroughModelListFilter, schemas.PassthroughModelListFilter(csvModelListFilter))
+					ctx.SetValue(schemas.BifrostContextKeyPassthroughLiteralModel, true)
+					access, err := plugin.ResolveAccess(ctx)
+					require.NoError(b, err)
+					resp := &schemas.BifrostPassthroughResponse{StatusCode: 200}
+					b.ReportAllocs()
+					b.ResetTimer()
+					for b.Loop() {
+						resp.Body = list
+						plugin.filterPassthroughModelList(ctx, access, "bedrock", resp)
+					}
+				})
+			}
+		}
 	}
 }
 

@@ -1169,6 +1169,69 @@ test("routing-wiring: the Bedrock control-plane get fails on the wrong key, an a
   assert.strictEqual(judge({ key: "knarrow", id: sonnet, code: 403 }), false, "an error answer from the right key");
 });
 
+// A control-plane listing is judged on the ids AWS listed: the profile a usable key serves must be there and the
+// profile only the virtual key allows must not, under both prefixes.
+test("routing-wiring: the Bedrock control-plane listing fails when a profile no usable key serves is listed, or the served one is missing", () => {
+  const lists = requestsIn("Bedrock control plane: a listing keeps only the profiles a usable key serves").filter((item) =>
+    item.request.method === "GET" && /\/inference-profiles\?/.test(item.request.url.raw),
+  );
+  assert.deepStrictEqual(lists.map((item) => item.request.url.raw.match(/\/(bedrock(?:_passthrough)?)\//)[1]).sort(), ["bedrock", "bedrock_passthrough"]);
+  const sonnet = "us.anthropic.claude-sonnet-4-5-20250929-v1:0";
+  const nova = "us.amazon.nova-lite-v1:0";
+  for (const list of lists) {
+    const src = list.event.find((e) => e.listen === "test").script.exec.join("\n");
+    const judge = (ids, code = 200) => {
+      const all = { "x-bifrost-routing-info-key": "catwiring-rt-bedrock-control-plane-listing-key-models-kprof-r1" };
+      const body = { inferenceProfileSummaries: ids.map((id) => ({ inferenceProfileId: id })) };
+      const results = [];
+      const pm = {
+        variables: { get: (k) => (k === "run_id" ? "r1" : undefined) },
+        response: {
+          code,
+          text: () => JSON.stringify(body),
+          json: () => body,
+          headers: { get: (k) => all[k], each: (fn) => Object.entries(all).forEach(([k, v]) => fn({ key: k, value: v })) },
+        },
+        test: (name, fn) => { try { fn(); results.push(true); } catch { results.push(false); } },
+        execution: { setNextRequest: () => {} },
+      };
+      new Function("pm", src)(pm);
+      assert.strictEqual(results.length, 1);
+      return results[0];
+    };
+    assert.strictEqual(judge([sonnet]), true, list.name);
+    assert.strictEqual(judge([sonnet, nova]), false, `${list.name}: a profile no usable key serves was listed`);
+    assert.strictEqual(judge([nova]), false, `${list.name}: the profile the key serves is missing`);
+    assert.strictEqual(judge([]), false, `${list.name}: an empty listing`);
+  }
+});
+
+// A refusal asserted with expectErrorMessage passes only on the whole message, after run variables are resolved.
+test("routing-wiring: a control-plane refusal fails on a message with extra text", () => {
+  const refusal = requestsIn("Bedrock control plane: a virtual key's key restriction holds").find((item) =>
+    item.request.url.raw.endsWith("/bedrock/inference-profiles/us.amazon.nova-lite-v1:0"),
+  );
+  assert.ok(refusal, "no /bedrock refusal of the unlisted profile");
+  const src = refusal.event.find((e) => e.listen === "test").script.exec.join("\n");
+  const judge = (message) => {
+    const body = { type: "model_blocked", error: { message } };
+    const results = [];
+    const pm = {
+      variables: { get: (k) => (k === "run_id" ? "r1" : undefined), replaceIn: (v) => v.replace(/\{\{run_id\}\}/g, "r1") },
+      response: { code: 403, text: () => JSON.stringify(body), json: () => body, headers: { get: () => undefined, each: () => {} } },
+      test: (name, fn) => { try { fn(); results.push(true); } catch { results.push(false); } },
+      execution: { setNextRequest: () => {} },
+    };
+    new Function("pm", src)(pm);
+    assert.strictEqual(results.length, 1);
+    return results[0];
+  };
+  const exact = "Model 'us.amazon.nova-lite-v1:0' is not allowed for virtual key 'catwiring-rtvk-bedrock-control-plane-key-restriction-r1'";
+  assert.strictEqual(judge(exact), true);
+  assert.strictEqual(judge(exact + " (and more)"), false, "extra text after the message");
+  assert.strictEqual(judge("Model 'us.amazon.nova-lite-v1:0' is not allowed"), false, "a shorter message");
+});
+
 // routingWiringRequests lists every request of the routing-wiring collection, in order.
 function routingWiringRequests() {
   const out = [];

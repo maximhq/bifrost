@@ -162,16 +162,24 @@ func (p *GovernancePlugin) filterPassthroughModelList(ctx *schemas.BifrostContex
 	}
 	// Ids a listing returns are used as written (a Bedrock inference profile id is never resolved
 	// through a key alias), so they are matched against the literal access when the route says so,
-	// and kept only when a key the request may use would serve a Get for the same id.
+	// and kept only when a key the request may use would serve a Get for the same id. A request that
+	// brings its own key (a direct key) or skips key selection uses no configured key, so for it the
+	// access alone decides.
 	keep := func(model string) bool { return access != nil && access.IsModelAllowed(provider, model) }
 	if access != nil && bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeyPassthroughLiteralModel) {
 		access = literalAccessFor(access, p.modelCatalog, p.live)
-		var keys []schemas.Key
-		if list, ok := p.live.Views.ProviderKeyLists.Get(provider); ok {
-			keys, _ = pinnedKeys(contextOf(ctx), *list) // shared, read only
-		}
-		keep = func(model string) bool {
-			return access.IsModelAllowed(provider, model) && anyKeyServesLiteral(access, provider, model, keys)
+		if !hasDirectKeyAuth(ctx) && !bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipKeySelection) {
+			var keys []schemas.Key
+			if list, ok := p.live.Views.ProviderKeyLists.Get(provider); ok {
+				keys, _ = pinnedKeys(contextOf(ctx), *list) // shared, read only
+			}
+			restricts := true
+			if r, ok := access.(interface{ RestrictsKeys(string) bool }); ok {
+				restricts = r.RestrictsKeys(provider)
+			}
+			keep = func(model string) bool {
+				return access.IsModelAllowed(provider, model) && anyKeyServesLiteral(access, provider, model, keys, restricts)
+			}
 		}
 	}
 	body, err := filter(resp.Body, keep)
@@ -195,19 +203,28 @@ func (p *GovernancePlugin) filterPassthroughModelList(ctx *schemas.BifrostContex
 }
 
 // anyKeyServesLiteral reports whether one of keys would be picked for model named as written: enabled,
-// inside the access's key restriction for it, and admitted by its own models and blacklisted models, as
-// key selection checks them.
-func anyKeyServesLiteral(access schemas.Access, provider, model string, keys []schemas.Key) bool {
-	keyIDs, restricted := access.KeysForModel(provider, model)
+// admitted by its own models and blacklisted models, and, when the access restricts keys at all, inside
+// its key restriction for the model. The key's own lists are read first, since they cost nothing, and
+// the access is asked only when some key admits the model.
+func anyKeyServesLiteral(access schemas.Access, provider, model string, keys []schemas.Key, restricts bool) bool {
+	var keyIDs []string
+	asked, restricted := false, false
 	for i := range keys {
 		key := &keys[i]
 		if key.Enabled != nil && !*key.Enabled {
 			continue
 		}
-		if restricted && !slices.Contains(keyIDs, key.ID) {
+		if !key.Models.IsAllowed(model) || key.BlacklistedModels.IsBlocked(model) {
 			continue
 		}
-		if key.Models.IsAllowed(model) && !key.BlacklistedModels.IsBlocked(model) {
+		if !restricts {
+			return true
+		}
+		if !asked {
+			keyIDs, restricted = access.KeysForModel(provider, model)
+			asked = true
+		}
+		if !restricted || slices.Contains(keyIDs, key.ID) {
 			return true
 		}
 	}

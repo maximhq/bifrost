@@ -1123,7 +1123,11 @@ node runners/build-routing-wiring.mjs                                           
 It calls real providers through `env.<NAME>` keys, so the server's environment
 needs `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `AZURE_API_KEY` and
 `AZURE_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_REGION`,
-and `VERTEX_PROJECT_ID`, `VERTEX_PROJECT_NUMBER` and `VERTEX_CREDENTIALS`. Both wiring collections send the
+and `VERTEX_PROJECT_ID`, `VERTEX_PROJECT_NUMBER` and `VERTEX_CREDENTIALS`. The Bedrock
+control-plane scenarios also need `AWS_REGION` set to a US region that serves the US
+cross-region inference profiles (`us-east-1`, for one), and the AWS credentials allowed
+`bedrock:GetInferenceProfile`, `bedrock:ListInferenceProfiles` and `bedrock:ListFoundationModels`
+besides invoking the models. Both wiring collections send the
 setup token on `/api` calls (`BIFROST_SETUP_TOKEN`, default
 `bifrost-e2e-setup-token`), which a server with a setup token and no admin requires.
 

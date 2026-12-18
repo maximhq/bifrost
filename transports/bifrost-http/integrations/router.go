@@ -3977,13 +3977,16 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	// The method is converted once: every hook below takes it, and each conversion would allocate.
+	method := string(ctx.Method())
+
 	// A multipart upload is passed on as its parsed form and a stream of it, never as bytes:
 	// fasthttp parsed it while reading the request and keeps large files in temp files, and
 	// Body() would rebuild the whole form in memory. Anything else is read as bytes.
 	//
 	// An operation that takes no body (a Bedrock control-plane GET) is not read at all: a body sent
 	// anyway names no model, sets no stream flag and is never forwarded.
-	noBody := cfg.NoBody != nil && cfg.NoBody(string(ctx.Method()), path)
+	noBody := cfg.NoBody != nil && cfg.NoBody(method, path)
 	var form *multipart.Form
 	var formTypes map[string][]string
 	var bodySource schemas.BodySource
@@ -4016,7 +4019,7 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 		}
 	}
 	if cfg.BodyModelKey != nil {
-		if key := cfg.BodyModelKey(string(ctx.Method()), path); key != "" {
+		if key := cfg.BodyModelKey(method, path); key != "" {
 			keyModel, err := passthroughBodyKeyModel(body, key)
 			if err != nil {
 				g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
@@ -4028,7 +4031,7 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 		}
 	}
 	var resolvedModel string
-	if cfg.NoPathModel != nil && cfg.NoPathModel(string(ctx.Method()), path) {
+	if cfg.NoPathModel != nil && cfg.NoPathModel(method, path) {
 		// A segment such as a Vertex project id may read as "models/{x}" here, so the path is not parsed.
 		resolvedModel = normalizeResourceModel(bodyModel)
 	} else {
@@ -4039,7 +4042,7 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 	}
 	literalModel := false
 	if cfg.ResourceModel != nil {
-		if model := cfg.ResourceModel(string(ctx.Method()), path); model != "" {
+		if model := cfg.ResourceModel(method, path); model != "" {
 			resolvedModel = model
 			literalModel = cfg.LiteralModels
 		}
@@ -4063,11 +4066,11 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 
 	bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, g.handlerStore)
 	applyPassthroughCallerAuth(bifrostCtx, safeHeaders, provider, callerAuth, cfg.UpstreamURL)
-	if cfg.ModelFreePath != nil && cfg.ModelFreePath(string(ctx.Method()), path) {
+	if cfg.ModelFreePath != nil && cfg.ModelFreePath(method, path) {
 		bifrostCtx.SetValue(schemas.BifrostContextKeySkipModelCheck, true)
 	}
 	if cfg.ModelList != nil {
-		if filter := cfg.ModelList(string(ctx.Method()), path); filter != nil {
+		if filter := cfg.ModelList(method, path); filter != nil {
 			bifrostCtx.SetValue(schemas.BifrostContextKeyPassthroughModelListFilter, filter)
 			literalModel = literalModel || cfg.LiteralModels
 			// A 304 would leave the client on a list filtered under an older access.
@@ -4077,10 +4080,10 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 	if literalModel {
 		bifrostCtx.SetValue(schemas.BifrostContextKeyPassthroughLiteralModel, true)
 	}
-	isStreaming := cfg.streams(string(ctx.Method()), path, bodyStream || passthroughQueryStreams(string(ctx.Method()), string(ctx.URI().QueryString())))
+	isStreaming := cfg.streams(method, path, bodyStream || passthroughQueryStreams(method, string(ctx.URI().QueryString())))
 
 	passthroughReq := &schemas.BifrostPassthroughRequest{
-		Method:       string(ctx.Method()),
+		Method:       method,
 		Path:         path,
 		APIVersion:   apiVersion,
 		RawQuery:     string(ctx.URI().QueryString()),
