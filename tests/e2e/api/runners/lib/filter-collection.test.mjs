@@ -63,6 +63,11 @@ try {
       assert.ok(rows.some((name) => name.includes(` / ${id} `)), `missing Gemini case ${id}`);
     }
   });
+  test("the unary rejection timeout runs in the CoreWeave Forge partition", () => {
+    const rows = (provider) => partitions[provider].filter((name) => name.includes(" / 154.13 "));
+    assert.equal(rows("coreweave_forge").length, 1);
+    assert.deepEqual(rows("openai"), []);
+  });
   test("all five Vertex OAuth checks run together only in the Vertex serial pass", () => {
     const out = join(scratch, "vertex-oauth.json");
     for (const [provider, pass, expected] of [

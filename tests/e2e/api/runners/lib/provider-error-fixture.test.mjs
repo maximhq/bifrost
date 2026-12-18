@@ -3,21 +3,21 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { request } from "node:http";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { buffer } from "node:stream/consumers";
 import test from "node:test";
+import { connect } from "node:tls";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 
 const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), "..", "provider-error-fixture.mjs");
 
-// startFixture returns the listening URL and a JSON POST helper for decoded responses.
-async function startFixture(t) {
-  const port = 20000 + Math.floor(Math.random() * 20000);
-  const child = spawn(process.execPath, [FIXTURE], {
-    env: { ...process.env, PROVIDER_ERROR_FIXTURE_PORT: String(port) },
+async function startFixtureProcess(t, args, env) {
+  const child = spawn(process.execPath, args, {
+    env: { ...process.env, ...env },
     stdio: ["ignore", "pipe", "pipe"],
   });
   t.after(() => child.kill());
@@ -30,6 +30,12 @@ async function startFixture(t) {
     });
     child.on("exit", (code) => reject(new Error(`the fixture exited (${code}) before it listened: ${output}`)));
   });
+}
+
+// startFixture returns the listening URL and a JSON POST helper for decoded responses.
+async function startFixture(t) {
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  await startFixtureProcess(t, [FIXTURE], { PROVIDER_ERROR_FIXTURE_PORT: String(port) });
   const baseUrl = `http://127.0.0.1:${port}`;
   const post = async (body, path = "/v1/chat/completions", headers = {}, signal) => {
     try {
@@ -231,6 +237,54 @@ test("lifecycle harness skips disabled requests and cleans up enabled providers"
         if (scenario.deleteStatus !== 200) assert.ok(failures.some(({ name }) => name === "fixture provider removed"));
       });
     }
+  }
+});
+
+test("Vertex lifecycle follow-ups require the replacement bearer on custom and publisher endpoints", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "vertex-lifecycle-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  await startFixtureProcess(t, [
+    join(dirname(FIXTURE), "vertex-endpoint-fixture.mjs"), "--app-dir", dir, "--body-lifecycle", "--port", String(port),
+  ], { TMPDIR: dir });
+  const ca = JSON.parse(readFileSync(join(dir, "config.json"), "utf8")).providers.vertex.proxy_config.ca_cert_pem;
+  const exchange = async () => {
+    const res = await fetch(`http://127.0.0.1:${port}/token`, { method: "POST" });
+    assert.equal(res.status, 200);
+    return (await res.json()).access_token;
+  };
+  // Send the same authenticated requests as the gateway through the fixture's local TLS proxy.
+  const post = async (path, body, token) => {
+    const signal = AbortSignal.timeout(5000);
+    const tunnel = request({ host: "127.0.0.1", port, method: "CONNECT", path: "vertex.test:443", signal });
+    const connected = once(tunnel, "connect");
+    tunnel.end();
+    const [, socket] = await connected;
+    const tls = connect({ socket, ca, servername: "vertex.test", signal });
+    await once(tls, "secureConnect");
+    const req = request({
+      host: "vertex.test", method: "POST", path, signal,
+      createConnection: () => tls,
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    });
+    const response = once(req, "response");
+    req.end(JSON.stringify(body));
+    const [res] = await response;
+    await buffer(res);
+    return res.statusCode;
+  };
+  for (const [path, status, payload] of [
+    ["/endpoints/2222222222:rawPredict", 401, (content) => ({ model: "1234567890", messages: [{ role: "user", content }] })],
+    ["/endpoints/3333333333/chat/completions", 403, (content) => ({ model: "claude-custom", messages: [{ role: "user", content }] })],
+    ["/publishers/openai/v1/responses/compact", 401, (content) => ({ model: "gpt-6.2-sol", input: [{ content }] })],
+  ]) {
+    const rejected = await exchange();
+    assert.equal(await post(path, payload(`body-lifecycle-auth-${status}`), rejected), status);
+    assert.equal(await post(path, payload("hi"), rejected), 400);
+    const replacement = await exchange();
+    assert.notEqual(replacement, rejected);
+    assert.equal(await post(path, payload("hi"), rejected), 400);
+    assert.equal(await post(path, payload("hi"), replacement), 200);
   }
 });
 

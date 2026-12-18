@@ -410,6 +410,12 @@ The same gateway config also registers an Azure key; the fixture answers model `
 which is how the dropped-annotation defect was measured.
 The cases are skipped unless `providerErrorFixture=1`.
 
+Case 154.13 tests the CoreWeave Forge idle timeout on a unary chat error. On a gateway
+with the enterprise large-payload hook enabled, add `--env-var largePayloadOptimization=1`
+to the Newman command above. The fixture delays the error body for five seconds. The
+provider's one-second idle timeout should return HTTP 504 first. The open-source gateway
+buffers unary bodies, so the case is skipped by default.
+
 Cases 154.9 and 154.10 (`anthropic error code`) use the same isolated profile's Anthropic key.
 The fixture answers `/v1/messages` for `upstream-anthropic-error-code` with an
 Anthropic-style HTTP 429 envelope containing `error.code: "quota_exceeded"`.

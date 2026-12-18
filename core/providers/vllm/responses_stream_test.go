@@ -122,12 +122,12 @@ var noopPostHookRunner schemas.PostHookRunner = func(_ *schemas.BifrostContext, 
 
 type deadlineRecordingConn struct {
 	net.Conn
-	last *atomic.Int64
+	first *atomic.Int64
 }
 
 func (c deadlineRecordingConn) SetReadDeadline(d time.Time) error {
 	if !d.IsZero() {
-		c.last.Store(int64(time.Until(d)))
+		c.first.CompareAndSwap(0, int64(time.Until(d)))
 	}
 	return c.Conn.SetReadDeadline(d)
 }
@@ -170,13 +170,16 @@ func TestTranscriptionStreamSocketIdleTimeout(t *testing.T) {
 			if initErr != nil {
 				t.Fatal(initErr)
 			}
-			var last atomic.Int64
+			// Leave the header read unbounded so the first nonzero deadline is for
+			// the body. Cleanup may install a separate deadline to drain the socket.
+			provider.streamingClient.ReadTimeout = 0
+			var bodyTimeout atomic.Int64
 			provider.streamingClient.Dial = func(addr string) (net.Conn, error) {
 				conn, err := net.DialTimeout("tcp", addr, time.Second)
 				if err != nil {
 					return nil, err
 				}
-				return deadlineRecordingConn{conn, &last}, nil
+				return deadlineRecordingConn{conn, &bodyTimeout}, nil
 			}
 			defer provider.streamingClient.CloseIdleConnections()
 			ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
@@ -216,7 +219,7 @@ func TestTranscriptionStreamSocketIdleTimeout(t *testing.T) {
 			if tc.status != http.StatusOK && tc.override == 0 && ctx.Value(schemas.BifrostContextKeyStreamIdleTimeout) != nil {
 				t.Error("failed provider left its idle timeout on the context used by fallbacks")
 			}
-			if got := time.Duration(last.Load()); got <= 0 || got > want || got < want-min(time.Second, want/2) {
+			if got := time.Duration(bodyTimeout.Load()); got <= 0 || got > want || got < want-min(time.Second, want/2) {
 				t.Fatalf("socket idle timeout = %v, want %v", got.Round(time.Millisecond), want)
 			}
 		})

@@ -200538,6 +200538,48 @@
             },
             "url": "{{baseUrl}}/v1/responses"
           }
+        },
+        {
+          "name": "154.13 [EXPECT-504] coreweave_forge unary chat uses the configured idle timeout (CoreWeave unary rejection) - #8283",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1' || pm.variables.get('largePayloadOptimization') !== '1') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the unary error body hits the provider idle timeout before the fixture responds', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, body).to.equal(504);",
+                  "  pm.expect(body, body).to.include('stream idle timeout');",
+                  "  pm.expect(pm.response.responseTime, body).to.be.below(4000);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"coreweave_forge/body-lifecycle-error\",\n  \"messages\": [{ \"role\": \"user\", \"content\": \"hi\" }],\n  \"stream\": false\n}"
+            },
+            "url": "{{baseUrl}}/v1/chat/completions"
+          }
         }
       ]
     },
@@ -366727,7 +366769,7 @@
     },
     {
       "name": "399. Vertex error-body credential eviction (vertex body lifecycle) [SERIAL]",
-      "description": "Local OAuth/TLS fixture regression for #8283 / PR #8284. Start vertex-endpoint-fixture.mjs with --body-lifecycle --app-dir <dir>, start the gateway using that directory, and pass its harness-environment.json. The opt-in enables streamed unary responses. The cases run serially because they share a token counter. Each case receives 401/403 with invalid gzip, then makes a valid request and asserts exactly one new OAuth exchange. Without the converter callback the status/cause still pass but no token is fetched. Covers chat and Responses on custom endpoints and compaction on the OpenAI publisher. No paid provider traffic; no persistent resources are created.",
+      "description": "Local OAuth/TLS fixture regression for #8283 / PR #8284. Start vertex-endpoint-fixture.mjs with --body-lifecycle --app-dir <dir>, start the gateway using that directory, and pass its harness-environment.json. The flag disables retries. Cases 399.1 and 399.3 exercise streamed unary error bodies only with the enterprise large-payload hook enabled. The open-source gateway buffers those bodies. The cases run serially because they share a token counter. After each 401 or 403 with invalid gzip, the next request must use the replacement bearer and trigger exactly one new OAuth exchange. Covers chat and Responses on custom endpoints and compaction on the OpenAI publisher. No paid provider traffic; no persistent resources are created.",
       "event": [
         {
           "listen": "prerequest",
@@ -368075,7 +368117,7 @@
     },
     {
       "name": "444. Stream body lifecycle (stream-body-lifecycle) (#8283 / PR #8284)",
-      "description": "Response headers do not end socket ownership. The local provider-error-fixture holds an error body, a gzip header, or the HTTP body after an in-band SSE error open for five seconds. With a one-second stream idle timeout, every gateway response must finish before that fixture fallback: 504 for error materialization, the existing 500 stream-read error for gzip initialization, and a 200 SSE response preserving the in-band upstream error for cleanup drain. Each case creates and deletes its own unique keyless custom OpenAI provider; no paid provider is called. Start node tests/e2e/api/runners/provider-error-fixture.mjs and set providerErrorFixture=1 in the Newman environment to run FEATURE=stream-body-lifecycle. Set providerErrorFixtureUrl if the fixture is served somewhere other than http://127.0.0.1:8791. The large-unary case needs a gateway that enables large-response handoff below 2 MiB. The fixture config sets a 1 MiB threshold for gateways with the large-payload hook. The test checks an upstream-only usage field that the buffered response drops. Mid-read cancellation, explicit deadlines, first-token aborts and connection reuse are covered by the local Go regression tests. Four rejection cases additionally pin 401 and 403 auth statuses, 429 with Retry-After seconds, and a truncated gzip 503 with retry-after-ms after failed error-body reads; the 403 case enters through the OpenAI SDK route. The ordinary read failure remains a provider rejection with its original cause.",
+      "description": "Response headers do not end socket ownership. The local provider-error-fixture holds an error body, a gzip header, or the HTTP body after an in-band SSE error open for five seconds. With a one-second stream idle timeout, the gateway returns HTTP 504 for a stalled error body or gzip header. The gzip case checks for 'stream idle timeout'. Cleanup after an in-band SSE error preserves the HTTP 200 response and the original error. All three must finish before the fixture releases the body. Each case creates and deletes its own unique keyless custom OpenAI provider; no paid provider is called. Start node tests/e2e/api/runners/provider-error-fixture.mjs and set providerErrorFixture=1 in the Newman environment to run FEATURE=stream-body-lifecycle. Set providerErrorFixtureUrl if the fixture is served somewhere other than http://127.0.0.1:8791. The large-unary case needs a gateway that enables large-response handoff below 2 MiB. The fixture config sets a 1 MiB threshold for gateways with the enterprise large-payload hook. The test checks an upstream-only usage field that the buffered response drops. Mid-read cancellation, explicit deadlines, first-token aborts and connection reuse are covered by the local Go regression tests. Four rejection cases additionally pin 401 and 403 auth statuses, 429 with Retry-After seconds, and a truncated gzip 503 with retry-after-ms after failed error-body reads; the 403 case enters through the OpenAI SDK route. The ordinary read failure remains a provider rejection with its original cause.",
       "event": [
         {
           "listen": "prerequest",

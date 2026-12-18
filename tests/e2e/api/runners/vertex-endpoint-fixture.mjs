@@ -23,6 +23,14 @@ const args = process.argv.slice(2);
 const appDir = argValue(args, "--app-dir", "");
 const bodyLifecycle = args.includes("--body-lifecycle");
 let tokenRequests = 0;
+// Lifecycle cases run serially. A successful follow-up must use the new exchange's bearer.
+let accessToken = bodyLifecycle ? null : "fixture-access-token";
+
+function rejectBearer(status) {
+	accessToken = null;
+	return { status, headers: { "Content-Encoding": "gzip", "Retry-After": "7" }, body: "invalid gzip header" };
+}
+
 const port = Number(argValue(args, "--port", process.env.VERTEX_FIXTURE_PORT || "8792"));
 if (!appDir) {
 	console.error("usage: node vertex-endpoint-fixture.mjs --app-dir <dir> [--port 8792]");
@@ -82,15 +90,16 @@ const proxy = createInterceptProxy({
 	},
 	// The path decides the body shape.
 	respond: (req, body) => {
+		const authorized = accessToken && req.headers.authorization === `Bearer ${accessToken}`;
 		if (bodyLifecycle && req.url.endsWith("/publishers/openai/v1/responses/compact")) {
 			const input = JSON.parse(body);
 			const content = input.input?.[0]?.content;
 			const prompt = typeof content === "string" ? content : content?.[0]?.text;
-			if (req.headers.authorization !== "Bearer fixture-access-token" || input.model !== "gpt-6.2-sol") {
+			if (!authorized || input.model !== "gpt-6.2-sol") {
 				return { status: 400, body: JSON.stringify({ error: { message: "publisher compaction requires OAuth and the publisher model" } }) };
 			}
 			if (prompt === "body-lifecycle-auth-401") {
-				return { status: 401, headers: { "Content-Encoding": "gzip", "Retry-After": "7" }, body: "invalid gzip header" };
+				return rejectBearer(401);
 			}
 			if (prompt === "hi") {
 				return { status: 200, body: JSON.stringify({ id: "cmp_fixture", object: "response.compaction", created_at: 1, output: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] }] }) };
@@ -100,13 +109,13 @@ const proxy = createInterceptProxy({
 		if (/\/endpoints\/(2222222222|3333333333)(:|\/)/.test(req.url)) {
 			const input = JSON.parse(body);
 			const model = req.url.includes("2222222222") ? "1234567890" : "claude-custom";
-			if (req.headers.authorization !== "Bearer fixture-access-token" || input.model !== model || !Array.isArray(input.messages) || input.contents || input.anthropic_version) {
+			if (!authorized || input.model !== model || !Array.isArray(input.messages) || input.contents || input.anthropic_version) {
 				return { status: 400, body: JSON.stringify({ error: { message: "custom endpoint requires OAuth and OpenAI messages with the served model name" } }) };
 			}
 			// Valid rejection headers followed by an invalid gzip body exercise materialization failure.
 			const prompt = bodyLifecycle && input.messages.find((message) => message?.role === "user")?.content;
 			const rejection = typeof prompt === "string" && prompt.match(/^body-lifecycle-auth-(401|403)$/);
-			if (rejection) return { status: Number(rejection[1]), headers: { "Content-Encoding": "gzip", "Retry-After": "7" }, body: "invalid gzip header" };
+			if (rejection) return rejectBearer(Number(rejection[1]));
 			const base = { id: "chatcmpl-vertex-custom", created: 1, model };
 			const usage = { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 };
 			if (input.stream) {
@@ -147,8 +156,9 @@ const proxy = createInterceptProxy({
 		req.resume();
 		req.on("end", () => {
 			tokenRequests++;
+			if (bodyLifecycle) accessToken = `fixture-access-token-${tokenRequests}`;
 			res.writeHead(200, { "Content-Type": "application/json" });
-			res.end(JSON.stringify({ access_token: "fixture-access-token", token_type: "Bearer", expires_in: 3600 }));
+			res.end(JSON.stringify({ access_token: accessToken, token_type: "Bearer", expires_in: 3600 }));
 		});
 		return true;
 	},
