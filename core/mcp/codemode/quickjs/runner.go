@@ -230,12 +230,16 @@ func (r *runner) callTool(id, argument, count qjs.Value) (qjs.Value, error) {
 	}
 
 	e.phase = phaseAwaitingTool
+	if !e.pauseClock() {
+		return r.refuse()
+	}
 	result, callErr := r.run.Call(e.ctx, codemode.ToolCall{Server: ref.server, Tool: ref.raw, Args: args, Log: r.toolLog})
+	e.resumeClock()
 	if e.fatal != nil {
 		return r.refuse()
 	}
-	if ctxErr := e.ctx.Err(); ctxErr != nil {
-		e.fail(contextError(ctxErr))
+	if e.ctx.Err() != nil {
+		e.fail(contextError(endCause(e.ctx)))
 		return r.refuse()
 	}
 	if codemode.IsToolResultLimit(callErr) {

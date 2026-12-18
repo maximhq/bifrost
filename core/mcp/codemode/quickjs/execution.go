@@ -5,10 +5,14 @@ package quickjs
 import (
 	"context"
 	"errors"
+	"math"
 	"regexp"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	qjs "github.com/go-quickjs/go-quickjs"
 	"github.com/maximhq/bifrost/core/mcp/codemode"
@@ -63,7 +67,9 @@ type execution struct {
 	lines      int // the script's line count, for clamping positions
 	logger     schemas.Logger
 	ctx        context.Context // the run's context: cancelled by the first fatal cause
-	cancel     context.CancelFunc
+	cancel     context.CancelCauseFunc
+	clock      *stepClock           // the step budget; nil when max_steps is unset
+	clockRead  func() time.Duration // options.clock
 	rt         *qjs.Runtime
 	closed     bool
 	intrinsics intrinsics
@@ -88,6 +94,9 @@ type scriptError struct {
 // Error returns the model-facing message.
 func (e *scriptError) Error() string { return e.message }
 
+// errStepLimit ends a run whose script used its step budget (see startClock).
+var errStepLimit = &scriptError{kind: codemode.ExecutionErrorTypeRuntime, message: "code mode step limit exceeded: the script ran longer than its computation budget (max_steps)"}
+
 // errInternal is what the model sees of an engine failure; the details go to the debug log.
 var errInternal = &scriptError{kind: codemode.ExecutionErrorTypeRuntime, message: "code mode internal error"}
 
@@ -100,6 +109,7 @@ type options struct {
 	logger  schemas.Logger
 	install func(e *execution) error
 	finish  func(e *execution, value qjs.Value) error
+	clock   func() time.Duration // reads the step budget's clock in place of the thread's; tests only
 }
 
 // execute runs one script. It checks the source size and the context first, then runs the
@@ -123,14 +133,15 @@ func execute(ctx context.Context, opts options) error {
 // runtime is closed inside its own recover, and only the debug log sees the stack.
 func run(ctx context.Context, opts options) (err error) {
 	e := &execution{
-		limits: opts.limits,
-		source: opts.source,
-		lines:  strings.Count(opts.source, "\n") + 1,
-		logger: opts.logger,
-		phase:  phaseInit,
+		limits:    opts.limits,
+		source:    opts.source,
+		lines:     strings.Count(opts.source, "\n") + 1,
+		clockRead: opts.clock,
+		logger:    opts.logger,
+		phase:     phaseInit,
 	}
-	e.ctx, e.cancel = context.WithCancel(ctx)
-	defer e.cancel()
+	e.ctx, e.cancel = context.WithCancelCause(ctx)
+	defer e.cancel(nil)
 	defer func() {
 		if p := recover(); p != nil {
 			e.debug("code mode engine panic: %v\n%s", p, debug.Stack())
@@ -149,26 +160,30 @@ func run(ctx context.Context, opts options) (err error) {
 		return errInternal
 	}
 
-	if err := e.ctx.Err(); err != nil {
+	if e.ctx.Err() != nil {
+		return contextError(endCause(e.ctx))
+	}
+	defer func() { e.clock.stop() }()
+	if err := e.startClock(); err != nil {
 		return contextError(err)
 	}
 	program, err := e.rt.Compile(sourceName, "(function(){\n"+opts.source+"\n})", qjs.WithStrict(), qjs.WithOffset(-1, 0))
 	if err != nil {
-		return e.describe(err)
+		return e.settled(err)
 	}
-	if err := e.ctx.Err(); err != nil {
-		return contextError(err)
+	if e.ctx.Err() != nil {
+		return contextError(endCause(e.ctx))
 	}
 	fn, err := e.rt.RunProgramContext(e.ctx, program)
 	if err != nil {
-		return e.describe(err)
+		return e.settled(err)
 	}
 	if !fn.IsFunction() {
 		return &scriptError{kind: codemode.ExecutionErrorTypeSyntax, message: "the code must be the body of a function"}
 	}
 	if opts.install != nil {
 		if err := opts.install(e); err != nil {
-			return e.describe(err)
+			return e.settled(err)
 		}
 	}
 
@@ -176,7 +191,7 @@ func run(ctx context.Context, opts options) (err error) {
 	value, err := fn.CallContext(e.ctx)
 	e.phase = phaseDone
 	if err != nil {
-		return e.describe(err)
+		return e.settled(err)
 	}
 	if e.ctx.Err() != nil {
 		// The deadline or a cancellation stopped part of the script (an async function it did
@@ -188,7 +203,7 @@ func run(ctx context.Context, opts options) (err error) {
 	}
 	if opts.finish != nil {
 		if err := opts.finish(e, value); err != nil {
-			return e.describe(err)
+			return e.settled(err)
 		}
 	}
 	// A fatal cause, the deadline or a cancellation that arrived while the value was read
@@ -199,7 +214,28 @@ func run(ctx context.Context, opts options) (err error) {
 	if e.ctx.Err() != nil {
 		return e.describe(e.ctx.Err())
 	}
+	// Charged up to now before the result is accepted: the value's conversion counts too.
+	if e.clock.settle() {
+		return e.describe(e.spent())
+	}
 	return nil
+}
+
+// settled describes err, unless the budget is spent now (a toString counts) or the timer spent it.
+func (e *execution) settled(err error) error {
+	described := e.describe(err)
+	if (e.ctx.Err() == nil && e.clock.settle()) || errors.Is(context.Cause(e.ctx), errStepLimit) {
+		return e.describe(e.spent())
+	}
+	return described
+}
+
+// spent is what ended a run with a spent budget: an earlier deadline or cancellation, else the budget.
+func (e *execution) spent() error {
+	if cause := endCause(e.ctx); cause != nil {
+		return contextError(cause)
+	}
+	return errStepLimit
 }
 
 // fail records cause as the run's fatal cause unless one is recorded already, cancels the run
@@ -209,8 +245,179 @@ func (e *execution) fail(cause error) {
 	if e.fatal == nil {
 		e.fatal = cause
 	}
-	e.cancel()
+	e.cancel(cause)
 	e.close()
+}
+
+// startClock starts the step budget: max_steps microseconds of computation (stepClock) from the compile on, tool
+// calls not counted, ending the run with a sticky errStepLimit; it fails when the run ended waiting for a slot.
+func (e *execution) startClock() error {
+	if e.limits.MaxSteps <= 0 {
+		return nil
+	}
+	// Held before start takes a slot, so the deferred stop frees it even if start panics.
+	e.clock = &stepClock{ctx: e.ctx, budget: stepBudget(e.limits.MaxSteps), onSpent: func() { e.cancel(errStepLimit) }, read: e.clockRead}
+	return e.clock.start()
+}
+
+// stepBudget is max_steps as computation time, a microsecond a step, saturated against overflow.
+func stepBudget(steps int) time.Duration {
+	return time.Duration(min(int64(steps), math.MaxInt64/int64(time.Microsecond))) * time.Microsecond
+}
+
+// pauseClock stops the budget for a tool call, giving back the slot; false, the run failed, if spent.
+func (e *execution) pauseClock() bool {
+	if e.clock != nil && !e.clock.pause() {
+		e.fail(e.spent())
+		return false
+	}
+	return true
+}
+
+// resumeClock restarts the budget after a tool call, retaking a slot; a run that ended meanwhile fails.
+func (e *execution) resumeClock() {
+	if e.clock == nil || e.fatal != nil {
+		return
+	}
+	if err := e.clock.start(); err != nil {
+		e.fail(contextError(err))
+	}
+}
+
+// stepClock measures a run's computation against its budget. On Linux (lockThread) it charges the CPU time of
+// the script's OS thread, held locked with a compute slot while it computes, so waiting for a CPU, a slot or a
+// tool is never charged; elsewhere wall time with an allowance. Its timer ends the run once the budget is spent.
+type stepClock struct {
+	mu        sync.Mutex
+	ctx       context.Context // the run's: a wait for a compute slot ends with it
+	budget    time.Duration
+	spent     time.Duration // charged before the current slice
+	running   bool          // a slice is open
+	clock     threadClock   // the slice's clock
+	read      func() time.Duration
+	started   time.Duration // the clock's reading when the slice started
+	locked    bool          // the runner goroutine holds a compute slot and its thread
+	timer     *time.Timer
+	onSpent   func()
+	cancelled bool // the budget was found spent, or the clock stopped
+}
+
+// start opens a slice once the script's goroutine holds a compute slot and arms the timer for what is left of
+// the budget (made on the first start, read set by tests is its clock); it fails when the run ended during that wait.
+func (c *stepClock) start() error {
+	if err := c.startSlice(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	if left := max(c.budget-c.spent, 0); c.timer == nil {
+		c.timer = time.AfterFunc(left, c.check)
+	} else {
+		c.timer.Reset(left)
+	}
+	c.mu.Unlock()
+	return nil
+}
+
+// startSlice takes a compute slot where threads are locked (an uncharged wait), locks the thread and reads its clock, without c.mu.
+func (c *stepClock) startSlice() error {
+	if lockThread {
+		select {
+		case computeSlots <- struct{}{}:
+		case <-c.ctx.Done():
+			return endCause(c.ctx)
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if lockThread {
+		runtime.LockOSThread()
+		c.locked = true
+	}
+	c.clock = currentThreadClock()
+	c.started = c.now()
+	c.running = true
+	return nil
+}
+
+// now reads the slice's clock. c.mu is held.
+func (c *stepClock) now() time.Duration {
+	if c.read != nil {
+		return c.read()
+	}
+	return c.clock.read()
+}
+
+// charged returns the computation charged so far. c.mu is held.
+func (c *stepClock) charged() time.Duration {
+	if !c.running {
+		return c.spent
+	}
+	return c.spent + c.now() - c.started
+}
+
+// check, on the timer's goroutine, ends a run whose budget is spent and rearms the timer otherwise.
+func (c *stepClock) check() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cancelled || !c.running {
+		return
+	}
+	if left := c.budget - c.charged(); left > 0 {
+		c.timer.Reset(left)
+		return
+	}
+	c.cancelled = true
+	c.onSpent()
+}
+
+// settle charges the open slice and reports whether the budget is spent, calling onSpent if needed;
+// a nil clock, no budget, is never spent.
+func (c *stepClock) settle() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.cancelled && c.charged() >= c.budget {
+		c.cancelled = true
+		c.onSpent()
+	}
+	return c.cancelled
+}
+
+// pause ends the slice and gives back the slot and the thread; false when the budget is spent.
+func (c *stepClock) pause() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.timer.Stop()
+	c.spent = c.charged()
+	c.running = false
+	c.release()
+	return !c.cancelled && c.spent < c.budget
+}
+
+// stop ends the clock and gives back the slot and thread on every exit, also after an unfinished start; a second stop, or a nil clock, finds nothing.
+func (c *stepClock) stop() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.timer != nil { // nil when start did not finish
+		c.timer.Stop()
+	}
+	c.cancelled = true
+	c.running = false
+	c.release()
+}
+
+// release unlocks the runner from its thread and gives back its slot; c.mu is held.
+func (c *stepClock) release() {
+	if c.locked {
+		c.locked = false
+		runtime.UnlockOSThread()
+		<-computeSlots
+	}
 }
 
 // close closes the runtime once, inside its own recover.
@@ -234,8 +441,19 @@ func (e *execution) debug(format string, args ...interface{}) {
 	}
 }
 
-// contextError is the model-facing error of a run whose context ended.
+// endCause is what ended ctx: the step budget, else ctx.Err(), so a parent's cause never hides a deadline.
+func endCause(ctx context.Context) error {
+	if cause := context.Cause(ctx); errors.Is(cause, errStepLimit) {
+		return cause
+	}
+	return ctx.Err()
+}
+
+// contextError is the model-facing error of an ended run: step budget, deadline or cancellation.
 func contextError(err error) error {
+	if errors.Is(err, errStepLimit) {
+		return errStepLimit
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return &scriptError{kind: codemode.ExecutionErrorTypeRuntime, message: "code mode execution timed out"}
 	}
@@ -261,7 +479,7 @@ func (e *execution) describe(err error) error {
 		return &scriptError{kind: codemode.ExecutionErrorTypeRuntime, message: e.cap(fatal.message)}
 	}
 	if ctxErr := e.ctx.Err(); ctxErr != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, qjs.ErrClosed)) {
-		return contextError(context.Cause(e.ctx))
+		return contextError(endCause(e.ctx))
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return contextError(err)
@@ -354,7 +572,7 @@ func (e *execution) stopped() error {
 		return e.describe(e.fatal)
 	}
 	if e.ctx.Err() != nil {
-		return contextError(context.Cause(e.ctx))
+		return contextError(endCause(e.ctx))
 	}
 	return errInternal
 }
