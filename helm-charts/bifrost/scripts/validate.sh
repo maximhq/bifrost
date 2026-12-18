@@ -75,8 +75,11 @@ for config in "$CHART_DIR"/values-examples/*.yaml; do
     config_name=$(basename "$config")
     print_info "  Testing $config_name..."
     # Keep a tag the example sets itself, otherwise fill in the placeholder one.
+    # Only the chart's own top-level image.tag counts: a tag nested in a subchart
+    # block (postgresql.image.tag) leaves the Bifrost tag unset.
     example_tag_args=("${IMAGE_TAG_ARGS[@]}")
-    if grep -qE '^[[:space:]]+tag:' "$config"; then
+    example_image=$(sed -n '/^image:[[:space:]]*$/,/^[^[:space:]]/p' "$config")
+    if printf '%s\n' "$example_image" | grep -qE '^[[:space:]]+tag:'; then
         example_tag_args=()
     fi
     if helm template test-release "$CHART_DIR" -f "$config" "${example_tag_args[@]}" > /dev/null; then
@@ -100,4 +103,3 @@ echo ""
 print_success "All validation checks passed!"
 echo ""
 print_info "Chart is ready for installation"
-
