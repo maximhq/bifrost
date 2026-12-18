@@ -1050,9 +1050,8 @@ func (s *BifrostHTTPServer) RemoveModelConfig(ctx context.Context, id string) er
 // instance is stopped with it, and lib.ErrNotFound is returned. Once memory and the instance follow, the
 // complexity router's semantic classifier is re-armed for the provider and the catalog's key configs
 // and live models follow the record, whether the build succeeded or not; the provider's cost
-// setting is pushed into the catalog on every exit. A server that wraps this one can tell an
-// operator's edit apart from an add by isNew.
-func (s *BifrostHTTPServer) ReloadProvider(ctx context.Context, provider schemas.ModelProvider, isNew bool, opts ...livestore.RefreshOption) error {
+// setting is pushed into the catalog on every exit.
+func (s *BifrostHTTPServer) ReloadProvider(ctx context.Context, provider schemas.ModelProvider, opts ...livestore.RefreshOption) error {
 	if s.Config == nil {
 		return fmt.Errorf("config store not found")
 	}
@@ -1219,13 +1218,20 @@ func (s *BifrostHTTPServer) refreshProviderKey(ctx context.Context, provider sch
 	return lib.NotApplied(livestore.KindProvider, string(provider), s.Client.ReloadProvider(provider))
 }
 
-// OnKeyAdded makes memory and the runtime follow a key the caller added: the key is re-read and
-// the provider's instance rebuilt (see refreshProviderKey). A failed re-read stops the call; a
-// rebuild that fails does not, since memory holds the key, and its *lib.NotAppliedError is
-// returned with the catalog's. Then the keyconfig snapshot is refreshed and list-models fetched for
-// the new key only (2 calls instead of ReloadProvider's 2xN), and the complexity router's semantic
-// classifier re-armed; a catalog failure is returned as is.
-func (s *BifrostHTTPServer) OnKeyAdded(ctx context.Context, provider schemas.ModelProvider, key schemas.Key, opts ...livestore.RefreshOption) error {
+// ReloadProviderKey makes memory and the runtime follow a key the caller added or updated: the key
+// is re-read and the provider's instance rebuilt (see refreshProviderKey). A failed re-read stops
+// the call; a rebuild that fails does not, since memory holds the key, and its *lib.NotAppliedError
+// is returned with the catalog's. Then, for a key memory held before the call (an edit, which may
+// change what the key may list even when its value is the same), the key's live entries are
+// invalidated; an added key holds none, and a keyless provider's entry is the provider's own, so an
+// add leaves the live entries as they are. The keyconfig snapshot is refreshed and list-models
+// fetched for that key only (2 calls instead of ReloadProvider's 2xN), and the complexity router's
+// semantic classifier re-armed; a catalog failure is returned as is.
+func (s *BifrostHTTPServer) ReloadProviderKey(ctx context.Context, provider schemas.ModelProvider, key schemas.Key, opts ...livestore.RefreshOption) error {
+	edited := false
+	if s.Config != nil {
+		_, edited = s.Config.LiveStore.Collections.ProviderKeys.Get(key.ID)
+	}
 	buildErr := s.refreshProviderKey(ctx, provider, key.ID, opts...)
 	if buildErr != nil && !lib.IsNotApplied(buildErr) {
 		return buildErr
@@ -1245,45 +1251,11 @@ func (s *BifrostHTTPServer) OnKeyAdded(ctx context.Context, provider schemas.Mod
 	if keyless {
 		keyID = ""
 	}
-	// Skip the fetch for a disabled key — core rejects list-models calls
-	// scoped to a disabled key's ID, so it would just fail and fall back
-	// onto the (usually empty, for custom providers) static datasheet.
-	if !keyEnabled(key) {
-		return buildErr
+	if edited {
+		s.Config.ModelCatalog.InvalidateLive(provider, keyID)
 	}
-	s.FetchAndStoreLiveForKey(ctx, provider, keyID)
-	return buildErr
-}
-
-// OnKeyUpdated makes memory and the runtime follow a key the caller updated: the key is re-read
-// and the provider's instance rebuilt (see refreshProviderKey), with a failed re-read stopping the
-// call and a failed rebuild returned with the catalog's errors, as for OnKeyAdded. Then the
-// affected key's live entries are invalidated (the gate may have changed even when Value didn't),
-// the keyconfig refreshed and list-models refetched for just that key, 2 calls regardless of N
-// keys on the provider, and the complexity router's semantic classifier re-armed; a catalog
-// failure is returned as is.
-func (s *BifrostHTTPServer) OnKeyUpdated(ctx context.Context, provider schemas.ModelProvider, key schemas.Key, opts ...livestore.RefreshOption) error {
-	buildErr := s.refreshProviderKey(ctx, provider, key.ID, opts...)
-	if buildErr != nil && !lib.IsNotApplied(buildErr) {
-		return buildErr
-	}
-	defer s.rearmComplexitySemanticClassifier(provider)
-	if s.Config.ModelCatalog == nil {
-		return errors.Join(buildErr, fmt.Errorf("model catalog not found"))
-	}
-	if _, ok := s.Config.LiveStore.Collections.Providers.Get(string(provider)); !ok {
-		return errors.Join(buildErr, fmt.Errorf("failed to read provider keys for %s: %w", provider, lib.ErrNotFound))
-	}
-	keys := s.Config.GetProviderKeys(provider)
-	keyless := isKeylessProvider(provider, s.Config)
-	setKeyConfig(s.Config.ModelCatalog, provider, keys, keyless)
-	keyID := key.ID
-	if keyless {
-		keyID = ""
-	}
-	s.Config.ModelCatalog.InvalidateLive(provider, keyID)
-	// Skip the fetch for a disabled key — the invalidate above still clears
-	// its stale cached entries, but re-fetching would just fail against core.
+	// Skip the fetch for a disabled key: core rejects list-models calls scoped to a disabled key's
+	// ID, so it would just fail. The invalidate above still clears an edited key's stale entries.
 	if !keyEnabled(key) {
 		return buildErr
 	}

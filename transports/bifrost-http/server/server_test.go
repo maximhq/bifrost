@@ -1384,7 +1384,7 @@ func TestRefreshLiveModelsForProvider_KeylessWithResidualDisabledKeys(t *testing
 // other half of issue #8500's root cause: a keyless provider whose residual key
 // is still enabled was fanned out per key and cached under that key's ID, even
 // though core ignores keys for keyless providers. Its entries must land under
-// the "" sentinel that the OnKey* helpers and ReloadProvider's keep set use.
+// the "" sentinel that ReloadProviderKey and ReloadProvider's keep set use.
 func TestRefreshLiveModelsForProvider_KeylessWithResidualEnabledKey(t *testing.T) {
 	prevLogger := logger
 	logger = noopTestLogger{}
@@ -1462,9 +1462,9 @@ func newKeyDiscoveryServer(t *testing.T, catalog *modelcatalog.ModelCatalog, pro
 	}, &calls
 }
 
-// TestOnKeyAdded_DisabledKeySkipsFetch cross-checks that adding a key that
-// is already disabled never schedules a discovery fetch for it.
-func TestOnKeyAdded_DisabledKeySkipsFetch(t *testing.T) {
+// TestReloadProviderKey_DisabledNewKeySkipsFetch cross-checks that adding a key
+// that is already disabled never schedules a discovery fetch for it.
+func TestReloadProviderKey_DisabledNewKeySkipsFetch(t *testing.T) {
 	prevLogger := logger
 	logger = noopTestLogger{}
 	defer func() { logger = prevLogger }()
@@ -1472,8 +1472,8 @@ func TestOnKeyAdded_DisabledKeySkipsFetch(t *testing.T) {
 	disabledKey := schemas.Key{ID: "key-1", Value: *schemas.NewSecretVar("sk-1"), Models: schemas.WhiteList{"*"}, Weight: 1, Enabled: schemas.Ptr(false)}
 	server, calls := newKeyDiscoveryServer(t, catalogForTest(t, nil), "custom-provider", []schemas.Key{disabledKey})
 
-	if err := server.OnKeyAdded(context.Background(), "custom-provider", disabledKey); err != nil {
-		t.Fatalf("OnKeyAdded returned unexpected error: %v", err)
+	if err := server.ReloadProviderKey(context.Background(), "custom-provider", disabledKey); err != nil {
+		t.Fatalf("ReloadProviderKey returned unexpected error: %v", err)
 	}
 
 	if n := calls.Load(); n != 0 {
@@ -1484,10 +1484,10 @@ func TestOnKeyAdded_DisabledKeySkipsFetch(t *testing.T) {
 	}
 }
 
-// TestOnKeyUpdated_DisabledKeySkipsFetchButInvalidatesCache cross-checks
+// TestReloadProviderKey_DisabledKeySkipsFetchButInvalidatesCache cross-checks
 // that toggling a key to disabled still evicts its stale cached models
 // (InvalidateLive) even though the refetch is correctly skipped.
-func TestOnKeyUpdated_DisabledKeySkipsFetchButInvalidatesCache(t *testing.T) {
+func TestReloadProviderKey_DisabledKeySkipsFetchButInvalidatesCache(t *testing.T) {
 	prevLogger := logger
 	logger = noopTestLogger{}
 	defer func() { logger = prevLogger }()
@@ -1502,8 +1502,8 @@ func TestOnKeyUpdated_DisabledKeySkipsFetchButInvalidatesCache(t *testing.T) {
 		t.Fatalf("expected seeded live model before update, got none")
 	}
 
-	if err := server.OnKeyUpdated(context.Background(), "custom-provider", disabledKey); err != nil {
-		t.Fatalf("OnKeyUpdated returned unexpected error: %v", err)
+	if err := server.ReloadProviderKey(context.Background(), "custom-provider", disabledKey); err != nil {
+		t.Fatalf("ReloadProviderKey returned unexpected error: %v", err)
 	}
 
 	if n := calls.Load(); n != 0 {
@@ -1512,6 +1512,27 @@ func TestOnKeyUpdated_DisabledKeySkipsFetchButInvalidatesCache(t *testing.T) {
 	if models := server.Config.ModelCatalog.GetModelsForProvider("custom-provider"); len(models) != 0 {
 		t.Fatalf("expected InvalidateLive to drop the disabled key's cached models, got %v", models)
 	}
+}
+
+// TestReloadProviderKey_AddedKeyKeepsTheKeylessProvidersLiveModels checks a key added to a keyless
+// provider, whose live models are held under the provider's own entry: the add clears no live
+// models, so a disabled key, which is not fetched for, leaves the provider listing what it listed.
+func TestReloadProviderKey_AddedKeyKeepsTheKeylessProvidersLiveModels(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	defer func() { logger = prevLogger }()
+
+	catalog := catalogForTest(t, nil)
+	catalog.UpsertLive("keyless-provider", "", false, []string{"keyless-model"})
+	server := newReloadProviderServer(t, catalog, "keyless-provider", nil, true)
+	added := schemas.Key{ID: "key-1", Value: *schemas.NewSecretVar("sk-1"), Models: schemas.WhiteList{"*"}, Weight: 1, Enabled: schemas.Ptr(false)}
+	require.NoError(t, server.Config.ConfigStore.CreateProviderKey(context.Background(), "keyless-provider", added))
+
+	require.NoError(t, server.ReloadProviderKey(context.Background(), "keyless-provider", added))
+
+	_, held := server.Config.LiveStore.Collections.ProviderKeys.Get("key-1")
+	require.True(t, held, "fixture check: memory holds the added key")
+	require.Equal(t, []string{"keyless-model"}, catalog.GetModelsForProvider("keyless-provider"), "the keyless provider keeps its live models")
 }
 
 // newReloadProviderServer builds a BifrostHTTPServer wired for ReloadProvider
@@ -1754,8 +1775,8 @@ type reloadWithRequest struct {
 
 // ReloadProvider runs the server's reload; on the first one it sends the request and runs during,
 // then fails it when fail is set.
-func (r *reloadWithRequest) ReloadProvider(ctx context.Context, provider schemas.ModelProvider, isNew bool, opts ...livestore.RefreshOption) error {
-	err := r.BifrostHTTPServer.ReloadProvider(ctx, provider, isNew)
+func (r *reloadWithRequest) ReloadProvider(ctx context.Context, provider schemas.ModelProvider, opts ...livestore.RefreshOption) error {
+	err := r.BifrostHTTPServer.ReloadProvider(ctx, provider)
 	if err != nil || r.calls.Add(1) > 1 {
 		return err
 	}
@@ -1847,7 +1868,7 @@ func TestReloadProvider_FailedRefetchKeepsPreviousCatalog(t *testing.T) {
 
 	server := newReloadProviderServer(t, catalog, "custom-provider", []schemas.Key{{ID: "key-1"}}, false)
 
-	if err := server.ReloadProvider(context.Background(), "custom-provider", false); err != nil {
+	if err := server.ReloadProvider(context.Background(), "custom-provider"); err != nil {
 		t.Fatalf("ReloadProvider returned unexpected error: %v", err)
 	}
 
@@ -1882,7 +1903,7 @@ func TestReloadProvider_PrunesRemovedAndDisabledKeys(t *testing.T) {
 	}
 	server := newReloadProviderServer(t, catalog, "custom-provider", keys, false)
 
-	if err := server.ReloadProvider(context.Background(), "custom-provider", false); err != nil {
+	if err := server.ReloadProvider(context.Background(), "custom-provider"); err != nil {
 		t.Fatalf("ReloadProvider returned unexpected error: %v", err)
 	}
 
@@ -1909,7 +1930,7 @@ func TestReloadProvider_KeylessProviderRetainsSentinelEntry(t *testing.T) {
 
 	server := newReloadProviderServer(t, catalog, "keyless-provider", nil, true)
 
-	if err := server.ReloadProvider(context.Background(), "keyless-provider", false); err != nil {
+	if err := server.ReloadProvider(context.Background(), "keyless-provider"); err != nil {
 		t.Fatalf("ReloadProvider returned unexpected error: %v", err)
 	}
 
@@ -1934,7 +1955,7 @@ func TestReloadProvider_ZeroKeyProviderClaimsModelsOnlyWhenKeyless(t *testing.T)
 		t.Run(fmt.Sprintf("keyless=%v", keyless), func(t *testing.T) {
 			catalog := catalogForTest(t, nil)
 			server := newReloadProviderServer(t, catalog, provider, nil, keyless)
-			if err := server.ReloadProvider(context.Background(), provider, false); err != nil {
+			if err := server.ReloadProvider(context.Background(), provider); err != nil {
 				t.Fatalf("ReloadProvider returned unexpected error: %v", err)
 			}
 			got := slices.Contains(catalog.GetProvidersForModel("text-embedding-005"), provider)
@@ -1961,7 +1982,7 @@ func TestReloadProvider_KeylessPrunesResidualKeyEntries(t *testing.T) {
 
 	server := newReloadProviderServer(t, catalog, "keyless-provider", []schemas.Key{{ID: "residual-key"}}, true)
 
-	if err := server.ReloadProvider(context.Background(), "keyless-provider", false); err != nil {
+	if err := server.ReloadProvider(context.Background(), "keyless-provider"); err != nil {
 		t.Fatalf("ReloadProvider returned unexpected error: %v", err)
 	}
 
@@ -1983,7 +2004,7 @@ func TestReloadProvider_NoKeysDropsEverything(t *testing.T) {
 
 	server := newReloadProviderServer(t, catalog, "custom-provider", nil, false)
 
-	if err := server.ReloadProvider(context.Background(), "custom-provider", false); err != nil {
+	if err := server.ReloadProvider(context.Background(), "custom-provider"); err != nil {
 		t.Fatalf("ReloadProvider returned unexpected error: %v", err)
 	}
 
@@ -2023,7 +2044,7 @@ func TestReloadProvider_ConcurrentReloadsAndReadsAreRaceFree(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range iterations {
-				if err := server.ReloadProvider(context.Background(), "custom-provider", false); err != nil {
+				if err := server.ReloadProvider(context.Background(), "custom-provider"); err != nil {
 					t.Errorf("concurrent ReloadProvider returned error: %v", err)
 					return
 				}
@@ -4435,18 +4456,18 @@ func providerFailedBuildCase(t *testing.T) failedBuildCase {
 	cfg := libtest.WithProviders(t, &lib.Config{ModelCatalog: catalogForTest(t, nil)}, map[schemas.ModelProvider]configstore.ProviderConfig{provider: stored(first, schemas.OpenAI)}, nil)
 	server := &BifrostHTTPServer{Ctx: schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), Client: newProviderClient(t, cfg), Config: cfg}
 	ctx := context.Background()
-	require.NoError(t, server.ReloadProvider(ctx, provider, true))
+	require.NoError(t, server.ReloadProvider(ctx, provider))
 	update := func(config configstore.ProviderConfig) {
 		require.NoError(t, cfg.ConfigStore.UpdateProvider(ctx, provider, config))
 	}
 	return failedBuildCase{
 		change: func() error {
 			update(stored(second, "unsupported-base"))
-			return server.ReloadProvider(ctx, provider, false)
+			return server.ReloadProvider(ctx, provider)
 		},
 		repair: func() error {
 			update(stored(second, schemas.OpenAI))
-			return server.ReloadProvider(ctx, provider, false)
+			return server.ReloadProvider(ctx, provider)
 		},
 		serving: func() string {
 			before := [2]int64{firstCalls.Load(), secondCalls.Load()}
