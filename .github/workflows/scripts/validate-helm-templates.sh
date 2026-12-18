@@ -1792,6 +1792,107 @@ check_docs "licenseCheck: binding follows a custom serviceAccount.name" \
 assert subjects == [{"kind": "ServiceAccount", "name": "gateway-sa", "namespace": "bf-ns"}], "subjects: %r" % subjects' \
   --namespace bf-ns --set serviceAccount.name=gateway-sa
 
+# OpenShift (openshift.enabled): every pod the chart renders must pass the default restricted-v2
+# SCC and the pod security admission "restricted" profile without any extra SCC grant.
+echo ""
+echo -e "${CYAN}🎩 Validating OpenShift restricted-v2 Rendering...${NC}"
+echo "----------------------------------------------------------------"
+
+# Asserts, for every Deployment/StatefulSet pod template: no UID/GID/fsGroup pins (restricted-v2
+# assigns them from the namespace ranges and rejects others), runAsNonRoot and seccomp
+# RuntimeDefault, and per container allowPrivilegeEscalation false, drop ALL, no other
+# capabilities, no privileged; no host namespaces, hostPath or hostPort; only volume types
+# restricted-v2 allows.
+RESTRICTED_V2='workloads = [d for d in docs if d.get("kind") in ("Deployment", "StatefulSet")]
+expected = set(EXPECT.split())
+names = {w["metadata"]["name"] for w in workloads}
+assert names == expected, "workloads %r, expected %r" % (sorted(names), sorted(expected))
+allowed_volumes = {"configMap", "downwardAPI", "emptyDir", "persistentVolumeClaim", "projected", "secret", "csi", "ephemeral"}
+for w in workloads:
+    n, spec = w["metadata"]["name"], w["spec"]["template"]["spec"]
+    psc = spec.get("securityContext") or {}
+    for key in ("runAsUser", "runAsGroup", "fsGroup"):
+        assert key not in psc, "%s: pod securityContext pins %s" % (n, key)
+    for key in ("hostNetwork", "hostPID", "hostIPC"):
+        assert not spec.get(key), "%s: %s set" % (n, key)
+    for v in spec.get("volumes") or []:
+        kinds = set(v) - {"name"}
+        assert kinds <= allowed_volumes, "%s: volume %s uses %r" % (n, v["name"], kinds)
+    for c in (spec.get("initContainers") or []) + spec["containers"]:
+        csc, cn = c.get("securityContext") or {}, "%s/%s" % (n, c["name"])
+        for key in ("runAsUser", "runAsGroup"):
+            assert key not in csc, "%s: securityContext pins %s" % (cn, key)
+        assert csc.get("runAsNonRoot", psc.get("runAsNonRoot")) is True, "%s: runAsNonRoot not true" % cn
+        seccomp = csc.get("seccompProfile") or psc.get("seccompProfile") or {}
+        assert seccomp.get("type") == "RuntimeDefault", "%s: seccompProfile %r" % (cn, seccomp)
+        assert csc.get("allowPrivilegeEscalation") is False, "%s: allowPrivilegeEscalation not false" % cn
+        assert not csc.get("privileged"), "%s: privileged" % cn
+        caps = csc.get("capabilities") or {}
+        assert "ALL" in (caps.get("drop") or []), "%s: capabilities.drop lacks ALL" % cn
+        assert set(caps.get("add") or []) <= {"NET_BIND_SERVICE"}, "%s: adds %r" % (cn, caps.get("add"))
+        for p in c.get("ports") or []:
+            assert "hostPort" not in p, "%s: hostPort %r" % (cn, p)'
+
+check_restricted() {
+  local test_name=$1 expect=$2
+  shift 2
+  EXPECT="$expect" check_docs "$test_name" "EXPECT = os.environ[\"EXPECT\"]
+$RESTRICTED_V2" --set openshift.enabled=true "$@"
+}
+
+check_restricted "openshift: sqlite gateway (StatefulSet) passes restricted-v2" "bifrost"
+check_restricted "openshift: sqlite without persistence (Deployment) passes restricted-v2" "bifrost" \
+  --set storage.persistence.enabled=false
+check_restricted "openshift: bundled PostgreSQL passes restricted-v2" "bifrost bifrost-postgresql" \
+  --set storage.mode=postgres --set postgresql.enabled=true --set postgresql.auth.password=testpass
+check_restricted "openshift: bundled Redis and exporter pass restricted-v2" "bifrost bifrost-redis-master" \
+  --set vectorStore.enabled=true --set vectorStore.type=redis --set vectorStore.redis.enabled=true \
+  --set vectorStore.redis.metrics.enabled=true
+check_restricted "openshift: bundled Qdrant passes restricted-v2" "bifrost bifrost-qdrant" \
+  --set vectorStore.enabled=true --set vectorStore.type=qdrant --set vectorStore.qdrant.enabled=true
+check_restricted "openshift: bundled Weaviate passes restricted-v2" "bifrost bifrost-weaviate" \
+  --set vectorStore.enabled=true --set vectorStore.type=weaviate --set vectorStore.weaviate.enabled=true
+check_restricted "openshift: user-set pins are still dropped" "bifrost bifrost-postgresql" \
+  --set storage.mode=postgres --set postgresql.enabled=true --set postgresql.auth.password=testpass \
+  --set podSecurityContext.runAsGroup=1000 --set postgresql.primary.podSecurityContext.runAsUser=999 \
+  --set postgresql.primary.containerSecurityContext.runAsUser=999
+check_restricted "openshift: values-examples/openshift.yaml passes restricted-v2" "bifrost" \
+  -f helm-charts/bifrost/values-examples/openshift.yaml
+
+check_docs "openshift: Qdrant keeps snapshots and init marker on the data volume" \
+  'env = {e["name"]: e["value"] for e in [d for d in by_kind("Deployment") if d["metadata"]["name"] == "bifrost-qdrant"][0]["spec"]["template"]["spec"]["containers"][0]["env"]}
+assert env == {"QDRANT__STORAGE__SNAPSHOTS_PATH": "/qdrant/storage/snapshots", "QDRANT_INIT_FILE_PATH": "/qdrant/storage/.qdrant-initialized"}, "env: %r" % env' \
+  --set openshift.enabled=true --set vectorStore.enabled=true --set vectorStore.type=qdrant --set vectorStore.qdrant.enabled=true
+check_docs "openshift disabled: default render keeps the UID 1000 and fsGroup pins" \
+  'w = [d for d in docs if d.get("kind") == "StatefulSet"][0]["spec"]["template"]["spec"]
+assert w["securityContext"] == {"fsGroup": 1000, "runAsUser": 1000, "runAsNonRoot": True, "seccompProfile": {"type": "RuntimeDefault"}}, "pod: %r" % w["securityContext"]
+assert w["containers"][0]["securityContext"]["runAsUser"] == 1000, "container: %r" % w["containers"][0]["securityContext"]
+assert not by_kind("Route"), "Route rendered without openshift.route.enabled"'
+check_docs "openshift disabled: bundled PostgreSQL keeps fsGroup 999 and no container securityContext" \
+  'p = [d for d in by_kind("Deployment") if d["metadata"]["name"] == "bifrost-postgresql"][0]["spec"]["template"]["spec"]
+assert p["securityContext"] == {"fsGroup": 999}, "pod: %r" % p["securityContext"]
+assert "securityContext" not in p["containers"][0], "container: %r" % p["containers"][0].get("securityContext")' \
+  --set storage.mode=postgres --set postgresql.enabled=true --set postgresql.auth.password=testpass
+check_docs "openshift: Route targets the gateway Service with edge TLS and the router timeout" \
+  'routes = by_kind("Route")
+assert len(routes) == 1, "expected one Route, got %d" % len(routes)
+r = routes[0]
+assert r["apiVersion"] == "route.openshift.io/v1", r["apiVersion"]
+assert r["spec"]["to"] == {"kind": "Service", "name": "bifrost", "weight": 100}, r["spec"]["to"]
+assert r["spec"]["port"] == {"targetPort": "http"}, r["spec"]["port"]
+assert r["spec"]["tls"] == {"termination": "edge", "insecureEdgeTerminationPolicy": "Redirect"}, r["spec"]["tls"]
+assert r["metadata"]["annotations"] == {"haproxy.router.openshift.io/timeout": "300s"}, r["metadata"]["annotations"]
+assert "host" not in r["spec"], r["spec"]' \
+  --set openshift.route.enabled=true
+check_docs "openshift: Route annotation timeout wins over openshift.route.timeout; tls can be off" \
+  'r = by_kind("Route")[0]
+assert r["metadata"]["annotations"]["haproxy.router.openshift.io/timeout"] == "1h", r["metadata"]["annotations"]
+assert r["spec"]["host"] == "bifrost.apps.example.com", r["spec"]
+assert "tls" not in r["spec"], r["spec"]' \
+  --set openshift.route.enabled=true --set openshift.route.host=bifrost.apps.example.com \
+  --set openshift.route.tls.enabled=false \
+  --set-string 'openshift.route.annotations.haproxy\.router\.openshift\.io/timeout=1h'
+
 # Cleanup
 rm -f /tmp/helm-template-output.yaml
 
