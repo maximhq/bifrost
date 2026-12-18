@@ -478,17 +478,32 @@ func TestUpsertProviderJobKeepsTargetModel(t *testing.T) {
 		require.NotNil(t, job.TargetModel)
 		assert.Equal(t, original, *job.TargetModel)
 	}
-}
 
-func TestUpsertProviderJobFillsMissingTargetModel(t *testing.T) {
-	store := setupBatchJobTestStore(t)
-	ctx := context.Background()
-	id := tables.ProviderJobID(tables.ProviderJobKindBatch, "gemini", "batch-legacy")
 	require.NoError(t, store.UpsertProviderJob(ctx, &tables.TableProviderJob{
 		ID:               id,
 		Provider:         "gemini",
-		JobID:            "batch-legacy",
-		Model:            "gemini-2.5-flash",
+		JobID:            "batch-alias",
+		Model:            "quick",
+		TargetModel:      &repointed,
+		AccountingStatus: tables.ProviderJobAccountingStatusPending,
+	}))
+	job := getBatchJob(t, store, id)
+	assert.Equal(t, "fast", job.Model)
+	require.NotNil(t, job.TargetModel)
+	assert.Equal(t, original, *job.TargetModel)
+}
+
+// A job created without an alias under a name that is an alias on another key keeps no target when
+// it is retrieved through that alias: the provider ran it under its own model.
+func TestUpsertProviderJobLeavesTargetOfJobCreatedUnderAliasName(t *testing.T) {
+	store := setupBatchJobTestStore(t)
+	ctx := context.Background()
+	id := tables.ProviderJobID(tables.ProviderJobKindBatch, "gemini", "batch-alias-name")
+	require.NoError(t, store.UpsertProviderJob(ctx, &tables.TableProviderJob{
+		ID:               id,
+		Provider:         "gemini",
+		JobID:            "batch-alias-name",
+		Model:            "fast",
 		AccountingStatus: tables.ProviderJobAccountingStatusPending,
 	}))
 
@@ -496,15 +511,46 @@ func TestUpsertProviderJobFillsMissingTargetModel(t *testing.T) {
 	require.NoError(t, store.UpsertProviderJob(ctx, &tables.TableProviderJob{
 		ID:               id,
 		Provider:         "gemini",
-		JobID:            "batch-legacy",
+		JobID:            "batch-alias-name",
 		Model:            "fast",
 		TargetModel:      &target,
 		AccountingStatus: tables.ProviderJobAccountingStatusPending,
 	}))
 	job := getBatchJob(t, store, id)
 	assert.Equal(t, "fast", job.Model)
-	require.NotNil(t, job.TargetModel)
-	assert.Equal(t, target, *job.TargetModel)
+	assert.Nil(t, job.TargetModel)
+}
+
+// A job created directly under the model an alias points at keeps that model when it is retrieved
+// through the alias: its creating key lists the model, not the alias, and the sweeper retrieves with
+// the stored model pinned to that key.
+func TestUpsertProviderJobKeepsModelOfJobCreatedUnderAliasTarget(t *testing.T) {
+	store := setupBatchJobTestStore(t)
+	ctx := context.Background()
+	id := tables.ProviderJobID(tables.ProviderJobKindBatch, "gemini", "batch-target")
+	require.NoError(t, store.UpsertProviderJob(ctx, &tables.TableProviderJob{
+		ID:               id,
+		Provider:         "gemini",
+		JobID:            "batch-target",
+		Model:            "gemini-2.5-flash",
+		SelectedKeyID:    "key-lists-model",
+		AccountingStatus: tables.ProviderJobAccountingStatusPending,
+	}))
+
+	target := "gemini-2.5-flash"
+	require.NoError(t, store.UpsertProviderJob(ctx, &tables.TableProviderJob{
+		ID:               id,
+		Provider:         "gemini",
+		JobID:            "batch-target",
+		Model:            "fast",
+		TargetModel:      &target,
+		SelectedKeyID:    "key-lists-alias",
+		AccountingStatus: tables.ProviderJobAccountingStatusPending,
+	}))
+	job := getBatchJob(t, store, id)
+	assert.Equal(t, "gemini-2.5-flash", job.Model)
+	assert.Nil(t, job.TargetModel)
+	assert.Equal(t, "key-lists-model", job.SelectedKeyID)
 }
 
 func TestUpsertProviderJobFillsTargetOfJobCreatedWithoutModel(t *testing.T) {
