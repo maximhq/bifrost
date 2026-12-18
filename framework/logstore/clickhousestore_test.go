@@ -3227,7 +3227,7 @@ func TestClickHouseUsageVersionIgnoresTheGeneratorLead(t *testing.T) {
 	lead := func() int64 {
 		t.Helper()
 		var ms int64
-		require.NoError(t, ch.db.Raw("SELECT (toInt64(generateSnowflakeID()) >> 22) - toUnixTimestamp64Milli(now64(3))").Scan(&ms).Error)
+		require.NoError(t, ch.db.Raw("SELECT bitShiftRight(toInt64(generateSnowflakeID()), 22) - toUnixTimestamp64Milli(now64(3))").Scan(&ms).Error)
 		return ms
 	}
 	first := read()
@@ -3400,7 +3400,9 @@ func TestClickHouseLegacyRowCorrectsOnlyCountersThatMissedIt(t *testing.T) {
 	reader.hide = false
 	late, err := totals.SweepLate(ctx, true)
 	require.NoError(t, err)
-	require.Equal(t, []string{"legacy"}, reader.swept, "the sweep reads the settled row again")
+	// Each CatchUp queued a window and the windows overlap, so the row can be read more than once; a read
+	// after the first finds it seen and skips it.
+	require.Contains(t, reader.swept, "legacy", "the sweep reads the settled row again")
 	require.Len(t, late, 1, "only the counter retired before the row settled is corrected")
 	require.Equal(t, UsageRateLimitTokens, late[0].Kind)
 	require.Equal(t, "r1", late[0].ID)
