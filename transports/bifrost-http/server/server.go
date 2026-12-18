@@ -3823,6 +3823,47 @@ func applyBifrostUserAgent(version string, disabled bool) {
 	network.SetBifrostUserAgent(version, !disabled)
 }
 
+// bifrostConfig is the config Bootstrap passes to bifrost.Init.
+func (s *BifrostHTTPServer) bifrostConfig(tracer schemas.Tracer, mcpConfig *schemas.MCPConfig) schemas.BifrostConfig {
+	clientSettings := s.Config.ClientSettings()
+	// Create account backed by the high-performance store (all processing is done in LoadFromDatabase)
+	// The account interface now benefits from ultra-fast config access times via in-memory storage
+	account := lib.NewBaseAccount(s.Config)
+	// An interface holding a nil store pointer would not read as unset.
+	var sharedDiscoveryStore, perUserDiscoveryStore schemas.MCPDiscoveryStore
+	if s.Config.MCPSharedDiscoveryStore != nil {
+		sharedDiscoveryStore = s.Config.MCPSharedDiscoveryStore
+	}
+	if s.Config.MCPPerUserDiscoveryStore != nil {
+		perUserDiscoveryStore = s.Config.MCPPerUserDiscoveryStore
+	}
+	return schemas.BifrostConfig{
+		Account:            account,
+		Tracer:             tracer,
+		InitialPoolSize:    clientSettings.InitialPoolSize,
+		DropExcessRequests: clientSettings.DropExcessRequests,
+		LLMPlugins:         s.Config.GetLoadedLLMPlugins(),
+		MCPPlugins:         s.Config.GetLoadedMCPPlugins(),
+		A2APlugins:         s.Config.GetLoadedA2APlugins(),
+		RelayPlugins:       s.Config.GetLoadedRelayPlugins(),
+		MCPConfig:          mcpConfig,
+		RelayConfig:        s.RelaysConfig(),
+		AgentConfig:        s.AgentsConfig(),
+		OAuth2Provider:     s.Config.OAuthProvider,
+		MCPHeadersProvider: s.Config.MCPHeadersProvider,
+		Logger:             logger,
+		SessionAffinity:    bifrost.NewSessionAffinity(s.Config.SharedTables.Sessions, logger),
+		ModelCatalog:       s.Config.ModelCatalog,
+		KeySelector:        s.KeySelector,
+		KeyPoolFilter:      s.KeyPoolFilter,
+
+		MCPSharedDiscoveryStore:  sharedDiscoveryStore,
+		MCPPerUserDiscoveryStore: perUserDiscoveryStore,
+
+		UsageEstimationTokenizers: clientSettings.UsageEstimationTokenizers,
+	}
+}
+
 // Bootstrap initializes the Bifrost HTTP server with all necessary components.
 // It:
 // 1. Initializes Prometheus collectors for monitoring
@@ -3963,7 +4004,6 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	// passed to Init and again on the client below, so a manager created
 	// lazily (no mcp block in config.json) gets it too.
 	openAPIFactory := openapimcp.Factory(openapimcp.WithConfigDir(s.Config.ConfigDir()), openapimcp.WithMaxSpecBytes(s.Config.MCPOpenAPIMaxSpecBytes))
-	clientSettings := s.Config.ClientSettings()
 	tableMCPConfig := s.Config.MCPConfig
 	var mcpConfig *schemas.MCPConfig
 	if tableMCPConfig != nil {
@@ -3975,18 +4015,6 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 			mcpConfig.InProcessServerFactory = openAPIFactory
 		}
 	}
-	// Initialize bifrost client
-	// Create account backed by the high-performance store (all processing is done in LoadFromDatabase)
-	// The account interface now benefits from ultra-fast config access times via in-memory storage
-	account := lib.NewBaseAccount(s.Config)
-	// An interface holding a nil store pointer would not read as unset.
-	var sharedDiscoveryStore, perUserDiscoveryStore schemas.MCPDiscoveryStore
-	if s.Config.MCPSharedDiscoveryStore != nil {
-		sharedDiscoveryStore = s.Config.MCPSharedDiscoveryStore
-	}
-	if s.Config.MCPPerUserDiscoveryStore != nil {
-		perUserDiscoveryStore = s.Config.MCPPerUserDiscoveryStore
-	}
 	// The tracer is built before the client, which takes it at Init and stops it on shutdown: the
 	// agent runtime Init builds starts its push relay at once, and the relay traces from its first
 	// pass.
@@ -3994,31 +4022,8 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	tracer := tracing.NewTracer(traceStore, s.Config.ModelCatalog, logger)
 	tracer.SetObservabilityPlugins(s.CollectObservabilityPlugins(), s.CollectObservabilityLimits())
 	s.TracingMiddleware = handlers.NewTracingMiddleware(tracer)
-	s.Client, err = bifrost.Init(ctx, schemas.BifrostConfig{
-		Account:            account,
-		Tracer:             tracer,
-		InitialPoolSize:    clientSettings.InitialPoolSize,
-		DropExcessRequests: clientSettings.DropExcessRequests,
-		LLMPlugins:         s.Config.GetLoadedLLMPlugins(),
-		MCPPlugins:         s.Config.GetLoadedMCPPlugins(),
-		A2APlugins:         s.Config.GetLoadedA2APlugins(),
-		RelayPlugins:       s.Config.GetLoadedRelayPlugins(),
-		MCPConfig:          mcpConfig,
-		RelayConfig:        s.RelaysConfig(),
-		AgentConfig:        s.AgentsConfig(),
-		OAuth2Provider:     s.Config.OAuthProvider,
-		MCPHeadersProvider: s.Config.MCPHeadersProvider,
-		Logger:             logger,
-		SessionAffinity:    bifrost.NewSessionAffinity(s.Config.SharedTables.Sessions, logger),
-		ModelCatalog:       s.Config.ModelCatalog,
-		KeySelector:        s.KeySelector,
-		KeyPoolFilter:      s.KeyPoolFilter,
-
-		MCPSharedDiscoveryStore:  sharedDiscoveryStore,
-		MCPPerUserDiscoveryStore: perUserDiscoveryStore,
-
-		UsageEstimationTokenizers: clientSettings.UsageEstimationTokenizers,
-	})
+	// Initialize bifrost client
+	s.Client, err = bifrost.Init(ctx, s.bifrostConfig(tracer, mcpConfig))
 	if err != nil {
 		tracer.Stop()
 		return fmt.Errorf("failed to initialize bifrost: %v", err)
