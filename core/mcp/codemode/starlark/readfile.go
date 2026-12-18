@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	codemcp "github.com/maximhq/bifrost/core/mcp"
@@ -61,6 +62,7 @@ func (s *StarlarkCodeMode) handleReadToolFile(ctx context.Context, toolCall sche
 		return nil, fmt.Errorf("fileName parameter is required and must be a string")
 	}
 
+	profile := s.engine.Profile()
 	// Get available tools per client
 	availableToolsPerClient := s.clientManager.GetToolPerClient(codemcp.WithModelToolsOnly(ctx))
 
@@ -74,7 +76,7 @@ func (s *StarlarkCodeMode) handleReadToolFile(ctx context.Context, toolCall sche
 	toolNames := toolNameCache{}
 	match := func(servers []string) *schemas.ChatMessage {
 		var toolName string
-		serverName, toolName, isToolLevel = resolveVFSFilePath(fileName, servers, availableToolsPerClient, toolNames)
+		serverName, toolName, isToolLevel = resolveVFSFilePath(fileName, servers, availableToolsPerClient, toolNames, profile)
 		clientName, candidates := s.matchCodeModeServer(ctx, availableToolsPerClient, serverName)
 		if len(candidates) > 1 {
 			errorMsg := fmt.Sprintf("Multiple servers match filename '%s':\n", fileName)
@@ -99,7 +101,7 @@ func (s *StarlarkCodeMode) handleReadToolFile(ctx context.Context, toolCall sche
 				errorMsg := fmt.Sprintf("Tool '%s' not found in server '%s'. Available tools in this server are:\n", toolName, clientName)
 				for _, tool := range tools {
 					if tool.Function != nil {
-						errorMsg += fmt.Sprintf("  - servers/%s/%s.pyi\n", clientName, names[tool.Function.Name])
+						errorMsg += fmt.Sprintf("  - servers/%s/%s%s\n", clientName, names[tool.Function.Name], profile.StubExtension)
 					}
 				}
 				return createToolResponseMessage(toolCall, errorMsg, true)
@@ -130,23 +132,23 @@ func (s *StarlarkCodeMode) handleReadToolFile(ctx context.Context, toolCall sche
 			// mistyped path floods the caller's context.
 			errorMsg := fmt.Sprintf("No server found matching '%s'. Available servers: %s\n", serverName, strings.Join(codeModeServers, ", "))
 			if s.GetBindingLevel() == schemas.CodeModeBindingLevelServer {
-				errorMsg += "Use servers/<server>.pyi as listed by listToolFiles.\n"
+				errorMsg += "Use servers/<server>" + profile.StubExtension + " as listed by listToolFiles.\n"
 			} else {
-				errorMsg += "Use servers/<server>/<tool>.pyi as listed by listToolFiles.\n"
+				errorMsg += "Use servers/<server>/<tool>" + profile.StubExtension + " as listed by listToolFiles.\n"
 			}
 			return createToolResponseMessage(toolCall, errorMsg, true), nil
 		}
 	}
 
-	// Generate compact Python signatures
-	fileContent := generateCompactSignatures(matchedClientName, matchedTools, toolNames.of(matchedClientName, availableToolsPerClient[matchedClientName]).names, isToolLevel, s.serverInstructionsComment(ctx, matchedClientName), !s.jsonModuleShadowed(ctx, availableToolsPerClient))
+	// Generate the compact signatures in the profile's language
+	fileContent := profile.Signatures(s.stub(ctx, profile, availableToolsPerClient, matchedClientName, matchedTools, toolNames, isToolLevel))
 	// Drop trailing newlines so the counted lines are exactly the lines returned:
 	// count the visible lines, then add one for the header itself.
 	fileContent = strings.TrimRight(fileContent, "\n")
 	totalLines := strings.Count(fileContent, "\n") + 2
 
 	// Prepend total lines info so LLM knows the file size upfront
-	fileContent = fmt.Sprintf("# Total lines: %d (complete)\n%s", totalLines, fileContent)
+	fileContent = profile.CommentPrefix + " Total lines: " + strconv.Itoa(totalLines) + " (complete)\n" + fileContent
 	lines := strings.Split(fileContent, "\n")
 
 	// Handle line slicing if provided
@@ -195,12 +197,12 @@ func (s *StarlarkCodeMode) handleReadToolFile(ctx context.Context, toolCall sche
 			// The "(complete)" header would tell the caller to stop paginating
 			// although only part of the file was returned, so a slice that
 			// includes line 1 names its range instead.
-			selectedLines = append([]string{fmt.Sprintf("# Lines %d-%d of %d", start, end, totalLines)}, selectedLines[1:]...)
+			selectedLines = append([]string{profile.CommentPrefix + " Lines " + strconv.Itoa(start) + "-" + strconv.Itoa(end) + " of " + strconv.Itoa(totalLines)}, selectedLines[1:]...)
 		}
 		fileContent = strings.Join(selectedLines, "\n")
 	}
 
-	return createToolResponseMessage(toolCall, fencedText(fileContent, "python"), false), nil
+	return createToolResponseMessage(toolCall, fencedText(fileContent, profile.FenceLanguage), false), nil
 }
 
 // matchCodeModeServer finds the code mode server a file path or getToolDocs
@@ -276,23 +278,23 @@ func isKnownServer(name string, servers []string) bool {
 
 // normalizeVFSPath strips the decorations callers commonly add to a VFS path:
 // surrounding whitespace, a trailing "()", a leading "./" or "/", a "servers/"
-// prefix in any case, a trailing "/" and a ".pyi" or ".py" extension.
-// "<name>.pyi" is the canonical stub filename, so it resolves to server <name>
-// whenever that server is connected. Otherwise a path that exactly names one of
-// servers keeps its extension-like suffix, so a server named "acme.py" is not
-// read as "acme".
-func normalizeVFSPath(p string, servers []string) string {
-	p, hadStubExtension := trimVFSPath(p, servers)
+// prefix in any case, a trailing "/" and the profile's stub or source extension
+// (".pyi" or ".py" for Starlark). "<name><stub extension>" is the canonical stub
+// filename, so it resolves to server <name> whenever that server is connected.
+// Otherwise a path that exactly names one of servers keeps its extension-like
+// suffix, so a server named "acme.py" is not read as "acme".
+func normalizeVFSPath(p string, servers []string, profile *codemode.Profile) string {
+	p, hadStubExtension := trimVFSPath(p, servers, profile)
 	if hadStubExtension || isKnownServer(p, servers) {
 		return p
 	}
-	return strings.TrimSuffix(p, ".py")
+	return strings.TrimSuffix(p, profile.SourceExtension)
 }
 
-// trimVFSPath strips what normalizeVFSPath does except a ".py" extension, so a tool
+// trimVFSPath strips what normalizeVFSPath does except the source extension, so a tool
 // named like a path ("report.py") keeps its name. hadStubExtension reports whether
-// a ".pyi" extension was stripped.
-func trimVFSPath(p string, servers []string) (trimmed string, hadStubExtension bool) {
+// the stub extension was stripped.
+func trimVFSPath(p string, servers []string, profile *codemode.Profile) (trimmed string, hadStubExtension bool) {
 	p = strings.TrimSpace(p)
 	p = strings.TrimSuffix(p, "()")
 	p = strings.TrimPrefix(p, "./")
@@ -301,20 +303,20 @@ func trimVFSPath(p string, servers []string) (trimmed string, hadStubExtension b
 		p = p[len("servers/"):]
 	}
 	p = strings.TrimRight(p, "/")
-	if trimmed, ok := strings.CutSuffix(p, ".pyi"); ok && (isKnownServer(trimmed, servers) || !isKnownServer(p, servers)) {
+	if trimmed, ok := strings.CutSuffix(p, profile.StubExtension); ok && (isKnownServer(trimmed, servers) || !isKnownServer(p, servers)) {
 		return trimmed, true
 	}
 	return p, false
 }
 
-// resolveVFSFilePath parses fileName like parseVFSFilePath, but first tries it with a ".py"
-// suffix kept, so "codey.report.py()" reads tool "report.py" when codey has one and falls
-// back to tool "report" otherwise. toolsPerClient holds the connected servers' tools, and
-// toolNames the call's names of their tools. Only a path that still ends in ".py" needs that
-// tool scan; any other path parses directly.
-func resolveVFSFilePath(fileName string, servers []string, toolsPerClient map[string][]schemas.ChatTool, toolNames toolNameCache) (serverName, toolName string, isToolLevel bool) {
-	trimmed, hadStubExtension := trimVFSPath(fileName, servers)
-	if !strings.HasSuffix(trimmed, ".py") {
+// resolveVFSFilePath parses fileName like parseVFSFilePath, but first tries it with the
+// profile's source extension kept, so "codey.report.py()" reads tool "report.py" when codey
+// has one and falls back to tool "report" otherwise. toolsPerClient holds the connected
+// servers' tools, and toolNames the call's names of their tools. Only a path that still ends
+// in the source extension needs that tool scan; any other path parses directly.
+func resolveVFSFilePath(fileName string, servers []string, toolsPerClient map[string][]schemas.ChatTool, toolNames toolNameCache, profile *codemode.Profile) (serverName, toolName string, isToolLevel bool) {
+	trimmed, hadStubExtension := trimVFSPath(fileName, servers, profile)
+	if !strings.HasSuffix(trimmed, profile.SourceExtension) {
 		return parseVFSBasePath(trimmed, servers)
 	}
 	if server, tool, toolLevel := parseVFSBasePath(trimmed, servers); toolLevel {
@@ -327,7 +329,7 @@ func resolveVFSFilePath(fileName string, servers []string, toolsPerClient map[st
 	if hadStubExtension || isKnownServer(trimmed, servers) {
 		return parseVFSBasePath(trimmed, servers)
 	}
-	return parseVFSBasePath(strings.TrimSuffix(trimmed, ".py"), servers)
+	return parseVFSBasePath(strings.TrimSuffix(trimmed, profile.SourceExtension), servers)
 }
 
 // splitDottedToolReference splits the callable form "server.tool" used in executeToolCode.
@@ -354,8 +356,8 @@ func splitDottedToolReference(path string, servers []string) (serverName, toolNa
 // Besides servers/<server>.pyi and servers/<server>/<tool>.pyi it accepts the callable form
 // <server>.<tool> and the spellings normalizeVFSPath strips. servers lists the connected server
 // names, used to keep dotted server names whole.
-func parseVFSFilePath(fileName string, servers []string) (serverName, toolName string, isToolLevel bool) {
-	return parseVFSBasePath(normalizeVFSPath(fileName, servers), servers)
+func parseVFSFilePath(fileName string, servers []string, profile *codemode.Profile) (serverName, toolName string, isToolLevel bool) {
+	return parseVFSBasePath(normalizeVFSPath(fileName, servers, profile), servers)
 }
 
 // parseVFSBasePath parses a path already stripped of its decorations, see parseVFSFilePath.

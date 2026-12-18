@@ -4,7 +4,6 @@ package starlark
 
 import (
 	"context"
-	"fmt"
 	"slices"
 	"strings"
 
@@ -34,12 +33,13 @@ func (s *StarlarkCodeMode) createListToolFilesTool(texts codemode.ToolTexts) sch
 }
 
 // handleListToolFiles handles the listToolFiles tool call.
-// It builds a tree structure listing all virtual .pyi files available for code mode clients.
+// It builds a tree structure listing all virtual stub files available for code mode clients.
 func (s *StarlarkCodeMode) handleListToolFiles(ctx context.Context, toolCall schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, error) {
+	profile := s.engine.Profile()
 	availableToolsPerClient := s.clientManager.GetToolPerClient(codemcp.WithModelToolsOnly(ctx))
 
 	if len(availableToolsPerClient) == 0 {
-		responseText := "No servers are currently connected. There are no virtual .pyi files available. " +
+		responseText := "No servers are currently connected. There are no virtual " + profile.StubExtension + " files available. " +
 			"Please ensure servers are connected before using this tool."
 		return createToolResponseMessage(toolCall, responseText, false), nil
 	}
@@ -68,7 +68,7 @@ func (s *StarlarkCodeMode) handleListToolFiles(ctx context.Context, toolCall sch
 
 		if bindingLevel == schemas.CodeModeBindingLevelServer {
 			// Server-level: one file per server
-			files = append(files, fmt.Sprintf("servers/%s.pyi", clientName))
+			files = append(files, "servers/"+clientName+profile.StubExtension)
 		} else {
 			// Tool-level: one file per tool
 			names := callableChatToolNames(clientName, tools)
@@ -79,7 +79,7 @@ func (s *StarlarkCodeMode) handleListToolFiles(ctx context.Context, toolCall sch
 						s.logger.Warn("%s Skipping tool '%s' from client '%s': %v", codemcp.CodeModeLogPrefix, tool.Function.Name, clientName, err)
 						continue
 					}
-					toolFileName := fmt.Sprintf("servers/%s/%s.pyi", clientName, toolName)
+					toolFileName := "servers/" + clientName + "/" + toolName + profile.StubExtension
 					files = append(files, toolFileName)
 				}
 			}
@@ -88,42 +88,83 @@ func (s *StarlarkCodeMode) handleListToolFiles(ctx context.Context, toolCall sch
 
 	if codeModeServerCount == 0 {
 		responseText := "Servers are connected but none are configured for code mode. " +
-			"There are no virtual .pyi files available."
+			"There are no virtual " + profile.StubExtension + " files available."
 		return createToolResponseMessage(toolCall, responseText, false), nil
 	}
 
 	// Build tree structure from file list
 	slices.Sort(serversWithInstructions)
-	responseText := buildListToolFilesResponse(files, bindingLevel, serversWithInstructions)
+	responseText := buildListToolFilesResponse(profile, files, bindingLevel, serversWithInstructions)
 	return createToolResponseMessage(toolCall, fencedText(strings.TrimRight(responseText, "\n"), "text"), false), nil
 }
 
-func buildListToolFilesResponse(files []string, bindingLevel schemas.CodeModeBindingLevel, serversWithInstructions []string) string {
+// The listing header's text after each line's comment prefix (and around the stub extension).
+const (
+	listWorkflowLine       = " Workflow: listToolFiles -> readToolFile -> (optional) getToolDocs -> executeToolCode\n"
+	listReadServerHead     = " Read the server "
+	listReadServerTail     = " file before executeToolCode to confirm exact tool names and parameters.\n"
+	listToolNamesLine      = " Filenames below use the exact canonical tool identifiers available in executeToolCode.\n"
+	listStillReadLine      = " Still call readToolFile before executeToolCode to confirm parameters and return shape.\n"
+	listInstructionsHead   = " Servers with their own usage instructions: "
+	listInstructionsMiddle = ". Read their "
+	listInstructionsTail   = " before calling their tools.\n"
+)
+
+// buildListToolFilesResponse renders the listing: a commented header in profile's language, then
+// the file tree.
+func buildListToolFilesResponse(profile *codemode.Profile, files []string, bindingLevel schemas.CodeModeBindingLevel, serversWithInstructions []string) string {
 	tree := buildVFSTree(files)
 	if tree == "" {
 		return ""
 	}
 
-	header := []string{
-		"# Workflow: listToolFiles -> readToolFile -> (optional) getToolDocs -> executeToolCode",
-	}
-
+	// The header is written straight into one buffer sized for it: its lines are constant text
+	// after the profile's comment prefix, so nothing is built per line.
+	prefix, ext := profile.CommentPrefix, profile.StubExtension
+	size := len(prefix) + len(listWorkflowLine) + 1 + len(tree)
 	if bindingLevel == schemas.CodeModeBindingLevelServer {
-		header = append(header, "# Read the server .pyi file before executeToolCode to confirm exact tool names and parameters.")
+		size += len(prefix) + len(listReadServerHead) + len(ext) + len(listReadServerTail)
 	} else {
-		header = append(header,
-			"# Filenames below use the exact canonical tool identifiers available in executeToolCode.",
-			"# Still call readToolFile before executeToolCode to confirm parameters and return shape.",
-		)
+		size += 2*len(prefix) + len(listToolNamesLine) + len(listStillReadLine)
 	}
-
-	// A pointer, not the prose: this listing is an index, so the text stays in the .pyi stub.
 	if len(serversWithInstructions) > 0 {
-		header = append(header, fmt.Sprintf("# Servers with their own usage instructions: %s. Read their .pyi before calling their tools.",
-			strings.Join(serversWithInstructions, ", ")))
+		size += len(prefix) + len(listInstructionsHead) + len(listInstructionsMiddle) + len(ext) + len(listInstructionsTail)
+		for i, name := range serversWithInstructions {
+			size += len(name) + min(i, 1)*2
+		}
 	}
-
-	return strings.Join(append(header, "", tree), "\n")
+	var sb strings.Builder
+	sb.Grow(size)
+	sb.WriteString(prefix)
+	sb.WriteString(listWorkflowLine)
+	if bindingLevel == schemas.CodeModeBindingLevelServer {
+		sb.WriteString(prefix)
+		sb.WriteString(listReadServerHead)
+		sb.WriteString(ext)
+		sb.WriteString(listReadServerTail)
+	} else {
+		sb.WriteString(prefix)
+		sb.WriteString(listToolNamesLine)
+		sb.WriteString(prefix)
+		sb.WriteString(listStillReadLine)
+	}
+	// A pointer, not the prose: this listing is an index, so the text stays in the stub.
+	if len(serversWithInstructions) > 0 {
+		sb.WriteString(prefix)
+		sb.WriteString(listInstructionsHead)
+		for i, name := range serversWithInstructions {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString(name)
+		}
+		sb.WriteString(listInstructionsMiddle)
+		sb.WriteString(ext)
+		sb.WriteString(listInstructionsTail)
+	}
+	sb.WriteByte('\n')
+	sb.WriteString(tree)
+	return sb.String()
 }
 
 // VFS tree node structure for building hierarchical file structure

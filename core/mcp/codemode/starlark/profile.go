@@ -4,15 +4,27 @@ package starlark
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/maximhq/bifrost/core/mcp/codemode"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
-// profile is how Starlark presents itself to the model: Python examples and the texts of the
-// four code mode tools.
+// profile is how Starlark presents itself to the model: Python stubs, Python examples and
+// the texts of the four code mode tools.
 var profile = &codemode.Profile{
-	Texts: toolTexts,
+	StubExtension:   ".pyi",
+	SourceExtension: ".py",
+	FenceLanguage:   "python",
+	CommentPrefix:   "#",
+	ShadowedGlobals: []string{"json"},
+	Texts:           toolTexts,
+	Signatures: func(stub codemode.Stub) string {
+		return generateCompactSignatures(stub.Server, stub.Tools, stub.Names, stub.ToolLevel, stub.Instructions, jsonModuleAvailable(stub))
+	},
+	Docs: func(stub codemode.Stub) string {
+		return generateTypeDefinitions(stub.Server, stub.Tools, stub.Names, stub.ToolLevel, stub.Instructions, jsonModuleAvailable(stub))
+	},
 	CallExample: func(server, tool string) string {
 		return fmt.Sprintf("result = %s.%s(...)", server, tool)
 	},
@@ -26,6 +38,12 @@ var profile = &codemode.Profile{
 
 // Profile returns the Starlark profile.
 func (engine) Profile() *codemode.Profile { return profile }
+
+// jsonModuleAvailable reports whether the sandbox's json module is reachable for stub: a code
+// mode server bound as "json" takes its name (see runStarlark).
+func jsonModuleAvailable(stub codemode.Stub) bool {
+	return !slices.Contains(stub.Hidden, "json")
+}
 
 // Tool descriptions: purpose and trigger first, then what comes back and the next step. The
 // catalogue of the caller's code mode servers is appended per request (see codeModeCatalogue in core/mcp).

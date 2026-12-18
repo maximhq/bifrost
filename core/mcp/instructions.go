@@ -209,6 +209,18 @@ func truncateInstructions(s string, limit int) (string, int) {
 // maxLength is the client's override, zero taking DefaultMaxInstructionsPerClient. The total cap
 // does not apply — a stub carries one server, not the set.
 func InstructionsCommentBlock(instructions string, maxLength int) string {
+	return instructionsCommentBlock(instructions, maxLength, "#")
+}
+
+// InstructionsCommentBlockWithPrefix is InstructionsCommentBlock for a stub language whose line
+// comments start with prefix ("#" for Python, "//" for TypeScript).
+func InstructionsCommentBlockWithPrefix(instructions string, maxLength int, prefix string) string {
+	return instructionsCommentBlock(instructions, maxLength, prefix)
+}
+
+// instructionsCommentBlock renders instructions as line comments opened by prefix, so commented
+// text cannot forge a declaration for the model to call. See InstructionsCommentBlock.
+func instructionsCommentBlock(instructions string, maxLength int, prefix string) string {
 	if instructions == "" {
 		return ""
 	}
@@ -216,26 +228,30 @@ func InstructionsCommentBlock(instructions string, maxLength int) string {
 	if limit <= 0 {
 		limit = schemas.DefaultMaxInstructionsPerClient
 	}
-	// CR normalized to LF before the cut, so a bare \r cannot carry text past the "#" on a
-	// reader that treats it as a line break — the whole point of commenting the block.
+	// CR normalized to LF before the cut, so a bare \r cannot carry text past the prefix on a
+	// reader that treats it as a line break, which is the whole point of commenting the block.
 	normalized := strings.ReplaceAll(strings.ReplaceAll(instructions, "\r\n", "\n"), "\r", "\n")
 	text, omitted := truncateInstructions(normalized, limit)
 
 	var b strings.Builder
-	b.WriteString("# ---- server instructions (from the upstream handshake) ----\n")
+	b.WriteString(prefix)
+	b.WriteString(" ---- server instructions (from the upstream handshake) ----\n")
 	for _, line := range strings.Split(text, "\n") {
 		if line == "" {
-			b.WriteString("#\n")
+			b.WriteString(prefix)
+			b.WriteString("\n")
 			continue
 		}
-		b.WriteString("# ")
+		b.WriteString(prefix)
+		b.WriteString(" ")
 		b.WriteString(line)
 		b.WriteString("\n")
 	}
 	if omitted > 0 {
-		b.WriteString(fmt.Sprintf("# [truncated: %d bytes omitted]\n", omitted))
+		b.WriteString(fmt.Sprintf("%s [truncated: %d bytes omitted]\n", prefix, omitted))
 	}
-	b.WriteString("# ---- end server instructions ----\n")
+	b.WriteString(prefix)
+	b.WriteString(" ---- end server instructions ----\n")
 	return b.String()
 }
 
