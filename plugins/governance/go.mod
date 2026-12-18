@@ -5,8 +5,8 @@ go 1.27.4
 require (
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.9.2
-	github.com/maximhq/bifrost/core v1.20.0
-	github.com/maximhq/bifrost/framework v1.17.0
+	github.com/maximhq/bifrost/core v1.21.0
+	github.com/maximhq/bifrost/framework v1.18.0
 	github.com/stretchr/testify v1.12.1
 	github.com/tidwall/gjson v1.18.0
 	github.com/valyala/fasthttp v1.74.0
