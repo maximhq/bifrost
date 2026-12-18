@@ -85,6 +85,9 @@ RateLimit:
       nullable: true
     request_reset_duration:
       $ref: '#/RateLimitResetDuration'
+    exclude_cached_read_tokens:
+      type: boolean
+      description: 'Leave tokens the provider served from its prompt cache out of this limit''s token count. Cache writes always count. Omitted on an update keeps the stored value.'
     token_current_usage:
       type: number
       readOnly: true

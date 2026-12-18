@@ -226,6 +226,24 @@ test.describe("LLM Logs", () => {
         .toMatch(/tool_call_names=get_weather/);
     });
 
+    test("should show only safety classification requests", async ({ logsPage, page }) => {
+      const filtered = page.waitForResponse(
+        (res) => res.url().includes("/api/logs?") && res.url().includes("safeguard_classifier_only=true"),
+      );
+      await logsPage.filterBySafetyClassificationOnly();
+      const response = await filtered;
+      expect(response.status(), await response.text()).toBe(200);
+
+      // Every row the filter returns is a classifier call, which carries a safeguards stage.
+      const body = (await response.json()) as { logs: { id: string; safeguards?: { stage?: number } }[] };
+      const unclassified = body.logs.filter((log) => !log.safeguards?.stage).map((log) => log.id);
+      expect(unclassified).toEqual([]);
+
+      await expect
+        .poll(() => page.url(), { timeout: 5000, intervals: [200, 300, 500] })
+        .toMatch(/safeguard_classifier_only=true/);
+    });
+
     test("should search logs by content", async ({ logsPage }) => {
       const searchInput = logsPage.searchInput;
       const isVisible = await searchInput.isVisible().catch(() => false);
@@ -886,6 +904,47 @@ test.describe("LLM Logs", () => {
       // The chosen topic shows by name, and the sidebar counts it as a filter.
       await expect(logsPage.page.getByTestId("topics-filter-checkbox-topic-refunds")).toBeChecked();
       await expect(logsPage.page.getByText("Refund requests")).toBeVisible();
+    });
+
+    // The routers the logs name come from the server, so the list is mocked
+    // here: what the browser has to show is that a router is picked by name,
+    // that one deleted since is still offered, and that the choice lands in
+    // the URL and the request for the rows by id.
+    test("should filter by a model router and keep it in the URL", async ({ logsPage }) => {
+      await logsPage.page.route("**/api/logs/filterdata**", async (route) => {
+        const dimensions = new URL(route.request().url()).searchParams.get("dimensions");
+        if (dimensions !== "model_routers") return route.continue();
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            model_routers: [
+              { id: "router-premium", name: "premium-tier" },
+              { id: "router-retired", name: "retired-tier (deleted)" },
+            ],
+          }),
+        });
+      });
+      const logRequests: string[] = [];
+      logsPage.page.on("request", (request) => {
+        if (request.url().includes("/api/logs?")) logRequests.push(request.url());
+      });
+
+      await logsPage.dismissToasts();
+      const toggle = logsPage.page.getByTestId("model-routers-filter-toggle");
+      if (!(await toggle.isVisible().catch(() => false))) {
+        await logsPage.filtersButton.first().click();
+        await toggle.waitFor({ state: "visible", timeout: 5000 });
+      }
+      await toggle.click();
+      await expect(logsPage.page.getByText("retired-tier (deleted)")).toBeVisible();
+      await logsPage.page.getByTestId("model-routers-filter-checkbox-premium-tier").click();
+
+      await expect
+        .poll(() => logsPage.page.url(), { timeout: 8000, intervals: [300, 500, 500] })
+        .toContain("model_router_ids=router-premium");
+      await expect.poll(() => logRequests.some((url) => url.includes("model_router_ids=router-premium")), { timeout: 8000 }).toBe(true);
+      await expect(logsPage.page.getByTestId("model-routers-filter-checkbox-premium-tier")).toBeChecked();
     });
 
     test("should combine multiple filters", async ({ logsPage }) => {

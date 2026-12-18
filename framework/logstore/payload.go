@@ -119,6 +119,7 @@ func ExtractPayload(l *Log) map[string]string {
 	if l.Metadata != nil && *l.Metadata != "" {
 		m["metadata"] = *l.Metadata
 	}
+	putIfPresent(m, "safeguards", l.Safeguards)
 	m["provider"] = l.Provider
 	m["model"] = l.Model
 	m["status"] = l.Status
@@ -260,12 +261,12 @@ func ClearPayload(l *Log) {
 	l.RoutingEngineLogs = ""
 	l.PluginLogs = ""
 
-	clearParsedPayload(l)
+	ClearParsedPayload(l)
 }
 
-// clearParsedPayload clears the Parsed virtual fields so SerializeFields
+// ClearParsedPayload clears the Parsed virtual fields so SerializeFields
 // won't re-serialize them over the TEXT columns.
-func clearParsedPayload(l *Log) {
+func ClearParsedPayload(l *Log) {
 	l.InputHistoryParsed = nil
 	l.ResponsesInputHistoryParsed = nil
 	l.OutputMessageParsed = nil

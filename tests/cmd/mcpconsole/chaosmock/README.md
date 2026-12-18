@@ -381,6 +381,7 @@ default `user`). That identity is what calls are attributed to, so
 | `resource` | the resource the metadata publishes (default: the endpoint's URL) |
 | `registration` | `false` removes dynamic registration |
 | `authorization_endpoint` | replaces the `authorization_endpoint` the metadata publishes, verbatim and unchecked (e.g. `javascript:alert(1)`); default: the server's own `/authorize` |
+| `registration_endpoint` | replaces the `registration_endpoint` the metadata publishes while registration is on, verbatim and unchecked (e.g. an address on another host); default: the server's own `/register` |
 | `clients` | pre-registered clients `{client_id, client_secret, redirect_uris}` |
 | `approve_as` | the identity that approves without a `login_hint` |
 | `deny` | every authorization ends in `access_denied` |
@@ -410,6 +411,30 @@ last 500 requests with the raw secrets, verifier result (`pkce`), resource and
 tokens presented and issued. A grant's earlier access tokens stay valid until
 they expire, as with a real server. Changing the configuration keeps clients
 and grants, and `faults/clear` drops queued failures.
+
+## AWS SigV4
+
+`POST /control/<s>/auth` with `{"sigv4": {...}}` makes a server accept only
+requests SigV4-signed by a credential of the fleet's fake AWS account; anything
+else is a 403 naming why, with no challenge. Fields: `region`, `service`,
+`allow` (the identities IAM lets in: `pod`, `assumed-role/<role>/<session>`),
+`expired_keys` (access key IDs refused as expired, as AWS refuses a temporary
+credential past its expiry), and `sse_endpoint_base` (the scheme, host and port
+the SSE endpoint event names instead of the stream's own, for checking a client
+refuses a message endpoint on another origin). `GET /control/<s>` gains `sigv4`:
+verified and rejected counters and a log of what each request was signed with.
+
+The fake account lives under `/aws/`: `GET /aws/credentials` is the EKS Pod
+Identity endpoint (it needs the container token `chaos-pod-identity`),
+`POST /aws/sts` answers AssumeRole, `GET /aws/state` returns
+`credential_fetches`, the AssumeRole log and `pod_access_key_id` (the key the
+next fetch issues), `POST /aws/rotate` issues the pod a new access key from the
+next fetch on (`AKIDCHAOSPOD1`, `AKIDCHAOSPOD2`, ...), `POST /aws/fail-credentials`
+with `{"count": n}` answers the next n credential fetches 500 (counted in
+`credential_failures`), `POST /aws/credential-life` with `{"seconds": n}` issues pod
+credentials that expire after n seconds (so a client fetches again on each request), and
+`POST /aws/reset` zeroes the counters, drops pending failures, restores the hour-long credential life,
+forgets the rotated pod keys and goes back to `AKIDCHAOSPOD`.
 
 ## SDK clients
 

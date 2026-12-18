@@ -35,6 +35,8 @@
 		"disableDbPingsHelp": "启用后，/health 端点将跳过数据库连通性检查并立即返回 OK。",
 		"dumpErrors": "在控制台日志中输出错误",
 		"dumpErrorsHelp": "启用后，完整错误详情会写入服务器控制台日志。便于调试，但在生产环境可能噪音较大。",
+		"bifrostUserAgent": "向提供商发送 Bifrost User-Agent",
+		"bifrostUserAgentHelp": "启用后，发往提供商 API 的请求会带上 <code>bifrost/&lt;version&gt;</code> User-Agent，便于提供商识别来自 Bifrost 的流量。禁用后，改为发送 HTTP 库的默认值。自行设置 User-Agent 的提供商会保留其值。需要重启。",
 		"asyncJobTtl": "异步任务结果 TTL（秒）",
 		"asyncJobTtlHelp": "异步任务结果的默认存活时间（秒）。过期后结果会自动清理。",
 		"bifrostUrl": "Bifrost URL",
@@ -79,7 +81,7 @@
 		"toastMaxVsResponse": "最大载荷大小必须大于或等于响应阈值。",
 		"toastSaveClientFailed": "保存客户端配置失败：{{error}}",
 		"toastSaveLargePayloadFailed": "保存大载荷配置失败：{{error}}",
-		"toastSavedWithRestart": "设置已更新。大载荷相关更改需重启后生效。",
+		"toastSavedWithRestart": "设置已更新。开启或关闭大载荷优化需重启后生效。",
 		"toastSaved": "客户端设置已成功更新。",
 		"droppedRequests_one": "自上次重启以来已丢弃 {{count}} 个请求。",
 		"droppedRequests_other": "自上次重启以来已丢弃 {{count}} 个请求。",
@@ -89,6 +91,11 @@
 		"wildcardRules": "<span0>通配符：</span0>在模式末尾使用 <code1>*</code1> 可匹配前缀（例如 <code2>anthropic-*</code2> 匹配所有以 <code3>anthropic-</code3> 开头的请求头）。单独使用 <code4>*</code4> 可匹配所有请求头。",
 		"headerNames": "允许列表和拒绝列表应填写<span0>不带</span0> <code1>x-bf-eh-</code1> 前缀的请求头名称。",
 		"allowlistExample": "例如：要允许 <code0>x-bf-eh-custom-id</code0> 或直接请求头 <code1>custom-id</code1>，请将 <code2>custom-id</code2> 加入允许列表。",
+		"safeguardsClassifier": "自动模式分类器",
+		"incompleteClassifier": "请分别为分类器和审核器选择提供商和模型，或清除这两项设置。",
+		"clearClassifier": "清除分类器设置",
+		"classifierModel": "分类模型",
+		"reviewerModel": "审核模型",
 		"extraFieldsPlacement": "额外字段位置",
 		"extraFieldsPlacementHelp": "推理响应携带 Bifrost <b>extra_fields</b> 元数据的位置。<b>Body</b> 会将 extra_fields 对象保留在 JSON 响应中。<b>Headers</b> 会将其从响应体和每个流式分块中移除，并将其标量字段作为 <b>x-bifrost-*</b> 响应头发送。",
 		"extraFieldsPlacementDroppedNote": "在 Headers 模式下，以下字段会被丢弃且不会发送到任何位置：原始请求、原始响应、路由元数据、护栏调试信息、解析错误，以及出错时的密钥状态、计费用量和 MCP 认证详情。流式响应只携带第一个分块之前已知的信息（路由、回退、缓存查找），因此每个分块的延迟、分块索引和最终汇总数据同样会被丢弃。",
@@ -526,7 +533,7 @@
 		"modelDiscoveryIntervalHelp": "后台重新拉取各供应商模型列表的频率，以便供应商新开放的模型无需重启即可使用。设为 0 可关闭后台刷新，仅在「模型提供商」页面手动刷新。",
 		"modelDiscoveryOffHelp": "后台发现已关闭。模型列表仅在启动、密钥变更以及手动刷新时更新。",
 		"routingChainMaxDepth": "路由链最大深度",
-		"routingChainMaxDepthHelp": "每个请求允许的链式路由规则评估次数上限，用于防止循环规则定义造成死循环。",
+		"routingChainMaxDepthHelp": "每个请求中，链式模型路由器的选择结果被再次路由的次数上限，用于防止相互链式调用的路由器之间形成循环。",
 		"urlScheme": "URL 必须以 http://、https:// 或 file:// 开头",
 		"pricingSyncRequired": "请填写定价同步间隔",
 		"pricingSyncMin": "同步间隔不能少于 1 小时",
@@ -1106,12 +1113,41 @@
 		"quickStartGuide": "快速入门指南",
 		"readMore": "阅读更多",
 		"items": {
-			"quickStart": ["HTTP Transport 设置", "Go 包使用", "Docker 指南"],
-			"architecture": ["系统概览", "请求流程", "并发模型", "设计决策"],
-			"usageGuides": ["提供商设置", "密钥管理", "错误处理", "内存与网络"],
-			"contributing": ["贡献指南", "添加提供商", "插件开发", "代码规范"],
-			"integrationExamples": ["OpenAI 集成", "Anthropic 集成", "GenAI 集成", "迁移指南"],
-			"benchmarks": ["5K RPS 测试结果", "性能指标", "配置调优", "硬件对比"]
+			"quickStart": [
+				"HTTP Transport 设置",
+				"Go 包使用",
+				"Docker 指南"
+			],
+			"architecture": [
+				"系统概览",
+				"请求流程",
+				"并发模型",
+				"设计决策"
+			],
+			"usageGuides": [
+				"提供商设置",
+				"密钥管理",
+				"错误处理",
+				"内存与网络"
+			],
+			"contributing": [
+				"贡献指南",
+				"添加提供商",
+				"插件开发",
+				"代码规范"
+			],
+			"integrationExamples": [
+				"OpenAI 集成",
+				"Anthropic 集成",
+				"GenAI 集成",
+				"迁移指南"
+			],
+			"benchmarks": [
+				"5K RPS 测试结果",
+				"性能指标",
+				"配置调优",
+				"硬件对比"
+			]
 		}
 	},
 	"warp": {
@@ -1119,14 +1155,14 @@
 			"title": "配置工具",
 			"description": "Warp 可以读取 Bifrost 的配置。请选择它还可以进行哪些类型的更改；每项更改仍需等待用户确认。",
 			"reads": "读取配置",
-			"readsHelp": "提供商、虚拟密钥、团队、预算、路由规则等。",
+			"readsHelp": "提供商、虚拟密钥、团队、预算、模型路由器等。",
 			"alwaysOn": "始终开启",
 			"size_one": "{{count}} 个工具 · 约 {{tokens}} 个 token",
 			"size_other": "{{count}} 个工具 · 约 {{tokens}} 个 token",
 			"kinds": {
 				"create": {
 					"label": "创建",
-					"help": "添加虚拟密钥、团队、路由规则等。"
+					"help": "添加虚拟密钥、团队、模型路由器等。"
 				},
 				"update": {
 					"label": "更新",
@@ -1149,7 +1185,7 @@
 		"mcpNotice": {
 			"title": "Warp 现在通过 Bifrost MCP 工作",
 			"intro": "以下是变化内容及控制它的设置。",
-			"changeReads": "读取你的配置：提供商、虚拟密钥、团队、预算、路由规则等。",
+			"changeReads": "读取你的配置：提供商、虚拟密钥、团队、预算、模型路由器等。",
 			"changeWrites": "只进行管理员在 Warp 设置中允许的更改，每次都需用户确认。默认只读取。",
 			"changeAccess": "以每个用户自己的权限运行，并将读取的内容发送给 Warp 的模型提供商，不包含虚拟密钥的值。",
 			"settingsHeading": "你的设置",

@@ -117,6 +117,14 @@ type ConfigHandler struct {
 	store   *lib.Config
 	manager ConfigManager
 	saveMu  sync.Mutex // Serializes updateConfig from snapshot through publication
+	// sockets closes every open dashboard socket when a credential change flushes the sessions.
+	// Nil leaves them open.
+	sockets DashboardSockets
+}
+
+// SetDashboardSockets gives the handler the dashboard sockets a credential change closes.
+func (h *ConfigHandler) SetDashboardSockets(sockets DashboardSockets) {
+	h.sockets = sockets
 }
 
 // NewConfigHandler creates a new handler for configuration management. manager and store (with its
@@ -431,6 +439,13 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusBadRequest, field+" must be true or false")
 			return
 		}
+	}
+	// disable_bifrost_user_agent is a plain bool that defaults to false, so a JSON null would decode
+	// as false and silently turn the Bifrost User-Agent back on. Refuse it; omit the field to keep
+	// the stored value.
+	if raw, present := clientConfigFields["disable_bifrost_user_agent"]; present && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		SendError(ctx, fasthttp.StatusBadRequest, "disable_bifrost_user_agent must be true or false")
+		return
 	}
 	// A JSON null would decode as 0 and silently reset the limit; an explicit 0 is the reset.
 	if raw, present := clientConfigFields["mcp_openapi_max_spec_mb"]; present && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
@@ -953,6 +968,14 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	// No restart needed - ReloadClientConfigFromConfigStore calls CorsMiddleware.UpdateConfig,
 	// which atomically swaps in a fresh immutable snapshot carrying the new value.
 	updatedConfig.DumpErrorsInConsoleLogs = payload.ClientConfig.DumpErrorsInConsoleLogs
+	// Copied only when sent, so a partial save keeps a stored opt-out. The provider
+	// User-Agent is set once at startup, so a change takes a restart.
+	if _, present := clientConfigFields["disable_bifrost_user_agent"]; present {
+		if payload.ClientConfig.DisableBifrostUserAgent != currentConfig.DisableBifrostUserAgent {
+			restartReasons = append(restartReasons, "Bifrost User-Agent")
+		}
+		updatedConfig.DisableBifrostUserAgent = payload.ClientConfig.DisableBifrostUserAgent
+	}
 
 	enforceAuthOnInference := currentConfig.EnforceAuthOnInference
 	if payload.ClientConfig.HasInferenceAuthSetting() {
@@ -972,6 +995,14 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	}
 
 	// Copied only when sent (validated up front), so an omitted field keeps the stored placement.
+	if _, present := clientConfigFields["safeguards_classifier"]; present {
+		model := payload.ClientConfig.SafeguardsClassifier
+		if !model.Valid() {
+			SendError(ctx, fasthttp.StatusBadRequest, "classifier and reviewer each require a provider and model")
+			return
+		}
+		updatedConfig.SafeguardsClassifier = model
+	}
 	if _, present := clientConfigFields["extra_fields_placement"]; present {
 		updatedConfig.ExtraFieldsPlacement = payload.ClientConfig.ExtraFieldsPlacement
 	}
@@ -1006,8 +1037,11 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		updatedConfig.AsyncJobResultTTL = payload.ClientConfig.AsyncJobResultTTL
 	}
 
-	// Handle RequiredHeaders changes (no restart needed: the governance plugin reads the client settings record)
-	updatedConfig.RequiredHeaders = payload.ClientConfig.RequiredHeaders
+	// RequiredHeaders changes only when sent, so a save from another settings page keeps the
+	// header gate; null or [] clears it. No restart needed: the governance plugin reads it via pointer.
+	if _, present := clientConfigFields["required_headers"]; present {
+		updatedConfig.RequiredHeaders = payload.ClientConfig.RequiredHeaders
+	}
 
 	// Handle LoggingHeaders changes (no restart needed: the logging plugin reads the client settings record)
 	updatedConfig.LoggingHeaders = payload.ClientConfig.LoggingHeaders
@@ -1424,6 +1458,11 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		if authChanged {
 			if flushErr = h.store.ConfigStore.FlushSessions(ctx); flushErr != nil {
 				logger.Warn("updated auth config but failed to flush existing sessions, please restart the server: %v", flushErr)
+			}
+			// Sockets authenticate only at the upgrade, so they end with the credentials they were
+			// opened under, whether or not the flush worked. Clients reconnect with new sessions.
+			if h.sockets != nil {
+				h.sockets.CloseAllClients()
 			}
 		}
 		if reloadErr != nil {

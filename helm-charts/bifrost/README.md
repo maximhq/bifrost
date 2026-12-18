@@ -10,19 +10,24 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 
 ### Upcoming
 
-- Added `rbac.licenseCheck.create` (default `true`): a ClusterRole and ClusterRoleBinding (`<release>-license-check-<hash>`, unique per namespace and release) that let the pod `get` the `kube-system` namespace and the OpenShift `ClusterVersion` `version`. Bifrost Enterprise licenses bound to a Kubernetes or OpenShift cluster need them. **Upgrade note:** these are the chart's first cluster-scoped objects, so `helm upgrade` now needs rights to create ClusterRoles. If the deploying account cannot, set `rbac.licenseCheck.create=false`; a cluster-bound license then needs the same rule applied by hand, or it reports a mismatch.
+- Added `bifrost.client.disableBifrostUserAgent` (`client.disable_bifrost_user_agent`) to stop sending the `bifrost/<version>` User-Agent on provider API calls and relay requests. Takes effect on restart.
+- Deprecated `bifrost.plugins.governance.config.is_vk_mandatory`: the chart no longer renders it, since the governance plugin never read it. To require a virtual key or another credential on inference requests, use `bifrost.client.enforceAuthOnInference`.
+- **Breaking:** `bifrost.circuitBreakerConfig.policies[].primary_key_ids` covers no key when it is empty or missing, so the policy never opens. Set `["*"]` for every key, which is what an empty list meant before.
+- Removed `bifrost.governance.routingRules` and `bifrost.governance.complexityAnalyzerConfig` (`governance.routing_rules`, `governance.complexity_analyzer_config`): routing rules and the Complexity Router are replaced by model routers (`bifrost.modelRouters`, `model_routers`). `helm upgrade` fails while a values file sets either key, as the gateway refuses them in config.json. Rules an earlier release saved in the config store become model routers when the gateway starts. To move the rules in a values file, run `npx @maximhq/bifrost-migration-cli routers --values <values.yaml> --config-db <config store>`, which also removes `tier_boundaries` from the routers the file declares.
+- `bifrost.modelRouters[]` (`model_routers`) now matches config.json: `mode` (`classifier`, the default, or `conditional`), target `provider_key_name` and `ttft_timeout_ms`, target `tier` for classifier routers only, and routing `chain` and `empty_target`. `keywords` takes only `simple_keywords`, `medium_keywords` and `complex_keywords`, and `tier_boundaries` is no longer accepted.
+- Added `model_router_id` and `model_router_name` to the fields `bifrost.client.objectStorageTags` (`client.object_storage_tags`) can tag log objects with.
 
 ### 2.1.53
 
-- Added `relay_configs` to `bifrost.governance.virtualKeys[]`, `bifrost.governance.projects[]` and `bifrost.accessProfiles[]` (`relay_configs`): each entry names a relay and its allowed `routes`, `["*"]` for all, route IDs for only those, `[]` or omitted for none.
-- Added `bifrost.relays[].routes[].id` (`relays[].routes[].id`): an optional route UUID to pin, so `relay_configs` in the same file can name the route.
-- Deprecated `relay_grants` on virtual keys, projects and access profiles. It still grants the whole relay as before, and is ignored when `relay_configs` is set.
-- Added `raw_request_response_mode` (`all` or `errors_only`) to `bifrost.providers.<name>` and `bifrost.governance.providers[]` (`raw_request_response_mode`). With `errors_only`, `send_back_raw_request`, `send_back_raw_response` and `store_raw_request_response` apply only to requests that reached the provider and failed.
-- Added `storage.logsStore.objectStorage.id` (`logs_store.object_storage.id`), which names the store on the log rows whose payloads it holds, and `storage.logsStore.objectStoragePeers` (`logs_store.object_storage_peers`): other regions' stores sharing the logs database, read and deleted from but never written to. Peers are written in config.json form and the chart refuses them without `objectStorage.enabled` and an `id`.
-- Added `bifrost.warp.virtualKeyId` (`warp.virtual_key_id`): the virtual key Warp's model calls present when the caller has no user identity (the local admin, or no identity provider). An empty string clears the stored key.
-- Added `bifrost.client.objectStorageTags` (`client.object_storage_tags`): tags on log objects in object storage per table (`logs`, `mcp_logs`, `agent_logs`, `relay_logs`), each from a log field or a static/`env.VAR` value, at most 10 per table.
-- Added `bifrost.client.mcpOAuthClientName`, `mcpOAuthClientUri` and `mcpOAuthLogoUri` (`client.mcp_oauth_client_name`, `mcp_oauth_client_uri`, `mcp_oauth_logo_uri`): the name, website and logo Bifrost presents to upstream MCP authorization servers.
-- `appVersion` is now `2.9.0`.
+- Added `relay_configs` (`relay_configs`) to `bifrost.governance.virtualKeys[]`, `bifrost.governance.projects[]` and `bifrost.accessProfiles[]` to grant relays per route.
+- Added `bifrost.relays[].routes[].id` (`relays[].routes[].id`) to pin a route ID that `relay_configs` can reference.
+- Deprecated `relay_grants` on virtual keys, projects and access profiles in favour of `relay_configs`, which takes precedence when both are set.
+- Added `raw_request_response_mode` (`all` or `errors_only`) to `bifrost.providers.<name>` and `bifrost.governance.providers[]` (`raw_request_response_mode`).
+- Added `storage.logsStore.objectStorage.id` (`logs_store.object_storage.id`) and `storage.logsStore.objectStoragePeers` (`logs_store.object_storage_peers`) for read-only object stores of other regions. The chart refuses peers without `objectStorage.enabled` and an `id`.
+- Added `bifrost.warp.virtualKeyId` (`warp.virtual_key_id`) for the virtual key Warp uses when the caller has no user identity.
+- Added `bifrost.client.objectStorageTags` (`client.object_storage_tags`) to tag log objects in object storage per table, at most 10 per table.
+- Added `bifrost.client.mcpOAuthClientName`, `mcpOAuthClientUri` and `mcpOAuthLogoUri` (`client.mcp_oauth_client_name`, `mcp_oauth_client_uri`, `mcp_oauth_logo_uri`) for the client details sent to upstream MCP authorization servers.
+- Added `rbac.licenseCheck.create` (default `true`), which renders a ClusterRole and ClusterRoleBinding granting `get` on the `kube-system` namespace and OpenShift `clusterversions/version`. These are the chart's first cluster-scoped objects; set it to `false` if the account running `helm upgrade` cannot create them.
 
 ### 2.1.52
 
@@ -1280,6 +1285,7 @@ bifrost:
 | --------------------------------------------- | ------------------------------------------- | ------- |
 | `bifrost.client.disableDbPingsInHealth`       | Disable DB pings in health check            | `false` |
 | `bifrost.client.dumpErrorsInConsoleLogs`      | Dump full error details to server console   | `false` |
+| `bifrost.client.disableBifrostUserAgent`      | Stop sending the Bifrost User-Agent         | `false` |
 | `bifrost.client.headerFilterConfig.allowlist` | Headers allowed to forward to LLM providers | `[]`    |
 | `bifrost.client.headerFilterConfig.denylist`  | Headers blocked from forwarding             | `[]`    |
 

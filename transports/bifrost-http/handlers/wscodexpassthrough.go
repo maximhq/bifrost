@@ -197,6 +197,26 @@ func (h *WSCodexPassthroughHandler) acquireCallerSocket(key string) (func(), boo
 	}, true
 }
 
+// codexHandshakeTurn is the context a turn of this socket runs on, for admitting the handshake: the
+// resolved caller, with key selection skipped because the caller's ChatGPT token is the credential,
+// as NewChatGPTCodexTurn does for every turn.
+func codexHandshakeTurn(callerCtx *schemas.BifrostContext) *schemas.BifrostContext {
+	turnCtx := schemas.NewBifrostContext(callerCtx, schemas.NoDeadline)
+	turnCtx.SetValue(schemas.BifrostContextKeySkipKeySelection, true)
+	return turnCtx
+}
+
+// codexHandshakeHeaders are the caller headers the handshake carries upstream, method overrides
+// included, with the caller's ChatGPT token as Authorization.
+func codexHandshakeHeaders(safeHeaders map[string]string, callerAuth string) map[string]string {
+	headers := make(map[string]string, len(safeHeaders)+1)
+	for name, value := range safeHeaders {
+		headers[name] = value
+	}
+	headers["authorization"] = callerAuth
+	return headers
+}
+
 // RegisterRoutes registers the upgrade on the Codex responses path. POST on the same path stays
 // with the ChatGPT passthrough router.
 func (h *WSCodexPassthroughHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {
@@ -227,8 +247,9 @@ func (h *WSCodexPassthroughHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 		SendBifrostError(ctx, newBifrostError(fasthttp.StatusUpgradeRequired, "upgrade_required", "the Codex WebSocket relay needs a ChatGPT sign-in token; send this request over HTTP"))
 		return
 	}
-	if _, status, err := integrations.ResolveChatGPTPassthroughProvider(ctx, h.handlerStore); err != nil {
-		SendBifrostError(ctx, newBifrostError(status, "invalid_request_error", err.Error()))
+	provider, status, resolveErr := integrations.ResolveChatGPTPassthroughProvider(ctx, h.handlerStore)
+	if resolveErr != nil {
+		SendBifrostError(ctx, newBifrostError(status, "invalid_request_error", resolveErr.Error()))
 		return
 	}
 
@@ -265,6 +286,24 @@ func (h *WSCodexPassthroughHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	// Turns run the plugin hooks as a PassthroughStreamRequest but are written to this upstream
+	// socket directly, so they never enter Bifrost.PassthroughStream or its route check. The
+	// handshake is therefore admitted once here, as an HTTP turn would be, on the resolved caller and
+	// the headers the handshake carries: the Codex surface on the caller's own ChatGPT token passes
+	// the provider's policy and its virtual-key default, and a method override or anything else an
+	// HTTP turn would be refused for is refused before the dial.
+	if refusal := h.client.CheckPassthroughRoute(codexHandshakeTurn(callerCtx), provider, &schemas.BifrostPassthroughRequest{
+		Method:      fasthttp.MethodPost,
+		Path:        schemas.ChatGPTCodexResponsesPath,
+		UpstreamURL: schemas.ChatGPTUpstreamURL,
+		SafeHeaders: codexHandshakeHeaders(safeHeaders, callerAuth),
+		Provider:    provider,
+	}); refusal != nil {
+		releaseCaller()
+		releaseSlot()
+		SendBifrostError(ctx, refusal)
+		return
+	}
 	upstream, upgradeHeaders, refusal := h.dialUpstream(safeHeaders, callerAuth)
 	if refusal != nil {
 		releaseCaller()

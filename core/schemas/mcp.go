@@ -54,6 +54,9 @@ var (
 	// each user manages their own auth and there is no shared upstream
 	// connection to "reconnect". Distinct from "not implemented".
 	ErrMCPReconnectNotApplicable = errors.New("reconnect is not applicable for this client type")
+	// ErrMCPStdioCommandUnavailable signals that a stdio client's configured command is not found,
+	// so its process cannot be started.
+	ErrMCPStdioCommandUnavailable = errors.New("the stdio command cannot be started")
 	// ErrMCPClientNotFound signals that no MCP client is registered under the
 	// given ID. Callers that surface this to an operator should map it to a
 	// 404 rather than a generic failure.
@@ -605,14 +608,21 @@ func (c *MCPToolManagerConfig) UnmarshalJSON(data []byte) error {
 }
 
 const (
-	DefaultMaxAgentDepth        = 10
-	DefaultToolExecutionTimeout = 30 * time.Second
+	DefaultMaxAgentDepth = 10
+	// DefaultToolExecutionTimeout bounds one MCP tool call when neither tool_manager_config nor
+	// the client sets a timeout. Tools backed by mail, SSH or remote build servers routinely run
+	// past 30s; 3 minutes still bounds a hung server.
+	DefaultToolExecutionTimeout = 180 * time.Second
 
 	// Byte bounds on forwarded instructions. A gateway aggregating tens of upstreams can
 	// otherwise hand every caller an unbounded prefix, which on the inference path is billed
 	// on every request.
 	DefaultMaxInstructionsPerClient = 4096
 	DefaultMaxInstructionsTotal     = 16384
+
+	// MaxMCPClientDescriptionLength bounds an MCP client's description in characters (runes), as JSON Schema's maxLength counts. It is sent to the
+	// model in the code mode catalogue on every request that reaches the client, so it stays one line.
+	MaxMCPClientDescriptionLength = 200
 
 	DefaultCodeModeMaxSourceBytes  = 64 << 10
 	DefaultCodeModeMaxSteps        = 1_000_000
@@ -1270,6 +1280,7 @@ func (c *MCPTokenExchangeConfig) DiffersFrom(resolved *MCPTokenExchangeConfig) b
 type MCPClientConfig struct {
 	ID                string            `json:"client_id"`                     // Client ID
 	Name              string            `json:"name"`                          // Client name
+	Description       string            `json:"description,omitempty"`         // What the server is for, shown to models in the code mode catalogue
 	EndpointSlug      string            `json:"endpoint_slug"`                 // URL-safe, immutable; serves /mcp/<slug>
 	IsCodeModeClient  bool              `json:"is_code_mode_client"`           // Whether the client is a code mode client
 	ConnectionType    MCPConnectionType `json:"connection_type"`               // How to connect (HTTP, STDIO, SSE, or InProcess)
@@ -1914,7 +1925,7 @@ type MCPClientState struct {
 	CancelFunc        context.CancelFunc       `json:"-"`               // Cancel function for SSE connections (not serialized)
 	State             MCPConnectionState       // Connection state (healthy, unstable, needs_reauth, ...)
 	LastFailure       *MCPConnectionFailure    `json:"last_failure,omitempty"` // Why State is not Healthy; nil while Healthy (see MCPConnectionFailure)
-	ConnGeneration    uint64                   `json:"-"`                      // Counts connection swaps; late writers bound to an older Conn compare against it to detect staleness (not serialized)
+	ConnGeneration    uint64                   `json:"-"`                      // Counts connection and per-call credential swaps; late writers compare against it to detect staleness (not serialized)
 	LastDiscoveryHash string                   `json:"-"`                      // Content hash of the last discovery (tools, instructions, resources, prompts) the change callback fired for; gates it to genuine changes (not serialized)
 }
 

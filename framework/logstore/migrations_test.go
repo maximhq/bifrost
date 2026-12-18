@@ -647,6 +647,26 @@ func TestPerformanceIndexesCoverProjectIDs(t *testing.T) {
 	assert.Equal(t, "mcp_tool_logs", tables["idx_mcp_logs_project_id"])
 }
 
+// TestRankingIndexStepRunsBeforeModelRouterColumns pins a SQLite upgrade from a release older
+// than the ranking index step: logs_add_ranking_name_timestamp_indexes runs before
+// logs_add_model_routing_columns adds model_router_id, so it must not index that column, and
+// logs_add_model_router_timestamp_index builds the router composite once the column exists.
+func TestRankingIndexStepRunsBeforeModelRouterColumns(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "migrations.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	// The logs table as a release before model routers left it.
+	require.NoError(t, db.Migrator().CreateTable(&Log{}))
+	require.NoError(t, db.Migrator().DropIndex(&Log{}, "idx_logs_model_router_ts"))
+	require.NoError(t, db.Migrator().DropColumn(&Log{}, "model_router_id"))
+
+	require.NoError(t, migrationAddRankingNameTimestampIndexes(ctx, db, testLogger{}), "the ranking step only indexes columns an older table has")
+
+	require.NoError(t, db.Migrator().AddColumn(&Log{}, "ModelRouterID"))
+	require.NoError(t, migrationAddModelRouterTimestampIndex(ctx, db, testLogger{}))
+	assert.True(t, db.Migrator().HasIndex(&Log{}, "idx_logs_model_router_ts"), "the last step builds the router composite")
+}
+
 // TestPerformanceIndexesHaveNoDuplicateColumns keeps the background builder from building the
 // same index twice under two names: a second index on the same columns costs a full build on
 // every upgraded deployment and a write on every insert, and the planner still picks one. A
@@ -1464,6 +1484,38 @@ func TestUserEmailColumnMigration(t *testing.T) {
 	}
 }
 
+func TestSafeguardsColumnMigration(t *testing.T) {
+	ctx := context.Background()
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "safeguards.db")}, testLogger{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close(ctx) })
+	db := store.db
+	require.True(t, db.Migrator().HasColumn(&Log{}, "safeguards"))
+	require.NoError(t, db.Migrator().DropColumn(&Log{}, "safeguards"))
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "logs_add_safeguards_column").Error)
+	require.NoError(t, migrationAddSafeguardsColumn(ctx, db, testLogger{}))
+	require.True(t, db.Migrator().HasColumn(&Log{}, "safeguards"), "added to an existing logs table")
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "logs_add_safeguards_column").Error)
+	require.NoError(t, migrationAddSafeguardsColumn(ctx, db, testLogger{}), "a rerun over an existing column succeeds")
+
+	row := &Log{ID: "reviewed", Timestamp: time.Now().UTC(), Object: "responses", Provider: "openai", Model: "m", Status: "success",
+		SafeguardsParsed: &LogSafeguards{Requested: true, Outcome: "flagged", ToolUses: map[string]string{"call": "flagged"}}}
+	require.NoError(t, store.Create(ctx, row))
+	got, err := store.FindByID(ctx, "reviewed")
+	require.NoError(t, err)
+	require.Equal(t, row.SafeguardsParsed, got.SafeguardsParsed)
+	listed, err := store.SearchLogs(ctx, SearchFilters{}, PaginationOptions{Limit: 5})
+	require.NoError(t, err)
+	require.Len(t, listed.Logs, 1)
+	require.Equal(t, row.SafeguardsParsed, listed.Logs[0].SafeguardsParsed, "the list view selects the column")
+
+	require.Error(t, safeguardsColumnMigration(ctx, testLogger{}).Rollback(db), "recorded verdicts cannot be regenerated")
+	require.True(t, db.Migrator().HasColumn(&Log{}, "safeguards"))
+	require.NoError(t, db.Exec("DELETE FROM logs").Error)
+	require.NoError(t, safeguardsColumnMigration(ctx, testLogger{}).Rollback(db))
+	require.False(t, db.Migrator().HasColumn(&Log{}, "safeguards"), "an empty column is dropped on rollback")
+}
+
 // TestUserEmailColumnMigration_NonRollbackable pins that rolling logs_add_user_email_column back is refused while any
 // table holds a recorded email: the snapshot cannot be rebuilt (relay exports carry only bodies), so the drop would delete it.
 func TestUserEmailColumnMigration_NonRollbackable(t *testing.T) {
@@ -1754,4 +1806,105 @@ func TestObjectStoreIDColumnMigration_Postgres(t *testing.T) {
 	for _, model := range objectStoreIDColumnModels {
 		assert.True(t, db.Migrator().HasColumn(model, "object_store_id"), "%T.object_store_id is added on Postgres", model)
 	}
+}
+
+// TestMigrationWidenModelRouterIDColumns_Postgres runs the step on logs tables
+// shaped as before it and after it, each with the partial router index, a
+// filter view that selects every column of logs, as the team, customer and
+// business unit filter views do, and a filter view that names its columns.
+func TestMigrationWidenModelRouterIDColumns_Postgres(t *testing.T) {
+	db := trySetupPostgresDB(t)
+	if db == nil {
+		t.Skip("postgres not available")
+	}
+	const step = "logs_widen_model_router_id_columns"
+	setup := func(t *testing.T, width int) {
+		t.Helper()
+		drop := func() {
+			db.Exec("DROP MATERIALIZED VIEW IF EXISTS router_report")
+			db.Exec("DROP TABLE IF EXISTS logs CASCADE")
+			db.Exec("DROP TABLE IF EXISTS model_routing_suggestions CASCADE")
+		}
+		drop()
+		t.Cleanup(drop)
+		require.NoError(t, db.Exec(fmt.Sprintf(`CREATE TABLE logs (id VARCHAR(255) PRIMARY KEY, timestamp TIMESTAMP NOT NULL, team_id VARCHAR(255), model VARCHAR(255), model_router_id VARCHAR(%d))`, width)).Error)
+		require.NoError(t, db.Exec(`CREATE INDEX idx_logs_model_router_id ON logs(model_router_id) WHERE model_router_id IS NOT NULL`).Error)
+		require.NoError(t, db.Exec(`CREATE MATERIALIZED VIEW mv_filter_teams AS SELECT DISTINCT f.team_id AS id FROM (SELECT l.* FROM logs l) f`).Error)
+		require.NoError(t, db.Exec(`CREATE MATERIALIZED VIEW mv_filter_models AS SELECT DISTINCT model FROM logs`).Error)
+		require.NoError(t, db.Exec(fmt.Sprintf(`CREATE TABLE model_routing_suggestions (id VARCHAR(36) PRIMARY KEY, router_id VARCHAR(%d) NOT NULL)`, width)).Error)
+		db.Exec(`DELETE FROM migrations WHERE id = ?`, step)
+	}
+	// Each statement the step runs, in order.
+	var statements []string
+	require.NoError(t, db.Callback().Raw().After("gorm:raw").Register("test:capture_widen_statements", func(tx *gorm.DB) {
+		statements = append(statements, tx.Statement.SQL.String())
+	}))
+	t.Cleanup(func() { _ = db.Callback().Raw().Remove("test:capture_widen_statements") })
+	position := func(prefix string) int {
+		for i, sql := range statements {
+			if strings.HasPrefix(sql, prefix) {
+				return i
+			}
+		}
+		return -1
+	}
+	exists := func(kind, name string) bool {
+		var n int64
+		require.NoError(t, db.Raw(`SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = current_schema() AND c.relname = ? AND c.relkind = ?`, name, kind).Scan(&n).Error)
+		return n > 0
+	}
+	width := func(table, column string) int64 {
+		var n int64
+		require.NoError(t, db.Raw(`SELECT character_maximum_length FROM information_schema.columns
+			WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?`, table, column).Scan(&n).Error)
+		return n
+	}
+	long := strings.Repeat("r", 255)
+	insert := `INSERT INTO logs (id, timestamp, model_router_id) VALUES (?, NOW(), ?)`
+
+	t.Run("a column of 64 characters is widened once the index and views on it are gone", func(t *testing.T) {
+		setup(t, 64)
+		require.Error(t, db.Exec(insert, "before", long).Error, "varchar(64) refuses it before the migration")
+		statements = nil
+		require.NoError(t, migrationWidenModelRouterIDColumns(context.Background(), db, testLogger{}))
+
+		alter := position("ALTER TABLE logs ")
+		require.GreaterOrEqual(t, alter, 0, "logs is widened")
+		assert.Less(t, position("DROP INDEX IF EXISTS idx_logs_model_router_id"), alter, "the partial index is dropped before the widening, which would otherwise rebuild it under the lock")
+		assert.Less(t, position("DROP MATERIALIZED VIEW IF EXISTS mv_filter_teams"), alter, "the view reading the column is dropped before the widening, which it would otherwise block")
+		assert.False(t, exists("i", "idx_logs_model_router_id"))
+		assert.False(t, exists("m", "mv_filter_teams"), "the view upkeep makes it again after the migrations")
+		assert.True(t, exists("m", "mv_filter_models"), "a view that names its columns is kept")
+		assert.EqualValues(t, 255, width("logs", "model_router_id"))
+		assert.EqualValues(t, 255, width("model_routing_suggestions", "router_id"))
+		require.NoError(t, db.Exec(insert, "after", long).Error)
+		rebuilt := false
+		for _, idx := range modelRouterTimestampIndexes {
+			rebuilt = rebuilt || (idx.column == "model_router_id" && idx.replaces == "idx_logs_model_router_id")
+		}
+		assert.True(t, rebuilt, "the background index build makes the router index again")
+	})
+
+	t.Run("a column already 255 characters wide is left as it is", func(t *testing.T) {
+		setup(t, 255)
+		var before, after int64
+		require.NoError(t, db.Raw(`SELECT relfilenode FROM pg_class WHERE oid = to_regclass('idx_logs_model_router_id')`).Scan(&before).Error)
+		statements = nil
+		require.NoError(t, migrationWidenModelRouterIDColumns(context.Background(), db, testLogger{}))
+		require.NoError(t, db.Raw(`SELECT relfilenode FROM pg_class WHERE oid = to_regclass('idx_logs_model_router_id')`).Scan(&after).Error)
+		assert.Equal(t, before, after, "the index is kept, not rebuilt")
+		assert.True(t, exists("m", "mv_filter_teams"), "the view is kept")
+		assert.Negative(t, position("ALTER TABLE "), "nothing is altered")
+	})
+
+	t.Run("a view this store does not manage is left alone, and the step changes nothing", func(t *testing.T) {
+		setup(t, 64)
+		require.NoError(t, db.Exec(`CREATE MATERIALIZED VIEW router_report AS SELECT l.* FROM logs l`).Error)
+		require.Error(t, migrationWidenModelRouterIDColumns(context.Background(), db, testLogger{}), "Postgres refuses the widening while that view reads the column")
+		assert.True(t, exists("m", "router_report"))
+		assert.True(t, exists("m", "mv_filter_teams"), "the step's drops roll back with it")
+		assert.True(t, exists("i", "idx_logs_model_router_id"))
+		assert.EqualValues(t, 64, width("logs", "model_router_id"))
+	})
 }

@@ -369,6 +369,8 @@ export const s3BucketConfigSchema = z.object({
 
 export const batchS3ConfigSchema = z.object({
 	buckets: z.array(s3BucketConfigSchema).optional(),
+	// Set in config.json or the API; the form has no control yet, so it only carries the value.
+	allow_any_bucket: z.boolean().optional(),
 });
 
 // Interface VPC endpoint hosts, one per AWS endpoint service Bifrost dials for Bedrock.
@@ -889,6 +891,16 @@ export const cloudflareKeyConfigSchema = z
 		path: ["account_id"],
 	});
 
+// CoreWeave Forge key config schema
+export const coreweaveForgeKeyConfigSchema = z
+	.object({
+		project: z.string().optional(),
+	})
+	.transform((data) => {
+		const project = data.project?.trim();
+		return project ? { project } : undefined;
+	});
+
 // Databricks key config schema
 export const databricksKeyConfigSchema = z
 	.object({
@@ -1027,6 +1039,7 @@ export const modelProviderKeySchema = z
 		sgl_key_config: sglKeyConfigSchema.optional(),
 		databricks_key_config: databricksKeyConfigSchema.optional(),
 		cloudflare_key_config: cloudflareKeyConfigSchema.optional(),
+		coreweave_forge_key_config: coreweaveForgeKeyConfigSchema.optional(),
 		oauth_key_config: oauthKeyConfigSchema.optional(),
 		anthropic_key_config: anthropicKeyConfigSchema.optional(),
 		use_for_batch_api: z.boolean().optional(),
@@ -1795,6 +1808,11 @@ export const openAPIUrlSchema = z.string().superRefine((value, ctx) => {
 	if (error) ctx.addIssue({ code: "custom", message: error });
 });
 
+const safeguardModelSchema = z.object({
+	provider: z.string().regex(/^[^/\s]+$/),
+	model: z.string().regex(/^\S+$/),
+});
+
 export const coreConfigSchema = z.object({
 	drop_excess_requests: z.boolean().default(false),
 	initial_pool_size: z.number().min(1).default(10),
@@ -1808,12 +1826,13 @@ export const coreConfigSchema = z.object({
 	skip_access_profile_user_virtual_key_creation: z.boolean().default(false),
 	skip_access_profile_user_virtual_key_deletion: z.boolean().default(false),
 	entity_access_profile_mode: z.enum(["union", "intersect"]).default("union"),
+	safeguards_classifier: z.object({ classifier: safeguardModelSchema, reviewer: safeguardModelSchema }).nullish(),
 	extra_fields_placement: z.enum(["body", "headers"]).default("body"),
 	hidden_request_types: z.array(z.string()).default([]),
 	allowed_origins: z.array(z.string()).default(["*"]),
 	max_request_body_size_mb: z.number().min(1).default(100),
 	mcp_agent_depth: z.number().min(1).default(10),
-	mcp_tool_execution_timeout: z.number().min(1).default(30),
+	mcp_tool_execution_timeout: z.number().min(1).default(180),
 	mcp_code_mode_binding_level: z.enum(["server", "tool"]).default("server"),
 	mcp_disable_auto_tool_inject: z.boolean().default(false),
 	mcp_max_instructions_per_client: z.number().int().min(0).default(0),
@@ -1940,14 +1959,21 @@ export const otelConfigSchema = z
 		// TLS configuration
 		tls_ca_cert: z.string().optional(),
 		insecure: z.boolean().default(true),
-		// Bounds a single trace export. gRPC exports have no other timeout, so an
-		// endpoint that accepts the connection but never replies would otherwise block
-		// an export goroutine indefinitely.
-		export_timeout: z.number().int().min(1).max(60).default(5),
+		// A blank input is sent as omission so traces and HTTP metrics keep their own defaults.
+		export_timeout: z
+			.number()
+			.int()
+			.min(1)
+			.max(60)
+			.nullable()
+			.transform((value) => value ?? undefined)
+			.optional(),
 		// Metrics push configuration
 		metrics_enabled: z.boolean().default(false),
 		// Export per-component Bifrost overhead latency as a histogram.
 		overhead_breakdown_enabled: z.boolean().default(false),
+		virtual_key_labels_enabled: z.boolean().default(false),
+		user_labels_enabled: z.boolean().default(false),
 		metrics_endpoint: secretVarSchema.optional(),
 		metrics_push_interval: z.number().int().min(1).max(300).default(15),
 		// Extra metric labels, resolved per request from x-bf-dim-* or a plugin-set value.
@@ -2144,6 +2170,7 @@ export const prometheusFormSchema = z
 		metrics_enabled: z.boolean().default(true),
 		overhead_breakdown_enabled: z.boolean().default(false),
 		user_labels_enabled: z.boolean().default(false),
+		virtual_key_labels_enabled: z.boolean().default(false),
 		push_gateway_enabled: z.boolean().default(false),
 		prometheus_config: prometheusConfigSchema,
 	})
@@ -2205,6 +2232,30 @@ export const mcpOpenAPIConfigSchema = mcpOpenAPIConfigBaseSchema.superRefine((v,
 export type MCPOpenAPIConfigSchema = z.infer<typeof mcpOpenAPIConfigSchema>;
 
 // MCP Client update schema
+// Mirrors the server's MaxMCPClientDescriptionLength: the description is one line of at most this many characters.
+export const MCP_CLIENT_DESCRIPTION_MAX_LENGTH = 200;
+
+// The whitespace the server trims from a description (Go's unicode.IsSpace), which differs from String.prototype.trim.
+const MCP_CLIENT_DESCRIPTION_SPACE = /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]$/;
+
+/** normalizeMCPClientDescription trims a description the way the server stores it; "" stays "", which clears it. */
+export function normalizeMCPClientDescription(value: string): string {
+	// Scanned inward from both ends, so a long run of spaces inside the text costs one pass.
+	let start = 0;
+	let end = value.length;
+	while (start < end && MCP_CLIENT_DESCRIPTION_SPACE.test(value[start])) start++;
+	while (end > start && MCP_CLIENT_DESCRIPTION_SPACE.test(value[end - 1])) end--;
+	return value.slice(start, end);
+}
+
+/** mcpClientDescriptionIssue is why the server would refuse a description, checked after the same trim, or null. */
+export function mcpClientDescriptionIssue(value: string): "tooLong" | "notOneLine" | null {
+	const normalized = normalizeMCPClientDescription(value);
+	if ([...normalized].length > MCP_CLIENT_DESCRIPTION_MAX_LENGTH) return "tooLong";
+	if (/[\p{Cc}\u2028\u2029]/u.test(normalized)) return "notOneLine";
+	return null;
+}
+
 export const mcpClientUpdateSchema = z
 	.object({
 		is_code_mode_client: z.boolean().optional(),
@@ -2228,6 +2279,16 @@ export const mcpClientUpdateSchema = z
 			.refine((val) => !/^[0-9]/.test(val), {
 				error: () => i18n.t("validation.clientNameCannotStartWithANumber"),
 			}),
+		description: z
+			.string()
+			.overwrite(normalizeMCPClientDescription)
+			.refine((val) => mcpClientDescriptionIssue(val) !== "tooLong", {
+				error: () => i18n.t("validation.descriptionMustBe200CharactersOrFewer"),
+			})
+			.refine((val) => mcpClientDescriptionIssue(val) !== "notOneLine", {
+				error: () => i18n.t("validation.descriptionMustBeASingleLine"),
+			})
+			.optional(), // "" clears it
 		headers: z.record(z.string(), secretVarSchema).optional().nullable(),
 		per_user_header_keys: z
 			.array(z.string().trim().min(1, msg("validation.headerNameCannotBeEmpty")))
@@ -2525,26 +2586,6 @@ export const globalHeaderFilterFormSchema = z.object({
 	header_filter_config: globalHeaderFilterConfigSchema,
 });
 
-// Routing rule creation schema
-export const routingRuleSchema = z
-	.object({
-		name: z.string().min(1, msg("validation.ruleNameIsRequired")).max(255, msg("validation.ruleNameMustBeLessThan255Characters")),
-		description: z.string().max(1000, msg("validation.descriptionMustBeLessThan1000Characters")).optional(),
-		cel_expression: z.string().optional(),
-		provider: z.string().min(1, msg("validation.providerIsRequired")),
-		model: z.string().optional(),
-		fallbacks: z.array(z.string()).optional().default([]),
-		scope: z.enum(["global", "team", "customer", "virtual_key"]),
-		scope_id: z.string().optional(),
-		priority: z.number().min(0, msg("validation.priorityMustBe0OrGreater")).max(1000, msg("validation.priorityMustBe1000OrLess")),
-		enabled: z.boolean().default(true),
-		chain_rule: z.boolean().default(false),
-	})
-	.refine((data) => data.scope === "global" || (data.scope_id != null && data.scope_id.trim() !== ""), {
-		error: () => i18n.t("validation.scopeIdIsRequiredWhenScopeIsNotGlobal"),
-		path: ["scope_id"],
-	});
-
 // Budget override form schema (BudgetOverrideDialog)
 export const budgetOverrideFormSchema = z
 	.object({
@@ -2602,7 +2643,6 @@ export type GlobalProxyConfigSchema = z.infer<typeof globalProxyConfigSchema>;
 export type GlobalProxyFormSchema = z.infer<typeof globalProxyFormSchema>;
 export type GlobalHeaderFilterConfigSchema = z.infer<typeof globalHeaderFilterConfigSchema>;
 export type GlobalHeaderFilterFormSchema = z.infer<typeof globalHeaderFilterFormSchema>;
-export type RoutingRuleSchema = z.infer<typeof routingRuleSchema>;
 export type BudgetOverrideFormSchema = z.infer<typeof budgetOverrideFormSchema>;
 // OSS setup lock: the operator's setup token entered on the login setup view.
 export const setupTokenFormSchema = z.object({
@@ -3306,6 +3346,8 @@ function modelRouterScopeNoun(scope: string): string {
 export const modelRouterSheetSchema = modelRouterIdentitySchema
 	.extend({
 		enabled: z.boolean(),
+		chain: z.boolean(),
+		empty_target: z.enum(["original_model", "next_router"]),
 		scope: z.string(),
 		scope_id: z.string(),
 		priority: z.string(),
@@ -3319,7 +3361,7 @@ export const modelRouterSheetSchema = modelRouterIdentitySchema
 			});
 		}
 		const priority = Number(data.priority);
-		if (data.priority.trim() === "" || !Number.isInteger(priority) || priority < 0 || priority > 1000) {
+		if (data.priority.trim() === "" || !Number.isInteger(priority) || priority < 0) {
 			ctx.addIssue({
 				code: "custom",
 				path: ["priority"],
