@@ -51,7 +51,7 @@ func TestUserTokenCache_CapacityEviction(t *testing.T) {
 	c := newUserTokenCache(2)
 
 	for i := 1; i <= 3; i++ {
-		_, err := c.Fill(context.Background(), 
+		_, err := c.Fill(context.Background(),
 			fmt.Sprintf("k%d", i),
 			fillWith(testToken(fmt.Sprintf("t%d", i), fmt.Sprintf("access-%d", i), nil)),
 		)
@@ -398,9 +398,9 @@ type countingConfigStore struct {
 	getUserTokenByModeCalls atomic.Int64
 }
 
-func (s *countingConfigStore) GetOauthUserTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPOauthToken, error) {
+func (s *countingConfigStore) GetOauthUserTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) (*tables.TableMCPOauthToken, error) {
 	s.getUserTokenByModeCalls.Add(1)
-	return s.testConfigStore.GetOauthUserTokenByMode(ctx, mode, identity, mcpClientID)
+	return s.testConfigStore.GetOauthUserTokenByMode(ctx, mode, identity, target)
 }
 
 func newCountingConfigStore() *countingConfigStore {
@@ -412,7 +412,8 @@ func seedUserToken(store *testConfigStore, tokenID, oauthConfigID, mcpClientID, 
 	store.oauthTokens[tokenID] = &tables.TableMCPOauthToken{
 		ID:            tokenID,
 		AuthMode:      "session",
-		MCPClientID:   mcpClientID,
+		TargetKind:    schemas.CredentialTargetMCPClient,
+		TargetID:      mcpClientID,
 		OauthConfigID: oauthConfigID,
 		SessionID:     sessionID,
 		Status:        "active",

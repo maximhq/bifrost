@@ -631,6 +631,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_deferred_tier_pricing_columns"}, run: migrationAddDeferredTierPricingColumns},
 	{IDs: []string{"add_on_client_disconnect_json_column"}, run: migrationAddOnClientDisconnectJSONColumn},
 	{IDs: []string{"add_mcp_last_user_credential_columns"}, run: migrationAddMCPLastUserCredentialColumns},
+	{IDs: []string{addCredentialTargetColumnsMigrationID}, run: migrationAddCredentialTargetColumns},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -18560,6 +18561,200 @@ func migrationAddMCPLastUserCredentialColumns(ctx context.Context, db *gorm.DB, 
 	}})
 	if err := m.Migrate(); err != nil {
 		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// addCredentialTargetColumnsMigrationID names the migration that keys the per-user credential tables by target.
+const addCredentialTargetColumnsMigrationID = "add_credential_target_columns"
+
+// credentialTargetTables are the four per-user credential tables that gain target_kind and target_id.
+var credentialTargetTables = []struct {
+	model any
+	table string
+}{
+	{&tables.TableMCPOauthToken{}, "mcp_oauth_tokens"},
+	{&tables.TableMCPOauthFlow{}, "mcp_oauth_flows"},
+	{&tables.TableMCPPerUserHeaderCredential{}, "mcp_per_user_header_credentials"},
+	{&tables.TableMCPPerUserHeaderFlow{}, "mcp_per_user_header_flows"},
+}
+
+// mcpClientIDIdentityIndexes are the per-identity unique indexes on mcp_client_id, rebuilt to skip
+// rows with no MCP client: a row for any other target kind leaves mcp_client_id empty, and two such
+// rows of one identity are told apart by the target indexes instead.
+var mcpClientIDIdentityIndexes = []struct {
+	name string
+	sql  string
+}{
+	{"idx_mcp_oauth_tokens_user_mcp", `CREATE UNIQUE INDEX idx_mcp_oauth_tokens_user_mcp
+		ON mcp_oauth_tokens (user_id, mcp_client_id)
+		WHERE auth_mode = 'user' AND user_id IS NOT NULL AND user_id != '' AND mcp_client_id IS NOT NULL AND mcp_client_id != ''`},
+	{"idx_mcp_oauth_tokens_vk_mcp", `CREATE UNIQUE INDEX idx_mcp_oauth_tokens_vk_mcp
+		ON mcp_oauth_tokens (virtual_key_id, mcp_client_id)
+		WHERE auth_mode = 'vk' AND virtual_key_id IS NOT NULL AND virtual_key_id != '' AND mcp_client_id IS NOT NULL AND mcp_client_id != ''`},
+	{"idx_mcp_oauth_tokens_session_mcp", `CREATE UNIQUE INDEX idx_mcp_oauth_tokens_session_mcp
+		ON mcp_oauth_tokens (session_id, mcp_client_id)
+		WHERE auth_mode = 'session' AND session_id IS NOT NULL AND session_id != '' AND mcp_client_id IS NOT NULL AND mcp_client_id != ''`},
+	{"idx_mcp_per_user_header_credentials_user_mcp", `CREATE UNIQUE INDEX idx_mcp_per_user_header_credentials_user_mcp
+		ON mcp_per_user_header_credentials (user_id, mcp_client_id)
+		WHERE auth_mode = 'user' AND user_id IS NOT NULL AND user_id != '' AND mcp_client_id != ''`},
+	{"idx_mcp_per_user_header_credentials_vk_mcp", `CREATE UNIQUE INDEX idx_mcp_per_user_header_credentials_vk_mcp
+		ON mcp_per_user_header_credentials (virtual_key_id, mcp_client_id)
+		WHERE auth_mode = 'vk' AND virtual_key_id IS NOT NULL AND virtual_key_id != '' AND mcp_client_id != ''`},
+	{"idx_mcp_per_user_header_credentials_session_mcp", `CREATE UNIQUE INDEX idx_mcp_per_user_header_credentials_session_mcp
+		ON mcp_per_user_header_credentials (session_id, mcp_client_id)
+		WHERE auth_mode = 'session' AND session_id IS NOT NULL AND session_id != '' AND mcp_client_id != ''`},
+}
+
+// credentialTargetIndexes hold each per-user credential table to one row per target, auth mode and
+// identity, and index the target columns the lookups and the target deletes read. A row an older
+// node writes after the migration has an empty target_id and is held unique by the mcp_client_id
+// indexes, which every MCP row fills.
+var credentialTargetIndexes = []struct {
+	name string
+	sql  string
+}{
+	{"idx_mcp_oauth_tokens_target", `CREATE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_target
+		ON mcp_oauth_tokens (target_kind, target_id)`},
+	{"idx_mcp_oauth_tokens_shared_target", `CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_shared_target
+		ON mcp_oauth_tokens (target_kind, target_id)
+		WHERE auth_mode = 'shared' AND target_id IS NOT NULL AND target_id != ''`},
+	{"idx_mcp_oauth_tokens_admin_target", `CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_admin_target
+		ON mcp_oauth_tokens (target_kind, target_id)
+		WHERE auth_mode = 'admin' AND target_id IS NOT NULL AND target_id != ''`},
+	{"idx_mcp_oauth_tokens_user_target", `CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_user_target
+		ON mcp_oauth_tokens (user_id, target_kind, target_id)
+		WHERE auth_mode = 'user' AND user_id IS NOT NULL AND user_id != '' AND target_id != ''`},
+	{"idx_mcp_oauth_tokens_vk_target", `CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_vk_target
+		ON mcp_oauth_tokens (virtual_key_id, target_kind, target_id)
+		WHERE auth_mode = 'vk' AND virtual_key_id IS NOT NULL AND virtual_key_id != '' AND target_id != ''`},
+	{"idx_mcp_oauth_tokens_session_target", `CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_session_target
+		ON mcp_oauth_tokens (session_id, target_kind, target_id)
+		WHERE auth_mode = 'session' AND session_id IS NOT NULL AND session_id != '' AND target_id != ''`},
+	{"idx_mcp_oauth_flows_target", `CREATE INDEX IF NOT EXISTS idx_mcp_oauth_flows_target
+		ON mcp_oauth_flows (target_kind, target_id)`},
+	{"idx_mcp_per_user_header_credentials_target", `CREATE INDEX IF NOT EXISTS idx_mcp_per_user_header_credentials_target
+		ON mcp_per_user_header_credentials (target_kind, target_id)`},
+	{"idx_mcp_per_user_header_credentials_admin_target", `CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_per_user_header_credentials_admin_target
+		ON mcp_per_user_header_credentials (target_kind, target_id)
+		WHERE auth_mode = 'admin' AND target_id IS NOT NULL AND target_id != ''`},
+	{"idx_mcp_per_user_header_credentials_user_target", `CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_per_user_header_credentials_user_target
+		ON mcp_per_user_header_credentials (user_id, target_kind, target_id)
+		WHERE auth_mode = 'user' AND user_id IS NOT NULL AND user_id != '' AND target_id != ''`},
+	{"idx_mcp_per_user_header_credentials_vk_target", `CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_per_user_header_credentials_vk_target
+		ON mcp_per_user_header_credentials (virtual_key_id, target_kind, target_id)
+		WHERE auth_mode = 'vk' AND virtual_key_id IS NOT NULL AND virtual_key_id != '' AND target_id != ''`},
+	{"idx_mcp_per_user_header_credentials_session_target", `CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_per_user_header_credentials_session_target
+		ON mcp_per_user_header_credentials (session_id, target_kind, target_id)
+		WHERE auth_mode = 'session' AND session_id IS NOT NULL AND session_id != '' AND target_id != ''`},
+	{"idx_mcp_per_user_header_credentials_needs_update_target", `CREATE INDEX IF NOT EXISTS idx_mcp_per_user_header_credentials_needs_update_target
+		ON mcp_per_user_header_credentials (target_kind, target_id)
+		WHERE status = 'needs_update'`},
+	{"idx_mcp_per_user_header_flows_target", `CREATE INDEX IF NOT EXISTS idx_mcp_per_user_header_flows_target
+		ON mcp_per_user_header_flows (target_kind, target_id)`},
+}
+
+// migrationAddCredentialTargetColumns keys the four per-user credential tables by target: it adds
+// target_kind (default mcp_client) and target_id (default empty), copies mcp_client_id into target_id, and builds
+// the target indexes. mcp_client_id stays and is still written for MCP rows, so a node on the
+// previous version keeps reading and writing them during a rolling upgrade. The header tables lose
+// their foreign key from mcp_client_id to config_mcp_clients, since a row for another target kind
+// leaves mcp_client_id empty. Rollback removes the rows of other target kinds and the target
+// indexes and keeps the columns, which the previous version ignores.
+func migrationAddCredentialTargetColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := addCredentialTargetColumnsMigrationID
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			mg := tx.Migrator()
+			for _, t := range credentialTargetTables {
+				if !mg.HasTable(t.table) {
+					continue
+				}
+				if t.table == "mcp_per_user_header_credentials" || t.table == "mcp_per_user_header_flows" {
+					if err := dropMCPClientForeignKey(tx, t.model, t.table); err != nil {
+						return err
+					}
+				}
+				for _, column := range []string{"TargetKind", "TargetID"} {
+					if err := addColumnIfNotExists(tx, logger, t.model, column); err != nil {
+						return fmt.Errorf("add %s column to %s: %w", column, t.table, err)
+					}
+				}
+				if err := tx.Table(t.table).
+					Where("target_kind = ? AND target_id = '' AND mcp_client_id IS NOT NULL AND mcp_client_id != ''", string(schemas.CredentialTargetMCPClient)).
+					UpdateColumn("target_id", gorm.Expr("mcp_client_id")).Error; err != nil {
+					return fmt.Errorf("backfill target_id on %s: %w", t.table, err)
+				}
+			}
+			for _, idx := range mcpClientIDIdentityIndexes {
+				if err := tx.Exec("DROP INDEX IF EXISTS " + idx.name).Error; err != nil {
+					return fmt.Errorf("drop %s: %w", idx.name, err)
+				}
+				if err := tx.Exec(idx.sql).Error; err != nil {
+					return fmt.Errorf("create %s: %w", idx.name, err)
+				}
+			}
+			for _, idx := range credentialTargetIndexes {
+				if err := tx.Exec(idx.sql).Error; err != nil {
+					return fmt.Errorf("create %s: %w", idx.name, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			mg := tx.Migrator()
+			for _, t := range credentialTargetTables {
+				if !mg.HasColumn(t.model, "TargetKind") {
+					continue
+				}
+				if err := tx.Table(t.table).Where("target_kind != ?", string(schemas.CredentialTargetMCPClient)).Delete(map[string]any{}).Error; err != nil {
+					return fmt.Errorf("delete non-MCP rows from %s: %w", t.table, err)
+				}
+			}
+			for _, idx := range credentialTargetIndexes {
+				if err := tx.Exec("DROP INDEX IF EXISTS " + idx.name).Error; err != nil {
+					return fmt.Errorf("drop %s: %w", idx.name, err)
+				}
+			}
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// dropMCPClientForeignKey drops the foreign key GORM created from table.mcp_client_id to
+// config_mcp_clients. SQLite drops a constraint by rebuilding the table, which drops its indexes,
+// so they are read before the rebuild and created again after it.
+func dropMCPClientForeignKey(tx *gorm.DB, model any, table string) error {
+	name := "fk_" + table + "_mcp_client"
+	mg := tx.Migrator()
+	if !mg.HasConstraint(model, name) {
+		return nil
+	}
+	var indexes []string
+	if tx.Dialector.Name() == "sqlite" {
+		if err := tx.Raw("SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL", table).Scan(&indexes).Error; err != nil {
+			return fmt.Errorf("read indexes of %s: %w", table, err)
+		}
+	}
+	if err := mg.DropConstraint(model, name); err != nil {
+		return fmt.Errorf("drop %s: %w", name, err)
+	}
+	for _, stmt := range indexes {
+		if err := tx.Exec(stmt).Error; err != nil {
+			return fmt.Errorf("recreate index on %s: %w", table, err)
+		}
 	}
 	return nil
 }

@@ -52,11 +52,11 @@ func newTestConfigStore() *testConfigStore {
 // matches on mcp_client_id alone regardless of mode/identity — the point of
 // this double is to prove GetCredentialByMode's own identity guard (not
 // store-side row absence) decides whether a lookup is attempted at all.
-func (s *testConfigStore) GetMCPPerUserHeaderCredentialByMode(_ context.Context, _ schemas.MCPAuthMode, _, mcpClientID string) (*tables.TableMCPPerUserHeaderCredential, error) {
+func (s *testConfigStore) GetMCPPerUserHeaderCredentialByMode(_ context.Context, _ schemas.MCPAuthMode, _ string, target schemas.CredentialTarget) (*tables.TableMCPPerUserHeaderCredential, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.credentialLookupCalls++
-	row, ok := s.credentials[mcpClientID]
+	row, ok := s.credentials[target.ID]
 	if !ok {
 		return nil, nil
 	}
@@ -72,11 +72,11 @@ func (s *testConfigStore) GetClientConfig(_ context.Context) (*configstore.Clien
 	return bifrost.Ptr(*s.clientConfig), nil
 }
 
-func (s *testConfigStore) GetMCPPerUserHeaderFlowByModeIdentityAndMCPClient(_ context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPPerUserHeaderFlow, error) {
+func (s *testConfigStore) GetMCPPerUserHeaderFlowByModeIdentityAndTarget(_ context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) (*tables.TableMCPPerUserHeaderFlow, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, flow := range s.headerFlows {
-		if flow.FlowMode != string(mode) || flow.MCPClientID != mcpClientID {
+		if flow.FlowMode != string(mode) || flow.TargetID != target.ID {
 			continue
 		}
 		switch mode {

@@ -1929,7 +1929,7 @@ func (m *MockConfigStore) ClaimOauthUserSessionByState(ctx context.Context, stat
 	return nil, nil
 }
 
-func (m *MockConfigStore) GetOauthUserSessionByModeIdentityAndMCPClient(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPOauthFlow, error) {
+func (m *MockConfigStore) GetOauthUserSessionByModeIdentityAndTarget(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) (*tables.TableMCPOauthFlow, error) {
 	return nil, nil
 }
 
@@ -1942,7 +1942,7 @@ func (m *MockConfigStore) UpdateOauthUserSession(ctx context.Context, session *t
 }
 
 // Per-user OAuth token CRUD
-func (m *MockConfigStore) GetOauthUserTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPOauthToken, error) {
+func (m *MockConfigStore) GetOauthUserTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) (*tables.TableMCPOauthToken, error) {
 	return nil, nil
 }
 
@@ -1962,7 +1962,7 @@ func (m *MockConfigStore) DeleteOauthUserSession(ctx context.Context, id string)
 	return nil
 }
 
-func (m *MockConfigStore) DeleteOauthUserSessionsByModeIdentityAndMCPClient(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) error {
+func (m *MockConfigStore) DeleteOauthUserSessionsByModeIdentityAndTarget(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) error {
 	return nil
 }
 
@@ -1995,7 +1995,7 @@ func (m *MockConfigStore) DeleteOrphanedOauthUserTokens(ctx context.Context, old
 }
 
 // Per-user MCP header credentials
-func (m *MockConfigStore) GetMCPPerUserHeaderCredentialByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPPerUserHeaderCredential, error) {
+func (m *MockConfigStore) GetMCPPerUserHeaderCredentialByMode(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) (*tables.TableMCPPerUserHeaderCredential, error) {
 	return nil, nil
 }
 func (m *MockConfigStore) GetMCPPerUserHeaderCredentialByID(ctx context.Context, id string) (*tables.TableMCPPerUserHeaderCredential, error) {
@@ -2039,13 +2039,13 @@ func (m *MockConfigStore) CreateMCPPerUserHeaderFlow(ctx context.Context, flow *
 func (m *MockConfigStore) GetMCPPerUserHeaderFlowByID(ctx context.Context, id string) (*tables.TableMCPPerUserHeaderFlow, error) {
 	return nil, nil
 }
-func (m *MockConfigStore) GetMCPPerUserHeaderFlowByModeIdentityAndMCPClient(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPPerUserHeaderFlow, error) {
+func (m *MockConfigStore) GetMCPPerUserHeaderFlowByModeIdentityAndTarget(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) (*tables.TableMCPPerUserHeaderFlow, error) {
 	return nil, nil
 }
 func (m *MockConfigStore) UpdateMCPPerUserHeaderFlow(ctx context.Context, flow *tables.TableMCPPerUserHeaderFlow) error {
 	return nil
 }
-func (m *MockConfigStore) DeleteMCPPerUserHeaderFlowsByModeIdentityAndMCPClient(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) error {
+func (m *MockConfigStore) DeleteMCPPerUserHeaderFlowsByModeIdentityAndTarget(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) error {
 	return nil
 }
 func (m *MockConfigStore) DeleteMCPPerUserHeaderFlow(ctx context.Context, id string) error {
@@ -27530,7 +27530,7 @@ func TestLoadMCPConfig_TurningPerUserDiscoveryOnOrOffInTheFile(t *testing.T) {
 	tools := map[string]schemas.ChatTool{"notes-search": {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "notes-search"}}}
 	require.NoError(t, store.UpdateMCPClientDiscovery(ctx, notesID, &schemas.MCPDiscovery{Tools: tools}))
 	require.NoError(t, store.ClearMCPClientPendingVerification(ctx, notesID))
-	require.NoError(t, store.UpsertMCPPerUserHeaderCredential(ctx, &tables.TableMCPPerUserHeaderCredential{MCPClientID: notesID, AuthMode: "admin", Status: "active", HeadersJSON: `{"x-api-key":"sample"}`}))
+	require.NoError(t, store.UpsertMCPPerUserHeaderCredential(ctx, &tables.TableMCPPerUserHeaderCredential{TargetKind: schemas.CredentialTargetMCPClient, TargetID: notesID, AuthMode: "admin", Status: "active", HeadersJSON: `{"x-api-key":"sample"}`}))
 
 	second := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
 	loadMCPConfig(ctx, second, &ConfigData{MCP: fileMCP(schemas.Ptr(true))})

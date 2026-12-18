@@ -8827,8 +8827,8 @@ func (s *RDBConfigStore) GetSharedOauthTokenByConfigID(ctx context.Context, oaut
 	}
 	var token tables.TableMCPOauthToken
 	// Nothing in the schema guarantees at most one auth_mode='shared' row per
-	// oauth_config_id (idx_mcp_oauth_tokens_shared_mcp is unique on
-	// mcp_client_id only, and explicitly excludes rows where mcp_client_id =
+	// oauth_config_id (idx_mcp_oauth_tokens_shared_target is unique on
+	// target only, and explicitly excludes rows where target =
 	// '' — exactly the shape a stale/orphaned row can carry). Prefer an
 	// active row, then the most recently updated, so a stale row left behind
 	// by an earlier bug or a partial cleanup can't shadow the live one.
@@ -8901,7 +8901,7 @@ func (s *RDBConfigStore) GetSharedOauthTokensByConfigIDs(ctx context.Context, oa
 // token row for an MCP client — the bootstrap-verification credential kept
 // alive for a per-user client's periodic tool-discovery refresh (see
 // GetSharedOauthTokenByConfigID's doc comment for the parallel shared-mode
-// case). Keyed by mcp_client_id because every admin row carries it — set at
+// case). Keyed by target because every admin row carries it — set at
 // promotion for per_user_oauth, at bootstrap for token_exchange (whose rows
 // have no oauth_configs template at all). Not filtered by status: callers
 // inspect token.Status themselves. Returns (nil, nil) when no admin token
@@ -8982,7 +8982,7 @@ func (s *RDBConfigStore) GetOauthStandInTokensByMCPClientIDs(ctx context.Context
 	}
 	// Ascending, so the latest mark wins should two rows of a client carry one.
 	for i := range tokens {
-		result[tokens[i].MCPClientID] = &tokens[i]
+		result[tokens[i].TargetID] = &tokens[i]
 	}
 	return result, nil
 }
@@ -8990,7 +8990,7 @@ func (s *RDBConfigStore) GetOauthStandInTokensByMCPClientIDs(ctx context.Context
 // GetAdminOauthTokensByMCPClientIDs is GetAdminOauthTokenByMCPClientID's
 // batch counterpart, styled after GetOauthConfigsByIDs: one query resolving
 // the retained admin-mode token row for each of the given MCP client IDs,
-// keyed by MCPClientID. Not filtered by status: callers inspect token.Status
+// keyed by client ID. Not filtered by status: callers inspect token.Status
 // themselves (the registry list projects 'needs_reauth' rows into a
 // response-only state). Clients with no admin row are simply absent from the
 // map. Empty input returns an empty map without querying.
@@ -9006,7 +9006,7 @@ func (s *RDBConfigStore) GetAdminOauthTokensByMCPClientIDs(ctx context.Context, 
 	}
 	result := make(map[string]*tables.TableMCPOauthToken, len(tokens))
 	for i := range tokens {
-		result[tokens[i].MCPClientID] = &tokens[i]
+		result[tokens[i].TargetID] = &tokens[i]
 	}
 	return result, nil
 }
@@ -9020,7 +9020,7 @@ func (s *RDBConfigStore) GetAdminOauthTokensByMCPClientIDs(ctx context.Context, 
 //     the existing admin row (preserving its ID and CreatedAt, since the row
 //     represents the binding) and the shared row is deleted;
 //   - no admin row exists (first-time bootstrap): the shared row itself is
-//     retagged to auth_mode='admin' with MCPClientID set.
+//     retagged to auth_mode='admin' with its target set.
 //
 // Errors if the shared row is missing or not status='active', since the caller
 // must have just completed a successful admin flow, which always leaves an
@@ -9070,7 +9070,8 @@ func (s *RDBConfigStore) PromoteSharedOauthTokenToAdmin(ctx context.Context, oau
 			// its identity (ID + CreatedAt: the row represents the binding,
 			// not the individual credential), then drop the now-redundant
 			// shared row.
-			admin.MCPClientID = mcpClientID
+			admin.TargetKind = schemas.CredentialTargetMCPClient
+			admin.TargetID = mcpClientID
 			admin.AccessToken = shared.AccessToken
 			admin.RefreshToken = shared.RefreshToken
 			admin.TokenType = shared.TokenType
@@ -9101,7 +9102,8 @@ func (s *RDBConfigStore) PromoteSharedOauthTokenToAdmin(ctx context.Context, oau
 
 		// First-time promotion: retag the shared row itself.
 		shared.AuthMode = "admin"
-		shared.MCPClientID = mcpClientID
+		shared.TargetKind = schemas.CredentialTargetMCPClient
+		shared.TargetID = mcpClientID
 		if err := tx.Save(&shared).Error; err != nil {
 			return fmt.Errorf("failed to retag shared oauth token to admin for config %s: %w", oauthConfigID, err)
 		}
@@ -9125,17 +9127,17 @@ func (s *RDBConfigStore) CreateOauthConfig(ctx context.Context, config *tables.T
 	return nil
 }
 
-// CreateOauthToken creates or replaces an MCP OAuth token row, any auth_mode
-// alike (shared/user/vk/session/admin). Upserts by looking up any existing
+// CreateOauthToken creates or replaces an OAuth token row, any auth_mode
+// alike (shared/user/vk/session/admin), refusing one that names no target kind. Upserts by looking up any existing
 // row for the same binding and reusing its ID, mirroring reconcileVKDirectTokensDB's
 // row-locked read-then-write discipline against the same table:
-//   - shared: (auth_mode='shared', mcp_client_id) — matches the
-//     idx_mcp_oauth_tokens_shared_mcp partial unique index. A shared row with
-//     no mcp_client_id yet (still-linking bootstrap) always inserts fresh —
-//     that empty-mcp_client_id case is deliberately excluded from the index
+//   - shared: (auth_mode='shared', target) — matches the
+//     idx_mcp_oauth_tokens_shared_target partial unique index. A shared row with
+//     no target yet (still-linking bootstrap) always inserts fresh —
+//     that empty-target_id case is deliberately excluded from the index
 //     too, so multiple such rows can coexist without a collision.
-//   - per-identity: (auth_mode, identity_column, mcp_client_id) — matches
-//     idx_mcp_oauth_tokens_{user,vk,session}_mcp.
+//   - per-identity: (auth_mode, identity_column, target) — matches
+//     idx_mcp_oauth_tokens_{user,vk,session}_target.
 //
 // Was two separate methods (a plain-insert CreateOauthToken for the shared
 // flow, an upserting CreateOauthUserToken for per-identity) until the shared
@@ -9155,35 +9157,38 @@ func (s *RDBConfigStore) CreateOauthToken(ctx context.Context, token *tables.Tab
 		})
 	}
 	txDB := tx[0]
+	if token.TargetKind == "" {
+		return fmt.Errorf("%w: oauth token %s", ErrCredentialTargetKindRequired, token.ID)
+	}
 
 	var existing tables.TableMCPOauthToken
 	var lookupErr error
 	switch {
-	case token.AuthMode == "shared" && token.MCPClientID != "":
+	case token.AuthMode == "shared" && token.TargetID != "":
 		lookupErr = dbForUpdate(txDB).
-			Where("auth_mode = ? AND mcp_client_id = ?", "shared", token.MCPClientID).
+			Where("auth_mode = ?", "shared").Scopes(credentialTargetScope(token.Target())).
 			First(&existing).Error
-	case token.AuthMode == "admin" && token.MCPClientID != "":
+	case token.AuthMode == "admin" && token.TargetID != "":
 		// Admin rows written directly (token_exchange bootstrap; the
 		// per_user_oauth admin row is installed via
 		// PromoteSharedOauthTokenToAdmin instead): one per MCP client
-		// (idx_mcp_oauth_tokens_admin_mcp), so a second admin write for
+		// (idx_mcp_oauth_tokens_admin_target), so a second admin write for
 		// the same client must reuse this row rather than falling
 		// through to Create and violating that unique index.
 		lookupErr = dbForUpdate(txDB).
-			Where("auth_mode = ? AND mcp_client_id = ?", "admin", token.MCPClientID).
+			Where("auth_mode = ?", "admin").Scopes(credentialTargetScope(token.Target())).
 			First(&existing).Error
 	case token.UserID != nil && *token.UserID != "":
 		lookupErr = dbForUpdate(txDB).
-			Where("auth_mode = ? AND user_id = ? AND mcp_client_id = ?", token.AuthMode, *token.UserID, token.MCPClientID).
+			Where("auth_mode = ? AND user_id = ?", token.AuthMode, *token.UserID).Scopes(credentialTargetScope(token.Target())).
 			First(&existing).Error
 	case token.VirtualKeyID != nil && *token.VirtualKeyID != "":
 		lookupErr = dbForUpdate(txDB).
-			Where("auth_mode = ? AND virtual_key_id = ? AND mcp_client_id = ?", token.AuthMode, *token.VirtualKeyID, token.MCPClientID).
+			Where("auth_mode = ? AND virtual_key_id = ?", token.AuthMode, *token.VirtualKeyID).Scopes(credentialTargetScope(token.Target())).
 			First(&existing).Error
 	case token.SessionID != "":
 		lookupErr = dbForUpdate(txDB).
-			Where("auth_mode = ? AND session_id = ? AND mcp_client_id = ?", token.AuthMode, token.SessionID, token.MCPClientID).
+			Where("auth_mode = ? AND session_id = ?", token.AuthMode, token.SessionID).Scopes(credentialTargetScope(token.Target())).
 			First(&existing).Error
 	default:
 		lookupErr = gorm.ErrRecordNotFound
@@ -9518,24 +9523,24 @@ func (s *RDBConfigStore) CompleteOauthUserSession(ctx context.Context, sessionID
 	})
 }
 
-// GetOauthUserSessionByModeIdentityAndMCPClient returns the single flow row
-// bound to (mode, identity, mcp_client_id). This is the canonical lookup at
+// GetOauthUserSessionByModeIdentityAndTarget returns the single flow row
+// bound to (mode, identity, target). This is the canonical lookup at
 // flow-init time: there's exactly one flow row per binding, and reauth always
 // updates it in place rather than inserting a new one. mode is always one of
 // the per-identity modes here (including MCPAuthModeAdmin as of the MCP client
-// reauthorize endpoint: scoped by flow_mode='admin' + mcp_client_id alone,
+// reauthorize endpoint: scoped by flow_mode='admin' + target alone,
 // no identity column).
 //
 // identity per mode: AuthModeUser=user_id, AuthModeVK=virtual_key_id,
 // AuthModeSession=raw session token (hashed for the lookup column).
-func (s *RDBConfigStore) GetOauthUserSessionByModeIdentityAndMCPClient(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPOauthFlow, error) {
-	if strings.TrimSpace(mcpClientID) == "" {
+func (s *RDBConfigStore) GetOauthUserSessionByModeIdentityAndTarget(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) (*tables.TableMCPOauthFlow, error) {
+	if !target.IsSet() {
 		return nil, nil
 	}
 	if mode != schemas.MCPAuthModeAdmin && strings.TrimSpace(identity) == "" {
 		return nil, nil
 	}
-	q := s.DB().WithContext(ctx).Where("mcp_client_id = ?", mcpClientID)
+	q := s.DB().WithContext(ctx).Scopes(credentialTargetScope(target))
 	switch mode {
 	case schemas.MCPAuthModeUser:
 		q = q.Where("user_id = ?", identity)
@@ -9558,8 +9563,12 @@ func (s *RDBConfigStore) GetOauthUserSessionByModeIdentityAndMCPClient(ctx conte
 	return &flow, nil
 }
 
-// CreateOauthUserSession creates a new flow row (any flow_mode, including 'admin').
+// CreateOauthUserSession creates a new flow row (any flow_mode, including 'admin'),
+// refusing one that names no target kind.
 func (s *RDBConfigStore) CreateOauthUserSession(ctx context.Context, session *tables.TableMCPOauthFlow) error {
+	if session.TargetKind == "" {
+		return fmt.Errorf("%w: oauth flow %s", ErrCredentialTargetKindRequired, session.ID)
+	}
 	result := s.DB().WithContext(ctx).Create(session)
 	if result.Error != nil {
 		return fmt.Errorf("failed to create oauth flow: %w", result.Error)
@@ -9622,7 +9631,7 @@ func (s *RDBConfigStore) UpdateOauthUserToken(ctx context.Context, token *tables
 func (s *RDBConfigStore) DeleteOauthUserToken(ctx context.Context, id string) error {
 	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var token tables.TableMCPOauthToken
-		err := tx.Select("id", "auth_mode", "user_id", "virtual_key_id", "mcp_client_id").
+		err := tx.Select("id", "auth_mode", "user_id", "virtual_key_id", "mcp_client_id", "target_kind", "target_id").
 			Where("id = ? AND auth_mode IN ?", id, perUserOauthAuthModes).
 			First(&token).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -9634,7 +9643,7 @@ func (s *RDBConfigStore) DeleteOauthUserToken(ctx context.Context, id string) er
 		if err := tx.Where("id = ?", token.ID).Delete(&tables.TableMCPOauthToken{}).Error; err != nil {
 			return fmt.Errorf("failed to delete oauth user token: %w", err)
 		}
-		return deleteCredentialDiscovery(tx, token.AuthMode, token.UserID, token.VirtualKeyID, token.MCPClientID)
+		return deleteCredentialDiscovery(tx, token.AuthMode, token.UserID, token.VirtualKeyID, token.Target())
 	})
 }
 
@@ -9649,7 +9658,7 @@ func (s *RDBConfigStore) DeleteOauthUserSession(ctx context.Context, id string) 
 	return nil
 }
 
-// DeleteOauthUserSessionsByModeIdentityAndMCPClient hard-deletes any flow
+// DeleteOauthUserSessionsByModeIdentityAndTarget hard-deletes any flow
 // (pending or completed) rows matching the given identity column + MCP client.
 // Used by revoke so a subsequent OAuth init for the same identity starts from a clean
 // slate instead of upserting the stale row (session mode) or accumulating dead flow
@@ -9662,11 +9671,11 @@ func (s *RDBConfigStore) DeleteOauthUserSession(ctx context.Context, id string) 
 //   - AuthModeUser:    user_id
 //   - AuthModeVK:      virtual_key_id
 //   - AuthModeSession: raw session token (the store hashes for the lookup column)
-func (s *RDBConfigStore) DeleteOauthUserSessionsByModeIdentityAndMCPClient(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) error {
-	if strings.TrimSpace(identity) == "" || strings.TrimSpace(mcpClientID) == "" {
+func (s *RDBConfigStore) DeleteOauthUserSessionsByModeIdentityAndTarget(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) error {
+	if strings.TrimSpace(identity) == "" || !target.IsSet() {
 		return nil
 	}
-	q := s.DB().WithContext(ctx).Where("mcp_client_id = ?", mcpClientID)
+	q := s.DB().WithContext(ctx).Scopes(credentialTargetScope(target))
 	switch mode {
 	case schemas.MCPAuthModeUser:
 		q = q.Where("user_id = ?", identity)
@@ -9688,8 +9697,8 @@ func (s *RDBConfigStore) DeleteOauthUserSessionsByModeIdentityAndMCPClient(ctx c
 // a lookup. Also constrains on auth_mode so a row whose identity column was
 // accidentally populated by a different mode's write path cannot leak into a
 // mode it doesn't belong to.
-func (s *RDBConfigStore) GetOauthUserTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPOauthToken, error) {
-	if identity == "" || mcpClientID == "" {
+func (s *RDBConfigStore) GetOauthUserTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) (*tables.TableMCPOauthToken, error) {
+	if identity == "" || !target.IsSet() {
 		return nil, nil
 	}
 	var token tables.TableMCPOauthToken
@@ -9697,15 +9706,15 @@ func (s *RDBConfigStore) GetOauthUserTokenByMode(ctx context.Context, mode schem
 	switch mode {
 	case schemas.MCPAuthModeUser:
 		result = s.DB().WithContext(ctx).
-			Where("auth_mode = ? AND user_id = ? AND mcp_client_id = ? AND status = ?", string(schemas.MCPAuthModeUser), identity, mcpClientID, "active").
+			Where("auth_mode = ? AND user_id = ? AND status = ?", string(schemas.MCPAuthModeUser), identity, "active").Scopes(credentialTargetScope(target)).
 			First(&token)
 	case schemas.MCPAuthModeVK:
 		result = s.DB().WithContext(ctx).
-			Where("auth_mode = ? AND virtual_key_id = ? AND mcp_client_id = ? AND status = ?", string(schemas.MCPAuthModeVK), identity, mcpClientID, "active").
+			Where("auth_mode = ? AND virtual_key_id = ? AND status = ?", string(schemas.MCPAuthModeVK), identity, "active").Scopes(credentialTargetScope(target)).
 			First(&token)
 	case schemas.MCPAuthModeSession:
 		result = s.DB().WithContext(ctx).
-			Where("auth_mode = ? AND session_id = ? AND mcp_client_id = ? AND status = ?", string(schemas.MCPAuthModeSession), identity, mcpClientID, "active").
+			Where("auth_mode = ? AND session_id = ? AND status = ?", string(schemas.MCPAuthModeSession), identity, "active").Scopes(credentialTargetScope(target)).
 			First(&token)
 	default:
 		return nil, fmt.Errorf("unknown auth mode: %s", mode)
@@ -9761,7 +9770,7 @@ func (s *RDBConfigStore) MarkOauthTokenNeedsReauthIfUnrenewable(ctx context.Cont
 			return err
 		}
 		marked = true
-		return deleteCredentialDiscovery(tx, current.AuthMode, current.UserID, current.VirtualKeyID, current.MCPClientID)
+		return deleteCredentialDiscovery(tx, current.AuthMode, current.UserID, current.VirtualKeyID, current.Target())
 	})
 	if err != nil {
 		return false, fmt.Errorf("failed to mark oauth token %s needs_reauth: %w", tokenID, err)
@@ -9793,7 +9802,7 @@ func (s *RDBConfigStore) MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(ctx co
 			return err
 		}
 		marked = true
-		return deleteCredentialDiscovery(tx, current.AuthMode, current.UserID, current.VirtualKeyID, current.MCPClientID)
+		return deleteCredentialDiscovery(tx, current.AuthMode, current.UserID, current.VirtualKeyID, current.Target())
 	})
 	if err != nil {
 		return false, fmt.Errorf("failed to mark oauth token %s needs_reauth: %w", tokenID, err)
@@ -9818,7 +9827,7 @@ func (s *RDBConfigStore) MarkOauthUserTokenNeedsReauthByID(ctx context.Context, 
 	}
 	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var token tables.TableMCPOauthToken
-		err := tx.Select("id", "auth_mode", "user_id", "virtual_key_id", "mcp_client_id").Where("id = ?", tokenID).First(&token).Error
+		err := tx.Select("id", "auth_mode", "user_id", "virtual_key_id", "mcp_client_id", "target_kind", "target_id").Where("id = ?", tokenID).First(&token).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil
 		}
@@ -9828,7 +9837,7 @@ func (s *RDBConfigStore) MarkOauthUserTokenNeedsReauthByID(ctx context.Context, 
 		if err := tx.Model(&tables.TableMCPOauthToken{}).Where("id = ?", tokenID).Updates(needsReauthColumns(reason)).Error; err != nil {
 			return fmt.Errorf("failed to mark oauth user token %s needs_reauth: %w", tokenID, err)
 		}
-		return deleteCredentialDiscovery(tx, token.AuthMode, token.UserID, token.VirtualKeyID, token.MCPClientID)
+		return deleteCredentialDiscovery(tx, token.AuthMode, token.UserID, token.VirtualKeyID, token.Target())
 	})
 }
 
@@ -9867,10 +9876,10 @@ func (s *RDBConfigStore) MarkTokensNeedsReauthByConfigID(ctx context.Context, oa
 
 // MarkAdminExchangeTokenNeedsReauthByMCPClientID flips status to
 // 'needs_reauth' on a single row: the token_exchange client's retained admin
-// bootstrap credential (auth_mode='admin', mcp_client_id=<id>,
+// bootstrap credential (auth_mode='admin', mcp_client_id=<client_id>,
 // oauth_config_id=” — see isExchangeBackedTokenRow in framework/oauth2 for
 // the same row shape). The oauth_config_id=” filter excludes a
-// per_user_oauth client's admin row, which is keyed by mcp_client_id too but
+// per_user_oauth client's admin row, which is keyed by target too but
 // carries a real oauth_config_id and is already covered by
 // MarkTokensNeedsReauthByConfigID. The settings change behind it invalidates
 // every caller's exchanged token too (those are never stored), so every
@@ -10301,9 +10310,9 @@ func (s *RDBConfigStore) DeleteOrphanedOauthUserTokens(ctx context.Context, olde
 // equivalent because tokens are opaque and resubmission is the full IdP
 // dance). mode can also be MCPAuthModeAdmin: the retained bootstrap
 // credential has no per-caller identity, so that case is scoped by
-// mcp_client_id + auth_mode='admin' alone.
-func (s *RDBConfigStore) GetMCPPerUserHeaderCredentialByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPPerUserHeaderCredential, error) {
-	if mcpClientID == "" {
+// target + auth_mode='admin' alone.
+func (s *RDBConfigStore) GetMCPPerUserHeaderCredentialByMode(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) (*tables.TableMCPPerUserHeaderCredential, error) {
+	if !target.IsSet() {
 		return nil, nil
 	}
 	if mode != schemas.MCPAuthModeAdmin && identity == "" {
@@ -10315,19 +10324,19 @@ func (s *RDBConfigStore) GetMCPPerUserHeaderCredentialByMode(ctx context.Context
 	switch mode {
 	case schemas.MCPAuthModeUser:
 		result = s.DB().WithContext(ctx).
-			Where("auth_mode = ? AND user_id = ? AND mcp_client_id = ? AND status IN ?", string(schemas.MCPAuthModeUser), identity, mcpClientID, statuses).
+			Where("auth_mode = ? AND user_id = ? AND status IN ?", string(schemas.MCPAuthModeUser), identity, statuses).Scopes(credentialTargetScope(target)).
 			First(&cred)
 	case schemas.MCPAuthModeVK:
 		result = s.DB().WithContext(ctx).
-			Where("auth_mode = ? AND virtual_key_id = ? AND mcp_client_id = ? AND status IN ?", string(schemas.MCPAuthModeVK), identity, mcpClientID, statuses).
+			Where("auth_mode = ? AND virtual_key_id = ? AND status IN ?", string(schemas.MCPAuthModeVK), identity, statuses).Scopes(credentialTargetScope(target)).
 			First(&cred)
 	case schemas.MCPAuthModeSession:
 		result = s.DB().WithContext(ctx).
-			Where("auth_mode = ? AND session_id = ? AND mcp_client_id = ? AND status IN ?", string(schemas.MCPAuthModeSession), identity, mcpClientID, statuses).
+			Where("auth_mode = ? AND session_id = ? AND status IN ?", string(schemas.MCPAuthModeSession), identity, statuses).Scopes(credentialTargetScope(target)).
 			First(&cred)
 	case schemas.MCPAuthModeAdmin:
 		result = s.DB().WithContext(ctx).
-			Where("auth_mode = ? AND mcp_client_id = ? AND status IN ?", "admin", mcpClientID, statuses).
+			Where("auth_mode = ? AND status IN ?", "admin", statuses).Scopes(credentialTargetScope(target)).
 			First(&cred)
 	default:
 		return nil, fmt.Errorf("unknown auth mode: %s", mode)
@@ -10360,7 +10369,7 @@ func (s *RDBConfigStore) GetMCPPerUserHeaderCredentialByID(ctx context.Context, 
 // GetAdminMCPPerUserHeaderCredentialsByClientIDs is the batch counterpart of
 // GetMCPPerUserHeaderCredentialByMode's admin branch, styled after
 // GetOauthConfigsByIDs: one query resolving the retained admin-mode header
-// credential for each of the given MCP client IDs, keyed by MCPClientID.
+// credential for each of the given MCP client IDs, keyed by client ID.
 // Not filtered by status: callers inspect cred.Status themselves (the
 // registry list projects 'needs_update' rows into a response-only state).
 // Clients with no admin row are simply absent from the map. Empty input
@@ -10377,14 +10386,14 @@ func (s *RDBConfigStore) GetAdminMCPPerUserHeaderCredentialsByClientIDs(ctx cont
 	}
 	result := make(map[string]*tables.TableMCPPerUserHeaderCredential, len(creds))
 	for i := range creds {
-		result[creds[i].MCPClientID] = &creds[i]
+		result[creds[i].TargetID] = &creds[i]
 	}
 	return result, nil
 }
 
 // UpsertMCPPerUserHeaderCredential atomically inserts or updates a credential
-// row keyed by (auth_mode, identity, mcp_client_id) — or, for auth_mode='admin',
-// by mcp_client_id alone, since the retained bootstrap-verification credential
+// row keyed by (auth_mode, identity, target) — or, for auth_mode='admin',
+// by target alone, since the retained bootstrap-verification credential
 // has no per-caller identity. Mirrors CreateOauthToken's per-identity upsert
 // branches — the row represents the (identity, mcp_client) binding, so a
 // re-submit preserves CreatedAt.
@@ -10395,26 +10404,30 @@ func (s *RDBConfigStore) UpsertMCPPerUserHeaderCredential(ctx context.Context, c
 }
 
 // upsertMCPPerUserHeaderCredential is UpsertMCPPerUserHeaderCredential's body,
-// run on tx so a caller can make it part of a larger write.
+// run on tx so a caller can make it part of a larger write. A row that names no
+// target kind is refused.
 func upsertMCPPerUserHeaderCredential(tx *gorm.DB, cred *tables.TableMCPPerUserHeaderCredential) error {
+	if cred.TargetKind == "" {
+		return fmt.Errorf("%w: header credential %s", ErrCredentialTargetKindRequired, cred.ID)
+	}
 	var existing tables.TableMCPPerUserHeaderCredential
 	var lookupErr error
 	switch {
-	case cred.AuthMode == string(schemas.MCPAuthModeAdmin) && cred.MCPClientID != "":
+	case cred.AuthMode == string(schemas.MCPAuthModeAdmin) && cred.TargetID != "":
 		lookupErr = dbForUpdate(tx).
-			Where("auth_mode = ? AND mcp_client_id = ?", "admin", cred.MCPClientID).
+			Where("auth_mode = ?", "admin").Scopes(credentialTargetScope(cred.Target())).
 			First(&existing).Error
 	case cred.UserID != nil && *cred.UserID != "":
 		lookupErr = dbForUpdate(tx).
-			Where("auth_mode = ? AND user_id = ? AND mcp_client_id = ?", string(schemas.MCPAuthModeUser), *cred.UserID, cred.MCPClientID).
+			Where("auth_mode = ? AND user_id = ?", string(schemas.MCPAuthModeUser), *cred.UserID).Scopes(credentialTargetScope(cred.Target())).
 			First(&existing).Error
 	case cred.VirtualKeyID != nil && *cred.VirtualKeyID != "":
 		lookupErr = dbForUpdate(tx).
-			Where("auth_mode = ? AND virtual_key_id = ? AND mcp_client_id = ?", string(schemas.MCPAuthModeVK), *cred.VirtualKeyID, cred.MCPClientID).
+			Where("auth_mode = ? AND virtual_key_id = ?", string(schemas.MCPAuthModeVK), *cred.VirtualKeyID).Scopes(credentialTargetScope(cred.Target())).
 			First(&existing).Error
 	case cred.SessionID != "":
 		lookupErr = dbForUpdate(tx).
-			Where("auth_mode = ? AND session_id = ? AND mcp_client_id = ?", string(schemas.MCPAuthModeSession), cred.SessionID, cred.MCPClientID).
+			Where("auth_mode = ? AND session_id = ?", string(schemas.MCPAuthModeSession), cred.SessionID).Scopes(credentialTargetScope(cred.Target())).
 			First(&existing).Error
 	default:
 		lookupErr = gorm.ErrRecordNotFound
@@ -10445,7 +10458,7 @@ func (s *RDBConfigStore) DeleteMCPPerUserHeaderCredential(ctx context.Context, i
 	}
 	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var cred tables.TableMCPPerUserHeaderCredential
-		err := tx.Select("id", "auth_mode", "user_id", "virtual_key_id", "mcp_client_id").Where("id = ?", id).First(&cred).Error
+		err := tx.Select("id", "auth_mode", "user_id", "virtual_key_id", "mcp_client_id", "target_kind", "target_id").Where("id = ?", id).First(&cred).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil
 		}
@@ -10455,7 +10468,7 @@ func (s *RDBConfigStore) DeleteMCPPerUserHeaderCredential(ctx context.Context, i
 		if err := tx.Where("id = ?", cred.ID).Delete(&tables.TableMCPPerUserHeaderCredential{}).Error; err != nil {
 			return fmt.Errorf("failed to delete mcp per-user header credential: %w", err)
 		}
-		return deleteCredentialDiscovery(tx, cred.AuthMode, cred.UserID, cred.VirtualKeyID, cred.MCPClientID)
+		return deleteCredentialDiscovery(tx, cred.AuthMode, cred.UserID, cred.VirtualKeyID, cred.Target())
 	})
 }
 
@@ -10538,10 +10551,14 @@ func (s *RDBConfigStore) DeleteOrphanedMCPPerUserHeaderCredentials(ctx context.C
 }
 
 // CreateMCPPerUserHeaderFlow persists a pending per-user-headers submission
-// flow row. ID is set by the caller (typically a fresh UUID).
+// flow row, refusing one that names no target kind. ID is set by the caller
+// (typically a fresh UUID).
 func (s *RDBConfigStore) CreateMCPPerUserHeaderFlow(ctx context.Context, flow *tables.TableMCPPerUserHeaderFlow) error {
 	if flow == nil {
 		return fmt.Errorf("flow is nil")
+	}
+	if flow.TargetKind == "" {
+		return fmt.Errorf("%w: header flow %s", ErrCredentialTargetKindRequired, flow.ID)
 	}
 	if err := s.DB().WithContext(ctx).Create(flow).Error; err != nil {
 		return fmt.Errorf("failed to create mcp per-user header flow: %w", err)
@@ -10608,17 +10625,17 @@ func (s *RDBConfigStore) CompleteMCPPerUserHeaderFlow(ctx context.Context, flowI
 	})
 }
 
-// GetMCPPerUserHeaderFlowByModeIdentityAndMCPClient returns the canonical
-// pending flow row for the (mode, identity, mcp_client) triple, or nil
-// when none exists. Mirrors GetOauthUserSessionByModeIdentityAndMCPClient.
+// GetMCPPerUserHeaderFlowByModeIdentityAndTarget returns the canonical
+// pending flow row for the (mode, identity, target) triple, or nil
+// when none exists. Mirrors GetOauthUserSessionByModeIdentityAndTarget.
 // Used by InitiateUserSubmissionFlow to keep at most one pending row per
 // binding (re-init updates in place instead of inserting a duplicate).
-func (s *RDBConfigStore) GetMCPPerUserHeaderFlowByModeIdentityAndMCPClient(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPPerUserHeaderFlow, error) {
-	if identity == "" || mcpClientID == "" {
+func (s *RDBConfigStore) GetMCPPerUserHeaderFlowByModeIdentityAndTarget(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) (*tables.TableMCPPerUserHeaderFlow, error) {
+	if identity == "" || !target.IsSet() {
 		return nil, nil
 	}
 	q := s.DB().WithContext(ctx).
-		Where("flow_mode = ? AND mcp_client_id = ?", string(mode), mcpClientID)
+		Where("flow_mode = ?", string(mode)).Scopes(credentialTargetScope(target))
 	switch mode {
 	case schemas.MCPAuthModeUser:
 		q = q.Where("user_id = ?", identity)
@@ -10634,7 +10651,7 @@ func (s *RDBConfigStore) GetMCPPerUserHeaderFlowByModeIdentityAndMCPClient(ctx c
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("failed to get mcp per-user header flow by mode/identity/mcp_client: %w", err)
+		return nil, fmt.Errorf("failed to get per-user header flow by mode/identity/target: %w", err)
 	}
 	return &flow, nil
 }
@@ -10650,15 +10667,15 @@ func (s *RDBConfigStore) UpdateMCPPerUserHeaderFlow(ctx context.Context, flow *t
 	return nil
 }
 
-// DeleteMCPPerUserHeaderFlowsByModeIdentityAndMCPClient hard-deletes any
+// DeleteMCPPerUserHeaderFlowsByModeIdentityAndTarget hard-deletes any
 // flow rows matching the binding. Mirrors
-// DeleteOauthUserSessionsByModeIdentityAndMCPClient.
-func (s *RDBConfigStore) DeleteMCPPerUserHeaderFlowsByModeIdentityAndMCPClient(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) error {
-	if identity == "" || mcpClientID == "" {
+// DeleteOauthUserSessionsByModeIdentityAndTarget.
+func (s *RDBConfigStore) DeleteMCPPerUserHeaderFlowsByModeIdentityAndTarget(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) error {
+	if identity == "" || !target.IsSet() {
 		return nil
 	}
 	q := s.DB().WithContext(ctx).
-		Where("flow_mode = ? AND mcp_client_id = ?", string(mode), mcpClientID)
+		Where("flow_mode = ?", string(mode)).Scopes(credentialTargetScope(target))
 	switch mode {
 	case schemas.MCPAuthModeUser:
 		q = q.Where("user_id = ?", identity)
@@ -10670,7 +10687,7 @@ func (s *RDBConfigStore) DeleteMCPPerUserHeaderFlowsByModeIdentityAndMCPClient(c
 		return fmt.Errorf("unknown auth mode: %s", mode)
 	}
 	if err := q.Delete(&tables.TableMCPPerUserHeaderFlow{}).Error; err != nil {
-		return fmt.Errorf("failed to delete mcp per-user header flows by mode/identity/mcp_client: %w", err)
+		return fmt.Errorf("failed to delete per-user header flows by mode/identity/target: %w", err)
 	}
 	return nil
 }
@@ -10743,7 +10760,7 @@ func applyMCPSessionFilters(query *gorm.DB, params MCPSessionsFilterParams, t mc
 	if params.Search != "" {
 		needle := "%" + strings.ToLower(params.Search) + "%"
 		query = query.
-			Joins("LEFT JOIN config_mcp_clients ON config_mcp_clients.client_id = " + t.table + ".mcp_client_id").
+			Joins("LEFT JOIN config_mcp_clients ON config_mcp_clients.client_id = "+t.table+".mcp_client_id").
 			Joins("LEFT JOIN governance_virtual_keys ON governance_virtual_keys.id = " + t.table + ".virtual_key_id")
 		whereClause := "LOWER(config_mcp_clients.name) LIKE ? OR LOWER(config_mcp_clients.client_id) LIKE ? OR LOWER(" + t.table + ".user_id) LIKE ? OR LOWER(" + t.table + ".session_id) LIKE ? OR LOWER(governance_virtual_keys.id) LIKE ? OR LOWER(governance_virtual_keys.name) LIKE ?"
 		whereArgs := []any{needle, needle, needle, needle, needle, needle}
@@ -10831,9 +10848,9 @@ func vkEffectiveMCPClientIDs(tx *gorm.DB, vkID string) ([]string, error) {
 	return out, nil
 }
 
-// reconcileVKDirectTokensDB orphans/reactivates vk-keyed OAuth token rows
-// against the VK's effective allowlist. Pure DB; runs inside the caller's
-// transaction.
+// reconcileVKDirectTokensDB orphans/reactivates vk-keyed OAuth token rows held
+// for MCP clients against the VK's effective allowlist. Pure DB; runs inside the
+// caller's transaction.
 func reconcileVKDirectTokensDB(tx *gorm.DB, vkID string) error {
 	allowedClientIDs, err := vkEffectiveMCPClientIDs(tx, vkID)
 	if err != nil {
@@ -10846,7 +10863,7 @@ func reconcileVKDirectTokensDB(tx *gorm.DB, vkID string) error {
 	// virtual_key_id alone; align with the convention so a stray non-VK
 	// row with virtual_key_id set can never be touched here.
 	orphanQ := tx.Model(&tables.TableMCPOauthToken{}).
-		Where("auth_mode = ? AND virtual_key_id = ? AND status = ?", string(schemas.MCPAuthModeVK), vkID, "active")
+		Where("target_kind = ? AND auth_mode = ? AND virtual_key_id = ? AND status = ?", string(schemas.CredentialTargetMCPClient), string(schemas.MCPAuthModeVK), vkID, "active")
 	if len(allowedClientIDs) > 0 {
 		orphanQ = orphanQ.Where("mcp_client_id NOT IN ?", allowedClientIDs)
 	}
@@ -10869,7 +10886,7 @@ func reconcileVKDirectTokensDB(tx *gorm.DB, vkID string) error {
 	// the next sweep pass cleans up finished/expired rows, and any token the
 	// in-flight exchange produces becomes immediately-orphaned (tidier than
 	// a hard error).
-	flowsQ := tx.Where("flow_mode = ? AND virtual_key_id = ? AND status = ?", string(schemas.MCPAuthModeVK), vkID, "pending")
+	flowsQ := tx.Where("target_kind = ? AND flow_mode = ? AND virtual_key_id = ? AND status = ?", string(schemas.CredentialTargetMCPClient), string(schemas.MCPAuthModeVK), vkID, "pending")
 	if len(allowedClientIDs) > 0 {
 		flowsQ = flowsQ.Where("mcp_client_id NOT IN ?", allowedClientIDs)
 	}
@@ -10880,7 +10897,7 @@ func reconcileVKDirectTokensDB(tx *gorm.DB, vkID string) error {
 }
 
 // reconcileVKDirectHeaderRowsDB is the headers counterpart of
-// reconcileVKDirectTokensDB.
+// reconcileVKDirectTokensDB, touching only rows held for MCP clients.
 func reconcileVKDirectHeaderRowsDB(tx *gorm.DB, vkID string) error {
 	allowedClientIDs, err := vkEffectiveMCPClientIDs(tx, vkID)
 	if err != nil {
@@ -10891,7 +10908,7 @@ func reconcileVKDirectHeaderRowsDB(tx *gorm.DB, vkID string) error {
 	// auth_mode/flow_mode so non-VK rows with virtual_key_id set can
 	// never be touched here.
 	orphanQ := tx.Model(&tables.TableMCPPerUserHeaderCredential{}).
-		Where("auth_mode = ? AND virtual_key_id = ? AND status = ?", string(schemas.MCPAuthModeVK), vkID, "active")
+		Where("target_kind = ? AND auth_mode = ? AND virtual_key_id = ? AND status = ?", string(schemas.CredentialTargetMCPClient), string(schemas.MCPAuthModeVK), vkID, "active")
 	if len(allowedClientIDs) > 0 {
 		orphanQ = orphanQ.Where("mcp_client_id NOT IN ?", allowedClientIDs)
 	}
@@ -10910,7 +10927,7 @@ func reconcileVKDirectHeaderRowsDB(tx *gorm.DB, vkID string) error {
 	// Pending-only — same rationale as the OAuth flow delete above. Headers
 	// flows complete by row-deletion, so 'completed' rows shouldn't normally
 	// exist, but expired rows do and shouldn't be touched here either.
-	flowsQ := tx.Where("flow_mode = ? AND virtual_key_id = ? AND status = ?", string(schemas.MCPAuthModeVK), vkID, "pending")
+	flowsQ := tx.Where("target_kind = ? AND flow_mode = ? AND virtual_key_id = ? AND status = ?", string(schemas.CredentialTargetMCPClient), string(schemas.MCPAuthModeVK), vkID, "pending")
 	if len(allowedClientIDs) > 0 {
 		flowsQ = flowsQ.Where("mcp_client_id NOT IN ?", allowedClientIDs)
 	}
@@ -11052,6 +11069,7 @@ const vkDisallowsCredentialClientSQL = `(NOT ` + vkAllowsCredentialClientSQL + `
 // in turn leaves the same final state as the per-VK loop. On Postgres the rows are
 // first locked active-then-orphaned, each in (virtual_key_id, id) order, matching
 // the status order the per-VK path locks in so concurrent reconciles cannot deadlock.
+// Only rows held for MCP clients are touched.
 func reconcileVKCredentialsSetBased(tx *gorm.DB, vkIDs []string, credModel any, credTable string, flowModel any, flowTable string) error {
 	if len(vkIDs) == 0 {
 		return nil
@@ -11069,7 +11087,7 @@ func reconcileVKCredentialsSetBased(tx *gorm.DB, vkIDs []string, credModel any, 
 		for _, status := range []string{"active", "orphaned"} {
 			var lockedIDs []string
 			if err := dbForUpdate(tx).Model(credModel).
-				Where(credTable+".auth_mode = ? AND "+credTable+".status = ? AND "+vkClause, vkMode, status, vkArg).
+				Where(credTable+".target_kind = 'mcp_client' AND "+credTable+".auth_mode = ? AND "+credTable+".status = ? AND "+vkClause, vkMode, status, vkArg).
 				Order(credTable+".virtual_key_id, "+credTable+".id").
 				Pluck(credTable+".id", &lockedIDs).Error; err != nil {
 				return fmt.Errorf("lock %s vk-keyed rows in %s: %w", status, credTable, err)
@@ -11078,13 +11096,13 @@ func reconcileVKCredentialsSetBased(tx *gorm.DB, vkIDs []string, credModel any, 
 	}
 
 	if err := tx.Model(credModel).
-		Where(credTable+".auth_mode = ? AND "+credTable+".status = ? AND "+vkClause, vkMode, "active", vkArg).
+		Where(credTable+".target_kind = 'mcp_client' AND "+credTable+".auth_mode = ? AND "+credTable+".status = ? AND "+vkClause, vkMode, "active", vkArg).
 		Where(fmt.Sprintf(vkDisallowsCredentialClientSQL, credTable), true, true).
 		Update("status", "orphaned").Error; err != nil {
 		return fmt.Errorf("orphan vk-keyed rows in %s: %w", credTable, err)
 	}
 	if err := tx.Model(credModel).
-		Where(credTable+".auth_mode = ? AND "+credTable+".status = ? AND "+vkClause, vkMode, "orphaned", vkArg).
+		Where(credTable+".target_kind = 'mcp_client' AND "+credTable+".auth_mode = ? AND "+credTable+".status = ? AND "+vkClause, vkMode, "orphaned", vkArg).
 		Where(fmt.Sprintf(vkAllowsCredentialClientSQL, credTable), true).
 		Update("status", "active").Error; err != nil {
 		return fmt.Errorf("reactivate vk-keyed rows in %s: %w", credTable, err)
@@ -11092,7 +11110,7 @@ func reconcileVKCredentialsSetBased(tx *gorm.DB, vkIDs []string, credModel any, 
 	// Pending-only, as in reconcileVKDirectTokensDB: an 'authorized' flow is mid
 	// token exchange and must not vanish under it.
 	if err := tx.
-		Where(flowTable+".flow_mode = ? AND "+flowTable+".status = ? AND "+flowVKClause, vkMode, "pending", flowVKArg).
+		Where(flowTable+".target_kind = 'mcp_client' AND "+flowTable+".flow_mode = ? AND "+flowTable+".status = ? AND "+flowVKClause, vkMode, "pending", flowVKArg).
 		Where(fmt.Sprintf(vkDisallowsCredentialClientSQL, flowTable), true, true).
 		Delete(flowModel).Error; err != nil {
 		return fmt.Errorf("delete vk-keyed flow rows in %s: %w", flowTable, err)
@@ -12426,9 +12444,14 @@ func (s *RDBConfigStore) DeleteMCPPerUserDiscoveriesByClient(ctx context.Context
 // deletes or invalidates their credentials, so the two never disagree.
 
 // deleteCredentialDiscovery deletes the discovery made with one credential, given
-// its binding columns. Only user and virtual-key callers keep one, so a shared,
-// admin or session credential deletes nothing.
-func deleteCredentialDiscovery(tx *gorm.DB, mode string, userID, virtualKeyID *string, mcpClientID string) error {
+// its binding columns. Only user and virtual-key callers of an MCP client keep one,
+// so a shared, admin or session credential, or one held for another target kind,
+// deletes nothing.
+func deleteCredentialDiscovery(tx *gorm.DB, mode string, userID, virtualKeyID *string, target schemas.CredentialTarget) error {
+	if target.Kind != schemas.CredentialTargetMCPClient {
+		return nil
+	}
+	mcpClientID := target.ID
 	var identity string
 	switch schemas.MCPAuthMode(mode) {
 	case schemas.MCPAuthModeUser:
@@ -12475,4 +12498,17 @@ func deleteDiscoveriesOfCredentials(tx *gorm.DB, credentials *gorm.DB, table str
 		return fmt.Errorf("failed to delete the per-user discoveries of swept %s: %w", table, err)
 	}
 	return nil
+}
+
+// credentialTargetScope scopes a query on a per-user credential table to target's rows. An MCP
+// client's rows are matched on mcp_client_id, which every node writes, including one that predates
+// target_id; a row of any other kind leaves mcp_client_id empty and is matched on target_kind and
+// target_id.
+func credentialTargetScope(target schemas.CredentialTarget) func(*gorm.DB) *gorm.DB {
+	return func(q *gorm.DB) *gorm.DB {
+		if target.Kind == schemas.CredentialTargetMCPClient {
+			return q.Where("mcp_client_id = ?", target.ID)
+		}
+		return q.Where("target_kind = ? AND target_id = ?", string(target.Kind), target.ID)
+	}
 }

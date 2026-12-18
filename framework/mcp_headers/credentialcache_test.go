@@ -56,7 +56,7 @@ func TestHeaderCredentialCache_CapacityEviction(t *testing.T) {
 	c := newHeaderCredentialCache(2)
 
 	for i := 1; i <= 3; i++ {
-		_, err := c.Fill(context.Background(), 
+		_, err := c.Fill(context.Background(),
 			fmt.Sprintf("k%d", i),
 			fillWithCredential(testCredential(fmt.Sprintf("c%d", i), nil)),
 		)
@@ -397,13 +397,13 @@ func TestHeaderCredentialCache_NilSafety(t *testing.T) {
 func (s *testConfigStore) UpsertMCPPerUserHeaderCredential(_ context.Context, cred *tables.TableMCPPerUserHeaderCredential) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if existing, ok := s.credentials[cred.MCPClientID]; ok {
+	if existing, ok := s.credentials[cred.TargetID]; ok {
 		cred.ID = existing.ID
 		cred.CreatedAt = existing.CreatedAt
 	} else if cred.ID == "" {
 		cred.ID = uuid.NewString()
 	}
-	s.credentials[cred.MCPClientID] = bifrost.Ptr(*cred)
+	s.credentials[cred.TargetID] = bifrost.Ptr(*cred)
 	return nil
 }
 
@@ -425,7 +425,8 @@ func seedHeaderCredential(store *testConfigStore, id, mcpClientID, status, heade
 	defer store.mu.Unlock()
 	store.credentials[mcpClientID] = &tables.TableMCPPerUserHeaderCredential{
 		ID:          id,
-		MCPClientID: mcpClientID,
+		TargetKind:  schemas.CredentialTargetMCPClient,
+		TargetID:    mcpClientID,
 		AuthMode:    "session",
 		SessionID:   "sess-1",
 		Status:      status,
@@ -446,7 +447,7 @@ func TestGetCredentialByMode_AdminIdentityNormalizedToOneCacheEntry(t *testing.T
 	now := time.Now()
 	store.mu.Lock()
 	store.credentials["mcp-1"] = &tables.TableMCPPerUserHeaderCredential{
-		ID: "cred-admin", MCPClientID: "mcp-1", AuthMode: "admin",
+		ID: "cred-admin", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "mcp-1", AuthMode: "admin",
 		Status: "active", HeadersJSON: `{"X-Api-Key":"v1"}`,
 		CreatedAt: now, UpdatedAt: now,
 	}
@@ -607,7 +608,8 @@ func TestGetCredentialByMode_EvictByMCPClientCoversAdminMode(t *testing.T) {
 	store.mu.Lock()
 	store.credentials["mcp-1"] = &tables.TableMCPPerUserHeaderCredential{
 		ID:          "cred-admin",
-		MCPClientID: "mcp-1",
+		TargetKind:  schemas.CredentialTargetMCPClient,
+		TargetID:    "mcp-1",
 		AuthMode:    "admin",
 		Status:      "active",
 		HeadersJSON: `{"X-Api-Key":"admin-v1"}`,

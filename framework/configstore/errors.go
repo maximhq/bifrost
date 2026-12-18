@@ -9,6 +9,10 @@ import (
 var ErrNotFound = errors.New("not found")
 var ErrAlreadyExists = errors.New("already exists")
 
+// ErrCredentialTargetKindRequired is returned when a per-user credential or flow row is written
+// without the kind of target it is held for.
+var ErrCredentialTargetKindRequired = errors.New("credential target kind is required")
+
 // ErrFolderHasHiddenPrompts is returned when a folder delete would cascade to prompts the caller's
 // row-visibility scope hides.
 var ErrFolderHasHiddenPrompts = errors.New("folder contains prompts you cannot access")

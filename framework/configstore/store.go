@@ -16,14 +16,14 @@ import (
 
 // VirtualKeyQueryParams holds pagination, filtering, and search parameters for virtual key queries.
 type VirtualKeyQueryParams struct {
-	Limit                              int
-	Offset                             int
-	Search                             string
-	CustomerID                         string
-	TeamID                             string
-	BusinessUnitID                     string // Enterprise-only owner kind; a key names at most one owner, so it ORs with the other two
-	UserID                             string // Enterprise-only: filters to VKs assigned to this user; matches nothing in OSS
-	SortBy                             string // name, created_at, status (default: created_at); the budget_* and rate_limit_* usage sorts are ordered by the HTTP handler, the store treats them as the default
+	Limit          int
+	Offset         int
+	Search         string
+	CustomerID     string
+	TeamID         string
+	BusinessUnitID string // Enterprise-only owner kind; a key names at most one owner, so it ORs with the other two
+	UserID         string // Enterprise-only: filters to VKs assigned to this user; matches nothing in OSS
+	SortBy         string // name, created_at, status (default: created_at); the budget_* and rate_limit_* usage sorts are ordered by the HTTP handler, the store treats them as the default
 
 	Order                              string // asc, desc (default: asc)
 	Export                             bool   // When true, skip default pagination limits (caller controls limit)
@@ -686,7 +686,7 @@ type ConfigStore interface {
 	CreateOauthConfig(ctx context.Context, config *tables.TableOauthConfig) error
 	UpdateOauthConfig(ctx context.Context, config *tables.TableOauthConfig, tx ...*gorm.DB) error
 
-	// OAuth token CRUD. TableMCPOauthToken now holds every holder of an MCP
+	// OAuth token CRUD. TableMCPOauthToken holds every holder of an
 	// OAuth credential (auth_mode 'shared' | 'user' | 'vk' | 'session' | 'admin'),
 	// not just the shared-client credential the method names below still imply.
 	//
@@ -746,8 +746,8 @@ type ConfigStore interface {
 	GetExpiringOauthTokens(ctx context.Context, before time.Time, authModes []string) ([]*tables.TableMCPOauthToken, error)
 	// CreateOauthToken creates or replaces an MCP OAuth token row, any
 	// auth_mode alike (shared/user/vk/session/admin). Upserts by looking up
-	// any existing row for the same binding (mcp_client_id alone for shared
-	// and admin; identity column + mcp_client_id for per-identity modes) and
+	// any existing row for the same binding (the row's target alone for shared
+	// and admin; identity column + target for per-identity modes) and
 	// reusing its ID, matching this table's partial unique indexes. Was two separate
 	// methods (a plain-insert CreateOauthToken for the shared flow, an
 	// upserting CreateOauthUserToken for per-identity) until the shared flow
@@ -819,19 +819,19 @@ type ConfigStore interface {
 	// binding's flows before its token, so a completion that finishes after a
 	// revoke cannot bring the token back.
 	CompleteOauthUserSession(ctx context.Context, sessionID string, token *tables.TableMCPOauthToken) error
-	// GetOauthUserSessionByModeIdentityAndMCPClient returns the canonical flow
-	// row for an (identity, mcp_client) binding. Used at flow-init time as the
+	// GetOauthUserSessionByModeIdentityAndTarget returns the canonical flow
+	// row for an (identity, target) binding. Used at flow-init time as the
 	// single source of truth: reauth updates this row in place rather than
 	// inserting a new one. Returns (nil, nil) when no row exists.
-	GetOauthUserSessionByModeIdentityAndMCPClient(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPOauthFlow, error)
+	GetOauthUserSessionByModeIdentityAndTarget(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) (*tables.TableMCPOauthFlow, error)
 	CreateOauthUserSession(ctx context.Context, session *tables.TableMCPOauthFlow) error
 	UpdateOauthUserSession(ctx context.Context, session *tables.TableMCPOauthFlow) error
 	// RecordOAuthFlowIssuer writes only a flow's expected issuer, while the flow is still pending with
 	// state; it reports whether the row matched.
 	RecordOAuthFlowIssuer(ctx context.Context, id, state, issuer string, issParameterSupported bool) (bool, error)
 
-	// Per-user OAuth token CRUD. These operate on the same TableMCPOauthToken /
-	// oauth_tokens rows as the shared-token methods above, scoped to
+	// Per-user OAuth token CRUD. These operate on the same mcp_oauth_tokens
+	// rows as the shared-token methods above, scoped to
 	// auth_mode IN ('user','vk','session') so a 'shared' row can never be
 	// read, mutated, or deleted through a per-user code path.
 	//
@@ -839,7 +839,7 @@ type ConfigStore interface {
 	// identity dimension. Filters status='active'. identity is the user ID for
 	// AuthModeUser, the VK row ID for AuthModeVK, and the session ID for
 	// AuthModeSession.
-	GetOauthUserTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPOauthToken, error)
+	GetOauthUserTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) (*tables.TableMCPOauthToken, error)
 	UpdateOauthUserToken(ctx context.Context, token *tables.TableMCPOauthToken) error
 	DeleteOauthUserToken(ctx context.Context, id string) error
 	// DeleteOauthUserSession hard-deletes a single flow row by primary key.
@@ -847,10 +847,10 @@ type ConfigStore interface {
 	// failed, and expired-at-completion flows don't accumulate. The UI
 	// treats 404 on flow-detail as "expired or completed".
 	DeleteOauthUserSession(ctx context.Context, id string) error
-	// DeleteOauthUserSessionsByModeIdentityAndMCPClient hard-deletes any flow
-	// rows matching the given identity column + MCP client. Used by revoke
+	// DeleteOauthUserSessionsByModeIdentityAndTarget hard-deletes any flow
+	// rows matching the given identity column + target. Used by revoke
 	// across all auth modes so subsequent OAuth init starts from a clean slate.
-	DeleteOauthUserSessionsByModeIdentityAndMCPClient(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) error
+	DeleteOauthUserSessionsByModeIdentityAndTarget(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) error
 	// MarkOauthUserTokenNeedsReauthByID flips status to 'needs_reauth' on a
 	// single token row, regardless of auth_mode ('shared' included). Called
 	// by the unified refresh function when the upstream credential is
@@ -958,8 +958,8 @@ type ConfigStore interface {
 	// Per-user MCP header credential CRUD. Storage analog of per-user OAuth
 	// tokens for MCPAuthTypePerUserHeaders clients. The row holds an encrypted
 	// JSON blob of header_name → value pairs keyed by (auth_mode, identity,
-	// mcp_client_id).
-	GetMCPPerUserHeaderCredentialByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPPerUserHeaderCredential, error)
+	// target).
+	GetMCPPerUserHeaderCredentialByMode(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) (*tables.TableMCPPerUserHeaderCredential, error)
 	GetMCPPerUserHeaderCredentialByID(ctx context.Context, id string) (*tables.TableMCPPerUserHeaderCredential, error)
 	// GetAdminMCPPerUserHeaderCredentialsByClientIDs resolves the retained
 	// admin-mode header credential for each of the given MCP client IDs in
@@ -1022,21 +1022,21 @@ type ConfigStore interface {
 	// worker reaps expired pending rows.
 	CreateMCPPerUserHeaderFlow(ctx context.Context, flow *tables.TableMCPPerUserHeaderFlow) error
 	GetMCPPerUserHeaderFlowByID(ctx context.Context, id string) (*tables.TableMCPPerUserHeaderFlow, error)
-	// GetMCPPerUserHeaderFlowByModeIdentityAndMCPClient returns the canonical
-	// pending flow row for the (mode, identity, mcp_client) triple, if any.
-	// Companion to GetOauthUserSessionByModeIdentityAndMCPClient — used by
+	// GetMCPPerUserHeaderFlowByModeIdentityAndTarget returns the canonical
+	// pending flow row for the (mode, identity, target) triple, if any.
+	// Companion to GetOauthUserSessionByModeIdentityAndTarget — used by
 	// InitiateUserSubmissionFlow to keep at most one pending row per binding
 	// (mirrors OAuth's single-row-per-binding invariant).
-	GetMCPPerUserHeaderFlowByModeIdentityAndMCPClient(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPPerUserHeaderFlow, error)
+	GetMCPPerUserHeaderFlowByModeIdentityAndTarget(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) (*tables.TableMCPPerUserHeaderFlow, error)
 	// UpdateMCPPerUserHeaderFlow updates a flow row in place. Used on the
 	// reauth/re-init path to rotate ExpiresAt without spawning a new row.
 	UpdateMCPPerUserHeaderFlow(ctx context.Context, flow *tables.TableMCPPerUserHeaderFlow) error
-	// DeleteMCPPerUserHeaderFlowsByModeIdentityAndMCPClient hard-deletes any
+	// DeleteMCPPerUserHeaderFlowsByModeIdentityAndTarget hard-deletes any
 	// pending flow rows for a binding. Called from revoke so a credential
 	// delete also clears any in-flight resubmission flow for the same
-	// (mode, identity, mcp_client). Mirrors
-	// DeleteOauthUserSessionsByModeIdentityAndMCPClient.
-	DeleteMCPPerUserHeaderFlowsByModeIdentityAndMCPClient(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) error
+	// (mode, identity, target). Mirrors
+	// DeleteOauthUserSessionsByModeIdentityAndTarget.
+	DeleteMCPPerUserHeaderFlowsByModeIdentityAndTarget(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) error
 	DeleteMCPPerUserHeaderFlow(ctx context.Context, id string) error
 	// CompleteMCPPerUserHeaderFlow consumes the submission flow row flowID and
 	// upserts the credential it produced, in one transaction. Returns

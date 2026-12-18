@@ -21,7 +21,8 @@ func TestGetCredentialByMode_AdminMode_EmptyIdentityReachesStore(t *testing.T) {
 	now := time.Now()
 	store.credentials["client-1"] = &tables.TableMCPPerUserHeaderCredential{
 		ID:          "cred-admin",
-		MCPClientID: "client-1",
+		TargetKind:  schemas.CredentialTargetMCPClient,
+		TargetID:    "client-1",
 		AuthMode:    "admin",
 		Status:      "active",
 		HeadersJSON: `{"X-Api-Key":"v1"}`,
@@ -48,7 +49,8 @@ func TestGetCredentialByMode_UserMode_EmptyIdentityStillRejected(t *testing.T) {
 	store := newTestConfigStore()
 	store.credentials["client-1"] = &tables.TableMCPPerUserHeaderCredential{
 		ID:          "cred-user",
-		MCPClientID: "client-1",
+		TargetKind:  schemas.CredentialTargetMCPClient,
+		TargetID:    "client-1",
 		AuthMode:    "user",
 		Status:      "active",
 		HeadersJSON: `{}`,

@@ -155,7 +155,7 @@ func (p *Provider) GetCredentialByMode(ctx context.Context, mode schemas.MCPAuth
 // loadCredentialByMode is GetCredentialByMode's cache-miss path: the full
 // database lookup plus row-to-schema conversion.
 func (p *Provider) loadCredentialByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (cachedHeaderCredential, error) {
-	row, err := p.configStore.GetMCPPerUserHeaderCredentialByMode(ctx, mode, identity, mcpClientID)
+	row, err := p.configStore.GetMCPPerUserHeaderCredentialByMode(ctx, mode, identity, schemas.MCPClientCredentialTarget(mcpClientID))
 	if err != nil {
 		return cachedHeaderCredential{}, fmt.Errorf("load mcp per-user header credential: %w", err)
 	}
@@ -402,7 +402,7 @@ func (p *Provider) InitiateUserSubmissionFlow(ctx context.Context, mode schemas.
 	// in place rather than spawning a duplicate (which a user clicking
 	// "Edit values" repeatedly would otherwise produce). Mirrors
 	// oauth2.InitiateUserOAuthFlow's find-or-update pattern.
-	existing, lookupErr := p.configStore.GetMCPPerUserHeaderFlowByModeIdentityAndMCPClient(ctx, mode, identity, mcpClientID)
+	existing, lookupErr := p.configStore.GetMCPPerUserHeaderFlowByModeIdentityAndTarget(ctx, mode, identity, schemas.MCPClientCredentialTarget(mcpClientID))
 	if lookupErr != nil {
 		return nil, fmt.Errorf("look up existing header flow: %w", lookupErr)
 	}
@@ -422,13 +422,14 @@ func (p *Provider) InitiateUserSubmissionFlow(ctx context.Context, mode schemas.
 		// populated based on mode — same convention as TableOauthUserSession
 		// so the sessions UI rendering stays uniform.
 		flow = &tables.TableMCPPerUserHeaderFlow{
-			ID:          uuid.NewString(),
-			MCPClientID: mcpClientID,
-			FlowMode:    string(mode),
-			Status:      "pending",
-			ExpiresAt:   now.Add(SubmissionFlowTTL),
-			CreatedAt:   now,
-			UpdatedAt:   now,
+			ID:         uuid.NewString(),
+			TargetKind: schemas.CredentialTargetMCPClient,
+			TargetID:   mcpClientID,
+			FlowMode:   string(mode),
+			Status:     "pending",
+			ExpiresAt:  now.Add(SubmissionFlowTTL),
+			CreatedAt:  now,
+			UpdatedAt:  now,
 		}
 		switch mode {
 		case schemas.MCPAuthModeUser:
@@ -499,7 +500,7 @@ func rowToCredential(row *tables.TableMCPPerUserHeaderCredential) (*schemas.MCPH
 	}
 	return &schemas.MCPHeadersUserCredential{
 		ID:           row.ID,
-		MCPClientID:  row.MCPClientID,
+		MCPClientID:  row.TargetID,
 		AuthMode:     schemas.MCPAuthMode(row.AuthMode),
 		UserID:       row.UserID,
 		VirtualKeyID: row.VirtualKeyID,
@@ -520,7 +521,8 @@ func credentialToRow(cred *schemas.MCPHeadersUserCredential) (*tables.TableMCPPe
 	}
 	row := &tables.TableMCPPerUserHeaderCredential{
 		ID:           cred.ID,
-		MCPClientID:  cred.MCPClientID,
+		TargetKind:   schemas.CredentialTargetMCPClient,
+		TargetID:     cred.MCPClientID,
 		AuthMode:     string(cred.AuthMode),
 		UserID:       cred.UserID,
 		VirtualKeyID: cred.VirtualKeyID,

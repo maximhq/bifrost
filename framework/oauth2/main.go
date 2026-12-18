@@ -484,7 +484,7 @@ func (p *OAuth2Provider) refreshAccessTokenLocked(ctx context.Context, tokenID, 
 	if templateConfig == nil {
 		return schemas.ErrOAuth2ConfigNotFound
 	}
-	ctx = withRequirePublicTarget(ctx, p.requirePublicTargetFor(ctx, token.MCPClientID, templateConfig))
+	ctx = withRequirePublicTarget(ctx, p.requirePublicTargetFor(ctx, token.TargetID, templateConfig))
 
 	// Call OAuth provider's token endpoint with refresh_token
 	newTokenResponse, err := p.exchangeRefreshToken(
@@ -522,7 +522,7 @@ func (p *OAuth2Provider) refreshAccessTokenLocked(ctx context.Context, tokenID, 
 			marked, markErr := p.configStore.MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(statusCtx, token.ID, token.RefreshToken, refreshRejectionReason(permErr))
 			if markErr != nil {
 				return fmt.Errorf("oauth refresh permanently rejected but status update failed (mcp_client=%s auth_mode=%s upstream_status=%d): %w",
-					token.MCPClientID, token.AuthMode, permErr.StatusCode, markErr)
+					token.TargetID, token.AuthMode, permErr.StatusCode, markErr)
 			}
 			if !marked {
 				return p.afterRowMovedOn(statusCtx, token)
@@ -531,7 +531,7 @@ func (p *OAuth2Provider) refreshAccessTokenLocked(ctx context.Context, tokenID, 
 			// surface the re-auth requirement instead of a dead access token.
 			p.tokenWritten(ctx, token.ID)
 			logger.Warn("OAuth refresh permanently rejected; token marked needs_reauth: token_id=%s mcp_client=%s auth_mode=%s upstream_status=%d reason=%q",
-				token.ID, token.MCPClientID, token.AuthMode, permErr.StatusCode, refreshRejectionReason(permErr))
+				token.ID, token.TargetID, token.AuthMode, permErr.StatusCode, refreshRejectionReason(permErr))
 			return fmt.Errorf("refresh token rejected by upstream OAuth server, re-authentication required: %w", schemas.ErrOAuth2TokenExpired)
 		}
 		// Transient failure (5xx, network blip, non-permanent 400) — keep the
@@ -572,7 +572,7 @@ func (p *OAuth2Provider) refreshAccessTokenLocked(ctx context.Context, tokenID, 
 		// past what this attempt read. Under the refresh lock only a lapsed
 		// lease lets another refresh in, and the credentials this attempt
 		// received are discarded, so it is logged at info.
-		logger.Info("OAuth refresh CAS lost; discarding this refresh's credentials: token_id=%s mcp_client=%s auth_mode=%s", token.ID, token.MCPClientID, token.AuthMode)
+		logger.Info("OAuth refresh CAS lost; discarding this refresh's credentials: token_id=%s mcp_client=%s auth_mode=%s", token.ID, token.TargetID, token.AuthMode)
 		return p.afterRowMovedOn(ctx, token)
 	}
 
@@ -636,7 +636,7 @@ func (p *OAuth2Provider) ForceRefreshAccessToken(ctx *schemas.BifrostContext, co
 		if identity == "" {
 			return fmt.Errorf("per-user OAuth for %s requires an identity to force-refresh its token", config.Name)
 		}
-		token, err := p.configStore.GetOauthUserTokenByMode(ctx, mode, identity, config.ID)
+		token, err := p.configStore.GetOauthUserTokenByMode(ctx, mode, identity, config.CredentialTarget())
 		if err != nil {
 			return fmt.Errorf("failed to load per-user oauth token (mode=%s): %w", mode, err)
 		}
@@ -1001,15 +1001,15 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 		oauthConfigRecord.Issuer, oauthConfigRecord.IssParameterSupported = discovered.Issuer, discovered.IssParameterSupported
 	}
 
-	// MCPClientID: best-effort, same lookup CompleteOAuthFlow uses at
+	// TargetID: best-effort, same lookup CompleteOAuthFlow uses at
 	// callback time (see the comment there). Nothing has linked
 	// config_mcp_clients.oauth_config_id to this row yet at this point in
 	// either caller (the link is established after this function returns —
 	// initiateMCPClientVerification for a re-authorizing client, or the
 	// StorePendingMCPClient bootstrap path for one still being created), so
 	// this is expected to resolve empty in the common case — same
-	// tolerated-empty shape as TableMCPOauthToken's MCPClientID (see its
-	// field comment).
+	// tolerated-empty shape as TableMCPOauthToken's TargetID (see its
+	// type comment).
 	//
 	// The config row and its flow row are created in one transaction: before
 	// PKCE/state moved onto a separate flow row, this was a single INSERT and
@@ -1027,6 +1027,7 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 		Status:        "pending",
 		ExpiresAt:     expiresAt,
 		ReturnURL:     config.ReturnURL,
+		TargetKind:    schemas.CredentialTargetMCPClient,
 
 		Issuer:                oauthConfigRecord.Issuer,
 		IssParameterSupported: oauthConfigRecord.IssParameterSupported,
@@ -1041,7 +1042,7 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 		}
 		var mcpClient tables.TableMCPClient
 		if err := tx.Where("oauth_config_id = ?", oauthConfigID).First(&mcpClient).Error; err == nil {
-			flowRow.MCPClientID = mcpClient.ClientID
+			flowRow.TargetID = mcpClient.ClientID
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return fmt.Errorf("failed to look up mcp client for oauth config: %w", err)
 		}
@@ -1119,7 +1120,7 @@ func (p *OAuth2Provider) CompleteOAuthFlow(ctx context.Context, state, code stri
 	if redirectURI == "" {
 		redirectURI = oauthConfig.RedirectURI
 	}
-	ctx = withRequirePublicTarget(ctx, p.requirePublicTargetFor(ctx, flow.MCPClientID, oauthConfig))
+	ctx = withRequirePublicTarget(ctx, p.requirePublicTargetFor(ctx, flow.TargetID, oauthConfig))
 
 	// Log token exchange attempt for debugging
 	logger.Debug("Attempting token exchange",
@@ -1184,23 +1185,23 @@ func (p *OAuth2Provider) CompleteOAuthFlow(ctx context.Context, state, code stri
 		Scopes:        string(scopesJSON),
 	}
 
-	// MCPClientID: seeded from the flow row (populated best-effort at
+	// TargetID: seeded from the flow row (populated best-effort at
 	// InitiateOAuthFlow time), then re-resolved here — for a client
 	// re-authorizing an existing credential, initiateMCPClientVerification
 	// links config_mcp_clients.oauth_config_id to this row's ID before the
 	// browser ever leaves for the upstream provider, which happens AFTER
-	// InitiateOAuthFlow returns, so the flow row's own MCPClientID is stale
+	// InitiateOAuthFlow returns, so the flow row's own TargetID is stale
 	// (empty) for that case even though the link exists by the time we get
 	// here. For a client still being created (the StorePendingMCPClient
 	// bootstrap path, where the config_mcp_clients row isn't inserted until
 	// after this callback completes), no such row exists yet either way —
-	// GetMCPClientByOauthConfigID returns ErrNotFound and MCPClientID stays
+	// GetMCPClientByOauthConfigID returns ErrNotFound and TargetID stays
 	// "", the same tolerated-empty shape the migration backfill uses for the
-	// equivalent case (see the MCPClientID field comment on
-	// TableMCPOauthToken).
-	tokenRecord.MCPClientID = flow.MCPClientID
+	// equivalent case (see TableMCPOauthToken).
+	tokenRecord.TargetKind = flow.TargetKind
+	tokenRecord.TargetID = flow.TargetID
 	if mcpClient, err := p.configStore.GetMCPClientByOauthConfigID(ctx, oauthConfig.ID); err == nil {
-		tokenRecord.MCPClientID = mcpClient.ClientID
+		tokenRecord.TargetID = mcpClient.ClientID
 	} else if !errors.Is(err, configstore.ErrNotFound) {
 		p.cleanupFlow(ctx, flow.ID)
 		return fmt.Errorf("failed to look up mcp client for oauth config: %w", err)
@@ -1309,11 +1310,11 @@ func (p *OAuth2Provider) buildUpstreamAuthorizeURLForFlow(ctx context.Context, f
 	if redirectURI == "" {
 		redirectURI = templateConfig.RedirectURI
 	}
-	if templateConfig, err = p.followClientMetadataDocument(ctx, templateConfig, flow.MCPClientID, redirectURI); err != nil {
+	if templateConfig, err = p.followClientMetadataDocument(ctx, templateConfig, flow.TargetID, redirectURI); err != nil {
 		return "", err
 	}
 	// Checked here, as the sign-in starts, not when the flow is created during a tool call.
-	if templateConfig, err = p.bindAuthorizationServer(ctx, templateConfig, flow.MCPClientID, redirectURI); err != nil {
+	if templateConfig, err = p.bindAuthorizationServer(ctx, templateConfig, flow.TargetID, redirectURI); err != nil {
 		return "", err
 	}
 	if flow.Issuer != templateConfig.Issuer || flow.IssParameterSupported != templateConfig.IssParameterSupported {
@@ -1797,7 +1798,7 @@ func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigI
 	//    leave the user with an "OAuth flow not found" error. Falling through
 	//    to insert a fresh row lets both flows complete independently.
 	var existing *tables.TableMCPOauthFlow
-	found, lookupErr := p.configStore.GetOauthUserSessionByModeIdentityAndMCPClient(ctx, flowMode, lookupID, mcpClientID)
+	found, lookupErr := p.configStore.GetOauthUserSessionByModeIdentityAndTarget(ctx, flowMode, lookupID, schemas.MCPClientCredentialTarget(mcpClientID))
 	if lookupErr != nil {
 		return nil, "", fmt.Errorf("failed to look up existing flow row: %w", lookupErr)
 	}
@@ -1830,7 +1831,8 @@ func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigI
 		// user_id.
 		row := &tables.TableMCPOauthFlow{
 			ID:            uuid.New().String(),
-			MCPClientID:   mcpClientID,
+			TargetKind:    schemas.CredentialTargetMCPClient,
+			TargetID:      mcpClientID,
 			OauthConfigID: oauthConfigID,
 			State:         state,
 			RedirectURI:   redirectURI,
@@ -2081,7 +2083,7 @@ func (p *OAuth2Provider) CompleteUserOAuthFlow(ctx context.Context, state string
 	if redirectURI == "" {
 		redirectURI = templateConfig.RedirectURI
 	}
-	ctx = withRequirePublicTarget(ctx, p.requirePublicTargetFor(ctx, session.MCPClientID, templateConfig))
+	ctx = withRequirePublicTarget(ctx, p.requirePublicTargetFor(ctx, session.TargetID, templateConfig))
 	tokenResponse, err := p.exchangeCodeForTokensWithPKCE(
 		ctx,
 		templateConfig.TokenURL,
@@ -2150,7 +2152,8 @@ func (p *OAuth2Provider) CompleteUserOAuthFlow(ctx context.Context, state string
 		SessionID:     sessionID,
 		VirtualKeyID:  tokenVKID,
 		UserID:        tokenUserID,
-		MCPClientID:   session.MCPClientID,
+		TargetKind:    session.TargetKind,
+		TargetID:      session.TargetID,
 		OauthConfigID: session.OauthConfigID,
 		AccessToken:   strings.TrimSpace(tokenResponse.AccessToken),
 		RefreshToken:  strings.TrimSpace(tokenResponse.RefreshToken),
@@ -2188,7 +2191,7 @@ func (p *OAuth2Provider) CompleteUserOAuthFlow(ctx context.Context, state string
 	// truthful read.
 	p.cleanupFlow(ctx, session.ID)
 
-	logger.Debug("Per-user OAuth flow completed: session_id=%s, mcp_client_id=%s", session.ID, session.MCPClientID)
+	logger.Debug("Per-user OAuth flow completed: session_id=%s, mcp_client_id=%s", session.ID, session.TargetID)
 
 	identity := sessionID
 	switch flowMode {
@@ -2197,7 +2200,7 @@ func (p *OAuth2Provider) CompleteUserOAuthFlow(ctx context.Context, state string
 	case schemas.MCPAuthModeVK:
 		identity = *tokenVKID
 	}
-	return &schemas.UserOAuthCompletion{AuthMode: flowMode, Identity: identity, MCPClientID: session.MCPClientID}, nil
+	return &schemas.UserOAuthCompletion{AuthMode: flowMode, Identity: identity, MCPClientID: session.TargetID}, nil
 }
 
 // GetUserAccessTokenByMode retrieves the upstream access token using exactly
@@ -2227,7 +2230,7 @@ func (p *OAuth2Provider) GetUserAccessTokenByMode(ctx context.Context, mode sche
 // the full database lookup, including the lazy pre-flight refresh for a
 // known-expired row with a refresh token available.
 func (p *OAuth2Provider) loadUserAccessTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (cachedUserToken, error) {
-	token, err := p.configStore.GetOauthUserTokenByMode(ctx, mode, identity, mcpClientID)
+	token, err := p.configStore.GetOauthUserTokenByMode(ctx, mode, identity, schemas.MCPClientCredentialTarget(mcpClientID))
 	if err != nil {
 		return cachedUserToken{}, fmt.Errorf("failed to load per-user oauth token (mode=%s): %w", mode, err)
 	}
@@ -2240,7 +2243,7 @@ func (p *OAuth2Provider) loadUserAccessTokenByMode(ctx context.Context, mode sch
 		if err := p.RefreshAccessToken(ctx, token.ID); err != nil {
 			return cachedUserToken{}, fmt.Errorf("per-user token expired and refresh failed: %w", err)
 		}
-		token, err = p.configStore.GetOauthUserTokenByMode(ctx, mode, identity, mcpClientID)
+		token, err = p.configStore.GetOauthUserTokenByMode(ctx, mode, identity, schemas.MCPClientCredentialTarget(mcpClientID))
 		if err != nil || token == nil {
 			return cachedUserToken{}, fmt.Errorf("failed to reload per-user token after refresh")
 		}

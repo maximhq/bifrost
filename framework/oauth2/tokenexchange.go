@@ -212,7 +212,8 @@ func (p *OAuth2Provider) RetainExchangeAdminCredential(ctx context.Context, conf
 	token := &tables.TableMCPOauthToken{
 		ID:          uuid.NewString(),
 		AuthMode:    "admin",
-		MCPClientID: config.ID,
+		TargetKind:  schemas.CredentialTargetMCPClient,
+		TargetID:    config.ID,
 		AccessToken: strings.TrimSpace(response.AccessToken),
 		TokenType:   response.TokenType,
 		Status:      "active",
@@ -243,7 +244,7 @@ func (p *OAuth2Provider) RetainExchangeAdminCredential(ctx context.Context, conf
 // template behind it. Such rows refresh through the identity-provider
 // integration (refreshExchangeAdminToken) rather than a template config.
 func isExchangeBackedTokenRow(token *tables.TableMCPOauthToken) bool {
-	return token != nil && token.AuthMode == "admin" && token.MCPClientID != "" && token.OauthConfigID == ""
+	return token != nil && token.AuthMode == "admin" && token.TargetID != "" && token.OauthConfigID == ""
 }
 
 // refreshExchangeAdminToken is RefreshAccessToken's branch for
@@ -254,7 +255,7 @@ func isExchangeBackedTokenRow(token *tables.TableMCPOauthToken) bool {
 // through verify-exchange, which exchanges their own token again (the same
 // repair contract per-user OAuth's dead refresh tokens have).
 func (p *OAuth2Provider) refreshExchangeAdminToken(ctx context.Context, token *tables.TableMCPOauthToken) error {
-	clientConfig, err := p.configStore.GetMCPClientConfigByID(ctx, token.MCPClientID)
+	clientConfig, err := p.configStore.GetMCPClientConfigByID(ctx, token.TargetID)
 	if err != nil {
 		return fmt.Errorf("failed to load MCP client for admin exchange refresh: %w", err)
 	}
@@ -312,7 +313,7 @@ func (p *OAuth2Provider) refreshExchangeAdminToken(ctx context.Context, token *t
 		return fmt.Errorf("failed to update admin exchange credential: %w", err)
 	}
 	p.tokenWritten(ctx, token.ID)
-	logger.Debug("admin exchange credential renewed: token_id=%s mcp_client=%s", token.ID, token.MCPClientID)
+	logger.Debug("admin exchange credential renewed: token_id=%s mcp_client=%s", token.ID, token.TargetID)
 	return nil
 }
 
@@ -322,10 +323,10 @@ func (p *OAuth2Provider) refreshExchangeAdminToken(ctx context.Context, token *t
 // path) and signals re-verification via the ErrOAuth2TokenExpired sentinel.
 func (p *OAuth2Provider) markExchangeAdminNeedsReauth(token *tables.TableMCPOauthToken, cause error) error {
 	if markErr := p.configStore.MarkOauthUserTokenNeedsReauthByID(context.Background(), token.ID, "admin token exchange failed: "+cause.Error()); markErr != nil {
-		return fmt.Errorf("admin exchange credential is dead but status update failed (mcp_client=%s): %w", token.MCPClientID, markErr)
+		return fmt.Errorf("admin exchange credential is dead but status update failed (mcp_client=%s): %w", token.TargetID, markErr)
 	}
 	p.tokenWritten(context.Background(), token.ID)
-	logger.Debug("admin exchange credential marked needs_reauth: mcp_client=%s cause=%v", token.MCPClientID, cause)
+	logger.Debug("admin exchange credential marked needs_reauth: mcp_client=%s cause=%v", token.TargetID, cause)
 	return fmt.Errorf("admin exchange credential requires re-verification: %v: %w", cause, schemas.ErrOAuth2TokenExpired)
 }
 
