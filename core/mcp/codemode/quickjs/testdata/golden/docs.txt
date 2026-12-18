@@ -1,0 +1,42 @@
+```typescript
+// ============================================================================
+// Documentation for github.create_issue tool
+// ============================================================================
+//
+// USAGE:
+// const result = github.tool_name({param: value});
+// await is optional: calls run one at a time. Each tool takes one object argument, or none.
+//
+// HANDLING RESULTS:
+// A tool returns the parsed JSON when the server sends JSON: an object or array,
+// or a number, boolean or null. Any other text arrives as a string.
+// 1. Check the shape, not the whole value: typeof r, Array.isArray(r), Object.keys(r).
+//    Printing a whole result puts all of it into your context.
+// 2. A string holding JSON, often a field: JSON.parse(r.body); plain text throws.
+//
+// FAILED CALLS:
+// A tool that reports an error throws an Error whose message says why. Catch it with
+// try/catch to carry on, or let it end the run. A call that cannot complete (a lost
+// connection, the tool's timeout) ends the run and cannot be caught.
+//
+// ---- server instructions (from the upstream handshake) ----
+// Always pass the repository owner.
+// Prefer open issues.
+// ---- end server instructions ----
+// ============================================================================
+
+declare const github: {
+  /**
+   * Create an issue in a repository. Returns the new issue.
+   *
+   * @param args.title (string, required) Issue title
+   * @param args.labels (string[], optional) labels parameter
+   * @param args.state ("open" | "closed", optional) state parameter
+   * @returns The parsed JSON (usually an object or array; a number, boolean or null for a
+   *   bare value), or a string when the server's text is not JSON. Check its type before using it.
+   * @example
+   * const result = github.create_issue({title: ...});
+   */
+  create_issue(args: { title: string; labels?: string[]; state?: "open" | "closed" }): unknown;
+};
+```

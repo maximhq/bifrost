@@ -1,0 +1,9 @@
+[error]
+Execution syntax error:
+
+SyntaxError: unexpected keyword "return" (code.js:2:1)
+
+Hints:
+The code is the body of a function: statements, then return. Check brackets, braces and quotes.
+
+Available servers: github

@@ -1,0 +1,11 @@
+[error]
+Execution completed but produced no data:
+
+The code executed without errors but returned no output (no console.log output and no return value).
+
+Hints:
+Add console.log() calls throughout your code to see what happens at each step
+Return the final value to get it back: return computedValue
+Check that your tool calls are actually executing and returning data
+
+Available servers: github

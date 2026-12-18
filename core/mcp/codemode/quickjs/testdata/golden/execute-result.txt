@@ -1,0 +1,5 @@
+Print output:
+hi
+
+Execution completed successfully.
+Return value: {"a":[1,2],"none":null}

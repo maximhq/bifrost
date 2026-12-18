@@ -1,0 +1,23 @@
+```typescript
+// Total lines: 21 (complete)
+// github server tools
+// Usage: const r = github.tool_name({param: value});
+// The method names below are the exact callable names to use in executeToolCode.
+// Each tool takes one object argument and returns the parsed JSON the server sends (an object, array,
+// number, boolean or null), otherwise a string.
+// A string holding JSON, often a field, is parsed with JSON.parse(r.body); plain text throws.
+// A tool that reports an error throws an Error whose message says why: use try/catch to handle it.
+// A call that cannot complete (a lost connection, the tool's timeout) ends the run.
+// For detailed docs: getToolDocs with server "github" and tool "tool_name".
+// Note: descriptions may be truncated. Use getToolDocs for full details.
+//
+// ---- server instructions (from the upstream handshake) ----
+// Always pass the repository owner.
+// Prefer open issues.
+// ---- end server instructions ----
+
+declare const github: {
+  create_issue(args: { title: string; labels?: string[]; state?: "open" | "closed" }): unknown; // Create an issue in a repository.
+  list_issues(args: { [key: string]: unknown }): unknown; // List issues.
+};
+```
