@@ -381314,6 +381314,7 @@
                   "var again = content.filter(function (b) { return b.type === 'server_tool_use' && b.id === useId; });",
                   "function hasPayload(c) {",
                   "  var type = (c && c.type) || '';",
+                  "  if (type === 'code_execution_tool_result_error') { return typeof c.error_code === 'string' && c.error_code !== ''; }",
                   "  var out = type === 'encrypted_code_execution_result' ? c.encrypted_stdout : (type === 'code_execution_result' || type === 'bash_code_execution_result') ? c.stdout : null;",
                   "  if (typeof out !== 'string' || typeof c.return_code !== 'number') { return false; }",
                   "  return type === 'encrypted_code_execution_result' ? out !== '' : true;",
@@ -381417,13 +381418,14 @@
                   "});",
                   "function resultOf(blocks) { return blocks.filter(function (b) { return b.type === 'code_execution_tool_result' && b.tool_use_id === useId; }).map(function (b) { return b.content || {}; })[0]; }",
                   "function files(c) { return (Array.isArray(c.content) ? c.content : []).map(function (b) { return b.file_id || ''; }); }",
-                  "function payload(c) { return ['type', 'stdout', 'stderr', 'return_code', 'encrypted_stdout', 'error_code'].map(function (k) { return c[k] !== undefined && c[k] !== null ? c[k] : ''; }).concat([files(c)]); }",
+                  "function has(v) { return v !== undefined && v !== null; }",
+                  "function payload(c, ref) { return ['type', 'stdout', 'stderr', 'return_code', 'encrypted_stdout', 'error_code'].map(function (k) { return has(c[k]) ? c[k] : has(ref[k]) ? '<omitted>' : ''; }).concat([files(c)]); }",
                   "pm.test('anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution turn 3: the late result is replayed with its payload', function () {",
                   "  var sent = resultOf(JSON.parse(pm.collectionVariables.get('deferredCodeExecContent2') || '[]'));",
                   "  var replayed = resultOf([].concat.apply([], turns.map(function (t) { return t.blocks; })));",
                   "  pm.expect(sent, 'no captured result').to.be.an('object');",
                   "  pm.expect(replayed, shape).to.be.an('object');",
-                  "  pm.expect(payload(replayed)).to.eql(payload(sent));",
+                  "  pm.expect(payload(replayed, sent)).to.eql(payload(sent, sent));",
                   "});"
                 ]
               }
@@ -381533,7 +381535,14 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "if (!pm.collectionVariables.get('deferredCodeExecResponsesItems') || !pm.collectionVariables.get('deferredCodeExecResponsesCallId') || !pm.collectionVariables.get('deferredCodeExecResponsesOutputs')) { pm.execution.skipRequest(); return; }"
+                  "var deferredCodeExecResponsesCallId = pm.collectionVariables.get('deferredCodeExecResponsesCallId');",
+                  "var deferredCodeExecResponsesItems = pm.collectionVariables.get('deferredCodeExecResponsesItems');",
+                  "var deferredCodeExecResponsesOutputs = pm.collectionVariables.get('deferredCodeExecResponsesOutputs');",
+                  "if (!deferredCodeExecResponsesCallId || !deferredCodeExecResponsesItems || !deferredCodeExecResponsesOutputs) { pm.execution.skipRequest(); return; }",
+                  "var vars = { deferredCodeExecResponsesItems: deferredCodeExecResponsesItems, deferredCodeExecResponsesOutputs: deferredCodeExecResponsesOutputs };",
+                  "var body = {\"model\": \"anthropic/claude-opus-5-5\", \"max_output_tokens\": 2048, \"input\": [{\"type\": \"message\", \"role\": \"user\", \"content\": \"What's the weather in Berlin, and any news? Do both in this single reply: call get_weather and search the web, issuing both calls before reading either result.\"}, \"__deferredCodeExecResponsesItems__\", \"__deferredCodeExecResponsesOutputs__\"], \"tools\": [{\"type\": \"web_search\", \"web_search_version\": \"web_search_20260209\"}, {\"type\": \"function\", \"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}]};",
+                  "body.input = body.input.reduce(function (all, o) { return typeof o === 'string' ? all.concat(JSON.parse('[' + vars[o.slice(2, -2)] + ']')) : all.concat([o]); }, []);",
+                  "pm.request.body.raw = JSON.stringify(body);"
                 ]
               }
             },
@@ -381563,17 +381572,19 @@
                   "});",
                   "var output = body.output || [];",
                   "var mine = output.filter(function (o) { return o.type === 'code_interpreter_call' && o.id === useId; });",
+                  "function wantStatus(o) { return o.code_execution_result_type === 'code_execution_tool_result_error' ? 'failed' : 'completed'; }",
                   "function hasPayload(o) {",
                   "  var type = o.code_execution_result_type || '';",
+                  "  if (type === 'code_execution_tool_result_error') { return typeof o.code_execution_error_code === 'string' && o.code_execution_error_code !== ''; }",
                   "  var out = type === 'encrypted_code_execution_result' ? o.code_execution_encrypted_stdout : (type === 'code_execution_result' || type === 'bash_code_execution_result') ? o.code_execution_stdout : null;",
                   "  if (typeof out !== 'string' || typeof o.code_execution_return_code !== 'number') { return false; }",
                   "  return type === 'encrypted_code_execution_result' ? out !== '' : true;",
                   "}",
-                  "var finished = mine.length === 1 && mine[0].status === 'completed' && mine[0].code_execution_result_only === true && hasPayload(mine[0]);",
+                  "var finished = mine.length === 1 && mine[0].status === wantStatus(mine[0]) && mine[0].code_execution_result_only === true && hasPayload(mine[0]);",
                   "var bare = !!rr && turnsWith('server_tool_use', 'id', useId).length === 1 && turnsWith('code_execution_tool_result', 'tool_use_id', useId).length === 0;",
                   "pm.test('anthropic/claude-opus-5-5 /v1/responses deferred code execution turn 2: the late result is one finished code_interpreter_call with the same id', function () {",
                   "  pm.expect(mine, JSON.stringify(output).slice(0, 1500)).to.have.lengthOf(1);",
-                  "  pm.expect(mine[0].status, JSON.stringify(mine[0])).to.eql('completed');",
+                  "  pm.expect(mine[0].status, JSON.stringify(mine[0])).to.eql(wantStatus(mine[0]));",
                   "  pm.expect(mine[0].code_execution_result_only, JSON.stringify(mine[0])).to.eql(true);",
                   "  pm.expect(hasPayload(mine[0]), 'late result has no payload: ' + JSON.stringify(mine[0])).to.eql(true);",
                   "});",
@@ -381607,7 +381618,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"anthropic/claude-opus-5-5\",\"max_output_tokens\":2048,\"input\":[{\"type\": \"message\", \"role\": \"user\", \"content\": \"What's the weather in Berlin, and any news? Do both in this single reply: call get_weather and search the web, issuing both calls before reading either result.\"},{{deferredCodeExecResponsesItems}},{{deferredCodeExecResponsesOutputs}}],\"tools\":[{\"type\": \"web_search\", \"web_search_version\": \"web_search_20260209\"}, {\"type\": \"function\", \"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}]}"
+              "raw": "{\"model\":\"anthropic/claude-opus-5-5\",\"max_output_tokens\":2048,\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":\"What's the weather in Berlin, and any news? Do both in this single reply: call get_weather and search the web, issuing both calls before reading either result.\"}],\"tools\":[{\"type\":\"web_search\",\"web_search_version\":\"web_search_20260209\"},{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}]}"
             }
           }
         },
@@ -381619,7 +381630,15 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "if (!pm.collectionVariables.get('deferredCodeExecResponsesItems') || !pm.collectionVariables.get('deferredCodeExecResponsesCallId') || !pm.collectionVariables.get('deferredCodeExecResponsesOutputs') || !pm.collectionVariables.get('deferredCodeExecResponsesItems2')) { pm.execution.skipRequest(); return; }"
+                  "var deferredCodeExecResponsesCallId = pm.collectionVariables.get('deferredCodeExecResponsesCallId');",
+                  "var deferredCodeExecResponsesItems = pm.collectionVariables.get('deferredCodeExecResponsesItems');",
+                  "var deferredCodeExecResponsesItems2 = pm.collectionVariables.get('deferredCodeExecResponsesItems2');",
+                  "var deferredCodeExecResponsesOutputs = pm.collectionVariables.get('deferredCodeExecResponsesOutputs');",
+                  "if (!deferredCodeExecResponsesCallId || !deferredCodeExecResponsesItems || !deferredCodeExecResponsesItems2 || !deferredCodeExecResponsesOutputs) { pm.execution.skipRequest(); return; }",
+                  "var vars = { deferredCodeExecResponsesItems: deferredCodeExecResponsesItems, deferredCodeExecResponsesItems2: deferredCodeExecResponsesItems2, deferredCodeExecResponsesOutputs: deferredCodeExecResponsesOutputs };",
+                  "var body = {\"model\": \"anthropic/claude-opus-5-5\", \"max_output_tokens\": 2048, \"input\": [{\"type\": \"message\", \"role\": \"user\", \"content\": \"What's the weather in Berlin, and any news? Do both in this single reply: call get_weather and search the web, issuing both calls before reading either result.\"}, \"__deferredCodeExecResponsesItems__\", \"__deferredCodeExecResponsesOutputs__\", \"__deferredCodeExecResponsesItems2__\", {\"type\": \"message\", \"role\": \"user\", \"content\": \"Thanks. Summarize that in one sentence.\"}], \"tools\": [{\"type\": \"web_search\", \"web_search_version\": \"web_search_20260209\"}, {\"type\": \"function\", \"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}]};",
+                  "body.input = body.input.reduce(function (all, o) { return typeof o === 'string' ? all.concat(JSON.parse('[' + vars[o.slice(2, -2)] + ']')) : all.concat([o]); }, []);",
+                  "pm.request.body.raw = JSON.stringify(body);"
                 ]
               }
             },
@@ -381660,9 +381679,10 @@
                   "  var replayed = [].concat.apply([], turns.map(function (t) { return t.blocks; })).filter(function (b) { return b.type === 'code_execution_tool_result' && b.tool_use_id === useId; })[0];",
                   "  pm.expect(replayed, shape).to.be.an('object');",
                   "  var keys = ['stdout', 'stderr', 'return_code', 'encrypted_stdout', 'error_code'];",
-                  "  var val = function (v) { return v !== undefined && v !== null ? v : ''; };",
+                  "  var has = function (v) { return v !== undefined && v !== null; };",
+                  "  var side = function (v, ref) { return has(v) ? v : has(ref) ? '<omitted>' : ''; };",
                   "  var c = replayed.content || {};",
-                  "  pm.expect([c.type].concat(keys.map(function (k) { return val(c[k]); }))).to.eql([sent.code_execution_result_type].concat(keys.map(function (k) { return val(sent['code_execution_' + k]); })));",
+                  "  pm.expect([c.type].concat(keys.map(function (k) { return side(c[k], sent['code_execution_' + k]); }))).to.eql([sent.code_execution_result_type].concat(keys.map(function (k) { return side(sent['code_execution_' + k], sent['code_execution_' + k]); })));",
                   "  pm.expect((Array.isArray(c.content) ? c.content : []).map(function (b) { return b.file_id || ''; }), 'file ids of the result').to.eql((sent.code_execution_files || []).map(function (f) { return f.file_id; }));",
                   "});"
                 ]
@@ -381693,7 +381713,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"anthropic/claude-opus-5-5\",\"max_output_tokens\":2048,\"input\":[{\"type\": \"message\", \"role\": \"user\", \"content\": \"What's the weather in Berlin, and any news? Do both in this single reply: call get_weather and search the web, issuing both calls before reading either result.\"},{{deferredCodeExecResponsesItems}},{{deferredCodeExecResponsesOutputs}},{{deferredCodeExecResponsesItems2}},{\"type\": \"message\", \"role\": \"user\", \"content\": \"Thanks. Summarize that in one sentence.\"}],\"tools\":[{\"type\": \"web_search\", \"web_search_version\": \"web_search_20260209\"}, {\"type\": \"function\", \"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}]}"
+              "raw": "{\"model\":\"anthropic/claude-opus-5-5\",\"max_output_tokens\":2048,\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":\"What's the weather in Berlin, and any news? Do both in this single reply: call get_weather and search the web, issuing both calls before reading either result.\"},{\"type\":\"message\",\"role\":\"user\",\"content\":\"Thanks. Summarize that in one sentence.\"}],\"tools\":[{\"type\":\"web_search\",\"web_search_version\":\"web_search_20260209\"},{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}]}"
             }
           }
         },
@@ -381773,7 +381793,14 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "if (!pm.collectionVariables.get('deferredCodeExecOpenAIItems') || !pm.collectionVariables.get('deferredCodeExecOpenAICallId') || !pm.collectionVariables.get('deferredCodeExecOpenAIOutputs')) { pm.execution.skipRequest(); return; }"
+                  "var deferredCodeExecOpenAICallId = pm.collectionVariables.get('deferredCodeExecOpenAICallId');",
+                  "var deferredCodeExecOpenAIItems = pm.collectionVariables.get('deferredCodeExecOpenAIItems');",
+                  "var deferredCodeExecOpenAIOutputs = pm.collectionVariables.get('deferredCodeExecOpenAIOutputs');",
+                  "if (!deferredCodeExecOpenAICallId || !deferredCodeExecOpenAIItems || !deferredCodeExecOpenAIOutputs) { pm.execution.skipRequest(); return; }",
+                  "var vars = { deferredCodeExecOpenAIItems: deferredCodeExecOpenAIItems, deferredCodeExecOpenAIOutputs: deferredCodeExecOpenAIOutputs };",
+                  "var body = {\"model\": \"anthropic/claude-opus-5-5\", \"max_output_tokens\": 2048, \"input\": [{\"type\": \"message\", \"role\": \"user\", \"content\": \"What's the weather in Berlin, and any news? Do both in this single reply: call get_weather and search the web, issuing both calls before reading either result.\"}, \"__deferredCodeExecOpenAIItems__\", \"__deferredCodeExecOpenAIOutputs__\"], \"tools\": [{\"type\": \"web_search\", \"web_search_version\": \"web_search_20260209\"}, {\"type\": \"function\", \"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}]};",
+                  "body.input = body.input.reduce(function (all, o) { return typeof o === 'string' ? all.concat(JSON.parse('[' + vars[o.slice(2, -2)] + ']')) : all.concat([o]); }, []);",
+                  "pm.request.body.raw = JSON.stringify(body);"
                 ]
               }
             },
@@ -381793,7 +381820,7 @@
                   "var mine = output.filter(function (o) { return o.type === 'code_interpreter_call' && o.id === useId; });",
                   "pm.test('anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution turn 2: the late result is one finished code_interpreter_call with the same id', function () {",
                   "  pm.expect(mine, JSON.stringify(output).slice(0, 1500)).to.have.lengthOf(1);",
-                  "  pm.expect(mine[0].status, JSON.stringify(mine[0])).to.eql('completed');",
+                  "  pm.expect(mine[0].status, JSON.stringify(mine[0])).to.eql(mine[0].code_execution_result_type === 'code_execution_tool_result_error' ? 'failed' : 'completed');",
                   "});"
                 ]
               }
@@ -381820,7 +381847,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"anthropic/claude-opus-5-5\",\"max_output_tokens\":2048,\"input\":[{\"type\": \"message\", \"role\": \"user\", \"content\": \"What's the weather in Berlin, and any news? Do both in this single reply: call get_weather and search the web, issuing both calls before reading either result.\"},{{deferredCodeExecOpenAIItems}},{{deferredCodeExecOpenAIOutputs}}],\"tools\":[{\"type\": \"web_search\", \"web_search_version\": \"web_search_20260209\"}, {\"type\": \"function\", \"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}]}"
+              "raw": "{\"model\":\"anthropic/claude-opus-5-5\",\"max_output_tokens\":2048,\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":\"What's the weather in Berlin, and any news? Do both in this single reply: call get_weather and search the web, issuing both calls before reading either result.\"}],\"tools\":[{\"type\":\"web_search\",\"web_search_version\":\"web_search_20260209\"},{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}]}"
             }
           }
         },
@@ -381937,6 +381964,7 @@
                   "var again = content.filter(function (b) { return b.type === 'server_tool_use' && b.id === useId; });",
                   "function hasPayload(c) {",
                   "  var type = (c && c.type) || '';",
+                  "  if (type === 'code_execution_tool_result_error') { return typeof c.error_code === 'string' && c.error_code !== ''; }",
                   "  var out = type === 'encrypted_code_execution_result' ? c.encrypted_stdout : (type === 'code_execution_result' || type === 'bash_code_execution_result') ? c.stdout : null;",
                   "  if (typeof out !== 'string' || typeof c.return_code !== 'number') { return false; }",
                   "  return type === 'encrypted_code_execution_result' ? out !== '' : true;",
@@ -381997,6 +382025,7 @@
                   "var completed = events.filter(function (e) { return e.type === 'response.completed'; })[0];",
                   "var output = (completed && completed.response && completed.response.output) || [];",
                   "var kept = output.filter(function (o) { return o.type === 'code_interpreter_call'; });",
+                  "var resultData = function (o) { return (o.outputs || []).length > 0 || Object.keys(o).some(function (k) { var v = o[k]; return /^code_execution_(stdout|stderr|return_code|encrypted_stdout|error_code|result_type|result_only|files)$/.test(k) && v !== undefined && v !== null && v !== false && v !== '' && !(Array.isArray(v) && !v.length); }); };",
                   "var placed = output.map(function (o, i) { return { output_index: i, item: o }; }).filter(function (e) { return e.item.type === 'code_interpreter_call'; });",
                   "pm.test('anthropic/claude-opus-5-5 /v1/responses deferred code execution streaming: two pending calls are both closed: get_weather beside two unfinished code executions (model-dependent)', function () {",
                   "  pm.expect(output.filter(function (o) { return o.type === 'function_call' && o.name === 'get_weather' && o.call_id; }), txt.slice(-1500)).to.have.lengthOf.at.least(1);",
@@ -382017,6 +382046,8 @@
                   "    pm.expect(opened, 'output_item.added for ' + p.item.id).to.have.lengthOf(1);",
                   "    pm.expect(closed, 'output_item.done for ' + p.item.id).to.have.lengthOf(1);",
                   "    pm.expect(closed[0].item.status, p.item.id).to.eql('in_progress');",
+                  "    pm.expect(resultData(closed[0].item), 'result data on the closed pending call: ' + JSON.stringify(closed[0].item)).to.eql(false);",
+                  "    pm.expect(resultData(p.item), 'result data on the pending call in response.completed: ' + JSON.stringify(p.item)).to.eql(false);",
                   "    pm.expect(events.indexOf(closed[0]), p.item.id).to.be.above(events.indexOf(opened[0]));",
                   "    pm.expect(events.indexOf(closed[0]), p.item.id).to.be.below(end);",
                   "  });",
@@ -382076,6 +382107,7 @@
                   "var completed = events.filter(function (e) { return e.type === 'response.completed'; })[0];",
                   "var output = (completed && completed.response && completed.response.output) || [];",
                   "var kept = output.filter(function (o) { return o.type === 'code_interpreter_call'; });",
+                  "var resultData = function (o) { return (o.outputs || []).length > 0 || Object.keys(o).some(function (k) { var v = o[k]; return /^code_execution_(stdout|stderr|return_code|encrypted_stdout|error_code|result_type|result_only|files)$/.test(k) && v !== undefined && v !== null && v !== false && v !== '' && !(Array.isArray(v) && !v.length); }); };",
                   "var placed = output.map(function (o, i) { return { output_index: i, item: o }; }).filter(function (e) { return e.item.type === 'code_interpreter_call'; });",
                   "pm.test('anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution streaming: two pending calls are both closed: get_weather beside two unfinished code executions (model-dependent)', function () {",
                   "  pm.expect(output.filter(function (o) { return o.type === 'function_call' && o.name === 'get_weather' && o.call_id; }), txt.slice(-1500)).to.have.lengthOf.at.least(1);",
@@ -382096,6 +382128,8 @@
                   "    pm.expect(opened, 'output_item.added for ' + p.item.id).to.have.lengthOf(1);",
                   "    pm.expect(closed, 'output_item.done for ' + p.item.id).to.have.lengthOf(1);",
                   "    pm.expect(closed[0].item.status, p.item.id).to.eql('in_progress');",
+                  "    pm.expect(resultData(closed[0].item), 'result data on the closed pending call: ' + JSON.stringify(closed[0].item)).to.eql(false);",
+                  "    pm.expect(resultData(p.item), 'result data on the pending call in response.completed: ' + JSON.stringify(p.item)).to.eql(false);",
                   "    pm.expect(events.indexOf(closed[0]), p.item.id).to.be.above(events.indexOf(opened[0]));",
                   "    pm.expect(events.indexOf(closed[0]), p.item.id).to.be.below(end);",
                   "  });",
@@ -382156,6 +382190,7 @@
                   "var completed = events.filter(function (e) { return e.type === 'response.completed'; })[0];",
                   "var output = (completed && completed.response && completed.response.output) || [];",
                   "var kept = output.filter(function (o) { return o.type === 'code_interpreter_call'; });",
+                  "var resultData = function (o) { return (o.outputs || []).length > 0 || Object.keys(o).some(function (k) { var v = o[k]; return /^code_execution_(stdout|stderr|return_code|encrypted_stdout|error_code|result_type|result_only|files)$/.test(k) && v !== undefined && v !== null && v !== false && v !== '' && !(Array.isArray(v) && !v.length); }); };",
                   "var placed = output.map(function (o, i) { return { output_index: i, item: o }; }).filter(function (e) { return e.item.type === 'code_interpreter_call'; });",
                   "pm.test('azure/claude-opus-5 /v1/responses deferred code execution streaming: two pending calls are both closed: get_weather beside two unfinished code executions (model-dependent)', function () {",
                   "  pm.expect(output.filter(function (o) { return o.type === 'function_call' && o.name === 'get_weather' && o.call_id; }), txt.slice(-1500)).to.have.lengthOf.at.least(1);",
@@ -382176,6 +382211,8 @@
                   "    pm.expect(opened, 'output_item.added for ' + p.item.id).to.have.lengthOf(1);",
                   "    pm.expect(closed, 'output_item.done for ' + p.item.id).to.have.lengthOf(1);",
                   "    pm.expect(closed[0].item.status, p.item.id).to.eql('in_progress');",
+                  "    pm.expect(resultData(closed[0].item), 'result data on the closed pending call: ' + JSON.stringify(closed[0].item)).to.eql(false);",
+                  "    pm.expect(resultData(p.item), 'result data on the pending call in response.completed: ' + JSON.stringify(p.item)).to.eql(false);",
                   "    pm.expect(events.indexOf(closed[0]), p.item.id).to.be.above(events.indexOf(opened[0]));",
                   "    pm.expect(events.indexOf(closed[0]), p.item.id).to.be.below(end);",
                   "  });",
@@ -382243,6 +382280,10 @@
                   "  var end = events.indexOf(stopped[0]);",
                   "  var indexes = calls.map(function (c) { return c.index; });",
                   "  pm.expect(indexes.filter(function (x, n) { return indexes.indexOf(x) === n; }), 'two calls share a block index').to.have.lengthOf(calls.length);",
+                  "  var deltas = events.filter(function (e) { return e.type === 'message_delta' && e.delta && e.delta.stop_reason; });",
+                  "  pm.expect(deltas, 'no message_delta with a stop_reason: ' + txt.slice(-600)).to.have.lengthOf(1);",
+                  "  pm.expect(deltas[0].delta.stop_reason, txt.slice(-600)).to.eql('tool_use');",
+                  "  pm.expect(events.indexOf(deltas[0]), 'message_delta comes after message_stop').to.be.below(end);",
                   "  var callIds = calls.map(function (c) { return c.content_block.id; });",
                   "  pm.expect(callIds.every(function (x) { return !!x; }), 'a call has no id: ' + JSON.stringify(callIds)).to.eql(true);",
                   "  pm.expect(callIds.filter(function (x, n) { return callIds.indexOf(x) === n; }), 'two calls share an id: ' + JSON.stringify(callIds)).to.have.lengthOf(calls.length);",
