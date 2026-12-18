@@ -3305,7 +3305,8 @@ func TestToChatMessages_KeepsReasoningOnlyTurn(t *testing.T) {
 		{"after user message", []ResponsesMessage{{Role: Ptr(ResponsesInputMessageRoleUser), Content: &ResponsesMessageContent{ContentStr: Ptr("hi")}}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := ToChatMessages(append(tc.history, reasoningOnlyResponse()...), nil)
+			var sources []int
+			got := ToChatMessages(append(tc.history, reasoningOnlyResponse()...), &sources)
 			if len(got) != len(tc.history)+1 {
 				t.Fatalf("got %d messages, want %d", len(got), len(tc.history)+1)
 			}
@@ -3319,6 +3320,62 @@ func TestToChatMessages_KeepsReasoningOnlyTurn(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestToChatRequest_DropsOrphanReasoning(t *testing.T) {
+	encryptedOnly := ResponsesMessage{
+		Type: Ptr(ResponsesMessageTypeReasoning),
+		ResponsesReasoning: &ResponsesReasoning{
+			EncryptedContent: Ptr("enc-blob"),
+		},
+	}
+	userHi := ResponsesMessage{
+		Role:    Ptr(ResponsesInputMessageRoleUser),
+		Content: &ResponsesMessageContent{ContentStr: Ptr("hi")},
+	}
+	userAgain := ResponsesMessage{
+		Role:    Ptr(ResponsesInputMessageRoleUser),
+		Content: &ResponsesMessageContent{ContentStr: Ptr("again")},
+	}
+	assistantHello := ResponsesMessage{
+		Type:    Ptr(ResponsesMessageTypeMessage),
+		Role:    Ptr(ResponsesInputMessageRoleAssistant),
+		Content: &ResponsesMessageContent{ContentStr: Ptr("hello")},
+	}
+
+	t.Run("reasoning between two user messages does not synthesize empty assistant", func(t *testing.T) {
+		chatReq := (&BifrostResponsesRequest{
+			Input: []ResponsesMessage{userHi, encryptedOnly, userAgain},
+		}).ToChatRequest()
+		if len(chatReq.Input) != 2 {
+			t.Fatalf("got %d messages, want 2: %#v", len(chatReq.Input), chatReq.Input)
+		}
+		if chatReq.Input[0].Role != ChatMessageRoleUser || chatReq.Input[1].Role != ChatMessageRoleUser {
+			t.Fatalf("unexpected roles: %#v", chatReq.Input)
+		}
+	})
+
+	t.Run("trailing reasoning after user message does not synthesize empty assistant prefill", func(t *testing.T) {
+		chatReq := (&BifrostResponsesRequest{
+			Input: []ResponsesMessage{userHi, encryptedOnly},
+		}).ToChatRequest()
+		if len(chatReq.Input) != 1 || chatReq.Input[0].Role != ChatMessageRoleUser {
+			t.Fatalf("got %d messages, want 1 user message: %#v", len(chatReq.Input), chatReq.Input)
+		}
+	})
+
+	t.Run("reasoning after existing assistant message still merges into it", func(t *testing.T) {
+		chatReq := (&BifrostResponsesRequest{
+			Input: []ResponsesMessage{userHi, assistantHello, encryptedOnly, userAgain},
+		}).ToChatRequest()
+		if len(chatReq.Input) != 3 {
+			t.Fatalf("got %d messages, want 3: %#v", len(chatReq.Input), chatReq.Input)
+		}
+		assistant := chatReq.Input[1].ChatAssistantMessage
+		if chatReq.Input[1].Role != ChatMessageRoleAssistant || assistant == nil || len(assistant.ReasoningDetails) != 1 {
+			t.Fatalf("expected reasoning merged into existing assistant message, got %#v", chatReq.Input[1])
+		}
+	})
 }
 
 func TestToBifrostChatResponse_ReasoningOnlyOutput(t *testing.T) {
@@ -3338,7 +3395,9 @@ func TestToBifrostChatResponse_ReasoningOnlyOutput(t *testing.T) {
 
 func BenchmarkToChatMessagesReasoningOnly(b *testing.B) {
 	input := reasoningOnlyResponse()
+	var sources []int
 	for b.Loop() {
-		ToChatMessages(input, nil)
+		sources = sources[:0]
+		ToChatMessages(input, &sources)
 	}
 }

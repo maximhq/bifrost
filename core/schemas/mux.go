@@ -895,20 +895,25 @@ func ToChatMessages(rms []ResponsesMessage, sources *[]int) []ChatMessage {
 	}
 
 	// closeReasoningTurn puts reasoning that no assistant message followed on the
-	// assistant turn it closes. Chat represents reasoning on the assistant message,
-	// including a turn that contains reasoning only, so it is merged into the last
-	// message when that is an assistant one and gets its own assistant message
-	// otherwise. Called before a non-assistant message and at the end of the input,
-	// so the reasoning keeps its place instead of moving past a later user turn.
+	// assistant turn it closes. When converting response output (sources != nil),
+	// a turn that contains reasoning only gets its own assistant message; on
+	// request input (sources == nil), orphan reasoning with no preceding assistant
+	// message is dropped so OpenAI-compatible chat upstreams do not receive an
+	// empty assistant message with null content and no tool_calls. Called before
+	// a non-assistant message and at the end of the input, so the reasoning keeps
+	// its place instead of moving past a later user turn.
 	closeReasoningTurn := func() {
 		if pendingReasoning.Len() == 0 && len(pendingReasoningDetails) == 0 {
 			return
 		}
 		if len(chatMessages) == 0 || chatMessages[len(chatMessages)-1].Role != ChatMessageRoleAssistant {
-			chatMessages = append(chatMessages, ChatMessage{Role: ChatMessageRoleAssistant})
-			if sources != nil {
-				*sources = append(*sources, -1)
+			if sources == nil {
+				pendingReasoning.Reset()
+				pendingReasoningDetails = nil
+				return
 			}
+			chatMessages = append(chatMessages, ChatMessage{Role: ChatMessageRoleAssistant})
+			*sources = append(*sources, -1)
 		}
 		last := &chatMessages[len(chatMessages)-1]
 		if last.ChatAssistantMessage == nil {
