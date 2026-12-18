@@ -154,6 +154,7 @@ fi
 # test can reach (a gateway on another host or in a container); the runner then starts none.
 FIXTURE_PORT="${PROVIDER_ERROR_FIXTURE_PORT:-8791}"
 FIXTURE_URL="${PROVIDER_ERROR_FIXTURE_URL:-http://127.0.0.1:$FIXTURE_PORT}"
+FIXTURE_URL="${FIXTURE_URL%/}" # a trailing slash would make the hit counter request //__hits
 FIXTURE_PID=""
 stop_fixture() {
     [ -n "$FIXTURE_PID" ] && kill "$FIXTURE_PID" 2>/dev/null
