@@ -1014,6 +1014,7 @@ export interface CoreConfig {
 	mcp_agent_depth: number;
 	mcp_tool_execution_timeout: number;
 	mcp_code_mode_binding_level?: string;
+	mcp_code_mode_language?: CodeModeLanguage; // omitted on save keeps the stored value
 	mcp_tool_sync_interval: number;
 	mcp_max_protocol_version?: string; // "" or "auto" = newest; omitted on save keeps the stored value
 	mcp_server_max_protocol_version?: string; // cap on what Bifrost's /mcp serves; "" or "auto" = newest
@@ -1083,6 +1084,9 @@ export interface CoreConfig {
 }
 
 export { DefaultCoreConfig } from "./coreConfigDefaults";
+
+// CodeModeLanguage is the language code mode scripts are written in.
+export type CodeModeLanguage = "starlark" | "javascript";
 
 // Semantic cache configuration types
 interface BaseCacheConfig {

@@ -719,6 +719,15 @@ mcpConfig := &schemas.MCPConfig{
 Code mode scripts are written in **Starlark** by default, a subset of Python. Set the code mode language to **JavaScript** and the four tools describe, document and run JavaScript instead: stubs become TypeScript declarations (`servers/<server>.d.ts`), and `executeToolCode` runs the code in an embedded QuickJS engine. The setting applies without a restart. A request that is already running keeps the language it started with; the next request uses the new one. Every Bifrost gateway build includes the JavaScript engine. A Go SDK build that leaves an engine out logs a warning at boot and runs Starlark when its configuration names that language, and a settings write that selects it is saved but not applied (500 `saved_not_applied`): the running gateway keeps its language.
 
 <Tabs>
+<Tab title="Web UI">
+
+1. Open **Settings → MCP** and expand **Code Mode Settings**.
+2. Pick **Code Mode Language**: **Starlark** or **JavaScript (QuickJS)**.
+3. Click **Save**.
+
+The file example under the binding level follows the saved language: `calculator.pyi` under Starlark, `calculator.d.ts` under JavaScript. If the gateway saves the setting but cannot apply it, the page says it is saved but not applied yet, and the previous language keeps serving until the next save or reload applies it.
+
+</Tab>
 <Tab title="API">
 
 `PUT /api/config` takes the whole client config, so read it, change only the language, and write it back:
@@ -749,7 +758,57 @@ Values: `"starlark"` (default) or `"javascript"`. Omitting the field keeps the s
 `client.mcp_code_mode_language` holds the same setting; `mcp.tool_manager_config.code_mode_language` wins when both are set.
 
 </Tab>
+<Tab title="Helm">
+
+```yaml
+bifrost:
+  mcp:
+    toolManagerConfig:
+      codeModeLanguage: "javascript"
+```
+
+</Tab>
+<Tab title="Go SDK">
+
+The Go SDK runs Starlark unless the client is given the JavaScript engine. Pass it in `BifrostConfig.CodeModeEngines`, then select the language in the tool manager config:
+
+```go
+import "github.com/maximhq/bifrost/core/mcp/codemode/quickjs"
+
+client, err := bifrost.Init(ctx, schemas.BifrostConfig{
+    Account:         account,
+    CodeModeEngines: []schemas.CodeModeEngine{quickjs.Engine()},
+    MCPConfig: &schemas.MCPConfig{
+        ToolManagerConfig: &schemas.MCPToolManagerConfig{
+            CodeModeLanguage: schemas.CodeModeLanguageJavaScript,
+        },
+    },
+})
+```
+
+Selecting `javascript` without the engine falls back at boot: `Init` logs a warning and runs code mode in Starlark. A later `UpdateCodeModeConfig` that selects it returns an error and keeps the previous configuration. The engine embeds locale data for `Intl` and dates; building with `-tags gointl_zstd_slim`, as the gateway does, embeds a smaller set that names time zones by their offsets and languages and regions by their codes.
+
+</Tab>
 </Tabs>
+
+### A short walk-through
+
+With JavaScript selected and a code mode server named `github`, the model reads the declarations and writes one script:
+
+```text
+listToolFiles()                      -> servers/github.d.ts
+readToolFile("servers/github.d.ts")  -> declare const github: { list_issues(args: {state?: string}): unknown; ... }
+executeToolCode(code)
+```
+
+```javascript
+const open = github.list_issues({state: "open"})
+const stale = open.filter((issue) => issue.comments === 0)
+console.log(`${stale.length} of ${open.length} open issues have no comments`)
+return stale.map((issue) => issue.number)
+```
+
+The reply carries the logged line and the returned list. The same script in Starlark would call `github.list_issues(state="open")` and use a list comprehension.
 
 ### The JavaScript contract
 
@@ -765,8 +824,10 @@ Values: `"starlark"` (default) or `"javascript"`. Omitting the field keeps the s
 | Limit | Starlark | JavaScript |
 |-------|----------|------------|
 | `max_source_bytes`, `max_tool_calls`, `max_log_bytes`, `max_value_bytes`, `max_nesting_depth` | Applies | Applies |
-| `max_steps` | Interpreter steps | One microsecond of computation per step, never counting time spent waiting on tools: on Linux the script thread's CPU time, which also leaves out waiting for a CPU; elsewhere wall time with three times the allowance, which a busy host spends sooner |
+| `max_steps` | Interpreter steps, including work inside builtins | CPU time: the engine has no step counter, so each step is one microsecond of computation, and 1,000,000 is about one second. On Linux it is the CPU time of the thread running the script, so time spent waiting on tools or for a CPU does not count and a busy gateway does not end scripts early. Elsewhere it is wall time with three times the allowance: waiting on tools does not count, but waiting for a CPU does, so a busy host spends the allowance sooner. A script that runs past it ends with "code mode step limit exceeded" and cannot catch it. The tool execution timeout stays the outer bound |
 | `max_memory_bytes` | Interpreter allocation budget | The engine's memory limit for one script; it does not bound the gateway process, and executions running at once are not bounded together |
+
+On Linux a JavaScript script holds an OS thread while it computes, so that the step budget can read that thread's CPU clock. At most 64 scripts per CPU the gateway uses (`GOMAXPROCS`), never more than 1024, and never more than half of the smallest pid limit (cgroup `pids.max`) readable on the gateway's own cgroup and its parent cgroups, but always at least one, compute at once; the kernel shares the CPUs among them. A pid limit set above the container's cgroup namespace, such as a Kubernetes pod-level pid limit, cannot be read from inside the container, so the gateway does not see it: such a limit should allow for up to 1024 computing threads on top of the gateway's own. The bound is sized once, from `GOMAXPROCS` and `pids.max` as they are when the engine package loads, and is not resized when either changes later. That is the thread bound: with 8 CPUs and no pid limit, at most 512 threads computing scripts, each about 18 KB of resident memory (its 8 MB stack is reserved address space, not memory). A script computing beyond the bound waits for a slot, and the wait is not charged to `max_steps`. An execution waiting on a tool holds no slot and no thread, so the number of executions running at once is not capped. A script holds its slot while it computes, for up to its whole `max_steps`, so at the bound the busy scripts of one caller can delay every other JavaScript execution until a slot frees; Starlark executions and requests without code mode are not affected. Other platforms charge wall time and hold no thread.
 
 ### Approval in agent mode
 
@@ -794,7 +855,8 @@ Validation happens at two points, and only the second one is the actual security
    calls and checks each against `tools_to_auto_execute` for that server. If every call it can
    identify is allowed, the code runs immediately without prompting; otherwise it's returned to
    the user for approval first. This is a best-effort scan over source text, not a full parse - it
-   can only recognize the literal `server.tool(...)` call shape.
+   recognizes only literal call shapes: `server.tool(...)`, `server["tool"](...)`,
+   `servers["server"].tool(...)` and `servers["server"]["tool"](...)`.
 2. **At each tool call, while the code is running (authoritative).** Every time the running code
    actually invokes a tool - however it was referenced, including indirection a text scan can't
    see, like `getattr(server, name)(...)` or a dispatch table - Bifrost checks that specific tool
