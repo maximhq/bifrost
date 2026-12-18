@@ -120,12 +120,15 @@ An allowed route still passes governance's object ownership checks: a virtual ke
 
 Codex calls `POST {base_url}/alpha/search` for its standalone web search when a custom model provider enables it. With `base_url` pointing at Bifrost's `/v1`, that is `POST /v1/alpha/search`, which Bifrost serves as an OpenAI passthrough with the same rules as `/openai_passthrough`: the body goes upstream unchanged, `x-model-provider` may name a custom provider based on `openai`, and the request runs through virtual-key checks, rate limits and logging. The body must name a `model`, as Codex's always does (the model of the current turn); a body without one is refused with `400` before it reaches a provider. The model is checked against the virtual key's model allowlist, and since search responses carry no usage, each search counts as one request against rate limits and costs nothing. Bifrost does not forward `x-openai-actor-authorization`, a ChatGPT credential Codex may attach to the search, even when the header allowlist or an `x-bf-eh-` header names it; the provider gets its own key. A provider that lacks the route answers with its own status, typically `404`, and Bifrost passes it on.
 
-A custom provider must allow the route in its passthrough policy, otherwise the request is refused with `403`. The built-in `openai` provider forwards it when it sets no passthrough policy, like every other passthrough route:
+A custom provider must allow the route in its passthrough policy, otherwise the request is refused with `403`. On the built-in `openai` provider without a policy, only callers without a virtual key reach it. A virtual key gets the [inference-only default](#routes-virtual-keys-reach), which does not include web search, and is refused with `403` and the code `passthrough_route_not_allowed`. To open the route to virtual keys, allow `POST /v1/alpha/search` in the provider's policy; a policy replaces the default, so [list the other routes](#allow-other-routes) your clients use as well.
+
+This custom provider for Codex has a key and allows the route:
 
 ```json
 {
   "providers": {
     "codex-upstream": {
+      "keys": [{ "name": "codex-upstream-main", "value": "env.CODEX_UPSTREAM_API_KEY", "models": ["*"], "weight": 1.0 }],
       "custom_provider_config": {
         "base_provider_type": "openai",
         "allowed_requests": { "responses": true, "responses_stream": true, "passthrough": true }
