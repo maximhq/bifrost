@@ -6,15 +6,23 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { FEATURE_FLAGS } from "@/lib/constants/featureFlags";
 import { getErrorMessage } from "@/lib/store";
-import { useDeleteModelRouterMutation, useGetModelRouterQuery, useUpdateModelRouterMutation } from "@/lib/store/apis/governanceApi";
-import { isConditionalRouter, MAX_SEMANTIC_PHRASES } from "@/lib/types/modelRouters";
+import {
+	useCancelComplexityImpactCheckMutation,
+	useDeleteModelRouterMutation,
+	useGetComplexityImpactCheckQuery,
+	useGetModelRouterQuery,
+	useUpdateModelRouterMutation,
+} from "@/lib/store/apis/governanceApi";
+import { isConditionalRouter } from "@/lib/types/modelRouters";
+import { decisionCheckBaseline, draftTestable, impactCheckEnded, stagingWaitsForSettings, TIER_LIST_KEYS } from "./suggestions.utils";
 import SuggestionsDraftBar from "./suggestionsDraftBar";
+import { CHECK_POLL_MS, impactCheckParser, useImpactCheckStart } from "./suggestionImpactCheckView";
 import SuggestionsTab, { suggestionsViewParser } from "./suggestionsTab";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { Link } from "@tanstack/react-router";
 import { ArrowLeft, MoreHorizontal, Pencil, ScrollText, Trash2 } from "lucide-react";
 import { parseAsStringLiteral, useQueryState } from "nuqs";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { ConfigurationTab } from "./configurationTab";
@@ -86,6 +94,47 @@ export default function RouterDetailView({ routerId, onBack }: RouterDetailViewP
 		setApplyFrom(null);
 		void setSuggestionsView(null);
 	}, [applyFrom, config.saveCount, setSuggestionsView]);
+	// A decision-model router's draft is checked by a job the draft bar starts.
+	const checkBaseline = decisionCheckBaseline(data?.decision);
+	const impactCheck = useImpactCheckStart(routerId, config.staging.active, checkBaseline);
+	// The check selected on the page, read while it runs, so the draft bar
+	// offers it again instead of a new one until it ends.
+	const [selectedCheckId, setSelectedCheckId] = useQueryState("check", impactCheckParser);
+	const followsCheck = Boolean(selectedCheckId) && config.staging.active.length > 0;
+	const [selectedCheckRuns, setSelectedCheckRuns] = useState(true);
+	const { currentData: selectedCheck, error: selectedCheckError } = useGetComplexityImpactCheckQuery(
+		{ routerId, checkId: selectedCheckId ?? "" },
+		{ skip: !followsCheck, pollingInterval: followsCheck && selectedCheckRuns ? CHECK_POLL_MS : 0, skipPollingIfUnfocused: true },
+	);
+	const selectedCheckEnded = impactCheckEnded(selectedCheck);
+	useEffect(() => setSelectedCheckRuns(!selectedCheckEnded), [selectedCheckEnded]);
+	// A selected check that no longer exists is no longer selected, so the
+	// draft can be checked again; a read that failed otherwise keeps it.
+	const selectedCheckGone =
+		typeof selectedCheckError === "object" &&
+		selectedCheckError !== null &&
+		"status" in selectedCheckError &&
+		selectedCheckError.status === 404;
+	useEffect(() => {
+		if (selectedCheckGone) void setSelectedCheckId(null);
+	}, [selectedCheckGone, setSelectedCheckId]);
+	// Once nothing is staged (discarded, taken back, or applied), the check of
+	// the draft has nothing left to show, and its controls go with the draft:
+	// a check still running is cancelled rather than left spending unseen.
+	const [cancelSelectedCheck] = useCancelComplexityImpactCheckMutation();
+	const stagedCount = config.staging.active.length;
+	const stagedBefore = useRef(stagedCount);
+	useEffect(() => {
+		const emptied = stagedBefore.current > 0 && stagedCount === 0;
+		stagedBefore.current = stagedCount;
+		if (!emptied || !selectedCheckId) return;
+		if (!selectedCheckEnded) {
+			void cancelSelectedCheck({ routerId, checkId: selectedCheckId })
+				.unwrap()
+				.catch(() => undefined);
+		}
+		void setSelectedCheckId(null);
+	}, [stagedCount, selectedCheckId, selectedCheckEnded, cancelSelectedCheck, routerId, setSelectedCheckId]);
 
 	if (isLoading && !data) {
 		return (
@@ -118,10 +167,20 @@ export default function RouterDetailView({ routerId, onBack }: RouterDetailViewP
 	// A conditional router has no classifier, so it has no Classifier or
 	// Suggestions tab, and its overview is its whole page.
 	const conditional = isConditionalRouter(data);
-	const showSuggestions = !conditional && suggestionsFlagOn && config.live.classifier === "semantic";
-	// Suggestions only serve the semantic classifier, and only show with their
-	// flag on, so a link to a tab the router does not have lands on its overview.
+	// Suggestions serve the semantic classifier (phrases) and the decision
+	// model (tier examples), and only show with their flag on, so a link to
+	// a tab the router does not have lands on its overview.
+	const showSuggestions =
+		!conditional && suggestionsFlagOn && (config.live.classifier === "semantic" || config.live.classifier === "decision");
 	const currentTab: RouterTab = (tab === "suggestions" && !showSuggestions) || (tab === "configuration" && conditional) ? "overview" : tab;
+	const suggestionKind = config.staging.kind;
+	const stagingLists = config.staging.lists;
+	const tierCounts = {
+		SIMPLE: stagingLists?.[TIER_LIST_KEYS.SIMPLE].length ?? 0,
+		MEDIUM: stagingLists?.[TIER_LIST_KEYS.MEDIUM].length ?? 0,
+		COMPLEX: stagingLists?.[TIER_LIST_KEYS.COMPLEX].length ?? 0,
+	};
+
 	const confirmDelete = () => {
 		deleteRouter(routerId)
 			.unwrap()
@@ -241,22 +300,27 @@ export default function RouterDetailView({ routerId, onBack }: RouterDetailViewP
 							canUpdate={canUpdate}
 							enabled={Boolean(data.suggestions?.enabled)}
 							lookbackDays={data.suggestions?.lookback_days ?? config.live.suggestions.lookback_days}
+							kind={suggestionKind}
 							staged={config.staging.active}
-							keywords={config.live.keywords ?? config.form.getValues("keywords")}
-							tierCounts={{
-								SIMPLE: config.live.keywords?.simple_keywords.length ?? 0,
-								MEDIUM: config.live.keywords?.medium_keywords.length ?? 0,
-								COMPLEX: config.live.keywords?.complex_keywords.length ?? 0,
-							}}
-							minSimilarity={data.semantic?.min_similarity}
+							tierCounts={tierCounts}
+							// The similarity cutoff and the capture status are the semantic
+							// classifier's: a decision-model router has neither.
+							minSimilarity={suggestionKind === "phrases" ? data.semantic?.min_similarity : undefined}
 							draftMinSimilarity={config.live.semantic?.min_similarity}
-							remainingPhrases={Math.max(0, MAX_SEMANTIC_PHRASES - config.derived.totalPhrases)}
+							testable={draftTestable(suggestionKind, data.classifier)}
+							checkWaitsForSave={suggestionKind === "examples" && config.derived.hasUnsavedDecisionCheckChanges}
+							checkLocked={config.isSaving}
+							checkBaseline={checkBaseline}
+							checkStart={impactCheck}
 							onStage={config.staging.stage}
 							onUnstage={config.staging.unstage}
 							onEditStaged={config.staging.edit}
-							stagingLocked={config.isSaving}
+							// A decision router's guidance is staged into only once its
+							// shipped examples have filled it.
+							stagingLocked={config.isSaving || !config.staging.ready}
+							stagingWaiting={stagingWaitsForSettings({ canUpdate, isSaving: config.isSaving, ready: config.staging.ready })}
 							onOpenSettings={() => config.sheets.setOpen("suggestions")}
-							captureUnavailableReason={config.status.semantic?.capture_unavailable_reason}
+							captureUnavailableReason={suggestionKind === "phrases" ? config.status.semantic?.capture_unavailable_reason : undefined}
 						/>
 					</TabsContent>
 				)}
@@ -265,6 +329,10 @@ export default function RouterDetailView({ routerId, onBack }: RouterDetailViewP
 			{showSuggestions && config.staging.active.length > 0 && (
 				<SuggestionsDraftBar
 					groups={config.staging.active.length}
+					testsExamples={suggestionKind === "examples"}
+					startingCheck={impactCheck.starting}
+					testable={draftTestable(suggestionKind, data.classifier)}
+					checkWaitsForSave={suggestionKind === "examples" && config.derived.hasUnsavedDecisionCheckChanges}
 					onImpact={currentTab === "suggestions" && suggestionsView === "impact"}
 					canSave={config.canSave}
 					isSaving={config.isSaving}
@@ -279,6 +347,24 @@ export default function RouterDetailView({ routerId, onBack }: RouterDetailViewP
 						void setTab("suggestions");
 						void setSuggestionsView("impact");
 					}}
+					onCheckImpact={(maxRequests) => {
+						// A menu opened before a save started must not start one now.
+						if (config.isSaving || config.derived.hasUnsavedDecisionCheckChanges) return;
+						void impactCheck.start(maxRequests).then((started) => {
+							if (!started) return;
+							void setTab("suggestions");
+							void setSuggestionsView("impact");
+						});
+					}}
+					onViewCheck={
+						selectedCheckId
+							? () => {
+									void setTab("suggestions");
+									void setSuggestionsView("impact");
+								}
+							: undefined
+					}
+					checkRunning={Boolean(selectedCheckId) && !selectedCheckEnded}
 					onApply={() => {
 						setApplyFrom(config.saveCount);
 						void config.submit();

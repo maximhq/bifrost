@@ -233,6 +233,7 @@ export const baseApi = createApi({
 		"ModelRouterClassifier",
 		"ModelRouters",
 		"ComplexitySuggestions",
+		"ComplexityImpactCheck",
 		"Skills",
 		"OAuth2Grants",
 		"IDJAGClients",
