@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -1295,21 +1296,32 @@ func (u *speechCaptureUpstream) last() []byte {
 	return u.body
 }
 
-type openAISpeechTestAccount struct{ baseURL string }
+// openAISpeechTestAccount serves one provider (OpenAI unless provider is set) at baseURL.
+type openAISpeechTestAccount struct {
+	baseURL  string
+	provider schemas.ModelProvider
+}
+
+func (a openAISpeechTestAccount) servedProvider() schemas.ModelProvider {
+	if a.provider == "" {
+		return schemas.OpenAI
+	}
+	return a.provider
+}
 
 func (a openAISpeechTestAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
-	return []schemas.ModelProvider{schemas.OpenAI}, nil
+	return []schemas.ModelProvider{a.servedProvider()}, nil
 }
 
 func (a openAISpeechTestAccount) GetKeysForProvider(_ context.Context, p schemas.ModelProvider) ([]schemas.Key, error) {
-	if p != schemas.OpenAI {
+	if p != a.servedProvider() {
 		return nil, nil
 	}
-	return []schemas.Key{{ID: "openai-speech-test-key", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 1.0}}, nil
+	return []schemas.Key{{ID: "speech-test-key", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 1.0}}, nil
 }
 
 func (a openAISpeechTestAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas.ProviderConfig, error) {
-	if p != schemas.OpenAI {
+	if p != a.servedProvider() {
 		return nil, fmt.Errorf("unsupported provider %s", p)
 	}
 	network := schemas.DefaultNetworkConfig
@@ -1399,6 +1411,57 @@ type speechAudioUpstream struct{ audio []byte }
 func (u speechAudioUpstream) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	_, _ = w.Write(u.audio)
+}
+
+// Gemini TTS answers in headerless 24 kHz PCM, which the gateway passes through when no response_format
+// or pcm is asked for. The label must say so: a client that trusts audio/mpeg or speech.mp3 cannot play it.
+func TestOpenAISpeechRouteLabelsGeminiPCMAsPCM(t *testing.T) {
+	pcm := []byte{0x14, 0x00, 0x0e, 0x00, 0x0a, 0x00, 0x07, 0x00}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"audio/L16;codec=pcm;rate=24000","data":"` +
+			base64.StdEncoding.EncodeToString(pcm) + `"}}]}}]}`))
+	}))
+	defer server.Close()
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: openAISpeechTestAccount{baseURL: server.URL + "/v1beta", provider: schemas.Gemini},
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	r := router.New()
+	NewOpenAIRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r, func(next fasthttp.RequestHandler) fasthttp.RequestHandler { return next })
+
+	for _, tc := range []struct {
+		name, format, contentType, filename string
+		wav                                 bool
+	}{
+		{"no format", "", "audio/L16;codec=pcm;rate=24000", "speech.pcm", false},
+		{"pcm", "pcm", "audio/L16;codec=pcm;rate=24000", "speech.pcm", false},
+		{"wav", "wav", "audio/wav", "speech.wav", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"model":"gemini/gemini-2.5-flash-preview-tts","input":"hello","voice":"Kore"`
+			if tc.format != "" {
+				body += `,"response_format":"` + tc.format + `"`
+			}
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+			ctx.Request.SetRequestURI("/openai/v1/audio/speech")
+			ctx.Request.Header.SetContentType("application/json")
+			ctx.Request.SetBodyString(body + "}")
+			r.Handler(&ctx)
+
+			require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
+			if tc.wav {
+				assert.Equal(t, pcm, ctx.Response.Body()[44:], "the wav wraps the samples unchanged")
+			} else {
+				assert.Equal(t, pcm, ctx.Response.Body())
+			}
+			assert.Equal(t, tc.contentType, string(ctx.Response.Header.ContentType()))
+			assert.Equal(t, "attachment; filename="+tc.filename, string(ctx.Response.Header.Peek("Content-Disposition")))
+		})
+	}
 }
 
 // TestOpenAISpeechRouteLabelsTheAudioItReturns pins that the Content-Type and the attachment filename

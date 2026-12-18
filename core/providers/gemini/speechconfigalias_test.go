@@ -2,6 +2,7 @@ package gemini
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -126,7 +127,7 @@ func TestSpeechRefusesAnUnsupportedResponseFormatAsACallerError(t *testing.T) {
 	}
 	voice := "Kore"
 
-	for _, format := range []string{"mp3", "opus", "flac", "aac", "pcm"} {
+	for _, format := range []string{"mp3", "opus", "flac", "aac"} {
 		t.Run(format, func(t *testing.T) {
 			request := &schemas.BifrostSpeechRequest{
 				Provider: schemas.Gemini,
@@ -149,10 +150,10 @@ func TestSpeechRefusesAnUnsupportedResponseFormatAsACallerError(t *testing.T) {
 	assert.Zero(t, upstreamCalls.Load(), "a refused request must not reach Google")
 }
 
-// wav and an empty format stay accepted: the refusal is only for formats Gemini TTS cannot produce.
-func TestToGeminiSpeechRequestAcceptsWavAndEmptyFormat(t *testing.T) {
+// wav, pcm and an empty format stay accepted: the refusal is only for formats Gemini TTS cannot produce.
+func TestToGeminiSpeechRequestAcceptsWavPCMAndEmptyFormat(t *testing.T) {
 	voice := "Kore"
-	for _, format := range []string{"", "wav"} {
+	for _, format := range []string{"", "wav", "pcm"} {
 		_, err := ToGeminiSpeechRequest(&schemas.BifrostSpeechRequest{
 			Model:  "gemini-2.5-flash-preview-tts",
 			Input:  &schemas.SpeechInput{Input: "hello"},
@@ -167,6 +168,58 @@ func TestToGeminiSpeechRequestAcceptsWavAndEmptyFormat(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.True(t, providerUtils.IsInvalidRequestError(err), "an unsupported response_format must be a caller error")
+}
+
+// Gemini TTS answers in headerless 24 kHz PCM. Only wav wraps it; pcm, an empty format and a request
+// without parameters (a Go SDK caller may send none) all return the samples as they came.
+func TestSpeechReturnsRawPCMUnlessWavIsRequested(t *testing.T) {
+	pcm := []byte{0x14, 0x00, 0x0e, 0x00, 0x0a, 0x00, 0x07, 0x00}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"audio/L16;codec=pcm;rate=24000","data":"` +
+			base64.StdEncoding.EncodeToString(pcm) + `"}}]}}]}`))
+	}))
+	defer ts.Close()
+	provider := NewGeminiProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{BaseURL: ts.URL + "/v1beta"},
+	}, testNoopLogger{})
+	key := schemas.Key{Value: *schemas.NewSecretVar("dummy-key")}
+	voice := "Kore"
+
+	for _, tc := range []struct {
+		name   string
+		params *schemas.SpeechParameters
+	}{
+		{"no params", nil},
+		{"empty format", &schemas.SpeechParameters{VoiceConfig: &schemas.SpeechVoiceInput{Voice: &voice}}},
+		{"pcm", &schemas.SpeechParameters{VoiceConfig: &schemas.SpeechVoiceInput{Voice: &voice}, ResponseFormat: "pcm"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			response, bifrostErr := provider.Speech(ctx, key, &schemas.BifrostSpeechRequest{
+				Provider: schemas.Gemini,
+				Model:    "gemini-2.5-flash-preview-tts",
+				Input:    &schemas.SpeechInput{Input: "hello"},
+				Params:   tc.params,
+			})
+			require.Nil(t, bifrostErr)
+			assert.Equal(t, pcm, response.Audio)
+		})
+	}
+
+	t.Run("wav", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		response, bifrostErr := provider.Speech(ctx, key, &schemas.BifrostSpeechRequest{
+			Provider: schemas.Gemini,
+			Model:    "gemini-2.5-flash-preview-tts",
+			Input:    &schemas.SpeechInput{Input: "hello"},
+			Params:   &schemas.SpeechParameters{VoiceConfig: &schemas.SpeechVoiceInput{Voice: &voice}, ResponseFormat: "wav"},
+		})
+		require.Nil(t, bifrostErr)
+		require.Greater(t, len(response.Audio), 44)
+		assert.Equal(t, "RIFF", string(response.Audio[:4]))
+		assert.Equal(t, pcm, response.Audio[44:], "the wav wraps the samples unchanged")
+	})
 }
 
 // Gemini TTS has no instructions field; a style direction in front of the text is what steers it.
