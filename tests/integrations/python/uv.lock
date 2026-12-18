@@ -17,7 +17,7 @@ aiohttp = "2026-10-06T00:00:00Z"
 anthropic = "2026-10-03T00:00:00Z"
 black = "2026-10-11T00:00:00Z"
 certifi = "2026-10-21T00:00:00Z"
-filelock = "2026-10-19T00:00:00Z"
+filelock = "2026-11-28T00:00:00Z"
 genai-prices = "2026-10-03T00:00:00Z"
 langgraph = "2026-10-07T00:00:00Z"
 langgraph-sdk = "2026-10-07T00:00:00Z"
@@ -41,7 +41,7 @@ constraints = [
     { name = "aiohttp", specifier = "==3.14.4" },
     { name = "black", specifier = "==26.10.1" },
     { name = "certifi", specifier = "==2026.10.19" },
-    { name = "filelock", specifier = "==4.2.2" },
+    { name = "filelock", specifier = "==4.3.2" },
     { name = "langgraph", specifier = "==1.2.14" },
     { name = "langgraph-sdk", specifier = "==0.4.6" },
     { name = "multidict", specifier = "==6.9.1" },
@@ -1098,11 +1098,11 @@ wheels = [
 
 [[package]]
 name = "filelock"
-version = "4.2.2"
+version = "4.3.2"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/d4/08/d8f81287742010e38daf3632380c8d80ede7b4df2716f8ca3d0a2b087d44/filelock-4.2.2.tar.gz", hash = "sha256:b29ff2ae9140bb17b3bc77c648dc4f010d9ac0955eccabff4f2b01dde859f787", size = 651339, upload-time = "2026-10-18T07:26:44.624Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b2/de/99f4266dc2b97503fe35af46d4bf54ea4d434bc322992103145c9de7da95/filelock-4.3.2.tar.gz", hash = "sha256:4f0a21c70447782453c06bb20a9863ee385ead1abaef22049af79289496851b3", size = 744182, upload-time = "2026-11-27T22:58:32.45Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4e/53/35698fff350cb99c49ee01ae5cb1eb4408567792a286314ea984b53b5002/filelock-4.2.2-py3-none-any.whl", hash = "sha256:1851d2f14ca2901e98069d68333b33ad7409f56904e17b48cc0c32a0db8ed73a", size = 162415, upload-time = "2026-10-18T07:26:43.115Z" },
+    { url = "https://files.pythonhosted.org/packages/d7/4f/6429bb372197194e65bb33885cd112c7008c2b9cf7496285874aa274e506/filelock-4.3.2-py3-none-any.whl", hash = "sha256:02a8801bc6b2a80921bf3d7895c63084d53bae2a3c86783adce5ae2b89a1825b", size = 244905, upload-time = "2026-11-27T22:58:31.01Z" },
 ]
 
 [[package]]

@@ -40,6 +40,8 @@ const (
 // both local tool hosting and external MCP server connections.
 type MCPManager struct {
 	ctx                    context.Context
+	cancel                 context.CancelFunc             // Cancels manager-owned work without canceling its caller
+	connectionCtx          context.Context                // Deadline-free SSE/STDIO lifetime, canceled by Cleanup
 	logger                 schemas.Logger                 // Logger instance for this manager
 	credStore              schemas.MCPCredentialStore     // Resolves credentials per-call for MCP tool execution
 	toolsManager           *ToolsManager                  // Handler for MCP tools
@@ -89,9 +91,10 @@ type MCPManager struct {
 	stateChangeCallback func(clientID, name string, oldState, newState schemas.MCPConnectionState)
 
 	// discoveryChangeCallback, if set, runs when a fresh discovery of a client differs from the installed one:
-	// connect/reconnect, SetClientDiscovery and the connection checker. Not on a restore from config
-	// (nothing changed). It lets the transport react (it re-syncs its hosted /mcp); persisting the
-	// discovery is the discovery store's job. Fired outside m.mu since it may do I/O.
+	// connect/reconnect, SetClientDiscovery and the connection checker. Not when a client is added
+	// with a discovery the store already holds (nothing changed). It lets the transport react (it
+	// re-syncs its hosted /mcp); persisting the discovery is the discovery store's job. Fired
+	// outside m.mu since it may do I/O.
 	discoveryChangeCallback func(clientID, name string, discovery *schemas.MCPDiscovery)
 }
 
@@ -175,7 +178,7 @@ type clientConn struct {
 	CancelFunc        context.CancelFunc               // Cancel function for SSE connections
 	State             schemas.MCPConnectionState       // Connection state (healthy, unstable, needs_reauth, ...)
 	LastFailure       *schemas.MCPConnectionFailure    // Why State is not Healthy; nil while Healthy
-	ConnGeneration    uint64                           // Counts connection swaps; late writers bound to an older Conn compare against it
+	ConnGeneration    uint64                           // Counts connection and per-call credential swaps; late writers compare against it
 	LastDiscoveryHash string                           // Content hash of the last discovery the change callback fired for
 
 	dialed              *schemas.MCPClientConfig // the Account's record the connection was built from; see clientConn
@@ -285,8 +288,17 @@ func NewMCPManager(ctx context.Context, config schemas.MCPConfig, account schema
 	}
 	// Creating new instance
 	discoveryStore := NewDiscoveryStore(config.SharedDiscoveryStore, config.PerUserDiscoveryStore)
+	// Every manager-owned context derives from ctx, so a nil parent is defaulted
+	// once here instead of being checked at each use.
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	managerCtx, cancelManager := context.WithCancel(ctx)
+	connectionCtx, cancelConnections := context.WithCancel(context.WithoutCancel(ctx))
 	manager := &MCPManager{
-		ctx:                    ctx,
+		ctx:                    managerCtx,
+		cancel:                 func() { cancelManager(); cancelConnections() },
+		connectionCtx:          connectionCtx,
 		logger:                 logger,
 		account:                account,
 		clientMap:              make(map[string]*clientConn),
@@ -418,7 +430,7 @@ func (m *MCPManager) connectConfiguredClients(ctx context.Context, configs []*sc
 			// A failed dial is kept unstable and recovered by addClient itself, which
 			// checks the client was not removed meanwhile: the caller may serve the
 			// API while this runs.
-			dialed, err := m.addClient(ctx, clientConfig, true)
+			dialed, err := m.addClient(ctx, clientConfig)
 			if err != nil {
 				m.logger.Warn("%s Failed to register MCP client %s: %v", MCPLogPrefix, clientConfig.Name, err)
 			}
@@ -429,6 +441,10 @@ func (m *MCPManager) connectConfiguredClients(ctx context.Context, configs []*sc
 				// (e.g. autoscaling cold start); the client was previously configured
 				// and should be recovered without user intervention.
 				m.mu.Lock()
+				if m.ctx.Err() != nil {
+					m.mu.Unlock()
+					return
+				}
 				if _, exists := m.clientMap[clientConfig.ID]; !exists {
 					m.clientMap[clientConfig.ID] = &clientConn{
 						Name:  clientConfig.Name,
@@ -640,6 +656,12 @@ func (m *MCPManager) CheckAndExecuteAgentForResponsesRequest(
 // Returns:
 //   - error: Always returns nil, but maintains error interface for consistency
 func (m *MCPManager) Cleanup() error {
+	// Candidates are not installed in clientMap yet, so closing registered clients
+	// alone cannot stop an in-flight transport startup or discovery request.
+	if m.cancel != nil {
+		m.cancel()
+	}
+
 	// Stop all connection checkers first
 	m.checkerManager.StopAll()
 

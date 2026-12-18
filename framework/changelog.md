@@ -1,3 +1,11 @@
+- fix: model catalog - keep configured vLLM names routable during partial model discovery
+- fix: model catalog - match vLLM names and aliases to the key that contributed each model
+- feat: configstore - nullable `coreweave_forge_project` column on `config_keys` (`add_coreweave_forge_key_config_column`) for optional per-key CoreWeave Forge billing project
+- fix: configstore - the A2A push ingress lookup, the protocol and management push config lists and the new `GetAgentPushConfigMetadata` read metadata columns only; only delivery loads callback secrets
+- fix: configstore - A2A push callback secrets are stored and read as the caller's exact bytes and never resolved as env or vault references: encrypted with one key snapshot when a key is set, literal without one, refused without a key when vault writes are configured, and never written to a vault. Rows an earlier release wrote with an `env.` or `vault.` value, and rows the current key cannot decrypt, are suspended with distinct diagnostics
+- feat: encrypt - `EncryptStrict` seals several values under one key snapshot and fails, returning nothing, when no key is configured or encryption fails, instead of passing plaintext through
+- feat: configstore - nullable `secret_storage` column on `config_agent_push_configs` (`add_agent_push_config_secret_storage_column`, DDL only, no backfill)
+- fix: configstore - `mcp_tool_execution_timeout` defaults to 180 seconds instead of 30 (thanks [@Xytronix](https://github.com/Xytronix)!)
 - feat: model routers - `model_routers` and `model_router_targets` tables with config.json support, and the log-store tables and columns for phrase suggestions and routed requests
 - feat: client gateways - `oauth2_server_config.gateways` and device-code columns on `oauth2_authorize_requests` for Claude Code gateway sign-in
 - feat: datasheet overrides - `governance_datasheet_overrides` table merged over the synced datasheet, surviving upstream sync
@@ -17,6 +25,8 @@
 - fix: modelcatalog - `allowed_models` accepts a key alias that resolves to an allowed model (thanks [@aharshit123456](https://github.com/aharshit123456)!)
 - fix: modelcatalog - stored model parameters survive the URL sync (thanks [@Constantine3](https://github.com/Constantine3)!)
 - fix: modelcatalog - ElevenLabs Scribe works with wildcard virtual keys
+- fix: datasheet - saved params overrides also apply to the provider-qualified `<provider>/<model>` row
+- fix: configstore - preserve a virtual key's active state when an update omits it (thanks [@Constantine3](https://github.com/Constantine3)!)
 - fix: configstore - config hashes are deterministic for map fields (thanks [@rojinebrahimi](https://github.com/rojinebrahimi)!)
 - fix: configstore - customer and team saves no longer rewrite their associations
 - fix: configstore - config.json MCP clients sync tool_sync_interval and tool_execution_timeout edits on restart (thanks [@ykakade](https://github.com/ykakade)!)

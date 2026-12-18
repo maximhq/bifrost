@@ -125,8 +125,8 @@ export function scwLib(pm) {
   }
 
   // The fields of a stream event a replay must keep besides its text: how the choice ends, every
-  // tool call fragment with its index, id and type, and usage. extra_fields is left out: latency
-  // and cache_debug legitimately differ on a replay.
+  // tool call fragment with its index, id and type, usage, and the output a Responses stream ends
+  // with. extra_fields is left out: latency and cache_debug legitimately differ on a replay.
   function eventShape(e) {
     if (!e || typeof e !== "object") return "";
     var shape = {};
@@ -143,6 +143,8 @@ export function scwLib(pm) {
     }
     var usage = e.usage || (e.response && e.response.usage);
     if (usage) shape.usage = usage;
+    var output = e.response && e.response.output;
+    if (output !== undefined && !(Object.prototype.toString.call(output) === "[object Array]" && output.length === 0)) shape.output = output;
     return JSON.stringify(shape);
   }
 
@@ -334,6 +336,15 @@ export function scwLib(pm) {
     } else {
       check(matching.length > 0, "expected a " + spec.plugin + " " + (spec.level || "") + " entry containing " + show(spec.includes) + ", plugin_logs " + show(raw));
     }
+    // excludes: no entry of the plugin at the level carries any of these texts.
+    var excludes = spec.excludes || [];
+    for (var j = 0; j < entries.length; j++) {
+      var entry = entries[j] || {};
+      if (spec.level && entry.level !== spec.level) continue;
+      for (var k = 0; k < excludes.length; k++) {
+        check(String(entry.message || "").indexOf(excludes[k]) < 0, "expected no " + spec.plugin + " " + (spec.level || "") + " entry containing " + show(excludes[k]) + ", got " + show(entry.message));
+      }
+    }
   }
 
   function checkIds(json, spec) {
@@ -368,7 +379,7 @@ export function scwLib(pm) {
       check(summary.count === saved.count, "replay has " + summary.count + " chunks, the original had " + saved.count);
       if (st.compareTypes !== false) check(deepEqual(summary.types, saved.types), "event types differ: " + show(summary.types) + " vs " + show(saved.types));
       if (st.compareTexts !== false) check(deepEqual(summary.texts, saved.texts), "chunk contents differ: " + show(summary.texts) + " vs " + show(saved.texts));
-      if (st.compareTexts !== false) check(deepEqual(summary.shapes, saved.shapes), "chunk finish_reason, tool calls or usage differ: " + show(summary.shapes) + " vs " + show(saved.shapes));
+      if (st.compareTexts !== false) check(deepEqual(summary.shapes, saved.shapes), "chunk finish_reason, tool calls, usage or terminal output differ: " + show(summary.shapes) + " vs " + show(saved.shapes));
     }
     if (st.sameCount) {
       var other = parseJson(getVar("st_" + st.sameCount));

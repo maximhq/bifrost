@@ -177,6 +177,30 @@ func TestModelCaps_SupportsNamespaceTools(t *testing.T) {
 	})
 }
 
+// supports_stream_function_call_arguments decodes under its wire name, and a row decides in
+// either direction over the caller's model-name fallback.
+func TestModelCaps_SupportsStreamFunctionCallArguments(t *testing.T) {
+	var parsed ModelCapabilities
+	require.NoError(t, json.Unmarshal([]byte(`{"supports_stream_function_call_arguments":false}`), &parsed))
+	require.NotNil(t, parsed.SupportsStreamFunctionCallArgs)
+	assert.False(t, *parsed.SupportsStreamFunctionCallArgs)
+
+	t.Run("OverrideHit", func(t *testing.T) {
+		model := "gemini-2.5-flash-stream-args-yes"
+		setCapabilityOverride(t, model, ModelCapabilities{SupportsStreamFunctionCallArgs: new(true)})
+		assert.True(t, ResolveModelCaps(Vertex, model).SupportsStreamFunctionCallArguments(false))
+	})
+	t.Run("OverrideExplicitFalse", func(t *testing.T) {
+		model := "gemini-3.8-flash-stream-args-no"
+		setCapabilityOverride(t, model, ModelCapabilities{SupportsStreamFunctionCallArgs: new(false)})
+		assert.False(t, ResolveModelCaps(Vertex, model).SupportsStreamFunctionCallArguments(true))
+	})
+	t.Run("OverrideAbsent_CallerFallbackTakesOver", func(t *testing.T) {
+		assert.True(t, ResolveModelCaps(Vertex, "stream-args-unknown-model").SupportsStreamFunctionCallArguments(true))
+		assert.False(t, ResolveModelCaps(Vertex, "stream-args-unknown-model").SupportsStreamFunctionCallArguments(false))
+	})
+}
+
 // ModelCaps.SupportsNativeStructuredOutput: the wire field name is what the datasheet
 // publishes, and a row decides in either direction over the caller's fallback.
 func TestModelCaps_SupportsNativeStructuredOutput(t *testing.T) {

@@ -105,12 +105,10 @@ type claudeCodeManagedSettingsResponse struct {
 // If-None-Match poll is answered with 304 while nothing changed.
 func (claudeCodeProfile) managedSettingsHandler(store *lib.Config) fasthttp.RequestHandler {
 	return func(ctx *fasthttp.RequestCtx) {
-		store.Mu.RLock()
 		var settings map[string]any
-		if cfg := store.ClientConfig.OAuth2ServerConfig; cfg.IsClaudeCodeGatewayEnabled() {
+		if cfg := store.ClientSettings().OAuth2ServerConfig; cfg.IsClaudeCodeGatewayEnabled() {
 			settings = cfg.ClaudeCodeGateway().ManagedSettings
 		}
-		store.Mu.RUnlock()
 		if settings == nil {
 			// No managed policy, which Claude Code distinguishes from an empty one.
 			sendAnthropicError(ctx, fasthttp.StatusNotFound, "not_found_error", "no managed settings are configured on this gateway")

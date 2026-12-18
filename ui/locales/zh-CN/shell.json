@@ -17,8 +17,6 @@
 		"datasheet": "数据表编辑器",
 		"modelProviders": "模型提供商",
 		"budgetsLimits": "预算与限额",
-		"routingRules": "路由规则",
-		"complexityRouter": "复杂度路由器",
 		"routers": "路由器",
 		"circuitBreaker": "熔断器",
 		"pricingOverrides": "定价覆盖",
@@ -87,9 +85,10 @@
 		"agentSettings": "代理设置",
 		"orgChart": "组织架构图",
 		"incidents": "事件",
-		"cluster": "集群",
+		"systemHealth": "系统健康",
 		"clusterNodes": "节点",
 		"clusterStorage": "存储",
+		"inMemoryData": "内存数据",
 		"skills": "技能",
 		"skillsSettings": "技能设置"
 	},
@@ -108,8 +107,6 @@
 		"datasheet": "编辑模型限制、能力和价格",
 		"modelProviders": "配置模型",
 		"budgetsLimits": "预算与速率限制",
-		"routingRules": "智能路由规则",
-		"complexityRouter": "按复杂度分层路由",
 		"circuitBreaker": "主端点失败时自动回退",
 		"pricingOverrides": "作用域定价覆盖",
 		"modelSettings": "模型与路由配置",
@@ -172,11 +169,12 @@
 		"agentSettings": "代理网关配置",
 		"orgChart": "跨业务单元、团队和用户的预算与用量",
 		"guardrailIncidents": "被护栏拦截或标记的请求",
-		"cluster": "监控 Bifrost 集群",
+		"systemHealth": "监控节点、存储和内存数据",
 		"clusterNodes": "节点运行状况、CPU、内存和请求速率",
 		"clusterStorage": "配置和日志存储数据库、连接池及慢查询",
+		"inMemoryData": "每个节点在内存中保存的条目数和估算大小",
 		"clusterIncidents": "内存、消息投递和数据库事件",
-		"clusterSettings": "监控、样本保留和内存阈值",
+		"clusterSettings": "快照、监控、样本保留和内存阈值",
 		"adaptiveRoutingIncidents": "自适应路由事件",
 		"skills": "管理技能和市场设置",
 		"skillsSettings": "技能市场配置"
@@ -227,7 +225,6 @@
 			"team": "创建团队",
 			"customer": "创建客户",
 			"user": "创建用户",
-			"routingRule": "创建路由规则",
 			"mcpServer": "添加 MCP 服务器",
 			"modelLimit": "创建模型限制",
 			"webhook": "创建 Webhook",
@@ -245,7 +242,8 @@
 			"prompt": "创建提示词",
 			"promptFolder": "创建提示词文件夹",
 			"skill": "创建技能",
-			"apiKey": "创建 API 密钥"
+			"apiKey": "创建 API 密钥",
+			"modelRouter": "创建路由器"
 		},
 		"toast": {
 			"linkCopied": "链接已复制",
@@ -331,6 +329,7 @@
 		"promptRepository": "提示词仓库",
 		"modelProviders": "模型提供商",
 		"routingTree": "路由树",
+		"systemHealthSettings": "系统健康设置",
 		"userProvisioning": "用户配置"
 	},
 	"error": {
@@ -568,12 +567,17 @@
 			"no_bifrost_mcp": {
 				"summary": "此部署尚未设置 Warp。",
 				"cause": "Warp 需要 Bifrost MCP 才能读取此部署的配置，但它尚未加载。",
-				"suggestions": ["请联系管理员在客户端设置中设置 Bifrost URL。"]
+				"suggestions": [
+					"请联系管理员在客户端设置中设置 Bifrost URL。"
+				]
 			},
 			"not_configured": {
 				"summary": "Warp 尚未配置。",
 				"cause": "未设置供应商和模型，或在设置中关闭了 Warp。",
-				"suggestions": ["打开 Warp 设置并选择供应商和模型。", "确认已打开「启用 Warp」。"]
+				"suggestions": [
+					"打开 Warp 设置并选择供应商和模型。",
+					"确认已打开「启用 Warp」。"
+				]
 			},
 			"max_iterations": {
 				"summary": "Warp 未能得出答案。",
@@ -588,7 +592,11 @@
 			"timeout": {
 				"summary": "耗时过长。",
 				"cause": "整个请求在 Warp 完成前已超过时间预算。时间范围长、范围宽会使每次查询更慢，而 Warp 会运行多次查询。",
-				"suggestions": ["尝试更短的时间范围。", "缩小到一个团队、客户或虚拟密钥。", "若模型本身较慢，可在 Warp 设置中提高请求超时。"]
+				"suggestions": [
+					"尝试更短的时间范围。",
+					"缩小到一个团队、客户或虚拟密钥。",
+					"若模型本身较慢，可在 Warp 设置中提高请求超时。"
+				]
 			},
 			"upstream_error": {
 				"summary": "无法到达 Warp 的模型。",
@@ -602,7 +610,10 @@
 			"tool_error": {
 				"summary": "一次查询失败。",
 				"cause": "Warp 的某次数据查询返回了错误，且在剩余步骤内无法恢复。",
-				"suggestions": ["尝试更窄的时间范围。", "确认你提到的模型、密钥或团队确实存在。"]
+				"suggestions": [
+					"尝试更窄的时间范围。",
+					"确认你提到的模型、密钥或团队确实存在。"
+				]
 			},
 			"cancelled": {
 				"summary": "已停止。",
@@ -612,7 +623,10 @@
 			"unknown": {
 				"summary": "出了点问题。",
 				"cause": "Warp 返回了错误，但没有可识别的错误码。",
-				"suggestions": ["再试一次该问题。", "若持续发生，请连同下方详情一并反馈。"]
+				"suggestions": [
+					"再试一次该问题。",
+					"若持续发生，请连同下方详情一并反馈。"
+				]
 			},
 			"access_denied": {
 				"summary": "你的账户无权访问 Warp 的模型。",
@@ -634,12 +648,19 @@
 			"rate_limited": {
 				"summary": "你已触发速率限制。",
 				"cause": "你的账户在限额周期内发送的请求数或令牌数超过速率限制，因此治理拒绝了 Warp 的模型调用。Warp 发起的模型调用计入你的用量，因此会共用相同的限额。",
-				"suggestions": ["稍等片刻后重试。", "如果问题持续发生，请管理员提高限额。", "下方详情会说明是哪项限额拒绝了请求。"]
+				"suggestions": [
+					"稍等片刻后重试。",
+					"如果问题持续发生，请管理员提高限额。",
+					"下方详情会说明是哪项限额拒绝了请求。"
+				]
 			},
 			"model_blocked": {
 				"summary": "你的账户不允许使用 Warp 的模型。",
 				"cause": "此部署的治理规则禁止你的账户使用 Warp 设定的模型或提供商，因此请求在到达提供商之前就被拒绝了。",
-				"suggestions": ["请管理员允许你的账户使用 Warp 的模型。", "或者在 Warp 设置中选择你的账户有权使用的模型。"]
+				"suggestions": [
+					"请管理员允许你的账户使用 Warp 的模型。",
+					"或者在 Warp 设置中选择你的账户有权使用的模型。"
+				]
 			},
 			"requestFailedStatus": "Warp 请求失败（{{status}}）",
 			"noResponseBody": "Warp 未返回响应内容",

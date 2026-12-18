@@ -1,6 +1,7 @@
 // Governance types that match the Go backend structures
 
 import { ModelProviderName, RequestType } from "./config";
+import type { RelayGrant } from "./relays";
 
 /** Window settings the reset duration cannot express. Only valid on "1Q". */
 export interface BudgetResetConfig {
@@ -108,7 +109,7 @@ export interface VirtualKey {
 	provider_configs?: VirtualKeyProviderConfig[];
 	mcp_configs?: VirtualKeyMCPConfig[];
 	agent_grants?: VirtualKeyAgentGrant[];
-	relay_grants?: { relay_name: string }[];
+	relay_configs?: RelayGrant[];
 	// Virtual MCPs this key is assigned to. Populated by the single-VK GET, not the list.
 	virtual_mcp_ids?: number[];
 	team_id?: string;
@@ -186,6 +187,7 @@ export interface VirtualKeyMCPConfig {
 	mcp_client_id?: number;
 	mcp_client?: {
 		id: number;
+		client_id?: string;
 		name: string;
 		connection_type: string;
 		connection_string?: string;
@@ -253,7 +255,7 @@ export interface CreateVirtualKeyRequest {
 	provider_configs?: VirtualKeyProviderConfigRequest[];
 	mcp_configs?: VirtualKeyMCPConfigRequest[];
 	agent_grants?: { agent_name: string }[];
-	relay_grants?: { relay_name: string }[];
+	relay_configs?: RelayGrant[];
 	team_id?: string;
 	customer_id?: string;
 	// Third owner, mutually exclusive with team_id and customer_id (enterprise).
@@ -275,7 +277,7 @@ export interface UpdateVirtualKeyRequest {
 	provider_configs?: VirtualKeyProviderConfigUpdateRequest[];
 	mcp_configs?: VirtualKeyMCPConfigRequest[];
 	agent_grants?: { agent_name: string }[];
-	relay_grants?: { relay_name: string }[];
+	relay_configs?: RelayGrant[];
 	team_id?: string | null;
 	customer_id?: string | null;
 	// Third owner, mutually exclusive with team_id and customer_id (enterprise); null clears it.
@@ -300,7 +302,7 @@ export interface BulkRotateVirtualKeysResponse {
 	message: string;
 	virtual_keys: VirtualKey[];
 	errors?: Record<string, string>;
-	warnings?: Record<string, string>; // saved, but not loaded into memory
+	loaded?: Record<string, boolean>; // per rotated key: false when saved but not loaded into memory
 }
 
 export interface CreateTeamRequest {
@@ -375,6 +377,20 @@ export interface ResetUsageRequest {
 }
 
 // Query params
+/** Virtual key list sort columns. The budget_* and rate_limit_* values sort by usage the server resolves. */
+export type VirtualKeySortBy =
+	| "name"
+	| "budget_used"
+	| "budget_spent"
+	| "budget_limit"
+	| "rate_limit_used"
+	| "rate_limit_tokens"
+	| "rate_limit_requests"
+	| "rate_limit_token_limit"
+	| "rate_limit_request_limit"
+	| "created_at"
+	| "status";
+
 export interface GetVirtualKeysParams {
 	limit?: number;
 	offset?: number;
@@ -388,7 +404,7 @@ export interface GetVirtualKeysParams {
 	exclude_access_profile_managed_virtual?: boolean;
 	exclude_assigned_virtual_keys?: boolean;
 	for_user_assignment?: boolean;
-	sort_by?: "name" | "budget_spent" | "created_at" | "status";
+	sort_by?: VirtualKeySortBy;
 	order?: "asc" | "desc";
 	export?: boolean;
 	/** Exact-match metadata filters, sent as metadata_<key>=<value> and AND-ed server-side. */
@@ -409,6 +425,8 @@ export interface GetTeamsParams {
 	offset?: number;
 	search?: string;
 	customer_id?: string;
+	sort_by?: string;
+	order?: "asc" | "desc";
 }
 
 export interface GetTeamsResponse {
@@ -423,6 +441,8 @@ export interface GetCustomersParams {
 	limit?: number;
 	offset?: number;
 	search?: string;
+	sort_by?: string;
+	order?: "asc" | "desc";
 }
 
 export interface GetCustomersResponse {
@@ -687,6 +707,9 @@ export interface PricingOverridePatch {
 	output_cost_per_standard_speech_audio_token_voice_live?: number;
 	input_cost_per_custom_speech_audio_token_voice_live?: number;
 	output_cost_per_custom_speech_audio_token_voice_live?: number;
+	// Realtime avatar
+	output_cost_per_avatar_second?: number;
+	output_cost_per_custom_avatar_second?: number;
 	// Other
 	web_search_cost_per_request?: number;
 	input_cost_per_query?: number;

@@ -17,8 +17,6 @@
 		"datasheet": "Editor delle schede tecniche",
 		"modelProviders": "Provider di modelli",
 		"budgetsLimits": "Budget e limiti",
-		"routingRules": "Regole di routing",
-		"complexityRouter": "Router di complessità",
 		"routers": "Router",
 		"circuitBreaker": "Circuit Breaker",
 		"pricingOverrides": "Override dei prezzi",
@@ -87,9 +85,10 @@
 		"agentSettings": "Impostazioni agent",
 		"orgChart": "Organigramma",
 		"incidents": "Incidenti",
-		"cluster": "Cluster",
+		"systemHealth": "Stato del sistema",
 		"clusterNodes": "Nodi",
 		"clusterStorage": "Storage",
+		"inMemoryData": "Dati in memoria",
 		"skills": "Skills",
 		"skillsSettings": "Impostazioni Skills"
 	},
@@ -108,8 +107,6 @@
 		"datasheet": "Modifica limiti, funzionalità e prezzi dei modelli",
 		"modelProviders": "Configura i modelli",
 		"budgetsLimits": "Budget e rate limit",
-		"routingRules": "Regole di routing intelligente",
-		"complexityRouter": "Routing per livello di complessità",
 		"circuitBreaker": "Fallback automatico quando gli endpoint primari falliscono",
 		"pricingOverrides": "Override dei prezzi con ambito",
 		"modelSettings": "Configurazione modelli e routing",
@@ -172,11 +169,12 @@
 		"agentSettings": "Configurazione di Agent Gateway",
 		"orgChart": "Budget e utilizzo per business unit, team e utenti",
 		"guardrailIncidents": "Richieste bloccate o segnalate dai guardrail",
-		"cluster": "Monitora il cluster Bifrost",
+		"systemHealth": "Monitora nodi, storage e dati in memoria",
 		"clusterNodes": "Stato dei nodi, CPU, memoria e frequenza delle richieste",
 		"clusterStorage": "Database dello store di configurazione e log, pool e query lente",
+		"inMemoryData": "Voci e dimensione stimata di ciò che ogni nodo tiene in memoria",
 		"clusterIncidents": "Incidenti di memoria, consegna dei messaggi e database",
-		"clusterSettings": "Monitoraggio, conservazione dei campioni e soglia di memoria",
+		"clusterSettings": "Snapshot, monitoraggio, conservazione dei campioni e soglia di memoria",
 		"adaptiveRoutingIncidents": "Incidenti del routing adattivo",
 		"skills": "Gestisci le skill e le impostazioni del marketplace",
 		"skillsSettings": "Configurazione del marketplace delle skill"
@@ -227,7 +225,6 @@
 			"team": "Crea team",
 			"customer": "Crea cliente",
 			"user": "Crea utente",
-			"routingRule": "Crea regola di routing",
 			"mcpServer": "Aggiungi server MCP",
 			"modelLimit": "Crea limite modello",
 			"webhook": "Crea webhook",
@@ -245,7 +242,8 @@
 			"prompt": "Crea prompt",
 			"promptFolder": "Crea cartella di prompt",
 			"skill": "Crea skill",
-			"apiKey": "Crea chiave API"
+			"apiKey": "Crea chiave API",
+			"modelRouter": "Crea router"
 		},
 		"toast": {
 			"linkCopied": "Link copiato",
@@ -331,6 +329,7 @@
 		"promptRepository": "Repository prompt",
 		"modelProviders": "Provider di modelli",
 		"routingTree": "Albero di routing",
+		"systemHealthSettings": "Impostazioni dello stato del sistema",
 		"userProvisioning": "Provisioning utenti"
 	},
 	"error": {
@@ -568,12 +567,17 @@
 			"no_bifrost_mcp": {
 				"summary": "Warp non è configurato su questo deployment.",
 				"cause": "Warp richiede il Bifrost MCP per leggere la configurazione di questo deployment, e non è caricato.",
-				"suggestions": ["Chiedi a un amministratore di impostare l'URL di Bifrost in Impostazioni client."]
+				"suggestions": [
+					"Chiedi a un amministratore di impostare l'URL di Bifrost in Impostazioni client."
+				]
 			},
 			"not_configured": {
 				"summary": "Warp non è ancora configurato.",
 				"cause": "Nessun fornitore e modello impostati, oppure Warp è disattivato nelle impostazioni.",
-				"suggestions": ["Apri le impostazioni Warp e scegli un fornitore e un modello.", "Assicurati che Enable Warp sia attivo."]
+				"suggestions": [
+					"Apri le impostazioni Warp e scegli un fornitore e un modello.",
+					"Assicurati che Enable Warp sia attivo."
+				]
 			},
 			"max_iterations": {
 				"summary": "Warp non è riuscito a chiudere una risposta.",
@@ -619,7 +623,10 @@
 			"unknown": {
 				"summary": "Qualcosa è andato storto.",
 				"cause": "Warp ha restituito un errore senza un codice riconosciuto.",
-				"suggestions": ["Riprova la domanda.", "Se continua, segnalalo con i dettagli qui sotto."]
+				"suggestions": [
+					"Riprova la domanda.",
+					"Se continua, segnalalo con i dettagli qui sotto."
+				]
 			},
 			"access_denied": {
 				"summary": "Il tuo account non ha accesso al modello di Warp.",

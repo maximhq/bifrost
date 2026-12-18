@@ -40,8 +40,12 @@ type WSResponsesHandler struct {
 	upgrader     ws.FastHTTPUpgrader
 }
 
-// NewWSResponsesHandler creates a new WebSocket Responses handler.
-func NewWSResponsesHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) *WSResponsesHandler {
+// NewWSResponsesHandler creates a new WebSocket Responses handler. client, config and pool are
+// required.
+func NewWSResponsesHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) (*WSResponsesHandler, error) {
+	if err := requireWSDependencies("ws responses", client, config, pool); err != nil {
+		return nil, err
+	}
 	maxConns := config.WebSocketConfig.MaxConnections
 
 	return &WSResponsesHandler{
@@ -58,10 +62,29 @@ func NewWSResponsesHandler(client *bifrost.Bifrost, config *lib.Config, pool *bf
 				if origin == "" {
 					return true
 				}
-				return IsOriginAllowed(origin, config.ClientConfig.AllowedOrigins)
+				return IsOriginAllowed(origin, config.ClientSettings().AllowedOrigins)
 			},
 		},
+	}, nil
+}
+
+// requireWSDependencies returns the missing-dependency error for the first of a WebSocket
+// handler's required dependencies that is nil (client, config with its WebSocket config and
+// its live store, pool), naming handler, or nil when all are set.
+func requireWSDependencies(handler string, client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) error {
+	switch {
+	case client == nil:
+		return MissingDependency(handler, "client")
+	case config == nil:
+		return MissingDependency(handler, "config")
+	case pool == nil:
+		return MissingDependency(handler, "pool")
+	case config.WebSocketConfig == nil:
+		return MissingDependency(handler, "config.WebSocketConfig")
+	case config.LiveStore == nil:
+		return MissingDependency(handler, "config.LiveStore")
 	}
+	return nil
 }
 
 // Close gracefully shuts down all active WebSocket responses sessions.
@@ -93,9 +116,7 @@ func (h *WSResponsesHandler) endSession(conn *ws.Conn) {
 	if session := h.sessions.Get(conn); session != nil {
 		if upstream := session.Upstream(); upstream != nil {
 			session.SetUpstream(nil)
-			if h.pool != nil {
-				h.pool.Discard(upstream)
-			}
+			h.pool.Discard(upstream)
 		}
 	}
 	h.sessions.Remove(conn)
@@ -133,6 +154,7 @@ type sessionHeaders struct {
 	xiAPIKey      string
 	baggage       string
 	headers       map[string][]string
+	queryParams   map[string]string
 }
 
 // captureSessionHeaders copies all request headers for use after the setup request ends.
@@ -150,6 +172,12 @@ func captureSessionHeaders(ctx *fasthttp.RequestCtx) *sessionHeaders {
 	for key, value := range ctx.Request.Header.All() {
 		k := strings.ToLower(string(key))
 		capturedHeaders.headers[k] = append(capturedHeaders.headers[k], string(value))
+	}
+	if queryArgs := ctx.URI().QueryArgs(); queryArgs.Len() > 0 {
+		capturedHeaders.queryParams = make(map[string]string, queryArgs.Len())
+		for key, value := range queryArgs.All() {
+			capturedHeaders.queryParams[strings.ToLower(string(key))] = string(value)
+		}
 	}
 	return capturedHeaders
 }
@@ -236,6 +264,56 @@ func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHe
 	if parentRequestID, _ := bifrostCtx.Value(schemas.BifrostContextKeyParentRequestID).(string); parentRequestID == "" {
 		bifrostCtx.SetValue(schemas.BifrostContextKeyParentRequestID, session.ID())
 	}
+
+	// Run PreRequestHook so governance routing rules / load balancing can rewrite
+	// provider/model before we select the upstream. The native WS path below bypasses
+	// handleStreamRequest (where these hooks normally run), so without this the request
+	// would always stick to the provider parsed from the model string (default: openai).
+	// Mirrors the live gateway (livesession.go resolveSession). createBifrostContextFromHeaders
+	// already surfaces the upgrade-request headers; add its query so CEL rules
+	// (headers[...] / params[...]) see the same shape they would for normal HTTP requests.
+	if setupHeaders != nil && len(setupHeaders.queryParams) > 0 {
+		bifrostCtx.SetValue(schemas.BifrostContextKeyRequestQuery, setupHeaders.queryParams)
+	}
+	preReq := &schemas.BifrostRequest{
+		RequestType:      schemas.WebSocketResponsesRequest,
+		ResponsesRequest: bifrostReq,
+	}
+	h.client.RunPreRequestHooks(bifrostCtx, preReq)
+	// A hook may replace the request rather than edit it. The HTTP bridge skips the hooks, so
+	// it must dispatch the replacement, with its input, params and fallbacks.
+	if preReq.ResponsesRequest != nil {
+		bifrostReq = preReq.ResponsesRequest
+	}
+	routedProvider, routedModel, _ := preReq.GetRequestFields()
+	if routedProvider == "" {
+		// Mirror the empty-provider check in core handleRequest: no routing layer could
+		// resolve a provider for this model.
+		cancel()
+		writeWSError(session, 400, "invalid_request_error", "no provider could be resolved for model "+bifrostReq.Model)
+		return
+	}
+	bifrostReq.Provider = routedProvider
+	if routedModel != "" {
+		bifrostReq.Model = routedModel
+	}
+
+	// Recompute the store override if routing changed the provider — DisableStore is a
+	// per-provider setting and must reflect the provider the request will actually hit.
+	if routedProvider != provider {
+		if stored, ok := h.config.LiveStore.Collections.Providers.Get(string(routedProvider)); ok &&
+			stored.Config.OpenAIConfig != nil && stored.Config.OpenAIConfig.DisableStore {
+			event.Store = schemas.Ptr(false)
+		} else {
+			event.Store = schemas.Ptr(true)
+		}
+		if bifrostReq.Params != nil {
+			bifrostReq.Params.Store = event.Store
+		}
+	}
+
+	// Pin after routing: the session key is per provider, so it must be validated against
+	// the provider and model this turn will actually hit.
 	h.pinSessionKey(bifrostCtx, session, bifrostReq)
 
 	// Rewrite the raw event for upstream: strip provider/ prefix from model,
@@ -860,6 +938,18 @@ func createBifrostContextFromHeaders(handlerStore lib.HandlerStore, setupHeaders
 			}
 		}
 		ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, requestHeaders)
+		// The session id, TTL and affinity are read as on HTTP (x-bf-session-id, then the harness's
+		// own header), so a WebSocket session gets the same session-based key stickiness, the same
+		// opt-out and TTL override, and the session id in logs.
+		if sessionID := lib.ResolveSessionIDFromHeaders(requestHeaders); sessionID != "" {
+			ctx.SetValue(schemas.BifrostContextKeySessionID, sessionID)
+		}
+		if ttl, ok := requestHeaders["x-bf-session-ttl"]; ok {
+			lib.ApplySessionTTLHeader(ctx, ttl)
+		}
+		if affinity, ok := requestHeaders["x-bf-session-affinity"]; ok {
+			lib.ApplySessionAffinityHeader(ctx, affinity)
+		}
 	}
 
 	if sessionID := lib.ParseSessionIDFromBaggage(setupHeaders.baggage); sessionID != "" {

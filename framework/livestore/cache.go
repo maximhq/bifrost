@@ -32,11 +32,14 @@ type CacheLoader[V any] func() (value V, indexKey string, err error)
 //     cache key holding it, so a write path that knows only the row can evict it.
 //   - An optional validator runs on every hit; an entry it rejects is removed and reported as a
 //     miss, so callers fall through to their full load path.
+//   - Optional labels (WithCacheLabels) file each entry under strings its key and value name, so
+//     EvictByLabel, and Store.DeleteByLabel, drop every entry filed under one label without a sweep.
 //
 // The cache holds no lock across a loader call, so loaders may do database reads or network I/O.
 // Unlike an LRU, a Cache has no capacity: entries stay until evicted or expired.
 type Cache[V any] struct {
 	store   *Store
+	name    string
 	entries *Table[string, cacheEntry[V]]
 	// byIndex maps a secondary-index key to the cache key holding it; a binding expires with its
 	// entry.
@@ -52,6 +55,10 @@ type Cache[V any] struct {
 	ttl         func(V) time.Duration
 	negative    func(V) bool
 	negativeTTL time.Duration
+	// interns are the Interns declarations, which the entries table applies.
+	interns []tableIntern[cacheEntry[V]]
+	// labels is the WithCacheLabels function, which the entries table applies; nil for none.
+	labels func(key string, value V) []string
 
 	// fills runs loads, one per key at a time, never sharing a load that started before a caller.
 	fills readGroup
@@ -66,34 +73,49 @@ type cacheEntry[V any] struct {
 	version  uint64
 }
 
-// CacheOption configures a Cache.
-type CacheOption[V any] func(*Cache[V])
+// CacheOption configures a Cache: WithSharedFills, WithValidator, WithCacheTTL,
+// WithCacheNegativeTTL, WithCacheLabels and Interns make one.
+type CacheOption[V any] interface{ applyCache(*Cache[V]) }
+
+// cacheOptionFunc is a CacheOption that sets fields of a cache.
+type cacheOptionFunc[V any] func(*Cache[V])
+
+// applyCache sets the option on c.
+func (f cacheOptionFunc[V]) applyCache(c *Cache[V]) { f(c) }
 
 // WithSharedFills makes callers of Fill that arrive while a load for the key is running share that
 // load's result or error, instead of waiting for a load that starts after their call. It is for
 // loads whose answer does not depend on when they started, such as a call to an upstream service,
 // where concurrent callers should cause one call. Errors are still never cached.
 func WithSharedFills[V any]() CacheOption[V] {
-	return func(c *Cache[V]) { c.fills.shareInFlight = true }
+	return cacheOptionFunc[V](func(c *Cache[V]) { c.fills.shareInFlight = true })
 }
 
 // WithValidator installs a hit-time validity check: entries for which valid returns false are
 // removed and reported as misses.
 func WithValidator[V any](valid func(V) bool) CacheOption[V] {
-	return func(c *Cache[V]) { c.validator = valid }
+	return cacheOptionFunc[V](func(c *Cache[V]) { c.validator = valid })
 }
 
 // WithCacheTTL gives each entry the TTL ttl reports for its value, so entries nobody reads again do
 // not stay. Zero keeps the entry until it is evicted; a negative TTL means the value has already
 // run out, and it is not installed.
 func WithCacheTTL[V any](ttl func(V) time.Duration) CacheOption[V] {
-	return func(c *Cache[V]) { c.ttl = ttl }
+	return cacheOptionFunc[V](func(c *Cache[V]) { c.ttl = ttl })
 }
 
 // WithCacheNegativeTTL keeps negative results, the ones negative matches, for ttl only. Zero keeps
 // them until they are evicted, as for any entry, and a negative ttl keeps no negative result.
 func WithCacheNegativeTTL[V any](negative func(V) bool, ttl time.Duration) CacheOption[V] {
-	return func(c *Cache[V]) { c.negative, c.negativeTTL = negative, ttl }
+	return cacheOptionFunc[V](func(c *Cache[V]) { c.negative, c.negativeTTL = negative, ttl })
+}
+
+// WithCacheLabels files each entry under the labels labels returns for its key and value, as
+// WithLabels does for a table: EvictByLabel drops every entry filed under one label without a sweep,
+// and Store.DeleteByLabel reaches the cache through it, so the same naming rules apply. labels runs
+// on every install and removal, under the cache's lock, so it must be fast and pure.
+func WithCacheLabels[V any](labels func(key string, value V) []string) CacheOption[V] {
+	return cacheOptionFunc[V](func(c *Cache[V]) { c.labels = labels })
 }
 
 // NewCache creates a cache under name. Its two tables are the store's own, internal:<name> and
@@ -107,7 +129,16 @@ func (s *Store) NewCache[V any](ctx context.Context, name string, opts ...CacheO
 	if name == "" {
 		return nil, errors.New("livestore: empty cache name")
 	}
+	c := &Cache[V]{store: s, name: name}
+	for _, opt := range opts {
+		opt.applyCache(c)
+	}
+	// The options are applied first, so the entries table has its Interns before it is shared.
 	entries := newTable[string, cacheEntry[V]](internalPrefix+name, tableOptions{})
+	entries.interns = c.interns
+	if labels := c.labels; labels != nil {
+		entries.labels = func(key string, e cacheEntry[V]) []string { return labels(key, e.value) }
+	}
 	if err := s.addTable(entries.Name(), entries, ""); err != nil {
 		return nil, err
 	}
@@ -116,10 +147,10 @@ func (s *Store) NewCache[V any](ctx context.Context, name string, opts ...CacheO
 		s.dropTable(entries.Name())
 		return nil, err
 	}
-	c := &Cache[V]{store: s, entries: entries, byIndex: byIndex}
-	for _, opt := range opts {
-		opt(c)
-	}
+	c.entries, c.byIndex = entries, byIndex
+	s.tablesMu.Lock()
+	s.caches = append(s.caches, c)
+	s.tablesMu.Unlock()
 	return c, nil
 }
 
@@ -303,6 +334,30 @@ func (c *Cache[V]) EvictWhere(pred func(key string) bool) {
 		}
 	}
 }
+
+// EvictByLabel removes every entry filed under label (see WithCacheLabels), expired or not, with its
+// index binding, and reports how many it removed. The generation moves, as for every eviction, so a
+// fill that started before it cannot re-install what it removed. A cache created without
+// WithCacheLabels files no labels, removes nothing and leaves its running fills alone.
+func (c *Cache[V]) EvictByLabel(label string) int {
+	if c.labels == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.generation++
+	removed := 0
+	for _, key := range c.entries.keysWithLabel(label) {
+		if cur, ok := c.entries.held(key); ok {
+			c.removeLocked(key, cur)
+			removed++
+		}
+	}
+	return removed
+}
+
+// cacheName is the name the cache was created under.
+func (c *Cache[V]) cacheName() string { return c.name }
 
 // Flush drops every entry.
 func (c *Cache[V]) Flush() {

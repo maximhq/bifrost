@@ -3,12 +3,14 @@ package server
 import (
 	"context"
 	"testing"
+	"time"
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/queryscope"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -74,4 +76,57 @@ func TestRefreshPromptsServesWhatIsStoredWhateverTheCallerSees(t *testing.T) {
 	latest, ok := config.LiveStore.Collections.PromptVersions.GetBy(registry.PromptVersionLatest, "p1")
 	require.True(t, ok)
 	require.Len(t, latest.Messages, 1)
+}
+
+// TestAPromptKeepsALatestVersionWhenItsLatestIsDeleted checks the delete of a prompt's latest
+// version, which updates the prompt: memory holds a latest version at every moment, so a request
+// that names no version is always answered with one. It is the deleted version until the prompt is
+// re-read, and it stays the deleted one when that read fails.
+func TestAPromptKeepsALatestVersionWhenItsLatestIsDeleted(t *testing.T) {
+	SetLogger(bifrost.NewNoOpLogger())
+	ctx := context.Background()
+	config := libtest.Config(t, nil, nil)
+	server := &BifrostHTTPServer{Config: config, Ctx: schemas.NewBifrostContext(ctx, schemas.NoDeadline)}
+	versions := config.LiveStore.Collections.PromptVersions
+
+	require.NoError(t, config.ConfigStore.CreatePrompt(ctx, &configstoreTables.TablePrompt{ID: "p1", Name: "Support"}))
+	rows := make([]*configstoreTables.TablePromptVersion, 3)
+	for i := range rows {
+		rows[i] = &configstoreTables.TablePromptVersion{PromptID: "p1", Messages: []configstoreTables.TablePromptVersionMessage{{Message: []byte(`{"role":"system","content":"hi"}`)}}}
+		require.NoError(t, config.ConfigStore.CreatePromptVersion(ctx, rows[i]))
+	}
+	require.NoError(t, server.RefreshPrompts(ctx, []string{"p1"}, false))
+
+	reads := 0
+	require.NoError(t, config.ConfigStore.DB().Callback().Query().Before("gorm:query").Register("test:latest_version_held", func(*gorm.DB) {
+		reads++
+		_, held := versions.GetBy(registry.PromptVersionLatest, "p1")
+		require.True(t, held, "the prompt has no latest version while its rows are read")
+	}))
+	var failures readFailures
+	failures.install(t, config.ConfigStore.DB())
+	remove := func(version *configstoreTables.TablePromptVersion, failed int32) error {
+		failures.left.Store(0)
+		require.NoError(t, config.ConfigStore.DeletePromptVersion(ctx, version.ID))
+		reads = 0
+		failures.left.Store(failed)
+		// A deadline shorter than the write retry's wait, so a failed read is not retried.
+		ctx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		return server.RefreshPrompts(ctx, []string{"p1"}, false)
+	}
+
+	require.NoError(t, remove(rows[2], 0))
+	require.NotZero(t, reads)
+	latest, held := versions.GetBy(registry.PromptVersionLatest, "p1")
+	require.True(t, held)
+	require.Equal(t, rows[1].ID, latest.ID)
+	_, held = versions.Get(registry.NumericID(rows[2].ID))
+	require.False(t, held, "the deleted version goes with the re-read")
+
+	err := remove(rows[1], -1)
+	require.True(t, lib.IsSavedNotApplied(err), "got %v", err)
+	latest, held = versions.GetBy(registry.PromptVersionLatest, "p1")
+	require.True(t, held, "a failed read keeps the version the prompt had")
+	require.Equal(t, rows[1].ID, latest.ID)
 }

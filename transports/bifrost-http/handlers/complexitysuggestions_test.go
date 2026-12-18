@@ -13,6 +13,7 @@ import (
 	"github.com/fasthttp/router"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/plugins/routing"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
@@ -120,11 +121,10 @@ func (m *suggestionManagerFake) TestComplexitySuggestionPhrases(_ context.Contex
 	return suggestrun.PhraseTest{Phrases: []suggestrun.TestedPhrase{{Tier: phrases[0].Tier, Text: phrases[0].Text}}, TakenOver: 1}, nil
 }
 
-// suggestionsConfigStore answers the analyzer config read the endpoints use
-// for the schedule.
+// suggestionsConfigStore is the ConfigStore the suggestion endpoints read: the
+// routers they serve and the schedule they report.
 type suggestionsConfigStore struct {
 	configstore.ConfigStore
-	config   *configstore.ComplexityAnalyzerConfig
 	schedule *tables.TableComplexitySuggestionSchedule
 	routers  map[string]*configstore.ModelRouter
 }
@@ -175,16 +175,12 @@ func suggestionTestRouter() *configstore.ModelRouter {
 	}}
 }
 
-func (s suggestionsConfigStore) GetComplexityAnalyzerConfig(context.Context) (*configstore.ComplexityAnalyzerConfig, error) {
-	return s.config, nil
-}
-
 func (s suggestionsConfigStore) GetComplexitySuggestionSchedule(context.Context, string) (*tables.TableComplexitySuggestionSchedule, error) {
 	return s.schedule, nil
 }
 
 // ReloadModelRouter records a router reload.
-func (f *suggestionManagerFake) ReloadModelRouter(_ context.Context, id string) error {
+func (f *suggestionManagerFake) ReloadModelRouter(_ context.Context, id string, opts ...livestore.RefreshOption) error {
 	if f.reloads == nil {
 		f.reloads = map[string]int{}
 	}
@@ -202,10 +198,7 @@ func suggestionHandler(t *testing.T) (*router.Router, *suggestionManagerFake) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ls.Close(ctx) })
 	manager := &suggestionManagerFake{store: ls, texts: map[string]string{"log-1": "where is my refund for order 12"}, version: "bank-v2"}
-	// Suggestions are set per model router; the global config cannot hold
-	// them, so a schedule read from it would report them off.
-	config := &configstore.ComplexityAnalyzerConfig{}
-	h, err := NewRoutingHandler(manager, suggestionsConfigStore{config: config, routers: map[string]*configstore.ModelRouter{"default": suggestionTestRouter()}})
+	h, err := NewRoutingHandler(manager, suggestionsConfigStore{routers: map[string]*configstore.ModelRouter{"default": suggestionTestRouter()}})
 	require.NoError(t, err)
 	r := router.New()
 	h.RegisterRoutes(r)
@@ -262,7 +255,7 @@ func TestComplexitySuggestionsRouterNotServed(t *testing.T) {
 	t.Cleanup(func() { _ = ls.Close(context.Background()) })
 	// The plugin serves only "default"; "unserved" is saved but not loaded.
 	manager := &suggestionManagerFake{store: ls, version: "bank-v2"}
-	store := suggestionsConfigStore{config: &configstore.ComplexityAnalyzerConfig{}, routers: map[string]*configstore.ModelRouter{"unserved": {ID: "unserved", Name: "Unserved"}}}
+	store := suggestionsConfigStore{routers: map[string]*configstore.ModelRouter{"unserved": {ID: "unserved", Name: "Unserved"}}}
 	h, err := NewRoutingHandler(manager, store)
 	require.NoError(t, err)
 	r := router.New()

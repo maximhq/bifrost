@@ -252,25 +252,24 @@ func TestKeysShareTheirGrantSet(t *testing.T) {
 	clock := setClock(t, time.Unix(1_000_000, 0))
 	s := loadedGovernance(t, db)
 	cols := s.Collections
-	grantsOf := func(id string) registry.GrantSetID {
+	grantsOf := func(id string) *registry.GrantSet {
 		t.Helper()
 		k, ok := cols.VirtualKeys.Get(id)
 		require.True(t, ok, id)
-		_, held := cols.GrantSet(k.Grants)
-		require.True(t, held, "%s's grant set is held", id)
+		require.NotNil(t, k.Grants, id)
+		held, ok := sharedCopy(cols.grantSets, Hash(k.Grants.ID))
+		require.True(t, ok, "%s's grant set is held", id)
+		require.Same(t, held, k.Grants, "%s holds the shared copy", id)
 		return k.Grants
 	}
-	require.NotEqual(t, grantsOf("vk-1"), grantsOf("vk-2"), "vk-1 holds a provider config vk-2 does not")
+	require.NotSame(t, grantsOf("vk-1"), grantsOf("vk-2"), "vk-1 holds a provider config vk-2 does not")
 
 	require.NoError(t, db.Omit(clause.Associations).Create(&tables.TableVirtualKeyProviderConfig{
 		VirtualKeyID: "vk-2", Provider: "openai", AllowedModels: schemas.WhiteList{"*"},
 	}).Error)
 	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindVirtualKey, ID: "vk-2"}}))
 	shared := grantsOf("vk-1")
-	require.Equal(t, shared, grantsOf("vk-2"), "keys granted the same things share a set")
-	one, _ := cols.GrantSet(grantsOf("vk-1"))
-	two, _ := cols.GrantSet(grantsOf("vk-2"))
-	require.Same(t, one, two, "the set is stored once")
+	require.Same(t, shared, grantsOf("vk-2"), "keys granted the same things share one copy of their set")
 	k1, _ := cols.VirtualKeys.Get("vk-1")
 	k2, _ := cols.VirtualKeys.Get("vk-2")
 	require.NotEqual(t, k1.ProviderLimits[0].ConfigID, k2.ProviderLimits[0].ConfigID, "what funds each config stays with its key")
@@ -278,13 +277,13 @@ func TestKeysShareTheirGrantSet(t *testing.T) {
 	require.NoError(t, db.Model(&tables.TableVirtualKeyProviderConfig{}).Where("virtual_key_id = ?", "vk-2").
 		UpdateColumn("allowed_models", `["gpt-4o"]`).Error)
 	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindVirtualKey, ID: "vk-2"}}))
-	require.NotEqual(t, shared, grantsOf("vk-2"), "a key whose grants change moves to its own set")
-	require.Equal(t, shared, grantsOf("vk-1"))
+	require.NotSame(t, shared, grantsOf("vk-2"), "a key whose grants change moves to its own set")
+	require.Same(t, shared, grantsOf("vk-1"))
 
 	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindVirtualKey, ID: "vk-1", Remove: true}}))
 	*clock = clock.Add(internedGrace + time.Second)
 	s.sweep()
-	_, held := cols.GrantSet(shared)
+	_, held := sharedCopy(cols.grantSets, Hash(shared.ID))
 	require.False(t, held, "a set no key holds is dropped after the grace period")
 	grantsOf("vk-2")
 }
@@ -304,8 +303,11 @@ func TestFileRecordsHoldEachKeysGrantSet(t *testing.T) {
 	require.NoError(t, s.LoadRecords(context.Background(), s.Collections.FileRecords(fc)))
 	k, ok := s.Collections.VirtualKeys.Get("vk-1")
 	require.True(t, ok)
-	set, ok := s.Collections.GrantSet(k.Grants)
+	set := k.Grants
+	require.NotNil(t, set, "the key carries its grant set")
+	held, ok := sharedCopy(s.Collections.grantSets, Hash(set.ID))
 	require.True(t, ok, "the key's grant set is held")
+	require.Same(t, held, set, "the key holds the shared copy")
 	require.Len(t, set.Providers, 1)
 	require.Equal(t, "openai", set.Providers[0].Provider)
 }
@@ -362,43 +364,6 @@ func TestKeysAreFoundByCreatorAndBusinessUnit(t *testing.T) {
 	require.Equal(t, []string{"vk-b"}, ids(registry.VirtualKeyByCreator, "user-2"))
 }
 
-// TestRoutingRulesAreFoundByScopeWithTheirTargets checks that routing rules load with their targets
-// and are listed by scope, global rules under one key whatever scope ID they carry, and that a
-// refresh moves a rule whose scope changed.
-func TestRoutingRulesAreFoundByScopeWithTheirTargets(t *testing.T) {
-	ctx := context.Background()
-	db := governanceDB(t).DB()
-	team := "team-1"
-	model := "gpt-4o"
-	for _, r := range []*tables.TableRoutingRule{
-		{ID: "r-global", Name: "global", Scope: "global", CelExpression: "true", Priority: 1},
-		{ID: "r-team", Name: "team", Scope: "team", ScopeID: &team, CelExpression: "true", Priority: 2},
-	} {
-		require.NoError(t, db.Omit(clause.Associations).Create(r).Error)
-	}
-	require.NoError(t, db.Create(&tables.TableRoutingTarget{RuleID: "r-team", Model: &model, Weight: 1}).Error)
-	s := loadedGovernance(t, db)
-	ids := func(key string) []string {
-		var out []string
-		for _, r := range s.Collections.RoutingRules.List(registry.RoutingRuleByScope, key) {
-			out = append(out, r.ID)
-		}
-		return out
-	}
-	require.Equal(t, []string{"r-global"}, ids(registry.RoutingRuleScopeKey("global", "")))
-	require.Equal(t, []string{"r-global"}, ids(registry.RoutingRuleScopeKey("global", "ignored")))
-	require.Equal(t, []string{"r-team"}, ids(registry.RoutingRuleScopeKey("team", team)))
-	teamRule, ok := s.Collections.RoutingRules.Get("r-team")
-	require.True(t, ok)
-	require.Len(t, teamRule.Targets, 1)
-	require.Equal(t, model, *teamRule.Targets[0].Model)
-
-	require.NoError(t, db.Model(&tables.TableRoutingRule{}).Where("id = ?", "r-team").Updates(map[string]any{"scope": "global", "scope_id": nil}).Error)
-	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindRoutingRule, ID: "r-team"}}))
-	require.Equal(t, []string{"r-global", "r-team"}, ids(registry.RoutingRuleScopeKey("global", "")))
-	require.Empty(t, ids(registry.RoutingRuleScopeKey("team", team)))
-}
-
 // TestUnreadableModelRouterFailsTheLoadAndKeepsItsRecordOnRefresh checks that a router stored in a
 // form this version cannot read fails the boot load and a refresh of the whole kind, naming the
 // router, and that a refresh of a router that became unreadable fails and keeps its record.
@@ -406,7 +371,6 @@ func TestUnreadableModelRouterFailsTheLoadAndKeepsItsRecordOnRefresh(t *testing.
 	ctx := context.Background()
 	cs := governanceDB(t)
 	config := configstore.ComplexityAnalyzerConfig{
-		TierBoundaries: configstore.ComplexityTierBoundaries{SimpleMedium: 0.10, MediumComplex: 0.30},
 		Keywords: configstore.ComplexityEditableKeywordConfig{
 			SimpleKeywords: []string{"hello"}, MediumKeywords: []string{"api"}, ComplexKeywords: []string{"tradeoffs"},
 		},
@@ -439,6 +403,66 @@ func TestUnreadableModelRouterFailsTheLoadAndKeepsItsRecordOnRefresh(t *testing.
 	kept, ok = s.Collections.ModelRouters.Get("fine")
 	require.True(t, ok)
 	require.Same(t, fine, kept, "a refresh that cannot read the row keeps the record")
+}
+
+// TestModelRoutersAreFoundByTheRoutingRulesTheyWereMadeFrom checks that a router is found by each
+// routing rule its meta names, in ID order when several routers name one rule, that a router not
+// made from a rule is found by none, and that a removed router leaves the index.
+func TestModelRoutersAreFoundByTheRoutingRulesTheyWereMadeFrom(t *testing.T) {
+	ctx := context.Background()
+	cs := governanceDB(t)
+	for _, r := range []configstore.ModelRouter{
+		{ID: "tier-simple", Name: "Simple tier", Mode: tables.ModelRouterModeConditional, Meta: &tables.ModelRouterMeta{RoutingRuleIDs: []string{"tier-simple", "tier-medium"}}},
+		{ID: "promo", Name: "Promo", Mode: tables.ModelRouterModeConditional, Meta: &tables.ModelRouterMeta{RoutingRuleIDs: []string{"promo"}}},
+		{ID: "promo-2", Name: "Promo (2)", Mode: tables.ModelRouterModeConditional, Meta: &tables.ModelRouterMeta{RoutingRuleIDs: []string{"promo"}}},
+		{ID: "support", Name: "Support desk", Mode: tables.ModelRouterModeConditional},
+	} {
+		require.NoError(t, cs.CreateModelRouter(ctx, &r))
+	}
+	s := loadedGovernance(t, cs.DB())
+	ids := func(rule string) []string {
+		var out []string
+		for _, r := range s.Collections.ModelRouters.List(registry.ModelRouterByRoutingRule, rule) {
+			out = append(out, r.Router.ID)
+		}
+		return out
+	}
+
+	require.Equal(t, []string{"tier-simple"}, ids("tier-medium"), "a merged rule names the router it went into")
+	require.Equal(t, []string{"promo", "promo-2"}, ids("promo"), "a split rule names every piece, in ID order")
+	first, ok := s.Collections.ModelRouters.GetBy(registry.ModelRouterByRoutingRule, "promo")
+	require.True(t, ok)
+	require.Equal(t, "promo", first.Router.ID, "the lowest ID first")
+	require.Empty(t, ids("support"), "a router not made from a rule is found by no rule")
+
+	before := s.Views.RouterRankingGroups()
+	owner, members := before.Resolve("tier-medium")
+	require.Equal(t, "tier-simple", owner)
+	require.Equal(t, []string{"tier-simple", "tier-medium"}, members)
+	require.Len(t, before, 2, "standalone IDs and split pieces with an exact owner need no mapping")
+	if !raceEnabled {
+		require.Zero(t, testing.AllocsPerRun(100, func() { _, _ = s.Views.RouterRankingGroups().Resolve("tier-medium") }))
+	}
+
+	require.NoError(t, cs.DeleteModelRouter(ctx, "promo"))
+	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindModelRouter, ID: "promo"}}))
+	require.Equal(t, []string{"promo-2"}, ids("promo"), "a removed router leaves the index")
+
+	owner, members = s.Views.RouterRankingGroups().Resolve("promo")
+	require.Equal(t, "promo-2", owner, "deleting the exact owner transfers its rule to the remaining piece")
+	require.ElementsMatch(t, []string{"promo", "promo-2"}, members)
+	owner, members = before.Resolve("promo")
+	require.Equal(t, "promo", owner, "a request holding the old snapshot keeps its owner")
+	require.Nil(t, members)
+
+	for _, id := range []string{"promo", "tier-medium"} {
+		r := configstore.ModelRouter{ID: id, Name: id, Mode: tables.ModelRouterModeConditional}
+		require.NoError(t, cs.CreateModelRouter(ctx, &r))
+		require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindModelRouter, ID: id}}))
+	}
+	require.Empty(t, s.Views.RouterRankingGroups(), "exact IDs reclaim both rules and remove the last group")
+	_, members = before.Resolve("tier-medium")
+	require.Equal(t, []string{"tier-simple", "tier-medium"}, members)
 }
 
 // TestPromptVersionsAreFoundByNumberAndLatest checks that prompt versions load with their messages,

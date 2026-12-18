@@ -127,6 +127,37 @@ func BenchmarkProvidersForModel_Cached(b *testing.B) {
 	}
 }
 
+// BenchmarkProvidersForModel_Unknown measures a lookup of a name no provider serves, in a catalog
+// where seven of the fifteen datasheet providers have no keys, as in a gateway that configures some
+// of the datasheet's providers. "repeated" asks for one name again and again, as requests naming it
+// do; "uncached" drops the providersForModel memo every time, so every provider is asked.
+func BenchmarkProvidersForModel_Unknown(b *testing.B) {
+	mc, all := benchCatalog(b, 15, 50)
+	for p := range 15 {
+		provider := schemas.ModelProvider(fmt.Sprintf("provider%02d", p))
+		if p >= 8 {
+			mc.keyconf.RemoveProvider(provider)
+			continue
+		}
+		models := all[p*50 : (p+1)*50]
+		mc.live.Upsert(provider, "k1", false, models, nil)
+		mc.live.Upsert(provider, "k1", true, models, nil)
+	}
+	b.Run("repeated", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = mc.GetProvidersForModel("no-such-model")
+		}
+	})
+	b.Run("uncached", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			clearTable(mc.providersForModel)
+			_ = mc.GetProvidersForModel("no-such-model")
+		}
+	})
+}
+
 // IsModelAllowedForProvider with ["*"] is the exact call governance and the
 // loadbalancer make per request; measure it uncached vs cached.
 func BenchmarkIsModelAllowed_Uncached(b *testing.B) {
@@ -154,6 +185,35 @@ func BenchmarkGetModelsForProvider(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = mc.GetModelsForProvider(schemas.ModelProvider("provider00"))
+	}
+}
+
+// Measure the recomputation on a cache miss with several vLLM deployments
+// among other providers' live entries.
+func BenchmarkComputeModelsForProvider_VLLM(b *testing.B) {
+	mc, _ := benchCatalog(b, 15, 50)
+	for i := range 15 {
+		provider := schemas.ModelProvider(fmt.Sprintf("provider%02d", i))
+		mc.UpsertLive(provider, "k1", false, []string{fmt.Sprintf("model-%02d-000-2024-08-06", i)})
+	}
+	keys := make([]schemas.Key, 8)
+	for i := range keys {
+		servedName := fmt.Sprintf("served-%d", i)
+		alias := fmt.Sprintf("alias-%d", i)
+		keys[i] = schemas.Key{
+			ID:            fmt.Sprintf("vllm-key-%d", i),
+			Models:        schemas.WhiteList{"*"},
+			Aliases:       schemas.KeyAliases{alias: {ModelID: servedName}},
+			VLLMKeyConfig: &schemas.VLLMKeyConfig{ModelName: servedName},
+		}
+		mc.UpsertLive(schemas.VLLM, keys[i].ID, false, []string{servedName, alias})
+		mc.UpsertLive(schemas.VLLM, keys[i].ID, true, []string{servedName, "other"})
+	}
+	mc.SetKeyConfigForProvider(schemas.VLLM, keys)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		_ = mc.computeModelsForProvider(schemas.VLLM)
 	}
 }
 

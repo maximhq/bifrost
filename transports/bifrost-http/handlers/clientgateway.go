@@ -170,21 +170,27 @@ type clientGatewayEndpoint struct {
 // cache keep their entries in tables of store's live store, which is required;
 // Close drops them, so a later handler on the same store can create them again.
 func NewClientGatewayHandler(store *lib.Config, tempTokens *temptoken.Service, identityResolver OAuth2IdentityResolver, profiles ...ClientGatewayProfile) (*ClientGatewayHandler, error) {
-	if store == nil || store.LiveStore == nil {
-		return nil, fmt.Errorf("client gateway: %w", livestore.ErrNoLiveStore)
+	if store == nil {
+		return nil, MissingDependency("client gateway", "store")
+	}
+	if store.LiveStore == nil {
+		return nil, MissingDependency("client gateway", "store.LiveStore")
 	}
 	if len(profiles) == 0 {
 		profiles = clientGatewayProfiles
 	}
 	live := store.LiveStore
+	issuance, err := NewOAuth2IssuanceHandler(store, tempTokens, identityResolver)
+	if err != nil {
+		return nil, fmt.Errorf("client gateway: %w", err)
+	}
 	h := &ClientGatewayHandler{
 		store:            store,
 		live:             live,
-		issuance:         NewOAuth2IssuanceHandler(store, tempTokens, identityResolver),
+		issuance:         issuance,
 		tempTokens:       tempTokens,
 		identityResolver: identityResolver,
 	}
-	var err error
 	if h.deviceAuthLimiter, err = newIPRateLimiter(live, clientGatewayDeviceAuthWindowsTable, clientGatewayDeviceAuthorizationLimit, clientGatewayRateLimitWindow); err != nil {
 		return nil, h.failed(err)
 	}
@@ -310,10 +316,8 @@ func (h *ClientGatewayHandler) RegisterInferenceRoutes(r *router.Router, client 
 // from it, and the Host-header fallback oauth2IssuerURL keeps for header-only
 // deployments is caller-controlled, so a gateway never runs on it.
 func (ep *clientGatewayEndpoint) enabled() bool {
-	ep.store.Mu.RLock()
-	defer ep.store.Mu.RUnlock()
-	cc := ep.store.ClientConfig
-	if cc == nil || !ep.profile.Enabled(cc.OAuth2ServerConfig) {
+	cc := ep.store.ClientSettings()
+	if !ep.profile.Enabled(cc.OAuth2ServerConfig) {
 		return false
 	}
 	issuer := cc.OAuth2ServerConfig.IssuerURL
@@ -434,7 +438,7 @@ func (ep *clientGatewayEndpoint) handleDeviceAuthorization(ctx *fasthttp.Request
 		}
 	}
 
-	verificationURI := clientGatewayDeviceVerificationURL(oauth2IssuerURL(ctx, ep.store))
+	verificationURI := clientGatewayDeviceVerificationURL(oauth2BrowserBaseURL(ctx, ep.store))
 	data, err := providerUtils.MarshalSorted(map[string]any{
 		"device_code":               deviceCode,
 		"user_code":                 userCode,
@@ -669,7 +673,7 @@ func (h *ClientGatewayHandler) handleDeviceVerify(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	consentURL := fmt.Sprintf("%s/oauth/consent?flow=%s", oauth2IssuerURL(ctx, h.store), url.QueryEscape(req.ID))
+	consentURL := fmt.Sprintf("%s/oauth/consent?flow=%s", oauth2BrowserBaseURL(ctx, h.store), url.QueryEscape(req.ID))
 	if h.tempTokens != nil {
 		tok, err := h.tempTokens.Mint(ctx, temptoken.OAuth2ConsentScopeName, req.ID, time.Until(req.ExpiresAt))
 		if err != nil {
@@ -745,6 +749,11 @@ func (ep *clientGatewayEndpoint) authenticate(ctx *fasthttp.RequestCtx) (int, st
 	resource := ep.resourceURL(ctx)
 	now := time.Now()
 	claims := ep.tokens.get(rawJWT, resource, now)
+	// A token from another configured issuer is cached under this hostname's resource, which
+	// removing that issuer does not move, so its issuer is checked again on every hit.
+	if claims != nil && !resourceUnderIssuer(resource, claims.Issuer) && !oauth2IssuerAccepted(ep.store, "", claims.Issuer) {
+		claims = nil
+	}
 	if claims == nil {
 		signingKey, err := ep.store.GetOAuth2SigningKey(ctx)
 		if err != nil {
@@ -800,9 +809,7 @@ func (ep *clientGatewayEndpoint) authenticate(ctx *fasthttp.RequestCtx) (int, st
 		ctx.SetUserValue(schemas.BifrostContextKeyAuthCredential, grant.NewCredential(grant.CredentialMCPToken, claims.Subject))
 		lib.MarkPreAuthenticated(ctx, lib.PreAuthClientGateway)
 	case schemas.MCPAuthModeSession:
-		ep.store.Mu.RLock()
-		enforceAuth := ep.store.ClientConfig.EnforceAuthOnInference
-		ep.store.Mu.RUnlock()
+		enforceAuth := ep.store.ClientSettings().EnforceAuthOnInference
 		if enforceAuth {
 			return fasthttp.StatusUnauthorized, "anonymous sessions are not accepted while authentication is enforced; " + hint + " using a virtual key or your account"
 		}
@@ -869,6 +876,12 @@ func normalizeGatewayUserCode(code string) string {
 	return b.String()
 }
 
+// resourceUnderIssuer reports whether resource is a path under issuer, without
+// building issuer+"/", which would allocate on every cached request.
+func resourceUnderIssuer(resource, issuer string) bool {
+	return len(resource) > len(issuer) && resource[len(issuer)] == '/' && strings.HasPrefix(resource, issuer)
+}
+
 // --- Verified token cache ---
 
 // clientGatewayTokenCacheMaxEntries caps the verified-token cache. An entry is the
@@ -883,14 +896,15 @@ const clientGatewayTokenCacheMaxEntries = 4096
 // lifetime and audience were verified, keyed by the raw token, until each one
 // expires. An entry only answers for the resource it was verified against, so
 // an issuer_url change (which moves the resource) sends every token back
-// through full verification, which then refuses it. Access tokens have no
+// through full verification, which then refuses it; a token from a removed
+// additional issuer is caught by authenticate's issuer re-check. Access tokens have no
 // revocation of their own (refresh tokens do); the identity a token names is
 // re-checked by the caller on every request, cached or not.
 type gatewayTokenCache struct {
 	mu        sync.Mutex // serialises put: the size check, the sweep and the store
 	max       int
 	lastSweep time.Time
-	size      int // tokens the table holds; only put and its sweep change it
+	size      int // tokens counted by put; a removal of a caller's tokens lowers it only at the next sweep
 	entries   *livestore.Table[string, gatewayTokenEntry]
 }
 
@@ -902,13 +916,24 @@ type gatewayTokenEntry struct {
 	claims   *jwtMCPClaims
 }
 
-// newGatewayTokenCache creates a cache holding at most max tokens, in a table of live.
+// newGatewayTokenCache creates a cache holding at most max tokens, in a table of live labeled with
+// the caller each token names (see gatewayTokenLabels).
 func newGatewayTokenCache(live *livestore.Store, max int) (*gatewayTokenCache, error) {
-	entries, err := live.NewTable[string, gatewayTokenEntry](context.Background(), clientGatewayVerifiedTokensTable)
+	// caller-keyed: verified gateway tokens
+	entries, err := live.NewTable[string, gatewayTokenEntry](context.Background(), clientGatewayVerifiedTokensTable, livestore.WithLabels(gatewayTokenLabels))
 	if err != nil {
 		return nil, err
 	}
 	return &gatewayTokenCache{max: max, entries: entries}, nil
+}
+
+// gatewayTokenLabels files a verified token under the caller it was issued to, its mode and
+// subject, so removing the caller or changing its access clears it with one Store.DeleteByLabel.
+func gatewayTokenLabels(_ string, e gatewayTokenEntry) []string {
+	if e.claims == nil || e.claims.Subject == "" {
+		return nil
+	}
+	return []string{registry.CallerLabel(schemas.MCPAuthMode(e.claims.BfMode), e.claims.Subject)}
 }
 
 // get returns the verified claims for rawToken if it was verified for resource
@@ -923,7 +948,8 @@ func (c *gatewayTokenCache) get(rawToken, resource string, now time.Time) *jwtMC
 
 // put records claims verified for rawToken against resource. A token without an
 // expiry is never cached. When the cache is full, expired entries are swept (at
-// most once a minute); if it is still full the token is not cached.
+// most once a minute) and the size is counted again, since a caller's removal
+// drops its tokens without put; if it is still full the token is not cached.
 func (c *gatewayTokenCache) put(rawToken, resource string, claims *jwtMCPClaims, now time.Time) {
 	if claims == nil || claims.ExpiresAt == nil {
 		return
@@ -944,8 +970,8 @@ func (c *gatewayTokenCache) put(rawToken, resource string, claims *jwtMCPClaims,
 			})
 			for _, k := range expired {
 				c.entries.Delete(k)
-				c.size--
 			}
+			c.size = c.entries.Len()
 		}
 		if c.size >= c.max {
 			return

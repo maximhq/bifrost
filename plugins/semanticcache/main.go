@@ -396,7 +396,8 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 	// Create state up front so a reused/retried request ID never inherits stale fields.
 	state := plugin.createCacheState(requestID)
 
-	if plugin.isConversationHistoryThresholdExceeded(state, req) {
+	// A safeguard classifier verdict belongs to one tool call; a cached one would be replayed for another.
+	if plugin.isConversationHistoryThresholdExceeded(state, req) || isPrewarmRequest(req) || req.SafeguardStage() > 0 {
 		plugin.clearCacheState(requestID)
 		return req, nil, nil
 	}
@@ -482,8 +483,10 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 			if err != nil {
 				// Embedding failures (rate-limit, auth, timeout) are
 				// operationally important — surface at Warn and on the response.
+				// The embedding error is already bounded (category, status
+				// code, error type), so the same text goes to both logs.
 				msg := fmt.Sprintf("semantic search skipped: %v", err)
-				plugin.logger.Warn(msg)
+				plugin.logger.Warn("%s", msg)
 				ctx.Log(schemas.LogLevelWarn, msg)
 			} else if shortCircuit != nil {
 				return req, shortCircuit, nil

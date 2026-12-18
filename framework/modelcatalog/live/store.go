@@ -227,6 +227,21 @@ func (s *Store) ModelsForProvider(provider schemas.ModelProvider) []string {
 	return s.unionForProvider(provider, false)
 }
 
+// ModelsByKey returns a snapshot of filtered live models for the provider,
+// preserving the key that discovered each list.
+func (s *Store) ModelsByKey(provider schemas.ModelProvider) map[string][]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	models := make(map[string][]string)
+	s.entries.Range(func(key Key, entry Entry) bool {
+		if key.Provider == provider && !key.Unfiltered {
+			models[key.KeyID] = slices.Clone(entry.Models)
+		}
+		return true
+	})
+	return models
+}
+
 // UnfilteredModelsForProvider returns the union of unfiltered entries — the
 // raw provider catalog with no key-level gating applied.
 func (s *Store) UnfilteredModelsForProvider(provider schemas.ModelProvider) []string {
@@ -245,6 +260,21 @@ func (s *Store) Snapshot() map[Key]Entry {
 		out[k] = Entry{Models: cp}
 		return true
 	})
+	return out
+}
+
+// Providers returns every provider with at least one entry, in sorted order.
+func (s *Store) Providers() []schemas.ModelProvider {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []schemas.ModelProvider
+	s.entries.Range(func(k Key, _ Entry) bool {
+		if !slices.Contains(out, k.Provider) {
+			out = append(out, k.Provider)
+		}
+		return true
+	})
+	slices.Sort(out)
 	return out
 }
 

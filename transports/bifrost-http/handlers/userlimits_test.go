@@ -39,7 +39,9 @@ func TestUserLimitsRoutes(t *testing.T) {
 		}}},
 	}}
 	r := router.New()
-	NewUserLimitsHandler(reader).RegisterRoutes(r)
+	h, err := NewUserLimitsHandler(reader)
+	require.NoError(t, err)
+	h.RegisterRoutes(r)
 	get := func(path, user string) *fasthttp.RequestCtx {
 		var req fasthttp.Request
 		req.SetRequestURI(path)
@@ -85,7 +87,9 @@ func TestUserLimitsRoutesCoexistWithEnterpriseUserRoutes(t *testing.T) {
 	r.GET("/api/governance/users/me/permissions", noop)
 	r.DELETE("/api/governance/users/{user_id}", noop)
 	r.GET("/api/governance/users/{user_id}/teams", noop)
-	require.NotPanics(t, func() { NewUserLimitsHandler(&userLimitsReader{}).RegisterRoutes(r) })
+	h, err := NewUserLimitsHandler(&userLimitsReader{})
+	require.NoError(t, err)
+	require.NotPanics(t, func() { h.RegisterRoutes(r) })
 }
 
 // BenchmarkUserLimits measures the route's own cost: routing, the projection
@@ -100,7 +104,9 @@ func BenchmarkUserLimits(b *testing.B) {
 		}}},
 	}}
 	r := router.New()
-	NewUserLimitsHandler(reader).RegisterRoutes(r)
+	h, err := NewUserLimitsHandler(reader)
+	require.NoError(b, err)
+	h.RegisterRoutes(r)
 	for _, path := range []string{"/api/governance/users/u-1/limits", "/api/governance/users/me/limits"} {
 		b.Run(path, func(b *testing.B) {
 			var req fasthttp.Request

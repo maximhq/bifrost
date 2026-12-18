@@ -7,3 +7,9 @@ self-hosted-runner:
     - arm-64-2cpu-8gb
     - builder-8-32
     - codspeed-macro
+
+# actionlint 1.7 predates the concurrency `queue` key.
+paths:
+  .github/workflows/helm-release.yml:
+    ignore:
+      - 'unexpected key "queue" for "concurrency" section'

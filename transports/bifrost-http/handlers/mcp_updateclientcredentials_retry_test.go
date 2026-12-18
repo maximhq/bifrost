@@ -2,43 +2,54 @@ package handlers
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"testing"
 
+	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
-// fakeUpdateCredsMCPManager is a minimal MCPManager test double: only
-// UpdateMCPClientCredentials has real behavior (scripted per call, tracked by
-// call count); every other method is an unused no-op, since
-// updateMCPClientCredentialsWithRetry only ever calls that one method.
+// fakeUpdateCredsMCPManager is a minimal MCPManager test double: ReloadMCPClient
+// counts its calls and both it and UpdateMCPClientCredentials return err; every
+// other method is a no-op. The cache evictions come from the embedded nil
+// MCPManager and panic if called.
 type fakeUpdateCredsMCPManager struct {
-	err       error // returned on every call
-	callCount int
+	MCPManager
+	err         error // returned on every call
+	reloadCalls int
 }
 
-func (m *fakeUpdateCredsMCPManager) UpdateMCPClientCredentials(_ context.Context, _ string, _ *schemas.MCPClientConfig) error {
-	m.callCount++
+// UpdateMCPClientCredentials returns err.
+func (m *fakeUpdateCredsMCPManager) UpdateMCPClientCredentials(_ context.Context, _ string, _ ...livestore.RefreshOption) error {
 	return m.err
 }
 
-func (m *fakeUpdateCredsMCPManager) AddMCPClient(_ context.Context, _ *schemas.MCPClientConfig) error {
-	return nil
-}
 func (m *fakeUpdateCredsMCPManager) RemoveMCPClient(_ context.Context, _ string) error { return nil }
-func (m *fakeUpdateCredsMCPManager) UpdateMCPClient(_ context.Context, _ string, _ *schemas.MCPClientConfig) error {
+func (m *fakeUpdateCredsMCPManager) ReconnectMCPClient(_ context.Context, _ string) error {
 	return nil
 }
-func (m *fakeUpdateCredsMCPManager) ReconnectMCPClient(_ context.Context, _ string) error { return nil }
 func (m *fakeUpdateCredsMCPManager) RefreshMCPClientTools(_ context.Context, _ string) (int, error) {
 	return 0, nil
 }
 func (m *fakeUpdateCredsMCPManager) CloseAndMarkNeedsReauth(_ context.Context, _ string) error {
 	return nil
 }
-func (m *fakeUpdateCredsMCPManager) DisableMCPClient(_ context.Context, _ string) error { return nil }
-func (m *fakeUpdateCredsMCPManager) EnableMCPClient(_ context.Context, _ string) error  { return nil }
+
+// ReloadMCPClient counts the call and returns err.
+func (m *fakeUpdateCredsMCPManager) ReloadMCPClient(_ context.Context, _ string, _ ...livestore.RefreshOption) error {
+	m.reloadCalls++
+	return m.err
+}
+
+// VerifyMCPClient accepts every client.
+func (m *fakeUpdateCredsMCPManager) VerifyMCPClient(_ context.Context, _ *schemas.MCPClientConfig) (*schemas.MCPDiscovery, error) {
+	return nil, nil
+}
 func (m *fakeUpdateCredsMCPManager) VerifyPerUserOAuthConnection(_ context.Context, _ *schemas.MCPClientConfig, _ string) (*schemas.MCPDiscovery, error) {
 	return &schemas.MCPDiscovery{}, nil
 }
@@ -51,48 +62,39 @@ func (m *fakeUpdateCredsMCPManager) RequiresPerCallConnection(_ *schemas.MCPClie
 	return false
 }
 
-// TestUpdateMCPClientCredentialsWithRetry_NotApplicable_ReturnsImmediately pins
-// the fix for the shared-OAuth-per-call reconnect bug: ErrMCPReconnectNotApplicable
-// (a per-call client — no persistent connection to update) is never transient,
-// so it must be returned on the first attempt, not funneled into the
-// "blocked by in-flight reconnect" retry loop — which the sentinel's own
-// message text would otherwise match, since it contains "reconnect" and the
-// loop's fallback classification is a bare substring check.
-func TestUpdateMCPClientCredentialsWithRetry_NotApplicable_ReturnsImmediately(t *testing.T) {
-	mgr := &fakeUpdateCredsMCPManager{
-		err: fmt.Errorf("client uses per-call connections; there is no persistent connection to update: %w", schemas.ErrMCPReconnectNotApplicable),
-	}
-	h := &MCPHandler{mcpManager: mgr}
-
-	err := h.updateMCPClientCredentialsWithRetry(context.Background(), "client-1", &schemas.MCPClientConfig{})
-	if err == nil {
-		t.Fatal("expected the not-applicable sentinel to be returned as an error")
-	}
-	if !errors.Is(err, schemas.ErrMCPReconnectNotApplicable) {
-		t.Fatalf("expected errors.Is match against ErrMCPReconnectNotApplicable, got: %v", err)
-	}
-	if mgr.callCount != 1 {
-		t.Errorf("expected exactly 1 call (no retry for a non-transient not-applicable error), got %d", mgr.callCount)
-	}
+func (*fakeUpdateCredsMCPManager) IsMCPAllowedForUser(context.Context, string, string) bool {
+	return false
 }
 
-// TestUpdateMCPClientCredentialsWithRetry_TransientReconnectError_StillRetries
-// is a regression guard for the pre-existing retry behavior: an in-flight
-// "reconnect already in progress" error (transient, unrelated to
-// ErrMCPReconnectNotApplicable) must still go through the retry loop as
-// before.
-func TestUpdateMCPClientCredentialsWithRetry_TransientReconnectError_StillRetries(t *testing.T) {
-	SetLogger(&mockLogger{}) // the retry loop logs a warning per retry attempt
-	mgr := &fakeUpdateCredsMCPManager{
-		err: errors.New("reconnect already in progress for this client"),
-	}
-	h := &MCPHandler{mcpManager: mgr}
+func (*fakeUpdateCredsMCPManager) IsMCPCredentialActionAllowedOnOthers(*fasthttp.RequestCtx, MCPCredentialAction) bool {
+	return false
+}
 
-	err := h.updateMCPClientCredentialsWithRetry(context.Background(), "client-1", &schemas.MCPClientConfig{})
-	if err == nil {
-		t.Fatal("expected an error after exhausting retries")
-	}
-	if mgr.callCount != 3 {
-		t.Errorf("expected all 3 attempts to run for a transient 'reconnect' error, got %d", mgr.callCount)
-	}
+// TestAWriteAsksTheManagerOnceWhenTheClientIsBusy checks that a handler hands a write to its
+// manager once, even when another operation holds the client: the manager waits that operation out
+// itself, so the row is re-read once and the peers hear of the write once.
+func TestAWriteAsksTheManagerOnceWhenTheClientIsBusy(t *testing.T) {
+	SetLogger(&mockLogger{})
+	h, mgr := newOpenAPITestHandler(t)
+	storeMCPClient(t, h, &schemas.MCPClientConfig{
+		ID: "client-notes", Name: "notes", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeNone,
+		ConnectionString: schemas.NewSecretVar("https://mcp.example.com/mcp"),
+	})
+	busy := &fakeUpdateCredsMCPManager{err: lib.NotApplied(livestore.KindMCPClient, "client-notes", fmt.Errorf("mcp client client-notes: %w", mcp.ErrMCPClientBusy))}
+	h.manager = withEvictions(&busyReloadManager{openAPIRecordingManager: mgr, busy: busy}, &evictionLog{})
+
+	status, respBody := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"description":"notes and more"}`, "client-notes", false)
+	require.Equal(t, fasthttp.StatusInternalServerError, status, respBody)
+	assert.Equal(t, 1, busy.reloadCalls, "the manager is asked once")
+}
+
+// busyReloadManager answers every reload with the busy manager's error, counting the calls there.
+type busyReloadManager struct {
+	*openAPIRecordingManager
+	busy *fakeUpdateCredsMCPManager
+}
+
+// ReloadMCPClient forwards to the busy manager.
+func (m *busyReloadManager) ReloadMCPClient(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	return m.busy.ReloadMCPClient(ctx, id, opts...)
 }

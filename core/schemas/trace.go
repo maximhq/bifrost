@@ -1065,6 +1065,7 @@ const (
 	AttrBifrostCostOutputReasoning = "bifrost.cost.output.reasoning"
 	AttrBifrostCostOutputCitation  = "bifrost.cost.output.citation"
 	AttrBifrostCostOutputSearch    = "bifrost.cost.output.search_queries"
+	AttrBifrostCostOutputAvatar    = "bifrost.cost.output.avatar"
 
 	// Sidecar spend that maps to no token category, and is billed to the request
 	// without being produced by the model. Not reconcilable against a provider
@@ -1253,7 +1254,9 @@ const (
 	AttrBifrostRelayBillable           = "bifrost.relay.billable"
 	AttrBifrostRelayCounted            = "bifrost.relay.counted" // the call was priced and charged
 	AttrBifrostRelayStreamed           = "bifrost.relay.streamed"
-	AttrBifrostRelayCost               = "bifrost.relay.cost" // USD charged for the call
+	AttrBifrostRelayCost               = "bifrost.relay.cost"           // USD charged for the call
+	AttrBifrostRelayJobSettlement      = "bifrost.relay.job.settlement" // the span carries a settled async job's charge, not a call
+	AttrBifrostRelayJobID              = "bifrost.relay.job.id"
 	AttrBifrostRelayBytesOut           = "bifrost.relay.bytes_out"
 	AttrBifrostRelayUpstreamDurationMs = "bifrost.relay.upstream.duration_ms" // time blocked on the upstream socket
 	AttrBifrostRelayDurationMs         = "bifrost.relay.duration_ms"          // the whole call, pre-hooks to the end of the reply
@@ -1333,8 +1336,8 @@ const (
 	AttrBifrostVirtualKeyName      = "bifrost.virtual_key.name"
 	AttrBifrostSelectedKeyID       = "bifrost.selected_key.id"
 	AttrBifrostSelectedKeyName     = "bifrost.selected_key.name"
-	AttrBifrostRoutingRuleID       = "bifrost.routing_rule.id"
-	AttrBifrostRoutingRuleName     = "bifrost.routing_rule.name"
+	AttrBifrostModelRouterID       = "bifrost.model_router.id"
+	AttrBifrostModelRouterName     = "bifrost.model_router.name"
 	AttrBifrostTeamID              = "bifrost.team.id"
 	AttrBifrostTeamName            = "bifrost.team.name"
 	AttrBifrostCustomerID          = "bifrost.customer.id"

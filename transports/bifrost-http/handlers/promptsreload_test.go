@@ -8,6 +8,7 @@ import (
 
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
@@ -22,6 +23,8 @@ type promptReloadStore struct {
 func (s *promptReloadStore) GetFolderByID(context.Context, string) (*tables.TableFolder, error) {
 	return &tables.TableFolder{ID: "folder-1", Name: "folder"}, nil
 }
+
+// DeleteFolder answers writeErr.
 func (s *promptReloadStore) DeleteFolder(context.Context, string) error { return s.writeErr }
 func (s *promptReloadStore) GetPrompts(context.Context, *string) ([]tables.TablePrompt, error) {
 	return []tables.TablePrompt{{ID: "prompt-1", Name: "prompt"}}, nil
@@ -39,6 +42,8 @@ func (s *promptReloadStore) DeletePrompt(context.Context, string) error { return
 func (s *promptReloadStore) CreatePromptVersion(context.Context, *tables.TablePromptVersion) error {
 	return s.writeErr
 }
+
+// DeletePromptVersion answers writeErr.
 func (s *promptReloadStore) DeletePromptVersion(context.Context, uint) error { return s.writeErr }
 func (s *promptReloadStore) GetPromptVersionByID(context.Context, uint) (*tables.TablePromptVersion, error) {
 	return &tables.TablePromptVersion{ID: 1, PromptID: "prompt-1", VersionNumber: 1}, nil
@@ -65,16 +70,27 @@ func (s *promptReloadStore) DeletePromptSession(context.Context, uint) error { r
 // promptTestMessage is the smallest valid message body; a zero PromptMessage fails to marshal.
 var promptTestMessage = tables.PromptMessage(`{"role":"user","content":"hi"}`)
 
+// countingPromptReloader records the prompt manager calls a write makes and answers each with err.
 type countingPromptReloader struct {
-	calls   int
-	ids     []string
-	removed bool
-	err     error
+	calls         int
+	ids           []string
+	removed       bool
+	folderID      string
+	folderRemoved bool
+	err           error
 }
 
-func (r *countingPromptReloader) RefreshPrompts(_ context.Context, promptIDs []string, removed bool) error {
+// RefreshPrompts records the prompts named and whether they were removed.
+func (r *countingPromptReloader) RefreshPrompts(_ context.Context, promptIDs []string, removed bool, opts ...livestore.RefreshOption) error {
 	r.calls++
 	r.ids, r.removed = promptIDs, removed
+	return r.err
+}
+
+// RefreshFolder records the folder named and whether it was removed.
+func (r *countingPromptReloader) RefreshFolder(_ context.Context, id string, removed bool, _ ...livestore.RefreshOption) error {
+	r.calls++
+	r.folderID, r.folderRemoved = id, removed
 	return r.err
 }
 
@@ -172,7 +188,8 @@ func TestPromptMutationsReloadCache(t *testing.T) {
 	for _, m := range promptMutations() {
 		t.Run(m.name, func(t *testing.T) {
 			reloader := &countingPromptReloader{}
-			handler := NewPromptsHandler(&promptReloadStore{}, reloader)
+			handler, err := NewPromptsHandler(&promptReloadStore{}, reloader)
+			require.NoError(t, err)
 			ctx := promptRequestCtx(t, m)
 
 			m.invoke(handler, ctx)
@@ -188,7 +205,8 @@ func TestPromptMutationsDoNotReloadOnStoreFailure(t *testing.T) {
 	for _, m := range promptMutations() {
 		t.Run(m.name, func(t *testing.T) {
 			reloader := &countingPromptReloader{}
-			handler := NewPromptsHandler(&promptReloadStore{writeErr: errors.New("database unavailable")}, reloader)
+			handler, err := NewPromptsHandler(&promptReloadStore{writeErr: errors.New("database unavailable")}, reloader)
+			require.NoError(t, err)
 			ctx := promptRequestCtx(t, m)
 
 			m.invoke(handler, ctx)
@@ -199,27 +217,18 @@ func TestPromptMutationsDoNotReloadOnStoreFailure(t *testing.T) {
 	}
 }
 
-// Without a reloader a write answers as usual; a failed refresh answers 500 naming the write, which
-// stands in the database while memory still holds the previous prompts.
+// A failed refresh answers 500 naming the write, which stands in the database while memory still
+// holds the previous prompts.
 func TestPromptMutationsReportReloaderProblems(t *testing.T) {
 	SetLogger(&mockLogger{})
 	body := CreatePromptRequest{Name: "greeting"}
 	payload, err := json.Marshal(body)
 	require.NoError(t, err)
 
-	t.Run("nil reloader", func(t *testing.T) {
-		handler := NewPromptsHandler(&promptReloadStore{}, nil)
-		ctx := &fasthttp.RequestCtx{}
-		ctx.Request.SetBody(payload)
-
-		handler.createPrompt(ctx)
-
-		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode())
-	})
-
 	t.Run("failing reloader", func(t *testing.T) {
 		reloader := &countingPromptReloader{err: errors.New("database unavailable")}
-		handler := NewPromptsHandler(&promptReloadStore{}, reloader)
+		handler, err := NewPromptsHandler(&promptReloadStore{}, reloader)
+		require.NoError(t, err)
 		ctx := &fasthttp.RequestCtx{}
 		ctx.Request.SetBody(payload)
 
@@ -231,18 +240,20 @@ func TestPromptMutationsReportReloaderProblems(t *testing.T) {
 	})
 }
 
-// Each write names the prompts it changed: a prompt or version write its prompt, a folder delete
-// the folder's prompts (removed), and a session write none.
+// Each write names what it changed: a prompt or version write its prompt, a folder delete the
+// folder, removed, whose prompts the live store removes with it, and a session write none.
 func TestPromptMutationsNameTheirPrompts(t *testing.T) {
 	SetLogger(&mockLogger{})
 	want := map[string]struct {
-		ids     []string
-		removed bool
+		ids           []string
+		removed       bool
+		folderID      string
+		folderRemoved bool
 	}{
-		"deleteFolder":  {[]string{"prompt-1"}, true},
-		"deletePrompt":  {[]string{"prompt-1"}, true},
-		"deleteVersion": {[]string{"prompt-1"}, false},
-		"createSession": {nil, false},
+		"deleteFolder":  {folderID: "folder-1", folderRemoved: true},
+		"deletePrompt":  {ids: []string{"prompt-1"}, removed: true},
+		"deleteVersion": {ids: []string{"prompt-1"}},
+		"createSession": {},
 	}
 	for _, m := range promptMutations() {
 		w, ok := want[m.name]
@@ -251,7 +262,8 @@ func TestPromptMutationsNameTheirPrompts(t *testing.T) {
 		}
 		t.Run(m.name, func(t *testing.T) {
 			reloader := &countingPromptReloader{}
-			handler := NewPromptsHandler(&promptReloadStore{}, reloader)
+			handler, err := NewPromptsHandler(&promptReloadStore{}, reloader)
+			require.NoError(t, err)
 			ctx := promptRequestCtx(t, m)
 
 			m.invoke(handler, ctx)
@@ -259,6 +271,8 @@ func TestPromptMutationsNameTheirPrompts(t *testing.T) {
 			require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
 			require.Equal(t, w.ids, reloader.ids)
 			require.Equal(t, w.removed, reloader.removed)
+			require.Equal(t, w.folderID, reloader.folderID)
+			require.Equal(t, w.folderRemoved, reloader.folderRemoved)
 		})
 	}
 }
@@ -283,14 +297,17 @@ func TestPromptMutationsRecordTheSavedWriteWhenReloadFails(t *testing.T) {
 	SetLogger(&mockLogger{})
 	for _, m := range promptMutations() {
 		t.Run(m.name, func(t *testing.T) {
-			handler := NewPromptsHandler(&promptReloadStore{}, &countingPromptReloader{err: errors.New("database unavailable")})
+			handler, err := NewPromptsHandler(&promptReloadStore{}, &countingPromptReloader{err: errors.New("database unavailable")})
+			require.NoError(t, err)
 			ctx := promptRequestCtx(t, m)
 			m.invoke(handler, ctx)
 			require.Equal(t, fasthttp.StatusInternalServerError, ctx.Response.StatusCode(), string(ctx.Response.Body()))
 			requireSingleAuditChange(t, ctx, promptMutationEvents[m.name])
 
 			failed := promptRequestCtx(t, m)
-			m.invoke(NewPromptsHandler(&promptReloadStore{writeErr: errors.New("database unavailable")}, &countingPromptReloader{}), failed)
+			failing, err := NewPromptsHandler(&promptReloadStore{writeErr: errors.New("database unavailable")}, &countingPromptReloader{})
+			require.NoError(t, err)
+			m.invoke(failing, failed)
 			require.Empty(t, liveAuditChanges(failed), "a write that did not land records nothing")
 		})
 	}

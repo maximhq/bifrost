@@ -8,7 +8,7 @@ import { useTimezonePreference } from "@/lib/hooks/useTimezonePreference";
 import { parseAsSafeArrayOf, parseAsSafeString } from "@/lib/queryParamsParser";
 import { useAppDispatch, useAppSelector, useGetMCPAvailableFilterDataQuery } from "@/lib/store";
 import { baseApi } from "@/lib/store/apis/baseApi";
-import type { LogFilters, MCPToolLogFilters } from "@/lib/types/logs";
+import type { LogFilters, MCPToolLogFilters, ModelGroupBy } from "@/lib/types/logs";
 import { dateUtils } from "@/lib/types/logs";
 import { parseMetadataFiltersParam } from "@/lib/utils/metadataFilters";
 import { getRangeForPeriod, TIME_PERIODS } from "@/lib/utils/timeRange";
@@ -61,6 +61,8 @@ export default function DashboardPage() {
 			selected_key_ids: parseAsSafeArrayOf.withDefault([]),
 			objects: parseAsSafeArrayOf.withDefault([]),
 			status: parseAsSafeArrayOf.withDefault([]),
+			// Older links filter by routing rule ID. The API reads a rule's ID as its router's, so the
+			// filters carry them as router IDs, and the next filter change drops this parameter.
 			routing_rule_ids: parseAsSafeArrayOf.withDefault([]),
 			model_router_ids: parseAsSafeArrayOf.withDefault([]),
 			routing_engine_used: parseAsSafeArrayOf.withDefault([]),
@@ -68,11 +70,13 @@ export default function DashboardPage() {
 			tool_call_names: parseAsSafeArrayOf.withDefault([]),
 			cache_hit_types: parseAsSafeArrayOf.withDefault([]),
 			missing_cost_only: parseAsBoolean.withDefault(false),
+			safeguard_classifier_only: parseAsBoolean.withDefault(false),
 			metadata_filters: parseAsString.withDefault(""),
 			volume_chart: parseAsString.withDefault("bar"),
 			token_chart: parseAsString.withDefault("bar"),
 			cost_chart: parseAsString.withDefault("bar"),
 			model_chart: parseAsString.withDefault("bar"),
+			model_group_by: parseAsString.withDefault("model_provider"),
 			latency_chart: parseAsString.withDefault("bar"),
 			overhead_chart: parseAsString.withDefault("bar"),
 			throughput_chart: parseAsString.withDefault("bar"),
@@ -136,10 +140,9 @@ export default function DashboardPage() {
 			}),
 			...(urlState.objects.length > 0 && { objects: urlState.objects }),
 			...(urlState.status.length > 0 && { status: urlState.status }),
-			...(urlState.routing_rule_ids.length > 0 && {
-				routing_rule_ids: urlState.routing_rule_ids,
+			...(urlState.model_router_ids.length + urlState.routing_rule_ids.length > 0 && {
+				model_router_ids: [...new Set([...urlState.model_router_ids, ...urlState.routing_rule_ids])],
 			}),
-			...(urlState.model_router_ids.length > 0 && { model_router_ids: urlState.model_router_ids }),
 			...(urlState.routing_engine_used.length > 0 && {
 				routing_engine_used: urlState.routing_engine_used,
 			}),
@@ -147,6 +150,7 @@ export default function DashboardPage() {
 			...(urlState.tool_call_names.length > 0 && { tool_call_names: urlState.tool_call_names }),
 			...(urlState.cache_hit_types.length > 0 && { cache_hit_types: urlState.cache_hit_types }),
 			...(urlState.missing_cost_only && { missing_cost_only: true }),
+			...(urlState.safeguard_classifier_only && { safeguard_classifier_only: true }),
 			...(metadataFilters &&
 				Object.keys(metadataFilters).length > 0 && {
 					metadata_filters: metadataFilters,
@@ -187,6 +191,7 @@ export default function DashboardPage() {
 			urlState.tool_call_names,
 			urlState.cache_hit_types,
 			urlState.missing_cost_only,
+			urlState.safeguard_classifier_only,
 			metadataFilters,
 			urlState.user_ids,
 			urlState.team_ids,
@@ -360,6 +365,7 @@ export default function DashboardPage() {
 
 	// Model / provider filter changes
 	const handleCostModelChange = useCallback((model: string) => setUrlState({ cost_model: model }), [setUrlState]);
+	const handleModelGroupByChange = useCallback((groupBy: ModelGroupBy) => setUrlState({ model_group_by: groupBy }), [setUrlState]);
 	const handleUsageModelChange = useCallback((model: string) => setUrlState({ usage_model: model }), [setUrlState]);
 	const handleProviderCostProviderChange = useCallback(
 		(provider: string) => setUrlState({ provider_cost_provider: provider }),
@@ -396,13 +402,14 @@ export default function DashboardPage() {
 				virtual_key_ids: newFilters.virtual_key_ids || [],
 				objects: newFilters.objects || [],
 				status: newFilters.status || [],
-				routing_rule_ids: newFilters.routing_rule_ids || [],
+				routing_rule_ids: [],
 				model_router_ids: newFilters.model_router_ids || [],
 				routing_engine_used: newFilters.routing_engine_used || [],
 				stop_reasons: newFilters.stop_reasons || [],
 				tool_call_names: newFilters.tool_call_names || [],
 				cache_hit_types: newFilters.cache_hit_types || [],
 				missing_cost_only: newFilters.missing_cost_only ?? false,
+				safeguard_classifier_only: newFilters.safeguard_classifier_only ?? false,
 				metadata_filters:
 					newFilters.metadata_filters && Object.keys(newFilters.metadata_filters).length > 0
 						? JSON.stringify(newFilters.metadata_filters)
@@ -732,6 +739,8 @@ export default function DashboardPage() {
 									startTime={urlState.start_time}
 									endTime={urlState.end_time}
 									pdfMode={isExportingTab("rankings")}
+									groupBy={urlState.model_group_by === "model" ? "model" : "model_provider"}
+									onGroupByChange={handleModelGroupByChange}
 								/>
 							</div>
 						</TabsContent>
