@@ -15,6 +15,7 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 - Added optional `podSecurityContext` and `containerSecurityContext` fields to `vectorStore.qdrant`, `vectorStore.weaviate` and `vectorStore.redis.master`, and `containerSecurityContext` to `vectorStore.redis.metrics`. The samples in `values.yaml` are commented out, so nothing changes unless you set them or `openshift.enabled`.
 - The gateway's default `podSecurityContext` now sets `seccompProfile.type: RuntimeDefault`, and its default `securityContext` sets `allowPrivilegeEscalation: false`, so the gateway pod meets the pod security `restricted` profile on any cluster.
 - The Bifrost and PostgreSQL pods no longer render a `securityContext:` key when it would be empty.
+- User-supplied `initContainers` and `extraContainers` now receive the same restricted-v2 security-context normalization as the gateway container when `openshift.enabled` is set.
 
 - Added `bifrost.client.disableBifrostUserAgent` (`client.disable_bifrost_user_agent`) to stop sending the `bifrost/<version>` User-Agent on provider API calls and relay requests. Takes effect on restart.
 - Deprecated `bifrost.plugins.governance.config.is_vk_mandatory`: the chart no longer renders it, since the governance plugin never read it. To require a virtual key or another credential on inference requests, use `bifrost.client.enforceAuthOnInference`.
@@ -799,6 +800,8 @@ helm install bifrost ./helm-charts/bifrost -n bifrost \
   security admission `restricted` profile, so no PodSecurity warnings are
   printed. Your own `podSecurityContext` / `containerSecurityContext` keys win
   over these defaults.
+  User-supplied `initContainers` and `extraContainers` receive the same
+  container security-context treatment.
 - The bundled Qdrant gets `QDRANT__STORAGE__SNAPSHOTS_PATH` and
   `QDRANT_INIT_FILE_PATH` pointing at its data volume. Its image's `/qdrant`
   working directory is not writable by an arbitrary UID, and without these

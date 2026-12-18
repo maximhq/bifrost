@@ -1896,6 +1896,29 @@ check_restricted "openshift: user-set pins are still dropped" "bifrost bifrost-p
 check_restricted "openshift: values-examples/openshift.yaml passes restricted-v2" "bifrost" \
   -f helm-charts/bifrost/values-examples/openshift.yaml
 
+cat > "$VALUES_DIR/openshift-custom-containers.yaml" << 'VALS'
+initContainers:
+  - name: init
+    image: busybox
+    command: ["true"]
+    securityContext:
+      runAsUser: 1000
+extraContainers:
+  - name: side
+    image: busybox
+    command: ["sleep", "infinity"]
+VALS
+
+check_restricted "openshift: StatefulSet custom init and extra containers pass restricted-v2" "bifrost" \
+  -f "$VALUES_DIR/openshift-custom-containers.yaml"
+check_restricted "openshift: Deployment custom init and extra containers pass restricted-v2" "bifrost" \
+  -f "$VALUES_DIR/openshift-custom-containers.yaml" --set storage.persistence.enabled=false
+check_docs "openshift disabled: custom init container keeps runAsUser 1000" \
+  'w = [d for d in docs if d.get("kind") == "StatefulSet" and d["metadata"]["name"] == "bifrost"][0]["spec"]["template"]["spec"]
+init = [c for c in w["initContainers"] if c["name"] == "init"][0]
+assert init["securityContext"]["runAsUser"] == 1000, "init container: %r" % init' \
+  -f "$VALUES_DIR/openshift-custom-containers.yaml"
+
 check_docs "openshift: Qdrant keeps snapshots and init marker on the data volume" \
   'env = {e["name"]: e["value"] for e in [d for d in by_kind("Deployment") if d["metadata"]["name"] == "bifrost-qdrant"][0]["spec"]["template"]["spec"]["containers"][0]["env"]}
 assert env == {"QDRANT__STORAGE__SNAPSHOTS_PATH": "/qdrant/storage/snapshots", "QDRANT_INIT_FILE_PATH": "/qdrant/storage/.qdrant-initialized"}, "env: %r" % env' \

@@ -57,6 +57,18 @@ app.kubernetes.io/component: server
 {{- with $sc }}{{ toYaml . }}{{ end }}
 {{- end }}
 
+{{- /* User-supplied containers need the gateway's restricted-v2 normalization too. */ -}}
+{{- define "bifrost.openshiftContainers" -}}
+{{- $containers := list }}
+{{- range .containers }}
+{{- $container := deepCopy . }}
+{{- $securityContext := include "bifrost.containerSecurityContext" (dict "root" $.root "sc" ($container.securityContext | default dict)) | fromYaml }}
+{{- $_ := set $container "securityContext" $securityContext }}
+{{- $containers = append $containers $container }}
+{{- end }}
+{{- toYaml $containers }}
+{{- end }}
+
 {{- define "bifrost.containerSecurityContext" -}}
 {{- $sc := deepCopy (.sc | default dict) }}
 {{- $sc = merge $sc (deepCopy (.defaults | default dict)) }}
@@ -94,7 +106,12 @@ app.kubernetes.io/component: server
 {{- end }}
 {{- end }}
 {{- with .Values.initContainers }}
+{{- $openshift := $.Values.openshift | default dict }}
+{{- if ($openshift.enabled | default false) }}
+{{- include "bifrost.openshiftContainers" (dict "root" $ "containers" .) }}
+{{- else }}
 {{- toYaml . }}
+{{- end }}
 {{- end }}
 {{- end }}
 
