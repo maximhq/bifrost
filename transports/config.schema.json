@@ -438,7 +438,7 @@
           "type": "integer",
           "minimum": 1,
           "description": "DEPRECATED: Timeout for individual MCP tool execution in seconds. Use mcp.tool_manager_config.tool_execution_timeout.",
-          "default": 30
+          "default": 180
         },
         "mcp_code_mode_binding_level": {
           "type": "string",
@@ -7508,6 +7508,24 @@
           "type": "string",
           "description": "What the router is for."
         },
+        "migration": {
+          "type": "object",
+          "description": "Written by the v3 migration CLI. Keep these values when copying the generated router.",
+          "additionalProperties": false,
+          "properties": {
+            "previous_priority": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Original file priority used to recognize an automatic priority move and preserve dashboard edits."
+            },
+            "chain_group": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "description": "The first router ID of a split chained rule. All pieces fire at most once together per request."
+            }
+          }
+        },
         "mode": {
           "type": "string",
           "enum": [
@@ -11843,7 +11861,7 @@
           ],
           "description": "Tool execution timeout. Accepts a duration string (e.g. \"30s\", \"2m\") or an integer number of seconds (e.g. 30 means 30 seconds).",
           "minimum": 1,
-          "default": 30
+          "default": 180
         },
         "max_agent_depth": {
           "type": "integer",
