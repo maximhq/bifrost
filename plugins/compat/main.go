@@ -297,8 +297,9 @@ func (p *CompatPlugin) markForConversion(ctx *schemas.BifrostContext, provider s
 // typesafe/ models, Clef on Cloudflare, deciders on Perplexity, System One
 // models on Ollama, Microsoft's decision models and gpt-6-luna on Azure,
 // ai_decide and System One models on Databricks, decision-models/ on Baseten,
-// Gemini Decision models on Gemini, Rune on Fireworks). gpt-6-luna is native by name only on OpenAI and
-// Azure (its /openai/v1/decisions route): another provider hosting it
+// Sarvam Prism on Sarvam, Gemini Decision models on Gemini, Rune on Fireworks).
+// gpt-6-luna is native by name only on OpenAI and Azure (its
+// /openai/v1/decisions route): another provider hosting it
 // (OpenRouter's gpt-6-luna chat models) serves it as a chat model, so it is
 // emulated unless that provider's datasheet row says otherwise (OpenRouter's
 // openai/gpt-6-luna-decisions).
@@ -317,6 +318,7 @@ func (p *CompatPlugin) markDecisionForEmulation(ctx *schemas.BifrostContext, pro
 		(provider == schemas.Azure && (schemas.IsMicrosoftDecisionModel(model) || schemas.DefaultSupportsDecisions(model))) ||
 		(provider == schemas.Databricks && schemas.IsDatabricksDecisionModel(model)) ||
 		(provider == schemas.Baseten && schemas.IsBasetenDecisionModel(model)) ||
+		(provider == schemas.Sarvam && schemas.IsSarvamDecisionModel(model)) ||
 		(provider == schemas.Gemini && schemas.IsGeminiDecisionModel(model)) ||
 		(provider == schemas.Fireworks && schemas.IsFireworksDecisionModel(model))
 	if schemas.ResolveModelCaps(provider, model).SupportsDecisions(fallback) {
