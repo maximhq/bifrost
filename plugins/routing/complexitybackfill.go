@@ -33,11 +33,9 @@ type ComplexitySuggestionRouterLogs interface {
 	EachComplexityRouterLog(ctx context.Context, routerID string, from, to time.Time, fn func([]logstore.ComplexityRouterLog) error) error
 }
 
-// backfillTextBatch is how many logs one text read asks for, and
-// backfillTextWorkers how many reads run at once: each log is read by ID,
-// which also fetches a payload offloaded to object storage.
+// backfillTextWorkers is how many text reads run at once, each of at most
+// ComplexitySuggestionTextsPerRead logs.
 const (
-	backfillTextBatch   = 64
 	backfillTextWorkers = 8
 	backfillEmbedBatch  = 256
 )
@@ -52,6 +50,12 @@ const backfillCandidateFactor = 2
 type backfillableSpace interface {
 	Embed(ctx context.Context, texts []string) ([][]float32, error)
 	Target() complexity.CaptureTarget
+}
+
+// loggedTierRecorder is a space that reads the tier the router logged for
+// each request, and can be handed them from a pass over its logs.
+type loggedTierRecorder interface {
+	RecordLoggedTiers(from, to time.Time, tiers map[string]string)
 }
 
 // backfills reports whether a router's suggestions have a use for a log: any
@@ -103,8 +107,19 @@ func (p *RoutingPlugin) planBackfill(ctx context.Context, router suggestionRoute
 	}
 	keep := newestLogs{max: backfillCandidateFactor * limit, held: map[string]struct{}{}}
 	var plan backfillPlan
+	// A space that reads the router's logged tiers is handed them from this
+	// pass over the same logs, so the run reading the window does not page
+	// them again.
+	recorder, _ := space.(loggedTierRecorder)
+	var tiers map[string]string
+	if recorder != nil {
+		tiers = map[string]string{}
+	}
 	if err := logs.EachComplexityRouterLog(ctx, router.id, from, to, func(page []logstore.ComplexityRouterLog) error {
 		for _, l := range page {
+			if tiers != nil && backfills(router, l) {
+				tiers[l.ID] = l.Tier
+			}
 			if _, done := captured[l.ID]; done || !complexity.CaptureSampled(l.ID, rate) || !backfills(router, l) {
 				continue
 			}
@@ -115,6 +130,9 @@ func (p *RoutingPlugin) planBackfill(ctx context.Context, router suggestionRoute
 		return ctx.Err()
 	}); err != nil {
 		return backfillPlan{}, fmt.Errorf("read the router's logs: %w", err)
+	}
+	if recorder != nil {
+		recorder.RecordLoggedTiers(from, to, tiers)
 	}
 	plan.candidates = keep.newestFirst()
 	return plan, nil
@@ -212,7 +230,7 @@ func (p *RoutingPlugin) backfillWindow(ctx context.Context, router suggestionRou
 		}
 	}
 	if left := plan.missing - tried; left > 0 {
-		p.logger.Info("[Routing] phrase suggestions for router %s: backfilled %d requests from logs; %d older ones are left for later runs", router.id, written, left)
+		p.logger.Info("[Routing] suggestions for router %s: backfilled %d requests from logs; %d older ones are left for later runs", router.id, written, left)
 	}
 	return written, nil
 }
@@ -312,6 +330,13 @@ func backfillTexts(ctx context.Context, texts ComplexitySuggestionTexts, logs []
 	for i, l := range logs {
 		ids[i] = l.ID
 	}
+	return readLogTexts(ctx, texts, ids, messageHistoryCount)
+}
+
+// readLogTexts reads the request text of the logs, ComplexitySuggestionTextsPerRead
+// at a time and backfillTextWorkers reads at once, so a reader is never given
+// more logs than it reads.
+func readLogTexts(ctx context.Context, texts ComplexitySuggestionTexts, ids []string, messageHistoryCount int) (map[string]string, error) {
 	out := make(map[string]string, len(ids))
 	var mu sync.Mutex
 	var firstErr error
@@ -332,7 +357,7 @@ func backfillTexts(ctx context.Context, texts ComplexitySuggestionTexts, logs []
 			}
 		})
 	}
-	for batch := range slices.Chunk(ids, backfillTextBatch) {
+	for batch := range slices.Chunk(ids, ComplexitySuggestionTextsPerRead) {
 		if ctx.Err() != nil {
 			break
 		}

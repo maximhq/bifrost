@@ -1235,6 +1235,12 @@ paths:
     $ref: "./paths/management/routing.yaml#/complexity-suggestion-run-cancel"
   /api/routing/model-routers/{router_id}/suggestions/impact:
     $ref: "./paths/management/routing.yaml#/complexity-suggestion-impact"
+  /api/routing/model-routers/{router_id}/suggestions/impact-examples:
+    $ref: "./paths/management/routing.yaml#/complexity-impact-checks"
+  /api/routing/model-routers/{router_id}/suggestions/impact-examples/{check_id}:
+    $ref: "./paths/management/routing.yaml#/complexity-impact-check"
+  /api/routing/model-routers/{router_id}/suggestions/impact-examples/{check_id}/cancel:
+    $ref: "./paths/management/routing.yaml#/complexity-impact-check-cancel"
   /api/routing/model-routers/{router_id}/suggestions/{suggestion_id}:
     $ref: "./paths/management/routing.yaml#/complexity-suggestion"
   /api/routing/model-routers/{router_id}/suggestions/{suggestion_id}/status:
