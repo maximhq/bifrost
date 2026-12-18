@@ -2597,6 +2597,38 @@ func TestMigrationAddMCPClientDescriptionColumn(t *testing.T) {
 	require.NoError(t, migrationAddMCPClientDescriptionColumn(ctx, db, testMigrationLogger))
 }
 
+// TestMigrationAddVertexUseNativeStructuredOutputColumn pins that the column is added to an existing key
+// table, that a pre-existing Vertex key reads back with the flag off, and that a re-run is a no-op.
+func TestMigrationAddVertexUseNativeStructuredOutputColumn(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	require.NoError(t, err)
+	ctx := context.Background()
+	mg := db.Migrator()
+
+	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)`).Error)
+	require.NoError(t, db.AutoMigrate(&tables.TableKey{}))
+	require.NoError(t, mg.DropColumn(&tables.TableKey{}, "vertex_use_native_structured_output"))
+	require.False(t, mg.HasColumn(&tables.TableKey{}, "vertex_use_native_structured_output"))
+	now := time.Now()
+	require.NoError(t, db.Exec(
+		`INSERT INTO config_keys (name, key_id, provider_id, provider, value, vertex_project_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		"existing", "existing", 1, "vertex", "", "proj", now, now).Error)
+
+	require.NoError(t, migrationAddVertexUseNativeStructuredOutputColumn(ctx, db, testMigrationLogger))
+
+	require.True(t, mg.HasColumn(&tables.TableKey{}, "vertex_use_native_structured_output"))
+	var row tables.TableKey
+	require.NoError(t, db.Where("key_id = ?", "existing").First(&row).Error)
+	require.NotNil(t, row.VertexKeyConfig)
+	assert.False(t, row.VertexKeyConfig.UseNativeStructuredOutput, "existing keys must keep the synthetic tool")
+
+	// Idempotent: a re-run on an already-migrated schema is a no-op.
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_vertex_use_native_structured_output_column").Error)
+	require.NoError(t, migrationAddVertexUseNativeStructuredOutputColumn(ctx, db, testMigrationLogger))
+}
+
 // TestMigrationAddMCPClientPendingVerificationColumnBoundsLockWait pins that on postgres the
 // pending_verification column's ALTER on config_mcp_clients gives up on a held lock instead of
 // queueing every later query on the table behind it.
@@ -4448,6 +4480,56 @@ func TestMigrationAddMCPOauthFlowOriginColumn(t *testing.T) {
 	require.NoError(t, db.Raw("SELECT origin FROM mcp_oauth_flows WHERE id = 'existing'").Scan(&origin).Error)
 	require.NotNil(t, origin)
 	assert.Equal(t, "", *origin)
+}
+
+// The return_url and allowlist columns are added to existing tables, twice without error. A flow
+// started before them gets "", so its callback keeps the Bifrost page, and no origin is allowed.
+func TestMigrationAddMCPOAuthReturnURLColumns(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("CREATE TABLE mcp_oauth_flows (id VARCHAR(255) PRIMARY KEY, state VARCHAR(255))").Error)
+	require.NoError(t, db.Exec("INSERT INTO mcp_oauth_flows (id, state) VALUES ('existing', 'state-1')").Error)
+	require.NoError(t, db.Exec("CREATE TABLE config_client (id INTEGER PRIMARY KEY)").Error)
+	require.NoError(t, db.Exec("INSERT INTO config_client (id) VALUES (1)").Error)
+	for range 2 {
+		require.NoError(t, migrationAddMCPOAuthReturnURLColumns(context.Background(), db, testMigrationLogger))
+	}
+	require.True(t, db.Migrator().HasColumn(&tables.TableMCPOauthFlow{}, "return_url"))
+	require.True(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, "mcp_oauth_return_url_allowlist_json"))
+	var returnURL *string
+	require.NoError(t, db.Raw("SELECT return_url FROM mcp_oauth_flows WHERE id = 'existing'").Scan(&returnURL).Error)
+	require.NotNil(t, returnURL)
+	assert.Equal(t, "", *returnURL)
+	var allowlist *string
+	require.NoError(t, db.Raw("SELECT mcp_oauth_return_url_allowlist_json FROM config_client WHERE id = 1").Scan(&allowlist).Error)
+	assert.True(t, allowlist == nil || *allowlist == "", "no origin is allowed until one is listed")
+}
+
+// TestMigrationAddMCPLastUserCredentialColumns: the columns are added, twice
+// over without error, and existing rows read as inherit, off and never signed in.
+func TestMigrationAddMCPLastUserCredentialColumns(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("CREATE TABLE config_mcp_clients (id INTEGER PRIMARY KEY, client_id VARCHAR(255))").Error)
+	require.NoError(t, db.Exec("CREATE TABLE config_client (id INTEGER PRIMARY KEY)").Error)
+	require.NoError(t, db.Exec("CREATE TABLE mcp_oauth_tokens (id VARCHAR(255) PRIMARY KEY, auth_mode VARCHAR(20))").Error)
+	require.NoError(t, db.Exec("INSERT INTO config_mcp_clients (id, client_id) VALUES (1, 'existing')").Error)
+	require.NoError(t, db.Exec("INSERT INTO config_client (id) VALUES (1)").Error)
+	require.NoError(t, db.Exec("INSERT INTO mcp_oauth_tokens (id, auth_mode) VALUES ('existing', 'vk')").Error)
+	for range 2 {
+		require.NoError(t, migrationAddMCPLastUserCredentialColumns(context.Background(), db, testMigrationLogger))
+	}
+	require.True(t, db.Migrator().HasColumn(&tables.TableMCPClient{}, "last_user_credential"))
+	require.True(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, "mcp_last_user_credential"))
+	require.True(t, db.Migrator().HasColumn(&tables.TableMCPOauthToken{}, "signed_in_at"))
+	require.True(t, db.Migrator().HasColumn(&tables.TableMCPOauthToken{}, "stood_in_at"))
+	var inheriting, globalOff, unmarked int64
+	require.NoError(t, db.Raw("SELECT COUNT(*) FROM config_mcp_clients WHERE client_id = 'existing' AND COALESCE(last_user_credential, '') = ''").Scan(&inheriting).Error)
+	assert.EqualValues(t, 1, inheriting, "an existing client inherits the global setting")
+	require.NoError(t, db.Raw("SELECT COUNT(*) FROM config_client WHERE COALESCE(mcp_last_user_credential, 0) = 0").Scan(&globalOff).Error)
+	assert.EqualValues(t, 1, globalOff, "the global setting starts off")
+	require.NoError(t, db.Raw("SELECT COUNT(*) FROM mcp_oauth_tokens WHERE id = 'existing' AND signed_in_at IS NULL AND stood_in_at IS NULL").Scan(&unmarked).Error)
+	assert.EqualValues(t, 1, unmarked)
 }
 
 // TestMigrationAddMCPOauthFlowOriginColumnBoundsLockWait pins that on postgres the migration

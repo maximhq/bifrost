@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -804,6 +805,54 @@ func TestAnthropicStreamMarksProvisionalUsage(t *testing.T) {
 	}
 }
 
+// Anthropic stops reading after its terminal error event even if the HTTP
+// body remains open. Cleanup must finish and preserve the upstream error.
+func TestAnthropicChatStreamTerminalErrorClosesParkedBody(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "event: error\ndata: "+`{"type":"error","error":{"type":"overloaded_error","message":"terminal failure"}}`+"\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyStreamIdleTimeout, 100*time.Millisecond)
+	hook := func(_ *schemas.BifrostContext, response *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		time.Sleep(300 * time.Millisecond)
+		return response, err
+	}
+	stream, err := newTruncationTestProvider(server.URL).ChatCompletionStream(ctx, hook, nil,
+		schemas.Key{Value: *schemas.NewSecretVar("test-key")}, truncationChatRequest())
+	if err != nil {
+		t.Fatalf("stream setup: %v", err)
+	}
+
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case chunk := <-stream:
+		if chunk == nil || chunk.BifrostError == nil || chunk.BifrostError.Error == nil || chunk.BifrostError.Error.Message != "terminal failure" {
+			t.Fatalf("expected original provider error, got %+v", chunk)
+		}
+	case <-timer.C:
+		t.Fatal("never received the upstream terminal error")
+	}
+	select {
+	case _, ok := <-stream:
+		if ok {
+			t.Fatal("unexpected chunk after the terminal error")
+		}
+	case <-timer.C:
+		t.Fatal("terminal error stream did not close while upstream body remained open")
+	}
+}
+
 // anthropicConnCounter tracks dialed and closed upstream TCP sockets, matching
 // the connCounter / countedConn pattern in core/providers/utils/streampoison_test.go.
 type anthropicConnCounter struct {
@@ -1453,4 +1502,55 @@ func TestAnthropicStreamingConcurrentCancellationStress(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("%d of %d dialed connections still open after idle cleanup", counter.open(), counter.totalDialed())
+}
+
+// TestAnthropicStreamErrorEventCarriesProviderRequestIDs pins that an error event on a committed
+// 200 carries the upstream's request IDs from that response, as an HTTP error response does, so
+// the retry logs name the request a host refused in its stream.
+func TestAnthropicStreamErrorEventCarriesProviderRequestIDs(t *testing.T) {
+	body := []byte(`{"model":"claude-sonnet-5-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":true}`)
+	headers := map[string]string{"Accept": "text/event-stream", "Cache-Control": "no-cache"}
+
+	type streamFn func(ctx *schemas.BifrostContext, url string) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError)
+	handlers := map[string]streamFn{
+		"chat": func(ctx *schemas.BifrostContext, url string) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+			client, _ := newAnthropicTestStreamingClient(8, 30*time.Second)
+			return HandleAnthropicChatCompletionStreaming(ctx, client, url, body, headers, nil, 30, nil,
+				false, false, schemas.Azure, truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
+		},
+		"responses": func(ctx *schemas.BifrostContext, url string) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+			client, _ := newAnthropicTestStreamingClient(8, 30*time.Second)
+			return HandleAnthropicResponsesStream(ctx, client, url, body, headers, nil, 30, nil,
+				false, false, schemas.Azure, truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
+		},
+	}
+	for name, run := range handlers {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set("request-id", "req_011stream")
+				w.Header().Set("apim-request-id", "4f1c-stream")
+				io.WriteString(w, "event: error\ndata: "+`{"type":"error","error":{"type":"invalid_request_error","message":"The block is bound to a different conversation."}}`+"\n\n")
+			}))
+			defer srv.Close()
+
+			stream, setupErr := run(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), srv.URL)
+			if setupErr != nil {
+				t.Fatalf("setup failed: %+v", setupErr)
+			}
+			var streamErr *schemas.BifrostError
+			for _, chunk := range collectTruncationChunks(t, stream) {
+				if chunk.BifrostError != nil {
+					streamErr = chunk.BifrostError
+				}
+			}
+			if streamErr == nil {
+				t.Fatal("expected the stream to end with the error event")
+			}
+			want := map[string]string{"request-id": "req_011stream", "apim-request-id": "4f1c-stream"}
+			if !maps.Equal(streamErr.ExtraFields.ProviderRequestIDs, want) {
+				t.Errorf("ProviderRequestIDs = %v, want %v", streamErr.ExtraFields.ProviderRequestIDs, want)
+			}
+		})
+	}
 }

@@ -1844,6 +1844,7 @@ logs|object_store_id|NULL|id = 'log-migration-test-001'
 mcp_tool_logs|object_store_id|NULL|id = 'mcp-log-migration-001'
 agent_logs|object_store_id|NULL|id = 'agent-log-migration-001'
 relay_logs|object_store_id|NULL|id = 'relay-log-migration-001'
+config_mcp_clients|description|'Migration test MCP server'|client_id = 'mcp-migration-test-001'
 V290_COLUMNS
 }
 
@@ -6812,7 +6813,7 @@ compare_postgres_snapshots() {
       # tool_sync_interval: migrationConvertMCPClientToolSyncIntervalMinutesToSeconds converts
       # legacy minute values to seconds (e.g. 5 → 300), so this column intentionally changes.
       if [ "$table" = "config_mcp_clients" ]; then
-        table_ignore_columns="$table_ignore_columns tool_sync_interval"
+        table_ignore_columns="${table_ignore_columns/ description/} tool_sync_interval"
       fi
       # model_parameters_url: set to DefaultModelParametersURL by initFrameworkConfig on every
       # startup (via ResolveFrameworkPricingConfig), so it changes from NULL to the URL when

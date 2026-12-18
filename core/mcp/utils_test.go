@@ -222,6 +222,114 @@ func TestConvertMCPToolToBifrostSchema_PreservesDefs(t *testing.T) {
 	assert.Contains(t, s, `"$ref"`, "the property $ref must still be present (resolution happens per-provider)")
 }
 
+// A listed tool's legacy "definitions" reach providers as $defs with its refs rewritten, however the
+// schema declares its dialect, so no $ref is left dangling.
+func TestConvertMCPToolToBifrostSchema_FoldsLegacyDefinitions(t *testing.T) {
+	const window = `{"type": "object", "properties": {"startHour": {"type": "string"}, "next": {"$ref": "#/definitions/Window"}}}`
+	cases := []struct {
+		name, inputSchema string
+		wantDefs          []string
+		wantRefs          []string
+	}{
+		{
+			name:        "undeclared dialect",
+			inputSchema: `{"type": "object", "definitions": {"Window": ` + window + `}, "properties": {"when": {"$ref": "#/definitions/Window"}}}`,
+			wantDefs:    []string{"Window"},
+			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window"},
+		},
+		{
+			name:        "declared draft-07",
+			inputSchema: `{"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "definitions": {"Window": ` + window + `}, "properties": {"when": {"$ref": "#/definitions/Window"}}}`,
+			wantDefs:    []string{"Window"},
+			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window"},
+		},
+		{
+			name:        "declared draft-07 with a root union",
+			inputSchema: `{"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "definitions": {"Window": ` + window + `}, "properties": {}, "oneOf": [{"type": "object", "properties": {"when": {"$ref": "#/definitions/Window"}}}]}`,
+			wantDefs:    []string{"Window"},
+			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window"},
+		},
+		{
+			name:        "$defs wins when both are present",
+			inputSchema: `{"type": "object", "$defs": {"Slot": {"type": "string"}}, "definitions": {"Window": ` + window + `}, "properties": {"when": {"$ref": "#/$defs/Slot"}}}`,
+			wantDefs:    []string{"Slot"},
+			wantRefs:    []string{"#/$defs/Slot"},
+		},
+		{
+			name:        "a $ref inside an enum value is data",
+			inputSchema: `{"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "definitions": {"Window": ` + window + `}, "properties": {"when": {"$ref": "#/definitions/Window"}, "sample": {"enum": [{"$ref": "#/definitions/Window"}]}}}`,
+			wantDefs:    []string{"Window"},
+			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window", "#/definitions/Window"},
+		},
+		{
+			name:        "a $ref inside a default, const or examples value is data",
+			inputSchema: `{"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "definitions": {"Window": ` + window + `}, "properties": {"when": {"$ref": "#/definitions/Window", "default": {"$ref": "#/definitions/Window"}, "const": {"$ref": "#/definitions/Window"}, "examples": [{"$ref": "#/definitions/Window"}]}}}`,
+			wantDefs:    []string{"Window"},
+			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window", "#/definitions/Window", "#/definitions/Window", "#/definitions/Window"},
+		},
+		{
+			name:        "a property named like a keyword is still a schema",
+			inputSchema: `{"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "definitions": {"Window": ` + window + `}, "properties": {"enum": {"$ref": "#/definitions/Window"}, "default": {"type": "array", "items": {"$ref": "#/definitions/Window"}}}}`,
+			wantDefs:    []string{"Window"},
+			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window", "#/$defs/Window"},
+		},
+		{
+			name:        "a subschema with its own $id keeps its own definitions",
+			inputSchema: `{"$schema": "http://json-schema.org/draft-07/schema#", "$id": "https://example.com/root.json", "type": "object", "definitions": {"Window": ` + window + `}, "properties": {"when": {"$ref": "#/definitions/Window"}, "remote": {"$id": "https://example.com/remote.json", "type": "object", "definitions": {"Local": {"type": "string"}}, "properties": {"zone": {"$ref": "#/definitions/Local"}}}}}`,
+			wantDefs:    []string{"Window"},
+			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window", "#/definitions/Local"},
+		},
+		{
+			name:        "a $ref beside an $id still names the root definition",
+			inputSchema: `{"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "definitions": {"Window": ` + window + `}, "properties": {"when": {"$id": "https://example.com/child.json", "$ref": "#/definitions/Window"}}}`,
+			wantDefs:    []string{"Window"},
+			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mcpTool mcp.Tool
+			require.NoError(t, json.Unmarshal([]byte(`{"name": "suggest_time", "inputSchema": `+tc.inputSchema+`}`), &mcpTool))
+
+			params := convertMCPToolToBifrostSchema(&mcpTool, defaultLogger).Function.Parameters
+			data, err := json.Marshal(params)
+			require.NoError(t, err)
+
+			var decoded map[string]any
+			require.NoError(t, json.Unmarshal(data, &decoded))
+			defs, _ := decoded["$defs"].(map[string]any)
+			names := make([]string, 0, len(defs))
+			for name := range defs {
+				names = append(names, name)
+			}
+			slices.Sort(names)
+			assert.Equal(t, tc.wantDefs, names, "definitions offered as $defs: %s", data)
+			assert.NotContains(t, decoded, "definitions", "one definitions container: %s", data)
+			assert.Equal(t, tc.wantRefs, schemaRefs(decoded), "every $ref names a definition that is sent: %s", data)
+		})
+	}
+}
+
+// schemaRefs lists every $ref under node, sorted.
+func schemaRefs(node any) []string {
+	var refs []string
+	switch v := node.(type) {
+	case map[string]any:
+		if ref, ok := v["$ref"].(string); ok {
+			refs = append(refs, ref)
+		}
+		for _, child := range v {
+			refs = append(refs, schemaRefs(child)...)
+		}
+	case []any:
+		for _, child := range v {
+			refs = append(refs, schemaRefs(child)...)
+		}
+	}
+	slices.Sort(refs)
+	return refs
+}
+
 // fetchReportBranches is a tagged union a schema generator emits for one tool's arguments.
 const fetchReportBranches = `[
 	{"type": "object", "properties": {"kind": {"type": "string", "const": "sales"}, "region": {"type": "string"}}, "required": ["kind"]},
@@ -831,6 +939,21 @@ func TestValidateMCPClientConfig_STDIONeedsACommand(t *testing.T) {
 		}
 		require.ErrorContains(t, validateMCPClientConfig(cfg), "command is required", "command %q", command)
 	}
+}
+
+// TestValidateMCPClientConfig_InheritableSettings pins that an unknown server_type_on_slug or
+// last_user_credential is refused.
+func TestValidateMCPClientConfig_InheritableSettings(t *testing.T) {
+	base := func() *schemas.MCPClientConfig {
+		return &schemas.MCPClientConfig{ID: "c", Name: "notes", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("http://localhost:3001/mcp")}
+	}
+	require.NoError(t, validateMCPClientConfig(base()))
+	slug := base()
+	slug.ServerTypeOnSlug = "on"
+	require.ErrorContains(t, validateMCPClientConfig(slug), `invalid server_type_on_slug "on"`)
+	credential := base()
+	credential.LastUserCredential = "on"
+	require.ErrorContains(t, validateMCPClientConfig(credential), `invalid last_user_credential "on"`)
 }
 
 // TestValidateMCPClientConfig_PerUserDiscovery pins where the flag is valid: on

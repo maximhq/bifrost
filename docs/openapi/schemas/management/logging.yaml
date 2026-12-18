@@ -1101,6 +1101,11 @@ CostHistogramResult:
       items:
         type: string
       description: List of models present in the histogram
+    canonical_model_names:
+      type: object
+      additionalProperties:
+        type: string
+      description: Maps a model key to the model name configured on the alias it resolved through. Keys without one, or already equal to it, are omitted.
 
 ModelUsageStats:
   type: object
@@ -1113,6 +1118,9 @@ ModelUsageStats:
       type: integer
       format: int64
     error:
+      type: integer
+      format: int64
+    cancelled:
       type: integer
       format: int64
 
@@ -1144,6 +1152,11 @@ ModelHistogramResult:
       type: array
       items:
         type: string
+    canonical_model_names:
+      type: object
+      additionalProperties:
+        type: string
+      description: Maps a model key to the model name configured on the alias it resolved through. Keys without one, or already equal to it, are omitted.
 
 LatencyHistogramBucket:
   type: object

@@ -66,6 +66,8 @@ The default for the Bifrost log store. Set it to `true` and log rows keep metada
 
 This governs **the log store only**. It has no effect on observability connectors.
 
+Error messages stay visible on failed requests that Bifrost records an error for, so you can still see why a call failed. The row keeps the error message, the error type and code, the HTTP status, and the provider and model. It drops raw provider bodies, the wrapped transport error and the parameter the error points at. The message is capped at 2 KB but not redacted. Providers often quote input back in validation errors, and some return their raw response body as the message, so a kept message can contain request or provider content. A relay call whose upstream answers with a non-2xx status but no Bifrost error keeps only the failed status and the HTTP status, with no message, type or code.
+
 ### 2. Per virtual key: `disable_content_logging` on the key
 
 A virtual key can carry its own decision, set in the key's editor under **Content logging**, through `POST`/`PUT /api/governance/virtual-keys`, or in `config.json`:
@@ -172,8 +174,8 @@ In the UI this is **Retain Content in Object Storage**, under **Logs Settings**.
 
 When it is on and a request has content logging disabled, whether by the global setting, its virtual key, its project, or the `x-bf-disable-content-logging` header, Bifrost:
 
-- writes a **metadata-only database row**, with payload fields and the content preview cleared,
-- offloads the **complete payload** to object storage, marked hidden,
+- writes a **metadata-only database row**, with payload fields and the content preview cleared. A failed request keeps the trimmed error described above,
+- offloads the **complete payload** to object storage, marked hidden, including the full error,
 - and **never hydrates that payload back** on reads. The Logs UI and the Logs API show metadata only.
 
 The content is readable only by someone with direct access to the storage bucket. That is a different access path, typically governed by your cloud IAM rather than by Bifrost roles. The result is that *retention* and *visibility* become separate decisions.
@@ -183,7 +185,7 @@ The content is readable only by someone with direct access to the storage bucket
 | Condition | Result |
 |-----------|--------|
 | Content logging enabled | Normal behavior; the toggle has no effect |
-| Content logging disabled, toggle **off** | Content is dropped entirely |
+| Content logging disabled, toggle **off** | Content is dropped entirely. No content payload is written to the object storage bucket. A matching object-storage route still receives a copy of the content-free database row, trimmed error included |
 | Content logging disabled, toggle **on**, object storage configured | Content retained in the bucket, hidden from UI and API |
 | Content logging disabled, toggle **on**, **no** object storage | Content is dropped entirely, and Bifrost logs a warning at startup |
 

@@ -3589,6 +3589,21 @@ func TestHandleProviderAPIErrorRootMessage(t *testing.T) {
 			body:            `{"message":"   "}`,
 			expectedMessage: "",
 		},
+		{
+			name:            "FastAPI flat string detail",
+			body:            `{"detail":"Error: 400 - Bad Request - context length exceeded"}`,
+			expectedMessage: "Error: 400 - Bad Request - context length exceeded",
+		},
+		{
+			name:            "blank root message falls back to detail",
+			body:            `{"message":"   ","detail":"  downstream timeout  "}`,
+			expectedMessage: "downstream timeout",
+		},
+		{
+			name:            "non-string detail is ignored",
+			body:            `{"detail":[{"loc":["body"],"msg":"field required"}]}`,
+			expectedMessage: "",
+		},
 	}
 
 	for _, tt := range tests {
@@ -4572,6 +4587,28 @@ func TestExtractDecisionImages_ForwardsURLsForTheProviderToJudge(t *testing.T) {
 	}
 }
 
+// TestAsBifrostBadRequestErrorCarriesCodeAndParam pins that a converter rejection built with
+// InvalidParamErrorf keeps its code and param through any wrapping, and that the plain
+// InvalidRequestErrorf form still leaves both unset.
+func TestAsBifrostBadRequestErrorCarriesCodeAndParam(t *testing.T) {
+	err := fmt.Errorf("failed to convert input: %w", InvalidParamErrorf("invalid_value", "input", "model %q does not take audio", "m"))
+	bifrostErr, ok := AsBifrostBadRequestError(err)
+	if !ok {
+		t.Fatalf("err = %v, want a 400 invalid-request error", err)
+	}
+	if bifrostErr.Error.Code == nil || *bifrostErr.Error.Code != "invalid_value" || bifrostErr.Error.Param != "input" {
+		t.Errorf("code = %v, param = %v, want invalid_value and input", bifrostErr.Error.Code, bifrostErr.Error.Param)
+	}
+	if bifrostErr.Error.Message != `model "m" does not take audio` {
+		t.Errorf("message = %q", bifrostErr.Error.Message)
+	}
+
+	plain, _ := AsBifrostBadRequestError(InvalidRequestErrorf("bad"))
+	if plain.Error.Code != nil || plain.Error.Param != nil {
+		t.Errorf("plain rejection grew code %v / param %v", plain.Error.Code, plain.Error.Param)
+	}
+}
+
 // BenchmarkStreamGoroutineExit measures the CloseStream + EnsureStreamFinalizerCalled
 // pair every provider goroutine runs on exit, for a stream whose terminal path already
 // completed its span (the common case).
@@ -5016,5 +5053,55 @@ func BenchmarkHeldStreamRawStreamEnd(b *testing.B) {
 			var extra schemas.BifrostResponseExtraFields
 			held.Attach(&extra, i == 3)
 		}
+	}
+}
+
+// BenchmarkRootErrorMessage measures root-level "message" / "detail" extraction from
+// parsed error bodies along the provider error handling path.
+func BenchmarkRootErrorMessage(b *testing.B) {
+	cases := []struct {
+		name string
+		raw  interface{}
+	}{
+		{"Message", map[string]interface{}{"message": "rate limit exceeded"}},
+		{"Detail", map[string]interface{}{"detail": "Error: 400 - Bad Request - context length exceeded"}},
+		{"NestedError", map[string]interface{}{"error": map[string]interface{}{"message": "bad request"}}},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = rootErrorMessage(tc.raw)
+			}
+		})
+	}
+}
+
+// BenchmarkHandleProviderAPIError measures building the error for an upstream 400, with and without
+// the provider's request-ID headers.
+func BenchmarkHandleProviderAPIError(b *testing.B) {
+	body := []byte(`{"type":"error","error":{"type":"invalid_request_error","message":"messages.2.content.0: Content that preceded this block when it was created is missing from this request"}}`)
+	for _, tc := range []struct {
+		name    string
+		headers map[string]string
+	}{
+		{"NoRequestID", nil},
+		{"AzureFoundry", map[string]string{"request-id": "req_011CVxA7Lw6nWm2y8Pq3dXzR", "apim-request-id": "4f1c2a7e-9d0b-4c61-8f3e-2b7a5d9e1c04"}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			resp := fasthttp.AcquireResponse()
+			defer fasthttp.ReleaseResponse(resp)
+			resp.SetStatusCode(fasthttp.StatusBadRequest)
+			resp.Header.SetContentType("application/json")
+			for k, v := range tc.headers {
+				resp.Header.Set(k, v)
+			}
+			resp.SetBody(body)
+			b.ReportAllocs()
+			for b.Loop() {
+				var target map[string]any
+				_ = HandleProviderAPIError(resp, &target)
+			}
+		})
 	}
 }

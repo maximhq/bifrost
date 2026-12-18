@@ -147,6 +147,10 @@ VertexKeyConfig:
       type: boolean
       default: false
       description: Send each request's prompt_cache_key to Gemini models as session_id. Vertex routes requests with the same session ID to one replica, so they reuse its implicit cache. Enable only if Google has turned on session routing for this key's project.
+    use_native_structured_output:
+      type: boolean
+      default: false
+      description: Send response formats on Claude models as native structured outputs (output_config.format) instead of a synthetic tool. Enable only after the GCP organization allows the publishers/anthropic:structured_outputs feature in the vertexai.allowedPartnerModelFeatures policy.
     aws_workload_identity:
       type: object
       description: >-

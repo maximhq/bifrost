@@ -451,6 +451,19 @@
                           "finish_reason": {
                             "type": "string"
                           },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
+                          },
                           "log_probs": {
                             "type": "object",
                             "properties": {
@@ -837,6 +850,19 @@
                           },
                           "finish_reason": {
                             "type": "string"
+                          },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -12457,6 +12483,19 @@
                           "finish_reason": {
                             "type": "string"
                           },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
+                          },
                           "log_probs": {
                             "type": "object",
                             "properties": {
@@ -12780,6 +12819,19 @@
                           "finish_reason": {
                             "type": "string"
                           },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
+                          },
                           "log_probs": {
                             "type": "object",
                             "properties": {
@@ -13082,6 +13134,19 @@
                           },
                           "finish_reason": {
                             "type": "string"
+                          },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -13400,6 +13465,19 @@
                           },
                           "finish_reason": {
                             "type": "string"
+                          },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -29045,6 +29123,19 @@
                           "finish_reason": {
                             "type": "string"
                           },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
+                          },
                           "log_probs": {
                             "type": "object",
                             "properties": {
@@ -30515,6 +30606,19 @@
                           "finish_reason": {
                             "type": "string"
                           },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
+                          },
                           "log_probs": {
                             "type": "object",
                             "properties": {
@@ -30814,6 +30918,19 @@
                           },
                           "finish_reason": {
                             "type": "string"
+                          },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -33613,6 +33730,19 @@
                           "finish_reason": {
                             "type": "string"
                           },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
+                          },
                           "log_probs": {
                             "type": "object",
                             "properties": {
@@ -33912,6 +34042,19 @@
                           },
                           "finish_reason": {
                             "type": "string"
+                          },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -36822,6 +36965,19 @@
                           "finish_reason": {
                             "type": "string"
                           },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
+                          },
                           "log_probs": {
                             "type": "object",
                             "properties": {
@@ -37121,6 +37277,19 @@
                           },
                           "finish_reason": {
                             "type": "string"
+                          },
+                          "stop_sequence": {
+                            "type": "string",
+                            "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                          },
+                          "stop_details": {
+                            "$ref": "#/components/schemas/ResponsesStopDetails",
+                            "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                          },
+                          "stop": {
+                            "type": "string",
+                            "deprecated": true,
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -39972,7 +40141,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Settings:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Update configuration",
-        "description": "Updates the Bifrost configuration. Supports hot-reloading of certain settings\nlike drop_excess_requests. Some settings may require a restart to take effect.\nCreating the very first admin account requires auth_config.setup_token. When an\nadmin account already exists but dashboard authentication is disabled, a request\nthat re-enables it or changes admin_username / admin_password must carry either\nauth_config.current_password (the stored admin password) or a valid\nauth_config.setup_token; otherwise it is refused with 403. A genuinely\nauthenticated session needs neither. Changing\nclient_config.mcp_oauth_private_allowlist also requires an authenticated\nadmin session and is refused with 403 while dashboard authentication is off.\n",
+        "description": "Updates the Bifrost configuration. Supports hot-reloading of certain settings\nlike drop_excess_requests. Some settings may require a restart to take effect.\nCreating the very first admin account requires auth_config.setup_token. When an\nadmin account already exists but dashboard authentication is disabled, a request\nthat re-enables it or changes admin_username / admin_password must carry either\nauth_config.current_password (the stored admin password) or a valid\nauth_config.setup_token; otherwise it is refused with 403. A genuinely\nauthenticated session needs neither. Changing\nclient_config.mcp_oauth_private_allowlist or\nclient_config.mcp_oauth_return_url_allowlist also requires an authenticated\nadmin session and is refused with 403 while dashboard authentication is off.\n",
         "tags": [
           "Configuration"
         ],
@@ -40016,7 +40185,7 @@
             }
           },
           "403": {
-            "description": "auth_config was changed without the required proof: the first admin account needs a valid setup_token, and re-enabling authentication or changing the admin credentials while dashboard authentication is disabled needs current_password or a valid setup_token; or client_config.mcp_oauth_private_allowlist was changed without an authenticated admin session"
+            "description": "auth_config was changed without the required proof: the first admin account needs a valid setup_token, and re-enabling authentication or changing the admin credentials while dashboard authentication is disabled needs current_password or a valid setup_token; or client_config.mcp_oauth_private_allowlist or client_config.mcp_oauth_return_url_allowlist was changed without an authenticated admin session"
           },
           "500": {
             "description": "Internal server error",
@@ -45145,6 +45314,11 @@
                             "$ref": "#/components/schemas/OAuthConfigRequest",
                             "description": "OAuth configuration for initiating OAuth flow.\nRequired when creating a client with auth_type \"oauth\" or \"per_user_oauth\".\nThis will trigger the OAuth flow and return an authorization URL\n(see the pending_oauth response variant).\n"
                           },
+                          "return_url": {
+                            "type": "string",
+                            "maxLength": 2048,
+                            "description": "Where the browser lands when the sign-in ends, instead of a Bifrost\nresult page. Either a dashboard path under /workspace/, written\nwithout server.base_path (for example /workspace/home?tab=access), or\nan absolute URL whose origin is listed in\nclient_config.mcp_oauth_return_url_allowlist. Bifrost adds\nstatus=success or status=failed and, on failure, error to its query.\nA value that is neither is refused with 400 and no sign-in starts.\nOnly used when the request starts an OAuth sign-in.\n"
+                          },
                           "tools_to_execute": {
                             "type": "array",
                             "items": {
@@ -46615,6 +46789,11 @@
                           "oauth_config": {
                             "$ref": "#/components/schemas/OAuthConfigRequest",
                             "description": "OAuth configuration for initiating OAuth flow.\nRequired when creating a client with auth_type \"oauth\" or \"per_user_oauth\".\nThis will trigger the OAuth flow and return an authorization URL\n(see the pending_oauth response variant).\n"
+                          },
+                          "return_url": {
+                            "type": "string",
+                            "maxLength": 2048,
+                            "description": "Where the browser lands when the sign-in ends, instead of a Bifrost\nresult page. Either a dashboard path under /workspace/, written\nwithout server.base_path (for example /workspace/home?tab=access), or\nan absolute URL whose origin is listed in\nclient_config.mcp_oauth_return_url_allowlist. Bifrost adds\nstatus=success or status=failed and, on failure, error to its query.\nA value that is neither is refused with 400 and no sign-in starts.\nOnly used when the request starts an OAuth sign-in.\n"
                           },
                           "tools_to_execute": {
                             "type": "array",
@@ -48097,6 +48276,11 @@
                           "oauth_config": {
                             "$ref": "#/components/schemas/OAuthConfigRequest",
                             "description": "OAuth configuration for initiating OAuth flow.\nRequired when creating a client with auth_type \"oauth\" or \"per_user_oauth\".\nThis will trigger the OAuth flow and return an authorization URL\n(see the pending_oauth response variant).\n"
+                          },
+                          "return_url": {
+                            "type": "string",
+                            "maxLength": 2048,
+                            "description": "Where the browser lands when the sign-in ends, instead of a Bifrost\nresult page. Either a dashboard path under /workspace/, written\nwithout server.base_path (for example /workspace/home?tab=access), or\nan absolute URL whose origin is listed in\nclient_config.mcp_oauth_return_url_allowlist. Bifrost adds\nstatus=success or status=failed and, on failure, error to its query.\nA value that is neither is refused with 400 and no sign-in starts.\nOnly used when the request starts an OAuth sign-in.\n"
                           },
                           "tools_to_execute": {
                             "type": "array",
@@ -49597,6 +49781,11 @@
                           "oauth_config": {
                             "$ref": "#/components/schemas/OAuthConfigRequest",
                             "description": "OAuth configuration for initiating OAuth flow.\nRequired when creating a client with auth_type \"oauth\" or \"per_user_oauth\".\nThis will trigger the OAuth flow and return an authorization URL\n(see the pending_oauth response variant).\n"
+                          },
+                          "return_url": {
+                            "type": "string",
+                            "maxLength": 2048,
+                            "description": "Where the browser lands when the sign-in ends, instead of a Bifrost\nresult page. Either a dashboard path under /workspace/, written\nwithout server.base_path (for example /workspace/home?tab=access), or\nan absolute URL whose origin is listed in\nclient_config.mcp_oauth_return_url_allowlist. Bifrost adds\nstatus=success or status=failed and, on failure, error to its query.\nA value that is neither is refused with 400 and no sign-in starts.\nOnly used when the request starts an OAuth sign-in.\n"
                           },
                           "tools_to_execute": {
                             "type": "array",
@@ -52554,6 +52743,24 @@
             "BasicAuth": []
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Optional body of a request that starts an MCP OAuth sign-in.",
+                "properties": {
+                  "return_url": {
+                    "type": "string",
+                    "maxLength": 2048,
+                    "description": "Where the browser lands when the sign-in ends, instead of a Bifrost\nresult page. Either a dashboard path under /workspace/, written\nwithout server.base_path (for example /workspace/home?tab=access), or\nan absolute URL whose origin is listed in\nclient_config.mcp_oauth_return_url_allowlist. Bifrost adds\nstatus=success or status=failed and, on failure, error to its query.\nA value that is neither is refused with 400 and no sign-in starts.\n"
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "OAuth flow initiated",
@@ -52566,7 +52773,7 @@
             }
           },
           "400": {
-            "description": "Client is not in pending_verification state, is not an OAuth-based auth type, has no pending bootstrap configuration, or has no connection_string",
+            "description": "Client is not in pending_verification state, is not an OAuth-based auth type, has no pending bootstrap configuration, or has no connection_string; or return_url is not an allowed page",
             "content": {
               "application/json": {
                 "schema": {
@@ -52630,6 +52837,24 @@
             "BasicAuth": []
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Optional body of a request that starts an MCP OAuth sign-in.",
+                "properties": {
+                  "return_url": {
+                    "type": "string",
+                    "maxLength": 2048,
+                    "description": "Where the browser lands when the sign-in ends, instead of a Bifrost\nresult page. Either a dashboard path under /workspace/, written\nwithout server.base_path (for example /workspace/home?tab=access), or\nan absolute URL whose origin is listed in\nclient_config.mcp_oauth_return_url_allowlist. Bifrost adds\nstatus=success or status=failed and, on failure, error to its query.\nA value that is neither is refused with 400 and no sign-in starts.\n"
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Reauthorization flow initiated",
@@ -52642,7 +52867,7 @@
             }
           },
           "400": {
-            "description": "Client is not an OAuth-based auth type (oauth, per_user_oauth), has never completed initial OAuth authorization (use initiate-verification instead), or has per_user_discovery on and so keeps no admin credential",
+            "description": "Client is not an OAuth-based auth type (oauth, per_user_oauth), has never completed initial OAuth authorization (use initiate-verification instead), or has per_user_discovery on and so keeps no admin credential; or return_url is not an allowed page",
             "content": {
               "application/json": {
                 "schema": {
@@ -52713,6 +52938,24 @@
             "BasicAuth": []
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Optional body of a request that starts an MCP OAuth sign-in.",
+                "properties": {
+                  "return_url": {
+                    "type": "string",
+                    "maxLength": 2048,
+                    "description": "Where the browser lands when the sign-in ends, instead of a Bifrost\nresult page. Either a dashboard path under /workspace/, written\nwithout server.base_path (for example /workspace/home?tab=access), or\nan absolute URL whose origin is listed in\nclient_config.mcp_oauth_return_url_allowlist. Bifrost adds\nstatus=success or status=failed and, on failure, error to its query.\nA value that is neither is refused with 400 and no sign-in starts.\n"
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Reauthorization flow initiated against the newly registered client.\nCarries the same fields as reauthorize, plus registered_client_id\nand previous_client_id so the caller can confirm which client the\nconsent it is about to run belongs to.\n",
@@ -52725,7 +52968,7 @@
             }
           },
           "400": {
-            "description": "Client is not an OAuth-based auth type (oauth, per_user_oauth), has never completed initial OAuth authorization (use initiate-verification instead), the OAuth config has no registration_url, or the provider refused the registration request (answered it with a 4xx). Nothing is changed in any of these cases. A provider that could not be reached, or that answered with a 5xx, is a 500 instead",
+            "description": "Client is not an OAuth-based auth type (oauth, per_user_oauth), has never completed initial OAuth authorization (use initiate-verification instead), the OAuth config has no registration_url, return_url is not an allowed page, or the provider refused the registration request (answered it with a 4xx). Nothing is changed in any of these cases. A provider that could not be reached, or that answered with a 5xx, is a 500 instead",
             "content": {
               "application/json": {
                 "schema": {
@@ -53268,7 +53511,7 @@
     "/api/mcp/sessions/connect": {
       "post": {
         "summary": "Connect your own credential to an MCP server",
-        "description": "Starts the signed-in user's own sign-in to an MCP server they can reach:\nthe first one, or a fresh one in place of a pending, expired or rejected\ncredential. The credential is keyed to the user, so it serves their calls\nthrough their own keys and sign-in.\n\n- **`per_user_oauth`**: starts the user's OAuth flow for the server, or\n  reuses their pending one, and returns the provider's authorize URL for\n  the browser to open directly. With `origin`, the OAuth callback returns\n  the browser to that page, adding\n  `sign_in=connected|failed`, `mcp_client_id` and, on failure, `error`.\n- **`per_user_headers`**: starts a submission flow and returns its ID with\n  the header names to send to\n  PUT /api/mcp/per-user-headers/flows/{id}.\n\nNeeds a signed-in user (403 otherwise). A server the user cannot reach\nanswers 404, as if it did not exist. Only an enabled server that is not\nawaiting admin verification and takes a caller's own credential\n(`per_user_oauth` or `per_user_headers`) can be connected (409 otherwise).\n",
+        "description": "Starts the signed-in user's own sign-in to an MCP server they can reach:\nthe first one, or a fresh one in place of a pending, expired or rejected\ncredential. The credential is keyed to the user, so it serves their calls\nthrough their own keys and sign-in.\n\n- **`per_user_oauth`**: starts the user's OAuth flow for the server, or\n  reuses their pending one, and returns the provider's authorize URL for\n  the browser to open directly. With `return_url`, the OAuth callback\n  returns the browser to that page, adding `status=success|failed` and,\n  on failure, `error`. `origin` is the deprecated way to name the Home\n  page.\n- **`per_user_headers`**: starts a submission flow and returns its ID with\n  the header names to send to\n  PUT /api/mcp/per-user-headers/flows/{id}.\n\nNeeds a signed-in user (403 otherwise). A server the user cannot reach\nanswers 404, as if it did not exist. Only an enabled server that is not\nawaiting admin verification and takes a caller's own credential\n(`per_user_oauth` or `per_user_headers`) can be connected (409 otherwise).\n",
         "operationId": "connectMcpSession",
         "x-mint": {
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `MCPGateway:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
@@ -53304,7 +53547,13 @@
                     "enum": [
                       "home"
                     ],
-                    "description": "The dashboard page the sign-in starts from. The OAuth callback returns\nthe browser to that page. Omit it to return to the default page.\n"
+                    "deprecated": true,
+                    "description": "Deprecated: send the page as a return_url path instead, for example\n/workspace/home?tab=access. Returns the browser to the Home page,\nadding sign_in=connected|failed, mcp_client_id and, on failure, error.\nIgnored when return_url is also sent.\n"
+                  },
+                  "return_url": {
+                    "type": "string",
+                    "maxLength": 2048,
+                    "description": "Where the browser lands when the sign-in ends, instead of a Bifrost\nresult page. Either a dashboard path under /workspace/, written\nwithout server.base_path (for example /workspace/home?tab=access), or\nan absolute URL whose origin is listed in\nclient_config.mcp_oauth_return_url_allowlist. Bifrost adds\nstatus=success or status=failed and, on failure, error to its query.\nA value that is neither is refused with 400 and no sign-in starts.\nOnly used for a per_user_oauth server.\n"
                   }
                 }
               }
@@ -53532,6 +53781,24 @@
             "BasicAuth": []
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Optional body of a request that starts an MCP OAuth sign-in.",
+                "properties": {
+                  "return_url": {
+                    "type": "string",
+                    "maxLength": 2048,
+                    "description": "Where the browser lands when the sign-in ends, instead of a Bifrost\nresult page. Either a dashboard path under /workspace/, written\nwithout server.base_path (for example /workspace/home?tab=access), or\nan absolute URL whose origin is listed in\nclient_config.mcp_oauth_return_url_allowlist. Bifrost adds\nstatus=success or status=failed and, on failure, error to its query.\nA value that is neither is refused with 400 and no sign-in starts.\n"
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Fresh flow opened",
@@ -53542,6 +53809,9 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "return_url is not an allowed page. A header credential has no sign-in to return from and ignores a valid one"
           },
           "401": {
             "description": "Unauthorized — missing or invalid credentials",
@@ -102063,6 +102333,19 @@
                 "finish_reason": {
                   "type": "string"
                 },
+                "stop_sequence": {
+                  "type": "string",
+                  "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                },
+                "stop_details": {
+                  "$ref": "#/components/schemas/ResponsesStopDetails",
+                  "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                },
+                "stop": {
+                  "type": "string",
+                  "deprecated": true,
+                  "description": "Deprecated; use stop_sequence. Removed in the next release."
+                },
                 "log_probs": {
                   "type": "object",
                   "properties": {
@@ -102686,6 +102969,19 @@
                 },
                 "finish_reason": {
                   "type": "string"
+                },
+                "stop_sequence": {
+                  "type": "string",
+                  "description": "The custom stop sequence that ended generation, when the provider reports it. finish_reason is \"stop\". Not in OpenAI's spec."
+                },
+                "stop_details": {
+                  "$ref": "#/components/schemas/ResponsesStopDetails",
+                  "description": "Refusal detail, when the provider reports one. Not in OpenAI's spec."
+                },
+                "stop": {
+                  "type": "string",
+                  "deprecated": true,
+                  "description": "Deprecated; use stop_sequence. Removed in the next release."
                 },
                 "log_probs": {
                   "type": "object",
@@ -104505,7 +104801,15 @@
             ]
           },
           "stop_reason": {
-            "type": "string"
+            "type": "string",
+            "description": "Why the model stopped, in finish_reason terms (stop, length, tool_calls, ...). Not in OpenAI's spec."
+          },
+          "stop_sequence": {
+            "type": "string",
+            "description": "The custom stop sequence that ended generation, when the provider reports it. stop_reason is \"stop\"."
+          },
+          "stop_details": {
+            "$ref": "#/components/schemas/ResponsesStopDetails"
           },
           "store": {
             "type": "boolean"
@@ -104917,6 +105221,39 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "ResponsesStopDetails": {
+        "type": "object",
+        "description": "Refusal detail reported by Anthropic models when the model declines to answer.",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "Always \"refusal\"."
+          },
+          "category": {
+            "type": "string",
+            "description": "Refusal category, when the refusal maps to a named one."
+          },
+          "explanation": {
+            "type": "string",
+            "description": "Human-readable reason for the refusal."
+          },
+          "recommended_model": {
+            "type": "string",
+            "description": "A model to retry with directly when a fallback attempt was skipped."
+          },
+          "fallback_credit_token": {
+            "type": "string",
+            "description": "One-time credit redeemable on a manual retry, when one was minted."
+          },
+          "fallback_has_prefill_claim": {
+            "type": "boolean",
+            "description": "How to shape a retry. true means append an assistant message echoing the refused content; false means resend the original body unchanged. Absent means unknown (some hosts do not send it yet), so do not treat it as false and try the append shape first."
           }
         }
       },
@@ -115667,6 +116004,13 @@
                 },
                 "description": "Hostnames, IP addresses, or CIDR ranges (no scheme or port) that the MCP OAuth chain (discovery, dynamic client registration, token requests) may reach when they resolve to a loopback or private address. Applies only to MCP clients registered by an authenticated admin or declared in config.json. Link-local and cloud metadata addresses are always refused and cannot be listed. Omit to keep the current list; send [] to clear it. Changing it requires an authenticated admin session.\n"
               },
+              "mcp_oauth_return_url_allowlist": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Origins (scheme://host[:port], no path or query) an MCP OAuth sign-in may send the browser back to when the request that started it carried an absolute return_url. Entries must use https unless the host is localhost, and name one host without wildcards. A return_url that is a dashboard path under /workspace/ needs no entry. Omit to keep the current list; send [] to clear it. Changing it requires an authenticated admin session.\n"
+              },
               "a2a_private_allowlist": {
                 "type": "array",
                 "items": {
@@ -117232,6 +117576,13 @@
                   "type": "string"
                 },
                 "description": "Hostnames, IP addresses, or CIDR ranges (no scheme or port) that the MCP OAuth chain (discovery, dynamic client registration, token requests) may reach when they resolve to a loopback or private address. Applies only to MCP clients registered by an authenticated admin or declared in config.json. Link-local and cloud metadata addresses are always refused and cannot be listed. Omit to keep the current list; send [] to clear it. Changing it requires an authenticated admin session.\n"
+              },
+              "mcp_oauth_return_url_allowlist": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Origins (scheme://host[:port], no path or query) an MCP OAuth sign-in may send the browser back to when the request that started it carried an absolute return_url. Entries must use https unless the host is localhost, and name one host without wildcards. A return_url that is a dashboard path under /workspace/ needs no entry. Omit to keep the current list; send [] to clear it. Changing it requires an authenticated admin session.\n"
               },
               "a2a_private_allowlist": {
                 "type": "array",
@@ -130672,6 +131023,14 @@
             "type": "number",
             "minimum": 0
           },
+          "input_cost_per_token_deferred": {
+            "type": "number",
+            "minimum": 0
+          },
+          "output_cost_per_token_deferred": {
+            "type": "number",
+            "minimum": 0
+          },
           "input_cost_per_token_decisions": {
             "type": "number",
             "minimum": 0,
@@ -130740,6 +131099,14 @@
             "type": "number",
             "minimum": 0
           },
+          "input_cost_per_token_above_200k_tokens_deferred": {
+            "type": "number",
+            "minimum": 0
+          },
+          "output_cost_per_token_above_200k_tokens_deferred": {
+            "type": "number",
+            "minimum": 0
+          },
           "input_cost_per_token_above_272k_tokens": {
             "type": "number",
             "minimum": 0
@@ -130792,6 +131159,10 @@
             "type": "number",
             "minimum": 0
           },
+          "cache_read_input_token_cost_above_200k_tokens_deferred": {
+            "type": "number",
+            "minimum": 0
+          },
           "cache_creation_input_token_cost_above_1hr": {
             "type": "number",
             "minimum": 0
@@ -130825,6 +131196,10 @@
             "minimum": 0
           },
           "cache_read_input_token_cost_flex": {
+            "type": "number",
+            "minimum": 0
+          },
+          "cache_read_input_token_cost_deferred": {
             "type": "number",
             "minimum": 0
           },
@@ -131201,6 +131576,16 @@
             "type": "number",
             "minimum": 0,
             "description": "Anthropic data-residency multiplier applied when usage.inference_geo == \"us\"."
+          },
+          "regional_processing_uplift_multiplier_us": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Multiplier on the usage-based costs (tokens, cache, audio, image and video) of requests served from the provider's US processing region, such as an OpenAI provider whose base_url is https://us.api.openai.com. Flat fees, such as the per-request, per-search, per-page and per-session fees, are not scaled."
+          },
+          "regional_processing_uplift_multiplier_eu": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Multiplier on the usage-based costs (tokens, cache, audio, image and video) of requests served from the provider's EU processing region, such as an OpenAI provider whose base_url is https://eu.api.openai.com. Flat fees, such as the per-request, per-search, per-page and per-session fees, are not scaled."
           },
           "cost_per_request": {
             "type": "number",

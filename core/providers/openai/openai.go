@@ -36,6 +36,25 @@ type OpenAIProvider struct {
 	disableStore         bool                          // Whether to force store=false on outgoing requests
 	authHTTPClient       *http.Client                  // Client for oauth_key_config token exchanges, routed through proxy_config
 	tokens               *tokencache.Cache[string]     // Tokens minted from oauth_key_config, one slot per credential
+	processingRegion     schemas.ProcessingRegion      // Processing region the base URL serves from; none for the global endpoint
+}
+
+// regionalProcessingHosts maps OpenAI's data residency endpoints to the processing
+// region they serve requests from. A request sent to one of them bills the model's
+// regional processing uplift.
+var regionalProcessingHosts = map[string]schemas.ProcessingRegion{
+	"us.api.openai.com": schemas.ProcessingRegionUS,
+	"eu.api.openai.com": schemas.ProcessingRegionEU,
+}
+
+// processingRegionFromBaseURL returns the processing region baseURL's host serves
+// requests from, or none when it is not one of OpenAI's data residency endpoints.
+func processingRegionFromBaseURL(baseURL string) schemas.ProcessingRegion {
+	parsed, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return schemas.ProcessingRegionNone
+	}
+	return regionalProcessingHosts[strings.ToLower(parsed.Hostname())]
 }
 
 // NewOpenAIProvider creates a new OpenAI provider instance.
@@ -82,7 +101,14 @@ func NewOpenAIProvider(config *schemas.ProviderConfig, logger schemas.Logger) *O
 		disableStore:         config.OpenAIConfig != nil && config.OpenAIConfig.DisableStore,
 		authHTTPClient:       providerUtils.NewProviderHTTPClient(config.ProxyConfig, config.NetworkConfig, logger),
 		tokens:               tokencache.New[string](tokencache.Options{}),
+		processingRegion:     processingRegionFromBaseURL(config.NetworkConfig.BaseURL),
 	}
+}
+
+// ProcessingRegion returns the processing region the provider's base URL sends
+// requests to, so pricing can apply the model's regional processing uplift.
+func (provider *OpenAIProvider) ProcessingRegion() schemas.ProcessingRegion {
+	return provider.processingRegion
 }
 
 // resolveKey returns key unchanged when it carries a value or no oauth_key_config, otherwise a
@@ -749,7 +775,8 @@ func HandleOpenAITextCompletionStreaming(
 		// that legitimately reports zero tokens still terminates.
 		trailingUsageSeen := false
 
-		var finishReason *string
+		var choiceZeroFinishReason *string // the synthetic final chunk is choice 0, so it carries only choice 0's reason
+		var choicesFinished streamChoiceFinishTracker
 		var messageID string
 		var created int
 		modelName := request.Model
@@ -769,7 +796,7 @@ func HandleOpenAITextCompletionStreaming(
 				// idle timeout that finally unblocked the read ends the stream cleanly instead
 				// of failing a response the client already has. The timer closed the socket
 				// and claimed ConnectionClosed, so the deferred release skips the drain.
-				if errors.Is(readErr, providerUtils.ErrStreamIdleTimeout) && finishReason != nil {
+				if errors.Is(readErr, providerUtils.ErrStreamIdleTimeout) && choicesFinished.all() {
 					ctx.SetValue(schemas.BifrostContextKeyStreamParkedAfterFinish, true)
 					if usage.TotalTokens == 0 {
 						logger.Warn("provider %s went silent after finish_reason without sending usage; token counts and cost are unavailable for this request", providerName)
@@ -865,16 +892,14 @@ func HandleOpenAITextCompletionStreaming(
 				modelName = response.Model
 			}
 
-			// Only usage observed at or after finish_reason ends a wait_for_usage wait. Some
-			// OpenAI-compatible upstreams report usage incrementally (vLLM's
+			// Only usage observed once every choice has finished ends a wait_for_usage wait.
+			// Some OpenAI-compatible upstreams report usage incrementally (vLLM's
 			// stream_continuous_usage_stats; see the "usage comes before final message" note
 			// below), and a preliminary frame satisfying the wait would let the finish frame
 			// end the stream before the authoritative trailing total arrives - which is #7143
-			// again. Computed before the usage block so a frame carrying BOTH usage and
-			// finish_reason still counts: that upstream has nothing further to send.
-			finishInThisFrame := len(response.Choices) > 0 &&
-				response.Choices[0].FinishReason != nil &&
-				*response.Choices[0].FinishReason != ""
+			// again. Decided after this frame's choices are recorded, so a frame carrying BOTH
+			// usage and the last finish_reason still counts: that upstream has nothing further to send.
+			usageInFrame := false
 
 			// Handle usage-only chunks (when stream_options include_usage is true)
 			if response.Usage != nil {
@@ -904,9 +929,7 @@ func HandleOpenAITextCompletionStreaming(
 				if response.Usage.PromptTokensDetails != nil {
 					usage.PromptTokensDetails = response.Usage.PromptTokensDetails
 				}
-				if finishReason != nil || finishInThisFrame {
-					trailingUsageSeen = true
-				}
+				usageInFrame = true
 				response.Usage = nil
 			}
 
@@ -914,23 +937,46 @@ func HandleOpenAITextCompletionStreaming(
 			// here, so under wait_for_usage termination has to be evaluated before skipping
 			// it: that frame is the exact thing the loop stayed open for, and the check at
 			// the bottom of the loop is unreachable once we continue. Guarded and added
-			// rather than relocated - finishReason is assigned below this point, so moving
+			// rather than relocated - the finish state is recorded below this point, so moving
 			// the shared check up would stop plain does_not_send_done_marker from breaking
 			// on finish_reason at all.
 			if len(response.Choices) == 0 {
-				if !providerUtils.ProviderSendsDoneMarker(ctx, providerName) && finishReason != nil &&
+				if usageInFrame && choicesFinished.all() {
+					trailingUsageSeen = true
+				}
+				if !providerUtils.ProviderSendsDoneMarker(ctx, providerName) && choicesFinished.all() &&
 					providerUtils.WaitForStreamUsage(ctx) && trailingUsageSeen {
 					break
 				}
 				continue
 			}
 
-			// Handle finish reason, usually in the final chunk
-			choice := response.Choices[0]
-			if choice.FinishReason != nil && *choice.FinishReason != "" {
-				// Collect finish reason and send at the end of the stream
-				finishReason = choice.FinishReason
-				response.Choices[0].FinishReason = nil
+			// Handle finish reason, usually in the final chunk. With n>1 every choice ends on its
+			// own, and an event may bundle several choices, so every choice is checked. Choice 0's
+			// reason moves to the synthetic final chunk; any other choice keeps its reason on its
+			// own frame, forwarded below.
+			forwardEvent := false
+			eventFinished := false
+			for i := range response.Choices {
+				choice := &response.Choices[i]
+				choiceFinished := choice.FinishReason != nil && *choice.FinishReason != ""
+				if choiceFinished {
+					eventFinished = true
+					if choice.Index == 0 {
+						choiceZeroFinishReason = choice.FinishReason
+						choice.FinishReason = nil
+					}
+				}
+				choicesFinished.observe(choice.Index, choiceFinished)
+				if (choice.TextCompletionResponseChoice != nil && choice.TextCompletionResponseChoice.Text != nil) ||
+					(choiceFinished && choice.Index != 0) {
+					forwardEvent = true
+				}
+			}
+			if usageInFrame && choicesFinished.all() {
+				trailingUsageSeen = true
+			}
+			if eventFinished && choicesFinished.all() {
 				// An upstream that parks instead of sending [DONE] can only heartbeat now.
 				providerUtils.SSEEndOnCommentAfterFinish(sseReader)
 			}
@@ -943,7 +989,7 @@ func HandleOpenAITextCompletionStreaming(
 			}
 
 			// Handle regular content chunks
-			if choice.TextCompletionResponseChoice != nil && choice.TextCompletionResponseChoice.Text != nil {
+			if forwardEvent {
 				chunkIndex++
 
 				response.ExtraFields.ChunkIndex = chunkIndex
@@ -964,7 +1010,7 @@ func HandleOpenAITextCompletionStreaming(
 			// hold the loop open for it - breaking here bills the request at zero tokens
 			// (#7143). The wait stays bounded: the usage frame above, the two post-finish
 			// heartbeat comments armed on finish_reason, EOF, or the stream idle timeout.
-			if !providerUtils.ProviderSendsDoneMarker(ctx, providerName) && finishReason != nil &&
+			if !providerUtils.ProviderSendsDoneMarker(ctx, providerName) && choicesFinished.all() &&
 				(!providerUtils.WaitForStreamUsage(ctx) || trailingUsageSeen) {
 				break
 			}
@@ -973,12 +1019,12 @@ func HandleOpenAITextCompletionStreaming(
 		// See HandleOpenAIChatCompletionStreaming: a plain io.EOF cannot distinguish a
 		// finished provider from a dead connection, so a terminal marker is required
 		// before synthesizing the final chunk.
-		if !providerUtils.SSEStreamEndedOnMarker(sseReader) && finishReason == nil {
+		if !providerUtils.SSEStreamEndedOnMarker(sseReader) && !choicesFinished.all() {
 			providerUtils.SendStreamTruncatedError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody)
 			return
 		}
 
-		response := providerUtils.CreateBifrostTextCompletionChunkResponse(messageID, usage, finishReason, chunkIndex, schemas.TextCompletionStreamRequest, modelName, created)
+		response := providerUtils.CreateBifrostTextCompletionChunkResponse(messageID, usage, choiceZeroFinishReason, chunkIndex, schemas.TextCompletionStreamRequest, modelName, created)
 		if postResponseConverter != nil {
 			response = postResponseConverter(response)
 			if response == nil {
@@ -1275,6 +1321,78 @@ func (provider *OpenAIProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 	)
 }
 
+// streamChoiceFinishTracker reports when every choice a stream has shown has finished. With n>1 each choice
+// ends on its own, so the first finish_reason must not end the stream for the choices still generating. It
+// counts the choices the upstream actually sends rather than the requested n, which a provider may drop
+// (Perplexity's request has no n) or cap. Single-choice streams allocate nothing.
+type streamChoiceFinishTracker struct {
+	others      map[int]bool // finished state of choices other than 0, allocated when the first one appears
+	unfinished  int          // choices seen that have not finished yet
+	zeroSeen    bool
+	zeroDone    bool
+	anyFinished bool
+}
+
+// observe records one choice of a stream event and whether it carries the choice's finish_reason.
+func (t *streamChoiceFinishTracker) observe(index int, finished bool) {
+	if finished {
+		t.anyFinished = true
+	}
+	if index == 0 {
+		if !t.zeroSeen {
+			t.zeroSeen = true
+			t.unfinished++
+		}
+		if finished && !t.zeroDone {
+			t.zeroDone = true
+			t.unfinished--
+		}
+		return
+	}
+	if t.others == nil {
+		t.others = make(map[int]bool)
+	}
+	done, seen := t.others[index]
+	if !seen {
+		t.unfinished++
+	}
+	if finished && !done {
+		t.unfinished--
+		t.others[index] = true
+	} else if !seen {
+		t.others[index] = false
+	}
+}
+
+// all reports whether at least one choice finished and no choice seen so far is still generating.
+func (t *streamChoiceFinishTracker) all() bool {
+	return t.anyFinished && t.unfinished == 0
+}
+
+// chatStreamChoiceCarriesDelta reports whether a streamed chat choice carries anything a client must
+// see, including the initial role-only delta. OpenAI commonly sends role:"assistant" with empty content
+// first; dropping it leaves strict streaming clients unable to reconstruct a valid message. Refusal and
+// Annotations are answer-bearing delta fields just like Content: a refusal IS the model's reply, and
+// annotations carry the URL citations behind a web-search answer. Omitting them dropped those chunks
+// entirely - the client saw a content-free completion, and the framework's ChatAssistantMessage.Refusal
+// / .Annotations assembly (framework/streaming/chat.go) could never fire for any OpenAI-compatible provider.
+func chatStreamChoiceCarriesDelta(choice *schemas.BifrostResponseChoice) bool {
+	if choice.ChatStreamResponseChoice == nil || choice.ChatStreamResponseChoice.Delta == nil {
+		return false
+	}
+	delta := choice.ChatStreamResponseChoice.Delta
+	return delta.Role != nil ||
+		(delta.Content != nil && *delta.Content != "") ||
+		(delta.Refusal != nil && *delta.Refusal != "") ||
+		len(delta.Annotations) > 0 ||
+		delta.Reasoning != nil ||
+		len(delta.ReasoningDetails) > 0 ||
+		delta.Audio != nil ||
+		len(delta.Images) > 0 ||
+		len(delta.ToolCalls) > 0 ||
+		len(delta.ExtraContent) > 0
+}
+
 // HandleOpenAIChatCompletionStreaming handles streaming for OpenAI-compatible APIs.
 // This shared function reduces code duplication between providers that use the same SSE format.
 func HandleOpenAIChatCompletionStreaming(
@@ -1499,7 +1617,11 @@ func HandleOpenAIChatCompletionStreaming(
 
 		lastChunkTime := startTime
 
-		var finishReason *string
+		var choiceZeroFinishReason *string // the synthetic final chunk is choice 0, so it carries only choice 0's reason
+		// Choice 0's stop metadata from its finish frame, which is usually not forwarded, so the final chunk carries it.
+		var stopSequence *string
+		var stopDetails *schemas.ResponsesStopDetails
+		var choicesFinished streamChoiceFinishTracker
 		var messageID string
 		var modelName string
 		var created int
@@ -1574,7 +1696,7 @@ func HandleOpenAIChatCompletionStreaming(
 				// the terminal signal is the pending completed/incomplete event. The timer
 				// closed the socket and claimed ConnectionClosed, so the deferred release
 				// skips the drain.
-				if errors.Is(readErr, providerUtils.ErrStreamIdleTimeout) && (finishReason != nil || pendingFinalEvent != nil) {
+				if errors.Is(readErr, providerUtils.ErrStreamIdleTimeout) && (choicesFinished.all() || pendingFinalEvent != nil) {
 					ctx.SetValue(schemas.BifrostContextKeyStreamParkedAfterFinish, true)
 					if usage.TotalTokens == 0 {
 						logger.Warn("provider %s went silent after finish_reason without sending usage; token counts and cost are unavailable for this request", providerName)
@@ -1790,16 +1912,14 @@ func HandleOpenAIChatCompletionStreaming(
 					serviceTier = response.ServiceTier
 				}
 
-				// Only usage observed at or after finish_reason ends a wait_for_usage wait. Some
-				// OpenAI-compatible upstreams report usage incrementally (vLLM's
+				// Only usage observed once every choice has finished ends a wait_for_usage wait.
+				// Some OpenAI-compatible upstreams report usage incrementally (vLLM's
 				// stream_continuous_usage_stats; see the "usage comes before final message" note
 				// below), and a preliminary frame satisfying the wait would let the finish frame
 				// end the stream before the authoritative trailing total arrives - which is #7143
-				// again. Computed before the usage block so a frame carrying BOTH usage and
-				// finish_reason still counts: that upstream has nothing further to send.
-				finishInThisFrame := len(response.Choices) > 0 &&
-					response.Choices[0].FinishReason != nil &&
-					*response.Choices[0].FinishReason != ""
+				// again. Decided after this frame's choices are recorded, so a frame carrying BOTH
+				// usage and the last finish_reason still counts: that upstream has nothing further to send.
+				usageInFrame := false
 
 				// Handle usage-only chunks (when stream_options include_usage is true)
 				if response.Usage != nil {
@@ -1835,9 +1955,7 @@ func HandleOpenAIChatCompletionStreaming(
 					// usageSeen is deliberately not set here: it belongs to the Responses
 					// fallback branch above, which is the only reader (the Mantle exit and the
 					// terminal-event usage attach). This branch gates on trailingUsageSeen.
-					if finishReason != nil || finishInThisFrame {
-						trailingUsageSeen = true
-					}
+					usageInFrame = true
 					response.Usage = nil
 				}
 
@@ -1849,22 +1967,47 @@ func HandleOpenAIChatCompletionStreaming(
 				// here, so under wait_for_usage termination has to be evaluated before skipping
 				// it: that frame is the exact thing the loop stayed open for, and the check at
 				// the bottom of the loop is unreachable once we continue. Guarded and added
-				// rather than relocated - finishReason is assigned below this point, so moving
+				// rather than relocated - the finish state is recorded below this point, so moving
 				// the shared check up would stop plain does_not_send_done_marker from breaking
 				// on finish_reason at all.
 				if len(response.Choices) == 0 {
-					if !providerUtils.ProviderSendsDoneMarker(ctx, providerName) && finishReason != nil &&
+					if usageInFrame && choicesFinished.all() {
+						trailingUsageSeen = true
+					}
+					if !providerUtils.ProviderSendsDoneMarker(ctx, providerName) && choicesFinished.all() &&
 						providerUtils.WaitForStreamUsage(ctx) && trailingUsageSeen {
 						break
 					}
 					continue
 				}
 
-				// Handle finish reason, usually in the final chunk
-				choice := response.Choices[0]
-				if choice.FinishReason != nil && *choice.FinishReason != "" {
-					// Collect finish reason and send at the end of the stream
-					finishReason = choice.FinishReason
+				// Handle finish reason, usually in the final chunk. With n>1 every choice ends
+				// on its own, and an event may bundle several choices, so every choice is
+				// checked. Choice 0's reason rides the synthetic final chunk unless the event is
+				// forwarded; any other choice's finish is forwarded so it stays on its index.
+				forwardEvent := false
+				eventFinished := false
+				choiceZeroFinishedInEvent := false
+				for i := range response.Choices {
+					choice := &response.Choices[i]
+					choiceFinished := choice.FinishReason != nil && *choice.FinishReason != ""
+					if choiceFinished {
+						eventFinished = true
+						if choice.Index == 0 {
+							choiceZeroFinishReason = choice.FinishReason
+							stopSequence, stopDetails = choice.StopSequence, choice.StopDetails
+							choiceZeroFinishedInEvent = true
+						}
+					}
+					choicesFinished.observe(choice.Index, choiceFinished)
+					if chatStreamChoiceCarriesDelta(choice) || (choiceFinished && choice.Index != 0) {
+						forwardEvent = true
+					}
+				}
+				if usageInFrame && choicesFinished.all() {
+					trailingUsageSeen = true
+				}
+				if eventFinished && choicesFinished.all() {
 					// An upstream that parks instead of sending [DONE] can only heartbeat now.
 					providerUtils.SSEEndOnCommentAfterFinish(sseReader)
 				}
@@ -1877,28 +2020,8 @@ func HandleOpenAIChatCompletionStreaming(
 				}
 
 				// Handle regular content chunks, including the initial role-only delta.
-				// OpenAI commonly sends role:"assistant" with empty content first; dropping
-				// it leaves strict streaming clients unable to reconstruct a valid message.
-				// Refusal and Annotations are answer-bearing delta fields just like
-				// Content: a refusal IS the model's reply, and annotations carry the
-				// URL citations behind a web-search answer. Omitting them here dropped
-				// those chunks entirely - the client saw a content-free completion, and
-				// the framework's ChatAssistantMessage.Refusal / .Annotations assembly
-				// (framework/streaming/chat.go) could never fire for any
-				// OpenAI-compatible provider.
-				if choice.ChatStreamResponseChoice != nil &&
-					choice.ChatStreamResponseChoice.Delta != nil &&
-					(choice.ChatStreamResponseChoice.Delta.Role != nil ||
-						(choice.ChatStreamResponseChoice.Delta.Content != nil && *choice.ChatStreamResponseChoice.Delta.Content != "") ||
-						(choice.ChatStreamResponseChoice.Delta.Refusal != nil && *choice.ChatStreamResponseChoice.Delta.Refusal != "") ||
-						len(choice.ChatStreamResponseChoice.Delta.Annotations) > 0 ||
-						choice.ChatStreamResponseChoice.Delta.Reasoning != nil ||
-						len(choice.ChatStreamResponseChoice.Delta.ReasoningDetails) > 0 ||
-						choice.ChatStreamResponseChoice.Delta.Audio != nil ||
-						len(choice.ChatStreamResponseChoice.Delta.Images) > 0 ||
-						len(choice.ChatStreamResponseChoice.Delta.ToolCalls) > 0 ||
-						len(choice.ChatStreamResponseChoice.Delta.ExtraContent) > 0) {
-					if choice.FinishReason != nil && *choice.FinishReason != "" {
+				if forwardEvent {
+					if choiceZeroFinishedInEvent {
 						forwardedTerminalFinishReason = true
 					}
 					chunkIndex++
@@ -1921,7 +2044,7 @@ func HandleOpenAIChatCompletionStreaming(
 				// hold the loop open for it - breaking here bills the request at zero tokens
 				// (#7143). The wait stays bounded: the usage frame above, the two post-finish
 				// heartbeat comments armed on finish_reason, EOF, or the stream idle timeout.
-				if !providerUtils.ProviderSendsDoneMarker(ctx, providerName) && finishReason != nil &&
+				if !providerUtils.ProviderSendsDoneMarker(ctx, providerName) && choicesFinished.all() &&
 					(!providerUtils.WaitForStreamUsage(ctx) || trailingUsageSeen) {
 					break
 				}
@@ -1942,7 +2065,7 @@ func HandleOpenAIChatCompletionStreaming(
 			// rather than a silent stream close, even though [DONE] may have arrived.
 			terminalSignalSeen = pendingFinalEvent != nil || (terminalSignalSeen && !fallbackFinishReasonSeen)
 		} else {
-			terminalSignalSeen = terminalSignalSeen || finishReason != nil
+			terminalSignalSeen = terminalSignalSeen || choicesFinished.all()
 		}
 		if !terminalSignalSeen {
 			providerUtils.SendStreamTruncatedError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody)
@@ -1973,11 +2096,14 @@ func HandleOpenAIChatCompletionStreaming(
 				providerUtils.ProcessAndSendResponse(ctx, postHookRunner, providerUtils.GetBifrostResponseForStreamResponse(nil, nil, pendingFinalEvent, nil, nil, nil), responseChan, postHookSpanFinalizer)
 			}
 		} else {
-			finalFinishReason := finishReason
+			finalFinishReason := choiceZeroFinishReason
 			if forwardedTerminalFinishReason {
 				finalFinishReason = nil
 			}
 			response := providerUtils.CreateBifrostChatCompletionChunkResponse(messageID, usage, finalFinishReason, chunkIndex, modelName, created)
+			if finalFinishReason != nil {
+				response.Choices[0].StopSequence, response.Choices[0].StopDetails = stopSequence, stopDetails
+			}
 			if postResponseConverter != nil {
 				response = postResponseConverter(response)
 			}
@@ -2031,7 +2157,7 @@ func (provider *OpenAIProvider) Responses(ctx *schemas.BifrostContext, key schem
 		ctx.SetValue(schemas.BifrostContextKeyDisableStore, true)
 	}
 
-	return HandleOpenAIResponsesRequest(
+	response, bifrostErr := HandleOpenAIResponsesRequest(
 		ctx,
 		provider.client,
 		provider.buildRequestURL(ctx, "/v1/responses", schemas.ResponsesRequest),
@@ -2046,6 +2172,11 @@ func (provider *OpenAIProvider) Responses(ctx *schemas.BifrostContext, key schem
 		nil,
 		provider.logger,
 	)
+	if bifrostErr != nil {
+		return nil, bifrostErr
+	}
+	reportBackgroundCreate(ctx, response)
+	return response, nil
 }
 
 // HandleOpenAIResponsesRequest handles a responses request to OpenAI's API.
@@ -2113,6 +2244,9 @@ func HandleOpenAIResponsesRequest(
 		ctx,
 		request,
 		func() (*OpenAIResponsesRequest, error) {
+			if err := checkResponsesInputMedia(ctx, request); err != nil {
+				return nil, err
+			}
 			return ToOpenAIResponsesRequest(ctx, request), nil
 		})
 	if bifrostErr != nil {
@@ -2192,6 +2326,15 @@ func HandleOpenAIResponsesRequest(
 
 	response.ExtraFields.Latency = latency.Milliseconds()
 	response.ExtraFields.ProviderResponseHeaders = providerResponseHeaders
+	// Report the tools the converter dropped for this target (x-bifrost-dropped-unsupported-tools).
+	if dropped, ok := ctx.Value(schemas.BifrostContextKeyDroppedUnsupportedTools).([]string); ok && len(dropped) > 0 {
+		response.ExtraFields.DroppedUnsupportedTools = dropped
+	}
+	// And the parameters it dropped (x-bifrost-dropped-compat-params); the compat plugin, when
+	// enabled, reports the same list, since it appends to this context key too.
+	if dropped, ok := ctx.Value(schemas.BifrostContextKeyCompatDroppedParams).([]string); ok && len(dropped) > 0 {
+		response.ExtraFields.DroppedCompatPluginParams = dropped
+	}
 
 	// Set raw request if enabled
 	if sendBackRawRequest {
@@ -2241,7 +2384,7 @@ func (provider *OpenAIProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 		nil,
 		nil,
 		nil,
-		nil,
+		backgroundStreamReporter(ctx),
 		nil,
 		provider.logger,
 		postHookSpanFinalizer,
@@ -2287,6 +2430,9 @@ func HandleOpenAIResponsesStreaming(
 		ctx,
 		request,
 		func() (*OpenAIResponsesRequest, error) {
+			if err := checkResponsesInputMedia(ctx, request); err != nil {
+				return nil, err
+			}
 			reqBody := ToOpenAIResponsesRequest(ctx, request)
 			if reqBody != nil {
 				reqBody.Stream = schemas.Ptr(true)
@@ -2429,6 +2575,8 @@ func HandleOpenAIResponsesStreaming(
 		sseReader := providerUtils.GetSSEDataReader(ctx, reader)
 
 		lastChunkTime := startTime
+		var backgroundToolContext *schemas.ResponsesToolContext
+		toolContextRead := false
 
 		for {
 			// If context was cancelled/timed out, let defer handle it
@@ -2491,6 +2639,14 @@ func HandleOpenAIResponsesStreaming(
 					continue
 				}
 
+				// A background run keeps its request's tool context, read once, for settlement.
+				if r := response.Response; r != nil && r.Background != nil && *r.Background {
+					if !toolContextRead {
+						backgroundToolContext, toolContextRead = responsesToolContext(jsonBody), true
+					}
+					r.ToolContext = backgroundToolContext
+				}
+
 				if postResponseConverter != nil {
 					// Per-event mapping -> "convertor" (Convertor) stream phase.
 					convStart := time.Now()
@@ -2538,6 +2694,11 @@ func HandleOpenAIResponsesStreaming(
 					providerUtils.ParseAndSetRawRequest(&response.ExtraFields, jsonBody)
 				}
 				response.ExtraFields.Latency = time.Since(startTime).Milliseconds()
+				// Report the tools and parameters the converter dropped, as the unary response does.
+				response.ExtraFields.DroppedUnsupportedTools, _ = ctx.Value(schemas.BifrostContextKeyDroppedUnsupportedTools).([]string)
+				if dropped, ok := ctx.Value(schemas.BifrostContextKeyCompatDroppedParams).([]string); ok && len(dropped) > 0 {
+					response.ExtraFields.DroppedCompatPluginParams = dropped
+				}
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 				providerUtils.ProcessAndSendResponse(ctx, postHookRunner, providerUtils.GetBifrostResponseForStreamResponse(nil, nil, &response, nil, nil, nil), responseChan, postHookSpanFinalizer)
 				return
@@ -5491,6 +5652,9 @@ func HandleOpenAICountTokensRequest(
 		ctx,
 		request,
 		func() (*OpenAIResponsesRequest, error) {
+			if err := checkResponsesInputMedia(ctx, request); err != nil {
+				return nil, err
+			}
 			return ToOpenAIResponsesRequest(ctx, request), nil
 		})
 	if bifrostErr != nil {

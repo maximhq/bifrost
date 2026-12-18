@@ -282,6 +282,9 @@ type ExternalQuotaBudgetResult struct {
 	// Budgets/RateLimit so the flag reaches the response even when the profile has
 	// neither — it drives the managed-key UI (lock + notice).
 	Managed bool
+	// CalendarAligned is the reset mode of the governance that replaces the key's own. It
+	// replaces the key's calendar_aligned in responses so reset labels match the budgets shown.
+	CalendarAligned bool
 	// UsageUserID, when non-empty, scopes the per_model_usage query to this user id
 	// instead of the VK id.
 	UsageUserID string
@@ -1041,7 +1044,7 @@ func ReconcileOwnedBudgets(ctx context.Context, store configstore.ConfigStore, t
 			return nil, &badRequestError{err: fmt.Errorf("budget max_limit must be greater than zero: %.2f", b.MaxLimit)}
 		}
 		if d, err := configstoreTables.ParseDuration(b.ResetDuration); err != nil || d <= 0 {
-			return nil, &badRequestError{err: fmt.Errorf("invalid reset duration (must be a positive duration): %s", b.ResetDuration)}
+			return nil, &badRequestError{err: fmt.Errorf("invalid reset duration (must be a positive duration or 'never'): %s", b.ResetDuration)}
 		}
 		if seenDurations[b.ResetDuration] {
 			return nil, &badRequestError{err: fmt.Errorf("duplicate reset_duration in budgets: %s", b.ResetDuration)}
@@ -1281,7 +1284,7 @@ func (h *GovernanceHandler) reconcileVKModelConfig(ctx context.Context, tx *gorm
 			rl.RequestMaxLimit = d.rateLimit.RequestMaxLimit
 			rl.RequestResetDuration = d.rateLimit.RequestResetDuration
 			if err := validateRateLimit(&rl); err != nil {
-				return err
+				return &badRequestError{err: err}
 			}
 			if err := h.configStore.UpdateRateLimit(ctx, &rl, tx); err != nil {
 				return err
@@ -1301,7 +1304,7 @@ func (h *GovernanceHandler) reconcileVKModelConfig(ctx context.Context, tx *gorm
 					rl.RequestMaxLimit = d.rateLimit.RequestMaxLimit
 					rl.RequestResetDuration = d.rateLimit.RequestResetDuration
 					if err := validateRateLimit(&rl); err != nil {
-						return err
+						return &badRequestError{err: err}
 					}
 					if err := h.configStore.UpdateRateLimit(ctx, &rl, tx); err != nil {
 						return err
@@ -1327,7 +1330,7 @@ func (h *GovernanceHandler) reconcileVKModelConfig(ctx context.Context, tx *gorm
 				RequestLastReset:     time.Now(),
 			}
 			if err := validateRateLimit(&rl); err != nil {
-				return err
+				return &badRequestError{err: err}
 			}
 			if err := h.configStore.CreateRateLimit(ctx, &rl, tx); err != nil {
 				return err
@@ -1721,6 +1724,8 @@ func applyExternalQuotaBudgets(ctx context.Context, resolver ExternalQuotaBudget
 	// none — we must NOT fall back to the misleading VK rows. This mirrors the UI's
 	// managing-profile branch and getVirtualKeyQuota, so all read paths agree.
 	vk.IsAccessProfileManaged = ext.Managed
+	// The key's own flag described its own rows, which are no longer the ones shown.
+	vk.CalendarAligned = ext.CalendarAligned
 	budgets := make([]configstoreTables.TableBudget, len(ext.Budgets))
 	for i := range ext.Budgets {
 		budgets[i] = ext.Budgets[i].TableBudget
@@ -1906,6 +1911,8 @@ type UpdateProviderGovernanceRequest struct {
 }
 
 // RegisterRoutes registers all governance routes with the default OSS family handlers.
+// The enterprise server locks the whole /api/governance/ group for writes while a usage sync runs, so keep
+// governance write routes under that prefix.
 func (h *GovernanceHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {
 	h.RegisterRoutesWithOverrides(r, GovernanceRouteOverrides{}, middlewares...)
 }
@@ -2339,7 +2346,7 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 				return
 			}
 			if d, err := configstoreTables.ParseDuration(b.ResetDuration); err != nil || d <= 0 {
-				SendError(ctx, 400, fmt.Sprintf("Invalid reset duration (must be a positive duration): %s", b.ResetDuration))
+				SendError(ctx, 400, fmt.Sprintf("Invalid reset duration (must be a positive duration or 'never'): %s", b.ResetDuration))
 				return
 			}
 			if seenDurations[b.ResetDuration] {
@@ -3622,7 +3629,7 @@ func (h *GovernanceHandler) createTeam(ctx *fasthttp.RequestCtx) {
 				return &badRequestError{err: fmt.Errorf("budget max_limit cannot be negative: %.2f", b.MaxLimit)}
 			}
 			if d, err := configstoreTables.ParseDuration(b.ResetDuration); err != nil || d <= 0 {
-				return &badRequestError{err: fmt.Errorf("invalid reset duration (must be a positive duration): %s", b.ResetDuration)}
+				return &badRequestError{err: fmt.Errorf("invalid reset duration (must be a positive duration or 'never'): %s", b.ResetDuration)}
 			}
 			if seenDurations[b.ResetDuration] {
 				return &badRequestError{err: fmt.Errorf("duplicate reset_duration in budgets: %s", b.ResetDuration)}
@@ -3713,7 +3720,7 @@ func (h *GovernanceHandler) updateTeam(ctx *fasthttp.RequestCtx) {
 	// keys, and one that is invisible in the profile's editor. Every other field here, and every edit
 	// to a team that holds no profile, is untouched.
 	if teamUpdateSetsOwnLimits(&req) {
-		governedBy, err := governance.LegacyLimitsGovernedBy(ctx, governance.LegacyLimitHolderTeam, teamID)
+		governedBy, err := governance.LegacyLimitsGovernedBy(ctx, nil, governance.LegacyLimitHolderTeam, teamID)
 		if err != nil {
 			// Fail closed: without knowing whether something else governs this team, accepting a budget
 			// could put a second cap on its keys.
@@ -4137,7 +4144,7 @@ func (h *GovernanceHandler) updateCustomer(ctx *fasthttp.RequestCtx) {
 	// that is invisible in the profile's editor. Editing a customer that holds no profile is
 	// untouched, and so is every field here but these two.
 	if customerUpdateSetsOwnLimits(&req) {
-		governedBy, err := governance.LegacyLimitsGovernedBy(ctx, governance.LegacyLimitHolderCustomer, customerID)
+		governedBy, err := governance.LegacyLimitsGovernedBy(ctx, nil, governance.LegacyLimitHolderCustomer, customerID)
 		if err != nil {
 			// Fail closed: without knowing whether something else governs this customer, accepting a
 			// budget could put a second cap on its keys.
@@ -4377,7 +4384,7 @@ func validateRateLimit(rateLimit *configstoreTables.TableRateLimit) error {
 			return fmt.Errorf("rate limit token reset duration is required")
 		}
 		if d, err := configstoreTables.ParseDuration(*rateLimit.TokenResetDuration); err != nil || d <= 0 {
-			return fmt.Errorf("invalid rate limit token reset duration (must be a positive duration): %s", *rateLimit.TokenResetDuration)
+			return fmt.Errorf("invalid rate limit token reset duration (must be a positive duration or 'never'): %s", *rateLimit.TokenResetDuration)
 		}
 	}
 	if rateLimit.RequestMaxLimit != nil && (*rateLimit.RequestMaxLimit < 0 || *rateLimit.RequestMaxLimit == 0) {
@@ -4389,7 +4396,7 @@ func validateRateLimit(rateLimit *configstoreTables.TableRateLimit) error {
 			return fmt.Errorf("rate limit request reset duration is required")
 		}
 		if d, err := configstoreTables.ParseDuration(*rateLimit.RequestResetDuration); err != nil || d <= 0 {
-			return fmt.Errorf("invalid rate limit request reset duration (must be a positive duration): %s", *rateLimit.RequestResetDuration)
+			return fmt.Errorf("invalid rate limit request reset duration (must be a positive duration or 'never'): %s", *rateLimit.RequestResetDuration)
 		}
 	}
 	return nil
@@ -4420,7 +4427,7 @@ func validateBudget(budget *configstoreTables.TableBudget) error {
 		return fmt.Errorf("budget reset duration is required")
 	}
 	if d, err := configstoreTables.ParseDuration(budget.ResetDuration); err != nil || d <= 0 {
-		return fmt.Errorf("invalid budget reset duration (must be a positive duration): %s", budget.ResetDuration)
+		return fmt.Errorf("invalid budget reset duration (must be a positive duration or 'never'): %s", budget.ResetDuration)
 	}
 	if budget.ResetConfig != nil {
 		if !configstoreTables.IsQuarterlyDuration(budget.ResetDuration) {
@@ -4863,7 +4870,7 @@ func (h *GovernanceHandler) createModelConfig(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		if d, err := configstoreTables.ParseDuration(req.Budgets[i].ResetDuration); err != nil || d <= 0 {
-			SendError(ctx, 400, fmt.Sprintf("Invalid reset duration (must be a positive duration): %s", req.Budgets[i].ResetDuration))
+			SendError(ctx, 400, fmt.Sprintf("Invalid reset duration (must be a positive duration or 'never'): %s", req.Budgets[i].ResetDuration))
 			return
 		}
 		if seenDurations[req.Budgets[i].ResetDuration] {

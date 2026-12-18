@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -1125,6 +1126,39 @@ func TestStreamRetryBudgetWhenUpstreamClosesBeforeHeaders(t *testing.T) {
 // is what this test measures: Shutdown waits for every worker to exit. The
 // loop must also leave the backoff as a cancellation, not as one more attempt:
 // the attempt trail keeps exactly the attempt that ran.
+// A call kept running after its client left (on_client_disconnect) gets no paid retry.
+func TestRetryStopsWhenClientDisconnected(t *testing.T) {
+	ln, accepted, _ := newClosingListener(t)
+
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, "http://"+ln.Addr().String())
+	account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 2
+	account.configs[schemas.OpenAI].NetworkConfig.RetryBackoffInitial = 10 * time.Millisecond
+	account.configs[schemas.OpenAI].NetworkConfig.RetryBackoffMax = 10 * time.Millisecond
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{
+		{ID: "primary-key", Value: *schemas.NewSecretVar("sk-primary"), Models: schemas.WhiteList{"*"}, Weight: 100},
+	})
+	client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewDefaultLogger(schemas.LogLevelError)})
+	if err != nil {
+		t.Fatalf("failed to initialize bifrost: %v", err)
+	}
+	t.Cleanup(client.Shutdown)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyClientDisconnected, true)
+	_, bifrostErr := client.ChatCompletionRequest(ctx, &schemas.BifrostChatRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-4o-mini",
+		Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+	})
+	if bifrostErr == nil {
+		t.Fatal("expected the failed attempt's error")
+	}
+	if got := accepted.Load(); got != 1 {
+		t.Fatalf("upstream accepted %d connection(s), want 1: a client that left must not be retried", got)
+	}
+}
+
 func TestRetryBackoffStopsWhenRequestCancelled(t *testing.T) {
 	ln, accepted, closed := newClosingListener(t)
 
@@ -2140,6 +2174,101 @@ func TestCancelDuringAFallbackStopsTheChain(t *testing.T) {
 	}
 }
 
+// panickingChunkTracer panics while tracing the streamed chunk that carries trigger, the
+// way a faulty tracer or chunk converter would on a provider's stream goroutine.
+type panickingChunkTracer struct {
+	schemas.NoOpTracer
+	trigger string
+}
+
+func (t *panickingChunkTracer) CreateTrace(_ string, _ ...string) string { return "panic-trace" }
+
+func (t *panickingChunkTracer) AddStreamingChunk(_ string, resp *schemas.BifrostResponse) {
+	if resp == nil || resp.ChatResponse == nil {
+		return
+	}
+	for _, choice := range resp.ChatResponse.Choices {
+		if d := choice.ChatStreamResponseChoice; d != nil && d.Delta != nil && d.Delta.Content != nil && *d.Delta.Content == t.trigger {
+			panic("tracing the chunk")
+		}
+	}
+}
+
+// A stream attempt that panics after an earlier attempt of the same request failed on
+// its first chunk still ends with its own terminal error through the post-hooks. The
+// earlier attempt's terminal bookkeeping belongs to that attempt; before the fix it
+// survived the retry or fallback, so the recovered panic sent nothing and plugins never
+// saw the served attempt end.
+func TestStreamPanicAfterRetryOrFallbackReachesPostHooks(t *testing.T) {
+	served := sseHandler(
+		`{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"he"}}]}`,
+		`{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"llo"}}]}`,
+		`{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}`,
+	)
+	cases := []struct {
+		name       string
+		maxRetries int
+		fallbacks  []schemas.Fallback
+	}{
+		{name: "retry", maxRetries: 1},
+		{name: "fallback", fallbacks: []schemas.Fallback{{Provider: schemas.OpenAI, Model: "gpt-4o"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if hits.Add(1) == 1 {
+					sseHandler(streamRateLimitEvent)(w, r)
+					return
+				}
+				served(w, r)
+			}))
+			defer server.Close()
+
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, server.URL)
+			account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = tc.maxRetries
+			account.configs[schemas.OpenAI].NetworkConfig.RetryBackoffInitial = time.Millisecond
+			account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{
+				{ID: "panic-key", Value: *schemas.NewSecretVar("sk-panic"), Models: schemas.WhiteList{"*"}, Weight: 100},
+			})
+			recorder := &streamHookRecorder{}
+			client, err := Init(context.Background(), schemas.BifrostConfig{
+				Account:    account,
+				Logger:     NewDefaultLogger(schemas.LogLevelError),
+				Tracer:     &panickingChunkTracer{trigger: "llo"},
+				LLMPlugins: []schemas.LLMPlugin{recorder},
+			})
+			if err != nil {
+				t.Fatalf("failed to initialize bifrost: %v", err)
+			}
+			t.Cleanup(client.Shutdown)
+
+			ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
+			stream, bifrostErr := client.ChatCompletionStreamRequest(ctx, &schemas.BifrostChatRequest{
+				Provider:  schemas.OpenAI,
+				Model:     "gpt-4o-mini",
+				Input:     []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}},
+				Fallbacks: tc.fallbacks,
+			})
+			if bifrostErr != nil {
+				t.Fatalf("stream failed before output (server hit %d time(s)): %s", hits.Load(), bifrostErr.GetErrorString())
+			}
+			_, chunkErrs := drainChatStream(stream)
+			if hits.Load() != 2 {
+				t.Fatalf("server hits = %d, want 2", hits.Load())
+			}
+			if len(chunkErrs) != 1 || chunkErrs[0] != providerUtils.ErrStreamPanicMessage {
+				t.Errorf("client error chunks = %v, want one %q", chunkErrs, providerUtils.ErrStreamPanicMessage)
+			}
+			_, errs, _, _ := recorder.snapshot()
+			if n := countContaining(errs, providerUtils.ErrStreamPanicMessage); n != 1 {
+				t.Errorf("error post-hooks = %v, want the served attempt's panic error exactly once", errs)
+			}
+		})
+	}
+}
+
 // trackedRunPlugin settles runs, as logging does with a job store, and keeps the errors it is shown.
 type trackedRunPlugin struct {
 	fakeRoutingPlugin
@@ -2218,6 +2347,234 @@ func TestInterruptedBackgroundRunReachesPlugins(t *testing.T) {
 			}
 			if calls.Load() != 1 {
 				t.Errorf("the run was created %d times", calls.Load())
+			}
+		})
+	}
+}
+
+func countContaining(list []string, sub string) int {
+	n := 0
+	for _, s := range list {
+		if strings.Contains(s, sub) {
+			n++
+		}
+	}
+	return n
+}
+
+func TestClientDisconnectDuringRetryBackoff(t *testing.T) {
+	ln, accepted, _ := newClosingListener(t)
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, "http://"+ln.Addr().String())
+	cfg := account.configs[schemas.OpenAI]
+	cfg.NetworkConfig.MaxRetries = 1
+	cfg.NetworkConfig.RetryBackoffInitial = 300 * time.Millisecond
+	cfg.NetworkConfig.RetryBackoffMax = 300 * time.Millisecond
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{
+		{ID: "primary-key", Value: *schemas.NewSecretVar("sk-primary"), Models: schemas.WhiteList{"*"}, Weight: 100},
+	})
+	client, err := Init(t.Context(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Shutdown)
+	ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	done := make(chan *schemas.BifrostError, 1)
+	go func() {
+		_, failure := client.ChatCompletionRequest(ctx, &schemas.BifrostChatRequest{
+			Provider: schemas.OpenAI, Model: "gpt-4o-mini",
+			Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+		})
+		done <- failure
+	}()
+	// The loop sets the retry count after its initial disconnect check.
+	for ctx.Value(schemas.BifrostContextKeyNumberOfRetries) != 1 {
+		select {
+		case <-done:
+			t.Fatal("request ended before retry backoff")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	ctx.SetValue(schemas.BifrostContextKeyClientDisconnected, true)
+	if failure := <-done; failure == nil {
+		t.Fatal("lost the first attempt's failure")
+	}
+	if accepted.Load() != 1 || ctx.Value(schemas.BifrostContextKeyNumberOfRetries) != 0 {
+		t.Fatalf("connections = %d, retries = %v", accepted.Load(), ctx.Value(schemas.BifrostContextKeyNumberOfRetries))
+	}
+}
+
+func TestDisconnectWhileFallbackQueued(t *testing.T) {
+	for _, typ := range []schemas.RequestType{schemas.ChatCompletionRequest, schemas.ChatCompletionStreamRequest} {
+		for _, marked := range []bool{true, false} {
+			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, 1)
+			if marked {
+				ctx.SetValue(schemas.BifrostContextKeyClientDisconnected, true)
+			} else {
+				ctx.SetClientDisconnectProbe(func() bool { return true })
+			}
+			_, failure := executeRequestWithRetries(ctx, &schemas.ProviderConfig{}, func(schemas.Key) (bool, *schemas.BifrostError) {
+				t.Fatal("dispatched a queued fallback after disconnect")
+				return false, nil
+			}, nil, typ, schemas.OpenAI, "gpt-4o", &schemas.BifrostRequest{RequestType: typ}, NewNoOpLogger())
+			if failure == nil || failure.StatusCode == nil || *failure.StatusCode != 499 || !clientDisconnected(ctx) {
+				t.Fatalf("%s marked=%v: expected cancellation, got %v", typ, marked, failure)
+			}
+		}
+	}
+}
+
+func TestDisconnectProbeStopsNextAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		stream  bool
+		retries int
+	}{
+		{"unary retry", false, 1}, {"stream retry", true, 1},
+		{"unary fallback", false, 0}, {"stream fallback", true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				http.Error(w, `{"error":{"message":"unavailable","type":"server_error"}}`, http.StatusServiceUnavailable)
+			}))
+			defer srv.Close()
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, srv.URL)
+			cfg := account.configs[schemas.OpenAI]
+			cfg.NetworkConfig.MaxRetries = tc.retries
+			cfg.NetworkConfig.RetryBackoffInitial = time.Millisecond
+			account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{
+				{ID: "key", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 100},
+			})
+			client := newStreamTestClient(t, account)
+			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+			ctx.SetClientDisconnectProbe(func() bool { return hits.Load() > 0 })
+			req := ttftChatRequest()
+			if tc.retries == 0 {
+				req.Fallbacks = []schemas.Fallback{{Provider: schemas.OpenAI, Model: "gpt-4o"}}
+			}
+			var failure *schemas.BifrostError
+			if tc.stream {
+				_, failure = client.ChatCompletionStreamRequest(ctx, req)
+			} else {
+				_, failure = client.ChatCompletionRequest(ctx, req)
+			}
+			if failure == nil || failure.StatusCode == nil || *failure.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("expected the original 503, got %v", failure)
+			}
+			if hits.Load() != 1 || !clientDisconnected(ctx) || GetIntFromContext(ctx, schemas.BifrostContextKeyNumberOfRetries) != 0 {
+				t.Fatalf("hits = %d, disconnected = %v, retries = %v", hits.Load(), clientDisconnected(ctx), ctx.Value(schemas.BifrostContextKeyNumberOfRetries))
+			}
+		})
+	}
+}
+
+func TestUnaryDisconnectBeforeFirstPoll(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"model":"gpt-4o-mini","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	defer srv.Close()
+	for _, mode := range []schemas.ClientDisconnectMode{schemas.ClientDisconnectCancel, schemas.ClientDisconnectComplete} {
+		t.Run(string(mode), func(t *testing.T) {
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, srv.URL)
+			account.configs[schemas.OpenAI].OnClientDisconnect = &schemas.ClientDisconnectPolicy{Unary: mode}
+			account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{
+				{ID: "key", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 100},
+			})
+			client := newStreamTestClient(t, account)
+			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+			var probed atomic.Bool
+			ctx.SetClientDisconnectProbe(func() bool { probed.Store(true); return true })
+			if _, err := client.ChatCompletionRequest(ctx, ttftChatRequest()); err != nil {
+				t.Fatal(err)
+			}
+			want := mode == schemas.ClientDisconnectComplete
+			if probed.Load() != want || clientDisconnected(ctx) != want || ctx.Err() != nil {
+				t.Fatalf("probed = %v, disconnected = %v, context error = %v", probed.Load(), clientDisconnected(ctx), ctx.Err())
+			}
+		})
+	}
+}
+
+func TestClientDisconnectFollowsKeyAliasOnRotation(t *testing.T) {
+	full := schemas.CancelBillingFull
+	schemas.SetCapabilityResolver(func(p schemas.ModelProvider, model string) *schemas.ModelCapabilities {
+		if p != schemas.OpenAI || model != "fully-billed" {
+			return nil
+		}
+		return &schemas.ModelCapabilities{CancelBilling: map[string]schemas.CancelBilling{
+			"chat_completions": {Unary: &full, Stream: &full},
+		}}
+	})
+	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := hits.Add(1)
+				body, _ := io.ReadAll(r.Body)
+				model := providerUtils.GetJSONField(body, "model").String()
+				keep := ctx.Value(schemas.BifrostContextKeyCompleteOnClientDisconnect) == true
+				wantModel := "unknown"
+				if n == 1 {
+					wantModel = "fully-billed"
+				}
+				if model != wantModel || keep != (n == 1) {
+					t.Errorf("attempt %d: model=%q keep=%v, want %q keep=%v", n, model, keep, wantModel, n == 1)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if n == 1 {
+					w.WriteHeader(http.StatusTooManyRequests)
+					io.WriteString(w, `{"error":{"message":"rate limited","type":"rate_limit_error","code":"rate_limit_exceeded"}}`)
+					return
+				}
+				w.WriteHeader(http.StatusBadRequest)
+				io.WriteString(w, `{"error":{"message":"stop","type":"invalid_request_error"}}`)
+			}))
+			defer srv.Close()
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, srv.URL)
+			cfg := account.configs[schemas.OpenAI]
+			cfg.NetworkConfig.MaxRetries = 1
+			cfg.NetworkConfig.RetryBackoffInitial = time.Millisecond
+			cfg.OnClientDisconnect = &schemas.ClientDisconnectPolicy{
+				Unary:  schemas.ClientDisconnectCompleteIfBilled,
+				Stream: schemas.ClientDisconnectCompleteIfBilled,
+			}
+			var keys []schemas.Key
+			for _, model := range []string{"fully-billed", "unknown"} {
+				keys = append(keys, schemas.Key{
+					ID: model, Value: *schemas.NewSecretVar("sk-" + model), Models: schemas.WhiteList{"*"}, Weight: 1,
+					Aliases: schemas.KeyAliases{"friendly": {ModelID: model}},
+				})
+			}
+			account.SetKeysForProvider(schemas.OpenAI, keys)
+			client, err := Init(t.Context(), schemas.BifrostConfig{
+				Account: account, Logger: NewNoOpLogger(),
+				KeySelector: func(_ *schemas.BifrostContext, keys []schemas.Key, _ schemas.ModelProvider, _ string) (schemas.Key, error) {
+					return keys[0], nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Shutdown()
+			req := ttftChatRequest()
+			req.Model = "friendly"
+			if stream {
+				_, _ = client.ChatCompletionStreamRequest(ctx, req)
+			} else {
+				_, _ = client.ChatCompletionRequest(ctx, req)
+			}
+			if hits.Load() != 2 {
+				t.Fatalf("expected two attempts, got %d", hits.Load())
 			}
 		})
 	}

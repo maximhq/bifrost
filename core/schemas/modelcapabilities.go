@@ -41,6 +41,9 @@ type ModelCapabilities struct {
 	SupportsImageGenTool            *bool `json:"supports_image_gen_tool,omitempty"`            // accepts OpenAI's hosted image_generation tool
 	SupportsApplyPatch              *bool `json:"supports_apply_patch,omitempty"`               // accepts OpenAI's apply_patch tool
 	SupportsProgrammaticToolCalling *bool `json:"supports_programmatic_tool_calling,omitempty"` // accepts OpenAI's programmatic_tool_calling tool
+	SupportsResponsesAudioInput     *bool `json:"supports_responses_audio_input,omitempty"`     // accepts the flat Responses input_audio block (audio_url / file_id)
+	SupportsVideoRead               *bool `json:"supports_video_read,omitempty"`                // accepts OpenAI's video_read tool and input_video_reference
+	SupportsPersistentReasoning     *bool `json:"supports_persistent_reasoning,omitempty"`      // accepts OpenAI's reasoning.experimental.persistent and clock tool
 	ToolNameMaxLength               *int  `json:"tool_name_max_length,omitempty"`     // longest tool name the wire accepts; absent falls back to the per-provider default in core/providers/utils (64 for OpenAI-compatible wires and Bedrock, 128 for Anthropic and Gemini)
 	SupportsNamespaceTools          *bool `json:"supports_namespace_tools,omitempty"` // accepts the OpenAI Responses `namespace` tool container on the wire; absent falls back to the per-provider default in core/providers/utils
 	SupportsFilesAPI                *bool `json:"supports_files_api,omitempty"`
@@ -200,6 +203,11 @@ type ModelCapabilities struct {
 	// means "use the name-based default": every reasoning model takes "auto"
 	// and "current_turn", and gpt-5.4+ also "all_turns".
 	SupportedReasoningContexts []string `json:"supported_reasoning_contexts,omitempty"`
+
+	// What the provider bills when a request is cancelled mid-generation, keyed by API
+	// ("chat_completions", "responses", "text_completions"; "default" covers the rest).
+	// Read by on_client_disconnect "complete_if_billed"; absent means unknown, which cancels.
+	CancelBilling map[string]CancelBilling `json:"cancel_billing,omitempty"`
 
 	// Allowed thinking-budget range in tokens.
 	ReasoningBudget *BudgetControl `json:"reasoning_budget,omitempty"`

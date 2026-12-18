@@ -654,6 +654,12 @@ client-initiate-verification:
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/management/mcp.yaml#/MCPOAuthReturnURLRequest'
     responses:
       '200':
         description: OAuth flow initiated
@@ -662,7 +668,7 @@ client-initiate-verification:
             schema:
               $ref: '../../schemas/management/oauth.yaml#/OAuthFlowInitiation'
       '400':
-        description: Client is not in pending_verification state, is not an OAuth-based auth type, has no pending bootstrap configuration, or has no connection_string
+        description: Client is not in pending_verification state, is not an OAuth-based auth type, has no pending bootstrap configuration, or has no connection_string; or return_url is not an allowed page
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '404':
         $ref: '../../openapi.yaml#/components/responses/NotFound'
@@ -723,6 +729,12 @@ client-reauthorize:
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/management/mcp.yaml#/MCPOAuthReturnURLRequest'
     responses:
       '200':
         description: Reauthorization flow initiated
@@ -731,7 +743,7 @@ client-reauthorize:
             schema:
               $ref: '../../schemas/management/oauth.yaml#/OAuthFlowInitiation'
       '400':
-        description: Client is not an OAuth-based auth type (oauth, per_user_oauth), has never completed initial OAuth authorization (use initiate-verification instead), or has per_user_discovery on and so keeps no admin credential
+        description: Client is not an OAuth-based auth type (oauth, per_user_oauth), has never completed initial OAuth authorization (use initiate-verification instead), or has per_user_discovery on and so keeps no admin credential; or return_url is not an allowed page
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '404':
         description: MCP client not found
@@ -797,6 +809,12 @@ client-reregister:
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/management/mcp.yaml#/MCPOAuthReturnURLRequest'
     responses:
       '200':
         description: |
@@ -809,7 +827,7 @@ client-reregister:
             schema:
               $ref: '../../schemas/management/oauth.yaml#/OAuthFlowInitiation'
       '400':
-        description: Client is not an OAuth-based auth type (oauth, per_user_oauth), has never completed initial OAuth authorization (use initiate-verification instead), the OAuth config has no registration_url, or the provider refused the registration request (answered it with a 4xx). Nothing is changed in any of these cases. A provider that could not be reached, or that answered with a 5xx, is a 500 instead
+        description: Client is not an OAuth-based auth type (oauth, per_user_oauth), has never completed initial OAuth authorization (use initiate-verification instead), the OAuth config has no registration_url, return_url is not an allowed page, or the provider refused the registration request (answered it with a 4xx). Nothing is changed in any of these cases. A provider that could not be reached, or that answered with a 5xx, is a 500 instead
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '404':
         description: MCP client not found
@@ -1156,9 +1174,10 @@ session-connect:
 
       - **`per_user_oauth`**: starts the user's OAuth flow for the server, or
         reuses their pending one, and returns the provider's authorize URL for
-        the browser to open directly. With `origin`, the OAuth callback returns
-        the browser to that page, adding
-        `sign_in=connected|failed`, `mcp_client_id` and, on failure, `error`.
+        the browser to open directly. With `return_url`, the OAuth callback
+        returns the browser to that page, adding `status=success|failed` and,
+        on failure, `error`. `origin` is the deprecated way to name the Home
+        page.
       - **`per_user_headers`**: starts a submission flow and returns its ID with
         the header names to send to
         PUT /api/mcp/per-user-headers/flows/{id}.
@@ -1327,6 +1346,12 @@ session-reauth:
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/management/mcp.yaml#/MCPOAuthReturnURLRequest'
     responses:
       '200':
         description: Fresh flow opened
@@ -1334,6 +1359,8 @@ session-reauth:
           application/json:
             schema:
               $ref: '../../schemas/management/mcp.yaml#/MCPSessionReauthResponse'
+      '400':
+        description: return_url is not an allowed page. A header credential has no sign-in to return from and ignores a valid one
       '401':
         $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '403':

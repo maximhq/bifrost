@@ -503,6 +503,19 @@ MCPClientCreateRequestBase:
           `per_user_discovery` discovers each caller's tools with their own
           credential, so it only applies to the per-user auth types, and not to
           an openapi client, whose tools come from its document.
+    - if:
+        required: [last_user_credential]
+        properties:
+          last_user_credential:
+            const: enabled
+      then:
+        required: [auth_type]
+        properties:
+          auth_type:
+            const: per_user_oauth
+        description: |
+          `last_user_credential` lets a user's sign-in stand in for the admin
+          discovery credential, which only `per_user_oauth` keeps.
   properties:
     client_id:
       type: string
@@ -611,6 +624,18 @@ MCPClientCreateRequestBase:
         Required when creating a client with auth_type "oauth" or "per_user_oauth".
         This will trigger the OAuth flow and return an authorization URL
         (see the pending_oauth response variant).
+    return_url:
+      type: string
+      maxLength: 2048
+      description: |
+        Where the browser lands when the sign-in ends, instead of a Bifrost
+        result page. Either a dashboard path under /workspace/, written
+        without server.base_path (for example /workspace/home?tab=access), or
+        an absolute URL whose origin is listed in
+        client_config.mcp_oauth_return_url_allowlist. Bifrost adds
+        status=success or status=failed and, on failure, error to its query.
+        A value that is neither is refused with 400 and no sign-in starts.
+        Only used when the request starts an OAuth sign-in.
     tools_to_execute:
       type: array
       items:
@@ -737,6 +762,18 @@ MCPClientCreateRequestBase:
         connected yet is offered the client's `<name>-connect` tool. When false
         or omitted, every caller is served what was discovered with the admin
         credential.
+    last_user_credential:
+      type: string
+      enum: [inherit, enabled, disabled]
+      default: inherit
+      description: |
+        "enabled" is only for auth_type `per_user_oauth`; with any other auth
+        type it answers 400. When on and the admin discovery credential needs
+        reauthorization, the tool list keeps refreshing with the token of the
+        user who signed in most recently. "inherit" follows the global
+        `mcp_last_user_credential` setting, "enabled" and "disabled" override
+        it. It has no effect while `per_user_discovery` is on, which keeps no
+        admin credential.
     user_headers:
       type: object
       additionalProperties:
@@ -1267,6 +1304,13 @@ MCPClientUpdateRequest:
         POST /api/mcp/client/{id}/reauthorize return 400, as do
         POST /api/mcp/client/{id}/verify-headers and
         POST /api/mcp/client/{id}/verify-exchange on a verified client.
+    last_user_credential:
+      type: string
+      enum: [inherit, enabled, disabled]
+      description: |
+        "enabled" is only for auth_type `per_user_oauth`; with any other auth
+        type it answers 400. Omitted preserves the stored value. See the
+        create request's `last_user_credential` for what it does.
     token_exchange:
       $ref: '#/MCPTokenExchangeConfig'
       description: |
@@ -1523,6 +1567,15 @@ MCPClientConfig:
         with their own credential, and the client keeps no admin credential or
         discovery of its own. The list response's `tools` are then the names
         seen in callers' discoveries (see `callers_by_tool`).
+    last_user_credential:
+      type: string
+      enum: [inherit, enabled, disabled]
+      default: inherit
+      description: |
+        For `per_user_oauth` clients. When on, a user's sign-in stands in
+        for the admin discovery credential while that credential needs
+        reauthorization. "inherit" follows the global
+        `mcp_last_user_credential` setting.
     disabled:
       type: boolean
       default: false
@@ -1729,6 +1782,40 @@ MCPClient:
         names seen in its callers' discoveries, names only, since descriptions
         and schemas can differ from one caller to another: how many callers'
         discoveries include each. Absent until a caller holds one.
+    last_user_credential_in_use:
+      type: object
+      required: [auth_mode, used_at]
+      description: |
+        Present only while a user's sign-in is standing in for the admin
+        discovery credential, which needs reauthorization (see the config's
+        `last_user_credential`): whose sign-in refreshes the tool list.
+      properties:
+        auth_mode:
+          type: string
+          enum: [user, vk, session]
+          description: What the sign-in is bound to.
+        user_id:
+          type: string
+        user:
+          type: object
+          required: [id]
+          properties:
+            id: { type: string }
+            name: { type: string }
+        virtual_key:
+          type: object
+          required: [id, name]
+          properties:
+            id: { type: string }
+            name: { type: string }
+        signed_in_at:
+          type: string
+          format: date-time
+          description: When that caller signed in.
+        used_at:
+          type: string
+          format: date-time
+          description: When the sign-in was last used to refresh the tool list.
     state:
       $ref: '#/MCPConnectionState'
     last_failure:
@@ -2205,9 +2292,40 @@ MCPSessionConnectRequest:
     origin:
       type: string
       enum: [home]
+      deprecated: true
       description: |
-        The dashboard page the sign-in starts from. The OAuth callback returns
-        the browser to that page. Omit it to return to the default page.
+        Deprecated: send the page as a return_url path instead, for example
+        /workspace/home?tab=access. Returns the browser to the Home page,
+        adding sign_in=connected|failed, mcp_client_id and, on failure, error.
+        Ignored when return_url is also sent.
+    return_url:
+      type: string
+      maxLength: 2048
+      description: |
+        Where the browser lands when the sign-in ends, instead of a Bifrost
+        result page. Either a dashboard path under /workspace/, written
+        without server.base_path (for example /workspace/home?tab=access), or
+        an absolute URL whose origin is listed in
+        client_config.mcp_oauth_return_url_allowlist. Bifrost adds
+        status=success or status=failed and, on failure, error to its query.
+        A value that is neither is refused with 400 and no sign-in starts.
+        Only used for a per_user_oauth server.
+
+MCPOAuthReturnURLRequest:
+  type: object
+  description: Optional body of a request that starts an MCP OAuth sign-in.
+  properties:
+    return_url:
+      type: string
+      maxLength: 2048
+      description: |
+        Where the browser lands when the sign-in ends, instead of a Bifrost
+        result page. Either a dashboard path under /workspace/, written
+        without server.base_path (for example /workspace/home?tab=access), or
+        an absolute URL whose origin is listed in
+        client_config.mcp_oauth_return_url_allowlist. Bifrost adds
+        status=success or status=failed and, on failure, error to its query.
+        A value that is neither is refused with 400 and no sign-in starts.
 
 MCPSessionConnectResponse:
   type: object

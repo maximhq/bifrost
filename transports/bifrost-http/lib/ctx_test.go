@@ -1556,6 +1556,63 @@ func TestConvertToBifrostContextCancelsWhenClientDisconnects(t *testing.T) {
 	}
 }
 
+// When core chose to keep the upstream call running, a disconnect marks the client gone
+// instead of cancelling, so the call finishes and core starts no retry or fallback.
+func TestConvertToBifrostContextKeepsRunningWhenCoreChoseComplete(t *testing.T) {
+	if !clientDisconnectPeekSupported {
+		t.Skip("socket peeking unavailable")
+	}
+	outcome := make(chan error, 1)
+	marked := make(chan bool, 1)
+	client := serveOneConnection(t, func(ctx *fasthttp.RequestCtx) {
+		bifrostCtx, cancel := ConvertToBifrostContext(ctx, testHandlerStore{})
+		defer cancel()
+		bifrostCtx.SetValue(schemas.BifrostContextKeyCompleteOnClientDisconnect, true)
+		deadline := time.After(2 * time.Second)
+		for {
+			if gone, _ := bifrostCtx.Value(schemas.BifrostContextKeyClientDisconnected).(bool); gone {
+				marked <- true
+				break
+			}
+			select {
+			case <-deadline:
+				marked <- false
+			case <-time.After(50 * time.Millisecond):
+				continue
+			}
+			break
+		}
+		select {
+		case <-bifrostCtx.Done():
+			outcome <- bifrostCtx.Err()
+		case <-time.After(700 * time.Millisecond):
+			outcome <- errBifrostContextStillLive
+		}
+	})
+	if _, err := client.Write([]byte(chatCompletionRawRequest)); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	client.Close()
+
+	select {
+	case ok := <-marked:
+		if !ok {
+			t.Fatal("disconnect was not recorded on the context")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler never reported the disconnect marker")
+	}
+	select {
+	case err := <-outcome:
+		if !errors.Is(err, errBifrostContextStillLive) {
+			t.Fatalf("context was cancelled although core chose to complete the call: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler never reported an outcome")
+	}
+}
+
 // A connected, idle client must not be mistaken for a disconnected one.
 func TestConvertToBifrostContextStaysAliveWhileClientConnected(t *testing.T) {
 	outcome := make(chan error, 1)
@@ -3312,6 +3369,80 @@ func BenchmarkBuildBaseURL(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				_ = BuildBaseURL(ctx, "")
+			}
+		})
+	}
+}
+
+func BenchmarkClientDisconnectWatcher(b *testing.B) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer ln.Close()
+	client, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer client.Close()
+	conn, err := ln.Accept()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer conn.Close()
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx, cancel := schemas.NewBifrostContextWithCancel(b.Context())
+		ctx.SetValue(schemas.BifrostContextKeyRequestID, "bench")
+		startClientDisconnectWatcher(conn, ctx)
+		cancel()
+	}
+}
+
+func TestClientDisconnectProbeBetweenTicks(t *testing.T) {
+	if !clientDisconnectPeekSupported {
+		t.Skip("socket peeking unavailable")
+	}
+	for _, reset := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reset=%t", reset), func(t *testing.T) {
+			ready := make(chan *schemas.BifrostContext, 1)
+			release := make(chan struct{})
+			defer close(release)
+			client := serveOneConnection(t, func(ctx *fasthttp.RequestCtx) {
+				bctx, cancel := ConvertToBifrostContext(ctx, testHandlerStore{})
+				defer cancel()
+				bctx.SetValue(schemas.BifrostContextKeyCompleteOnClientDisconnect, true)
+				ready <- bctx
+				<-release
+			})
+			if _, err := client.Write([]byte(chatCompletionRawRequest)); err != nil {
+				t.Fatal(err)
+			}
+			var ctx *schemas.BifrostContext
+			select {
+			case ctx = <-ready:
+			case <-time.After(3 * time.Second):
+				t.Fatal("handler did not start")
+			}
+			if ctx.ProbeClientDisconnect() {
+				t.Fatal("connected socket reported closed")
+			}
+			if reset {
+				if err := client.(*net.TCPConn).SetLinger(0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			client.Close()
+			// Allow the FIN/RST to reach the server without waiting for a poll.
+			deadline := time.Now().Add(DefaultClientDisconnectPollInterval / 2)
+			for !ctx.ProbeClientDisconnect() {
+				if time.Now().After(deadline) {
+					t.Fatal("socket close missed between ticks")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if ctx.Err() != nil {
+				t.Fatal("probing cancelled the live request")
 			}
 		})
 	}

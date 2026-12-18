@@ -281,7 +281,10 @@
             "gpt-6.1-sol",
             "gpt-6.2-sol",
             "gpt-6.2-astra",
-            "muse-ember-1.1"
+            "muse-ember-1.0",
+            "muse-ember-1.1",
+            "meta/muse-ember-1.0",
+            "meta/muse-ember-1.1"
           ]
         },
         {
@@ -302,6 +305,20 @@
             "claude-opus-5-5",
             "claude-sonnet-5-5",
             "muse-ember-1.1"
+          ]
+        },
+        {
+          "name": "Vertex Global (Claude, native structured output)",
+          "vertex_key_config": {
+            "project_id": "env.VERTEX_PROJECT_ID",
+            "region": "global",
+            "auth_credentials": "env.VERTEX_CREDENTIALS",
+            "use_native_structured_output": true
+          },
+          "weight": 0,
+          "models": [
+            "claude-sonnet-5-5",
+            "claude-haiku-4-5"
           ]
         },
         {
@@ -344,6 +361,21 @@
             "gpt-6.1-sol",
             "gpt-6.2-sol",
             "gpt-6.2-astra"
+          ]
+        },
+        {
+          "name": "Vertex Global (Meta)",
+          "vertex_key_config": {
+            "project_id": "env.VERTEX_PROJECT_ID",
+            "region": "global",
+            "auth_credentials": "env.VERTEX_CREDENTIALS"
+          },
+          "weight": 1,
+          "models": [
+            "muse-ember-1.0",
+            "muse-ember-1.1",
+            "meta/muse-ember-1.0",
+            "meta/muse-ember-1.1"
           ]
         }
       ],

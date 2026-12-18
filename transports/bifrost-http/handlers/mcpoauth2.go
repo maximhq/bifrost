@@ -3,7 +3,9 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -125,7 +127,7 @@ func (h *OAuthHandler) handleOAuthCallback(ctx *fasthttp.RequestCtx) {
 
 	// Read where a per-user flow started before completing it: completion
 	// deletes the flow row on every failure after it claims it.
-	origin, mcpClientID := h.flowOrigin(ctx, state)
+	origin, mcpClientID, returnURL := h.flowOrigin(ctx, state)
 
 	// Per-user runtime flow (state lives in oauth_user_sessions).
 	completion, perUserErr := h.oauthProvider.CompleteUserOAuthFlow(ctx, state, code)
@@ -134,11 +136,17 @@ func (h *OAuthHandler) handleOAuthCallback(ctx *fasthttp.RequestCtx) {
 		// be replayed by anyone with log access while the flow is alive.
 		logger.Error("[oauth] per-user callback completion failed: err=%v", perUserErr)
 		const userMsg = "OAuth authentication failed. Please try again."
+		if h.redirectToReturnURL(ctx, returnURL, false, userMsg, "") {
+			return
+		}
 		ctx.Redirect(perUserCallbackRedirect(ctx, h.store.ConfigStore, userMsg, false, origin, mcpClientID), fasthttp.StatusFound)
 		return
 	}
 	if perUserErr == nil {
 		pendingClient := h.discoverAfterOAuthSignIn(ctx, completion)
+		if h.redirectToReturnURL(ctx, returnURL, true, "", pendingClient) {
+			return
+		}
 		redirect := perUserCallbackRedirect(ctx, h.store.ConfigStore, "", true, origin, mcpClientID)
 		if pendingClient != "" {
 			redirect = withToolsPending(redirect, pendingClient)
@@ -150,10 +158,57 @@ func (h *OAuthHandler) handleOAuthCallback(ctx *fasthttp.RequestCtx) {
 	// Fall through: server-level admin-test flow.
 	if err := h.oauthProvider.CompleteOAuthFlow(ctx, state, code); err != nil {
 		logger.Error("[oauth] admin-test callback completion failed: err=%v", err)
+		if h.redirectToReturnURL(ctx, returnURL, false, "OAuth authentication failed.", "") {
+			return
+		}
 		ctx.Redirect(lib.WithBasePath("/workspace/mcp-registry/oauth-callback?status=failed&error="+url.QueryEscape("OAuth authentication failed.")), fasthttp.StatusFound)
 		return
 	}
+	if h.redirectToReturnURL(ctx, returnURL, true, "", "") {
+		return
+	}
 	ctx.Redirect(lib.WithBasePath("/workspace/mcp-registry/oauth-callback?status=success"), fasthttp.StatusFound)
+}
+
+// redirectToReturnURL sends the browser to the page the flow's caller named at initiation, with
+// status (success or failed) and, on failure, error appended, and reports whether it did. The URL is
+// checked against mcp_oauth_return_url_allowlist again, since the list may have changed since the
+// flow started; one no longer allowed keeps the Bifrost page. A root-relative one is a dashboard
+// page and gets server.base_path. pendingClient marks a sign-in whose tools are not loaded yet, as
+// withToolsPending does.
+func (h *OAuthHandler) redirectToReturnURL(ctx *fasthttp.RequestCtx, returnURL string, success bool, userMsg, pendingClient string) bool {
+	if returnURL == "" {
+		return false
+	}
+	resolved, err := lib.ResolveMCPOAuthReturnURL(returnURL, h.store.GetMCPOAuthReturnURLAllowlist())
+	if err != nil {
+		logger.Warn("[oauth] ignoring the flow's return_url: %v", err)
+		return false
+	}
+	target, err := url.Parse(resolved)
+	if err != nil {
+		return false
+	}
+	query := target.Query()
+	if success {
+		query.Set("status", "success")
+		query.Del("error")
+	} else {
+		query.Set("status", "failed")
+		query.Set("error", userMsg)
+	}
+	if pendingClient != "" {
+		query.Set("tools", "pending")
+		query.Set("client", pendingClient)
+	}
+	target.RawQuery = query.Encode()
+	if lib.IsMCPOAuthReturnPath(resolved) {
+		ctx.Redirect(lib.WithBasePath(target.String()), fasthttp.StatusFound)
+		return true
+	}
+	markLocationExternal(ctx)
+	ctx.Redirect(target.String(), fasthttp.StatusFound)
+	return true
 }
 
 // discoverAfterOAuthSignIn stores the discovery a caller's new OAuth token makes,
@@ -233,7 +288,7 @@ func (h *OAuthHandler) handleCallbackError(ctx *fasthttp.RequestCtx, state, erro
 // per-user sessions page. An admin flow is marked failed; a per-user one stays pending for a retry.
 func (h *OAuthHandler) redirectCallbackFailure(ctx *fasthttp.RequestCtx, state, userMsg string) {
 	isAdminTestFlow := false
-	var origin, mcpClientID string
+	var origin, mcpClientID, returnURL string
 	if state != "" {
 		flow, err := h.store.ConfigStore.GetOauthUserSessionByState(ctx, state)
 		switch {
@@ -246,7 +301,7 @@ func (h *OAuthHandler) redirectCallbackFailure(ctx *fasthttp.RequestCtx, state, 
 			logger.Error("[oauth] failed to look up oauth flow by state for callback error: err=%v", err)
 		case flow != nil:
 			isAdminTestFlow = flow.FlowMode == "admin"
-			origin, mcpClientID = flow.Origin, flow.MCPClientID
+			origin, mcpClientID, returnURL = flow.Origin, flow.MCPClientID, flow.ReturnURL
 			if isAdminTestFlow {
 				flow.Status = "failed"
 				if updateErr := h.store.ConfigStore.UpdateOauthUserSession(ctx, flow); updateErr != nil {
@@ -255,6 +310,9 @@ func (h *OAuthHandler) redirectCallbackFailure(ctx *fasthttp.RequestCtx, state, 
 			}
 		}
 	}
+	if h.redirectToReturnURL(ctx, returnURL, false, userMsg, "") {
+		return
+	}
 	if isAdminTestFlow {
 		ctx.Redirect(lib.WithBasePath("/workspace/mcp-registry/oauth-callback?status=failed&error="+url.QueryEscape(userMsg)), fasthttp.StatusFound)
 		return
@@ -262,22 +320,53 @@ func (h *OAuthHandler) redirectCallbackFailure(ctx *fasthttp.RequestCtx, state, 
 	ctx.Redirect(perUserCallbackRedirect(ctx, h.store.ConfigStore, userMsg, false, origin, mcpClientID), fasthttp.StatusFound)
 }
 
-// flowOrigin returns the dashboard page the flow under state started from and
-// its MCP client. A failed lookup is logged and returns no origin, which keeps
-// the default page.
-func (h *OAuthHandler) flowOrigin(ctx context.Context, state string) (origin, mcpClientID string) {
+// flowOrigin returns the dashboard page the flow under state started from, its
+// MCP client and the return URL its caller named. A failed lookup is logged and
+// returns none of them, which keeps the default page.
+func (h *OAuthHandler) flowOrigin(ctx context.Context, state string) (origin, mcpClientID, returnURL string) {
 	if state == "" || h.store == nil || h.store.ConfigStore == nil {
-		return "", ""
+		return "", "", ""
 	}
 	flow, err := h.store.ConfigStore.GetOauthUserSessionByState(ctx, state)
 	if err != nil {
 		logger.Warn("[oauth] failed to look up where the oauth flow started: err=%v", err)
-		return "", ""
+		return "", "", ""
 	}
 	if flow == nil {
-		return "", ""
+		return "", "", ""
 	}
-	return flow.Origin, flow.MCPClientID
+	return flow.Origin, flow.MCPClientID, flow.ReturnURL
+}
+
+// oauthReturnURLRequest is the optional body of a route that starts an OAuth sign-in.
+type oauthReturnURLRequest struct {
+	ReturnURL string `json:"return_url"`
+}
+
+// bodyOAuthReturnURL reads return_url from an optional JSON body and checks it with
+// checkOAuthReturnURL. It writes the 400 and returns false when the body or the URL is refused.
+func bodyOAuthReturnURL(ctx *fasthttp.RequestCtx, store *lib.Config) (string, bool) {
+	body := bytes.TrimSpace(ctx.PostBody())
+	if len(body) == 0 {
+		return "", true
+	}
+	var req oauthReturnURLRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid request body: %v", err))
+		return "", false
+	}
+	return checkOAuthReturnURL(ctx, store, req.ReturnURL)
+}
+
+// checkOAuthReturnURL checks a caller's return_url against mcp_oauth_return_url_allowlist and returns
+// the form stored on the flow. It writes the 400 and returns false when the URL is refused.
+func checkOAuthReturnURL(ctx *fasthttp.RequestCtx, store *lib.Config, returnURL string) (string, bool) {
+	resolved, err := lib.ResolveMCPOAuthReturnURL(returnURL, store.GetMCPOAuthReturnURLAllowlist())
+	if err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return "", false
+	}
+	return resolved, true
 }
 
 // perUserCallbackRedirect picks the post-callback destination for a per-user
@@ -489,6 +578,7 @@ type OAuthInitiationRequest struct {
 
 	RequirePublicTarget       bool   `json:"-"` // Server-set from the MCP client: OAuth requests may reach only public addresses
 	ClientMetadataURL         string `json:"-"` // Server-set: Bifrost's Client ID Metadata Document URL
+	ReturnURL                 string `json:"-"` // Server-set: the caller's checked return_url
 	UseClientMetadataDocument bool   `json:"-"` // From the request's oauth_config: register with that document
 }
 
@@ -514,6 +604,7 @@ func (h *OAuthHandler) InitiateOAuthFlow(ctx context.Context, req OAuthInitiatio
 		RequirePublicTarget:       req.RequirePublicTarget,
 		ClientMetadataURL:         req.ClientMetadataURL,
 		UseClientMetadataDocument: req.UseClientMetadataDocument,
+		ReturnURL:                 req.ReturnURL,
 	}
 
 	return h.oauthProvider.InitiateOAuthFlow(ctx, config)

@@ -2405,6 +2405,12 @@ PricingPatch:
     output_cost_per_token_flex:
       type: number
       minimum: 0
+    input_cost_per_token_deferred:
+      type: number
+      minimum: 0
+    output_cost_per_token_deferred:
+      type: number
+      minimum: 0
     input_cost_per_token_decisions:
       type: number
       minimum: 0
@@ -2460,6 +2466,12 @@ PricingPatch:
     output_cost_per_token_above_200k_tokens_priority:
       type: number
       minimum: 0
+    input_cost_per_token_above_200k_tokens_deferred:
+      type: number
+      minimum: 0
+    output_cost_per_token_above_200k_tokens_deferred:
+      type: number
+      minimum: 0
     # Costs - 272k Tier
     input_cost_per_token_above_272k_tokens:
       type: number
@@ -2501,6 +2513,9 @@ PricingPatch:
     cache_read_input_token_cost_above_200k_tokens_priority:
       type: number
       minimum: 0
+    cache_read_input_token_cost_above_200k_tokens_deferred:
+      type: number
+      minimum: 0
     cache_creation_input_token_cost_above_1hr:
       type: number
       minimum: 0
@@ -2526,6 +2541,9 @@ PricingPatch:
       type: number
       minimum: 0
     cache_read_input_token_cost_flex:
+      type: number
+      minimum: 0
+    cache_read_input_token_cost_deferred:
       type: number
       minimum: 0
     cache_read_input_image_token_cost:
@@ -2849,6 +2867,22 @@ PricingPatch:
       type: number
       minimum: 0
       description: Anthropic data-residency multiplier applied when usage.inference_geo == "us".
+    regional_processing_uplift_multiplier_us:
+      type: number
+      minimum: 0
+      description: >-
+        Multiplier on the usage-based costs (tokens, cache, audio, image and video) of requests
+        served from the provider's US processing region, such as an OpenAI provider whose base_url
+        is https://us.api.openai.com. Flat fees, such as the per-request, per-search, per-page
+        and per-session fees, are not scaled.
+    regional_processing_uplift_multiplier_eu:
+      type: number
+      minimum: 0
+      description: >-
+        Multiplier on the usage-based costs (tokens, cache, audio, image and video) of requests
+        served from the provider's EU processing region, such as an OpenAI provider whose base_url
+        is https://eu.api.openai.com. Flat fees, such as the per-request, per-search, per-page
+        and per-session fees, are not scaled.
     cost_per_request:
       type: number
       minimum: 0

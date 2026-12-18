@@ -37,6 +37,10 @@ func (expiredOAuthCredStore) AdminConnectionHeaders(_ context.Context, _ *schema
 	return nil, fmt.Errorf("not implemented")
 }
 
+func (s expiredOAuthCredStore) TryAdminConnectionHeaders(ctx context.Context, config *schemas.MCPClientConfig, try func(http.Header) (bool, error)) error {
+	return tryAdminOnce(ctx, config, s.AdminConnectionHeaders, try)
+}
+
 // newSharedOAuthClientConfig builds a minimal shared-OAuth (auth_type=oauth,
 // persistent-connection) MCP client config for the connectToMCPClient tests
 // below. ConnectionType is HTTP so the failure happens at the
@@ -114,6 +118,10 @@ func (genericFailureCredStore) ForceRefresh(_ *schemas.BifrostContext, _ *schema
 
 func (genericFailureCredStore) AdminConnectionHeaders(_ context.Context, _ *schemas.MCPClientConfig) (http.Header, error) {
 	return nil, fmt.Errorf("not implemented")
+}
+
+func (s genericFailureCredStore) TryAdminConnectionHeaders(ctx context.Context, config *schemas.MCPClientConfig, try func(http.Header) (bool, error)) error {
+	return tryAdminOnce(ctx, config, s.AdminConnectionHeaders, try)
 }
 
 func TestConnectToMCPClient_GenericFailure_StaysDisconnected(t *testing.T) {
@@ -224,4 +232,17 @@ func TestSetState_StillPreservesDisabled(t *testing.T) {
 	state := m.clientMap[config.ID].State
 	m.mu.RUnlock()
 	assert.Equal(t, schemas.MCPConnectionStateDisabled, state)
+}
+
+// TestValidateLastUserCredential pins which auth types accept the setting enabled.
+func TestValidateLastUserCredential(t *testing.T) {
+	enabled := schemas.MCPLastUserCredentialEnabled
+	assert.NoError(t, ValidateLastUserCredential(&schemas.MCPClientConfig{Name: "c", AuthType: schemas.MCPAuthTypePerUserOauth, LastUserCredential: enabled}))
+	for _, authType := range []schemas.MCPAuthType{schemas.MCPAuthTypeNone, schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypePerUserHeaders, schemas.MCPAuthTypeTokenExchange, schemas.MCPAuthTypeClientCredentials, schemas.MCPAuthTypeAWSSigV4} {
+		err := ValidateLastUserCredential(&schemas.MCPClientConfig{Name: "c", AuthType: authType, LastUserCredential: enabled})
+		require.Error(t, err, authType)
+		assert.Contains(t, err.Error(), "last_user_credential")
+		assert.NoError(t, ValidateLastUserCredential(&schemas.MCPClientConfig{Name: "c", AuthType: authType, LastUserCredential: schemas.MCPLastUserCredentialDisabled}), authType)
+		assert.NoError(t, ValidateLastUserCredential(&schemas.MCPClientConfig{Name: "c", AuthType: authType}), authType)
+	}
 }

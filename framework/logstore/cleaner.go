@@ -90,6 +90,8 @@ type LogsCleaner struct {
 	mu          sync.Mutex
 	// batchSizes keeps each table's batch size after a statement timeout shrank it, so later passes start there.
 	batchSizes map[string]int
+	// paused, when set and true, makes a pass that is about to start wait for the next one.
+	paused func() bool
 }
 
 // NewLogsCleaner creates a new LogsCleaner instance
@@ -99,6 +101,15 @@ func NewLogsCleaner(manager LogRetentionManager, config CleanerConfig, logger sc
 		config:  config,
 		logger:  logger,
 	}
+}
+
+// SetPaused sets a check that, while it reports true, makes the cleaner skip a pass instead of starting
+// it. The usage sync uses it so the logs it reads do not change while it runs. A pass already running
+// keeps its cutoff, which is older than anything the sync reads.
+func (c *LogsCleaner) SetPaused(paused func() bool) {
+	c.mu.Lock()
+	c.paused = paused
+	c.mu.Unlock()
 }
 
 // RetentionDays is the retention period the next cleanup pass will use.
@@ -173,6 +184,13 @@ func (c *LogsCleaner) StopCleanupRoutine() {
 // stopCh cancels the pass between batches so StopCleanupRoutine does not wait
 // for a long backlog to drain.
 func (c *LogsCleaner) runCleanupPass(stopCh <-chan struct{}) {
+	c.mu.Lock()
+	paused := c.paused
+	c.mu.Unlock()
+	if paused != nil && paused() {
+		c.logger.Info("log cleanup skipped: a usage sync is running; the next pass will run")
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupRunCeiling)
 	defer cancel()
 	done := make(chan struct{})

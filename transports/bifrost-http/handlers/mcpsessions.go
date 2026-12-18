@@ -807,6 +807,11 @@ func (h *MCPSessionsHandler) reauth(ctx *fasthttp.RequestCtx) {
 	}
 	bfCtx, cancel := lib.ConvertToBifrostContext(ctx, h.store)
 	defer cancel()
+	// Only an OAuth session has a callback to return from; a header credential ignores it.
+	returnURL, ok := bodyOAuthReturnURL(ctx, h.store)
+	if !ok {
+		return
+	}
 
 	// Header credential rows and OAuth token rows are both UUIDs in
 	// separate tables. Try headers first; on miss fall through to OAuth.
@@ -877,7 +882,7 @@ func (h *MCPSessionsHandler) reauth(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	redirectURI := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL()) + "/api/oauth/callback"
-	flow, sessionID, err := provider.InitiateUserOAuthFlow(bfCtx, tok.OauthConfigID, tok.MCPClientID, redirectURI, rowMode, "")
+	flow, sessionID, err := provider.InitiateUserOAuthFlow(bfCtx, tok.OauthConfigID, tok.MCPClientID, redirectURI, rowMode, "", returnURL)
 	if err != nil {
 		logger.Error("[mcp/sessions] reauth flow init failed: token=%s err=%v", rowID, err)
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to initiate reauthentication")
@@ -961,7 +966,8 @@ func (h *MCPSessionsHandler) reauthHeaderCredential(ctx *fasthttp.RequestCtx, bf
 // mcpSessionConnectRequest is the body of POST /api/mcp/sessions/connect.
 type mcpSessionConnectRequest struct {
 	MCPClientID string `json:"mcp_client_id"`
-	Origin      string `json:"origin,omitempty"` // dashboard page the sign-in starts from (tables.MCPOauthFlowOrigin*), which the OAuth callback returns to
+	Origin      string `json:"origin,omitempty"`     // Deprecated: send the dashboard page as a return_url path instead
+	ReturnURL   string `json:"return_url,omitempty"` // page the OAuth callback returns to: a /workspace/ path, or a URL whose origin is on mcp_oauth_return_url_allowlist
 }
 
 // connect starts the calling user's own sign-in to an MCP client: the first
@@ -973,8 +979,9 @@ type mcpSessionConnectRequest struct {
 // own credential.
 //
 // per_user_oauth: starts or reuses the user's pending flow for the client and
-// answers the provider's authorize URL, for the browser to open directly. An
-// origin makes the callback return a signed-in caller to that page.
+// answers the provider's authorize URL, for the browser to open directly. A
+// return_url makes the callback return to that dashboard path or to the
+// caller's own page; the deprecated origin names the Home page.
 // per_user_headers: starts a submission flow and answers its ID and the header
 // names to submit, for PUT /api/mcp/per-user-headers/flows/{id}.
 func (h *MCPSessionsHandler) connect(ctx *fasthttp.RequestCtx) {
@@ -985,6 +992,10 @@ func (h *MCPSessionsHandler) connect(ctx *fasthttp.RequestCtx) {
 	}
 	if req.Origin != "" && req.Origin != tables.MCPOauthFlowOriginHome {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Unknown origin %q", req.Origin))
+		return
+	}
+	returnURL, ok := checkOAuthReturnURL(ctx, h.store, req.ReturnURL)
+	if !ok {
 		return
 	}
 	userID := callerUserIDFromCtx(ctx)
@@ -1009,7 +1020,7 @@ func (h *MCPSessionsHandler) connect(ctx *fasthttp.RequestCtx) {
 	defer cancel()
 	switch config.AuthType {
 	case schemas.MCPAuthTypePerUserOauth:
-		h.connectOAuth(ctx, bfCtx, userID, config, req.Origin)
+		h.connectOAuth(ctx, bfCtx, userID, config, req.Origin, returnURL)
 	case schemas.MCPAuthTypePerUserHeaders:
 		h.connectHeaders(ctx, bfCtx, userID, config)
 	default:
@@ -1018,7 +1029,7 @@ func (h *MCPSessionsHandler) connect(ctx *fasthttp.RequestCtx) {
 }
 
 // connectOAuth is connect's per_user_oauth branch.
-func (h *MCPSessionsHandler) connectOAuth(ctx *fasthttp.RequestCtx, bfCtx *schemas.BifrostContext, userID string, config *schemas.MCPClientConfig, origin string) {
+func (h *MCPSessionsHandler) connectOAuth(ctx *fasthttp.RequestCtx, bfCtx *schemas.BifrostContext, userID string, config *schemas.MCPClientConfig, origin, returnURL string) {
 	provider := h.store.OAuthProvider
 	if provider == nil {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, "OAuth provider not configured")
@@ -1030,7 +1041,7 @@ func (h *MCPSessionsHandler) connectOAuth(ctx *fasthttp.RequestCtx, bfCtx *schem
 	}
 	bfCtx.SetValue(schemas.BifrostContextKeyUserID, userID)
 	redirectURI := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL()) + "/api/oauth/callback"
-	_, flowID, err := provider.InitiateUserOAuthFlow(bfCtx, *config.OauthConfigID, config.ID, redirectURI, schemas.MCPAuthModeUser, origin)
+	_, flowID, err := provider.InitiateUserOAuthFlow(bfCtx, *config.OauthConfigID, config.ID, redirectURI, schemas.MCPAuthModeUser, origin, returnURL)
 	if err != nil {
 		logger.Error("[mcp/sessions] connect flow init failed: mcp_client=%s err=%v", config.ID, err)
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to start signing in")

@@ -176,6 +176,7 @@ type VertexProvider struct {
 	networkConfig       schemas.NetworkConfig // Network configuration including extra headers
 	sendBackRawRequest  bool                  // Whether to include raw request in BifrostResponse
 	sendBackRawResponse bool                  // Whether to include raw response in BifrostResponse
+	disableStore        bool                  // Whether to force store=false on publisher Responses API requests
 
 	// tokenSources caches oauth2.TokenSource instances keyed by a hash of the auth
 	// credentials. The Google TokenSource handles token refresh and expiry, so caching
@@ -214,6 +215,7 @@ func NewVertexProvider(config *schemas.ProviderConfig, logger schemas.Logger) (*
 		networkConfig:       config.NetworkConfig,
 		sendBackRawRequest:  config.SendBackRawRequest,
 		sendBackRawResponse: config.SendBackRawResponse,
+		disableStore:        config.OpenAIConfig != nil && config.OpenAIConfig.DisableStore,
 	}, nil
 }
 
@@ -375,6 +377,12 @@ func (provider *VertexProvider) listModelsByKey(ctx *schemas.BifrostContext, key
 	// No deployments configured - fetch from Model Garden API
 	host := getVertexAPIHost(region)
 
+	// Credentials without a project of their own (gcloud user login, direct workload identity) get a
+	// 403 on this project-less endpoint, so the key's project is sent as quota project only after one.
+	// Sending it up front would require serviceusage.services.use from service accounts that list today.
+	projectID := strings.TrimSpace(resolveVertexProjectID(ctx, key))
+	useQuotaProject := false
+
 	// Accumulate all publisher models from paginated requests
 	var allPublisherModels []VertexPublisherModel
 	var rawRequests []interface{}
@@ -418,6 +426,9 @@ func (provider *VertexProvider) listModelsByKey(ctx *schemas.BifrostContext, key
 			req.Header.SetContentType("application/json")
 			providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, nil)
 			req.Header.Set("Authorization", "Bearer "+token.AccessToken)
+			if useQuotaProject {
+				req.Header.Set("X-Goog-User-Project", projectID)
+			}
 
 			latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.client, req, resp)
 			if bifrostErr != nil {
@@ -435,6 +446,15 @@ func (provider *VertexProvider) listModelsByKey(ctx *schemas.BifrostContext, key
 
 			// Handle error response
 			if resp.StatusCode() != fasthttp.StatusOK {
+				// Retry the same page once with the quota project; google is listed first, so this
+				// settles it for the other publishers too.
+				if resp.StatusCode() == fasthttp.StatusForbidden && publisher == "google" && !useQuotaProject && projectID != "" {
+					wait()
+					fasthttp.ReleaseRequest(req)
+					fasthttp.ReleaseResponse(resp)
+					useQuotaProject = true
+					continue
+				}
 				if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
 					provider.removeVertexClient(key)
 				}
@@ -738,6 +758,7 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 			ProviderExtraHeaders:      provider.networkConfig.ExtraHeaders,
 			ShouldSendBackRawRequest:  provider.sendBackRawRequest,
 			ShouldSendBackRawResponse: provider.sendBackRawResponse,
+			NativeStructuredOutput:    key.VertexKeyConfig != nil && key.VertexKeyConfig.UseNativeStructuredOutput,
 		})
 	} else {
 		jsonBody, bifrostErr = providerUtils.CheckContextAndGetRequestBody(
@@ -938,7 +959,9 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 		if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
 			provider.removeVertexClient(key)
 		}
-		return nil, providerUtils.EnrichError(ctx, parseVertexError(resp), jsonBody, nil, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+		vertexErr := parseVertexError(resp)
+		markClaudeNativeSchemaRejection(ctx, jsonBody, vertexErr)
+		return nil, providerUtils.EnrichError(ctx, vertexErr, jsonBody, nil, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 	}
 
 	responseBody, isLargeResp, decodeErr := providerUtils.FinalizeResponseWithLargeDetection(ctx, resp, provider.logger)
@@ -991,6 +1014,10 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 		rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponseCtx(ctx, responseBody, &geminiResponse, jsonBody, providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse))
 		if bifrostErr != nil {
 			return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+		}
+
+		if malformedErr := geminiResponse.MalformedOutputError(); malformedErr != nil {
+			return nil, providerUtils.EnrichError(ctx, malformedErr, jsonBody, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 		}
 
 		response := geminiResponse.ToBifrostChatResponse()
@@ -1068,6 +1095,7 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 			ProviderExtraHeaders:      provider.networkConfig.ExtraHeaders,
 			ShouldSendBackRawRequest:  provider.sendBackRawRequest,
 			ShouldSendBackRawResponse: provider.sendBackRawResponse,
+			NativeStructuredOutput:    key.VertexKeyConfig != nil && key.VertexKeyConfig.UseNativeStructuredOutput,
 		})
 		if bifrostErr != nil {
 			return nil, bifrostErr
@@ -1121,7 +1149,7 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 		headers["Authorization"] = "Bearer " + token.AccessToken
 
 		// Use shared Anthropic streaming logic
-		return anthropic.HandleAnthropicChatCompletionStreaming(
+		stream, streamErr := anthropic.HandleAnthropicChatCompletionStreaming(
 			ctx,
 			provider.streamingClient,
 			completeURL,
@@ -1139,6 +1167,8 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 			provider.logger,
 			postHookSpanFinalizer,
 		)
+		markClaudeNativeSchemaRejection(ctx, jsonData, streamErr)
+		return stream, streamErr
 	} else if schemas.IsGeminiModelFamily(ctx, request.Model) || schemas.IsAllDigitsASCII(request.Model) || schemas.IsGemmaModelFamily(ctx, request.Model) {
 		// Use Gemini-style streaming for Gemini models
 		jsonData, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
@@ -1336,6 +1366,7 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 			ValidateTools:             true,
 			ShouldSendBackRawRequest:  provider.sendBackRawRequest,
 			ShouldSendBackRawResponse: provider.sendBackRawResponse,
+			NativeStructuredOutput:    key.VertexKeyConfig != nil && key.VertexKeyConfig.UseNativeStructuredOutput,
 		})
 		if bifrostErr != nil {
 			return nil, bifrostErr
@@ -1404,7 +1435,9 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 			if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
 				provider.removeVertexClient(key)
 			}
-			return nil, providerUtils.EnrichError(ctx, parseVertexError(resp), jsonBody, nil, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+			vertexErr := parseVertexError(resp)
+			markClaudeNativeSchemaRejection(ctx, jsonBody, vertexErr)
+			return nil, providerUtils.EnrichError(ctx, vertexErr, jsonBody, nil, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 		}
 
 		responseBody, isLargeResp, decodeErr := providerUtils.FinalizeResponseWithLargeDetection(ctx, resp, provider.logger)
@@ -1592,6 +1625,10 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 			return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 		}
 
+		if malformedErr := geminiResponse.MalformedOutputError(); malformedErr != nil {
+			return nil, providerUtils.EnrichError(ctx, malformedErr, jsonBody, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+		}
+
 		response := geminiResponse.ToResponsesBifrostResponsesResponse()
 		gemini.MarkGeminiClientToolSearchCalls(ctx, response)
 		response.ExtraFields.Latency = latency.Milliseconds()
@@ -1607,8 +1644,8 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 		}
 
 		return response, nil
-	} else if isOpenAIPublisherModel(ctx, request.Model) {
-		return provider.openAIPublisherResponses(ctx, key, request)
+	} else if publisher := responsesPublisher(ctx, request.Model); publisher != "" {
+		return provider.openAIPublisherResponses(ctx, key, publisher, request)
 	} else {
 		chatResponse, err := provider.ChatCompletion(ctx, key, request.ToChatRequest())
 		if err != nil {
@@ -1656,6 +1693,7 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 			ValidateTools:             true,
 			ShouldSendBackRawRequest:  provider.sendBackRawRequest,
 			ShouldSendBackRawResponse: provider.sendBackRawResponse,
+			NativeStructuredOutput:    key.VertexKeyConfig != nil && key.VertexKeyConfig.UseNativeStructuredOutput,
 		})
 		if bifrostErr != nil {
 			return nil, bifrostErr
@@ -1682,7 +1720,7 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 		headers["Authorization"] = "Bearer " + token.AccessToken
 
 		// Use shared streaming logic from Anthropic
-		return anthropic.HandleAnthropicResponsesStream(
+		stream, streamErr := anthropic.HandleAnthropicResponsesStream(
 			ctx,
 			provider.streamingClient,
 			url,
@@ -1700,6 +1738,8 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 			provider.logger,
 			postHookSpanFinalizer,
 		)
+		markClaudeNativeSchemaRejection(ctx, jsonBody, streamErr)
+		return stream, streamErr
 	} else if schemas.IsGeminiModelFamily(ctx, request.Model) || schemas.IsAllDigitsASCII(request.Model) || schemas.IsGemmaModelFamily(ctx, request.Model) {
 		region := resolveVertexRegion(ctx, key)
 		if region == "" {
@@ -1825,8 +1865,8 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 			provider.logger,
 			postHookSpanFinalizer,
 		)
-	} else if isOpenAIPublisherModel(ctx, request.Model) {
-		return provider.openAIPublisherResponsesStream(ctx, postHookRunner, postHookSpanFinalizer, key, request)
+	} else if publisher := responsesPublisher(ctx, request.Model); publisher != "" {
+		return provider.openAIPublisherResponsesStream(ctx, postHookRunner, postHookSpanFinalizer, key, publisher, request)
 	} else {
 		ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
 		return provider.ChatCompletionStream(

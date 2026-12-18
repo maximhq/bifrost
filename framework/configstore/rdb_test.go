@@ -2973,6 +2973,46 @@ func TestUpdateClientConfig_MCPClientMetadataURLRoundTrip(t *testing.T) {
 	assert.NotEqual(t, unsetHash, hostedHash)
 }
 
+// TestUpdateClientConfig_MCPOAuthReturnURLAllowlistRoundTrip pins that the return URL allowlist
+// persists, is hashed only when present and whatever its order, and that a flow keeps its return URL.
+func TestUpdateClientConfig_MCPOAuthReturnURLAllowlistRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	unset := ClientConfig{EnableLogging: new(true), InitialPoolSize: 100, LogRetentionDays: 30, MaxRequestBodySizeMB: 50, EnforceVKObjectOwnership: true}
+	listed := unset
+	listed.MCPOAuthReturnURLAllowlist = []string{"https://app.example.com", "http://localhost:3000"}
+	require.NoError(t, store.UpdateClientConfig(ctx, &listed))
+	result, err := store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, listed.MCPOAuthReturnURLAllowlist, result.MCPOAuthReturnURLAllowlist)
+
+	require.NoError(t, store.UpdateClientConfig(ctx, &unset))
+	result, err = store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, result.MCPOAuthReturnURLAllowlist, "clearing the list is persisted")
+
+	unsetHash, err := unset.GenerateClientConfigHash()
+	require.NoError(t, err)
+	listedHash, err := listed.GenerateClientConfigHash()
+	require.NoError(t, err)
+	reordered := unset
+	reordered.MCPOAuthReturnURLAllowlist = []string{"http://localhost:3000", "https://app.example.com"}
+	reorderedHash, err := reordered.GenerateClientConfigHash()
+	require.NoError(t, err)
+	assert.NotEqual(t, unsetHash, listedHash)
+	assert.Equal(t, listedHash, reorderedHash)
+
+	require.NoError(t, store.CreateOauthUserSession(ctx, &tables.TableMCPOauthFlow{
+		ID: "flow-return", MCPClientID: "mcp-1", OauthConfigID: "cfg-1", State: "state-return", FlowMode: "vk",
+		Status: "pending", ExpiresAt: time.Now().Add(time.Minute), ReturnURL: "https://app.example.com/done?tenant=acme",
+	}))
+	flow, err := store.GetOauthUserSessionByState(ctx, "state-return")
+	require.NoError(t, err)
+	require.NotNil(t, flow)
+	assert.Equal(t, "https://app.example.com/done?tenant=acme", flow.ReturnURL)
+}
+
 // TestUpdateClientConfig_MCPOAuthClientIdentityRoundTrip pins that the client_name, client_uri and logo_uri
 // overrides persist and are hashed only when set.
 func TestUpdateClientConfig_MCPOAuthClientIdentityRoundTrip(t *testing.T) {
@@ -4429,6 +4469,35 @@ func TestUpsertModelPricesBatch_WebSearchCostPerRequest_SurvivesResync(t *testin
 	require.Len(t, got, 1)
 	require.NotNil(t, got[0].WebSearchCostPerRequest)
 	assert.InDelta(t, 0.02, *got[0].WebSearchCostPerRequest, 1e-9)
+}
+
+func TestUpsertModelPricesBatch_DeferredTierColumns_SurviveResync(t *testing.T) {
+	s := setupRDBTestStore(t)
+	require.NoError(t, s.DB().AutoMigrate(&tables.TableModelPricing{}))
+	ctx := context.Background()
+	cost := func(f float64) *float64 { return &f }
+
+	pricing := []tables.TableModelPricing{{Model: "gemini-3.1-pro-preview", Provider: "vertex", Mode: "chat", InputCostPerToken: cost(0.000002)}}
+	require.NoError(t, s.UpsertModelPricesBatch(ctx, pricing))
+	pricing[0].InputCostPerTokenDeferred = cost(0.000001)
+	pricing[0].OutputCostPerTokenDeferred = cost(0.000006)
+	pricing[0].InputCostPerTokenAbove200kTokensDeferred = cost(0.000002)
+	pricing[0].OutputCostPerTokenAbove200kTokensDeferred = cost(0.000009)
+	pricing[0].CacheReadInputTokenCostDeferred = cost(0.0000001)
+	pricing[0].CacheReadInputTokenCostAbove200kTokensDeferred = cost(0.0000002)
+	require.NoError(t, s.UpsertModelPricesBatch(ctx, pricing))
+
+	got, err := s.GetModelPrices(ctx)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	for name, v := range map[string]*float64{
+		"input": got[0].InputCostPerTokenDeferred, "output": got[0].OutputCostPerTokenDeferred,
+		"input_above_200k": got[0].InputCostPerTokenAbove200kTokensDeferred, "output_above_200k": got[0].OutputCostPerTokenAbove200kTokensDeferred,
+		"cache_read": got[0].CacheReadInputTokenCostDeferred, "cache_read_above_200k": got[0].CacheReadInputTokenCostAbove200kTokensDeferred,
+	} {
+		require.NotNil(t, v, name)
+	}
+	assert.InDelta(t, 0.000009, *got[0].OutputCostPerTokenAbove200kTokensDeferred, 1e-12)
 }
 
 func TestUpsertModelPricesBatch_MegapixelImageTierColumns_SurviveResync(t *testing.T) {
@@ -6328,6 +6397,29 @@ func TestProviderPassthroughRoundTrip(t *testing.T) {
 	assert.Nil(t, got.Passthrough, "updating with a nil policy must clear the stored column")
 }
 
+func TestProviderOnClientDisconnectRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	policy := &schemas.ClientDisconnectPolicy{Unary: schemas.ClientDisconnectCompleteIfBilled, Stream: schemas.ClientDisconnectComplete}
+
+	require.NoError(t, store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{
+		schemas.Vertex: {OnClientDisconnect: policy},
+	}))
+	all, err := store.GetProvidersConfig(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, policy, all[schemas.Vertex].OnClientDisconnect)
+
+	require.NoError(t, store.AddProvider(ctx, schemas.Anthropic, ProviderConfig{OnClientDisconnect: policy}))
+	got, err := store.GetProviderConfig(ctx, schemas.Anthropic)
+	require.NoError(t, err)
+	assert.Equal(t, policy, got.OnClientDisconnect)
+
+	require.NoError(t, store.UpdateProvider(ctx, schemas.Anthropic, ProviderConfig{}))
+	got, err = store.GetProviderConfig(ctx, schemas.Anthropic)
+	require.NoError(t, err)
+	assert.Nil(t, got.OnClientDisconnect, "updating with a nil policy must clear the stored column")
+}
+
 func TestUpdateClientConfig_CompatConvertDecisionToResponsesRoundTrip(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
@@ -7517,6 +7609,50 @@ func TestUpdateMCPClientConfig_KeepsPerUserDiscoveryWhenUnset(t *testing.T) {
 	assert.Equal(t, schemas.Ptr(false), stored(), "an update can turn the flag off")
 }
 
+// TestUpdateMCPClientConfig_LastUserCredential: the setting is stored on create
+// and replaced by an update, inherit included; the global one round-trips too.
+func TestUpdateMCPClientConfig_LastUserCredential(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
+		ID:                 "luc-client",
+		Name:               "luc_client",
+		ConnectionType:     schemas.MCPConnectionTypeHTTP,
+		ConnectionString:   schemas.NewSecretVar("https://example.invalid/mcp"),
+		AuthType:           schemas.MCPAuthTypePerUserOauth,
+		LastUserCredential: schemas.MCPLastUserCredentialEnabled,
+	}))
+	stored := func() schemas.MCPLastUserCredential {
+		row, err := store.GetMCPClientByID(ctx, "luc-client")
+		require.NoError(t, err)
+		return row.LastUserCredential
+	}
+	require.Equal(t, schemas.MCPLastUserCredentialEnabled, stored(), "fixture check: created enabled")
+	config, err := store.GetMCPClientConfigByID(ctx, "luc-client")
+	require.NoError(t, err)
+	assert.Equal(t, schemas.MCPLastUserCredentialEnabled, config.LastUserCredential, "the setting reads back on the client config")
+
+	row, err := store.GetMCPClientByID(ctx, "luc-client")
+	require.NoError(t, err)
+	for _, mode := range []schemas.MCPLastUserCredential{schemas.MCPLastUserCredentialDisabled, schemas.MCPLastUserCredentialInherit, schemas.MCPLastUserCredentialEnabled} {
+		row.LastUserCredential = mode
+		require.NoError(t, store.UpdateMCPClientConfig(ctx, "luc-client", row))
+		assert.Equal(t, mode, stored())
+	}
+
+	clientConfig, err := store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	if clientConfig == nil {
+		clientConfig = &ClientConfig{}
+	}
+	require.False(t, clientConfig.MCPLastUserCredential, "fixture check: the global setting starts off")
+	clientConfig.MCPLastUserCredential = true
+	require.NoError(t, store.UpdateClientConfig(ctx, clientConfig))
+	clientConfig, err = store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	assert.True(t, clientConfig.MCPLastUserCredential)
+}
+
 // TestMCPClientConfig_PerUserHeaderKeysAreLowercased: per-user header keys are
 // lowercased on create and update, and a row stored with mixed case reads back
 // lowercase, so a submitted credential always matches the key it was asked for.
@@ -7856,4 +7992,35 @@ func TestSafeguardsClassifierRollback(t *testing.T) {
 	for _, model := range models {
 		require.True(t, db.Migrator().HasColumn(model, "safeguards_classifier"))
 	}
+}
+
+// TestUpsertModelPricesBatch_RegionalProcessingUplift_SurvivesResync pins the regional
+// processing uplift columns in pricingSyncUpdateColumns: the next datasheet sync must
+// update them, not keep the first values.
+func TestUpsertModelPricesBatch_RegionalProcessingUplift_SurvivesResync(t *testing.T) {
+	s := setupRDBTestStore(t)
+	require.NoError(t, s.DB().AutoMigrate(&tables.TableModelPricing{}))
+	ctx := context.Background()
+	cost := func(f float64) *float64 { return &f }
+
+	pricing := []tables.TableModelPricing{{
+		Model:                                "gpt-5.4",
+		Provider:                             "openai",
+		Mode:                                 "chat",
+		InputCostPerToken:                    cost(0.0000025),
+		RegionalProcessingUpliftMultiplierUS: cost(1.1),
+		RegionalProcessingUpliftMultiplierEU: cost(1.1),
+	}}
+	require.NoError(t, s.UpsertModelPricesBatch(ctx, pricing))
+	pricing[0].RegionalProcessingUpliftMultiplierUS = cost(1.15)
+	pricing[0].RegionalProcessingUpliftMultiplierEU = cost(1.2)
+	require.NoError(t, s.UpsertModelPricesBatch(ctx, pricing))
+
+	got, err := s.GetModelPrices(ctx)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.NotNil(t, got[0].RegionalProcessingUpliftMultiplierUS)
+	assert.InDelta(t, 1.15, *got[0].RegionalProcessingUpliftMultiplierUS, 1e-12)
+	require.NotNil(t, got[0].RegionalProcessingUpliftMultiplierEU)
+	assert.InDelta(t, 1.2, *got[0].RegionalProcessingUpliftMultiplierEU, 1e-12)
 }

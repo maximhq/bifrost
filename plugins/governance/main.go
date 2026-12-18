@@ -25,6 +25,8 @@ import (
 	"github.com/maximhq/bifrost/framework/jobaccounting"
 	"github.com/maximhq/bifrost/framework/mcpcatalog"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"github.com/maximhq/bifrost/framework/usageticket"
+	"gorm.io/gorm"
 )
 
 // PluginName is the name of the governance plugin
@@ -52,8 +54,10 @@ const (
 )
 
 // LegacyLimitGuard names what already governs an entity's spend, or "" when nothing does. An error
-// means the question could not be answered; callers fail closed rather than write a second cap.
-type LegacyLimitGuard func(ctx context.Context, holderKind, holderID string) (governedBy string, err error)
+// means the question could not be answered; callers fail closed rather than write a second cap. tx is
+// the caller's transaction, so rows it wrote are seen; nil means the guard reads through its own
+// connection.
+type LegacyLimitGuard func(ctx context.Context, tx *gorm.DB, holderKind, holderID string) (governedBy string, err error)
 
 var (
 	legacyLimitGuardMu sync.RWMutex
@@ -69,15 +73,25 @@ func RegisterLegacyLimitGuard(guard LegacyLimitGuard) {
 }
 
 // LegacyLimitsGovernedBy names what already governs this entity's spend, or "" when nothing does -
-// including every build where no guard is registered.
-func LegacyLimitsGovernedBy(ctx context.Context, holderKind, holderID string) (string, error) {
+// including every build where no guard is registered. With a tx the guard runs in a savepoint, so a
+// failed lookup is returned without aborting the caller's transaction on Postgres.
+func LegacyLimitsGovernedBy(ctx context.Context, tx *gorm.DB, holderKind, holderID string) (string, error) {
 	legacyLimitGuardMu.RLock()
 	guard := legacyLimitGuard
 	legacyLimitGuardMu.RUnlock()
 	if guard == nil || holderID == "" {
 		return "", nil
 	}
-	return guard(ctx, holderKind, holderID)
+	var governedBy string
+	err := configstore.RunInSavepoint(ctx, tx, "bifrost_legacy_limit_guard", func() error {
+		var err error
+		governedBy, err = guard(ctx, tx, holderKind, holderID)
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	return governedBy, nil
 }
 
 // Config is the configuration for the governance plugin
@@ -174,10 +188,11 @@ type AttributeRoutingEmbeddingCostPlugin interface {
 type GovernancePlugin struct {
 	ctx              context.Context
 	cancelFunc       context.CancelFunc
-	wg               sync.WaitGroup // Track active goroutines
-	cleanupOnce      sync.Once      // Ensure cleanup happens only once
-	resetWorkersOnce sync.Once      // Ensure reset processing starts only once
-	lifecycleMutex   sync.Mutex     // Prevent reset startup and cleanup from overlapping
+	wg               sync.WaitGroup    // Track active goroutines
+	tickets          *usageticket.Book // Charges in flight and the freeze gate of a usage sync; see Tickets
+	cleanupOnce      sync.Once         // Ensure cleanup happens only once
+	resetWorkersOnce sync.Once         // Ensure reset processing starts only once
+	lifecycleMutex   sync.Mutex        // Prevent reset startup and cleanup from overlapping
 	cleanedUp        bool
 
 	// Core components with clear separation of concerns
@@ -291,6 +306,7 @@ func Init(
 
 	ctx, cancelFunc := context.WithCancel(ctx)
 	plugin := &GovernancePlugin{
+		tickets:               usageticket.NewBook(),
 		ctx:                   ctx,
 		cancelFunc:            cancelFunc,
 		store:                 governanceStore,
@@ -361,6 +377,7 @@ func InitFromStore(
 	tracker := NewUsageTracker(ctx, governanceStore, resolver, configStore, logger)
 	ctx, cancelFunc := context.WithCancel(ctx)
 	plugin := &GovernancePlugin{
+		tickets:               usageticket.NewBook(),
 		ctx:                   ctx,
 		cancelFunc:            cancelFunc,
 		store:                 governanceStore,
@@ -1813,10 +1830,12 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 			accountedBudgets = grant.LimitsFrom(accountedBudgets, untrackedHolderKinds...)
 			accountedRateLimits = grant.LimitsFrom(accountedRateLimits, untrackedHolderKinds...)
 		}
-		if budgetIDs := limitIDsOf(accountedBudgets); len(budgetIDs) > 0 {
+		// The usage sync rebuilds counters from these IDs, so they must match what is billed below.
+		budgetIDs, rateLimitIDs := limitIDsOf(accountedBudgets), limitIDsOf(accountedRateLimits)
+		if len(budgetIDs) > 0 {
 			ctx.SetValue(schemas.BifrostContextKeyGovernanceBudgetIDs, budgetIDs)
 		}
-		if rateLimitIDs := limitIDsOf(accountedRateLimits); len(rateLimitIDs) > 0 {
+		if len(rateLimitIDs) > 0 {
 			ctx.SetValue(schemas.BifrostContextKeyGovernanceRateLimitIDs, rateLimitIDs)
 		}
 
@@ -1831,9 +1850,16 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 		// A live session's continuation bills its usage but was already counted as a request at admission.
 		sessionContinuation := isLiveSessionContinuation(ctx)
 
+		// A streamed request charges only on its final chunk, so only that chunk takes a ticket.
+		var ticket *usageticket.Ticket
+		if !bifrost.IsStreamRequestType(requestType) || isFinalChunk {
+			ticket = p.tickets.Enter(usageticket.ClaimOf(ctx), budgetIDs, rateLimitIDs)
+			usageticket.Attach(ctx, ticket)
+		}
 		p.wg.Add(1)
 		go func() {
 			defer p.wg.Done()
+			defer ticket.Charged()
 			// Recover so a billing panic (e.g. an unexpected nil deref) can never
 			// crash the process and lose in-memory counters.
 			defer func() {
@@ -2033,12 +2059,15 @@ func (p *GovernancePlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schema
 	// Record what the call answered to, the way PostLLMHook does for inference. The logging plugin
 	// reads these keys when it completes the tool log, so a tool call is attributable to the same
 	// budgets and rate limits it was billed against.
-	if budgetIDs := limitIDsOf(budgets); len(budgetIDs) > 0 {
+	budgetIDs, rateLimitIDs := limitIDsOf(budgets), limitIDsOf(rateLimits)
+	if len(budgetIDs) > 0 {
 		ctx.SetValue(schemas.BifrostContextKeyGovernanceBudgetIDs, budgetIDs)
 	}
-	if rateLimitIDs := limitIDsOf(rateLimits); len(rateLimitIDs) > 0 {
+	if len(rateLimitIDs) > 0 {
 		ctx.SetValue(schemas.BifrostContextKeyGovernanceRateLimitIDs, rateLimitIDs)
 	}
+	ticket := p.tickets.Enter(usageticket.ClaimOf(ctx), budgetIDs, rateLimitIDs)
+	usageticket.Attach(ctx, ticket)
 	usageUpdate := &UsageUpdate{
 		Success:      success,
 		Cost:         toolCost,
@@ -2055,6 +2084,7 @@ func (p *GovernancePlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schema
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
+		defer ticket.Charged()
 		p.tracker.UpdateUsage(p.ctx, usageUpdate)
 	}()
 
@@ -2369,9 +2399,22 @@ func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, bifro
 	}
 }
 
+// Tickets returns the node's usage ticket book. A usage sync enables it and freezes counters through it.
+func (p *GovernancePlugin) Tickets() *usageticket.Book {
+	return p.tickets
+}
+
 // GetGovernanceStore returns the governance store
 func (p *GovernancePlugin) GetGovernanceStore() GovernanceStore {
 	return p.store
+}
+
+// BeginUsage implements jobaccounting.UsageGate: a job settlement holds its counters through the aggregate
+// row's write and its charge. Both bypass the log writer queue, so the ticket has no log part.
+func (p *GovernancePlugin) BeginUsage(ctx context.Context, budgetIDs, rateLimitIDs []string) (context.Context, func()) {
+	ticket := p.tickets.Enter(nil, budgetIDs, rateLimitIDs)
+	ticket.Logged()
+	return usageticket.ContextWith(ctx, ticket), ticket.Charged
 }
 
 func (p *GovernancePlugin) ReportUsage(ctx context.Context, usage jobaccounting.UsageReport) error {
@@ -2448,6 +2491,9 @@ func (p *GovernancePlugin) reportBatchModelUsage(ctx context.Context, usage joba
 	ctx = context.WithValue(ctx, literalLimitsContextKey, true)
 	for _, modelUsage := range usage.ModelUsage {
 		budgetIDs, rateLimitIDs := p.store.CollectModelScopedGovernanceIDs(ctx, usage.VirtualKeyID, usage.UserID, usage.Provider, modelUsage.Model)
+		// These limits are known only now, so the ticket takes them in before they are charged. A job
+		// settlement runs outside any request, so it has no claim.
+		usageticket.From(ctx).Extend(nil, append(append([]string(nil), budgetIDs...), rateLimitIDs...))
 		if modelUsage.Cost > 0 {
 			for _, budgetID := range budgetIDs {
 				if alreadyCharged["budget:"+budgetID] {

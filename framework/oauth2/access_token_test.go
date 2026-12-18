@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sort"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 )
 
@@ -41,13 +44,13 @@ func seedAccessToken(store *testConfigStore, oauthConfigID, authMode, tokenID, a
 		OauthConfigID: oauthConfigID,
 		// Admin rows are looked up by mcp_client_id (the key every admin row
 		// carries); the tests reuse the same identifier for both lookups.
-		MCPClientID: oauthConfigID,
-		Status:      "active",
-		AccessToken:   accessToken,
-		RefreshToken:  refreshToken,
-		TokenType:     "Bearer",
-		ExpiresAt:     expiresAt,
-		Scopes:        "[]",
+		MCPClientID:  oauthConfigID,
+		Status:       "active",
+		AccessToken:  accessToken,
+		RefreshToken: refreshToken,
+		TokenType:    "Bearer",
+		ExpiresAt:    expiresAt,
+		Scopes:       "[]",
 	}
 }
 
@@ -234,4 +237,248 @@ func TestGetAccessToken_MissingConfig_ReturnsConfigNotFoundError(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, schemas.ErrOAuth2ConfigNotFound)
 	assert.Empty(t, token)
+}
+
+// SetOauthStandInToken is the test-double equivalent of the real store's mark:
+// one stand-in row per client, none for an empty tokenID.
+func (s *testConfigStore) SetOauthStandInToken(_ context.Context, mcpClientID, tokenID string, at time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.standInWrites++
+	for id, token := range s.oauthTokens {
+		if token.MCPClientID != mcpClientID {
+			continue
+		}
+		if id == tokenID {
+			token.StoodInAt = &at
+		} else {
+			token.StoodInAt = nil
+		}
+	}
+	return nil
+}
+
+// standIn returns the ID of the row marked as the client's stand-in, "" for none.
+func (s *testConfigStore) standIn(mcpClientID string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, token := range s.oauthTokens {
+		if token.MCPClientID == mcpClientID && token.StoodInAt != nil {
+			return id
+		}
+	}
+	return ""
+}
+
+// GetLastSignedInOauthUserTokens is the test-double equivalent of the real
+// store's lookup: active per-identity rows of a client, latest sign-in first.
+func (s *testConfigStore) GetLastSignedInOauthUserTokens(_ context.Context, mcpClientID string, limit int) ([]tables.TableMCPOauthToken, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var rows []tables.TableMCPOauthToken
+	for _, token := range s.oauthTokens {
+		if token.MCPClientID != mcpClientID || token.Status != "active" {
+			continue
+		}
+		switch token.AuthMode {
+		case "user", "vk", "session":
+			rows = append(rows, *token)
+		}
+	}
+	signedIn := func(t tables.TableMCPOauthToken) time.Time {
+		if t.SignedInAt != nil {
+			return *t.SignedInAt
+		}
+		return t.CreatedAt
+	}
+	sort.Slice(rows, func(i, j int) bool { return signedIn(rows[i]).After(signedIn(rows[j])) })
+	if len(rows) > limit {
+		rows = rows[:limit]
+	}
+	return rows, nil
+}
+
+// seedSignedInToken inserts a caller's token row on the access-token test client.
+func seedSignedInToken(store *testConfigStore, oauthConfigID, tokenID, accessToken, refreshToken string, signedInAt time.Time, expiresAt *time.Time) {
+	seedAccessToken(store, oauthConfigID, "vk", tokenID, accessToken, refreshToken, expiresAt)
+	store.oauthTokens[tokenID].VirtualKeyID = bifrost.Ptr("vk-" + tokenID)
+	store.oauthTokens[tokenID].SignedInAt = &signedInAt
+}
+
+// TestGetLastUserAccessToken pins which caller's token stands in for a dead
+// admin credential: the latest sign-in, not the latest refresh, and the one
+// before it when that sign-in can no longer be used.
+func TestGetLastUserAccessToken(t *testing.T) {
+	now := time.Now()
+	valid := bifrost.Ptr(now.Add(time.Hour))
+	expired := bifrost.Ptr(now.Add(-time.Hour))
+
+	t.Run("returns the most recent sign-in", func(t *testing.T) {
+		store, oauthConfigID := newAccessTokenTestStore("http://unused.invalid/token")
+		seedSignedInToken(store, oauthConfigID, "older", "older-token", "", now.Add(-2*time.Hour), valid)
+		seedSignedInToken(store, oauthConfigID, "newer", " newer-token\n", "", now.Add(-time.Hour), valid)
+		// Refreshed later than either sign-in, which must not make it the last one.
+		store.oauthTokens["older"].UpdatedAt = now
+		// Admin and shared rows are not callers' sign-ins.
+		seedAccessToken(store, oauthConfigID, "admin", "admin-row", "admin-token", "", valid)
+		store.oauthTokens["admin-row"].SignedInAt = &now
+
+		provider := NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+		token, err := provider.GetLastUserAccessToken(context.Background(), oauthConfigID, schemas.MCPLastUserCredentialEnabled, 0)
+		require.NoError(t, err)
+		assert.Equal(t, "newer-token", token)
+	})
+
+	t.Run("skips a sign-in that can no longer be used", func(t *testing.T) {
+		store, oauthConfigID := newAccessTokenTestStore("http://unused.invalid/token")
+		seedSignedInToken(store, oauthConfigID, "older", "older-token", "", now.Add(-2*time.Hour), valid)
+		seedSignedInToken(store, oauthConfigID, "newer", "newer-token", "", now.Add(-time.Hour), expired)
+		seedSignedInToken(store, oauthConfigID, "revoked", "revoked-token", "", now, valid)
+		store.oauthTokens["revoked"].Status = "needs_reauth"
+
+		provider := NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+		token, err := provider.GetLastUserAccessToken(context.Background(), oauthConfigID, schemas.MCPLastUserCredentialEnabled, 0)
+		require.NoError(t, err)
+		assert.Equal(t, "older-token", token)
+	})
+
+	t.Run("refreshes an expired sign-in", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]any{"access_token": "refreshed-token", "token_type": "bearer", "expires_in": 3600})
+		}))
+		defer server.Close()
+		store, oauthConfigID := newAccessTokenTestStore(server.URL + "/token")
+		seedSignedInToken(store, oauthConfigID, "newer", "stale-token", "refresh-token", now, expired)
+
+		provider := NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+		token, err := provider.GetLastUserAccessToken(context.Background(), oauthConfigID, schemas.MCPLastUserCredentialEnabled, 0)
+		require.NoError(t, err)
+		assert.Equal(t, "refreshed-token", token)
+	})
+
+	t.Run("stops at a cancelled context instead of refreshing the next sign-in", func(t *testing.T) {
+		var refreshes atomic.Int32
+		arrived := make(chan struct{}, 2)
+		release := make(chan struct{})
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			refreshes.Add(1)
+			arrived <- struct{}{}
+			<-release
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]any{"access_token": "refreshed-token", "token_type": "bearer", "expires_in": 3600})
+		}))
+		defer server.Close()
+		store, oauthConfigID := newAccessTokenTestStore(server.URL + "/token")
+		seedSignedInToken(store, oauthConfigID, "older", "older-stale", "older-refresh", now.Add(-time.Hour), expired)
+		seedSignedInToken(store, oauthConfigID, "newer", "newer-stale", "newer-refresh", now, expired)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-arrived
+			cancel()
+		}()
+		provider := NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+		_, err := provider.GetLastUserAccessToken(ctx, oauthConfigID, schemas.MCPLastUserCredentialEnabled, 0)
+		assert.ErrorIs(t, err, context.Canceled)
+		time.Sleep(100 * time.Millisecond)
+		assert.EqualValues(t, 1, refreshes.Load(), "the next sign-in must not be refreshed for a caller that stopped waiting")
+		assert.Zero(t, store.standInWrites, "a cancelled lookup leaves the stand-in record alone")
+		close(release)
+		_ = provider.RefreshAccessToken(context.Background(), "newer")
+	})
+
+	t.Run("no caller signed in", func(t *testing.T) {
+		store, oauthConfigID := newAccessTokenTestStore("http://unused.invalid/token")
+		provider := NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+		_, err := provider.GetLastUserAccessToken(context.Background(), oauthConfigID, schemas.MCPLastUserCredentialEnabled, 0)
+		assert.ErrorIs(t, err, schemas.ErrOAuth2TokenNotFound)
+	})
+
+	t.Run("follows the global setting when the client inherits it", func(t *testing.T) {
+		store, oauthConfigID := newAccessTokenTestStore("http://unused.invalid/token")
+		seedSignedInToken(store, oauthConfigID, "newer", "newer-token", "", now, valid)
+		provider := NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+
+		store.clientConfig = &configstore.ClientConfig{MCPLastUserCredential: false}
+		_, err := provider.GetLastUserAccessToken(context.Background(), oauthConfigID, schemas.MCPLastUserCredentialInherit, 0)
+		assert.ErrorIs(t, err, schemas.ErrOAuth2TokenNotFound, "inherit with the global setting off")
+		token, err := provider.GetLastUserAccessToken(context.Background(), oauthConfigID, schemas.MCPLastUserCredentialEnabled, 0)
+		require.NoError(t, err, "enabled overrides the global setting")
+		assert.Equal(t, "newer-token", token)
+
+		store.clientConfig = &configstore.ClientConfig{MCPLastUserCredential: true}
+		token, err = provider.GetLastUserAccessToken(context.Background(), oauthConfigID, schemas.MCPLastUserCredentialInherit, 0)
+		require.NoError(t, err, "inherit with the global setting on")
+		assert.Equal(t, "newer-token", token)
+		_, err = provider.GetLastUserAccessToken(context.Background(), oauthConfigID, schemas.MCPLastUserCredentialDisabled, 0)
+		assert.ErrorIs(t, err, schemas.ErrOAuth2TokenNotFound, "disabled overrides the global setting")
+	})
+
+	t.Run("records the sign-in it settles on as the stand-in", func(t *testing.T) {
+		store, oauthConfigID := newAccessTokenTestStore("http://unused.invalid/token")
+		seedSignedInToken(store, oauthConfigID, "older", "older-token", "", now.Add(-2*time.Hour), valid)
+		seedSignedInToken(store, oauthConfigID, "newer", "newer-token", "", now.Add(-time.Hour), valid)
+		provider := NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+		enabled := schemas.MCPLastUserCredentialEnabled
+
+		_, err := provider.GetLastUserAccessToken(context.Background(), oauthConfigID, enabled, 0)
+		require.NoError(t, err)
+		assert.Equal(t, "newer", store.standIn(oauthConfigID))
+		_, err = provider.GetLastUserAccessToken(context.Background(), oauthConfigID, enabled, 0)
+		require.NoError(t, err)
+		assert.Equal(t, 1, store.standInWrites, "a fresh mark is not rewritten on every refresh")
+
+		// The newest sign-in stops being usable: the one before it takes over, and the record follows.
+		store.mu.Lock()
+		store.oauthTokens["newer"].Status = "needs_reauth"
+		store.mu.Unlock()
+		token, err := provider.GetLastUserAccessToken(context.Background(), oauthConfigID, enabled, 0)
+		require.NoError(t, err)
+		assert.Equal(t, "older-token", token)
+		assert.Equal(t, "older", store.standIn(oauthConfigID))
+
+		// No usable sign-in is left: nobody is recorded.
+		store.mu.Lock()
+		store.oauthTokens["older"].Status = "needs_reauth"
+		store.mu.Unlock()
+		_, err = provider.GetLastUserAccessToken(context.Background(), oauthConfigID, enabled, 0)
+		assert.ErrorIs(t, err, schemas.ErrOAuth2TokenNotFound)
+		assert.Empty(t, store.standIn(oauthConfigID))
+
+		// A disabled client reads and records nothing.
+		writes := store.standInWrites
+		_, err = provider.GetLastUserAccessToken(context.Background(), oauthConfigID, schemas.MCPLastUserCredentialDisabled, 0)
+		assert.ErrorIs(t, err, schemas.ErrOAuth2TokenNotFound)
+		assert.Equal(t, writes, store.standInWrites)
+	})
+
+	t.Run("skip passes over sign-ins the MCP server rejected", func(t *testing.T) {
+		store, oauthConfigID := newAccessTokenTestStore("http://unused.invalid/token")
+		seedSignedInToken(store, oauthConfigID, "older", "older-token", "", now.Add(-2*time.Hour), valid)
+		seedSignedInToken(store, oauthConfigID, "newer", "newer-token", "", now.Add(-time.Hour), valid)
+		seedSignedInToken(store, oauthConfigID, "dead", "dead-token", "", now.Add(-time.Minute), bifrost.Ptr(now.Add(-time.Second)))
+		provider := NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+		enabled := schemas.MCPLastUserCredentialEnabled
+
+		// A sign-in that is unusable locally does not count towards skip.
+		token, err := provider.GetLastUserAccessToken(context.Background(), oauthConfigID, enabled, 1)
+		require.NoError(t, err)
+		assert.Equal(t, "older-token", token)
+		assert.Equal(t, "older", store.standIn(oauthConfigID))
+
+		// Past the last usable sign-in there is none, and nobody stays recorded.
+		_, err = provider.GetLastUserAccessToken(context.Background(), oauthConfigID, enabled, 2)
+		assert.ErrorIs(t, err, schemas.ErrOAuth2TokenNotFound)
+		assert.Empty(t, store.standIn(oauthConfigID))
+	})
+}
+
+// TestGetAdminAccessToken_NoRow_IsTokenNotFound pins the sentinel the
+// last_user_credential fallback keys on for a client that kept no admin row.
+func TestGetAdminAccessToken_NoRow_IsTokenNotFound(t *testing.T) {
+	store, oauthConfigID := newAccessTokenTestStore("http://unused.invalid/token")
+	provider := NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	_, err := provider.GetAdminAccessToken(context.Background(), oauthConfigID)
+	assert.ErrorIs(t, err, schemas.ErrOAuth2TokenNotFound)
 }

@@ -4,9 +4,20 @@
 
 Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost) - a high-performance AI gateway with unified interface for multiple providers.
 
-**Latest Version:** 2.1.53
+**Latest Version:** 2.1.54
 
 ## Changelog
+
+### 2.1.54
+
+- Added `bifrost.scim.config.disableClaimMerge` (default `false`, every SSO provider), which renders into `scim_config.config.disableClaimMerge`. When `true`, the IdP's tokens are treated as complete: an attribute a token leaves out is removed instead of keeping its last known value, and a missing role attribute, in a token or a directory sync record, removes the role.
+- Added `bifrost.scim.config.skipUsersWithoutRole` (default `false`, every SSO provider), which renders into `scim_config.config.skipUsersWithoutRole`. When `true`, directory sync does not create or restore a user no attribute mapping gives a role.
+- Added `bifrost.client.mcpLastUserCredential` (`client.mcp_last_user_credential`): when enabled, keep refreshing a per-user OAuth MCP server's tool list with the most recent caller's sign-in while its admin credential needs re-authorization. Off by default; applies to servers that inherit it.
+- Added `bifrost.mcp.clientConfigs[].lastUserCredential` (`last_user_credential`): `inherit`, `enabled` or `disabled` per server. The chart refuses `enabled` on an `authType` other than `per_user_oauth`.
+- Added `bifrost.mcp.clientConfigs[].description` (`description`): a one-line summary of the server, shown to models in the code mode catalogue.
+- Added `bifrost.auditLogs.connectors` (`audit_logs.connectors`) to stream audit events to Splunk HEC, Sumo Logic or Amazon Security Lake, one entry per type. Entries pass through with their config.json field names; secrets accept `env.VAR_NAME` references, and helm rejects two entries of the same type.
+- Added `bifrost.auditLogs.retentionDays` (`audit_logs.retention_days`), `bifrost.auditLogs.includeReads` (`audit_logs.include_reads`), and `bifrost.auditLogs.hmacKeys` / `bifrost.auditLogs.activeKeyId` (`audit_logs.hmac_keys` / `audit_logs.active_key_id`) for signing-key rotation.
+- `audit_logs` is now rendered when any audit setting is set; before, `omitIpAddresses` alone was dropped.
 
 ### 2.1.53
 

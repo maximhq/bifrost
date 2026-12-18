@@ -581,3 +581,29 @@ func TestParsePartialJSON(t *testing.T) {
 		})
 	}
 }
+
+// The plugin rebuilds chat chunks to repair JSON, so the copy must keep every choice-level field.
+func TestDeepCopyChoiceKeepsStopMetadata(t *testing.T) {
+	plugin, err := Init(PluginConfig{Usage: AllRequests, CleanupInterval: 5 * time.Minute, MaxAge: 30 * time.Minute})
+	if err != nil {
+		t.Fatalf("failed to init plugin: %v", err)
+	}
+	details := &schemas.ResponsesStopDetails{Type: "refusal"}
+	original := schemas.BifrostResponseChoice{
+		FinishReason:             schemas.Ptr("stop"),
+		StopSequence:             schemas.Ptr("5"),
+		StopDetails:              details,
+		ContentFilterResults:     []byte(`{"hate":{"filtered":false}}`),
+		ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{Delta: &schemas.ChatStreamResponseChoiceDelta{}},
+	}
+	got := plugin.deepCopyBifrostResponseChoice(original)
+	if got.StopSequence == nil || *got.StopSequence != "5" {
+		t.Errorf("stop_sequence = %v, want 5", got.StopSequence)
+	}
+	if got.StopDetails != details {
+		t.Errorf("stop_details = %+v, want %+v", got.StopDetails, details)
+	}
+	if string(got.ContentFilterResults) != string(original.ContentFilterResults) {
+		t.Errorf("content_filter_results = %s, want %s", got.ContentFilterResults, original.ContentFilterResults)
+	}
+}

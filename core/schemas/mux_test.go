@@ -591,6 +591,35 @@ func TestToResponsesMessages_EmitsReasoningMessageBeforeTextContent(t *testing.T
 	}
 }
 
+// TestToChatRequest_PerMessageEffortForFallback: chat has no per-message effort, so the
+// effort-only system item must not reach a chat provider as an empty system message, and the
+// reply runs at the level in effect rather than the request-level one.
+func TestToChatRequest_PerMessageEffortForFallback(t *testing.T) {
+	var input []ResponsesMessage
+	if err := json.Unmarshal([]byte(`[
+		{"type":"message","role":"user","content":"Review this diff."},
+		{"type":"message","role":"system","content":[],"output_config":{"effort":"high"}}
+	]`), &input); err != nil {
+		t.Fatal(err)
+	}
+	req := &BifrostResponsesRequest{
+		Input:  input,
+		Params: &ResponsesParameters{Reasoning: &ResponsesParametersReasoning{Effort: Ptr("low")}},
+	}
+
+	chatReq := req.ToChatRequest()
+	if len(chatReq.Input) != 1 || chatReq.Input[0].Role != ChatMessageRoleUser {
+		raw, _ := json.Marshal(chatReq.Input)
+		t.Fatalf("expected only the user message, got %s", raw)
+	}
+	if chatReq.Params == nil || chatReq.Params.Reasoning == nil || chatReq.Params.Reasoning.Effort == nil || *chatReq.Params.Reasoning.Effort != "high" {
+		t.Fatalf("reasoning effort = %+v, want high", chatReq.Params)
+	}
+	if *req.Params.Reasoning.Effort != "low" || len(req.Input) != 2 {
+		t.Fatal("caller's request was modified")
+	}
+}
+
 func TestToChatRequest_FiltersUnsupportedResponsesToolsForFallback(t *testing.T) {
 	validName := "valid_tool"
 	invalidName := "  "
@@ -3128,4 +3157,120 @@ func TestToolChoiceAllowedTools_CustomEntryNameSurvivesResponses(t *testing.T) {
 	if back.Type != "custom" || back.Custom == nil || back.Custom.Name != "exec" || back.Function.Name != "" {
 		t.Fatalf("chat entry = %+v", back)
 	}
+}
+
+// TestToChatMessages_ConvertsFlatInputAudio pins that a Responses request falling back to a
+// chat-shaped provider carries a flat audio_url block as chat input_audio, and that a file_id-only
+// block (no bytes to inline) and a raw PCM block (chat has no field for its sample rate) do not
+// become input_audio.
+func TestToChatMessages_ConvertsFlatInputAudio(t *testing.T) {
+	messages := []ResponsesMessage{{
+		Role: Ptr(ResponsesInputMessageRoleUser),
+		Content: &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{
+			{Type: ResponsesInputMessageContentBlockTypeText, Text: Ptr("transcribe")},
+			{Type: ResponsesInputMessageContentBlockTypeAudio, AudioURL: Ptr("data:audio/mpeg;base64,SUQz")},
+			{Type: ResponsesInputMessageContentBlockTypeAudio, FileID: Ptr("file-abc123")},
+			{Type: ResponsesInputMessageContentBlockTypeAudio, AudioURL: Ptr("data:audio/pcm;base64,AAAA"), AudioFormat: &ResponsesInputAudioFormat{Type: "audio/pcm", SampleRate: Ptr(24000)}},
+		}},
+	}}
+
+	chatMessages := ToChatMessages(messages, nil)
+	if len(chatMessages) != 1 || chatMessages[0].Content == nil || len(chatMessages[0].Content.ContentBlocks) != 4 {
+		t.Fatalf("expected one message with 4 blocks, got %+v", chatMessages)
+	}
+	audio := chatMessages[0].Content.ContentBlocks[1]
+	if audio.Type != ChatContentBlockTypeInputAudio || audio.InputAudio == nil {
+		t.Fatalf("expected an input_audio block, got %+v", audio)
+	}
+	if audio.InputAudio.Data != "SUQz" || audio.InputAudio.Format == nil || *audio.InputAudio.Format != "mp3" {
+		t.Fatalf("audio_url not inlined: data=%q format=%v", audio.InputAudio.Data, audio.InputAudio.Format)
+	}
+	if chatMessages[0].Content.ContentBlocks[2].InputAudio != nil {
+		t.Fatalf("file_id-only audio must not become an empty input_audio")
+	}
+	if pcm := chatMessages[0].Content.ContentBlocks[3].InputAudio; pcm != nil {
+		t.Fatalf("raw pcm audio must not become input_audio without its sample rate, got format %v", pcm.Format)
+	}
+}
+
+// The matched stop sequence and refusal detail must survive every chat <-> responses hop,
+// streamed or not, so neither API loses why the model stopped.
+func TestStopSequenceAndStopDetails_SurviveChatResponsesConversion(t *testing.T) {
+	details := &ResponsesStopDetails{Type: "refusal", Category: Ptr("cyber")}
+	assertStop := func(t *testing.T, where string, seq *string, got *ResponsesStopDetails) {
+		t.Helper()
+		if seq == nil || *seq != "5" {
+			t.Fatalf("%s: stop_sequence = %v, want 5", where, seq)
+		}
+		if !reflect.DeepEqual(got, details) {
+			t.Fatalf("%s: stop_details = %+v, want %+v", where, got, details)
+		}
+	}
+
+	t.Run("chat to responses", func(t *testing.T) {
+		chat := &BifrostChatResponse{
+			Choices: []BifrostResponseChoice{{
+				FinishReason:                Ptr("stop"),
+				StopSequence:                Ptr("5"),
+				StopDetails:                 details,
+				ChatNonStreamResponseChoice: &ChatNonStreamResponseChoice{Message: &ChatMessage{Role: ChatMessageRoleAssistant, Content: &ChatMessageContent{ContentStr: Ptr("1 2 3 4 ")}}},
+			}},
+		}
+		resp := chat.ToBifrostResponsesResponse()
+		assertStop(t, "responses", resp.StopSequence, resp.StopDetails)
+	})
+
+	t.Run("responses to chat", func(t *testing.T) {
+		chat := (&BifrostResponsesResponse{
+			Status:       Ptr(ResponsesResponseStatusCompleted),
+			StopReason:   Ptr("stop"),
+			StopSequence: Ptr("5"),
+			StopDetails:  details,
+			Output:       responsesTextOutput("1 2 3 4 "),
+		}).ToBifrostChatResponse()
+		if len(chat.Choices) == 0 {
+			t.Fatal("expected a choice")
+		}
+		assertStop(t, "chat choice", chat.Choices[0].StopSequence, chat.Choices[0].StopDetails)
+	})
+
+	t.Run("chat stream to responses stream", func(t *testing.T) {
+		state := AcquireChatToResponsesStreamState()
+		defer ReleaseChatToResponsesStreamState(state)
+		text := "1 2 3 4 "
+		content := &BifrostChatResponse{ID: "c", Model: "m", Choices: []BifrostResponseChoice{
+			{ChatStreamResponseChoice: &ChatStreamResponseChoice{Delta: &ChatStreamResponseChoiceDelta{Content: &text}}},
+		}}
+		terminal := &BifrostChatResponse{ID: "c", Model: "m", Choices: []BifrostResponseChoice{{
+			FinishReason:             Ptr("stop"),
+			StopSequence:             Ptr("5"),
+			StopDetails:              details,
+			ChatStreamResponseChoice: &ChatStreamResponseChoice{Delta: &ChatStreamResponseChoiceDelta{}},
+		}}}
+		var completed *BifrostResponsesStreamResponse
+		for _, evt := range append(content.ToBifrostResponsesStreamResponse(state), terminal.ToBifrostResponsesStreamResponse(state)...) {
+			if evt != nil && evt.Type == ResponsesStreamResponseTypeCompleted {
+				completed = evt
+			}
+		}
+		if completed == nil || completed.Response == nil {
+			t.Fatal("expected a response.completed event")
+		}
+		assertStop(t, "response.completed", completed.Response.StopSequence, completed.Response.StopDetails)
+	})
+
+	t.Run("responses stream to chat stream", func(t *testing.T) {
+		chunk := (&BifrostResponsesStreamResponse{
+			Type: ResponsesStreamResponseTypeCompleted,
+			Response: &BifrostResponsesResponse{
+				StopReason:   Ptr("stop"),
+				StopSequence: Ptr("5"),
+				StopDetails:  details,
+			},
+		}).ToBifrostChatResponse()
+		if chunk == nil || len(chunk.Choices) == 0 {
+			t.Fatal("expected a terminal chat chunk")
+		}
+		assertStop(t, "terminal chunk", chunk.Choices[0].StopSequence, chunk.Choices[0].StopDetails)
+	})
 }

@@ -625,6 +625,12 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_raw_request_response_mode_column"}, run: migrationAddRawRequestResponseModeColumn},
 	{IDs: []string{safeguardsClassifierMigrationID}, run: migrateSafeguardsClassifierColumns},
 	{IDs: []string{"add_mcp_client_description_column"}, run: migrationAddMCPClientDescriptionColumn},
+	{IDs: []string{"add_regional_processing_uplift_columns"}, run: migrationAddRegionalProcessingUpliftColumns},
+	{IDs: []string{"add_mcp_oauth_return_url_columns"}, run: migrationAddMCPOAuthReturnURLColumns},
+	{IDs: []string{"add_vertex_use_native_structured_output_column"}, run: migrationAddVertexUseNativeStructuredOutputColumn},
+	{IDs: []string{"add_deferred_tier_pricing_columns"}, run: migrationAddDeferredTierPricingColumns},
+	{IDs: []string{"add_on_client_disconnect_json_column"}, run: migrationAddOnClientDisconnectJSONColumn},
+	{IDs: []string{"add_mcp_last_user_credential_columns"}, run: migrationAddMCPLastUserCredentialColumns},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -17533,6 +17539,50 @@ var avatarPricingColumns = []string{
 	"output_cost_per_custom_avatar_second",
 }
 
+// regionalProcessingUpliftColumns are the regional processing uplift multipliers, one per
+// processing region a provider bills an uplift for.
+var regionalProcessingUpliftColumns = []string{
+	"regional_processing_uplift_multiplier_us",
+	"regional_processing_uplift_multiplier_eu",
+}
+
+// migrationAddRegionalProcessingUpliftColumns adds the regional processing uplift columns. The add
+// is idempotent and existing rows read null (no uplift) until the next datasheet sync fills them.
+// Rolling back drops the columns, which loses only the synced or overridden multipliers.
+func migrationAddRegionalProcessingUpliftColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_regional_processing_uplift_columns"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db.WithContext(ctx), migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, field := range regionalProcessingUpliftColumns {
+				if err := addColumnIfNotExists(tx, logger, &tables.TableModelPricing{}, field); err != nil {
+					return fmt.Errorf("failed to add column %s: %w", field, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			for _, field := range regionalProcessingUpliftColumns {
+				if err := dropColumnIfExists(tx, logger, &tables.TableModelPricing{}, field); err != nil {
+					return fmt.Errorf("failed to drop column %s: %w", field, err)
+				}
+			}
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
 // migrationAddAvatarPricingColumns adds the realtime avatar rate columns.
 func migrationAddAvatarPricingColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
 	migrationName := "add_avatar_pricing_columns"
@@ -18313,6 +18363,197 @@ func migrationAddMCPClientDescriptionColumn(ctx context.Context, db *gorm.DB, lo
 			tx = tx.WithContext(ctx)
 			if err := dropColumnIfExists(tx, logger, &tables.TableMCPClient{}, "Description"); err != nil {
 				return fmt.Errorf("drop description column from config_mcp_clients: %w", err)
+			}
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// migrationAddMCPOAuthReturnURLColumns adds mcp_oauth_flows.return_url, the caller's page an OAuth
+// callback redirects to, and the allowlist of origins it may name. Existing flows get "" and keep
+// returning to the Bifrost page.
+func migrationAddMCPOAuthReturnURLColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_mcp_oauth_return_url_columns"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	columns := []struct {
+		model  any
+		column string
+	}{
+		{&tables.TableMCPOauthFlow{}, "return_url"},
+		{&tables.TableClientConfig{}, "mcp_oauth_return_url_allowlist_json"},
+	}
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, c := range columns {
+				if err := addColumnIfNotExists(tx, logger, c.model, c.column); err != nil {
+					return fmt.Errorf("failed to add %s column: %w", c.column, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			for _, c := range columns {
+				if err := dropColumnIfExists(tx, logger, c.model, c.column); err != nil {
+					return fmt.Errorf("failed to drop %s column: %w", c.column, err)
+				}
+			}
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// migrationAddVertexUseNativeStructuredOutputColumn adds the vertex_use_native_structured_output column to the key table.
+// Existing keys default to false (NULL), so Claude response formats keep going out as the synthetic tool.
+func migrationAddVertexUseNativeStructuredOutputColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_vertex_use_native_structured_output_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			return addColumnIfNotExists(tx, logger, &tables.TableKey{}, "vertex_use_native_structured_output")
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			return dropColumnIfExists(tx, logger, &tables.TableKey{}, "vertex_use_native_structured_output")
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// migrationAddDeferredTierPricingColumns adds the Vertex deferred-tier rates.
+func migrationAddDeferredTierPricingColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_deferred_tier_pricing_columns"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	columns := []string{
+		"input_cost_per_token_deferred",
+		"output_cost_per_token_deferred",
+		"input_cost_per_token_above_200k_tokens_deferred",
+		"output_cost_per_token_above_200k_tokens_deferred",
+		"cache_read_input_token_cost_deferred",
+		"cache_read_input_token_cost_above_200k_tokens_deferred",
+	}
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, field := range columns {
+				if err := addColumnIfNotExists(tx, logger, &tables.TableModelPricing{}, field); err != nil {
+					return fmt.Errorf("failed to add column %s: %w", field, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			for _, field := range columns {
+				if err := dropColumnIfExists(tx, logger, &tables.TableModelPricing{}, field); err != nil {
+					return fmt.Errorf("failed to drop column %s: %w", field, err)
+				}
+			}
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error while running deferred tier pricing columns migration: %s", err.Error())
+	}
+	return nil
+}
+
+// migrationAddOnClientDisconnectJSONColumn adds the on_client_disconnect_json column to the provider
+// table, backing ProviderConfig.OnClientDisconnect.
+func migrationAddOnClientDisconnectJSONColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_on_client_disconnect_json_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			return addColumnIfNotExists(tx, logger, &tables.TableProvider{}, "OnClientDisconnectJSON")
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			return dropColumnIfExists(tx, logger, &tables.TableProvider{}, "on_client_disconnect_json")
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// migrationAddMCPLastUserCredentialColumns adds config_mcp_clients.last_user_credential,
+// config_client.mcp_last_user_credential, and mcp_oauth_tokens.signed_in_at and stood_in_at.
+// Existing rows take inherit, false and NULL: today's behavior.
+func migrationAddMCPLastUserCredentialColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_mcp_last_user_credential_columns"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableMCPClient{}, "LastUserCredential"); err != nil {
+				return fmt.Errorf("add last_user_credential column to config_mcp_clients: %w", err)
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableClientConfig{}, "MCPLastUserCredential"); err != nil {
+				return fmt.Errorf("add mcp_last_user_credential column to config_client: %w", err)
+			}
+			for _, column := range []string{"SignedInAt", "StoodInAt"} {
+				if err := addColumnIfNotExists(tx, logger, &tables.TableMCPOauthToken{}, column); err != nil {
+					return fmt.Errorf("add %s column to mcp_oauth_tokens: %w", column, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			for _, column := range []string{"StoodInAt", "SignedInAt"} {
+				if err := dropColumnIfExists(tx, logger, &tables.TableMCPOauthToken{}, column); err != nil {
+					return fmt.Errorf("drop %s column from mcp_oauth_tokens: %w", column, err)
+				}
+			}
+			if err := dropColumnIfExists(tx, logger, &tables.TableClientConfig{}, "MCPLastUserCredential"); err != nil {
+				return fmt.Errorf("drop mcp_last_user_credential column from config_client: %w", err)
+			}
+			if err := dropColumnIfExists(tx, logger, &tables.TableMCPClient{}, "LastUserCredential"); err != nil {
+				return fmt.Errorf("drop last_user_credential column from config_mcp_clients: %w", err)
 			}
 			return nil
 		},

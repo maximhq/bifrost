@@ -574,6 +574,9 @@ false
 {{- if hasKey .Values.bifrost.client "mcpEnableTempTokenAuth" }}
 {{- $_ := set $client "mcp_enable_temp_token_auth" .Values.bifrost.client.mcpEnableTempTokenAuth }}
 {{- end }}
+{{- if hasKey .Values.bifrost.client "mcpLastUserCredential" }}
+{{- $_ := set $client "mcp_last_user_credential" .Values.bifrost.client.mcpLastUserCredential }}
+{{- end }}
 {{- if .Values.bifrost.client.routingChainMaxDepth }}
 {{- $_ := set $client "routing_chain_max_depth" .Values.bifrost.client.routingChainMaxDepth }}
 {{- end }}
@@ -1802,6 +1805,9 @@ false
 {{- if $client.serverTypeOnSlug }}
 {{- $_ := set $cc "server_type_on_slug" $client.serverTypeOnSlug }}
 {{- end }}
+{{- if $client.lastUserCredential }}
+{{- $_ := set $cc "last_user_credential" $client.lastUserCredential }}
+{{- end }}
 {{- if $client.toolSyncInterval }}
 {{- $_ := set $cc "tool_sync_interval" $client.toolSyncInterval }}
 {{- end }}
@@ -2478,6 +2484,30 @@ false
 {{- if .Values.bifrost.auditLogs.omitIpAddresses }}
 {{- $_ := set $auditLogs "omit_ip_addresses" true }}
 {{- end }}
+{{- if hasKey .Values.bifrost.auditLogs "retentionDays" }}
+{{- $_ := set $auditLogs "retention_days" (int64 .Values.bifrost.auditLogs.retentionDays) }}
+{{- end }}
+{{- if .Values.bifrost.auditLogs.hmacKeys }}
+{{- $_ := set $auditLogs "hmac_keys" .Values.bifrost.auditLogs.hmacKeys }}
+{{- end }}
+{{- if .Values.bifrost.auditLogs.activeKeyId }}
+{{- $_ := set $auditLogs "active_key_id" .Values.bifrost.auditLogs.activeKeyId }}
+{{- end }}
+{{- if .Values.bifrost.auditLogs.includeReads }}
+{{- $_ := set $auditLogs "include_reads" true }}
+{{- end }}
+{{- /* Connectors pass through as written. An explicit list, even [], is emitted so a
+       config.json source of truth can prune connectors it does not name. */ -}}
+{{- if hasKey .Values.bifrost.auditLogs "connectors" }}
+{{- $seenConnectorTypes := dict }}
+{{- range .Values.bifrost.auditLogs.connectors }}
+{{- if hasKey $seenConnectorTypes (toString .type) }}
+{{- fail (printf "ERROR: bifrost.auditLogs.connectors has more than one entry of type '%s'. Bifrost allows one connector per type." .type) }}
+{{- end }}
+{{- $_ := set $seenConnectorTypes (toString .type) true }}
+{{- end }}
+{{- $_ := set $auditLogs "connectors" (default (list) .Values.bifrost.auditLogs.connectors) }}
+{{- end }}
 {{- if .Values.bifrost.auditLogs.archiveInterval }}
 {{- $_ := set $auditLogs "archive_interval" .Values.bifrost.auditLogs.archiveInterval }}
 {{- end }}
@@ -2537,7 +2567,7 @@ false
 {{- end }}
 {{- $_ := set $auditLogs "object_storage" $aosConfig }}
 {{- end }}
-{{- if or (hasKey $auditLogs "disabled") $auditLogs.hmac_key $auditLogs.object_storage }}
+{{- if $auditLogs }}
 {{- $_ := set $config "audit_logs" $auditLogs }}
 {{- end }}
 {{- end }}
@@ -3168,6 +3198,9 @@ Call this template at the beginning of deployment/stateful templates
 {{- end }}
 {{- if and (eq $ccAuth "aws_sigv4") (not (and $client.awsSigV4 $client.awsSigV4.region)) }}
 {{- fail (printf "ERROR: bifrost.mcp.clientConfigs[%d].awsSigV4.region is required for authType 'aws_sigv4' (client '%s')." $idx $client.name) }}
+{{- end }}
+{{- if and (eq (toString $client.lastUserCredential) "enabled") (ne $ccAuth "per_user_oauth") }}
+{{- fail (printf "ERROR: bifrost.mcp.clientConfigs[%d].lastUserCredential 'enabled' requires authType per_user_oauth (client '%s' has '%s')." $idx $client.name $ccAuth) }}
 {{- end }}
 {{- if $client.perUserDiscovery }}
 {{- if eq $client.connectionType "openapi" }}

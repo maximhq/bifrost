@@ -130,6 +130,7 @@ type ClientConfig struct {
 	MCPCodeModeLimits                       *schemas.MCPCodeModeLimits            `json:"mcp_code_mode_limits,omitempty"`                // Per-execution code mode limits; nil or zero fields use the defaults
 	MCPOAuthPrivateAllowlist                []string                              `json:"mcp_oauth_private_allowlist,omitempty"`         // Private hosts, IPs and CIDRs the MCP OAuth chain may reach for clients registered with admin auth
 	A2APrivateAllowlist                     []string                              `json:"a2a_private_allowlist,omitempty"`               // Private hosts, IPs and CIDRs the Agent Gateway may reach for clients registered with admin auth
+	MCPOAuthReturnURLAllowlist              []string                              `json:"mcp_oauth_return_url_allowlist,omitempty"`      // Origins (scheme://host[:port]) an MCP OAuth callback may return the browser to
 	MCPToolExecutionTimeout                 int                                   `json:"mcp_tool_execution_timeout"`                    // The timeout for individual tool execution in seconds
 	MCPCodeModeBindingLevel                 string                                `json:"mcp_code_mode_binding_level"`                   // Code mode binding level: "server" or "tool"
 	MCPToolSyncInterval                     int                                   `json:"mcp_tool_sync_interval"`                        // Global tool sync interval in minutes (default: 10, 0 = built-in default)
@@ -137,6 +138,7 @@ type ClientConfig struct {
 	MCPServerMaxProtocolVersion             string                                `json:"mcp_server_max_protocol_version,omitempty"`     // Cap on the MCP protocol version Bifrost's /mcp serves ("" or "auto" = newest)
 	MCPDisableAutoToolInject                bool                                  `json:"mcp_disable_auto_tool_inject"`                  // When true, MCP tools are not injected into requests by default
 	MCPEnableTempTokenAuth                  bool                                  `json:"mcp_enable_temp_token_auth"`                    // When true, scoped temp tokens can authorize MCP per-user OAuth and per-user-headers auth pages. User-mode flows never mint regardless.
+	MCPLastUserCredential                   bool                                  `json:"mcp_last_user_credential"`                      // Default for per_user_oauth MCP clients' last_user_credential
 	HeaderFilterConfig                      *tables.GlobalHeaderFilterConfig      `json:"header_filter_config,omitempty"`                // Global header filtering configuration for x-bf-eh-* headers
 	AsyncJobResultTTL                       int                                   `json:"async_job_result_ttl"`                          // Default TTL for async job results in seconds (default: 3600 = 1 hour)
 	RequiredHeaders                         []string                              `json:"required_headers,omitempty"`                    // Headers that must be present on every request (case-insensitive)
@@ -353,6 +355,11 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 	}
 
 	// Only hash non-default value to avoid legacy config hash churn on upgrade.
+	if c.MCPLastUserCredential {
+		hash.Write([]byte("mcpLastUserCredential:true"))
+	}
+
+	// Only hash non-default value to avoid legacy config hash churn on upgrade.
 	if c.AllowPerRequestContentStorageOverride {
 		hash.Write([]byte("allowPerRequestContentStorageOverride:true"))
 	}
@@ -405,6 +412,14 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 			return "", err
 		}
 		hash.Write([]byte("mcpOAuthPrivateAllowlist:"))
+		hash.Write(data)
+	}
+	if c.MCPOAuthReturnURLAllowlist != nil {
+		data, err := sortedStringsJSON(c.MCPOAuthReturnURLAllowlist)
+		if err != nil {
+			return "", err
+		}
+		hash.Write([]byte("mcpOAuthReturnURLAllowlist:"))
 		hash.Write(data)
 	}
 	if c.A2APrivateAllowlist != nil {
@@ -857,12 +872,13 @@ type ProviderConfig struct {
 	CustomProviderConfig     *schemas.CustomProviderConfig     `json:"custom_provider_config,omitempty"`      // Custom provider configuration
 	OpenAIConfig             *schemas.OpenAIConfig             `json:"openai_config,omitempty"`               // OpenAI-specific configuration
 	SafeguardsClassifier     *schemas.SafeguardsClassifier     `json:"safeguards_classifier,omitempty"`
-	PromptCache              *schemas.PromptCacheConfig        `json:"prompt_cache,omitempty"`   // Prompt-cache breakpoint injection
-	InjectedTools            []schemas.InjectedTool            `json:"injected_tools,omitempty"` // MCP tools injected and auto-executed server side
-	Passthrough              *schemas.PassthroughPolicy        `json:"passthrough,omitempty"`    // Routes the HTTP relays may forward
-	ConfigHash               string                            `json:"config_hash,omitempty"`    // Hash of config.json version, used for change detection
-	Status                   string                            `json:"status,omitempty"`         // Model discovery status for keyless providers
-	Description              string                            `json:"description,omitempty"`    // Model discovery error message for keyless providers
+	PromptCache              *schemas.PromptCacheConfig        `json:"prompt_cache,omitempty"`         // Prompt-cache breakpoint injection
+	InjectedTools            []schemas.InjectedTool            `json:"injected_tools,omitempty"`       // MCP tools injected and auto-executed server side
+	Passthrough              *schemas.PassthroughPolicy        `json:"passthrough,omitempty"`          // Routes the HTTP relays may forward
+	OnClientDisconnect       *schemas.ClientDisconnectPolicy   `json:"on_client_disconnect,omitempty"` // Whether upstream calls keep running after the client disconnects
+	ConfigHash               string                            `json:"config_hash,omitempty"`          // Hash of config.json version, used for change detection
+	Status                   string                            `json:"status,omitempty"`               // Model discovery status for keyless providers
+	Description              string                            `json:"description,omitempty"`          // Model discovery error message for keyless providers
 }
 
 // Redacted returns a redacted copy of the provider configuration.
@@ -886,6 +902,7 @@ func (p *ProviderConfig) Redacted() *ProviderConfig {
 		PromptCache:              p.PromptCache,
 		InjectedTools:            p.InjectedTools,
 		Passthrough:              p.Passthrough,
+		OnClientDisconnect:       p.OnClientDisconnect,
 		ConfigHash:               p.ConfigHash,
 		Status:                   p.Status,
 		Description:              p.Description,
@@ -981,6 +998,7 @@ func (p *ProviderConfig) Redacted() *ProviderConfig {
 			vertexConfig.AuthCredentials = *key.VertexKeyConfig.AuthCredentials.Redacted()
 			vertexConfig.ForceSingleRegion = key.VertexKeyConfig.ForceSingleRegion
 			vertexConfig.UseSessionRouting = key.VertexKeyConfig.UseSessionRouting
+			vertexConfig.UseNativeStructuredOutput = key.VertexKeyConfig.UseNativeStructuredOutput
 			vertexConfig.AWSWorkloadIdentity = key.VertexKeyConfig.AWSWorkloadIdentity.Redacted()
 			redactedConfig.Keys[i].VertexKeyConfig = vertexConfig
 		}
@@ -1320,6 +1338,15 @@ func (p *ProviderConfig) generateConfigHash(providerName string, customProviderC
 	// Hash Passthrough
 	if p.Passthrough != nil {
 		data, err := sonic.Marshal(p.Passthrough)
+		if err != nil {
+			return "", err
+		}
+		hash.Write(data)
+	}
+
+	// Hash OnClientDisconnect
+	if p.OnClientDisconnect != nil {
+		data, err := sonic.Marshal(p.OnClientDisconnect)
 		if err != nil {
 			return "", err
 		}
@@ -2689,6 +2716,10 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 	// that time must keep matching a file that still omits the field.
 	if m.PerUserDiscovery != nil && *m.PerUserDiscovery {
 		hash.Write([]byte("per_user_discovery:true"))
+	}
+	// Inherit contributes nothing, so existing hashes are unchanged.
+	if m.LastUserCredential != schemas.MCPLastUserCredentialInherit {
+		hash.Write([]byte("last_user_credential:" + m.LastUserCredential.String()))
 	}
 
 	// will enable it in the future with a migration

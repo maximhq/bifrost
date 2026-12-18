@@ -613,6 +613,20 @@ func TestExtraFieldsPlacementHeaders(t *testing.T) {
 		assert.Equal(t, "seed", string(headersCtx.Response.Header.Peek(HeaderBifrostDroppedCompatParams)))
 	})
 
+	t.Run("stream headers carry dropped unsupported tools from ctx in headers mode only", func(t *testing.T) {
+		bifrostCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		bifrostCtx.SetValue(schemas.BifrostContextKeyDroppedUnsupportedTools, []string{"video_read", "clock"})
+
+		bodyCtx := &fasthttp.RequestCtx{}
+		ApplyBifrostStreamResponseHeaders(bodyCtx, bifrostCtx, schemas.ResponsesStreamRequest)
+		assert.Empty(t, string(bodyCtx.Response.Header.Peek(HeaderBifrostDroppedUnsupportedTools)))
+
+		headersCtx := &fasthttp.RequestCtx{}
+		headersCtx.SetUserValue(FastHTTPUserValueExtraFieldsInHeaders, true)
+		ApplyBifrostStreamResponseHeaders(headersCtx, bifrostCtx, schemas.ResponsesStreamRequest)
+		assert.Equal(t, "video_read,clock", string(headersCtx.Response.Header.Peek(HeaderBifrostDroppedUnsupportedTools)))
+	})
+
 	t.Run("headers mode keeps a zero-millisecond latency on finished responses", func(t *testing.T) {
 		ctx := &fasthttp.RequestCtx{}
 		ctx.SetUserValue(FastHTTPUserValueExtraFieldsInHeaders, true)
