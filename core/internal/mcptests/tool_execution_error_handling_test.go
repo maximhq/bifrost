@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -26,7 +27,7 @@ func TestToolExecution_Timeout(t *testing.T) {
 	require.NoError(t, RegisterDelayTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	// Create context with short timeout
 	baseCtx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
@@ -65,7 +66,7 @@ func TestToolExecution_TimeoutChatAndResponses(t *testing.T) {
 	require.NoError(t, RegisterDelayTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	t.Run("chat_format", func(t *testing.T) {
 		baseCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
@@ -122,7 +123,7 @@ func TestToolExecution_ToolReturnsError(t *testing.T) {
 	require.NoError(t, RegisterThrowErrorTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -166,7 +167,7 @@ func TestToolExecution_DivisionByZero(t *testing.T) {
 	require.NoError(t, RegisterCalculatorTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -192,7 +193,7 @@ func TestToolExecution_MissingRequiredArguments(t *testing.T) {
 	require.NoError(t, RegisterCalculatorTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -237,7 +238,7 @@ func TestToolExecution_WrongArgumentTypes(t *testing.T) {
 	require.NoError(t, RegisterCalculatorTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -284,7 +285,7 @@ func TestToolExecution_NonExistentTool(t *testing.T) {
 
 	manager := setupMCPManager(t)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -332,7 +333,7 @@ func TestToolExecution_ToolNotInExecuteList(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -368,7 +369,7 @@ func TestToolExecution_ErrorInBothFormats(t *testing.T) {
 	require.NoError(t, RegisterThrowErrorTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	errorMsg := "Test error message"
 
@@ -428,7 +429,7 @@ func TestToolExecution_MultipleErrorsInSequence(t *testing.T) {
 	require.NoError(t, RegisterCalculatorTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -495,7 +496,7 @@ func TestToolExecution_LargeErrorMessage(t *testing.T) {
 	require.NoError(t, RegisterThrowErrorTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -540,7 +541,7 @@ func TestExecuteToolCode_SyntaxError(t *testing.T) {
 	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
 	manager := setupMCPManager(t, codeModeClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -594,7 +595,7 @@ func TestExecuteToolCode_RuntimeError(t *testing.T) {
 	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
 	manager := setupMCPManager(t, codeModeClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 

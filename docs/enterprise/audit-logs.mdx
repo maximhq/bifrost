@@ -210,26 +210,22 @@ Every event Bifrost records by name, grouped by area. Events marked "System even
 
 | Event                                 | What it means and when it occurs                                                    |
 | ------------------------------------- | ----------------------------------------------------------------------------------- |
-| `routing_rule.created`                | A routing rule is created.                                                          |
-| `routing_rule.updated`                | A routing rule changes.                                                             |
-| `routing_rule.deleted`                | A routing rule is deleted.                                                          |
 | `model_router.created`                | A router is created.                                                                |
 | `model_router.updated`                | A router's name, description, or classifier settings change.                        |
 | `model_router.deleted`                | A router is deleted, with its models and routing.                                   |
 | `model_router.reset`                  | A router's reference phrases go back to the built-in defaults.                      |
-| `model_router.targets_updated`        | The models a router sends each tier to change.                                      |
-| `model_router.routing_updated`        | A router is turned on or off, or its scope, priority, or condition changes.         |
+| `model_router.targets_updated`        | A router's targets change: the models it sends requests, or each tier, to.          |
+| `model_router.routing_updated`        | A router is turned on or off, or its scope, priority, condition, or chaining changes. |
 | `model_router.phrases_added`          | Reference phrases are added to a router.                                            |
 | `model_router.warmup_retried`         | A failed semantic warmup of a router is started again.                              |
-| `complexity_analyzer_config.updated`  | The deprecated Complexity Router is reconfigured.                                   |
-| `complexity_analyzer_config.reset`    | The deprecated Complexity Router goes back to its default reference phrases.        |
-| `complexity_analyzer.warmup_retried`  | A failed semantic warmup of the deprecated Complexity Router is started again.      |
 | `complexity_generation.deleted`       | A stored phrase-vector generation that is no longer serving is deleted.             |
 | `adaptive_routing_config.updated`     | Adaptive load balancing settings change.                                            |
 | `adaptive_routing.conditions_cleared` | The conditions adaptive routing learned are cleared, so it starts fresh.            |
 | `circuit_breaker_policy.created`      | A circuit breaker policy is created.                                                |
 | `circuit_breaker_policy.updated`      | A circuit breaker policy changes.                                                   |
 | `circuit_breaker_policy.deleted`      | A circuit breaker policy is deleted.                                                |
+
+v3.0.0 replaced routing rules and the Complexity Router with routers, so the `routing_rule.*`, `complexity_analyzer_config.*` and `complexity_analyzer.warmup_retried` events are no longer recorded; changes to routers are recorded as the `model_router.*` events above. See [Migrating to v3.0.0](/migration-guides/v3.0.0).
 
 ### Teams, customers, business units and projects
 
