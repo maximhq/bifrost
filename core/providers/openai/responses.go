@@ -620,6 +620,7 @@ func isNativeWebSearchCall(message schemas.ResponsesMessage) bool {
 	return isWebSearchCallStatus(message.Status)
 }
 
+// isWebSearchCallStatus reports whether status is a value OpenAI accepts on a web_search_call input item.
 func isWebSearchCallStatus(status *string) bool {
 	if status == nil {
 		return false
