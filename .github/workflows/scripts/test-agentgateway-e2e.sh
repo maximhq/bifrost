@@ -41,7 +41,7 @@ if [ "${SKIP_GATEWAY_BUILD:-0}" = "1" ]; then
   cp tmp/bifrost-http "${WORK_DIR}/bifrost-http"
 else
   echo "Building bifrost-http..."
-  (cd transports/bifrost-http && go build -o "${WORK_DIR}/bifrost-http" .)
+  (cd transports/bifrost-http && go build -tags "$(cat ../go-build-tags)" -o "${WORK_DIR}/bifrost-http" .)
 fi
 
 mkdir -p "${APP_DIR}"

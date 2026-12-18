@@ -164,6 +164,9 @@ jobs:
       - name: Check every image ships the license notices
         run: bash ./.github/workflows/scripts/license-notices.test.sh
 
+      - name: Check the Go build tags each BUILD_TAGS form gives
+        run: bash ./.github/workflows/scripts/go-build-tags.test.sh
+
   # Release script tests that need pinned tools and a local registry:2. A job of
   # its own, so they run even when a step of check-egress-allowlist fails.
   release-script-tests:

@@ -259,7 +259,8 @@ build_bifrost_http() {
     echo "placeholder" > "${BIFROST_HTTP_DIR}/ui/.gitkeep"
   fi
 
-  if go build -o ${REPO_ROOT}/tmp/bifrost-http .; then
+  # The gateway's shared Go build tags, so the load test measures the binary a release ships.
+  if go build -tags "$(cat "${REPO_ROOT}/transports/go-build-tags")" -o ${REPO_ROOT}/tmp/bifrost-http .; then
     log_success "bifrost-http built successfully"
   else
     log_error "Failed to build bifrost-http"

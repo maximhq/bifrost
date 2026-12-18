@@ -50,6 +50,8 @@ fi
 HOST_ARCH=$(uname -m)
 
 MODULE_PATH="$PROJECT_ROOT/transports/bifrost-http"
+# The gateway's shared Go build tags (transports/go-build-tags), comma separated for -tags.
+GATEWAY_TAGS="$(tr -s ' \n' ',' < "$PROJECT_ROOT/transports/go-build-tags" | sed 's/,$//')"
 
 
 for platform in "${platforms[@]}"; do
@@ -90,7 +92,7 @@ for platform in "${platforms[@]}"; do
     fi
 
     env GOWORK=off CGO_ENABLED=1 GOOS="$GOOS" GOARCH="$GOARCH" CC="$CC_COMPILER" CXX="$CXX_COMPILER" \
-      go build -trimpath -tags "netgo,osusergo,sqlite_static" \
+      go build -trimpath -tags "netgo,osusergo,sqlite_static,${GATEWAY_TAGS}" \
       -ldflags "-s -w -buildid= -extldflags '-static' -X main.Version=v${VERSION}" \
       -o "$PROJECT_ROOT/dist/$PLATFORM_DIR/$GOARCH/$output_name" .
 
@@ -101,7 +103,7 @@ for platform in "${platforms[@]}"; do
     fi
 
     env GOWORK=off CGO_ENABLED=1 GOOS="$GOOS" GOARCH="$GOARCH" CC="$CC_COMPILER" CXX="$CXX_COMPILER" \
-      go build -trimpath -ldflags "-s -w -buildid= -X main.Version=v${VERSION}" \
+      go build -trimpath -tags "${GATEWAY_TAGS}" -ldflags "-s -w -buildid= -X main.Version=v${VERSION}" \
       -o "$PROJECT_ROOT/dist/$PLATFORM_DIR/$GOARCH/$output_name" .
 
    else # Darwin (macOS)
@@ -114,7 +116,7 @@ for platform in "${platforms[@]}"; do
     fi
 
     env GOWORK=off CGO_ENABLED=1 GOOS="$GOOS" GOARCH="$GOARCH" CC="$CC_COMPILER" CXX="$CXX_COMPILER" \
-      go build -trimpath -ldflags "-s -w -buildid= -X main.Version=v${VERSION}" \
+      go build -trimpath -tags "${GATEWAY_TAGS}" -ldflags "-s -w -buildid= -X main.Version=v${VERSION}" \
       -o "$PROJECT_ROOT/dist/$PLATFORM_DIR/$GOARCH/$output_name" .
   fi
 

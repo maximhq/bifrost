@@ -24,6 +24,9 @@ echo "🔨 Validating core build..."
 pushd core > /dev/null
 go mod download
 go build ./...
+# The JavaScript code mode engine reads locale data through Date and Intl methods; run its
+# tests with the tags the gateway is built with, so a tag that breaks them fails here.
+go test -count=1 -tags "$(cat ../transports/go-build-tags)" ./mcp/codemode/quickjs/...
 popd > /dev/null
 echo "✅ Core build validation successful"
 
